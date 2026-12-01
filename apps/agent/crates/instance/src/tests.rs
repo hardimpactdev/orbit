@@ -2727,3 +2727,71 @@ fn ensure_link_rewrites_untraversable_intermediate_dir_and_trailing_slash_on_fil
         assert!(fake.calls().iter().any(|c| c.contains("file create")));
     }
 }
+
+#[test]
+fn ensure_link_rewrites_untraversable_0700_dir_and_symlink_loop_in_held_target() {
+    // 0700 intermediate dir before `..` is untraversable -> rewrite.
+    let fake = Fake::new(&[
+        ("--fail", Ok(json!("restricted/../orbit.pem\n"))),
+        ("path=/etc/a.0", Ok(json!("200 symlink"))),
+        ("path=/etc/restricted", Ok(json!("200 directory 0700"))),
+        ("%{http_code}", Ok(json!("200 directory 0755"))),
+        ("file create", Ok(json!(""))),
+    ]);
+    let incus = Incus {
+        system: &fake,
+        code: "instance.prepare_failed",
+    };
+    let files = prepare::Files {
+        incus: &incus,
+        project: "orbit-instances",
+        name: "instance-1",
+    };
+    assert_eq!(
+        files
+            .ensure_link(
+                "/etc/a.0",
+                "/etc/orbit.pem",
+                "instance.clone_trust_unavailable"
+            )
+            .expect("rewrite 0700"),
+        true
+    );
+    assert!(fake.calls().iter().any(|c| c.contains("file create")));
+
+    // Symlink loop in held target returns Ok(true) (rewrite) instead of failing prepare.
+    let fake = Fake::new(&[
+        (
+            "--fail http://incus/1.0/instances/instance-1/files?project=orbit-instances&path=/etc/a.0",
+            Ok(json!("loop/orbit.pem\n")),
+        ),
+        (
+            "--fail http://incus/1.0/instances/instance-1/files?project=orbit-instances&path=/etc/loop",
+            Ok(json!("loop\n")),
+        ),
+        ("path=/etc/a.0", Ok(json!("200 symlink"))),
+        ("path=/etc/loop", Ok(json!("200 symlink"))),
+        ("%{http_code}", Ok(json!("200 directory 0755"))),
+        ("file create", Ok(json!(""))),
+    ]);
+    let incus = Incus {
+        system: &fake,
+        code: "instance.prepare_failed",
+    };
+    let files = prepare::Files {
+        incus: &incus,
+        project: "orbit-instances",
+        name: "instance-1",
+    };
+    assert_eq!(
+        files
+            .ensure_link(
+                "/etc/a.0",
+                "/etc/orbit.pem",
+                "instance.clone_trust_unavailable"
+            )
+            .expect("rewrite loop"),
+        true
+    );
+    assert!(fake.calls().iter().any(|c| c.contains("file create")));
+}

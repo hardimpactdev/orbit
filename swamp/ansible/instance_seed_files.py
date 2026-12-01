@@ -84,6 +84,10 @@ def resolve_dir_strict(folder):
                 cur = "/"
             pending = [p for p in sym_target.split("/") if p and p != "."] + pending
         elif os.path.isdir(nxt):
+            st = os.lstat(nxt)
+            mode = stat.S_IMODE(st.st_mode)
+            if (mode & 0o100) == 0 or (st.st_uid == 0 and (mode & 0o111) != 0o111) or has_posix_acl(nxt):
+                return None
             cur = nxt
         else:
             return None

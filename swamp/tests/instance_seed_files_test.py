@@ -320,6 +320,32 @@ class SeedFilesTest(unittest.TestCase):
             seed.link(link_path, str(target_file))
             self.assertEqual(os.readlink(link_path), str(target_file))
 
+    def test_link_rewrites_untraversable_0700_dir_and_symlink_loop_in_held_target(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            os.chmod(root_path, 0o755)
+            target_file = root_path / 'AGENTS.md'
+            target_file.write_text('hello\n')
+            restricted = root_path / 'restricted'
+            restricted.mkdir()
+            os.chmod(restricted, 0o700)
+            link_path = str(root_path / 'CLAUDE.md')
+
+            # Untraversable intermediate directory (0600) before `..` must be rewritten.
+            os.chmod(restricted, 0o600)
+            os.symlink('restricted/../AGENTS.md', link_path)
+            seed.link(link_path, str(target_file))
+            self.assertEqual(os.readlink(link_path), str(target_file))
+            os.chmod(restricted, 0o755)
+
+            # Symlink loop in held target must be rewritten rather than raising.
+            loop_dir = root_path / 'loop'
+            os.symlink('loop', str(loop_dir))
+            os.unlink(link_path)
+            os.symlink('loop/AGENTS.md', link_path)
+            seed.link(link_path, str(target_file))
+            self.assertEqual(os.readlink(link_path), str(target_file))
+
 
 if __name__ == '__main__':
     unittest.main()

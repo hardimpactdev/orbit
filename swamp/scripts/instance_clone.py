@@ -480,16 +480,23 @@ def main():
         return (f"http://incus/1.0/instances/{urllib.parse.quote(name)}/files?project={urllib.parse.quote(container['project'])}"
                 f"&path={urllib.parse.quote(path)}")
 
-    def file_type(path, refused="instance.clone_browser_trust_refused"):
-        """What a path is in the copy, from the files API's `X-Incus-Type` header, or None when it is missing."""
-        result = run(["curl", "--silent", "--output", "/dev/null", "--write-out", "%{http_code} %header{x-incus-type}", "--unix-socket",
-                      INCUS_SOCKET, files_url(path)], check=False)
-        code, _, kind = result.stdout.strip().partition(" ")
+    def file_stat(path, refused="instance.clone_browser_trust_refused"):
+        """What a path is in the copy and its mode (or None), from the files API, or (None, None) when missing."""
+        result = run(["curl", "--silent", "--output", "/dev/null", "--write-out", "%{http_code} %header{x-incus-type} %header{x-incus-mode}",
+                      "--unix-socket", INCUS_SOCKET, files_url(path)], check=False)
+        parts = result.stdout.strip().split()
+        code = parts[0] if parts else ""
+        kind = parts[1] if len(parts) > 1 else ""
+        mode = parts[2] if len(parts) > 2 else None
         if code == "404":
-            return None
+            return None, None
         if result.returncode or code != "200" or not kind:
             raise RuntimeError(refused)
-        return kind
+        return kind, mode
+
+    def file_type(path, refused="instance.clone_browser_trust_refused"):
+        """What a path is in the copy, from the files API's `X-Incus-Type` header, or None when it is missing."""
+        return file_stat(path, refused)[0]
 
     def file_read(path, refused):
         """A regular file of the copy with its owner and mode, from the files API, or None when it is missing. The headers go to stderr,
@@ -1033,11 +1040,11 @@ def main():
                                         cur = os.path.dirname(cur)
                                         continue
                                     nxt = os.path.join(cur, part)
-                                    kind = file_type(nxt, "instance.clone_trust_unavailable")
+                                    kind, mode = file_stat(nxt, "instance.clone_trust_unavailable")
                                     if kind == "symlink":
                                         hops += 1
                                         if hops > 40:
-                                            raise RuntimeError("instance.clone_trust_unavailable")
+                                            return None
                                         sym = run(["incus", "query", "--raw", "/1.0/instances/" + name + "/files?project=" + urllib.parse.quote(container["project"])
                                                    + "&path=" + urllib.parse.quote(nxt)], check=False)
                                         if sym.returncode:
@@ -1047,6 +1054,12 @@ def main():
                                             cur = "/"
                                         pending = [p for p in sym_target.split("/") if p and p != "."] + pending
                                     elif kind == "directory":
+                                        if mode is not None:
+                                            try:
+                                                if (int(mode, 8) & 0o111) != 0o111:
+                                                    return None
+                                            except ValueError:
+                                                return None
                                         cur = nxt
                                     else:
                                         return None

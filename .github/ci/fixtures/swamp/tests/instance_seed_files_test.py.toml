@@ -19,9 +19,10 @@ cases = [
   "test_link_comparison_resolves_dotdot_after_target_directory_symlink",
   "test_agent_digest_records_links_when_config_directory_is_a_symlink",
   "test_link_rewrites_untraversable_intermediate_dir_and_trailing_slash_on_file",
+  "test_link_rewrites_untraversable_0700_dir_and_symlink_loop_in_held_target",
 ]
 file = "swamp/tests/instance_seed_files_test.py"
-cost = 19
+cost = 20
 # The default's clone files and its seed's manifest.
 inputs = [
   "swamp/ansible/instance_seed_files.py",
@@ -46,3 +47,4 @@ inputs = [
 "test_link_comparison_resolves_dotdot_after_target_directory_symlink" = 1
 "test_agent_digest_records_links_when_config_directory_is_a_symlink" = 1
 "test_link_rewrites_untraversable_intermediate_dir_and_trailing_slash_on_file" = 1
+"test_link_rewrites_untraversable_0700_dir_and_symlink_loop_in_held_target" = 1

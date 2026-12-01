@@ -986,8 +986,36 @@ impl<S: System> Files<'_, S> {
         }
     }
 
+    /// What `path` is in the copy and its optional octal mode, or None when it is missing.
+    fn kind_and_mode(
+        &self,
+        path: &str,
+        refused: &'static str,
+    ) -> Result<Option<(String, Option<u32>)>, Failure> {
+        let head = self
+            .incus
+            .curl(&[
+                "--output",
+                "/dev/null",
+                "--write-out",
+                "%{http_code} %header{x-incus-type} %header{x-incus-mode}",
+                &self.url(path),
+            ])
+            .map_err(|detail| Failure::new(refused, detail))?;
+        let mut parts = head.split_whitespace();
+        let code = parts.next().unwrap_or("");
+        let kind = parts.next().unwrap_or("");
+        let mode = parts.next().and_then(|m| u32::from_str_radix(m, 8).ok());
+        match code {
+            "404" => Ok(None),
+            "200" if !kind.is_empty() => Ok(Some((kind.to_owned(), mode))),
+            "200" => Err(Failure::new(refused, format!("{path}: missing type"))),
+            _ => Err(Failure::new(refused, format!("{path}: {code}"))),
+        }
+    }
+
     /// Resolves parent symlinks of `folder` inside the copy in filesystem order, verifying every traversed component exists
-    /// and is a directory. Returns `Ok(None)` if any component is missing or not a directory.
+    /// and is a traversable directory. Returns `Ok(None)` if any component is missing, not a directory, untraversable, or loops.
     fn real_dir(&self, folder: &str, refused: &'static str) -> Result<Option<String>, Failure> {
         let mut cur = String::from("/");
         let mut pending: std::collections::VecDeque<String> = folder
@@ -1015,11 +1043,11 @@ impl<S: System> Files<'_, S> {
             } else {
                 format!("{cur}/{part}")
             };
-            match self.kind(&nxt, refused)?.as_deref() {
-                Some("symlink") => {
+            match self.kind_and_mode(&nxt, refused)? {
+                Some((ref k, _)) if k == "symlink" => {
                     hops += 1;
                     if hops > 40 {
-                        return Err(Failure::new(refused, format!("{folder}: symlink loop")));
+                        return Ok(None);
                     }
                     let sym = self
                         .incus
@@ -1037,7 +1065,12 @@ impl<S: System> Files<'_, S> {
                     rest.append(&mut pending);
                     pending = rest;
                 }
-                Some("directory") => cur = nxt,
+                Some((ref k, mode)) if k == "directory" => {
+                    if mode.is_some_and(|m| (m & 0o111) != 0o111) {
+                        return Ok(None);
+                    }
+                    cur = nxt;
+                }
                 None | Some(_) => return Ok(None),
             }
         }

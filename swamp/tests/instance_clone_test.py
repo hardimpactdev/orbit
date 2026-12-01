@@ -449,6 +449,9 @@ class CloneTest(unittest.TestCase):
                         return subprocess.CompletedProcess(argv, 0, "500 ", "")
                     if held_link in container["fixture_links"]:
                         return subprocess.CompletedProcess(argv, 0, "200 symlink", "")
+                    if held_link in ("/etc", "/etc/ssl", "/etc/ssl/certs", "/usr", "/usr/local", "/usr/local/share", "/usr/local/share/ca-certificates") \
+                            or any(k.startswith(held_link + "/") for k in container["fixture_links"]):
+                        return subprocess.CompletedProcess(argv, 0, "200 directory 0755", "")
                 if argv[0] == "curl":
                     # The files API's type header, read from the copy's real root file system; a link is never followed.
                     local = root / urllib.parse.unquote(argv[-1].split("&path=", 1)[1]).lstrip("/")
