@@ -1,0 +1,46 @@
+sequenceDiagram
+  %% status: draft
+  %% command: env:import
+  %% kind: instance.env_import
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=ingress tone=blue
+  %% lane R icon=gateway pill=worker tone=purple
+  %% lane B icon=workflow pill=async tone=green
+  %% lane N icon=server pill=executor tone=amber
+  participant CLI as CLI / MCP<br/>HTTP clients
+  participant GW as Gateway<br/>Laravel API
+  participant R as Rust Gateway<br/>admission · worker
+  participant B as NATS<br/>orders · receipts
+  participant N as Instance Node<br/>Orbit executor
+  CLI->>GW: Import environment<br/>env:import
+  %%> POST /api/v1/instances/{instance}/environment/import takes the replace choice. The ordinary PHP route authenticates the peer and checks access to the owning Node before selecting the handler.
+  GW->>R: Admit import<br/>private handler
+  %%> Resolve the host checkout, expected owner and Node. Bind the idempotency key and target lock to one Operation. Record the plan and the Rust worker owner with the durable start.
+  R-->>GW: Accepted Operation
+  %%> Return the committed Operation envelope. The host checkout is unchanged at acceptance.
+  GW-->>CLI: HTTP 202<br/>Operation ID
+  %%> The caller can follow the existing operation:show path while the worker executes.
+  R->>R: Recheck placement<br/>prepare recipient key
+  %%> Verify the captured Node, account and path against the current Instance before ordering any read. The Gateway keeps the private key for the sealed response and persists no decrypted bytes in the Operation.
+  par Expected owner
+    R->>B: Sign account.read
+    %%> Request the execution account's UID on the pinned Node. The name is known at admission and does not depend on the .env content.
+    B->>N: Read one account
+    %%> The executor uses the typed account read. The reply returns account metadata only.
+    N-->>R: Account receipt<br/>correlated over NATS
+    %%> Bind the UID to the read response for the same Node and Operation.
+  and Sealed file ranges
+    R->>B: Sign sealed file.read<br/>one order per range
+    %%> Send the exact .env path and a recipient public key. Ask for up to 32768 bytes per order. Only the first range is needed for the planned small fixture. Fetch further ranges against the same size, UID and digest up to 1 MiB.
+    B->>N: Open and seal bytes
+    %%> The executor opens a regular file without following its final link. The host form of the read reports UID, full digest and size with a sealed range, so no clear bytes enter the receipt.
+    N-->>R: Sealed read receipts<br/>correlated over NATS
+    %%> Verify all offsets, metadata and receipt identities. Reject other owners, mismatched snapshots and files beyond the stock 1 MiB bound before importing. A changed range set is unusable.
+  end
+  R->>R: Parse and store<br/>under environment lock
+  %%> Unseal in the worker, verify the reassembled size and hash, recheck placement under the Instance environment lock, parse with PHP-equivalent rules and store encrypted values. Preserve replace/merge policy and Laravel APP_URL and APP_KEY handling. Publish only result metadata.
+  CLI->>GW: Read Operation
+  %%> Poll the ordinary authorized Operation endpoint.
+  GW-->>CLI: Succeeded<br/>import summary
+  %%> Return the existing summary and keep raw values out of the public Operation, audit and native evidence.
