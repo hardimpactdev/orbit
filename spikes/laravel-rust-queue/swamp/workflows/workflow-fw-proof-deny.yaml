@@ -418,11 +418,11 @@ jobs:
       severity: high
 
 # deny-protected-role-port, one source per port so that dropping either source fails exactly one assert.
-# R, role-owned only: Node 2 holds a `pending` gateway assignment (valid without a Cluster). FirewallProtectedPorts::entries
+# R, role-owned only: Node 2 holds a `provisioning` gateway assignment (valid without a Cluster). FirewallProtectedPorts::entries
 # reads $node->roles()->get(), every status, and ownedByRole's default branch is forRole: Gateway owns 443
 # (orbit:gateway-https) and 4222 (orbit:gateway-nats while GatewayBus::enabled), NodeFirewallRuleCatalog::forRole.
 # NodeFirewallDesiredRules::forNode reads only active assignments, so neither port is desired (the provenance step shows the
-# desired rules). D, desired only (instanceHostInput orbit:instances-dhcp 67/udp), waits for firewall_desired's port of it.
+# desired rules). D adds instanceHostInput's orbit:instances-dhcp 67/udp, which neither assignment owns.
 - name: deny-protected-role-port
   dependsOn: [{job: host-before, condition: {type: succeeded}}, {job: deny-protected-port, condition: {type: always}}]
   steps:
@@ -435,14 +435,14 @@ jobs:
       inputs:
         run: |-
           eval "$LIB"; up
-          sql "insert into node_roles (node_id, role, status, created_at, updated_at) values (2, 'gateway', 'pending', '2026-12-01 00:00:00', '2026-12-01 00:00:00')"
-          printf ' roles=%s' "$(sql "select group_concat(role || ':' || status, ',') from node_roles where node_id = 2")"
+          sql "insert into node_roles (node_id, role, status, created_at, updated_at) values (2, 'gateway', 'provisioning', '2026-12-01 00:00:00', '2026-12-01 00:00:00')"
+          printf ' roles=%s' "$(sql "select group_concat(role || ':' || status, ',') from (select role, status from node_roles where node_id = 2 order by role)")"
         env: &c5
           <<: *fx
           FIXTURE: '${{ inputs.fixture + "-c5" }}'
   - name: setup holds
     dependsOn: [{step: up, condition: {type: succeeded}}]
-    task: {type: assert, expr: 'steps["up"].outputs.stdout.trim() == "ready " + inputs.fixture + "-c5 roles=gateway:pending"', message: 'deny-protected-role-port setup: ${{ steps["up"].outputs.stdout.trim() }}', severity: high}
+    task: {type: assert, expr: 'steps["up"].outputs.stdout.trim() == "ready " + inputs.fixture + "-c5 roles=gateway:provisioning"', message: 'deny-protected-role-port setup: ${{ steps["up"].outputs.stdout.trim() }}', severity: high}
   # Provenance: the target's desired rules (firewall:list --managed) as `comment:port`, and its role assignments.
   - name: provenance
     dependsOn: [{step: setup holds, condition: {type: succeeded}}]
@@ -455,7 +455,7 @@ jobs:
         run: |-
           eval "$LIB"
           printf 'desired=%s roles=%s' "$("$FX" in "$FIXTURE" -- curl --noproxy '*' -sf 'http://127.0.0.1:18431/api/v1/firewall-rules?node=2&managed=1' | jq -r '[.data[0].managed[] | .name + ":" + .port] | join(",")')" \
-            "$(sql "select group_concat(role || ':' || status, ',') from node_roles where node_id = 2")"
+            "$(sql "select group_concat(role || ':' || status, ',') from (select role, status from node_roles where node_id = 2 order by role)")"
         env: *c5
   - name: role-owned
     dependsOn: [{step: provenance, condition: {type: succeeded}}]
@@ -476,15 +476,18 @@ jobs:
           done
           sleep 1; printf 'unchanged=%s\n' "$([ "$(counts)" = "$before" ] && echo true || echo false)"
           A=$(admit deny 2 "role-owned-adjacent-$FIXTURE" '{"port":"444","protocol":"tcp"}')
-          printf 'adjacent=%s %s' "$(printf '%s' "$A" | cut -d' ' -f1,3,4)" "$(terminal "$(printf '%s' "$A" | cut -d' ' -f2)" | cut -d' ' -f1)"
+          case "$A" in
+            "202 "*) printf 'adjacent=%s %s' "$(printf '%s' "$A" | cut -d' ' -f1,3,4)" "$(terminal "$(printf '%s' "$A" | cut -d' ' -f2)" | cut -d' ' -f1)" ;;
+            *) printf 'adjacent=%s' "$A" ;;
+          esac
         env: *c5
-  # R's own assert. The case's deciding assert, `deny-protected-role-port`, joins D's once D is ported.
+  # A provisioning Gateway owns its ports before they appear in the desired list.
   - name: deny-protected-role-port R role-owned only
     dependsOn: [{step: role-owned, condition: {type: succeeded}}]
     task:
       type: assert
       expr: >-
-        steps["provenance"].outputs.stdout.trim() == "desired=orbit:public-ssh-recovery:2222,orbit:wireguard-members:any roles=gateway:pending"
+        steps["provenance"].outputs.stdout.trim() == "desired=orbit:public-ssh-recovery:2222,orbit:wireguard-members:any roles=gateway:provisioning"
         && steps["role-owned"].outputs.stdout.trim().split("\n") == [
           "422 firewall.protected_port A deny on port 443 would block Orbit's port 443 on this Node.", "mcp true 422 firewall.protected_port",
           "422 firewall.protected_port A deny on port 4222 would block Orbit's port 4222 on this Node.", "mcp true 422 firewall.protected_port",
@@ -493,7 +496,7 @@ jobs:
           "unchanged=true", "adjacent=202 queued firewall.deny succeeded"]
       message: 'deny-protected-role-port R: provenance ${{ steps["provenance"].outputs.stdout.trim() }}; observed ${{ steps["role-owned"].outputs.stdout.trim() }}'
       severity: high
-  # D, desired only: the gateway assignment goes (its 443 would overlap the Instance own-site 443), and Node 2 becomes an
+  # D, desired only: Node 2 keeps its Gateway assignment and also becomes an
   # Instance host: instance_bridge 10.253.1.0/24, settings instance_host, an app-dev row. NodeFirewallRuleCatalog::
   # instanceHostInput then intends orbit:instances-dhcp 67/udp (dhcpInput), and no role owns 67: forRole(AppDev) is [] and
   # ownedByRole's default branch is forRole.
@@ -507,11 +510,10 @@ jobs:
       inputs:
         run: |-
           eval "$LIB"
-          sql "delete from node_roles where node_id = 2 and role = 'gateway'"
           sql "update nodes set instance_bridge = '10.253.1.0/24', settings = '{\"instance_host\":true}' where id = 2"
-          sql "insert into node_roles (node_id, role, status, created_at, updated_at) values (2, 'app-dev', 'pending', '2026-12-01 00:00:00', '2026-12-01 00:00:00')"
+          sql "insert into node_roles (node_id, role, status, created_at, updated_at) values (2, 'app-dev', 'provisioning', '2026-12-01 00:00:00', '2026-12-01 00:00:00')"
           printf 'desired=%s roles=%s' "$("$FX" in "$FIXTURE" -- curl --noproxy '*' -sf 'http://127.0.0.1:18431/api/v1/firewall-rules?node=2&managed=1' | jq -r '[.data[0].managed[] | .name + ":" + .port + "/" + .protocol] | join(",")')" \
-            "$(sql "select group_concat(role || ':' || status, ',') from node_roles where node_id = 2")"
+            "$(sql "select group_concat(role || ':' || status, ',') from (select role, status from node_roles where node_id = 2 order by role)")"
         env: *c5
   - name: desired-only
     dependsOn: [{step: instance-host, condition: {type: succeeded}}]
@@ -530,7 +532,10 @@ jobs:
           done
           sleep 1; printf 'unchanged=%s\n' "$([ "$(counts)" = "$before" ] && echo true || echo false)"
           A=$(admit deny 2 "desired-adjacent-$FIXTURE" '{"port":"71","protocol":"udp"}')
-          printf 'adjacent=%s %s' "$(printf '%s' "$A" | cut -d' ' -f1,3,4)" "$(terminal "$(printf '%s' "$A" | cut -d' ' -f2)" | cut -d' ' -f1)"
+          case "$A" in
+            "202 "*) printf 'adjacent=%s %s' "$(printf '%s' "$A" | cut -d' ' -f1,3,4)" "$(terminal "$(printf '%s' "$A" | cut -d' ' -f2)" | cut -d' ' -f1)" ;;
+            *) printf 'adjacent=%s' "$A" ;;
+          esac
         env: *c5
   - name: deny-protected-role-port D desired only
     dependsOn: [{step: desired-only, condition: {type: succeeded}}]
@@ -538,7 +543,7 @@ jobs:
       type: assert
       expr: >-
         steps["instance-host"].outputs.stdout.trim().contains("orbit:instances-dhcp:67/udp")
-        && steps["instance-host"].outputs.stdout.trim().endsWith(" roles=app-dev:pending")
+        && steps["instance-host"].outputs.stdout.trim().endsWith(" roles=app-dev:provisioning,gateway:provisioning")
         && steps["desired-only"].outputs.stdout.trim().split("\n") == [
           "422 firewall.protected_port A deny on port 67 would block Orbit's port 67 on this Node.", "mcp true 422 firewall.protected_port",
           "422 firewall.protected_port A deny on port 67 would block Orbit's port 67 on this Node.", "mcp true 422 firewall.protected_port",
