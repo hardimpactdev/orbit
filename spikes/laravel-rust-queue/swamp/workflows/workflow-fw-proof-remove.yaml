@@ -13,7 +13,7 @@ inputs:
   type: object
   properties:
     fixture: {type: string, pattern: '^rm-[a-z0-9-]{1,37}$'}
-    fx: {type: string, pattern: '^/.+/fixture/fx$', default: /home/orbit/fw-proof/fixture/fx}
+    fx: {type: string, pattern: '^/.+/fixture/fx$', default: /home/orbit/fw-proof/bundles/b4263220df/fixture/fx}
     # This owner's Gateway build; the shared bundle's other artifacts (executor, nats-server, ufw packages, schema) are used as is.
     gateway_bin: {type: string, default: /home/orbit/fw-proof/owners/remove/orbit-gateway-laravel-rust-queue}
     fx_root: {type: string, default: /tmp/fw-proof-remove}
@@ -631,8 +631,18 @@ jobs:
           eval "$LIB"
           printf 'seed=%s; %s' "$(seed '{"port":"8451","protocol":"tcp","source":"10.231.0.1","label":"proof"}' "rm-seed-verify-$FIXTURE")" "$("$FX" proc "$FIXTURE" ufw-sticky-delete)"
         env: *fx
-  - name: verify-remove
+  # The act is gated on the fault being in place in the target.
+  - name: verify-fault-installed
     dependsOn: [{step: verify-setup, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["verify-setup"].outputs.stdout.trim() == 'seed=succeeded {"backend":"active"} null ensure-0:succeeded; ok ufw-sticky-delete wrapper=installed'
+      message: >-
+        The seeded rule or the sticky-delete fault is not in place: ${{ steps["verify-setup"].outputs.stdout.trim() }}
+      severity: high
+  - name: verify-remove
+    dependsOn: [{step: verify-fault-installed, condition: {type: succeeded}}]
     task:
       type: behavior
       behaviorType: command/shell
@@ -664,9 +674,8 @@ jobs:
     task:
       type: assert
       expr: >-
-        steps["verify-setup"].outputs.stdout.trim() == 'seed=succeeded {"backend":"active"} null ensure-0:succeeded; ok ufw-sticky-delete'
-        && steps["verify-remove"].outputs.stdout.trim() == 'terminal=failed {"error_code":"firewall.remove_verify_failed"} firewall.remove_verify_failed ensure-0:failed; record=1 failed/ensure-0/firewall.remove_verify_failed; rows=8451/tcp ALLOW IN 10.231.0.1 # orbit proof'
-        && steps["verify-retry"].outputs.stdout.trim() == 'ok ufw-sticky-delete-off; terminal=succeeded {"backend":"absent"} null ensure-0:succeeded; changes=1; record=0 -; rows='
+        steps["verify-remove"].outputs.stdout.trim() == 'terminal=failed {"error_code":"firewall.remove_verify_failed"} firewall.remove_verify_failed ensure-0:failed; record=1 failed/ensure-0/firewall.remove_verify_failed; rows=8451/tcp ALLOW IN 10.231.0.1 # orbit proof'
+        && steps["verify-retry"].outputs.stdout.trim() == 'ok ufw-sticky-delete-off wrapper=removed; terminal=succeeded {"backend":"absent"} null ensure-0:succeeded; changes=1; record=0 -; rows='
       message: >-
         remove-verify-failed: want failed firewall.remove_verify_failed with the record failed and the line still present, then after the fault a new removal deletes it.
         Setup ${{ steps["verify-setup"].outputs.stdout.trim() }} | failed ${{ steps["verify-remove"].outputs.stdout.trim() }} | retry ${{ steps["verify-retry"].outputs.stdout.trim() }}
