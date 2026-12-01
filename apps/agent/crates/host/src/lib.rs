@@ -36,6 +36,7 @@
 mod account;
 mod account_ensure;
 mod acl;
+mod archive;
 mod at;
 mod guest;
 mod conn;
@@ -99,6 +100,7 @@ use serde::Deserialize;
 pub use account::{account_read, Account};
 pub use account_ensure::account_ensure;
 pub use acl::{acl_ensure, Acl, Reason, Skipped};
+pub use archive::archive_unpack;
 pub use conn::{pairing_issue, project_ensure, session_issue, IssuedPairing, IssuedSession};
 pub use config::config_apply;
 pub use dotenv::dotenv_ensure;
