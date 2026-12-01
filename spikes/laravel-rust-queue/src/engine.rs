@@ -468,6 +468,11 @@ async fn send(id: i64, sends: &[(StepRow, i64)]) -> laravel::Result<bool> {
         let order = if let Some(plan) = route_engine::plan(&kind, &input) {
             let spec = step.spec()?;
             if step.node_id == 0 {
+                if kind == "route.update" && step.action == "route.cutover" {
+                    route_cutover(id, step, &plan["route_update"]).await?;
+                    invalid = true;
+                    continue;
+                }
                 if kind == "route.destroy"
                     && let Some(at) = crate::route_destroy::wait_until(&spec, &outputs)?
                     && now_ms() < at
@@ -525,6 +530,25 @@ async fn send(id: i64, sends: &[(StepRow, i64)]) -> laravel::Result<bool> {
         }
     }
     Ok(invalid)
+}
+
+async fn route_cutover(id: i64, step: &StepRow, intent: &Value) -> laravel::Result<()> {
+    let _writer = WRITER.lock().await;
+    let mut tx = gateway_db()?.begin().await?;
+    claim(&mut tx, id).await?;
+    let Some(row) = operation(&mut tx, id).await? else { return Ok(()) };
+    let current = steps(&mut tx,id).await?.into_iter().any(|row| row.id == step.id && row.sends == step.sends && row.status == "sent");
+    if !owns(&row) || TERMINAL.contains(&row.status.as_str()) || !current {
+        return Ok(());
+    }
+    if row.cancel_requested_at.is_some() {
+        step_update(&mut tx, step.id, "status = 'failed', done_ms = ?, error_code = 'operation.cancelled'", vec![json!(now_ms())]).await?;
+    } else {
+        let output = crate::route_update::cutover(&mut tx, intent).await?;
+        step_update(&mut tx, step.id, "status = 'done', done_ms = ?, output = ?", vec![json!(now_ms()),json!(output)]).await?;
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 async fn settle_route_step(step: &StepRow, result: laravel::Result<Option<String>>) -> laravel::Result<()> {
@@ -719,7 +743,13 @@ async fn finish(id: i64) -> laravel::Result<()> {
     let finished = state["engine"]["finished_ms"].as_i64().unwrap_or(started);
     let times = (zulu(started), zulu(finished));
     if let Some(failed) = all.iter().find(|s| s.status == "failed") {
-        let (step, code) = if row.kind == "route.destroy" {
+        let mapped;
+        let (step, code) = if row.kind == "route.update" {
+            let input: Value = serde_json::from_str(&row.input).map_err(fail)?;
+            mapped = crate::route_update::failure(&mut tx,&input["route_update"], &failed.name, failed.error_code.as_deref().unwrap_or_default()).await?;
+            (mapped["failed_step"].as_str().ok_or_else(|| fail("route.failure_missing"))?,
+                mapped["error_code"].as_str().ok_or_else(|| fail("route.failure_missing"))?)
+        } else if row.kind == "route.destroy" {
             crate::route_destroy::failure(&failed.spec()?)
         } else {
             (failed.name.as_str(), failed.error_code.as_deref().unwrap_or_default())
@@ -730,10 +760,10 @@ async fn finish(id: i64) -> laravel::Result<()> {
     } else if route_engine::for_kind(&row.kind) {
         let input: Value = serde_json::from_str(&row.input).map_err(fail)?;
         let route = input["route_id"].as_i64().ok_or_else(|| fail("route.target_missing"))?;
-        let result = if row.kind == "route.destroy" {
-            crate::route_destroy::project_success(&mut tx, &input).await?
-        } else {
-            json!({"ready":true, "route_id":route})
+        let result = match row.kind.as_str() {
+            "route.destroy" => crate::route_destroy::project_success(&mut tx, &input).await?,
+            "route.update" => crate::route_update::settle(&mut tx, &input["route_update"]).await?,
+            _ => json!({"ready":true, "route_id":route}),
         };
         terminal(&mut tx, &row, "succeeded", None, None, &result, Some(times)).await?;
     } else {
@@ -764,7 +794,7 @@ async fn terminal(tx: &mut laravel::db::AnyTransaction<'_>, row: &OpRow, status:
         if status == "succeeded" && row.kind == "route.create" {
             tx.query("update routes set status = 'active', sites_published = 1, failed_step = null, error_code = null, updated_at = ? where id = ?")
                 .bind(now()).bind(route).statement().await?;
-        } else if status == "failed" {
+        } else if status == "failed" && row.kind != "route.update" {
             tx.query("update routes set failed_step = ?, error_code = ?, updated_at = ? where id = ?")
                 .bind(failed_step).bind(code).bind(now()).bind(route).statement().await?;
         }

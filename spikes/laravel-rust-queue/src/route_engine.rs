@@ -160,13 +160,13 @@ pub(crate) fn config_apply(
 }
 
 pub(crate) fn for_kind(kind: &str) -> bool {
-    matches!(kind, "route.create" | "route.destroy")
+    matches!(kind, "route.create" | "route.destroy" | "route.update")
 }
 
 pub(crate) fn plan<'a>(kind: &str, input: &'a Value) -> Option<&'a Value> {
     match kind {
         "route.create" => input.get("route_create"),
-        "route.destroy" => Some(input),
+        "route.destroy" | "route.update" => Some(input),
         _ => None,
     }
 }
@@ -217,6 +217,9 @@ pub(crate) async fn local_step(
 ) -> laravel::Result<Option<String>> {
     if kind == "route.destroy" {
         return local_withdrawal(plan, step, outputs).await;
+    }
+    if kind == "route.update" {
+        return local_update(plan, step, outputs).await;
     }
     match step.action.as_str() {
         "certificate.sign" => {
@@ -464,6 +467,7 @@ pub(crate) fn host_input(
     match kind {
         "route.create" => crate::route_create::input(plan, step, outputs),
         "route.destroy" => crate::route_destroy::input(plan, step, outputs),
+        "route.update" => crate::route_update::input(&plan["route_update"]["plan"], step, outputs),
         _ => Err(invalid("route.unknown_kind")),
     }
 }
@@ -533,4 +537,100 @@ async fn local_withdrawal(
         return Ok(None);
     }
     Err(invalid("route.unknown_gateway_step"))
+}
+
+async fn local_update(
+    input: &Value,
+    step: &Step,
+    outputs: &Outputs,
+) -> laravel::Result<Option<String>> {
+    let intent = &input["route_update"];
+    let plan = &intent["plan"];
+    let root = text(&plan["publish"], "root_certificate")?;
+    if step.name == "current" {
+        let script = std::env::var_os("SPIKE_ROUTE_PLAN_CHECK")
+            .ok_or_else(|| invalid("route.plan_checker_unavailable"))?;
+        let gateway = std::env::var_os("SPIKE_ROUTE_PHP_ROOT")
+            .ok_or_else(|| invalid("route.plan_checker_unavailable"))?;
+        let operation = input["operation_id"]
+            .as_i64()
+            .ok_or_else(|| invalid("route.operation_missing"))?;
+        let mut command = Command::new("php");
+        command
+            .arg(script)
+            .arg(operation.to_string())
+            .current_dir(gateway)
+            .kill_on_drop(true)
+            .stdin(Stdio::null());
+        let reply = tokio::time::timeout(Duration::from_secs(30), command.output())
+            .await
+            .map_err(|_| invalid("route.publication_stale"))?
+            .map_err(|_| invalid("route.plan_checker_unavailable"))?;
+        if !reply.status.success() || reply.stdout.trim_ascii() != b"current" {
+            return Err(invalid("route.publication_stale"));
+        }
+        let old_domain = crate::activity_http::gateway_db()?
+            .query("select domain from routes where id=?")
+            .bind(
+                intent["route_id"]
+                    .as_i64()
+                    .ok_or_else(|| invalid("route.target_missing"))?,
+            )
+            .scalar::<String>()
+            .await?
+            .ok_or_else(|| invalid("route.target_missing"))?;
+        return crate::route_update::current(plan, plan, &old_domain).map(Some);
+    }
+    if let Some(i) = step.name.strip_prefix("sign-") {
+        let i: usize = i
+            .parse()
+            .map_err(|_| invalid("route.unknown_gateway_step"))?;
+        let leaf = &plan["leaves"][i];
+        if leaf["root_hash"] != hex::encode(sha2::Sha256::digest(root.as_bytes())) {
+            return Err(invalid("certificate.root_changed"));
+        }
+        return sign_leaf(
+            text(leaf, "domain")?,
+            result(outputs, &format!("csr-{i}"))?,
+            root,
+        )
+        .await
+        .map(Some);
+    }
+    if let Some(i) = step.name.strip_prefix("probe-") {
+        let i: usize = i
+            .parse()
+            .map_err(|_| invalid("route.unknown_gateway_step"))?;
+        let probe = &plan["probes"][i];
+        probe_tls(text(probe, "address")?, text(probe, "domain")?, root).await?;
+        return Ok(None);
+    }
+    if let Some(node) = step.name.strip_prefix("sibling-") {
+        let node: i64 = node
+            .parse()
+            .map_err(|_| invalid("route.unknown_gateway_step"))?;
+        let db = crate::activity_http::gateway_db()?;
+        #[derive(laravel::db::FromRow)]
+        struct Domain {
+            domain: String,
+        }
+        let domains: Vec<_> = db.query("select domain from routes where node_id=? and status='active' and sites_published=1 and publication='private'")
+            .bind(node).select_as::<Domain>().await?.into_iter().map(|row| row.domain).collect();
+        let address = db
+            .query("select wireguard_ip from nodes where id=?")
+            .bind(node)
+            .scalar::<String>()
+            .await?;
+        let who = observation(outputs, "current")?;
+        if let Some(probe) = crate::route_update::sibling_probe(
+            &domains,
+            address.as_deref(),
+            text(&who, "old_domain")?,
+            text(input, "domain")?,
+        )? {
+            probe_tls(text(&probe, "address")?, text(&probe, "domain")?, root).await?;
+        }
+        return Ok(None);
+    }
+    crate::route_update::check(plan, step, outputs).map(Some)
 }

@@ -19,6 +19,7 @@ Route::middleware([
         ->name('route:show');
     Route::patch('routes/{route}', [RoutesController::class, 'update'])
         ->whereNumber('route')
+        ->middleware(RouteRustFamily::class.':route')
         ->name('route:update');
     Route::put('routes/{route}/target', [RoutesController::class, 'setTarget'])
         ->whereNumber('route')

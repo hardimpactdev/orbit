@@ -33,6 +33,7 @@ mod read_audit;
 mod route_create;
 mod route_destroy;
 mod route_ingress;
+mod route_update;
 mod route_engine;
 mod sanitizer;
 
@@ -472,6 +473,7 @@ fn main() -> ExitCode {
                 routing.api(|route| {
                     route.post("/v1/routes", route_create::admit);
                     route.delete("/v1/routes/{route}", route_ingress::destroy);
+                    route.patch("/v1/routes/{route}", route_ingress::update);
                 });
                 return;
             }
