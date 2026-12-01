@@ -1,0 +1,8 @@
+2026-12-01T22:48:48.474460Z  INFO command{command=bus:tap}: async_nats::connector: connected successfully server=14222 max_payload=1048576
+2026-12-01T22:48:48.474559Z  INFO async_nats: event: connected
+{"at_ms":1796165333400,"via":"core","subject":"orbit.engine.start","msg_id":"start-2","body":{"operation":2}}
+{"at_ms":1796165333400,"via":"jetstream","subject":"orbit.engine.start","stream_seq":1,"body":{"operation":2}}
+{"at_ms":1796165333438,"via":"core","subject":"orbit.engine.schedule.2.converge.1","msg_id":null,"body":{"operation":2,"step":"converge"}}
+{"at_ms":1796165333482,"via":"core","subject":"orbit.node.2.orders","msg_id":"af1d8a360200261e08f2d659d44aa1d5","body":{"payload":{"action":"systemd.unit.ensure","node":"2","target":"2:process-1","operation":"2:converge","nonce":"af1d8a360200261e08f2d659d44aa1d5","expires_ms":1796165341438,"input":{"unit":"orbit-process-1-chart-worker.service","enabled":false,"budget_ms":20000,"strict":true,"state":"stopped","final_stop":true}}}}
+{"at_ms":1796165337086,"via":"core","subject":"orbit.receipts.2","msg_id":"af1d8a360200261e08f2d659d44aa1d5","body":{"node":"2","line":{"operation":"2:converge","action":"systemd.unit.ensure","target":"2:process-1","status":"applied","changes":2,"repeat":false,"node_clock_ms":1796165336999}}}
+{"at_ms":1796165349001,"via":"jetstream","subject":"orbit.engine.deadline","stream_seq":3,"body":{"operation":2,"step":"converge"}}

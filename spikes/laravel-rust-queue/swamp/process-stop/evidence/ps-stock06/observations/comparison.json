@@ -1,0 +1,310 @@
+{
+  "operation": {
+    "id": 2,
+    "kind": "process.stop",
+    "target_type": "process",
+    "target_id": 1,
+    "node_id": 2,
+    "request_id": "25b3dd72-97b7-451a-bae1-af79bd6668e6",
+    "status": "succeeded",
+    "triggered_by": "operator",
+    "input": {
+      "process_id": 1,
+      "node_id": 2,
+      "name": "orbit-process-1-chart-worker.service",
+      "runtime": "systemd",
+      "variant": "systemd",
+      "desired": "running",
+      "on_demand": false,
+      "created": false,
+      "preserve_record": false,
+      "caller_node_id": 1,
+      "vite": null
+    },
+    "state": {
+      "swamp_start": {
+        "key": "operation:2",
+        "workflow": "operation-process-stop"
+      },
+      "swamp_run_id": "engine-2",
+      "engine": {
+        "started_ms": 1796165395046,
+        "finished_ms": 1796165396694
+      },
+      "native_progress": {
+        "run": "engine-2",
+        "seq": 1,
+        "active": [],
+        "steps": {
+          "converge": {
+            "name": "converge",
+            "job": "engine",
+            "status": "succeeded",
+            "started_at": "2026-12-01T22:49:55.049Z",
+            "finished_at": "2026-12-01T22:49:56.689Z"
+          }
+        }
+      },
+      "native_failure": null
+    }
+  },
+  "steps": [
+    {
+      "id": 1,
+      "operation_id": 2,
+      "name": "converge",
+      "node_id": 2,
+      "action": "systemd.unit.ensure",
+      "target": "2:process-1",
+      "status": "done",
+      "sends": 1,
+      "budget_ms": 120000,
+      "resend_ms": 15000,
+      "first_sent_ms": 1796165395049,
+      "first_order_expires_ms": 1796165403106,
+      "resend_at_ms": 1796165410049,
+      "done_ms": 1796165396689,
+      "late": 0
+    }
+  ],
+  "fences": 0,
+  "orders": [
+    {
+      "sid": 3,
+      "subject": "orbit.node.2.orders",
+      "at_ms": 1796165395152,
+      "signature_verified": true,
+      "body": {
+        "action": "systemd.unit.ensure",
+        "node": "2",
+        "target": "2:process-1",
+        "operation": "2:converge",
+        "nonce": "324b7e194149c904c248fec25c3ff8b9",
+        "expires_ms": 1796165403106,
+        "input": {
+          "unit": "orbit-process-1-chart-worker.service",
+          "enabled": false,
+          "budget_ms": 20000,
+          "strict": true,
+          "state": "stopped",
+          "final_stop": true
+        }
+      }
+    }
+  ],
+  "receipts": [
+    {
+      "sid": 2,
+      "subject": "orbit.receipts.2",
+      "at_ms": 1796165396687,
+      "ack": "$JS.ACK.RECEIPTS.gateway-receipts.1.1.1.1796165396687406150.0",
+      "headers": "NATS/1.0\r\nNats-Msg-Id: 324b7e194149c904c248fec25c3ff8b9",
+      "body": {
+        "node": "2",
+        "line": {
+          "operation": "2:converge",
+          "action": "systemd.unit.ensure",
+          "target": "2:process-1",
+          "status": "applied",
+          "changes": 2,
+          "repeat": false,
+          "node_clock_ms": 1796165396579
+        }
+      },
+      "delivery_number": 1
+    }
+  ],
+  "starts": [
+    {
+      "sid": 1,
+      "subject": "orbit.engine.start",
+      "at_ms": 1796165395047,
+      "ack": "$JS.ACK.ENGINE.gateway-engine.1.1.1.1796165395047077786.0",
+      "headers": "NATS/1.0\r\nNats-Msg-Id: start-2",
+      "body": {
+        "operation": 2
+      },
+      "delivery_number": 1
+    }
+  ],
+  "deadlines": [
+    {
+      "sid": 1,
+      "subject": "orbit.engine.deadline",
+      "at_ms": 1796165411015,
+      "ack": "$JS.ACK.ENGINE.gateway-engine.1.3.2.1796165411014827908.0",
+      "headers": "NATS/1.0\r\nNats-Scheduler: orbit.engine.schedule.2.converge.1\r\nNats-Schedule-Next: purge",
+      "body": {
+        "operation": 2,
+        "step": "converge"
+      },
+      "delivery_number": 1
+    }
+  ],
+  "tap": [
+    {
+      "at_ms": 1796165395048,
+      "via": "jetstream",
+      "subject": "orbit.engine.start",
+      "stream_seq": 1,
+      "body": {
+        "operation": 2
+      }
+    },
+    {
+      "at_ms": 1796165395048,
+      "via": "core",
+      "subject": "orbit.engine.start",
+      "msg_id": "start-2",
+      "body": {
+        "operation": 2
+      }
+    },
+    {
+      "at_ms": 1796165395106,
+      "via": "core",
+      "subject": "orbit.engine.schedule.2.converge.1",
+      "msg_id": null,
+      "body": {
+        "operation": 2,
+        "step": "converge"
+      }
+    },
+    {
+      "at_ms": 1796165395153,
+      "via": "core",
+      "subject": "orbit.node.2.orders",
+      "msg_id": "324b7e194149c904c248fec25c3ff8b9",
+      "body": {
+        "payload": {
+          "action": "systemd.unit.ensure",
+          "node": "2",
+          "target": "2:process-1",
+          "operation": "2:converge",
+          "nonce": "324b7e194149c904c248fec25c3ff8b9",
+          "expires_ms": 1796165403106,
+          "input": {
+            "unit": "orbit-process-1-chart-worker.service",
+            "enabled": false,
+            "budget_ms": 20000,
+            "strict": true,
+            "state": "stopped",
+            "final_stop": true
+          }
+        }
+      }
+    },
+    {
+      "at_ms": 1796165396690,
+      "via": "core",
+      "subject": "orbit.receipts.2",
+      "msg_id": "324b7e194149c904c248fec25c3ff8b9",
+      "body": {
+        "node": "2",
+        "line": {
+          "operation": "2:converge",
+          "action": "systemd.unit.ensure",
+          "target": "2:process-1",
+          "status": "applied",
+          "changes": 2,
+          "repeat": false,
+          "node_clock_ms": 1796165396579
+        }
+      }
+    },
+    {
+      "at_ms": 1796165411020,
+      "via": "jetstream",
+      "subject": "orbit.engine.deadline",
+      "stream_seq": 3,
+      "body": {
+        "operation": 2,
+        "step": "converge"
+      }
+    }
+  ],
+  "journal": [
+    {
+      "record": "seen",
+      "nonce": "324b7e194149c904c248fec25c3ff8b9",
+      "operation": "2:converge",
+      "action": "systemd.unit.ensure",
+      "target": "2:process-1",
+      "expires_ms": 1796165403106
+    },
+    {
+      "record": "open",
+      "nonce": "324b7e194149c904c248fec25c3ff8b9",
+      "operation": "2:converge",
+      "action": "systemd.unit.ensure",
+      "target": "2:process-1",
+      "expires_ms": 1796165403106,
+      "power_check": "default",
+      "input": {
+        "unit": "orbit-process-1-chart-worker.service",
+        "enabled": false,
+        "budget_ms": 20000,
+        "strict": true,
+        "state": "stopped",
+        "final_stop": true
+      }
+    },
+    {
+      "record": "done",
+      "nonce": "324b7e194149c904c248fec25c3ff8b9",
+      "operation": "2:converge",
+      "action": "systemd.unit.ensure",
+      "target": "2:process-1",
+      "outcome": {
+        "status": "applied",
+        "changes": 2
+      },
+      "at_ms": 1796165396579
+    }
+  ],
+  "durables": {
+    "node-2": {
+      "num_redelivered": 0,
+      "num_ack_pending": 0,
+      "ack_floor": {
+        "consumer_seq": 1,
+        "stream_seq": 1,
+        "last_active": "2026-12-01T22:49:56.689869928Z"
+      },
+      "delivered": {
+        "consumer_seq": 1,
+        "stream_seq": 1,
+        "last_active": "2026-12-01T22:49:56.579498956Z"
+      }
+    },
+    "gateway-receipts": {
+      "num_redelivered": 0,
+      "num_ack_pending": 0,
+      "ack_floor": {
+        "consumer_seq": 1,
+        "stream_seq": 1,
+        "last_active": "2026-12-01T22:49:56.714381524Z"
+      },
+      "delivered": {
+        "consumer_seq": 1,
+        "stream_seq": 1,
+        "last_active": "2026-12-01T22:49:56.687536556Z"
+      }
+    },
+    "gateway-engine": {
+      "num_redelivered": 0,
+      "num_ack_pending": 0,
+      "ack_floor": {
+        "consumer_seq": 2,
+        "stream_seq": 3,
+        "last_active": "2026-12-01T22:50:11.019167353Z"
+      },
+      "delivered": {
+        "consumer_seq": 2,
+        "stream_seq": 3,
+        "last_active": "2026-12-01T22:50:11.015053834Z"
+      }
+    }
+  },
+  "duplicates": []
+}

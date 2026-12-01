@@ -1,0 +1,55 @@
+{
+  "predicate": "behavior(\"ps-public-ps-stock05\") && name == \"result\"",
+  "results": [
+    {
+      "id": "13235f5b-0b74-49db-8ad7-95526fbeb40a",
+      "name": "result",
+      "version": 1,
+      "isLatest": true,
+      "createdAt": "2026-12-01T22:48:57.204Z",
+      "namespace": "",
+      "tags": {
+        "type": "resource",
+        "specName": "result",
+        "modelName": "ps-public-ps-stock05",
+        "source": "step-output",
+        "workflow": "process-stop",
+        "workflowId": "b714df3c-a59f-4323-bffd-acb95ab9a027",
+        "workflowRunId": "33ccff0c-bc16-4143-9095-887cef222de0",
+        "job": "stop",
+        "step": "post-and-poll",
+        "initiatedBy": "user:nckrtl",
+        "_swamp.kind": "resource"
+      },
+      "modelName": "ps-public-ps-stock05",
+      "modelId": "b12d53b4-2923-417d-9db3-367141815b97",
+      "modelType": "command/shell",
+      "specName": "result",
+      "dataType": "resource",
+      "contentType": "application/json",
+      "lifetime": "infinite",
+      "garbageCollection": 10,
+      "lifecycle": "active",
+      "ownerType": "model-method",
+      "streaming": false,
+      "size": 3254,
+      "path": "",
+      "ownerRef": "b12d53b4-2923-417d-9db3-367141815b97",
+      "workflowRunId": "33ccff0c-bc16-4143-9095-887cef222de0",
+      "workflowName": "process-stop",
+      "jobName": "stop",
+      "stepName": "post-and-poll",
+      "source": "step-output",
+      "content": {
+        "exitCode": 0,
+        "executedAt": "2026-12-01T22:48:57.203Z",
+        "command": "/home/orbit/ps-stop-0454/proof/run-step \"$N\" \"$O\" \"$R\" act",
+        "durationMs": 4441,
+        "stdout": "{\"http\": 202, \"accepted\": {\"data\": {\"id\": 2, \"kind\": \"process.stop\", \"target_type\": \"process\", \"target_id\": 1, \"input\": {\"process_id\": 1, \"node_id\": 2, \"name\": \"orbit-process-1-chart-worker.service\", \"runtime\": \"systemd\", \"variant\": \"systemd\", \"desired\": \"running\", \"on_demand\": false, \"created\": false, \"preserve_record\": false, \"caller_node_id\": 1, \"vite\": null}, \"status\": \"queued\", \"sequence\": 1, \"current_step\": null, \"failed_step\": null, \"error_code\": null, \"result\": null, \"cancel_requested\": false, \"attempts\": 0, \"triggered_by\": \"operator\", \"caller_node_id\": 1, \"caller_node_name\": null, \"created_at\": \"2026-12-01T22:48:53+00:00\", \"started_at\": null, \"finished_at\": null, \"poll_after_seconds\": 2, \"assistance\": null, \"error\": null, \"current_step_started_at\": null, \"current_step_observed_at\": null, \"overdue_since\": null, \"hold_wait_reason\": null, \"ready_at\": null}, \"meta\": {\"request_id\": \"c16be648-a4cf-4c30-8359-89e0df0edc18\"}}}\n{\"poll_interval_ms\": 2000, \"limit_ms\": 180000, \"first_terminal\": {\"http\": 200, \"elapsed_ms\": 4042, \"at_ms\": 1796165337141, \"envelope\": {\"data\": {\"id\": 2, \"kind\": \"process.stop\", \"target_type\": \"process\", \"target_id\": 1, \"input\": {\"process_id\": 1, \"node_id\": 2, \"name\": \"orbit-process-1-chart-worker.service\", \"runtime\": \"systemd\", \"variant\": \"systemd\", \"desired\": \"running\", \"on_demand\": false, \"created\": false, \"preserve_record\": false, \"caller_node_id\": 1, \"vite\": null}, \"status\": \"succeeded\", \"sequence\": 7, \"current_step\": null, \"failed_step\": null, \"error_code\": null, \"result\": {\"ready\": true, \"state\": \"inactive\"}, \"cancel_requested\": false, \"attempts\": 0, \"triggered_by\": \"operator\", \"caller_node_id\": 1, \"caller_node_name\": \"spike-gateway\", \"created_at\": \"2026-12-01T22:48:53+00:00\", \"started_at\": \"2026-12-01T22:48:53+00:00\", \"finished_at\": \"2026-12-01T22:48:57+00:00\", \"poll_after_seconds\": null, \"assistance\": null, \"error\": null, \"current_step_started_at\": null, \"current_step_observed_at\": null, \"steps\": [{\"name\": \"converge\", \"job\": \"engine\", \"status\": \"succeeded\", \"started_at\": \"2026-12-01T22:48:53.402Z\", \"finished_at\": \"2026-12-01T22:48:57.089Z\"}], \"overdue_since\": null, \"hold_wait_reason\": null, \"ready_at\": null}, \"meta\": {\"request_id\": \"1559f731-c5b6-4d35-90b4-9bff14f4b573\"}}}}\n{\"list_http\": 200, \"process\": [{\"id\": 1, \"target_type\": \"node\", \"target_id\": 2, \"name\": \"chart-worker\", \"runtime\": \"systemd\", \"working_directory\": null, \"runtime_config\": {\"command\": [\"/bin/sleep\", \"infinity\"]}, \"restart_policy\": \"unless-stopped\", \"keep_alive\": false, \"desired_state\": \"stopped\", \"status\": \"active\", \"runtime_status\": \"inactive\", \"failed_step\": null, \"error_code\": null, \"cpu\": null, \"memory_bytes\": null, \"user\": null, \"restart_on_deploy\": true, \"observed_at\": null, \"runtime_error_code\": null}]}",
+        "stderr": ""
+      }
+    }
+  ],
+  "total": 1,
+  "limited": false
+}

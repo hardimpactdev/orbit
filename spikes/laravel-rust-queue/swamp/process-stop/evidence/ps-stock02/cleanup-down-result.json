@@ -1,0 +1,55 @@
+{
+  "predicate": "behavior(\"ps-down-ps-stock02\") && name == \"result\"",
+  "results": [
+    {
+      "id": "89371345-c2a1-4956-8ef1-480d63b996aa",
+      "name": "result",
+      "version": 1,
+      "isLatest": true,
+      "createdAt": "2026-12-01T22:47:02.380Z",
+      "namespace": "",
+      "tags": {
+        "type": "resource",
+        "specName": "result",
+        "modelName": "ps-down-ps-stock02",
+        "source": "step-output",
+        "workflow": "process-stop",
+        "workflowId": "b714df3c-a59f-4323-bffd-acb95ab9a027",
+        "workflowRunId": "3a27cbad-585d-44a6-923f-ca916172b71a",
+        "job": "cleanup",
+        "step": "down",
+        "initiatedBy": "user:nckrtl",
+        "_swamp.kind": "resource"
+      },
+      "modelName": "ps-down-ps-stock02",
+      "modelId": "db903e79-a442-421a-bd03-ff0be37c64e8",
+      "modelType": "command/shell",
+      "specName": "result",
+      "dataType": "resource",
+      "contentType": "application/json",
+      "lifetime": "infinite",
+      "garbageCollection": 10,
+      "lifecycle": "active",
+      "ownerType": "model-method",
+      "streaming": false,
+      "size": 214,
+      "path": "",
+      "ownerRef": "db903e79-a442-421a-bd03-ff0be37c64e8",
+      "workflowRunId": "3a27cbad-585d-44a6-923f-ca916172b71a",
+      "workflowName": "process-stop",
+      "jobName": "cleanup",
+      "stepName": "down",
+      "source": "step-output",
+      "content": {
+        "exitCode": 0,
+        "executedAt": "2026-12-01T22:47:02.365Z",
+        "command": "/home/orbit/ps-stop-0454/proof/run-step \"$N\" \"$O\" \"$R\" cleanup",
+        "durationMs": 2101,
+        "stdout": "down ps-stock02 left=0 unit=not-found",
+        "stderr": ""
+      }
+    }
+  ],
+  "total": 1,
+  "limited": false
+}
