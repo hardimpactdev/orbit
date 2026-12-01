@@ -67,6 +67,7 @@ final readonly class ExecutorOrderSigner
         'json.ensure',
         'machine.boot.read',
         'machine.reboot',
+        'package.ensure',
         'posix.acl.ensure',
         'proof.noop',
         'sleep',

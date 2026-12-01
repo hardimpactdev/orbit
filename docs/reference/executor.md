@@ -161,6 +161,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `json.ensure` | Keys of one JSON file, each present with a value or absent | Built | The JSON merges of `instance.prepare` |
 | `machine.boot.read` | The kernel boot id of the machine the executor runs on | Built; [its contract](#the-machine-boot-id) | The boot-id read of `fleet.reboot` |
 | `machine.reboot` | One reboot of that machine, once for the order that names the marker file | Built; [its contract](#the-machine-boot-id) | The reboot of `fleet.reboot` |
+| `package.ensure` | One Debian package at one exact version, or absent | Built; [its contract](#one-debian-package) | The pinned apt install and removal of `tool.install`, `tool.update`, `tool.remove` and `tool.converge` |
 | `posix.acl.ensure` | One entry of the access or default list of one path, or of one folder tree with `scope: tree` (feature `posix.acl.tree`), its hard-linked files with `hard_links: change` (feature `posix.acl.tree_hard_links`) | Built | The `setfacl` calls of `route.publish_site` |
 | `proof.noop` | Nothing: it proves the order path | Built | |
 | `sleep` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
@@ -387,6 +388,7 @@ Each targets the Node; `file.ensure`, `file.read` and `account.read` may instead
 | `json.ensure` | Path, owner and mode, and `keys`: each a `pointer` with `state` `present` and a `value`, or `absent` | Sets or removes each key, writes a changed file as `file.ensure` does, and reads it back. See below. |
 | `machine.boot.read` | No fields | Reads `/proc/sys/kernel/random/boot_id` and answers `{"boot_id"}`. Changes nothing. See [The machine boot id](#the-machine-boot-id). |
 | `machine.reboot` | `marker`, one absolute path | Writes the order's nonce and the current boot id, syncs that file, then runs `/usr/bin/systemctl reboot` once for the order. See [The machine boot id](#the-machine-boot-id). |
+| `package.ensure` | `package`, and `state` `present` with one `version` or `absent` | Reads the installed version with `dpkg-query`, installs or removes only that package, and reads it back. See [One Debian package](#one-debian-package). |
 | `posix.acl.ensure` | One absolute path; exactly one of `user` and `group`; `rwx` permissions, where `X` is search on folders and executables; `default`; `optional`; `scope` `path` (the default) or `tree`; `mask` `widen` (the default), `keep` or `recalculate`; and, with `tree` only, `mask` `keep`, `owner`, `walk` `{special_files}` and `hard_links` `skip` or `change` (see the features below) | Reads each list through the path's own descriptor and sets the entry only where it or the mask differs. With `path`, nothing below the path changes. Answers `{changes, skipped_mounts, skipped_hard_links}`; `tree` adds `{skipped_links, skipped_special_files, skipped_foreign_owner, skipped_inaccessible, skipped_unreachable, skipped}`. |
 | `ca.trust.ensure` | A `<name>.crt`, exactly one PEM certificate and its owner and mode, or `absent` | Places a certificate that openssl reads in `/usr/local/share/ca-certificates/` and runs the plain updater after a change |
 | `systemd.unit.ensure` | Unit, `enabled`, `state` `running` or `stopped`, and `budget_ms` from 1 s to 300 s; with `strict` (features `systemd.unit.strict` and `systemd.unit.strict_parity`) also `report`, `final_stop` and an absent `state`, and `at` (feature `systemd.unit.ensure_at`, [Row 2 options](#row-2-options)) | Reads the unit with `systemctl show`, changes only what differs, reads it back; an unreadable unit fails. See below for `strict`. |
@@ -438,6 +440,51 @@ These refuse before any write:
 - A result that would nest deeper than 128, the depth the reader takes on a repeat: `json.too_deep`.
 
 A Gateway flow sends the `sha256` it read as the `from_sha256` of the `config.apply` or `file.ensure` that follows, under the lock that guards the file, so a write that replaces a file the Gateway cannot render byte for byte is still guarded.
+
+#### One Debian package
+
+`package.ensure` converges one Debian package on the Node: present at one exact version, or absent. It answers the number of changes, `0` on a repeat. The input is `{"package", "state": "present", "version"}` or `{"package", "state": "absent"}`. Any other field, a command, an argument list, or a positional array refuses `host.input_invalid` and runs nothing.
+
+`package` is a Debian package name of 2 to 255 characters: a lower-case letter or digit, then lower-case letters, digits, `+`, `-` and `.`. `version` is one Debian version of at most 255 characters, compared as text. An optional epoch is `0` or a number without a leading zero, then `:`, then an upstream version that starts with a digit and holds letters, digits, `.`, `+`, `~` and `-`. `1.0` and `1.0-1` are different pins.
+
+It reads the package with `dpkg-query --show`, one row per installed architecture: the package, the three-word status and the version, separated by tabs. A row `install ok installed` or `hold ok installed` is installed, and the rows must agree on one version. A status of `deinstall`, `purge` or `unknown` with `config-files` or `not-installed` is absent, and so is the message `dpkg-query: no packages found matching <package>`. Any other status, a row it cannot read, or a failed command answers `package.ensure_failed` before a change.
+
+| State | What is installed | Result |
+| --- | --- | --- |
+| `present` at that version | That version, held or not | `0` |
+| `present` at another version, held | The held version | `package.held`. No `apt-get` and no `dpkg` |
+| `present`, not held, pin missing from `apt-cache madison` | Anything, or nothing | `package.unavailable`. The installed package stays, and no other package is removed |
+| `present`, not held, pin listed | Nothing, or another version | `apt-get install` of `<package>=<version>`, then a read-back |
+| `absent` | Nothing, configuration files included | `0`. A repeat removal is this row |
+| `absent`, held | The held version | `package.held`, before `dpkg` runs |
+| `absent`, not held | The package | `dpkg --remove -- <package>`, then a read-back |
+
+A read-back that is not the pin answers `package.version_mismatch`. The package manager's result stays, including a different version of this package and every other package. A removal whose read-back still shows the package answers `package.ensure_failed`.
+
+The commands are fixed. Each starts with `/usr/bin/env` and `LC_ALL=C`. A query runs in an empty environment. An install or a removal also sets `DEBIAN_FRONTEND=noninteractive` and runs with `PATH` set to `/usr/sbin:/usr/bin:/sbin:/bin`.
+
+| Call | Arguments | Limit |
+| --- | --- | --- |
+| `dpkg-query` | `--show`, the format above, `--`, the package | 30 s |
+| `apt-cache` | `madison`, `--`, the package | 30 s |
+| `apt-get` | `-o DPkg::Lock::Timeout=300`, `install`, `--yes`, `--no-install-recommends`, `--no-remove`, `--allow-downgrades`, `--`, `<package>=<version>` | 900 s |
+| `dpkg` | `--remove`, `--`, the package | 120 s |
+
+`--no-remove` makes `apt-get` refuse an install that would remove another package. The removal names only the one package. The install's 900 s covers the 300 s dpkg lock wait.
+
+A package `dpkg-query` reports as `hold ok installed` is the hold `apt-mark hold` sets. At the asked version a present order is already done, so it answers `0` and leaves the hold. At any other version the hold blocks the change, which is the same refusal a Tool converge makes for a held package, and the primitive answers `package.held`. A removal of a held package answers `package.held` before `dpkg --remove`, because dpkg does not remove a held package. The primitive leaves the hold as the Node set it.
+
+Repository setup is outside this contract. A source entry is one file under `/etc/apt/sources.list.d`, which `file.ensure` writes or removes, and a preference file is one file of the same kind. `package.ensure` reads the indexes and sources the Node already holds: it places no source, signing key or preference, and it runs no `apt-get update`. Placing those files and refreshing the indexes belongs to the flow that calls this primitive.
+
+It meets the [five conditions](#what-a-primitive-may-be):
+
+- One resource: one Debian package.
+- No Orbit concept: its name and its input describe one Debian package.
+- Explicit input: the Gateway sends the package and, for a present package, the version.
+- Desired state: it reads the package, changes only that package, reads it back, and a repeat answers `0`.
+- Typed input: `dpkg-query`, `apt-cache`, `apt-get` and `dpkg`, and their arguments, are fixed in Rust. The order carries no command and no argument list.
+
+It joins the host family and the Gateway's signable actions. No flow sends it yet. The Gateway admits it only on a Node that reports it.
 
 `account.read` answers `{"state": "absent"}` only when `getent passwd` exits 2. Otherwise it answers `{"state": "present", "user", "uid", "gid", "group", "home"}`. `user` is the canonical name NSS answers, which a source such as sss or LDAP may resolve from an alias or another spelling. `gid` and `group` are the primary group's id and name, and `home` the home folder byte for byte as NSS answers it, such as `/var/www` for `www-data`. It never answers a password or shadow data.
 
