@@ -618,13 +618,15 @@ The pack opens the source directory and the archive parent and holds those handl
 
 It walks the directory without following a link. Names at each level are sorted, and a directory is written before its children. A later name of the same file is a hard link to the first. Owners and times are cleared. Permission bits are the file's own, masked to `0777`. A socket, a fifo or a device is refused. The archive is written beside its final name and moved into place only when its bytes differ.
 
+While a file is read, the pack checks that opened inode again. Its length and change times must still match the snapshot. The pack refuses growth or an in-place edit, and the archive is one generation of the source. Before the copy beside the destination replaces it, the source is listed again. Names, inode identity, link targets and change times must match that snapshot. Drift removes the copy and leaves the destination unchanged.
+
 | Answer | When |
 | --- | --- |
 | `{"sha256", "entries", "changes": 0}` | The archive file already holds those bytes. Its mode is set to `mode` |
 | `{"sha256", "entries", "changes": 1}` | The new archive replaced the file |
 | `host.input_invalid` | The input is outside the admitted shape, the archive sits inside the source, or disjointness cannot be established |
 | `archive.entry_refused` | An entry is not a file, directory or link, or the tree is past 1,000,000 entries or 8 GiB of file bytes |
-| `archive.pack_failed` | A read, a write or the read-back fails, or a directory changes while the handles are acquired. A link at the archive path is left as it is |
+| `archive.pack_failed` | A read, a write or the read-back fails, or the source changes during the pack. A link at the archive path is left as it is |
 
 `entries` counts the files, directories and links in the archive. `sha256` is the digest of the archive file. `archive.unpack` refuses that file when the digest does not match.
 

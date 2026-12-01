@@ -1,7 +1,8 @@
 //! `archive.pack` writes one archive file from one directory. It opens the source directory and the
 //! archive parent, proves those handles are disjoint, and holds them for the listing, the scratch
 //! file and publication. A directory that changes while the handles are acquired is not packed as
-//! the opened tree. `archive.unpack` makes one directory from one local archive. The archive is
+//! the opened tree. The pack refuses a file that changes while it is read, and a source that drifts
+//! before publication. `archive.unpack` makes one directory from one local archive. The archive is
 //! copied to a private snapshot and hashed as it is copied. The manifest and the extraction read
 //! only that snapshot. The previous tree stays until the new tree has been read back and the held
 //! parent is synced.
@@ -681,7 +682,6 @@ fn open_proof(path: &Path) -> Result<OwnedFd, Failure> {
     .map_err(|_| undetermined())
 }
 
-
 fn mount_by_id(id: u64, mounts: &[Mount]) -> Result<&Mount, Failure> {
     mounts
         .iter()
@@ -695,14 +695,16 @@ fn mount_by_id(id: u64, mounts: &[Mount]) -> Result<&Mount, Failure> {
 /// The source directory and the archive parent are opened and held. Disjointness is proved on
 /// those handles before the scratch file is created. Listing and publication use the handles, so
 /// a changed ancestor does not redirect the pack. A directory that changes while the handles are
-/// acquired is not packed as the opened tree.
+/// acquired is not packed as the opened tree. While a file is read, that opened inode is checked
+/// again. Before publication, the source snapshot is checked again and drift discards the scratch.
 ///
 /// # Errors
 ///
 /// `host.input_invalid` when the input is outside the admitted shape, the locations overlap, or
 /// disjointness cannot be established. `archive.entry_refused` when an entry is not a file,
 /// directory or link, or the tree is past the size cap. `archive.pack_failed` when a read, a write
-/// or the read-back fails, or a directory changes while the handles are acquired.
+/// or the read-back fails, a directory changes while the handles are acquired, or the source
+/// changes during the pack.
 pub fn archive_pack(system: &impl System, input: &serde_json::Value) -> Result<Packed, Failure> {
     let input: PackInput = parse(input)?;
     let mode = mode_bits(&input.mode)?;
@@ -722,6 +724,9 @@ pub fn archive_pack(system: &impl System, input: &serde_json::Value) -> Result<P
         .sync_all()
         .map_err(|error| pack_failed(error.to_string()))?;
     let digest = hash_file(&mut scratch.file).map_err(|error| pack_failed(error.to_string()))?;
+    #[cfg(test)]
+    note_packed()?;
+    confirm_source(&checked.source, &listed)?;
     let changes = place_archive(&checked, &scratch, &digest, mode)?;
     scratch.disarm();
     rustix::fs::fsync(&checked.archive).map_err(|error| pack_failed(error.to_string()))?;
@@ -758,6 +763,7 @@ struct PackInput {
 }
 
 /// One path in the source tree, relative to the source directory.
+#[derive(PartialEq, Eq)]
 struct Listed {
     rel: PathBuf,
     kind: ListedKind,
@@ -765,12 +771,26 @@ struct Listed {
     dev: u64,
     ino: u64,
     len: u64,
+    mtime: (i64, u64),
+    ctime: (i64, u64),
 }
 
+#[derive(PartialEq, Eq)]
 enum ListedKind {
     File,
     Dir,
     Symlink(PathBuf),
+}
+
+/// Identity of one opened inode, including the change times a later read must still see.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Identity {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mode: u32,
+    mtime: (i64, u64),
+    ctime: (i64, u64),
 }
 
 /// The source directory and the archive parent. The overlap proof has accepted these handles.
@@ -984,17 +1004,20 @@ fn list_dir(
         let stat = rustix::fs::statat(dir, &name, AtFlags::SYMLINK_NOFOLLOW)
             .map_err(|error| pack_failed(format!("{}: {error}", child.display())))?;
         let kind = classify_listed(dir, &name, &child, &stat)?;
+        let id = Identity::from_stat(&stat)?;
         if matches!(kind, ListedKind::File) {
-            account(bytes, file_len(stat.st_size)?)?;
+            account(bytes, id.len)?;
         }
         let descend = matches!(kind, ListedKind::Dir);
         listed.push(Listed {
             rel: child.clone(),
             kind,
-            mode: stat.st_mode & MODE_BITS,
-            dev: stat.st_dev,
-            ino: stat.st_ino,
-            len: file_len(stat.st_size)?,
+            mode: id.mode,
+            dev: id.dev,
+            ino: id.ino,
+            len: id.len,
+            mtime: id.mtime,
+            ctime: id.ctime,
         });
         if descend {
             let child_dir = rustix::fs::openat(
@@ -1134,26 +1157,136 @@ fn append_file<W: Write>(
     root: &OwnedFd,
     item: &Listed,
 ) -> Result<(), Failure> {
-    let mut header = plain_header(item.mode, item.len, tar::EntryType::Regular);
     let mut file = open_listed(root, &item.rel)?;
-    let meta = file
-        .metadata()
-        .map_err(|error| pack_failed(error.to_string()))?;
-    if meta.dev() != item.dev || meta.ino() != item.ino || meta.len() != item.len {
-        return Err(pack_failed(format!(
-            "{} changed while it was packed",
-            item.rel.display()
-        )));
+    let expect = identity_of(&file)?;
+    if !expect.matches(item) {
+        return Err(changed(&item.rel));
     }
-    let mut limited = (&mut file).take(item.len);
+    let mut header = plain_header(item.mode, item.len, tar::EntryType::Regular);
+    let mut source = StableRead {
+        file: &mut file,
+        rel: &item.rel,
+        expect,
+        read: 0,
+        finished: false,
+    };
     builder
-        .append_data(&mut header, &item.rel, &mut limited)
-        .map_err(|error| pack_failed(format!("{}: {error}", item.rel.display())))?;
-    if limited.limit() != 0 {
-        return Err(pack_failed(format!(
+        .append_data(&mut header, &item.rel, &mut source)
+        .map_err(|error| pack_failed(error.to_string()))?;
+    Ok(())
+}
+
+/// Bytes of one opened file. Each read checks that inode again, so growth is not cut to the
+/// listed length and an in-place edit is not stored as a valid archive.
+struct StableRead<'a> {
+    file: &'a mut File,
+    rel: &'a Path,
+    expect: Identity,
+    read: u64,
+    finished: bool,
+}
+
+impl Read for StableRead<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.finished {
+            return Ok(0);
+        }
+        if self.read == self.expect.len {
+            let mut extra = [0u8; 1];
+            let more = self
+                .file
+                .read(&mut extra)
+                .map_err(|error| self.wrapped(&error))?;
+            self.recheck()?;
+            if more != 0 {
+                return Err(self.changed());
+            }
+            self.finished = true;
+            return Ok(0);
+        }
+        let cap = usize::try_from(self.expect.len - self.read)
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        let n = self
+            .file
+            .read(&mut buf[..cap])
+            .map_err(|error| self.wrapped(&error))?;
+        #[cfg(test)]
+        if n > 0 {
+            note_during_read()?;
+        }
+        self.recheck()?;
+        if n == 0 {
+            return Err(self.changed());
+        }
+        self.read += u64::try_from(n).map_err(io::Error::other)?;
+        Ok(n)
+    }
+}
+
+impl StableRead<'_> {
+    fn recheck(&self) -> io::Result<()> {
+        let now = identity_of(self.file).map_err(|error| io::Error::other(error.detail))?;
+        if now != self.expect {
+            return Err(self.changed());
+        }
+        Ok(())
+    }
+
+    fn changed(&self) -> io::Error {
+        io::Error::other(format!(
             "{} changed while it was packed",
-            item.rel.display()
-        )));
+            self.rel.display()
+        ))
+    }
+
+    fn wrapped(&self, error: &io::Error) -> io::Error {
+        io::Error::other(format!("{}: {error}", self.rel.display()))
+    }
+}
+
+impl Identity {
+    fn from_stat(stat: &rustix::fs::Stat) -> Result<Self, Failure> {
+        Ok(Self {
+            dev: stat.st_dev,
+            ino: stat.st_ino,
+            len: file_len(stat.st_size)?,
+            mode: stat.st_mode & MODE_BITS,
+            mtime: (stat.st_mtime, stat.st_mtime_nsec),
+            ctime: (stat.st_ctime, stat.st_ctime_nsec),
+        })
+    }
+
+    fn matches(&self, item: &Listed) -> bool {
+        self.dev == item.dev
+            && self.ino == item.ino
+            && self.len == item.len
+            && self.mode == item.mode
+            && self.mtime == item.mtime
+            && self.ctime == item.ctime
+    }
+}
+
+fn identity_of(file: &File) -> Result<Identity, Failure> {
+    let stat = rustix::fs::fstat(file).map_err(|error| pack_failed(error.to_string()))?;
+    Identity::from_stat(&stat)
+}
+
+fn changed(rel: &Path) -> Failure {
+    pack_failed(format!("{} changed while it was packed", rel.display()))
+}
+
+/// The packed listing must still be the source: names, kinds, inodes and change times. Drift
+/// leaves the destination untouched, and the scratch file is dropped with this error.
+fn confirm_source(root: &OwnedFd, listed: &[Listed]) -> Result<(), Failure> {
+    let again = list_tree(root)?;
+    if again.len() != listed.len() {
+        return Err(pack_failed("the source changed while it was packed"));
+    }
+    for (before, after) in listed.iter().zip(&again) {
+        if before != after {
+            return Err(changed(&before.rel));
+        }
     }
     Ok(())
 }
@@ -2358,6 +2491,8 @@ thread_local! {
     static SWAP_ANCESTOR: RefCell<Option<(PathBuf, PathBuf, PathBuf)>> = const { RefCell::new(None) };
     static SWAP_ACQUIRE: RefCell<Option<(PathBuf, PathBuf, PathBuf)>> = const { RefCell::new(None) };
     static MOVE_PARENT: RefCell<Option<(PathBuf, PathBuf)>> = const { RefCell::new(None) };
+    static DRIFT: RefCell<Option<(PathBuf, Vec<u8>)>> = const { RefCell::new(None) };
+    static REPLACE: RefCell<Option<(PathBuf, Vec<u8>)>> = const { RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -2405,6 +2540,29 @@ fn note_acquiring() -> Result<(), Failure> {
     };
     fs::rename(&from, &parked).map_err(|error| pack_failed(error.to_string()))?;
     fs::rename(&decoy, &from).map_err(|error| pack_failed(error.to_string()))?;
+    Ok(())
+}
+
+/// After the first bytes of a file are read, rewrite that file in place.
+#[cfg(test)]
+fn note_during_read() -> io::Result<()> {
+    let Some((path, bytes)) = DRIFT.with(|slot| slot.borrow_mut().take()) else {
+        return Ok(());
+    };
+    let mut file = fs::OpenOptions::new().write(true).open(path)?;
+    file.write_all(&bytes)?;
+    file.set_modified(UNIX_EPOCH)?;
+    Ok(())
+}
+
+/// After the scratch archive is filled, replace one source name with new bytes.
+#[cfg(test)]
+fn note_packed() -> Result<(), Failure> {
+    let Some((path, bytes)) = REPLACE.with(|slot| slot.borrow_mut().take()) else {
+        return Ok(());
+    };
+    fs::remove_file(&path).map_err(|error| pack_failed(error.to_string()))?;
+    fs::write(&path, bytes).map_err(|error| pack_failed(error.to_string()))?;
     Ok(())
 }
 
@@ -2491,7 +2649,6 @@ impl Drop for Interrupt {
     }
 }
 
-
 /// While the pack handles are being acquired, rename `from` to `parked` and move `decoy` to `from`.
 #[cfg(test)]
 #[derive(Debug)]
@@ -2516,6 +2673,48 @@ impl SwapAcquire {
 impl Drop for SwapAcquire {
     fn drop(&mut self) {
         SWAP_ACQUIRE.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+/// After the first bytes of a source file are read, overwrite that file with `bytes`.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct RewriteDuringRead;
+
+#[cfg(test)]
+impl RewriteDuringRead {
+    /// Arm the rewrite. It runs once the opened file has yielded its first bytes.
+    pub(crate) fn at(path: &Path, bytes: &[u8]) -> Self {
+        DRIFT.with(|slot| *slot.borrow_mut() = Some((path.to_path_buf(), bytes.to_vec())));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for RewriteDuringRead {
+    fn drop(&mut self) {
+        DRIFT.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+/// After the scratch archive is filled and before it replaces the destination, replace `path`.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct ReplaceBeforePublish;
+
+#[cfg(test)]
+impl ReplaceBeforePublish {
+    /// Arm the replacement. The new file is a different inode of `bytes`.
+    pub(crate) fn at(path: &Path, bytes: &[u8]) -> Self {
+        REPLACE.with(|slot| *slot.borrow_mut() = Some((path.to_path_buf(), bytes.to_vec())));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for ReplaceBeforePublish {
+    fn drop(&mut self) {
+        REPLACE.with(|slot| *slot.borrow_mut() = None);
     }
 }
 
