@@ -533,6 +533,12 @@ fn line_and_json_at_refuse_a_device_a_fifo_and_an_unbounded_read_before_staging(
         "a device is not read"
     );
     std::fs::remove_file(&hosts).expect("rm device");
+}
+
+#[test]
+fn line_and_json_at_refuse_a_file_past_the_read_bound_before_staging() {
+    let rig = Rig::new();
+    let hosts = rig.guest("/etc/hosts");
     let big = vec![b'a'; crate::guest::EDIT_BOUND + 1];
     rig.write_guest("/etc/hosts", &big);
     rig.write_guest("/app/settings.json", &big);
