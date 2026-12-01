@@ -517,7 +517,15 @@ fn create_container(state: &mut State, query: &str, body: &str) -> (u16, Option<
             continue;
         }
         let anon = format!("anon{runs:04}");
-        state.named_volumes.insert(anon.clone(), KeptVolume { reported: anon.clone(), data: String::new() });
+        state.named_volumes.insert(
+            anon.clone(),
+            KeptVolume {
+                reported: anon.clone(),
+                data: String::new(),
+                files: BTreeMap::new(),
+                labels: None,
+            },
+        );
         held.push(HeldMount { kind: "volume".to_owned(), source: anon, target: dest, read_only: false });
     }
     state.create_bodies.push(body.to_owned());
