@@ -281,6 +281,8 @@ actions! {
     MachineBootRead = "machine.boot.read", Host, Node, read_only;
     /// Request one reboot of this machine, at most once for the order (ADR 0271 N3). Its target is the Node.
     MachineReboot = "machine.reboot", Host, Node, fenced, once_per_order;
+    /// Converge one Debian package to one exact version, or to absent (ADR 0271 N3). Its target is the Node.
+    PackageEnsure = "package.ensure", Host, Node, fenced;
     /// Converge one entry of the access list of one path (ADR 0271 N3). Its target is the Node.
     PosixAclEnsure = "posix.acl.ensure", Host, Node, fenced;
     /// Does nothing and reports `done`. Its target is the Node itself.

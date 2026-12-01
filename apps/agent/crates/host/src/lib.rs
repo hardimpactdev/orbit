@@ -15,6 +15,7 @@
 //! - [`boot_read`] (`machine.boot.read`): the kernel boot id, read only.
 //! - [`machine_reboot`] (`machine.reboot`): one reboot of this machine, once for the order, recorded in the marker file
 //!   the order names.
+//! - [`package_ensure`] (`package.ensure`): one Debian package at one exact version, or absent.
 //! - [`acl_ensure`] (`posix.acl.ensure`): one entry of the access or default list of one path, or of one folder tree.
 //! - [`trust_ensure`] (`ca.trust.ensure`): one certificate in the system trust store.
 //! - [`hostname_ensure`] (`hostname.ensure`): the host name of this machine, in the kernel and in `/etc/hostname`.
@@ -42,6 +43,7 @@ mod config;
 mod dotenv;
 mod file;
 mod fs;
+mod package;
 mod hostname;
 mod json;
 mod machine;
@@ -61,6 +63,8 @@ mod machine_tests;
 mod conn_tests;
 #[cfg(test)]
 mod line_tests;
+#[cfg(test)]
+mod package_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -99,6 +103,7 @@ pub use conn::{pairing_issue, project_ensure, session_issue, IssuedPairing, Issu
 pub use config::config_apply;
 pub use dotenv::dotenv_ensure;
 pub use file::file_ensure;
+pub use package::package_ensure;
 pub use hostname::hostname_ensure;
 pub use json::json_ensure;
 pub use machine::{boot_read, machine_reboot, BootId, Reboot};
