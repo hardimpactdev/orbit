@@ -965,6 +965,7 @@ mod tests {
         assert!(fenced(Action::IncusNetworkEnsure), "IncusNetworkEnsure is fenced");
         assert!(fenced(Action::IncusProfileEnsure), "IncusProfileEnsure is fenced");
         assert!(fenced(Action::IncusProjectEnsure), "IncusProjectEnsure is fenced");
+        assert!(fenced(Action::IncusSnapshotEnsure), "IncusSnapshotEnsure is fenced");
         assert!(fenced(Action::IncusVolumeEnsure), "IncusVolumeEnsure is fenced");
         assert!(fenced(Action::InstanceFetchBranch), "InstanceFetchBranch is fenced");
         assert!(fenced(Action::JsonEnsure), "JsonEnsure is fenced");
