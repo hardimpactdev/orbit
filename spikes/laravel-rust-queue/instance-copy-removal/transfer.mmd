@@ -1,0 +1,60 @@
+sequenceDiagram
+  %% Optimized proposal for parent review. Stock PHP and executor pins are in the adjacent brief.
+  %% status: draft
+  %% command: instance:transfer
+  %% kind: instance.transfer
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane S icon=server pill=executor tone=amber
+  %% lane D icon=server pill=executor tone=purple
+  %% lane P icon=server pill=executor tone=purple
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant S as Source Node<br/>signed executor
+  participant D as Target Node<br/>signed executor
+  participant P as Serving Nodes<br/>signed executors
+  CLI->>GW: Move a host checkout<br/>instance:transfer · confirm
+  %%> CLI confirms downtime and deletion of the old placement (--force in noninteractive mode). POST /api/v1/instances/{instance}/transfer with destination node_id and optional name. MCP instance-transfer reaches the same route.
+  GW->>EN: Forward authorized move<br/>InstanceTransfer · two Nodes
+  %%> PHP checks active peer and both source and destination Node grants. Operation input reads also enforce the recorded participant set. Rust replays request identity before a new admission read.
+  EN->>S: Inspect source worktrees<br/>new transfer only
+  %%> Preserve InstanceDestroyWorktrees admission checks and filtered dependent details. This is a pre-Operation observation of an authorized source, requiring a bound read equivalent for the candidate. A completed identical transfer returns its receipt.
+  Note over EN: Reserve transfer identity<br/>source · destination · routers
+  %%> Active development host checkout, distinct active Linux app-dev Nodes in active clusters, available name/path, stored environment and source profile, one authoritative Route with no replacement in progress. Explicit domain follows the Route. Generated name follows destination placement. Reject SQLite source. Only identical retry may resume the open transfer.
+  Note over EN: Capture both placements<br/>transfer ID · publication holds
+  %%> Persist source checkout/common Git, destination under its stored apps root, both Router IDs, Process installations/ports, Setup hashes, Route before/after, DNS and participant Nodes. Target the same Instance on its original Node. Gate Node work and Route holds before start. Pause native Schedule triggers and render the destination environment from its stored values.
+  EN-->>GW: Return the Operation ID
+  %%> Return the committed admission to its PHP caller. A queued publication waits for its captured Nodes before dispatch.
+  GW-->>CLI: 202 Accepted<br/>data · meta.request_id
+  %%> The HTTP envelope or MCP poll hint identifies this Operation. Execution can start before the response reaches the caller.
+  GW->>EN: Deliver the durable start<br/>orbit.engine.start
+  %%> After commit the existing durable subscriber dispatches by stored worker owner. Rust reloads the bound plan. Gate the entire candidate on every participating Node’s reported actions and features before its first mutation.
+  Note over EN: Bind each signed order<br/>Node · action · target · step
+  %%> For each host call below, publish one expiring signed order to orbit.node.<node>.orders. The executor verifies the target and reports on orbit.receipts.<node>. PHP delivers the event to the stored Rust owner. Rust persists the matched Operation:step, Node, action, target and terminal output before advancing dependants or acknowledging. Preserve the journal identity across redelivery.
+  EN->>S: Stop source Processes<br/>captured installations
+  %%> Wait for every admitted source stop receipt. Stop, create and destroy members all run under the transfer identity with a side, member and Node. A source with no Processes has no stop sends.
+  EN->>S: Archive the checkout<br/>working files · standalone Git
+  %%> Check the current Git/common paths and refuse shared owner data. Exclude application .env and .git, append common Git excluding worktrees/locks, overlay the linked worktree's own HEAD/index/log where needed. Produce a private artifact and its identity.
+  EN->>D: Receive and unpack<br/>digest · fresh destination
+  %%> Transport the artifact to the bound destination. Under its admitted apps root require the final checkout absent, unpack into a fresh sibling, publish it and retain the path/device/inode receipt for compensation. Cross-Node transport is a design dependency.
+  EN->>D: Repair Git and environment<br/>two keys · group · .env
+  %%> Set core.bare=false and remove core.worktree in the destination repository. Create orbit-env and place the rendered application .env with its user/group and mode 0640. Each change targets one resource.
+  EN->>D: Run setup and members<br/>captured order and ports
+  %%> Check the setup identities, execute each captured step under its own deadline, then prepare Route workloads and install/start each destination Process. Preserve desired state/ports and verify member readiness before publication.
+  EN->>P: Publish destination Route<br/>forward plan · same Instance
+  %%> Rust composes per-Node trust/account reads, signed leaves as needed, workload, DNS, Router and site changes from the captured forward plan. Keep revision checks, validate/promote and probe per publication phase. A general clustered target change exceeds the proven private hostname-only path.
+  P-->>EN: Record forward readiness<br/>correlated publication results
+  %%> Only a successful ready forward result establishes physical cutover. Retain it across late failures. A failed forward after destination unpack uses captured reverse publication and its own readback.
+  EN->>D: Check destination answers<br/>hostname → destination:443
+  %%> After forward readiness send the destination reachability check. Stock curl resolves the host to the destination and checks transport with -sk. A failed check after cutover keeps the new placement and old source for repair.
+  EN->>S: Retire proved source<br/>members · Git owner · path
+  %%> Once forward is ready and destination check passes, remove each admitted source Process, verify the source Git identity/layout at deletion, remove its worktree registration or standalone checkout as appropriate. Never remove a common store with dependent worktrees.
+  Note over EN: Clean staged archives<br/>source and destination
+  %%> Order cleanup on the source and destination independently once each artifact is no longer needed. Remove any Rust-owned relay staging locally. On pre-cutover failure restore source publication/runtime and discard destination only on matching captured inode/device/path.
+  Note over EN: Commit actual placement<br/>cutover · restored · completed
+  %%> Lock transfer and Instance. A ready forward moves Process placements, Route, name/path, ports and Schedule host even if later retirement failed. Restored-before-cutover rolls back the prospective Route. Completed retirement frees old ports. Commit terminal result then republish Schedule triggers at recorded placement.
+  CLI->>GW: Read the Operation<br/>operation:show ID
+  %%> Poll the ordinary Operation endpoint for this ID. Read the resulting resource or absence as specified in the proposed case.
