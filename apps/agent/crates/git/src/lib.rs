@@ -31,6 +31,8 @@ mod tests;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -45,6 +47,7 @@ pub use read::worktree_read;
 pub use reference::ref_ensure;
 
 const GIT: &str = "/usr/bin/git";
+const HEAD_PROGRAM: &str = "/usr/bin/head";
 const TIMEOUT: &str = "/usr/bin/timeout";
 const INCUS: &str = "/usr/bin/incus";
 const RUNUSER: &str = "/usr/sbin/runuser";
@@ -56,6 +59,8 @@ const REALPATH: &str = "/usr/bin/realpath";
 const KILL: &str = "--signal=KILL";
 /// A local call's bound; a remote call has its own.
 const LOCAL_SECONDS: u32 = 60;
+/// What a capped read says when standard output passes its limit. Callers map it to their own code.
+pub(crate) const OUTPUT_LIMIT: &str = "output exceeds the scan limit";
 const REMOTE_SECONDS: u32 = 120;
 
 /// A typed failure: the code goes to the Gateway, the detail only to the log.
@@ -130,6 +135,10 @@ pub struct NodeSystem {
     /// The `at` user's home directory, as the guest's own user database names it, when an action works on that user's
     /// global Git configuration: Git then runs with this `HOME` and reads its global file, never `/dev/null`.
     home: Option<String>,
+    /// The account Git and a file read run as, when the order names one. Empty means the executor's own account.
+    identity: Option<(u32, u32)>,
+    /// The most standard-output bytes one call keeps. Past this the call is killed and answers [`OUTPUT_LIMIT`].
+    stdout_limit: Option<usize>,
     #[cfg(test)]
     pub(crate) script: Option<tests::Script>,
     /// A test's clock: once the read reaches the named phase, every later reading of the clock is an hour ahead.
@@ -344,11 +353,60 @@ impl NodeSystem {
             deadline: None,
             settings: Vec::new(),
             home: None,
+            identity: None,
+            stdout_limit: None,
             #[cfg(test)]
             script: None,
             #[cfg(test)]
             expire_at: None,
         }
+    }
+
+    /// The same system, stopped at `deadline`: every Git call, and any check that reads [`Self::within_budget`].
+    #[must_use]
+    pub fn until(&self, deadline: Instant) -> Self {
+        let mut system = self.clone();
+        system.deadline = Some(deadline);
+        system
+    }
+
+    /// The same system, running Git and a file read as `uid` and `gid` rather than as the executor.
+    pub(crate) fn as_user(&self, uid: u32, gid: u32) -> Self {
+        let mut system = self.clone();
+        system.identity = Some((uid, gid));
+        system
+    }
+
+    /// The same system, keeping at most `limit` bytes of one call's standard output.
+    pub(crate) fn capped(&self, limit: usize) -> Self {
+        let mut system = self.clone();
+        system.stdout_limit = Some(limit);
+        system
+    }
+
+    /// Reads at most `limit` bytes of one file, as [`Self::as_user`] when the order named an account.
+    ///
+    /// # Errors
+    ///
+    /// `git.read_timeout` when the order's budget is spent, `git.read_failed` when the file cannot be read or the output
+    /// passes `limit`.
+    pub(crate) fn read_limited(&self, path: &Path, limit: usize) -> Result<Vec<u8>, Failure> {
+        let argv = [
+            HEAD_PROGRAM.to_owned(),
+            "-c".to_owned(),
+            limit.to_string(),
+            "--".to_owned(),
+            path.display().to_string(),
+        ];
+        let env = [
+            ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+            ("LC_ALL".to_owned(), "C".to_owned()),
+        ];
+        let ran = self.capped(limit).exec(&argv, &env, &[])?;
+        if ran.code != Some(0) {
+            return Err(Failure::new("git.read_failed", "the file could not be read"));
+        }
+        Ok(ran.stdout)
     }
 
     /// The same system with `core.excludesFile` set to an order's absolute path on every call, or unchanged without one.
@@ -538,12 +596,11 @@ impl NodeSystem {
             git.push(KILL.to_owned());
         }
         git.extend([bound, GIT.to_owned(), "--no-optional-locks".to_owned()]);
-        // Inside an instance the order's user need not own the repository, and no system or global configuration is read
-        // there: the one folder the call runs in, the order's own path, is trusted on the command line, never `*`.
-        let trusted = self
-            .guest
-            .as_ref()
-            .map(|_| format!("safe.directory={}", at.display()));
+        // Inside an instance, or as an account the order names, that account need not own the repository, and no system
+        // or global configuration is read: the one folder the call runs in, the order's own path, is trusted on the
+        // command line, never `*`.
+        let trusted = (self.guest.is_some() || self.identity.is_some())
+            .then(|| format!("safe.directory={}", at.display()));
         // Every call has `protocol.allow=never`; only a fetch adds the one transport its order names, so no other call, such
         // as a checkout that would fetch a promisor's missing objects, reaches any transport.
         for setting in FIXED
@@ -984,6 +1041,12 @@ impl NodeSystem {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some((uid, gid)) = self.identity {
+            // SAFETY: `pre_exec` runs `drop_to` in the child after `fork` and before `exec`. It only sets that child's ids.
+            unsafe {
+                command.pre_exec(move || drop_to(uid, gid));
+            }
+        }
         let mut child = command.spawn().map_err(|error| {
             let code = if program == INCUS {
                 "git.instance_unreachable"
@@ -992,38 +1055,52 @@ impl NodeSystem {
             };
             Failure::new(code, error.to_string())
         })?;
-        let stdout = drain(child.stdout.take());
-        let stderr = drain(child.stderr.take());
+        let exceeded = Arc::new(AtomicBool::new(false));
+        let stdout = drain(child.stdout.take(), self.stdout_limit, Arc::clone(&exceeded));
+        let stderr = drain(child.stderr.take(), None, Arc::new(AtomicBool::new(false)));
         let status = loop {
+            if exceeded.load(Ordering::Relaxed) {
+                if let Ok(group) = libc::pid_t::try_from(child.id()) {
+                    // SAFETY: `kill` takes plain integers; the group is the unreaped child's own, so its id names no other process.
+                    unsafe { libc::kill(-group, libc::SIGKILL) };
+                }
+                let _ = child.wait();
+                let _ = stdout.join();
+                let _ = stderr.join();
+                return Err(Failure::new("git.read_failed", OUTPUT_LIMIT));
+            }
             match child
                 .try_wait()
                 .map_err(|error| Failure::new("git.run_failed", error.to_string()))?
             {
-                Some(status) => break Some(status),
+                Some(status) => break status,
                 None if self
                     .deadline
                     .is_some_and(|deadline| Instant::now() >= deadline) =>
                 {
-                    break None
+                    if let Ok(group) = libc::pid_t::try_from(child.id()) {
+                        // SAFETY: `kill` takes plain integers; the group is the unreaped child's own, so its id names no other process.
+                        unsafe { libc::kill(-group, libc::SIGKILL) };
+                    }
+                    let _ = child.wait();
+                    return Err(Failure::new(
+                        "git.read_timeout",
+                        "stopped at the order's budget",
+                    ));
                 }
                 None => std::thread::sleep(Duration::from_millis(2)),
             }
         };
-        let Some(status) = status else {
-            if let Ok(group) = libc::pid_t::try_from(child.id()) {
-                // SAFETY: `kill` takes plain integers; the group is the unreaped child's own, so its id names no other process.
-                unsafe { libc::kill(-group, libc::SIGKILL) };
-            }
-            let _ = child.wait();
-            return Err(Failure::new(
-                "git.read_timeout",
-                "stopped at the order's budget",
-            ));
-        };
+        // `try_wait` can reap the child before the reader has judged its last bytes.
+        let stdout = stdout.join().unwrap_or_default();
+        let stderr = String::from_utf8_lossy(&stderr.join().unwrap_or_default()).into_owned();
+        if exceeded.load(Ordering::Relaxed) {
+            return Err(Failure::new("git.read_failed", OUTPUT_LIMIT));
+        }
         Ok(Ran {
             code: status.code(),
-            stdout: stdout.join().unwrap_or_default(),
-            stderr: String::from_utf8_lossy(&stderr.join().unwrap_or_default()).into_owned(),
+            stdout,
+            stderr,
         })
     }
 
@@ -1061,14 +1138,57 @@ impl NodeSystem {
     }
 }
 
-fn drain(pipe: Option<impl std::io::Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+fn drain(
+    pipe: Option<impl std::io::Read + Send + 'static>,
+    limit: Option<usize>,
+    exceeded: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<Vec<u8>> {
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        if let Some(mut pipe) = pipe {
-            let _ = std::io::Read::read_to_end(&mut pipe, &mut bytes);
+        let Some(mut pipe) = pipe else {
+            return bytes;
+        };
+        let mut buf = [0_u8; 8192];
+        loop {
+            let read = std::io::Read::read(&mut pipe, &mut buf);
+            let count = match read {
+                Ok(0) | Err(_) => break,
+                Ok(count) => count,
+            };
+            if limit.is_some_and(|limit| bytes.len().saturating_add(count) > limit) {
+                exceeded.store(true, Ordering::Relaxed);
+                break;
+            }
+            bytes.extend_from_slice(&buf[..count]);
         }
         bytes
     })
+}
+
+/// Clears the supplementary groups, then sets the group and the user. A process that already is that account, and cannot
+/// clear groups, stays that account: a test runs as the copy user, and the executor as root can drop.
+fn drop_to(uid: u32, gid: u32) -> std::io::Result<()> {
+    // SAFETY: a count of 0 clears the list and does not read the pointer.
+    let cleared = unsafe { libc::setgroups(0, std::ptr::null()) };
+    if cleared != 0 {
+        let error = std::io::Error::last_os_error();
+        // SAFETY: `geteuid` returns this process's effective user id.
+        let user = unsafe { libc::geteuid() };
+        // SAFETY: `getegid` returns this process's effective group id.
+        let group = unsafe { libc::getegid() };
+        if !(user == uid && group == gid && error.raw_os_error() == Some(libc::EPERM)) {
+            return Err(error);
+        }
+    }
+    // SAFETY: `setgid` takes the order's group id, before the user id drops privilege.
+    if unsafe { libc::setgid(gid) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `setuid` takes the order's user id.
+    if unsafe { libc::setuid(uid) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// A blob reference in an order: `{"blob": {"sha256": "…"}}`. The executor fetched and hash-checked it before the run.
