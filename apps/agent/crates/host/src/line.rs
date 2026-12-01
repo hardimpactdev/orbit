@@ -181,8 +181,13 @@ fn line_at(system: &impl System, input: &Input, target: &Target<'_>, at: &at::At
     if at.kind(system, path).map_err(failed)? != Some(Kind::File) {
         return Err(failed(format!("{path} read-back")));
     }
-    let read = at.archived(system, path, None, |copy| std::fs::read(copy).map_err(|error| error.to_string())).map_err(failed)?;
-    if read.as_deref() != Some(wanted.as_slice()) {
+    let read = at
+        .archived(system, path, None, |copy| {
+            let (uid, gid, mode) = system.owner_of(copy)?;
+            Ok((std::fs::read(copy).map_err(|error| error.to_string())?, uid, gid, mode))
+        })
+        .map_err(failed)?;
+    if read != Some((wanted, uid, gid, mode)) {
         return Err(failed(format!("{path} read-back")));
     }
     Ok(1)

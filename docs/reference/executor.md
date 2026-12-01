@@ -439,7 +439,7 @@ These refuse before any write:
 - A managed number the order decoder may have rounded: `json.number_inexact`.
 - A result that would nest deeper than 128, the depth the reader takes on a repeat: `json.too_deep`.
 
-`at` (feature `json.ensure_at`) names the same file inside one Incus instance, with the same `at` as `file.ensure`. The key counts, the owner and mode, and the validation are the ones above. A link or anything but a plain file fails `json.ensure_failed` before a push. A missing file is made in a parent folder when a key must be present. An edit inside the instance does not write the Node path. An older executor refuses `at`.
+`at` (feature `json.ensure_at`) names the same file inside one Incus instance, with the same `at` as `file.ensure` and numeric `owner` `{uid, gid, mode}` inside the instance (never resolved through the Node's NSS). The key counts and the validation are the ones above. A link or anything but a plain file fails `json.ensure_failed` before a push. A missing file is made in a parent folder when a key must be present. An edit inside the instance does not write the Node path. An older executor refuses `at`.
 
 A Gateway flow sends the `sha256` it read as the `from_sha256` of the `config.apply` or `file.ensure` that follows, under the lock that guards the file, so a write that replaces a file the Gateway cannot render byte for byte is still guarded.
 
@@ -627,7 +627,7 @@ Named limits, beside those of `incus file` above: a device within the bound read
 
 A link at the path answers `symlink`. A reader that follows the link, such as `grep` on the path, would read its target instead. Driver decision, 2026-11-30: this divergence is accepted, because only a hand-made link of that name meets it. A Gateway flow that looks for a marker in the file reads `symlink` as no marker.
 
-`account.read` with `at` pulls the instance's `/etc/passwd` and `/etc/group` with `incus file pull` and answers the same shape as on the Node. It takes the line of the user's name, then the group line whose gid, read as a number, is the primary gid. Only these files are its source inside the instance. No line of the name answers absent. A missing file, bytes that are not UTF-8, a line it cannot parse, or no group of the gid fails `account.read_failed`. The Gateway uses the uid and gid it answers as the numeric owner of a `file.ensure` with `at`.
+`account.read` with `at` pulls the instance's `/etc/passwd` and `/etc/group` with `incus file pull` and answers the same shape as on the Node. It takes the line of the user's name, then the group line whose gid, read as a number, is the primary gid. Only these files are its source inside the instance. No line of the name answers absent. A missing file, bytes that are not UTF-8, a line it cannot parse, or no group of the gid fails `account.read_failed`. The Gateway uses the uid and gid it answers as the numeric owner of a `file.ensure` or `json.ensure` with `at`.
 
 #### A unit inside an instance
 

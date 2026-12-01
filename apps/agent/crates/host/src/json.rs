@@ -4,8 +4,9 @@
 //! The file is read into a tree of its own that keeps every scalar's text, so a number is never rounded and a key never
 //! moves: a rewrite changes only the keys the order names and the layout.
 //!
-//! With `at`, the file is inside one Incus instance, reached through `incus file` alone ([`crate::at`]). The same keys,
-//! counts and validation apply, and the Node path is not written.
+//! With `at`, the file is inside one Incus instance, reached through `incus file` alone ([`crate::at`]), with a numeric
+//! owner `{uid, gid, mode}` inside the instance as `file.ensure` takes. The same keys, counts and validation apply, and
+//! the Node path is not written.
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -20,10 +21,10 @@ const DEPTH: usize = 128;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Input {
+struct Input<O = Owner> {
     path: String,
     /// The owner and mode the file must have, also when this order makes it.
-    owner: Owner,
+    owner: O,
     /// Each key's desired state, in order.
     keys: Vec<Key>,
     /// When set, a live file must still hold this digest, or already the result, else nothing changes.
@@ -78,26 +79,23 @@ struct Member {
 /// non-file at the path and any failed read, write or read-back. Every refusal comes before the first write.
 pub fn json_ensure(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
     let (body, at) = at::take(input)?;
+    if let Some(at) = at {
+        if !at::objects(input, &[&["owner"]]) {
+            return Err(invalid("owner is an object"));
+        }
+        let input: Input<at::Ids> = parse(&body)?;
+        let Some(mode) = input.owner.bits() else {
+            return Err(invalid("json"));
+        };
+        let pointers = validate(&input.path, &input.keys, input.from_sha256.as_deref())?;
+        let ids = Ids { uid: input.owner.uid, gid: input.owner.gid, mode };
+        return json_at(system, &input, ids, &pointers, &at);
+    }
     let input: Input = parse(&body)?;
-    if !absolute(&input.path) || !input.owner.valid() || input.keys.is_empty() || input.from_sha256.as_ref().is_some_and(|digest| !DIGEST.is_match(digest)) {
+    if !input.owner.valid() {
         return Err(invalid("json"));
     }
-    if !input.keys.iter().all(|key| match key {
-        Key::Present { value, .. } => exact(value),
-        Key::Absent { .. } => true,
-    }) {
-        return Err(Failure::new("json.number_inexact", format!("{}: a number the order decoder may have rounded", input.path)));
-    }
-    let pointers = input.keys.iter().map(|key| tokens(key.pointer()).ok_or_else(|| invalid("key pointer"))).collect::<Result<Vec<_>, _>>()?;
-    // A key named twice, or inside another named key, has no one desired state.
-    for (index, one) in pointers.iter().enumerate() {
-        if pointers[index + 1..].iter().any(|other| one.starts_with(other) || other.starts_with(one)) {
-            return Err(invalid("a key named twice or inside another"));
-        }
-    }
-    if let Some(at) = at {
-        return json_at(system, &input, &pointers, &at);
-    }
+    let pointers = validate(&input.path, &input.keys, input.from_sha256.as_deref())?;
     let failed = |detail: String| Failure::new("json.ensure_failed", detail);
     let ids = input.owner.ids(system, "json.ensure_failed")?;
     let dest = system.path(&input.path);
@@ -155,11 +153,31 @@ pub fn json_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
     Ok(changes.max(1))
 }
 
+/// Checks the path, keys, guard digest and JSON Pointers before any lookup or write.
+fn validate(path: &str, keys: &[Key], from_sha256: Option<&str>) -> Result<Vec<Vec<String>>, Failure> {
+    if !absolute(path) || keys.is_empty() || from_sha256.is_some_and(|digest| !DIGEST.is_match(digest)) {
+        return Err(invalid("json"));
+    }
+    if !keys.iter().all(|key| match key {
+        Key::Present { value, .. } => exact(value),
+        Key::Absent { .. } => true,
+    }) {
+        return Err(Failure::new("json.number_inexact", format!("{path}: a number the order decoder may have rounded")));
+    }
+    let pointers = keys.iter().map(|key| tokens(key.pointer()).ok_or_else(|| invalid("key pointer"))).collect::<Result<Vec<_>, _>>()?;
+    // A key named twice, or inside another named key, has no one desired state.
+    for (index, one) in pointers.iter().enumerate() {
+        if pointers[index + 1..].iter().any(|other| one.starts_with(other) || other.starts_with(one)) {
+            return Err(invalid("a key named twice or inside another"));
+        }
+    }
+    Ok(pointers)
+}
+
 /// The file inside the instance. A link or anything but a plain file or a missing path fails before a push when a write
 /// would be needed, and the Node path is not used.
-fn json_at(system: &impl System, input: &Input, pointers: &[Vec<String>], at: &at::At) -> Result<u32, Failure> {
+fn json_at(system: &impl System, input: &Input<at::Ids>, ids: Ids, pointers: &[Vec<String>], at: &at::At) -> Result<u32, Failure> {
     let failed = |detail: String| Failure::new("json.ensure_failed", detail);
-    let ids = input.owner.ids(system, "json.ensure_failed")?;
     let held = match at.kind(system, &input.path).map_err(failed)? {
         Some(Kind::File) => Some(
             at.archived(system, &input.path, None, |copy| {
