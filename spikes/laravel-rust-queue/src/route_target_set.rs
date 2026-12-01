@@ -150,7 +150,7 @@ pub(crate) fn retain_publication_hold(status: &str, code: Option<&str>, state: &
         && state["native_cancel_confirmed_at"].is_null()
 }
 
-fn conflict(code: &str, message: &str) -> Answer {
+fn conflict(code: &'static str, message: &str) -> Answer {
     error(StatusCode::CONFLICT, code, message, json!({}))
 }
 

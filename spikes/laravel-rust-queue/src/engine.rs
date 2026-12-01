@@ -850,6 +850,7 @@ async fn terminal(tx: &mut laravel::db::AnyTransaction<'_>, row: &OpRow, status:
     result: &Value, times: Option<(String, String)>) -> laravel::Result<()> {
     let mut state = state_of(row);
     state["native_failure"] = failed_step.map_or(Value::Null, |step| json!({"failed_step": step, "stderr_recorded": false}));
+    let retain_route_hold = row.kind == route_target_set::KIND && route_target_set::retain_publication_hold(status, code, &state);
     let finished_at = times.as_ref().map_or_else(now, |(_, f)| f.replacen('T', " ", 1).chars().take(19).collect());
     change(tx, row.id, true, "status = ?, finished_at = ?, lock_key = null, current_step = null, failed_step = ?, error_code = ?, result = ?, state = ?",
         vec![json!(status), json!(finished_at), json!(failed_step), json!(code), result.clone(), state]).await?;
@@ -866,7 +867,7 @@ async fn terminal(tx: &mut laravel::db::AnyTransaction<'_>, row: &OpRow, status:
             tx.query("update routes set failed_step = ?, error_code = ?, updated_at = ? where id = ?")
                 .bind(failed_step).bind(code).bind(now()).bind(route).statement().await?;
         }
-        if row.kind != route_target_set::KIND || !route_target_set::retain_publication_hold(status, code, &state) {
+        if !retain_route_hold {
             tx.query("delete from route_publication_holds where operation_id = ?").bind(row.id).statement().await?;
         }
         return Ok(());
