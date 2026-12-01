@@ -1806,11 +1806,13 @@ It meets the [five conditions](#what-a-primitive-may-be): one network, no Orbit 
 
 #### incus.profile.ensure
 
-`incus.profile.ensure` takes `project`, `name`, `state`, `timeout_ms` (1000 to 600000) and optionally `socket`, checked as `incus.acl.ensure` checks them. Present also takes `description`, `config` and `devices`. Absent takes none of those. An unknown field fails `incus.input_invalid` before any request.
+`incus.profile.ensure` takes `project`, `name`, `state`, `timeout_ms` (1000 to 600000) and optionally `socket`, checked as `incus.acl.ensure` checks them. Present also takes `description`, `config`, `devices` and `host_sources`. Absent takes none of those. An unknown field fails `incus.input_invalid` before any request.
 
 `description` is empty or a plain string, and it replaces the profile's description. `config` keys are a closed list. `environment.PATH` is colon-separated parts, each an absolute path or `$PATH`. `environment.VP_HOME` is an absolute path with no `.` or `..` part. `environment.VP_NO_UPDATE_CHECK` and `environment.NODE_USE_ENV_PROXY` are only `1`. `environment.HTTP_PROXY`, `environment.HTTPS_PROXY`, `environment.http_proxy` and `environment.https_proxy` are `http://host:port`. `environment.NO_PROXY` and `environment.no_proxy` use the exclusion list `incus.instance.ensure` admits. Any other key fails `incus.input_invalid`. A key the input omits stays as Incus holds it.
 
-`devices` is a map of device name to a map of strings. A device name and each of its keys are one plain path part, as `incus.acl.ensure` checks a name. Each device has `type` of `disk`, `nic` or `proxy`. A `dependent` key, a `security.privileged` key, a `raw.*` key, an empty value or a padded value fails `incus.input_invalid`. The device names and paths come from the Gateway. A device the input omits stays, and so does a property of a named device that the input omits.
+`devices` names each device. A device name is one plain path part, as `incus.acl.ensure` checks a name. A pool disk has `type` `disk`, `path` `/` or an absolute path, and `pool` as one plain name, and no other key. A folder disk has `type` `disk`, `source` and `path` set to the same absolute path, `readonly` `true`, and `shift` `true` or `false`. `host_sources` lists those absolute paths, and a folder `source` must be one of them. A writable folder disk, a source outside that list, or any other device type fails `incus.input_invalid` before any request.
+
+A NIC has `type` `nic`, `name` equal to the device name, `network` as one plain name, and `security.acls` as one or more plain names separated by commas. It may also set `security.port_isolation` to `true`, and `security.acls.default.egress.action` and `security.acls.default.ingress.action` to `reject`. Any other key fails `incus.input_invalid`.
 
 Present reads `GET /1.0/projects/<project>`, then `GET /1.0/profiles/<name>?project=<project>`. A missing project fails `incus.project_missing`. Incus treats `features.profiles` as on only for `true`, `1`, `yes` or `on`. A project other than `default` whose flag is off fails `incus.project_profiles_not_owned` before it creates, updates or accepts the profile. The `default` project keeps its profiles, which is where that flag sends every other project.
 
@@ -1818,9 +1820,9 @@ A missing profile is created with `POST /1.0/profiles?project=<project>`. An exi
 
 Absent sends `DELETE` only when `used_by` is empty or null, and only after the same project and owner checks. A profile something uses fails `incus.profile_in_use` and stays. A missing profile answers 0.
 
-The container-host bootstrap edits the `default` profile of the instance project: its environment and its disk, nic and proxy devices. This action is that profile. The Gateway chooses the project, the name and every value it admits. Keys and device properties the order does not name stay on the profile.
+The container-host bootstrap edits the `default` profile of the instance project: its environment, its pool disk, its NIC and its read-only folder disks. This action is that profile. The Gateway chooses the project, the name, the admitted values and the host sources. Keys and device properties the order does not name stay on the profile.
 
-It meets the [five conditions](#what-a-primitive-may-be): one profile, no Orbit name, the project, name and admitted values from the Gateway, desired state with a read-back, and fixed requests.
+It meets the [five conditions](#what-a-primitive-may-be): one profile, no Orbit name, the project, name, admitted values and host sources from the Gateway, desired state with a read-back, and fixed requests.
 
 #### incus.profile.read
 

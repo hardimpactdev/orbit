@@ -45,6 +45,9 @@ struct EnsureInput {
     config: BTreeMap<String, String>,
     #[serde(default)]
     devices: BTreeMap<String, BTreeMap<String, String>>,
+    /// Absolute host paths a folder disk may mount. The Gateway sends them.
+    #[serde(default)]
+    host_sources: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -71,7 +74,7 @@ pub fn profile_ensure(raw: &Value) -> Result<u32, Failure> {
     if !wanted(&input) {
         return Err(Failure::new(
             "incus.input_invalid",
-            "present takes a closed configuration and devices; absent takes neither",
+            "present takes a closed configuration, devices and host sources; absent takes none",
         ));
     }
     let client = connect(
@@ -113,10 +116,14 @@ fn wanted(input: &EnsureInput) -> bool {
         State::Present => {
             (input.description.is_empty() || plain(&input.description))
                 && config_ok(&input.config)
-                && devices_ok(&input.devices)
+                && sources_ok(&input.host_sources)
+                && devices_ok(&input.devices, &input.host_sources)
         }
         State::Absent => {
-            input.description.is_empty() && input.config.is_empty() && input.devices.is_empty()
+            input.description.is_empty()
+                && input.config.is_empty()
+                && input.devices.is_empty()
+                && input.host_sources.is_empty()
         }
     }
 }
@@ -173,21 +180,78 @@ fn proxy(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b".:-[]".contains(&byte))
 }
 
-fn devices_ok(devices: &BTreeMap<String, BTreeMap<String, String>>) -> bool {
-    devices.iter().all(|(name, device)| {
-        NAME.is_match(name)
-            && matches!(
-                device.get("type").map(String::as_str),
-                Some("disk" | "nic" | "proxy")
-            )
-            && device
-                .iter()
-                .all(|(key, value)| NAME.is_match(key) && plain(value))
-            && device
-                .keys()
-                .all(|key| key != "security.privileged" && !key.starts_with("raw."))
-            && !device.contains_key("dependent")
-    })
+fn sources_ok(sources: &[String]) -> bool {
+    sources
+        .iter()
+        .enumerate()
+        .all(|(index, source)| absolute(source) && !sources[..index].contains(source))
+}
+
+/// A pool disk, a read-only folder disk whose source the order names, or the bootstrap NIC.
+fn devices_ok(devices: &BTreeMap<String, BTreeMap<String, String>>, sources: &[String]) -> bool {
+    devices
+        .iter()
+        .all(|(name, device)| NAME.is_match(name) && device_shape(name, device, sources))
+}
+
+fn device_shape(name: &str, device: &BTreeMap<String, String>, sources: &[String]) -> bool {
+    match device.get("type").map(String::as_str) {
+        Some("disk") if device.contains_key("source") => folder_disk(device, sources),
+        Some("disk") => pool_disk(device),
+        Some("nic") => nic(name, device),
+        _ => false,
+    }
+}
+
+fn pool_disk(device: &BTreeMap<String, String>) -> bool {
+    device.len() == 3
+        && device.get("type").map(String::as_str) == Some("disk")
+        && device.get("pool").is_some_and(|pool| NAME.is_match(pool))
+        && device
+            .get("path")
+            .is_some_and(|path| path == "/" || absolute(path))
+}
+
+fn folder_disk(device: &BTreeMap<String, String>, sources: &[String]) -> bool {
+    device.len() == 5
+        && device.get("readonly").map(String::as_str) == Some("true")
+        && matches!(
+            device.get("shift").map(String::as_str),
+            Some("true" | "false")
+        )
+        && device.get("source").is_some_and(|source| {
+            device.get("path").is_some_and(|path| path == source)
+                && sources.iter().any(|approved| approved == source)
+        })
+}
+
+fn nic(name: &str, device: &BTreeMap<String, String>) -> bool {
+    const ALLOWED: [&str; 7] = [
+        "type",
+        "name",
+        "network",
+        "security.acls",
+        "security.port_isolation",
+        "security.acls.default.egress.action",
+        "security.acls.default.ingress.action",
+    ];
+    device.keys().all(|key| ALLOWED.contains(&key.as_str()))
+        && device.get("name").map(String::as_str) == Some(name)
+        && device
+            .get("network")
+            .is_some_and(|network| NAME.is_match(network))
+        && device
+            .get("security.acls")
+            .is_some_and(|list| !list.is_empty() && list.split(',').all(|item| NAME.is_match(item)))
+        && device
+            .get("security.port_isolation")
+            .is_none_or(|value| value == "true")
+        && device
+            .get("security.acls.default.egress.action")
+            .is_none_or(|value| value == "reject")
+        && device
+            .get("security.acls.default.ingress.action")
+            .is_none_or(|value| value == "reject")
 }
 
 fn remove(
@@ -782,5 +846,111 @@ mod tests {
             .expect("stored");
         assert_eq!(doc["config"]["environment.PATH"], "/usr/bin:$PATH");
         assert_eq!(doc["config"]["limits.cpu"], "2");
+    }
+
+    fn folder(readonly: &str, source: &str, path: &str, shift: &str) -> Value {
+        json!({
+            "type": "disk",
+            "source": source,
+            "path": path,
+            "readonly": readonly,
+            "shift": shift
+        })
+    }
+
+    #[test]
+    fn a_read_only_folder_from_an_approved_source_is_created() {
+        let fake = Fake::new();
+        owns(&fake);
+        let body = ensure(
+            &fake.socket(),
+            "present",
+            &json!({
+                "host_sources": ["/srv/runtime", "/srv/agent"],
+                "devices": {
+                    "root": { "type": "disk", "path": "/", "pool": "default" },
+                    "runtime": folder("true", "/srv/runtime", "/srv/runtime", "true"),
+                    "agent": folder("true", "/srv/agent", "/srv/agent", "false")
+                }
+            }),
+        );
+        assert_eq!(profile_ensure(&body).expect("create"), 1);
+        let doc = fake
+            .doc("/1.0/profiles/default?project=proj")
+            .expect("stored");
+        assert_eq!(doc["devices"]["runtime"]["readonly"], "true");
+        assert_eq!(doc["devices"]["runtime"]["source"], "/srv/runtime");
+        assert_eq!(doc["devices"]["agent"]["shift"], "false");
+        assert_eq!(doc["devices"]["root"]["pool"], "default");
+        assert!(doc["devices"]["root"].get("source").is_none());
+        assert_eq!(profile_ensure(&body).expect("again"), 0);
+    }
+
+    #[test]
+    fn an_out_of_scope_device_is_refused_before_any_request() {
+        let fake = Fake::new();
+        let socket = fake.socket();
+        let sources = json!(["/srv/runtime", "/srv/agent"]);
+        let cases = [
+            (
+                "root",
+                json!({"type": "disk", "path": "/", "pool": "default", "size": "20GiB"}),
+            ),
+            (
+                "root",
+                json!({"type": "disk", "path": "/", "pool": "default", "source": "/srv/runtime", "readonly": "true", "shift": "true"}),
+            ),
+            (
+                "share",
+                folder("false", "/srv/runtime", "/srv/runtime", "true"),
+            ),
+            ("share", folder("true", "/tmp/other", "/tmp/other", "true")),
+            (
+                "share",
+                folder("true", "/srv/runtime", "/srv/elsewhere", "true"),
+            ),
+            (
+                "share",
+                folder("true", "/srv/runtime", "/srv/runtime", "yes"),
+            ),
+            (
+                "share",
+                json!({"type": "disk", "source": "/srv/runtime", "path": "/srv/runtime", "shift": "true"}),
+            ),
+            (
+                "eth0",
+                json!({"type": "nic", "name": "eth0", "network": "br0", "security.acls": "proxy", "hwaddr": "aa:bb"}),
+            ),
+            (
+                "eth0",
+                json!({"type": "proxy", "listen": "tcp:127.0.0.1:1", "connect": "tcp:127.0.0.1:2", "nat": "true"}),
+            ),
+            ("eth0", json!({"type": "usb"})),
+        ];
+        for (name, device) in cases {
+            let body = ensure(
+                &socket,
+                "present",
+                &json!({ "host_sources": sources, "devices": { name: device } }),
+            );
+            assert_eq!(
+                profile_ensure(&body).expect_err("device").code,
+                "incus.input_invalid",
+                "{name}"
+            );
+        }
+        let relative = ensure(
+            &socket,
+            "present",
+            &json!({
+                "host_sources": ["relative"],
+                "devices": { "root": { "type": "disk", "path": "/", "pool": "default" } }
+            }),
+        );
+        assert_eq!(
+            profile_ensure(&relative).expect_err("source").code,
+            "incus.input_invalid"
+        );
+        assert_eq!(fake.calls(), Vec::new());
     }
 }
