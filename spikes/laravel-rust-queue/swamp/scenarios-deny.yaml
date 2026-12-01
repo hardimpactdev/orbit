@@ -59,10 +59,12 @@ cases:
   - swamp/proof/firewall/allow.cases.yaml broad-allow-keeps-narrow-deny (the mirror case)
   expectation: >-
     Setup through the Gateway: allow 8443/tcp from 10.231.0.1 succeeds (8443 still blocked from 10.231.1.1 by the default
-    policy). Then an unrecorded `ufw allow 8443/tcp` so 10.231.1.1 connects (200:0). Act: deny 8443/tcp from any.
-    Terminal succeeded. ufw: `8443/tcp ALLOW IN 10.231.0.1` stays above `8443/tcp DENY IN Anywhere`, which sits above the
-    unrecorded broad allow. Traffic: 10.231.0.1 200:0, 10.231.1.1 000:28. Two active records (allow and deny, different
-    sources). Negative: delete the narrow allow row and 10.231.0.1 is blocked too.
+    policy). Then an unrecorded `ufw allow 8443/tcp` so both sources connect (200:0). Verify the two IPv4 rows for 8443
+    in order: `8443/tcp ALLOW IN 10.231.0.1 # orbit`, then `8443/tcp ALLOW IN Anywhere`. Act: deny 8443/tcp from any.
+    Terminal succeeded. The broad deny replaces the unrecorded broad allow. The exact ordered IPv4 rows for 8443 are
+    `8443/tcp ALLOW IN 10.231.0.1 # orbit` and `8443/tcp DENY IN Anywhere # orbit`. Traffic: 10.231.0.1 200:0,
+    10.231.1.1 000:28. Two active records (allow and deny, different sources). Negative: delete the narrow allow row and
+    10.231.0.1 is blocked too.
   fixture: uses the allow route as setup; no new fx command.
   fx_reuse: env-only
 

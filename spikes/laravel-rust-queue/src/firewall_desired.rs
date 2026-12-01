@@ -471,7 +471,6 @@ pub(crate) struct ProtectedEntry {
 
 /// The managed part of FirewallProtectedPorts::entries() for a Node by id. The caller adds the fixed entries: 22, the
 /// public SSH port and the VPN port, open to any source.
-#[allow(dead_code, reason = "for firewall.deny's protected-port guard, which its owner wires in")]
 pub(crate) async fn protected_entries(node_id: i64) -> Desired<Vec<ProtectedEntry>> {
     match load(node_id).await? {
         Some(input) => protected(&input),
