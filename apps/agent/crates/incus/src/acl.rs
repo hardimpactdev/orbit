@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value};
 use crate::{connect, input, not_converged, plain, Failure, State, NAME};
 
 /// The fields of one ACL rule, as Incus keeps them: each a string, empty when unset.
-const RULE_FIELDS: [&str; 10] = [
+pub(crate) const RULE_FIELDS: [&str; 10] = [
     "action",
     "state",
     "description",

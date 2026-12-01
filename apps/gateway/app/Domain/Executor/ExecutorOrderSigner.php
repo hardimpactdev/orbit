@@ -44,6 +44,7 @@ final readonly class ExecutorOrderSigner
         'hostname.ensure',
         'http.probe',
         'incus.acl.ensure',
+        'incus.acl.read',
         'incus.device.ensure',
         'incus.instance.ensure',
         'incus.instance.read',
