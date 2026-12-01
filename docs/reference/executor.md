@@ -2330,7 +2330,9 @@ It sends `GET /1.0/instances/<instance>/snapshots/<name>?project=<project>`. Inc
 
 An existing snapshot whose `stateful` flag already matches is not converged while a `Snapshotting instance` operation for that snapshot is still running. The action reads `GET /1.0/operations?project=<project>&recursion=1` and waits for each running operation whose `instances_snapshots` resource is this snapshot. It then reads the snapshot again and answers 0 only when that snapshot is still there with the same flag. Incus writes the snapshot record before the storage operation and removes the record if that operation fails, so a failure answers `incus.api_failed` and is not success.
 
-The GET `name` and each `instances_snapshots` URL may carry the snapshot name percent-encoded once. The action decodes that name before comparing it with the order, so `release%25candidate1` is `release%candidate1`. A name that is already decoded matches. A found snapshot whose decoded name is another snapshot fails `incus.api_failed`. The action waits only for an operation that names this snapshot after that decode.
+Each `instances_snapshots` URL names one snapshot. That name is the path segment after `/1.0/instances/<instance>/snapshots/`, percent-decoded once, and a literal `+` stays. It is the only name compared with the order. `a%2Bb` is `a+b`. `release%25candidate1` is `release%candidate1`. The segment `release%candidate1` decodes `%ca` into bytes, so it is a different snapshot from the literal name.
+
+A GET `name` is the decoded name Incus already returned, and the action compares that field with the order. A URL for another snapshot is left unsettled. A record whose name is another snapshot fails `incus.api_failed` and is not treated as present. The action waits only for an operation whose URL names this snapshot.
 
 One whose flag differs fails `incus.snapshot_conflict` before a write: the action does not delete it. A read-back whose name or flag differs fails `incus.not_converged`.
 
