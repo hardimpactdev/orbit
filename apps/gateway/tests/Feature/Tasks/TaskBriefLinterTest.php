@@ -1,0 +1,341 @@
+<?php
+
+declare(strict_types=1);
+
+use App\Domain\Nodes\RoleName;
+use App\Domain\Tasks\TaskBriefLinter;
+use App\Domain\Tasks\TaskExtensionState;
+use App\Models\Node;
+use App\Models\Project;
+use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
+
+uses(LazilyRefreshDatabase::class);
+
+beforeEach(function (): void {
+    $gateway = Node::withoutEvents(fn (): Node => Node::query()->create([
+        'name' => 'gateway',
+        'status' => 'active',
+        'platform' => 'linux',
+        'public_ssh_host' => '10.44.0.2',
+        'wireguard_ip' => '10.44.0.2',
+        'user' => 'orbit',
+    ]));
+    $gateway->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
+    $this->withServerVariables(['REMOTE_ADDR' => '10.44.0.2']);
+    app(TaskExtensionState::class)->enable();
+    $this->project = Project::query()->create([
+        'name' => 'app',
+        'slug' => 'app',
+        'repository_url' => 'https://github.com/example/app.git',
+        'default_branch' => 'main',
+        'root' => 'public',
+    ]);
+});
+
+function cleanBrief(): string
+{
+    return <<<'MARKDOWN'
+## Problem
+- Backlog tasks have no advisory quality hints before moving to todo.
+
+## Expected outcome
+- Authors see non-blocking warnings when a brief is overly technical or vague.
+
+## Guardrails
+- Decided: warnings never block backlog to todo.
+MARKDOWN;
+}
+
+/** @return list<array<string, string>> */
+function cleanCommandDeliverables(): array
+{
+    return [[
+        'id' => 'gateway-tests',
+        'type' => 'command',
+        'description' => 'Gateway feature tests pass.',
+        'command' => 'vendor/bin/pest tests/Feature/Tasks/TaskBriefLinterTest.php',
+        'directory' => 'apps/gateway',
+    ]];
+}
+
+describe('brief lint warnings in todo_readiness', function (): void {
+    it('returns empty warnings for a clean backlog task and null outside backlog', function (): void {
+        $created = $this->postJson('/api/v1/tasks', [
+            'project_id' => $this->project->id,
+            'title' => 'Clean backlog task',
+            'brief' => cleanBrief(),
+            'status' => 'backlog',
+            'deliverables' => cleanCommandDeliverables(),
+        ])->assertCreated();
+
+        $created->assertJsonPath('data.todo_readiness.ready', true)
+            ->assertJsonPath('data.todo_readiness.issues', [])
+            ->assertJsonPath('data.todo_readiness.warnings', []);
+
+        $id = $created->json('data.id');
+        $this->patchJson("/api/v1/tasks/{$id}", ['status' => 'todo'])
+            ->assertOk()
+            ->assertJsonPath('data.todo_readiness', null);
+    });
+
+    it('flags heavy code jargon in Problem or Expected outcome while ignoring Technical notes and fenced blocks', function (): void {
+        $jargonBrief = <<<'MARKDOWN'
+**Problem:**
+- `apps/gateway/app/Domain/Tasks/TaskBriefContract.php` calls `TaskBriefContract::fromRows()` on `$group->tasks` and `App\Data\Tasks\TaskTodoReadinessData` fails `->assertJsonPath()` in `apps/gateway/tests/Feature/Tasks/TaskBriefContractTest.php`.
+
+**Expected outcome:**
+- Plain English outcome.
+
+**Guardrails:**
+- Must hold: non-blocking.
+MARKDOWN;
+
+        $flagged = $this->postJson('/api/v1/tasks', [
+            'project_id' => $this->project->id,
+            'title' => 'Jargon heavy brief',
+            'brief' => $jargonBrief,
+            'status' => 'backlog',
+            'deliverables' => cleanCommandDeliverables(),
+        ])->assertCreated();
+
+        expect($flagged->json('data.todo_readiness.ready'))->toBeTrue()
+            ->and($flagged->json('data.todo_readiness.issues'))->toBe([])
+            ->and(array_column($flagged->json('data.todo_readiness.warnings'), 'code'))
+            ->toBe([TaskBriefLinter::CodeJargonHeavy]);
+
+        $cleanWithTechNotesAndFences = <<<'MARKDOWN'
+## Problem
+- Authors need advisory hints on brief quality.
+
+```php
+// apps/gateway/app/Domain/Tasks/TaskBriefContract.php
+$readiness = TaskBriefContract::fromRows($group->tasks);
+$response->assertJsonPath('data.todo_readiness.warnings', []);
+App\Data\Tasks\TaskTodoReadinessData::from($readiness);
+```
+
+## Expected outcome
+- Backlog responses return non-blocking warnings without blocking transitions.
+
+## Guardrails
+- Decided: keep warnings advisory.
+
+## Technical notes
+- Update `apps/gateway/app/Data/Tasks/TaskTodoReadinessData.php` and `App\Domain\Tasks\TaskBriefContract::readiness()` on `$group->tasks` with `->assertJsonPath()` checks in `apps/gateway/tests/Feature/Tasks/TaskBriefLinterTest.php`.
+MARKDOWN;
+
+        $clean = $this->postJson('/api/v1/tasks', [
+            'project_id' => $this->project->id,
+            'title' => 'Tech notes and fenced code ignored',
+            'brief' => $cleanWithTechNotesAndFences,
+            'status' => 'backlog',
+            'deliverables' => cleanCommandDeliverables(),
+        ])->assertCreated();
+
+        $clean->assertJsonPath('data.todo_readiness.warnings', []);
+    });
+
+    it('flags oversized standalone tasks without false positives on Gateway+SDK+CLI or multi-subtask groups', function (): void {
+        $longBrief = cleanBrief()."\n\n## Details\n".str_repeat("- Additional standalone scope item with extra requirements to carry.\n", 45);
+        $long = $this->postJson('/api/v1/tasks', [
+            'project_id' => $this->project->id,
+            'title' => 'Very long standalone task',
+            'brief' => $longBrief,
+            'status' => 'backlog',
+            'deliverables' => cleanCommandDeliverables(),
+        ])->assertCreated();
+
+        expect(array_column($long->json('data.todo_readiness.warnings'), 'code'))
+            ->toContain(TaskBriefLinter::CodeStandaloneOversized);
+
+        $mixedAreas = $this->postJson('/api/v1/tasks', [
+            'project_id' => $this->project->id,
+            'title' => 'Mixed unrelated areas standalone',
+            'brief' => cleanBrief()."\n\n## Technical notes\n- Touch apps/gateway, apps/agent, and apps/desktop in one standalone task.",
+            'status' => 'backlog',
+            'deliverables' => cleanCommandDeliverables(),
+        ])->assertCreated();
+
+        expect(array_column($mixedAreas->json('data.todo_readiness.warnings'), 'code'))
+            ->toBe([TaskBriefLinter::CodeStandaloneOversized]);
+
+        $apiStack = $this->postJson('/api/v1/tasks', [
+            'project_id' => $this->project->id,
+            'title' => 'Normal Gateway + SDK + CLI feature',
+            'brief' => cleanBrief()."\n\n## Technical notes\n- Update apps/gateway, packages/php-sdk, and apps/cli together.",
+            'status' => 'backlog',
+            'deliverables' => cleanCommandDeliverables(),
+        ])->assertCreated();
+
+        $apiStack->assertJsonPath('data.todo_readiness.warnings', []);
+
+        $multiSubtask = $this->postJson('/api/v1/tasks', [
+            'project_id' => $this->project->id,
+            'title' => 'Multi-subtask group with long brief',
+            'brief' => $longBrief,
+            'status' => 'backlog',
+            'subtasks' => [
+                ['title' => 'First slice', 'brief' => '**Slice:** First part.', 'deliverables' => cleanCommandDeliverables()],
+                ['title' => 'Second slice', 'brief' => '**Slice:** Second part.', 'deliverables' => cleanCommandDeliverables()],
+            ],
+        ])->assertCreated();
+
+        expect(array_column($multiSubtask->json('data.todo_readiness.warnings'), 'code'))
+            ->not->toContain(TaskBriefLinter::CodeStandaloneOversized);
+    });
+
+    it('flags weak grep/test-only commands and multi-path pest --parallel with labels, while allowing paired runners', function (): void {
+        $weak = $this->postJson('/api/v1/tasks', [
+            'project_id' => $this->project->id,
+            'title' => 'Weak standalone commands',
+            'brief' => cleanBrief(),
+            'status' => 'backlog',
+            'deliverables' => [
+                [
+                    'id' => 'grep-only',
+                    'type' => 'command',
+                    'description' => 'Check string exists.',
+                    'command' => 'grep -q warnings docs/reference/tasks.md',
+                    'directory' => '.',
+                ],
+                [
+                    'id' => 'multi-parallel',
+                    'type' => 'command',
+                    'description' => 'Run two test files in parallel.',
+                    'command' => 'vendor/bin/pest --parallel tests/Feature/Tasks/A.php tests/Feature/Tasks/B.php',
+                    'directory' => 'apps/gateway',
+                ],
+                [
+                    'id' => 'paired-grep',
+                    'type' => 'command',
+                    'description' => 'Grep paired with pest.',
+                    'command' => 'grep -q warnings docs/reference/tasks.md && cd apps/gateway && vendor/bin/pest tests/Feature/Tasks/TaskBriefLinterTest.php',
+                    'directory' => '.',
+                ],
+                [
+                    'id' => 'single-parallel',
+                    'type' => 'command',
+                    'description' => 'Single path with pest --parallel.',
+                    'command' => 'vendor/bin/pest --parallel tests/Feature/Tasks',
+                    'directory' => 'apps/gateway',
+                ],
+            ],
+        ])->assertCreated();
+
+        $warnings = $weak->json('data.todo_readiness.warnings');
+        expect($warnings)->toHaveCount(2)
+            ->and(array_column($warnings, 'code'))->toBe([
+                TaskBriefLinter::CodeWeakCommandDeliverable,
+                TaskBriefLinter::CodeWeakCommandDeliverable,
+            ])
+            ->and($warnings[0]['message'])->toContain('grep-only')
+            ->and($warnings[1]['message'])->toContain('multi-parallel');
+
+        $subtaskWeak = $this->postJson('/api/v1/tasks', [
+            'project_id' => $this->project->id,
+            'title' => 'Subtask weak command',
+            'brief' => cleanBrief(),
+            'status' => 'backlog',
+            'subtasks' => [
+                [
+                    'title' => 'Doc check',
+                    'brief' => '**Slice:** Verify doc file exists.',
+                    'deliverables' => [[
+                        'id' => 'file-exists',
+                        'type' => 'command',
+                        'description' => 'Check file exists.',
+                        'command' => 'test -f docs/reference/tasks.md',
+                        'directory' => '.',
+                    ]],
+                ],
+                [
+                    'title' => 'Unit tests',
+                    'brief' => '**Slice:** Run tests.',
+                    'deliverables' => cleanCommandDeliverables(),
+                ],
+            ],
+        ])->assertCreated();
+
+        $subtaskWarnings = $subtaskWeak->json('data.todo_readiness.warnings');
+        expect($subtaskWarnings)->toHaveCount(1)
+            ->and($subtaskWarnings[0]['code'])->toBe(TaskBriefLinter::CodeWeakCommandDeliverable)
+            ->and($subtaskWarnings[0]['message'])->toContain('Doc check')->toContain('file-exists');
+    });
+
+    it('flags open-ended outcome hedges in Expected outcome only', function (): void {
+        $hedgedBrief = <<<'MARKDOWN'
+**Problem:**
+- Users cannot preview lint warnings.
+
+**Expected outcome:**
+- Show warnings in CLI, SDK, etc. and figure out the rest later.
+
+**Guardrails:**
+- Decided: keep warnings advisory.
+MARKDOWN;
+
+        $flagged = $this->postJson('/api/v1/tasks', [
+            'project_id' => $this->project->id,
+            'title' => 'Vague outcome brief',
+            'brief' => $hedgedBrief,
+            'status' => 'backlog',
+            'deliverables' => cleanCommandDeliverables(),
+        ])->assertCreated();
+
+        expect($flagged->json('data.todo_readiness.ready'))->toBeTrue()
+            ->and(array_column($flagged->json('data.todo_readiness.warnings'), 'code'))
+            ->toBe([TaskBriefLinter::CodeVagueOutcome]);
+
+        // Moving a warning-bearing task to todo still succeeds.
+        $id = $flagged->json('data.id');
+        $this->patchJson("/api/v1/tasks/{$id}", ['status' => 'todo'])
+            ->assertOk()
+            ->assertJsonPath('data.status', 'todo')
+            ->assertJsonPath('data.todo_readiness', null);
+
+        // Hedges inside Technical notes are ignored.
+        $clean = $this->postJson('/api/v1/tasks', [
+            'project_id' => $this->project->id,
+            'title' => 'Hedge in tech notes only',
+            'brief' => cleanBrief()."\n\n## Technical notes\n- Exact threshold is TBD; tune etc. later.",
+            'status' => 'backlog',
+            'deliverables' => cleanCommandDeliverables(),
+        ])->assertCreated();
+
+        $clean->assertJsonPath('data.todo_readiness.warnings', []);
+    });
+
+    it('reports coexisting hard issues and advisory warnings, including in compact backlog list responses', function (): void {
+        $created = $this->postJson('/api/v1/tasks', [
+            'project_id' => $this->project->id,
+            'title' => 'Issues and warnings together',
+            'brief' => "## Expected outcome\n- Handle notifications, badges, and so on.\n",
+            'status' => 'backlog',
+            'deliverables' => [[
+                'id' => 'grep-check',
+                'type' => 'command',
+                'description' => 'Grep only.',
+                'command' => 'grep -q foo README.md',
+                'directory' => '.',
+            ]],
+        ])->assertCreated();
+
+        expect($created->json('data.todo_readiness.ready'))->toBeFalse()
+            ->and(array_column($created->json('data.todo_readiness.issues'), 'code'))->toContain('tasks.brief_invalid')
+            ->and(array_column($created->json('data.todo_readiness.warnings'), 'code'))->toBe([
+                TaskBriefLinter::CodeWeakCommandDeliverable,
+                TaskBriefLinter::CodeVagueOutcome,
+            ]);
+
+        $list = $this->getJson('/api/v1/tasks?status=backlog&compact=true')
+            ->assertOk();
+
+        $row = collect($list->json('data'))->firstWhere('id', $created->json('data.id'));
+        expect($row)->not->toBeNull()
+            ->and($row['todo_readiness']['ready'])->toBeFalse()
+            ->and(array_column($row['todo_readiness']['warnings'], 'code'))->toBe([
+                TaskBriefLinter::CodeWeakCommandDeliverable,
+                TaskBriefLinter::CodeVagueOutcome,
+            ]);
+    });
+});

@@ -25,7 +25,19 @@ function group(id: number, status: TaskGroup["status"]): TaskGroup {
         last_activity_at: null,
         deployed_at: null,
         pr_opened_at: null,
-        todo_readiness: null,
+        todo_readiness:
+            status === "backlog"
+                ? {
+                      ready: true,
+                      issues: [],
+                      warnings: [
+                          {
+                              code: "brief.vague_outcome",
+                              message: "Expected outcome contains open-ended hedging.",
+                          },
+                      ],
+                  }
+                : null,
         preview_url: null,
         project: "example-project",
         project_code: "EXA",

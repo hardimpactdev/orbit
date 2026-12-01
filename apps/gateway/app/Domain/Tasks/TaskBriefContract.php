@@ -136,6 +136,7 @@ final class TaskBriefContract
         return new TaskTodoReadinessData(
             ready: $issues === [],
             issues: $issues,
+            warnings: TaskBriefLinter::lint($groupBrief, $ownDeliverables, $subtasks),
         );
     }
 

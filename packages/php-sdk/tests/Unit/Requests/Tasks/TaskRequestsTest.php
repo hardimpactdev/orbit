@@ -928,13 +928,25 @@ it('maps inline todo_readiness on backlog task groups and omits it when null', f
         'issues' => [
             ['code' => 'tasks.brief_invalid', 'message' => 'Group brief is missing required section: Problem.'],
         ],
+        'warnings' => [
+            ['code' => 'brief.vague_outcome', 'message' => 'Expected outcome contains open-ended hedging.'],
+        ],
+    ];
+    $olderGatewayReadiness = [
+        'ready' => true,
+        'issues' => [],
     ];
     $backlog = TaskGroupResponse::fromGatewayData([...task_mode_fixture_data('task-show/default'), 'todo_readiness' => $readiness], 'request-id');
+    $olderBacklog = TaskGroupResponse::fromGatewayData([...task_mode_fixture_data('task-show/default'), 'todo_readiness' => $olderGatewayReadiness], 'request-id');
     $todo = TaskGroupResponse::fromGatewayData([...task_mode_fixture_data('task-show/default'), 'todo_readiness' => null], 'request-id');
 
     expect($backlog->todoReadiness?->ready)->toBeFalse()
         ->and($backlog->todoReadiness?->issues)->toBe($readiness['issues'])
+        ->and($backlog->todoReadiness?->warnings)->toBe($readiness['warnings'])
         ->and($backlog->toArray()['todo_readiness'])->toBe($readiness)
+        ->and($olderBacklog->todoReadiness?->ready)->toBeTrue()
+        ->and($olderBacklog->todoReadiness?->warnings)->toBe([])
+        ->and($olderBacklog->toArray()['todo_readiness'])->toBe(['ready' => true, 'issues' => [], 'warnings' => []])
         ->and($todo->todoReadiness)->toBeNull()
         ->and($todo->toArray())->not->toHaveKey('todo_readiness');
 });

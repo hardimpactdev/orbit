@@ -54,7 +54,14 @@ Each subtask (or single-work task) declares typed deliverables: `file`, `command
 
 ### Todo brief contract
 
-Creating and updating tasks in `backlog` stays unrestricted so quick captures, problem filing, and cleanup tasks never fail at capture time. Every `backlog` task group response includes an inline `todo_readiness` object (`ready: bool`, `issues: [{code, message}]`) computed without extra queries; once the group leaves `backlog`, `todo_readiness` is `null`.
+Creating and updating tasks in `backlog` stays unrestricted so quick captures, problem filing, and cleanup tasks never fail at capture time. Every `backlog` task group response includes an inline `todo_readiness` object (`ready: bool`, `issues: [{code, message}]`, `warnings: [{code, message}]`) computed without extra queries; once the group leaves `backlog`, `todo_readiness` is `null`.
+
+Blocking `issues` govern `ready` and stop `backlog -> todo` when non-empty. Advisory `warnings` (`TaskBriefLinter`) never block `backlog -> todo` and never flip `ready` to `false`. They return `[]` when clean and surface four non-blocking quality hints:
+
+- `brief.jargon_heavy`: heavy code jargon in `Problem` or `Expected outcome` (ignoring `Technical notes` and fenced code blocks).
+- `brief.standalone_oversized`: a very long standalone brief or a standalone task mixing unrelated areas.
+- `brief.weak_command_deliverable`: a `grep`/`test`-only command without a test runner, or multiple paths passed to `pest --parallel`.
+- `brief.vague_outcome`: open-ended hedges or unresolved placeholders in `Expected outcome`.
 
 Leaving `backlog` (creating in `todo`, updating `backlog` to `todo`, or maintenance admission) enforces one canonical contract (`TaskBriefContract`).
 
