@@ -798,11 +798,16 @@ fn a_request_accepts_a_head_and_an_expected_status_with_a_trusted_ca_and_a_resol
     assert!(holds("--cacert", "/etc/ssl/certs/ca.pem"));
     assert!(holds("--resolve", "example.test:443:192.0.2.10"));
     assert!(argv.iter().any(|part| part == "--head"));
-    assert!(!argv.iter().any(|part| part == "--fail" || part == "--insecure"));
+    assert!(!argv
+        .iter()
+        .any(|part| part == "--fail" || part == "--insecure"));
     // The same order keeps today's 2xx check when it names none of the new fields.
     let script = Script::new(vec![answered(b"ok", "200")]);
     assert_eq!(
-        probe(&script, &json!({"url": URL, "budget_ms": 600, "prefix": "ok"})),
+        probe(
+            &script,
+            &json!({"url": URL, "budget_ms": 600, "prefix": "ok"})
+        ),
         Ok(Probed { output: None })
     );
     assert!(script.curls()[0].iter().any(|part| part == "--fail"));
@@ -814,7 +819,12 @@ fn a_request_accepts_a_head_and_an_expected_status_with_a_trusted_ca_and_a_resol
     );
     let script = Script::new(vec![failed()]);
     assert_eq!(
-        probe(&script, &json!({"url": URL, "budget_ms": 600, "prefix": "ok"})).expect_err("2xx").code,
+        probe(
+            &script,
+            &json!({"url": URL, "budget_ms": 600, "prefix": "ok"})
+        )
+        .expect_err("2xx")
+        .code,
         "http.probe_unmet"
     );
     // A bad address, a relative CA and an explicit null refuse before curl runs.

@@ -246,7 +246,9 @@ impl Request {
                 .is_none_or(|body| self.method == Some(Method::Post) && body.len() <= MAX_BODY)
             && self.headers.len() <= MAX_HEADERS
             && self.headers.iter().all(header)
-            && self.status.is_none_or(|status| (100..=599).contains(&status))
+            && self
+                .status
+                .is_none_or(|status| (100..=599).contains(&status))
             && self
                 .ca
                 .as_ref()
@@ -275,11 +277,7 @@ impl Request {
         }
         argv.push(CURL.to_owned());
         argv.extend(strings(&CURL_FIRST));
-        argv.extend(strings(&[
-            "--globoff",
-            "--silent",
-            "--show-error",
-        ]));
+        argv.extend(strings(&["--globoff", "--silent", "--show-error"]));
         if self.status.is_none() {
             argv.push("--fail".to_owned());
         }
@@ -563,9 +561,9 @@ fn host_name(name: &str) -> bool {
 fn ipv4(text: &str) -> bool {
     let parts: Vec<&str> = text.split('.').collect();
     parts.len() == 4
-        && parts.iter().all(|part| {
-            (part.len() == 1 || !part.starts_with('0')) && part.parse::<u8>().is_ok()
-        })
+        && parts
+            .iter()
+            .all(|part| (part.len() == 1 || !part.starts_with('0')) && part.parse::<u8>().is_ok())
 }
 
 /// `[ipv6]`: hex digits and colons inside one pair of brackets.
