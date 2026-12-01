@@ -62,6 +62,8 @@ if [[ $leg == rust ]]; then
     launch worker "$B/rust-gateway" engine:worker
     launch tap "$B/rust-gateway" bus:tap
 else
+    mkdir -m 1777 "$D/swamp-tmp"
+    sudo -n mount --bind "$D/swamp-tmp" /tmp
     sudo -n mount --bind "$D/keys/fixture-ssh" /etc/orbit/swamp-role-worker/ssh-identity
     sudo -n mount --bind "$D/ca/root.pem" /usr/local/share/ca-certificates/orbit-managed-root-ca.crt
     export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
