@@ -21,6 +21,7 @@ final readonly class ExecutorOrderSigner
     public const array Actions = [
         'account.ensure',
         'account.read',
+        'archive.unpack',
         'ca.trust.ensure',
         'cgroup.busy.read',
         'config.apply',
