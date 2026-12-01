@@ -126,7 +126,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 
 | Primitive | Resource | State | Replaces |
 | --- | --- | --- | --- |
-| `account.ensure` | One local user account and its primary group: present with a uid, gid, home and shell, or absent | Built; [its contract](#the-host-family) | The app-account step of `instance.start` |
+| `account.ensure` | One local user account and its primary group, or one standalone group: present with a home and shell, a uid and gid or a system-assigned id, or absent | Built; [its contract](#the-host-family) | The app-account step of `instance.start` |
 | `account.read` | The uid, primary group and home of one account on the Node or in one Incus instance (`at`), read only; never a password or shadow data | Built | The account home and group that `route.publish_site` resolves on the Node (`NodeConvergeInput::GroupToken`, `HomeToken`); a Route flow records them and renders from them; the copy's agent gid in `instance.sync_base` |
 | `ca.trust.ensure` | One certificate in a trust store | Built | The trust steps of `route.publish_site` and `instance.prepare` |
 | `config.apply` | One set of configuration files that share a lock | Built | `dns.publish_records`; the Caddy and PHP-FPM parts of `route.publish_site` and `route.withdraw_site` |
@@ -403,7 +403,7 @@ Each targets the Node; `file.ensure`, `file.read` and `account.read` may instead
 | `account.read` | `{"user": name}`, a user name, and optional `at` | Resolves the user through the host's NSS via `getent` (fixed argv), or with `at` from the instance's files, and answers it as JSON (`output`). Reads only, outside the journal. |
 | `hostname.ensure` | `{"hostname": name}`, an RFC 1123 host name, and optionally `at` (feature `hostname.ensure_at`, [Row 2 options](#row-2-options)) | Sets the kernel's host name and `/etc/hostname` where each differs, reads both back, and answers its changes. Runs no command on the Node's own name. |
 | `resolved.link.ensure` | `link`, `servers`, `domains` and `default_route` | Reads one link with `resolvectl`, changes only the servers, routing domains or default-route flag that differ, reads them back, and answers the number of changes. See [One resolved link](#one-resolved-link). |
-| `account.ensure` | `present`: user, uid, group, gid, home, shell and `allow_id_change`. `absent`: user and group | Changes only what differs with fixed shadow tools and reads it back through `account.read`'s lookup. See below. |
+| `account.ensure` | `present`: user, uid, group, gid, home, shell and `allow_id_change`, or with `assign` a uid or gid omitted. `group`: one standalone group, present or absent. `absent`: user and group | Changes only what differs with fixed shadow tools and reads it back through `account.read`'s lookup. See below. |
 | `conn.session.issue`, `conn.project.ensure`, `conn.pairing.issue` | A Conn Server's binary, home and account, and the session, project or link | See [The Conn Server primitives](#the-conn-server-primitives). |
 
 On the Node, `file.read` runs no command. With `at`, the Node runs `incus file pull` ([file.read inside an instance](#fileread-inside-an-instance)).
@@ -507,13 +507,13 @@ The input is exactly `{"user": "<name>"}`, and the name must be a plain user nam
 
 An executor reports `account.read` in its actions from agent 0.37.0, so the Gateway admits a flow that reads an account only on Nodes that report it.
 
-`account.ensure` converges one account and its primary group, and answers the number of changes. The input is typed and refuses unknown fields. `user` and `group` match the same name pattern as `account.read`, so a leading `-` is refused. `uid` and `gid` are below 4294967295. A refused input runs nothing.
+`account.ensure` converges one account and its primary group, or one standalone group, and answers the number of changes. The input is typed and refuses unknown fields. `user` and `group` match the same name pattern as `account.read`, so a leading `-` is refused. A numbered `uid` or `gid` is below 4294967295. A refused input runs nothing.
 
 `home` and `shell` are passwd fields, not folders. Each starts with `/` and holds no `:`, line break or NUL; `/` and a trailing `/` are accepted and kept byte for byte.
 
 | Answer | When |
 | --- | --- |
-| `0` | The account and the group already hold the input, including an account another NSS source holds |
+| `0` | The account and the group already hold the input, including an account another NSS source holds, or a standalone group that is already present or already absent |
 | A count | One per group added or renumbered, account added, field `usermod` changed, and account or group removed |
 | `account.unresolved` | NSS answers no entry for an account, group, uid or gid that `/etc/passwd` or `/etc/group` holds, at any lookup up to the read-back |
 | `account.not_local` | An account or group to change whose `/etc/passwd` or `/etc/group` record lacks the name, uid and gid NSS resolves, or an alias of another name |
@@ -527,16 +527,20 @@ An executor reports `account.read` in its actions from agent 0.37.0, so the Gate
 
 It runs only these fixed commands, built in Rust:
 
-- `groupadd --gid <gid> -- <group>` for a missing group, also when the account already holds that gid.
+- `groupadd --gid <gid> -- <group>` for a missing group, also when the account already holds that gid. With a system-assigned gid the command is `groupadd --system -- <group>` and the tool chooses the gid.
 - `groupmod --gid <gid> -- <group>` to renumber it.
-- `useradd --uid --gid --no-user-group --home-dir --shell --no-create-home --key SUB_UID_COUNT=0 --key SUB_GID_COUNT=0 -- <user>`. It grants no subordinate ids, and both files are compared before and after.
+- `useradd --uid --gid --no-user-group --home-dir --shell --no-create-home --key SUB_UID_COUNT=0 --key SUB_GID_COUNT=0 -- <user>`. It grants no subordinate ids, and both files are compared before and after. With a system-assigned uid the command is `useradd --system` and carries no `--uid`.
 - `usermod` with the fields that differ, `--uid`, `--gid`, `--home` and `--shell`, never `--move-home`.
 - `userdel -- <user>`, never `--remove`.
 - `groupdel -- <group>` when the group is still there, because `userdel` removes it only by its `USERGROUPS_ENAB` setting.
 
 Only an account or group that neither NSS nor its local file holds is absent and may be created. It manages the home field only. It never makes, fills, re-owns or removes a home folder. Each command is under `/usr/sbin`, runs within 30 s, and gets `--` before the name. It runs in a clean environment that holds only `PATH=/usr/sbin:/usr/bin:/sbin:/bin`. Every refusal comes before the first change. The read-back reads the account and the group again through `getent`, so a repeat answers `0`.
 
-So `account.ensure` meets the [five conditions](#what-a-primitive-may-be): one account and its primary group, no Orbit name or path, every name, id and path from the Gateway, desired state with a read-back, and typed input with no command or argument from the order.
+`assign` (feature `account.ensure_assigned`) is `true` exactly when `uid` or `gid` is omitted. The omitted id is not chosen in Rust: `groupadd --system` or `useradd --system` assigns it, and the read-back records the id the tool wrote. An order that names both ids and also sets `assign`, or that omits an id without `assign`, fails `host.input_invalid` before a change. An existing group whose gid the order omits keeps that gid. An existing account whose uid the order omits keeps that uid. A repeat of either answers `0`. An older executor refuses `assign`, and it refuses an order that omits `uid` or `gid`, so the Gateway sends `assign` only to a Node that reports the feature.
+
+`state: group` (the same feature) converges one group that is not a user's primary group in this order. `presence` is `present` or `absent`. `present` with a `gid` uses `groupadd --gid` or, when the group already holds that gid, changes nothing. `present` with no `gid` uses `groupadd --system` when the group is missing, and when the group exists answers `0` and leaves its gid. `absent` uses `groupdel` when the group is there and unused, and answers `0` when it is already gone. A group that is another account's primary group, or that lists another member, stays (`account.group_in_use`). A gid another group holds stays (`account.id_taken`). A gid that differs stays unless `allow_id_change` is `true` (`account.id_change_refused`). An `absent` order that also names a `gid` fails `host.input_invalid`. An older executor refuses `state: group`. Accounts the order does not name, such as `root` and `www-data`, stay on every outcome: existing, absent and conflict.
+
+So `account.ensure` meets the [five conditions](#what-a-primitive-may-be): one account and its primary group, or one standalone group, no Orbit name or path, every name and path from the Gateway and every numbered id from the Gateway, desired state with a read-back, and typed input with no command from the order. When the order omits a number, the shadow tool assigns it and the read-back records that id.
 
 #### The machine boot id
 
@@ -1092,6 +1096,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 
 | Feature | Action | Input it admits |
 | --- | --- | --- |
+| `account.ensure_assigned` | `account.ensure` | `assign` when a uid or gid is omitted, and `state: group` for one standalone group |
 | `posix.acl.tree` | `posix.acl.ensure` | `scope: tree`, one entry over one folder tree |
 | `posix.acl.tree_options` | `posix.acl.ensure` | The tree options `mask`, `owner` and `walk` |
 | `posix.acl.tree_hard_links` | `posix.acl.ensure` | `hard_links: change` |

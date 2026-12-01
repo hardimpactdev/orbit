@@ -1,6 +1,7 @@
-//! `account.ensure`: one user account and its primary group, present with the uid, gid, home and shell the Gateway sends,
-//! or absent. It reads through `account.read`'s NSS lookup, changes only what differs with a fixed `groupadd`, `groupmod`,
-//! `useradd`, `usermod`, `userdel` or `groupdel` argv in a clean environment, and reads the account back the same way.
+//! `account.ensure`: one user account and its primary group, present with the home and shell the Gateway sends and a uid
+//! and gid it sends or the system assigns, or absent. It also converges one standalone group. It reads through
+//! `account.read`'s NSS lookup, changes only what differs with a fixed `groupadd`, `groupmod`, `useradd`, `usermod`,
+//! `userdel` or `groupdel` argv in a clean environment, and reads the account back the same way.
 //!
 //! It changes only plain local accounts whose `/etc/passwd` and `/etc/group` records match what NSS resolves: any other
 //! account refuses. It manages the passwd home field only and never makes, fills, re-owns or removes a home folder, so a
@@ -22,20 +23,51 @@ const SUBORDINATE: [&str; 2] = ["/etc/subuid", "/etc/subgid"];
 enum Input {
     Present(Present),
     Absent(Absent),
+    /// A group that is not a user's primary group.
+    Group(Group),
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Present {
     user: String,
-    uid: u32,
+    /// Omitted only with `assign`: the system chooses the uid.
+    #[serde(default)]
+    uid: Option<u32>,
     group: String,
-    gid: u32,
+    /// Omitted only with `assign`: the system chooses the gid.
+    #[serde(default)]
+    gid: Option<u32>,
     home: String,
     shell: String,
     /// Whether an existing account's uid or gid, or its group's gid, may change.
     #[serde(default)]
     allow_id_change: bool,
+    /// The order omits `uid` or `gid` and the system assigns that id.
+    #[serde(default)]
+    assign: bool,
+}
+
+/// One group, present or absent, that no account in this order owns.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Group {
+    #[serde(rename = "group")]
+    name: String,
+    presence: Presence,
+    /// Omitted on `present`: `groupadd --system` assigns the gid. Refused on `absent`.
+    #[serde(default)]
+    gid: Option<u32>,
+    /// Whether an existing group's gid may change.
+    #[serde(default)]
+    allow_id_change: bool,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Presence {
+    Present,
+    Absent,
 }
 
 #[derive(Debug, Deserialize)]
@@ -70,10 +102,11 @@ pub fn account_ensure(system: &impl System, input: &serde_json::Value) -> Result
     }
     match parse(input)? {
         Input::Present(input) => {
-            if !NAME.is_match(&input.user) || !NAME.is_match(&input.group) || !field(&input.home) || !field(&input.shell) || input.uid == u32::MAX || input.gid == u32::MAX {
+            let omitted = input.uid.is_none() || input.gid.is_none();
+            if !NAME.is_match(&input.user) || !NAME.is_match(&input.group) || !field(&input.home) || !field(&input.shell) || input.assign != omitted || input.uid == Some(u32::MAX) || input.gid == Some(u32::MAX) {
                 return Err(invalid("account"));
             }
-            present(system, &input)
+            if input.assign { present_assigned(system, &input) } else { present(system, &input) }
         }
         Input::Absent(input) => {
             if !NAME.is_match(&input.user) || !NAME.is_match(&input.group) {
@@ -81,13 +114,21 @@ pub fn account_ensure(system: &impl System, input: &serde_json::Value) -> Result
             }
             absent(system, &input)
         }
+        Input::Group(input) => {
+            if !NAME.is_match(&input.name) || input.gid == Some(u32::MAX) || (input.presence == Presence::Absent && input.gid.is_some()) {
+                return Err(invalid("account"));
+            }
+            group_ensure(system, &input)
+        }
     }
 }
 
 fn present(system: &impl System, input: &Present) -> Result<u32, Failure> {
-    let want = Entry { user: input.user.clone(), uid: input.uid, gid: input.gid, group: input.group.clone(), home: input.home.clone(), shell: input.shell.clone() };
+    let uid = input.uid.expect("a numbered account names its uid");
+    let gid = input.gid.expect("a numbered account names its gid");
+    let want = Entry { user: input.user.clone(), uid, gid, group: input.group.clone(), home: input.home.clone(), shell: input.shell.clone() };
     let failed = |detail: String| Failure::new("account.ensure_failed", format!("{}: {detail}", want.user));
-    let group = plan(system, input)?;
+    let group = plan(system, input, uid, gid)?;
     let mut changes = 0;
     let gid = want.gid.to_string();
     match group {
@@ -140,14 +181,14 @@ fn present(system: &impl System, input: &Present) -> Result<u32, Failure> {
 }
 
 /// Reads the group and the account and refuses before any change: what the group needs.
-fn plan(system: &impl System, input: &Present) -> Result<GroupChange, Failure> {
+fn plan(system: &impl System, input: &Present, uid: u32, gid: u32) -> Result<GroupChange, Failure> {
     let refuse = |code: &'static str, detail: &str| Failure::new(code, format!("{}: {detail}", input.user));
     let failed = |detail: String| Failure::new("account.ensure_failed", format!("{}: {detail}", input.user));
     let held = resolved_group(system, &input.group).map_err(|failure| named(&failure, &input.user))?;
     let had = resolved_user(system, &input.user).map_err(|failure| named(&failure, &input.user))?;
     let group = match held {
         None => GroupChange::Add,
-        Some(gid) if gid != input.gid => GroupChange::Gid,
+        Some(held_gid) if held_gid != gid => GroupChange::Gid,
         Some(_) => GroupChange::None,
     };
     if group == GroupChange::Gid {
@@ -162,10 +203,10 @@ fn plan(system: &impl System, input: &Present) -> Result<GroupChange, Failure> {
             return Err(refuse("account.group_in_use", "another account's primary group is the group"));
         }
     }
-    if group != GroupChange::None && gid_holder(system, input.gid).map_err(|failure| named(&failure, &input.user))?.is_some() {
+    if group != GroupChange::None && gid_holder(system, gid).map_err(|failure| named(&failure, &input.user))?.is_some() {
         return Err(refuse("account.id_taken", "another group holds the gid"));
     }
-    let uid_free = || match uid_holder(system, input.uid).map_err(|failure| named(&failure, &input.user))? {
+    let uid_free = || match uid_holder(system, uid).map_err(|failure| named(&failure, &input.user))? {
         Some(owner) if owner != input.user => Err(refuse("account.id_taken", "another account holds the uid")),
         _ => Ok(()),
     };
@@ -174,16 +215,16 @@ fn plan(system: &impl System, input: &Present) -> Result<GroupChange, Failure> {
         return Ok(group);
     };
     // A primary gid that follows its group's renumbering is allowed with that change; either way the account's gid changes.
-    let regid = entry.gid != input.gid && held != Some(entry.gid);
-    let renumbered = entry.uid != input.uid || entry.gid != input.gid;
-    if (entry.uid != input.uid || regid) && !input.allow_id_change {
+    let regid = entry.gid != gid && held != Some(entry.gid);
+    let renumbered = entry.uid != uid || entry.gid != gid;
+    if (entry.uid != uid || regid) && !input.allow_id_change {
         return Err(refuse("account.id_change_refused", "the account's uid or gid differs"));
     }
     // `usermod --uid` and `--gid` re-own the files in the home folder, and a `groupmod` leaves them on the old gid.
     if renumbered && [&entry.home, &input.home].iter().any(|home| system.path(home).symlink_metadata().is_ok()) {
         return Err(refuse("account.home_exists", "a uid or gid change would re-own the home folder"));
     }
-    if entry.uid != input.uid {
+    if entry.uid != uid {
         uid_free()?;
     }
     let differs = renumbered || entry.home != input.home || entry.shell != input.shell;
@@ -191,6 +232,221 @@ fn plan(system: &impl System, input: &Present) -> Result<GroupChange, Failure> {
         return Err(refuse("account.not_local", "the account's /etc/passwd record does not match"));
     }
     Ok(group)
+}
+
+/// A present account whose order omits `uid` or `gid`. Every refusal is decided before the first change.
+fn present_assigned(system: &impl System, input: &Present) -> Result<u32, Failure> {
+    let failed = |detail: String| Failure::new("account.ensure_failed", format!("{}: {detail}", input.user));
+    let held = resolved_group(system, &input.group).map_err(|failure| named(&failure, &input.user))?;
+    let had = resolved_user(system, &input.user).map_err(|failure| named(&failure, &input.user))?;
+    let gid_work = match (input.gid, held) {
+        (None, Some(gid)) => GidWork::Keep(gid),
+        (None, None) => GidWork::Assign,
+        (Some(gid), None) => GidWork::Add(gid),
+        (Some(gid), Some(held_gid)) if gid == held_gid => GidWork::Keep(gid),
+        (Some(gid), Some(_)) => GidWork::Renumber(gid),
+    };
+    refuse_assigned(system, input, held, had.as_ref(), gid_work)?;
+    let mut changes = 0;
+    let gid = match gid_work {
+        GidWork::Keep(gid) => gid,
+        GidWork::Add(gid) => {
+            let text = gid.to_string();
+            change(system, &["/usr/sbin/groupadd", "--gid", &text, "--", &input.group]).map_err(failed)?;
+            changes += 1;
+            gid
+        }
+        GidWork::Renumber(gid) => {
+            let text = gid.to_string();
+            change(system, &["/usr/sbin/groupmod", "--gid", &text, "--", &input.group]).map_err(failed)?;
+            changes += 1;
+            gid
+        }
+        GidWork::Assign => {
+            change(system, &["/usr/sbin/groupadd", "--system", "--", &input.group]).map_err(failed)?;
+            changes += 1;
+            resolved_group(system, &input.group).map_err(|failure| named(&failure, &input.user))?.ok_or_else(|| failed("read-back".to_owned()))?
+        }
+    };
+    changes += apply_assigned_account(system, input, had.as_ref(), gid)?;
+    let unresolved = |what: &str| Failure::new("account.unresolved", format!("{}: the read-back does not resolve the {what}", input.user));
+    let entry = resolved_user(system, &input.user).map_err(|failure| named(&failure, &input.user))?.ok_or_else(|| unresolved("account"))?;
+    let primary = gid_holder(system, entry.gid).map_err(|failure| named(&failure, &input.user))?.ok_or_else(|| unresolved("primary group"))?;
+    let held = resolved_group(system, &input.group).map_err(|failure| named(&failure, &input.user))?.ok_or_else(|| unresolved("group"))?;
+    if entry.user != input.user || entry.gid != gid || held != gid || primary != input.group || entry.home != input.home || entry.shell != input.shell || input.uid.is_some_and(|uid| entry.uid != uid) {
+        return Err(failed("read-back".to_owned()));
+    }
+    Ok(changes)
+}
+
+/// Refusals for an assigned account, before any change.
+fn refuse_assigned(system: &impl System, input: &Present, held: Option<u32>, had: Option<&Passwd>, gid_work: GidWork) -> Result<(), Failure> {
+    let refuse = |code: &'static str, detail: &str| Failure::new(code, format!("{}: {detail}", input.user));
+    let failed = |detail: String| Failure::new("account.ensure_failed", format!("{}: {detail}", input.user));
+    if let GidWork::Renumber(gid) = gid_work {
+        if !input.allow_id_change {
+            return Err(refuse("account.id_change_refused", "the group's gid differs"));
+        }
+        let held_gid = held.unwrap_or_default();
+        if local_group(system, &input.group).map_err(failed)? != Some(held_gid) {
+            return Err(refuse("account.not_local", "the group's /etc/group record does not match"));
+        }
+        if others(system, &input.user, held_gid).map_err(failed)? {
+            return Err(refuse("account.group_in_use", "another account's primary group is the group"));
+        }
+        if gid_holder(system, gid).map_err(|failure| named(&failure, &input.user))?.is_some() {
+            return Err(refuse("account.id_taken", "another group holds the gid"));
+        }
+    }
+    if let GidWork::Add(gid) = gid_work {
+        if gid_holder(system, gid).map_err(|failure| named(&failure, &input.user))?.is_some() {
+            return Err(refuse("account.id_taken", "another group holds the gid"));
+        }
+    }
+    let known_gid = match gid_work {
+        GidWork::Keep(gid) | GidWork::Add(gid) | GidWork::Renumber(gid) => Some(gid),
+        GidWork::Assign => None,
+    };
+    if let Some(uid) = input.uid {
+        if uid_holder(system, uid).map_err(|failure| named(&failure, &input.user))?.is_some_and(|owner| owner != input.user) {
+            return Err(refuse("account.id_taken", "another account holds the uid"));
+        }
+    }
+    let Some(entry) = had else { return Ok(()) };
+    let gid_changes = known_gid.is_none_or(|gid| entry.gid != gid);
+    let uid_changes = input.uid.is_some_and(|uid| entry.uid != uid);
+    if (uid_changes || gid_changes) && !input.allow_id_change {
+        return Err(refuse("account.id_change_refused", "the account's uid or gid differs"));
+    }
+    if (uid_changes || gid_changes) && [&entry.home, &input.home].iter().any(|home| system.path(home).symlink_metadata().is_ok()) {
+        return Err(refuse("account.home_exists", "a uid or gid change would re-own the home folder"));
+    }
+    let differs = uid_changes || gid_changes || entry.home != input.home || entry.shell != input.shell;
+    if differs && local_user(system, &input.user).map_err(failed)? != Some((entry.uid, entry.gid)) {
+        return Err(refuse("account.not_local", "the account's /etc/passwd record does not match"));
+    }
+    Ok(())
+}
+
+/// `usermod` or `useradd` for an account whose gid is already the one the order holds. Answers the account's changes.
+fn apply_assigned_account(system: &impl System, input: &Present, had: Option<&Passwd>, gid: u32) -> Result<u32, Failure> {
+    let failed = |detail: String| Failure::new("account.ensure_failed", format!("{}: {detail}", input.user));
+    let gid_text = gid.to_string();
+    let Some(entry) = had else {
+        let before = SUBORDINATE.map(|file| std::fs::read(system.path(file)).ok());
+        let uid_text = input.uid.map(|uid| uid.to_string());
+        let mut argv = vec!["/usr/sbin/useradd"];
+        if let Some(uid) = uid_text.as_deref() {
+            argv.extend(["--uid", uid]);
+        } else {
+            argv.push("--system");
+        }
+        argv.extend(["--gid", &gid_text, "--no-user-group", "--home-dir", &input.home, "--shell", &input.shell, "--no-create-home", "--key", "SUB_UID_COUNT=0", "--key", "SUB_GID_COUNT=0", "--", &input.user]);
+        change(system, &argv).map_err(failed)?;
+        if SUBORDINATE.map(|file| std::fs::read(system.path(file)).ok()) != before {
+            return Err(failed("useradd changed the subordinate id files".to_owned()));
+        }
+        return Ok(1);
+    };
+    let mut changes = 0;
+    let mut argv = vec!["/usr/sbin/usermod".to_owned()];
+    if let Some(uid) = input.uid.filter(|uid| *uid != entry.uid) {
+        argv.push("--uid".to_owned());
+        argv.push(uid.to_string());
+        changes += 1;
+    }
+    if entry.gid != gid {
+        argv.extend(["--gid".to_owned(), gid_text]);
+        changes += 1;
+    }
+    if entry.home != input.home {
+        argv.extend(["--home".to_owned(), input.home.clone()]);
+        changes += 1;
+    }
+    if entry.shell != input.shell {
+        argv.extend(["--shell".to_owned(), input.shell.clone()]);
+        changes += 1;
+    }
+    if changes > 0 {
+        argv.extend(["--".to_owned(), input.user.clone()]);
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        change(system, &refs).map_err(failed)?;
+    }
+    Ok(changes)
+}
+
+/// What a standalone group's gid needs. `Assign` is `groupadd --system` with no number.
+#[derive(Clone, Copy)]
+enum GidWork {
+    Keep(u32),
+    Add(u32),
+    Renumber(u32),
+    Assign,
+}
+
+/// One group that is not created as a user's primary group. An unused group can be removed. Every other account stays.
+fn group_ensure(system: &impl System, input: &Group) -> Result<u32, Failure> {
+    let name = input.name.as_str();
+    let refuse = |code: &'static str, detail: &str| Failure::new(code, format!("{name}: {detail}"));
+    let failed = |detail: String| Failure::new("account.ensure_failed", format!("{name}: {detail}"));
+    let held = resolved_group(system, name).map_err(|failure| named(&failure, name))?;
+    match input.presence {
+        Presence::Absent => {
+            let Some(gid) = held else { return Ok(0) };
+            if local_group(system, name).map_err(failed)? != Some(gid) {
+                return Err(refuse("account.not_local", "the group's /etc/group record does not match"));
+            }
+            // No account of this order is exempt: the group is not someone's primary group here.
+            if others(system, "", gid).map_err(failed)? || members(system, "", name).map_err(failed)? {
+                return Err(refuse("account.group_in_use", "another account uses the group"));
+            }
+            change(system, &["/usr/sbin/groupdel", "--", name]).map_err(failed)?;
+            if resolved_group(system, name).map_err(|failure| named(&failure, name))?.is_some() {
+                return Err(failed("read-back".to_owned()));
+            }
+            Ok(1)
+        }
+        Presence::Present => match (input.gid, held) {
+            (None, Some(_)) => Ok(0),
+            (Some(gid), Some(held_gid)) if gid == held_gid => Ok(0),
+            (None, None) => {
+                change(system, &["/usr/sbin/groupadd", "--system", "--", name]).map_err(failed)?;
+                resolved_group(system, name).map_err(|failure| named(&failure, name))?.ok_or_else(|| failed("read-back".to_owned()))?;
+                Ok(1)
+            }
+            (Some(gid), None) => {
+                if gid_holder(system, gid).map_err(|failure| named(&failure, name))?.is_some() {
+                    return Err(refuse("account.id_taken", "another group holds the gid"));
+                }
+                let text = gid.to_string();
+                change(system, &["/usr/sbin/groupadd", "--gid", &text, "--", name]).map_err(failed)?;
+                if resolved_group(system, name).map_err(|failure| named(&failure, name))? != Some(gid) {
+                    return Err(failed("read-back".to_owned()));
+                }
+                Ok(1)
+            }
+            (Some(gid), Some(held_gid)) => {
+                if !input.allow_id_change {
+                    return Err(refuse("account.id_change_refused", "the group's gid differs"));
+                }
+                if local_group(system, name).map_err(failed)? != Some(held_gid) {
+                    return Err(refuse("account.not_local", "the group's /etc/group record does not match"));
+                }
+                if others(system, "", held_gid).map_err(failed)? {
+                    return Err(refuse("account.group_in_use", "another account's primary group is the group"));
+                }
+                if gid_holder(system, gid).map_err(|failure| named(&failure, name))?.is_some() {
+                    return Err(refuse("account.id_taken", "another group holds the gid"));
+                }
+                let text = gid.to_string();
+                change(system, &["/usr/sbin/groupmod", "--gid", &text, "--", name]).map_err(failed)?;
+                if resolved_group(system, name).map_err(|failure| named(&failure, name))? != Some(gid) {
+                    return Err(failed("read-back".to_owned()));
+                }
+                Ok(1)
+            }
+        },
+    }
 }
 
 fn absent(system: &impl System, input: &Absent) -> Result<u32, Failure> {
