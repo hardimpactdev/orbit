@@ -98,8 +98,11 @@ check "php samples after expiry" "$($A count "$ROOT/php.sqlite" "$MARK_PHP" 127.
 check "rust samples after expiry" "$($A count "$ROOT/rust.sqlite" "$MARK_RUST" 127.0.10.1 api/v1/activities/2 succeeded)" 2
 
 echo "== 7. warm latency with the read audit on both sides (failures write a row; successes are sampled)"
+BEFORE_PHP=$(sqlite3 "$ROOT/php.sqlite" "select count(*) from activity_log"); BEFORE_RUST=$(sqlite3 "$ROOT/rust.sqlite" "select count(*) from activity_log")
 python3 "$HERE/http/probe.py" "$SPIKE_PHP_PORT" "$SPIKE_HTTP_PORT" "$ROOT" "$TIMED" timing || FAILS=$((FAILS + 1))
 echo "{\"after_load\":{\"php\":$(python3 "$BASE/bin/pss.py" --once "$PP"),\"rust\":$(python3 "$BASE/bin/pss.py" --once "$RP")}}" | tee "$ROOT/memory.json"
-echo "  audit rows written in the timing phase: php $(sqlite3 "$ROOT/php.sqlite" "select count(*) from activity_log") total, rust $(sqlite3 "$ROOT/rust.sqlite" "select count(*) from activity_log") total"
+TIMING_PHP=$(( $(sqlite3 "$ROOT/php.sqlite" "select count(*) from activity_log") - BEFORE_PHP )); TIMING_RUST=$(( $(sqlite3 "$ROOT/rust.sqlite" "select count(*) from activity_log") - BEFORE_RUST ))
+echo "  audit rows written in the timing phase: php $TIMING_PHP, rust $TIMING_RUST (table totals: php $((BEFORE_PHP + TIMING_PHP)), rust $((BEFORE_RUST + TIMING_RUST)), incl. 3 fixture rows)"
+check "timing-phase rows equal" "$TIMING_PHP" "$TIMING_RUST"
 echo "== result: $FAILS failed check(s)"
 exit $((FAILS > 0))

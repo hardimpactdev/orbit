@@ -146,7 +146,7 @@ Next slice: PHP's `RecordCommandActivity` for this read, ported as `src/read_aud
 - **Both servers restarted inside the window:** the same key is not sampled again on either side.
 - **5 concurrent 403s:** 5 failed rows per side.
 - **After 60 s:** the same key is sampled once more on each side.
-- **Timing phase:** both sides wrote the same total, 464 rows.
+- **Table totals at the end:** 464 rows on each side: 3 fixture rows, 20 from the checks above, and 441 in the timing phase (440 failed reads always recorded, plus one new sample, since that phase starts after the window expired). The script now reports the timing phase's before/after count.
 
 **Measurements with the read audit on** (200 warm keep-alive requests per case, 1 run; the response-only figures above came before this):
 
