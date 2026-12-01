@@ -1788,9 +1788,13 @@ It meets the [five conditions](#what-a-primitive-may-be): one instance's selecte
 
 `config` may hold `ipv4.address` (an IPv4 CIDR), `ipv4.dhcp.ranges` (a plain string), `ipv4.nat` (`true` or `false`), `ipv6.address` (`none` only), `raw.dnsmasq` (`port=0` only), `security.acls` (one name, or several separated by commas) and `security.acls.default.ingress.action` and `security.acls.default.egress.action` (`allow`, `reject` or `drop`). `ipv4.address` is required. A key the input omits stays as Incus holds it.
 
-It sends `GET /1.0/networks/<name>?project=<project>`. A missing network is created with `POST /1.0/networks?project=<project>` and `{name, type: "bridge", config}`. An existing network whose `type` is not `bridge` fails `incus.network_type`. One with `managed: false` fails `incus.network_unmanaged`. One whose `ipv4.address` is present and differs fails `incus.network_address`. Each of those refusals happens before a write. When every given key already holds its value, the action answers 0. Otherwise it sends `PATCH` of `{"config": <the given keys>}` under the `ETag` it read, then reads the network again. A read-back that does not hold the keys fails `incus.not_converged`.
+It sends `GET /1.0/networks/<name>?project=<project>`. A missing network is created with `POST /1.0/networks?project=<project>` and `{name, type: "bridge", config}`. An existing network whose `type` is not `bridge` fails `incus.network_type`. One whose `managed` is not `true` fails `incus.network_unmanaged`. One whose `ipv4.address` is present and differs fails `incus.network_address`. Each refusal happens before a write. When every given key already holds its value, the action answers 0. Otherwise it sends `PATCH` of the given config keys and the description from that read, under the `ETag`, then reads the network again. A read-back that does not hold the keys fails `incus.not_converged`.
 
-Absent sends `DELETE` only when `used_by` is empty or null. A network something uses fails `incus.network_in_use` and stays. A missing network answers 0.
+Incus clears a bridge description a `PATCH` omits. The action sends the description from the read, so the update keeps it.
+
+Incus stores the network in the requested project only when that project's `features.networks` is `true`. Otherwise the effective owner is `default`, so an order that names `default` may write. Before a create, update or delete in any other project, the action reads `GET /1.0/projects/<project>`. A feature other than `true` fails `incus.network_project` and does not write. A missing project, or an answer that names another project, fails `incus.api_failed` and does not write.
+
+Absent applies the same type and managed checks, then sends `DELETE` only when `used_by` is empty or null. A network something uses fails `incus.network_in_use` and stays. A missing network answers 0.
 
 The container-host bootstrap creates this bridge in the `default` project and then sets the DHCP range, NAT, `ipv6.address`, `raw.dnsmasq` and the ACL keys. The Gateway sends that project and those values. A bridge the bootstrap does not describe, and host files, stay out of this action.
 
