@@ -4,6 +4,7 @@ description: "How orbit-executor verifies callers and signed orders, maintains i
 covers:
   - apps/agent/{crates/executor-core/**,crates/executor/**,crates/instance/**,crates/host/**,crates/power/**,crates/firewall/**,crates/route/**,clippy.toml,contract/fixtures/{executor-order,executor-instance-work-read}.json}
   - apps/gateway/app/{Domain/Nodes/NodeExecutorInput.php,Domain/Executor/**,Infrastructure/Executor/**,Console/Commands/ExecutorParityCommand.php}
+  - tools/proofs/package/**
   - tools/swamp-proof-guest/executor-order.php
   - bin/check-executor-actions
   - swamp/ansible/tasks/node-executor.yml

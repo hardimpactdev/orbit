@@ -1,6 +1,6 @@
 # A standalone Debian package capability for Orbit #4403
 
-On development instance 4225, a real Node executor installed an exact Debian version, reported its installed version and hold state, and removed the named package. Native Swamp run `32881a78-524f-4403-9973-bb8a355a25ea` passed **44/44 assertions** across 42 package and reference checks, readiness and cleanup. All 25 stored mutation receipts verified against the target’s public key. The work is local. The eight public Operations still use their existing paths.
+On development instance 4225, a real Node executor installed an exact Debian version, reported its installed version and hold state, and removed the named package. Native Swamp run `32881a78-524f-4403-9973-bb8a355a25ea` passed **44/44 assertions** across 42 package and reference checks, readiness and cleanup. All 25 stored mutation receipts verified against the target’s public key. The work is local. Caller coverage is **0 of 19 migrated and 0 of 19 proved end to end**.
 
 | Proof identity | Value |
 | --- | --- |
@@ -32,7 +32,7 @@ cd tools/proofs/package
 python3 verify.py evidence/native.json 'KWCLGxCDWn9A63pF3W8rvdw3izQc0CHY3yNqSZZPi/A=' '+MzWuho3/7AuhNzzENMiKh/IQFYG+GarOWc1TpErVZk='
 ```
 
-## Where the eight callers go on pinned main
+## Direct source audit of the original eight callers
 
 The PHP registrations are in `apps/gateway/app/Domain/{Metrics,Tools}/direct-operations.php`. The following paths come from source inspection. The reference executions above cover the ordinary Linux APT Tool commands.
 
@@ -48,6 +48,26 @@ The PHP registrations are in `apps/gateway/app/Domain/{Metrics,Tools}/direct-ope
 | `tool.remove` | `operation-tool-remove-209` checks installed state, hold and dependency plans, then calls `dpkg --remove -- <name>` for APT. Relinquishing an unowned membership clears the record. |
 
 Conn Server membership updates leave the running service alone. Release Tools use `tool.release` and a checksummed release archive, version directory and executable link. Composer, Vite+, Homebrew and macOS have separate manager contracts. The observer already reads dpkg status and holds, and `tool.apt-inventory` already probes manager inventory. Existing file, systemd and Docker capabilities cover different host resources.
+
+## Additional callers identified by Neon
+
+The updated issue pins the 19-caller map to `2fdece380f43`. Neon identified these eleven additional callers. Orbit project 78 report 115 supplies the branch boundaries below. A branch name alone does not establish a package write. The parent recorded the signed standalone evidence in project reports 116 and 117. [Issue #4403](https://github.com/hardimpactdev/orbit/issues/4403)
+
+| Additional caller | Branch context from the mapping |
+| --- | --- |
+| `cluster.router_set` | Router edge selection and rollback can take different paths. Package action is conditional. |
+| `instance.clone` | Follow the selected child workflows and cleanup. Parent membership alone does not establish an install. |
+| `instance.deploy` | Boot, resume, build and install are distinct branches. A build or application dependency may use a different manager. |
+| `metrics.disable` | Teardown has separate service, publication and package decisions. |
+| `metrics.exporter_disable` | Exporter removal depends on policy and the serving Metrics topology. |
+| `node.add` | Bootstrap and enrollment have different prerequisites. The exact package action depends on the selected path. |
+| `node.base_inventory` | Inventory reads and sample freshness are the relevant boundary. A stale observation alone does not establish a mutation. |
+| `node.converge` | Role, platform and selected phases determine which host work runs. |
+| `node.role_add` | Role and platform distinguish host work from a record-only transition. |
+| `node.role_converge` | Requirements depend on the selected role and platform. |
+| `node.role_relocate` | Placement, role-specific work and record-only transitions require separate treatment. |
+
+The branch details in this table are mapping context. No caller migration or end-to-end caller proof is credited for any of the 19.
 
 ## Limits and checks
 
