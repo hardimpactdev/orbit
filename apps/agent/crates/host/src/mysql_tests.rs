@@ -27,7 +27,7 @@ variable = "MYSQL_PWD" if program == "mysql" else "PGPASSWORD"
 password = os.environ.get(variable, "")
 expected = (here / "password").read_text()
 state = json.loads((here / "state.json").read_text())
-txn = {"open": False}
+txn = {"open": False, "next_level": None, "snapshot": None, "row_reads": 0}
 inserts = {"n": 0}
 seen = here / "drift-seen"
 first_drift = bool(state.get("drift")) and not seen.exists()
@@ -154,7 +154,11 @@ def column_parts(column):
 def mysql_column_row(column):
     name, kind, opts = column_parts(column)
     default = opts.get("default")
-    return [name, kind, opts.get("nullable", "YES"), "NULL" if default is None else str(default), opts.get("extra", "")]
+    textual = kind in ("text", "tinytext", "mediumtext", "longtext")
+    collation = ""
+    if textual:
+        collation = opts.get("collation", state.get("mysql_collation", "utf8mb4_0900_ai_ci"))
+    return [name, kind, opts.get("nullable", "YES"), "NULL" if default is None else str(default), opts.get("extra", ""), collation]
 
 def pg_column_row(column):
     name, kind, opts = column_parts(column)
@@ -173,7 +177,7 @@ def pg_column_row(column):
     if "datetime_precision" in opts:
         datetime = str(opts["datetime_precision"])
     default = opts.get("default")
-    return [name, kind, opts.get("nullable", "YES"), "NULL" if default is None else str(default), "YES" if opts.get("identity") else "NO", chars, precision, scale, datetime, opts.get("generated", "NEVER")]
+    return [name, kind, opts.get("nullable", "YES"), "NULL" if default is None else str(default), "YES" if opts.get("identity") else "NO", chars, precision, scale, datetime, opts.get("generated", "NEVER"), opts.get("domain", "")]
 
 def constraint_count(table):
     if not table:
@@ -276,14 +280,35 @@ def handle_snapshot(sql):
         emit([".snap-end."])
         return True
     if sql in ("START TRANSACTION WITH CONSISTENT SNAPSHOT", "COMMIT", "ROLLBACK"):
-        if sql == "COMMIT":
+        if sql == "START TRANSACTION WITH CONSISTENT SNAPSHOT":
+            level = txn.get("next_level") or state.get("mysql_isolation", "REPEATABLE READ")
+            txn["next_level"] = None
+            txn["row_reads"] = 0
+            txn["snapshot"] = json.loads(json.dumps(state.get("mysql_tables", {}))) if level == "REPEATABLE READ" else None
+        elif sql == "COMMIT":
             txn["open"] = False
+            txn["snapshot"] = None
             (here / "state.json").write_text(json.dumps(state))
         elif sql == "ROLLBACK":
             txn["open"] = False
+            txn["snapshot"] = None
             loaded = json.loads((here / "state.json").read_text())
             state.clear()
             state.update(loaded)
+        return True
+    found = re.fullmatch(r"SET TRANSACTION ISOLATION LEVEL (REPEATABLE READ|READ COMMITTED)", sql)
+    if found:
+        txn["next_level"] = found.group(1)
+        return True
+    found = re.fullmatch(r"SELECT default_collation_name FROM information_schema\.schemata WHERE schema_name = '([^']*)'", sql)
+    if found:
+        emit([state.get("mysql_collation", "utf8mb4_0900_ai_ci")])
+        return True
+    found = re.fullmatch(r"SELECT engine FROM information_schema\.tables WHERE table_schema = '([^']*)' AND table_name = '([^']*)'", sql)
+    if found:
+        table = state.get("mysql_tables", {}).get(found.group(1), {}).get(found.group(2))
+        if table is not None:
+            emit([table.get("engine", "InnoDB")])
         return True
     if sql == "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY":
         return True
@@ -328,10 +353,23 @@ def handle_snapshot(sql):
         return True
     found = re.fullmatch(r"SELECT .+ FROM `([^`]*)`\.`([^`]*)` ORDER BY .+", sql)
     if found and "HEX(CAST" in sql:
-        table = mysql_tables(found.group(1)).get(found.group(2))
+        database, name = found.group(1), found.group(2)
+        if txn.get("snapshot") is not None:
+            table = txn["snapshot"].get(database, {}).get(name)
+        else:
+            table = mysql_tables(database).get(name)
         if table is None:
             fail("table missing")
         emit_table_rows(table)
+        if state.get("commit_during_dump"):
+            txn["row_reads"] = txn.get("row_reads", 0) + 1
+            if txn["row_reads"] == 1:
+                live = state.get("mysql_tables", {}).get(database, {})
+                if "parent" in live:
+                    live["parent"]["rows"] = [["2"]]
+                if "child" in live:
+                    live["child"]["rows"] = [["1", "2"]]
+                save()
         return True
     found = re.fullmatch(r'SELECT .+ FROM "([^"]*)"\."([^"]*)" ORDER BY .+', sql)
     if found and "encode(convert_to" in sql:
@@ -340,13 +378,17 @@ def handle_snapshot(sql):
             fail("table missing")
         emit_table_rows(table)
         return True
-    found = re.fullmatch(r"CREATE TABLE `([^`]*)`\.`([^`]*)` \((.+)\)", sql)
+    found = re.fullmatch(r"CREATE TABLE `([^`]*)`\.`([^`]*)` \((.+)\) ENGINE=InnoDB", sql)
     if found:
         database, name, body = found.groups()
         bucket = mysql_tables(database)
         if name in bucket:
             fail("table exists")
-        bucket[name] = {"columns": parse_defs(body, "`"), "rows": []}
+        engine = state.get("mysql_stage_engine", "InnoDB")
+        table = {"columns": parse_defs(body, "`"), "rows": []}
+        if engine != "InnoDB":
+            table["engine"] = engine
+        bucket[name] = table
         save()
         return True
     found = re.fullmatch(r'CREATE TABLE "([^"]*)"\."([^"]*)" \((.+)\)', sql)
@@ -809,11 +851,24 @@ def dispatch(sql):
         sys.exit(0)
     fail("unrecognized psql: " + sql)
 
+def reject_old_psql_verbosity():
+    if program != "psql":
+        return
+    for index, arg in enumerate(argv):
+        value = ""
+        if arg.startswith("--pset="):
+            value = arg.split("=", 1)[1]
+        elif arg == "--pset" and index + 1 < len(argv):
+            value = argv[index + 1]
+        if value.startswith("verbosity"):
+            fail("psql: error: unknown option: verbosity")
+
 import atexit
 def mark_drift():
     if first_drift:
         seen.write_text("1")
 atexit.register(mark_drift)
+reject_old_psql_verbosity()
 
 while True:
     line = sys.stdin.readline()
@@ -1523,7 +1578,8 @@ fn tables() -> Value {
 fn dump_order(world: &World, database: &str) -> Value {
     json!({
         "host": "127.0.0.1", "port": 3306, "user": "root", "password_file": password(world),
-        "catalog": "mysql", "database": database, "path": world.dir.join("app.snap").display().to_string()
+        "catalog": "mysql", "server": "db", "connection": "db-app", "database": database,
+        "path": world.dir.join("app.snap").display().to_string()
     })
 }
 
@@ -1802,6 +1858,7 @@ fn mysql_refuses_a_schema_a_snapshot_cannot_restore() {
         json!({"columns": [["id", "int", {"default": "0"}]], "rows": []}),
         json!({"columns": [["id", "int", {"extra": "auto_increment"}]], "rows": []}),
         json!({"columns": [["id", "int"]], "rows": [], "engine": "MyISAM"}),
+        json!({"columns": [["note", "text", {"collation": "utf8mb4_bin"}]], "rows": [["a"]]}),
     ];
     for table in cases {
         let world = world(&json!({"mysql_tables": {"app": {"widgets": table}}}));
@@ -1810,4 +1867,151 @@ fn mysql_refuses_a_schema_a_snapshot_cannot_restore() {
         assert_eq!(error.code, "mysql.schema_unsupported", "{table}");
         assert!(!world.dir.join("app.snap").exists(), "{table}");
     }
+}
+
+#[test]
+fn mysql_refuses_a_text_column_whose_collation_is_not_the_database_default() {
+    let world = world(&json!({
+        "mysql_collation": "utf8mb4_0900_ai_ci",
+        "mysql_tables": {"app": {"widgets": {"columns": [["note", "text", {"collation": "utf8mb4_bin"}]], "rows": [["a"]]}}}
+    }));
+    let system = system();
+    let error = mysql_dump(&system, &dump_order(&world, "app")).expect_err("collation");
+    assert_eq!(error.code, "mysql.schema_unsupported");
+    assert!(!world.dir.join("app.snap").exists());
+    let calls = world.calls();
+    assert!(calls
+        .iter()
+        .any(|call| call.stdin.contains("default_collation_name")));
+    assert!(calls
+        .iter()
+        .any(|call| call.stdin.contains("collation_name")));
+    assert!(calls.iter().all(|call| !call.stdin.contains("utf8mb4_bin")));
+}
+
+#[test]
+fn mysql_dump_reads_repeatable_read_when_the_server_default_is_read_committed() {
+    let world = world(&json!({
+        "mysql_isolation": "READ COMMITTED",
+        "commit_during_dump": true,
+        "mysql_tables": {
+            "app": {
+                "parent": {"columns": [["id", "int"]], "rows": [["1"]]},
+                "child": {"columns": [["id", "int"], ["parent_id", "int"]], "rows": [["1", "1"]]}
+            }
+        }
+    }));
+    let system = system();
+    let dumped = mysql_dump(&system, &dump_order(&world, "app")).expect("dump");
+    let mut state = world.state();
+    state["commit_during_dump"] = json!(false);
+    put_state(&world, &state);
+    let sql: Vec<_> = world
+        .calls()
+        .iter()
+        .map(|call| call.stdin.clone())
+        .collect();
+    let set = sql
+        .iter()
+        .position(|item| item == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .expect("isolation");
+    let start = sql
+        .iter()
+        .position(|item| item == "START TRANSACTION WITH CONSISTENT SNAPSHOT")
+        .expect("start");
+    assert!(set < start);
+    let order = restore_mysql(&world, "copy", "app", &dumped.sha256);
+    assert_eq!(mysql_restore(&system, &order).expect("restore"), 1);
+    let state = world.state();
+    assert_eq!(
+        state["mysql_tables"]["copy"]["parent"]["rows"],
+        json!([["1"]])
+    );
+    assert_eq!(
+        state["mysql_tables"]["copy"]["child"]["rows"],
+        json!([["1", "1"]])
+    );
+    assert_eq!(
+        state["mysql_tables"]["app"]["child"]["rows"],
+        json!([["1", "2"]])
+    );
+}
+
+#[test]
+fn mysql_restore_keeps_the_destination_when_the_stage_is_not_innodb() {
+    let world = world(&json!({
+        "mysql_tables": {
+            "src": {"widgets": {"columns": [["id", "int"]], "rows": [["1"]]}},
+            "copy": {"widgets": {"columns": [["id", "int"]], "rows": [["9"]], "engine": "InnoDB"}}
+        }
+    }));
+    let system = system();
+    let dumped = mysql_dump(&system, &dump_order(&world, "src")).expect("dump");
+    let mut state = world.state();
+    state["mysql_stage_engine"] = json!("MyISAM");
+    put_state(&world, &state);
+    let before = world.calls().len();
+    let order = restore_mysql(&world, "copy", "src", &dumped.sha256);
+    let error = mysql_restore(&system, &order).expect_err("stage");
+    assert_eq!(error.code, "mysql.not_converged");
+    let state = world.state();
+    assert_eq!(
+        state["mysql_tables"]["copy"]["widgets"]["rows"],
+        json!([["9"]])
+    );
+    let names: BTreeSet<_> = state["mysql_tables"]["copy"]
+        .as_object()
+        .expect("tables")
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(names, BTreeSet::from(["widgets".to_owned()]));
+    assert!(world.calls()[before..]
+        .iter()
+        .any(|call| call.stdin.contains("ENGINE=InnoDB")));
+    assert!(world.calls()[before..]
+        .iter()
+        .all(|call| !call.stdin.starts_with("RENAME TABLE")));
+    let mut state = world.state();
+    state
+        .as_object_mut()
+        .expect("state")
+        .remove("mysql_stage_engine");
+    put_state(&world, &state);
+    assert_eq!(mysql_restore(&system, &order).expect("retry"), 1);
+    assert_eq!(
+        world.state()["mysql_tables"]["copy"]["widgets"]["rows"],
+        json!([["1"]])
+    );
+}
+
+#[test]
+fn mysql_restore_refuses_the_same_database_on_another_server() {
+    let world = world(&json!({"mysql_tables": tables()}));
+    let system = system();
+    let mut alpha = dump_order(&world, "app");
+    alpha["server"] = json!("alpha");
+    alpha["connection"] = json!("alpha-app");
+    let mut beta = dump_order(&world, "app");
+    beta["server"] = json!("beta");
+    beta["connection"] = json!("beta-app");
+    beta["path"] = json!(world.dir.join("beta.snap").display().to_string());
+    let dumped_alpha = mysql_dump(&system, &alpha).expect("alpha");
+    let dumped_beta = mysql_dump(&system, &beta).expect("beta");
+    assert_ne!(dumped_alpha.sha256, dumped_beta.sha256);
+    let calls = world.calls().len();
+    let mut crossed = restore_mysql(&world, "copy", "app", &dumped_beta.sha256);
+    crossed["server"] = json!("alpha");
+    crossed["connection"] = json!("alpha-app");
+    crossed["path"] = beta["path"].clone();
+    let error = mysql_restore(&system, &crossed).expect_err("server");
+    assert_eq!(error.code, "mysql.source_mismatch");
+    assert_eq!(world.calls().len(), calls);
+    crossed["server"] = json!("beta");
+    crossed["connection"] = json!("alpha-app");
+    let error = mysql_restore(&system, &crossed).expect_err("connection");
+    assert_eq!(error.code, "mysql.source_mismatch");
+    assert_eq!(world.calls().len(), calls);
+    crossed["connection"] = json!("beta-app");
+    assert_eq!(mysql_restore(&system, &crossed).expect("beta"), 1);
 }
