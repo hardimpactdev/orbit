@@ -1,0 +1,184 @@
+# Proposed native proof scenarios for firewall.remove on the Rust spike (chart docs/cli/firewall/remove.mmd, draft).
+# Nothing here is built: the spike has no remove route, MCP tool, projection or workflow yet, so every status is
+# `proposed`. The template is allow-http (workflow-fw-proof-reference.yaml): a real request, the terminal state, the
+# target's real ufw rows and traffic, the record, the bus, and a negative. Admission cases that are the same for every
+# firewall kind are referenced under `shared`, not repeated.
+#
+# `fx_unchanged` answers: can the case run with fixture/fx as committed, adding only workflow steps? `fixtures_sql` names
+# any change the case needs in fixture/fixtures.sql (data only). Sources: the remove page (docs/cli/firewall/remove.mdx),
+# the PHP path (FirewallRulesController::destroy, RemoveFirewallRuleAction, FirewallMutationInput::capture,
+# FirewallEngineFlow::finish, FirewallIntentProjection::apply), FirewallEngineTest, and the executor crate
+# apps/agent/crates/firewall (plan.rs: absent, retain, check). There is no swamp/proof/firewall/remove.cases.yaml.
+workflow: fw-proof-remove   # proposed; one job per case, its own fixture, the usual fixture-up and fixture-down jobs
+template: allow-http
+status: proposed
+
+cases:
+- id: remove-http
+  expectation: >-
+    Setup as allow-http's blocked-port (listener on 8443 and control 8080, unrecorded `ufw insert 1 deny 8443/tcp`), then the
+    built allow route admits 8443/tcp from 10.231.0.1 label proof and it succeeds; probes: port_gateway=200:0,
+    port_app_prod=000:28; ufw rows saved as `before`. Act: POST /api/v1/nodes/2/firewall-rules/remove
+    {"port":"8443","protocol":"tcp","source":"10.231.0.1"} answers `202 <id> queued firewall.remove`. Terminal:
+    `succeeded {"backend":"absent"} null ensure-0:succeeded`. Traffic: control 200:0 from both, port 000:28 from both.
+    ufw: no `8443/tcp ALLOW IN 10.231.0.1` row; every other row equals `before` minus that row, in order (the deny stays).
+    Record: 0 firewall_rules rows for the tuple. Bus: orders=1 action=ufw.ensure_rule input={"action":"allow","port":"8443",
+    "protocol":"tcp","source":"10.231.0.1","comment":"orbit proof","ensure":"absent","retain":false} receipts=1
+    status=applied changes=1 receipt_id_is_nonce=true. Negative: `ufw insert 1 allow proto tcp from 10.231.0.1 to any port
+    8443` by hand makes port_gateway 200:0 again, so the block came from the removal.
+  source: [remove.mdx "Completion deletes the rule record", FirewallIntentProjection::apply (delete on success), allow-http]
+  mechanics: listener and control port, unrecorded deny, a seeding allow through the built route, HTTP probes, ufw rows, sqlite, tap.jsonl
+  fx_unchanged: true
+  fixtures_sql: none
+
+- id: already-absent
+  expectation: >-
+    The fixture's recorded 9000/tcp deny from any (active, no ufw line on the target). Remove {"port":"9000","protocol":"tcp"}:
+    202, then succeeded with result {"backend":"absent","skipped":"firewall.rule_absent"}; the record is deleted; one order
+    with ensure absent and one receipt applied changes 0; ufw rows unchanged (no second read is observable only through
+    changes 0).
+  source: [FirewallEngineTest "records a remove that found no line as already removed", remove.mdx]
+  mechanics: the seeded record only; ufw rows before and after; sqlite; tap.jsonl
+  fx_unchanged: true
+  fixtures_sql: none (uses the existing 9000/tcp deny record; this fixture must not also run conflicting-rule)
+
+- id: partial-lines
+  expectation: >-
+    Allow 8445 protocol any from 10.231.0.1 (two lines, tcp and udp), succeeded; delete the udp line by hand. Remove 8445
+    without --protocol: succeeded with result {"backend":"absent"} and no skip; receipt changes 1; no 8445 row is left;
+    record deleted; the tcp probe from 10.231.0.1 is 000:28 if the blocked-port deny covers 8445, else 000:7.
+  source: [remove.mdx "A line that is already gone is skipped", crate tests (half-removed rule)]
+  mechanics: seeding allow, `fx target ufw delete allow proto udp ...`, ufw rows
+  fx_unchanged: true
+  fixtures_sql: none
+
+- id: both-protocols
+  expectation: >-
+    Allow 8446 protocol any from 10.231.0.1, succeeded with two rows. Remove {"port":"8446","protocol":"any",
+    "source":"10.231.0.1"}: succeeded, receipt changes 2, both rows gone, other rows unchanged in order.
+  source: [RemoveFirewallRuleRequest (protocol any accepted), plan.rs (one delete per protocol and family)]
+  mechanics: seeding allow, ufw rows, tap.jsonl
+  fx_unchanged: true
+  fixtures_sql: none
+
+- id: rule-not-found
+  expectation: >-
+    Remove 8999 on Node 2 over HTTP and MCP: 404 firewall.rule_not_found (MCP: error result with status 404); no Operation,
+    rule change or order (before and after snapshot of operations, firewall_rules and orbit.node.*.orders).
+  source: [FirewallRulesController::destroy, remove.mdx]
+  mechanics: snapshots as the admission cases take them
+  fx_unchanged: true
+  fixtures_sql: none
+
+- id: rule-ambiguous
+  expectation: >-
+    Allow 8447/tcp from 10.231.0.1 and 8447/tcp from 10.231.1.1, both succeeded. Remove {"port":"8447"}: 409
+    firewall.rule_ambiguous with details.matches listing both, ordered by protocol then source, each with port, protocol,
+    source, action and label; nothing recorded or sent; both rows and both records stay. Then remove with
+    --from 10.231.1.1 succeeds and only that row goes.
+  source: [FirewallRulesController::destroy, remove.mdx]
+  mechanics: two seeding allows, snapshots, ufw rows
+  fx_unchanged: true
+  fixtures_sql: none
+
+- id: replay-after-delete
+  expectation: >-
+    After remove-http's Operation succeeded and its record is gone, the same Idempotency-Key over HTTP and then MCP answers
+    202 with the same Operation id, status succeeded, not rule_not_found; nothing new is recorded or sent. The same key with
+    another source is 409 operation.idempotency_conflict.
+  source: [spike idempotency order (after node access, before the Form Request), scenarios-admission retry-key, changed-input]
+  mechanics: as retry-key, after remove-http in the same job
+  fx_unchanged: true
+  fixtures_sql: none
+
+- id: busy-target
+  expectation: >-
+    With the executor stopped (`fx proc stop-executor`), an allow of 9300 on Node 2 is admitted and holds the lock. Remove
+    8443 (seeded rule): 409 operation.target_busy; no Operation, rule change or order for it. After start-executor the allow
+    ends and a remove then succeeds. Distinct from shared busy-node: Node 5 has no rule, so remove refuses there with
+    rule_not_found first.
+  source: [RemoveFirewallRuleAction lock key, remove.mdx, refusal order in destroy]
+  mechanics: proc stop-executor and start-executor, seeding allow, snapshots
+  fx_unchanged: true
+  fixtures_sql: none
+
+- id: unsupported-node
+  expectation: >-
+    A recorded rule on Node 3 (darwin). Remove it over HTTP and MCP: 422 firewall.platform_unsupported; the record keeps its
+    status; no Operation or order.
+  source: [RemoveFirewallRuleAction platform check]
+  mechanics: a firewall_rules row on Node 3
+  fx_unchanged: true
+  fixtures_sql: add one firewall_rules row on node 3 (for example 9100/tcp allow from any, active)
+
+- id: inactive-firewall
+  expectation: >-
+    Seed 8448/tcp from 10.231.0.1, succeeded; `fx proc ufw-disable`. Remove: failed with error_code
+    firewall.backend_inactive, failed_step ensure-0; the record stays with status failed, failed_step ensure-0 and the
+    error_code; ufw stays inactive (never enabled). After ufw-enable, a repeat (new key) succeeds, changes 1, record gone.
+  source: [plan.rs inventory, remove.mdx failure and retry, fw-proof-node inactive-firewall]
+  mechanics: proc ufw-disable and ufw-enable, sqlite, ufw status
+  fx_unchanged: true
+  fixtures_sql: none
+
+- id: remove-failed-rule
+  expectation: >-
+    With ufw disabled, allow 8449 fails (record failed, no line). Enable ufw. Remove 8449: succeeded with skipped
+    firewall.rule_absent, record deleted. A failed rule stays removable.
+  source: [destroy matches records of any status, remove.mdx]
+  mechanics: proc ufw-disable and ufw-enable, seeding allow
+  fx_unchanged: true
+  fixtures_sql: none
+
+- id: retained-role-line
+  expectation: >-
+    Node 2 holds a role whose desired managed rule has the same tuple as an operator rule (for example allow 8450/tcp from
+    any), and the line is in ufw. Remove the operator rule: the order carries retain true; receipt applied changes 0;
+    result skipped firewall.rule_absent; the line stays and still connects; the operator record is deleted.
+  source: [FirewallMutationInput::capture retain, crate test a_retained_removal_leaves_the_managed_line, remove.mdx]
+  mechanics: a role row on Node 2 whose desired rules include the tuple; the line added as the role's managed line
+  fx_unchanged: true
+  fixtures_sql: add a node_roles row on node 2 and the operator rule record; blocked until the spike ports NodeFirewallDesiredRules
+  blocked_by: Rust read of the Node's desired managed rules (see read_needs)
+
+- id: remove-verify-failed
+  expectation: >-
+    A ufw whose delete reports success but leaves the line. Remove: failed with firewall.remove_verify_failed, record
+    failed; after the fault is cleared a repeat succeeds and deletes the line.
+  source: [plan.rs check, lib.rs error list]
+  mechanics: a target fault that makes `ufw --force delete` a no-op
+  fx_unchanged: false   # needs a new `fx proc` action, for example ufw-sticky-delete, and its undo
+  fixtures_sql: none
+
+- id: recovered-projection
+  expectation: >-
+    Engine on crash-after-receipt-commit: remove of a seeded rule; within 10 s the engine is dead with the step done and
+    the Operation running. After a normal engine the reconciler ends it: succeeded, the record deleted exactly once, the
+    line gone; the late receipt counts as late only.
+  source: [scenarios-recovery D6; engine.rs reconcile_runs filters kind = firewall.allow today]
+  mechanics: proc restart-engine crash-after-receipt-commit, then restart-engine
+  fx_unchanged: true
+  fixtures_sql: none
+
+# Shared admission and recovery cases: same mechanics, the remove route as the request. Run them per kind only where the
+# note says the remove expectation differs.
+shared:
+- {id: missing-grant, from: scenarios-admission.yaml, note: "403 node_access.required before the match; same as allow"}
+- {id: malformed-key, from: scenarios-admission.yaml, note: same as allow}
+- {id: changed-input, from: scenarios-admission.yaml, note: covered by replay-after-delete}
+- {id: retry-key, from: scenarios-admission.yaml, note: covered by replay-after-delete}
+- {id: invalid-input, from: scenarios-admission.yaml, note: "differs: protocol any is valid for remove; use port 70000 and protocol icmp"}
+- {id: busy-node, from: scenarios-admission.yaml, note: "differs: returns rule_not_found on Node 5; see busy-target"}
+- {id: unsupported-node, from: scenarios-admission.yaml, note: "differs: needs a rule on Node 3; see unsupported-node"}
+- {id: executor-offline, from: fw-proof-node, note: same engine path; run once for remove only if the reconciler change is kind-specific}
+- {id: D1-D5, from: scenarios-recovery.yaml, note: same start and send path; requires the reconciler to include firewall.remove}
+
+read_needs:
+- The recorded rules of one Node filtered by port, and optionally source and protocol, with port, protocol, source, action and label for the ambiguous error. The same rows `firewall:list` returns; one Rust reader should serve both.
+- The Node's desired managed rules (NodeFirewallDesiredRules::forNode) to compute `retain`. The spike does not port role or managed rules; `firewall:list --managed` needs the same reader.
+- No live ufw read in the Gateway: the executor reads ufw itself.
+
+uncovered:
+- CLI confirmation (`--yes`, input.cancelled, input.confirmation_required): the spike has no CLI.
+- IPv6 lines: as allow's negative:ipv6.
+- engine.step_budget_exceeded for remove: shared with allow's deadline case.
