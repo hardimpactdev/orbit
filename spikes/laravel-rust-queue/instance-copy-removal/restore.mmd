@@ -22,6 +22,8 @@ sequenceDiagram
   %%> Require a single member, no container, unregister, Schedule or SQLite, only captured PostgreSQL servers and unchanged owned connection IDs. Every attempt must be settled. Reject a deleting step that ran, and a bound run missing explicit skips of planned source deletion, Process removal or teardown. Never settle an expired destroy here.
   Note over EN: Verify checkout and Route<br/>current observer · same target
   %%> The online agent must report the recorded checkout path and normalized repository. Exactly one saved retiring Route still targets only this Instance. Refuse an open conflicting Instance/Route operation or an existing Instance lock.
+  Note over EN: Qualify the restore plan<br/>before binding the Rust owner
+  %%> For each captured server require both the availability read and the OID/name-matched cleanup transaction. Qualify every selected publisher action and feature on its serving Node. Any missing contract excludes this plan before the first CSR, site change or republish.
   Note over EN: Hold Instance and Nodes<br/>instance:ID · pending publish
   %%> Capture the same Route with an active target in memory, prepared workloads and empty APP_URL writes on both sides. Retain the removing/retiring rows. Bind the new restore Operation, its removal ID, locked Instance and serving Nodes. Re-render a promoted waiting restore from that prospective state.
   EN-->>GW: Return the Operation ID
@@ -32,21 +34,24 @@ sequenceDiagram
   %%> After commit the existing durable subscriber dispatches by stored worker owner. Rust reloads the bound plan. Gate the entire candidate on every participating Node’s reported actions and features before its first mutation.
   Note over EN: Bind each signed order<br/>Node · action · target · step
   %%> For each host call below, publish one expiring signed order to orbit.node.<node>.orders. The executor verifies the target and reports on orbit.receipts.<node>. PHP delivers the event to the stored Rust owner. Rust persists the matched Operation:step, Node, action, target and terminal output before advancing dependants or acknowledging. Preserve the journal identity across redelivery.
-  EN->>B: Read database availability<br/>per server · names · datallowconn
-  %%> Independent server reads fan out over captured server IDs. Each verifies every named database exists and accepts connections. A closed or missing database fails before Route mutation. The check never opens a database.
-  B-->>EN: Join database checks<br/>typed receipt per server
-  %%> Validate the bound server and names on every response. With no owned databases the set is empty. Continue to publication only when the complete set passes.
+  par Captured database servers
+  EN->>B: Read database availability<br/>spike blocker · SQL catalog read
+  %%> One proposed read per server verifies that every admitted database name exists and accepts connections (datallowconn). Fan out across servers. Missing or closed names stop the plan. The spike has no such typed read.
+  and Independent publisher observations
   EN->>P: Read publication inputs<br/>accounts · root trust · guards
-  %%> Use the captured republish plan. Independent account/root reads can overlap. Validate all applicable account, current-file revision and trust inputs before their dependent writes.
-  EN->>P: Request the site's CSR<br/>tls.ensure_csr · when needed
+  %%> Account and trust-anchor observations can run together under the serving-Node hold. Check their receipts and any applicable revision at its dependent write.
+  end
+  Note over EN: Join required observations<br/>all servers and publisher guards
+  %%> Check each receipt against its server and names or its serving Node and resource. An empty database set contributes no orders. The PostgreSQL case waits for every availability result as well as a qualified cleanup and publisher before any Route mutation.
+  EN->>P: Request the site's CSR<br/>after eligibility and read checks
   %%> For each admitted leaf keep the key on its Node. Persist the correlated CSR receipt and sign the verified request at the Gateway. Prepared workloads preserve the existing application environment.
-  EN->>P: Republish the same Route<br/>leaves · site · Caddy
+  EN->>P: Republish the same Route<br/>requires qualified publication
   %%> After signing, admit any required LAN allow before site publication. Install the certificates, access, pool and site changes per Node. Reuse scoped private publication only where its guards and placement match. Whole-file publication needs stock candidate validation and promotion before reload.
   Note over EN: Verify serving readiness<br/>TLS · same hostname
   %%> Check the site over trusted TLS. Complete any admitted Ingress opening and private DNS publication in the captured child order and join their receipts before journal cleanup. The ready publication belongs to the restore Operation. It authorizes the journal step, while the Route row still says retiring.
-  EN->>B: Clear matched journals<br/>one transaction per server
-  %%> Inside each server transaction repeat existence and datallowconn checks. If the journal exists, delete only entries matching the live database OID and name in the captured name set. Await each committed result. Keep any unrelated rows.
-  Note over EN: Abandon removal members<br/>then Route · then Instance
+  EN->>B: Clear matched journals<br/>spike blocker · OID/name cleanup
+  %%> The spike lacks this transaction. After ready publication, recheck existence and datallowconn inside each server transaction, even with an earlier passing read. If the journal exists, delete only entries matching the live database OID and name in the captured name set. Await each committed result. Keep any unrelated rows.
+  Note over EN: Abandon removal members<br/>after every clear commits
   %%> On the first successful terminal projection, lock and recheck all three records. Abandon members and removal, activate and mark published the same Route, then activate Instance and broadcast. Return restored=true and the three IDs, release holds. Failure leaves records recoverable even if physical publication succeeded.
   CLI->>GW: Read the Operation<br/>operation:show ID
   %%> Poll the ordinary Operation endpoint for this ID. Read the resulting resource or absence as specified in the proposed case.
