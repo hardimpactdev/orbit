@@ -144,49 +144,83 @@ it('reads its key from the Gateway config and refuses a missing or malformed one
     expect(fn () => ExecutorOrderSigner::fromConfig())->toThrow(RuntimeException::class);
 });
 
-it('refuses a valid nftables table the caller does not own before it signs', function (string $action, array $input): void {
+it('refuses a valid nftables table the caller does not own before it signs', function (string $action, string $target, array $input): void {
     [$secret] = executor_test_keypair();
 
-    expect(fn () => (new ExecutorOrderSigner($secret))->sign(executor_operation(), $action, '7', input: $input))
+    expect(fn () => (new ExecutorOrderSigner($secret))->sign(executor_operation(), $action, $target, input: $input))
         ->toThrow(InvalidArgumentException::class, 'The caller does not own nftables table ['.($input['table'] ?? '').'].');
 })->with([
-    'remove neighbor' => ['nft.table.ensure', ['family' => 'inet', 'table' => 'neighbor', 'state' => 'absent']],
-    'remove filter' => ['nft.table.ensure', ['family' => 'inet', 'table' => 'filter', 'state' => 'absent']],
-    'remove the bus guard' => ['nft.table.ensure', ['family' => 'inet', 'table' => 'orbit_bus_guard', 'state' => 'absent']],
-    'replace neighbor' => ['nft.table.ensure', ['family' => 'inet', 'table' => 'neighbor', 'state' => 'present', 'chains' => []]],
-    'read neighbor' => ['nft.counter.read', ['family' => 'inet', 'table' => 'neighbor']],
-    'missing table' => ['nft.table.ensure', ['family' => 'inet', 'state' => 'absent']],
+    'remove neighbor' => ['nft.table.ensure', '7:'.AiRouterModelForwarder::TableScope, ['family' => 'inet', 'table' => 'neighbor', 'state' => 'absent']],
+    'remove filter' => ['nft.table.ensure', '7:'.AiRouterModelForwarder::TableScope, ['family' => 'inet', 'table' => 'filter', 'state' => 'absent']],
+    'remove the bus guard' => ['nft.table.ensure', '7:'.InstanceEgress::TableScope, ['family' => 'inet', 'table' => 'orbit_bus_guard', 'state' => 'absent']],
+    'replace neighbor' => ['nft.table.ensure', '7:'.AiRouterModelForwarder::TableScope, ['family' => 'inet', 'table' => 'neighbor', 'state' => 'present', 'chains' => []]],
+    'read neighbor' => ['nft.counter.read', '7:'.AiRouterModelForwarder::TableScope, ['family' => 'inet', 'table' => 'neighbor']],
+    'missing table' => ['nft.table.ensure', '7:'.AiRouterModelForwarder::TableScope, ['family' => 'inet', 'state' => 'absent']],
+    'bare node removes the forwarder table' => ['nft.table.ensure', '7', ['family' => 'inet', 'table' => AiRouterModelForwarder::Table, 'state' => 'absent']],
+    'bare node removes the egress table' => ['nft.table.ensure', '7', ['family' => 'inet', 'table' => InstanceEgress::Table, 'state' => 'absent']],
 ]);
 
 it('refuses a counter read of an unowned table before it signs', function (): void {
     [$secret] = executor_test_keypair();
 
-    expect(fn () => (new ExecutorOrderSigner($secret))->signRead(7, 'nft.counter.read', '7', ['family' => 'inet', 'table' => 'neighbor']))
+    expect(fn () => (new ExecutorOrderSigner($secret))->signRead(7, 'nft.counter.read', '7:'.AiRouterModelForwarder::TableScope, ['family' => 'inet', 'table' => 'neighbor']))
         ->toThrow(InvalidArgumentException::class, 'The caller does not own nftables table [neighbor].');
 });
 
-it('signs removal and a counter read only for a table the caller owns', function (string $action, string $table): void {
+it('refuses one nftables caller signing the other caller\'s table', function (string $action, string $scope, string $table): void {
+    [$secret] = executor_test_keypair();
+    $input = $action === 'nft.counter.read'
+        ? ['family' => 'inet', 'table' => $table]
+        : ['family' => 'inet', 'table' => $table, 'state' => 'absent'];
+    $signer = new ExecutorOrderSigner($secret);
+    $target = '7:'.$scope;
+    $message = 'The caller does not own nftables table ['.$table.'].';
+
+    expect(fn () => $signer->sign(executor_operation(), $action, $target, input: $input))->toThrow(InvalidArgumentException::class, $message);
+    expect(fn () => $signer->signRead(7, $action, $target, $input))->toThrow(InvalidArgumentException::class, $message);
+    expect(fn () => $signer->signStep(executor_operation(), 7, 'table', $action, $target, $input))->toThrow(InvalidArgumentException::class, $message);
+})->with([
+    'forwarder removes the egress table' => ['nft.table.ensure', AiRouterModelForwarder::TableScope, InstanceEgress::Table],
+    'egress removes the forwarder table' => ['nft.table.ensure', InstanceEgress::TableScope, AiRouterModelForwarder::Table],
+    'forwarder reads the egress table' => ['nft.counter.read', AiRouterModelForwarder::TableScope, InstanceEgress::Table],
+    'egress reads the forwarder table' => ['nft.counter.read', InstanceEgress::TableScope, AiRouterModelForwarder::Table],
+]);
+
+it('refuses a caller scope addressed to another node', function (): void {
+    [$secret] = executor_test_keypair();
+
+    expect(fn () => (new ExecutorOrderSigner($secret))->sign(executor_operation(42, 7), 'nft.table.ensure', '8:'.AiRouterModelForwarder::TableScope, input: ['family' => 'inet', 'table' => AiRouterModelForwarder::Table, 'state' => 'absent']))
+        ->toThrow(InvalidArgumentException::class, 'The caller does not own nftables table ['.AiRouterModelForwarder::Table.'].');
+});
+
+it('signs removal and a counter read only for the table of that caller', function (string $action, string $scope, string $table): void {
     [$secret, $public] = executor_test_keypair();
     $input = $action === 'nft.counter.read'
         ? ['family' => 'inet', 'table' => $table]
         : ['family' => 'inet', 'table' => $table, 'state' => 'absent'];
+    $target = '7:'.$scope;
+    $signer = new ExecutorOrderSigner($secret);
 
-    $order = (new ExecutorOrderSigner($secret))->sign(executor_operation(), $action, '7', input: $input);
+    $order = $signer->sign(executor_operation(), $action, $target, input: $input);
     [$payload, $bytes, $signature] = executor_split($order->wire);
+    $read = $signer->signRead(7, $action, $target, $input);
+    [$readPayload, $readBytes, $readSignature] = executor_split($read->wire);
 
     expect(sodium_crypto_sign_verify_detached($signature, $bytes, $public))->toBeTrue()
-        ->and($payload)->toMatchArray(['action' => $action, 'input' => $input]);
+        ->and($payload)->toMatchArray(['action' => $action, 'target' => $target, 'input' => $input])
+        ->and(sodium_crypto_sign_verify_detached($readSignature, $readBytes, $public))->toBeTrue()
+        ->and($readPayload)->toMatchArray(['action' => $action, 'target' => $target, 'operation' => 'read:'.$target, 'input' => $input]);
 })->with([
-    'remove the forwarder table' => ['nft.table.ensure', AiRouterModelForwarder::Table],
-    'remove the egress table' => ['nft.table.ensure', InstanceEgress::Table],
-    'read the forwarder table' => ['nft.counter.read', AiRouterModelForwarder::Table],
-    'read the egress table' => ['nft.counter.read', InstanceEgress::Table],
+    'remove the forwarder table' => ['nft.table.ensure', AiRouterModelForwarder::TableScope, AiRouterModelForwarder::Table],
+    'remove the egress table' => ['nft.table.ensure', InstanceEgress::TableScope, InstanceEgress::Table],
+    'read the forwarder table' => ['nft.counter.read', AiRouterModelForwarder::TableScope, AiRouterModelForwarder::Table],
+    'read the egress table' => ['nft.counter.read', InstanceEgress::TableScope, InstanceEgress::Table],
 ]);
 
-it('admits the tables the model forwarder and the instance egress proxy own', function (): void {
+it('admits each nftables caller only its own table', function (): void {
     expect(NftTableAdmission::Tables)->toBe([
-        AiRouterModelForwarder::Table,
-        InstanceEgress::Table,
+        AiRouterModelForwarder::TableScope => AiRouterModelForwarder::Table,
+        InstanceEgress::TableScope => InstanceEgress::Table,
     ]);
 });
 

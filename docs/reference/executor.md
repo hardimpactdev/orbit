@@ -628,7 +628,7 @@ Each meets the [five conditions](#what-a-primitive-may-be). It is one cgroup, th
 
 `nft.table.ensure` converges one nftables table in the `inet` family, or deletes it. `nft.counter.read` reads the anonymous counters on the rules of that same table and changes nothing. The order names the table. Neither action reads or writes ufw, and neither changes any other table.
 
-The Gateway signs both actions only for a table the caller owns. The model forwarder owns `orbit_ai_router_forwarder`. The instance egress proxy owns `orbit_instance_egress`. A valid name outside that pair, such as `neighbor` or `filter`, is refused before the order is signed, so removal never deletes it.
+The order's target is `<node>:<scope>`, the Node's part for that caller. The Gateway signs both actions only for that scope's table. The model forwarder signs as `ai-router-forwarder` and may name only `orbit_ai_router_forwarder`. The instance egress proxy signs as `instance-egress` and may name only `orbit_instance_egress`. Another scope's table, a bare node id, and any other name, such as `neighbor` or `filter`, are refused before the order is signed, so removal never deletes it.
 
 `nft.table.ensure` takes `{"family": "inet", "table", "state"}`. `state` is `present` or `absent`. Present also takes `chains`, and may take `sets`. Absent takes neither, not even an empty list. The family is exactly `inet`. A name is 1 to 64 characters: a letter or `_`, then letters, digits or `_`, and not a keyword of the nftables language (`table`, `flush`, `fwd` and the rest the executor refuses). An unknown field, or `null` where a value is required, is `host.input_invalid`.
 
