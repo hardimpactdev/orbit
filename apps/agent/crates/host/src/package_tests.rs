@@ -1,10 +1,11 @@
-//! `package.ensure` against a fake package manager. The fake stands in for `dpkg-query`, `apt-cache`, `apt-get` and
-//! `dpkg` on the clean command path, so a test never reads the system apt database. It applies the fixed argv to its
-//! own package database and the tests record that database.
+//! `package.ensure` against a fake package manager, and against the real apt resolver in a disposable package root.
+//! The fake stands in for `dpkg-query`, `apt-cache`, `apt-get` and `dpkg` on the clean command path, so those tests
+//! never read the system apt database. The real-resolver tests point apt at their own root.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 use serde_json::json;
@@ -28,6 +29,8 @@ struct Manager {
     install_as: RefCell<Option<String>>,
     /// The next `dpkg-query` answer, once, instead of the database.
     once: RefCell<Option<String>>,
+    /// The simulated transaction, once, instead of one `Inst` line for the pin.
+    plan: RefCell<Option<String>>,
 }
 
 impl Manager {
@@ -39,6 +42,7 @@ impl Manager {
             calls: RefCell::default(),
             install_as: RefCell::default(),
             once: RefCell::default(),
+            plan: RefCell::default(),
         };
         manager.at("wget", "1.21-1");
         manager
@@ -77,6 +81,11 @@ impl Manager {
 
     fn once(&self, stdout: &str) {
         *self.once.borrow_mut() = Some(stdout.to_owned());
+    }
+
+    /// The next simulation answers `stdout` instead of one `Inst` line for the pin.
+    fn transaction(&self, stdout: &str) {
+        *self.plan.borrow_mut() = Some(stdout.to_owned());
     }
 
     /// The package database the fake holds, which is the state the commands left.
@@ -182,6 +191,25 @@ const INSTALL_PREFIX: &[&str] = &[
     "--allow-downgrades",
     "--",
 ];
+const SIMULATE_PREFIX: &[&str] = &[
+    "/usr/bin/env",
+    "LC_ALL=C",
+    "DEBIAN_FRONTEND=noninteractive",
+    "/usr/bin/apt-get",
+    "-o",
+    "DPkg::Lock::Timeout=300",
+    "-o",
+    "Dpkg::Options::=--force-confdef",
+    "-o",
+    "Dpkg::Options::=--force-confold",
+    "--simulate",
+    "install",
+    "--yes",
+    "--no-install-recommends",
+    "--no-remove",
+    "--allow-downgrades",
+    "--",
+];
 const REMOVE_PREFIX: &[&str] = &[
     "/usr/bin/env",
     "LC_ALL=C",
@@ -213,6 +241,13 @@ impl System for Manager {
         }
         if let Ok(package) = operand(argv, MADISON_PREFIX) {
             return Ok(self.madison(package));
+        }
+        if let Ok(pin) = operand(argv, SIMULATE_PREFIX) {
+            if let Some(stdout) = self.plan.borrow_mut().take() {
+                return Ok(stdout);
+            }
+            let (package, version) = pin.split_once('=').ok_or_else(|| format!("pin: {pin}"))?;
+            return Ok(format!("Inst {package} ({version} example [all])\n"));
         }
         Err(format!("unexpected read: {argv:?}"))
     }
@@ -286,21 +321,22 @@ fn first_install_sets_the_pin_and_a_repeat_changes_nothing() {
             "/usr/bin/dpkg-query",
             "/usr/bin/apt-cache",
             "/usr/bin/apt-get",
+            "/usr/bin/apt-get",
             "/usr/bin/dpkg-query",
             "/usr/bin/dpkg-query"
         ]
         .map(str::to_owned),
         "the replay reads and does not install again"
     );
-    let install = manager
+    let apt: Vec<Vec<String>> = manager
         .calls
         .borrow()
         .iter()
-        .find(|argv| argv.iter().any(|arg| arg == "/usr/bin/apt-get"))
-        .expect("apt-get")
-        .clone();
+        .filter(|argv| argv.iter().any(|arg| arg == "/usr/bin/apt-get"))
+        .cloned()
+        .collect();
     assert_eq!(
-        install,
+        apt[1],
         strings(&[
             "/usr/bin/env",
             "LC_ALL=C",
@@ -321,12 +357,64 @@ fn first_install_sets_the_pin_and_a_repeat_changes_nothing() {
             "hello=2:1.2.3-1"
         ])
     );
+    let mut simulated = apt[1].clone();
+    let install_at = simulated
+        .iter()
+        .position(|arg| arg == "install")
+        .expect("install");
+    simulated.insert(install_at, "--simulate".to_owned());
+    assert_eq!(
+        apt[0], simulated,
+        "simulation uses the install argument list"
+    );
     assert_eq!(
         manager.database(),
         BTreeMap::from([
             ("hello".to_owned(), at_version("2:1.2.3-1")),
             ("wget".to_owned(), kept())
         ]),
+        "package database the fake observed"
+    );
+}
+
+#[test]
+fn an_upgrade_of_only_the_requested_package_is_installed() {
+    let manager = Manager::new();
+    manager.at("hello", "1.0");
+    manager.offer("hello", &["2.0"]);
+    manager.transaction("Inst hello [1.0] (2.0 example [all])\n");
+    assert_eq!(
+        package_ensure(&manager, &present("hello", "2.0")).expect("upgrade"),
+        1
+    );
+    assert_eq!(
+        manager.database(),
+        BTreeMap::from([
+            ("hello".to_owned(), at_version("2.0")),
+            ("wget".to_owned(), kept())
+        ]),
+        "package database the fake observed"
+    );
+}
+
+#[test]
+fn an_extra_install_in_the_transaction_is_refused_before_apt_changes_the_host() {
+    let manager = Manager::new();
+    manager.offer("hello", &["2.0"]);
+    manager.transaction("Inst hello (2.0 example [all])\nInst extra:amd64 (1.0 example [amd64])\n");
+    let error = package_ensure(&manager, &present("hello", "2.0")).expect_err("extra install");
+    assert_eq!(error.code, "package.transaction");
+    assert_eq!(error.detail, "hello=2.0 would install extra");
+    assert!(
+        manager.calls.borrow().iter().all(|argv| {
+            !argv.iter().any(|arg| arg == "/usr/bin/apt-get")
+                || argv.iter().any(|arg| arg == "--simulate")
+        }),
+        "the install does not run"
+    );
+    assert_eq!(
+        manager.database(),
+        BTreeMap::from([("wget".to_owned(), kept())]),
         "package database the fake observed"
     );
 }
@@ -580,4 +668,277 @@ fn disagreeing_installed_versions_fail_before_a_change() {
         BTreeMap::from([("wget".to_owned(), kept())]),
         "package database the fake observed"
     );
+}
+
+/// A disposable apt root. `APT_CONFIG` and `dpkg --admindir` keep the real resolver off the host database.
+struct Archive {
+    dir: tempfile::TempDir,
+    config: PathBuf,
+    admindir: PathBuf,
+    calls: RefCell<Vec<Vec<String>>>,
+}
+
+struct Deb {
+    package: &'static str,
+    version: &'static str,
+    depends: Option<&'static str>,
+}
+
+impl Archive {
+    fn new(installed: &[(&str, &str)], debs: &[Deb]) -> Self {
+        use std::fmt::Write as _;
+        let dir = tempfile::tempdir().expect("a disposable root");
+        let apt = dir.path().join("apt");
+        let repo = dir.path().join("repo");
+        for path in [
+            "etc/apt/apt.conf.d",
+            "etc/apt/preferences.d",
+            "etc/apt/sources.list.d",
+            "var/lib/apt/lists/partial",
+            "var/lib/dpkg/info",
+            "var/lib/dpkg/updates",
+            "var/cache/apt/archives/partial",
+            "var/log/apt",
+            "tmp",
+        ] {
+            std::fs::create_dir_all(apt.join(path)).expect("root directory");
+        }
+        std::fs::create_dir_all(&repo).expect("repository");
+        let mut status = String::new();
+        for (package, version) in installed {
+            write!(
+                status,
+                "Package: {package}\nStatus: install ok installed\nPriority: optional\nSection: misc\nInstalled-Size: 0\nMaintainer: Orbit <orbit@example.invalid>\nArchitecture: all\nVersion: {version}\nDescription: {package}\n\n"
+            )
+            .expect("status");
+        }
+        let admindir = apt.join("var/lib/dpkg");
+        std::fs::write(admindir.join("status"), status).expect("status");
+        std::fs::write(admindir.join("available"), "").expect("available");
+        for deb in debs {
+            build_deb(&repo, deb);
+        }
+        let scanned = Command::new("dpkg-scanpackages")
+            .current_dir(&repo)
+            .args([".", "/dev/null"])
+            .output()
+            .expect("dpkg-scanpackages");
+        assert!(
+            scanned.status.success(),
+            "dpkg-scanpackages: {}",
+            String::from_utf8_lossy(&scanned.stderr)
+        );
+        std::fs::write(repo.join("Packages"), &scanned.stdout).expect("Packages");
+        let repo_list = repo.display();
+        std::fs::write(
+            apt.join("etc/apt/sources.list"),
+            format!("deb [trusted=yes] file:{repo_list} ./\n"),
+        )
+        .expect("sources.list");
+        let config = dir.path().join("apt.conf");
+        let apt_dir = apt.display();
+        let admin = admindir.display();
+        let log = apt.join("var/log/dpkg.log");
+        std::fs::write(
+            &config,
+            format!(
+                "Dir \"{apt_dir}\";\nDir::State::status \"{admin}/status\";\nDPkg::Options:: \"--admindir={admin}\";\nDPkg::Options:: \"--force-not-root\";\nDPkg::Options:: \"--force-script-chrootless\";\nDPkg::Options:: \"--log={log}\";\nDebug::NoLocking \"true\";\nAPT::Sandbox::User \"root\";\n",
+                log = log.display()
+            ),
+        )
+        .expect("apt.conf");
+        let archive = Self {
+            dir,
+            config,
+            admindir,
+            calls: RefCell::default(),
+        };
+        let updated = Command::new("apt-get")
+            .env("APT_CONFIG", &archive.config)
+            .env("DEBIAN_FRONTEND", "noninteractive")
+            .arg("update")
+            .output()
+            .expect("apt-get update");
+        assert!(
+            updated.status.success(),
+            "apt-get update: {}",
+            String::from_utf8_lossy(&updated.stderr)
+        );
+        archive
+    }
+
+    fn installed(&self) -> String {
+        std::fs::read_to_string(self.admindir.join("status")).expect("status")
+    }
+
+    fn isolated(&self, argv: &[String]) -> Vec<String> {
+        let mut isolated = Vec::with_capacity(argv.len() + 1);
+        for arg in argv {
+            isolated.push(arg.clone());
+            if arg == "/usr/bin/dpkg" || arg == "/usr/bin/dpkg-query" {
+                isolated.push(format!("--admindir={}", self.admindir.display()));
+            }
+        }
+        isolated
+    }
+
+    fn run_argv(&self, argv: &[String]) -> Result<String, String> {
+        self.calls.borrow_mut().push(argv.to_vec());
+        let argv = self.isolated(argv);
+        let output = Command::new(&argv[0])
+            .args(&argv[1..])
+            .env_clear()
+            .env("APT_CONFIG", &self.config)
+            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+            .output()
+            .map_err(|error| error.to_string())?;
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+        }
+    }
+}
+
+fn build_deb(repo: &Path, deb: &Deb) {
+    let work = tempfile::tempdir().expect("deb work directory");
+    let debian = work.path().join("DEBIAN");
+    std::fs::create_dir(&debian).expect("DEBIAN");
+    let depends = match deb.depends {
+        Some(depends) => format!("Depends: {depends}\n"),
+        None => String::new(),
+    };
+    let control = format!(
+        "Package: {package}\nVersion: {version}\nArchitecture: all\nMaintainer: Orbit <orbit@example.invalid>\nDescription: {package}\n{depends}",
+        package = deb.package,
+        version = deb.version
+    );
+    std::fs::write(debian.join("control"), control).expect("control");
+    let package = repo.join(format!("{}_{}_all.deb", deb.package, deb.version));
+    let built = Command::new("dpkg-deb")
+        .args(["--root-owner-group", "--build"])
+        .arg(work.path())
+        .arg(&package)
+        .output()
+        .expect("dpkg-deb");
+    assert!(
+        built.status.success(),
+        "dpkg-deb: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+}
+
+impl System for Archive {
+    fn root(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn run(&self, _seconds: u32, argv: &[String]) -> Result<String, String> {
+        Err(format!(
+            "package.ensure reads through the clean environment: {argv:?}"
+        ))
+    }
+
+    fn status(&self, _seconds: u32, argv: &[String]) -> Result<(Option<i32>, Vec<u8>), String> {
+        Err(format!("package.ensure does not use status: {argv:?}"))
+    }
+
+    fn run_clean(&self, _limit: Duration, argv: &[String]) -> Result<String, String> {
+        self.run_argv(argv)
+    }
+
+    fn change(&self, _seconds: u32, argv: &[String]) -> Result<String, String> {
+        self.run_argv(argv)
+    }
+
+    fn blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
+        Err(format!("no blob {sha256}"))
+    }
+}
+
+#[test]
+fn a_pin_that_would_upgrade_an_unheld_neighbor_is_refused_before_the_host_changes() {
+    let archive = Archive::new(
+        &[("libneigh", "1.0")],
+        &[
+            Deb {
+                package: "libneigh",
+                version: "2.0",
+                depends: None,
+            },
+            Deb {
+                package: "widget",
+                version: "2.0",
+                depends: Some("libneigh (>= 2.0)"),
+            },
+        ],
+    );
+    let before = archive.installed();
+    let error = package_ensure(&archive, &present("widget", "2.0")).expect_err("neighbor upgrade");
+    assert_eq!(error.code, "package.transaction");
+    assert_eq!(error.detail, "widget=2.0 would upgrade libneigh");
+    assert_eq!(
+        archive.installed(),
+        before,
+        "the disposable root is unchanged"
+    );
+    let apt: Vec<_> = archive
+        .calls
+        .borrow()
+        .iter()
+        .filter(|argv| argv.iter().any(|arg| arg == "/usr/bin/apt-get"))
+        .cloned()
+        .collect();
+    assert!(
+        apt.iter()
+            .all(|argv| argv.iter().any(|arg| arg == "--simulate")),
+        "the install does not run: {apt:?}"
+    );
+    assert!(
+        apt.iter().any(|argv| {
+            argv.iter().any(|arg| arg == "--no-remove")
+                && argv.last().is_some_and(|pin| pin == "widget=2.0")
+        }),
+        "simulation uses the install argument list for the pin: {apt:?}"
+    );
+}
+
+#[test]
+fn a_pin_with_no_neighbor_installs_only_that_package() {
+    let archive = Archive::new(
+        &[],
+        &[Deb {
+            package: "solo",
+            version: "1.0",
+            depends: None,
+        }],
+    );
+    assert_eq!(
+        package_ensure(&archive, &present("solo", "1.0")).expect("install"),
+        1
+    );
+    let status = archive.installed();
+    assert_eq!(status.matches("Package:").count(), 1, "{status}");
+    assert!(status.contains("Package: solo\n"), "{status}");
+    assert!(status.contains("Version: 1.0\n"), "{status}");
+    let apt: Vec<Vec<String>> = archive
+        .calls
+        .borrow()
+        .iter()
+        .filter(|argv| argv.iter().any(|arg| arg == "/usr/bin/apt-get"))
+        .cloned()
+        .collect();
+    assert_eq!(apt.len(), 2, "{apt:?}");
+    assert!(!apt[1].iter().any(|arg| arg == "--simulate"), "{apt:?}");
+    let mut simulated = apt[1].clone();
+    let install_at = simulated
+        .iter()
+        .position(|arg| arg == "install")
+        .expect("install");
+    simulated.insert(install_at, "--simulate".to_owned());
+    assert_eq!(
+        apt[0], simulated,
+        "simulation uses the install argument list"
+    );
+    assert_eq!(apt[1].last().map(String::as_str), Some("solo=1.0"));
 }
