@@ -50,6 +50,12 @@ The two isolated Conn owners launched from approval commit `93d2fd3d9c`. Both Co
 The shared owner will publish the full source commit, executable SHA-256, staged source pins and launch contract in `/tmp/process-control-4225.4eid9wb2/ready.json`. Each proof keeps separate fixtures, run identities and evidence. The earlier [PHP Start worker-routing control](swamp/worker-routing/probe.py) used 200 ms polling and did not capture the approved case's independent MainPID and InvocationID assertions. It remains evidence for the shared worker contract.
 
 
+### Shared Start and Stop candidate
+
+The shared implementation commit is `093accd6eedc07bcfdb96ca63c2159851449d9c9`. Its Gateway tree is `d7a01f8b84f882be7a9ab7b8cf90134675a51bf9` and PHP SDK tree is `91eb4cf5199ceab2c16861020f374b44fdc13827`. The recorded verification passed 81 Rust and 219 PHP tests. The locked release build from the commit archive is underway. PHP selects the private Process handler with `ORBIT_RUST_PROCESS_SOCKET`. The server binds that socket using `SPIKE_PROCESS_SOCKET`, and `engine:worker` uses `ORBIT_RUST_ENGINE_SOCKET`. The shared build manifest will identify the executable and exact launch. [Rust tests](/tmp/process-control-4225.4eid9wb2/rust-focused.log) · [PHP tests](/tmp/process-control-4225.4eid9wb2/php-focused-final.log)
+
+The first stock Start attempt, Swamp run `2faa09e4-a7c1-4d72-b642-7850949f02e7`, stopped at the independent SSH precondition before the Start POST. The wire assertion also remained unfulfilled and the cleanup job passed. The owner is correcting access for the independent systemd observation. [Native history](/tmp/process-control-4225.4eid9wb2/start-php-run1.json)
+
 ### Stop stock comparison
 
 The pinned PHP reference `0517c52bf0120bfbaa7bc8259ae76aa00abf86a4` passed `control-stop-unit` in Swamp run `3985c512-82c2-42e9-b0fa-9d90da0eae8a` (`ps-stock07`). All six native assertions passed, including cleanup. Operation 2 returned HTTP 202 and first polled terminal success in 6,032 ms at a 2 s cadence. Independent SSH observed the loaded unit change from active/enabled, MainPID 39 and InvocationID `9314efd78f6545dc905d7a9e4a928ae1`, to inactive/disabled and MainPID 0.
