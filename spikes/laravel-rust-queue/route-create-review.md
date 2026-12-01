@@ -44,3 +44,12 @@ The Caddy Converge implementation owner owns the experimental shared capability 
 | Target Set R2 | [t3/58a07c63](/home/agent/.t3/userdata/worktrees/workspace/t3-58a07c63-48a83a331de3e376) | Owns the operation-specific Rust module and public PUT comparison. Stages the matched release from the shared owner. |
 
 Both Codex runs record `gpt-6.2-sol` with `high` effort. The two stock PHP comparisons proceed independently. The owners exchange the publisher interface, Target Set source commit and matched release manifest under `/tmp/route-caddy-4225.I7mw73gg/`. The common Route integration has a separate commit boundary for eventual reconciliation with the independently built Process branch.
+
+### Target Set module and stock attempts
+
+Target Set's scoped implementation is `c5ab734e10bea91efc5906a34b3334fc89772aae`. The module blob is `a576e2c061d5c5fef9fd1227abf79f092b99db26` and the focused test source blob is `1eb4abfd379fda1c8e3bba337b5951d6e4800666`. The owner manifest records the shared publisher and durable-worker hooks. Focused integration tests and native comparison credit await the matched build and passing runs. [Module](/home/agent/.t3/userdata/worktrees/workspace/t3-58a07c63-48a83a331de3e376/spikes/laravel-rust-queue/src/route_target_set.rs) · [Source manifest](/tmp/route-caddy-4225.I7mw73gg/target-source.json)
+
+- Stock attempt `d3faaea0-f634-4180-a344-070c877a3893` failed at `setup / launch`. The PUT was skipped. Native cleanup and its assertion passed. [Swamp verdict](/tmp/route-caddy-4225.I7mw73gg/target-stock1-native.json)
+- Stock attempt `7f22a4ad-53fe-4977-b819-965e8ae46acc` (`wr-rt-stock2`) was cancelled during setup before the PUT. Its `cleanup / down` execution was cancelled and its cleanup assertion skipped. A separate read-only check on `nested-gateway` at 23:02:47 UTC found the exact run directory and scope cgroup absent, systemd `LoadState=not-found`, and zero matching processes or named network namespaces. The fixture is clean by that observation. The native verdict remains cancelled. [Swamp verdict](/tmp/route-caddy-4225.I7mw73gg/target-stock2-native.json) · [Scoped cleanup observation](/tmp/route-caddy-4225.I7mw73gg/target-stock2-cleanup-check.json)
+
+Both attempts stopped in fixture setup. The current Target Set owner retains the single stock retry and candidate proof.
