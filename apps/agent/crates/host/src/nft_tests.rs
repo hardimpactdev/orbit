@@ -1,7 +1,7 @@
 //! `nft.table.ensure` and `nft.counter.read`. A real `nft` runs in a disposable network namespace.
 //! Without `nft`, a fake on `PATH` records the arguments and refuses a string from the order.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use super::{nft_counter_read, nft_table_ensure};
+use super::{nft_counter_read, nft_table_ensure, Counter, Counters};
 
 const FAKE: &str = r#"#!/bin/sh
 log=${NFT_LOG:?}
@@ -145,6 +145,68 @@ fn repeat_deletion_invalid_input_and_neighbor() {
     let neighbor_before = lab.install_neighbor();
     let neighbor = present_then_reject(&lab);
     remove_both(&lab, &neighbor, &neighbor_before);
+}
+
+#[test]
+fn a_dormant_table_with_matching_rules_is_replaced() {
+    let input = json!({
+        "family": "inet",
+        "table": "relay",
+        "state": "present",
+        "chains": [{
+            "name": "input",
+            "type": "filter",
+            "hook": "input",
+            "priority": {"base": "filter", "offset": 0},
+            "policy": "drop",
+            "rules": [{"counter": true, "statement": "drop"}]
+        }]
+    });
+    let active = Listed::new(ruled(None), ruled(None));
+    assert_eq!(nft_table_ensure(&active, &input).expect("active"), 0);
+    assert!(
+        !active.loaded_file(),
+        "a table with no flags was loaded: {:?}",
+        active.calls.borrow()
+    );
+
+    let dormant = Listed::new(ruled(Some("dormant")), ruled(None));
+    assert_eq!(
+        nft_table_ensure(&dormant, &input).expect("dormant"),
+        1,
+        "a dormant table was accepted as a no-op"
+    );
+    assert!(
+        dormant.loaded_file(),
+        "a dormant table was not replaced: {:?}",
+        dormant.calls.borrow()
+    );
+}
+
+#[test]
+fn named_counter_references_keep_anonymous_counters() {
+    let listed = Listed::new(mixed_counters(), mixed_counters());
+    let read = nft_counter_read(&listed, &json!({"family": "inet", "table": "relay"}))
+        .unwrap_or_else(|failure| panic!("{} {}", failure.code, failure.detail));
+    assert_eq!(
+        read,
+        Counters {
+            counters: vec![
+                Counter {
+                    chain: "input".to_owned(),
+                    rule: 1,
+                    packets: 4,
+                    bytes: 8
+                },
+                Counter {
+                    chain: "forward".to_owned(),
+                    rule: 0,
+                    packets: 1,
+                    bytes: 2
+                },
+            ]
+        }
+    );
 }
 
 fn present_then_reject(lab: &Net) -> Value {
@@ -445,6 +507,124 @@ fn fake_at(dir: &Path) -> PathBuf {
     fs::write(&program, FAKE).expect("fake");
     fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).expect("mode");
     program
+}
+
+/// `nft -j` answers. `before` is the table listing until a real load, then `after`.
+struct Listed {
+    root: tempfile::TempDir,
+    calls: RefCell<Vec<Vec<String>>>,
+    before: Vec<u8>,
+    after: Vec<u8>,
+    loaded: Cell<bool>,
+}
+
+impl Listed {
+    fn new(before: Vec<u8>, after: Vec<u8>) -> Self {
+        Self {
+            root: tempfile::tempdir().expect("root"),
+            calls: RefCell::new(Vec::new()),
+            before,
+            after,
+            loaded: Cell::new(false),
+        }
+    }
+
+    fn loaded_file(&self) -> bool {
+        self.calls.borrow().iter().any(|argv| {
+            argv.iter().any(|arg| arg == "--file") && argv.iter().all(|arg| arg != "--check")
+        })
+    }
+}
+
+impl crate::System for Listed {
+    fn root(&self) -> &Path {
+        self.root.path()
+    }
+    fn run(&self, _: u32, argv: &[String]) -> Result<String, String> {
+        Err(format!("run {argv:?}"))
+    }
+    fn status(&self, _: u32, argv: &[String]) -> Result<(Option<i32>, Vec<u8>), String> {
+        Err(format!("status {argv:?}"))
+    }
+    fn change(&self, _: u32, argv: &[String]) -> Result<String, String> {
+        Err(format!("change {argv:?}"))
+    }
+    fn run_clean(&self, _: Duration, argv: &[String]) -> Result<String, String> {
+        Err(format!("run_clean {argv:?}"))
+    }
+    fn blob(&self, _: &str) -> Result<Vec<u8>, String> {
+        Err("blob".to_owned())
+    }
+    fn status_input(
+        &self,
+        _: u32,
+        argv: &[String],
+        _: Option<&[u8]>,
+    ) -> Result<(Option<i32>, Vec<u8>), String> {
+        let file = argv.iter().any(|arg| arg == "--file");
+        let check = argv.iter().any(|arg| arg == "--check");
+        if file && !check {
+            self.loaded.set(true);
+        }
+        self.calls.borrow_mut().push(argv.to_vec());
+        let stdout = if argv.iter().any(|arg| arg == "tables") {
+            tables_json()
+        } else if argv.iter().any(|arg| arg == "table") {
+            if self.loaded.get() {
+                self.after.clone()
+            } else {
+                self.before.clone()
+            }
+        } else {
+            Vec::new()
+        };
+        Ok((Some(0), stdout))
+    }
+}
+
+fn tables_json() -> Vec<u8> {
+    json!({
+        "nftables": [
+            {"metainfo": {"version": "0", "release_name": "test", "json_schema_version": 1}},
+            {"table": {"family": "inet", "name": "relay", "handle": 1}}
+        ]
+    })
+    .to_string()
+    .into_bytes()
+}
+
+fn ruled(flag: Option<&str>) -> Vec<u8> {
+    let mut table = json!({"family": "inet", "name": "relay", "handle": 1});
+    if let Some(flag) = flag {
+        table["flags"] = json!([flag]);
+    }
+    json!({
+        "nftables": [
+            {"metainfo": {"version": "0", "release_name": "test", "json_schema_version": 1}},
+            {"table": table},
+            {"chain": {"family": "inet", "table": "relay", "name": "input", "handle": 2, "type": "filter", "hook": "input", "prio": 0, "policy": "drop"}},
+            {"rule": {"family": "inet", "table": "relay", "chain": "input", "handle": 3, "expr": [{"counter": {"packets": 3, "bytes": 4}}, {"drop": null}]}}
+        ]
+    })
+    .to_string()
+    .into_bytes()
+}
+
+fn mixed_counters() -> Vec<u8> {
+    json!({
+        "nftables": [
+            {"metainfo": {"version": "0", "release_name": "test", "json_schema_version": 1}},
+            {"table": {"family": "inet", "name": "relay", "handle": 1}},
+            {"counter": {"family": "inet", "table": "relay", "name": "named_one", "packets": 9, "bytes": 9}},
+            {"chain": {"family": "inet", "table": "relay", "name": "input", "handle": 2}},
+            {"rule": {"family": "inet", "table": "relay", "chain": "input", "handle": 3, "expr": [{"counter": "named_one"}, {"drop": null}]}},
+            {"rule": {"family": "inet", "table": "relay", "chain": "input", "handle": 4, "expr": [{"counter": {"packets": 4, "bytes": 8}}, {"drop": null}]}},
+            {"chain": {"family": "inet", "table": "relay", "name": "forward", "handle": 5}},
+            {"rule": {"family": "inet", "table": "relay", "chain": "forward", "handle": 6, "expr": [{"counter": "named_two"}, {"counter": {"packets": 1, "bytes": 2}}, {"drop": null}]}}
+        ]
+    })
+    .to_string()
+    .into_bytes()
 }
 
 struct Quiet {

@@ -3,8 +3,11 @@
 declare(strict_types=1);
 
 use App\Domain\Executor\ExecutorOrderSigner;
+use App\Domain\Executor\NftTableAdmission;
+use App\Domain\Instances\InstanceEgress;
 use App\Models\Operation;
 use Illuminate\Support\Carbon;
+use Orbit\Extensions\AiRouter\Domain\AiRouterModelForwarder;
 
 /** A throwaway key for one test; nothing outside the test sees it. */
 function executor_test_keypair(): array
@@ -139,6 +142,62 @@ it('reads its key from the Gateway config and refuses a missing or malformed one
     expect(fn () => ExecutorOrderSigner::fromConfig())->toThrow(RuntimeException::class, 'ORBIT_EXECUTOR_SIGNING_KEY is not a base64 Ed25519 secret key.');
     config(['orbit.executor.signing_key' => base64_encode('short')]);
     expect(fn () => ExecutorOrderSigner::fromConfig())->toThrow(RuntimeException::class);
+});
+
+it('refuses a valid nftables table the caller does not own before it signs', function (string $action, array $input): void {
+    [$secret] = executor_test_keypair();
+
+    expect(fn () => (new ExecutorOrderSigner($secret))->sign(executor_operation(), $action, '7', input: $input))
+        ->toThrow(InvalidArgumentException::class, 'The caller does not own nftables table ['.($input['table'] ?? '').'].');
+})->with([
+    'remove neighbor' => ['nft.table.ensure', ['family' => 'inet', 'table' => 'neighbor', 'state' => 'absent']],
+    'remove filter' => ['nft.table.ensure', ['family' => 'inet', 'table' => 'filter', 'state' => 'absent']],
+    'remove the bus guard' => ['nft.table.ensure', ['family' => 'inet', 'table' => 'orbit_bus_guard', 'state' => 'absent']],
+    'replace neighbor' => ['nft.table.ensure', ['family' => 'inet', 'table' => 'neighbor', 'state' => 'present', 'chains' => []]],
+    'read neighbor' => ['nft.counter.read', ['family' => 'inet', 'table' => 'neighbor']],
+    'missing table' => ['nft.table.ensure', ['family' => 'inet', 'state' => 'absent']],
+]);
+
+it('refuses a counter read of an unowned table before it signs', function (): void {
+    [$secret] = executor_test_keypair();
+
+    expect(fn () => (new ExecutorOrderSigner($secret))->signRead(7, 'nft.counter.read', '7', ['family' => 'inet', 'table' => 'neighbor']))
+        ->toThrow(InvalidArgumentException::class, 'The caller does not own nftables table [neighbor].');
+});
+
+it('signs removal and a counter read only for a table the caller owns', function (string $action, string $table): void {
+    [$secret, $public] = executor_test_keypair();
+    $input = $action === 'nft.counter.read'
+        ? ['family' => 'inet', 'table' => $table]
+        : ['family' => 'inet', 'table' => $table, 'state' => 'absent'];
+
+    $order = (new ExecutorOrderSigner($secret))->sign(executor_operation(), $action, '7', input: $input);
+    [$payload, $bytes, $signature] = executor_split($order->wire);
+
+    expect(sodium_crypto_sign_verify_detached($signature, $bytes, $public))->toBeTrue()
+        ->and($payload)->toMatchArray(['action' => $action, 'input' => $input]);
+})->with([
+    'remove the forwarder table' => ['nft.table.ensure', AiRouterModelForwarder::Table],
+    'remove the egress table' => ['nft.table.ensure', InstanceEgress::Table],
+    'read the forwarder table' => ['nft.counter.read', AiRouterModelForwarder::Table],
+    'read the egress table' => ['nft.counter.read', InstanceEgress::Table],
+]);
+
+it('admits the tables the model forwarder and the instance egress proxy own', function (): void {
+    expect(NftTableAdmission::Tables)->toBe([
+        AiRouterModelForwarder::Table,
+        InstanceEgress::Table,
+    ]);
+});
+
+it('still signs another action when its input names an nftables table', function (): void {
+    [$secret, $public] = executor_test_keypair();
+
+    $order = (new ExecutorOrderSigner($secret))->sign(executor_operation(), 'proof.noop', '7', input: ['table' => 'neighbor']);
+    [$payload, $bytes, $signature] = executor_split($order->wire);
+
+    expect(sodium_crypto_sign_verify_detached($signature, $bytes, $public))->toBeTrue()
+        ->and($payload['input']['table'])->toBe('neighbor');
 });
 
 it('signs sleep and discard on Instance targets', function (string $action): void {
