@@ -78,7 +78,11 @@ impl Fake {
     }
 
     /// Stores `body` at `target`, as a document Incus already holds. Its `ETag` is `"t1"`.
-    pub(crate) fn insert(&self, target: &str, body: Value) {
+    ///
+    /// A network that omits `project` takes the project in the query, as Incus fills that field from the project that
+    /// holds the network. A body that already names one, such as `default` for a shared bridge, keeps it.
+    pub(crate) fn insert(&self, target: &str, mut body: Value) {
+        stamp_network_project(target, &mut body);
         self.state.lock().expect("state").docs.insert(target.to_owned(), Doc { body, version: 1, etag: true });
     }
 
@@ -222,14 +226,18 @@ fn create(state: &mut State, target: &str, body: &Value) -> (u16, Value, Option<
         return (409, json!({"error": "already exists"}), None);
     }
     let mut stored = body.clone();
-    let object = stored.as_object_mut().expect("an object body");
-    object.entry("description").or_insert_with(|| json!(""));
-    object.entry("config").or_insert_with(|| json!({}));
-    object.entry("used_by").or_insert_with(|| json!([]));
-    // A network created through the API is managed. Incus sets that; the request does not carry it.
-    if collection == "/1.0/networks" {
-        object.entry("managed").or_insert(json!(true));
+    {
+        let object = stored.as_object_mut().expect("an object body");
+        object.entry("description").or_insert_with(|| json!(""));
+        object.entry("config").or_insert_with(|| json!({}));
+        object.entry("used_by").or_insert_with(|| json!([]));
+        // A network created through the API is managed. Incus sets that; the request does not carry it.
+        if collection == "/1.0/networks" {
+            object.entry("managed").or_insert(json!(true));
+        }
     }
+    // Incus also sets `project` to the project that holds the network. The query names that project.
+    stamp_network_project(&key, &mut stored);
     state.docs.insert(
         key,
         Doc {
@@ -289,6 +297,29 @@ fn write(
         },
     );
     (200, stored, Some(tag(version)))
+}
+
+/// Incus records the holding project on a network. A document that omits `project` takes it from the query.
+fn stamp_network_project(target: &str, body: &mut Value) {
+    let Some(project) = network_project(target) else {
+        return;
+    };
+    let Some(object) = body.as_object_mut() else {
+        return;
+    };
+    object.entry("project").or_insert_with(|| Value::String(project.to_owned()));
+}
+
+/// The `project` query of one network document, when it names a project.
+fn network_project(target: &str) -> Option<&str> {
+    if !network_document(target) {
+        return None;
+    }
+    let query = target.split_once('?').map_or("", |(_, query)| query);
+    query.split('&').find_map(|part| {
+        let (key, value) = part.split_once('=')?;
+        (key == "project" && !value.is_empty()).then_some(value)
+    })
 }
 
 /// One network document, not the collection and not a sub-resource such as leases.
