@@ -1,0 +1,101 @@
+{
+  "id": "f83d496e-f7b9-4b17-9fc1-15a902a56032",
+  "workflowId": "c52a13bd-c7ef-484d-b54e-b632690804c1",
+  "workflowName": "process-start-r1",
+  "inputs": {
+    "fixture": "wr-ps-php-02",
+    "owner": "php"
+  },
+  "status": "running",
+  "jobs": [
+    {
+      "name": "setup",
+      "status": "running",
+      "steps": [
+        {
+          "name": "launch",
+          "status": "running",
+          "startedAt": "2026-12-01T22:57:13.659Z"
+        },
+        {
+          "name": "authenticated",
+          "status": "pending"
+        }
+      ],
+      "startedAt": "2026-12-01T22:57:13.656Z"
+    },
+    {
+      "name": "before",
+      "status": "pending",
+      "steps": [
+        {
+          "name": "ssh",
+          "status": "pending"
+        },
+        {
+          "name": "approved-precondition",
+          "status": "pending"
+        }
+      ]
+    },
+    {
+      "name": "public-start",
+      "status": "pending",
+      "steps": [
+        {
+          "name": "admit-and-poll",
+          "status": "pending"
+        },
+        {
+          "name": "public-result",
+          "status": "pending"
+        }
+      ]
+    },
+    {
+      "name": "effect",
+      "status": "pending",
+      "steps": [
+        {
+          "name": "ssh",
+          "status": "pending"
+        },
+        {
+          "name": "new-running-unit",
+          "status": "pending"
+        }
+      ]
+    },
+    {
+      "name": "wire",
+      "status": "pending",
+      "steps": [
+        {
+          "name": "collect",
+          "status": "pending"
+        },
+        {
+          "name": "one-converge",
+          "status": "pending"
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "pending",
+      "steps": [
+        {
+          "name": "down",
+          "status": "pending"
+        },
+        {
+          "name": "unit-and-fixture-gone",
+          "status": "pending"
+        }
+      ]
+    }
+  ],
+  "startedAt": "2026-12-01T22:57:13.443Z",
+  "path": "/home/orbit/pcs/repo/.swamp/workflow-runs/c52a13bd-c7ef-484d-b54e-b632690804c1/workflow-run-f83d496e-f7b9-4b17-9fc1-15a902a56032.yaml",
+  "initiatedBy": "user:nckrtl"
+}

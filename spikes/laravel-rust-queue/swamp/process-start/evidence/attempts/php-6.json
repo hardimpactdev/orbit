@@ -1,0 +1,1573 @@
+{
+  "id": "6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f",
+  "workflowId": "c52a13bd-c7ef-484d-b54e-b632690804c1",
+  "workflowName": "process-start-r1",
+  "inputs": {
+    "fixture": "wr-ps-php-06",
+    "owner": "php"
+  },
+  "status": "failed",
+  "jobs": [
+    {
+      "name": "setup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "launch",
+          "status": "succeeded",
+          "startedAt": "2026-12-01T23:04:13.959Z",
+          "completedAt": "2026-12-01T23:04:18.947Z",
+          "duration": 4988,
+          "dataArtifacts": [
+            {
+              "dataId": "47817edd-d2ee-4cc0-b125-7dfc0ad910d1",
+              "name": "result",
+              "version": 1,
+              "tags": {
+                "type": "resource",
+                "specName": "result",
+                "modelName": "ps-launch-wr-ps-php-06",
+                "source": "step-output",
+                "workflow": "process-start-r1",
+                "workflowId": "c52a13bd-c7ef-484d-b54e-b632690804c1",
+                "workflowRunId": "6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f",
+                "job": "setup",
+                "step": "launch",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "resource"
+              },
+              "attributes": {
+                "exitCode": 0,
+                "executedAt": "2026-12-01T23:04:18.730Z",
+                "command": "/home/orbit/pcs/proof/run-step \"$N\" \"$OWNER\" setup",
+                "durationMs": 4725,
+                "stdout": "ready wr-ps-php-06\nphp_entry=/home/orbit/pcs/php/php/apps/gateway/public/index.php process_admission=php\nready=php\n6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  /proc/7/exe\n6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  /usr/local/bin/orbit-agent\n0517c52bf0120bfbaa7bc8259ae76aa00abf86a4\naaf574d9e0e32e9f820fed0fcf29ac2ea6e135a7\n91eb4cf5199ceab2c16861020f374b44fdc13827\n44c9385b159e603b3ef4501f8ae90d7ef95e955a46051977732be177b8b7291d  /home/orbit/pcs/proof/control\n06d8259dc9f9842f78afbd22e2b887dfa47a7e4770da39b059e8aa805ef07edc  /home/orbit/pcs/proof/observe.py\n17e4048f3db82f52a63653f6283241cdce0a92dc29be6dd0a50ddcddd1436744  /home/orbit/pcs/proof/delivery.php\n30f63f9078eee09c4153904d894e86c5003fd1d0d5a665878f34aa3dda0703fc  /home/orbit/pcs/proof/prepare.py\nf9e18c5d8387be31b20c4bd4acd53bd6404355783f763cbca24443d51a55feeb  /home/orbit/pcs/proof/run-step\ncb24577e8301149634c81afe08013d3af863254d9efffc7fb0856f8e7ef0facc  /home/orbit/pcs/php/gateway\n6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-agent\n33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66  /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/nats-server\n3fa15493be7fb247108d4c731cb439c295f28ad11d8cf8695b4c3d4e55bdd1bf  /home/orbit/pcs/proof/workflow.yaml\n{\"connections\": [{\"ip\": \"10.231.0.1\", \"name\": null, \"subjects\": [\"orbit.node.*.orders\", \"orbit.receipts.*\", \"orbit.engine.>\", \"_INBOX.mN4ctGjqjyclB1sAxA5QTe.*\", \"_INBOX.mN4ctGjqjyclB1sAxA5QlY\"], \"user\": \"UCKUCXOPGIJOWOWLSHKV3WWXW7ZUW7WNRTCDGRMJLRZGFUM65P5ZOQ3L\"}, {\"ip\": \"10.231.0.1\", \"name\": \"process-start-observer\", \"subjects\": [\"orbit.gw.engine\", \"orbit.gw.receipts\", \"orbit.node.2.orders\"], \"user\": \"UCKUCXOPGIJOWOWLSHKV3WWXW7ZUW7WNRTCDGRMJLRZGFUM65P5ZOQ3L\"}, {\"ip\": \"10.231.0.1\", \"name\": null, \"subjects\": [\"_REQS.d0d88eccd32d300c197d91361af6c7c9.*\"], \"user\": \"UCKUCXOPGIJOWOWLSHKV3WWXW7ZUW7WNRTCDGRMJLRZGFUM65P5ZOQ3L\"}, {\"ip\": \"10.231.0.1\", \"name\": null, \"subjects\": [\"$SYS.REQ.USER.AUTH\", \"orbit.gw.receipts\", \"orbit.gw.engine\"], \"user\": \"UCKUCXOPGIJOWOWLSHKV3WWXW7ZUW7WNRTCDGRMJLRZGFUM65P5ZOQ3L\"}, {\"ip\": \"10.231.0.2\", \"name\": null, \"subjects\": [\"_INBOX.node-2.PQrpZnCSMB96gGGRR82zaB.*\", \"orbit.node.2.reads\"], \"user\": \"node-2\"}], \"durables_before\": {\"gateway-engine\": {\"ack_floor\": {\"consumer_seq\": 0, \"stream_seq\": 0}, \"delivered\": {\"consumer_seq\": 0, \"stream_seq\": 0}, \"num_ack_pending\": 0, \"num_redelivered\": 0}, \"gateway-receipts\": {\"ack_floor\": {\"consumer_seq\": 0, \"stream_seq\": 0}, \"delivered\": {\"consumer_seq\": 0, \"stream_seq\": 0}, \"num_ack_pending\": 0, \"num_redelivered\": 0}}, \"executor_public_key_sha256\": \"b614007545e06c9904149487fafe22d9272464b150c3efe10ef4e23a65099361\", \"node_access\": [], \"nodes\": [{\"id\": 1, \"name\": \"spike-gateway\", \"status\": \"active\", \"wireguard_ip\": \"10.231.0.1\"}, {\"id\": 2, \"name\": \"spike-fw-target\", \"status\": \"active\", \"wireguard_ip\": \"10.231.0.2\"}], \"only_php_subscriber\": true, \"public_ingress\": \"/home/orbit/pcs/php/php/apps/gateway/public\"}",
+                "stderr": "grep: /home/orbit/pcs/runs/wr-ps-php-06/delivery.log: No such file or directory\nshell-init: error retrieving current directory: getcwd: cannot access parent directories: No such file or directory\nsh: 0: getcwd() failed: No such file or directory"
+              }
+            },
+            {
+              "dataId": "05443495-fcbe-4149-87b6-472adc7c3b48",
+              "name": "log",
+              "version": 1,
+              "tags": {
+                "type": "file",
+                "specName": "log",
+                "modelName": "ps-launch-wr-ps-php-06",
+                "source": "step-output",
+                "workflow": "process-start-r1",
+                "workflowId": "c52a13bd-c7ef-484d-b54e-b632690804c1",
+                "workflowRunId": "6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f",
+                "job": "setup",
+                "step": "launch",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "file"
+              }
+            },
+            {
+              "dataId": "eaff30f2-3450-4177-8012-174a9151d5ed",
+              "name": "report-swamp-method-summary",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "ps-launch-wr-ps-php-06"
+              }
+            },
+            {
+              "dataId": "6c96c8cc-0d53-4bf4-9271-58815316cb9c",
+              "name": "report-swamp-method-summary-json",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "ps-launch-wr-ps-php-06"
+              }
+            }
+          ],
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-01T23:04:18.730Z",
+            "command": "/home/orbit/pcs/proof/run-step \"$N\" \"$OWNER\" setup",
+            "durationMs": 4725,
+            "stdout": "ready wr-ps-php-06\nphp_entry=/home/orbit/pcs/php/php/apps/gateway/public/index.php process_admission=php\nready=php\n6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  /proc/7/exe\n6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  /usr/local/bin/orbit-agent\n0517c52bf0120bfbaa7bc8259ae76aa00abf86a4\naaf574d9e0e32e9f820fed0fcf29ac2ea6e135a7\n91eb4cf5199ceab2c16861020f374b44fdc13827\n44c9385b159e603b3ef4501f8ae90d7ef95e955a46051977732be177b8b7291d  /home/orbit/pcs/proof/control\n06d8259dc9f9842f78afbd22e2b887dfa47a7e4770da39b059e8aa805ef07edc  /home/orbit/pcs/proof/observe.py\n17e4048f3db82f52a63653f6283241cdce0a92dc29be6dd0a50ddcddd1436744  /home/orbit/pcs/proof/delivery.php\n30f63f9078eee09c4153904d894e86c5003fd1d0d5a665878f34aa3dda0703fc  /home/orbit/pcs/proof/prepare.py\nf9e18c5d8387be31b20c4bd4acd53bd6404355783f763cbca24443d51a55feeb  /home/orbit/pcs/proof/run-step\ncb24577e8301149634c81afe08013d3af863254d9efffc7fb0856f8e7ef0facc  /home/orbit/pcs/php/gateway\n6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-agent\n33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66  /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/nats-server\n3fa15493be7fb247108d4c731cb439c295f28ad11d8cf8695b4c3d4e55bdd1bf  /home/orbit/pcs/proof/workflow.yaml\n{\"connections\": [{\"ip\": \"10.231.0.1\", \"name\": null, \"subjects\": [\"orbit.node.*.orders\", \"orbit.receipts.*\", \"orbit.engine.>\", \"_INBOX.mN4ctGjqjyclB1sAxA5QTe.*\", \"_INBOX.mN4ctGjqjyclB1sAxA5QlY\"], \"user\": \"UCKUCXOPGIJOWOWLSHKV3WWXW7ZUW7WNRTCDGRMJLRZGFUM65P5ZOQ3L\"}, {\"ip\": \"10.231.0.1\", \"name\": \"process-start-observer\", \"subjects\": [\"orbit.gw.engine\", \"orbit.gw.receipts\", \"orbit.node.2.orders\"], \"user\": \"UCKUCXOPGIJOWOWLSHKV3WWXW7ZUW7WNRTCDGRMJLRZGFUM65P5ZOQ3L\"}, {\"ip\": \"10.231.0.1\", \"name\": null, \"subjects\": [\"_REQS.d0d88eccd32d300c197d91361af6c7c9.*\"], \"user\": \"UCKUCXOPGIJOWOWLSHKV3WWXW7ZUW7WNRTCDGRMJLRZGFUM65P5ZOQ3L\"}, {\"ip\": \"10.231.0.1\", \"name\": null, \"subjects\": [\"$SYS.REQ.USER.AUTH\", \"orbit.gw.receipts\", \"orbit.gw.engine\"], \"user\": \"UCKUCXOPGIJOWOWLSHKV3WWXW7ZUW7WNRTCDGRMJLRZGFUM65P5ZOQ3L\"}, {\"ip\": \"10.231.0.2\", \"name\": null, \"subjects\": [\"_INBOX.node-2.PQrpZnCSMB96gGGRR82zaB.*\", \"orbit.node.2.reads\"], \"user\": \"node-2\"}], \"durables_before\": {\"gateway-engine\": {\"ack_floor\": {\"consumer_seq\": 0, \"stream_seq\": 0}, \"delivered\": {\"consumer_seq\": 0, \"stream_seq\": 0}, \"num_ack_pending\": 0, \"num_redelivered\": 0}, \"gateway-receipts\": {\"ack_floor\": {\"consumer_seq\": 0, \"stream_seq\": 0}, \"delivered\": {\"consumer_seq\": 0, \"stream_seq\": 0}, \"num_ack_pending\": 0, \"num_redelivered\": 0}}, \"executor_public_key_sha256\": \"b614007545e06c9904149487fafe22d9272464b150c3efe10ef4e23a65099361\", \"node_access\": [], \"nodes\": [{\"id\": 1, \"name\": \"spike-gateway\", \"status\": \"active\", \"wireguard_ip\": \"10.231.0.1\"}, {\"id\": 2, \"name\": \"spike-fw-target\", \"status\": \"active\", \"wireguard_ip\": \"10.231.0.2\"}], \"only_php_subscriber\": true, \"public_ingress\": \"/home/orbit/pcs/php/php/apps/gateway/public\"}",
+            "stderr": "grep: /home/orbit/pcs/runs/wr-ps-php-06/delivery.log: No such file or directory\nshell-init: error retrieving current directory: getcwd: cannot access parent directories: No such file or directory\nsh: 0: getcwd() failed: No such file or directory"
+          }
+        },
+        {
+          "name": "authenticated",
+          "status": "succeeded",
+          "startedAt": "2026-12-01T23:04:18.949Z",
+          "completedAt": "2026-12-01T23:04:18.952Z",
+          "duration": 3,
+          "assertResult": {
+            "passed": true,
+            "expr": "steps.launch.outputs.stdout.contains('\"only_php_subscriber\": true')",
+            "message": "One authenticated PHP connection must own both durable consumers and the auth callout.",
+            "severity": "high"
+          }
+        }
+      ],
+      "startedAt": "2026-12-01T23:04:13.958Z",
+      "completedAt": "2026-12-01T23:04:18.953Z",
+      "duration": 4995
+    },
+    {
+      "name": "before",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "ssh",
+          "status": "succeeded",
+          "startedAt": "2026-12-01T23:04:18.954Z",
+          "completedAt": "2026-12-01T23:04:19.691Z",
+          "duration": 737,
+          "dataArtifacts": [
+            {
+              "dataId": "9abea5b2-c473-4a01-85be-663baa4f7cc8",
+              "name": "result",
+              "version": 1,
+              "tags": {
+                "type": "resource",
+                "specName": "result",
+                "modelName": "ps-before-wr-ps-php-06",
+                "source": "step-output",
+                "workflow": "process-start-r1",
+                "workflowId": "c52a13bd-c7ef-484d-b54e-b632690804c1",
+                "workflowRunId": "6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f",
+                "job": "before",
+                "step": "ssh",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "resource"
+              },
+              "attributes": {
+                "exitCode": 0,
+                "executedAt": "2026-12-01T23:04:19.431Z",
+                "command": "/home/orbit/pcs/proof/run-step \"$N\" \"$OWNER\" before",
+                "durationMs": 397,
+                "stdout": "LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled\nInvocationID=\nMainPID=0\n{\"before_ok\": true, \"catalog_before\": [{\"desired_state\": \"stopped\", \"id\": 1, \"name\": \"chart-worker\", \"owner_id\": 2, \"runtime\": \"systemd\", \"status\": \"active\"}], \"no_competitors_or_endpoints\": true, \"ssh\": {\"ActiveState\": \"inactive\", \"InvocationID\": \"\", \"LoadState\": \"loaded\", \"MainPID\": \"0\", \"UnitFileState\": \"disabled\"}}",
+                "stderr": ""
+              }
+            },
+            {
+              "dataId": "f82d7dd1-9693-4268-b8b2-083f7b9d0938",
+              "name": "log",
+              "version": 1,
+              "tags": {
+                "type": "file",
+                "specName": "log",
+                "modelName": "ps-before-wr-ps-php-06",
+                "source": "step-output",
+                "workflow": "process-start-r1",
+                "workflowId": "c52a13bd-c7ef-484d-b54e-b632690804c1",
+                "workflowRunId": "6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f",
+                "job": "before",
+                "step": "ssh",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "file"
+              }
+            },
+            {
+              "dataId": "cdd1d692-c564-4e15-a793-705abb49fcc3",
+              "name": "report-swamp-method-summary",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "ps-before-wr-ps-php-06"
+              }
+            },
+            {
+              "dataId": "592cf48e-ebeb-4fd8-9dd9-dbf54802f42c",
+              "name": "report-swamp-method-summary-json",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "ps-before-wr-ps-php-06"
+              }
+            }
+          ],
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-01T23:04:19.431Z",
+            "command": "/home/orbit/pcs/proof/run-step \"$N\" \"$OWNER\" before",
+            "durationMs": 397,
+            "stdout": "LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled\nInvocationID=\nMainPID=0\n{\"before_ok\": true, \"catalog_before\": [{\"desired_state\": \"stopped\", \"id\": 1, \"name\": \"chart-worker\", \"owner_id\": 2, \"runtime\": \"systemd\", \"status\": \"active\"}], \"no_competitors_or_endpoints\": true, \"ssh\": {\"ActiveState\": \"inactive\", \"InvocationID\": \"\", \"LoadState\": \"loaded\", \"MainPID\": \"0\", \"UnitFileState\": \"disabled\"}}",
+            "stderr": ""
+          }
+        },
+        {
+          "name": "approved-precondition",
+          "status": "succeeded",
+          "startedAt": "2026-12-01T23:04:19.695Z",
+          "completedAt": "2026-12-01T23:04:19.700Z",
+          "duration": 5,
+          "assertResult": {
+            "passed": true,
+            "expr": "steps.ssh.outputs.stdout.contains('\"before_ok\": true') && steps.ssh.outputs.stdout.contains('\"no_competitors_or_endpoints\": true')",
+            "message": "Before POST, the independent SSH unit must be loaded, inactive and disabled with zero MainPID, with no competing Operation or endpoint.",
+            "severity": "high"
+          }
+        }
+      ],
+      "startedAt": "2026-12-01T23:04:18.954Z",
+      "completedAt": "2026-12-01T23:04:19.702Z",
+      "duration": 748
+    },
+    {
+      "name": "public-start",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "admit-and-poll",
+          "status": "succeeded",
+          "startedAt": "2026-12-01T23:04:19.705Z",
+          "completedAt": "2026-12-01T23:04:24.509Z",
+          "duration": 4804,
+          "dataArtifacts": [
+            {
+              "dataId": "08db9767-1e05-4295-bee4-81f5e18af586",
+              "name": "result",
+              "version": 1,
+              "tags": {
+                "type": "resource",
+                "specName": "result",
+                "modelName": "ps-act-wr-ps-php-06",
+                "source": "step-output",
+                "workflow": "process-start-r1",
+                "workflowId": "c52a13bd-c7ef-484d-b54e-b632690804c1",
+                "workflowRunId": "6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f",
+                "job": "public-start",
+                "step": "admit-and-poll",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "resource"
+              },
+              "attributes": {
+                "exitCode": 0,
+                "executedAt": "2026-12-01T23:04:24.337Z",
+                "command": "/home/orbit/pcs/proof/run-step \"$N\" \"$OWNER\" act",
+                "durationMs": 4565,
+                "stdout": "{\"accepted\": {\"assistance\": null, \"attempts\": 0, \"caller_node_id\": 1, \"caller_node_name\": null, \"cancel_requested\": false, \"created_at\": \"2026-12-01T23:04:20+00:00\", \"current_step\": null, \"current_step_observed_at\": null, \"current_step_started_at\": null, \"error\": null, \"error_code\": null, \"failed_step\": null, \"finished_at\": null, \"hold_wait_reason\": null, \"id\": 2, \"input\": {\"caller_node_id\": 1, \"created\": false, \"desired\": \"stopped\", \"name\": \"orbit-process-1-chart-worker.service\", \"node_id\": 2, \"on_demand\": false, \"preserve_record\": false, \"process_id\": 1, \"runtime\": \"systemd\", \"variant\": \"systemd\", \"vite\": null}, \"kind\": \"process.start\", \"overdue_since\": null, \"poll_after_seconds\": 2, \"ready_at\": null, \"result\": null, \"sequence\": 1, \"started_at\": null, \"status\": \"queued\", \"target_id\": 1, \"target_type\": \"process\", \"triggered_by\": \"operator\"}, \"accepted_meta\": {\"request_id\": \"976c754d-820d-4b05-aa55-d45fea0a8ae2\"}, \"error\": null, \"http\": 202, \"poll_interval_seconds\": 2, \"poll_limit_seconds\": 180, \"request_id\": \"976c754d-820d-4b05-aa55-d45fea0a8ae2\"}\n{\"accepted_to_terminal_ms\": 4032.27, \"polls\": [{\"elapsed_ms\": 2069.14, \"http\": 200, \"status\": \"running\"}, {\"elapsed_ms\": 4032.27, \"http\": 200, \"status\": \"succeeded\"}], \"public_list_ok\": true, \"public_process\": [{\"cpu\": null, \"desired_state\": \"running\", \"error_code\": null, \"failed_step\": null, \"id\": 1, \"keep_alive\": false, \"memory_bytes\": null, \"name\": \"chart-worker\", \"observed_at\": null, \"restart_on_deploy\": true, \"restart_policy\": \"unless-stopped\", \"runtime\": \"systemd\", \"runtime_config\": {\"command\": [\"/usr/bin/sleep\", \"infinity\"]}, \"runtime_error_code\": null, \"runtime_status\": \"active\", \"status\": \"active\", \"target_id\": 2, \"target_type\": \"node\", \"user\": null, \"working_directory\": null}], \"terminal\": {\"assistance\": null, \"attempts\": 0, \"caller_node_id\": 1, \"caller_node_name\": \"spike-gateway\", \"cancel_requested\": false, \"created_at\": \"2026-12-01T23:04:20+00:00\", \"current_step\": null, \"current_step_observed_at\": null, \"current_step_started_at\": null, \"error\": null, \"error_code\": null, \"failed_step\": null, \"finished_at\": \"2026-12-01T23:04:22+00:00\", \"hold_wait_reason\": null, \"id\": 2, \"input\": {\"caller_node_id\": 1, \"created\": false, \"desired\": \"stopped\", \"name\": \"orbit-process-1-chart-worker.service\", \"node_id\": 2, \"on_demand\": false, \"preserve_record\": false, \"process_id\": 1, \"runtime\": \"systemd\", \"variant\": \"systemd\", \"vite\": null}, \"kind\": \"process.start\", \"overdue_since\": null, \"poll_after_seconds\": null, \"ready_at\": null, \"result\": {\"ready\": true, \"state\": \"active\"}, \"sequence\": 7, \"started_at\": \"2026-12-01T23:04:20+00:00\", \"status\": \"succeeded\", \"steps\": [{\"finished_at\": \"2026-12-01T23:04:22.929Z\", \"job\": \"engine\", \"name\": \"converge\", \"started_at\": \"2026-12-01T23:04:20.797Z\", \"status\": \"succeeded\"}], \"target_id\": 1, \"target_type\": \"process\", \"triggered_by\": \"operator\"}, \"terminal_ok\": true}",
+                "stderr": ""
+              }
+            },
+            {
+              "dataId": "5cd0517e-2f6e-4a08-b5f7-8b90136ddc9b",
+              "name": "log",
+              "version": 1,
+              "tags": {
+                "type": "file",
+                "specName": "log",
+                "modelName": "ps-act-wr-ps-php-06",
+                "source": "step-output",
+                "workflow": "process-start-r1",
+                "workflowId": "c52a13bd-c7ef-484d-b54e-b632690804c1",
+                "workflowRunId": "6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f",
+                "job": "public-start",
+                "step": "admit-and-poll",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "file"
+              }
+            },
+            {
+              "dataId": "6016af86-1a88-4009-911a-33e94b8bad9b",
+              "name": "report-swamp-method-summary",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "ps-act-wr-ps-php-06"
+              }
+            },
+            {
+              "dataId": "cfa3b676-33f1-406f-bbd0-d5ce6c3dd009",
+              "name": "report-swamp-method-summary-json",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "ps-act-wr-ps-php-06"
+              }
+            }
+          ],
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-01T23:04:24.337Z",
+            "command": "/home/orbit/pcs/proof/run-step \"$N\" \"$OWNER\" act",
+            "durationMs": 4565,
+            "stdout": "{\"accepted\": {\"assistance\": null, \"attempts\": 0, \"caller_node_id\": 1, \"caller_node_name\": null, \"cancel_requested\": false, \"created_at\": \"2026-12-01T23:04:20+00:00\", \"current_step\": null, \"current_step_observed_at\": null, \"current_step_started_at\": null, \"error\": null, \"error_code\": null, \"failed_step\": null, \"finished_at\": null, \"hold_wait_reason\": null, \"id\": 2, \"input\": {\"caller_node_id\": 1, \"created\": false, \"desired\": \"stopped\", \"name\": \"orbit-process-1-chart-worker.service\", \"node_id\": 2, \"on_demand\": false, \"preserve_record\": false, \"process_id\": 1, \"runtime\": \"systemd\", \"variant\": \"systemd\", \"vite\": null}, \"kind\": \"process.start\", \"overdue_since\": null, \"poll_after_seconds\": 2, \"ready_at\": null, \"result\": null, \"sequence\": 1, \"started_at\": null, \"status\": \"queued\", \"target_id\": 1, \"target_type\": \"process\", \"triggered_by\": \"operator\"}, \"accepted_meta\": {\"request_id\": \"976c754d-820d-4b05-aa55-d45fea0a8ae2\"}, \"error\": null, \"http\": 202, \"poll_interval_seconds\": 2, \"poll_limit_seconds\": 180, \"request_id\": \"976c754d-820d-4b05-aa55-d45fea0a8ae2\"}\n{\"accepted_to_terminal_ms\": 4032.27, \"polls\": [{\"elapsed_ms\": 2069.14, \"http\": 200, \"status\": \"running\"}, {\"elapsed_ms\": 4032.27, \"http\": 200, \"status\": \"succeeded\"}], \"public_list_ok\": true, \"public_process\": [{\"cpu\": null, \"desired_state\": \"running\", \"error_code\": null, \"failed_step\": null, \"id\": 1, \"keep_alive\": false, \"memory_bytes\": null, \"name\": \"chart-worker\", \"observed_at\": null, \"restart_on_deploy\": true, \"restart_policy\": \"unless-stopped\", \"runtime\": \"systemd\", \"runtime_config\": {\"command\": [\"/usr/bin/sleep\", \"infinity\"]}, \"runtime_error_code\": null, \"runtime_status\": \"active\", \"status\": \"active\", \"target_id\": 2, \"target_type\": \"node\", \"user\": null, \"working_directory\": null}], \"terminal\": {\"assistance\": null, \"attempts\": 0, \"caller_node_id\": 1, \"caller_node_name\": \"spike-gateway\", \"cancel_requested\": false, \"created_at\": \"2026-12-01T23:04:20+00:00\", \"current_step\": null, \"current_step_observed_at\": null, \"current_step_started_at\": null, \"error\": null, \"error_code\": null, \"failed_step\": null, \"finished_at\": \"2026-12-01T23:04:22+00:00\", \"hold_wait_reason\": null, \"id\": 2, \"input\": {\"caller_node_id\": 1, \"created\": false, \"desired\": \"stopped\", \"name\": \"orbit-process-1-chart-worker.service\", \"node_id\": 2, \"on_demand\": false, \"preserve_record\": false, \"process_id\": 1, \"runtime\": \"systemd\", \"variant\": \"systemd\", \"vite\": null}, \"kind\": \"process.start\", \"overdue_since\": null, \"poll_after_seconds\": null, \"ready_at\": null, \"result\": {\"ready\": true, \"state\": \"active\"}, \"sequence\": 7, \"started_at\": \"2026-12-01T23:04:20+00:00\", \"status\": \"succeeded\", \"steps\": [{\"finished_at\": \"2026-12-01T23:04:22.929Z\", \"job\": \"engine\", \"name\": \"converge\", \"started_at\": \"2026-12-01T23:04:20.797Z\", \"status\": \"succeeded\"}], \"target_id\": 1, \"target_type\": \"process\", \"triggered_by\": \"operator\"}, \"terminal_ok\": true}",
+            "stderr": ""
+          }
+        },
+        {
+          "name": "public-result",
+          "status": "succeeded",
+          "startedAt": "2026-12-01T23:04:24.510Z",
+          "completedAt": "2026-12-01T23:04:24.512Z",
+          "duration": 2,
+          "assertResult": {
+            "passed": true,
+            "expr": "steps[\"admit-and-poll\"].outputs.stdout.contains('\"http\": 202') && steps[\"admit-and-poll\"].outputs.stdout.contains('\"terminal_ok\": true') && steps[\"admit-and-poll\"].outputs.stdout.contains('\"public_list_ok\": true')",
+            "message": "The sole public POST must return 202 and its Operation must succeed ready and active, with the public Process active and desired running.",
+            "severity": "high"
+          }
+        }
+      ],
+      "startedAt": "2026-12-01T23:04:19.705Z",
+      "completedAt": "2026-12-01T23:04:24.514Z",
+      "duration": 4809
+    },
+    {
+      "name": "effect",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "ssh",
+          "status": "succeeded",
+          "startedAt": "2026-12-01T23:04:24.516Z",
+          "completedAt": "2026-12-01T23:04:25.269Z",
+          "duration": 753,
+          "dataArtifacts": [
+            {
+              "dataId": "811e7972-4bd8-48a6-ba83-7eef0f6a2fbd",
+              "name": "result",
+              "version": 1,
+              "tags": {
+                "type": "resource",
+                "specName": "result",
+                "modelName": "ps-after-wr-ps-php-06",
+                "source": "step-output",
+                "workflow": "process-start-r1",
+                "workflowId": "c52a13bd-c7ef-484d-b54e-b632690804c1",
+                "workflowRunId": "6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f",
+                "job": "effect",
+                "step": "ssh",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "resource"
+              },
+              "attributes": {
+                "exitCode": 0,
+                "executedAt": "2026-12-01T23:04:25.177Z",
+                "command": "/home/orbit/pcs/proof/run-step \"$N\" \"$OWNER\" after",
+                "durationMs": 631,
+                "stdout": "LoadState=loaded\nActiveState=active\nUnitFileState=enabled\nInvocationID=b5425e2d94f04f278f798a2fb8971ff7\nMainPID=51\n{\"after_ok\": true, \"catalog_before\": [], \"no_competitors_or_endpoints\": true, \"ssh\": {\"ActiveState\": \"active\", \"InvocationID\": \"b5425e2d94f04f278f798a2fb8971ff7\", \"LoadState\": \"loaded\", \"MainPID\": \"51\", \"UnitFileState\": \"enabled\"}}",
+                "stderr": ""
+              }
+            },
+            {
+              "dataId": "c20502c2-35cc-4e36-82e0-fd1941e134f1",
+              "name": "log",
+              "version": 1,
+              "tags": {
+                "type": "file",
+                "specName": "log",
+                "modelName": "ps-after-wr-ps-php-06",
+                "source": "step-output",
+                "workflow": "process-start-r1",
+                "workflowId": "c52a13bd-c7ef-484d-b54e-b632690804c1",
+                "workflowRunId": "6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f",
+                "job": "effect",
+                "step": "ssh",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "file"
+              }
+            },
+            {
+              "dataId": "d9721fe5-585d-4351-bb37-ce3302057852",
+              "name": "report-swamp-method-summary",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "ps-after-wr-ps-php-06"
+              }
+            },
+            {
+              "dataId": "8dd01d84-06ef-47db-996b-bc6641175293",
+              "name": "report-swamp-method-summary-json",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "ps-after-wr-ps-php-06"
+              }
+            }
+          ],
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-01T23:04:25.177Z",
+            "command": "/home/orbit/pcs/proof/run-step \"$N\" \"$OWNER\" after",
+            "durationMs": 631,
+            "stdout": "LoadState=loaded\nActiveState=active\nUnitFileState=enabled\nInvocationID=b5425e2d94f04f278f798a2fb8971ff7\nMainPID=51\n{\"after_ok\": true, \"catalog_before\": [], \"no_competitors_or_endpoints\": true, \"ssh\": {\"ActiveState\": \"active\", \"InvocationID\": \"b5425e2d94f04f278f798a2fb8971ff7\", \"LoadState\": \"loaded\", \"MainPID\": \"51\", \"UnitFileState\": \"enabled\"}}",
+            "stderr": ""
+          }
+        },
+        {
+          "name": "new-running-unit",
+          "status": "succeeded",
+          "startedAt": "2026-12-01T23:04:25.269Z",
+          "completedAt": "2026-12-01T23:04:25.275Z",
+          "duration": 6,
+          "assertResult": {
+            "passed": true,
+            "expr": "steps.ssh.outputs.stdout.contains('\"after_ok\": true')",
+            "message": "Independent SSH must observe the loaded, active, enabled unit with a live MainPID and a nonempty InvocationID.",
+            "severity": "high"
+          }
+        }
+      ],
+      "startedAt": "2026-12-01T23:04:24.515Z",
+      "completedAt": "2026-12-01T23:04:25.275Z",
+      "duration": 760
+    },
+    {
+      "name": "wire",
+      "status": "failed",
+      "steps": [
+        {
+          "name": "collect",
+          "status": "succeeded",
+          "startedAt": "2026-12-01T23:04:24.516Z",
+          "completedAt": "2026-12-01T23:04:39.009Z",
+          "duration": 14493,
+          "dataArtifacts": [
+            {
+              "dataId": "cb18bd9c-4daa-4ce0-bfd2-52d2203b062c",
+              "name": "result",
+              "version": 1,
+              "tags": {
+                "type": "resource",
+                "specName": "result",
+                "modelName": "ps-wire-wr-ps-php-06",
+                "source": "step-output",
+                "workflow": "process-start-r1",
+                "workflowId": "c52a13bd-c7ef-484d-b54e-b632690804c1",
+                "workflowRunId": "6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f",
+                "job": "wire",
+                "step": "collect",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "resource"
+              },
+              "attributes": {
+                "exitCode": 0,
+                "executedAt": "2026-12-01T23:04:36.547Z",
+                "command": "/home/orbit/pcs/proof/run-step \"$N\" \"$OWNER\" deliveries",
+                "durationMs": 11984,
+                "stdout": "{\"actual_engine_deliveries\": [{\"ack\": \"$JS.ACK.ENGINE.gateway-engine.1.1.1.1796166260795249647.0\", \"at_ms\": 1796166260795, \"body\": {\"operation\": 2}, \"headers\": \"NATS/1.0\\r\\nNats-Msg-Id: start-2\", \"sid\": 1, \"subject\": \"orbit.engine.start\"}, {\"ack\": \"$JS.ACK.ENGINE.gateway-engine.1.3.2.1796166276016839156.0\", \"at_ms\": 1796166276019, \"body\": {\"operation\": 2, \"step\": \"converge\"}, \"headers\": \"NATS/1.0\\r\\nNats-Scheduler: orbit.engine.schedule.2.converge.1\\r\\nNats-Schedule-Next: purge\", \"sid\": 1, \"subject\": \"orbit.engine.deadline\"}], \"connections_after\": [{\"ip\": \"10.231.0.1\", \"name\": null, \"subjects\": [\"orbit.node.*.orders\", \"orbit.receipts.*\", \"orbit.engine.>\", \"_INBOX.mN4ctGjqjyclB1sAxA5QTe.*\", \"_INBOX.mN4ctGjqjyclB1sAxA5QlY\"], \"user\": \"UCKUCXOPGIJOWOWLSHKV3WWXW7ZUW7WNRTCDGRMJLRZGFUM65P5ZOQ3L\"}, {\"ip\": \"10.231.0.1\", \"name\": \"process-start-observer\", \"subjects\": [\"orbit.gw.engine\", \"orbit.gw.receipts\", \"orbit.node.2.orders\"], \"user\": \"UCKUCXOPGIJOWOWLSHKV3WWXW7ZUW7WNRTCDGRMJLRZGFUM65P5ZOQ3L\"}, {\"ip\": \"10.231.0.1\", \"name\": null, \"subjects\": [\"_REQS.d0d88eccd32d300c197d91361af6c7c9.*\"], \"user\": \"UCKUCXOPGIJOWOWLSHKV3WWXW7ZUW7WNRTCDGRMJLRZGFUM65P5ZOQ3L\"}, {\"ip\": \"10.231.0.1\", \"name\": null, \"subjects\": [\"orbit.gw.receipts\", \"orbit.gw.engine\", \"$SYS.REQ.USER.AUTH\"], \"user\": \"UCKUCXOPGIJOWOWLSHKV3WWXW7ZUW7WNRTCDGRMJLRZGFUM65P5ZOQ3L\"}, {\"ip\": \"10.231.0.2\", \"name\": null, \"subjects\": [\"_INBOX.node-2.PQrpZnCSMB96gGGRR82zaB.*\", \"orbit.node.2.reads\", \"_INBOX.node-2.PQrpZnCSMB96gGGRR82zpl\"], \"user\": \"node-2\"}, {\"ip\": \"10.231.0.1\", \"name\": null, \"subjects\": [\"_REQS.d7136ca715d71f2843bc21903cd5a0a0.*\"], \"user\": \"UCKUCXOPGIJOWOWLSHKV3WWXW7ZUW7WNRTCDGRMJLRZGFUM65P5ZOQ3L\"}], \"deliveries_ok\": false, \"durable_ok\": true, \"durables_after\": {\"gateway-engine\": {\"ack_floor\": {\"consumer_seq\": 2, \"last_active\": \"2026-12-01T23:04:36.052373862Z\", \"stream_seq\": 3}, \"delivered\": {\"consumer_seq\": 2, \"last_active\": \"2026-12-01T23:04:36.017328427Z\", \"stream_seq\": 3}, \"num_ack_pending\": 0, \"num_redelivered\": 0}, \"gateway-receipts\": {\"ack_floor\": {\"consumer_seq\": 1, \"last_active\": \"2026-12-01T23:04:22.949955573Z\", \"stream_seq\": 1}, \"delivered\": {\"consumer_seq\": 1, \"last_active\": \"2026-12-01T23:04:22.927669818Z\", \"stream_seq\": 1}, \"num_ack_pending\": 0, \"num_redelivered\": 0}, \"node-2\": {\"ack_floor\": {\"consumer_seq\": 1, \"last_active\": \"2026-12-01T23:04:22.928009106Z\", \"stream_seq\": 1}, \"delivered\": {\"consumer_seq\": 1, \"last_active\": \"2026-12-01T23:04:22.874102753Z\", \"stream_seq\": 1}, \"num_ack_pending\": 0, \"num_redelivered\": 0}}, \"engine_events\": [{\"at_ms\": 1796166260800, \"body\": {\"operation\": 2}, \"stream_seq\": 1, \"subject\": \"orbit.engine.start\", \"via\": \"jetstream\"}, {\"at_ms\": 1796166276017, \"body\": {\"operation\": 2, \"step\": \"converge\"}, \"stream_seq\": 3, \"subject\": \"orbit.engine.deadline\", \"via\": \"jetstream\"}], \"executor_journal\": [{\"action\": \"systemd.unit.ensure\", \"expires_ms\": 1796166268874, \"nonce\": \"5cd11ce48c75e9c587fd198d3861ac0b\", \"operation\": \"2:converge\", \"record\": \"seen\", \"target\": \"2:process-1\"}, {\"action\": \"systemd.unit.ensure\", \"expires_ms\": 1796166268874, \"input\": {\"budget_ms\": 20000, \"enabled\": true, \"state\": \"running\", \"strict\": true, \"unit\": \"orbit-process-1-chart-worker.service\"}, \"nonce\": \"5cd11ce48c75e9c587fd198d3861ac0b\", \"operation\": \"2:converge\", \"power_check\": \"default\", \"record\": \"open\", \"target\": \"2:process-1\"}, {\"action\": \"systemd.unit.ensure\", \"at_ms\": 1796166262874, \"nonce\": \"5cd11ce48c75e9c587fd198d3861ac0b\", \"operation\": \"2:converge\", \"outcome\": {\"changes\": 2, \"status\": \"applied\"}, \"record\": \"done\", \"target\": \"2:process-1\"}], \"journal_ok\": true, \"operation\": {\"id\": 2, \"input\": {\"caller_node_id\": 1, \"created\": false, \"desired\": \"stopped\", \"name\": \"orbit-process-1-chart-worker.service\", \"node_id\": 2, \"on_demand\": false, \"preserve_record\": false, \"process_id\": 1, \"runtime\": \"systemd\", \"variant\": \"systemd\", \"vite\": null}, \"lock_key\": null, \"request_id\": \"976c754d-820d-4b05-aa55-d45fea0a8ae2\", \"state\": {\"engine\": {\"finished_ms\": 1796166262932, \"started_ms\": 1796166260794}, \"native_failure\": null, \"native_progress\": {\"active\": [], \"run\": \"engine-2\", \"seq\": 1, \"steps\": {\"converge\": {\"finished_at\": \"2026-12-01T23:04:22.929Z\", \"job\": \"engine\", \"name\": \"converge\", \"started_at\": \"2026-12-01T23:04:20.797Z\", \"status\": \"succeeded\"}}}, \"swamp_run_id\": \"engine-2\", \"swamp_start\": {\"key\": \"operation:2\", \"workflow\": \"operation-process-start\"}}, \"status\": \"succeeded\"}, \"order_ok\": true, \"orders\": [{\"at_ms\": 1796166260926, \"body\": {\"action\": \"systemd.unit.ensure\", \"expires_ms\": 1796166268874, \"input\": {\"budget_ms\": 20000, \"enabled\": true, \"state\": \"running\", \"strict\": true, \"unit\": \"orbit-process-1-chart-worker.service\"}, \"node\": \"2\", \"nonce\": \"5cd11ce48c75e9c587fd198d3861ac0b\", \"operation\": \"2:converge\", \"target\": \"2:process-1\"}, \"sid\": 3, \"signature_verified\": true, \"subject\": \"orbit.node.2.orders\"}], \"owner_ok\": true, \"php_fpm_access\": [\"/home/orbit/pcs/php/php/apps/gateway/public/index.php GET /index.php 200\", \"/home/orbit/pcs/php/php/apps/gateway/public/index.php POST /index.php 202\", \"/home/orbit/pcs/php/php/apps/gateway/public/index.php GET /index.php 200\", \"/home/orbit/pcs/php/php/apps/gateway/public/index.php GET /index.php 200\", \"/home/orbit/pcs/php/php/apps/gateway/public/index.php GET /index.php 200\"], \"private_ingress\": [], \"private_worker\": [], \"receipt_ok\": false, \"receipts\": [], \"steps\": [{\"action\": \"systemd.unit.ensure\", \"after\": \"[]\", \"budget_ms\": 120000, \"created_at\": \"2026-12-01 23:04:20\", \"done_ms\": 1796166262929, \"error_code\": null, \"error_detail\": null, \"first_order_expires_ms\": 1796166268874, \"first_sent_ms\": 1796166260797, \"id\": 1, \"late\": 0, \"name\": \"converge\", \"node_id\": 2, \"on_failure\": 0, \"operation_id\": 2, \"optional\": 0, \"output\": \"2\", \"resend_at_ms\": 1796166275797, \"resend_ms\": 15000, \"sends\": 1, \"status\": \"done\", \"success\": null, \"target\": \"2:process-1\", \"updated_at\": \"2026-12-01 23:04:22\"}]}",
+                "stderr": ""
+              }
+            },
+            {
+              "dataId": "e771ba79-01cd-4ec0-8614-c3866d61ef2b",
+              "name": "log",
+              "version": 1,
+              "tags": {
+                "type": "file",
+                "specName": "log",
+                "modelName": "ps-wire-wr-ps-php-06",
+                "source": "step-output",
+                "workflow": "process-start-r1",
+                "workflowId": "c52a13bd-c7ef-484d-b54e-b632690804c1",
+                "workflowRunId": "6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f",
+                "job": "wire",
+                "step": "collect",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "file"
+              }
+            },
+            {
+              "dataId": "917af02a-2762-4d5c-9fa6-df1e71ce5e22",
+              "name": "report-swamp-method-summary",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "ps-wire-wr-ps-php-06"
+              }
+            },
+            {
+              "dataId": "e4369288-1854-4e66-a04e-3fc6c05cf79c",
+              "name": "report-swamp-method-summary-json",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "ps-wire-wr-ps-php-06"
+              }
+            }
+          ],
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-01T23:04:36.547Z",
+            "command": "/home/orbit/pcs/proof/run-step \"$N\" \"$OWNER\" deliveries",
+            "durationMs": 11984,
+            "stdout": "{\"actual_engine_deliveries\": [{\"ack\": \"$JS.ACK.ENGINE.gateway-engine.1.1.1.1796166260795249647.0\", \"at_ms\": 1796166260795, \"body\": {\"operation\": 2}, \"headers\": \"NATS/1.0\\r\\nNats-Msg-Id: start-2\", \"sid\": 1, \"subject\": \"orbit.engine.start\"}, {\"ack\": \"$JS.ACK.ENGINE.gateway-engine.1.3.2.1796166276016839156.0\", \"at_ms\": 1796166276019, \"body\": {\"operation\": 2, \"step\": \"converge\"}, \"headers\": \"NATS/1.0\\r\\nNats-Scheduler: orbit.engine.schedule.2.converge.1\\r\\nNats-Schedule-Next: purge\", \"sid\": 1, \"subject\": \"orbit.engine.deadline\"}], \"connections_after\": [{\"ip\": \"10.231.0.1\", \"name\": null, \"subjects\": [\"orbit.node.*.orders\", \"orbit.receipts.*\", \"orbit.engine.>\", \"_INBOX.mN4ctGjqjyclB1sAxA5QTe.*\", \"_INBOX.mN4ctGjqjyclB1sAxA5QlY\"], \"user\": \"UCKUCXOPGIJOWOWLSHKV3WWXW7ZUW7WNRTCDGRMJLRZGFUM65P5ZOQ3L\"}, {\"ip\": \"10.231.0.1\", \"name\": \"process-start-observer\", \"subjects\": [\"orbit.gw.engine\", \"orbit.gw.receipts\", \"orbit.node.2.orders\"], \"user\": \"UCKUCXOPGIJOWOWLSHKV3WWXW7ZUW7WNRTCDGRMJLRZGFUM65P5ZOQ3L\"}, {\"ip\": \"10.231.0.1\", \"name\": null, \"subjects\": [\"_REQS.d0d88eccd32d300c197d91361af6c7c9.*\"], \"user\": \"UCKUCXOPGIJOWOWLSHKV3WWXW7ZUW7WNRTCDGRMJLRZGFUM65P5ZOQ3L\"}, {\"ip\": \"10.231.0.1\", \"name\": null, \"subjects\": [\"orbit.gw.receipts\", \"orbit.gw.engine\", \"$SYS.REQ.USER.AUTH\"], \"user\": \"UCKUCXOPGIJOWOWLSHKV3WWXW7ZUW7WNRTCDGRMJLRZGFUM65P5ZOQ3L\"}, {\"ip\": \"10.231.0.2\", \"name\": null, \"subjects\": [\"_INBOX.node-2.PQrpZnCSMB96gGGRR82zaB.*\", \"orbit.node.2.reads\", \"_INBOX.node-2.PQrpZnCSMB96gGGRR82zpl\"], \"user\": \"node-2\"}, {\"ip\": \"10.231.0.1\", \"name\": null, \"subjects\": [\"_REQS.d7136ca715d71f2843bc21903cd5a0a0.*\"], \"user\": \"UCKUCXOPGIJOWOWLSHKV3WWXW7ZUW7WNRTCDGRMJLRZGFUM65P5ZOQ3L\"}], \"deliveries_ok\": false, \"durable_ok\": true, \"durables_after\": {\"gateway-engine\": {\"ack_floor\": {\"consumer_seq\": 2, \"last_active\": \"2026-12-01T23:04:36.052373862Z\", \"stream_seq\": 3}, \"delivered\": {\"consumer_seq\": 2, \"last_active\": \"2026-12-01T23:04:36.017328427Z\", \"stream_seq\": 3}, \"num_ack_pending\": 0, \"num_redelivered\": 0}, \"gateway-receipts\": {\"ack_floor\": {\"consumer_seq\": 1, \"last_active\": \"2026-12-01T23:04:22.949955573Z\", \"stream_seq\": 1}, \"delivered\": {\"consumer_seq\": 1, \"last_active\": \"2026-12-01T23:04:22.927669818Z\", \"stream_seq\": 1}, \"num_ack_pending\": 0, \"num_redelivered\": 0}, \"node-2\": {\"ack_floor\": {\"consumer_seq\": 1, \"last_active\": \"2026-12-01T23:04:22.928009106Z\", \"stream_seq\": 1}, \"delivered\": {\"consumer_seq\": 1, \"last_active\": \"2026-12-01T23:04:22.874102753Z\", \"stream_seq\": 1}, \"num_ack_pending\": 0, \"num_redelivered\": 0}}, \"engine_events\": [{\"at_ms\": 1796166260800, \"body\": {\"operation\": 2}, \"stream_seq\": 1, \"subject\": \"orbit.engine.start\", \"via\": \"jetstream\"}, {\"at_ms\": 1796166276017, \"body\": {\"operation\": 2, \"step\": \"converge\"}, \"stream_seq\": 3, \"subject\": \"orbit.engine.deadline\", \"via\": \"jetstream\"}], \"executor_journal\": [{\"action\": \"systemd.unit.ensure\", \"expires_ms\": 1796166268874, \"nonce\": \"5cd11ce48c75e9c587fd198d3861ac0b\", \"operation\": \"2:converge\", \"record\": \"seen\", \"target\": \"2:process-1\"}, {\"action\": \"systemd.unit.ensure\", \"expires_ms\": 1796166268874, \"input\": {\"budget_ms\": 20000, \"enabled\": true, \"state\": \"running\", \"strict\": true, \"unit\": \"orbit-process-1-chart-worker.service\"}, \"nonce\": \"5cd11ce48c75e9c587fd198d3861ac0b\", \"operation\": \"2:converge\", \"power_check\": \"default\", \"record\": \"open\", \"target\": \"2:process-1\"}, {\"action\": \"systemd.unit.ensure\", \"at_ms\": 1796166262874, \"nonce\": \"5cd11ce48c75e9c587fd198d3861ac0b\", \"operation\": \"2:converge\", \"outcome\": {\"changes\": 2, \"status\": \"applied\"}, \"record\": \"done\", \"target\": \"2:process-1\"}], \"journal_ok\": true, \"operation\": {\"id\": 2, \"input\": {\"caller_node_id\": 1, \"created\": false, \"desired\": \"stopped\", \"name\": \"orbit-process-1-chart-worker.service\", \"node_id\": 2, \"on_demand\": false, \"preserve_record\": false, \"process_id\": 1, \"runtime\": \"systemd\", \"variant\": \"systemd\", \"vite\": null}, \"lock_key\": null, \"request_id\": \"976c754d-820d-4b05-aa55-d45fea0a8ae2\", \"state\": {\"engine\": {\"finished_ms\": 1796166262932, \"started_ms\": 1796166260794}, \"native_failure\": null, \"native_progress\": {\"active\": [], \"run\": \"engine-2\", \"seq\": 1, \"steps\": {\"converge\": {\"finished_at\": \"2026-12-01T23:04:22.929Z\", \"job\": \"engine\", \"name\": \"converge\", \"started_at\": \"2026-12-01T23:04:20.797Z\", \"status\": \"succeeded\"}}}, \"swamp_run_id\": \"engine-2\", \"swamp_start\": {\"key\": \"operation:2\", \"workflow\": \"operation-process-start\"}}, \"status\": \"succeeded\"}, \"order_ok\": true, \"orders\": [{\"at_ms\": 1796166260926, \"body\": {\"action\": \"systemd.unit.ensure\", \"expires_ms\": 1796166268874, \"input\": {\"budget_ms\": 20000, \"enabled\": true, \"state\": \"running\", \"strict\": true, \"unit\": \"orbit-process-1-chart-worker.service\"}, \"node\": \"2\", \"nonce\": \"5cd11ce48c75e9c587fd198d3861ac0b\", \"operation\": \"2:converge\", \"target\": \"2:process-1\"}, \"sid\": 3, \"signature_verified\": true, \"subject\": \"orbit.node.2.orders\"}], \"owner_ok\": true, \"php_fpm_access\": [\"/home/orbit/pcs/php/php/apps/gateway/public/index.php GET /index.php 200\", \"/home/orbit/pcs/php/php/apps/gateway/public/index.php POST /index.php 202\", \"/home/orbit/pcs/php/php/apps/gateway/public/index.php GET /index.php 200\", \"/home/orbit/pcs/php/php/apps/gateway/public/index.php GET /index.php 200\", \"/home/orbit/pcs/php/php/apps/gateway/public/index.php GET /index.php 200\"], \"private_ingress\": [], \"private_worker\": [], \"receipt_ok\": false, \"receipts\": [], \"steps\": [{\"action\": \"systemd.unit.ensure\", \"after\": \"[]\", \"budget_ms\": 120000, \"created_at\": \"2026-12-01 23:04:20\", \"done_ms\": 1796166262929, \"error_code\": null, \"error_detail\": null, \"first_order_expires_ms\": 1796166268874, \"first_sent_ms\": 1796166260797, \"id\": 1, \"late\": 0, \"name\": \"converge\", \"node_id\": 2, \"on_failure\": 0, \"operation_id\": 2, \"optional\": 0, \"output\": \"2\", \"resend_at_ms\": 1796166275797, \"resend_ms\": 15000, \"sends\": 1, \"status\": \"done\", \"success\": null, \"target\": \"2:process-1\", \"updated_at\": \"2026-12-01 23:04:22\"}]}",
+            "stderr": ""
+          }
+        },
+        {
+          "name": "one-converge",
+          "status": "failed",
+          "error": "One signed strict converge order must match one applied receipt with changes 2, the persisted owner and journal, start and deadline events and their actual deliveries.",
+          "startedAt": "2026-12-01T23:04:39.010Z",
+          "completedAt": "2026-12-01T23:04:39.015Z",
+          "duration": 5,
+          "assertResult": {
+            "passed": false,
+            "expr": "steps.collect.outputs.stdout.contains('\"deliveries_ok\": true')",
+            "message": "One signed strict converge order must match one applied receipt with changes 2, the persisted owner and journal, start and deadline events and their actual deliveries.",
+            "severity": "high"
+          }
+        }
+      ],
+      "startedAt": "2026-12-01T23:04:24.515Z",
+      "completedAt": "2026-12-01T23:04:39.015Z",
+      "duration": 14500
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "down",
+          "status": "succeeded",
+          "startedAt": "2026-12-01T23:04:39.019Z",
+          "completedAt": "2026-12-01T23:04:40.293Z",
+          "duration": 1274,
+          "dataArtifacts": [
+            {
+              "dataId": "a1bd5ac9-c0b7-4f5d-a06b-8f1f0ea7766c",
+              "name": "result",
+              "version": 1,
+              "tags": {
+                "type": "resource",
+                "specName": "result",
+                "modelName": "ps-down-wr-ps-php-06",
+                "source": "step-output",
+                "workflow": "process-start-r1",
+                "workflowId": "c52a13bd-c7ef-484d-b54e-b632690804c1",
+                "workflowRunId": "6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f",
+                "job": "cleanup",
+                "step": "down",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "resource"
+              },
+              "attributes": {
+                "exitCode": 0,
+                "executedAt": "2026-12-01T23:04:39.983Z",
+                "command": "/home/orbit/pcs/proof/run-step \"$N\" \"$OWNER\" cleanup",
+                "durationMs": 732,
+                "stdout": "unit=not-found\ndown wr-ps-php-06 left=0",
+                "stderr": "shell-init: error retrieving current directory: getcwd: cannot access parent directories: No such file or directory\nRemoved '/etc/systemd/system/multi-user.target.wants/orbit-process-1-chart-worker.service'."
+              }
+            },
+            {
+              "dataId": "2ad2436d-9098-4097-b7c9-34415db4732f",
+              "name": "log",
+              "version": 1,
+              "tags": {
+                "type": "file",
+                "specName": "log",
+                "modelName": "ps-down-wr-ps-php-06",
+                "source": "step-output",
+                "workflow": "process-start-r1",
+                "workflowId": "c52a13bd-c7ef-484d-b54e-b632690804c1",
+                "workflowRunId": "6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f",
+                "job": "cleanup",
+                "step": "down",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "file"
+              }
+            },
+            {
+              "dataId": "cbe8da16-4599-44df-8eb9-b7083235d5c3",
+              "name": "report-swamp-method-summary",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "ps-down-wr-ps-php-06"
+              }
+            },
+            {
+              "dataId": "c70a56fc-7fdd-4ae2-afc6-94afc127de7c",
+              "name": "report-swamp-method-summary-json",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "ps-down-wr-ps-php-06"
+              }
+            }
+          ],
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-01T23:04:39.983Z",
+            "command": "/home/orbit/pcs/proof/run-step \"$N\" \"$OWNER\" cleanup",
+            "durationMs": 732,
+            "stdout": "unit=not-found\ndown wr-ps-php-06 left=0",
+            "stderr": "shell-init: error retrieving current directory: getcwd: cannot access parent directories: No such file or directory\nRemoved '/etc/systemd/system/multi-user.target.wants/orbit-process-1-chart-worker.service'."
+          }
+        },
+        {
+          "name": "unit-and-fixture-gone",
+          "status": "succeeded",
+          "startedAt": "2026-12-01T23:04:40.300Z",
+          "completedAt": "2026-12-01T23:04:40.303Z",
+          "duration": 3,
+          "assertResult": {
+            "passed": true,
+            "expr": "steps.down.outputs.stdout.contains('unit=not-found') && steps.down.outputs.stdout.contains('down ' + inputs.fixture + ' left=0')",
+            "message": "The unit must be removed and the private fixture must have no remaining processes, cgroup or files.",
+            "severity": "high"
+          }
+        }
+      ],
+      "startedAt": "2026-12-01T23:04:39.019Z",
+      "completedAt": "2026-12-01T23:04:40.305Z",
+      "duration": 1286
+    }
+  ],
+  "startedAt": "2026-12-01T23:04:13.815Z",
+  "completedAt": "2026-12-01T23:04:40.309Z",
+  "duration": 26494,
+  "path": "/home/orbit/pcs/repo/.swamp/workflow-runs/c52a13bd-c7ef-484d-b54e-b632690804c1/workflow-run-6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f.yaml",
+  "workflowDataArtifacts": [
+    {
+      "dataId": "c683405c-ead7-46ea-8bc1-22f23a76e162",
+      "name": "report-swamp-workflow-summary",
+      "version": 5,
+      "tags": {
+        "type": "report",
+        "reportName": "@swamp/workflow-summary",
+        "reportScope": "workflow",
+        "modelName": "process-start-r1"
+      }
+    },
+    {
+      "dataId": "76c6023a-3c73-45c4-b0f7-8c2a50c75ff7",
+      "name": "report-swamp-workflow-summary-json",
+      "version": 5,
+      "tags": {
+        "type": "report",
+        "reportName": "@swamp/workflow-summary",
+        "reportScope": "workflow",
+        "modelName": "process-start-r1"
+      }
+    }
+  ],
+  "initiatedBy": "user:nckrtl",
+  "reports": [
+    {
+      "name": "@swamp/method-summary",
+      "scope": "method",
+      "success": true,
+      "markdown": "# ps-launch-wr-ps-php-06 (command/shell) → execute: succeeded | git sha: 537e03d\n\nexecute on ps-launch-wr-ps-php-06 (command/shell) succeeded, producing 1 resource (result), 1 file (log).\n\n## Provenance\n\n- Triggered by: workflow (run 6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f, step launch)\n- Initiated by: user:nckrtl\n- Model version: 2026.02.09.1\n- Definition hash: cc8e9396f07926fba95404cbeb794a82e98be30abbd95b986bd3ac5dada079f9\n\n## Arguments\n\n**Method Arguments**\n\n- env\n- run\n\n## Data Output\n\n| Name | Kind | Retrieval Command |\n| ---- | ---- | ----------------- |\n| **result** | resource | `swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && modelType == \"command/shell\" && modelId == \"a6f91e97-170c-4558-9043-ec80a61f4519\" && name == \"result\" && version == 1' --select content` |\n| **log** | file | `swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && modelType == \"command/shell\" && modelId == \"a6f91e97-170c-4558-9043-ec80a61f4519\" && name == \"log\" && version == 1' --select content` |",
+      "json": {
+        "status": "succeeded",
+        "modelId": "a6f91e97-170c-4558-9043-ec80a61f4519",
+        "modelName": "ps-launch-wr-ps-php-06",
+        "modelType": "command/shell",
+        "methodName": "execute",
+        "swampSha": "537e03d",
+        "provenance": {
+          "definitionHash": "cc8e9396f07926fba95404cbeb794a82e98be30abbd95b986bd3ac5dada079f9",
+          "modelVersion": "2026.02.09.1",
+          "triggeredBy": "workflow",
+          "workflowId": "c52a13bd-c7ef-484d-b54e-b632690804c1",
+          "workflowRunId": "6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f",
+          "stepName": "launch",
+          "initiatedBy": "user:nckrtl"
+        },
+        "narrative": "execute on ps-launch-wr-ps-php-06 (command/shell) succeeded, producing 1 resource (result), 1 file (log).",
+        "globalArgs": [],
+        "methodArgs": [
+          "env",
+          "run"
+        ],
+        "outputSpecs": [
+          {
+            "specName": "result",
+            "kind": "resource",
+            "description": "Shell command execution result (exit code, timing, command)",
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "type": "object",
+              "properties": {
+                "exitCode": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991,
+                  "description": "Exit code of the command"
+                },
+                "executedAt": {
+                  "type": "string",
+                  "format": "date-time",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                  "description": "Timestamp when execution completed"
+                },
+                "command": {
+                  "type": "string",
+                  "description": "The command that was executed"
+                },
+                "durationMs": {
+                  "description": "Execution duration in milliseconds",
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "stdout": {
+                  "description": "Standard output from the command",
+                  "type": "string"
+                },
+                "stderr": {
+                  "description": "Standard error from the command",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "exitCode",
+                "executedAt",
+                "command"
+              ],
+              "additionalProperties": false
+            }
+          },
+          {
+            "specName": "log",
+            "kind": "file",
+            "description": "Shell command output (stdout and stderr)",
+            "contentType": "text/plain"
+          }
+        ],
+        "dataProduced": [
+          {
+            "name": "result",
+            "kind": "resource",
+            "specName": "result",
+            "version": 1,
+            "lifetime": "infinite",
+            "availability": "persistent",
+            "retrievalCommand": "swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && modelType == \"command/shell\" && modelId == \"a6f91e97-170c-4558-9043-ec80a61f4519\" && name == \"result\" && version == 1' --select content"
+          },
+          {
+            "name": "log",
+            "kind": "file",
+            "specName": "log",
+            "version": 1,
+            "lifetime": "infinite",
+            "availability": "persistent",
+            "retrievalCommand": "swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && modelType == \"command/shell\" && modelId == \"a6f91e97-170c-4558-9043-ec80a61f4519\" && name == \"log\" && version == 1' --select content"
+          }
+        ]
+      }
+    },
+    {
+      "name": "@swamp/method-summary",
+      "scope": "method",
+      "success": true,
+      "markdown": "# ps-before-wr-ps-php-06 (command/shell) → execute: succeeded | git sha: 537e03d\n\nexecute on ps-before-wr-ps-php-06 (command/shell) succeeded, producing 1 resource (result), 1 file (log).\n\n## Provenance\n\n- Triggered by: workflow (run 6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f, step ssh)\n- Initiated by: user:nckrtl\n- Model version: 2026.02.09.1\n- Definition hash: 52626d39591bdf188f165117baa5c9fc3edf99355f351dbad52f8b5a1b04d84a\n\n## Arguments\n\n**Method Arguments**\n\n- env\n- run\n\n## Data Output\n\n| Name | Kind | Retrieval Command |\n| ---- | ---- | ----------------- |\n| **result** | resource | `swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && modelType == \"command/shell\" && modelId == \"2812a947-ce24-4aff-9766-b043c801f575\" && name == \"result\" && version == 1' --select content` |\n| **log** | file | `swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && modelType == \"command/shell\" && modelId == \"2812a947-ce24-4aff-9766-b043c801f575\" && name == \"log\" && version == 1' --select content` |",
+      "json": {
+        "status": "succeeded",
+        "modelId": "2812a947-ce24-4aff-9766-b043c801f575",
+        "modelName": "ps-before-wr-ps-php-06",
+        "modelType": "command/shell",
+        "methodName": "execute",
+        "swampSha": "537e03d",
+        "provenance": {
+          "definitionHash": "52626d39591bdf188f165117baa5c9fc3edf99355f351dbad52f8b5a1b04d84a",
+          "modelVersion": "2026.02.09.1",
+          "triggeredBy": "workflow",
+          "workflowId": "c52a13bd-c7ef-484d-b54e-b632690804c1",
+          "workflowRunId": "6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f",
+          "stepName": "ssh",
+          "initiatedBy": "user:nckrtl"
+        },
+        "narrative": "execute on ps-before-wr-ps-php-06 (command/shell) succeeded, producing 1 resource (result), 1 file (log).",
+        "globalArgs": [],
+        "methodArgs": [
+          "env",
+          "run"
+        ],
+        "outputSpecs": [
+          {
+            "specName": "result",
+            "kind": "resource",
+            "description": "Shell command execution result (exit code, timing, command)",
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "type": "object",
+              "properties": {
+                "exitCode": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991,
+                  "description": "Exit code of the command"
+                },
+                "executedAt": {
+                  "type": "string",
+                  "format": "date-time",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                  "description": "Timestamp when execution completed"
+                },
+                "command": {
+                  "type": "string",
+                  "description": "The command that was executed"
+                },
+                "durationMs": {
+                  "description": "Execution duration in milliseconds",
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "stdout": {
+                  "description": "Standard output from the command",
+                  "type": "string"
+                },
+                "stderr": {
+                  "description": "Standard error from the command",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "exitCode",
+                "executedAt",
+                "command"
+              ],
+              "additionalProperties": false
+            }
+          },
+          {
+            "specName": "log",
+            "kind": "file",
+            "description": "Shell command output (stdout and stderr)",
+            "contentType": "text/plain"
+          }
+        ],
+        "dataProduced": [
+          {
+            "name": "result",
+            "kind": "resource",
+            "specName": "result",
+            "version": 1,
+            "lifetime": "infinite",
+            "availability": "persistent",
+            "retrievalCommand": "swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && modelType == \"command/shell\" && modelId == \"2812a947-ce24-4aff-9766-b043c801f575\" && name == \"result\" && version == 1' --select content"
+          },
+          {
+            "name": "log",
+            "kind": "file",
+            "specName": "log",
+            "version": 1,
+            "lifetime": "infinite",
+            "availability": "persistent",
+            "retrievalCommand": "swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && modelType == \"command/shell\" && modelId == \"2812a947-ce24-4aff-9766-b043c801f575\" && name == \"log\" && version == 1' --select content"
+          }
+        ]
+      }
+    },
+    {
+      "name": "@swamp/method-summary",
+      "scope": "method",
+      "success": true,
+      "markdown": "# ps-act-wr-ps-php-06 (command/shell) → execute: succeeded | git sha: 537e03d\n\nexecute on ps-act-wr-ps-php-06 (command/shell) succeeded, producing 1 resource (result), 1 file (log).\n\n## Provenance\n\n- Triggered by: workflow (run 6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f, step admit-and-poll)\n- Initiated by: user:nckrtl\n- Model version: 2026.02.09.1\n- Definition hash: 3263785f5a2702a039c65b32dfcaced021c0a44885b0fd614da7cc6815540ebb\n\n## Arguments\n\n**Method Arguments**\n\n- env\n- run\n\n## Data Output\n\n| Name | Kind | Retrieval Command |\n| ---- | ---- | ----------------- |\n| **result** | resource | `swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && modelType == \"command/shell\" && modelId == \"8d22ce00-389f-43d2-a316-75fd966bd0eb\" && name == \"result\" && version == 1' --select content` |\n| **log** | file | `swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && modelType == \"command/shell\" && modelId == \"8d22ce00-389f-43d2-a316-75fd966bd0eb\" && name == \"log\" && version == 1' --select content` |",
+      "json": {
+        "status": "succeeded",
+        "modelId": "8d22ce00-389f-43d2-a316-75fd966bd0eb",
+        "modelName": "ps-act-wr-ps-php-06",
+        "modelType": "command/shell",
+        "methodName": "execute",
+        "swampSha": "537e03d",
+        "provenance": {
+          "definitionHash": "3263785f5a2702a039c65b32dfcaced021c0a44885b0fd614da7cc6815540ebb",
+          "modelVersion": "2026.02.09.1",
+          "triggeredBy": "workflow",
+          "workflowId": "c52a13bd-c7ef-484d-b54e-b632690804c1",
+          "workflowRunId": "6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f",
+          "stepName": "admit-and-poll",
+          "initiatedBy": "user:nckrtl"
+        },
+        "narrative": "execute on ps-act-wr-ps-php-06 (command/shell) succeeded, producing 1 resource (result), 1 file (log).",
+        "globalArgs": [],
+        "methodArgs": [
+          "env",
+          "run"
+        ],
+        "outputSpecs": [
+          {
+            "specName": "result",
+            "kind": "resource",
+            "description": "Shell command execution result (exit code, timing, command)",
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "type": "object",
+              "properties": {
+                "exitCode": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991,
+                  "description": "Exit code of the command"
+                },
+                "executedAt": {
+                  "type": "string",
+                  "format": "date-time",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                  "description": "Timestamp when execution completed"
+                },
+                "command": {
+                  "type": "string",
+                  "description": "The command that was executed"
+                },
+                "durationMs": {
+                  "description": "Execution duration in milliseconds",
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "stdout": {
+                  "description": "Standard output from the command",
+                  "type": "string"
+                },
+                "stderr": {
+                  "description": "Standard error from the command",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "exitCode",
+                "executedAt",
+                "command"
+              ],
+              "additionalProperties": false
+            }
+          },
+          {
+            "specName": "log",
+            "kind": "file",
+            "description": "Shell command output (stdout and stderr)",
+            "contentType": "text/plain"
+          }
+        ],
+        "dataProduced": [
+          {
+            "name": "result",
+            "kind": "resource",
+            "specName": "result",
+            "version": 1,
+            "lifetime": "infinite",
+            "availability": "persistent",
+            "retrievalCommand": "swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && modelType == \"command/shell\" && modelId == \"8d22ce00-389f-43d2-a316-75fd966bd0eb\" && name == \"result\" && version == 1' --select content"
+          },
+          {
+            "name": "log",
+            "kind": "file",
+            "specName": "log",
+            "version": 1,
+            "lifetime": "infinite",
+            "availability": "persistent",
+            "retrievalCommand": "swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && modelType == \"command/shell\" && modelId == \"8d22ce00-389f-43d2-a316-75fd966bd0eb\" && name == \"log\" && version == 1' --select content"
+          }
+        ]
+      }
+    },
+    {
+      "name": "@swamp/method-summary",
+      "scope": "method",
+      "success": true,
+      "markdown": "# ps-after-wr-ps-php-06 (command/shell) → execute: succeeded | git sha: 537e03d\n\nexecute on ps-after-wr-ps-php-06 (command/shell) succeeded, producing 1 resource (result), 1 file (log).\n\n## Provenance\n\n- Triggered by: workflow (run 6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f, step ssh)\n- Initiated by: user:nckrtl\n- Model version: 2026.02.09.1\n- Definition hash: da3cd610c09963a3f7f7085be6339fb7ca80a9b5560d20dada94720927014fe2\n\n## Arguments\n\n**Method Arguments**\n\n- env\n- run\n\n## Data Output\n\n| Name | Kind | Retrieval Command |\n| ---- | ---- | ----------------- |\n| **result** | resource | `swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && modelType == \"command/shell\" && modelId == \"9357eca5-cce9-4dc5-8147-515807413d80\" && name == \"result\" && version == 1' --select content` |\n| **log** | file | `swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && modelType == \"command/shell\" && modelId == \"9357eca5-cce9-4dc5-8147-515807413d80\" && name == \"log\" && version == 1' --select content` |",
+      "json": {
+        "status": "succeeded",
+        "modelId": "9357eca5-cce9-4dc5-8147-515807413d80",
+        "modelName": "ps-after-wr-ps-php-06",
+        "modelType": "command/shell",
+        "methodName": "execute",
+        "swampSha": "537e03d",
+        "provenance": {
+          "definitionHash": "da3cd610c09963a3f7f7085be6339fb7ca80a9b5560d20dada94720927014fe2",
+          "modelVersion": "2026.02.09.1",
+          "triggeredBy": "workflow",
+          "workflowId": "c52a13bd-c7ef-484d-b54e-b632690804c1",
+          "workflowRunId": "6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f",
+          "stepName": "ssh",
+          "initiatedBy": "user:nckrtl"
+        },
+        "narrative": "execute on ps-after-wr-ps-php-06 (command/shell) succeeded, producing 1 resource (result), 1 file (log).",
+        "globalArgs": [],
+        "methodArgs": [
+          "env",
+          "run"
+        ],
+        "outputSpecs": [
+          {
+            "specName": "result",
+            "kind": "resource",
+            "description": "Shell command execution result (exit code, timing, command)",
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "type": "object",
+              "properties": {
+                "exitCode": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991,
+                  "description": "Exit code of the command"
+                },
+                "executedAt": {
+                  "type": "string",
+                  "format": "date-time",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                  "description": "Timestamp when execution completed"
+                },
+                "command": {
+                  "type": "string",
+                  "description": "The command that was executed"
+                },
+                "durationMs": {
+                  "description": "Execution duration in milliseconds",
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "stdout": {
+                  "description": "Standard output from the command",
+                  "type": "string"
+                },
+                "stderr": {
+                  "description": "Standard error from the command",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "exitCode",
+                "executedAt",
+                "command"
+              ],
+              "additionalProperties": false
+            }
+          },
+          {
+            "specName": "log",
+            "kind": "file",
+            "description": "Shell command output (stdout and stderr)",
+            "contentType": "text/plain"
+          }
+        ],
+        "dataProduced": [
+          {
+            "name": "result",
+            "kind": "resource",
+            "specName": "result",
+            "version": 1,
+            "lifetime": "infinite",
+            "availability": "persistent",
+            "retrievalCommand": "swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && modelType == \"command/shell\" && modelId == \"9357eca5-cce9-4dc5-8147-515807413d80\" && name == \"result\" && version == 1' --select content"
+          },
+          {
+            "name": "log",
+            "kind": "file",
+            "specName": "log",
+            "version": 1,
+            "lifetime": "infinite",
+            "availability": "persistent",
+            "retrievalCommand": "swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && modelType == \"command/shell\" && modelId == \"9357eca5-cce9-4dc5-8147-515807413d80\" && name == \"log\" && version == 1' --select content"
+          }
+        ]
+      }
+    },
+    {
+      "name": "@swamp/method-summary",
+      "scope": "method",
+      "success": true,
+      "markdown": "# ps-wire-wr-ps-php-06 (command/shell) → execute: succeeded | git sha: 537e03d\n\nexecute on ps-wire-wr-ps-php-06 (command/shell) succeeded, producing 1 resource (result), 1 file (log).\n\n## Provenance\n\n- Triggered by: workflow (run 6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f, step collect)\n- Initiated by: user:nckrtl\n- Model version: 2026.02.09.1\n- Definition hash: ad8e1472fabfe934a2aa6e081d4df0305d54ec33787dfcc97e193b52abe9ba68\n\n## Arguments\n\n**Method Arguments**\n\n- env\n- run\n\n## Data Output\n\n| Name | Kind | Retrieval Command |\n| ---- | ---- | ----------------- |\n| **result** | resource | `swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && modelType == \"command/shell\" && modelId == \"6d824ef5-e4df-4272-8282-6967d3edbe8a\" && name == \"result\" && version == 1' --select content` |\n| **log** | file | `swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && modelType == \"command/shell\" && modelId == \"6d824ef5-e4df-4272-8282-6967d3edbe8a\" && name == \"log\" && version == 1' --select content` |",
+      "json": {
+        "status": "succeeded",
+        "modelId": "6d824ef5-e4df-4272-8282-6967d3edbe8a",
+        "modelName": "ps-wire-wr-ps-php-06",
+        "modelType": "command/shell",
+        "methodName": "execute",
+        "swampSha": "537e03d",
+        "provenance": {
+          "definitionHash": "ad8e1472fabfe934a2aa6e081d4df0305d54ec33787dfcc97e193b52abe9ba68",
+          "modelVersion": "2026.02.09.1",
+          "triggeredBy": "workflow",
+          "workflowId": "c52a13bd-c7ef-484d-b54e-b632690804c1",
+          "workflowRunId": "6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f",
+          "stepName": "collect",
+          "initiatedBy": "user:nckrtl"
+        },
+        "narrative": "execute on ps-wire-wr-ps-php-06 (command/shell) succeeded, producing 1 resource (result), 1 file (log).",
+        "globalArgs": [],
+        "methodArgs": [
+          "env",
+          "run"
+        ],
+        "outputSpecs": [
+          {
+            "specName": "result",
+            "kind": "resource",
+            "description": "Shell command execution result (exit code, timing, command)",
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "type": "object",
+              "properties": {
+                "exitCode": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991,
+                  "description": "Exit code of the command"
+                },
+                "executedAt": {
+                  "type": "string",
+                  "format": "date-time",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                  "description": "Timestamp when execution completed"
+                },
+                "command": {
+                  "type": "string",
+                  "description": "The command that was executed"
+                },
+                "durationMs": {
+                  "description": "Execution duration in milliseconds",
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "stdout": {
+                  "description": "Standard output from the command",
+                  "type": "string"
+                },
+                "stderr": {
+                  "description": "Standard error from the command",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "exitCode",
+                "executedAt",
+                "command"
+              ],
+              "additionalProperties": false
+            }
+          },
+          {
+            "specName": "log",
+            "kind": "file",
+            "description": "Shell command output (stdout and stderr)",
+            "contentType": "text/plain"
+          }
+        ],
+        "dataProduced": [
+          {
+            "name": "result",
+            "kind": "resource",
+            "specName": "result",
+            "version": 1,
+            "lifetime": "infinite",
+            "availability": "persistent",
+            "retrievalCommand": "swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && modelType == \"command/shell\" && modelId == \"6d824ef5-e4df-4272-8282-6967d3edbe8a\" && name == \"result\" && version == 1' --select content"
+          },
+          {
+            "name": "log",
+            "kind": "file",
+            "specName": "log",
+            "version": 1,
+            "lifetime": "infinite",
+            "availability": "persistent",
+            "retrievalCommand": "swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && modelType == \"command/shell\" && modelId == \"6d824ef5-e4df-4272-8282-6967d3edbe8a\" && name == \"log\" && version == 1' --select content"
+          }
+        ]
+      }
+    },
+    {
+      "name": "@swamp/method-summary",
+      "scope": "method",
+      "success": true,
+      "markdown": "# ps-down-wr-ps-php-06 (command/shell) → execute: succeeded | git sha: 537e03d\n\nexecute on ps-down-wr-ps-php-06 (command/shell) succeeded, producing 1 resource (result), 1 file (log).\n\n## Provenance\n\n- Triggered by: workflow (run 6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f, step down)\n- Initiated by: user:nckrtl\n- Model version: 2026.02.09.1\n- Definition hash: cf78007474ca7ace522b76ee222399bbd395085ac0a0eff42a735ec28d0c3399\n\n## Arguments\n\n**Method Arguments**\n\n- env\n- run\n\n## Data Output\n\n| Name | Kind | Retrieval Command |\n| ---- | ---- | ----------------- |\n| **result** | resource | `swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && modelType == \"command/shell\" && modelId == \"4138bae3-52e1-4551-8a08-b17ac9101662\" && name == \"result\" && version == 1' --select content` |\n| **log** | file | `swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && modelType == \"command/shell\" && modelId == \"4138bae3-52e1-4551-8a08-b17ac9101662\" && name == \"log\" && version == 1' --select content` |",
+      "json": {
+        "status": "succeeded",
+        "modelId": "4138bae3-52e1-4551-8a08-b17ac9101662",
+        "modelName": "ps-down-wr-ps-php-06",
+        "modelType": "command/shell",
+        "methodName": "execute",
+        "swampSha": "537e03d",
+        "provenance": {
+          "definitionHash": "cf78007474ca7ace522b76ee222399bbd395085ac0a0eff42a735ec28d0c3399",
+          "modelVersion": "2026.02.09.1",
+          "triggeredBy": "workflow",
+          "workflowId": "c52a13bd-c7ef-484d-b54e-b632690804c1",
+          "workflowRunId": "6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f",
+          "stepName": "down",
+          "initiatedBy": "user:nckrtl"
+        },
+        "narrative": "execute on ps-down-wr-ps-php-06 (command/shell) succeeded, producing 1 resource (result), 1 file (log).",
+        "globalArgs": [],
+        "methodArgs": [
+          "env",
+          "run"
+        ],
+        "outputSpecs": [
+          {
+            "specName": "result",
+            "kind": "resource",
+            "description": "Shell command execution result (exit code, timing, command)",
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "type": "object",
+              "properties": {
+                "exitCode": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991,
+                  "description": "Exit code of the command"
+                },
+                "executedAt": {
+                  "type": "string",
+                  "format": "date-time",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                  "description": "Timestamp when execution completed"
+                },
+                "command": {
+                  "type": "string",
+                  "description": "The command that was executed"
+                },
+                "durationMs": {
+                  "description": "Execution duration in milliseconds",
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "stdout": {
+                  "description": "Standard output from the command",
+                  "type": "string"
+                },
+                "stderr": {
+                  "description": "Standard error from the command",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "exitCode",
+                "executedAt",
+                "command"
+              ],
+              "additionalProperties": false
+            }
+          },
+          {
+            "specName": "log",
+            "kind": "file",
+            "description": "Shell command output (stdout and stderr)",
+            "contentType": "text/plain"
+          }
+        ],
+        "dataProduced": [
+          {
+            "name": "result",
+            "kind": "resource",
+            "specName": "result",
+            "version": 1,
+            "lifetime": "infinite",
+            "availability": "persistent",
+            "retrievalCommand": "swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && modelType == \"command/shell\" && modelId == \"4138bae3-52e1-4551-8a08-b17ac9101662\" && name == \"result\" && version == 1' --select content"
+          },
+          {
+            "name": "log",
+            "kind": "file",
+            "specName": "log",
+            "version": 1,
+            "lifetime": "infinite",
+            "availability": "persistent",
+            "retrievalCommand": "swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && modelType == \"command/shell\" && modelId == \"4138bae3-52e1-4551-8a08-b17ac9101662\" && name == \"log\" && version == 1' --select content"
+          }
+        ]
+      }
+    },
+    {
+      "name": "@swamp/workflow-summary",
+      "scope": "workflow",
+      "success": true,
+      "markdown": "# process-start-r1: failed\n\n11 succeeded · 1 failed · 0 skipped\n\n## Failures\n\n| Job | Step | Task | Detail |\n| --- | ---- | ---- | ------ |\n| wire | **one-converge** | assert | One signed strict converge order must match one applied receipt with changes 2, the persisted owner and journal, start and deadline events and their actual deliveries. |\n\n## Job: setup (succeeded)\n\n| Step | Task | Status |\n| ---- | ---- | ------ |\n| launch | ps-launch-wr-ps-php-06 → execute | succeeded |\n| authenticated | assert | succeeded |\n\n## Job: before (succeeded)\n\n| Step | Task | Status |\n| ---- | ---- | ------ |\n| ssh | ps-before-wr-ps-php-06 → execute | succeeded |\n| approved-precondition | assert | succeeded |\n\n## Job: public-start (succeeded)\n\n| Step | Task | Status |\n| ---- | ---- | ------ |\n| admit-and-poll | ps-act-wr-ps-php-06 → execute | succeeded |\n| public-result | assert | succeeded |\n\n## Job: effect (succeeded)\n\n| Step | Task | Status |\n| ---- | ---- | ------ |\n| ssh | ps-after-wr-ps-php-06 → execute | succeeded |\n| new-running-unit | assert | succeeded |\n\n## Job: wire (failed)\n\n| Step | Task | Status |\n| ---- | ---- | ------ |\n| collect | ps-wire-wr-ps-php-06 → execute | succeeded |\n| **one-converge** | **assert** | **failed** |\n\n## Job: cleanup (succeeded)\n\n| Step | Task | Status |\n| ---- | ---- | ------ |\n| down | ps-down-wr-ps-php-06 → execute | succeeded |\n| unit-and-fixture-gone | assert | succeeded |",
+      "json": {
+        "status": "failed",
+        "workflowId": "c52a13bd-c7ef-484d-b54e-b632690804c1",
+        "workflowRunId": "6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f",
+        "workflowName": "process-start-r1",
+        "totalSteps": 12,
+        "succeeded": 11,
+        "failed": 1,
+        "skipped": 0,
+        "failures": [
+          {
+            "jobName": "wire",
+            "stepName": "one-converge",
+            "taskType": "assert",
+            "errorMessage": "One signed strict converge order must match one applied receipt with changes 2, the persisted owner and journal, start and deadline events and their actual deliveries.",
+            "dataProduced": [],
+            "retrievalCommands": []
+          }
+        ],
+        "steps": [
+          {
+            "jobName": "setup",
+            "stepName": "launch",
+            "taskType": "model_method",
+            "modelName": "ps-launch-wr-ps-php-06",
+            "modelType": "command/shell",
+            "methodName": "execute",
+            "status": "succeeded",
+            "dataProduced": [
+              {
+                "name": "result",
+                "kind": "resource",
+                "specName": "result",
+                "version": 1,
+                "lifetime": "infinite",
+                "availability": "persistent",
+                "retrievalCommand": "swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && jobName == \"setup\" && stepName == \"launch\" && name == \"result\" && version == 1' --select content"
+              },
+              {
+                "name": "log",
+                "kind": "file",
+                "specName": "log",
+                "version": 1,
+                "lifetime": "infinite",
+                "availability": "persistent",
+                "retrievalCommand": "swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && jobName == \"setup\" && stepName == \"launch\" && name == \"log\" && version == 1' --select content"
+              }
+            ],
+            "retrievalCommands": [
+              "swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && jobName == \"setup\" && stepName == \"launch\" && name == \"result\" && version == 1' --select content",
+              "swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && jobName == \"setup\" && stepName == \"launch\" && name == \"log\" && version == 1' --select content"
+            ]
+          },
+          {
+            "jobName": "setup",
+            "stepName": "authenticated",
+            "taskType": "assert",
+            "status": "succeeded",
+            "dataProduced": [],
+            "retrievalCommands": []
+          },
+          {
+            "jobName": "before",
+            "stepName": "ssh",
+            "taskType": "model_method",
+            "modelName": "ps-before-wr-ps-php-06",
+            "modelType": "command/shell",
+            "methodName": "execute",
+            "status": "succeeded",
+            "dataProduced": [
+              {
+                "name": "result",
+                "kind": "resource",
+                "specName": "result",
+                "version": 1,
+                "lifetime": "infinite",
+                "availability": "persistent",
+                "retrievalCommand": "swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && jobName == \"before\" && stepName == \"ssh\" && name == \"result\" && version == 1' --select content"
+              },
+              {
+                "name": "log",
+                "kind": "file",
+                "specName": "log",
+                "version": 1,
+                "lifetime": "infinite",
+                "availability": "persistent",
+                "retrievalCommand": "swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && jobName == \"before\" && stepName == \"ssh\" && name == \"log\" && version == 1' --select content"
+              }
+            ],
+            "retrievalCommands": [
+              "swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && jobName == \"before\" && stepName == \"ssh\" && name == \"result\" && version == 1' --select content",
+              "swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && jobName == \"before\" && stepName == \"ssh\" && name == \"log\" && version == 1' --select content"
+            ]
+          },
+          {
+            "jobName": "before",
+            "stepName": "approved-precondition",
+            "taskType": "assert",
+            "status": "succeeded",
+            "dataProduced": [],
+            "retrievalCommands": []
+          },
+          {
+            "jobName": "public-start",
+            "stepName": "admit-and-poll",
+            "taskType": "model_method",
+            "modelName": "ps-act-wr-ps-php-06",
+            "modelType": "command/shell",
+            "methodName": "execute",
+            "status": "succeeded",
+            "dataProduced": [
+              {
+                "name": "result",
+                "kind": "resource",
+                "specName": "result",
+                "version": 1,
+                "lifetime": "infinite",
+                "availability": "persistent",
+                "retrievalCommand": "swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && jobName == \"public-start\" && stepName == \"admit-and-poll\" && name == \"result\" && version == 1' --select content"
+              },
+              {
+                "name": "log",
+                "kind": "file",
+                "specName": "log",
+                "version": 1,
+                "lifetime": "infinite",
+                "availability": "persistent",
+                "retrievalCommand": "swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && jobName == \"public-start\" && stepName == \"admit-and-poll\" && name == \"log\" && version == 1' --select content"
+              }
+            ],
+            "retrievalCommands": [
+              "swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && jobName == \"public-start\" && stepName == \"admit-and-poll\" && name == \"result\" && version == 1' --select content",
+              "swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && jobName == \"public-start\" && stepName == \"admit-and-poll\" && name == \"log\" && version == 1' --select content"
+            ]
+          },
+          {
+            "jobName": "public-start",
+            "stepName": "public-result",
+            "taskType": "assert",
+            "status": "succeeded",
+            "dataProduced": [],
+            "retrievalCommands": []
+          },
+          {
+            "jobName": "effect",
+            "stepName": "ssh",
+            "taskType": "model_method",
+            "modelName": "ps-after-wr-ps-php-06",
+            "modelType": "command/shell",
+            "methodName": "execute",
+            "status": "succeeded",
+            "dataProduced": [
+              {
+                "name": "result",
+                "kind": "resource",
+                "specName": "result",
+                "version": 1,
+                "lifetime": "infinite",
+                "availability": "persistent",
+                "retrievalCommand": "swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && jobName == \"effect\" && stepName == \"ssh\" && name == \"result\" && version == 1' --select content"
+              },
+              {
+                "name": "log",
+                "kind": "file",
+                "specName": "log",
+                "version": 1,
+                "lifetime": "infinite",
+                "availability": "persistent",
+                "retrievalCommand": "swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && jobName == \"effect\" && stepName == \"ssh\" && name == \"log\" && version == 1' --select content"
+              }
+            ],
+            "retrievalCommands": [
+              "swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && jobName == \"effect\" && stepName == \"ssh\" && name == \"result\" && version == 1' --select content",
+              "swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && jobName == \"effect\" && stepName == \"ssh\" && name == \"log\" && version == 1' --select content"
+            ]
+          },
+          {
+            "jobName": "effect",
+            "stepName": "new-running-unit",
+            "taskType": "assert",
+            "status": "succeeded",
+            "dataProduced": [],
+            "retrievalCommands": []
+          },
+          {
+            "jobName": "wire",
+            "stepName": "collect",
+            "taskType": "model_method",
+            "modelName": "ps-wire-wr-ps-php-06",
+            "modelType": "command/shell",
+            "methodName": "execute",
+            "status": "succeeded",
+            "dataProduced": [
+              {
+                "name": "result",
+                "kind": "resource",
+                "specName": "result",
+                "version": 1,
+                "lifetime": "infinite",
+                "availability": "persistent",
+                "retrievalCommand": "swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && jobName == \"wire\" && stepName == \"collect\" && name == \"result\" && version == 1' --select content"
+              },
+              {
+                "name": "log",
+                "kind": "file",
+                "specName": "log",
+                "version": 1,
+                "lifetime": "infinite",
+                "availability": "persistent",
+                "retrievalCommand": "swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && jobName == \"wire\" && stepName == \"collect\" && name == \"log\" && version == 1' --select content"
+              }
+            ],
+            "retrievalCommands": [
+              "swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && jobName == \"wire\" && stepName == \"collect\" && name == \"result\" && version == 1' --select content",
+              "swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && jobName == \"wire\" && stepName == \"collect\" && name == \"log\" && version == 1' --select content"
+            ]
+          },
+          {
+            "jobName": "wire",
+            "stepName": "one-converge",
+            "taskType": "assert",
+            "status": "failed",
+            "errorMessage": "One signed strict converge order must match one applied receipt with changes 2, the persisted owner and journal, start and deadline events and their actual deliveries.",
+            "dataProduced": [],
+            "retrievalCommands": []
+          },
+          {
+            "jobName": "cleanup",
+            "stepName": "down",
+            "taskType": "model_method",
+            "modelName": "ps-down-wr-ps-php-06",
+            "modelType": "command/shell",
+            "methodName": "execute",
+            "status": "succeeded",
+            "dataProduced": [
+              {
+                "name": "result",
+                "kind": "resource",
+                "specName": "result",
+                "version": 1,
+                "lifetime": "infinite",
+                "availability": "persistent",
+                "retrievalCommand": "swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && jobName == \"cleanup\" && stepName == \"down\" && name == \"result\" && version == 1' --select content"
+              },
+              {
+                "name": "log",
+                "kind": "file",
+                "specName": "log",
+                "version": 1,
+                "lifetime": "infinite",
+                "availability": "persistent",
+                "retrievalCommand": "swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && jobName == \"cleanup\" && stepName == \"down\" && name == \"log\" && version == 1' --select content"
+              }
+            ],
+            "retrievalCommands": [
+              "swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && jobName == \"cleanup\" && stepName == \"down\" && name == \"result\" && version == 1' --select content",
+              "swamp data query 'workflowRunId == \"6ab7d65b-cb59-44a6-96c6-0aebd8b1cb8f\" && jobName == \"cleanup\" && stepName == \"down\" && name == \"log\" && version == 1' --select content"
+            ]
+          },
+          {
+            "jobName": "cleanup",
+            "stepName": "unit-and-fixture-gone",
+            "taskType": "assert",
+            "status": "succeeded",
+            "dataProduced": [],
+            "retrievalCommands": []
+          }
+        ]
+      }
+    }
+  ]
+}

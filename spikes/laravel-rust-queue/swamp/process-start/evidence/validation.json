@@ -1,0 +1,124 @@
+{
+  "workflowId": "c52a13bd-c7ef-484d-b54e-b632690804c1",
+  "workflowName": "process-start-r1",
+  "validations": [
+    {
+      "name": "Schema validation",
+      "passed": true
+    },
+    {
+      "name": "Unique job names",
+      "passed": true
+    },
+    {
+      "name": "Unique step names in job 'setup'",
+      "passed": true
+    },
+    {
+      "name": "Unique step names in job 'before'",
+      "passed": true
+    },
+    {
+      "name": "Unique step names in job 'public-start'",
+      "passed": true
+    },
+    {
+      "name": "Unique step names in job 'effect'",
+      "passed": true
+    },
+    {
+      "name": "Unique step names in job 'wire'",
+      "passed": true
+    },
+    {
+      "name": "Unique step names in job 'cleanup'",
+      "passed": true
+    },
+    {
+      "name": "Valid job dependency references",
+      "passed": true
+    },
+    {
+      "name": "Valid step dependency references in job 'setup'",
+      "passed": true
+    },
+    {
+      "name": "Valid step dependency references in job 'before'",
+      "passed": true
+    },
+    {
+      "name": "Valid step dependency references in job 'public-start'",
+      "passed": true
+    },
+    {
+      "name": "Valid step dependency references in job 'effect'",
+      "passed": true
+    },
+    {
+      "name": "Valid step dependency references in job 'wire'",
+      "passed": true
+    },
+    {
+      "name": "Valid step dependency references in job 'cleanup'",
+      "passed": true
+    },
+    {
+      "name": "No cyclic job dependencies",
+      "passed": true
+    },
+    {
+      "name": "No cyclic step dependencies in job 'setup'",
+      "passed": true
+    },
+    {
+      "name": "No cyclic step dependencies in job 'before'",
+      "passed": true
+    },
+    {
+      "name": "No cyclic step dependencies in job 'public-start'",
+      "passed": true
+    },
+    {
+      "name": "No cyclic step dependencies in job 'effect'",
+      "passed": true
+    },
+    {
+      "name": "No cyclic step dependencies in job 'wire'",
+      "passed": true
+    },
+    {
+      "name": "No cyclic step dependencies in job 'cleanup'",
+      "passed": true
+    },
+    {
+      "name": "Step inputs for 'launch' in job 'setup' (${{ \"ps-launch-\" + inputs.fixture }}.execute)",
+      "passed": true
+    },
+    {
+      "name": "Step inputs for 'ssh' in job 'before' (${{ \"ps-before-\" + inputs.fixture }}.execute)",
+      "passed": true
+    },
+    {
+      "name": "Step inputs for 'admit-and-poll' in job 'public-start' (${{ \"ps-act-\" + inputs.fixture }}.execute)",
+      "passed": true
+    },
+    {
+      "name": "Step inputs for 'ssh' in job 'effect' (${{ \"ps-after-\" + inputs.fixture }}.execute)",
+      "passed": true
+    },
+    {
+      "name": "Step inputs for 'collect' in job 'wire' (${{ \"ps-wire-\" + inputs.fixture }}.execute)",
+      "passed": true
+    },
+    {
+      "name": "Step inputs for 'down' in job 'cleanup' (${{ \"ps-down-\" + inputs.fixture }}.execute)",
+      "passed": true
+    },
+    {
+      "name": "Tags",
+      "passed": true
+    }
+  ],
+  "totalWarnings": 0,
+  "passed": true
+}
