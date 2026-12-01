@@ -8,7 +8,11 @@ release=${1:?stock or candidate}
 source_rev=$(git rev-parse "${2:?source}^{commit}")
 binary=${3:?binary}
 S=spikes/laravel-rust-queue/swamp
-B=/home/orbit/legacy-proof/$release
+case ${4:-legacy} in
+    legacy) B=/home/orbit/legacy-proof/$release;;
+    capability) B=/home/orbit/fw-capability-proof/$release;;
+    *) exit 2;;
+esac
 remote() { incus exec nested-gateway -- runuser -u orbit -- "$@"; }
 test -r "$binary"
 remote mkdir -p "$B"
