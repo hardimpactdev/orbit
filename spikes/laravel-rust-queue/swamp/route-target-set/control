@@ -69,7 +69,7 @@ else
     export SWAMP_REPO_DIR="$B/php/swamp"
     export SWAMP_HOME="$D/swamp-home" DENO_DIR="$D/swamp-home/deno-cache"
     mkdir -p "$DENO_DIR"
-    cp -a --reflink=auto /home/orbit/.swamp/deno-cache/{npm,remote} "$DENO_DIR/"
+    cp -a --reflink=auto "$B/prepared-deno-cache"/{npm,remote} "$DENO_DIR/"
     launch swamp swamp serve --repo-dir "$SWAMP_REPO_DIR" --host 127.0.0.1 --port 443 --auth-mode none \
         --cert-file "$R/cert" --key-file "$R/key" --no-schedule --enable-internal-api
     until curl --noproxy '*' -fsS --max-time 1 --cacert "$D/ca/root.pem" https://swamp.orbit/ready >/dev/null 2>&1; do

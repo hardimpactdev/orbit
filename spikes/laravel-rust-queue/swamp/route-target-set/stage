@@ -28,6 +28,10 @@ printf "%s\n" /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts > artifact
 LD_LIBRARY_PATH="$(cat artifacts.path)/lib" "$(cat artifacts.path)/bin/jq" -r .binary_source_commit "$(cat artifacts.path)/manifest.json" > executor-source
 mkdir -p php/swamp/.swamp/pulled-extensions
 cp -a --reflink=auto /home/orbit/orbit/swamp/.swamp/pulled-extensions/@swamp php/swamp/.swamp/pulled-extensions/
+mkdir -m700 -p prepared-deno-cache
+cp -a --reflink=auto /home/orbit/.swamp/deno-cache/{npm,remote} prepared-deno-cache/
+DENO_DIR="$PWD/prepared-deno-cache" DENO_NO_UPDATE_CHECK=1 deno cache npm:@esbuild/linux-x64@0.25.5
+
 cd php/swamp
 [[ -f vaults/local_encryption/orbit-control-inputs.yaml ]] || swamp vault create local_encryption orbit-control-inputs --json
 ' _ "$B" "$R"
