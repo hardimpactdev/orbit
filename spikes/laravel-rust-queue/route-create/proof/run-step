@@ -22,7 +22,7 @@ case $action in
         fx in "$NAME" -- "$B/proof/control" "$D" "$release" "$leg"
         # Replace inherited public trust only inside the disposable target overlay.
         fx target "$NAME" -- sh -ec 'cat >/usr/local/share/ca-certificates/orbit-managed-root-ca.crt; chmod 0644 /usr/local/share/ca-certificates/orbit-managed-root-ca.crt; update-ca-certificates --fresh >/dev/null' <"$D/ca/root.pem"
-        fx target "$NAME" -- sh -ec 'cat >/etc/caddy/Caddyfile; systemctl reload caddy.service' <"$D/catalog.Caddyfile"
+        fx target "$NAME" -- sh -ec 'install -d -o caddy -g caddy -m 0750 /data/caddy/orbit/hibernation; mkdir -p /dev/shm/orbit/hibernation; touch /dev/shm/orbit/hibernation/app-instance-1.awake; cat >/etc/caddy/Caddyfile; systemctl reload caddy.service' <"$D/catalog.Caddyfile"
         ;;
     before)
         test "$(fx in "$NAME" -- getent ahostsv4 "$domain" | awk 'NR==1 {print $1}')" = 10.231.0.2
@@ -51,7 +51,8 @@ case $action in
         printf 'elapsed_ms=%d\n' "$elapsed"
         if [[ $status != succeeded ]]; then
             sqlite3 -json "$D/gateway.sqlite" "select name,action,status,sends,error_code,case when action = 'posix.acl.ensure' then output end as acl_output from operation_engine_steps where operation_id=$id"
-            grep '^{' "$D/tap.log" | jq -sc --arg p "$id:" '[.[] | select((.body.line.operation? // "") | tostring | startswith($p)) | .body.line | select(.status=="failed") | {action,operation,status,code,detail}]' 
+            grep '^{' "$D/tap.log" | jq -sc --arg p "$id:" '[.[] | select((.body.line.operation? // "") | tostring | startswith($p)) | .body.line | select(.status=="failed") | {action,operation,status,code,detail}]'
+            if [[ -f $D/worker.log ]]; then grep -F 'Route Gateway step refused' "$D/worker.log" | tail -5 || true; fi
             tail -15 "$D/queue.log" | sed -E 's#(/home/orbit/rc-r2/[^ ]*/keys/)[^ ]+#\1[redacted]#g'
             exit 1
         fi
@@ -62,7 +63,7 @@ case $action in
         grep '^{' "$D/tap.log" | jq -sc --arg p "$id:" '[.[] | select((.body.payload.operation? // .body.line.operation? // "") | tostring | startswith($p))]
             | {orders:[.[] | select(.subject | endswith(".orders")) | .body.payload | {action,operation,nonce}],
                receipts:[.[] | select(.subject | startswith("orbit.receipts.")) | .body.line | {operation,action,status}]}
-            | . + {signed_orders:(.orders|length), receipt_count:(.receipts|length)}' 
+            | . + {signed_orders:(.orders|length), receipt_count:(.receipts|length)}'
         sqlite3 "$D/gateway.sqlite" "select 'bound_run='||coalesce(json_extract(state,'$.swamp_run_id'),'none')||
             ' owner='||coalesce(json_extract(state,'$.engine.owner'),'php') from operations where id=$id"
         ;;
@@ -70,7 +71,7 @@ case $action in
         test "$(fx in "$NAME" -- getent ahostsv4 "$domain" | awk 'NR==1 {print $1}')" = 10.231.0.2
         code=$(fx in "$NAME" -- curl --noproxy '*' --cacert "$D/ca/root.pem" --max-time 5 --max-redirs 0 \
             -sS -o "$D/observed" -w '%{http_code}' "https://$domain/proof.txt")
-        printf 'Orbit route.create private content %s\n' "$NAME" >"$D/expected"
+        printf 'Orbit route.create private content for Instance 1\n' >"$D/expected"
         cmp "$D/expected" "$D/observed"
         printf 'https=%s digest_match=yes\n' "$code"
         sha256sum "$D/expected" "$D/observed"

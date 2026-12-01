@@ -311,8 +311,22 @@ async fn sign_leaf(domain: &str, request: &str, root: &str) -> laravel::Result<S
     if !valid_domain(domain) || request.len() > 4096 {
         return Err(invalid("certificate.request_invalid"));
     }
+    let verified = openssl(
+        &["req", "-noout", "-verify"],
+        Some(request.as_bytes()),
+        Duration::from_secs(10),
+    )
+    .await?;
+    let verified_text = b"Certificate request self-signature verify OK";
+    if !verified.status.success()
+        || ![&verified.stdout, &verified.stderr]
+            .into_iter()
+            .any(|stream| stream.trim_ascii() == verified_text)
+    {
+        return Err(invalid("certificate.request_invalid"));
+    }
     let inspected = openssl(
-        &["req", "-noout", "-text", "-verify", "-nameopt", "RFC2253"],
+        &["req", "-noout", "-text", "-nameopt", "RFC2253"],
         Some(request.as_bytes()),
         Duration::from_secs(10),
     )
@@ -335,8 +349,6 @@ async fn sign_leaf(domain: &str, request: &str, root: &str) -> laravel::Result<S
         .map(|pair| pair[1])
         .collect::<Vec<_>>();
     if !inspected.status.success()
-        || !String::from_utf8_lossy(&inspected.stderr)
-            .contains("Certificate request self-signature verify OK")
         || field("Subject: ") != ["CN=Orbit"]
         || field("Public Key Algorithm: ") != ["rsaEncryption"]
         || field("Public-Key: ") != ["(2048 bit)"]
@@ -421,7 +433,14 @@ pub(crate) async fn probe_tls(address: &str, domain: &str, root: &str) -> larave
             Duration::from_secs(5),
         )
         .await;
-        if out.is_ok_and(|reply| reply.status.success()) {
+        if out.is_ok_and(|reply| {
+            reply.status.success()
+                && [reply.stdout, reply.stderr].iter().any(|text| {
+                    String::from_utf8_lossy(text)
+                        .lines()
+                        .any(|line| line == "CONNECTION ESTABLISHED")
+                })
+        }) {
             return Ok(());
         }
         if attempt != 2 {

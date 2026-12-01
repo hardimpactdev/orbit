@@ -12,6 +12,8 @@ def replace(path, before, after):
     file.write_text(content.replace(before, after))
 
 
+replace("fixture/target.sh", 'mount --rbind /dev "$M/dev"',
+        'mount --rbind /dev "$M/dev"\nmount -t tmpfs -o mode=1777,size=8m rc-proof-shm "$M/dev/shm"')
 replace("fixture/target.sh", "printf 'firewall\\nhost\\n'", "printf 'host\\nroute\\n'")
 replace("fixture/target.sh", "bash \"$(dirname \"$0\")/../manager\"",
         """mkdir -p "$M/etc/orbit/worker-proof/units"
@@ -32,7 +34,7 @@ chmod 0640 "$M/etc/caddy/Caddyfile"
 mkdir -p "$M/home/orbit/route-create-proof"
 mount -t tmpfs -o mode=0755,size=16m rc-proof-checkout "$M/home/orbit/route-create-proof"
 mkdir "$M/home/orbit/route-create-proof/public"
-printf 'Orbit route.create private content %s\\n' "$(basename "$E")" >"$M/home/orbit/route-create-proof/public/proof.txt"
+printf 'Orbit route.create private content for Instance 1\\n' >"$M/home/orbit/route-create-proof/public/proof.txt"
 chown -R orbit:orbit "$M/home/orbit/route-create-proof"
 chmod 0711 "$M/home/orbit"
 chroot "$M" ufw allow 443/tcp >/dev/null
