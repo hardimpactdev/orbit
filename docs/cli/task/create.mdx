@@ -5,7 +5,7 @@ description: "Create a task. It starts in `backlog` unless you ask for `todo`."
 ---
 
 ```bash
-orbit task:create [title] [--project=ID | --parent=ID] [--deliverables=FILE] [--brief=TEXT] [--status=STATUS] [--orchestration=MODE] [--subtasks=FILE] [--preview] [--current-recipe] [--review=MODE] [--implementer-provider=NAME] [--implementer-model=MODEL] [--implementer-effort=LEVEL] [--reviewer-provider=NAME] [--reviewer-model=MODEL] [--reviewer-effort=LEVEL] [--pr-mode=MODE] [--issue=NUMBER] [--json]
+orbit task:create [title] [--project=ID | --parent=ID] [--deliverables=FILE] [--brief=TEXT] [--status=STATUS] [--mode=MODE] [--orchestration=MODE] [--subtasks=FILE] [--preview] [--current-recipe] [--review=MODE] [--implementer-provider=NAME] [--implementer-model=MODEL] [--implementer-effort=LEVEL] [--reviewer-provider=NAME] [--reviewer-model=MODEL] [--reviewer-effort=LEVEL] [--pr-mode=MODE] [--issue=NUMBER] [--json]
 ```
 
 | Input | Default | Meaning |
@@ -14,6 +14,7 @@ orbit task:create [title] [--project=ID | --parent=ID] [--deliverables=FILE] [--
 | `--project=ID` | prompt | Numeric Project ID. In a terminal, the CLI lists Projects to select from. |
 | `--brief=TEXT` | prompt | Goal and acceptance. Pass a file with `--brief="$(cat brief.md)"`. |
 | `--status=STATUS` | `backlog` | `backlog` or `todo`. `todo` follows the rule of [a task that leaves backlog](/reference/tasks#tasks-and-subtasks): its own `--deliverables`, or at least two `--subtasks`, each with deliverables. It leaves the task ready for `task:start`. |
+| `--mode=MODE` | `automatic` | `automatic` or `manual`: whether Orbit drives the task automatically or waits for manual commands ([ADR 0276](/decisions/0276-drive-every-task-from-todo-to-merged-by-itself)). New tasks default to `automatic`; existing tasks and proof tasks stay `manual`. Any other value returns `task.mode_invalid`. |
 | `--deliverables=FILE` | none | JSON file with the deliverables of a [task with no subtask](/reference/tasks#a-task-with-no-subtask), or of the subtask that `--parent` appends. With `--subtasks`, the Gateway answers `validation.failed`. |
 | `--subtasks=FILE` | none | JSON file with an ordered array of at most 50 objects, each with a string `title` and `brief` and an optional `deliverables` array. |
 | `--orchestration=MODE` | `external` | Swamp executes task groups. The only supported mode is `external`; any other value returns `task.orchestration_invalid`. |
@@ -51,12 +52,13 @@ The CLI does not prompt for the status, the deliverables, the subtasks, or the n
 | `tasks.one_subtask` | `--status=todo` with exactly one subtask, before its deliverables are checked. Add a second subtask, or fold the subtask into the task: pass its deliverables with `--deliverables` and no `--subtasks`. |
 | `tasks.subtask_deliverables_missing` | `--status=todo` while a subtask has no deliverables, or with an empty `--deliverables` list. Give every subtask, or the task, deliverables. |
 | `task.pr_mode_invalid` | `--pr-mode` is not `review_before_pr` or `pr_when_done`. The API answers `validation.failed` on `pr_mode`. |
+| `task.mode_invalid` | `--mode` is not `automatic` or `manual`. The API answers `validation.failed` on `mode`. |
 | `task.issue_invalid` | `--issue` is not a number from 1 up. |
 | `task.agent_invalid` | An agent option is empty. |
 | `validation.failed` | A provider or effort the task copy does not offer, or a model that is no model name. |
 
 Use `--parent=ID` in place of `--project=ID` to append a subtask. Its Project and workspace are inherited. A contradictory Project, a child parent, or a deeper hierarchy is refused. `--deliverables=FILE` gives the subtask its deliverables. Creating in Todo changes board state only. Use `task:start` to start the parent VM.
 
-Child creation refuses the parent options `--status`, `--orchestration`, `--subtasks`, `--review`, `--pr-mode`, `--issue`, `--preview`, `--current-recipe` and the agent options.
+Child creation refuses the parent options `--status`, `--mode`, `--orchestration`, `--subtasks`, `--review`, `--pr-mode`, `--issue`, `--preview`, `--current-recipe` and the agent options.
 
 A task that names no agent value takes each one from its Project's default, then from the Gateway; [copy turn agents](/reference/tasks#copy-turn-agents) describes the order and how a turn checks the values against the copy.
