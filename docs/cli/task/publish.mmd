@@ -104,8 +104,9 @@ sequenceDiagram
     %%> - every commit from the copy's start to the candidate must hold the `.env` path exactly as the start does; a commit that adds it, even one a later commit removes, refuses with `tasks.publish_secret_path` before any token exists
     Note over SW: Check the .env content
     %%> How:
-    %%> - every object new in the range (file contents, file names, commit messages) and the final pull request title and body, waiver lines included, are searched for the whole `.env` and for each of its values of 8 bytes or more that the start tree does not hold, from the copy's file and from the Gateway's render; a nested-fleet copy's Club key counts as one more value
-    %%> - a hit refuses with `tasks.publish_secret_content`, naming the commit and the object, and the file only when its path holds no value; any error refuses with `tasks.publish_secret_unchecked`
+    %%> - the whole `.env` is matched by exact blob identity: the copy's file or the render as one object new in the range refuses; object contents, file and folder names, commit messages and authors, and the final pull request title and body, waiver lines included, are searched for each checked value: each value of 8 bytes or more of the copy's file and the Gateway's render that the start tree does not hold, less a word of the public mode keys `APP_ENV`, `NODE_ENV`, `LOG_LEVEL` and `LOG_CHANNEL` that, read raw, only exempting lines of both references hold (exactly a listed key and one of its words, such as `APP_ENV=development`); a nested-fleet copy's Club key counts as one more value
+    %%> - a failure in that public-word pass, or a reference with a NUL byte, falls back to the base list: every value stays checked and the check goes on; any other error ends the check unchecked
+    %%> - a hit refuses with `tasks.publish_secret_content`, naming the commit and the object (and the file only when its path holds no value), or naming the pull request title or body without a commit or object; any error of the check itself refuses with `tasks.publish_secret_unchecked`
     %%> - the range's object digest must equal the one the copy check read, else `tasks.publish_secret_unchecked`: the copy check read the objects this bundle pushes
     Note over SW: Read the .env check
     %%> How:

@@ -68,6 +68,53 @@ To run another implementer pass on a completed subtask before publication, reope
 
 Every Project's task copy publishes its reviewed work through the Gateway, behind the guards of [`task:publish`](/cli/task/publish). A publish refusal that an older Gateway stored with the code `tasks.copy_publish_held` counts as no refusal: the `task:pr-when-done` tick publishes that done check, and its publication shows no refusal.
 
+#### The .env content check
+
+A copy's publish refuses with `tasks.publish_secret_content` when the copy's `.env` leaves it under another name. The check reads two references. One is the copy's `.env`, which the agent can change. The other is the render of the Instance's stored values.
+
+The check reads every place the publish sends:
+
+- the contents of every object new in the range from the copy's start to the candidate
+- file and folder names
+- commit messages and author fields
+- the pull request title and body, waiver lines included
+
+A file new in the range that matches either nonempty reference whole refuses; an empty reference does not match an empty blob. Each reference is also read line by line to extract values. A `KEY=VALUE` line gives its value, also in a comment line, with quotes and an inline comment removed. Any other line counts whole, so a continuation line of a multiline value (such as `fixture-second` in `NOTE="fixture-first\nfixture-second"`) is extracted as its own value and matched if it is 8 bytes or more.
+
+#### The checked values
+
+- **The 8-byte floor.** A value shorter than 8 bytes is never checked.
+- **The start-tree rule.** A value that a file of the copy's start tree already holds is public and not checked.
+- **The public mode keys.** A word from a public mode key's own vocabulary is exempt under the rules below. The list is kept in `workflow-operation-task-publish.yaml` ("Check the .env content").
+- **The Club key.** The Club key of a nested-fleet copy is always checked. The start tree does not exempt it.
+
+| Key | Words | Why it is public |
+| --- | --- | --- |
+| `APP_ENV` | `local`, `development`, `testing`, `staging`, `production` | The environment mode: Orbit's Instance render writes `development`, Laravel uses the others. |
+| `NODE_ENV` | `development`, `production`, `test` | Node's mode switch. |
+| `LOG_LEVEL` | `debug`, `info`, `notice`, `warning`, `error`, `critical`, `alert`, `emergency` | The PSR-3 log levels. |
+| `LOG_CHANNEL` | `stack`, `single`, `daily`, `slack`, `syslog`, `errorlog`, `stderr`, `papertrail`, `null`, `emergency` | Laravel's logging channels. |
+
+The list excludes keys intended for URLs, hosts, names, paths, tokens, keys, passwords, DSNs, IDs, or e-mails. A listed key can still hold any value, and any value outside that key's own vocabulary stays checked. `APP_DEBUG` is not listed, because its words `true` and `false` are under the 8-byte floor. Any other key's value is checked, whatever its word.
+
+A listed word is exempt only when every line of both references that contains it is an exempting line for that word. An exempting line is checked after outer spaces, tabs and one trailing CR are removed. It is exactly an optional `#`, an optional `export`, a listed key, `=`, and one of that key's words, bare or in one pair of matching quotes.
+
+So `APP_ENV=development` in the `.env` lets a document say "development". The word stays checked, and the publish refuses as before, when it also stands in `DB_PASSWORD=development`, in `LOG_LEVEL=development`, in `APP_ENV=development-2`, or on a line of its own. A reference with a NUL byte exempts nothing. An error in this pass keeps every value checked.
+
+Any other error in the check refuses with `tasks.publish_secret_unchecked`. A refusal for a commit hit names the commit and the object. A refusal for the pull request text names only the title or body, with no commit or object. No refusal prints the value, and nothing is pushed.
+
+#### A refusal for a word that is not a secret
+
+Find the line that makes the word checked. Read the named object or pull request text, the copy's `.env`, and the Instance's stored values. Do not copy the value into a task, a note or the pull request text.
+
+1. If the word belongs to a listed key but another line also holds it, change that line in the copy's `.env` and in the Instance's stored values.
+2. Otherwise, reword the pull request text or rewrite the copy's commits, until no place the refusal names holds the word.
+3. Publish again.
+
+A later commit that removes the word does not help: the check reads every commit of the range. If you rewrite commits, run a new eligible check for the rewritten candidate and obtain any required approval before publishing. Retrying the old check still selects its original SHA.
+
+A key that belongs on the list is added in the workflow step and this table, in one reviewed change. The check has no override for one publish.
+
 ### Workspace ownership
 
 The task group owns its container Instance until `task:complete` or `task:cancel` destroys it.
@@ -211,7 +258,9 @@ Each `TaskCheck` stores its `outcome` (`passed`/`failed`), candidate `commit`, `
 
 ### The copy check
 
-During publication, `task_copy_scan.py` scans the diff against the copy's `.env` and secret patterns to block accidental secret leaks (`tasks.publish_secret_unchecked` on scan error).
+During publication, `task_copy_scan.py` reads the copy's other secrets in the container: the Club key, WireGuard keys, and in a nested-fleet copy the inner machines' Gateway `.env`, Swamp and Orbit tokens. It searches the range and the proposed pull request body for each collected value of 16 bytes or more that the start tree does not hold.
+
+It also searches blobs and commits in the range, not the proposed pull request body, for private key blocks (`tasks.publish_secret_value` on a hit, `tasks.publish_secret_unchecked` on scan error). It does not read the copy's `.env` and has no public mode keys; the [`.env` content check](#task-copy) alone applies them. Its object digest must equal the one the `.env` content check reads.
 
 ### Docs-impact waivers in a copy
 
