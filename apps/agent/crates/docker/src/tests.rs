@@ -1492,6 +1492,16 @@ fn an_image_is_pulled_once_and_a_missing_removal_is_zero() {
 }
 
 #[test]
+fn absent_refuses_an_image_a_container_still_uses() {
+    let fake = Fake::new();
+    assert_eq!(image_code(&image_order(&fake, "present")), Ok(1));
+    fake.with("web-1", "abc123", "running");
+    fake.change("web-1", |container| container.image = DIGEST.to_owned());
+    assert_eq!(image_code(&image_order(&fake, "absent")), Err("docker.image_in_use"));
+    assert_eq!(fake.state.lock().expect("state").images.len(), 1);
+}
+
+#[test]
 fn a_failed_pull_is_a_typed_error() {
     let fake = Fake::new();
     fake.state.lock().expect("state").pull_error = Some("manifest unknown".to_owned());
