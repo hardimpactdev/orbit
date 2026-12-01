@@ -1,9 +1,9 @@
-# Planned native Swamp proof cases for firewall:list on the Rust Gateway spike.
+# Native Swamp proof cases for firewall:list on the Rust Gateway spike.
 #
-# Status: planned 0/23. No case has run.
-#   - Nothing for list exists in the Rust spike: there is no route, MCP tool or reader.
-#   - Implementing it waits for Nick's individual review of the draft chart docs/cli/firewall/list.mmd. The reviewed PHP
-#     reference revision and the family direction do not approve this draft.
+# All 22 standalone cases passed one at a time on Instance 4225. See evidence/list-r1.json for the native runs,
+# expected expressions, observed outputs, binary, read boundary and cleanup. The lead owns the 23rd family proof.
+# The list-managed result covers its role fixture. The checkout chart names task VM image peers, which the PHP
+# catalog does not implement. The Rust catalog follows PHP. No image-peer behavior is counted as proved.
 #
 # Pins:
 #   - PHP reference: commit d6351f88a2763491e96999043ffe971983e2f827.
@@ -26,8 +26,7 @@
 #
 # Fixture inputs: rows in fixture/fixtures.sql (Nodes 1–5, access grants, rules, roles) plus per-case seeds.
 #   - The `ufw` facts, with observed_at, are seeded rows in node_facts.
-#   - The agent's liveness comes from the Gateway's AgentStateView cache, which also needs a seed.
-#   - Both mark inputs the fixture does not have yet. See `needs` on each case.
+#   - The workflow seeds the Gateway's AgentStateView file cache for the offline/online comparison.
 php_anchors:
   route: apps/gateway/routes/api/firewall.php (GET firewall-rules, name firewall:list, RequireActiveWireGuardPeer + RequireNodeAccess)
   controller: apps/gateway/app/Http/Controllers/Api/FirewallRulesController.php::index (ServingNode::Collection)
