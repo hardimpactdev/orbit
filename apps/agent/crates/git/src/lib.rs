@@ -7,6 +7,7 @@
 //! - [`bundle_ensure`] (`git.bundle.ensure`): one bundle file of one ref, written from a repository on the Node.
 //! - [`history_read`] (`git.history.read`): answers about one repository's commit graph, read only.
 //! - [`config_ensure`] (`git.config.ensure`): one key of the `at` user's global Git configuration inside an instance, present or absent.
+//! - [`export_scan`] (`git.export.scan`): whether one repository's outgoing objects hold a named source value or a private key, read only.
 //!
 //! An order may name `at`: one Incus instance on this host and a non-root user in it. Git then runs inside that instance,
 //! as that user, through `incus exec` with the same Git argument list; `/usr/bin/git` is the guest's own binary there.
@@ -20,6 +21,7 @@
 mod bundle;
 mod checkout;
 mod config;
+mod export;
 mod fetch;
 mod history;
 mod read;
@@ -36,6 +38,7 @@ use serde::Deserialize;
 pub use bundle::bundle_ensure;
 pub use checkout::checkout;
 pub use config::config_ensure;
+pub use export::export_scan;
 pub use fetch::fetch;
 pub use history::{history_read, history_shape_refused};
 pub use read::worktree_read;

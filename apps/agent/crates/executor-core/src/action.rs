@@ -206,6 +206,9 @@ actions! {
     /// Converge one key of one Git configuration file, present with its values or absent (ADR 0271 N3). Its target is the
     /// Node.
     GitConfigEnsure = "git.config.ensure", Git, Node, fenced;
+    /// Read whether one repository's outgoing objects hold a named source value or a private key (ADR 0271 N3). Read-only.
+    /// Its target is the Node.
+    GitExportScan = "git.export.scan", Git, Node, read_only;
     /// Fetch one ref of an https remote or a bundle file into one ref of one repository (ADR 0271 N3). Its target is the Node.
     GitFetch = "git.fetch", Git, Node, fenced;
     /// Answer a closed list of questions about one repository's commit graph (ADR 0271 N3). Read-only. Its target is the
