@@ -655,6 +655,42 @@ fn account_ensure_refuses_a_standalone_group_that_another_account_uses() {
 }
 
 #[test]
+fn account_ensure_refuses_to_renumber_a_standalone_group_with_supplementary_members() {
+    let db = Db::new();
+    db.write(
+        "group",
+        &["root:x:0:", "www-data:x:33:", "env:x:2001:www-data"],
+    );
+    let before = (db.lines("passwd"), db.lines("group"));
+    let renumber = json!({
+        "state": "group",
+        "group": "env",
+        "presence": "present",
+        "gid": 2002,
+        "allow_id_change": true
+    });
+    assert_eq!(code(&db, &renumber), "account.group_in_use");
+    assert_eq!((db.lines("passwd"), db.lines("group")), before);
+    assert!(db.changed.borrow().is_empty());
+
+    // An unused standalone group can still be renumbered when allowed.
+    let db = Db::new();
+    db.write("group", &["root:x:0:", "www-data:x:33:", "env:x:2001:"]);
+    assert_eq!(account_ensure(&db, &renumber).expect("renumbered"), 1);
+    assert_eq!(
+        *db.changed.borrow(),
+        [strings(&[
+            "/usr/sbin/groupmod",
+            "--gid",
+            "2002",
+            "--",
+            "env"
+        ])]
+    );
+    assert!(db.lines("group").contains(&"env:x:2002:".to_owned()));
+}
+
+#[test]
 fn account_ensure_takes_a_hidden_uid_or_gid_holder_as_unresolved_never_free() {
     let db = Db::new();
     db.write("group", &["root:x:0:", "other:x:2005:"]);

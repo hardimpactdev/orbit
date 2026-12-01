@@ -432,8 +432,13 @@ fn group_ensure(system: &impl System, input: &Group) -> Result<u32, Failure> {
                 if local_group(system, name).map_err(failed)? != Some(held_gid) {
                     return Err(refuse("account.not_local", "the group's /etc/group record does not match"));
                 }
-                if others(system, "", held_gid).map_err(failed)? {
-                    return Err(refuse("account.group_in_use", "another account's primary group is the group"));
+                if others(system, "", held_gid).map_err(failed)?
+                    || members(system, "", name).map_err(failed)?
+                {
+                    return Err(refuse(
+                        "account.group_in_use",
+                        "another account uses the group",
+                    ));
                 }
                 if gid_holder(system, gid).map_err(|failure| named(&failure, name))?.is_some() {
                     return Err(refuse("account.id_taken", "another group holds the gid"));
