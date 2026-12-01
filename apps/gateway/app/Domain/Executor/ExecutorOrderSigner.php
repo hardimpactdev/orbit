@@ -73,6 +73,7 @@ final readonly class ExecutorOrderSigner
         'proof.noop',
         'resolved.link.ensure',
         'sleep',
+        'systemd.manager.ensure',
         'systemd.unit.ensure',
         'systemd.unit.read',
         'systemd.unit.restart',

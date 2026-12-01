@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::{unit_ensure, unit_ensure_answer, Exit, System};
+use crate::{manager_ensure, unit_ensure, unit_ensure_answer, Exit, System};
 
 /// One unit as `systemctl show` reports it, the verbs that fail, every `systemctl` argv it was given with its time limit, and
 /// a clock that each call moves by its cost, up to the call's time limit.
@@ -38,6 +38,13 @@ struct Units {
     /// Properties every read after the first answers instead.
     back: RefCell<Vec<(&'static str, &'static str)>>,
     clock: RefCell<std::time::Instant>,
+    /// `NeedDaemonReload` for the manager show, `yes` or `no`.
+    need_reload: RefCell<&'static str>,
+    /// `daemon-reload` fails, or leaves `NeedDaemonReload` as it was.
+    reload_fails: Cell<bool>,
+    reload_sticks: Cell<bool>,
+    /// `InvocationID` of the one unit. `try-restart` of an active unit replaces it.
+    invocation: RefCell<String>,
 }
 
 impl Units {
@@ -60,6 +67,10 @@ impl Units {
             late: Cell::default(),
             back: RefCell::default(),
             clock: RefCell::new(std::time::Instant::now()),
+            need_reload: RefCell::new("no"),
+            reload_fails: Cell::new(false),
+            reload_sticks: Cell::new(false),
+            invocation: RefCell::new("before".to_owned()),
         }
     }
 
@@ -102,7 +113,46 @@ impl Units {
                     let changed = self.back.borrow().iter().find(|(changed, _)| *changed == name).map(|(_, value)| *value);
                     (name, changed.filter(|_| self.reads.get() > 1).unwrap_or(value))
                 };
-                Ok(properties.into_iter().chain(next).map(back).filter(|(name, _)| asked(name) && !self.omitted(name)).map(|(name, value)| [name, "=", value, "\n"].concat()).collect())
+                let mut text = properties
+                    .into_iter()
+                    .chain(next)
+                    .map(back)
+                    .filter(|(name, _)| asked(name) && !self.omitted(name))
+                    .map(|(name, value)| [name, "=", value, "\n"].concat())
+                    .collect::<String>();
+                if asked("InvocationID") && !self.omitted("InvocationID") {
+                    text.push_str("InvocationID=");
+                    text.push_str(&self.invocation.borrow());
+                    text.push('\n');
+                }
+                if asked("NeedDaemonReload") {
+                    text.push_str("NeedDaemonReload=");
+                    text.push_str(&self.need_reload.borrow());
+                    text.push('\n');
+                }
+                Ok(text)
+            }
+            "daemon-reload" => {
+                if self.reload_fails.get() {
+                    return Err("Failed to reload daemon".to_owned());
+                }
+                if !self.reload_sticks.get() {
+                    *self.need_reload.borrow_mut() = "no";
+                }
+                Ok(String::new())
+            }
+            "reset-failed" => {
+                if *self.active.borrow() == "failed" {
+                    *self.active.borrow_mut() = "inactive";
+                }
+                Ok(String::new())
+            }
+            "try-restart" => {
+                // A running unit gets a new run. A stopped unit is left stopped.
+                if *self.active.borrow() == "active" {
+                    *self.invocation.borrow_mut() = "after".to_owned();
+                }
+                Ok(String::new())
             }
             "enable" => {
                 *self.file.borrow_mut() = "enabled";
@@ -151,7 +201,9 @@ impl System for Units {
 
     /// As `timeout`: exit 124 when the call's cost outlasts its limit, else the answer's exit; the parent wakes `late` after.
     fn run_for(&self, limit: Duration, argv: &[String]) -> Result<Exit, String> {
-        if argv.iter().position(|arg| arg == "--") != Some(argv.len() - 2) {
+        // `daemon-reload` is the manager's command: it takes no unit.
+        let manager_reload = argv.len() == 2 && argv[1] == "daemon-reload";
+        if !manager_reload && argv.iter().position(|arg| arg == "--") != Some(argv.len() - 2) {
             return Err(format!("the unit is not the one operand after --: {argv:?}"));
         }
         self.limits.borrow_mut().push(limit);
@@ -459,4 +511,105 @@ fn non_strict_keeps_its_argv_and_answer() {
         vec!["/usr/bin/systemctl", "show", "--property=LoadState,UnitFileState,ActiveState", "web.service"],
     ];
     assert_eq!(calls, expected);
+}
+
+/// Verbs that would start or restart a service.
+fn starts(units: &Units) -> Vec<String> {
+    let banned = ["start", "restart", "reload", "try-restart", "reload-or-restart", "try-reload-or-restart"];
+    units.calls.borrow().iter().map(|argv| argv[1].clone()).filter(|verb| banned.contains(&verb.as_str())).collect()
+}
+
+#[test]
+fn removal_clears_a_failed_unit_and_does_not_start_it() {
+    // Strict: a removed unit is `not-found` and `failed`. reset-failed clears it. Nothing starts it.
+    let units = Units::new("not-found", "failed", "");
+    let input = strict(&json!({"enabled": false, "state": "stopped", "reset_failed": true}));
+    assert_eq!(unit_ensure(&units, &input), Ok(1));
+    assert_eq!(units.changes(), ["reset-failed"]);
+    assert_eq!(starts(&units), Vec::<String>::new());
+    // The failed state is gone. A second delivery resets nothing and starts nothing.
+    assert_eq!(unit_ensure(&units, &input), Ok(0));
+    assert_eq!(units.changes(), ["reset-failed"]);
+    assert_eq!(starts(&units), Vec::<String>::new());
+    // The same removal outside strict.
+    let units = Units::new("not-found", "failed", "");
+    let input = json!({"unit": "web.service", "enabled": false, "state": "stopped", "budget_ms": 5000, "reset_failed": true});
+    assert_eq!(unit_ensure(&units, &input), Ok(1));
+    assert_eq!(units.changes(), ["reset-failed"]);
+    assert_eq!(unit_ensure(&units, &input), Ok(0));
+    assert_eq!(units.changes(), ["reset-failed"]);
+    assert_eq!(starts(&units), Vec::<String>::new());
+}
+
+#[test]
+fn an_inactive_unit_and_a_missing_unit_are_not_started() {
+    let units = Units::new("loaded", "inactive", "disabled");
+    let input = strict(&json!({"enabled": false, "state": "stopped", "reset_failed": true}));
+    assert_eq!(unit_ensure(&units, &input), Ok(0));
+    assert_eq!(units.changes(), Vec::<String>::new(), "an inactive unit is not reset and not started");
+    assert_eq!(starts(&units), Vec::<String>::new());
+    let units = Units::new("not-found", "inactive", "");
+    assert_eq!(unit_ensure(&units, &input), Ok(0));
+    assert_eq!(units.changes(), Vec::<String>::new());
+    assert_eq!(starts(&units), Vec::<String>::new());
+    // try-restart of a stopped or missing unit does not start it, and a repeat does not either.
+    for (load, active) in [("loaded", "inactive"), ("not-found", "inactive"), ("not-found", "failed")] {
+        let units = Units::new(load, active, "disabled");
+        let input = json!({"unit": "web.service", "enabled": false, "budget_ms": 5000, "try_restart": true, "from_invocation": "before", "reset_failed": true});
+        assert_eq!(unit_ensure(&units, &input), Ok(u32::from(active == "failed")), "{load} {active}");
+        assert_eq!(starts(&units), Vec::<String>::new(), "{load} {active}");
+        assert_eq!(unit_ensure(&units, &input), Ok(0), "{load} {active}");
+        assert_eq!(starts(&units), Vec::<String>::new(), "{load} {active}");
+    }
+}
+
+#[test]
+fn try_restart_restarts_the_pinned_run_once() {
+    let units = Units::new("loaded", "active", "enabled");
+    let input = json!({"unit": "web.service", "enabled": true, "budget_ms": 5000, "try_restart": true, "from_invocation": "before"});
+    assert_eq!(unit_ensure(&units, &input), Ok(1));
+    assert_eq!(units.changes(), ["try-restart"]);
+    // The new run is already in place. A duplicate delivery does not restart it.
+    assert_eq!(unit_ensure(&units, &input), Ok(0));
+    assert_eq!(units.changes(), ["try-restart"]);
+    assert!(!units.changes().contains(&"start".to_owned()));
+    assert!(!units.changes().contains(&"restart".to_owned()));
+}
+
+#[test]
+fn the_manager_reloads_once_and_a_repeat_does_not() {
+    let units = Units::new("loaded", "active", "enabled");
+    *units.need_reload.borrow_mut() = "yes";
+    let input = json!({"reloaded": true, "budget_ms": 5000});
+    assert_eq!(manager_ensure(&units, &input), Ok(1));
+    assert_eq!(units.changes(), ["daemon-reload"]);
+    assert_eq!(starts(&units), Vec::<String>::new());
+    // The manager has loaded its unit files. A repeat answers 0 and does not reload again.
+    assert_eq!(manager_ensure(&units, &input), Ok(0));
+    assert_eq!(units.changes(), ["daemon-reload"]);
+    assert_eq!(starts(&units), Vec::<String>::new());
+    // Already loaded: nothing to reload, and still no service is started.
+    let units = Units::new("loaded", "inactive", "disabled");
+    assert_eq!(manager_ensure(&units, &input), Ok(0));
+    assert_eq!(units.changes(), Vec::<String>::new());
+    assert_eq!(starts(&units), Vec::<String>::new());
+}
+
+#[test]
+fn the_manager_refuses_a_reload_that_does_not_converge_and_a_bad_order() {
+    let units = Units::new("loaded", "active", "enabled");
+    *units.need_reload.borrow_mut() = "yes";
+    units.reload_sticks.set(true);
+    assert_eq!(manager_ensure(&units, &json!({"reloaded": true, "budget_ms": 5000})).expect_err("still needed").code, "manager.state_mismatch");
+    assert_eq!(units.changes(), ["daemon-reload"]);
+    for input in [
+        json!({"reloaded": false, "budget_ms": 5000}),
+        json!({"reloaded": true, "budget_ms": 999}),
+        json!({"budget_ms": 5000}),
+        json!({"reloaded": null, "budget_ms": 5000}),
+    ] {
+        let units = Units::new("loaded", "active", "enabled");
+        assert_eq!(manager_ensure(&units, &input).expect_err("refused").code, "host.input_invalid", "{input}");
+        assert_eq!(units.calls.borrow().len(), 0, "{input}");
+    }
 }

@@ -729,6 +729,8 @@ mod tests {
             "systemd.unit.restart_reset_failed",
             "systemd.unit.signal_at",
             "systemd.unit.ensure_at",
+            "systemd.unit.ensure_reset_failed",
+            "systemd.unit.ensure_try_restart",
             "file.read_filesystem",
             "file.read_sealed",
             "file.read_entries",

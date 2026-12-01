@@ -124,6 +124,7 @@ impl Run for Families {
             Action::ProofNoop => Outcome::Done,
             Action::ResolvedLinkEnsure => host(order, orbit_executor_host::link_ensure, applied),
             Action::Sleep => self.sleep(order),
+            Action::SystemdManagerEnsure => host(order, orbit_executor_host::manager_ensure, applied),
             Action::SystemdUnitEnsure => host(order, orbit_executor_host::unit_ensure_answer, ensured),
             Action::SystemdUnitRead => host(order, orbit_executor_host::unit_read, output),
             Action::SystemdUnitRestart => unit_restart(order, &|_| Err("no journal".to_owned())),
