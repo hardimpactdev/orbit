@@ -1,7 +1,8 @@
 //! Private PHP-to-Rust transport. TCP requests always retain their actual socket peer.
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -14,32 +15,69 @@ use laravel::axum::{
     response::Response,
 };
 
-pub fn serve(app: io::Result<Application>, path: &Path) -> ExitCode {
+/// Keep the lock for the listener's entire lifetime. After a crash the lock is released
+/// by the kernel, allowing the next process to remove just its predecessor's socket.
+fn bind_private(path: &Path) -> io::Result<(tokio::net::UnixListener, File)> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing socket directory"))?;
+    if std::fs::metadata(dir)?.permissions().mode() & 0o077 != 0 {
+        return Err(io::Error::other("Gateway socket needs a private directory"));
+    }
+    let mut lock_path = path.as_os_str().to_owned();
+    lock_path.push(".lock");
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(lock_path)?;
+    lock.try_lock().map_err(io::Error::other)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_socket() => {
+            // A listener from an older release may still be serving without a lock.
+            match std::os::unix::net::UnixStream::connect(path) {
+                Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {
+                    std::fs::remove_file(path)?
+                }
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        "Gateway socket is active",
+                    ));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(_) => return Err(io::Error::other("Gateway socket path holds another file")),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+        Err(err) => return Err(err),
+    }
+    let listener = tokio::net::UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok((listener, lock))
+}
+
+pub fn serve(app: io::Result<Application>, path: &Path, forward_peer: bool) -> ExitCode {
     let result = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .and_then(|rt| {
             rt.block_on(async {
                 let app = app?;
-                let dir = path
-                    .parent()
-                    .ok_or_else(|| io::Error::other("missing socket directory"))?;
-                if std::fs::metadata(dir)?.permissions().mode() & 0o077 != 0 {
-                    return Err(io::Error::other(
-                        "firewall socket needs a private directory",
-                    ));
-                }
                 app.boot().await.map_err(io::Error::other)?;
-                let listener = tokio::net::UnixListener::bind(path)?;
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-                let router = app.into_router().layer(middleware::from_fn(original_peer));
+                let (listener, _lock) = bind_private(path)?;
+                let mut router = app.into_router();
+                if forward_peer {
+                    router = router.layer(middleware::from_fn(original_peer));
+                }
                 axum::serve(listener, router).await
             })
         });
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("firewall ingress: {error}");
+            eprintln!("private Gateway listener: {error}");
             ExitCode::FAILURE
         }
     }
@@ -101,6 +139,26 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn private_socket_restarts_after_a_crash_without_replacing_a_live_worker_or_unrelated_file()
+     {
+        let dir = std::env::temp_dir().join(format!("orbit-worker-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("worker.sock");
+        let live = bind_private(&path).unwrap();
+        assert!(bind_private(&path).is_err());
+        assert!(std::os::unix::net::UnixStream::connect(&path).is_ok());
+        drop(live);
+        assert!(path.exists());
+        drop(bind_private(&path).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, "keep").unwrap();
+        assert!(bind_private(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn only_a_keyed_private_handoff_supplies_the_public_requests_fingerprint() {

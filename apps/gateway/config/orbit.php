@@ -28,6 +28,8 @@ return [
     'rust_family_sockets' => [
         'firewall' => env('ORBIT_RUST_FIREWALL_SOCKET', ''),
     ],
+    // Keep serving persisted Rust-owned Operations while public admission is switched back to PHP.
+    'rust_engine_socket' => env('ORBIT_RUST_ENGINE_SOCKET', ''),
     'recipe_snapshot_cache' => env('ORBIT_RECIPE_SNAPSHOT_CACHE'),
     'ssh_mux_directory' => env('ORBIT_GATEWAY_SSH_MUX'),
     // Set by the Gateway release container runtime. A container Gateway decides serving from the host inventory.

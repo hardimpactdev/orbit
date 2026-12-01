@@ -10,6 +10,7 @@ use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Proof\ProofChildStarts;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Engine\RustEngineWorker;
 use App\Infrastructure\Swamp\StartSwampRun;
 use App\Models\Operation;
 use Carbon\CarbonImmutable;
@@ -45,7 +46,7 @@ final class StartAdmittedSwampRun implements ShouldQueue
         if ($operation === null) {
             return;
         }
-        if ($operation->status !== OperationStatus::Queued) {
+        if ($operation->status !== OperationStatus::Queued || RustEngineWorker::owns($operation)) {
             return;
         }
         if (app(DirectOperation::class)->definition($operation) === null) {

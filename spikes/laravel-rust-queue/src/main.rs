@@ -17,6 +17,7 @@
 mod activity_http;
 mod activity_list;
 mod engine;
+mod engine_worker;
 mod firewall;
 mod firewall_deny;
 mod firewall_desired;
@@ -413,6 +414,8 @@ fn main() -> ExitCode {
     let block_for: Option<i64> = std::env::var("SPIKE_BLOCK_FOR").ok().and_then(|v| v.parse().ok()).filter(|s| *s > 0);
     let http_host = var("SPIKE_HTTP_HOST", "127.0.0.1");
     let http_port: u16 = var("SPIKE_HTTP_PORT", "18400").parse().unwrap_or(18400);
+    let command = std::env::args().nth(1);
+    let worker = command.as_deref() == Some("engine:worker");
     let app = Application::configure()
         // laravel-rust reads Laravel's variable names (LOG_CHANNEL, DB_*, REDIS_*, QUEUE_CONNECTION) with its own
         // allowed values, so the Gateway's environment (LOG_CHANNEL=single) stops it booting. Start from an empty
@@ -441,7 +444,14 @@ fn main() -> ExitCode {
             config.server.host = http_host;
             config.server.port = http_port;
         })
-        .with_routing(|routing, _| {
+        .with_routing(move |routing, _| {
+            if worker {
+                routing.routes(|route| {
+                    route.post("/engine/event", engine_worker::event);
+                    route.post("/engine/receipt", engine_worker::receipt);
+                });
+                return;
+            }
             routing.api(|route| {
                 route.get("/v1/activities", activity_list::list);
                 route.get("/v1/activities/{activity}", activity_http::show);
@@ -464,10 +474,21 @@ fn main() -> ExitCode {
             commands.add::<BusPublish>();
             commands.add::<EngineReconcile>();
         });
-    if std::env::args().nth(1).as_deref() == Some("serve")
+    if worker {
+        let Some(path) = std::env::var_os("ORBIT_RUST_ENGINE_SOCKET").filter(|p| !p.is_empty()) else {
+            eprintln!("engine:worker requires ORBIT_RUST_ENGINE_SOCKET");
+            return ExitCode::FAILURE;
+        };
+        if std::env::var_os("SPIKE_NATS_SEED_FILE").is_none() {
+            eprintln!("engine:worker requires the authenticated bus user seed file");
+            return ExitCode::FAILURE;
+        }
+        return firewall_ingress::serve(app.try_create().map_err(std::io::Error::other), std::path::Path::new(&path), false);
+    }
+    if command.as_deref() == Some("serve")
         && let Some(path) = std::env::var_os("SPIKE_FIREWALL_SOCKET")
     {
-        return firewall_ingress::serve(app.try_create().map_err(std::io::Error::other), std::path::Path::new(&path));
+        return firewall_ingress::serve(app.try_create().map_err(std::io::Error::other), std::path::Path::new(&path), true);
     }
     app.run()
 }

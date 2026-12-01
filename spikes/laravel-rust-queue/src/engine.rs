@@ -13,8 +13,9 @@
 //! [`orbit_executor_core::order::Payload`], [`orbit_executor_core::ufw::RuleInput`] and
 //! [`orbit_executor_core::receipt::Receipt`].
 //!
-//! Spike limits (see README): SQLite's single writer claimed per transaction instead of row locks, no nkey or auth callout
-//! (SPIKE_NATS_URL), and the kind's one step only (no failure, optional, wait, receipt-bound or cancel paths).
+//! In shared-worker mode PHP subscribes to both durable consumers and runs the Node auth callout. It forwards only
+//! Rust-owned firewall Operations to the private worker. Rust uses the Gateway NKey to publish to the same bus.
+//! This spike implements the firewall flows' single executor step and SQLite transaction semantics.
 
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -69,7 +70,14 @@ static BUS: tokio::sync::OnceCell<(async_nats::Client, jetstream::Context)> = to
 async fn bus() -> laravel::Result<&'static (async_nats::Client, jetstream::Context)> {
     BUS.get_or_try_init(|| async {
         let url = std::env::var("SPIKE_NATS_URL").map_err(|_| fail("engine.bus_unconfigured"))?;
-        let client = async_nats::connect(url).await.map_err(fail)?;
+        let options = match std::env::var_os("SPIKE_NATS_SEED_FILE") {
+            Some(path) => {
+                let seed = std::fs::read_to_string(path).map_err(|_| fail("engine.bus_key_unreadable"))?;
+                async_nats::ConnectOptions::with_nkey(seed.trim().to_owned())
+            }
+            None => async_nats::ConnectOptions::new(),
+        };
+        let client = options.connect(url).await.map_err(fail)?;
         let context = jetstream::new(client.clone());
         Ok::<_, laravel::Error>((client, context))
     })
@@ -177,6 +185,7 @@ struct OpRow {
     state: Option<String>,
     status: String,
     current_step: Option<String>,
+    cancel_requested_at: Option<String>,
 }
 
 #[derive(laravel::db::FromRow, Clone)]
@@ -200,7 +209,7 @@ struct StepRow {
 const TERMINAL: &[&str] = &["succeeded", "failed", "cancelled", "interrupted"];
 
 async fn operation(tx: &mut laravel::db::AnyTransaction<'_>, id: i64) -> laravel::Result<Option<OpRow>> {
-    tx.query("select id, kind, input, state, status, current_step from operations where id = ?").bind(id).select_one_as::<OpRow>().await
+    tx.query("select id, kind, input, state, status, current_step, cancel_requested_at from operations where id = ?").bind(id).select_one_as::<OpRow>().await
 }
 
 async fn steps(tx: &mut laravel::db::AnyTransaction<'_>, id: i64) -> laravel::Result<Vec<StepRow>> {
@@ -217,7 +226,10 @@ fn state_of(row: &OpRow) -> Value {
 
 /// Engine::owns: the run this engine bound.
 fn owns(row: &OpRow) -> bool {
-    state_of(row)["swamp_run_id"] == json!(format!("engine-{}", row.id))
+    let state = state_of(row);
+    matches!(row.kind.as_str(), "firewall.allow" | "firewall.deny" | "firewall.remove")
+        && state["engine"]["owner"] == "rust"
+        && state["swamp_run_id"] == format!("engine-{}", row.id)
 }
 
 /// OperationStore::change: the fields, and the next sequence.
@@ -264,7 +276,7 @@ pub async fn record_start(tx: &mut laravel::db::AnyTransaction<'_>, id: i64, nod
         .bind(id).bind(STEP).bind(node).bind(ACTION).bind(node.to_string()).bind(BUDGET_MS).bind(RESEND_MS).bind(at.clone()).bind(at.clone())
         .statement()
         .await?;
-    let state = json!({"swamp_run_id": format!("engine-{id}"), "engine": {"started_ms": now_ms(), "finished_ms": null}});
+    let state = json!({"swamp_run_id": format!("engine-{id}"), "engine": {"owner": "rust", "started_ms": now_ms(), "finished_ms": null}});
     tx.query("update operations set state = ?, dispatched_at = ? where id = ?").bind(state.to_string()).bind(at).bind(id).statement().await?;
     Ok(())
 }
@@ -335,7 +347,10 @@ pub async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
         let mut tx = db.begin().await?;
         claim(&mut tx, id).await?;
         let Some(row) = operation(&mut tx, id).await? else { return Ok(()) };
-        if !owns(&row) || TERMINAL.contains(&row.status.as_str()) {
+        if !owns(&row) {
+            return Err(fail("engine.owner_mismatch"));
+        }
+        if TERMINAL.contains(&row.status.as_str()) {
             return Ok(());
         }
         let mut state = state_of(&row);
@@ -351,7 +366,7 @@ pub async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             }
         }
         let failed = steps(&mut tx, id).await?.iter().any(|s| s.status == "failed");
-        if !failed {
+        if !failed && row.cancel_requested_at.is_none() {
             for step in steps(&mut tx, id).await? {
                 let ready = step.status == "pending";
                 let overdue = deadline && step.status == "sent" && now >= step.resend_at_ms.unwrap_or(i64::MAX);
@@ -379,6 +394,8 @@ pub async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             Some("failed")
         } else if all.iter().all(|s| s.status == "done") {
             Some("succeeded")
+        } else if row.cancel_requested_at.is_some() {
+            Some("cancelled")
         } else {
             None
         };
@@ -487,8 +504,7 @@ fn sign(id: i64, step: &StepRow, input: RuleInput) -> laravel::Result<(String, S
 }
 
 /// Engine::onReceipt: the receipt's Node comes from its subject; its line names `<id>:<step>`.
-pub async fn on_receipt(node: i64, receipt: Receipt) -> laravel::Result<()> {
-    let line = receipt.line;
+pub async fn on_receipt(node: i64, line: Line) -> laravel::Result<()> {
     let Some(operation_step) = line.operation().map(str::to_owned) else { return Ok(()) };
     let Some(captures) = STEP_LINE.captures(operation_step.as_bytes()).map_err(fail)? else { return Ok(()) };
     let id: i64 = std::str::from_utf8(&captures[1]).map_err(fail)?.parse().map_err(fail)?;
@@ -500,9 +516,14 @@ pub async fn on_receipt(node: i64, receipt: Receipt) -> laravel::Result<()> {
         claim(&mut tx, id).await?;
         let Some(row) = operation(&mut tx, id).await? else { return Ok(()) };
         if !owns(&row) {
+            return Err(fail("engine.owner_mismatch"));
+        }
+        // PHP can end a run when its global budget expires. A late line must not settle an
+        // open step on that run. Preserve the existing late counter for already settled steps.
+        let Some(step) = steps(&mut tx, id).await?.into_iter().find(|s| s.name == name) else { return Ok(()) };
+        if TERMINAL.contains(&row.status.as_str()) && !matches!(step.status.as_str(), "done" | "failed") {
             return Ok(());
         }
-        let Some(step) = steps(&mut tx, id).await?.into_iter().find(|s| s.name == name) else { return Ok(()) };
         if step.node_id != node {
             return Ok(());
         }
@@ -558,6 +579,9 @@ async fn finish(id: i64) -> laravel::Result<()> {
     let mut tx = db.begin().await?;
     claim(&mut tx, id).await?;
     let Some(row) = operation(&mut tx, id).await? else { return Ok(()) };
+    if !owns(&row) {
+        return Err(fail("engine.owner_mismatch"));
+    }
     if TERMINAL.contains(&row.status.as_str()) {
         return Ok(());
     }
@@ -569,6 +593,8 @@ async fn finish(id: i64) -> laravel::Result<()> {
     if let Some(failed) = all.iter().find(|s| s.status == "failed") {
         let code = failed.error_code.clone().unwrap_or_default();
         terminal(&mut tx, &row, "failed", Some(&code), Some(&failed.name), &json!({"error_code": code}), Some(times)).await?;
+    } else if row.cancel_requested_at.is_some() && all.iter().any(|step| step.status != "done") {
+        terminal(&mut tx, &row, "cancelled", Some("operation.cancelled"), None, &json!([]), Some(times)).await?;
     } else {
         // FirewallEngineFlow::finish: an absent intent (remove) ends `absent`, any other `active`; zero changes is a skip.
         let absent = serde_json::from_str::<Value>(&row.input).ok().is_some_and(|input| input["firewall"]["ensure"] == "absent");
@@ -612,6 +638,11 @@ async fn terminal(tx: &mut laravel::db::AnyTransaction<'_>, row: &OpRow, status:
 /// `engine:consume`: EngineConsumeCommand. Each message is settled as EngineBus::settle does: acknowledged when handled,
 /// redelivered after a second when the handler fails, terminated when it cannot be read.
 pub async fn consume() -> laravel::Result<()> {
+    // The standalone fixture owns its own JetStream. The shared-worker topology gives both
+    // durables and the Node auth callout to PHP.
+    if std::env::var_os("ORBIT_RUST_ENGINE_SOCKET").is_some() || std::env::var_os("SPIKE_NATS_SEED_FILE").is_some() {
+        return Err(fail("engine.php_owns_consumers"));
+    }
     setup().await?;
     let (_, js) = bus().await?;
     let receipts = js.get_stream("RECEIPTS").await.map_err(fail)?
@@ -676,7 +707,8 @@ pub async fn reconcile_runs() -> laravel::Result<()> {
     let open = gateway_db()?
         .query("select o.id, o.status, o.state, s.status as step_status, s.sends, s.resend_at_ms from operations o
                 left join operation_engine_steps s on s.operation_id = o.id and s.name = ?
-                where o.kind in (?, ?, ?) and o.status in ('queued', 'running') and json_extract(o.state, '$.swamp_run_id') = 'engine-' || o.id")
+                where o.kind in (?, ?, ?) and o.status in ('queued', 'running') and json_extract(o.state, '$.engine.owner') = 'rust'
+                  and json_extract(o.state, '$.swamp_run_id') = 'engine-' || o.id")
         .bind(STEP)
         .bind(crate::firewall::Kind::Allow.name())
         .bind(crate::firewall::Kind::Deny.name())
@@ -784,7 +816,7 @@ async fn handle_receipt(message: &jetstream::Message) -> Handled {
         return Handled::Malformed("engine.receipt_invalid".into());
     };
     tracing::info!(subject, line = %String::from_utf8_lossy(&message.payload), "receipt");
-    match on_receipt(node.parse().unwrap_or_default(), receipt).await {
+    match on_receipt(node.parse().unwrap_or_default(), receipt.line).await {
         Ok(()) => Handled::Done,
         Err(e) => Handled::Failed(e.to_string()),
     }
@@ -857,7 +889,26 @@ pub async fn tap() -> laravel::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::Stalled;
+    use super::{OpRow, Stalled, owns};
+    use serde_json::json;
+
+    #[test]
+    fn only_a_marked_firewall_operation_bound_to_its_own_run_can_advance() {
+        let mut row = OpRow { id: 8, kind: "firewall.allow".into(), input: "{}".into(), state: None,
+            status: "running".into(), current_step: None, cancel_requested_at: None };
+        assert!(!owns(&row));
+        row.state = Some(json!({"swamp_run_id": "engine-8", "engine":{"started_ms":1}}).to_string());
+        assert!(!owns(&row), "legacy PHP run");
+        row.state = Some(json!({"swamp_run_id":"engine-18","engine":{"owner":"rust"}}).to_string());
+        assert!(!owns(&row), "another run");
+        row.state = Some(json!({"swamp_run_id":"engine-8","engine":{"owner":"rust"}}).to_string());
+        for kind in ["firewall.allow", "firewall.deny", "firewall.remove"] {
+            row.kind = kind.into();
+            assert!(owns(&row));
+        }
+        row.kind = "process.start".into();
+        assert!(!owns(&row), "unported kind");
+    }
 
     fn run(status: &'static str, step: &'static str, sends: i64, resend_at_ms: Option<i64>, ended: bool) -> Stalled<'static> {
         Stalled { id: 9, status, step: Some(step), sends, resend_at_ms, started_ms: 1_000, ended }

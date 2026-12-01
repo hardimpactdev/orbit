@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use App\Actions\Operations\ExpireOperationAction;
 use App\Domain\Engine\Engine;
 use App\Domain\Engine\MachineBus;
 use App\Domain\Executor\SignedExecutorOrder;
@@ -9,13 +10,20 @@ use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Shared\LifecycleStatus;
 use App\Infrastructure\AgentView\WebSocketClient;
+use App\Infrastructure\Engine\EngineBus;
 use App\Infrastructure\Swamp\StartSwampRun;
+use App\Infrastructure\Swamp\SwampCommandStep;
 use App\Infrastructure\Swamp\SwampConnection;
+use App\Jobs\Operations\ReconcileSwampOperations;
+use App\Jobs\Operations\StartAdmittedSwampRun;
 use App\Models\FirewallRule;
 use App\Models\Node;
 use App\Models\Operation;
 use App\Models\OperationEngineStep;
+use Basis\Nats\Message\Payload;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
+use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 
 uses(LazilyRefreshDatabase::class);
@@ -349,4 +357,103 @@ it('cancels through a nudge of its own, never the start event\'s message id', fu
 
     expect($this->bus->nudges)->toHaveCount(1)
         ->and($this->bus->nudges[0])->toStartWith('cancel-');
+});
+
+it('retains a Rust event for redelivery until the private worker confirms it', function (): void {
+    $operation = ($this->allow)();
+    Operation::query()->whereKey($operation->id)->update(['state->engine->owner' => 'rust']);
+    $event = ['operation' => $operation->id];
+    $delivery = EngineBus::settle(fn () => app(Engine::class)->onEvent('orbit.engine.start', $event));
+    $message = new Payload('{}');
+
+    // Admission has rolled back to PHP. A missing socket, a lost connection and an unconfirmed response all retry.
+    config(['orbit.rust_family_sockets.firewall' => '', 'orbit.rust_engine_socket' => '']);
+    expect($delivery($message))->toBe(EngineBus::Nak);
+    config(['orbit.rust_engine_socket' => '/test/engine.sock']);
+    Http::fake(['http://127.0.0.1/engine/event' => Http::sequence()->pushFailedConnection()->pushStatus(202)->pushStatus(503)->pushStatus(204)]);
+    expect($delivery($message))->toBe(EngineBus::Nak)
+        ->and($delivery($message))->toBe(EngineBus::Nak)
+        ->and($delivery($message))->toBe(EngineBus::Nak)
+        ->and($delivery($message))->toBe(EngineBus::Ack)
+        ->and($this->bus->orders)->toBe([])
+        ->and($operation->refresh()->status)->toBe(OperationStatus::Running)
+        ->and(OperationEngineStep::query()->sole()->status)->toBe('pending');
+    Http::assertSent(fn (Request $request): bool => $request->method() === 'POST'
+        && $request->data() === ['subject' => 'orbit.engine.start', 'operation' => $operation->id]);
+});
+
+it('forwards the subject-authenticated receipt and leaves its projection to the Rust owner', function (): void {
+    $operation = ($this->allow)();
+    Operation::query()->whereKey($operation->id)->update(['state->engine->owner' => 'rust']);
+    config(['orbit.rust_engine_socket' => '/test/engine.sock']);
+    Http::fake(['http://127.0.0.1/engine/receipt' => Http::sequence()->pushStatus(500)->pushStatus(204)]);
+    $line = ['operation' => $operation->id.':ensure-0', 'status' => 'applied', 'changes' => 1];
+    $message = new Payload(json_encode(['node' => 999, 'line' => $line], JSON_THROW_ON_ERROR));
+    $message->subject = 'orbit.receipts.'.$this->node->id;
+    $delivery = EngineBus::settle(fn (Payload $payload) => app(Engine::class)->onReceipt(EngineBus::receipt($payload)));
+    expect($delivery($message))->toBe(EngineBus::Nak)
+        ->and($delivery($message))->toBe(EngineBus::Ack)
+        ->and($operation->refresh()->status)->toBe(OperationStatus::Running)
+        ->and(OperationEngineStep::query()->sole()->status)->toBe('pending')
+        ->and($this->bus->orders)->toBe([]);
+    Http::assertSent(fn (Request $request): bool => $request->data() === ['node' => $this->node->id, 'line' => $line]);
+});
+
+it('finishes an unmarked PHP run after the firewall admission switch', function (): void {
+    $operation = ($this->allow)();
+    config(['orbit.rust_family_sockets.firewall' => '/test/firewall.sock', 'orbit.rust_engine_socket' => '/test/engine.sock']);
+    Http::fake();
+    app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $operation->id]);
+    ($this->receipt)($operation, ['status' => 'applied', 'changes' => 1]);
+    expect($operation->refresh()->status)->toBe(OperationStatus::Succeeded)
+        ->and($this->bus->orders)->toHaveCount(1);
+    Http::assertNothingSent();
+});
+
+it('terminates only an explicit malformed receipt verdict from the Rust worker', function (): void {
+    $operation = ($this->allow)();
+    Operation::query()->whereKey($operation->id)->update(['state->engine->owner' => 'rust']);
+    config(['orbit.rust_engine_socket' => '/test/engine.sock']);
+    $invalid = ['error' => ['code' => 'engine.receipt_invalid']];
+    Http::fake([
+        'http://127.0.0.1/engine/receipt' => Http::sequence()->pushStatus(422)->push(['error' => ['code' => 'other']], 422)
+            ->push($invalid, 500)->push($invalid, 422),
+        'http://127.0.0.1/engine/event' => Http::response($invalid, 422),
+    ]);
+    $message = new Payload('{}');
+    $receipt = EngineBus::settle(fn () => ($this->receipt)($operation, ['changes' => 'bad']));
+    $event = EngineBus::settle(fn () => app(Engine::class)->onEvent('orbit.engine.deadline', ['operation' => $operation->id]));
+    expect($receipt($message))->toBe(EngineBus::Nak)
+        ->and($receipt($message))->toBe(EngineBus::Nak)
+        ->and($receipt($message))->toBe(EngineBus::Nak)
+        ->and($receipt($message))->toBe(EngineBus::Term)
+        ->and($event($message))->toBe(EngineBus::Nak)
+        ->and($operation->refresh()->status)->toBe(OperationStatus::Running)
+        ->and($this->bus->orders)->toBe([]);
+});
+
+it('nudges unfinished Rust projection and enforces the Gateway total budget without running a PHP step', function (): void {
+    $operation = ($this->allow)();
+    Operation::query()->whereKey($operation->id)->update(['state->engine->owner' => 'rust']);
+    OperationEngineStep::query()->where('operation_id', $operation->id)->update(['status' => 'done']);
+    $reconcile = fn () => (new ReconcileSwampOperations)->settleOne($operation->id, app(SwampCommandStep::class), app(ExpireOperationAction::class));
+    $reconcile();
+    expect($operation->refresh()->status)->toBe(OperationStatus::Running)
+        ->and($this->bus->nudges)->toHaveCount(1);
+    $this->travel(2)->hours();
+    $reconcile();
+    expect($operation->refresh()->status)->toBe(OperationStatus::Failed)
+        ->and($operation->error_code)->toBe('operation.timed_out')
+        ->and($operation->state['engine']['owner'])->toBe('rust')
+        ->and($operation->cancel_requested_at)->not->toBeNull()
+        ->and($this->bus->orders)->toBe([]);
+});
+
+it('ignores a stale Laravel start job for an already bound Rust admission', function (): void {
+    $operation = ($this->allow)();
+    Operation::query()->whereKey($operation->id)->update(['status' => OperationStatus::Queued, 'state->engine->owner' => 'rust']);
+    (new StartAdmittedSwampRun($operation->id))->handle(app(StartSwampRun::class), app(ExpireOperationAction::class));
+    expect($operation->refresh()->status)->toBe(OperationStatus::Queued)
+        ->and($operation->state['engine']['owner'])->toBe('rust')
+        ->and($this->swampStarts)->toBe(0);
 });
