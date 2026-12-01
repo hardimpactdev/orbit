@@ -480,6 +480,7 @@ fn worktree_add_refused_by_a_submodule_drops_only_its_registration() {
     git(&tree, &["commit", "--quiet", "-m", "sub"]);
     let sub = git(&tree, &["rev-parse", "HEAD"]);
     let before = porcelain(&tree);
+    let registered = registrations(&tree);
     let linked = s.at("linked");
     assert_eq!(
         code(checkout(
@@ -490,8 +491,196 @@ fn worktree_add_refused_by_a_submodule_drops_only_its_registration() {
     );
     assert!(!linked.exists(), "the refused registration is gone");
     assert_eq!(porcelain(&tree), before);
+    assert_eq!(
+        registrations(&tree),
+        registered,
+        "the registration this order created is removed, and the sibling stays"
+    );
+    assert!(registrations(&tree)
+        .iter()
+        .all(|(_, gitdir)| { gitdir.trim() != linked.join(".git").to_str().expect("path") }));
     assert!(sibling.exists());
     assert_eq!(git(&tree, &["rev-parse", "refs/heads/sibling"]), second);
+}
+
+/// Each linked registration as its directory name and the `gitdir` file that names its work tree.
+fn registrations(repository: &Path) -> Vec<(String, String)> {
+    let mut listed = Vec::new();
+    let Ok(read) = std::fs::read_dir(repository.join(".git/worktrees")) else {
+        return listed;
+    };
+    for entry in read {
+        let entry = entry.expect("entry");
+        let gitdir =
+            std::fs::read_to_string(entry.path().join("gitdir")).unwrap_or_else(|_| String::new());
+        listed.push((entry.file_name().to_string_lossy().into_owned(), gitdir));
+    }
+    listed.sort();
+    listed
+}
+
+#[test]
+fn replay_population_and_removal_require_the_owners_administrative_directory() {
+    let s = scratch();
+    let (tree, _, second) = work(&s);
+    let linked = s.at("linked");
+    let add = json!({"worktree": linked, "add": {"repository": tree, "start": second}});
+    assert_eq!(checkout(&s.system, &add).expect("added").changes, 1);
+    let admin = std::path::PathBuf::from(git(&linked, &["rev-parse", "--absolute-git-dir"]));
+    let owner_gitdir = std::fs::read_to_string(admin.join("gitdir")).expect("gitdir");
+    let forged = s.at("forged");
+    std::fs::create_dir(&forged).expect("forged");
+    let common = git(
+        &tree,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    );
+    std::fs::write(forged.join("commondir"), format!("{common}\n")).expect("commondir");
+    std::fs::write(forged.join("gitdir"), &owner_gitdir).expect("backlink");
+    std::fs::write(
+        forged.join("HEAD"),
+        std::fs::read(admin.join("HEAD")).expect("head"),
+    )
+    .expect("head");
+    std::fs::write(
+        linked.join(".git"),
+        format!("gitdir: {}\n", forged.display()),
+    )
+    .expect("redirect");
+    std::fs::write(linked.join("keep.txt"), "stay\n").expect("marker");
+    assert_ne!(
+        git(&linked, &["rev-parse", "--absolute-git-dir"]),
+        admin.display().to_string(),
+        "the live gitdir is not the owner's registration"
+    );
+    let occupied = porcelain(&tree);
+    assert_eq!(
+        code(checkout(&s.system, &add)),
+        "git.checkout_refused",
+        "replay"
+    );
+    assert_eq!(
+        code(checkout(
+            &s.system,
+            &json!({"worktree": linked, "add": {"repository": tree, "start": second, "checkout": true}})
+        )),
+        "git.checkout_refused",
+        "population"
+    );
+    assert!(
+        !linked.join("a.txt").exists(),
+        "a different administrative directory is not checked out"
+    );
+    assert_eq!(
+        code(checkout(
+            &s.system,
+            &json!({"worktree": linked, "remove": true, "repository": tree, "destructive": true})
+        )),
+        "git.checkout_refused",
+        "removal"
+    );
+    assert_eq!(
+        std::fs::read_to_string(linked.join("keep.txt")).expect("kept"),
+        "stay\n"
+    );
+    assert_eq!(
+        git(&linked, &["rev-parse", "--absolute-git-dir"]),
+        forged.display().to_string()
+    );
+    assert_eq!(
+        std::fs::read_to_string(admin.join("gitdir")).expect("owner"),
+        owner_gitdir,
+        "the owner's registration stays"
+    );
+    assert_eq!(porcelain(&tree), occupied);
+    std::fs::write(
+        linked.join(".git"),
+        format!("gitdir: {}\n", admin.display()),
+    )
+    .expect("restore");
+    assert_eq!(checkout(&s.system, &add).expect("replay").changes, 0);
+    assert_eq!(
+        checkout(
+            &s.system,
+            &json!({"worktree": linked, "remove": true, "repository": tree, "destructive": true})
+        )
+        .expect("removed")
+        .changes,
+        1
+    );
+    assert!(!linked.exists());
+    assert!(
+        !admin.exists(),
+        "removal drops the owner's administrative directory"
+    );
+}
+
+#[test]
+fn a_failed_rollback_returns_the_removal_and_keeps_the_new_registration() {
+    let s = scratch();
+    let (tree, _, second) = work(&s);
+    let sibling = s.at("sibling");
+    git(
+        &tree,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "sibling",
+            sibling.to_str().expect("path"),
+        ],
+    );
+    git(
+        &tree,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{second},sub"),
+        ],
+    );
+    git(&tree, &["commit", "--quiet", "-m", "sub"]);
+    let sub = git(&tree, &["rev-parse", "HEAD"]);
+    let before = registrations(&tree);
+    let mut system = s.system.clone();
+    system.script = Some(Script {
+        rules: vec![(
+            "worktree remove".to_owned(),
+            Some(1),
+            String::new(),
+            "cannot remove".to_owned(),
+        )],
+        real: Some(Vec::new()),
+        ..Script::default()
+    });
+    let linked = s.at("linked");
+    let error = checkout(
+        &system,
+        &json!({"worktree": linked, "add": {"repository": tree, "start": sub, "checkout": true}}),
+    )
+    .expect_err("rollback");
+    assert_eq!(error.code, "git.checkout_failed");
+    assert!(
+        error.detail.contains("cannot remove"),
+        "the rollback failure is returned, not only the checkout refusal: {}",
+        error.detail
+    );
+    let after = registrations(&tree);
+    let created = after
+        .iter()
+        .filter(|entry| !before.contains(entry))
+        .collect::<Vec<_>>();
+    assert_eq!(created.len(), 1, "{after:?}");
+    assert_eq!(
+        created[0].1.trim(),
+        linked.join(".git").to_str().expect("path"),
+        "the registration left behind is the one this order created"
+    );
+    assert!(linked.join(".git").is_file(), "the new work tree stays");
+    assert!(
+        before.iter().all(|entry| after.contains(entry)),
+        "older registrations stay"
+    );
 }
 
 #[test]
