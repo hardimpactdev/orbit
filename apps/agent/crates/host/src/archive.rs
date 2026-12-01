@@ -1,7 +1,8 @@
-//! `archive.pack` writes one archive file from one directory. After the overlap check it opens the
-//! source directory and the archive parent and holds those handles for the listing, the scratch
-//! file and publication. `archive.unpack` makes one directory from one local archive. The archive
-//! is copied to a private snapshot and hashed as it is copied. The manifest and the extraction read
+//! `archive.pack` writes one archive file from one directory. It opens the source directory and the
+//! archive parent, proves those handles are disjoint, and holds them for the listing, the scratch
+//! file and publication. A directory that changes while the handles are acquired is not packed as
+//! the opened tree. `archive.unpack` makes one directory from one local archive. The archive is
+//! copied to a private snapshot and hashed as it is copied. The manifest and the extraction read
 //! only that snapshot. The previous tree stays until the new tree has been read back and the parent
 //! directory is synced.
 //!
@@ -314,9 +315,11 @@ fn directory_id(path: &Path) -> Result<Option<(u64, u64)>, Failure> {
 /// How far a chain of bind mounts is followed. The next one cannot be proved disjoint.
 const MAX_BIND: usize = 40;
 
-/// One row of `/proc/self/mountinfo`: the device, the path inside that filesystem, and the mount point.
+/// One row of `/proc/self/mountinfo`: the mount id, the device, the path inside that filesystem,
+/// and the mount point.
 #[derive(Debug)]
 struct Mount {
+    id: u64,
     device: String,
     root: PathBuf,
     point: PathBuf,
@@ -344,7 +347,7 @@ fn load_mounts() -> Result<Vec<Mount>, Failure> {
 
 fn parse_mount_line(line: &str) -> Option<Mount> {
     let mut fields = line.split_whitespace();
-    let _id = fields.next()?;
+    let id = fields.next()?.parse().ok()?;
     let _parent = fields.next()?;
     let device = fields.next()?.to_owned();
     let root = unescape(fields.next()?);
@@ -353,6 +356,7 @@ fn parse_mount_line(line: &str) -> Option<Mount> {
         return None;
     }
     Some(Mount {
+        id,
         device,
         root,
         point,
@@ -472,18 +476,104 @@ fn bind_source(mount: &Mount, mounts: &[Mount]) -> Result<Option<PathBuf>, Failu
     Ok(Some(base.point.join(rest)))
 }
 
+/// True when `dir` is `needle`, or `needle` is an ancestor of `dir`. A bind of a descendant is
+/// followed back to its source, so the opened directory is not hidden by the path that reached it.
+fn holds_opened(dir: &OwnedFd, needle: (u64, u64), mounts: &[Mount]) -> Result<bool, Failure> {
+    let mut pending = vec![dir.try_clone().map_err(|_| undetermined())?];
+    let mut seen = BTreeSet::new();
+    let mut binds = 0usize;
+    while let Some(current) = pending.pop() {
+        let id = proof_inode(&current)?;
+        if !seen.insert(id) {
+            continue;
+        }
+        if id == needle {
+            return Ok(true);
+        }
+        let parent = parent_dir(&current)?;
+        let parent_id = proof_inode(&parent)?;
+        if parent_id == id {
+            continue;
+        }
+        let current_mount = mount_id(&current)?;
+        if mount_id(&parent)? != current_mount {
+            let mount = mount_by_id(current_mount, mounts)?;
+            if let Some(source) = bind_source(mount, mounts)? {
+                binds += 1;
+                if binds > MAX_BIND {
+                    return Err(undetermined());
+                }
+                let source_dir = open_proof(&source)?;
+                if proof_inode(&source_dir)? != id {
+                    return Err(undetermined());
+                }
+                pending.push(parent_dir(&source_dir)?);
+            }
+        }
+        pending.push(parent);
+    }
+    Ok(false)
+}
+
+fn proof_inode(fd: &OwnedFd) -> Result<(u64, u64), Failure> {
+    let stat = rustix::fs::fstat(fd).map_err(|_| undetermined())?;
+    Ok((stat.st_dev, stat.st_ino))
+}
+
+fn parent_dir(dir: &OwnedFd) -> Result<OwnedFd, Failure> {
+    rustix::fs::openat(
+        dir,
+        "..",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| undetermined())
+}
+
+fn open_proof(path: &Path) -> Result<OwnedFd, Failure> {
+    rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| undetermined())
+}
+
+fn mount_id(dir: &OwnedFd) -> Result<u64, Failure> {
+    let held = rustix::fs::statx(
+        dir,
+        "",
+        AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW,
+        rustix::fs::StatxFlags::MNT_ID,
+    )
+    .map_err(|_| undetermined())?;
+    if held.stx_mask & rustix::fs::StatxFlags::MNT_ID.bits() == 0 {
+        return Err(undetermined());
+    }
+    Ok(held.stx_mnt_id)
+}
+
+fn mount_by_id(id: u64, mounts: &[Mount]) -> Result<&Mount, Failure> {
+    mounts
+        .iter()
+        .find(|mount| mount.id == id)
+        .ok_or_else(undetermined)
+}
+
 /// One archive file packed from `source`. `sha256` is the digest of that file, `entries` how many
 /// files, directories and links it carries, and `changes` is 0 when the file already held those bytes.
 ///
-/// The overlap check resolves the source directory and the archive parent. Those two directories
-/// are opened and held. Listing, the scratch file and publication use the handles, so a changed
-/// ancestor does not redirect the pack.
+/// The source directory and the archive parent are opened and held. Disjointness is proved on
+/// those handles before the scratch file is created. Listing and publication use the handles, so
+/// a changed ancestor does not redirect the pack. A directory that changes while the handles are
+/// acquired is not packed as the opened tree.
 ///
 /// # Errors
 ///
-/// `host.input_invalid` for an input outside the admitted shape, `archive.entry_refused` for an
-/// entry that is not a file, directory or link or for a tree past the size cap, and
-/// `archive.pack_failed` for a failed read, write or read-back.
+/// `host.input_invalid` when the input is outside the admitted shape, the locations overlap, or
+/// disjointness cannot be established. `archive.entry_refused` when an entry is not a file,
+/// directory or link, or the tree is past the size cap. `archive.pack_failed` when a read, a write
+/// or the read-back fails, or a directory changes while the handles are acquired.
 pub fn archive_pack(system: &impl System, input: &serde_json::Value) -> Result<Packed, Failure> {
     let input: PackInput = parse(input)?;
     let mode = mode_bits(&input.mode)?;
@@ -554,7 +644,7 @@ enum ListedKind {
     Symlink(PathBuf),
 }
 
-/// The source directory and the archive parent opened after the overlap check.
+/// The source directory and the archive parent. The overlap proof has accepted these handles.
 struct Checked {
     source: OwnedFd,
     archive: OwnedFd,
@@ -595,7 +685,9 @@ impl Drop for PackScratch {
     }
 }
 
-/// The anchored source directory and archive parent, opened for the rest of the pack.
+/// Opens the source directory and the archive parent. The source is opened first. A directory
+/// replaced before the archive parent is opened is refused, and the overlap proof then runs on
+/// the handles listing and publication hold, before the scratch file is created.
 fn open_checked(source: &Path, archive: &Path) -> Result<Checked, Failure> {
     require_dir(source, "the source")?;
     let parent = archive
@@ -605,9 +697,7 @@ fn open_checked(source: &Path, archive: &Path) -> Result<Checked, Failure> {
     require_dir(parent, "the parent of the archive")?;
     let source_at = anchor(source)?;
     let archive_at = anchor(archive)?;
-    refuse_overlap(&archive_at, &source_at)?;
-    let source_dir = open_directory(&source_at)?;
-    let archive_parent = archive_at
+    let parent_at = archive_at
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .ok_or_else(|| pack_failed("the archive has no parent"))?;
@@ -615,22 +705,56 @@ fn open_checked(source: &Path, archive: &Path) -> Result<Checked, Failure> {
         .file_name()
         .ok_or_else(|| pack_failed("the archive has no name"))?
         .to_os_string();
+    let source_id = inode_of(&source_at)?;
+    let parent_id = inode_of(parent_at)?;
+    let source_dir = open_directory(&source_at)?;
+    #[cfg(test)]
+    note_acquiring()?;
+    let archive_dir = open_directory(parent_at)?;
+    if held_inode(&source_dir)? != source_id || held_inode(&archive_dir)? != parent_id {
+        return Err(pack_failed("a directory changed while it was opened"));
+    }
+    refuse_opened(&source_dir, &archive_dir, &name)?;
     Ok(Checked {
         source: source_dir,
-        archive: open_directory(archive_parent)?,
+        archive: archive_dir,
         archive_name: name,
     })
 }
 
-/// The pack refuses a source and an archive that share a tree. A hidden mount stays the unpack
-/// error, because that path cannot be proved disjoint either.
-fn refuse_overlap(archive: &Path, source: &Path) -> Result<(), Failure> {
-    match prove_disjoint(archive, source, &load_mounts()?) {
-        Err(failure) if failure.detail.contains("overlap") => {
-            Err(invalid("the archive sits inside the source"))
-        }
-        other => other,
+/// The opened source and archive parent share a tree, or the archive name is the source itself.
+/// A hidden mount stays the unpack error, because that path cannot be proved disjoint either.
+fn refuse_opened(source: &OwnedFd, parent: &OwnedFd, name: &OsStr) -> Result<(), Failure> {
+    let mounts = load_mounts()?;
+    let source_id = proof_inode(source)?;
+    if holds_opened(parent, source_id, &mounts)? || names_source(parent, name, source_id)? {
+        return Err(invalid("the archive sits inside the source"));
     }
+    Ok(())
+}
+
+fn names_source(parent: &OwnedFd, name: &OsStr, source: (u64, u64)) -> Result<bool, Failure> {
+    match rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => Ok((stat.st_dev, stat.st_ino) == source),
+        Err(rustix::io::Errno::NOENT) => Ok(false),
+        Err(error) => Err(pack_failed(error.to_string())),
+    }
+}
+
+fn inode_of(path: &Path) -> Result<(u64, u64), Failure> {
+    let meta = fs::symlink_metadata(path).map_err(|error| pack_failed(error.to_string()))?;
+    if !meta.is_dir() {
+        return Err(pack_failed(format!(
+            "{} is not a directory",
+            path.display()
+        )));
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
+fn held_inode(fd: &OwnedFd) -> Result<(u64, u64), Failure> {
+    let stat = rustix::fs::fstat(fd).map_err(|error| pack_failed(error.to_string()))?;
+    Ok((stat.st_dev, stat.st_ino))
 }
 
 fn open_directory(path: &Path) -> Result<OwnedFd, Failure> {
@@ -1968,6 +2092,7 @@ thread_local! {
     static HASHED: Cell<u64> = const { Cell::new(0) };
     static SWAP: RefCell<Option<(PathBuf, Vec<u8>)>> = const { RefCell::new(None) };
     static SWAP_ANCESTOR: RefCell<Option<(PathBuf, PathBuf, PathBuf)>> = const { RefCell::new(None) };
+    static SWAP_ACQUIRE: RefCell<Option<(PathBuf, PathBuf, PathBuf)>> = const { RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -2005,6 +2130,17 @@ fn fault_is(fault: Fault) -> bool {
 #[cfg(test)]
 fn tripped(written: usize) -> bool {
     FAULT.with(|cell| matches!(cell.get(), Some(Fault::Stage(after)) if after == written))
+}
+
+/// After the source directory is open and before the archive parent is open, replace `from`.
+#[cfg(test)]
+fn note_acquiring() -> Result<(), Failure> {
+    let Some((from, parked, decoy)) = SWAP_ACQUIRE.with(|slot| slot.borrow_mut().take()) else {
+        return Ok(());
+    };
+    fs::rename(&from, &parked).map_err(|error| pack_failed(error.to_string()))?;
+    fs::rename(&decoy, &from).map_err(|error| pack_failed(error.to_string()))?;
+    Ok(())
 }
 
 /// After the checked directories are open, move an ancestor so a path lookup would leave them.
@@ -2087,6 +2223,33 @@ impl Drop for Interrupt {
         FAULT.with(|cell| cell.set(None));
         REVERSE.with(|cell| cell.set(false));
         EXCHANGES.with(|cell| cell.set(0));
+    }
+}
+
+/// While the pack handles are being acquired, rename `from` to `parked` and move `decoy` to `from`.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct SwapAcquire;
+
+#[cfg(test)]
+impl SwapAcquire {
+    /// Arm the move. It runs after the source directory is open and before the archive parent is.
+    pub(crate) fn during(from: &Path, parked: &Path, decoy: &Path) -> Self {
+        SWAP_ACQUIRE.with(|slot| {
+            *slot.borrow_mut() = Some((
+                from.to_path_buf(),
+                parked.to_path_buf(),
+                decoy.to_path_buf(),
+            ));
+        });
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for SwapAcquire {
+    fn drop(&mut self) {
+        SWAP_ACQUIRE.with(|slot| *slot.borrow_mut() = None);
     }
 }
 

@@ -614,7 +614,7 @@ So `archive.unpack` meets the [five conditions](#what-a-primitive-may-be). It is
 
 `archive.pack` writes one archive file from one directory. The input is `{"source", "archive", "format", "mode"}`. `source` and `archive` are absolute paths. `format` is `tar` or `tar.gz`. `mode` is four octal digits from `0000` to `0777`. The archive must not sit inside the source. This primitive does not copy the file to another machine, and it does not check a remote identity. The directory is the one the order names: a checkout's git exclusions stay in the Operation.
 
-The overlap check resolves the source directory and the archive parent, and it refuses when those locations overlap. A bind mount of a descendant is followed back to its source, the same proof `archive.unpack` uses. The pack then opens those two directories and holds the handles. Listing, the scratch file and publication use the handles. A later change to an ancestor leaves the pack on those handles, and the published file stays in the directory that was checked.
+The pack opens the source directory and the archive parent and holds those handles. It proves those opened directories are disjoint before it creates the scratch file. A bind mount of a descendant is followed back to its source, the same proof `archive.unpack` uses. A directory that changes while the handles are acquired is not packed as the opened tree. Listing, the scratch file and publication use the handles. A later change to an ancestor leaves the published file in the directory that was checked.
 
 It walks the directory without following a link. Names at each level are sorted, and a directory is written before its children. A later name of the same file is a hard link to the first. Owners and times are cleared. Permission bits are the file's own, masked to `0777`. A socket, a fifo or a device is refused. The archive is written beside its final name and moved into place only when its bytes differ.
 
@@ -622,9 +622,9 @@ It walks the directory without following a link. Names at each level are sorted,
 | --- | --- |
 | `{"sha256", "entries", "changes": 0}` | The archive file already holds those bytes. Its mode is set to `mode` |
 | `{"sha256", "entries", "changes": 1}` | The new archive replaced the file |
-| `host.input_invalid` | The input is outside the admitted shape, or the archive sits inside the source |
+| `host.input_invalid` | The input is outside the admitted shape, the archive sits inside the source, or disjointness cannot be established |
 | `archive.entry_refused` | An entry is not a file, directory or link, or the tree is past 1,000,000 entries or 8 GiB of file bytes |
-| `archive.pack_failed` | A read, a write or the read-back fails. A link at the archive path is left as it is |
+| `archive.pack_failed` | A read, a write or the read-back fails, or a directory changes while the handles are acquired. A link at the archive path is left as it is |
 
 `entries` counts the files, directories and links in the archive. `sha256` is the digest of the archive file. `archive.unpack` refuses that file when the digest does not match.
 

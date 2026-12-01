@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use super::{archive_pack, archive_unpack, Interrupt, SwapAncestor, SwapArchive};
+use super::{archive_pack, archive_unpack, Interrupt, SwapAcquire, SwapAncestor, SwapArchive};
 use crate::{sha256, Failure, System};
 
 /// A scratch root. Archive unpack runs no command and reads no blob.
@@ -851,6 +851,7 @@ fn an_unresolved_bind_is_not_treated_as_disjoint() {
     fs::create_dir_all(root.path("/work/alias")).expect("alias");
     fs::write(root.path("/work/alias/pkg.tar"), b"x").expect("archive");
     let mounts = vec![super::Mount {
+        id: 9,
         device: "9:9".to_owned(),
         root: Path::new("/hidden/nested").to_path_buf(),
         point: root.path("/work/alias"),
@@ -1081,4 +1082,162 @@ fn the_published_archive_is_the_directory_that_was_checked() {
     assert!(bytes.windows(3).any(|window| window == b"yes"));
     assert!(!bytes.windows(2).any(|window| window == b"NO"));
     assert_eq!(mode(&root, "/parked/live/out.tar"), 0o644);
+}
+
+#[test]
+fn an_archive_inside_the_source_is_refused() {
+    let root = root();
+    fs::create_dir_all(root.path("/work/tree/sub")).expect("sub");
+    write_file(&root, "/work/tree/keep", b"yes");
+    std::os::unix::fs::symlink("tree", root.path("/work/alias")).expect("alias");
+    fs::create_dir_all(root.path("/work/alias/sub")).expect("alias sub");
+    for archive in [
+        "/work/tree/sub/out.tar",
+        "/work/tree/out.tar",
+        "/work/tree",
+        "/work/alias/sub/out.tar",
+    ] {
+        let input = json!({
+            "source": "/work/tree",
+            "archive": archive,
+            "format": "tar",
+            "mode": "0644"
+        });
+        let failure = archive_pack(&root, &input).expect_err(archive);
+        assert_eq!(
+            failure.code, "host.input_invalid",
+            "{archive} {}",
+            failure.detail
+        );
+        assert!(
+            failure.detail.contains("sits inside"),
+            "{archive} {}",
+            failure.detail
+        );
+    }
+    assert_eq!(text(&root, "/work/tree/keep"), "yes");
+    assert_eq!(hidden(&root, "/work/tree"), Vec::<String>::new());
+    assert!(!root.path("/work/tree/out.tar").exists());
+    assert!(!root.path("/work/tree/sub/out.tar").exists());
+    assert!(!root.path("/work/alias/sub/out.tar").exists());
+}
+
+/// The archive parent is replaced after the source handle is open. The decoy is not the opened
+/// parent, so the pack writes nothing there.
+#[test]
+fn a_directory_changed_during_acquisition_is_not_packed() {
+    let root = root();
+    fs::create_dir_all(root.path("/work/src")).expect("src");
+    write_file(&root, "/work/src/keep", b"yes");
+    fs::create_dir_all(root.path("/work/out")).expect("out");
+    fs::create_dir_all(root.path("/parked")).expect("parked");
+    fs::create_dir_all(root.path("/decoy/out")).expect("decoy");
+    write_file(&root, "/decoy/out/marker", b"NO");
+    let _guard = SwapAcquire::during(
+        &root.path("/work/out"),
+        &root.path("/parked/out"),
+        &root.path("/decoy/out"),
+    );
+    let input = json!({
+        "source": "/work/src",
+        "archive": "/work/out/pkg.tar",
+        "format": "tar",
+        "mode": "0644"
+    });
+    let failure = archive_pack(&root, &input).expect_err("changed");
+    assert_eq!(failure.code, "archive.pack_failed");
+    assert!(failure.detail.contains("changed"), "{}", failure.detail);
+    assert_eq!(text(&root, "/work/src/keep"), "yes");
+    assert_eq!(text(&root, "/work/out/marker"), "NO");
+    assert!(!root.path("/work/out/pkg.tar").exists());
+    assert!(!root.path("/parked/out/pkg.tar").exists());
+    assert_eq!(hidden(&root, "/work/out"), Vec::<String>::new());
+    assert_eq!(hidden(&root, "/parked/out"), Vec::<String>::new());
+    assert!(!root.path("/decoy/out").exists());
+}
+
+#[test]
+fn a_bound_archive_parent_is_inside_the_source() {
+    use std::fmt::Write as _;
+    let test = std::env::current_exe().expect("the test binary");
+    let inner = [
+        "--exact",
+        "archive::archive_tests::a_bound_archive_parent_in_a_namespace",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1",
+    ];
+    let mut tried = String::new();
+    for launcher in [
+        &["unshare", "--user", "--map-root-user", "--mount", "--"][..],
+        &[
+            "sudo",
+            "-n",
+            "unshare",
+            "--mount",
+            "--propagation",
+            "private",
+            "--",
+        ][..],
+    ] {
+        let held = std::process::Command::new(launcher[0])
+            .args(&launcher[1..])
+            .arg(&test)
+            .args(inner)
+            .output()
+            .expect("a launcher");
+        let (out, err) = (
+            String::from_utf8_lossy(&held.stdout),
+            String::from_utf8_lossy(&held.stderr),
+        );
+        if out.contains("bind mounts made") {
+            assert!(
+                held.status.success() && out.contains("1 passed"),
+                "{launcher:?}: {out}{err}"
+            );
+            return;
+        }
+        let _ = writeln!(tried, "{launcher:?}: {out}{err}");
+    }
+    panic!("no launcher could make the bind mounts:\n{tried}");
+}
+
+/// The archive parent is a bind of a directory inside the source. The opened handles overlap, and
+/// the pack is refused before it writes.
+#[test]
+#[ignore = "runs inside the namespace that a_bound_archive_parent_is_inside_the_source makes"]
+fn a_bound_archive_parent_in_a_namespace() {
+    let root = root();
+    fs::create_dir_all(root.path("/work/tree/nested")).expect("nested");
+    write_file(&root, "/work/tree/keep", b"yes");
+    fs::create_dir_all(root.path("/work/alias")).expect("alias");
+    let mounted = std::process::Command::new("mount")
+        .arg("--bind")
+        .arg(root.path("/work/tree/nested"))
+        .arg(root.path("/work/alias"))
+        .status()
+        .expect("mount");
+    assert!(mounted.success(), "bind mount");
+    println!("bind mounts made");
+    let input = json!({
+        "source": "/work/tree",
+        "archive": "/work/alias/out.tar",
+        "format": "tar",
+        "mode": "0644"
+    });
+    let failure = archive_pack(&root, &input).expect_err("overlap");
+    assert_eq!(failure.code, "host.input_invalid");
+    assert!(failure.detail.contains("sits inside"), "{}", failure.detail);
+    assert_eq!(
+        fs::read(root.path("/work/tree/keep")).expect("keep"),
+        b"yes"
+    );
+    assert!(!root.path("/work/tree/nested/out.tar").exists());
+    assert!(!root.path("/work/alias/out.tar").exists());
+    assert_eq!(hidden(&root, "/work/tree/nested"), Vec::<String>::new());
+    assert!(std::process::Command::new("umount")
+        .arg(root.path("/work/alias"))
+        .status()
+        .expect("umount")
+        .success());
 }
