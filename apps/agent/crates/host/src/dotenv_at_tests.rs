@@ -1,0 +1,745 @@
+//! `dotenv.ensure` with `at`, on a verified local container. `incus file` reads and writes the same files the init's root
+//! names, so a rename of a staged file is the guest's own file, and a fifo is a fifo to `fstat` even when a pull would call it a file.
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::fs::OpenOptions;
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use serde_json::{json, Value};
+
+use super::{dotenv_ensure, strings, Exit, System};
+use crate::read::STAGED;
+
+const PID: &str = "4242";
+
+struct Guest {
+    root: tempfile::TempDir,
+    calls: RefCell<Vec<Vec<String>>>,
+    runs: RefCell<Vec<Vec<String>>>,
+    bounds: RefCell<Vec<Option<u64>>>,
+    /// Guest uid, gid and mode by inode. The test cannot `chown`, and `incus file` reports the instance's ids.
+    owners: RefCell<BTreeMap<u64, (u32, u32, u32)>>,
+    /// Owner recorded for each Node copy a pull wrote.
+    pulled: RefCell<BTreeMap<PathBuf, (u32, u32, u32)>>,
+    /// The next push writes this many bytes and fails, as a transfer that stops.
+    partial: Cell<Option<usize>>,
+    /// The next pull of a path other than the live file reports this owner.
+    lie: Cell<Option<(u32, u32, u32)>>,
+}
+
+struct Snap {
+    bytes: Vec<u8>,
+    ino: u64,
+    mode: u32,
+    modified: SystemTime,
+    uid: u32,
+    gid: u32,
+}
+
+impl Guest {
+    fn new() -> Self {
+        let guest = Self {
+            root: tempfile::tempdir().expect("a scratch root"),
+            calls: RefCell::default(),
+            runs: RefCell::default(),
+            bounds: RefCell::default(),
+            owners: RefCell::default(),
+            pulled: RefCell::default(),
+            partial: Cell::new(None),
+            lie: Cell::new(None),
+        };
+        for process in ["self", PID] {
+            for kind in ["mnt", "uts"] {
+                guest.write_proc(&format!("/proc/{process}/ns/{kind}"), process.as_bytes());
+            }
+        }
+        guest.write_proc(
+            "/proc/4242/cgroup",
+            b"0::/lxc.payload.copies_copy-1/init.scope\n",
+        );
+        std::fs::create_dir_all(guest.path("/tmp")).expect("scratch");
+        std::fs::create_dir_all(guest.guest("/app")).expect("app");
+        std::fs::create_dir_all(guest.guest("/etc")).expect("etc");
+        guest.accounts("u:x:2000:2000::/home/u:/bin/sh\n", "u:x:2000:\n");
+        guest
+    }
+
+    fn path(&self, path: &str) -> PathBuf {
+        System::path(self, path)
+    }
+
+    fn guest(&self, path: &str) -> PathBuf {
+        self.path(&format!("/proc/{PID}/root{path}"))
+    }
+
+    fn write_proc(&self, path: &str, bytes: &[u8]) {
+        let path = self.path(path);
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("parent");
+        std::fs::write(path, bytes).expect("write");
+    }
+
+    fn accounts(&self, passwd: &str, group: &str) {
+        self.file("/etc/passwd", passwd.as_bytes(), 0, 0, 0o644);
+        self.file("/etc/group", group.as_bytes(), 0, 0, 0o644);
+    }
+
+    fn file(&self, path: &str, bytes: &[u8], uid: u32, gid: u32, mode: u32) {
+        let full = self.guest(path);
+        std::fs::create_dir_all(full.parent().expect("a parent")).expect("parent");
+        let _ = std::fs::remove_file(&full);
+        std::fs::write(&full, bytes).expect("file");
+        self.own(&full, uid, gid, mode);
+    }
+
+    fn fifo(&self, path: &str, uid: u32, gid: u32, mode: u32) {
+        let full = self.guest(path);
+        std::fs::create_dir_all(full.parent().expect("a parent")).expect("parent");
+        let _ = std::fs::remove_file(&full);
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &full,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(mode),
+            0,
+        )
+        .expect("a fifo");
+        self.own(&full, uid, gid, mode);
+    }
+
+    fn sparse(&self, path: &str, len: u64, uid: u32, gid: u32, mode: u32) {
+        let full = self.guest(path);
+        std::fs::create_dir_all(full.parent().expect("a parent")).expect("parent");
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&full)
+            .expect("sparse");
+        file.set_len(len).expect("length");
+        self.own(&full, uid, gid, mode);
+    }
+
+    fn own(&self, full: &Path, uid: u32, gid: u32, mode: u32) {
+        std::fs::set_permissions(full, std::fs::Permissions::from_mode(mode)).expect("mode");
+        let ino = std::fs::symlink_metadata(full).expect("inode").ino();
+        self.owners.borrow_mut().insert(ino, (uid, gid, mode));
+    }
+
+    fn snap(&self, path: &str) -> Snap {
+        let full = self.guest(path);
+        let meta = std::fs::symlink_metadata(&full).expect("metadata");
+        let (uid, gid, _) = self
+            .owners
+            .borrow()
+            .get(&meta.ino())
+            .copied()
+            .expect("owner");
+        Snap {
+            bytes: std::fs::read(&full).expect("bytes"),
+            ino: meta.ino(),
+            mode: meta.mode() & 0o7777,
+            modified: meta.modified().expect("mtime"),
+            uid,
+            gid,
+        }
+    }
+
+    fn calls(&self) -> Vec<Vec<String>> {
+        self.calls.borrow().clone()
+    }
+
+    fn names(&self, path: &str) -> Vec<String> {
+        let mut names = std::fs::read_dir(self.guest(path))
+            .expect("dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
+    fn archives(&self) -> Vec<(String, Option<u64>)> {
+        self.calls()
+            .iter()
+            .zip(self.bounds.borrow().iter())
+            .filter(|(argv, _)| {
+                argv.get(4).map(String::as_str) == Some("pull")
+                    && argv.get(5).map(String::as_str) == Some("--archive")
+            })
+            .map(|(argv, bound)| (inside(&argv[6]), *bound))
+            .collect()
+    }
+}
+
+impl System for Guest {
+    fn root(&self) -> &Path {
+        self.root.path()
+    }
+
+    fn run(&self, _seconds: u32, argv: &[String]) -> Result<String, String> {
+        self.runs.borrow_mut().push(argv.to_vec());
+        if argv
+            == strings(&[
+                "/usr/bin/incus",
+                "query",
+                "/1.0/instances/copy-1?project=copies",
+            ])
+        {
+            return Ok(
+                json!({"type": "container", "status": "Running", "location": "none"}).to_string(),
+            );
+        }
+        if argv == strings(&["/usr/bin/incus", "query", "/1.0"]) {
+            return Ok(
+                json!({"environment": {"server_name": "beast", "server_clustered": false}})
+                    .to_string(),
+            );
+        }
+        if argv
+            == strings(&[
+                "/usr/bin/incus",
+                "query",
+                "/1.0/instances/copy-1/state?project=copies",
+            ])
+        {
+            return Ok(json!({"status": "Running", "pid": 4242}).to_string());
+        }
+        Err(format!("unexpected {argv:?}"))
+    }
+
+    fn status(&self, _seconds: u32, argv: &[String]) -> Result<(Option<i32>, Vec<u8>), String> {
+        Err(format!("unexpected {argv:?}"))
+    }
+
+    fn change(&self, _seconds: u32, argv: &[String]) -> Result<String, String> {
+        Err(format!("unexpected {argv:?}"))
+    }
+
+    fn run_clean(&self, _limit: std::time::Duration, argv: &[String]) -> Result<String, String> {
+        Err(format!("unexpected {argv:?}"))
+    }
+
+    fn exec(&self, _seconds: u32, argv: &[String], stdin: Option<&[u8]>) -> Result<Exit, String> {
+        let (bound, argv) = match argv.first().map(String::as_str) {
+            Some("/usr/bin/prlimit") => {
+                let limit = argv
+                    .get(1)
+                    .and_then(|flag| flag.strip_prefix("--fsize="))
+                    .and_then(|limits| limits.split_once(':'))
+                    .filter(|(soft, hard)| soft == hard)
+                    .map(|(soft, _)| soft.parse::<u64>().expect("a bound"));
+                if argv.get(2).map(String::as_str) != Some("--") {
+                    return Err(format!("the bounded command does not follow --: {argv:?}"));
+                }
+                (Some(limit.expect("--fsize=<n>:<n>")), &argv[3..])
+            }
+            _ => (None, argv),
+        };
+        self.bounds.borrow_mut().push(bound);
+        self.calls.borrow_mut().push(argv.to_vec());
+        if argv.get(3).map(String::as_str) != Some("file") {
+            return Err(format!("no incus exec: {argv:?}"));
+        }
+        Ok(self.file_call(argv, stdin, bound))
+    }
+
+    fn owner_of(&self, path: &Path) -> Result<(u32, u32, u32), String> {
+        self.pulled
+            .borrow()
+            .get(path)
+            .copied()
+            .ok_or_else(|| format!("no copy {}", path.display()))
+    }
+
+    fn blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
+        Err(format!("no blob {sha256}"))
+    }
+
+    /// The Node's account map: `u` is 1000 here, whatever uid the instance's own files give that name.
+    fn user(&self, name: &str) -> Result<u32, String> {
+        if name == "u" {
+            Ok(1000)
+        } else {
+            Err(format!("no user {name}"))
+        }
+    }
+}
+
+impl Guest {
+    fn file_call(&self, argv: &[String], stdin: Option<&[u8]>, bound: Option<u64>) -> Exit {
+        let done = |stdout: Vec<u8>| Exit {
+            code: Some(0),
+            stdout,
+            stderr: Vec::new(),
+        };
+        let error = |message: String| Exit {
+            code: Some(1),
+            stdout: Vec::new(),
+            stderr: format!("Error: {message}\n").into_bytes(),
+        };
+        let missing = || error("file does not exist".to_owned());
+        match argv.get(4).map(String::as_str) {
+            Some("push") => self.push(argv, stdin.unwrap_or_default(), error),
+            Some("delete") => self.delete(
+                argv.last().map(String::as_str).unwrap_or_default(),
+                done,
+                missing,
+            ),
+            Some("pull") if argv.get(5).map(String::as_str) == Some("--archive") => {
+                self.archive(argv, bound, done, error, missing)
+            }
+            Some("pull") => match std::fs::read(
+                self.guest(&inside(argv.get(5).map(String::as_str).unwrap_or_default())),
+            ) {
+                Ok(bytes) => done(bytes),
+                Err(_) => missing(),
+            },
+            _ => error("unexpected".to_owned()),
+        }
+    }
+
+    fn push(&self, argv: &[String], bytes: &[u8], error: impl Fn(String) -> Exit) -> Exit {
+        let path = inside(argv.last().map(String::as_str).unwrap_or_default());
+        let uid = flag(argv, "--uid").parse::<u32>().expect("uid");
+        let gid = flag(argv, "--gid").parse::<u32>().expect("gid");
+        let mode = u32::from_str_radix(&flag(argv, "--mode"), 8).expect("mode");
+        let full = self.guest(&path);
+        if let Some(kept) = self.partial.take() {
+            if special(&full) {
+                return error("transfer stopped".to_owned());
+            }
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).expect("parent");
+            }
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&full)
+                .expect("partial");
+            let end = kept.min(bytes.len());
+            std::io::Write::write_all(&mut file, &bytes[..end]).expect("partial bytes");
+            self.own(&full, uid, gid, mode);
+            return error("transfer stopped".to_owned());
+        }
+        if special(&full) {
+            return Exit {
+                code: Some(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            };
+        }
+        if let Some(parent) = full.parent() {
+            if !parent.is_dir() {
+                return error(format!(
+                    "Failed to open target file \"{path}\": file does not exist"
+                ));
+            }
+        }
+        std::fs::write(&full, bytes).expect("push");
+        self.own(&full, uid, gid, mode);
+        Exit {
+            code: Some(0),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        }
+    }
+
+    fn delete(
+        &self,
+        target: &str,
+        done: impl Fn(Vec<u8>) -> Exit,
+        missing: impl Fn() -> Exit,
+    ) -> Exit {
+        let full = self.guest(&inside(target));
+        let Ok(meta) = std::fs::symlink_metadata(&full) else {
+            return missing();
+        };
+        self.owners.borrow_mut().remove(&meta.ino());
+        let removed = if meta.is_dir() {
+            std::fs::remove_dir_all(&full)
+        } else {
+            std::fs::remove_file(&full)
+        };
+        match removed {
+            Ok(()) => done(Vec::new()),
+            Err(error) => Exit {
+                code: Some(1),
+                stdout: Vec::new(),
+                stderr: format!("Error: {error}\n").into_bytes(),
+            },
+        }
+    }
+
+    fn archive(
+        &self,
+        argv: &[String],
+        bound: Option<u64>,
+        done: impl Fn(Vec<u8>) -> Exit,
+        error: impl Fn(String) -> Exit,
+        missing: impl Fn() -> Exit,
+    ) -> Exit {
+        let guest_path = inside(argv.get(6).map(String::as_str).unwrap_or_default());
+        let local = PathBuf::from(argv.get(7).map(String::as_str).unwrap_or_default());
+        let full = self.guest(&guest_path);
+        let meta = std::fs::symlink_metadata(&full);
+        let probe = local.parent().is_some_and(|parent| !parent.exists());
+        if probe {
+            return match meta {
+                Err(_) => missing(),
+                Ok(meta) if meta.is_dir() => error(format!(
+                    "mkdir {}: no such file or directory",
+                    local.display()
+                )),
+                Ok(meta) if meta.file_type().is_symlink() => error(format!(
+                    "symlink {} {}: no such file or directory",
+                    guest_path,
+                    local.display()
+                )),
+                Ok(_) => error(format!(
+                    "open {}: no such file or directory",
+                    local.display()
+                )),
+            };
+        }
+        let Ok(meta) = meta else {
+            return missing();
+        };
+        // A device or a fifo is what `incus file` calls a file, and the archive it writes is empty. Nothing reads the fifo.
+        let bytes = if special_meta(&meta) {
+            Vec::new()
+        } else {
+            std::fs::read(&full).unwrap_or_default()
+        };
+        let kept = bound.map_or(bytes.len(), |bound| {
+            bytes
+                .len()
+                .min(usize::try_from(bound).unwrap_or(bytes.len()))
+        });
+        if let Some(parent) = local.parent() {
+            std::fs::create_dir_all(parent).expect("copy parent");
+        }
+        std::fs::write(&local, &bytes[..kept]).expect("the pulled copy");
+        let mut owner = self
+            .owners
+            .borrow()
+            .get(&meta.ino())
+            .copied()
+            .unwrap_or((0, 0, 0));
+        if guest_path != "/app/.env" {
+            if let Some(lie) = self.lie.take() {
+                owner = lie;
+            }
+        }
+        self.pulled.borrow_mut().insert(local, owner);
+        if kept < bytes.len() {
+            return error(format!("write {guest_path}: file too large"));
+        }
+        done(Vec::new())
+    }
+}
+
+fn special(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| special_meta(&meta))
+}
+
+fn special_meta(meta: &std::fs::Metadata) -> bool {
+    let kind = meta.file_type();
+    kind.is_fifo() || kind.is_socket() || kind.is_char_device() || kind.is_block_device()
+}
+
+fn inside(target: &str) -> String {
+    target
+        .find('/')
+        .map_or_else(String::new, |slash| target[slash..].to_owned())
+}
+
+fn flag(argv: &[String], name: &str) -> String {
+    argv.iter().position(|part| part == name).map_or_else(|| panic!("missing {name}"), |at| argv[at + 1].clone())
+}
+
+fn order(user: &str, values: &[(&str, &str)]) -> Value {
+    json!({
+        "path": "/app/.env",
+        "user": user,
+        "at": {"instance": {"project": "copies", "name": "copy-1"}},
+        "values": values.iter().map(|(key, value)| json!({"key": key, "value": value})).collect::<Vec<_>>(),
+    })
+}
+
+#[test]
+fn a_guest_reference_stays_every_duplicate_is_updated_and_other_bytes_stay() {
+    let guest = Guest::new();
+    let before = b"DB_HOST=old\nDB_PASSWORD=\"${MYSQL_PASSWORD}\"\nexport DB_PORT=3308\nDB_DATABASE=a\nDB_DATABASE=b\n";
+    guest.file("/app/.env", before, 2000, 2750, 0o640);
+    let values = [
+        ("DB_HOST", "\"10.44.0.7\""),
+        ("DB_PASSWORD", "\"pw-Secret\\$1\\\"x\""),
+        ("DB_PORT", "\"3306\""),
+        ("DB_DATABASE", "\"servauto\""),
+    ];
+    assert_eq!(dotenv_ensure(&guest, &order("u", &values)), Ok(1));
+    assert_eq!(
+        std::fs::read(guest.guest("/app/.env")).expect("env"),
+        b"DB_HOST=\"10.44.0.7\"\nDB_PASSWORD=\"${MYSQL_PASSWORD}\"\nDB_PORT=\"3306\"\nDB_DATABASE=\"servauto\"\nDB_DATABASE=\"servauto\"\n"
+    );
+    let snap = guest.snap("/app/.env");
+    assert_eq!((snap.uid, snap.gid, snap.mode), (2000, 2750, 0o640));
+    assert_eq!(guest.names("/app"), [".env".to_owned()]);
+    assert!(
+        guest
+            .archives()
+            .iter()
+            .all(|(_, bound)| *bound == Some(STAGED)),
+        "every archive pull is bounded"
+    );
+    assert!(
+        guest
+            .calls()
+            .iter()
+            .all(|argv| argv.get(3).map(String::as_str) == Some("file")),
+        "incus file, never exec"
+    );
+    guest.calls.borrow_mut().clear();
+    guest.bounds.borrow_mut().clear();
+    assert_eq!(dotenv_ensure(&guest, &order("u", &values)), Ok(0));
+    assert!(guest
+        .calls()
+        .iter()
+        .all(|argv| argv.get(4).map(String::as_str) != Some("push")));
+    // A value that holds `${` is written as those characters, and the next order leaves that assignment alone.
+    guest.file("/app/.env", b"APP_URL=old\n", 2000, 2750, 0o640);
+    assert_eq!(
+        dotenv_ensure(&guest, &order("u", &[("APP_URL", "https://$HOST/${NAME}")])),
+        Ok(1)
+    );
+    assert_eq!(
+        std::fs::read(guest.guest("/app/.env")).expect("env"),
+        b"APP_URL=https://$HOST/${NAME}\n"
+    );
+    assert_eq!(
+        dotenv_ensure(&guest, &order("u", &[("APP_URL", "other")])),
+        Ok(0)
+    );
+    assert_eq!(
+        std::fs::read(guest.guest("/app/.env")).expect("env"),
+        b"APP_URL=https://$HOST/${NAME}\n"
+    );
+}
+
+#[test]
+fn the_owner_is_the_instance_account_when_the_node_map_differs() {
+    let guest = Guest::new();
+    // The Node calls `u` uid 1000. In this instance that uid is a different account, and `u` is 2000.
+    guest.file("/app/.env", b"APP_URL=old\n", 1000, 1000, 0o640);
+    let before = guest.snap("/app/.env");
+    assert_eq!(
+        dotenv_ensure(&guest, &order("u", &[("APP_URL", "next")]))
+            .expect_err("collision")
+            .code,
+        "dotenv.ensure_failed"
+    );
+    assert_eq!(guest.snap("/app/.env").bytes, before.bytes);
+    assert!(guest
+        .calls()
+        .iter()
+        .all(|argv| argv.get(4).map(String::as_str) != Some("push")));
+    // `app` exists only in the instance. The Node has no such account.
+    guest.accounts(
+        "app:x:3000:3000::/home/app:/bin/sh\nu:x:2000:2000::/home/u:/bin/sh\n",
+        "app:x:3000:\nu:x:2000:\n",
+    );
+    guest.file("/app/.env", b"APP_URL=old\n", 3000, 3000, 0o640);
+    assert_eq!(
+        dotenv_ensure(&guest, &order("app", &[("APP_URL", "next")])),
+        Ok(1)
+    );
+    assert_eq!(
+        std::fs::read(guest.guest("/app/.env")).expect("env"),
+        b"APP_URL=next\n"
+    );
+    assert_eq!(guest.snap("/app/.env").uid, 3000);
+}
+
+#[test]
+fn a_stopped_transfer_leaves_the_original_bytes_and_metadata() {
+    let guest = Guest::new();
+    guest.accounts("u:x:1000:1000::/home/u:/bin/sh\n", "u:x:1000:\n");
+    guest.file("/app/.env", b"KEEP=other\nAPP_URL=old\n", 1000, 2750, 0o640);
+    let before = guest.snap("/app/.env");
+    guest.partial.set(Some(4));
+    assert_eq!(
+        dotenv_ensure(&guest, &order("u", &[("APP_URL", "next")]))
+            .expect_err("stopped")
+            .code,
+        "dotenv.ensure_failed"
+    );
+    let after = guest.snap("/app/.env");
+    assert_eq!(after.bytes, before.bytes);
+    assert_eq!(
+        (after.ino, after.mode, after.modified, after.uid, after.gid),
+        (
+            before.ino,
+            before.mode,
+            before.modified,
+            before.uid,
+            before.gid
+        )
+    );
+    assert_eq!(guest.names("/app"), [".env".to_owned()]);
+    let pushes = guest
+        .calls()
+        .into_iter()
+        .filter(|argv| argv.get(4).map(String::as_str) == Some("push"))
+        .collect::<Vec<_>>();
+    assert_eq!(pushes.len(), 1, "the stopped push is the staged copy");
+    assert_ne!(
+        pushes[0].last().map(String::as_str).map(inside).as_deref(),
+        Some("/app/.env")
+    );
+}
+
+#[test]
+fn staged_metadata_that_differs_never_replaces_the_file() {
+    let guest = Guest::new();
+    guest.accounts("u:x:1000:1000::/home/u:/bin/sh\n", "u:x:1000:\n");
+    guest.file("/app/.env", b"KEEP=other\nAPP_URL=old\n", 1000, 2750, 0o640);
+    let before = guest.snap("/app/.env");
+    guest.lie.set(Some((9, 9, 0o600)));
+    assert_eq!(
+        dotenv_ensure(&guest, &order("u", &[("APP_URL", "next")]))
+            .expect_err("metadata")
+            .code,
+        "dotenv.ensure_failed"
+    );
+    let after = guest.snap("/app/.env");
+    assert_eq!(after.bytes, before.bytes);
+    assert_eq!(
+        (after.ino, after.mode, after.modified, after.uid, after.gid),
+        (
+            before.ino,
+            before.mode,
+            before.modified,
+            before.uid,
+            before.gid
+        )
+    );
+    assert_eq!(guest.names("/app"), [".env".to_owned()]);
+    assert!(
+        guest
+            .calls()
+            .iter()
+            .any(|argv| argv.get(4).map(String::as_str) == Some("push")),
+        "the copy is staged before it is refused"
+    );
+}
+
+#[test]
+fn a_fifo_or_a_file_past_the_bound_is_refused_before_the_transfer() {
+    let guest = Guest::new();
+    guest.accounts("u:x:1000:1000::/home/u:/bin/sh\n", "u:x:1000:\n");
+    guest.fifo("/app/.env", 1000, 1000, 0o640);
+    assert_eq!(
+        dotenv_ensure(&guest, &order("u", &[("APP_URL", "next")]))
+            .expect_err("fifo")
+            .code,
+        "dotenv.ensure_failed"
+    );
+    assert!(guest
+        .guest("/app/.env")
+        .symlink_metadata()
+        .expect("fifo")
+        .file_type()
+        .is_fifo());
+    assert!(
+        guest.calls().is_empty(),
+        "a fifo is refused before incus file reads it"
+    );
+
+    let guest = Guest::new();
+    guest.accounts("u:x:1000:1000::/home/u:/bin/sh\n", "u:x:1000:\n");
+    guest.sparse("/app/.env", STAGED, 1000, 1000, 0o640);
+    assert_eq!(
+        dotenv_ensure(&guest, &order("u", &[("APP_URL", "next")]))
+            .expect_err("bound")
+            .code,
+        "dotenv.ensure_failed"
+    );
+    assert_eq!(
+        guest.guest("/app/.env").metadata().expect("meta").len(),
+        STAGED
+    );
+    assert!(
+        guest.calls().is_empty(),
+        "the size is refused before the pull"
+    );
+}
+
+#[test]
+fn a_link_a_folder_a_missing_file_and_a_bad_at_write_nothing() {
+    let guest = Guest::new();
+    guest.file("/app/target", b"APP_URL=old\n", 2000, 2000, 0o640);
+    std::os::unix::fs::symlink("target", guest.guest("/app/.env")).expect("link");
+    assert_eq!(
+        dotenv_ensure(&guest, &order("u", &[("APP_URL", "next")]))
+            .expect_err("link")
+            .code,
+        "dotenv.ensure_failed"
+    );
+    assert_eq!(
+        std::fs::read(guest.guest("/app/target")).expect("target"),
+        b"APP_URL=old\n"
+    );
+
+    let guest = Guest::new();
+    std::fs::create_dir(guest.guest("/app/.env")).expect("directory");
+    assert_eq!(
+        dotenv_ensure(&guest, &order("u", &[("APP_URL", "next")]))
+            .expect_err("directory")
+            .code,
+        "dotenv.ensure_failed"
+    );
+    assert!(guest
+        .guest("/app/.env")
+        .symlink_metadata()
+        .expect("dir")
+        .is_dir());
+
+    let guest = Guest::new();
+    assert_eq!(
+        dotenv_ensure(&guest, &order("u", &[("APP_URL", "next")]))
+            .expect_err("missing")
+            .code,
+        "dotenv.ensure_failed"
+    );
+    assert!(!guest.guest("/app/.env").exists());
+
+    let guest = Guest::new();
+    guest.file("/app/.env", b"APP_URL=old\n", 2000, 2000, 0o640);
+    for input in [
+        json!({"path": "/app/.env", "user": "u", "at": null, "values": [{"key": "A", "value": "1"}]}),
+        json!({"path": "/app/.env", "user": "u", "at": ["copies"], "values": [{"key": "A", "value": "1"}]}),
+        json!({"path": "/app/.env", "user": "u", "at": {"instance": {"project": "copies", "name": "-nope"}}, "values": [{"key": "A", "value": "1"}]}),
+    ] {
+        assert_eq!(
+            dotenv_ensure(&guest, &input).expect_err("shape").code,
+            "host.input_invalid"
+        );
+    }
+    assert!(
+        guest.calls().is_empty() && guest.runs.borrow().is_empty(),
+        "a refused at runs nothing"
+    );
+    assert_eq!(
+        std::fs::read(guest.guest("/app/.env")).expect("env"),
+        b"APP_URL=old\n"
+    );
+}

@@ -1,7 +1,8 @@
 //! A verified local container, reached through its init's root on this host: what `file.read` `filesystem` and `seal_to`,
-//! `hostname.ensure`, `file.line.ensure` and `json.ensure` with `at` act inside. No `incus file` call reads or writes the entry, so no probe is ever separate from the
-//! act: every path walks from one descriptor of the container's root with `openat2`, and the entry itself is opened, read or
-//! renamed through the descriptor of its verified parent.
+//! `hostname.ensure`, `file.line.ensure` and `json.ensure` with `at` act inside. `dotenv.ensure` with `at` uses the same root
+//! for its type check and its rename. No `incus file` call reads or writes through these walks, so no probe is ever separate
+//! from the act: every path walks from one descriptor of the container's root with `openat2`, and the entry itself is opened,
+//! read or renamed through the descriptor of its verified parent.
 //!
 //! [`At::guest`] establishes the container before any action:
 //! - `incus query /1.0/instances/<name>` reads `type: container`, and its `location` is this host's own Incus server name
@@ -344,6 +345,41 @@ fn write_access_acl(system: &impl System, fd: BorrowedFd<'_>, acl: Option<&[u8]>
         Err(error) if acl.is_none() && is_unsupported(&error) => Ok(()),
         Err(error) => Err(error.to_string()),
     }
+}
+
+/// What [`regular`] found at a name, before any byte of it is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RegularFile {
+    /// Nothing is at the name.
+    Absent,
+    /// A regular file of fewer than `bound` bytes.
+    Fits,
+}
+
+/// `leaf` in `folder` when it is a regular file of fewer than `bound` bytes. The entry opens `O_PATH | O_NOFOLLOW` with
+/// [`WALK`], as [`read_plain`] does, so a link is never followed and an entry on another mount fails. `fstat` decides: a
+/// folder, link, device, FIFO or socket fails, and so does a regular file of `bound` bytes or more. Nothing is read.
+///
+/// # Errors
+///
+/// The entry cannot be opened, it is not a regular file, or it is at least `bound` bytes.
+pub(crate) fn regular(folder: &OwnedFd, leaf: &str, bound: u64) -> Result<RegularFile, String> {
+    let entry = match rustix::fs::openat2(folder, leaf, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty(), WALK) {
+        Ok(entry) => entry,
+        Err(Errno::NOENT) => return Ok(RegularFile::Absent),
+        Err(Errno::XDEV) => return Err(format!("{leaf}: another mount is there")),
+        Err(error) => return Err(format!("{leaf}: {error}")),
+    };
+    let stat = rustix::fs::fstat(&entry).map_err(|error| format!("{leaf}: {error}"))?;
+    let kind = FileType::from_raw_mode(stat.st_mode);
+    if kind != FileType::RegularFile {
+        return Err(format!("{leaf} is a {}, not a plain file", kind_name(kind)));
+    }
+    // A size that does not fit `st_size` is larger than any file this host can name.
+    if i64::try_from(bound).is_ok_and(|limit| stat.st_size >= limit) {
+        return Err(format!("{leaf} is larger than the read bound"));
+    }
+    Ok(RegularFile::Fits)
 }
 
 /// The plain file `leaf` in `folder`, read whole up to `bound` bytes. The entry opens `O_PATH | O_NOFOLLOW` with [`WALK`], as
