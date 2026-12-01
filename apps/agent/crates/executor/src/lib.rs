@@ -601,16 +601,27 @@ fn bounded_output(stdout: String) -> Result<Outcome, usize> {
 /// Time the signed-read reply needs after `git.export.scan` stops, so the answer leaves before the order expires.
 const READ_REPLY_MS: u64 = 500;
 
-/// `git.export.scan` on the signed-read path. Git and the proposed body run as the account the order names, and the
-/// order's expiry bounds the walk. A failure's detail is already a fixed sentence; the log keeps that sentence and the
-/// code, and nothing the repository wrote.
+/// `git.export.scan` on the signed-read path. Git and the proposed body run as the account the order names, inside
+/// the admitted directory the order's `root` names, and the order's expiry bounds the walk. A failure's detail is
+/// already a fixed sentence; the log keeps that sentence and the code, and nothing the repository wrote.
 fn scan_export(order: &VerifiedOrder) -> Outcome {
     let left = order
         .expires_ms()
         .saturating_sub(server::now_ms())
         .saturating_sub(READ_REPLY_MS);
-    let system = orbit_executor_git::NodeSystem::new(bus::BLOBS_PATH)
-        .until(std::time::Instant::now() + std::time::Duration::from_millis(left));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(left);
+    let system = match orbit_executor_git::bind_export(bus::BLOBS_PATH, deadline, order.input()) {
+        Ok(system) => system,
+        Err(failure) => {
+            log(&format!(
+                "git.export.scan {} failed: {} {}",
+                order.operation(),
+                failure.code,
+                failure.detail
+            ));
+            return Outcome::failed(failure.code);
+        }
+    };
     orbit_executor_git::export_scan(&system, order.input()).map_or_else(
         |failure| {
             log(&format!(
@@ -938,7 +949,9 @@ mod tests {
         use base64::Engine as _;
         use std::os::unix::fs::MetadataExt;
         let dir = tempfile::tempdir().expect("tempdir");
-        let tree = dir.path().join("work");
+        let copy = dir.path().join("copy");
+        std::fs::create_dir(&copy).expect("copy");
+        let tree = copy.join("work");
         std::fs::create_dir(&tree).expect("work");
         export_git(&tree, &["init", "--quiet"]);
         std::fs::write(tree.join("a.txt"), "one\n").expect("file");
@@ -966,6 +979,7 @@ mod tests {
         }
         let digest = super::bus::hex_digest(body.as_bytes());
         let input = serde_json::json!({
+            "root": copy,
             "repository": tree,
             "head": second,
             "start": first,
@@ -1008,7 +1022,7 @@ mod tests {
         let failed = run(2, &input);
         assert_eq!((failed["status"].as_str(), failed["code"].as_str()), (Some("failed"), Some("git.repository_refused")), "{failed}");
         assert!(failed.get("detail").is_none(), "the receipt carries no repository text");
-        let mut other = input;
+        let mut other = input.clone();
         other["user"]["uid"] = serde_json::json!(if uid == 1 { 2 } else { 1 });
         let wrong = run(3, &other);
         assert_eq!(wrong["status"], "failed", "{wrong}");
@@ -1020,6 +1034,16 @@ mod tests {
         assert!(!logged.contains("review-marker"), "{logged}");
         assert!(!logged.contains("insteadOf") && !logged.contains("insteadof"), "{logged}");
         assert!(!logged.contains("fatal:"), "{logged}");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).expect("outside");
+        let mut stray = input;
+        stray["repository"] = serde_json::json!(outside);
+        let blocked = run(4, &stray);
+        assert_eq!(
+            (blocked["status"].as_str(), blocked["code"].as_str()),
+            (Some("failed"), Some("git.input_invalid")),
+            "{blocked}"
+        );
     }
 
     #[test]
