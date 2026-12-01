@@ -25,6 +25,18 @@ The control owner worktree is `/home/agent/.t3/userdata/worktrees/workspace/t3-e
 | `process-control/stop.mmd` | `d644118599e7b8cf8caee96a3c4e60af07ae3d92` | `fed46097a114af122104ae94377b56fc1fdb6ad0` |
 | `process-control/restart.mmd` | `3cbd77d4b902dd2384411aef113e05b298f8099e` | `a6a2909a9c991d63873a562374977bc03a18181b` |
 
+
+## Nick's implementation decisions
+
+Nick explicitly approved the two R1 pins below individually for isolated Rust implementation and one separate native Swamp PHP comparison each on Beast 4225. The selected scope is the ordinary Node-owned, on-host app-dev systemd worker described in each chart.
+
+| Operation | R1 commit | R1 chart blob | Approved native case |
+|---|---|---|---|
+| `process.start` | `a6006f02d605aa894d0f46bebf1cca05e9a19612` | `1bedbaab12442277ca664e27ab420a83e8d5973c` | `control-start-unit` |
+| `process.stop` | `d644118599e7b8cf8caee96a3c4e60af07ae3d92` | `fed46097a114af122104ae94377b56fc1fdb6ad0` | `control-stop-unit` |
+
+Execution evidence is pending for both pins. These decisions cover Start and Stop.
+
 The lifecycle owner worktree is `/home/agent/.t3/userdata/worktrees/workspace/t3-d1ccbcd9-68afb8e8acd0503f`. Paths below are relative to its `spikes/laravel-rust-queue/process-lifecycle/`. First and intermediate drafts are in the same branch history.
 
 | Raw source and review prefix | Commit | Raw blob | Review blob |
