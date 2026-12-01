@@ -1,11 +1,9 @@
 //! `docker.volume.ensure`: one named Docker volume, present or absent.
 
-use std::fmt::Write as _;
-
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::api::{Answer, NodeSystem, API_FAILED};
+use crate::api::{encode, Answer, NodeSystem, API_FAILED};
 use crate::container::{invalid, system, target, unexpected};
 use crate::Failure;
 
@@ -150,25 +148,6 @@ fn inspect(docker: &NodeSystem, name: &str) -> Result<Option<Inspected>, Failure
         Some(reported) if !reported.is_empty() => reported.to_owned(),
         _ => return Err(Failure::new(API_FAILED, format!("{url}: no Name"))),
     };
-    let ref_count = answer
-        .body
-        .pointer("/UsageData/RefCount")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    Ok(Some(Inspected {
-        name: reported,
-        ref_count,
-    }))
-}
-
-/// Encodes `text` for one query value.
-fn encode(text: &str) -> String {
-    let mut out = String::new();
-    for byte in text.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(char::from(byte)),
-            _ => write!(out, "%{byte:02X}").expect("a byte formats"),
-        }
-    }
-    out
+    let ref_count = answer.body.pointer("/UsageData/RefCount").and_then(Value::as_i64).unwrap_or(0);
+    Ok(Some(Inspected { name: reported, ref_count }))
 }

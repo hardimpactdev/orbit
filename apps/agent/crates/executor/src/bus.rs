@@ -745,6 +745,7 @@ mod tests {
             "docker.container.parity",
             "docker.container.restart_parity",
             "docker.container.read_replay",
+            "docker.container.create",
         ]),
         ("git", &[
             "git.history.ref",
