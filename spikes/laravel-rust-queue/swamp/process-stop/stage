@@ -27,7 +27,7 @@ if [[ ${1:-} == init ]]; then
     remote python3 "$B/proof/prepare.py" "$B"
 elif [[ ${1:-} == source ]]; then
     revision=$(git rev-parse "${2:?source}^{commit}")
-    [[ ${3:-} == stock || ${3:-} == rust-* ]]
+    [[ ${3:-} == stock || ${3:-} =~ ^rust-[a-f0-9]{12}-[a-f0-9]{12}-[a-f0-9]{12}$ ]]
     release="$B/$3"
     remote mkdir "$release/php"
     git archive "$revision" apps/gateway packages/php-sdk | remote tar -xf - -C "$release/php"

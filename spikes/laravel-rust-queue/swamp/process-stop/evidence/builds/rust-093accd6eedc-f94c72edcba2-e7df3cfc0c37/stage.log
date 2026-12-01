@@ -1,0 +1,6 @@
+ready.json: OK
+/tmp/process-control-4225.4eid9wb2/source-093accd6eedc07bcfdb96ca63c2159851449d9c9.tar.gz: OK
+/tmp/process-control-4225.4eid9wb2/release/gateway: OK
+/home/orbit/ps-stop-0454/rust-093accd6eedc-f94c72edcba2-e7df3cfc0c37/gateway: OK
+95fe1fa7339ba138fbc6db97e7149e9251ec9f1c0918f7496a756b4781f99f98  /home/orbit/ps-stop-0454/rust-093accd6eedc-f94c72edcba2-e7df3cfc0c37/source.sha256
+238c27393c91b9df8063787e608ec1e9f585d16b3504ba78e612d53e36ebd9cd  /home/orbit/ps-stop-0454/rust-093accd6eedc-f94c72edcba2-e7df3cfc0c37/launch

@@ -1,0 +1,55 @@
+{
+  "predicate": "behavior(\"ps-after-ps-rust01\") && name == \"result\"",
+  "results": [
+    {
+      "id": "c6055ca3-d114-47d9-9aaa-024d25f6fcfe",
+      "name": "result",
+      "version": 1,
+      "isLatest": true,
+      "createdAt": "2026-12-01T23:02:54.125Z",
+      "namespace": "",
+      "tags": {
+        "type": "resource",
+        "specName": "result",
+        "modelName": "ps-after-ps-rust01",
+        "source": "step-output",
+        "workflow": "process-stop",
+        "workflowId": "b714df3c-a59f-4323-bffd-acb95ab9a027",
+        "workflowRunId": "1cff3963-a650-43f0-b2f7-44ba857dee44",
+        "job": "stop",
+        "step": "read-after",
+        "initiatedBy": "user:nckrtl",
+        "_swamp.kind": "resource"
+      },
+      "modelName": "ps-after-ps-rust01",
+      "modelId": "d2250073-302b-4402-b37e-d1fe7c2d1539",
+      "modelType": "command/shell",
+      "specName": "result",
+      "dataType": "resource",
+      "contentType": "application/json",
+      "lifetime": "infinite",
+      "garbageCollection": 10,
+      "lifecycle": "active",
+      "ownerType": "model-method",
+      "streaming": false,
+      "size": 262,
+      "path": "",
+      "ownerRef": "d2250073-302b-4402-b37e-d1fe7c2d1539",
+      "workflowRunId": "1cff3963-a650-43f0-b2f7-44ba857dee44",
+      "workflowName": "process-stop",
+      "jobName": "stop",
+      "stepName": "read-after",
+      "source": "step-output",
+      "content": {
+        "exitCode": 0,
+        "executedAt": "2026-12-01T23:02:54.124Z",
+        "command": "/home/orbit/ps-stop-0454/proof/run-step \"$N\" \"$O\" \"$R\" after",
+        "durationMs": 183,
+        "stdout": "LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled\nInvocationID=\nMainPID=0",
+        "stderr": ""
+      }
+    }
+  ],
+  "total": 1,
+  "limited": false
+}

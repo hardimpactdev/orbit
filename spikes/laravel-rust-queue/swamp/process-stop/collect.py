@@ -125,8 +125,16 @@ assert terminal["id"] == op_id and terminal["target_id"] == operation["target_id
 assert terminal["status"] == operation["status"] == "succeeded", terminal
 record["ordinary_ingress"] = {"fpm": post[0], "uri": caddy[0]["request"]["uri"], "status": caddy[0]["status"]}
 if leg == "rust":
-    logs = (d / "server.log").read_text(), (d / "worker.log").read_text()
-    record["rust_observation"] = [s.splitlines() for s in logs]
+    def traces(name, prefix):
+        return [json.loads(row[len(prefix):]) for row in (d / name).read_text().splitlines() if row.startswith(prefix)]
+
+    ingress = traces("server.log", "family-ingress ")
+    worker = traces("worker.log", "engine-delivery ")
+    record["rust_observation"] = {"ingress": ingress, "worker": worker}
+    save(record)
+    assert ingress == [["POST", "/api/v1/processes/1/stop", "10.231.0.1", 202]], ingress
+    expected = [["orbit.engine.start", op_id, 204], ["receipt", 2, key, 204], ["orbit.engine.deadline", op_id, 204]]
+    assert sorted(worker) == sorted(expected), worker
 save(record)
 print(json.dumps({"worker_owner": leg, "operation": op_id, "step": key, "signature_verified": True,
                   "strict_final_stop": True, "signed_orders": len(orders), "applied_receipts": len(receipts),
