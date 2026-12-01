@@ -49,6 +49,9 @@ pub struct SendOperationOverdueAlert {
 /// `skipped_after_completed` or, when the claim was never confirmed, `skipped_unresolved`. An unresolved claim alone
 /// cannot tell a worker that died before the send from one that died after it.
 ///
+/// An operator replays an unresolved claim by setting its state to `replay-requested` and dispatching the origin again:
+/// exactly one such dispatch is let through (atomically `replaying`), and then the claim is `completed`.
+///
 /// SPIKE_GUARD_CRASH=after-claim:<origin> or after-send:<origin> aborts the worker process at that point, for probes.
 #[middleware]
 pub async fn once_per_origin(next: Next, request_id: String) -> laravel::Result<()> {
@@ -78,7 +81,16 @@ pub async fn once_per_origin(next: Next, request_id: String) -> laravel::Result<
         .await?
         .rows_affected()
         == 1;
-    if !claimed {
+    // An operator's explicit replay of an unresolved claim: state `replay-requested` lets exactly one dispatch through.
+    let replay = !claimed
+        && laravel::db::connection("gateway")?
+            .query("update spike_alert_claims set state = 'replaying' where request_id = ? and state = 'replay-requested'")
+            .bind(request_id.clone())
+            .statement()
+            .await?
+            .rows_affected()
+            == 1;
+    if !claimed && !replay {
         laravel::db::connection("gateway")?
             .query("update spike_alert_claims set skipped_after_completed = skipped_after_completed + (state = 'completed'),
                     skipped_unresolved = skipped_unresolved + (state = 'claimed'), last_skip_at = ? where request_id = ?")

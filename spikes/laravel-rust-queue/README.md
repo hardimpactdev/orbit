@@ -406,6 +406,36 @@ Attempts are recorded durably, as a row written first, because log lines die wit
 - So the guard trades the duplicate window for a missed-delivery window. That is consistent with the job's existing `tries = 1` (both killed jobs end as failed jobs after the 60 s lease), but it is not exactly-once.
 - **Receiver requests:** all 8 counted, all signed, seven served 200 and one 503.
 
+### Recovering the unresolved windows with a cooperating receiver (`bin/recovery.sh`)
+
+**The receiver** (`http/cooperating_receiver.py`, for this probe only; the default spike receiver and the PHP sender are unchanged):
+- **Signature first:** it validates the HMAC signature **before recording anything** (401 otherwise), then requires the signed body to be a JSON object whose `request_id` is a UUID (a controlled 400 otherwise).
+- **Atomic effect:** on its own SQLite connection per request, in one `IMMEDIATE` transaction, it records **one downstream effect per signed origin**.
+- **Fingerprint:** the SHA-256 of the **exact body bytes**, not of canonical JSON, so the same alert re-encoded with other key order or whitespace counts as a different body. A repeat with the same fingerprint is acknowledged 200 without a new effect; a repeat with a different fingerprint is answered 409, and its receipt is never reused.
+
+**The replay:** an operator sets the unresolved claims to `replay-requested` and dispatches those origins again from their outbox payloads. The guard lets exactly one dispatch through per request (`replaying` → `completed`); every other dispatch stays skipped.
+
+**Counted separately per origin: receiver HTTP requests, Activity rows, receiver effects** (0 failed checks):
+
+| Origin | Before replay | After the explicit replay |
+| --- | --- | --- |
+| PHP control (unchanged sender, no guard) | 1 request, 1 row, 1 effect | — |
+| Worker died **after the claim** | 0 / 0 / 0, claim `claimed` (missed) | **1 / 1 / 1**, `completed`: the missed delivery is recovered |
+| Worker died **after the signed send** | 1 / 1 / 1, claim `claimed` | **2 requests / 2 rows / 1 effect**, `completed`: the second request is `repeat-same-body`, with an identical SHA-256 |
+
+**Also checked:**
+- **Durability:** effects survive a receiver restart.
+- **Guard:** a further dispatch without a replay request is skipped.
+- **Receiver's own checks:**
+  - a validly signed repeat with a changed body gets 409 (conflict recorded, effect unchanged);
+  - a badly signed request gets 401 and nothing is recorded;
+  - two identical signed requests at once for a fresh origin both get 200, with **one** effect and one repeat;
+  - five malformed signed bodies (a list, a string, not JSON, a non-UUID origin, no origin) each get a controlled 400, with no effect.
+- **Reconciliation:** all 13 receiver requests and 4 effects are accounted for.
+- **User-Agents:** the PHP control sends `GuzzleHttp/8`, the native path `Laravel-Rust/0.1.1`.
+
+**What this depends on:** the recovery result rests on the **receiver's cooperation**: atomic recording by signed origin plus the body-identity check. Without it, the replayed after-send alert would be a second effect. The Activity log shows the replay as a second row in either case. Nothing here makes the sender exactly-once.
+
 ## HTTP: `GET /api/v1/activities` (`bin/list-probe.sh`)
 
 Next capability: a list, so a client can discover a worker-created Activity before calling `activity-show` (`src/activity_list.rs`).
@@ -585,5 +615,6 @@ bin/raise.sh 20                                     # unmodified raise() → ada
 bin/failure.sh                                      # producer / broker down at the after-commit handoff (both)
 bin/outbox.sh                                       # opt-in transactional outbox: capture, relay, ack loss, duplicate window
 bin/idempotency.sh                                  # opt-in origin guard: duplicates, in-flight, crash windows (~2 min)
+bin/recovery.sh                                     # explicit replay of unresolved claims to a cooperating receiver (~2 min)
 bin/warm.sh                                         # warm edit loop (restores src/main.rs)
 ```
