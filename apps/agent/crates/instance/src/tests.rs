@@ -732,8 +732,15 @@ fn a_link_naming_the_same_file_stays_a_different_one_is_written_and_a_failed_ins
             ("query /1.0/instances/instance-12?", Ok(stopped())),
             ("query /1.0/instances/instance-12/files", MISSING),
             ("--fail", Ok(json!(held))),
-            ("orbit-mail-1025.socket", Ok(json!("200 symlink"))),
-            ("%{http_code}", Ok(json!("200 directory 0755"))),
+            (
+                "sockets.target.wants/orbit-mail-1025.socket",
+                Ok(json!("200|symlink||0")),
+            ),
+            (
+                "path=/etc/systemd/system/orbit-mail-1025.socket",
+                Ok(json!("200|file|0644|0")),
+            ),
+            ("%{http_code}", Ok(json!("200|directory|0755|0"))),
         ]);
         prepare(&fake, &prepare_input(&link)).expect("prepare");
         assert_eq!(written(&fake), write, "{held}");
