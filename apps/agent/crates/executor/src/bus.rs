@@ -740,6 +740,7 @@ mod tests {
             "file.read_entries",
             "hostname.ensure_at",
             "systemd.unit.restart_at_nested",
+            "systemd.manager.ensure_files",
         ]),
         ("git", &[
             "git.worktree.renames",
