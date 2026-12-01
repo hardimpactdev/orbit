@@ -713,6 +713,7 @@ mod tests {
             "posix.acl.tree",
             "posix.acl.tree_options",
             "posix.acl.tree_hard_links",
+            "config.apply_sudoers",
             "systemd.unit.strict",
             "systemd.unit.strict_parity",
             "systemd.unit.restart_parity",

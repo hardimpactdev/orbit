@@ -21,6 +21,8 @@ struct Fake {
     root: tempfile::TempDir,
     blobs: BTreeMap<String, Vec<u8>>,
     fail: RefCell<Vec<&'static str>>,
+    /// The error a scripted failure returns. `None` keeps the short default.
+    fail_detail: RefCell<Option<String>>,
     answers: RefCell<Vec<(&'static str, String)>>,
     ran: RefCell<Vec<Vec<String>>>,
     /// The `set_xattr` call that fails, counted from 1.
@@ -67,7 +69,7 @@ enum HostnameFault {
 
 impl Fake {
     fn new() -> Self {
-        Self { root: tempfile::tempdir().expect("a scratch root"), blobs: BTreeMap::new(), fail: RefCell::default(), answers: RefCell::default(), ran: RefCell::default(), fail_set: std::cell::Cell::default(), fail_read_after: std::cell::Cell::default(), sets: std::cell::Cell::default(), fail_next_read: std::cell::Cell::default(), unit: RefCell::new(Some((true, true))), transition: RefCell::default(), stop: RefCell::default(), seal: RefCell::default(), relink: RefCell::default(), getent: RefCell::default(), kernel: RefCell::new("before".to_owned()), hostname_sets: std::cell::Cell::default(), hostname_fault: std::cell::Cell::default(), lookups_down: std::cell::Cell::default(), synced: RefCell::default(), own_groups: RefCell::default(), unsupported: RefCell::default() }
+        Self { root: tempfile::tempdir().expect("a scratch root"), blobs: BTreeMap::new(), fail: RefCell::default(), fail_detail: RefCell::default(), answers: RefCell::default(), ran: RefCell::default(), fail_set: std::cell::Cell::default(), fail_read_after: std::cell::Cell::default(), sets: std::cell::Cell::default(), fail_next_read: std::cell::Cell::default(), unit: RefCell::new(Some((true, true))), transition: RefCell::default(), stop: RefCell::default(), seal: RefCell::default(), relink: RefCell::default(), getent: RefCell::default(), kernel: RefCell::new("before".to_owned()), hostname_sets: std::cell::Cell::default(), hostname_fault: std::cell::Cell::default(), lookups_down: std::cell::Cell::default(), synced: RefCell::default(), own_groups: RefCell::default(), unsupported: RefCell::default() }
     }
 
     fn put(&mut self, content: &[u8]) -> serde_json::Value {
@@ -116,7 +118,7 @@ impl System for Fake {
         assert!(!self.stop.borrow().is_some_and(|program| argv.iter().any(|arg| arg == program)), "the executor stopped");
         self.seal_after(argv);
         if self.fail.borrow().iter().any(|program| argv.iter().any(|arg| arg == program)) {
-            return Err("scripted failure".to_owned());
+            return Err(self.fail_detail.borrow().clone().unwrap_or_else(|| "scripted failure".to_owned()));
         }
         if let Some((_, out)) = self.answers.borrow().iter().find(|(program, _)| argv.iter().any(|arg| arg == program)) {
             return Ok(out.clone());
@@ -372,6 +374,62 @@ fn config_apply_rolls_back_and_reloads_the_old_file_when_the_reload_fails() {
     assert_eq!(fake.ran("web.service"), 2);
     assert_eq!(fake.ran("/usr/sbin/dnsmasq"), 1);
     assert!(fake.ran.borrow().iter().any(|argv| argv == &strings(&["/usr/sbin/dnsmasq", "--test", "--conf-file=/conf/dnsmasq.conf", "--conf-dir=/conf/dnsmasq.d,.dpkg-dist"])), "dnsmasq checks the configuration the service loads");
+}
+
+#[test]
+fn config_apply_checks_sudoers_with_visudo_keeps_the_prior_file_and_bounds_the_error() {
+    let mut fake = Fake::new();
+    lock_folder(&fake);
+    fake.write("/etc/sudoers.d/rule", b"old\n");
+    let validator = json!({"kind": "sudoers", "file": "/etc/sudoers.d/rule"});
+    let input = sudoers_order(&mut fake, b"root ALL=(ALL) NOPASSWD: ALL\n", Some(b"old\n"), &validator);
+    assert_eq!(config_apply(&fake, &input), Ok(1));
+    assert_eq!(fake.read("/etc/sudoers.d/rule"), b"root ALL=(ALL) NOPASSWD: ALL\n");
+    assert_eq!(fs::metadata(fake.path("/etc/sudoers.d/rule")).expect("meta").mode() & 0o7777, 0o440);
+    let argv = strings(&["/usr/sbin/visudo", "-c", "-f", "/etc/sudoers.d/rule"]);
+    assert!(fake.ran.borrow().iter().any(|ran| ran == &argv), "visudo checks the staged file with a fixed argv");
+    // A repeat of the same settings changes nothing. The check still runs.
+    assert_eq!(config_apply(&fake, &input), Ok(0));
+    assert_eq!(fake.read("/etc/sudoers.d/rule"), b"root ALL=(ALL) NOPASSWD: ALL\n");
+    assert_eq!(fake.ran("/usr/sbin/visudo"), 2);
+
+    let mut refused = Fake::new();
+    lock_folder(&refused);
+    refused.write("/etc/sudoers.d/rule", b"old\n");
+    for validator in [
+        json!({"kind": "sudoers", "file": "/etc/sudoers.d/rule", "command": "/bin/true"}),
+        json!({"kind": "sudoers", "file": "rule"}),
+        json!({"kind": "sudoers", "argv": ["-c"]}),
+    ] {
+        let order = sudoers_order(&mut refused, b"root ALL=(ALL) NOPASSWD: ALL\n", Some(b"old\n"), &validator);
+        assert_eq!(config_apply(&refused, &order).expect_err("a caller command or a bad file").code, "host.input_invalid");
+    }
+    assert_eq!(refused.read("/etc/sudoers.d/rule"), b"old\n");
+    assert!(refused.ran.borrow().is_empty(), "a refused order runs nothing");
+
+    let mut invalid = Fake::new();
+    lock_folder(&invalid);
+    invalid.write("/etc/sudoers.d/rule", b"old\n");
+    let noise = "syntax error near line 1\n".repeat(80);
+    invalid.fail.borrow_mut().push("/usr/sbin/visudo");
+    invalid.fail_detail.replace(Some(noise.clone()));
+    let order = sudoers_order(&mut invalid, b"not sudoers\n", Some(b"old\n"), &json!({"kind": "sudoers", "file": "/etc/sudoers.d/rule"}));
+    let failure = config_apply(&invalid, &order).expect_err("visudo rejects the file");
+    assert_eq!(failure.code, "config.validate_failed");
+    assert_eq!(failure.detail, format!("{} [truncated]", &noise[..512]));
+    assert!(!failure.detail.contains("not sudoers"));
+    assert_eq!(invalid.read("/etc/sudoers.d/rule"), b"old\n");
+    assert_eq!(fs::metadata(invalid.path("/etc/sudoers.d/rule")).expect("meta").mode() & 0o7777, 0o640);
+    assert_eq!(invalid.ran("/usr/sbin/visudo"), 1);
+}
+
+fn sudoers_order(fake: &mut Fake, desired: &[u8], from: Option<&[u8]>, validator: &serde_json::Value) -> serde_json::Value {
+    let content = fake.put(desired);
+    json!({
+        "lock": "/tmp-lock/given.lock", "recovery_dir": "/recovery",
+        "files": [{"path": "/etc/sudoers.d/rule", "content": content, "from_sha256": from.map(sha256), "owner": {"user": "someone", "group": "someone", "mode": "0440"}}],
+        "validators": [validator],
+    })
 }
 
 #[test]

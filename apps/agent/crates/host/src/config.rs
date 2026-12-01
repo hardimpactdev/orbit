@@ -70,6 +70,8 @@ enum Validator {
         #[serde(default)]
         skip_suffixes: Vec<String>,
     },
+    /// `visudo -c -f` of one staged sudoers file. The order names the file. It names no command.
+    Sudoers { file: String },
 }
 
 #[derive(Debug, Deserialize)]
@@ -96,6 +98,7 @@ impl Validator {
             Self::Dnsmasq { conf_file, conf_dir, skip_suffixes } => {
                 absolute(conf_file) && absolute(conf_dir) && !conf_dir.contains(',') && !conf_file.contains(',') && skip_suffixes.iter().all(|suffix| SUFFIX.is_match(suffix))
             }
+            Self::Sudoers { file } => absolute(file),
         }
     }
 
@@ -123,8 +126,34 @@ impl Validator {
                 let folder = std::iter::once(conf_dir.as_str()).chain(skip_suffixes.iter().map(String::as_str)).collect::<Vec<_>>().join(",");
                 vec!["/usr/sbin/dnsmasq".to_owned(), "--test".to_owned(), format!("--conf-file={conf_file}"), format!("--conf-dir={folder}")]
             }
+            // `visudo -c` of the staged file. The argv is fixed: the order names the file and never a command.
+            Self::Sudoers { file } => strings(&["/usr/sbin/visudo", "-c", "-f", file]),
         }
     }
+
+    /// The log detail of a failed check. `visudo` can echo the file, so a sudoers failure keeps a fixed prefix.
+    fn failure(&self, detail: String) -> String {
+        match self {
+            Self::Sudoers { .. } => bound_detail(&detail),
+            _ => detail,
+        }
+    }
+}
+
+/// The most a sudoers check may leave in the log. A longer message keeps this many bytes, on a character boundary, and says it was cut.
+const VALIDATION_DETAIL: usize = 512;
+
+fn bound_detail(detail: &str) -> String {
+    if detail.len() <= VALIDATION_DETAIL {
+        return detail.to_owned();
+    }
+    let mut end = VALIDATION_DETAIL;
+    while !detail.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut bounded = detail[..end].to_owned();
+    bounded.push_str(" [truncated]");
+    bounded
 }
 
 /// Applies the set and answers how many files changed: `0` on a repeat.
@@ -209,7 +238,7 @@ pub fn config_apply(system: &impl System, input: &serde_json::Value) -> Result<u
     }
     for validator in &input.validators {
         if let Err(detail) = system.run(60, &validator.argv()) {
-            return Err(undo("config.validate_failed", detail, &replaced));
+            return Err(undo("config.validate_failed", validator.failure(detail), &replaced));
         }
     }
     // After a unit has loaded the candidate, a failure restores the old files and loads them again in every unit reached.

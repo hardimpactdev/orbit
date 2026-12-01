@@ -190,7 +190,7 @@ Three groups of primitives hold work that splitting would break. Each names one 
 
 | Primitive | What it holds together | Why it stays one call |
 | --- | --- | --- |
-| `config.apply` | The files with the digest each must still hold, their validators from a fixed list (Caddy, PHP-FPM, dnsmasq), the units to reload or restart, and a lock path | It holds the lock from the first check to the reload and restores the old files on failure. Separate steps would let two Operations interleave. |
+| `config.apply` | The files with the digest each must still hold, their validators from a fixed list (Caddy, PHP-FPM, dnsmasq, sudoers), the units to reload or restart, and a lock path | It holds the lock from the first check to the reload and restores the old files on failure. Separate steps would let two Operations interleave. |
 | `sleep`, `wake`, `discard` | A container's frozen state, its memory plan and its marker | A wake runs inside a visitor's request and holds that state under one lock ([The wake inside the request](#the-wake-inside-the-request)). |
 | `conn.session.issue`, `conn.pairing.issue` | The call to the Conn Server and the sealing of its answer | The answer is sealed to the Gateway's key on the Node, so a token never travels in a readable receipt. |
 
@@ -996,6 +996,9 @@ The read and the parity mode meet the [five conditions](#what-a-primitive-may-be
 | `caddy` (`config`, `user`) | `runuser -u <user> -- caddy validate --config <config> --adapter caddyfile` |
 | `php-fpm` (`version`, optional `fpm_config`, `ini_scan_dir`) | `php-fpm<version> -t`, with `--fpm-config` and `PHP_INI_SCAN_DIR` when given |
 | `dnsmasq` (`conf_file`, `conf_dir`, `skip_suffixes`) | `dnsmasq --test --conf-file=<conf_file> --conf-dir=<conf_dir>,<suffixes>`, the configuration the service loads |
+| `sudoers` (`file`) | `visudo -c -f <file>` |
+
+`sudoers` (feature `config.apply_sudoers`) checks that one file with `/usr/sbin/visudo -c -f <file>` within 60 seconds. The order names the absolute file and no command: a `command`, an `argv`, or any other field fails `host.input_invalid` before a write, and so does a relative file. An older executor refuses `kind: sudoers` the same way, so the Gateway sends it only to a Node that reports the feature. A check that fails puts every file back to its prior bytes, owner and mode (`config.validate_failed`). The log keeps at most 512 bytes of visudo's message, and a longer one ends with the marker `[truncated]`. A repeat of settings the file already holds answers 0.
 
 Paths have one spelling: no `.`, `..` or empty part. A file named twice, also through a linked folder, or as the lock refuses.
 
@@ -1053,6 +1056,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `posix.acl.tree` | `posix.acl.ensure` | `scope: tree`, one entry over one folder tree |
 | `posix.acl.tree_options` | `posix.acl.ensure` | The tree options `mask`, `owner` and `walk` |
 | `posix.acl.tree_hard_links` | `posix.acl.ensure` | `hard_links: change` |
+| `config.apply_sudoers` | `config.apply` | A `sudoers` validator: `visudo -c -f` on the named file |
 | `systemd.unit.strict` | `systemd.unit.ensure` | `strict`, with `report`, `final_stop` and an absent `state` |
 | `systemd.unit.strict_parity` | `systemd.unit.ensure` | A strict order that runs the process family's calls |
 | `systemd.unit.restart_parity` | `systemd.unit.restart` | `parity`, the unit branch of `process.restart` |
