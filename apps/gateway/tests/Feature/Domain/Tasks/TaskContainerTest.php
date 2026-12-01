@@ -1932,7 +1932,7 @@ describe('a turn of a group that owns a copy', function (): void {
             ->and($turn->node_id)->toBe($copy->node_id)
             ->and($turn->input['runtime'])->toBe(['project' => InstancePlacement::NestedProject, 'name' => $copy->runtime->container_name])
             ->and($turn->input['branch'])->toBe('task-'.$group->id)
-            ->and(Arr::except($turn->input['turn'], ['prompt', 'message_id']))->toBe(['t3' => '/opt/orbit-agent/current/agent/bin/conn-server', 'node' => '/opt/orbit-runtime/current/bin/node',
+            ->and(Arr::except(app(DirectOperation::class)->workflowInputs($turn)['intent']['turn'], ['prompt', 'message_id']))->toBe(['t3' => '/opt/orbit-agent/current/agent/bin/conn-server', 'node' => '/opt/orbit-runtime/current/bin/node',
                 'thread' => 'new', 'provider' => 'claudeMedium', 'model' => 'claude-opus-5-5', 'base_model' => 'claude-opus-5-5', 'options' => [], 'candidate' => null, 'settle' => [],
                 // Capture sets the new thread's ID and marks it admitted: T3 does not hold it yet.
                 't3_thread_id' => $thread->external_id, 'admission' => 'admitted', 'answered' => [], 'answered_run' => null, 'seconds' => 3600,
@@ -2163,40 +2163,50 @@ describe('a turn of a group that owns a copy', function (): void {
         }, 'implementer_effort', 'The implementer effort medium (from the Project) is not offered for gemini-3.1-pro on antigravity; it accepts low, high.'],
     ]);
 
-    it('starts an Antigravity implementer on the antigravity instance with the tiered model of its effort, and records the model and effort as set', function (): void {
+    it('emits the Antigravity catalog model and thought_level in the first copy turn worker intent', function (string $effort): void {
         $group = copyGroup(copySource()->project);
         finishedCopy($group, startCopy($group));
         $group->project->update(['task_implementer_model' => 'claude-sonnet-5-5', 'task_implementer_effort' => 'low']);
         copyApiCaller($this);
-        $this->patchJson('/api/v1/tasks/'.$group->id, ['implementer_provider' => 'antigravity', 'implementer_model' => 'gemini-4-neon', 'implementer_effort' => 'medium'])
+        $this->patchJson('/api/v1/tasks/'.$group->id, ['implementer_provider' => 'antigravity', 'implementer_model' => 'gemini-4-neon', 'implementer_effort' => $effort])
             ->assertOk();
 
         $turn = copyTurn($group);
+        $workerTurn = app(DirectOperation::class)->workflowInputs($turn->refresh())['intent']['turn'];
 
         expect(TaskAgent::resolve($group->refresh(), TaskThreadRole::Implementer))->toBe([
             'provider' => ['value' => 'antigravity', 'source' => 'group'],
             'model' => ['value' => 'gemini-4-neon', 'source' => 'group'],
-            'effort' => ['value' => 'medium', 'source' => 'group'],
+            'effort' => ['value' => $effort, 'source' => 'group'],
         ])
-            // T3 gets the tiered model, which agy sends as gemini-4-neon at thinking level MEDIUM; its catalog check uses the base.
-            ->and($turn->input['turn'])->toMatchArray(['t3' => '/opt/orbit-agent/current/agent/bin/conn-server', 'thread' => 'new', 'provider' => 'antigravity',
-                'model' => 'gemini-4-neon-medium', 'base_model' => 'gemini-4-neon', 'options' => []])
+            ->and($workerTurn)->toMatchArray(['t3' => '/opt/orbit-agent/current/agent/bin/conn-server', 'thread' => 'new', 'provider' => 'antigravity',
+                'model' => 'gemini-4-neon', 'base_model' => 'gemini-4-neon', 'options' => ['thought_level' => $effort]])
+            ->and($group->project->refresh()->only(['task_implementer_model', 'task_implementer_effort']))
+            ->toBe(['task_implementer_model' => 'claude-sonnet-5-5', 'task_implementer_effort' => 'low'])
             ->and(AgentThread::query()->findOrFail($turn->input['thread_id'])->only(['model', 'effort', 'provider_instance']))
-            ->toBe(['model' => 'gemini-4-neon', 'effort' => 'medium', 'provider_instance' => 'antigravity']);
-        $ended = copyTurnEnded($turn, 'succeeded', [...copyTurnDone('mcp:1'), 'provider_instance' => 'antigravity', 'model' => 'gemini-4-neon-medium']);
-        expect(Arr::only($ended->result ?? [], ['model', 'effort']))->toBe(['model' => 'gemini-4-neon', 'effort' => 'medium']);
-    });
+            ->toBe(['model' => 'gemini-4-neon', 'effort' => $effort, 'provider_instance' => 'antigravity']);
+        $ended = copyTurnEnded($turn, 'succeeded', [...copyTurnDone('mcp:1'), 'provider_instance' => 'antigravity', 'model' => 'gemini-4-neon']);
+        expect(Arr::only($ended->result ?? [], ['model', 'effort']))->toBe(['model' => 'gemini-4-neon', 'effort' => $effort]);
+        $continued = copyTurn($group);
+        expect($continued->input['thread_id'])->toBe($turn->input['thread_id'])
+            ->and($continued->input['turn'])->toMatchArray(['thread' => 'continue', 'provider' => null, 'options' => []]);
+    })->with(['low', 'medium', 'high', 'xhigh']);
 
     it('continues an Antigravity thread that started on its tiered model, and refuses one that started on its bare model until a new thread starts', function (): void {
         $group = copyGroup(copySource()->project);
         finishedCopy($group, startCopy($group));
         $group->update(['implementer_agent_provider' => 'antigravity', 'implementer_agent_model' => 'gemini-3.8-flash', 'implementer_agent_effort' => 'high']);
         $first = copyTurn($group);
-        copyTurnEnded($first, 'succeeded', [...copyTurnDone('mcp:1'), 'provider_instance' => 'antigravity', 'model' => 'gemini-3.8-flash-high']);
+        // A first turn from the release that sent a tiered model and recorded the catalog model on the thread.
+        $first->update(['input' => [...$first->input, 'turn' => [...$first->input['turn'], 'model' => 'gemini-3.8-flash-high', 'options' => []]]]);
+        $ended = copyTurnEnded($first, 'succeeded', [...copyTurnDone('mcp:1'), 'provider_instance' => 'antigravity', 'model' => 'gemini-3.8-flash-high']);
 
+        $receipt = $ended->only(['input', 'result']);
         $continued = copyTurn($group);
         expect($continued->input['turn'])->toMatchArray(['thread' => 'continue', 'model' => 'gemini-3.8-flash', 'base_model' => 'gemini-3.8-flash']);
         copyTurnEnded($continued, 'succeeded', [...copyTurnDone('mcp:1'), 'provider_instance' => 'antigravity', 'model' => 'gemini-3.8-flash-high']);
+
+        expect($ended->refresh()->only(['input', 'result']))->toBe($receipt);
 
         // A thread admitted before the tiered model: its first turn sent the bare model, which agy runs at its default thought level.
         $first->update(['input' => [...$first->input, 'turn' => Arr::except([...$first->input['turn'], 'model' => 'gemini-3.8-flash'], ['base_model'])]]);
@@ -2213,7 +2223,7 @@ describe('a turn of a group that owns a copy', function (): void {
             ->and($refused?->getMessage())->toBe("The implementer thread {$thread->id} runs on the Antigravity model gemini-3.8-flash with no high effort tier, so agy does not run it at its high effort. Start a new thread with --thread=new.")
             ->and(Operation::query()->count())->toBe($before)
             ->and($thread->refresh()->only(['model', 'effort', 'provider_instance']))->toBe(['model' => 'gemini-3.8-flash', 'effort' => 'high', 'provider_instance' => 'antigravity'])
-            ->and(copyTurn($group, ['thread' => 'new'])->input['turn'])->toMatchArray(['thread' => 'new', 'model' => 'gemini-3.8-flash-high']);
+            ->and(copyTurn($group, ['thread' => 'new'])->input['turn'])->toMatchArray(['thread' => 'new', 'model' => 'gemini-3.8-flash', 'options' => ['thought_level' => 'high']]);
     });
 
     it('continues a thread admitted before the tiered model on its stored model when that is its model at the recorded effort, and refuses another tier', function (): void {
@@ -2222,8 +2232,8 @@ describe('a turn of a group that owns a copy', function (): void {
         $group->update(['implementer_agent_provider' => 'antigravity', 'implementer_agent_model' => 'gemini-4-neon', 'implementer_agent_effort' => 'high']);
         $first = copyTurn($group);
         copyTurnEnded($first, 'succeeded', [...copyTurnDone('mcp:1'), 'provider_instance' => 'antigravity', 'model' => 'gemini-4-neon-high']);
-        // As main admitted it: the stored model was already the tier, and its first turn sent that exact id.
-        $first->update(['input' => [...$first->input, 'turn' => Arr::except([...$first->input['turn'], 'model' => 'gemini-4-neon-high'], ['base_model'])]]);
+        // This older thread row and its first create both stored the tiered model.
+        $first->update(['input' => [...$first->input, 'turn' => Arr::except([...$first->input['turn'], 'model' => 'gemini-4-neon-high', 'options' => []], ['base_model'])]]);
         $thread = AgentThread::query()->findOrFail($first->input['thread_id']);
         $thread->update(['model' => 'gemini-4-neon-high']);
 
@@ -2248,20 +2258,11 @@ describe('a turn of a group that owns a copy', function (): void {
             ->and($thread->refresh()->only(['model', 'effort']))->toBe(['model' => 'gemini-4-neon-high', 'effort' => 'medium']);
     });
 
-    it('sends each Claude and Codex model as set, and each Antigravity model at each of its efforts as its tiered model', function (): void {
-        foreach (['claude' => 'claude-opus-5-5', 'codex' => 'gpt-6.1-sol'] as $provider => $model) {
-            foreach (InstanceContainer::copyProviders()[$provider] as $effort) {
-                expect(InstanceContainer::providerModel($provider, $model, $effort))->toBe($model);
-            }
-        }
-        $tiered = [];
-        foreach (InstanceContainer::AntigravityModels as $model => $efforts) {
-            foreach ($efforts as $effort) {
-                $tiered[] = InstanceContainer::providerModel('antigravity', $model, $effort);
-            }
-        }
-        expect($tiered)->toContain('gemini-4-neon-medium', 'gemini-4-hydrogen-xhigh', 'gemini-3.1-pro-low')->not->toContain('gemini-3.1-pro-medium', 'gemini-4-carbon-xhigh')
-            ->and(InstanceContainer::antigravityEfforts())->toBe(['low', 'medium', 'high', 'xhigh'])
+    it('offers each Antigravity model at the efforts in its catalog', function (): void {
+        expect(InstanceContainer::AntigravityModels['gemini-4-neon'])->toBe(['low', 'medium', 'high', 'xhigh'])
+            ->and(InstanceContainer::AntigravityModels['gemini-4-hydrogen'])->toContain('xhigh')
+            ->and(InstanceContainer::AntigravityModels['gemini-4-carbon'])->not->toContain('xhigh')
+            ->and(InstanceContainer::AntigravityModels['gemini-3.1-pro'])->toBe(['low', 'high'])
             ->and(InstanceContainer::copyProviders()['antigravity'])->toBe(InstanceContainer::antigravityEfforts());
     });
 
@@ -2399,12 +2400,12 @@ describe('a turn of a group that owns a copy', function (): void {
         // With a model and effort Antigravity takes, the thread starts on them as set.
         $this->patchJson('/api/v1/projects/'.$group->project_id, ['task_'.$role.'_provider' => 'antigravity', 'task_'.$role.'_model' => 'gemini-3.1-pro',
             'task_'.$role.'_effort' => 'low'])->assertOk();
-        expect($agent())->toBe(['provider' => 'antigravity', 'instance' => 'antigravity', 'model' => 'gemini-3.1-pro', 't3_model' => 'gemini-3.1-pro-low',
-            'effort' => 'low', 'options' => []]);
+        expect($agent())->toBe(['provider' => 'antigravity', 'instance' => 'antigravity', 'model' => 'gemini-3.1-pro',
+            'effort' => 'low', 'options' => ['thought_level' => 'low']]);
         $this->patchJson('/api/v1/tasks/'.$group->id, [$role.'_effort' => 'medium'])
             ->assertUnprocessable()->assertJsonPath('error.details.'.$role.'_effort.0', 'The '.$role.' effort medium (from the group) is not offered for gemini-3.1-pro on antigravity; it accepts low, high.');
         $this->patchJson('/api/v1/tasks/'.$group->id, [$role.'_model' => 'gemini-4-neon', $role.'_effort' => 'xhigh'])->assertOk();
-        expect($agent())->toMatchArray(['model' => 'gemini-4-neon', 't3_model' => 'gemini-4-neon-xhigh', 'effort' => 'xhigh']);
+        expect($agent())->toMatchArray(['model' => 'gemini-4-neon', 'effort' => 'xhigh', 'options' => ['thought_level' => 'xhigh']]);
     })->with(['implementer', 'reviewer']);
 
     it('refuses a new thread whose Gateway model is no model name, and records nothing', function (): void {
@@ -2490,7 +2491,7 @@ describe('a turn of a group that owns a copy', function (): void {
 
         $review = copyTurn($group, ['role' => 'reviewer', 'check' => $check->id]);
 
-        expect($review->input['turn'])->toMatchArray(['thread' => 'new', 'provider' => 'codexHigh', 'model' => 'gpt-6.1-sol',
+        expect(app(DirectOperation::class)->workflowInputs($review)['intent']['turn'])->toMatchArray(['thread' => 'new', 'provider' => 'codexHigh', 'model' => 'gpt-6.1-sol',
             'options' => [['id' => 'reasoningEffort', 'value' => 'high']]])
             ->and($review->input['turn']['prompt'])->toContain("</review_rules>\n\n".TaskTurn::PrTextRule."\n\n<turn>\n")
             ->and(AgentThread::query()->findOrFail($review->input['thread_id'])->only(['model', 'effort', 'provider_instance']))

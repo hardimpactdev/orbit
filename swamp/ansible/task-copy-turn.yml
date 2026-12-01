@@ -38,6 +38,7 @@
     copy_git: "{{ copy_exec + ['/usr/bin/timeout', '20', 'git', '-C', '/srv/workspace'] }}"
     reviewer: "{{ intent.turn.candidate | default(none) is not none }}"
     base_model: "{{ intent.turn.base_model | default(intent.turn.model, true) }}"
+    named_options: "{{ intent.turn.options is mapping }}"
     # The Antigravity models of a task copy and the efforts `agy` offers each (InstanceContainer::AntigravityModels).
     # `agy` discovers models dynamically at runtime, so T3's static cached `model-manifest.json` omits models such as
     # `gemini-4-neon` and `gemini-4-hydrogen`; a parity test keeps this map in step with InstanceContainer::AntigravityModels.
@@ -70,18 +71,18 @@
           - intent.turn.thread | default('') in ['new', 'continue']
           - intent.turn.thread != 'new' or intent.turn.provider | default('', true) is match('^[A-Za-z][A-Za-z0-9]{0,63}$')
           - intent.turn.thread != 'new' or intent.turn.model | default('', true) is match('^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$')
-          # The role's model, which T3's catalog lists: the model itself, or under the one Antigravity instance the base of its tiered
-          # model `<model>-<effort>` (InstanceContainer::providerModel). A turn admitted before the base model names none: its model is its base.
           - intent.turn.thread != 'new' or base_model is match('^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$')
-          # An Antigravity turn that names its base model sends the tiered one; only a turn admitted before the base model sends it bare.
+          # Antigravity takes its catalog model and named option. Frozen creates can still carry a tiered model or predate base_model.
           - >-
             intent.turn.thread != 'new'
-            or (intent.turn.model == base_model and (intent.turn.provider != 'antigravity' or intent.turn.base_model | default(none, true) is none))
-            or (intent.turn.provider == 'antigravity' and intent.turn.model in antigravity_efforts | map('regex_replace', '^', base_model ~ '-'))
-          # A new thread's model options (InstanceContainer::providerOptions): T3 runs its every turn with them.
-          - intent.turn.thread != 'new' or (intent.turn.options is defined and intent.turn.options is sequence and intent.turn.options is not string)
-          - intent.turn.thread != 'new' or intent.turn.options | rejectattr('id', 'match', '^[A-Za-z][A-Za-z0-9]{0,63}$') | list | length == 0
-          - intent.turn.thread != 'new' or intent.turn.options | rejectattr('value', 'match', '^[a-z][a-z0-9_-]{0,31}$') | list | length == 0
+            or (intent.turn.model == base_model and (intent.turn.provider != 'antigravity' or named_options or intent.turn.base_model | default(none, true) is none))
+            or (intent.turn.provider == 'antigravity' and not named_options and intent.turn.model in antigravity_efforts | map('regex_replace', '^', base_model ~ '-'))
+          - >-
+            intent.turn.thread != 'new' or
+            ((intent.turn.provider == 'antigravity' and intent.turn.options.keys() | list == ['thought_level'] and intent.turn.options.thought_level is string)
+             if named_options else (intent.turn.options is defined and intent.turn.options is sequence and intent.turn.options is not string))
+          - intent.turn.thread != 'new' or named_options or intent.turn.options | rejectattr('id', 'match', '^[A-Za-z][A-Za-z0-9]{0,63}$') | list | length == 0
+          - intent.turn.thread != 'new' or named_options or intent.turn.options | rejectattr('value', 'match', '^[a-z][a-z0-9_-]{0,31}$') | list | length == 0
           - intent.turn.candidate | default(none) is none or intent.turn.candidate is match('^[0-9a-f]{40}$')
           - intent.turn.title | default('') is match('^Orbit task [1-9][0-9]* thread [1-9][0-9]*$')
           - intent.turn.seconds | default(0) | int >= 60 and intent.turn.seconds | int <= 3600
@@ -120,14 +121,11 @@
         driver_known: "{{ model_driver | default(none) in ['claudeAgent', 'codex', 'antigravity'] }}"
         codex_model: "{{ model_driver | default(none) == 'codex' }}"
         antigravity_model: "{{ model_driver | default(none) == 'antigravity' }}"
-        antigravity_match: >-
-          {{ antigravity_model
-             and ((intent.turn.base_model | default(none, true) is not none
-                   and base_model in antigravity_models
-                   and intent.turn.model.startswith(base_model ~ '-')
-                   and intent.turn.model[base_model | length + 1:] in antigravity_models[base_model])
-                  or (intent.turn.base_model | default(none, true) is none
-                      and (intent.turn.model in antigravity_models or intent.turn.model in antigravity_tiered))) }}
+        antigravity_match: "{{ intent.turn.options.thought_level in antigravity_models.get(intent.turn.model, []) if named_options else legacy_antigravity_match }}"
+        legacy_antigravity_match: >-
+          {{ (intent.turn.model.startswith(base_model ~ '-') and intent.turn.model[base_model | length + 1:] in antigravity_models.get(base_model, []))
+             if intent.turn.base_model | default(none, true) is not none
+             else (intent.turn.model in antigravity_models or intent.turn.model in antigravity_tiered) }}
         probe_exit: "{{ model_probe.rc | default(none) }}"
         model_accepted: >-
           {{ driver_known
@@ -190,7 +188,7 @@
           ansible.builtin.copy:
             content: >-
               {{ {'model': intent.turn.model,
-                  'offered': antigravity_tiered if antigravity_model
+                  'offered': (antigravity_models | list if named_options else antigravity_tiered) if antigravity_model
                              else (none if model_entries | default(none) is none else model_entries | map(attribute='slug') | list),
                   'accepted': model_accepted}
                   | combine({'driver_unresolved': true} if not driver_known else {})

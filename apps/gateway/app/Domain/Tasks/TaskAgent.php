@@ -225,10 +225,8 @@ final readonly class TaskAgent
      * The agent a new copy thread of the role starts with, in the copy of `$runtime`. A provider and effort the copy's T3 has no
      * instance for, such as Antigravity in a copy made before it, is refused here, before Swamp runs anything, with what the copy offers;
      * so is a role its provider cannot honour, such as one whose Project default changed since the group was set (self::refusal).
-     * `model` and `effort` are the role's, as the thread records them; `t3_model` is the model the thread starts on in T3
-     * (InstanceContainer::providerModel).
      *
-     * @return array{provider: string, instance: string, model: string, t3_model: string, effort: string, options: list<array{id: string, value: string}>}
+     * @return array{provider: string, instance: string, model: string, effort: string, options: array{thought_level: string}|list<array{id: string, value: string}>}
      */
     public static function forNewThread(Task $group, TaskThreadRole $role, InstanceRuntime $runtime): array
     {
@@ -246,7 +244,7 @@ final readonly class TaskAgent
         }
 
         return ['provider' => $provider, 'instance' => InstanceContainer::providerInstance($provider, $effort), 'model' => $model,
-            't3_model' => InstanceContainer::providerModel($provider, $model, $effort), 'effort' => $effort, 'options' => InstanceContainer::providerOptions($provider, $effort)];
+            'effort' => $effort, 'options' => InstanceContainer::providerOptions($provider, $effort)];
     }
 
     /**
