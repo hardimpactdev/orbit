@@ -1,0 +1,31 @@
+# Spike: a Rust worker for one Gateway queued job (SendOperationOverdueAlert) that reads Laravel's own Redis queue
+# protocol and payloads. Not part of the agent workspace (apps/agent); see README.md.
+[workspace]
+
+[package]
+name = "orbit-gateway-rust-queue"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+
+[[bin]]
+name = "gateway-rust-worker"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+hex = "0.4"
+hmac = "0.12"
+redis = { version = "0.32", default-features = false, features = ["tokio-comp", "script"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "sync"] }
+uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+codegen-units = 4
+strip = true
