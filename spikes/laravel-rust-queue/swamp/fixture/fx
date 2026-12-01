@@ -80,6 +80,8 @@ in) # the argv as the fixture's user, inside its harness namespaces (the Gateway
 target) # the argv as root inside the target's own network and mount namespaces, in its root (`ufw status numbered`)
     need; [[ ${1:-} == -- ]] && shift
     inside bash -c 'nsenter --target "$(cat "$0/target/pid")" --net --mount chroot "$(cat "$0/target/root")" "${@}"' "$E" "$@" ;;
+report-ufw)
+    need; python3 "$HERE/report-ufw.py" "$HERE/fx" "$NAME" "$A/bin/fx-ufw-fact" "$E/gateway.sqlite" ;;
 proc)
     need; out "$(ctl "$@")" ;;
 barrier)
