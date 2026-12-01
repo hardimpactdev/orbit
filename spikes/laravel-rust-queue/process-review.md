@@ -37,6 +37,18 @@ Nick explicitly approved the two R1 pins below individually for isolated Rust im
 
 Execution evidence is pending for both pins. These decisions cover Start and Stop.
 
+
+### Beast 4225 execution owners
+
+The two isolated Conn owners launched from approval commit `93d2fd3d9c`. Both Codex turn records report `gpt-6.2-sol` with `high` effort.
+
+| Operation | Branch and checkout | Assigned work |
+|---|---|---|
+| Start | [`t3/e96c0c0a`](/home/agent/.t3/userdata/worktrees/workspace/t3-e96c0c0a-9c81cba01f4b1a3d) | Shared public selector, admission, worker and terminal projection for both verbs, one matched server/worker release build, and the Start native comparison |
+| Stop | [`t3/0454a0f0`](/home/agent/.t3/userdata/worktrees/workspace/t3-0454a0f0-5160a656ca12b4e9) | Isolated Stop fixture and native comparison on the same release artifact and matched source |
+
+The shared owner will publish the full source commit, executable SHA-256, staged source pins and launch contract in `/tmp/process-control-4225.4eid9wb2/ready.json`. Each proof keeps separate fixtures, run identities and evidence. The earlier [PHP Start worker-routing control](swamp/worker-routing/probe.py) used 200 ms polling and did not capture the approved case's independent MainPID and InvocationID assertions. It remains evidence for the shared worker contract.
+
 The lifecycle owner worktree is `/home/agent/.t3/userdata/worktrees/workspace/t3-d1ccbcd9-68afb8e8acd0503f`. Paths below are relative to its `spikes/laravel-rust-queue/process-lifecycle/`. First and intermediate drafts are in the same branch history.
 
 | Raw source and review prefix | Commit | Raw blob | Review blob |
