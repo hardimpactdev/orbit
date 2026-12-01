@@ -30,7 +30,7 @@ use orbit_executor_core::ufw::RuleInput;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::route_engine::{self, Step, StepOutput};
+use crate::route_engine::{self, Outputs, Step, StepOutput};
 
 use crate::activity_http::gateway_db;
 
@@ -355,9 +355,71 @@ impl StepRow {
     }
 }
 
+struct Dispatch {
+    step: StepRow,
+    route_input: Option<laravel::Result<Value>>,
+}
+
+fn completed_outputs(steps: &[StepRow]) -> Outputs {
+    steps.iter().filter(|step| step.status == "done")
+        .map(|step| (step.name.clone(), StepOutput { output: step.output.clone(), done_ms: step.done_ms }))
+        .collect()
+}
+
+async fn reserve_ready_steps(tx: &mut laravel::db::AnyTransaction<'_>, row: &OpRow, deadline: bool, now: i64)
+    -> laravel::Result<Vec<Dispatch>>
+{
+    let mut previous = steps(tx, row.id).await?;
+    let input = route_engine::for_kind(&row.kind).then(|| serde_json::from_str::<Value>(&row.input)).transpose().map_err(fail)?;
+    let plan = input.as_ref().and_then(|input| route_engine::plan(&row.kind, input));
+    let mut outputs = plan.map(|_| completed_outputs(&previous)).unwrap_or_default();
+    let mut sends = Vec::new();
+    for index in 0..previous.len() {
+        let step = &previous[index];
+        let spec = step.spec()?;
+        let ready = step.status == "pending" && spec.after.iter()
+            .all(|dependency| previous.iter().any(|row| row.name == *dependency && row.status == "done"));
+        let overdue = deadline && step.status == "sent" && now >= step.resend_at_ms.unwrap_or(i64::MAX);
+        if !ready && !overdue {
+            continue;
+        }
+        let route_input = if let Some(plan) = plan.filter(|_| step.node_id > 0) {
+            match route_engine::host_input(&row.kind, plan, &spec, &outputs) {
+                Ok(None) => {
+                    // Like PHP EngineSkip, settle the step before reserving an order. The graph is
+                    // bound in dependency order, so its dependents can proceed in this pass.
+                    step_update(tx, step.id, "status = 'done', done_ms = ?, output = 'not needed'", vec![json!(now)]).await?;
+                    outputs.insert(step.name.clone(), StepOutput { output: Some("not needed".into()), done_ms: Some(now) });
+                    previous[index].status = "done".into();
+                    continue;
+                }
+                Ok(Some(input)) => Some(Ok(input)),
+                Err(error) => Some(Err(error)),
+            }
+        } else {
+            None
+        };
+        let first = step.first_sent_ms.unwrap_or(now);
+        let resend_at = now + step.resend_ms;
+        // Compare and set on the state this transaction read: a concurrent advance that moved the step first wins.
+        let moved = tx
+            .query("update operation_engine_steps set status = 'sent', sends = sends + 1, first_sent_ms = ?, resend_at_ms = ?, updated_at = ?
+                    where id = ? and status = ? and sends = ?")
+            .bind(first).bind(resend_at).bind(now_text()).bind(step.id).bind(&step.status).bind(step.sends)
+            .statement().await?.rows_affected();
+        if moved == 1 {
+            sends.push(Dispatch {
+                step: StepRow { status: "sent".into(), sends: step.sends + 1, first_sent_ms: Some(first), resend_at_ms: Some(resend_at), ..step.clone() },
+                route_input,
+            });
+        }
+    }
+    Ok(sends)
+}
+
 /// Engine::advance: persist ready steps together before performing any external work.
 pub async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
-    let mut sends: Vec<(StepRow, i64)> = Vec::new();
+    let mut sends = Vec::new();
     let end;
     {
         let _writer = WRITER.lock().await;
@@ -393,29 +455,7 @@ pub async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
         }
         let failed = steps(&mut tx, id).await?.iter().any(|s| s.status == "failed");
         if !failed && row.cancel_requested_at.is_none() {
-            let previous = steps(&mut tx, id).await?;
-            for step in &previous {
-                let ready = step.status == "pending" && step.spec()?.after.iter()
-                    .all(|dependency| previous.iter().any(|row| row.name == *dependency && row.status == "done"));
-                let overdue = deadline && step.status == "sent" && now >= step.resend_at_ms.unwrap_or(i64::MAX);
-                if !ready && !overdue {
-                    continue;
-                }
-                let first = step.first_sent_ms.unwrap_or(now);
-                // Compare and set on the state this transaction read: a concurrent advance that moved the step first wins.
-                let moved = tx
-                    .query("update operation_engine_steps set status = 'sent', sends = sends + 1, first_sent_ms = ?, resend_at_ms = ?, updated_at = ?
-                            where id = ? and status = ? and sends = ?")
-                    .bind(first).bind(now + step.resend_ms).bind(now_text()).bind(step.id).bind(step.status.clone()).bind(step.sends)
-                    .statement()
-                    .await?
-                    .rows_affected();
-                if moved != 1 {
-                    continue;
-                }
-                let sent = step.sends + 1;
-                sends.push((StepRow { status: "sent".into(), sends: sent, first_sent_ms: Some(first), resend_at_ms: Some(now + step.resend_ms), ..step.clone() }, sent));
-            }
+            sends = reserve_ready_steps(&mut tx, &row, deadline, now).await?;
         }
         let all = steps(&mut tx, id).await?;
         end = if all.iter().any(|s| s.status == "failed") {
@@ -432,14 +472,14 @@ pub async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             sends.clear();
         }
         state["native_progress"] = progress(id, &all);
-        let current = if end.is_some() { Value::Null } else { sends.last().map_or_else(|| json!(row.current_step), |(s, _)| json!(s.name)) };
+        let current = if end.is_some() { Value::Null } else { sends.last().map_or_else(|| json!(row.current_step), |dispatch| json!(dispatch.step.name)) };
         change(&mut tx, id, false, "state = ?, current_step = ?", vec![state, current]).await?;
         tx.commit().await?;
     }
     if !sends.is_empty() {
         crash("crash-after-send-commit");
     }
-    if !sends.is_empty() && send(id, &sends).await? {
+    if !sends.is_empty() && send(id, sends).await? {
         return Box::pin(advance(id, false)).await;
     }
     if end.is_some() {
@@ -450,13 +490,12 @@ pub async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
 
 /// Engine::send: the deadline first, then the signed order. An order that cannot be made fails its step; a publish that
 /// fails returns it to pending and fails the event, which comes back.
-async fn send(id: i64, sends: &[(StepRow, i64)]) -> laravel::Result<bool> {
+async fn send(id: i64, sends: Vec<Dispatch>) -> laravel::Result<bool> {
     let (input, outputs, kind) = {
         let mut tx = gateway_db()?.begin().await?;
         let row = operation(&mut tx, id).await?.ok_or_else(|| fail("engine.operation_missing"))?;
         let outputs = if route_engine::for_kind(&row.kind) {
-            steps(&mut tx, id).await?.into_iter().filter(|step| step.status == "done")
-                .map(|step| (step.name, StepOutput {output:step.output, done_ms:step.done_ms})).collect()
+            completed_outputs(&steps(&mut tx, id).await?)
         } else {
             Default::default()
         };
@@ -464,39 +503,35 @@ async fn send(id: i64, sends: &[(StepRow, i64)]) -> laravel::Result<bool> {
         (serde_json::from_str::<Value>(&row.input).map_err(fail)?, outputs, row.kind)
     };
     let mut invalid = false;
-    for (step, sends) in sends {
-        let order = if let Some(plan) = route_engine::plan(&kind, &input) {
+    for Dispatch { step, route_input } in sends {
+        let step = &step;
+        if let Some(plan) = route_engine::plan(&kind, &input).filter(|_| step.node_id == 0) {
             let spec = step.spec()?;
-            if step.node_id == 0 {
-                if kind == "route.update" && step.action == "route.cutover" {
-                    route_cutover(id, step, &plan["route_update"]).await?;
-                    invalid = true;
-                    continue;
-                }
-                if kind == "route.destroy"
-                    && let Some(at) = crate::route_destroy::wait_until(&spec, &outputs)?
-                    && now_ms() < at
-                {
-                    gateway_db()?.query("update operation_engine_steps set resend_at_ms = ? where id = ? and sends = ? and status = 'sent'")
-                        .bind(at).bind(step.id).bind(step.sends).statement().await?;
-                    schedule_deadline(id, &step.name, *sends, at).await?;
-                    continue;
-                }
-                schedule_deadline(id, &step.name, *sends, step.resend_at_ms.unwrap_or_default()).await?;
-                let output = route_engine::local_step(&kind, plan, &spec, &outputs).await;
-                settle_route_step(step, output).await?;
+            if kind == "route.update" && step.action == "route.cutover" {
+                route_cutover(id, step, &plan["route_update"]).await?;
                 invalid = true;
                 continue;
             }
-            match route_engine::host_input(&kind, plan, &spec, &outputs) {
-                Ok(Some(mut input)) => {
+            if kind == "route.destroy"
+                && let Some(at) = crate::route_destroy::wait_until(&spec, &outputs)?
+                && now_ms() < at
+            {
+                gateway_db()?.query("update operation_engine_steps set resend_at_ms = ? where id = ? and sends = ? and status = 'sent'")
+                    .bind(at).bind(step.id).bind(step.sends).statement().await?;
+                schedule_deadline(id, &step.name, step.sends, at).await?;
+                continue;
+            }
+            schedule_deadline(id, &step.name, step.sends, step.resend_at_ms.unwrap_or_default()).await?;
+            let output = route_engine::local_step(&kind, plan, &spec, &outputs).await;
+            settle_route_step(step, output).await?;
+            invalid = true;
+            continue;
+        }
+        let order = if let Some(route_input) = route_input {
+            match route_input {
+                Ok(mut input) => {
                     put_content(step.node_id, &mut input).await?;
                     sign(id, step, input)
-                }
-                Ok(None) => {
-                    settle_route_step(step, Ok(Some("not needed".into()))).await?;
-                    invalid = true;
-                    continue;
                 }
                 Err(error) => Err(error),
             }
@@ -515,13 +550,13 @@ async fn send(id: i64, sends: &[(StepRow, i64)]) -> laravel::Result<bool> {
             }
         };
         let published = async {
-            schedule_deadline(id, &step.name, *sends, step.resend_at_ms.unwrap_or_default()).await?;
+            schedule_deadline(id, &step.name, step.sends, step.resend_at_ms.unwrap_or_default()).await?;
             ensure_node(step.node_id).await?;
             publish(format!("orbit.node.{}.orders", step.node_id), headers(&[("Nats-Msg-Id", nonce.clone())]), wire.into_bytes()).await
         }
         .await;
         match published {
-            Ok(()) => tracing::info!(operation = id, step = %step.name, nonce, expires_ms = expires, sends, "order published"),
+            Ok(()) => tracing::info!(operation = id, step = %step.name, nonce, expires_ms = expires, sends = step.sends, "order published"),
             Err(e) => {
                 let _writer = WRITER.lock().await;
                 gateway_db()?.query("update operation_engine_steps set status = 'pending' where id = ? and status = 'sent'").bind(step.id).statement().await?;
@@ -1076,7 +1111,9 @@ pub async fn tap() -> laravel::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{OpRow, Stalled, owns};
+    use super::{OpRow, Stalled, owns, reserve_ready_steps, steps};
+    use laravel::config::database::{ConnectionConfig, Database};
+    use laravel::db::DatabaseManager;
     use serde_json::json;
 
     #[test]
@@ -1095,6 +1132,45 @@ mod tests {
         }
         row.kind = "process.start".into();
         assert!(!owns(&row), "unported kind");
+    }
+
+    #[tokio::test]
+    async fn route_unlink_reserves_an_order_only_for_a_symlink() -> laravel::Result<()> {
+        // A regular Caddyfile skips the unlink. A symlink still requires a host order.
+        for (file_type, needed) in [("file", false), ("symlink", true)] {
+            let db = DatabaseManager::new(&Database::default(), ".")
+                .connect(ConnectionConfig::new("sqlite::memory:"))?;
+            let mut tx = db.begin().await?;
+            tx.query("create table operation_engine_steps (id integer primary key, operation_id integer,
+                name text, node_id integer, action text, target text, after text, status text, sends integer,
+                budget_ms integer, resend_ms integer, first_sent_ms integer, resend_at_ms integer,
+                done_ms integer, output text, error_code text, updated_at text)").statement().await?;
+            for (name, action, after, status, sends, output) in [
+                ("site-2-read-caddy", "file.read", json!([]), "done", 1, Some(json!({"state":"present", "type":file_type}).to_string())),
+                ("site-2-unlink-caddy", "file.ensure", json!(["site-2-read-caddy"]), "pending", 0, None),
+                ("final-2-read-caddy", "file.read", json!(["site-2-unlink-caddy"]), "pending", 0, None),
+            ] {
+                tx.query("insert into operation_engine_steps (operation_id, name, node_id, action, target, after, status,
+                    sends, budget_ms, resend_ms, output) values (8, ?, 2, ?, '2', ?, ?, ?, 30000, 10000, ?)")
+                    .bind(name).bind(action).bind(after.to_string()).bind(status).bind(sends).bind(output).statement().await?;
+            }
+            let op = OpRow { id: 8, kind: "route.update".into(), input: json!({"route_update":{"plan":{"retire_nodes":[2]}}}).to_string(),
+                state: None, status: "running".into(), current_step: None, cancel_requested_at: None };
+            let dispatches = reserve_ready_steps(&mut tx, &op, false, 1_000).await?;
+            let rows = steps(&mut tx, op.id).await?;
+            assert_eq!(dispatches.len(), 1);
+            if needed {
+                assert_eq!(dispatches[0].step.name, "site-2-unlink-caddy");
+                assert_eq!(dispatches[0].route_input.as_ref().unwrap().as_ref().unwrap()["state"], "absent");
+                assert_eq!((rows[1].status.as_str(), rows[1].sends, rows[1].first_sent_ms), ("sent", 1, Some(1_000)));
+                assert_eq!(rows[2].status, "pending");
+            } else {
+                assert_eq!(dispatches[0].step.name, "final-2-read-caddy");
+                assert_eq!((rows[1].status.as_str(), rows[1].sends, rows[1].first_sent_ms), ("done", 0, None));
+                assert_eq!(rows[1].output.as_deref(), Some("not needed"));
+            }
+        }
+        Ok(())
     }
 
     fn run(status: &'static str, step: &'static str, sends: i64, resend_at_ms: Option<i64>, ended: bool) -> Stalled<'static> {
