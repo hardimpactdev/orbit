@@ -615,6 +615,8 @@ pub(crate) fn strings(values: &[&str]) -> Vec<String> {
 #[must_use]
 pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
     &[
+        // `account.ensure` takes `assign` when a uid or gid is omitted, and `state: group` for one standalone group.
+        (5, "account.ensure", &["account.ensure_assigned"]),
         // `posix.acl.ensure` takes `scope: tree`, one entry over one folder tree (docs/reference/executor.md#primitives).
         (5, "posix.acl.ensure", &["posix.acl.tree"]),
         // `posix.acl.ensure` takes the tree options `mask`, `owner` and `walk` and answers the typed skip counts.
