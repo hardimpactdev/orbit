@@ -141,7 +141,7 @@ impl NodeSystem {
     /// not copied into the receipt.
     pub(crate) fn pull(&self, path: &str) -> Result<(), Failure> {
         let fail = |detail: String| Failure::new("docker.pull_failed", detail);
-        let stream = self.send("POST", path, &[])?;
+        let stream = self.send("POST", path, None, &[])?;
         let mut body = std::io::BufReader::new(Within { stream, system: self }).take(MAX_INSPECT);
         let head = Self::head(&mut body, "POST", path).map_err(|failure| fail(failure.detail))?;
         let code = status(&head).map_err(|detail| fail(detail.to_owned()))?;
