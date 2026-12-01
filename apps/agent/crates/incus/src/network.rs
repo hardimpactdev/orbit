@@ -27,8 +27,8 @@ struct Input {
 ///
 /// Present creates the bridge or merges the given configuration keys, and sends the description read with the `ETag`.
 /// An existing address that differs is refused before any write. Absent deletes the bridge only when it is managed,
-/// its type is `bridge` and `used_by` is empty. A project other than `default` is written only when its
-/// `features.networks` is `true`. A repeat answers 0.
+/// its type is `bridge` and `used_by` is empty. A network whose `project` is not the requested one is not this bridge.
+/// A project other than `default` is written only when its `features.networks` is `true`. A repeat answers 0.
 ///
 /// # Errors
 ///
@@ -105,7 +105,7 @@ fn remove(
     let Some((network, _)) = found else {
         return Ok(0);
     };
-    owned(&network, &input.name)?;
+    owned(&network, &input.name, &input.project)?;
     bridge(&network)?;
     if users(&network)? {
         return Err(Failure::new(
@@ -138,7 +138,7 @@ fn apply(
             )
         }
         Some((network, etag)) => {
-            owned(&network, &input.name)?;
+            owned(&network, &input.name, &input.project)?;
             bridge(&network)?;
             if address_conflict(&network, &input.config) {
                 return Err(Failure::new(
@@ -161,7 +161,8 @@ fn apply(
     change?;
     match client.get(path)? {
         Some((network, _))
-            if owned(&network, &input.name).is_ok() && holds(&network, &input.config) =>
+            if owned(&network, &input.name, &input.project).is_ok()
+                && holds(&network, &input.config) =>
         {
             Ok(1)
         }
@@ -169,15 +170,25 @@ fn apply(
     }
 }
 
-fn owned(network: &Value, name: &str) -> Result<(), Failure> {
-    if network.get("name").and_then(Value::as_str) == Some(name) {
-        Ok(())
-    } else {
-        Err(Failure::new(
+/// This network is the requested one only when `name` and `project` match the request.
+///
+/// Incus fills `project` from the project that holds the network. A restricted project with `features.networks`
+/// can still be served a named bridge from `default`, and that body's `project` is `default`. That bridge is not
+/// this one: it is not accepted, and no write is planned.
+fn owned(network: &Value, name: &str, project: &str) -> Result<(), Failure> {
+    if network.get("name").and_then(Value::as_str) != Some(name) {
+        return Err(Failure::new(
             "incus.api_failed",
             "the network answer names another network",
-        ))
+        ));
     }
+    if network.get("project").and_then(Value::as_str) != Some(project) {
+        return Err(Failure::new(
+            "incus.api_failed",
+            "the network answer names another project",
+        ));
+    }
+    Ok(())
 }
 
 fn bridge(network: &Value) -> Result<(), Failure> {
@@ -211,7 +222,8 @@ fn description_of(network: &Value) -> Result<&str, Failure> {
 /// Refuses a write unless the requested project is the one Incus would store the network in.
 ///
 /// Incus uses the requested project only when `features.networks` is `true`. Otherwise the network lives in `default`.
-/// The `default` project is that owner either way, so naming it needs no further read.
+/// The `default` project is that owner either way, so naming it needs no further read. A bridge shared from `default`
+/// is refused from the network's own `project` before this check.
 fn require_owner(client: &crate::NodeSystem, project: &str) -> Result<(), Failure> {
     if project == "default" {
         return Ok(());
@@ -535,5 +547,71 @@ mod tests {
             fake.doc("/1.0/networks/br0?project=nets").expect("stored")["config"]["ipv4.address"],
             "10.0.0.1/24"
         );
+    }
+
+    #[test]
+    fn a_matching_shared_bridge_is_not_this_bridge() {
+        let fake = Fake::new();
+        let socket = fake.socket();
+        fake.insert(
+            "/1.0/projects/apps",
+            json!({
+                "name": "apps",
+                "config": {
+                    "features.networks": "true",
+                    "restricted": "true",
+                    "restricted.networks.access": "br0"
+                }
+            }),
+        );
+        fake.insert(
+            "/1.0/networks/br0?project=apps",
+            json!({
+                "name": "br0",
+                "project": "default",
+                "type": "bridge",
+                "managed": true,
+                "description": "shared",
+                "config": config(),
+                "used_by": []
+            }),
+        );
+        let present = json!({
+            "socket": socket,
+            "project": "apps",
+            "name": "br0",
+            "state": "present",
+            "type": "bridge",
+            "config": config(),
+            "timeout_ms": 5000
+        });
+        let error = network_ensure(&present).expect_err("shared");
+        assert_eq!(error.code, "incus.api_failed");
+        assert_eq!(error.detail, "the network answer names another project");
+        assert!(fake.calls().iter().all(|call| call.method == "GET"));
+        let kept = fake.doc("/1.0/networks/br0?project=apps").expect("kept");
+        assert_eq!(kept["project"], "default");
+        assert_eq!(kept["description"], "shared");
+        assert_eq!(kept["config"], config());
+        fake.insert(
+            "/1.0/networks/br0?project=apps",
+            json!({
+                "name": "br0",
+                "project": "default",
+                "type": "bridge",
+                "managed": true,
+                "description": "shared",
+                "config": { "ipv4.address": "10.0.0.1/24" },
+                "used_by": []
+            }),
+        );
+        assert_eq!(
+            network_ensure(&present).expect_err("differing").code,
+            "incus.api_failed"
+        );
+        assert!(fake.calls().iter().all(|call| call.method == "GET"));
+        let kept = fake.doc("/1.0/networks/br0?project=apps").expect("kept");
+        assert_eq!(kept["description"], "shared");
+        assert_eq!(kept["config"], json!({ "ipv4.address": "10.0.0.1/24" }));
     }
 }
