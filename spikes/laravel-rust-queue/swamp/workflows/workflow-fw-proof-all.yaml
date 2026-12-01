@@ -1,0 +1,33 @@
+id: a1c8f65c-a090-4141-84a8-44c410e13e8f
+name: fw-proof-all
+description: >-
+  The firewall.allow native proofs as four parallel jobs. Each job runs one group's workflow on its own fixture, so each
+  has its own namespaces, bus, database and target. The groups are the reference (allow-http), admission, the Node
+  (executor-offline, inactive-firewall) and recovery (D1–D7). A group's failure fails its job and this run, but leaves
+  the others to finish; each child cleans up its own fixture.
+version: 1
+tags: {proof: firewall.allow}
+inputs:
+  type: object
+  properties:
+    # Makes this run's fixture names its own, so a rerun or a concurrent run never shares one.
+    run: {type: string, pattern: '^[a-z0-9]{1,12}$'}
+  required: [run]
+  additionalProperties: false
+jobs:
+- name: reference
+  steps:
+  - name: allow-http
+    task: {type: workflow, workflowIdOrName: fw-proof-reference, inputs: {fixture: '${{ "ref-" + inputs.run }}'}}
+- name: admission
+  steps:
+  - name: admission
+    task: {type: workflow, workflowIdOrName: fw-proof-admission, inputs: {fixture: '${{ "adm-" + inputs.run }}', fx: /home/orbit/fw-proof/fixture/fx}}
+- name: node
+  steps:
+  - name: node
+    task: {type: workflow, workflowIdOrName: fw-proof-node, inputs: {fixture: '${{ "node-" + inputs.run }}'}}
+- name: recovery
+  steps:
+  - name: recovery
+    task: {type: workflow, workflowIdOrName: fw-proof-recovery, inputs: {fixture: '${{ "rec-" + inputs.run }}'}}

@@ -1,0 +1,1157 @@
+id: efaf0ae3-b135-4446-83ec-5ba471b6ccaf
+name: fw-proof-admission
+autoContinue: false
+description: >-
+  firewall.allow admission on the Rust Gateway: same-key replay over HTTP and MCP, a changed input under the same key,
+  a fresh-key repeat with zero changes, the protected SSH skip and the seven admission refusals (baseline
+  bin/firewall-netns.sh, sections "same-key retry", "repeat with a fresh key", "protected access" and "rejected
+  admission"). One job per case, in the baseline's order, on one fixture. Each step makes its own request or read
+  through fx's namespace entry; every verdict is an assert here.
+inputs:
+  type: object
+  properties:
+    fixture:
+      type: string
+      pattern: '^[a-z0-9][a-z0-9-]{0,40}$'
+      description: The fixture name; fx keeps each name's resources apart.
+    fx:
+      type: string
+      pattern: '^/.+/fixture/fx$'
+      description: The absolute path of fixture/fx on the host where the run happens. Its artifacts folder (artifacts/ beside fixture/) gives jq.
+  required: [fixture, fx]
+  additionalProperties: false
+jobs:
+- name: fixture-up
+  steps:
+  - name: up
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-up-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: 'timeout 120 "$FX" up "$FIXTURE"'
+        env: &fx
+          FX: '${{ inputs.fx }}'
+          FIXTURE: '${{ inputs.fixture }}'
+          PATH: '${{ inputs.fx.split("/fixture/fx")[0] + "/artifacts/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" }}'
+          LD_LIBRARY_PATH: '${{ inputs.fx.split("/fixture/fx")[0] + "/artifacts/lib" }}'
+  - name: up-ready
+    dependsOn: [{step: up, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["up"].outputs.stdout.trim() == "ready " + inputs.fixture
+      message: >-
+        fx up did not report ready: ${{ steps["up"].outputs.stdout.trim() }}
+      severity: high
+
+# retry-key: the same Idempotency-Key, over HTTP and then MCP, replays the first Operation; nothing new.
+# Its precondition is its own: the k-success allow of 8443/tcp from 10.231.0.1, run to its terminal state.
+- name: retry-key
+  dependsOn:
+  - {job: fixture-up, condition: {type: succeeded}}
+  steps:
+  - name: retry-key-success-post
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-retry-key-success-post-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: 'timeout 30 "$FX" in "$FIXTURE" -- curl -s -H ''Content-Type: application/json'' -H ''Accept: application/json'' -H "Idempotency-Key: $KEY" -w ''\n%{http_code}'' -X POST http://127.0.0.1:18431/api/v1/nodes/2/firewall-rules/allow -d "$BODY"'
+        env:
+          <<: *fx
+          KEY: k-success
+          BODY: '{"port":"8443","protocol":"tcp","source":"10.231.0.1","label":"web"}'
+  - name: retry-key-success-accepted
+    dependsOn: [{step: retry-key-success-post, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["retry-key-success-post"].outputs.stdout.trim().endsWith("\n202")
+        && steps["retry-key-success-post"].outputs.stdout.trim().split('"id":')[1].split(",")[0].matches("^[0-9]+$")
+      message: >-
+        The precondition allow was not admitted: ${{ steps["retry-key-success-post"].outputs.stdout.trim() }}
+      severity: high
+  - name: retry-key-success-wait
+    dependsOn: [{step: retry-key-success-accepted, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-retry-key-success-wait-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          D=$("$FX" path "$FIXTURE")
+          timeout 60 sh -c 'until sqlite3 "$0" "select status from operations where id = $OP" | grep -qxE "succeeded|failed|cancelled|interrupted"; do sleep 0.2; done' "$D/gateway.sqlite"
+          timeout 5 sleep 0.3
+          timeout 30 "$FX" in "$FIXTURE" -- curl -s http://127.0.0.1:18431/api/v1/operations/$OP
+        env:
+          <<: *fx
+          OP: '${{ steps["retry-key-success-post"].outputs.stdout.trim().split(''"id":'')[1].split(",")[0] }}'
+  - name: retry-key-success-done
+    dependsOn: [{step: retry-key-success-wait, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["retry-key-success-wait"].outputs.stdout.trim().split('"status":')[1].startsWith('"succeeded"')
+      message: >-
+        The precondition allow did not succeed: ${{ steps["retry-key-success-wait"].outputs.stdout.trim() }}
+      severity: high
+  - name: retry-key-before
+    dependsOn: [{step: retry-key-success-done, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-retry-key-before-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          D=$("$FX" path "$FIXTURE")
+          timeout 30 sqlite3 "$D/gateway.sqlite" "$COUNTS"
+          timeout 30 jq -s -r "$ORDERS" "$D/tap.jsonl"
+        env:
+          <<: *fx
+          COUNTS: 'select ''ops='' || (select count(*) from operations) || '' rules='' || (select count(*) from firewall_rules) || '' steps='' || (select count(*) from operation_engine_steps)'
+          ORDERS: '"orders=\([.[] | select(.subject | startswith("orbit.node.") and endswith(".orders"))] | length)"'
+  - name: retry-key-http
+    dependsOn: [{step: retry-key-before, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-retry-key-http-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: 'timeout 30 "$FX" in "$FIXTURE" -- curl -s -H ''Content-Type: application/json'' -H ''Accept: application/json'' -H "Idempotency-Key: $KEY" -w ''\n%{http_code}'' -X POST http://127.0.0.1:18431/api/v1/nodes/2/firewall-rules/allow -d "$BODY"'
+        env:
+          <<: *fx
+          KEY: k-success
+          BODY: '{"port":"8443","protocol":"tcp","source":"10.231.0.1","label":"web"}'
+  - name: retry-key-mcp
+    dependsOn: [{step: retry-key-http, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-retry-key-mcp-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          R=$(timeout 30 "$FX" in "$FIXTURE" -- curl -s -H 'Content-Type: application/json' -X POST http://127.0.0.1:18431/mcp -d "$RPC")
+          printf '%s' "$R" | timeout 30 jq -j '.result | "\(.isError) \(.content[0].text)"'
+        env:
+          <<: *fx
+          RPC: '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"firewall-allow","arguments":{"node":2,"Idempotency-Key":"k-success","port":"8443","protocol":"tcp","source":"10.231.0.1","label":"web"}}}'
+  - name: retry-key-after
+    dependsOn: [{step: retry-key-mcp, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-retry-key-after-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          timeout 5 sleep 1
+          D=$("$FX" path "$FIXTURE")
+          timeout 30 sqlite3 "$D/gateway.sqlite" "$COUNTS"
+          timeout 30 jq -s -r "$ORDERS" "$D/tap.jsonl"
+        env:
+          <<: *fx
+          COUNTS: 'select ''ops='' || (select count(*) from operations) || '' rules='' || (select count(*) from firewall_rules) || '' steps='' || (select count(*) from operation_engine_steps)'
+          ORDERS: '"orders=\([.[] | select(.subject | startswith("orbit.node.") and endswith(".orders"))] | length)"'
+  - name: retry-key-op-orders
+    dependsOn: [{step: retry-key-after, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-retry-key-op-orders-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          timeout 30 jq -s '[.[] | select(.subject == "orbit.node.2.orders" and .body.payload.operation == ($ENV.OP + ":ensure-0"))] | length' "$("$FX" path "$FIXTURE")/tap.jsonl"
+        env:
+          <<: *fx
+          OP: '${{ steps["retry-key-success-post"].outputs.stdout.trim().split(''"id":'')[1].split(",")[0] }}'
+  # HTTP: 202 with the first Operation, now succeeded. MCP: not an error, the same Operation. No new Operation, rule,
+  # step or order (1 s settle), and still one order for the first Operation.
+  - name: retry-key
+    dependsOn: [{step: retry-key-http, condition: {type: succeeded}}, {step: retry-key-mcp, condition: {type: succeeded}}, {step: retry-key-before, condition: {type: succeeded}}, {step: retry-key-after, condition: {type: succeeded}}, {step: retry-key-op-orders, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["retry-key-http"].outputs.stdout.trim().endsWith("\n202")
+        && steps["retry-key-http"].outputs.stdout.trim().startsWith('{"data":{"id":' + steps["retry-key-success-post"].outputs.stdout.trim().split('"id":')[1].split(",")[0] + ",")
+        && steps["retry-key-http"].outputs.stdout.trim().split('"status":')[1].startsWith('"succeeded"')
+        && steps["retry-key-mcp"].outputs.stdout.trim().startsWith('false {"data":{"id":' + steps["retry-key-success-post"].outputs.stdout.trim().split('"id":')[1].split(",")[0] + ",")
+        && steps["retry-key-after"].outputs.stdout.trim() == steps["retry-key-before"].outputs.stdout.trim()
+        && steps["retry-key-op-orders"].outputs.stdout.trim() == "1"
+      message: >-
+        Same-key retry: want the first Operation ${{ steps["retry-key-success-post"].outputs.stdout.trim().split('"id":')[1].split(",")[0] }}, succeeded, over HTTP and MCP, and nothing new. HTTP ${{ steps["retry-key-http"].outputs.stdout.trim() }} MCP ${{ steps["retry-key-mcp"].outputs.stdout.trim() }} before ${{ steps["retry-key-before"].outputs.stdout.trim() }} after ${{ steps["retry-key-after"].outputs.stdout.trim() }} its orders ${{ steps["retry-key-op-orders"].outputs.stdout.trim() }}
+      severity: high
+
+# changed-input: the k-success key with another source is a 409 operation.idempotency_conflict; nothing new.
+- name: changed-input
+  dependsOn:
+  - {job: fixture-up, condition: {type: succeeded}}
+  # Order only: the cases share the fixture, so each runs after the previous one whatever its verdict.
+  - {job: retry-key, condition: {type: always}}
+  steps:
+  - name: changed-input-before
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-changed-input-before-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          D=$("$FX" path "$FIXTURE")
+          timeout 30 sqlite3 "$D/gateway.sqlite" "$COUNTS"
+          timeout 30 jq -s -r "$ORDERS" "$D/tap.jsonl"
+        env:
+          <<: *fx
+          COUNTS: 'select ''ops='' || (select count(*) from operations) || '' rules='' || (select count(*) from firewall_rules) || '' steps='' || (select count(*) from operation_engine_steps)'
+          ORDERS: '"orders=\([.[] | select(.subject | startswith("orbit.node.") and endswith(".orders"))] | length)"'
+  - name: changed-input-http
+    dependsOn: [{step: changed-input-before, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-changed-input-http-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: 'timeout 30 "$FX" in "$FIXTURE" -- curl -s -H ''Content-Type: application/json'' -H ''Accept: application/json'' -H "Idempotency-Key: $KEY" -w ''\n%{http_code}'' -X POST http://127.0.0.1:18431/api/v1/nodes/2/firewall-rules/allow -d "$BODY"'
+        env:
+          <<: *fx
+          KEY: k-success
+          BODY: '{"port":"8443","protocol":"tcp","source":"10.231.0.2","label":"web"}'
+  - name: changed-input-mcp
+    dependsOn: [{step: changed-input-http, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-changed-input-mcp-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          R=$(timeout 30 "$FX" in "$FIXTURE" -- curl -s -H 'Content-Type: application/json' -X POST http://127.0.0.1:18431/mcp -d "$RPC")
+          printf '%s' "$R" | timeout 30 jq -j '.result | "\(.isError) \(.content[0].text)"'
+        env:
+          <<: *fx
+          RPC: '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"firewall-allow","arguments":{"node":2,"Idempotency-Key":"k-success","port":"8443","protocol":"tcp","source":"10.231.0.2","label":"web"}}}'
+  - name: changed-input-after
+    dependsOn: [{step: changed-input-mcp, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-changed-input-after-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          timeout 5 sleep 1
+          D=$("$FX" path "$FIXTURE")
+          timeout 30 sqlite3 "$D/gateway.sqlite" "$COUNTS"
+          timeout 30 jq -s -r "$ORDERS" "$D/tap.jsonl"
+        env:
+          <<: *fx
+          COUNTS: 'select ''ops='' || (select count(*) from operations) || '' rules='' || (select count(*) from firewall_rules) || '' steps='' || (select count(*) from operation_engine_steps)'
+          ORDERS: '"orders=\([.[] | select(.subject | startswith("orbit.node.") and endswith(".orders"))] | length)"'
+  - name: changed-input
+    dependsOn: [{step: changed-input-http, condition: {type: succeeded}}, {step: changed-input-mcp, condition: {type: succeeded}}, {step: changed-input-before, condition: {type: succeeded}}, {step: changed-input-after, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["changed-input-http"].outputs.stdout.trim().endsWith("\n409")
+        && steps["changed-input-http"].outputs.stdout.trim().startsWith('{"error":{"code":"operation.idempotency_conflict"')
+        && steps["changed-input-mcp"].outputs.stdout.trim().startsWith('true {"status":409,"error":{"code":"operation.idempotency_conflict"')
+        && steps["changed-input-after"].outputs.stdout.trim() == steps["changed-input-before"].outputs.stdout.trim()
+      message: >-
+        Changed input under k-success: want 409 operation.idempotency_conflict over HTTP and MCP and nothing new. HTTP ${{ steps["changed-input-http"].outputs.stdout.trim() }} MCP ${{ steps["changed-input-mcp"].outputs.stdout.trim() }} before ${{ steps["changed-input-before"].outputs.stdout.trim() }} after ${{ steps["changed-input-after"].outputs.stdout.trim() }}
+      severity: high
+
+# repeat-rule: a fresh key (k-repeat, MCP) for the rule that exists is a new Operation that the executor applies with
+# zero changes; it succeeds with skipped firewall.rule_exists, keeps the same active rule row and leaves ufw unchanged.
+- name: repeat-rule
+  dependsOn:
+  - {job: fixture-up, condition: {type: succeeded}}
+  # Order only: the cases share the fixture, so each runs after the previous one whatever its verdict.
+  - {job: changed-input, condition: {type: always}}
+  steps:
+  - name: repeat-rule-first
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-repeat-rule-first-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          timeout 30 sqlite3 "$("$FX" path "$FIXTURE")/gateway.sqlite" "$SQL"
+        env:
+          <<: *fx
+          SQL: 'select id from operations where idempotency_key = ''k-success'''
+  - name: repeat-rule-rule-before
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-repeat-rule-rule-before-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          timeout 30 sqlite3 "$("$FX" path "$FIXTURE")/gateway.sqlite" "$SQL"
+        env:
+          <<: *fx
+          SQL: 'select count(*) || '':'' || max(id) || '':'' || max(status) from firewall_rules where node_id = 2 and port = ''8443'''
+  - name: repeat-rule-ufw-before
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-repeat-rule-ufw-before-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          timeout 30 "$FX" target "$FIXTURE" -- ufw status numbered
+          timeout 30 "$FX" target "$FIXTURE" -- iptables-save -t filter | grep -E '^-A ufw-user-input|^:ufw-user-input'
+        env: *fx
+  - name: repeat-rule-mcp
+    dependsOn: [{step: repeat-rule-first, condition: {type: succeeded}}, {step: repeat-rule-rule-before, condition: {type: succeeded}}, {step: repeat-rule-ufw-before, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-repeat-rule-mcp-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          R=$(timeout 30 "$FX" in "$FIXTURE" -- curl -s -H 'Content-Type: application/json' -X POST http://127.0.0.1:18431/mcp -d "$RPC")
+          printf '%s' "$R" | timeout 30 jq -j '.result | "\(.isError) \(.content[0].text)"'
+        env:
+          <<: *fx
+          RPC: '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"firewall-allow","arguments":{"node":2,"Idempotency-Key":"k-repeat","port":"8443","protocol":"tcp","source":"10.231.0.1","label":"web"}}}'
+  - name: repeat-rule-accepted
+    dependsOn: [{step: repeat-rule-mcp, condition: {type: succeeded}}, {step: repeat-rule-first, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["repeat-rule-mcp"].outputs.stdout.trim().startsWith('false {"data":{"id":')
+        && steps["repeat-rule-mcp"].outputs.stdout.trim().split('"id":')[1].split(",")[0].matches("^[0-9]+$")
+        && steps["repeat-rule-mcp"].outputs.stdout.trim().split('"id":')[1].split(",")[0] != steps["repeat-rule-first"].outputs.stdout.trim()
+        && steps["repeat-rule-mcp"].outputs.stdout.trim().split('"status":')[1].startsWith('"queued"')
+      message: >-
+        MCP k-repeat: want a new queued Operation (not ${{ steps["repeat-rule-first"].outputs.stdout.trim() }}): ${{ steps["repeat-rule-mcp"].outputs.stdout.trim() }}
+      severity: high
+  - name: repeat-rule-wait
+    dependsOn: [{step: repeat-rule-accepted, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-repeat-rule-wait-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          D=$("$FX" path "$FIXTURE")
+          timeout 60 sh -c 'until sqlite3 "$0" "select status from operations where id = $OP" | grep -qxE "succeeded|failed|cancelled|interrupted"; do sleep 0.2; done' "$D/gateway.sqlite"
+          timeout 5 sleep 0.3
+          timeout 30 "$FX" in "$FIXTURE" -- curl -s http://127.0.0.1:18431/api/v1/operations/$OP
+        env:
+          <<: *fx
+          OP: '${{ steps["repeat-rule-mcp"].outputs.stdout.trim().split(''"id":'')[1].split(",")[0] }}'
+  - name: repeat-rule-bus
+    dependsOn: [{step: repeat-rule-wait, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-repeat-rule-bus-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          timeout 30 jq -s -c '($ENV.OP + ":ensure-0") as $op | {orders: ([.[] | select(.subject == "orbit.node.2.orders" and .body.payload.operation == $op)] | length), receipts: [.[] | select(.subject == "orbit.receipts.2" and .body.line.operation == $op) | .body.line | [.status, .changes]]}' "$("$FX" path "$FIXTURE")/tap.jsonl"
+        env:
+          <<: *fx
+          OP: '${{ steps["repeat-rule-mcp"].outputs.stdout.trim().split(''"id":'')[1].split(",")[0] }}'
+  - name: repeat-rule-rule-after
+    dependsOn: [{step: repeat-rule-wait, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-repeat-rule-rule-after-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          timeout 30 sqlite3 "$("$FX" path "$FIXTURE")/gateway.sqlite" "$SQL"
+        env:
+          <<: *fx
+          SQL: 'select count(*) || '':'' || max(id) || '':'' || max(status) from firewall_rules where node_id = 2 and port = ''8443'''
+  - name: repeat-rule-ufw-after
+    dependsOn: [{step: repeat-rule-wait, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-repeat-rule-ufw-after-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          timeout 30 "$FX" target "$FIXTURE" -- ufw status numbered
+          timeout 30 "$FX" target "$FIXTURE" -- iptables-save -t filter | grep -E '^-A ufw-user-input|^:ufw-user-input'
+        env: *fx
+  # The receipt is applied with changes 0, the result skipped firewall.rule_exists, and ufw (status and the ufw-user-input
+  # chain) is the same as before.
+  - name: repeat-rule
+    dependsOn: [{step: repeat-rule-accepted, condition: {type: succeeded}}, {step: repeat-rule-wait, condition: {type: succeeded}}, {step: repeat-rule-bus, condition: {type: succeeded}}, {step: repeat-rule-rule-before, condition: {type: succeeded}}, {step: repeat-rule-rule-after, condition: {type: succeeded}}, {step: repeat-rule-ufw-before, condition: {type: succeeded}}, {step: repeat-rule-ufw-after, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["repeat-rule-wait"].outputs.stdout.trim().split('"status":')[1].startsWith('"succeeded"')
+        && steps["repeat-rule-wait"].outputs.stdout.trim().contains('"result":{"backend":"active","skipped":"firewall.rule_exists"}')
+        && steps["repeat-rule-rule-before"].outputs.stdout.trim().startsWith("1:")
+        && steps["repeat-rule-rule-before"].outputs.stdout.trim().endsWith(":active")
+        && steps["repeat-rule-rule-after"].outputs.stdout.trim() == steps["repeat-rule-rule-before"].outputs.stdout.trim()
+        && steps["repeat-rule-bus"].outputs.stdout.trim() == '{"orders":1,"receipts":[["applied",0]]}'
+        && steps["repeat-rule-ufw-after"].outputs.stdout.trim() == steps["repeat-rule-ufw-before"].outputs.stdout.trim()
+      message: >-
+        Fresh-key repeat: want succeeded with skipped firewall.rule_exists, one order and one applied receipt with 0 changes, the same active rule row and ufw unchanged. Operation ${{ steps["repeat-rule-wait"].outputs.stdout.trim() }} bus ${{ steps["repeat-rule-bus"].outputs.stdout.trim() }} rule ${{ steps["repeat-rule-rule-before"].outputs.stdout.trim() }} -> ${{ steps["repeat-rule-rule-after"].outputs.stdout.trim() }}
+      severity: high
+
+# protected-ssh: 22 over HTTP (no key, from any) and 2222/tcp over MCP (the Node's public SSH port) are already open:
+# each succeeds at admission with skipped firewall.rule_exists, with no rule, no step and no order, and releases its lock.
+# The MCP same-key call replays the 2222 Operation.
+- name: protected-ssh
+  dependsOn:
+  - {job: fixture-up, condition: {type: succeeded}}
+  # Order only: the cases share the fixture, so each runs after the previous one whatever its verdict.
+  - {job: repeat-rule, condition: {type: always}}
+  steps:
+  - name: protected-ssh-before
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-protected-ssh-before-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          timeout 30 jq -s -r "$ORDERS" "$("$FX" path "$FIXTURE")/tap.jsonl"
+        env:
+          <<: *fx
+          ORDERS: '"orders=\([.[] | select(.subject | startswith("orbit.node.") and endswith(".orders"))] | length)"'
+  - name: protected-ssh-http
+    dependsOn: [{step: protected-ssh-before, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-protected-ssh-http-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: 'timeout 30 "$FX" in "$FIXTURE" -- curl -s -H ''Content-Type: application/json'' -H ''Accept: application/json'' -w ''\n%{http_code}'' -X POST http://127.0.0.1:18431/api/v1/nodes/2/firewall-rules/allow -d "$BODY"'
+        env:
+          <<: *fx
+          BODY: '{"port":"22"}'
+  - name: protected-ssh-mcp
+    dependsOn: [{step: protected-ssh-http, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-protected-ssh-mcp-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          R=$(timeout 30 "$FX" in "$FIXTURE" -- curl -s -H 'Content-Type: application/json' -X POST http://127.0.0.1:18431/mcp -d "$RPC")
+          printf '%s' "$R" | timeout 30 jq -j '.result | "\(.isError) \(.content[0].text)"'
+        env:
+          <<: *fx
+          RPC: '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"firewall-allow","arguments":{"node":2,"Idempotency-Key":"k-ssh","port":"2222","protocol":"tcp"}}}'
+  - name: protected-ssh-replay
+    dependsOn: [{step: protected-ssh-mcp, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-protected-ssh-replay-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          R=$(timeout 30 "$FX" in "$FIXTURE" -- curl -s -H 'Content-Type: application/json' -X POST http://127.0.0.1:18431/mcp -d "$RPC")
+          printf '%s' "$R" | timeout 30 jq -j '.result | "\(.isError) \(.content[0].text)"'
+        env:
+          <<: *fx
+          RPC: '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"firewall-allow","arguments":{"node":2,"Idempotency-Key":"k-ssh","port":"2222","protocol":"tcp"}}}'
+  - name: protected-ssh-ids
+    dependsOn: [{step: protected-ssh-http, condition: {type: succeeded}}, {step: protected-ssh-mcp, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["protected-ssh-http"].outputs.stdout.trim().split('"id":')[1].split(",")[0].matches("^[0-9]+$") && steps["protected-ssh-mcp"].outputs.stdout.trim().split('"id":')[1].split(",")[0].matches("^[0-9]+$")
+      message: >-
+        No Operation id to read back: HTTP ${{ steps["protected-ssh-http"].outputs.stdout.trim() }} MCP ${{ steps["protected-ssh-mcp"].outputs.stdout.trim() }}
+      severity: high
+  - name: protected-ssh-after
+    dependsOn: [{step: protected-ssh-ids, condition: {type: succeeded}}, {step: protected-ssh-replay, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-protected-ssh-after-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          D=$("$FX" path "$FIXTURE")
+          timeout 5 sleep 1
+          timeout 30 sqlite3 "$D/gateway.sqlite" "select (select count(*) from firewall_rules where port in ('22', '2222')) || ':' || (select count(*) from operation_engine_steps where operation_id in ($P1, $P2)) || ':' || (select count(*) from operations where id in ($P1, $P2) and lock_key is null)"
+          timeout 30 jq -s -r "$ORDERS" "$D/tap.jsonl"
+        env:
+          <<: *fx
+          P1: '${{ steps["protected-ssh-http"].outputs.stdout.trim().split(''"id":'')[1].split(",")[0] }}'
+          P2: '${{ steps["protected-ssh-mcp"].outputs.stdout.trim().split(''"id":'')[1].split(",")[0] }}'
+          ORDERS: '"orders=\([.[] | select(.subject | startswith("orbit.node.") and endswith(".orders"))] | length)"'
+  - name: protected-ssh
+    dependsOn: [{step: protected-ssh-http, condition: {type: succeeded}}, {step: protected-ssh-mcp, condition: {type: succeeded}}, {step: protected-ssh-replay, condition: {type: succeeded}}, {step: protected-ssh-before, condition: {type: succeeded}}, {step: protected-ssh-after, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["protected-ssh-http"].outputs.stdout.trim().endsWith("\n202")
+        && steps["protected-ssh-http"].outputs.stdout.trim().contains('"status":"succeeded","sequence":2,')
+        && steps["protected-ssh-http"].outputs.stdout.trim().contains('"result":{"backend":"active","skipped":"firewall.rule_exists"}')
+        && steps["protected-ssh-mcp"].outputs.stdout.trim().startsWith('false {"data":{"id":')
+        && steps["protected-ssh-mcp"].outputs.stdout.trim().split('"status":')[1].startsWith('"succeeded"')
+        && steps["protected-ssh-mcp"].outputs.stdout.trim().contains('"skipped":"firewall.rule_exists"')
+        && steps["protected-ssh-replay"].outputs.stdout.trim().startsWith('false {"data":{"id":' + steps["protected-ssh-mcp"].outputs.stdout.trim().split('"id":')[1].split(",")[0] + ",")
+        && steps["protected-ssh-after"].outputs.stdout.trim() == "0:0:2\n" + steps["protected-ssh-before"].outputs.stdout.trim()
+      message: >-
+        Protected access: want 22 and 2222/tcp succeeded and skipped, the replay on the same Operation, no rule, step or order and both locks released (0:0:2). HTTP ${{ steps["protected-ssh-http"].outputs.stdout.trim() }} MCP ${{ steps["protected-ssh-mcp"].outputs.stdout.trim() }} replay ${{ steps["protected-ssh-replay"].outputs.stdout.trim() }} before ${{ steps["protected-ssh-before"].outputs.stdout.trim() }} after ${{ steps["protected-ssh-after"].outputs.stdout.trim() }}
+      severity: high
+
+# invalid-input: port 70000 and protocol any fail validation, with both fields in the details.
+- name: invalid-input
+  dependsOn:
+  - {job: fixture-up, condition: {type: succeeded}}
+  # Order only: the cases share the fixture, so each runs after the previous one whatever its verdict.
+  - {job: protected-ssh, condition: {type: always}}
+  steps:
+  - name: invalid-input-before
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-invalid-input-before-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          D=$("$FX" path "$FIXTURE")
+          timeout 30 sqlite3 "$D/gateway.sqlite" "$COUNTS"
+          timeout 30 jq -s -r "$ORDERS" "$D/tap.jsonl"
+        env:
+          <<: *fx
+          COUNTS: 'select ''ops='' || (select count(*) from operations) || '' rules='' || (select count(*) from firewall_rules) || '' steps='' || (select count(*) from operation_engine_steps)'
+          ORDERS: '"orders=\([.[] | select(.subject | startswith("orbit.node.") and endswith(".orders"))] | length)"'
+  - name: invalid-input-http
+    dependsOn: [{step: invalid-input-before, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-invalid-input-http-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: 'timeout 30 "$FX" in "$FIXTURE" -- curl -s -H ''Content-Type: application/json'' -H ''Accept: application/json'' -w ''\n%{http_code}'' -X POST http://127.0.0.1:18431/api/v1/nodes/2/firewall-rules/allow -d "$BODY"'
+        env:
+          <<: *fx
+          BODY: '{"port":"70000","protocol":"any"}'
+  - name: invalid-input-mcp
+    dependsOn: [{step: invalid-input-http, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-invalid-input-mcp-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          R=$(timeout 30 "$FX" in "$FIXTURE" -- curl -s -H 'Content-Type: application/json' -X POST http://127.0.0.1:18431/mcp -d "$RPC")
+          printf '%s' "$R" | timeout 30 jq -j '.result | "\(.isError) \(.content[0].text)"'
+        env:
+          <<: *fx
+          RPC: '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"firewall-allow","arguments":{"node":2,"port":"70000","protocol":"any"}}}'
+  - name: invalid-input-after
+    dependsOn: [{step: invalid-input-mcp, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-invalid-input-after-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          timeout 5 sleep 1
+          D=$("$FX" path "$FIXTURE")
+          timeout 30 sqlite3 "$D/gateway.sqlite" "$COUNTS"
+          timeout 30 jq -s -r "$ORDERS" "$D/tap.jsonl"
+        env:
+          <<: *fx
+          COUNTS: 'select ''ops='' || (select count(*) from operations) || '' rules='' || (select count(*) from firewall_rules) || '' steps='' || (select count(*) from operation_engine_steps)'
+          ORDERS: '"orders=\([.[] | select(.subject | startswith("orbit.node.") and endswith(".orders"))] | length)"'
+  # The HTTP refusal, the same refusal as an MCP error result, and nothing recorded or sent (Operations, rules,
+  # steps and orders to any Node, 1 s settle).
+  - name: invalid-input
+    dependsOn: [{step: invalid-input-http, condition: {type: succeeded}}, {step: invalid-input-mcp, condition: {type: succeeded}}, {step: invalid-input-before, condition: {type: succeeded}}, {step: invalid-input-after, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["invalid-input-http"].outputs.stdout.trim().endsWith("\n422")
+        && steps["invalid-input-http"].outputs.stdout.trim().startsWith('{"error":{"code":"validation.failed"')
+        && steps["invalid-input-http"].outputs.stdout.trim().contains('"details":{"protocol":["The selected protocol is invalid."],"port":["The port must be from 1 to 65535 or an ordered bounded range."]}')
+        && steps["invalid-input-mcp"].outputs.stdout.trim().startsWith('true {"status":422,"error":{"code":"validation.failed"')
+        && steps["invalid-input-mcp"].outputs.stdout.trim().contains('"details":{"protocol":["The selected protocol is invalid."],"port":["The port must be from 1 to 65535 or an ordered bounded range."]}')
+        && steps["invalid-input-after"].outputs.stdout.trim() == steps["invalid-input-before"].outputs.stdout.trim()
+      message: >-
+        invalid-input: want 422 validation.failed over HTTP and as an MCP error result, and nothing recorded or sent. HTTP ${{ steps["invalid-input-http"].outputs.stdout.trim() }} MCP ${{ steps["invalid-input-mcp"].outputs.stdout.trim() }} before ${{ steps["invalid-input-before"].outputs.stdout.trim() }} after ${{ steps["invalid-input-after"].outputs.stdout.trim() }}
+      severity: high
+
+# malformed-key: an Idempotency-Key with a space and a ! fails validation.
+- name: malformed-key
+  dependsOn:
+  - {job: fixture-up, condition: {type: succeeded}}
+  # Order only: the cases share the fixture, so each runs after the previous one whatever its verdict.
+  - {job: invalid-input, condition: {type: always}}
+  steps:
+  - name: malformed-key-before
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-malformed-key-before-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          D=$("$FX" path "$FIXTURE")
+          timeout 30 sqlite3 "$D/gateway.sqlite" "$COUNTS"
+          timeout 30 jq -s -r "$ORDERS" "$D/tap.jsonl"
+        env:
+          <<: *fx
+          COUNTS: 'select ''ops='' || (select count(*) from operations) || '' rules='' || (select count(*) from firewall_rules) || '' steps='' || (select count(*) from operation_engine_steps)'
+          ORDERS: '"orders=\([.[] | select(.subject | startswith("orbit.node.") and endswith(".orders"))] | length)"'
+  - name: malformed-key-http
+    dependsOn: [{step: malformed-key-before, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-malformed-key-http-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: 'timeout 30 "$FX" in "$FIXTURE" -- curl -s -H ''Content-Type: application/json'' -H ''Accept: application/json'' -H "Idempotency-Key: $KEY" -w ''\n%{http_code}'' -X POST http://127.0.0.1:18431/api/v1/nodes/2/firewall-rules/allow -d "$BODY"'
+        env:
+          <<: *fx
+          KEY: 'bad key!'
+          BODY: '{"port":"8443"}'
+  - name: malformed-key-mcp
+    dependsOn: [{step: malformed-key-http, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-malformed-key-mcp-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          R=$(timeout 30 "$FX" in "$FIXTURE" -- curl -s -H 'Content-Type: application/json' -X POST http://127.0.0.1:18431/mcp -d "$RPC")
+          printf '%s' "$R" | timeout 30 jq -j '.result | "\(.isError) \(.content[0].text)"'
+        env:
+          <<: *fx
+          RPC: '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"firewall-allow","arguments":{"node":2,"Idempotency-Key":"bad key!","port":"8443"}}}'
+  - name: malformed-key-after
+    dependsOn: [{step: malformed-key-mcp, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-malformed-key-after-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          timeout 5 sleep 1
+          D=$("$FX" path "$FIXTURE")
+          timeout 30 sqlite3 "$D/gateway.sqlite" "$COUNTS"
+          timeout 30 jq -s -r "$ORDERS" "$D/tap.jsonl"
+        env:
+          <<: *fx
+          COUNTS: 'select ''ops='' || (select count(*) from operations) || '' rules='' || (select count(*) from firewall_rules) || '' steps='' || (select count(*) from operation_engine_steps)'
+          ORDERS: '"orders=\([.[] | select(.subject | startswith("orbit.node.") and endswith(".orders"))] | length)"'
+  # The HTTP refusal, the same refusal as an MCP error result, and nothing recorded or sent (Operations, rules,
+  # steps and orders to any Node, 1 s settle).
+  - name: malformed-key
+    dependsOn: [{step: malformed-key-http, condition: {type: succeeded}}, {step: malformed-key-mcp, condition: {type: succeeded}}, {step: malformed-key-before, condition: {type: succeeded}}, {step: malformed-key-after, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["malformed-key-http"].outputs.stdout.trim().endsWith("\n422")
+        && steps["malformed-key-http"].outputs.stdout.trim().startsWith('{"error":{"code":"validation.failed"')
+        && steps["malformed-key-http"].outputs.stdout.trim().contains('"details":{"Idempotency-Key":[')
+        && steps["malformed-key-mcp"].outputs.stdout.trim().startsWith('true {"status":422,"error":{"code":"validation.failed"')
+        && steps["malformed-key-mcp"].outputs.stdout.trim().contains('"details":{"Idempotency-Key":[')
+        && steps["malformed-key-after"].outputs.stdout.trim() == steps["malformed-key-before"].outputs.stdout.trim()
+      message: >-
+        malformed-key: want 422 validation.failed over HTTP and as an MCP error result, and nothing recorded or sent. HTTP ${{ steps["malformed-key-http"].outputs.stdout.trim() }} MCP ${{ steps["malformed-key-mcp"].outputs.stdout.trim() }} before ${{ steps["malformed-key-before"].outputs.stdout.trim() }} after ${{ steps["malformed-key-after"].outputs.stdout.trim() }}
+      severity: high
+
+# unsupported-node: Node 3 is darwin, so it has no firewall rules.
+- name: unsupported-node
+  dependsOn:
+  - {job: fixture-up, condition: {type: succeeded}}
+  # Order only: the cases share the fixture, so each runs after the previous one whatever its verdict.
+  - {job: malformed-key, condition: {type: always}}
+  steps:
+  - name: unsupported-node-before
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-unsupported-node-before-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          D=$("$FX" path "$FIXTURE")
+          timeout 30 sqlite3 "$D/gateway.sqlite" "$COUNTS"
+          timeout 30 jq -s -r "$ORDERS" "$D/tap.jsonl"
+        env:
+          <<: *fx
+          COUNTS: 'select ''ops='' || (select count(*) from operations) || '' rules='' || (select count(*) from firewall_rules) || '' steps='' || (select count(*) from operation_engine_steps)'
+          ORDERS: '"orders=\([.[] | select(.subject | startswith("orbit.node.") and endswith(".orders"))] | length)"'
+  - name: unsupported-node-http
+    dependsOn: [{step: unsupported-node-before, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-unsupported-node-http-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: 'timeout 30 "$FX" in "$FIXTURE" -- curl -s -H ''Content-Type: application/json'' -H ''Accept: application/json'' -w ''\n%{http_code}'' -X POST http://127.0.0.1:18431/api/v1/nodes/3/firewall-rules/allow -d "$BODY"'
+        env:
+          <<: *fx
+          BODY: '{"port":"8443"}'
+  - name: unsupported-node-mcp
+    dependsOn: [{step: unsupported-node-http, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-unsupported-node-mcp-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          R=$(timeout 30 "$FX" in "$FIXTURE" -- curl -s -H 'Content-Type: application/json' -X POST http://127.0.0.1:18431/mcp -d "$RPC")
+          printf '%s' "$R" | timeout 30 jq -j '.result | "\(.isError) \(.content[0].text)"'
+        env:
+          <<: *fx
+          RPC: '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"firewall-allow","arguments":{"node":3,"port":"8443"}}}'
+  - name: unsupported-node-after
+    dependsOn: [{step: unsupported-node-mcp, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-unsupported-node-after-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          timeout 5 sleep 1
+          D=$("$FX" path "$FIXTURE")
+          timeout 30 sqlite3 "$D/gateway.sqlite" "$COUNTS"
+          timeout 30 jq -s -r "$ORDERS" "$D/tap.jsonl"
+        env:
+          <<: *fx
+          COUNTS: 'select ''ops='' || (select count(*) from operations) || '' rules='' || (select count(*) from firewall_rules) || '' steps='' || (select count(*) from operation_engine_steps)'
+          ORDERS: '"orders=\([.[] | select(.subject | startswith("orbit.node.") and endswith(".orders"))] | length)"'
+  # The HTTP refusal, the same refusal as an MCP error result, and nothing recorded or sent (Operations, rules,
+  # steps and orders to any Node, 1 s settle).
+  - name: unsupported-node
+    dependsOn: [{step: unsupported-node-http, condition: {type: succeeded}}, {step: unsupported-node-mcp, condition: {type: succeeded}}, {step: unsupported-node-before, condition: {type: succeeded}}, {step: unsupported-node-after, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["unsupported-node-http"].outputs.stdout.trim().endsWith("\n422")
+        && steps["unsupported-node-http"].outputs.stdout.trim().startsWith('{"error":{"code":"firewall.platform_unsupported"')
+        && steps["unsupported-node-mcp"].outputs.stdout.trim().startsWith('true {"status":422,"error":{"code":"firewall.platform_unsupported"')
+        && steps["unsupported-node-after"].outputs.stdout.trim() == steps["unsupported-node-before"].outputs.stdout.trim()
+      message: >-
+        unsupported-node: want 422 firewall.platform_unsupported over HTTP and as an MCP error result, and nothing recorded or sent. HTTP ${{ steps["unsupported-node-http"].outputs.stdout.trim() }} MCP ${{ steps["unsupported-node-mcp"].outputs.stdout.trim() }} before ${{ steps["unsupported-node-before"].outputs.stdout.trim() }} after ${{ steps["unsupported-node-after"].outputs.stdout.trim() }}
+      severity: high
+
+# missing-grant: the caller at 127.0.0.2 (Node 4) has no access to Node 2; over MCP too, from the same address.
+- name: missing-grant
+  dependsOn:
+  - {job: fixture-up, condition: {type: succeeded}}
+  # Order only: the cases share the fixture, so each runs after the previous one whatever its verdict.
+  - {job: unsupported-node, condition: {type: always}}
+  steps:
+  - name: missing-grant-before
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-missing-grant-before-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          D=$("$FX" path "$FIXTURE")
+          timeout 30 sqlite3 "$D/gateway.sqlite" "$COUNTS"
+          timeout 30 jq -s -r "$ORDERS" "$D/tap.jsonl"
+        env:
+          <<: *fx
+          COUNTS: 'select ''ops='' || (select count(*) from operations) || '' rules='' || (select count(*) from firewall_rules) || '' steps='' || (select count(*) from operation_engine_steps)'
+          ORDERS: '"orders=\([.[] | select(.subject | startswith("orbit.node.") and endswith(".orders"))] | length)"'
+  - name: missing-grant-http
+    dependsOn: [{step: missing-grant-before, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-missing-grant-http-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: 'timeout 30 "$FX" in "$FIXTURE" -- curl -s --interface 127.0.0.2 -H ''Content-Type: application/json'' -H ''Accept: application/json'' -w ''\n%{http_code}'' -X POST http://127.0.0.1:18431/api/v1/nodes/2/firewall-rules/allow -d "$BODY"'
+        env:
+          <<: *fx
+          BODY: '{"port":"8443"}'
+  - name: missing-grant-mcp
+    dependsOn: [{step: missing-grant-http, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-missing-grant-mcp-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          R=$(timeout 30 "$FX" in "$FIXTURE" -- curl -s --interface 127.0.0.2 -H 'Content-Type: application/json' -X POST http://127.0.0.1:18431/mcp -d "$RPC")
+          printf '%s' "$R" | timeout 30 jq -j '.result | "\(.isError) \(.content[0].text)"'
+        env:
+          <<: *fx
+          RPC: '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"firewall-allow","arguments":{"node":2,"port":"8443"}}}'
+  - name: missing-grant-after
+    dependsOn: [{step: missing-grant-mcp, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-missing-grant-after-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          timeout 5 sleep 1
+          D=$("$FX" path "$FIXTURE")
+          timeout 30 sqlite3 "$D/gateway.sqlite" "$COUNTS"
+          timeout 30 jq -s -r "$ORDERS" "$D/tap.jsonl"
+        env:
+          <<: *fx
+          COUNTS: 'select ''ops='' || (select count(*) from operations) || '' rules='' || (select count(*) from firewall_rules) || '' steps='' || (select count(*) from operation_engine_steps)'
+          ORDERS: '"orders=\([.[] | select(.subject | startswith("orbit.node.") and endswith(".orders"))] | length)"'
+  # The HTTP refusal, the same refusal as an MCP error result, and nothing recorded or sent (Operations, rules,
+  # steps and orders to any Node, 1 s settle).
+  - name: missing-grant
+    dependsOn: [{step: missing-grant-http, condition: {type: succeeded}}, {step: missing-grant-mcp, condition: {type: succeeded}}, {step: missing-grant-before, condition: {type: succeeded}}, {step: missing-grant-after, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["missing-grant-http"].outputs.stdout.trim().endsWith("\n403")
+        && steps["missing-grant-http"].outputs.stdout.trim().startsWith('{"error":{"code":"node_access.required"')
+        && steps["missing-grant-mcp"].outputs.stdout.trim().startsWith('true {"status":403,"error":{"code":"node_access.required"')
+        && steps["missing-grant-after"].outputs.stdout.trim() == steps["missing-grant-before"].outputs.stdout.trim()
+      message: >-
+        missing-grant: want 403 node_access.required over HTTP and as an MCP error result, and nothing recorded or sent. HTTP ${{ steps["missing-grant-http"].outputs.stdout.trim() }} MCP ${{ steps["missing-grant-mcp"].outputs.stdout.trim() }} before ${{ steps["missing-grant-before"].outputs.stdout.trim() }} after ${{ steps["missing-grant-after"].outputs.stdout.trim() }}
+      severity: high
+
+# conflicting-rule: an allow of 9000/tcp from any conflicts with the fixture's deny on 9000/tcp.
+- name: conflicting-rule
+  dependsOn:
+  - {job: fixture-up, condition: {type: succeeded}}
+  # Order only: the cases share the fixture, so each runs after the previous one whatever its verdict.
+  - {job: missing-grant, condition: {type: always}}
+  steps:
+  - name: conflicting-rule-before
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-conflicting-rule-before-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          D=$("$FX" path "$FIXTURE")
+          timeout 30 sqlite3 "$D/gateway.sqlite" "$COUNTS"
+          timeout 30 jq -s -r "$ORDERS" "$D/tap.jsonl"
+        env:
+          <<: *fx
+          COUNTS: 'select ''ops='' || (select count(*) from operations) || '' rules='' || (select count(*) from firewall_rules) || '' steps='' || (select count(*) from operation_engine_steps)'
+          ORDERS: '"orders=\([.[] | select(.subject | startswith("orbit.node.") and endswith(".orders"))] | length)"'
+  - name: conflicting-rule-http
+    dependsOn: [{step: conflicting-rule-before, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-conflicting-rule-http-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: 'timeout 30 "$FX" in "$FIXTURE" -- curl -s -H ''Content-Type: application/json'' -H ''Accept: application/json'' -w ''\n%{http_code}'' -X POST http://127.0.0.1:18431/api/v1/nodes/2/firewall-rules/allow -d "$BODY"'
+        env:
+          <<: *fx
+          BODY: '{"port":"9000","protocol":"tcp"}'
+  - name: conflicting-rule-mcp
+    dependsOn: [{step: conflicting-rule-http, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-conflicting-rule-mcp-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          R=$(timeout 30 "$FX" in "$FIXTURE" -- curl -s -H 'Content-Type: application/json' -X POST http://127.0.0.1:18431/mcp -d "$RPC")
+          printf '%s' "$R" | timeout 30 jq -j '.result | "\(.isError) \(.content[0].text)"'
+        env:
+          <<: *fx
+          RPC: '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"firewall-allow","arguments":{"node":2,"port":"9000","protocol":"tcp"}}}'
+  - name: conflicting-rule-after
+    dependsOn: [{step: conflicting-rule-mcp, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-conflicting-rule-after-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          timeout 5 sleep 1
+          D=$("$FX" path "$FIXTURE")
+          timeout 30 sqlite3 "$D/gateway.sqlite" "$COUNTS"
+          timeout 30 jq -s -r "$ORDERS" "$D/tap.jsonl"
+        env:
+          <<: *fx
+          COUNTS: 'select ''ops='' || (select count(*) from operations) || '' rules='' || (select count(*) from firewall_rules) || '' steps='' || (select count(*) from operation_engine_steps)'
+          ORDERS: '"orders=\([.[] | select(.subject | startswith("orbit.node.") and endswith(".orders"))] | length)"'
+  # The HTTP refusal, the same refusal as an MCP error result, and nothing recorded or sent (Operations, rules,
+  # steps and orders to any Node, 1 s settle).
+  - name: conflicting-rule
+    dependsOn: [{step: conflicting-rule-http, condition: {type: succeeded}}, {step: conflicting-rule-mcp, condition: {type: succeeded}}, {step: conflicting-rule-before, condition: {type: succeeded}}, {step: conflicting-rule-after, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["conflicting-rule-http"].outputs.stdout.trim().endsWith("\n409")
+        && steps["conflicting-rule-http"].outputs.stdout.trim().startsWith('{"error":{"code":"firewall.rule_conflict"')
+        && steps["conflicting-rule-mcp"].outputs.stdout.trim().startsWith('true {"status":409,"error":{"code":"firewall.rule_conflict"')
+        && steps["conflicting-rule-after"].outputs.stdout.trim() == steps["conflicting-rule-before"].outputs.stdout.trim()
+      message: >-
+        conflicting-rule: want 409 firewall.rule_conflict over HTTP and as an MCP error result, and nothing recorded or sent. HTTP ${{ steps["conflicting-rule-http"].outputs.stdout.trim() }} MCP ${{ steps["conflicting-rule-mcp"].outputs.stdout.trim() }} before ${{ steps["conflicting-rule-before"].outputs.stdout.trim() }} after ${{ steps["conflicting-rule-after"].outputs.stdout.trim() }}
+      severity: high
+
+# overlapping-rule: 8443 (any protocol) from 10.231.0.1 overlaps the active 8443/tcp rule from 10.231.0.1.
+- name: overlapping-rule
+  dependsOn:
+  - {job: fixture-up, condition: {type: succeeded}}
+  # Order only: the cases share the fixture, so each runs after the previous one whatever its verdict.
+  - {job: conflicting-rule, condition: {type: always}}
+  steps:
+  - name: overlapping-rule-before
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-overlapping-rule-before-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          D=$("$FX" path "$FIXTURE")
+          timeout 30 sqlite3 "$D/gateway.sqlite" "$COUNTS"
+          timeout 30 jq -s -r "$ORDERS" "$D/tap.jsonl"
+        env:
+          <<: *fx
+          COUNTS: 'select ''ops='' || (select count(*) from operations) || '' rules='' || (select count(*) from firewall_rules) || '' steps='' || (select count(*) from operation_engine_steps)'
+          ORDERS: '"orders=\([.[] | select(.subject | startswith("orbit.node.") and endswith(".orders"))] | length)"'
+  - name: overlapping-rule-http
+    dependsOn: [{step: overlapping-rule-before, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-overlapping-rule-http-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: 'timeout 30 "$FX" in "$FIXTURE" -- curl -s -H ''Content-Type: application/json'' -H ''Accept: application/json'' -w ''\n%{http_code}'' -X POST http://127.0.0.1:18431/api/v1/nodes/2/firewall-rules/allow -d "$BODY"'
+        env:
+          <<: *fx
+          BODY: '{"port":"8443","source":"10.231.0.1"}'
+  - name: overlapping-rule-mcp
+    dependsOn: [{step: overlapping-rule-http, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-overlapping-rule-mcp-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          R=$(timeout 30 "$FX" in "$FIXTURE" -- curl -s -H 'Content-Type: application/json' -X POST http://127.0.0.1:18431/mcp -d "$RPC")
+          printf '%s' "$R" | timeout 30 jq -j '.result | "\(.isError) \(.content[0].text)"'
+        env:
+          <<: *fx
+          RPC: '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"firewall-allow","arguments":{"node":2,"port":"8443","source":"10.231.0.1"}}}'
+  - name: overlapping-rule-after
+    dependsOn: [{step: overlapping-rule-mcp, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-overlapping-rule-after-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          timeout 5 sleep 1
+          D=$("$FX" path "$FIXTURE")
+          timeout 30 sqlite3 "$D/gateway.sqlite" "$COUNTS"
+          timeout 30 jq -s -r "$ORDERS" "$D/tap.jsonl"
+        env:
+          <<: *fx
+          COUNTS: 'select ''ops='' || (select count(*) from operations) || '' rules='' || (select count(*) from firewall_rules) || '' steps='' || (select count(*) from operation_engine_steps)'
+          ORDERS: '"orders=\([.[] | select(.subject | startswith("orbit.node.") and endswith(".orders"))] | length)"'
+  # The HTTP refusal, the same refusal as an MCP error result, and nothing recorded or sent (Operations, rules,
+  # steps and orders to any Node, 1 s settle).
+  - name: overlapping-rule
+    dependsOn: [{step: overlapping-rule-http, condition: {type: succeeded}}, {step: overlapping-rule-mcp, condition: {type: succeeded}}, {step: overlapping-rule-before, condition: {type: succeeded}}, {step: overlapping-rule-after, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["overlapping-rule-http"].outputs.stdout.trim().endsWith("\n409")
+        && steps["overlapping-rule-http"].outputs.stdout.trim().startsWith('{"error":{"code":"firewall.rule_overlap"')
+        && steps["overlapping-rule-mcp"].outputs.stdout.trim().startsWith('true {"status":409,"error":{"code":"firewall.rule_overlap"')
+        && steps["overlapping-rule-after"].outputs.stdout.trim() == steps["overlapping-rule-before"].outputs.stdout.trim()
+      message: >-
+        overlapping-rule: want 409 firewall.rule_overlap over HTTP and as an MCP error result, and nothing recorded or sent. HTTP ${{ steps["overlapping-rule-http"].outputs.stdout.trim() }} MCP ${{ steps["overlapping-rule-mcp"].outputs.stdout.trim() }} before ${{ steps["overlapping-rule-before"].outputs.stdout.trim() }} after ${{ steps["overlapping-rule-after"].outputs.stdout.trim() }}
+      severity: high
+
+# busy-node: the fixture's open Operation holds Node 5's firewall lock.
+- name: busy-node
+  dependsOn:
+  - {job: fixture-up, condition: {type: succeeded}}
+  # Order only: the cases share the fixture, so each runs after the previous one whatever its verdict.
+  - {job: overlapping-rule, condition: {type: always}}
+  steps:
+  - name: busy-node-before
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-busy-node-before-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          D=$("$FX" path "$FIXTURE")
+          timeout 30 sqlite3 "$D/gateway.sqlite" "$COUNTS"
+          timeout 30 jq -s -r "$ORDERS" "$D/tap.jsonl"
+        env:
+          <<: *fx
+          COUNTS: 'select ''ops='' || (select count(*) from operations) || '' rules='' || (select count(*) from firewall_rules) || '' steps='' || (select count(*) from operation_engine_steps)'
+          ORDERS: '"orders=\([.[] | select(.subject | startswith("orbit.node.") and endswith(".orders"))] | length)"'
+  - name: busy-node-http
+    dependsOn: [{step: busy-node-before, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-busy-node-http-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: 'timeout 30 "$FX" in "$FIXTURE" -- curl -s -H ''Content-Type: application/json'' -H ''Accept: application/json'' -w ''\n%{http_code}'' -X POST http://127.0.0.1:18431/api/v1/nodes/5/firewall-rules/allow -d "$BODY"'
+        env:
+          <<: *fx
+          BODY: '{"port":"8443"}'
+  - name: busy-node-mcp
+    dependsOn: [{step: busy-node-http, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-busy-node-mcp-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          R=$(timeout 30 "$FX" in "$FIXTURE" -- curl -s -H 'Content-Type: application/json' -X POST http://127.0.0.1:18431/mcp -d "$RPC")
+          printf '%s' "$R" | timeout 30 jq -j '.result | "\(.isError) \(.content[0].text)"'
+        env:
+          <<: *fx
+          RPC: '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"firewall-allow","arguments":{"node":5,"port":"8443"}}}'
+  - name: busy-node-after
+    dependsOn: [{step: busy-node-mcp, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-busy-node-after-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          timeout 5 sleep 1
+          D=$("$FX" path "$FIXTURE")
+          timeout 30 sqlite3 "$D/gateway.sqlite" "$COUNTS"
+          timeout 30 jq -s -r "$ORDERS" "$D/tap.jsonl"
+        env:
+          <<: *fx
+          COUNTS: 'select ''ops='' || (select count(*) from operations) || '' rules='' || (select count(*) from firewall_rules) || '' steps='' || (select count(*) from operation_engine_steps)'
+          ORDERS: '"orders=\([.[] | select(.subject | startswith("orbit.node.") and endswith(".orders"))] | length)"'
+  # The HTTP refusal, the same refusal as an MCP error result, and nothing recorded or sent (Operations, rules,
+  # steps and orders to any Node, 1 s settle).
+  - name: busy-node
+    dependsOn: [{step: busy-node-http, condition: {type: succeeded}}, {step: busy-node-mcp, condition: {type: succeeded}}, {step: busy-node-before, condition: {type: succeeded}}, {step: busy-node-after, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["busy-node-http"].outputs.stdout.trim().endsWith("\n409")
+        && steps["busy-node-http"].outputs.stdout.trim().startsWith('{"error":{"code":"operation.target_busy"')
+        && steps["busy-node-mcp"].outputs.stdout.trim().startsWith('true {"status":409,"error":{"code":"operation.target_busy"')
+        && steps["busy-node-after"].outputs.stdout.trim() == steps["busy-node-before"].outputs.stdout.trim()
+      message: >-
+        busy-node: want 409 operation.target_busy over HTTP and as an MCP error result, and nothing recorded or sent. HTTP ${{ steps["busy-node-http"].outputs.stdout.trim() }} MCP ${{ steps["busy-node-mcp"].outputs.stdout.trim() }} before ${{ steps["busy-node-before"].outputs.stdout.trim() }} after ${{ steps["busy-node-after"].outputs.stdout.trim() }}
+      severity: high
+
+# Always: after every case, whatever its outcome, and also when fixture-up failed. A bare `completed` excludes skipped
+# jobs on the pinned runtime, so the condition names all three (swamp/docs/swamp-shape.md).
+- name: fixture-down
+  dependsOn:
+  - {job: fixture-up, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: retry-key, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: changed-input, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: repeat-rule, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: protected-ssh, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: invalid-input, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: malformed-key, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: unsupported-node, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: missing-grant, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: conflicting-rule, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: overlapping-rule, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: busy-node, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  steps:
+  - name: down
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-adm-down-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: 'timeout 60 "$FX" down "$FIXTURE"'
+        env: *fx
+  - name: nothing-left
+    dependsOn: [{step: down, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["down"].outputs.stdout.trim() == "down " + inputs.fixture + " left=0"
+      message: >-
+        fx down left processes of the fixture: ${{ steps["down"].outputs.stdout.trim() }}
+      severity: high

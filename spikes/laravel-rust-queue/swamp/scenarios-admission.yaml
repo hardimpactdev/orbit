@@ -1,0 +1,131 @@
+# The admission group's part of the scenario map (see README.md, "Workflows"). One entry per case. `baseline` lists the
+# original `check "..."` lines of bin/firewall-netns.sh that the case ports, with their section; `native` names the job
+# and the assert step that proves the case. Every status stays pending until a real native run proves it.
+workflow: fw-proof-admission
+cases:
+- id: retry-key
+  baseline:
+  - {section: "== same-key retry (HTTP, then MCP, key k-success)", check: "HTTP retry: 202 with the same Operation, now succeeded"}
+  - {section: "== same-key retry (HTTP, then MCP, key k-success)", check: "MCP retry: the same Operation"}
+  - {section: "== same-key retry (HTTP, then MCP, key k-success)", check: "no new Operation, rule, step or order"}
+  - {section: "== same-key retry (HTTP, then MCP, key k-success)", check: "still one order for $OP"}
+  expectation: >-
+    After the job's own k-success allow (8443/tcp from 10.231.0.1, label web) has succeeded: the HTTP retry answers 202
+    with the first Operation's id, status succeeded; the MCP retry is not an error and has the same id; ops, rules, steps
+    and orders are unchanged after a 1 s settle; the first Operation still has exactly one order.
+  native: {workflow: fw-proof-admission, job: retry-key, step: retry-key}
+  preconditions: [retry-key-success-accepted, retry-key-success-done]
+  status: pending
+- id: changed-input
+  baseline:
+  - {section: "== same-key retry (HTTP, then MCP, key k-success)", check: "the same key with another input: 409 operation.idempotency_conflict"}
+  - {section: "== same-key retry (HTTP, then MCP, key k-success)", check: "still nothing new"}
+  expectation: >-
+    k-success with source 10.231.0.2: HTTP 409 with error.code operation.idempotency_conflict; nothing new. The native case
+    also sends the same call over MCP and expects the error result {"status":409,"error":{"code":"operation.idempotency_conflict"}}
+    (not in the baseline).
+  native: {workflow: fw-proof-admission, job: changed-input, step: changed-input}
+  status: pending
+- id: repeat-rule
+  baseline:
+  - {section: "== repeat with a fresh key (MCP, key k-repeat)", check: "MCP: a new queued Operation"}
+  - {section: "== repeat with a fresh key (MCP, key k-repeat)", check: "succeeded with skipped firewall.rule_exists"}
+  - {section: "== repeat with a fresh key (MCP, key k-repeat)", check: "the same rule row, active"}
+  - {section: "== repeat with a fresh key (MCP, key k-repeat)", check: "one order, one receipt: applied with zero changes"}
+  - {section: "== repeat with a fresh key (MCP, key k-repeat)", check: "ufw unchanged by the repeat"}
+  expectation: >-
+    MCP k-repeat is not an error and returns a new queued Operation (id other than k-success's); it ends succeeded with
+    result {"backend":"active","skipped":"firewall.rule_exists"}; the 8443 rule row is the same single active row before
+    and after; the tap holds one order and one receipt for it, {"orders":1,"receipts":[["applied",0]]}; `ufw status
+    numbered` and the ufw-user-input iptables chain are the same as before.
+  native: {workflow: fw-proof-admission, job: repeat-rule, step: repeat-rule}
+  preconditions: [repeat-rule-accepted]
+  status: pending
+- id: protected-ssh
+  baseline:
+  - {section: "== protected access", check: "HTTP 22 from any: 202, succeeded, skipped"}
+  - {section: "== protected access", check: "MCP 2222/tcp (the Node's public SSH port): succeeded, skipped"}
+  - {section: "== protected access", check: "its same-key retry replays it"}
+  - {section: "== protected access", check: "no rule, no step, no order for either"}
+  - {section: "== protected access", check: "their lock was released"}
+  expectation: >-
+    HTTP port 22 without a key: 202, status succeeded, sequence 2, result {"backend":"active","skipped":"firewall.rule_exists"}.
+    MCP k-ssh 2222/tcp: not an error, succeeded, skipped firewall.rule_exists; its same-key call returns the same id.
+    After a 1 s settle: no rule for 22 or 2222, no engine step for either Operation, both with lock_key null (0:0:2), and
+    no new order.
+  native: {workflow: fw-proof-admission, job: protected-ssh, step: protected-ssh}
+  preconditions: [protected-ssh-ids]
+  status: pending
+- id: invalid-input
+  baseline:
+  - {section: "== rejected admission", check: "validation (port 70000, protocol any)"}
+  - {section: "== rejected admission", check: "validation details"}
+  - {section: "== rejected admission", check: "nothing recorded or sent"}
+  expectation: >-
+    422 validation.failed with details {"protocol":["The selected protocol is invalid."],"port":["The port must be from 1
+    to 65535 or an ordered bounded range."]}, over HTTP and as an MCP error result; nothing recorded or sent.
+  native: {workflow: fw-proof-admission, job: invalid-input, step: invalid-input}
+  status: pending
+- id: malformed-key
+  baseline:
+  - {section: "== rejected admission", check: "a malformed Idempotency-Key"}
+  - {section: "== rejected admission", check: "nothing recorded or sent"}
+  expectation: >-
+    Idempotency-Key "bad key!": 422 validation.failed with details on Idempotency-Key, over HTTP and as an MCP error result;
+    nothing recorded or sent.
+  native: {workflow: fw-proof-admission, job: malformed-key, step: malformed-key}
+  status: pending
+- id: unsupported-node
+  baseline:
+  - {section: "== rejected admission", check: "not a Linux Node"}
+  - {section: "== rejected admission", check: "nothing recorded or sent"}
+  expectation: Node 3 (darwin), 422 firewall.platform_unsupported over HTTP and MCP; nothing recorded or sent.
+  native: {workflow: fw-proof-admission, job: unsupported-node, step: unsupported-node}
+  status: pending
+- id: missing-grant
+  baseline:
+  - {section: "== rejected admission", check: "no access to Node 2"}
+  - {section: "== rejected admission", check: "nothing recorded or sent"}
+  expectation: >-
+    From 127.0.0.2 (Node 4, no access edge): 403 node_access.required over HTTP and over MCP from the same address;
+    nothing recorded or sent.
+  native: {workflow: fw-proof-admission, job: missing-grant, step: missing-grant}
+  status: pending
+- id: conflicting-rule
+  baseline:
+  - {section: "== rejected admission", check: "conflicts with the deny on 9000/tcp"}
+  - {section: "== rejected admission", check: "MCP: the same refusal as an error result"}
+  - {section: "== rejected admission", check: "nothing recorded or sent"}
+  expectation: 9000/tcp from any, 409 firewall.rule_conflict over HTTP and as the MCP error result `true {"status":409,...}`; nothing recorded or sent.
+  native: {workflow: fw-proof-admission, job: conflicting-rule, step: conflicting-rule}
+  status: pending
+- id: overlapping-rule
+  baseline:
+  - {section: "== rejected admission", check: "overlaps 8443/tcp from 10.231.0.1"}
+  - {section: "== rejected admission", check: "nothing recorded or sent"}
+  expectation: 8443 from 10.231.0.1 (no protocol), 409 firewall.rule_overlap over HTTP and MCP; nothing recorded or sent.
+  native: {workflow: fw-proof-admission, job: overlapping-rule, step: overlapping-rule}
+  status: pending
+- id: busy-node
+  baseline:
+  - {section: "== rejected admission", check: "Node 5's firewall is busy"}
+  - {section: "== rejected admission", check: "nothing recorded or sent"}
+  expectation: Node 5, whose lock the fixture's open Operation holds, 409 operation.target_busy over HTTP and MCP; nothing recorded or sent.
+  native: {workflow: fw-proof-admission, job: busy-node, step: busy-node}
+  status: pending
+
+# Differences from the baseline, kept visible.
+deviations:
+- check: "no new Operation, rule, step or order / still nothing new / nothing recorded or sent"
+  note: >-
+    The baseline counts orders to Node 2 only and takes one snapshot for all seven refusals. Here each case takes its own
+    before and after snapshot and counts orders to any Node (`orbit.node.*.orders`), so busy-node also proves nothing went to Node 5.
+- check: "ufw unchanged by the repeat"
+  note: >-
+    The baseline compares snapshots taken after S03 and after the repeat. Here both snapshots are inside repeat-rule,
+    just before and after the repeat; the ufw-user-input chain lines are compared as the baseline's rules_dump does.
+- check: "the same rule row, active"
+  note: The baseline names S03's rule id; here the row read just before the repeat (1:<id>:active) must equal the row after.
+
+# Baseline assertions of these sections that are not ported.
+not_ported: []
