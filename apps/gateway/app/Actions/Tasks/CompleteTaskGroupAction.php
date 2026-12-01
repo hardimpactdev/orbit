@@ -5,8 +5,13 @@ declare(strict_types=1);
 namespace App\Actions\Tasks;
 
 use App\Domain\GitHub\GitHubApi;
+use App\Domain\GitHub\GitHubPullRequest;
+use App\Domain\GitHub\GitHubPullRequestState;
 use App\Domain\GitHub\GitHubRepository;
 use App\Domain\GitHub\RepositoryPullRequestAccess;
+use App\Domain\Operations\OperationKinds;
+use App\Domain\Operations\OperationStatus;
+use App\Domain\Operations\OperationStore;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskCheckStatus;
 use App\Domain\Tasks\TaskEnd;
@@ -18,6 +23,7 @@ use App\Domain\Tasks\TaskOperations;
 use App\Domain\Tasks\TaskStatus;
 use App\Domain\Tasks\TaskWork;
 use App\Models\Instance;
+use App\Models\Operation;
 use App\Models\Task;
 use Illuminate\Support\Facades\DB;
 use Throwable;
@@ -38,7 +44,8 @@ final readonly class CompleteTaskGroupAction
 
     /**
      * Completes a settling group, or a running/reviewing group whose watched PR ended or whose task copy's work is already on the
-     * default branch (a hand-carry), and removes its workspace. A task copy that holds work that is not published refuses it.
+     * default branch (a hand-carry). A parked copy group whose children ended can complete on a verified merge of its publication.
+     * Each goes through normal workspace removal.
      *
      * A manual complete still ends the group when removal fails, keeps the Instance, and reports the failure
      * on the completed group. Merge cleanup passes `$finishWhenRemovalFails` false so a failed removal leaves
@@ -58,38 +65,38 @@ final readonly class CompleteTaskGroupAction
 
         // Approved work that origin does not have refuses the completion before it changes anything: task:publish comes first.
         $carried = false;
-        if (in_array($group->status, [TaskGroupStatus::Running, TaskGroupStatus::Reviewing], true)) {
+        $ended = null;
+        $publishedCommit = null;
+        $active = in_array($group->status, [TaskGroupStatus::Running, TaskGroupStatus::Reviewing], true);
+        if ($group->status === TaskGroupStatus::Backlog) {
+            $publishedCommit = $this->parkedPublication($group);
+            $ended = $this->endedPullRequest($group, $publishedCommit);
+        } elseif ($active) {
             try {
                 $ended = $this->endedPullRequest($group);
             } catch (ResourceOperationException $notEnded) {
                 // No ended watched pull request: a copy group's work may have reached the default branch another way.
                 $this->assertCarried($group, $notEnded);
-                [$ended, $carried] = [null, true];
-            }
-            $this->review->assertOnOrigin($group);
-            $this->assertCopyDiscardable($group);
-            if ($ended !== null) {
-                $this->authorizeEndedPullRequest($group, ...$ended);
+                $carried = true;
             }
         } elseif ($group->status !== TaskGroupStatus::Completed && ! in_array($group->status, TaskGroupStatus::awaitingCompletion(), true)) {
             throw $this->notReady('status');
-        } else {
-            $this->review->assertOnOrigin($group);
-            if ($group->status !== TaskGroupStatus::Completed) {
-                $this->assertCopyDiscardable($group);
-            }
-        }
-        app(TaskOperations::class)->cancelOpen($group);
-
-        if ($group->status === TaskGroupStatus::Completed) {
-            $this->removeOrFinish($group, $finishWhenRemovalFails);
-
-            return $group->fresh(['project', 'tasks', 'taskable']) ?? $group;
         }
 
-        if (in_array($group->status, [TaskGroupStatus::Running, TaskGroupStatus::Reviewing], true)) {
+        $this->review->assertOnOrigin($group);
+        if ($group->status !== TaskGroupStatus::Completed) {
+            $this->assertCopyDiscardable($group);
+        }
+        if ($ended !== null) {
+            $this->recordEndedPullRequest($group, $ended, parkedCommit: $publishedCommit);
+        }
+        if ($publishedCommit === null) {
+            app(TaskOperations::class)->cancelOpen($group);
+        }
+        if ($active) {
             $this->completeOpenSubtasks($group, $carried);
-
+        }
+        if ($group->status === TaskGroupStatus::Completed) {
             $this->removeOrFinish($group, $finishWhenRemovalFails);
 
             return $group->fresh(['project', 'tasks', 'taskable']) ?? $group;
@@ -116,50 +123,95 @@ final readonly class CompleteTaskGroupAction
         return $group->fresh(['project', 'tasks', 'taskable']) ?? $group;
     }
 
-    /**
-     * Reads how the watched pull request ended. Null when an earlier completion stored it already.
-     *
-     * @return array{url:string,state:string,mergedAt:?string,openedAt:?string}|null
-     */
-    private function endedPullRequest(Task $group): ?array
+    /** A parked group completes only with its own idle copy, ended children and a receipt for its watched PR. */
+    private function parkedPublication(Task $group): string
     {
-        if (in_array($group->watched_pr_completion, ['merged', 'closed'], true)) {
+        $copy = TaskInstanceWorkspace::forGroup($group);
+        if ($group->status !== TaskGroupStatus::Backlog || $copy === null || $group->tasks->isEmpty()
+            || ! $group->tasks->every(static fn (Task $task): bool => in_array($task->status, [TaskStatus::Completed, TaskStatus::Failed, TaskStatus::Cancelled], true))) {
+            throw $this->notReady('status');
+        }
+        $this->assertParkedTargetFree(OperationKinds::TaskGroupTarget, $group->id);
+        $this->assertParkedTargetFree(OperationKinds::InstanceTarget, $copy->instance->id);
+
+        return TaskEnd::watchedPublicationCommit($group) ?? throw $this->notReady('publication');
+    }
+
+    /** A run can still own the target lock after its Operation times out. Open Operations can also run without a lock. */
+    private function assertParkedTargetFree(string $type, int $id): void
+    {
+        $holder = Operation::query()->where('lock_key', OperationStore::lockKey($type, $id))
+            ->orWhere(fn ($open) => $open->where('target_type', $type)->where('target_id', $id)->whereIn('status', OperationStatus::openValues()))
+            ->value('id');
+        if ($holder !== null) {
+            throw new ResourceOperationException('operation.target_busy', 'An Operation still holds the task group or its copy. Retry when it releases the target.', 409,
+                details: ['operation_id' => $holder]);
+        }
+    }
+
+    /** A parked group needs its current published commit in a PR merged into the default branch, even with a stored receipt. */
+    private function endedPullRequest(Task $group, ?string $publishedCommit = null): ?GitHubPullRequest
+    {
+        if ($publishedCommit === null && in_array($group->watched_pr_completion, ['merged', 'closed'], true)) {
             return null;
         }
         $url = $group->watched_pr_url;
         $repository = GitHubRepository::fromOrigin($group->project->repository_url ?? '');
         $number = $repository !== null && is_string($url) ? $repository->pullRequestNumber($url) : null;
+        $reason = $publishedCommit === null ? 'pull_request_not_ended' : 'publication_not_merged';
         if ($repository === null || $number === null) {
-            throw $this->notReady();
+            throw $this->notReady($reason);
         }
         try {
-            $pullRequest = $this->github->pullRequest($this->access->cachedReadToken($repository), $repository, $number);
-            $state = $pullRequest->state->value;
+            $pull = $this->github->pullRequest($this->access->cachedReadToken($repository), $repository, $number);
+            $ready = $publishedCommit === null
+                ? in_array($pull->state, [GitHubPullRequestState::Merged, GitHubPullRequestState::Closed], true)
+                : $this->mergedPublication($repository, $pull, $group->project->default_branch, $publishedCommit);
         } catch (Throwable) {
-            throw $this->notReady();
+            throw $this->notReady($reason);
         }
-        if (! in_array($state, ['merged', 'closed'], true)) {
-            throw $this->notReady();
+        if (! $ready) {
+            throw $this->notReady($reason);
         }
 
-        return ['url' => $url, 'state' => $state, 'mergedAt' => $state === 'merged' ? $pullRequest->mergedAt : null, 'openedAt' => $pullRequest->createdAt];
+        return $pull;
     }
 
-    /** Stores authorization separately, so a crash or rollback resumes without another GitHub read. */
-    private function authorizeEndedPullRequest(Task $group, string $url, string $state, ?string $mergedAt, ?string $openedAt): void
+    /** Publishing may merge main into the checked commit, so the PR head can descend from that commit. */
+    private function mergedPublication(GitHubRepository $repository, GitHubPullRequest $pull, ?string $defaultBranch, string $commit): bool
     {
-        $this->execution->synchronized($group->id, function () use ($group, $url, $state, $mergedAt, $openedAt): void {
-            DB::transaction(function () use ($group, $url, $state, $mergedAt, $openedAt): void {
-                $locked = Task::topLevel()->lockForUpdate()->findOrFail($group->id);
-                if (! in_array($locked->status, [TaskGroupStatus::Running, TaskGroupStatus::Reviewing], true)
-                    || $locked->watched_pr_url !== $url) {
-                    throw $this->notReady('status');
+        if ($pull->state !== GitHubPullRequestState::Merged || $defaultBranch === null || $pull->baseRef !== $defaultBranch || $pull->headSha === null) {
+            return false;
+        }
+
+        return $pull->headSha === $commit || $this->github->compareCommits(
+            $this->access->contentsReadToken($repository), $repository, $commit, $pull->headSha,
+        )->headDescendsFromBase();
+    }
+
+    /** A running group's receipt precedes subtask stops. A parked group's children have ended, so the receipt completes it atomically. */
+    private function recordEndedPullRequest(Task $group, GitHubPullRequest $pull, ?string $parkedCommit = null): void
+    {
+        DB::transaction(function () use ($group, $pull, $parkedCommit): void {
+            $locked = Task::topLevel()->lockForUpdate()->findOrFail($group->id);
+            if ($locked->watched_pr_url !== $group->watched_pr_url) {
+                throw $this->notReady('status');
+            }
+            if ($parkedCommit !== null) {
+                if ($locked->taskable_id !== $group->taskable_id || $this->parkedPublication($locked) !== $parkedCommit) {
+                    throw $this->notReady('publication');
                 }
-                if ($locked->watched_pr_completion === null) {
-                    $locked->update(['watched_pr_state' => $state, 'watched_pr_completion' => $state, 'merged_at' => $locked->merged_at ?? $mergedAt, 'pr_opened_at' => $locked->pr_opened_at ?? $openedAt]);
-                }
-            });
-        }, wait: false);
+                $locked->status = TaskGroupStatus::Completed;
+                $locked->settled_at ??= now();
+            } elseif (! in_array($locked->status, [TaskGroupStatus::Running, TaskGroupStatus::Reviewing], true)) {
+                throw $this->notReady('status');
+            } elseif ($locked->watched_pr_completion !== null) {
+                return;
+            }
+            $locked->update(['watched_pr_state' => $pull->state->value, 'watched_pr_completion' => $pull->state->value,
+                'merged_at' => $locked->merged_at ?? ($pull->state === GitHubPullRequestState::Merged ? $pull->mergedAt : null),
+                'pr_opened_at' => $locked->pr_opened_at ?? $pull->createdAt]);
+        });
         $group->refresh();
     }
 

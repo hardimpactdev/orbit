@@ -24,7 +24,7 @@ final class CompleteTaskGroupCommand extends TaskCommand
     protected $description = 'Complete a settling task group, or one whose watched pull request ended, and remove its Instance.';
 
     #[\Override]
-    protected $help = 'A running or reviewing group can be completed when its watched pull request has merged or closed. Pass its numeric ID; the interactive list shows settling groups and VM groups waiting for review. Completion cancels open subtasks and stops their running agents and checks before removing the Instance. Other groups fail with tasks.not_settling. A completed group retries workspace removal without reading GitHub.';
+    protected $help = 'A running or reviewing group can be completed when its watched pull request has merged or closed. A backlog group retaining its copy can complete once its children have ended and its published pull request has merged the current work. Pass its numeric ID; the interactive list shows settling groups and VM groups waiting for review. Completion cancels open subtasks and stops their running agents and checks before removing the Instance. Other groups fail with tasks.not_settling. A completed group retries workspace removal without reading GitHub.';
 
     public function handle(GatewayConfigRepository $repository, GatewayConnectorFactory $connectors): int
     {
