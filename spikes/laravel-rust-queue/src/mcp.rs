@@ -1,4 +1,4 @@
-//! `POST /mcp` for two tools, `activity-show` and `activity-list`, mirroring the PHP Gateway's MCP endpoint (routes/ai.php, OrbitServer,
+//! `POST /mcp` for three tools, `activity-show`, `activity-list` and `operation-show`, mirroring the PHP Gateway's MCP endpoint (routes/ai.php, OrbitServer,
 //! ExtensionAwareCallTool, ApiOperationTool, ApiDispatcher) as recorded by `http/mcp_probe.py`:
 //!
 //! - EnsureRequestId on the outer request (its id is echoed; it is not linked to the tool's inner request).
@@ -34,10 +34,11 @@ use crate::activity_http::{request_id, respond};
 
 const SHOW: &str = "activity-show";
 const LIST: &str = "activity-list";
+const OPERATION: &str = "operation-show";
 const SUPPORTED_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
 
 /// Instructions for the tools this endpoint serves (PHP's OrbitServer describes its whole catalogue).
-const INSTRUCTIONS: &str = "Read Orbit Gateway command activity. This endpoint serves two tools: `activity-list` finds Activities (newest first; filter by `request_id` to find every attempt of one request, page with `before_id`), and `activity-show` returns one Activity by ID. Both return the Gateway API's JSON: `{\"data\": ..., \"meta\": {...}}`.\n\n- You act as the Node whose WireGuard address your connection comes from. A `403` with `peer.identity_unknown` means that address is not an active Node; `node_access.required` means your Node has no access edge to the Gateway.\n- Pass the numeric Activity ID from `activity-list` as `activity` to `activity-show`. A failed call returns `{\"status\", \"error\": {\"code\", \"message\", \"details\"}}`; `http.404` means no such Activity, and `validation.failed` names the invalid argument in `details`.\n- `meta.request_id` identifies the read in the Gateway's activity log.";
+const INSTRUCTIONS: &str = "Read Orbit Gateway command activity and the Operations it refers to. This endpoint serves three tools: `activity-list` finds Activities (newest first; filter by `request_id` to find every attempt of one request, page with `before_id`), `activity-show` returns one Activity by ID, and `operation-show` returns one Operation by ID, such as the `operation_id` in an overdue alert's properties. All return the Gateway API's JSON: `{\"data\": ..., \"meta\": {...}}`.\n\n- You act as the Node whose WireGuard address your connection comes from. A `403` with `peer.identity_unknown` means that address is not an active Node; `node_access.required` means your Node has no access edge to the Gateway.\n- Pass the numeric Activity ID from `activity-list` as `activity` to `activity-show`. A failed call returns `{\"status\", \"error\": {\"code\", \"message\", \"details\"}}`; `http.404` means no such Activity, and `validation.failed` names the invalid argument in `details`.\n- `meta.request_id` identifies the read in the Gateway's activity log.";
 
 /// The two tools' PHP manifest entries, in manifest order: (name, `query_inputs`, the `tools/list` rendering).
 static TOOLS: LazyLock<Vec<(String, Vec<String>, Value)>> = LazyLock::new(|| {
@@ -48,7 +49,7 @@ static TOOLS: LazyLock<Vec<(String, Vec<String>, Value)>> = LazyLock::new(|| {
     let tools = manifest.get("tools").and_then(Value::as_array).or_else(|| manifest.as_array()).cloned().unwrap_or_default();
     tools
         .iter()
-        .filter(|t| t["name"] == SHOW || t["name"] == LIST)
+        .filter(|t| t["name"] == SHOW || t["name"] == LIST || t["name"] == OPERATION)
         .map(|tool| {
             let method = tool["method"].as_str().unwrap_or_default();
             let mut schema = tool["input_schema"].clone();
@@ -209,7 +210,26 @@ pub async fn handle(ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderM
             let arguments = &params["arguments"];
             // Each call is an inner request: a fresh request id and the caller's address.
             let inner = uuid::Uuid::new_v4().to_string();
-            if name == LIST {
+            if name == OPERATION {
+                // Validated before dispatch, as activity-show: PHP's dispatcher would empty the path segment and serve
+                // operation:list. A non-numeric id still reaches the route constraint's 404, as in PHP.
+                match path_argument(arguments.get("operation")) {
+                    None => tool_result(json!({"status": 422, "error": {"code": "validation.failed",
+                        "message": "The operation field is required and must be a scalar.",
+                        "details": {"operation": ["The operation field is required and must be a scalar."]}}}).to_string(), true),
+                    Some(operation) => {
+                        let mut pairs = Vec::new();
+                        let built = inputs.iter().try_for_each(|input| match arguments.get(input) {
+                            Some(value) => build_query(input, value, 0, &mut pairs),
+                            None => Ok(()),
+                        });
+                        let query = pairs.join("&");
+                        let query = built.map(|()| (!query.is_empty()).then_some(query.as_str()));
+                        let (status, body) = crate::operation_show::audited(peer, &operation, &inner, query).await;
+                        api_result(status, body)
+                    }
+                }
+            } else if name == LIST {
                 let mut pairs = Vec::new();
                 let built = inputs.iter().try_for_each(|input| match arguments.get(input) {
                     Some(value) => build_query(input, value, 0, &mut pairs),

@@ -66,13 +66,21 @@ pub async fn show(
     headers: HeaderMap,
 ) -> Response {
     let request_id = request_id(&headers);
+    let (status, body) = audited(peer, &operation, &request_id, Ok(query.as_deref())).await;
+    respond(status, &request_id, body)
+}
+
+/// The read as the route runs it, for the HTTP route and the MCP tool (crate::mcp). A query already known to exceed an
+/// input bound arrives as Err and is refused through the same checks and audit.
+pub async fn audited(peer: SocketAddr, operation: &str, request_id: &str, query: Result<Option<&str>, String>) -> (StatusCode, Value) {
     if operation.is_empty() || !operation.bytes().all(|b| b.is_ascii_digit()) {
         // No route matched: only global middleware ran, so no audit row and the error details stay a list.
         let (status, body, _) = error(StatusCode::NOT_FOUND, "http.404", "Resource not found.", json!([]));
-        return respond(status, &request_id, body);
+        return (status, body);
     }
-    let audit = crate::read_audit::Read::start("operation:show", &request_id, peer, format!("api/v1/operations/{operation}"), query.as_deref());
-    let (answer, target) = match show_inner(peer, &operation, query.as_deref(), &request_id).await {
+    let audited_query = query.as_ref().ok().copied().flatten();
+    let audit = crate::read_audit::Read::start("operation:show", request_id, peer, format!("api/v1/operations/{operation}"), audited_query);
+    let (answer, target) = match show_inner(peer, operation, query, request_id).await {
         Ok(done) => done,
         Err(e) => {
             tracing::error!(error = %e, "operation:show failed");
@@ -81,12 +89,12 @@ pub async fn show(
     };
     let (status, body, code) = answer;
     audit.finish_with_target(status.as_u16(), code, target).await;
-    respond(status, &request_id, body)
+    (status, body)
 }
 
 type Target = Option<(&'static str, i64, Option<i64>)>;
 
-async fn show_inner(peer: SocketAddr, operation: &str, query: Option<&str>, request_id: &str) -> laravel::Result<(Answer, Target)> {
+async fn show_inner(peer: SocketAddr, operation: &str, query: Result<Option<&str>, String>, request_id: &str) -> laravel::Result<(Answer, Target)> {
     let consumer = match active_peer(peer).await? {
         Ok(consumer) => consumer,
         Err(denied) => return Ok((denied, None)),
@@ -130,6 +138,12 @@ async fn show_inner(peer: SocketAddr, operation: &str, query: Option<&str>, requ
         }
     }
 
+    let query = match query {
+        Ok(query) => query,
+        Err(bound) => {
+            return Ok((error(StatusCode::UNPROCESSABLE_ENTITY, "validation.failed", "The request data is invalid.", json!({"query": [bound]})), target));
+        }
+    };
     if let Some(message) = after_sequence_error(query) {
         return Ok((error(StatusCode::UNPROCESSABLE_ENTITY, "validation.failed", "The request data is invalid.",
             json!({"after_sequence": message})), target));

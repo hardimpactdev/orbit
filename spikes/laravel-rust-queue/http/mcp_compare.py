@@ -123,8 +123,8 @@ print(f"  divergent php wrote {lists['php']} activity:list audit row(s) for the 
 print(f"  {'match' if lists['rust'] == 0 else 'FAIL '} rust activity:list audit rows: {lists['rust']} (the dispatcher serves only the audited lookup)")
 fails += 0 if lists["rust"] == 0 else 1
 tools = rust["tools/list activity-show entry"]["tool_count"]
-print(f"  {'match' if tools == 2 else 'FAIL '} rust advertised tools: {tools} (activity-show, activity-list)")
-fails += 0 if tools == 2 else 1
+print(f"  {'match' if tools == 3 else 'FAIL '} rust advertised tools: {tools} (activity-show, activity-list, operation-show)")
+fails += 0 if tools == 3 else 1
 if "_timings" in php and "_timings" in rust:
     for side, rec in (("php", php), ("rust", rust)):
         if rec["_timings"]["body"].get("verified_mismatches", 1) != 0:

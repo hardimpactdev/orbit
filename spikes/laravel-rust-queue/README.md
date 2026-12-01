@@ -419,6 +419,30 @@ A read that complements alert investigation: the overdue alert's payload carries
 | 403 caller without edges | 4.4 / 7.9 ms | 0.38 / 0.69 ms |
 | 404 missing | 3.1 / 6.4 ms | 0.26 / 0.32 ms |
 
+## MCP: the `operation-show` tool (`bin/mcp-operation-probe.sh`)
+
+`/mcp` now serves three tools. `operation-show` reuses the audited HTTP read (`operation_show::audited`).
+- **Path argument:** validated before dispatch, as for `activity-show`. PHP's dispatcher would empty the path segment and serve `operation:list`; a non-numeric id still reaches the route constraint's 404 (`details: []`).
+- **`after_sequence`:** built with the same bounded `http_build_query` semantics.
+
+**Tested** on linked synthetic fixtures (`http/mcp-operation-fixtures.sql`: overdue-alert Activity 20 names `operation_id` 10, node 6's Operation). **0 unexpected differences:**
+- **Catalogue:** the `operation-show` entry is identical; Rust serves exactly the three ported tools, and the show probe now expects 3.
+- **Alert → Operation chain:**
+  - `activity-show 20`, as a Gateway-edge caller, gives `properties.operation_id = 10` on both sides;
+  - `operation-show 10` as the **owner-edge caller** (node 7) returns the same Operation on both, matching the alert's kind and target;
+  - a **caller without edges** is denied on both, with serving node 6;
+  - on the Gateway-fallback Operation, the owner-edge caller is denied and the serving host allowed.
+- **Per-call correlation:** for each first call (alert read, owner read, serving-host read), both sides returned a fresh inner request id, equal to that side's only new audit row. Operation reads carry subject `App\Models\Operation`, its id, and target node 6, or null for the fallback.
+- **Arguments and errors:** `operation` as a string; `after_sequence` 0 and `null` (skipped); 422 for −1; 404 for missing, a private kind, and non-numeric with `details: []`; the outer 403 for an unknown peer.
+- **Deliberate divergence:** without an `operation`, Rust refuses before dispatch with no `operation:list` or `operation:show` audit row; PHP returns the Operation **list**.
+
+| verified `tools/call`, median / p95 (100 calls) | PHP (FrankenPHP + Octane) | laravel-rust |
+| --- | --- | --- |
+| `operation-show` 200, owner-edge caller | 22.1 / 47.3 ms | 0.45 / 1.38 ms |
+| `operation-show` 403 | 30.2 / 59.8 ms | 0.37 / 0.53 ms |
+| `operation-show` 404 | 21.3 / 47.2 ms | 0.46 / 3.51 ms |
+| `activity-show` of the alert | 29.7 / 59.2 ms | 0.43 / 1.27 ms |
+
 ## Run
 
 ```bash
@@ -436,5 +460,6 @@ bin/list-probe.sh 200                               # activity:list parity, dive
 bin/mcp-list-probe.sh 100                           # MCP activity-list and the discover-then-show chain
 bin/retry.sh                                        # rejected delivery per worker, followed through MCP (~1 min)
 bin/operation-probe.sh 200                          # operation:show parity, audit and timings
+bin/mcp-operation-probe.sh 100                      # MCP operation-show and the alert → Operation chain
 bin/warm.sh                                         # warm edit loop (restores src/main.rs)
 ```
