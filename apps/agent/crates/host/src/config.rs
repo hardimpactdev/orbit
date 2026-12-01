@@ -3,17 +3,19 @@
 //! Lifted from `route.withdraw_site` (its guard, restore and rollback) and `dns.publish_records` (its lock and restore). The
 //! Gateway renders every whole file and names, for each, the digest of the live file it rendered from; the lock path, the
 //! validators and the units come from the input too. Under the lock each live file must hold that digest or already the
-//! desired bytes; anything else refuses before any write. The changed files are written, every validator runs, and every
+//! desired bytes; anything else refuses before any write. Any `sudoers` validator checks a private copy staged under the
+//! recovery folder before any live file changes. The changed files are written, every remaining validator runs, and every
 //! unit reloads or restarts on every run, so a repeat after a crash still loads the files. A failed validation or load
 //! puts every file back to its exact prior bytes, owner and mode, or removes it when it did not exist, and a failed load
 //! loads the old files again. The prior state is recorded in the executor's recovery folder before the first write, so a run
 //! that stopped is undone by the next run under the same lock.
 
+use std::io::Write as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use regex::Regex;
-use std::os::unix::fs::PermissionsExt as _;
 
 use serde::{Deserialize, Serialize};
 
@@ -70,7 +72,7 @@ enum Validator {
         #[serde(default)]
         skip_suffixes: Vec<String>,
     },
-    /// `visudo -c -f` of one staged sudoers file. The order names the file. It names no command.
+    /// `visudo -c -f` of one staged sudoers copy, before any live write. The order names the file. It names no command.
     Sudoers { file: String },
 }
 
@@ -102,12 +104,12 @@ impl Validator {
         }
     }
 
-    fn argv(&self) -> Vec<String> {
+    fn argv(&self) -> Option<Vec<String>> {
         match self {
             Self::Caddy { config, user } => {
                 let mut argv = strings(&["/usr/sbin/runuser", "-u", user, "--", "/usr/bin/caddy", "validate", "--config", config]);
                 argv.extend(strings(&["--adapter", "caddyfile"]));
-                argv
+                Some(argv)
             }
             Self::PhpFpm { version, fpm_config, ini_scan_dir } => {
                 let mut argv = Vec::new();
@@ -120,22 +122,14 @@ impl Validator {
                 if let Some(config) = fpm_config {
                     argv.extend(strings(&["--fpm-config", config]));
                 }
-                argv
+                Some(argv)
             }
             Self::Dnsmasq { conf_file, conf_dir, skip_suffixes } => {
                 let folder = std::iter::once(conf_dir.as_str()).chain(skip_suffixes.iter().map(String::as_str)).collect::<Vec<_>>().join(",");
-                vec!["/usr/sbin/dnsmasq".to_owned(), "--test".to_owned(), format!("--conf-file={conf_file}"), format!("--conf-dir={folder}")]
+                Some(vec!["/usr/sbin/dnsmasq".to_owned(), "--test".to_owned(), format!("--conf-file={conf_file}"), format!("--conf-dir={folder}")])
             }
-            // `visudo -c` of the staged file. The argv is fixed: the order names the file and never a command.
-            Self::Sudoers { file } => strings(&["/usr/sbin/visudo", "-c", "-f", file]),
-        }
-    }
-
-    /// The log detail of a failed check. `visudo` can echo the file, so a sudoers failure keeps a fixed prefix.
-    fn failure(&self, detail: String) -> String {
-        match self {
-            Self::Sudoers { .. } => bound_detail(&detail),
-            _ => detail,
+            // `sudoers` checks a staged copy before any live write.
+            Self::Sudoers { .. } => None,
         }
     }
 }
@@ -213,6 +207,8 @@ pub fn config_apply(system: &impl System, input: &serde_json::Value) -> Result<u
         }
         replaced.push((dest, Previous { content: live }));
     }
+    // Validate staged sudoers copies before touching any live path or writing a recovery record.
+    validate_sudoers(system, &record, &desired, &input.validators)?;
     // The prior state is on record before the first write, so a replay after a stop restores it, absence and metadata too.
     let paths: Vec<&str> = input.files.iter().map(|file| file.path.as_str()).collect();
     record.write(&paths, &replaced).map_err(|error| Failure::new("config.write_failed", format!("recovery record: {error}")))?;
@@ -237,8 +233,10 @@ pub fn config_apply(system: &impl System, input: &serde_json::Value) -> Result<u
         }
     }
     for validator in &input.validators {
-        if let Err(detail) = system.run(60, &validator.argv()) {
-            return Err(undo("config.validate_failed", validator.failure(detail), &replaced));
+        if let Some(argv) = validator.argv() {
+            if let Err(detail) = system.run(60, &argv) {
+                return Err(undo("config.validate_failed", detail, &replaced));
+            }
         }
     }
     // After a unit has loaded the candidate, a failure restores the old files and loads them again in every unit reached.
@@ -332,11 +330,16 @@ impl Record {
         Ok(())
     }
 
-    /// Writes the prior state: each file's bytes first, then the listing that makes the record count.
-    fn write(&self, paths: &[&str], replaced: &[(PathBuf, Previous)]) -> std::io::Result<()> {
+    /// Creates the order's private folder under `recovery_dir`, removing any stale files left by a stopped run.
+    fn prepare(&self) -> std::io::Result<()> {
         self.drop();
         std::fs::create_dir_all(&self.folder)?;
-        std::fs::set_permissions(&self.folder, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(&self.folder, std::fs::Permissions::from_mode(0o700))
+    }
+
+    /// Writes the prior state: each file's bytes first, then the listing that makes the record count.
+    fn write(&self, paths: &[&str], replaced: &[(PathBuf, Previous)]) -> std::io::Result<()> {
+        self.prepare()?;
         let mut priors = Vec::new();
         for (index, (path, (_, previous))) in paths.iter().zip(replaced).enumerate() {
             let held = match &previous.content {
@@ -364,6 +367,69 @@ impl Record {
     fn drop(&self) {
         let _ = std::fs::remove_dir_all(&self.folder);
     }
+}
+
+/// Checks every `sudoers` validator against a private staged copy under the order's recovery folder before any live file
+/// changes. `visudo` can echo the file, so a failed check keeps a bounded prefix in the log.
+fn validate_sudoers(
+    system: &impl System,
+    record: &Record,
+    desired: &[(&File, Vec<u8>, Ids)],
+    validators: &[Validator],
+) -> Result<(), Failure> {
+    let mut staged_any = false;
+    for validator in validators {
+        let Validator::Sudoers { file } = validator else {
+            continue;
+        };
+        let Some((_, content, _)) = desired.iter().find(|(managed, _, _)| managed.path == *file)
+        else {
+            return Err(invalid("validators"));
+        };
+        if !staged_any {
+            record.prepare().map_err(|error| {
+                Failure::new("config.write_failed", format!("sudoers staging: {error}"))
+            })?;
+            staged_any = true;
+        }
+        let anchor = record.folder.join("sudoers");
+        let (staged, mut stream) = fs::scratch(&anchor, "candidate", |path| {
+            std::fs::File::options()
+                .write(true)
+                .create_new(true)
+                .custom_flags(fs::NOFOLLOW)
+                .mode(0o600)
+                .open(path)
+        })
+        .map_err(|error| {
+            record.drop();
+            Failure::new("config.write_failed", format!("sudoers staging: {error}"))
+        })?;
+        let written = stream.write_all(content).and_then(|()| stream.sync_all());
+        drop(stream);
+        if let Err(error) = written {
+            let _ = std::fs::remove_file(&staged);
+            record.drop();
+            return Err(Failure::new(
+                "config.write_failed",
+                format!("sudoers staging: {error}"),
+            ));
+        }
+        let argv = strings(&["/usr/sbin/visudo", "-c", "-f", &staged.to_string_lossy()]);
+        let checked = system.run(60, &argv);
+        let _ = std::fs::remove_file(&staged);
+        if let Err(detail) = checked {
+            record.drop();
+            return Err(Failure::new(
+                "config.validate_failed",
+                bound_detail(&detail),
+            ));
+        }
+    }
+    if staged_any {
+        record.drop();
+    }
+    Ok(())
 }
 
 /// The mode of the executor's own record files.
@@ -407,7 +473,9 @@ fn validate(input: &Input) -> Result<(), Failure> {
     if paths.len() != input.files.len() + 1 {
         return Err(invalid("a file named twice, or as the lock"));
     }
-    if !input.validators.iter().all(Validator::valid) {
+    if !input.validators.iter().all(Validator::valid)
+        || input.validators.iter().any(|validator| matches!(validator, Validator::Sudoers { file } if !input.files.iter().any(|managed| managed.path == *file)))
+    {
         return Err(invalid("validators"));
     }
     if !input.units.iter().all(|unit| UNIT.is_match(&unit.unit)) {
