@@ -100,7 +100,7 @@ async fn admit(peer: SocketAddr, node: &str, content: &[u8], key: Key, request_i
         tx.rollback().await?;
         return Ok((error(StatusCode::UNPROCESSABLE_ENTITY, "firewall.platform_unsupported", "Firewall rules require a Linux node.", json!({"step": "platform"})), None));
     }
-    let retain = retained(&mut tx, target.id, &rule).await?;
+    let retain = retained(target.id, &rule).await?;
     let input = intent(&rule, target.id, prelude.consumer, retain);
     let lock_key = format!("node_firewall:{}", target.id);
     let id = match firewall::create_operation(&mut tx, Kind::Remove, target.id, &lock_key, &input, prelude.keyed.as_ref(), request_id).await? {
@@ -131,12 +131,23 @@ async fn admit(peer: SocketAddr, node: &str, content: &[u8], key: Key, request_i
     Ok(((StatusCode::ACCEPTED, json!({"data": body, "meta": {"request_id": request_id}}), None), Some(id)))
 }
 
-/// FirewallMutationInput::capture's `retain`: a role-managed rule with the same tuple owns the ufw line too.
-///
-/// Gap: the spike has no port of NodeFirewallDesiredRules yet (crate::firewall_desired, owned by the list port). Until it
-/// lands, nothing is retained, which matches PHP only on a Node whose roles manage no rule with this tuple.
-async fn retained(_tx: &mut laravel::db::AnyTransaction<'_>, _node: i64, _rule: &RuleRow) -> laravel::Result<bool> {
-    Ok(false)
+/// FirewallMutationInput::capture's `retain`: a desired (role-managed) rule with the same tuple owns the ufw line too. The
+/// rule is matched and locked by this transaction's writer; the desired rules are a read of Node and role state.
+async fn retained(node: i64, rule: &RuleRow) -> laravel::Result<bool> {
+    Ok(retains(rule, &crate::firewall_desired::desired_rules(node).await?))
+}
+
+/// The predicate itself: same action, source and port, a protocol among the rule's (FirewallRule::protocols(): `any` is tcp
+/// and udp), inbound, to any destination, on no interface.
+fn retains(rule: &RuleRow, desired: &[crate::firewall_desired::DesiredRule]) -> bool {
+    let protocols: &[&str] = match rule.protocol.as_str() {
+        "any" => &["tcp", "udp"],
+        "udp" => &["udp"],
+        _ => &["tcp"],
+    };
+    desired.iter().any(|other| other.action == rule.action && other.source == rule.source && other.port == rule.port
+        && protocols.contains(&other.protocol.as_str()) && other.direction == "in" && other.destination == "any"
+        && other.interface.is_none() && other.out_interface.is_none())
 }
 
 /// The Operation's input as RemoveFirewallRuleAction records it (without PHP's Swamp `firewall.ssh`, which the engine
@@ -270,6 +281,26 @@ mod tests {
         assert_eq!(body["error"]["details"]["matches"], json!([
             {"port": "8447", "protocol": "tcp", "source": "10.231.0.1", "action": "allow", "label": "proof"},
             {"port": "8447", "protocol": "tcp", "source": "10.231.1.1", "action": "allow", "label": "proof"}]));
+    }
+
+    fn desired(protocol: &str, interface: Option<&str>, destination: &str) -> crate::firewall_desired::DesiredRule {
+        crate::firewall_desired::DesiredRule { name: "orbit:role".into(), role: Some("app-prod".into()), comment: "orbit:role".into(),
+            action: "allow".into(), direction: "in".into(), source: "10.231.0.1".into(), source_port: "any".into(),
+            destination: destination.into(), port: "8447".into(), protocol: protocol.into(), interface: interface.map(str::to_owned),
+            out_interface: None, family: None }
+    }
+
+    #[test]
+    fn a_role_rule_with_the_same_tuple_retains_the_line() {
+        let tcp = row(4, "tcp", "10.231.0.1");
+        assert!(retains(&tcp, &[desired("tcp", None, "any")]));
+        assert!(retains(&row(4, "any", "10.231.0.1"), &[desired("udp", None, "any")]), "any covers tcp and udp");
+        assert!(!retains(&tcp, &[desired("udp", None, "any")]));
+        assert!(!retains(&tcp, &[desired("any", None, "any")]), "a desired `any` is not among a rule's protocols");
+        assert!(!retains(&tcp, &[desired("tcp", Some("orbit"), "any")]));
+        assert!(!retains(&tcp, &[desired("tcp", None, "10.0.0.1")]));
+        assert!(!retains(&row(4, "tcp", "any"), &[desired("tcp", None, "any")]));
+        assert!(!retains(&tcp, &[]));
     }
 
     #[test]
