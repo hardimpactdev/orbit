@@ -842,7 +842,8 @@ fn reset_hard(system: &NodeSystem, tree: &Path, commit: &str) -> Result<(), Fail
 /// commit answers 0 only when the live git directory is that registration's administrative directory, and the common
 /// directory and registration backlink name this repository. No other work tree is added or removed, and no ref moves.
 /// With `checkout`, the tracked files are populated after the same guards as a switch. A failure after this order created
-/// the registration removes it, and a failed removal is returned.
+/// the registration removes it when that registration can be shown to be the new one. When that recovery cannot finish
+/// safely, the error names it. A failed removal is returned.
 fn worktree_add(
     system: &NodeSystem,
     tree: &Path,
@@ -960,9 +961,22 @@ fn rollback_created(
     Err(error)
 }
 
-/// The administrative directory of the registration this order just added at `tree`: the owner's listed record for that
-/// path whose directory was not already registered.
+/// The administrative directory of the registration this order just added at `tree`.
+///
+/// A read or identity failure of that registration removes it when it can be shown to be new. Older registrations stay.
+/// When that recovery cannot finish safely, the error names the unfinished recovery.
 fn created_registration(
+    system: &NodeSystem,
+    repository: &Path,
+    tree: &Path,
+    before: &[Listed],
+) -> Result<PathBuf, Failure> {
+    listed_created(system, repository, tree, before)
+        .map_err(|error| recover_created(system, repository, tree, before, error))
+}
+
+/// The owner's listed record for `tree` whose administrative directory was not already registered.
+fn listed_created(
     system: &NodeSystem,
     repository: &Path,
     tree: &Path,
@@ -984,6 +998,223 @@ fn created_registration(
             "the registration this order created cannot be read",
         )),
     }
+}
+
+/// Removes the registration this order just added after the first read failed to name it. Returns that read's failure
+/// when the removal is shown. When the new registration cannot be told from an older one, or the removal cannot be
+/// finished, returns that unfinished recovery.
+fn recover_created(
+    system: &NodeSystem,
+    repository: &Path,
+    tree: &Path,
+    before: &[Listed],
+    error: Failure,
+) -> Failure {
+    let admin = match fresh_admin(system, repository, tree, before) {
+        Ok(admin) => admin,
+        Err(blocked) => return unfinished(&blocked),
+    };
+    if let Err(removal) = remove_fresh(system, repository, tree, &admin, before) {
+        return unfinished(&removal);
+    }
+    error
+}
+
+/// The failure that says recovery of the new registration could not safely finish.
+fn unfinished(recovery: &Failure) -> Failure {
+    Failure::new(
+        CODE,
+        format!(
+            "recovery of the registration this order created could not safely finish: {}",
+            recovery.detail
+        ),
+    )
+}
+
+/// The administrative directory `tree`'s gitdir file names, when it is one new registration of `repository` and the only
+/// one whose backlink names `tree`.
+fn fresh_admin(
+    system: &NodeSystem,
+    repository: &Path,
+    tree: &Path,
+    before: &[Listed],
+) -> Result<PathBuf, Failure> {
+    let admin = linked_admin(system, tree)?;
+    let admin_canon = system.canonical(CODE, &admin)?;
+    let folder = absolute(
+        system,
+        repository,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?
+    .join("worktrees");
+    let folder_canon = system.canonical(CODE, &folder)?;
+    if admin_canon.parent() != Some(folder_canon.as_path()) {
+        return Err(Failure::new(
+            CODE,
+            "the live gitdir is not a registration of this repository",
+        ));
+    }
+    kept_apart(system, &admin, before)?;
+    let back = admin_backlink(system, &admin)?;
+    if !same_place(system, &back, &tree.join(".git")) {
+        return Err(Failure::new(
+            CODE,
+            "the registration backlink does not name this work tree",
+        ));
+    }
+    let owners = owners_of(system, &folder, tree)?;
+    if owners.len() != 1 || !same_place(system, &owners[0], &admin) {
+        return Err(Failure::new(
+            CODE,
+            "the registration this order created is not the only new one",
+        ));
+    }
+    Ok(admin)
+}
+
+/// The administrative directory named by the work tree's `.git` gitdir file.
+fn linked_admin(system: &NodeSystem, tree: &Path) -> Result<PathBuf, Failure> {
+    let line = registration_line(system, &tree.join(".git"))?;
+    let line = line.trim();
+    let Some(rest) = line.strip_prefix("gitdir:") else {
+        return Err(Failure::new(CODE, "the work tree has no gitdir"));
+    };
+    let rest = rest.trim();
+    if rest.is_empty() || rest.contains('\n') || rest.contains('\0') {
+        return Err(Failure::new(CODE, "the work tree has no gitdir"));
+    }
+    let path = Path::new(rest);
+    Ok(if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        tree.join(path)
+    })
+}
+
+/// Fails when `admin` is an older registration, or an older registration cannot be compared with it.
+fn kept_apart(system: &NodeSystem, admin: &Path, before: &[Listed]) -> Result<(), Failure> {
+    for old in before {
+        if old.admin.as_os_str().is_empty() {
+            return Err(Failure::new(
+                CODE,
+                "an older registration could not be compared",
+            ));
+        }
+        match (
+            system.canonical(CODE, admin),
+            system.canonical(CODE, &old.admin),
+        ) {
+            (Ok(left), Ok(right)) if left == right => {
+                return Err(Failure::new(
+                    CODE,
+                    "the live gitdir is a registration that was already there",
+                ));
+            }
+            (Ok(_), Ok(_)) => {}
+            _ => {
+                return Err(Failure::new(
+                    CODE,
+                    "an older registration could not be compared",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The path recorded in `admin`'s gitdir file, relative to `admin` when it is not absolute.
+fn admin_backlink(system: &NodeSystem, admin: &Path) -> Result<PathBuf, Failure> {
+    let back = registration_line(system, &admin.join("gitdir"))?;
+    let back = back.trim();
+    if back.is_empty() || back.contains('\n') || back.contains('\0') {
+        return Err(Failure::new(
+            CODE,
+            "the registration backlink does not name this work tree",
+        ));
+    }
+    let path = Path::new(back);
+    Ok(if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        admin.join(path)
+    })
+}
+
+/// Administrative directories directly under `folder` whose gitdir names `tree`. A child that cannot be read fails the
+/// scan, so an unread registration is never treated as absent.
+fn owners_of(system: &NodeSystem, folder: &Path, tree: &Path) -> Result<Vec<PathBuf>, Failure> {
+    let mut found = Vec::new();
+    for name in system.names(CODE, folder)? {
+        let admin = folder.join(std::ffi::OsStr::from_bytes(&name));
+        if registration_names(system, &admin, tree)? {
+            found.push(admin);
+        }
+    }
+    Ok(found)
+}
+
+/// Whether `admin`'s gitdir names `tree`, by the recorded bytes or by the same place once links resolve.
+fn registration_names(system: &NodeSystem, admin: &Path, tree: &Path) -> Result<bool, Failure> {
+    let Some(path) = registration_path(system, admin)? else {
+        return Err(Failure::new(
+            CODE,
+            "a registration of this repository could not be read",
+        ));
+    };
+    if path.as_slice() == tree.as_os_str().as_encoded_bytes() {
+        return Ok(true);
+    }
+    let path = PathBuf::from(std::ffi::OsStr::from_bytes(&path));
+    let path = if path.is_absolute() {
+        path
+    } else {
+        admin.join(path)
+    };
+    match (system.canonical(CODE, &path), system.canonical(CODE, tree)) {
+        (Ok(found), Ok(asked)) => Ok(found == asked),
+        _ => Err(Failure::new(
+            CODE,
+            "a registration of this repository could not be read",
+        )),
+    }
+}
+
+/// Drops the registration at `tree` whose administrative directory is `admin`. The live git directory must be `admin`
+/// when the path exists. Afterwards that directory is gone and every older registration is still there.
+fn remove_fresh(
+    system: &NodeSystem,
+    repository: &Path,
+    tree: &Path,
+    admin: &Path,
+    before: &[Listed],
+) -> Result<(), Failure> {
+    if system.exists(CODE, tree)? {
+        let live = absolute(system, tree, &["rev-parse", "--absolute-git-dir"])?;
+        if !same_place(system, &live, admin) {
+            return Err(Failure::new(
+                CODE,
+                "the live gitdir is not the registration this order created",
+            ));
+        }
+    }
+    let path = tree.display().to_string();
+    system.text(
+        CODE,
+        repository,
+        &["worktree", "remove", "--force", "--", &path],
+    )?;
+    if system.exists(CODE, admin)? {
+        return Err(Failure::new(
+            CODE,
+            "the registration this order created is still there",
+        ));
+    }
+    for old in before {
+        if !system.exists(CODE, &old.admin)? {
+            return Err(Failure::new(CODE, "an older registration is gone"));
+        }
+    }
+    Ok(())
 }
 
 /// Populates tracked files after a work tree is registered. Answers whether anything changed. A failure returns to the

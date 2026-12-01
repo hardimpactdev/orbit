@@ -1,6 +1,6 @@
 //! Detached checkout, linked work trees, a non-bare init and removal of one config value.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
@@ -681,6 +681,151 @@ fn a_failed_rollback_returns_the_removal_and_keeps_the_new_registration() {
         before.iter().all(|entry| after.contains(entry)),
         "older registrations stay"
     );
+}
+
+/// An owner with one older linked work tree, its commit, and the registrations from before the order.
+fn owner_with_sibling(s: &Scratch) -> (PathBuf, String, Vec<(String, String)>) {
+    let (tree, _, second) = work(s);
+    let sibling = s.at("sibling");
+    git(
+        &tree,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "sibling",
+            sibling.to_str().expect("path"),
+        ],
+    );
+    let registered = registrations(&tree);
+    (tree, second, registered)
+}
+
+fn saw_worktree_add(system: &NodeSystem) -> bool {
+    system
+        .script
+        .as_ref()
+        .expect("script")
+        .calls
+        .lock()
+        .expect("calls")
+        .iter()
+        .any(|argv| {
+            argv.windows(2)
+                .any(|pair| pair[0] == "worktree" && pair[1] == "add")
+        })
+}
+
+#[test]
+fn a_failed_read_after_add_removes_only_the_new_registration() {
+    let s = scratch();
+    let (tree, second, before) = owner_with_sibling(&s);
+    let mut system = s.system.clone();
+    system.script = Some(Script {
+        once: std::sync::Arc::new(std::sync::Mutex::new(vec![Once {
+            needle: "worktree list".to_owned(),
+            skip: 1,
+            code: Some(1),
+            stdout: String::new(),
+            stderr: "cannot list".to_owned(),
+            used: false,
+        }])),
+        real: Some(Vec::new()),
+        ..Script::default()
+    });
+    let linked = s.at("linked");
+    let error = checkout(
+        &system,
+        &json!({"worktree": linked, "add": {"repository": tree, "start": second}}),
+    )
+    .expect_err("read");
+    assert!(saw_worktree_add(&system), "git created the registration");
+    assert_eq!(error.code, "git.checkout_failed");
+    assert!(error.detail.contains("cannot list"), "{}", error.detail);
+    assert!(
+        !error.detail.contains("could not safely finish"),
+        "{}",
+        error.detail
+    );
+    assert!(!linked.exists(), "the new registration is gone");
+    assert_eq!(registrations(&tree), before, "older registrations stay");
+    assert_eq!(git(&tree, &["rev-parse", "refs/heads/sibling"]), second);
+}
+
+#[test]
+fn an_unidentified_post_add_registration_is_removed_and_older_ones_stay() {
+    let s = scratch();
+    let (tree, second, before) = owner_with_sibling(&s);
+    let real = s.at("real");
+    std::fs::create_dir(&real).expect("real");
+    std::os::unix::fs::symlink(&real, s.at("via")).expect("via");
+    // Git records the resolved path, so the owner's list does not name the order's path.
+    let linked = s.at("via").join("linked");
+    let error = checkout(
+        &s.system,
+        &json!({"worktree": linked, "add": {"repository": tree, "start": second}}),
+    )
+    .expect_err("identity");
+    assert_eq!(error.code, "git.checkout_failed");
+    assert_eq!(
+        error.detail,
+        "the registration this order created cannot be read"
+    );
+    assert!(!linked.exists(), "the new registration is gone");
+    assert!(!real.join("linked").exists(), "the resolved path is gone");
+    assert_eq!(registrations(&tree), before, "older registrations stay");
+    assert_eq!(git(&tree, &["rev-parse", "refs/heads/sibling"]), second);
+}
+
+#[test]
+fn a_post_add_recovery_that_cannot_finish_is_reported() {
+    let s = scratch();
+    let (tree, second, before) = owner_with_sibling(&s);
+    let real = s.at("real");
+    std::fs::create_dir(&real).expect("real");
+    std::os::unix::fs::symlink(&real, s.at("via")).expect("via");
+    let linked = s.at("via").join("linked");
+    let mut system = s.system;
+    system.script = Some(Script {
+        rules: vec![(
+            "worktree remove".to_owned(),
+            Some(1),
+            String::new(),
+            "cannot remove".to_owned(),
+        )],
+        real: Some(Vec::new()),
+        ..Script::default()
+    });
+    let error = checkout(
+        &system,
+        &json!({"worktree": linked, "add": {"repository": tree, "start": second}}),
+    )
+    .expect_err("recovery");
+    assert_eq!(error.code, "git.checkout_failed");
+    assert!(
+        error.detail.contains("could not safely finish"),
+        "{}",
+        error.detail
+    );
+    assert!(error.detail.contains("cannot remove"), "{}", error.detail);
+    assert!(!error.detail.contains("was removed"), "{}", error.detail);
+    let after = registrations(&tree);
+    let created = after
+        .iter()
+        .filter(|entry| !before.contains(entry))
+        .collect::<Vec<_>>();
+    assert_eq!(created.len(), 1, "{after:?}");
+    assert_eq!(
+        created[0].1.trim(),
+        real.join("linked").join(".git").to_str().expect("path"),
+        "the registration left behind is the one this order created"
+    );
+    assert!(
+        before.iter().all(|entry| after.contains(entry)),
+        "older registrations stay"
+    );
+    assert_eq!(git(&tree, &["rev-parse", "refs/heads/sibling"]), second);
 }
 
 #[test]
