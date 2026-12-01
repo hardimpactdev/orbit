@@ -2,6 +2,8 @@
 
 declare(strict_types=1);
 
+use App\Domain\Instances\InstanceContainer;
+use App\Domain\Instances\InstanceState;
 use App\Domain\Nodes\RoleName;
 use App\Domain\RoutedClients\RoutedAgentClients;
 use App\Domain\Tasks\TaskAgent;
@@ -9,8 +11,17 @@ use App\Domain\Tasks\TaskAgentDefaults;
 use App\Domain\Tasks\TaskExtensionState;
 use App\Domain\Tasks\TaskGroupStatus;
 use App\Domain\Tasks\TaskThreadRole;
+use App\Infrastructure\Processes\CommandResult;
+use App\Infrastructure\Processes\ProcessInvocation;
+use App\Infrastructure\Processes\ProcessRunner;
+use App\Infrastructure\Ssh\NativeSshExecutor;
+use App\Infrastructure\Ssh\RemoteCommand;
+use App\Infrastructure\Ssh\SshConnection;
+use App\Infrastructure\Ssh\SshExecutor;
 use App\Models\Activity;
 use App\Models\AgentThread;
+use App\Models\Instance;
+use App\Models\InstanceRuntime;
 use App\Models\Node;
 use App\Models\Project;
 use App\Models\Task;
@@ -422,6 +433,80 @@ describe('the copy turn agent of a task group', function (): void {
         );
         $this->patchJson('/api/v1/tasks/'.$group->id, ['implementer_provider' => 'antigravity', 'implementer_model' => 'gemini-4-neon', 'implementer_effort' => 'high'])
             ->assertOk();
+    });
+
+    it('reads a live copy model manifest through a bound fake SshExecutor without spawning native SSH in tests', function (): void {
+        $node = Node::withoutEvents(fn (): Node => Node::query()->create([
+            'name' => 'copy-node', 'status' => 'active', 'platform' => 'linux', 'public_ssh_host' => '10.44.0.71', 'wireguard_ip' => '10.44.0.71', 'user' => 'orbit',
+        ]));
+        $node->forceFill(['instance_bridge' => '10.253.0.0/24'])->saveQuietly();
+        $instance = Instance::query()->create([
+            'project_id' => $this->project->id, 'node_id' => $node->id, 'name' => 'task-copy', 'checkout_path' => '/var/lib/incus/rootfs/srv/workspace',
+            'status' => InstanceState::Active, 'branch' => 'task-copy',
+        ]);
+        $runtime = InstanceRuntime::query()->create([
+            'node_id' => $node->id, 'power_state' => 'running', 'runtime_version' => 'test', 'agent_version' => 'test', 'instance_id' => $instance->id,
+            'incus_project' => 'orbit-instances', 'container_name' => 'instance-'.$instance->id, 'bridge_address' => '10.253.0.5', 'seed_commit' => str_repeat('a', 40),
+        ]);
+
+        // With NativeSshExecutor bound (default in tests), copyCatalog() never spawns a real ssh process.
+        $runner = new class implements ProcessRunner
+        {
+            public int $calls = 0;
+
+            public function run(ProcessInvocation $invocation): CommandResult
+            {
+                $this->calls++;
+
+                return new CommandResult(1, '', 'unexpected native ssh', 1, false);
+            }
+        };
+        app()->instance(ProcessRunner::class, $runner);
+
+        expect(app(SshExecutor::class))->toBeInstanceOf(NativeSshExecutor::class)
+            ->and(InstanceContainer::copyCatalog($runtime))->toBe(['models' => null, 'aliases' => []])
+            ->and($runner->calls)->toBe(0);
+
+        // With an explicit fake SshExecutor bound, the live SSH manifest fallback remains active and testable.
+        $ssh = new class implements SshExecutor
+        {
+            public int $calls = 0;
+
+            public ?string $host = null;
+
+            public ?string $command = null;
+
+            public function execute(SshConnection $connection, RemoteCommand $command): CommandResult
+            {
+                $this->calls++;
+                $this->host = $connection->host;
+                $this->command = $command->shellCommand();
+                $payload = json_encode([
+                    'manifest' => [
+                        'providers' => [
+                            'claudeAgent' => ['models' => [['slug' => 'claude-opus-5-5', 'aliases' => ['opus']]]],
+                            'codex' => ['models' => [['slug' => 'gpt-6.1-sol']]],
+                        ],
+                    ],
+                ], JSON_THROW_ON_ERROR);
+
+                return new CommandResult(0, $payload, '', 1, false);
+            }
+        };
+        app()->instance(SshExecutor::class, $ssh);
+
+        expect(InstanceContainer::copyCatalog($runtime))->toBe([
+            'models' => [
+                'claude' => ['claude-opus-5-5', 'opus'],
+                'codex' => ['gpt-6.1-sol'],
+            ],
+            'aliases' => [
+                'claude' => ['opus' => 'claude-opus-5-5'],
+            ],
+        ])
+            ->and($ssh->calls)->toBe(1)
+            ->and($ssh->host)->toBe('10.44.0.71')
+            ->and($ssh->command)->toContain('/home/agent/.t3/userdata/model-manifest.json');
     });
 });
 

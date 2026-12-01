@@ -19,6 +19,7 @@ use App\Infrastructure\MachineSoftware\CurrentRecipe;
 use App\Infrastructure\MachineSoftware\InstanceFolders;
 use App\Infrastructure\MachineSoftware\StaticPhpBuild;
 use App\Infrastructure\Ssh\KnownHostsStore;
+use App\Infrastructure\Ssh\NativeSshExecutor;
 use App\Infrastructure\Ssh\RemoteCommand;
 use App\Infrastructure\Ssh\SshConnection;
 use App\Infrastructure\Ssh\SshExecutor;
@@ -870,13 +871,17 @@ final readonly class InstanceContainer
         if (is_array($providers)) {
             return $providers;
         }
+        $ssh = self::liveSshExecutor(app(SshExecutor::class));
+        if ($ssh === null) {
+            return null;
+        }
         $node = $runtime->node;
         if (! is_string($node->wireguard_ip) || $node->wireguard_ip === '' || $runtime->container_name === '') {
             return null;
         }
         $project = $runtime->incus_project !== '' ? $runtime->incus_project : InstanceHostIntent::Project;
         try {
-            $result = app(SshExecutor::class)->execute(new SshConnection(
+            $result = $ssh->execute(new SshConnection(
                 host: $node->wireguard_ip,
                 user: $node->user,
                 port: 22,
@@ -900,6 +905,12 @@ final readonly class InstanceContainer
         $live = is_array($decoded) ? Arr::get($decoded, 'manifest.providers') : null;
 
         return is_array($live) ? $live : null;
+    }
+
+    /** Avoids spawning real SSH against unroutable test fixtures unless a test binds a fake SshExecutor. */
+    private static function liveSshExecutor(SshExecutor $ssh): ?SshExecutor
+    {
+        return app()->runningUnitTests() && $ssh instanceof NativeSshExecutor ? null : $ssh;
     }
 
     /**
