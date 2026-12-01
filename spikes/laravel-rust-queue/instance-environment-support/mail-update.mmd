@@ -1,0 +1,58 @@
+sequenceDiagram
+  %% status: draft
+  %% command: instance:mail:update
+  %% kind: instance.mail_update
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=ingress tone=blue
+  %% lane R icon=gateway pill=worker tone=purple
+  %% lane B icon=workflow pill=async tone=green
+  %% lane N icon=server pill=executor tone=amber
+  participant CLI as CLI / MCP<br/>HTTP clients
+  participant GW as Gateway<br/>Laravel API
+  participant R as Rust Gateway<br/>admission · worker
+  participant B as NATS<br/>orders · receipts
+  participant N as app-dev Node<br/>executor · guest
+  CLI->>GW: Update development mail
+  %%> POST /api/v1/instances/{instance}/mail keeps peer auth and the existing owning-Node access at the PHP front door.
+  GW->>R: Admit mail update
+  %%> Lock the active running development container. Select its Mailpit endpoint and pin the guest, mail resources and eligible web and queue units. Persist the idempotent Operation and worker owner before starting work.
+  R-->>GW: Return acceptance
+  %%> The committed Operation is the only durable caller-visible admission.
+  GW-->>CLI: HTTP 202<br/>Operation ID
+  %%> The caller polls the ordinary Operation endpoint.
+  par Inspect guest units
+    R->>B: Read guest and units<br/>orders per resource
+    %%> Request one Incus state read and file or unit reads per expected socket and service on ports 1025 and 2525. Compare unit names, fragments, ownership, effective links and foreign drop-ins. Missing observation fields remain blocked.
+    N-->>R: Guest observations
+    %%> Require the running guest and enough evidence to preserve the stock conflict checks.
+  and Inspect mail path
+    R->>B: Read owned path state<br/>ACL and listeners
+    %%> Observe bridge and guest ACL state and socket ownership. These reads do not depend on one another. The executor has no admitted per-port TCP listener owner read for this guard, and no ACL scoped read/write pair.
+    N-->>R: Path observations
+    %%> Stock returns a named skip for a foreign listener or unit conflict. No write can precede both validations.
+  end
+  R->>B: Converge allowed path<br/>blocked at pin
+  %%> Reconcile the bridge's Mailpit endpoint and the guest's owned egress rule, preserving unrelated entries. The write requires the observed ownership and revision of these resources.
+  N-->>R: Path receipts
+  %%> Confirm the exact admitted mail path before activation.
+  R->>B: Converge socket pairs<br/>files · units · readback
+  %%> Changed unit files take one file order each, followed by manager reload and each socket or service activation. Guest strict ensure accepts a socket name but cannot establish effective-link and listener ownership. Report readiness only after those checks.
+  N-->>R: Socket readiness
+  %%> Both expected listeners must belong to the ready units before changing the mailer line.
+  R->>B: Set exact mailer line<br/>blocked at pin
+  %%> Update the current guest .env without re-rendering it. Host file.line.ensure lacks guest targeting and the stock duplicate-line and metadata semantics. Values and file content stay private.
+  N-->>R: Mailer line receipt
+  %%> Preserve the skipped, unchanged and changed outcome and the public line summary.
+  opt Mailer line changed
+    R->>B: Refresh selected units<br/>blocked at pin
+    %%> Preserve required app-account preparation, best-effort Laravel config clear and per-unit try-restart. The plain restart primitive cannot stand in for try-restart.
+    N-->>R: Refresh receipts
+    %%> Collect one outcome per actual cache action or unit action.
+  end
+  R->>R: Project mail result
+  %%> Settle the durable Operation after the required receipts. Return mail status, ports and mailer outcome without secrets.
+  CLI->>GW: Read Operation
+  %%> Follow the same authorized polling path as stock.
+  GW-->>CLI: Succeeded<br/>mail path · line status
+  %%> Preserve the stock result and named skips.
