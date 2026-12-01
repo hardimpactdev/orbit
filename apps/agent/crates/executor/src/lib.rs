@@ -116,6 +116,8 @@ impl Run for Families {
             Action::InstanceT3 => instance(order, orbit_executor_instance::t3, output),
             Action::InstanceWorkRead => work_read(order),
             Action::JsonEnsure => host(order, orbit_executor_host::json_ensure, applied),
+            Action::MachineBootRead => host(order, orbit_executor_host::boot_read, json),
+            Action::MachineReboot => machine_reboot(order),
             Action::PosixAclEnsure => host(order, orbit_executor_host::acl_ensure, json),
             Action::ProofNoop => Outcome::Done,
             Action::Sleep => self.sleep(order),
@@ -455,6 +457,20 @@ fn route<T>(
             Outcome::failed(failure.code)
         },
         answer,
+    )
+}
+
+/// `machine.reboot`: the marker is synced, then `/usr/bin/systemctl reboot` runs, unless it already holds this order's nonce.
+/// The receipt says the reboot was requested, or that this order already requested it. It is not the Operation's success.
+fn machine_reboot(order: &VerifiedOrder) -> Outcome {
+    let system = orbit_executor_host::NodeSystem::new(bus::BLOBS_PATH);
+    let nonce = order.nonce().to_string();
+    orbit_executor_host::machine_reboot(&system, order.input(), &nonce).map_or_else(
+        |failure| {
+            log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));
+            Outcome::failed(failure.code)
+        },
+        json,
     )
 }
 
