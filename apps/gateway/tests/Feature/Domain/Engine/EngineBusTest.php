@@ -4,8 +4,15 @@ declare(strict_types=1);
 
 use App\Domain\Executor\SignedExecutorOrder;
 use App\Infrastructure\Engine\EngineBus;
+use App\Infrastructure\Engine\NatsCredentials;
 use Basis\Nats\Client;
 use Basis\Nats\Message\Payload;
+use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Tests\Support\RelayTestClient;
+
+uses(LazilyRefreshDatabase::class);
 
 /** A connection that never touches the network and answers pings and dispatches as told. */
 final class IdleTestClient extends Client
@@ -38,6 +45,10 @@ final class IdleTestClient extends Client
     {
         $this->log[] = 'process';
         if (count(array_keys($this->log, 'process', true)) > 1) {
+            throw new LogicException('end of the fixture');
+        }
+
+        if (isset($this->handlers['relay.open.>'])) {
             throw new LogicException('end of the fixture');
         }
 
@@ -180,4 +191,162 @@ it('reports ready once it subscribed, also when a queued delivery arrives first'
     }))->toThrow(LogicException::class, 'end of the fixture')
         ->and($client->log)->toBe(['ready', 'process', 'event {"queued":true}', 'process'])
         ->and($client->pings)->toBe(0);
+});
+
+it('provisions bounded replay streams and publishes the committed revocation envelope', function (): void {
+    $client = RelayTestClient::install();
+    $bus = app(EngineBus::class);
+    $bus->setup();
+    foreach (['EVENTS' => ['orbit.events.>', 3600], 'TARGET_NOTICES' => ['orbit.conn.target.>', 600]] as $stream => [$subject, $age]) {
+        $config = json_decode($client->requests['$JS.API.STREAM.CREATE.'.$stream], true);
+        expect($config['subjects'])->toBe([$subject])->and($config['retention'])->toBe('limits')
+            ->and($config['max_age'])->toBe($age * 1_000_000_000)->and($config['duplicate_window'])->toBe(120_000_000_000)
+            ->and($config['max_bytes'])->toBe(256 * 1024 * 1024);
+    }
+    expect($bus->publishTargetRevocation('lab', 2, 7, [11, 12]))->toBeTrue()
+        ->and(json_decode($client->requests['orbit.conn.target.a51146d38077ff992eba84cf1d5e9b249073503eb74868699016153b031a38f7.2.revoked']->body, true))->toBe([
+            'environment_id' => 'lab', 'generation' => 2, 'revision' => 7, 'edge_ids' => [11, 12],
+        ]);
+});
+
+it('skips a disabled relay quietly without opening a connection', function (): void {
+    $client = RelayTestClient::install();
+    Log::spy();
+    config(['orbit.engine.nats.seed' => null]);
+    expect(app(EngineBus::class)->publishTargetRevocation('lab', 1, 2, [3]))->toBeFalse()
+        ->and($client->requests)->toBe([]);
+    Log::shouldNotHaveReceived('warning');
+});
+
+it('provisions every machine stream before connecting to an unavailable relay account', function (): void {
+    $core = new RelayTestClient;
+    $attempts = 0;
+    $bus = new EngineBus(function () use ($core, &$attempts): Client {
+        if (++$attempts === 1) {
+            return $core;
+        }
+        throw new RuntimeException('Relay account unavailable');
+    });
+    Log::spy();
+    $bus->setup();
+
+    expect($attempts)->toBe(2)->and(array_keys($core->requests))->toBe(array_map(
+        static fn (string $name): string => '$JS.API.STREAM.CREATE.'.$name,
+        ['ORDERS', 'RECEIPTS', 'ENGINE', 'KV_CONTENT', 'KV_NODES'],
+    ));
+    Log::shouldHaveReceived('warning')->with('engine.relay_setup_failed', ['exception' => RuntimeException::class])->once();
+});
+
+it('replaces an idle relay connection before publishing the next event', function (): void {
+    config(['orbit.engine.nats.seed' => NatsCredentials::newSeed()]);
+    $made = [];
+    $bus = new EngineBus(function () use (&$made): Client {
+        return $made[] = new RelayTestClient;
+    });
+    Log::spy();
+
+    expect($bus->publishTargetRevocation('lab', 1, 1, [1]))->toBeTrue()
+        ->and($made)->toHaveCount(1)
+        ->and($made[0]->pings)->toBe(0);
+
+    $this->travel(5)->seconds();
+    expect($bus->publishTargetRevocation('lab', 1, 2, [2]))->toBeTrue()
+        ->and($made)->toHaveCount(1)
+        ->and($made[0]->pings)->toBe(0);
+
+    $this->travel(11)->seconds();
+    expect($bus->publishTargetRevocation('lab', 1, 3, [3]))->toBeTrue()
+        ->and($made)->toHaveCount(1)
+        ->and($made[0]->pings)->toBe(1);
+
+    $made[0]->alive = false;
+    $this->travel(11)->seconds();
+    expect($bus->publishTargetRevocation('lab', 2, 1, [4]))->toBeTrue()
+        ->and($made)->toHaveCount(2)
+        ->and($made[0]->pings)->toBe(2)
+        ->and($made[0]->requests)->not->toHaveKey(EngineBus::revocationSubject('lab', 2))
+        ->and($made[1]->requests)->toHaveKey(EngineBus::revocationSubject('lab', 2));
+
+    $made[1]->throwOnPing = true;
+    $this->travel(11)->seconds();
+    expect($bus->publishTargetRevocation('lab', 3, 1, [5]))->toBeTrue()
+        ->and($made)->toHaveCount(3)
+        ->and($made[1]->pings)->toBe(1)
+        ->and($made[2]->requests)->toHaveKey(EngineBus::revocationSubject('lab', 3));
+
+    Log::shouldNotHaveReceived('warning');
+});
+
+it('backs off after dispatch on a cached connection fails', function (): void {
+    config(['orbit.engine.nats.seed' => NatsCredentials::newSeed()]);
+    $made = [];
+    $outage = false;
+    $bus = new EngineBus(function () use (&$made, &$outage): Client {
+        $client = new RelayTestClient;
+        $client->unreachable = $outage;
+
+        return $made[] = $client;
+    });
+    Log::spy();
+
+    expect($bus->publishTargetRevocation('lab', 1, 1, [1]))->toBeTrue()
+        ->and($made)->toHaveCount(1);
+
+    $made[0]->unreachable = true;
+    $outage = true;
+    expect($bus->publishTargetRevocation('lab', 2, 1, [2]))->toBeFalse()
+        ->and($made)->toHaveCount(1);
+
+    expect($bus->publishTargetRevocation('lab', 3, 1, [3]))->toBeFalse()
+        ->and($made)->toHaveCount(1);
+    Log::shouldHaveReceived('warning')->once();
+});
+
+it('skips publishing quietly when the Gateway has no address', function (): void {
+    config(['orbit.engine.nats.seed' => NatsCredentials::newSeed()]);
+    Log::spy();
+    expect((new EngineBus)->publishTargetRevocation('lab', 1, 1, []))->toBeFalse();
+    Log::shouldNotHaveReceived('warning');
+});
+
+it('contains a failed address lookup and skips further queries during backoff', function (): void {
+    config(['orbit.engine.nats.seed' => NatsCredentials::newSeed()]);
+    $attempts = 0;
+    DB::connection()->beforeExecuting(function (string $sql) use (&$attempts): void {
+        if (str_contains($sql, '"nodes"')) {
+            $attempts++;
+            throw new RuntimeException('address unavailable');
+        }
+    });
+    Log::spy();
+    $bus = new EngineBus;
+    expect($bus->publishTargetRevocation('lab', 1, 1, []))->toBeFalse()
+        ->and($bus->publishTargetRevocation('lab', 1, 2, []))->toBeFalse()
+        ->and($attempts)->toBe(1);
+    Log::shouldHaveReceived('warning')->once();
+});
+
+it('replaces an idle relay socket before the first consumer open', function (): void {
+    config(['orbit.engine.nats.seed' => NatsCredentials::newSeed()]);
+    $old = new RelayTestClient;
+    $listener = new IdleTestClient;
+    $fresh = new IdleTestClient;
+    $name = 'conn-c-NSERVER-42';
+    $fresh->dispatched = new Payload(json_encode(['name' => $name, 'stream_name' => 'EVENTS', 'config' => ['filter_subject' => 'orbit.events.>']], JSON_THROW_ON_ERROR));
+    $connections = [$old, $listener, $fresh];
+    $bus = new EngineBus(function () use (&$connections): Client {
+        return array_shift($connections);
+    });
+    expect($bus->publishTargetRevocation('lab', 1, 1, []))->toBeTrue();
+    $old->alive = false;
+    $this->travel(11)->seconds();
+    try {
+        $bus->serveRelay();
+    } catch (LogicException $exception) {
+        expect($exception->getMessage())->toBe('end of the fixture');
+    }
+    $request = new Payload('{}');
+    $request->subject = "relay.open.EVENTS.{$name}.events";
+    expect(($listener->handlers['relay.open.>'])($request))->toBe(json_encode(['name' => $name]))
+        ->and($old->pings)->toBe(1);
 });

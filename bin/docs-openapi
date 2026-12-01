@@ -2050,6 +2050,7 @@ def register_conn_schemas():
     components['ConnManagedRealtime'] = closed_object({
         'url': nullable_text, 'key': nullable_text, 'channel': text,
     })
+    components['ConnManagedRealtime']['properties']['relay_url'] = text
     components['ConnManagedAuthority'] = {
         'type': 'object', 'additionalProperties': False,
         'required': ['nonce', 'environment_id', 'generation', 'head_revision', 'server_time', 'kind', 'owed'],

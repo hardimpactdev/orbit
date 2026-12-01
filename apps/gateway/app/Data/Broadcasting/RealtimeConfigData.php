@@ -7,6 +7,7 @@ namespace App\Data\Broadcasting;
 use Spatie\LaravelData\Attributes\MapOutputName;
 use Spatie\LaravelData\Data;
 use Spatie\LaravelData\Mappers\SnakeCaseMapper;
+use Spatie\LaravelData\Optional;
 
 /**
  * What a CLI needs to connect to Reverb on its own: the WebSocket URL, the
@@ -20,5 +21,6 @@ final class RealtimeConfigData extends Data
         public ?string $url,
         public ?string $key,
         public string $channel,
+        public string|Optional $relayUrl,
     ) {}
 }

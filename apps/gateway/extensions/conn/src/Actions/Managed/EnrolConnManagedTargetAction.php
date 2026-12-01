@@ -20,14 +20,9 @@ use RuntimeException;
  */
 final readonly class EnrolConnManagedTargetAction
 {
-    public const string CanonicalUuid = '/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/';
-
     /** @return array{target_id: int, environment_id: string, generation: int, revision: int, node_id: int} */
     public function execute(string $environmentId, string $credentialFile): array
     {
-        if (preg_match(self::CanonicalUuid, $environmentId) !== 1) {
-            throw new ResourceOperationException('conn.managed_environment_id_invalid', 'The environment ID is not a lowercase canonical UUID.', 422);
-        }
         $environment = ConnEnvironment::query()->where('environment_id', $environmentId)->with('node')->first();
         if (! $environment instanceof ConnEnvironment || $environment->node?->status !== LifecycleStatus::Active) {
             throw new ResourceOperationException('conn.managed_target_unknown', 'The environment is not registered on an active Node.', 404);

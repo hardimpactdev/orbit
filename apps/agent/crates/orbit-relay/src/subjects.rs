@@ -1,5 +1,5 @@
 //! NATS stream, bucket, consumer and subject names.
-use crate::ids::{NodeId, OperationId, TargetId};
+use crate::ids::{EnvironmentId, NodeId, OperationId};
 /// NATS name `ORBIT`.
 pub const ACCOUNT: &str = "ORBIT";
 /// NATS name `ORDERS`.
@@ -24,8 +24,8 @@ pub const RECEIPTS_FILTER: &str = "orbit.receipts.*";
 pub const ENGINE_FILTER: &str = "orbit.engine.>";
 /// NATS name `orbit.events.>`.
 pub const EVENTS_FILTER: &str = "orbit.events.>";
-/// NATS name `orbit.target.*.>`.
-pub const TARGET_NOTICES_FILTER: &str = "orbit.target.*.>";
+/// NATS name `orbit.conn.target.>`.
+pub const TARGET_NOTICES_FILTER: &str = "orbit.conn.target.>";
 /// NATS name `orbit.engine.start`.
 pub const ENGINE_START: &str = "orbit.engine.start";
 /// NATS name `orbit.engine.deadline`.
@@ -73,17 +73,11 @@ pub fn content_get_subject(node: &NodeId, digest: &str) -> String {
 pub fn engine_schedule(operation: &OperationId, step: &str, sends: u32) -> String {
     format!("orbit.engine.schedule.{operation}.{step}.{sends}")
 }
-/// Builds the target revoked.
-pub fn target_revoked(target: &TargetId) -> String {
-    format!("orbit.target.{}.revoked", target_token(target))
-}
-/// Builds the target notices filter.
-pub fn target_notices_filter(target: &TargetId) -> String {
-    format!("orbit.target.{}.>", target_token(target))
-}
-// A target occupies one NATS token. Percent is outside the ID alphabet.
-fn target_token(target: &TargetId) -> String {
-    target.as_str().replace('.', "%2E")
+/// Exact filter and subject for one managed environment and enrolment generation.
+pub fn target_revoked(environment: &EnvironmentId, generation: u64) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(environment.as_str().as_bytes());
+    format!("orbit.conn.target.{digest:x}.{generation}.revoked")
 }
 /// Subject for a Gateway record broadcast.
 pub fn event_subject(kind: crate::events::RecordEventType) -> String {
@@ -116,9 +110,26 @@ mod tests {
 
     #[test]
     fn record_and_notice_subjects_match_their_stream_filters() {
-        let target = "a.b".parse().expect("target");
-        assert_eq!(target_revoked(&target), "orbit.target.a%2Eb.revoked");
-        assert_eq!(target_notices_filter(&target), "orbit.target.a%2Eb.>");
+        for (env, hex) in [
+            (
+                "a",
+                "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb",
+            ),
+            (
+                "a.1",
+                "4a5f06ec672e3c2321239ec81dd50afa8a8059e0a55fb93607ac1e43a2bae990",
+            ),
+            (
+                "A_*>é",
+                "9c635a0f48a81735a8322d58e27796c0c7aa128aa545b2b729d01ba272e97b10",
+            ),
+        ] {
+            assert_eq!(
+                target_revoked(&env.parse().expect("environment"), 2),
+                format!("orbit.conn.target.{hex}.2.revoked")
+            );
+        }
+        assert_eq!(TARGET_NOTICES_FILTER, "orbit.conn.target.>");
         assert_eq!(
             event_subject(RecordEventType::DeployStepUpdated),
             "orbit.events.deploy_step.updated"

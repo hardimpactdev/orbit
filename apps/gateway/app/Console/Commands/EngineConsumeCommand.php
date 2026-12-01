@@ -7,8 +7,11 @@ namespace App\Console\Commands;
 use App\Domain\Engine\Engine;
 use App\Domain\Engine\NodeBusAccess;
 use App\Infrastructure\Engine\EngineBus;
+use App\Infrastructure\Engine\GatewayBus;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\Process;
+use Symfony\Component\Process\Exception\ProcessStartFailedException;
+use Symfony\Component\Process\Process as Worker;
 
 /**
  * The state machine's one long-running process (ADR 0271): it applies receipts, start events and deadlines as JetStream
@@ -17,13 +20,30 @@ use Illuminate\Support\Facades\Process;
  */
 final class EngineConsumeCommand extends Command
 {
-    protected $signature = 'orbit:engine-consume';
+    protected $signature = 'orbit:engine-consume {--relay : Serve relay consumer requests}';
 
     protected $description = 'Apply executor receipts and state machine events from NATS JetStream';
 
     public function handle(EngineBus $bus, Engine $engine): never
     {
+        if ($this->option('relay')) {
+            $bus->serveRelay();
+        }
         $bus->setup();
+        $worker = GatewayBus::wsPort() === null ? null : new Worker([PHP_BINARY, base_path('artisan'), 'orbit:engine-consume', '--relay'], base_path(), timeout: null);
+        $nextStart = 0.0;
+        $maintainRelay = static function () use ($worker, &$nextStart): void {
+            if ($worker === null || $worker->isRunning() || hrtime(true) / 1e9 < $nextStart) {
+                return;
+            }
+            $nextStart = hrtime(true) / 1e9 + 5;
+            try {
+                $worker->disableOutput()->start();
+            } catch (ProcessStartFailedException $exception) {
+                report($exception);
+            }
+        };
+        $maintainRelay();
         $this->line('orbit:engine-consume: consuming receipts and engine events');
         $bus->consume(
             static fn (array $receipt) => $engine->onReceipt($receipt),
@@ -35,6 +55,7 @@ final class EngineConsumeCommand extends Command
                     Process::run(['systemd-notify', '--ready', '--pid='.getmypid()]);
                 }
             },
+            $maintainRelay,
         );
     }
 }

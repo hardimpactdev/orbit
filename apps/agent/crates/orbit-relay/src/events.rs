@@ -1,5 +1,5 @@
 //! Record broadcasts and authority changes.
-use crate::ids::{EnvironmentId, TargetId};
+use crate::ids::EnvironmentId;
 use serde::{Deserialize, Serialize};
 
 macro_rules! record_events {
@@ -104,13 +104,26 @@ pub struct SequencedEvent {
 /// Notice that a target's authority has ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthorityRevokedNotice {
-    /// Target whose authority ended.
-    pub target_id: TargetId,
+    /// Managed environment whose access changed.
+    pub environment_id: EnvironmentId,
+    /// Enrolment generation.
+    pub generation: u64,
+    /// Committed authority revision.
+    pub revision: u64,
+    /// Removed access edges.
+    pub edge_ids: Vec<u64>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn managed_revocation_wire_contract() {
+        let wire = serde_json::json!({"environment_id": "lab", "generation": 2, "revision": 7, "edge_ids": [11, 12]});
+        let notice: AuthorityRevokedNotice = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(notice).unwrap(), wire);
+    }
+
     #[test]
     fn gateway_record_names_round_trip() {
         let php = include_str!("../../../../gateway/app/Domain/Broadcasting/RecordEventType.php");
