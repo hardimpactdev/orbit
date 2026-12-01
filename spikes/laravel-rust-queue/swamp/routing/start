@@ -1,23 +1,41 @@
 #!/bin/bash
-# Called inside the disposable fixture's namespaces as its unprivileged user.
+# Called inside one disposable fixture, as the owner of its PHP and Rust processes.
 set -euo pipefail
 umask 077
 D=$1
+bundle=$2
+action=${3:-start}
 source "$D/env.sh"
 R="$D/routing"
-mkdir -m 700 "$R"
-mkdir -p "$R"/{cache,storage/logs,storage/framework/views,storage/framework/cache/data,storage/framework/sessions,cli-home}
-export FIREWALL_SOCKET="$R/backend.sock" SPIKE_FIREWALL_SOCKET="$R/backend.sock"
-export GATEWAY_ROOT="$2/php/apps/gateway" HOME="$R" APP_ENV=testing APP_DEBUG=false DB_CONNECTION=sqlite DB_DATABASE="$D/gateway.sqlite"
-export APP_KEY="base64:$(openssl rand -base64 32)" LARAVEL_STORAGE_PATH="$R/storage" APP_CONFIG_CACHE="$R/cache/config.php" APP_PACKAGES_CACHE="$R/cache/packages.php" APP_SERVICES_CACHE="$R/cache/services.php" APP_ROUTES_CACHE="$R/cache/routes.php" APP_EVENTS_CACHE="$R/cache/events.php"
-export LOG_CHANNEL=stderr CACHE_STORE=file ORBIT_GATEWAY_QUEUE_DRIVER=database ORBIT_DOCUMENT_CLEANUP_RUNTIME="$R/documents" APP_URL=https://127.0.0.1:18443
-setsid "$2/rust-gateway" serve >"$R/rust.log" 2>&1 </dev/null &
-for i in {1..100}; do test -S "$FIREWALL_SOCKET" && break; sleep .1; done
-test -S "$FIREWALL_SOCKET" || { cat "$R/rust.log"; exit 1; }
+gateway="$bundle/php/apps/gateway"
+socket="$R/backend.sock"
+
+if [[ $action == start ]]; then
+    mkdir -m 700 "$R"
+    mkdir -p "$R"/{cache,storage/logs,storage/framework/views,storage/framework/cache/data,storage/framework/sessions,cli-home}
+    openssl rand -base64 32 >"$R/app-key"
+    SPIKE_FIREWALL_SOCKET="$socket" SPIKE_TRACE_FAMILY_INGRESS=1 setsid "$bundle/rust-gateway" serve >"$R/rust.log" 2>&1 </dev/null &
+    for i in {1..100}; do test -S "$socket" && break; sleep .1; done
+    test -S "$socket" || { cat "$R/rust.log"; exit 1; }
+fi
+
 unset ORBIT_EXECUTOR_SIGNING_KEY ORBIT_NATS_SEED
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=route-test -addext 'subjectAltName=IP:127.0.0.1' -keyout "$R/key" -out "$R/cert" 2>/dev/null
-cat >"$R/fpm.conf" <<FPM
+export HOME="$R" APP_ENV=testing APP_DEBUG=false DB_CONNECTION=sqlite DB_DATABASE="$D/gateway.sqlite"
+export APP_KEY="base64:$(cat "$R/app-key")" LARAVEL_STORAGE_PATH="$R/storage" APP_CONFIG_CACHE="$R/cache/config.php" APP_PACKAGES_CACHE="$R/cache/packages.php" APP_SERVICES_CACHE="$R/cache/services.php" APP_ROUTES_CACHE="$R/cache/routes.php" APP_EVENTS_CACHE="$R/cache/events.php"
+export LOG_CHANNEL=stderr CACHE_STORE=file ORBIT_GATEWAY_QUEUE_DRIVER=database ORBIT_DOCUMENT_CLEANUP_RUNTIME="$R/documents" APP_URL=https://127.0.0.1:18443
+case $action in
+    start|rust) export ORBIT_RUST_FIREWALL_SOCKET="$socket" ;;
+    php) unset ORBIT_RUST_FIREWALL_SOCKET ;;
+    *) exit 2 ;;
+esac
+php "$gateway/artisan" config:cache --no-ansi >/dev/null
+php -r '$socket = (require getenv("APP_CONFIG_CACHE"))["orbit"]["rust_family_sockets"]["firewall"]; exit(($socket ?? "") === (getenv("ORBIT_RUST_FIREWALL_SOCKET") ?: "") ? 0 : 1);'
+
+if [[ $action == start ]]; then
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=route-test -addext 'subjectAltName=IP:127.0.0.1' -keyout "$R/key" -out "$R/cert" 2>/dev/null
+    cat >"$R/fpm.conf" <<FPM
 [global]
+pid=$R/fpm.pid
 error_log=$R/fpm.log
 [fixture]
 listen=$R/fpm.sock
@@ -25,10 +43,11 @@ pm=static
 pm.max_children=2
 clear_env=no
 catch_workers_output=yes
+access.log=$R/fpm-access.log
+access.format="%f %m %r %s"
 FPM
-setsid php-fpm8.5 -F -y "$R/fpm.conf" >"$R/fpm.out" 2>&1 </dev/null &
-# No system configuration, admin endpoint, public port or remote upstream.
-cat >"$R/Caddyfile" <<CADDY
+    setsid php-fpm8.5 -F -y "$R/fpm.conf" >"$R/fpm.out" 2>&1 </dev/null &
+    cat >"$R/Caddyfile" <<CADDY
 {
     admin off
     auto_https disable_redirects
@@ -37,13 +56,28 @@ cat >"$R/Caddyfile" <<CADDY
 https://127.0.0.1:18443 {
     bind 127.0.0.1
     tls $R/cert $R/key
-    root * $2
-    rewrite * /index.php
+    root * $gateway/public
     php_fastcgi unix/$R/fpm.sock
 }
 CADDY
-setsid caddy run --config "$R/Caddyfile" >"$R/caddy.log" 2>&1 </dev/null &
-printf '{"active_gateway":"fx","gateways":{"fx":{"url":"https://127.0.0.1:18443","ca_path":"%s/cert"}}}' "$R" >"$R/cli-home/config.json"
-for i in {1..100}; do curl --noproxy '*' -fsS --cacert "$R/cert" https://127.0.0.1:18443/up >/dev/null 2>&1 && exit 0; sleep .1; done
+    setsid caddy run --config "$R/Caddyfile" >"$R/caddy.log" 2>&1 </dev/null &
+    printf '{"active_gateway":"fx","gateways":{"fx":{"url":"https://127.0.0.1:18443","ca_path":"%s/cert"}}}' "$R" >"$R/cli-home/config.json"
+else
+    master=$(cat "$R/fpm.pid")
+    mapfile -t previous < <(pgrep -P "$master")
+    (( ${#previous[@]} > 0 ))
+    kill -USR2 "$master"
+    for pid in "${previous[@]}"; do
+        for i in {1..100}; do [[ ! -d /proc/$pid ]] && break; sleep .1; done
+        [[ ! -d /proc/$pid ]]
+    done
+fi
+for i in {1..100}; do
+    if curl --noproxy '*' -fsS --cacert "$R/cert" "$APP_URL/up" >/dev/null 2>&1; then
+        echo "php_entry=$gateway/public/index.php firewall_owner=$([[ $action == php ]] && echo php || echo rust)"
+        exit 0
+    fi
+    sleep .1
+done
 tail -n 10 "$R/fpm.out" "$R/fpm.log" "$R/caddy.log" || true
 exit 1

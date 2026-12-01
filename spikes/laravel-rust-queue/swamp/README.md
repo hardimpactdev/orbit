@@ -2,6 +2,8 @@
 
 ## Overview
 
+The [public routing proof](routing/README.md) exercises the family through the ordinary PHP front controller. It covers backend selection, caller identity, MCP dispatch, the CLI, failures and switching back to PHP with work in flight. Its native run and binary are pinned separately from the family behavior suite below.
+
 On instance 4225, the integrated Rust Gateway passed 67 distinct accepted cases on the same release binary. The 29 original native runs covered 21 allow, 9 deny, 14 remove and 23 list cases. Eight of the nine deny cases earned credit in that batch. A 30th run supplied the independent c2 verdict after comparison with the public PHP route. The alternate deny fixture adds zero cases. Each operation packet links the catalog expectation to the native job, assert expression, observed stdout and result version. [Integrated manifest](evidence/integrated/manifest.json)
 
 | Operation | Accepted | Evidence |

@@ -17,7 +17,7 @@ Ad-hoc reviewers outside task copies, such as Codex agents an owner starts, appl
 
 Check correctness, regressions, test coverage, architectural decisions, and documentation. Inspect the required CI results. Check affected security boundaries, including ownership, untrusted input, credentials, TLS, and SSH identities.
 
-For PHP-to-Rust family routing, review the [family routing evidence](../route-gateway-family/SKILL.md). Look for actual public calls, preserved caller identity and unrelated PHP traffic at the same address.
+For PHP-to-Rust family routing, review the [family routing evidence](../route-gateway-family/SKILL.md). Verify the ordinary PHP entry point, per-family selection, public caller identity and unrelated PHP traffic. For a production change, check ownership of open Operations, queued jobs, engine events and receipts across both cutover and rollback.
 
 For a change to the Rust executor or to an engine flow, apply [Primitives](../../../docs/reference/executor.md#primitives). List every action the diff adds or changes and check each against the five conditions. An action fails them when it holds an Orbit concept, builds an Orbit name or path, bundles several resources, or ports an Operation, a step or a Swamp phase. A task that touches the executor names the five conditions as a deliverable, so such an action is a missed deliverable and blocks under the reviewer rule, also behind a flag that is off. When the brief does not name them, put the finding first in the report and say that the owner decides before merge. The fix is a flow in the Gateway that composes catalogue primitives.
 

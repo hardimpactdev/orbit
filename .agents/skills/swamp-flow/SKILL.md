@@ -9,7 +9,7 @@ Start from the command's chart and public page. The [chart README](../../../docs
 
 Load the official [swamp skill](../../../.agents/swamp-upstream/skills/swamp/SKILL.md) for native CLI and workflow mechanics. Use the [porting reference](../../../docs/swamp/porting.md) for Orbit integration and [ansible-phase](../ansible-phase/SKILL.md) for playbooks.
 
-For a workflow that proves PHP and Rust serve a shared Gateway address, follow the [family routing proof](../route-gateway-family/SKILL.md).
+For a family migration, drive the [family routing proof](../route-gateway-family/SKILL.md) through the ordinary PHP Gateway. Keep per-family fixtures and native histories independent so families can be proved concurrently.
 
 ## Implement and check
 

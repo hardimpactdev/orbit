@@ -21,12 +21,14 @@
 
 use std::net::SocketAddr;
 
+use laravel::axum::Extension;
 use laravel::axum::body::Bytes;
 use laravel::axum::extract::{ConnectInfo, Path};
 use laravel::axum::http::{HeaderMap, StatusCode};
 use laravel::axum::response::Response;
 use serde_json::{Map, Value, json};
 
+use crate::firewall_ingress::PhpIngress;
 use crate::activity_http::{Answer, active_peer, allows_serving, error, gateway_db, request_id, respond};
 use crate::engine::{self, WRITER};
 
@@ -100,17 +102,43 @@ pub struct Allow {
 }
 
 /// The request's Idempotency-Key: none, or the header's values (PHP takes `headers->all()`).
-pub type Key = Option<Vec<String>>;
+pub type Key = Option<IdempotencyKey>;
 
-pub async fn allow(ConnectInfo(peer): ConnectInfo<SocketAddr>, Path(node): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
+pub struct IdempotencyKey {
+    values: Vec<String>,
+    fingerprint: Option<String>,
+}
+
+impl IdempotencyKey {
+    pub fn from_mcp(value: String) -> Self {
+        Self { values: vec![value], fingerprint: None }
+    }
+
+    pub fn from_http(headers: &HeaderMap, ingress: Option<Extension<PhpIngress>>) -> Key {
+        let values: Vec<_> = headers.get_all("idempotency-key").iter()
+            .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned()).collect();
+        if values.is_empty() {
+            return None;
+        }
+        let fingerprint = ingress.and_then(|Extension(ingress)| ingress.fingerprint);
+        Some(Self { values, fingerprint })
+    }
+}
+
+pub async fn allow(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(node): Path<String>,
+    ingress: Option<Extension<PhpIngress>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let request_id = request_id(&headers);
-    let values: Vec<String> = headers.get_all("idempotency-key").iter().map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()).collect();
-    let key = (!values.is_empty()).then_some(values);
+    let key = IdempotencyKey::from_http(&headers, ingress);
     let (status, body) = admitted(peer, &node, &body, key, &request_id).await;
     respond(status, &request_id, body)
 }
 
-/// The route as HTTP and MCP run it, from the request's raw body; on a 202 for a new run, the engine's start follows the commit.
+/// HTTP and MCP share this admission path. A new run publishes its start after the database commit.
 pub async fn admitted(peer: SocketAddr, node: &str, content: &[u8], key: Key, request_id: &str) -> (StatusCode, Value) {
     started(admit(peer, node, content, key, request_id).await, KIND).await
 }
@@ -181,14 +209,14 @@ pub async fn prelude(peer: SocketAddr, node: &str, content: &[u8], key: Key, kin
     // HandleOperationIdempotency: after access, before the Form Request.
     let keyed = match key {
         None => None,
-        Some(values) => {
+        Some(IdempotencyKey { values, fingerprint }) => {
             let valid = values.len() == 1 && (1..=128).contains(&values[0].len())
                 && values[0].bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'));
             if !valid {
                 return Ok(Err(error(StatusCode::UNPROCESSABLE_ENTITY, "validation.failed", "The request data is invalid.",
                     json!({"Idempotency-Key": ["The Idempotency-Key header must have 1 to 128 characters from A-Z a-z 0-9 . _ : -."]}))));
             }
-            let fingerprint = fingerprint_for(kind, target.id, content);
+            let fingerprint = fingerprint.unwrap_or_else(|| fingerprint_for(kind, target.id, content));
             if let Some(replayed) = replay(kind, &values[0], &fingerprint, request_id).await? {
                 return Ok(Err(replayed));
             }
@@ -658,6 +686,15 @@ mod tests {
 
 #[cfg(test)]
 mod fingerprint_tests {
+    #[test]
+    fn public_tcp_headers_cannot_set_an_admissions_fingerprint() {
+        let mut headers = super::HeaderMap::new();
+        headers.insert("idempotency-key", "public".parse().unwrap());
+        headers.insert("x-orbit-ingress-fingerprint", "ab".repeat(32).parse().unwrap());
+        let key = super::IdempotencyKey::from_http(&headers, None).unwrap();
+        assert!(key.fingerprint.is_none());
+    }
+
     /// Values from PHP's OperationRequestFingerprint::make for `firewall:allow` on Node 2 (artisan tinker, this checkout).
     #[test]
     fn the_fingerprint_matches_php() {

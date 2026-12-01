@@ -27,6 +27,18 @@ The environment file path depends on how the Gateway is deployed:
 
 Installed Gateways cache configuration, so edits take effect only after [Apply an env change](/reference/gateway-recovery#apply-an-env-change).
 
+## Firewall routing in the development spike
+
+On the spike checkout, set `ORBIT_RUST_FIREWALL_SOCKET` to the absolute path of the Rust Gateway's private Unix socket in the disposable Gateway environment. Laravel reads it as `orbit.rust_family_sockets.firewall`. An empty or unset value selects PHP. A configured socket selects Rust for `firewall:allow`, `firewall:deny`, `firewall:remove` and `firewall:list` at the ordinary PHP Gateway address. The same selection applies to the CLI, HTTP and [MCP tools](/reference/mcp). Only the PHP and Rust Gateway processes may write requests to that socket because Rust trusts the caller address supplied there.
+
+PHP enforces its normal caller and Node access checks before handing the request to Rust and records the request's Activity. Rust receives the original peer address and checks it against the shared database.
+
+For firewall mutations, PHP sends the input fields Laravel parsed. A keyed write also carries the fingerprint PHP computed from the original public request. Rust uses it to replay the same Operation across a switch, even when the private JSON body differs from the original form submission.
+
+If PHP cannot reach the configured backend, the request fails with HTTP 503 and `firewall.gateway_unavailable`. PHP never retries a write locally. Clearing the setting and loading the new configuration switches subsequent requests to PHP. Operations already accepted still need a worker to finish them.
+
+The switch selects a request handler. The separate `ORBIT_ENGINE_KINDS` setting and Node capabilities determine which Operations can use the [Gateway engine](/reference/gateway-engine). A firewall mutation that needs execution and cannot use the engine runs a Swamp workflow in PHP. In the Rust spike that branch rolls back admission and returns HTTP 503 with `spike.swamp_fallback_unavailable`. Production rollout needs a disposition for those targets and a [worker handover rehearsal](/contributor-guide#port-a-gateway-family-to-rust).
+
 ## Required Swamp SSH identity
 
 Every deployment must set `ORBIT_SWAMP_SSH_PUBLIC_KEY` to the OpenSSH public key of the swamp role worker identity (`ssh-keygen -y -f /etc/orbit/node-proxy/id_ed25519` on the swamp Node). Without a valid key, SSH-backed operations refuse with HTTP 503 (`swamp.ssh_identity_unavailable`). Update this key whenever rotating that identity.

@@ -19,6 +19,7 @@ use App\Http\Middleware\RecordCommandActivity;
 use App\Http\Middleware\RequireActiveWireGuardPeer;
 use App\Http\Middleware\RequireEnabledExtension;
 use App\Http\Middleware\RequireNodeAccess;
+use App\Http\Middleware\RouteRustFamily;
 use App\Http\Middleware\ValidateRequestBodySize;
 use App\Http\Responses\ApiErrorResponse;
 use App\Infrastructure\Activity\ActivityShutdownFinalizer;
@@ -124,7 +125,8 @@ $app = Application::configure(basePath: dirname(__DIR__))
         $middleware->prependToPriorityList(SubstituteBindings::class, RequireActiveWireGuardPeer::class);
         $middleware->appendToPriorityList(SubstituteBindings::class, RequireNodeAccess::class);
         $middleware->appendToPriorityList(RequireNodeAccess::class, RequireEnabledExtension::class);
-        $middleware->appendToPriorityList(RequireEnabledExtension::class, HandleOperationIdempotency::class);
+        $middleware->appendToPriorityList(RequireEnabledExtension::class, RouteRustFamily::class);
+        $middleware->appendToPriorityList(RouteRustFamily::class, HandleOperationIdempotency::class);
     })
     ->withExceptions(
         function (Exceptions $exceptions): void {

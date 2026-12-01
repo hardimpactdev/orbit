@@ -9,7 +9,7 @@ This is the entry point for fleet-proof work. Design and run the proofs before o
 
 Run `orbit proof FAMILY:COMMAND --group=ID --json` for the task group whose copy you are proving. It tests the current checkout, committed or not. Follow [`orbit proof`](../../../docs/cli/proof/proof.mdx) for prerequisites, refusals, resets and evidence: it resets the nested fleet before each batch and leaves the last batch's state for inspection, not a clean fleet. Build no second runner.
 
-For a family served by Rust behind the public Gateway, use the [family routing proof](../route-gateway-family/SKILL.md) to cover the HTTP and MCP entry points on the same address.
+For a family served by Rust behind PHP, use the [family routing proof](../route-gateway-family/SKILL.md) to cover the ordinary public address through HTTP, MCP and the existing CLI. Keep this result beside the family's native behavior cases.
 
 ## The nested fleet of a task copy
 

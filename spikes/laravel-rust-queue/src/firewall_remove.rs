@@ -17,12 +17,14 @@
 
 use std::net::SocketAddr;
 
+use laravel::axum::Extension;
 use laravel::axum::body::Bytes;
 use laravel::axum::extract::{ConnectInfo, Path};
 use laravel::axum::http::{HeaderMap, StatusCode};
 use laravel::axum::response::Response;
 use serde_json::{Map, Value, json};
 
+use crate::firewall_ingress::PhpIngress;
 use crate::activity_http::{Answer, error, request_id, respond};
 use crate::engine::{self, WRITER};
 #[cfg(test)]
@@ -47,15 +49,20 @@ pub struct RuleRow {
     pub label: Option<String>,
 }
 
-pub async fn remove(ConnectInfo(peer): ConnectInfo<SocketAddr>, Path(node): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
+pub async fn remove(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(node): Path<String>,
+    ingress: Option<Extension<PhpIngress>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let request_id = request_id(&headers);
-    let values: Vec<String> = headers.get_all("idempotency-key").iter().map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()).collect();
-    let key = (!values.is_empty()).then_some(values);
+    let key = firewall::IdempotencyKey::from_http(&headers, ingress);
     let (status, body) = admitted(peer, &node, &body, key, &request_id).await;
     respond(status, &request_id, body)
 }
 
-/// The route as HTTP and MCP run it, from the request's raw body; on a 202 for a new run, the engine's start follows the commit.
+/// HTTP and MCP share this admission path. A new run publishes its start after the database commit.
 pub async fn admitted(peer: SocketAddr, node: &str, content: &[u8], key: Key, request_id: &str) -> (StatusCode, Value) {
     firewall::started(admit(peer, node, content, key, request_id).await, Kind::Remove.name()).await
 }

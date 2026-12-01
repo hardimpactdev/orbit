@@ -1,8 +1,8 @@
 # Spike: the overdue alert on laravel-rust 0.1.1's native queue
 
-Implementation 2 of the Gateway Rust spike. Implementation 1 (plain Rust that speaks PHP Laravel's queue protocol) is in [../gateway-rust-queue](../gateway-rust-queue/README.md). This folder runs the same job, `SendOperationOverdueAlert`, as a registered [laravel-rust](https://crates.io/crates/laravel-rust) 0.1.1 job on its own Redis queue `orbit-alerts`, worked by the framework's `queue:work`. It ran in the development instance `gateway-rust-spike` only and changes no Gateway file.
+The original queue experiment ran `SendOperationOverdueAlert` as a registered [laravel-rust](https://crates.io/crates/laravel-rust) 0.1.1 job on its own Redis queue, `orbit-alerts`, worked by the framework's `queue:work`. The [first implementation](../gateway-rust-queue/README.md) spoke PHP Laravel's queue protocol. Both experiments ran in the development instance `gateway-rust-spike`.
 
-The [firewall family Overview](swamp/README.md#overview) records the integrated allow, deny, remove and list proofs and their PHP comparisons. The measurements below describe the workloads and builds named in each section.
+The later [firewall family proof](swamp/README.md#overview) covers allow, deny, remove and list. The [public routing experiment](swamp/routing/README.md) exercises the ordinary PHP Gateway with those four endpoints switched to Rust. The queue and timing sections below describe their original workloads and builds.
 
 ## Shape
 

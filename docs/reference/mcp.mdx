@@ -12,6 +12,8 @@ covers:
 
 The Gateway serves a Model Context Protocol (MCP) server so AI agents can operate Orbit directly without shelling out to the CLI. Every tool call dispatches through Laravel's HTTP kernel as the matching API request, enforcing the same WireGuard identity, access grants, validation, redaction, and [Activity](/cli/activity) logging.
 
+In the [firewall routing spike](/reference/gateway-environment#firewall-routing-in-the-development-spike), the matched API route selects Rust for the family. Both MCP endpoints use that same route. PHP still serves tool discovery, formats results and dispatches each call in a batch, so clients can mix a firewall action with a PHP-served Operation read in one batch.
+
 ## Endpoints
 
 Both endpoints speak streamable HTTP and expose the same operator catalogue, protected by [Browser access to the Gateway](/reference/browser-access):

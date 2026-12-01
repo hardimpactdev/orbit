@@ -9,7 +9,7 @@ use laravel::Application;
 use laravel::axum::{
     self,
     extract::{ConnectInfo, Request},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::Response,
 };
@@ -45,6 +45,33 @@ pub fn serve(app: io::Result<Application>, path: &Path) -> ExitCode {
     }
 }
 
+/// Only the Unix listener can set this extension. PHP audits the request and fingerprints
+/// its original bytes before forwarding the input parsed by the public Gateway.
+#[derive(Clone)]
+pub struct PhpIngress {
+    pub fingerprint: Option<String>,
+}
+
+impl PhpIngress {
+    fn from_headers(headers: &HeaderMap) -> Result<Self, StatusCode> {
+        let fingerprint = headers
+            .get("x-orbit-ingress-fingerprint")
+            .map(|value| value.to_str())
+            .transpose()
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        if fingerprint.is_some() != headers.contains_key("idempotency-key") {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        if fingerprint
+            .is_some_and(|hash| hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()))
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let fingerprint = fingerprint.map(str::to_owned);
+        Ok(Self { fingerprint })
+    }
+}
+
 async fn original_peer(mut request: Request, next: Next) -> Result<Response, StatusCode> {
     let ip: IpAddr = request
         .headers_mut()
@@ -54,10 +81,45 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
     request
         .extensions_mut()
         .insert(ConnectInfo(SocketAddr::new(ip, 0)));
-    let mut response = next.run(request).await;
-    response.headers_mut().insert(
-        "x-orbit-spike-handler",
-        "rust".parse().expect("static header"),
-    );
+    let ingress = PhpIngress::from_headers(request.headers())?;
+    request.extensions_mut().insert(ingress);
+    // In the disposable workflow, attribute a completed request independently of PHP.
+    let observed = std::env::var_os("SPIKE_TRACE_FAMILY_INGRESS").map(|_| {
+        (
+            request.method().to_string(),
+            request.uri().path().to_owned(),
+        )
+    });
+    let response = next.run(request).await;
+    if let Some((method, path)) = observed {
+        let row = serde_json::json!([method, path, ip, response.status().as_u16()]);
+        eprintln!("family-ingress {row}");
+    }
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_keyed_private_handoff_supplies_the_public_requests_fingerprint() {
+        let mut headers = HeaderMap::new();
+        let digest = "bc".repeat(32);
+        assert!(
+            PhpIngress::from_headers(&headers)
+                .unwrap()
+                .fingerprint
+                .is_none()
+        );
+        headers.insert("idempotency-key", "same-write".parse().unwrap());
+        assert!(PhpIngress::from_headers(&headers).is_err());
+        headers.insert("x-orbit-ingress-fingerprint", "invalid".parse().unwrap());
+        assert!(PhpIngress::from_headers(&headers).is_err());
+        headers.insert("x-orbit-ingress-fingerprint", digest.parse().unwrap());
+        let ingress = PhpIngress::from_headers(&headers).unwrap();
+        assert_eq!(ingress.fingerprint.as_deref(), Some(digest.as_str()));
+        headers.remove("idempotency-key");
+        assert!(PhpIngress::from_headers(&headers).is_err());
+    }
 }

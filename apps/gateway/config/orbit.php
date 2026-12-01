@@ -24,6 +24,10 @@ if (is_string($configuredHome) && $configuredHome !== '') {
 $gatewayPath = static fn (string $path): string => str_starts_with($path, '/') ? $path : base_path($path);
 
 return [
+    // Empty keeps this route group in PHP. A configured socket is the sole backend for the family.
+    'rust_family_sockets' => [
+        'firewall' => env('ORBIT_RUST_FIREWALL_SOCKET', ''),
+    ],
     'recipe_snapshot_cache' => env('ORBIT_RECIPE_SNAPSHOT_CACHE'),
     'ssh_mux_directory' => env('ORBIT_GATEWAY_SSH_MUX'),
     // Set by the Gateway release container runtime. A container Gateway decides serving from the host inventory.

@@ -1,13 +1,13 @@
 ---
 name: migrate-gateway-operation
-description: Migrates one Gateway operation kind from PHP to the Rust Gateway with an optimized chart and an end-to-end proof. Use when porting an Operation's HTTP and MCP entry, engine and receipts to Rust.
+description: Port the behavior of one PHP Gateway Operation to Rust for a family migration. Use for handler, admission, engine and receipt parity against the operation's chart and native cases.
 ---
 
 # Migrate a Gateway operation
 
-For an implemented family, use [route a Gateway family](../route-gateway-family/SKILL.md) to prove the public address selects Rust. Keep operation parity, family routing and executor primitive evidence distinct.
+The family stays on PHP while its handlers are ported. Share the handler between caller paths. Keep MCP discovery and tool dispatch at the PHP front door. Include read-only routes in the family inventory even though they have no Operation. Once the whole family is ready, use [route a Gateway family](../route-gateway-family/SKILL.md) to exercise the switch through the public address.
 
-Start from the kind's real chart, its PHP entry and its executor primitive. Critique the common path with [flow-tighten](../flow-tighten/SKILL.md). Remove or merge only work whose access, durability, idempotency, verification and failure outcomes survive. Before coding, render the proposed chart (`bin/docs-flows`) for review, marking implemented and proposed, and run `bin/check-flows`.
+Start from the kind's accepted chart, its PHP entry, its queued work and each supported execution path. Record which Node capabilities and engine settings select a different path. Reuse existing host primitives. For a requested flow change, use [flow-tighten](../flow-tighten/SKILL.md), render the proposed chart with `bin/docs-flows` and run `bin/check-flows`. Preserve the approved chart and expectations during a parity port. Keep a PHP/Rust discrepancy open until a reference run or an explicitly approved expectation resolves it.
 
 Build:
 

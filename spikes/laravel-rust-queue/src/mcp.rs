@@ -237,12 +237,12 @@ pub async fn handle(ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderM
                     Some(node) => {
                         let mut body = arguments.as_object().cloned().unwrap_or_default();
                         body.remove("node");
-                        let key = body.remove("Idempotency-Key").map(|value| vec![match value {
+                        let key = body.remove("Idempotency-Key").map(|value| crate::firewall::IdempotencyKey::from_mcp(match value {
                             Value::String(s) => s,
                             Value::Number(n) => php_scalar(&n),
                             Value::Bool(true) => "1".to_owned(),
                             _ => String::new(),
-                        }]);
+                        }));
                         let content = crate::php_json::encode(&Value::Object(body));
                         let (status, body) = match name {
                             FIREWALL_DENY => crate::firewall_deny::admitted(peer, &node, content.as_bytes(), key, &inner).await,

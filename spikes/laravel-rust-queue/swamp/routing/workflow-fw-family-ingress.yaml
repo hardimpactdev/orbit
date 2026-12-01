@@ -1,7 +1,7 @@
 id: 55ea4c3b-0323-4ad9-b675-c84cebcaf11c
 name: fw-family-ingress
 version: 1
-description: Route the firewall family at one TLS Gateway through its existing API and MCP catalogue.
+description: Serve the four firewall routes through the ordinary PHP Gateway with a configured private Rust handler.
 inputs:
   type: object
   properties:
@@ -19,14 +19,17 @@ jobs:
           N: '${{ inputs.fixture }}'
           FX: /home/orbit/fw-proof/bundles/int-78bce7ff1212/fixture/fx
           A: /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts
-          B: /home/orbit/fw-proof/routing-test
+          B: /home/orbit/fw-proof/routing-normal
         run: |-
           set -eu
-          "$FX" up "$N"
+          FX_GATEWAY_BIN="$B/rust-gateway" "$FX" up "$N"
           "$FX" proc "$N" stop-serve
           D=$("$FX" path "$N")
           "$FX" in "$N" -- "$B/start" "$D" "$B"
-          sha256sum "$B/rust-gateway" "$A/orbit-agent" "$B/php/apps/gateway/resources/mcp/tools.json"
+          cd "$B"
+          sha256sum rust-gateway start probe.py repo/workflows/workflow-fw-family-ingress.yaml "$A/orbit-agent" "$A/cli/apps/cli/orbit" "$FX"
+          cd php/apps/gateway
+          sha256sum public/index.php bootstrap/app.php config/orbit.php routes/api/firewall.php app/Http/Middleware/RouteRustFamily.php app/Http/Middleware/HandleOperationIdempotency.php resources/mcp/tools.json composer.lock
 - name: routing
   dependsOn: [{job: setup, condition: &ok {type: succeeded}}]
   steps:
@@ -123,6 +126,25 @@ jobs:
       expr: >-
         steps["controls"].outputs.stdout.contains('"surface": "controls", "passed": 7')
       message: controls routing assertions failed
+      severity: high
+  - name: rollback
+    dependsOn: [{step: controls-verdict, condition: *ok}]
+    task:
+      <<: *cmd
+      behaviorName: '${{ "fw-route-rollback-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: |-
+          set -eu
+          D=$("$FX" path "$N")
+          "$FX" in "$N" -- python3 "$B/probe.py" "$D" "$A/cli/apps/cli/orbit" rollback
+  - name: rollback-verdict
+    dependsOn: [{step: rollback, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["rollback"].outputs.stdout.contains('"surface": "rollback", "passed": 9')
+      message: rollback and worker ownership assertions failed
       severity: high
 - name: cleanup
   dependsOn:

@@ -74,7 +74,7 @@ A brief states the problem and the outcome the group must reach. The implementer
 
 ### Group brief
 
-When the requested outcome is serving one implemented family from Rust, scope the deliverable to [family routing](../route-gateway-family/SKILL.md). Track missing Operation handlers or new host primitives separately when the request includes them.
+For a PHP-to-Rust migration, scope each family's work to its reads, mutations and approved native cases. Give shared ingress, consumer ownership and final public proofs one integration owner. Use [family routing](../route-gateway-family/SKILL.md) for the switch after handler parity; use [operation migration](../migrate-gateway-operation/SKILL.md) for a missing Operation. A host primitive has its own contract and proof.
 
 A group that adds or changes an executor action, or moves an Operation kind to the Gateway engine, carries a `review` deliverable for the five conditions in [Primitives](../../../docs/reference/executor.md#what-a-primitive-may-be), and puts that page in its read-first paths.
 

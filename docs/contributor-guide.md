@@ -86,6 +86,18 @@ Command families register in separate files so parallel PRs do not conflict on c
 | CLI vocabulary | `apps/cli/app/CommandVocabulary/<family>.php` |
 | Docs navigation | `docs/navigation/<page-or-family>.json` |
 
+### Port a Gateway family to Rust
+
+Port one family at a time behind the ordinary PHP Gateway. PHP serves the existing address, accepts CLI and dashboard HTTP requests, and translates each MCP tool call into an internal API request. Select the backend at the matched API route. A mixed MCP batch can then call two families with different owners. PHP serves tool discovery, batch responses and the existing Operation polling route.
+
+Family owners can develop in parallel. Each owns their family's named routes, reads, mutations and approved Swamp cases. Pin the PHP reference revision and record any behavior changes that land there during the port. Before enabling the family, compare the candidate against the current PHP contract and rerun affected cases. Give shared ingress, Operation storage and engine consumer changes one integration owner. Use separate fixture names, databases, sockets and buses so one run cannot settle another run's messages.
+
+Prove each family twice at different boundaries. First prove its behavior on a disposable target against its approved cases. Then send its HTTP, MCP and CLI requests to the ordinary Gateway address, identify the responding backend, and poll every accepted mutation to its terminal result. Include a PHP-owned family in the same run. An executor primitive proof covers only the host action. The firewall spike uses a [private socket setting](/reference/gateway-environment#firewall-routing-in-the-development-spike).
+
+Before a production switch, rehearse worker ownership on the release topology. The firewall spike runs a Rust engine on a private bus. PHP and Rust currently use the same JetStream consumers, `gateway-engine` and `gateway-receipts`. Prove which worker acknowledges each event and receipt, including an unrelated PHP Operation, and which reconciler may resume an in-flight firewall Operation after restart. A shared database makes both Operations visible but does not assign that work.
+
+Rehearse the switch back with accepted work still in flight. Either let the current worker finish it before switching or prove it can finish under a recorded owner through the switch. Check the original Operation ID, target effect and idempotent retry from the public address. Keep rollback available only while PHP can read the stored state and honor the public contract.
+
 ## 3. Implement and verify
 
 Keep project-specific implementation details in each project's `AGENTS.md` (mirrored via `CLAUDE.md`) and `.agents/skills` (symlinked at `.claude/skills`).

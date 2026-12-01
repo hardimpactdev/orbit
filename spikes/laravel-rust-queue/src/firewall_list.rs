@@ -12,7 +12,8 @@
 //!    without `backend_status`; `managed` adds ListManagedFirewallRulesAction (crate::firewall_desired); `live` adds the
 //!    agent's liveness (NodeAgentLiveness) and the comparison with the last `ufw` fact (ListLiveFirewallRulesAction,
 //!    LiveFirewallSnapshot).
-//! 6. The read audit (crate::read_audit), with no subject: the route binds no model.
+//! 6. Record the read once. The ordinary PHP Gateway owns Activity for requests it forwards.
+//!    Direct Rust requests use crate::read_audit, with no subject because the route binds no model.
 //!
 //! The agent's liveness reads PHP's own AgentStateView store, the file cache at `$ORBIT_HOME/cache/agent-view`
 //! (CacheAgentStateView). Without `ORBIT_HOME` there is no view, as when the store is empty: an eligible Node's agent is
@@ -20,17 +21,30 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+use laravel::axum::Extension;
 use laravel::axum::extract::{ConnectInfo, RawQuery};
 use laravel::axum::http::{HeaderMap, StatusCode};
 use laravel::axum::response::Response;
 use serde_json::{Map, Value, json};
 
+use crate::firewall_ingress::PhpIngress;
 use crate::activity_http::{Answer, NodeRow, active_peer, allows_serving, error, gateway_db, request_id, respond};
 use crate::firewall_desired::{DesiredError, DesiredRule, desired_rules};
 
-pub async fn list(ConnectInfo(peer): ConnectInfo<SocketAddr>, RawQuery(query): RawQuery, headers: HeaderMap) -> Response {
+pub async fn list(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    RawQuery(query): RawQuery,
+    php_ingress: Option<Extension<PhpIngress>>,
+    headers: HeaderMap,
+) -> Response {
     let request_id = request_id(&headers);
-    let (status, body) = audited(peer, Ok(query.as_deref()), &request_id).await;
+    let query = Ok(query.as_deref());
+    let (status, body) = if php_ingress.is_some() {
+        let (status, body, _) = answer(peer, query, &request_id).await;
+        (status, body)
+    } else {
+        audited(peer, query, &request_id).await
+    };
     respond(status, &request_id, body)
 }
 
@@ -39,15 +53,19 @@ pub async fn list(ConnectInfo(peer): ConnectInfo<SocketAddr>, RawQuery(query): R
 pub async fn audited(peer: SocketAddr, query: Result<Option<&str>, String>, request_id: &str) -> (StatusCode, Value) {
     let audited_query = query.as_ref().ok().copied().flatten();
     let audit = crate::read_audit::Read::start("firewall:list", request_id, peer, "api/v1/firewall-rules".to_owned(), audited_query);
-    let (status, body, code) = match list_inner(peer, query, request_id).await {
+    let (status, body, code) = answer(peer, query, request_id).await;
+    audit.finish(status.as_u16(), code).await;
+    (status, body)
+}
+
+async fn answer(peer: SocketAddr, query: Result<Option<&str>, String>, request_id: &str) -> Answer {
+    match list_inner(peer, query, request_id).await {
         Ok(answer) => answer,
         Err(e) => {
             tracing::error!(error = %e, "firewall:list failed");
             error(StatusCode::INTERNAL_SERVER_ERROR, "gateway.unhandled", "The gateway could not complete the request.", json!({}))
         }
-    };
-    audit.finish(status.as_u16(), code).await;
-    (status, body)
+    }
 }
 
 async fn list_inner(peer: SocketAddr, query: Result<Option<&str>, String>, request_id: &str) -> laravel::Result<Answer> {
