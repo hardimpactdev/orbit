@@ -700,6 +700,68 @@ fn volume_refuses_a_project_that_keeps_its_volumes_in_default() {
     assert_eq!(fake.seen()[1].path, "/1.0/projects/p2");
 }
 
+fn volume_snapshot(fake: &Fake, state: &str) -> Value {
+    json!({
+        "socket": fake.socket(),
+        "project": "p1",
+        "pool": "pool1",
+        "type": "custom",
+        "volume": "spare",
+        "name": "2026-11-28T13:00:00Z",
+        "state": state,
+        "timeout_ms": 5000
+    })
+}
+
+/// Incus lists the create with the snapshot URL path-escaped, so a `:` in the name stays a `:`.
+fn snapshot_create(id: &str, snapshot: &str) -> Value {
+    json!({
+        "id": id,
+        "description": "Creating storage volume snapshot",
+        "resources": {"storage_volume_snapshots": [format!("/1.0/storage-pools/pool1/volumes/custom/spare/snapshots/{snapshot}?project=p1")]}
+    })
+}
+
+#[test]
+fn a_pending_volume_snapshot_create_that_fails_is_not_converged() {
+    let name = "2026-11-28T13:00:00Z";
+    let fake = Fake::new(vec![
+        project("true"),
+        ok(json!({"name": name})),
+        ok(json!({"running": [
+            snapshot_create("op8", "other"),
+            snapshot_create("op1", name),
+            json!({"id": "op9", "description": "Updating instance", "resources": {}})
+        ]})),
+        finished(400),
+    ]);
+    assert_eq!(codes(volume_snapshot_ensure(&volume_snapshot(&fake, "present"))), Err("incus.api_failed"));
+    let seen = fake.seen();
+    assert_eq!(seen.len(), 4, "the failed create is waited, and nothing is written");
+    assert!(seen.iter().all(|call| call.method == "GET"));
+    assert_eq!(seen[0].path, "/1.0/projects/p1");
+    assert_eq!(seen[2].path, "/1.0/operations?project=p1&recursion=1");
+    assert!(seen[3].path.starts_with("/1.0/operations/op1/wait?timeout="), "{}", seen[3].path);
+}
+
+#[test]
+fn a_pending_volume_snapshot_create_that_succeeds_is_converged_only_afterwards() {
+    let name = "2026-11-28T13:00:00Z";
+    let fake = Fake::new(vec![
+        project("true"),
+        ok(json!({"name": name})),
+        ok(json!({"running": [snapshot_create("op1", name)]})),
+        finished(200),
+        ok(json!({"name": name})),
+    ]);
+    assert_eq!(volume_snapshot_ensure(&volume_snapshot(&fake, "present")), Ok(0));
+    let seen = fake.seen();
+    assert_eq!(seen.len(), 5);
+    assert!(seen.iter().all(|call| call.method == "GET"));
+    assert!(seen[3].path.starts_with("/1.0/operations/op1/wait?timeout="));
+    assert!(seen[4].path.contains("/snapshots/"), "{}", seen[4].path);
+}
+
 #[test]
 fn volume_from_another_source_refuses_and_is_never_written() {
     for found in [stored_volume("p1/pool1/v9/s1", json!([])), json!({"name": "v2", "config": {}, "used_by": []})] {

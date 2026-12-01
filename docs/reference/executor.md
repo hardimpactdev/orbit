@@ -172,7 +172,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `incus.volume.ensure` | One storage volume; on `absent`, with its snapshots and backups (`with_snapshots`, feature `incus.volume.absent_snapshots`); on `present`, a missing volume taken by a rename from another of the same source (`take_from`, feature `incus.volume.ensure_take`) | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.volume.list` | The type and name of each storage volume of one pool in one project, read only | Built; [its contract](#incusvolumelist) | The volume inventory and read-back of `instance.destroy` |
 | `incus.volume.read` | The state, description, configuration, users and snapshots of one Incus storage volume, read only | Built; [its contract](#incusvolumeread) | The seed take of `instance.copy_volume`, the take of `instance.spare_volume`, the volume keys of `instance.start` |
-| `incus.volume.snapshot.ensure` | One snapshot of one custom storage volume, or its absence | Built; [its contract](#incusvolumesnapshotensure) | Creating and deleting one custom volume snapshot. A retake is absence then presence |
+| `incus.volume.snapshot.ensure` | One snapshot of one custom storage volume, or its absence | Built; [its contract](#incusvolumesnapshotensure) | Creating and deleting one custom volume snapshot. Rename and restore are separate operations |
 | `json.ensure` | Keys of one JSON file, each present with a value or absent | Built | The JSON merges of `instance.prepare` |
 | `machine.boot.read` | The kernel boot id of the machine the executor runs on | Built; [its contract](#the-machine-boot-id) | The boot-id read of `fleet.reboot` |
 | `machine.reboot` | One reboot of that machine, once for the step reference its order carries | Built; [its contract](#the-machine-boot-id) | The reboot of `fleet.reboot` |
@@ -2373,9 +2373,15 @@ It meets the [five conditions](#what-a-primitive-may-be): one instance snapshot,
 
 `incus.volume.snapshot.ensure` takes `project`, `pool`, `type`, `volume`, `name`, `state`, `timeout_ms` (1000 to 600000) and optionally `socket`. `type` is `custom`. Any other type fails `incus.input_invalid` before any request. The project, pool, volume and snapshot name are [Incus resource names](#incus-resource-names). There is no `stateful` flag: a custom volume snapshot has none.
 
-It sends `GET /1.0/storage-pools/<pool>/volumes/custom/<volume>/snapshots/<name>?project=<project>`. Each name is percent-encoded once. A missing snapshot is created with `POST` to that snapshot collection and `{name}`. An existing snapshot whose name matches answers 0. A read-back for another name fails `incus.not_converged`. Absent sends `DELETE` for that snapshot only. A missing snapshot answers 0.
+Before it looks up or changes the snapshot, it reads `GET /1.0/projects/<project>`, the same ownership check as `incus.volume.ensure`. The project name is percent-encoded once, as in the snapshot path. A missing project fails `incus.project_missing`. A project whose `features.storage.volumes` is not `true` fails `incus.project_storage_not_owned` and sends no snapshot request. With that flag off, Incus resolves custom volumes and their snapshots to `default`, so an absent order could otherwise delete another project's snapshot.
 
-`incus.volume.read` already lists volume snapshot names and creation times. This action creates or deletes one custom volume snapshot. A rename and a restore stay a sequence the Gateway runs: absence, then presence, while it holds the volume. A container volume's snapshot is not this resource.
+It sends `GET /1.0/storage-pools/<pool>/volumes/custom/<volume>/snapshots/<name>?project=<project>`. Each name is percent-encoded once. A missing snapshot is created with `POST` to that snapshot collection and `{name}`. This order waits for the background operation that create starts. A read-back for another name fails `incus.not_converged`. Absent sends `DELETE` for that snapshot only, after the same project check. A missing snapshot answers 0.
+
+A snapshot row that is already there is not converged by that GET. Incus 7.0.2 inserts the row before the storage driver and removes it if that driver fails. A recovered order lists `GET /1.0/operations?project=<project>&recursion=1` and waits for a running `Creating storage volume snapshot` whose resources name this snapshot. The project in that query is percent-encoded once. One that fails answers `incus.api_failed`. One still running at the deadline answers `incus.operation_timeout`. When no such operation is running, the action answers 0. A waited create that succeeds, and whose read-back still names this snapshot, also answers 0.
+
+This action creates or deletes one custom volume snapshot. Deleting one and creating the same name again stores the volume as it is now. That new snapshot does not hold the bytes the deleted one saved. The delete can also remove the only recovery point. Rename and restore are separate operations, and neither is built here.
+
+The seed phase stages a new volume snapshot under another name when the seed name is taken, and renames that pair only after both the container snapshot and the volume snapshot exist. `incus.volume.read` already lists snapshot names and creation times. A container volume's snapshot is not this resource.
 
 It meets the [five conditions](#what-a-primitive-may-be): one custom volume snapshot, no Orbit name, the project, pool, volume and name from the Gateway, desired state with a read-back, and fixed requests.
 
@@ -2402,7 +2408,7 @@ These are the Incus steps of `instance.connection_environment`, `instance.node_s
 | Copy or remove one custom volume | `incus.volume.ensure` |
 | List the volumes of one pool | `incus.volume.list` |
 | Read one volume, including its snapshot names and creation times | `incus.volume.read` |
-| Create or delete one custom volume snapshot. A retake is absence, then presence. Rename and restore are not a snapshot's desired state | `incus.volume.snapshot.ensure` |
+| Create or delete one custom volume snapshot. Rename and restore are separate operations | `incus.volume.snapshot.ensure` |
 | Publish a stock image from a build instance | Stays a phase: an instance, an image, an alias and the build instance's removal |
 
 #### No ZFS dataset repair
