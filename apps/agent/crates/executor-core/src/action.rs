@@ -206,6 +206,9 @@ actions! {
     /// Converge one key of one Git configuration file, present with its values or absent (ADR 0271 N3). Its target is the
     /// Node.
     GitConfigEnsure = "git.config.ensure", Git, Node, fenced;
+    /// Read whether one repository's outgoing objects hold a named source value or a private key (ADR 0271 N3). Read-only.
+    /// Its target is the Node.
+    GitExportScan = "git.export.scan", Git, Node, read_only;
     /// Fetch one ref of an https remote or a bundle file into one ref of one repository (ADR 0271 N3). Its target is the Node.
     GitFetch = "git.fetch", Git, Node, fenced;
     /// Answer a closed list of questions about one repository's commit graph (ADR 0271 N3). Read-only. Its target is the
@@ -277,12 +280,23 @@ actions! {
     InstanceWorkRead = "instance.work_read", Instance, Instance, read_only;
     /// Converge keys of one JSON file, each present with a value or absent (ADR 0271 N3). Its target is the Node.
     JsonEnsure = "json.ensure", Host, Node, fenced;
+    /// Read the kernel boot id (ADR 0271 N3). Read-only. Its target is the Node.
+    MachineBootRead = "machine.boot.read", Host, Node, read_only;
+    /// Request one reboot of this machine, at most once for the step reference the order carries (ADR 0271 N3).
+    /// Its target is the Node.
+    MachineReboot = "machine.reboot", Host, Node, fenced, once_per_order;
+    /// Converge one Debian package to one exact version, or to absent (ADR 0271 N3). Its target is the Node.
+    PackageEnsure = "package.ensure", Host, Node, fenced;
     /// Converge one entry of the access list of one path (ADR 0271 N3). Its target is the Node.
     PosixAclEnsure = "posix.acl.ensure", Host, Node, fenced;
     /// Does nothing and reports `done`. Its target is the Node itself.
     ProofNoop = "proof.noop", Proof, Node;
+    /// Converge the DNS servers, routing domains and default-route flag of one link (ADR 0271 N3). Its target is the Node.
+    ResolvedLinkEnsure = "resolved.link.ensure", Host, Node, fenced;
     /// Hibernate the entire Instance container.
     Sleep = "sleep", Power, Instance;
+    /// Converge the systemd manager so it has loaded its unit files (ADR 0271 N3). Its target is the Node.
+    SystemdManagerEnsure = "systemd.manager.ensure", Host, Node, fenced;
     /// Converge one systemd unit to enabled or disabled, running or stopped (ADR 0271 N3). Its target is the Node.
     SystemdUnitEnsure = "systemd.unit.ensure", Host, Node, fenced;
     /// Read one systemd unit's load, active and boot state and its run's `InvocationID` (ADR 0271 N3). Read-only. Its target

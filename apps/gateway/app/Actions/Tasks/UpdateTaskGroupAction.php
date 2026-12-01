@@ -9,6 +9,7 @@ use App\Domain\Instances\InstanceContainer;
 use App\Domain\RoutedClients\RoutedAgentClients;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskAgent;
+use App\Domain\Tasks\TaskBriefContract;
 use App\Domain\Tasks\TaskExecutionLock;
 use App\Domain\Tasks\TaskGroupGuard;
 use App\Domain\Tasks\TaskGroupStatus;
@@ -38,7 +39,7 @@ final readonly class UpdateTaskGroupAction
     {
         $this->requireExtension->execute();
         if ($data->status === TaskGroupStatus::Todo && $group->status === TaskGroupStatus::Backlog) {
-            self::leavesBacklog($group->tasks()->get());
+            self::leavesBacklog($data->brief ?? $group->brief, $group->tasks()->get());
         }
         $routedModels = $data->agents === [] ? null : app(RoutedAgentClients::class)->offeredModels();
         $prefetchedRuntime = $data->agents === [] ? null : ($group->taskable instanceof Instance ? $group->taskable->runtime()->with('node')->first() : null);
@@ -55,7 +56,7 @@ final readonly class UpdateTaskGroupAction
                 TaskStatusMoves::group($locked, $data->status);
 
                 if ($data->status === TaskGroupStatus::Todo) {
-                    self::leavesBacklog($locked->tasks);
+                    self::leavesBacklog($data->brief ?? $locked->brief, $locked->tasks);
                     // A group that leaves backlog now runs with the handoff gates (docs/reference/tasks.md#handoffs).
                     $locked->handoffs_gated = $locked->handoffs_gated || $locked->status === TaskGroupStatus::Backlog;
                 }
@@ -165,17 +166,13 @@ final readonly class UpdateTaskGroupAction
     }
 
     /**
-     * The rule of a task that leaves backlog, read from its rows: its work, or its subtasks (TaskGroupGuard::leavesBacklog).
+     * The rule of a task that leaves backlog, read from its brief and rows: its work, or its subtasks (TaskGroupGuard::leavesBacklog).
      *
      * @param  Collection<int, Task>  $rows
      */
-    public static function leavesBacklog(Collection $rows): void
+    public static function leavesBacklog(string $brief, Collection $rows): void
     {
-        $work = $rows->first(static fn (Task $task): bool => $task->type === TaskType::Work);
-        $subtasks = [];
-        foreach ($rows->reject(static fn (Task $task): bool => $task->type === TaskType::Work)->sortBy('position') as $task) {
-            $subtasks['#'.$task->id.' "'.$task->title.'"'] = $task->deliverableList() !== [];
-        }
-        TaskGroupGuard::leavesBacklog($work instanceof Task ? $work->deliverableList() !== [] : null, $subtasks);
+        [$ownDeliverables, $subtasks] = TaskBriefContract::fromRows($rows);
+        TaskGroupGuard::leavesBacklog($brief, $ownDeliverables, $subtasks);
     }
 }

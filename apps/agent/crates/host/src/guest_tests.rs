@@ -379,10 +379,10 @@ fn a_staged_entry_never_reuses_a_name_that_is_there() {
     let etc = rustix::fs::open(made.guest("/etc"), rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY, rustix::fs::Mode::empty()).expect("etc");
     let (uid, gid) = (rustix::process::getuid().as_raw(), rustix::process::getgid().as_raw());
     for name in [".hostname.staged", ".hostname.linked"] {
-        assert!(crate::guest::stage(&etc, name, b"evil\n", uid, gid, 0o644).is_err(), "{name}");
+        assert!(crate::guest::stage(&made, &etc, name, b"evil\n", crate::Ids { uid, gid, mode: 0o644 }, None).is_err(), "{name}");
     }
     assert_eq!(std::fs::read(made.guest("/srv/victim")).expect("kept"), b"kept");
-    assert!(crate::guest::stage(&etc, ".hostname.fresh", b"new\n", uid, gid, 0o600).is_ok());
+    assert!(crate::guest::stage(&made, &etc, ".hostname.fresh", b"new\n", crate::Ids { uid, gid, mode: 0o600 }, None).is_ok());
     assert_eq!(std::fs::metadata(made.guest("/etc/.hostname.fresh")).expect("fresh").mode() & 0o7777, 0o600);
 }
 

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Orbit\Extensions\Conn\Domain\Managed;
 
 use App\Domain\Broadcasting\RealtimeConnection;
+use App\Infrastructure\Engine\EngineBus;
 use Illuminate\Broadcasting\PrivateChannel;
 use Illuminate\Contracts\Broadcasting\Broadcaster;
 use Illuminate\Support\Facades\Broadcast;
@@ -12,14 +13,22 @@ use Illuminate\Support\Facades\Log;
 use Throwable;
 
 /**
- * Sends the notice to the serving Reverb and returns once Reverb answered. A failure is logged and leaves the notice
- * unsent: the target's next probe finds the revision ([Revision order](/reference/conn#revision-order)).
+ * Offers the same revision to JetStream and the serving Reverb. A target that misses a notice finds it on its next probe.
  */
-final readonly class ReverbConnManagedNoticePublisher implements ConnManagedNoticePublisher
+final readonly class RelayConnManagedNoticePublisher implements ConnManagedNoticePublisher
 {
-    public function __construct(private RealtimeConnection $realtime) {}
+    public function __construct(private RealtimeConnection $realtime, private EngineBus $bus) {}
 
     public function publish(string $channel, array $data): bool
+    {
+        $sent = $this->reverb($channel, $data);
+        $this->bus->publishTargetRevocation($data['environment_id'], $data['generation'], $data['revision'], $data['edge_ids']);
+
+        return $sent;
+    }
+
+    /** @param array{environment_id: string, generation: int, revision: int, edge_ids: list<int>} $data */
+    private function reverb(string $channel, array $data): bool
     {
         try {
             $connection = $this->realtime->resolve();

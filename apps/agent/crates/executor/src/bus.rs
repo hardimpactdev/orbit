@@ -5,6 +5,7 @@
 //! acknowledgements, so a short wait never redelivers a step that still runs. The order signature stays the boundary: a
 //! NATS server cannot forge an order.
 
+use orbit_relay::{ids::NodeId, machine::{NodeCapabilities, Receipt}, subjects};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -83,10 +84,10 @@ async fn consume<R: Run + 'static>(
     executor: &Arc<Executor<R>>,
     log: Log,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let node = settings.node.as_str().to_owned();
+    let node = settings.node.clone();
     // The Node's NATS user may subscribe only to its own inbox prefix, so it never sees another Node's replies.
     let client = async_nats::ConnectOptions::new()
-        .custom_inbox_prefix(format!("_INBOX.node-{node}"))
+        .custom_inbox_prefix(subjects::node_inbox(&node))
         .connect(config.url.as_str())
         .await?;
     let context = jetstream::new(client.clone());
@@ -114,7 +115,7 @@ async fn consume<R: Run + 'static>(
     result
 }
 
-fn job_for(client: &async_nats::Client, context: &jetstream::Context, node: &str) -> Job {
+fn job_for(client: &async_nats::Client, context: &jetstream::Context, node: &NodeId) -> Job {
     Job { client: client.clone(), context: context.clone(), node: node.to_owned() }
 }
 
@@ -126,7 +127,7 @@ async fn answer_reads<R: Run + 'static>(job: Job, settings: Arc<Settings>, execu
     if !orbit_executor_core::action::Action::ALL.iter().copied().any(|action| action.read_only() && settings.enabled.allows(action)) {
         return;
     }
-    let mut requests = match job.client.subscribe(format!("orbit.node.{}.reads", job.node)).await {
+    let mut requests = match job.client.subscribe(subjects::node_reads(&job.node)).await {
         Ok(requests) => requests,
         Err(error) => return log(&format!("read subscription failed: {error}")),
     };
@@ -146,18 +147,19 @@ async fn answer_reads<R: Run + 'static>(job: Job, settings: Arc<Settings>, execu
 async fn serve<R: Run + 'static>(
     context: &jetstream::Context,
     client: async_nats::Client,
-    node: &str,
+    node: &NodeId,
     settings: &Arc<Settings>,
     executor: &Arc<Executor<R>>,
     log: Log,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let consumer_name = subjects::node_consumer(node);
     let mut waited = false;
     let consumer: jetstream::consumer::PullConsumer = loop {
-        match context.get_consumer_from_stream(format!("node-{node}"), "ORDERS").await {
+        match context.get_consumer_from_stream(&consumer_name, subjects::ORDERS).await {
             Ok(consumer) => break consumer,
             Err(error) if consumer_missing(&error) => {
                 if !waited {
-                    log(&format!("nats bus waits for consumer node-{node}: {error}"));
+                    log(&format!("nats bus waits for consumer {consumer_name}: {error}"));
                     waited = true;
                 }
                 tokio::time::sleep(CONSUMER_WAIT).await;
@@ -166,7 +168,7 @@ async fn serve<R: Run + 'static>(
         }
     };
     let width = slots();
-    log(&format!("nats bus joined as node-{node} with {width} slots"));
+    log(&format!("nats bus joined as {consumer_name} with {width} slots"));
     let job = job_for(&client, context, node);
     pull(&consumer, &job, width, settings, executor, log).await
 }
@@ -212,7 +214,7 @@ fn clock_synchronized() -> Option<bool> {
     let mut timex: libc::timex = unsafe { std::mem::zeroed() };
     // SAFETY: `modes` is 0, so adjtimex only reads the kernel's clock state into the struct, which is a valid, exclusive
     // reference for the call.
-    let state = unsafe { libc::adjtimex(&mut timex) };
+    let state = unsafe { libc::adjtimex(&raw mut timex) };
     if state < 0 {
         return None;
     }
@@ -239,20 +241,20 @@ const FEATURES: [Features; 8] = [
 /// Builds the capability report stored in KV `NODES`: enabled actions, which of them accept `<node>:<part>` targets,
 /// the optional inputs its actions take (`features`), version, and kernel clock synchronization state.
 fn capability_report(settings: &Settings) -> serde_json::Value {
-    let actions: Vec<&str> = orbit_executor_core::action::Action::ALL
+    let actions = orbit_executor_core::action::Action::ALL
         .iter()
         .copied()
         .filter(|action| settings.enabled.allows(*action))
-        .map(orbit_executor_core::action::Action::name)
+        .map(|action| action.name().to_owned())
         .collect();
-    let node_targets: Vec<&str> = orbit_executor_core::action::Action::ALL
+    let node_targets = orbit_executor_core::action::Action::ALL
         .iter()
         .copied()
         .filter(|action| {
             settings.enabled.allows(*action)
                 && action.target_kind() == orbit_executor_core::action::TargetKind::Node
         })
-        .map(orbit_executor_core::action::Action::name)
+        .map(|action| action.name().to_owned())
         .collect();
     // An older executor refuses an input it does not know, so the Gateway sends one only to a Node that names it here.
     let mut enabled: Vec<&(u8, &str, &[&str])> = FEATURES
@@ -262,13 +264,13 @@ fn capability_report(settings: &Settings) -> serde_json::Value {
         .collect();
     // A stable sort: each block keeps its family's order.
     enabled.sort_by_key(|(block, _, _)| *block);
-    let features: Vec<&str> = enabled.iter().flat_map(|(_, _, features)| features.iter().copied()).collect();
-    serde_json::json!({
-        "actions": actions,
-        "node_targets": node_targets,
-        "features": features,
-        "version": env!("CARGO_PKG_VERSION"),
-        "clock_synchronized": clock_synchronized(),
+    let features = enabled.iter().flat_map(|(_, _, features)| features.iter().map(|name| (*name).to_owned())).collect();
+    serde_json::json!(NodeCapabilities {
+        actions,
+        node_targets,
+        features,
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        clock_synchronized: clock_synchronized(),
     })
 }
 
@@ -283,10 +285,10 @@ fn report_body(report: &serde_json::Value) -> String {
 async fn report_actions(
     context: &jetstream::Context,
     settings: &Settings,
-    node: &str,
+    node: &NodeId,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let body = report_body(&capability_report(settings));
-    context.publish(format!("$KV.NODES.n{node}"), body.into()).await?.await?;
+    context.publish(subjects::capabilities_subject(node), body.into()).await?.await?;
     Ok(())
 }
 
@@ -295,7 +297,7 @@ async fn report_actions(
 struct Job {
     client: async_nats::Client,
     context: jetstream::Context,
-    node: String,
+    node: NodeId,
 }
 
 impl Job {
@@ -327,7 +329,7 @@ impl Job {
                 }
             }
         };
-        if self.publish_receipt(&line, &dedup).await {
+        if self.publish_receipt(line, &dedup).await {
             if let Err(error) = message.ack().await {
                 log(&format!("order ack failed: {error}"));
             }
@@ -397,11 +399,11 @@ impl Job {
     }
 
     /// Publishes the receipt to `orbit.receipts.<node>` and waits until `JetStream` stored it.
-    async fn publish_receipt(&self, line: &serde_json::Value, dedup: &str) -> bool {
-        let body = serde_json::json!({"node": self.node, "line": line}).to_string();
+    async fn publish_receipt(&self, line: serde_json::Value, dedup: &str) -> bool {
+        let body = serde_json::json!(Receipt { node: self.node.clone(), line }).to_string();
         let mut headers = async_nats::HeaderMap::new();
         headers.insert("Nats-Msg-Id", dedup);
-        match self.context.publish_with_headers(format!("orbit.receipts.{}", self.node), headers, body.into()).await {
+        match self.context.publish_with_headers(subjects::node_receipts(&self.node), headers, body.into()).await {
             Ok(ack) => ack.await.is_ok(),
             Err(_) => false,
         }
@@ -425,7 +427,7 @@ impl Job {
             }
             let reply = self
                 .client
-                .request(format!("$JS.API.DIRECT.GET.KV_CONTENT.$KV.CONTENT.n{}.{digest}", self.node), "".into())
+                .request(subjects::content_get_subject(&self.node, &digest), "".into())
                 .await
                 .map_err(|_| "blob.fetch_failed")?;
             if reply.status.is_some_and(|status| status != async_nats::StatusCode::OK) {
@@ -605,7 +607,6 @@ mod tests {
         // The real read handler, `Job::read`, on a client whose server never answers: a blob fetch could only fail or time
         // out, never answer `host.input_invalid`, and an uncached digest stays uncached.
         let client = async_nats::ConnectOptions::new().retry_on_initial_connect().connect("nats://127.0.0.1:1").await.expect("client");
-        let job = job_for(&client, &jetstream::new(client.clone()), "7");
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("Caddyfile");
         std::fs::write(&path, b"example.test {\n}\n").expect("write");
@@ -616,6 +617,7 @@ mod tests {
             enabled: Enabled::parse("host").expect("families"),
             node: "7".parse().expect("node"),
         });
+        let job = job_for(&client, &jetstream::new(client.clone()), &settings.node);
         let families = crate::Families(orbit_executor_power::Power::new(orbit_executor_power::MIN_THREADS).expect("power"));
         let executor = Arc::new(Executor::start(&dir.path().join("journal"), families, server::now_ms, |_| {}).expect("start").0);
         let uncached = hex_digest(b"file.read content: a digest no Node has cached");
@@ -710,9 +712,11 @@ mod tests {
             "ufw.ensure_rule_fenced",
         ]),
         ("host", &[
+            "account.ensure_assigned",
             "posix.acl.tree",
             "posix.acl.tree_options",
             "posix.acl.tree_hard_links",
+            "config.apply_sudoers",
             "systemd.unit.strict",
             "systemd.unit.strict_parity",
             "systemd.unit.restart_parity",
@@ -722,16 +726,23 @@ mod tests {
             "http.probe.request",
             "http.probe.prefix",
             "http.probe.body",
+            "http.probe.expect",
             "file.read_at",
             "systemd.unit.read_at",
             "systemd.unit.restart_at",
             "systemd.unit.restart_reset_failed",
             "systemd.unit.signal_at",
+            "file.line.ensure_at",
+            "json.ensure_at",
             "systemd.unit.ensure_at",
+            "systemd.unit.ensure_reset_failed",
+            "systemd.unit.ensure_try_restart",
             "file.read_filesystem",
             "file.read_sealed",
+            "file.read_entries",
             "hostname.ensure_at",
             "systemd.unit.restart_at_nested",
+            "systemd.manager.ensure_files",
         ]),
         ("git", &[
             "git.worktree.renames",
@@ -759,6 +770,10 @@ mod tests {
             "git.checkout.recreate",
             "git.checkout.clean_excludes",
             "git.worktree.excludes_file",
+            "git.checkout.detach",
+            "git.checkout.worktree",
+            "git.fetch.init",
+            "git.config.file",
             "git.at_overridden_keys",
         ]),
         ("incus", &[

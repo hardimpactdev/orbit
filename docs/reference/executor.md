@@ -2,7 +2,7 @@
 title: "Executor"
 description: "How orbit-executor verifies callers and signed orders, maintains its journal, connects to the machine bus, handles signed container sleep and wake, and rolls out across Nodes."
 covers:
-  - apps/agent/{crates/executor-core/**,crates/executor/**,crates/instance/**,crates/host/**,crates/power/**,crates/firewall/**,crates/route/**,clippy.toml,contract/fixtures/{executor-order,executor-instance-work-read}.json}
+  - apps/agent/{crates/orbit-relay/**,crates/executor-core/**,crates/executor/**,crates/instance/**,crates/host/**,crates/power/**,crates/firewall/**,crates/route/**,clippy.toml,contract/fixtures/{executor-order,executor-instance-work-read}.json}
   - apps/gateway/app/{Domain/Nodes/NodeExecutorInput.php,Domain/Executor/**,Infrastructure/Executor/**,Console/Commands/ExecutorParityCommand.php}
   - tools/swamp-proof-guest/executor-order.php
   - bin/check-executor-actions
@@ -126,7 +126,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 
 | Primitive | Resource | State | Replaces |
 | --- | --- | --- | --- |
-| `account.ensure` | One local user account and its primary group: present with a uid, gid, home and shell, or absent | Built; [its contract](#the-host-family) | The app-account step of `instance.start` |
+| `account.ensure` | One local user account and its primary group, or one standalone group: present with a home and shell, a uid and gid or a system-assigned id, or absent | Built; [its contract](#the-host-family) | The app-account step of `instance.start` |
 | `account.read` | The uid, primary group and home of one account on the Node or in one Incus instance (`at`), read only; never a password or shadow data | Built | The account home and group that `route.publish_site` resolves on the Node (`NodeConvergeInput::GroupToken`, `HomeToken`); a Route flow records them and renders from them; the copy's agent gid in `instance.sync_base` |
 | `ca.trust.ensure` | One certificate in a trust store | Built | The trust steps of `route.publish_site` and `instance.prepare` |
 | `config.apply` | One set of configuration files that share a lock | Built | `dns.publish_records`; the Caddy and PHP-FPM parts of `route.publish_site` and `route.withdraw_site` |
@@ -144,6 +144,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `git.bundle.ensure` | One bundle file of one ref, written from one repository on the Node | Built ([the git family](#the-git-family)) | The bundle export of `instance.sync_base` |
 | `git.checkout` | The branch of one work tree: checked out, renamed, reset or cleaned | Built | `instance.checkout`, the branch rename of `instance.names` |
 | `git.config.ensure` | One key of a user's global Git configuration, present with its values or absent | Built ([the git family](#the-git-family)) | The global `safe.directory` and the missing `user.name` and `user.email` of `instance.create`'s checkout |
+| `git.export.scan` | Whether one repository's outgoing objects hold a named source value or a private key, read only | Built ([the git family](#the-git-family)) | The outgoing-object check that runs before a publish token is minted |
 | `git.fetch` | One ref fetched into one repository, from an https remote or a bundle file | Built ([the git family](#the-git-family)) | `instance.fetch_branch`; the bundle transfer of `instance.checkout` and `instance.sync_base` |
 | `git.history.read` | Answers about one repository's commit graph, read only | Built ([the git family](#the-git-family)) | The graph reads of `instance.sync_base` and `instance.work_read` |
 | `git.ref.ensure` | One ref, set only from an expected old value, or absent | Built | The ref moves of `instance.sync_base` and `instance.clear_base` |
@@ -159,10 +160,15 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `incus.volume.list` | The type and name of each storage volume of one pool in one project, read only | Built; [its contract](#incusvolumelist) | The volume inventory and read-back of `instance.destroy` |
 | `incus.volume.read` | The state, description, configuration, users and snapshots of one Incus storage volume, read only | Built; [its contract](#incusvolumeread) | The seed take of `instance.copy_volume`, the take of `instance.spare_volume`, the volume keys of `instance.start` |
 | `json.ensure` | Keys of one JSON file, each present with a value or absent | Built | The JSON merges of `instance.prepare` |
+| `machine.boot.read` | The kernel boot id of the machine the executor runs on | Built; [its contract](#the-machine-boot-id) | The boot-id read of `fleet.reboot` |
+| `machine.reboot` | One reboot of that machine, once for the step reference its order carries | Built; [its contract](#the-machine-boot-id) | The reboot of `fleet.reboot` |
+| `package.ensure` | One Debian package at one exact version, or absent | Built; [its contract](#one-debian-package) | The pinned apt install and removal of `tool.install`, `tool.update`, `tool.remove` and `tool.converge` |
 | `posix.acl.ensure` | One entry of the access or default list of one path, or of one folder tree with `scope: tree` (feature `posix.acl.tree`), its hard-linked files with `hard_links: change` (feature `posix.acl.tree_hard_links`) | Built | The `setfacl` calls of `route.publish_site` |
 | `proof.noop` | Nothing: it proves the order path | Built | |
+| `resolved.link.ensure` | The DNS servers, routing domains and default-route flag of one link | Built; [its contract](#one-resolved-link) | The live resolver settings of `fleet.peer_dns` |
 | `sleep` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
-| `systemd.unit.ensure` | One unit: enabled, running or stopped | Built | `process.ensure_state` for units, `schedule.ensure_timer`, the pool units of `route.publish_site`, the unit starts of `instance.t3` and `instance.fleet_ready` |
+| `systemd.manager.ensure` | The systemd manager on the machine: its unit files are loaded, so no unit answers `NeedDaemonReload=yes` | Built; [its contract](#the-systemd-manager) | The explicit `daemon-reload` of schedule create, schedule destroy and an instance server switch |
+| `systemd.unit.ensure` | One unit: enabled, running or stopped. `reset_failed` clears a failed unit. `try_restart` restarts only the invocation read just before the command, and a stopped unit stays stopped | Built; [its contract](#the-systemd-manager) | `process.ensure_state` for units, `schedule.ensure_timer`, the pool units of `route.publish_site`, the unit starts of `instance.t3` and `instance.fleet_ready` |
 | `systemd.unit.read` | The load, active and boot state of one unit and its run's `InvocationID`, read only; with `replay` (feature `systemd.unit.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#systemdunitread-and-restart-parity) | `process.read_instance` for units |
 | `systemd.unit.restart` | One run of one unit, restarted at most once per order; with `parity` (feature `systemd.unit.restart_parity`) once per order, as `process.restart` restarts a unit | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
 | `systemd.unit.signal` | One run of one unit, signalled at most once per order | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
@@ -187,7 +193,7 @@ Three groups of primitives hold work that splitting would break. Each names one 
 
 | Primitive | What it holds together | Why it stays one call |
 | --- | --- | --- |
-| `config.apply` | The files with the digest each must still hold, their validators from a fixed list (Caddy, PHP-FPM, dnsmasq), the units to reload or restart, and a lock path | It holds the lock from the first check to the reload and restores the old files on failure. Separate steps would let two Operations interleave. |
+| `config.apply` | The files with the digest each must still hold, their validators from a fixed list (Caddy, PHP-FPM, dnsmasq, sudoers), the units to reload or restart, and a lock path | It holds the lock from the first check to the reload and restores the old files on failure. Separate steps would let two Operations interleave. |
 | `sleep`, `wake`, `discard` | A container's frozen state, its memory plan and its marker | A wake runs inside a visitor's request and holds that state under one lock ([The wake inside the request](#the-wake-inside-the-request)). |
 | `conn.session.issue`, `conn.pairing.issue` | The call to the Conn Server and the sealing of its answer | The answer is sealed to the Gateway's key on the Node, so a token never travels in a readable receipt. |
 
@@ -222,11 +228,15 @@ A new primitive ships in an agent release and reaches a Node through the pin. A 
 
 `bin/check-executor-actions` also holds the executor's Rust to [explicit input](#what-a-primitive-may-be). A string literal in an executor crate's production code holds no Orbit word in any case or spelling, such as `orbit:`, `orbit-`, `/etc/orbit` or `ORBIT_`, no Instance or Node name such as `instance-{id}`, `app-instance-` or `node-{id}`, and no Gateway API path under `/api/v1/`. The check reads both the literal's source text and its decoded value, so `"\nORBIT_NODE="` counts.
 
+The literal check follows ownership. The `orbit-executor*` crates implement host primitives and take resource names from signed orders. The shared transport crate, `orbit-relay`, defines the NATS subjects, streams, buckets and event names that peers must agree on. Its wire names, including `orbit.*`, fall outside the executor scan.
+
 It reads every Rust file of every `orbit-executor` crate, `build.rs` and modules that `#[path]` loads from elsewhere included, except the `instance` crate of the predating actions and the crate's `tests/`, `benches/` and `examples/`. It skips comments, doc comments, and test items with their children only. A test item is an item under `#[test]`, `#[tokio::test(...)]`, or a cfg that holds only in a test build, such as `cfg(test)` or `cfg(all(test, unix))`. A module whose inner attribute is `#![cfg(test)]` is one too, and so are the files of a test module, by name or `#[path]`, with their child modules. A test may name Orbit's paths; its production siblings may not.
 
 A legitimate word, such as the `orbit-agent` binary in the usage text, has one line with its reason in `docs/reference/executor-literals-allowed.txt`. It allows that exact whitespace-separated word only, so `/etc/orbit-agent/settings` is not allowed. A literal from before the check has one line, its file, the literal's word and how many times the file holds it, in `docs/reference/executor-literals-predating.txt`. That list only shrinks, as the list of predating actions does: a new line, a higher count, one more occurrence in the file, and a line or count above what the code holds all fail. Take a new name or path from the order instead.
 
 ## The machine bus
+
+The executor uses `orbit-relay` for validated identifiers, signed payloads, pinned keys, sealed output, receipts and bus names. The executor owns action admission and journal recovery. [ADR 0275](/decisions/0275-share-nats-relay-types-and-events-in-orbit-relay) describes how Conn will consume the shared contracts.
 
 When `/etc/orbit/executor/nats.json` is present, `orbit-executor serve` also connects to the [Gateway engine](/reference/gateway-engine) NATS JetStream bus without credentials (admitted by WireGuard IP and guarded by `orbit_bus_guard` nftables so only `root` can connect).
 
@@ -375,17 +385,21 @@ An executor with the `firewall` family reports these features (`orbit_executor_f
 
 The `host` family (`crates/host`) holds the host-resource primitives of the [catalogue](#the-catalogue). App-dev and vpn enable it from agent 0.36.0 (`NodeExecutorInput::FamilySince`), because the Route steps run there. `route.create`'s, `route.destroy`'s and `route.update`'s flows compose them; `route.create` composes Caddy's access as `posix.acl.ensure` tree orders on a Node that reports `posix.acl.tree`, `posix.acl.tree_options` and `posix.acl.tree_hard_links` ([gateway engine](/reference/gateway-engine#routecreate)). The Route rewrite moves `route.create`, `route.destroy` and `route.update` onto them ([ADR 0271](/decisions/0271-run-operations-on-a-gateway-state-machine-over-nats#actions-that-predate-the-rule)).
 
-Each targets the Node; `file.ensure`, `file.read` and `account.read` may instead act inside one Incus instance on it ([Inside an instance](#inside-an-instance)), and `systemd.unit.read` and `systemd.unit.restart` may act on a unit inside one ([A unit inside an instance](#a-unit-inside-an-instance)). The Gateway sends every path, owner, mode, unit, lock and digest. Content arrives as a blob whose bytes must hash to its SHA-256 reference.
+Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.ensure` and `json.ensure` may instead act inside one Incus instance on it ([Inside an instance](#inside-an-instance)), and `systemd.unit.read` and `systemd.unit.restart` may act on a unit inside one ([A unit inside an instance](#a-unit-inside-an-instance)). The Gateway sends every path, owner, mode, unit, lock and digest. Content arrives as a blob whose bytes must hash to its SHA-256 reference.
 
 | Primitive | Input | Work |
 | --- | --- | --- |
 | `file.ensure` | `state` `file`, `directory`, `link` or `absent`, with path, owner and mode; a file takes exactly one of `content` (a blob) and `source_path` (an absolute path on the Node), and may carry `from_sha256`; with `source_path` it may carry `source_sha256` | Writes a changed file beside its final name and moves it in place, repairs owner and mode, and reads it back |
-| `file.line.ensure` | Path, `state` `present` or `absent`, exactly one of `line` (with an optional `key`), `key` alone when absent, and `block`; optional `from_sha256` | See [One line of a file](#one-line-of-a-file). |
+| `file.line.ensure` | Path, `state` `present` or `absent`, exactly one of `line` (with an optional `key`), `key` alone when absent, and `block`; optional `from_sha256` and `at` (feature `file.line.ensure_at`) | See [One line of a file](#one-line-of-a-file). |
 | `dotenv.ensure` | Path, the user who must own the file, and key/value pairs | Replaces each key's last line or appends it. The file keeps its owner and mode. A missing file, or a link to another user's file, fails. |
-| `json.ensure` | Path, owner and mode, and `keys`: each a `pointer` with `state` `present` and a `value`, or `absent` | Sets or removes each key, writes a changed file as `file.ensure` does, and reads it back. See below. |
+| `json.ensure` | Path, owner and mode, and `keys`: each a `pointer` with `state` `present` and a `value`, or `absent`; optionally `at` (feature `json.ensure_at`) | Sets or removes each key, writes a changed file as `file.ensure` does, and reads it back. See below. |
+| `machine.boot.read` | No fields | Reads `/proc/sys/kernel/random/boot_id` and answers `{"boot_id"}`. Changes nothing. See [The machine boot id](#the-machine-boot-id). |
+| `machine.reboot` | `marker`, one absolute path | Writes the order's `operation` value and the current boot id, syncs that file, then runs `/usr/bin/systemctl reboot` once for that step. See [The machine boot id](#the-machine-boot-id). |
+| `package.ensure` | `package`, and `state` `present` with one `version` or `absent` | Reads the installed version with `dpkg-query`, installs or removes only that package, and reads it back. See [One Debian package](#one-debian-package). |
 | `posix.acl.ensure` | One absolute path; exactly one of `user` and `group`; `rwx` permissions, where `X` is search on folders and executables; `default`; `optional`; `scope` `path` (the default) or `tree`; `mask` `widen` (the default), `keep` or `recalculate`; and, with `tree` only, `mask` `keep`, `owner`, `walk` `{special_files}` and `hard_links` `skip` or `change` (see the features below) | Reads each list through the path's own descriptor and sets the entry only where it or the mask differs. With `path`, nothing below the path changes. Answers `{changes, skipped_mounts, skipped_hard_links}`; `tree` adds `{skipped_links, skipped_special_files, skipped_foreign_owner, skipped_inaccessible, skipped_unreachable, skipped}`. |
 | `ca.trust.ensure` | A `<name>.crt`, exactly one PEM certificate and its owner and mode, or `absent` | Places a certificate that openssl reads in `/usr/local/share/ca-certificates/` and runs the plain updater after a change |
-| `systemd.unit.ensure` | Unit, `enabled`, `state` `running` or `stopped`, and `budget_ms` from 1 s to 300 s; with `strict` (features `systemd.unit.strict` and `systemd.unit.strict_parity`) also `report`, `final_stop` and an absent `state`, and `at` (feature `systemd.unit.ensure_at`, [Row 2 options](#row-2-options)) | Reads the unit with `systemctl show`, changes only what differs, reads it back; an unreadable unit fails. See below for `strict`. |
+| `systemd.manager.ensure` | `reloaded: true` and `budget_ms` from 1 s to 300 s; optionally `files` (feature `systemd.manager.ensure_files`) | Reads `NeedDaemonReload` for units in memory, and one `yes`, or an unrecorded nonce for an omitted unit, runs `daemon-reload` once. A repeat answers 0. See [The systemd manager](#the-systemd-manager). |
+| `systemd.unit.ensure` | Unit, `enabled`, `state` `running` or `stopped`, and `budget_ms` from 1 s to 300 s; with `strict` (features `systemd.unit.strict` and `systemd.unit.strict_parity`) also `report`, `final_stop` and an absent `state`, and `at` (feature `systemd.unit.ensure_at`, [Row 2 options](#row-2-options)); `reset_failed` (feature `systemd.unit.ensure_reset_failed`); `try_restart` with `from_invocation` (feature `systemd.unit.ensure_try_restart`) | Reads the unit with `systemctl show`, changes only what differs, reads it back; an unreadable unit fails. See below for `strict`, and [The systemd manager](#the-systemd-manager) for `reset_failed` and `try_restart`. |
 | `systemd.unit.read` | Plain `unit`, `budget_ms` from 1 s to 300 s for each call, and optionally `replay: "first"` and `at` (feature `systemd.unit.read_at`) | Reads the unit and changes nothing; answers `{"load_state", "active_state", "unit_file_state", "invocation_id"}` (`output`) |
 | `systemd.unit.restart` | `unit`, optional `template`, and `budget_ms` from 1 s to 300 s; optionally `at` (feature `systemd.unit.restart_at`), a nested `at` (feature `systemd.unit.restart_at_nested`, [Row 2 options](#row-2-options)) and `reset_failed` (feature `systemd.unit.restart_reset_failed`); with `"parity": true` instead `enabled`, `expect_invocation`, `call_ms`, `polls` and `poll_ms` | Restarts the unit once per order and reads back a new active run within the budget; answers it as JSON (`output`). See [parity](#systemdunitread-and-restart-parity) |
 | `systemd.unit.signal` | `unit`, optional `template`, `signal` from a fixed set, and `budget_ms` from 1 s to 300 s; optionally `at` (feature `systemd.unit.signal_at`) | Sends the signal to the unit's main process once per order; answers it as delivered (`output`) |
@@ -394,7 +408,8 @@ Each targets the Node; `file.ensure`, `file.read` and `account.read` may instead
 | `file.read` | `path`, absolute, and optionally `content` `{"offset", "length"}`, `at` (feature `file.read_at`), `filesystem: true` (feature `file.read_filesystem`) and `seal_to` (feature `file.read_sealed`, [Row 2 options](#row-2-options)) | Opens the path without following a final link and answers what it holds as JSON (`output`), with `content` one range of its bytes. Reads only, outside the journal. |
 | `account.read` | `{"user": name}`, a user name, and optional `at` | Resolves the user through the host's NSS via `getent` (fixed argv), or with `at` from the instance's files, and answers it as JSON (`output`). Reads only, outside the journal. |
 | `hostname.ensure` | `{"hostname": name}`, an RFC 1123 host name, and optionally `at` (feature `hostname.ensure_at`, [Row 2 options](#row-2-options)) | Sets the kernel's host name and `/etc/hostname` where each differs, reads both back, and answers its changes. Runs no command on the Node's own name. |
-| `account.ensure` | `present`: user, uid, group, gid, home, shell and `allow_id_change`. `absent`: user and group | Changes only what differs with fixed shadow tools and reads it back through `account.read`'s lookup. See below. |
+| `resolved.link.ensure` | `link`, `servers`, `domains` and `default_route` | Reads one link with `resolvectl`, changes only the servers, routing domains or default-route flag that differ, reads them back, and answers the number of changes. See [One resolved link](#one-resolved-link). |
+| `account.ensure` | `present`: user, uid, group, gid, home, shell and `allow_id_change`, or with `assign` a uid or gid omitted. `group`: one standalone group, present or absent. `absent`: user and group | Changes only what differs with fixed shadow tools and reads it back through `account.read`'s lookup. See below. |
 | `conn.session.issue`, `conn.project.ensure`, `conn.pairing.issue` | A Conn Server's binary, home and account, and the session, project or link | See [The Conn Server primitives](#the-conn-server-primitives). |
 
 On the Node, `file.read` runs no command. With `at`, the Node runs `incus file pull` ([file.read inside an instance](#fileread-inside-an-instance)).
@@ -402,6 +417,12 @@ On the Node, `file.read` runs no command. With `at`, the Node runs `incus file p
 `file.read` answers `{"state": "absent"}` only when nothing is at the path. Otherwise it answers `{"state": "present", "type", "sha256", "uid", "gid", "mode"}`: `type` is `file`, `directory`, `symlink`, `fifo`, `socket`, `char_device` or `block_device`, `mode` the octal permission bits such as `0644`, and `sha256` the digest of a plain file's bytes, absent for any other type.
 
 It opens the path with `O_PATH | O_NOFOLLOW` and reads owner, group, mode and type from that descriptor, so a link answers `symlink` with the link's own owner, never the file it names.
+
+`entries` (feature `file.read_entries`) is `{"limit"}` with `limit` from 1 to 64, and it is sent alone: not with `content`, `at`, `filesystem` or `seal_to`. The path is confined: absolute, with no empty, `.` or `..` component, each component at most 255 bytes and the path at most 4096.
+
+A symlink answers `listing` `{"state": "target", "target"}`. The stored text comes from `readlinkat` on the open descriptor with an empty path, so a replaced name cannot supply a different target, and the path it names is not opened. A target longer than 4096 bytes answers `{"state": "truncated"}`. A directory answers `{"state": "names", "names", "truncated"}`: its own names, `.` and `..` left out, sorted, at most `limit`. A name is never joined onto the path. A plain file answers `{"state": "absent"}`. A missing path still answers `{"state": "absent"}` for the read. An older executor refuses `entries`.
+
+The directory opens with `O_NOATIME`, so the listing leaves the access time unchanged. `entries` may also name `after`, the last name a previous answer returned. The next answer starts at the following sorted name. `after` on a symlink or a plain file is `host.input_invalid`. Names also stop before the encoded answer, escapes included, would pass the relay bound, and `truncated` is then true. A scan that passes 4096 names cannot be finished with `after`. A truncated listing is not the whole directory, so pruning sends `after` and reads again, and it stops when the scan itself was cut.
 
 On the Node, a plain file opens again for its bytes with `O_NOATIME`, so the read leaves the access time as it was, and must still be the same file by device and inode. The kernel grants `O_NOATIME` to the file's owner or a holder of `CAP_FOWNER`, which the executor has as root. Any other caller fails `file.read_failed`, never a plain open, so a read never writes. It answers content only when asked, by range. A read that fails, such as a folder it cannot enter or a file it cannot open, answers `file.read_failed`, never absent.
 
@@ -411,7 +432,7 @@ For a plain file the answer adds `content: {"offset", "length", "base64"}`, the 
 
 The Gateway joins the ranges of a file larger than one reply and checks the join against one `sha256`. A file that changed between two ranges answers a different digest, so the join fails its check. `file.read` takes no blob, so the executor fetches none for it on either bus path: a bad `content`, a blob reference in it included, refuses `host.input_invalid` whatever the cache holds, and writes nothing to it. `content` on anything but a plain file, a link, a FIFO or a folder included, fails `file.read_failed`; a missing path still answers `{"state": "absent"}`. Without `content` the answer is byte for byte the one above.
 
-`json.ensure` takes `{"path", "owner": {"user", "group", "mode"}, "from_sha256"?, "keys": [{"pointer", "state": "present", "value"} | {"pointer", "state": "absent"}]}` and answers its number of changes, `0` on a repeat. A key is a JSON Pointer (RFC 6901) below the top object, through objects only: `/editor/fontSize`, with `~1` for `/` and `~0` for `~` in a name. An empty pointer, an empty token, a pointer of 128 tokens or more, a key named twice or a key inside another named key is `host.input_invalid`.
+`json.ensure` takes `{"path", "owner": {"user", "group", "mode"}, "from_sha256"?, "keys": [{"pointer", "state": "present", "value"} | {"pointer", "state": "absent"}]}` and, with feature `json.ensure_at`, the same `at` as `file.ensure`. It answers its number of changes, `0` on a repeat. A key is a JSON Pointer (RFC 6901) below the top object, through objects only: `/editor/fontSize`, with `~1` for `/` and `~0` for `~` in a name. An empty pointer, an empty token, a pointer of 128 tokens or more, a key named twice or a key inside another named key is `host.input_invalid`.
 
 Each key set or removed counts one change, and an owner or mode repaired on a file whose keys already hold counts one. A present key that is missing is added at the end of its object, and a missing object on its path is made. A missing file is made as an object when a key must be present; a missing file stays missing when every key is absent.
 
@@ -423,7 +444,7 @@ When anything changes, the file is written again two-space indented with a final
 
 With `from_sha256`, a live file must still hold that digest or already the result, else `owned_revision_conflict`. A missing file holds neither, so a guard refuses it even when every key is absent; unguarded, such an order changes nothing.
 
-These refuse before any write:
+These refuse before the destination is replaced:
 
 - A link or anything but a plain file at the path: `json.ensure_failed`, and nothing behind it changes.
 - A file with more than one hard link: `json.hard_linked`, so no other name's content, owner or mode changes.
@@ -433,7 +454,66 @@ These refuse before any write:
 - A managed number the order decoder may have rounded: `json.number_inexact`.
 - A result that would nest deeper than 128, the depth the reader takes on a repeat: `json.too_deep`.
 
+`at` (feature `json.ensure_at`) names the same file inside one local container. `owner` is numeric `{uid, gid, mode}` inside the instance, the shape `file.ensure` takes with `at`, and is never resolved through the Node's name service. A name or a list in `owner` fails `host.input_invalid`. The key counts and the validation are the ones above.
+
+`owner`'s `uid` and `gid` are ids inside the instance. The container init's `/proc/<pid>/uid_map` and `gid_map` map each of them to the host id `fchown` sets, and the read-back compares those host ids. A missing, malformed, overflowing or unmapped id map fails `json.ensure_failed` before a write.
+
+The entry is a regular file of at most 1 MiB, read from the guest inode before any byte is copied. A link, folder, device, FIFO or socket fails `json.ensure_failed`. A file with more than one hard link fails `json.hard_linked`. A larger file fails `json.ensure_failed` before a write.
+
+A change is written to a new file beside the old one, with that host owner, mode and existing `system.posix_acl_access` attribute (removing any inherited default ACL when the old file had none), and synced. Immediately before the name is published, the live entry (including its access ACL) is read again. A mismatch removes the new file and answers `owned_revision_conflict`. The live file is never truncated.
+
+A missing name is published with `renameat2` and `RENAME_NOREPLACE`. A file that appears after that read stays, and the order answers `owned_revision_conflict`. An existing name is renamed over with no further lock. The read and that rename are separate, as they are for `file.line.ensure` on the Node, so a name replaced in between can be overwritten. A missing file is made in a parent folder when a key must be present. An edit inside the container does not write the Node path. An older executor refuses `at`.
+
 A Gateway flow sends the `sha256` it read as the `from_sha256` of the `config.apply` or `file.ensure` that follows, under the lock that guards the file, so a write that replaces a file the Gateway cannot render byte for byte is still guarded.
+
+#### One Debian package
+
+`package.ensure` converges one Debian package on the Node: present at one exact version, or absent. It answers the number of changes, `0` on a repeat. The input is `{"package", "state": "present", "version"}` or `{"package", "state": "absent"}`. Any other field, a command, an argument list, or a positional array refuses `host.input_invalid` and runs nothing.
+
+`package` is a Debian package name of 2 to 255 characters: a lower-case letter or digit, then lower-case letters, digits, `+`, `-` and `.`. `version` is one Debian version of at most 255 characters, compared as text. An optional epoch is `0` or a number without a leading zero, then `:`, then an upstream version that starts with a digit and holds letters, digits, `.`, `+`, `~` and `-`. `1.0` and `1.0-1` are different pins.
+
+It reads the package with `dpkg-query --show`, one row per installed architecture: the package, the three-word status and the version, separated by tabs. A row `install ok installed` or `hold ok installed` is installed, and the rows must agree on one version. A status of `deinstall`, `purge` or `unknown` with `config-files` or `not-installed` is absent, and so is the message `dpkg-query: no packages found matching <package>`. Any other status, a row it cannot read, or a failed command answers `package.ensure_failed` before a change.
+
+| State | What is installed | Result |
+| --- | --- | --- |
+| `present` at that version | That version, held or not | `0` |
+| `present` at another version, held | The held version | `package.held`. No `apt-get` and no `dpkg` |
+| `present`, not held, pin missing from `apt-cache madison` | Anything, or nothing | `package.unavailable`. The installed package stays, and no other package is removed |
+| `present`, not held, pin listed, and the transaction would install or upgrade another package | Nothing, or another version | `package.transaction`. The install does not run |
+| `present`, not held, pin listed, and the transaction names only that package | Nothing, or another version | `apt-get install` of `<package>=<version>`, then a read-back |
+| `absent` | Nothing, configuration files included | `0`. A repeat removal is this row |
+| `absent`, held | The held version | `package.held`, before `dpkg` runs |
+| `absent`, not held | The package | `dpkg --remove -- <package>`, then a read-back |
+
+A read-back that is not the pin answers `package.version_mismatch`. The package manager's result stays, including a different version of this package and every other package. A removal whose read-back still shows the package answers `package.ensure_failed`.
+
+The commands are fixed. Each starts with `/usr/bin/env` and `LC_ALL=C`. A query runs in an empty environment. An install or a removal also sets `DEBIAN_FRONTEND=noninteractive` and runs with `PATH` set to `/usr/sbin:/usr/bin:/sbin:/bin`.
+
+| Call | Arguments | Limit |
+| --- | --- | --- |
+| `dpkg-query` | `--show`, the format above, `--`, the package | 30 s |
+| `apt-cache` | `madison`, `--`, the package | 30 s |
+| `apt-get` | `--simulate` before `install`, with the arguments of the next row | 900 s |
+| `apt-get` | `-o DPkg::Lock::Timeout=300`, `-o Dpkg::Options::=--force-confdef`, `-o Dpkg::Options::=--force-confold`, `install`, `--yes`, `--no-install-recommends`, `--no-remove`, `--allow-downgrades`, `--`, `<package>=<version>` | 900 s |
+| `dpkg` | `--remove`, `--`, the package | 120 s |
+
+`--no-remove` makes `apt-get` refuse an install that would remove another package. It still allows another install or upgrade. The removal names only the one package. The install's 900 s covers the 300 s dpkg lock wait.
+
+`apt-get --simulate` runs that install argument list before the host changes. Its `Inst` lines are the full transaction for the exact pin: one line for each package it would install or upgrade, and an upgrade line names the installed version in brackets. A line for any other package answers `package.transaction` and the install does not run. The install that follows uses the same argument list without `--simulate`. A removal line in that transaction answers `package.transaction` too. The simulation's 900 s covers the same 300 s dpkg lock wait.
+
+A package `dpkg-query` reports as `hold ok installed` is the hold `apt-mark hold` sets. At the asked version a present order is already done, so it answers `0` and leaves the hold. At any other version the hold blocks the change, which is the same refusal a Tool converge makes for a held package, and the primitive answers `package.held`. A removal of a held package answers `package.held` before `dpkg --remove`, because dpkg does not remove a held package. The primitive leaves the hold as the Node set it.
+
+Repository setup is outside this contract. A source entry is one file under `/etc/apt/sources.list.d`, which `file.ensure` writes or removes, and a preference file is one file of the same kind. `package.ensure` reads the indexes and sources the Node already holds: it places no source, signing key or preference, and it runs no `apt-get update`. Placing those files and refreshing the indexes belongs to the flow that calls this primitive.
+
+It meets the [five conditions](#what-a-primitive-may-be):
+
+- One resource: one Debian package.
+- No Orbit concept: its name and its input describe one Debian package.
+- Explicit input: the Gateway sends the package and, for a present package, the version.
+- Desired state: it reads the package, changes only that package, reads it back, and a repeat answers `0`.
+- Typed input: `dpkg-query`, `apt-cache`, `apt-get` and `dpkg`, and their arguments, are fixed in Rust. The order carries no command and no argument list.
+
+It joins the host family and the Gateway's signable actions. No flow sends it yet. The Gateway admits it only on a Node that reports it.
 
 `account.read` answers `{"state": "absent"}` only when `getent passwd` exits 2. Otherwise it answers `{"state": "present", "user", "uid", "gid", "group", "home"}`. `user` is the canonical name NSS answers, which a source such as sss or LDAP may resolve from an alias or another spelling. `gid` and `group` are the primary group's id and name, and `home` the home folder byte for byte as NSS answers it, such as `/var/www` for `www-data`. It never answers a password or shadow data.
 
@@ -449,40 +529,76 @@ The input is exactly `{"user": "<name>"}`, and the name must be a plain user nam
 
 An executor reports `account.read` in its actions from agent 0.37.0, so the Gateway admits a flow that reads an account only on Nodes that report it.
 
-`account.ensure` converges one account and its primary group, and answers the number of changes. The input is typed and refuses unknown fields. `user` and `group` match the same name pattern as `account.read`, so a leading `-` is refused. `uid` and `gid` are below 4294967295. A refused input runs nothing.
+`account.ensure` converges one account and its primary group, or one standalone group, and answers the number of changes. The input is typed and refuses unknown fields. `user` and `group` match the same name pattern as `account.read`, so a leading `-` is refused. A numbered `uid` or `gid` is below 4294967295. A refused input runs nothing.
 
 `home` and `shell` are passwd fields, not folders. Each starts with `/` and holds no `:`, line break or NUL; `/` and a trailing `/` are accepted and kept byte for byte.
 
 | Answer | When |
 | --- | --- |
-| `0` | The account and the group already hold the input, including an account another NSS source holds |
+| `0` | The account and the group already hold the input, including an account another NSS source holds, or a standalone group that is already present or already absent |
 | A count | One per group added or renumbered, account added, field `usermod` changed, and account or group removed |
 | `account.unresolved` | NSS answers no entry for an account, group, uid or gid that `/etc/passwd` or `/etc/group` holds, at any lookup up to the read-back |
 | `account.not_local` | An account or group to change whose `/etc/passwd` or `/etc/group` record lacks the name, uid and gid NSS resolves, or an alias of another name |
 | `account.id_change_refused` | An existing account's uid or primary gid, or its group's gid, differs and `allow_id_change` is not `true` |
 | `account.home_exists` | An allowed change of the account's uid or primary gid, also through `groupmod`, while the old or new home folder exists |
 | `account.id_taken` | Another account holds the uid, or another group holds the gid |
-| `account.group_in_use` | A group to renumber or remove that is another account's primary group, in `/etc/passwd` or in NSS's enumeration; or, for removal, that lists another member |
+| `account.group_in_use` | A group to renumber or remove that is another account's primary group, in `/etc/passwd` or in NSS's enumeration, or that lists another member |
 | `account.group_conflict` | `absent` for an account whose primary group is not `group` |
 | `account.in_use` | `absent` for an account that a process in `/proc` runs as, by real, effective, saved or file-system uid |
 | `account.ensure_failed` | A lookup, a change command or the read-back fails, or `useradd` changed `/etc/subuid` or `/etc/subgid` |
 
 It runs only these fixed commands, built in Rust:
 
-- `groupadd --gid <gid> -- <group>` for a missing group, also when the account already holds that gid.
-- `groupmod --gid <gid> -- <group>` to renumber it.
-- `useradd --uid --gid --no-user-group --home-dir --shell --no-create-home --key SUB_UID_COUNT=0 --key SUB_GID_COUNT=0 -- <user>`. It grants no subordinate ids, and both files are compared before and after.
-- `usermod` with the fields that differ, `--uid`, `--gid`, `--home` and `--shell`, never `--move-home`.
-- `userdel -- <user>`, never `--remove`.
-- `groupdel -- <group>` when the group is still there, because `userdel` removes it only by its `USERGROUPS_ENAB` setting.
+- `groupadd --gid <gid> -- <group>` creates a missing group, including one the account already holds.
+- `groupadd --system -- <group>` assigns the gid the order leaves out.
+- `groupmod --gid <gid> -- <group>` renumbers a group.
+- `useradd --uid --gid --no-user-group --home-dir --shell --no-create-home --key SUB_UID_COUNT=0 --key SUB_GID_COUNT=0 -- <user>` grants no subordinate ids. Both files are compared before and after.
+- `useradd --system` assigns a uid the order leaves out. That command carries no `--uid`.
+- `usermod` changes the fields that differ: `--uid`, `--gid`, `--home` and `--shell`. It never passes `--move-home`.
+- `userdel -- <user>` never passes `--remove`.
+- `groupdel -- <group>` removes a group that remains. `userdel` removes that group only through its `USERGROUPS_ENAB` setting.
 
 Only an account or group that neither NSS nor its local file holds is absent and may be created. It manages the home field only. It never makes, fills, re-owns or removes a home folder. Each command is under `/usr/sbin`, runs within 30 s, and gets `--` before the name. It runs in a clean environment that holds only `PATH=/usr/sbin:/usr/bin:/sbin:/bin`. Every refusal comes before the first change. The read-back reads the account and the group again through `getent`, so a repeat answers `0`.
 
-So `account.ensure` meets the [five conditions](#what-a-primitive-may-be): one account and its primary group, no Orbit name or path, every name, id and path from the Gateway, desired state with a read-back, and typed input with no command or argument from the order.
+`assign` (feature `account.ensure_assigned`) is `true` exactly when `uid` or `gid` is omitted. The omitted id is not chosen in Rust: `groupadd --system` or `useradd --system` assigns it, and the read-back records the id the tool wrote. An order that names both ids and also sets `assign`, or that omits an id without `assign`, fails `host.input_invalid` before a change. An existing group whose gid the order omits keeps that gid. An existing account whose uid the order omits keeps that uid. A repeat of either answers `0`. An older executor refuses `assign`, and it refuses an order that omits `uid` or `gid`, so the Gateway sends `assign` only to a Node that reports the feature.
+
+`state: group` (the same feature) converges one group that is not a user's primary group in this order. `presence` is `present` or `absent`. `present` with a `gid` uses `groupadd --gid` or, when the group already holds that gid, changes nothing.
+
+`present` with no `gid` uses `groupadd --system` when the group is missing, and when the group exists answers `0` and leaves its gid. `absent` uses `groupdel` when the group is there and unused, and answers `0` when it is already gone. A group that is another account's primary group, or that lists another member, stays (`account.group_in_use`). A gid another group holds stays (`account.id_taken`). A gid that differs stays unless `allow_id_change` is `true` (`account.id_change_refused`).
+
+An `absent` order that also names a `gid` fails `host.input_invalid`. An older executor refuses `state: group`. Accounts the order does not name, such as `root` and `www-data`, stay on every outcome: existing, absent and conflict.
+
+So `account.ensure` meets the [five conditions](#what-a-primitive-may-be). It is one account and its primary group, or one standalone group. The name holds no Orbit path. The Gateway sends every name, path and numbered id. It reads, changes only a difference, and reads back. The shadow tools are fixed in Rust. When the order omits a number, the shadow tool assigns it and the read-back records that id.
+
+#### The machine boot id
+
+`machine.boot.read` reads the kernel boot id and changes nothing. Its input is `{}`. It opens `/proc/sys/kernel/random/boot_id` without following a link and answers `{"boot_id"}`, the UUID on that one line. A missing file, a link, a folder, or any other bytes fail `machine.boot_read_failed`. It runs no command, writes no journal record, and takes no target lock.
+
+`machine.reboot` requests one reboot of the machine, once for the step its order names. Its input is `{"marker"}`, an absolute path with one spelling. The line it writes first is the order's `operation` value: 1 to 128 characters of letters, digits, `.`, `_`, `:` and `-`.
+
+When the marker does not already hold this reference, the primitive reads the current boot id. It writes the reference and that boot id as two lines, syncs the file and its folder, and reads the file back. Only then does it run `/usr/bin/systemctl reboot`, within 30 seconds, in the clean `PATH` every change command uses.
+
+The receipt is `{"state": "requested", "boot_id"}` with the boot id written to the marker. When the marker already holds this step reference, the command does not run. The receipt is then `{"state": "already_requested", "boot_id"}` with the original boot id the marker holds. Either receipt means the reboot was requested, or that this step already requested it. It is not the Operation's success. A new boot id is `machine.boot.read` after the machine is back. A timeout with no new boot id is not success.
+
+The action is fenced and once per order. A repeat while the executor still holds the order answers the stored receipt and does not run the command again.
+
+The journal does not survive a reboot. The reboot stops the executor before the receipt is delivered, and the order expires, so a done record is not what a later boot reads. The marker file does survive. It is synced before the reboot command. A later send of the same step carries a new nonce and the same `operation` value, so it reads the marker and does not reboot again. A different step carries a different `operation` value, replaces the marker, and requests reboot.
+
+A refused input runs no reboot command. The same is true when the boot id cannot be read, or when the marker write, sync, or read-back fails. That call leaves no marker. A link at the marker path is replaced, never followed. A reboot command that fails answers `machine.reboot_failed` and leaves the marker, so a repeat of this step does not reboot again.
+
+`machine.boot.read` and `machine.reboot` meet the [five conditions](#what-a-primitive-may-be). Each acts on the machine, one boot id or one reboot. The names and the input describe that resource and hold no Orbit path. The Gateway sends the marker path, and the step reference is the order's `operation` value. The read only reads. The reboot is bound to that reference, because a reboot has no desired state a repeat can check. `/usr/bin/systemctl reboot` is fixed in Rust, and the order carries no command.
+
+| Code | When |
+| --- | --- |
+| `host.input_invalid` | Not `{}` for a read, not one absolute `marker` for a reboot, or a step reference outside 1 to 128 of `[A-Za-z0-9._:-]`. Nothing is read or written. |
+| `machine.boot_read_failed` | The boot id file is missing, a link, a folder, or not one UUID line |
+| `machine.reboot_failed` | The reboot cannot read the boot id, cannot write, sync, or read back the marker, or `/usr/bin/systemctl reboot` fails |
 
 #### Inside an instance
 
 `file.ensure`, `file.read` and `account.read` take an optional `at`: `{"instance": {"project", "name"}}`, one Incus instance on the Node. The resource is the path inside that instance. They reach it through the fixed `incus --project <project> file` subcommands alone, never `incus exec`, so nothing runs inside the instance: the Incus daemon reads and writes the path itself, and no user inside it is named.
+
+`file.line.ensure` and `json.ensure` take that same `at`. Each edits one file through the verified root of a local container and runs no command inside it. `incus file` is not used. An older executor refuses `at`.
 
 Only an omitted `at` selects the Node. An `at` of `null`, and a positional array for `at`, `instance`, `owner`, `content` or `blob`, fails `host.input_invalid` before any lookup or write. The names must be ones Incus admits.
 
@@ -530,6 +646,8 @@ Known limits of `incus file`, which no subcommand can lift:
 - `incus file push` truncates and writes the file in place. No subcommand renames, so an interrupted push can leave a partial file.
 - After a partial push, the next run reads a digest that differs and writes the file again.
 
+`file.line.ensure` and `json.ensure` with `at` do not use these calls. They stat the guest inode, refuse a device or a second hard link, and replace the name only after the staged bytes are synced. `json.ensure` maps the order's guest ids through the instance id map before it sets the owner. `json.ensure` publishes a missing name with `RENAME_NOREPLACE`.
+
 The entry is read in one call and changed in the next, so an entry swapped in between is not seen.
 
 ##### file.read inside an instance
@@ -550,7 +668,7 @@ Named limits, beside those of `incus file` above: a device within the bound read
 
 A link at the path answers `symlink`. A reader that follows the link, such as `grep` on the path, would read its target instead. Driver decision, 2026-11-30: this divergence is accepted, because only a hand-made link of that name meets it. A Gateway flow that looks for a marker in the file reads `symlink` as no marker.
 
-`account.read` with `at` pulls the instance's `/etc/passwd` and `/etc/group` with `incus file pull` and answers the same shape as on the Node. It takes the line of the user's name, then the group line whose gid, read as a number, is the primary gid. Only these files are its source inside the instance. No line of the name answers absent. A missing file, bytes that are not UTF-8, a line it cannot parse, or no group of the gid fails `account.read_failed`. The Gateway uses the uid and gid it answers as the numeric owner of a `file.ensure` with `at`.
+`account.read` with `at` pulls the instance's `/etc/passwd` and `/etc/group` with `incus file pull` and answers the same shape as on the Node. It takes the line of the user's name, then the group line whose gid, read as a number, is the primary gid. Only these files are its source inside the instance. No line of the name answers absent. A missing file, bytes that are not UTF-8, a line it cannot parse, or no group of the gid fails `account.read_failed`. The Gateway uses the uid and gid it answers as the numeric owner of a `file.ensure` or `json.ensure` with `at`.
 
 #### A unit inside an instance
 
@@ -660,9 +778,58 @@ Over 200 sealed reads, while a link and a file were swapped at the path, every s
 
 Real check after the round-4 review, 2026-11-30, on the same guest: a regular file bind-mounted inside the container at a sealed path failed `file.read_failed`, and the same path read sealed once unmounted.
 
+#### The systemd manager
+
+`systemd.manager.ensure` converges the one systemd manager on the machine. The input is `{"reloaded": true, "budget_ms"}`, and optionally `files` (feature `systemd.manager.ensure_files`). `budget_ms` is from 1 s to 300 s, and each `systemctl` call may take that long. `reloaded: false`, `null`, a missing field, a null `files` or any other shape fails `host.input_invalid` before a call.
+
+The read is `systemctl show --property=Id --property=NeedDaemonReload -- '*'`. It lists units the manager already holds. Every unit's `NeedDaemonReload` is `yes` or `no`. `yes` means that unit's file changed since the manager loaded it, or that an enable or disable left the manager's unit-file state outdated, which systemd then reports on every unit. Any other line, or a show with no such line, fails `manager.ensure_failed`.
+
+| Answer | When |
+| --- | --- |
+| `0` | Every returned unit answers `no`, and any `files` nonce is absent, already recorded, or names only units the show holds. `daemon-reload` does not run |
+| `1` | A unit answers `yes`, or `files` names an omitted unit whose nonce is new. `daemon-reload` runs once, the read-back is all `no`, and the nonce is recorded |
+| `manager.ensure_failed` | A call fails or outlasts `budget_ms`, the show is not `yes` or `no` for each unit, or the marker cannot be recorded |
+| `manager.state_mismatch` | A unit still answers `yes` after the reload |
+
+A repeat with no `files` request is the `0` row. `daemon-reload` takes no unit and never starts a service. The commands are that show and, when a reload is still required, `daemon-reload`.
+
+`show '*'` expands names already in memory. A unit file written since the last reload can be absent while every returned unit answers `no`. The Gateway sends `files` for that change. `nonce` is 32 lowercase hex digits, one per file change, and the same value on every delivery of that change. `marker` is one absolute path. `units` names those files, from one to eight.
+
+When any named unit is absent and the marker does not hold that nonce, `daemon-reload` runs once. The read-back must be all `no`, or the result is `manager.state_mismatch` and the nonce is not recorded. The handler then writes the nonce to the marker and syncs the file and its folder. A repeat with the same nonce answers 0 and does not reload, including when the show still omits the unit. A different nonce is a new change. Named units already in the show, with every answer `no`, do not cause a reload. The nonce is recorded then too.
+
+##### Clearing a failed unit
+
+`systemd.unit.ensure` takes `reset_failed` (feature `systemd.unit.ensure_reset_failed`), a boolean. `true` runs `systemctl reset-failed -- <unit>` when `ActiveState` is `failed`, and counts one change. `false` or an omitted field keeps the action as it was. `null` fails `host.input_invalid`.
+
+A unit whose `LoadState` is other than `loaded` is left unloaded. The order sends `enabled: false` and `state: stopped`, or in strict form no `state`. The read-back must keep `ActiveState` off `failed`, `active`, `activating` and `reloading`, and on `inactive` when `state` is `stopped`. An inactive loaded unit with `state: stopped` stays inactive. A loaded unit with `state: running` still starts, which is that order's desired activity. A repeat finds no `failed` state, so it resets nothing and starts nothing.
+
+A loaded unit follows the same final rule. Whenever `reset_failed` is `true`, the final read is off `failed`, including a strict order that omits `state` and converges the boot policy only. A reset that exits 0 and leaves `ActiveState=failed` is `unit.state_mismatch`.
+
+##### Try-restart of one run
+
+`try_restart` (feature `systemd.unit.ensure_try_restart`) is `true` together with `from_invocation`, the `InvocationID` of the run to replace. One without the other, `strict`, `at`, `state`, `report` or `final_stop` fails `host.input_invalid`. `enabled` stays on the order and is left as it is: this order does not change the boot policy. The read asks `LoadState`, `ActiveState` and `InvocationID`.
+
+`systemctl try-restart` takes the unit name only. It cannot be conditional on `InvocationID`, so this order does not claim a pin across that command. When the unit is loaded and `active` with `from_invocation`, the handler reads the run again immediately before the command. A different invocation fails `unit.state_mismatch`, `try-restart` does not run, and the order does not report success.
+
+When that read is still the requested run, `try-restart` runs and counts one change. The read-back must be loaded and `active` with a different invocation, or the result is `unit.state_mismatch`. An inactive, failed, missing or already replaced unit stays as it was, and the read-back must match that read. A repeat of the same `from_invocation` sees the new run and answers 0. `reset_failed` may be set as well: a failed unit is cleared first, and because it is not active, `try-restart` does not run.
+
+`systemctl reload` has no field here. A reload keeps the invocation, so the same `from_invocation` would reload on every delivery. A caller that signals a running main process once uses `systemd.unit.signal`. A caller that restarts a running unit and leaves a stopped unit stopped uses `try_restart`. `systemd.unit.restart` restarts a unit and starts one that is stopped.
+
+These meet the [five conditions](#what-a-primitive-may-be). `systemd.manager.ensure` acts on one systemd manager, and the unit fields act on one unit. The Rust code holds no Orbit name: the Gateway sends the reload, the `files` nonce and marker, the unit, the invocation and every limit. The manager reloads when a unit answers `yes`, or once for an unrecorded `files` nonce whose units the show omits.
+
+A failed unit is cleared only while it is `failed`, and the final read must be off `failed`. `try-restart` runs only when the read immediately before it is still `from_invocation`. It is not conditional on that invocation. Each reads the resource back, and a repeat answers 0. `systemctl` and its verbs are fixed in Rust.
+
 #### One line of a file
 
 `file.line.ensure` changes one line, or one block of lines between a begin and an end marker, in one existing plain file. Every other byte stays as it was: the other lines, their order, their whitespace, their line endings and whether the file ends with a newline. The file keeps its owner and mode. It answers `1` when the file changed and `0` when it already held the state, so a repeat answers `0`.
+
+`at` (feature `file.line.ensure_at`) names the same file inside one local container. The render and the change count are the ones above. The file keeps the owner and mode `fstat` reports in the executor's user namespace. On a shifted root those are host ids, so the guest still sees the same owner. The instance id map is not applied, and the Node's name service is not asked.
+
+The entry is read from the guest inode, and only a regular file of at most 1 MiB is accepted. A link answers `file.line_link`. Anything else that is not a regular file answers `file.line_not_file`. More than one hard link answers `file.line_shared`. Each of these is decided before a write. A larger file answers `file.line_failed` and is left unchanged. A missing file answers `file.line_missing` when the line must be present.
+
+The new bytes go to a new file beside the old one with its owner, mode and `system.posix_acl_access` attribute (removing any inherited default ACL when the old file had none) and are synced. Immediately before that name replaces the old, the live bytes, owner, mode, access ACL, inode and link count must still match the read, or `owned_revision_conflict` and the new file is removed.
+
+The rename of an existing name has the same window as on the Node: a name replaced after that read can be overwritten. An interrupted write leaves the live file as it was. An edit inside the container does not write the Node path. An older executor refuses `at`.
 
 | Input | Present | Absent |
 | --- | --- | --- |
@@ -677,7 +844,7 @@ Lines end with `\n` only. A file with CRLF endings keeps its `\r` as part of eac
 
 Every value is one line: a `\n`, `\r` or NUL refuses. The line, key and markers must not be empty, the markers must differ, and no line of a block may be a marker. An unknown field or any other combination refuses `host.input_invalid`. Content outside UTF-8 stays byte for byte.
 
-It refuses before any write:
+On the Node it refuses before any write:
 
 - `file.line_ambiguous`: two lines with the key for a present `line` and `key`.
 - `file.line_ambiguous` too: markers that do not make exactly one block, such as a marker named twice or a begin marker without its end.
@@ -705,6 +872,38 @@ It meets the [five conditions](#what-a-primitive-may-be):
 - Typed input: it runs no command.
 
 It joins the host family and the Gateway's signable actions. No flow sends it yet. The Gateway admits it only on Nodes that report it.
+
+#### One resolved link
+
+`resolved.link.ensure` converges the DNS servers, the routing domains and the default-route flag of one link. The order names the link, the servers, the domains and the flag. It reads that link, changes only the setting that differs, reads the link back, and answers how many of the three changed. A repeat answers `0`.
+
+`fleet.peer_dns` keeps two steps on the file primitives. The PostUp line in the WireGuard configuration stays on `file.line.ensure`. The DNS marker file stays on `file.ensure`. That workflow applies the peer as file content. It does not run `wg set` for one peer of one interface, so the catalogue has no `wireguard.peer.ensure`. The live resolver settings are this primitive. The workflow's later resolution check reads two names. It is not a link setting, and this primitive does not query a name. No flow sends `resolved.link.ensure` yet. The Gateway admits it only on Nodes that report it.
+
+The input is an object `{"link", "servers", "domains", "default_route"}`. `link` is an interface name of 1 to 15 bytes. It starts with a letter or digit, holds only letters, digits, `_`, `.`, `:` and `-`, and is not all digits. `servers` holds up to 8 IP addresses, in order, with no duplicate. `domains` holds up to 512 routing domains, in order, with no duplicate. Each domain is `~.` or `~` plus a lower-case DNS name of at most 253 bytes. `default_route` is a boolean. Any other shape, an array included, refuses `host.input_invalid` before a command runs.
+
+The read and the change use three fixed commands, each with the link as its own argument: `resolvectl dns`, `resolvectl domain` and `resolvectl default-route`. A line `Link <index> (<name>): <values>` names one link, and the words after the colon are the values. The primitive takes the line whose name is the order's link and ignores every other line, including `Global:` and every other link. Servers match as plain IP addresses, so `2001:db8::1` and `2001:0db8::1` are the same server. Domains match as text, in order. The flag is `yes` or `no`.
+
+A server `resolvectl` prints with a port, a TLS server name or an interface index is a different endpoint. The primitive replaces that endpoint with the requested plain address.
+
+A setting that already matches is left alone. A setting that differs is replaced by one command:
+
+| Setting | Command |
+| --- | --- |
+| Servers | `resolvectl dns <link> <server>…`, or `resolvectl dns <link> ""` for an empty list |
+| Domains | `resolvectl domain <link> <domain>…`, or `resolvectl domain <link> ""` for an empty list |
+| Flag | `resolvectl default-route <link> yes`, or `no` |
+
+The empty argument is fixed in the Rust code. It is how resolvectl clears a list. The order carries no command and no shell string. Each call has a 10 s limit. A change runs in a clean environment whose `PATH` is `/usr/sbin:/usr/bin:/sbin:/bin`.
+
+A command that fails stops the order. No later command runs, and no argument names another link. The three settings are read back. A read-back that differs fails `resolved.not_converged`. A command that cannot run, a link the output does not name, a link named twice, a server that is not a plain or extended address, or a flag that is not `yes` or `no`, fails `resolved.ensure_failed`. A retry changes only what still differs.
+
+It meets the [five conditions](#what-a-primitive-may-be):
+
+- One resource: the DNS servers, routing domains and default-route flag of one link.
+- No Orbit concept: the Rust code holds no link name, server or domain.
+- Explicit input: the Gateway sends the link, the servers, the domains and the flag.
+- Desired state: it reads the link, changes only what differs, reads it back, and a repeat answers `0`.
+- Typed input: `resolvectl` and its three verbs are fixed, and the order carries no command.
 
 #### The host name
 
@@ -921,6 +1120,13 @@ The read and the parity mode meet the [five conditions](#what-a-primitive-may-be
 | `caddy` (`config`, `user`) | `runuser -u <user> -- caddy validate --config <config> --adapter caddyfile` |
 | `php-fpm` (`version`, optional `fpm_config`, `ini_scan_dir`) | `php-fpm<version> -t`, with `--fpm-config` and `PHP_INI_SCAN_DIR` when given |
 | `dnsmasq` (`conf_file`, `conf_dir`, `skip_suffixes`) | `dnsmasq --test --conf-file=<conf_file> --conf-dir=<conf_dir>,<suffixes>`, the configuration the service loads |
+| `sudoers` (`file`) | `visudo -c -f` on the staged candidate set, before any live write |
+
+`sudoers` (feature `config.apply_sudoers`) stages every file of the order under `recovery_dir` at the path it has on the host, then checks each named file with `/usr/sbin/visudo -c -f` within 60 seconds, before any live write. A relative include resolves beside that staged copy, so a sibling in the order is the proposed file. An absolute include of another managed path sees those proposed bytes through a private mount that ends with visudo and never changes the live file.
+
+The order names an absolute `file` from `files` and no command. A `command`, an `argv`, any other field, a relative `file`, or a `file` outside `files` fails `host.input_invalid` before a write. An include of a path outside that set, or one that cannot be resolved, fails `config.validate_failed` before visudo and before a write. An older executor refuses `kind: sudoers` the same way, so the Gateway sends it only to a Node that reports the feature.
+
+A check that fails removes the staged copy and fails `config.validate_failed` without touching any live file. The log keeps at most 512 bytes of visudo's message, and a longer one ends with the marker `[truncated]`. A repeat of settings the file already holds answers 0.
 
 Paths have one spelling: no `.`, `..` or empty part. A file named twice, also through a linked folder, or as the lock refuses.
 
@@ -960,6 +1166,14 @@ The probe reads that state again after each read that would answer. When the ins
 
 `answer: "body"` (feature `http.probe.body`) returns `{"body"}` as `output`: the body of the first successful answer that meets the expectation. The encoded body must fit 61,440 bytes (`MAX_OUTPUT_BYTES`, what dispatch admits): the output `{"body": "…"}`, encoded once more as the JSON string the relay's reply carries.
 
+`method: "HEAD"`, `status`, `ca` and `resolve` (feature `http.probe.expect`) add a HEAD request, an expected final status, a trusted CA file and one address. `status` is an integer from 100 to 599, including 403. With `status`, the final status must equal it and curl gets no `--fail`. Without it, `--fail` still requires a final 2xx. An explicit `null` for `status`, `ca` or `resolve` fails `host.input_invalid` before curl runs. An older executor refuses the new fields.
+
+`ca` is an absolute PEM path, sent as `--cacert`. `ca` with `insecure: true` fails `host.input_invalid` before curl runs, because curl would skip certificate and hostname verification. Neither `ca` nor `resolve` adds `--insecure`, so TLS hostname checking stays on.
+
+`HEAD` sends `--head` and no body. Curl writes the response headers on stdout ahead of the status digits. The probe keeps that status and drops the header bytes. `contains`, `lacks`, `prefix` and `answer: "body"` then see an empty body, so a header cannot meet them or come back as the body. A `GET` or `POST` still uses the body it read.
+
+`resolve` is `host:port:address`, sent as `--resolve`. The address is an IPv4 address, or an IPv6 address in one pair of brackets, and a malformed address fails `host.input_invalid`. `host` and `port` name the connection curl opens. The port is the URL port, or 80 for `http` and 443 for `https`. Curl compares the host without ASCII case, after rewriting a parsed IPv4 form and decoding a percent-encoded host. A pin for another host or port fails `host.input_invalid` before curl runs, because curl would ignore it and use the URL's own destination. A bracketed IPv6 URL host cannot be pinned.
+
 `http.probe` answers these codes:
 
 | Code | When |
@@ -975,9 +1189,11 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 
 | Feature | Action | Input it admits |
 | --- | --- | --- |
+| `account.ensure_assigned` | `account.ensure` | `assign` when a uid or gid is omitted, and `state: group` for one standalone group |
 | `posix.acl.tree` | `posix.acl.ensure` | `scope: tree`, one entry over one folder tree |
 | `posix.acl.tree_options` | `posix.acl.ensure` | The tree options `mask`, `owner` and `walk` |
 | `posix.acl.tree_hard_links` | `posix.acl.ensure` | `hard_links: change` |
+| `config.apply_sudoers` | `config.apply` | A `sudoers` file checked with visudo against the candidate set before any live write |
 | `systemd.unit.strict` | `systemd.unit.ensure` | `strict`, with `report`, `final_stop` and an absent `state` |
 | `systemd.unit.strict_parity` | `systemd.unit.ensure` | A strict order that runs the process family's calls |
 | `systemd.unit.restart_parity` | `systemd.unit.restart` | `parity`, the unit branch of `process.restart` |
@@ -987,30 +1203,38 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `http.probe.request` | `http.probe` | `method`, `body`, `headers` and `insecure` |
 | `http.probe.prefix` | `http.probe` | `prefix` |
 | `http.probe.body` | `http.probe` | `answer: "body"` |
+| `http.probe.expect` | `http.probe` | `method: "HEAD"`, `status`, `ca` and `resolve` |
 | `file.read_at` | `file.read` | `at`: the path inside one Incus instance, read through `incus file` alone |
 | `systemd.unit.read_at` | `systemd.unit.read` | `at`: the unit inside one running Incus instance, read as root through `incus exec` |
 | `systemd.unit.restart_at` | `systemd.unit.restart` | `at`: the unit inside one running Incus instance, restarted as root through `incus exec` |
 | `systemd.unit.restart_reset_failed` | `systemd.unit.restart` | `reset_failed: true`: a `failed` unit is reset before its restart |
 | `systemd.unit.signal_at` | `systemd.unit.signal` | `at`: the unit inside one running Incus instance, signalled as root through `incus exec` |
+| `file.line.ensure_at` | `file.line.ensure` | `at`: one regular file in a local container, bounded, staged, then renamed |
+| `json.ensure_at` | `json.ensure` | `at`: one JSON file in a local container; numeric guest owner |
 | `systemd.unit.ensure_at` | `systemd.unit.ensure` | `at` with `strict`: the unit inside one running Incus instance, with `daemon-reload` there on `NeedDaemonReload=yes` |
+| `systemd.unit.ensure_reset_failed` | `systemd.unit.ensure` | `reset_failed: true`: a `failed` unit is cleared, and a missing or inactive unit is not started |
+| `systemd.unit.ensure_try_restart` | `systemd.unit.ensure` | `try_restart` with `from_invocation`: the read just before `try-restart` must still be that invocation, and a stopped unit stays stopped |
 | `file.read_filesystem` | `file.read` | `filesystem: true`: the file system type of the path (`fstatfs`), also with `at` |
 | `file.read_sealed` | `file.read` | `seal_to` with `content`: the range sealed to an X25519 key, never in clear |
+| `file.read_entries` | `file.read` | `entries: {limit, after}`: a symlink target or directory names, continued with `after` |
 | `hostname.ensure_at` | `hostname.ensure` | `at`: one running Incus instance's `/etc/hostname` and its kernel name in its init's UTS namespace |
 | `systemd.unit.restart_at_nested` | `systemd.unit.restart` | `at: {instance, socket_root, socket}`: a unit of an instance of an inner Incus, through its exec API |
+| `systemd.manager.ensure_files` | `systemd.manager.ensure` | `files`: one nonce for unit files `show '*'` omits, reloaded once and recorded on the marker the Gateway names |
 
 ### The git family
 
-The `git` family (`crates/git`, agent 0.42.0, app-dev Nodes) holds the Git primitives of the [catalogue](#the-catalogue). Each acts on one repository, one work tree, one ref or one configuration file on the Node, and every path, ref, URL and credential reference comes from the order. Each answers JSON in the receipt's `output`; `git.worktree.read` and `git.history.read` read only, outside the journal, on the signed-read path, and the five others are receipt-fenced like the actions they replace.
+The `git` family (`crates/git`, agent 0.42.0, app-dev Nodes) holds the Git primitives of the [catalogue](#the-catalogue). Each acts on one repository, one work tree, one ref or one configuration file on the Node, and every path, ref, URL and credential reference comes from the order. Each answers JSON in the receipt's `output`; `git.worktree.read`, `git.history.read` and `git.export.scan` read only, outside the journal, on the signed-read path, and the five others are receipt-fenced like the actions they replace.
 
 | Action | Input | Answer |
 | --- | --- | --- |
-| `git.fetch` | `repository`, `ref`, optional `into` (left out: feature `git.fetch.objects_only`), `source`, `create` | `{"commit", "changes"}` |
-| `git.checkout` | `worktree`, `branch`, optional `start`, `rename_from`, `reset`, `clean`, `destructive`, `recreate`, `excludes_file` (features `git.checkout.recreate`, `git.checkout.clean_excludes`) | `{"branch", "head", "changes"}` |
-| `git.config.ensure` | `scope` (`global`), `key`, `state`, `values`, the required `at`, optional `keep_existing` | `{"values", "changes"}`, and `"reason"` on a `keep_existing` no-op |
+| `git.fetch` | `repository`, `ref`, optional `into`, `source`, `create`, and optional `layout` | `{"commit", "changes"}` |
+| `git.checkout` | `worktree`, optional `branch`, `start`, `rename_from`, `reset`, `clean`, `destructive`, `recreate`, `excludes_file`, `detach`, and `add` or `remove` with `repository` | `{"changes"}`, plus `branch` and `head` when the work tree is left on a branch or at a commit |
+| `git.config.ensure` | `scope` (`global` or `file`), `key`, `state`, `values`, `at` required for `global`, `file` with `scope` `file` (feature `git.config.file`), optional `keep_existing` | `{"values", "changes"}`, and `"reason"` on a `keep_existing` no-op |
 | `git.ref.ensure` | `repository`, `ref`, `state`, `commit` with `present`, and the required `expect` | `{"commit", "changes"}` |
 | `git.worktree.read` | `worktree`, optional `against`, `budget_ms`, `renames` (feature `git.worktree.renames`), `counts_only` (feature `git.worktree.counts_only`), `lossy_names`, `untracked_except`, `heads_bound` and `stashes_except` (features `git.worktree.lossy_names`, `git.worktree.untracked_except`, `git.worktree.heads_bound`, `git.worktree.stashes_except`), `excludes_file` (feature `git.worktree.excludes_file`) | `{"state": "absent"}`, or the state of the work tree, or with `counts_only` its counts |
 | `git.bundle.ensure` | `repository`, `ref`, `exclude`, `path`, `mode` | `{"path", "sha256", "bytes", "heads", "prerequisites", "changes"}` |
 | `git.history.read` | `repository`, `budget_ms`, `queries`; the `ref`, `common_paths`, `count_set` and `reached` queries need features `git.history.ref`, `git.history.common_paths`, `git.history.count_set` and `git.history.reached`, and `reachable`'s `not_remotes`, `skip`, and `tips_refs` with blob lists need `git.history.reachable_not_remotes`, `git.history.reachable_skip` and `git.history.reachable_sets` | `{"answers"}` |
+| `git.export.scan` | `root`, `repository`, `head`, `start`, `user`, `objects_sha256`, `sources`, optional `body`, optional `discover` | `{"verdict", "count"}` |
 
 `git.fetch`, `git.checkout`, `git.config.ensure`, `git.ref.ensure`, `git.worktree.read` and `git.history.read` also take an optional `at`, described in [Git inside an instance](#git-inside-an-instance).
 
@@ -1024,13 +1248,15 @@ Before any answer, `bundle verify --quiet` checks the bundle's prerequisites aga
 
 The object `ref` names must peel to a commit (`<id>^{commit}` resolves): a commit, or an annotated tag of one. A tree or blob fails `git.fetch_failed` and no ref is written: before the fetch when the repository already holds the object, and after it otherwise. The answer's `commit` is the advertised object for `ref`. `changes` is 1 when the repository lacked that object before (`rev-parse --verify --quiet <id>^{object}`), else 0, so a repeat answers 0.
 
-An existing repository is checked before that first call. A repository path exists as `Path::exists` answers it: a dangling link, a link loop and a path below a regular file are missing. A missing one is read for and made from a private empty folder under the system temporary folder, so no other repository's configuration applies. `create` makes it bare, in the source's object format (SHA-1 or SHA-256, by the length of the id the source answers), and a repository this order made is removed again when its fetch fails. Without `create`, a missing repository fails `git.repository_missing`.
+An existing repository is checked before that first call. A repository path exists as `Path::exists` answers it: a dangling link, a link loop and a path below a regular file are missing. A missing one is read for and made from a private empty folder under the system temporary folder, so no other repository's configuration applies. `create` makes it in the source's object format (SHA-1 or SHA-256, by the length of the id the source answers), and a repository this order made is removed again when its fetch fails.
+
+Without `layout`, or with `layout` `bare`, the new repository is bare (`init --quiet --bare`). `layout` `worktree` (feature `git.fetch.init`) runs `init --quiet --template=` so the new repository has a work tree and is not bare. `layout` without `create: true` fails `git.input_invalid`. The fetch still checks out no files. Without `create`, a missing repository fails `git.repository_missing`. Leaving `into` out needs feature `git.fetch.objects_only`.
 
 `git.checkout` puts `HEAD` on `branch`, which must exist as `refs/heads/<branch>`: a `HEAD` that names an unborn branch refuses `git.checkout_refused`. It reads the branch `HEAD` names itself, one level (`symbolic-ref --no-recurse`), so a `HEAD` on an alias refuses `git.ref_symbolic` and the alias's referent is never certified, reset or renamed. It renames `rename_from` when the work tree is on it and `branch` does not exist yet. Otherwise it switches to an existing `branch`, or makes it at `start`, an object id or a full ref.
 
 `reset`, an object id, resets hard, and `clean` removes untracked files that are not ignored. Each runs only when the work tree differs, and both need `destructive: true`, else `git.destructive_not_allowed`. A clean is an order of its own, on the branch `HEAD` is already on: with `reset`, `start` or `rename_from`, or on another branch, it fails `git.input_invalid`. So the flow sends it after the switch or reset, and its candidates follow the tree's current ignore rules. A repeat answers 0 changes.
 
-`git.checkout` refuses every state it cannot prove safe with `git.checkout_refused`, before anything changes, and passes no `--force` or `--discard-changes`.
+`git.checkout` refuses every state it cannot prove safe with `git.checkout_refused`, before anything changes. A branch switch, rename, reset or clean passes no `--force` or `--discard-changes`.
 
 Before a switch or a reset it checks the target tree and the index against the disk. Each of these refuses:
 
@@ -1061,9 +1287,31 @@ It then makes `branch` at `start` with `switch --quiet --no-guess --force-create
 
 `excludes_file` (feature `git.checkout.clean_excludes`), an absolute path, goes only with `clean`, else `git.input_invalid`. Every call of the order then adds `-c core.excludesFile=<path>` after the fixed settings, so the clean keeps, and its count leaves out, what that file hides. `git.worktree.read` takes the same `excludes_file` (feature `git.worktree.excludes_file`) for every call of the read. Without it neither action adds a setting.
 
+`detach` (feature `git.checkout.detach`) checks `HEAD` out at one revision and leaves every ref where it is. The revision is a full object id or a full ref (`refs/...`). A full ref is resolved one level and peeled, and a symbolic ref refuses `git.ref_symbolic`. The order takes no `branch`, `start`, `rename_from`, `reset`, `clean`, `recreate`, `excludes_file`, `add` or `remove`, else `git.input_invalid`.
+
+It peels the revision to a commit first. Already detached at that commit is a repeat and answers 0, unless `destructive` is set and tracked files differ: then it resets hard after the same collision guards as a switch and answers 1. Otherwise, without `destructive`, it runs `switch --quiet --detach --no-guess --no-recurse-submodules --end-of-options <commit>`, so a local change Git cannot carry fails `git.checkout_failed` and the branch stays.
+
+With `destructive` it runs `checkout --quiet --force --detach --no-recurse-submodules --end-of-options <commit>` after those guards. Afterwards `HEAD` is detached at that commit, `refs/heads` is unchanged, and the answer leaves `branch` out and sets `head` to the commit. A second run answers 0.
+
+`add` (feature `git.checkout.worktree`) registers `worktree` as one linked work tree of `add.repository`, detached at `add.start`. `add.repository` is a different path from `worktree`. The repository may be bare: its main record has no commit, and add and remove still run. The start peels as `detach` does. The order takes no `branch`, `start`, `rename_from`, `reset`, `clean`, `recreate`, `excludes_file`, `detach` or `remove`. A path that exists and is not already this repository's work tree refuses `git.checkout_refused` and is not deleted. A registration at another commit or on a branch refuses the same way.
+
+Otherwise, when the path is not registered, it runs `worktree add --quiet --detach --no-checkout -- <path> <commit>` and answers 1. A registration already detached at that commit answers 0 before any checkout, and only when the live path still belongs to the repository. No other work tree is added or removed, and no ref moves. `add.checkout: true` then populates the tracked files. The nested-repository walk and the collision guards run first.
+
+Before that repeat, before checkout and before removal, the live git directory must be the owner's listed registration for that path. Identity is the administrative directory after every link resolves. The common directory and the registration backlink must still name each other. A missing tree, another checkout, or a different administrative directory refuses `git.checkout_refused` and is left as it is. A destructive removal does not delete a path that fails this check.
+
+A failure after the new registration has been named removes that registration. Removal checks that its administrative directory is still the one this order created. When the path exists, the live git directory must be that same directory. A refusal from the submodule guard, before checkout, is included. Registrations that were already there stay. When removal fails, the order returns that failure and leaves the new registration in place. A successful removal then reads that registration as gone.
+
+The read that names the new registration runs after Git has created it. When it cannot name that registration, the order removes it only when one new administrative directory of this repository is the live git directory and its backlink names this path. Older registrations stay. When that recovery cannot finish safely, the result names that unfinished recovery.
+
+A tree that differs runs `checkout --quiet --detach --no-recurse-submodules --end-of-options HEAD` when this order just added the work tree, or `reset --hard` when `destructive` is set on one that already existed. Without `destructive`, local changes on an existing work tree refuse `git.checkout_refused` and the registration stays. A nested repository found after the files land removes a work tree this order just added. The answer's `head` is the commit and `branch` is left out.
+
+`remove` (feature `git.checkout.worktree`) drops the registration of `worktree` from `repository`, a different path. The belonging check runs before `worktree remove`, so a path that fails it refuses `git.checkout_refused` and is not deleted. The repository's own work tree refuses the same way. A path that is not registered and is absent answers 0. A path that exists and is not registered refuses `git.checkout_refused` and is not deleted.
+
+Otherwise it runs `worktree remove -- <path>`, or `worktree remove --force -- <path>` when `destructive` is set. A dirty work tree without `destructive` fails `git.checkout_failed` and stays. Other registrations and every ref stay. The answer leaves `branch` and `head` out. A second run, once the path is gone, answers 0.
+
 A reset or clean also refuses a work tree with assume-unchanged or skip-worktree entries. The check before a reset, the reset and the read-back measure the same tracked state: `status --untracked-files=no --ignore-submodules=all`. A supported repeat answers 0 changes. No option clears those marks, so the composed create's task-copy clean refuses such a copy, and that copy stays on the predating create.
 
-`git.config.ensure` puts one key of the `at` user's global Git configuration inside an instance into its state. `at` is required. `scope` is exactly `global`, and the order names no file: Git itself picks the user's global file. `key` is exactly `safe.directory`, `user.name` or `user.email`; any other key fails `git.input_invalid`.
+`git.config.ensure` puts one key of the `at` user's global Git configuration inside an instance into its state. `at` is required for `scope` `global`. `scope` `global` names no file: Git itself picks the user's global file. `key` is exactly `safe.directory`, `user.name` or `user.email`; any other key fails `git.input_invalid`.
 
 `values` holds one or more paths for `safe.directory`, and exactly one value for `user.name` or `user.email`, with either state. `keep_existing: true` goes only with `present` and an identity key. Any other shape fails `git.input_invalid` before anything runs.
 
@@ -1091,7 +1339,13 @@ Each write is Git's own, under Git's lockfile, so another Git writer's edit of a
 
 Each run reads first and writes only what is missing, so a run after an interruption completes the set and a repeat answers 0. `changes` counts the writes. A held lock or a failed write leaves the file as Git left it, and the next run completes it.
 
-The intended differences from main's writes, which were also global, are two. The action has no repository-file target and no `file` input. Main's `safe.directory` write was `--replace-all`, which dropped every other entry, an empty cancel entry included. `git.config.ensure` keeps every entry it was not given.
+The intended differences from main's writes, which were also global, are two. A `global` order has no repository-file target and no `file` input. Main's `safe.directory` write was `--replace-all`, which dropped every other entry, an empty cancel entry included. `git.config.ensure` keeps every entry it was not given.
+
+`scope` `file` (feature `git.config.file`) removes values of one key from the plain file `file` names. It takes no `at` and no `keep_existing`, and `state` is `absent`, else `git.input_invalid`. `key` is `safe.directory`, `user.name`, `user.email`, `core.worktree` or `core.bare`. `values` names one or more exact values, each at most 4096 bytes and with no NUL, CR or LF. For `core.worktree` and `core.bare`, an empty `values` removes every value of that key. That is the removal a copied repository uses for those two keys. Any other key still names each value.
+
+The walk reads every component from `/` without following a link. A link, a dangling link or a link loop fails `git.config_link`, and so does a link above a file that is missing. Only a missing file whose existing prefix has no link answers 0, with `values` empty.
+
+Each named value is removed with `config --file <file> --unset-all --fixed-value -- <key> <value>`. An empty `values` for `core.worktree` or `core.bare` uses `config --file <file> --unset-all -- <key>`. Git exits 5 when the value is already absent; that adds 0 changes. Every other key's entries stay, a valueless boolean included, and a change to one fails `git.config_failed`. `values` reads back what remains of the key. A repeat answers 0.
 
 `git.ref.ensure` takes `state` `present` with `commit`, or `absent`. `expect` is the object id the ref must hold first, or `null` for a ref that must not exist. Every object id must be 40 or 64 lowercase hex digits and is never the null id, so only `absent` deletes. A ref that already holds the desired state answers 0 changes.
 
@@ -1315,6 +1569,30 @@ Each page is its own read. A repository that changes between two pages, such as 
 
 Without `not_remotes`, `skip`, `tips_refs` and blob lists, or with `not_remotes: false`, the query, its Git call and its answer are byte for byte as before, with no `next_skip`. `not_remotes` alone keeps the answer `{"commits", "truncated"}`.
 
+#### Scanning an export
+
+`git.export.scan` reads the objects `start..head` would publish and answers only `verdict` and `count`. `verdict` is `clean` when `count` is 0 and `refused` otherwise. A refused verdict succeeds and carries no value. The receipt, the log and the result hold no source value, no matched line and no file bytes.
+
+`root` is the admitted directory. The repository, every source and `discover` are opened beneath it. A path outside it fails `git.input_invalid`. Git runs in a directory handle opened under `root`, and a file is read from that same handle.
+
+`user` is `{uid, gid}`. Git and the proposed body run as that account. A uid or gid of 0 fails `git.input_invalid`. Source files are read by the executor, apart from Git. The signed read's expiry, less half a second for the reply, bounds Git, the source reads, discovery, the object walk, each match and the verdict. A scan that found nothing still fails `git.read_timeout` once that budget is spent. One Git call keeps at most 64 KiB of standard error, then fails closed.
+
+`objects_sha256` is the SHA-256 of the sorted unique object ids in the range, one id and a newline each. The scan computes that digest from the ids it read and fails `git.export_unavailable` when they differ, before any verdict. A clean result is therefore the range the order named.
+
+`head` and `start` are full object ids. `sources` names up to 64 paths, in order, each `file`, `env` or `wireguard`. A copy source is an absolute path inside `root`. `presence` is `optional` when left out: a missing file and a link are skipped. `required` fails `git.export_unavailable` unless the path is a plain file. A source that cannot be opened or read fails the same way, so a clean scan did not skip a read error.
+
+A `file` contributes its text and each line. An `env` file contributes each `KEY=VALUE`, a commented-out line included, with quotes removed and an inline comment removed together with the whole Unicode white-space run before the `#`. A `wireguard` file contributes each `PrivateKey` and `PresharedKey`. A value under 16 bytes is skipped. The first copy of a byte string wins.
+
+`discover`, when set, is `{path, contains?}`. `path` is an absolute directory inside `root`. A source with `scope` `inner` is a relative path read under each real child whose name contains `contains` when that fragment is set. A symlink is not a child that counts. Discover with no inner source, or no matching child, fails `git.export_unavailable`. An inner source without `discover` fails `git.input_invalid`.
+
+The scan walks `rev-list --objects <head> --not <start>` and reads each object with `cat-file`, after reading its size, then checks the object's hash without copying the bytes into a second buffer. It keeps a count per value, not a hit list. Each value's match in an object is one count, then each private-key block in a blob or a commit. A private-key block is the fixed `BEGIN`/`END PRIVATE KEY` form with at least two body lines and 100 body bytes once white space is removed. A marker alone is not a key.
+
+More than 100,000 objects, an object over 8 MiB, or a listing over 16 MiB fails `git.export_unavailable` before a verdict.
+
+`body`, a relative path inside the repository, is opened beneath `root` as the order's user and read from that handle, up to 65536 bytes, and its values count the same way. A path that is not there is an absent body: the scan continues with no body bytes. A link, a directory or a failed read fails `git.export_unavailable`. A value that any blob of `start` already holds is then dropped. A private-key hit stays.
+
+A head or start that is not a commit fails `git.export_unavailable` before a verdict. A missing repository fails `git.repository_missing`. A refused repository fails `git.repository_refused`. Every failure detail is one fixed sentence: the log does not include Git's own text or a key the repository set. The commands are fixed in the crate. The order names the paths, the account and the digest, not a script and not an argument list.
+
 #### Git inside an instance
 
 `at` is `{"instance": {"project", "name"}, "user"}`. Without it, nothing changes. With it, the primitive runs Git inside that Incus instance on this Node, as that user. Driver decision (a), 2026-11-28, holds that this is targeting ("the Node, or one Incus instance on it") and not a generic command: the argument list is fixed and the user is checked.
@@ -1392,6 +1670,10 @@ An executor with the `git` family reports these features (`orbit_executor_git::f
 | `git.checkout.recreate` | `git.checkout` | `recreate` |
 | `git.checkout.clean_excludes` | `git.checkout` | `excludes_file` with `clean` |
 | `git.worktree.excludes_file` | `git.worktree.read` | `excludes_file` |
+| `git.checkout.detach` | `git.checkout` | `detach` |
+| `git.checkout.worktree` | `git.checkout` | `add` and `remove` |
+| `git.fetch.init` | `git.fetch` | `layout` with `create` |
+| `git.config.file` | `git.config.ensure` | `scope` `file` |
 
 ### The incus family
 
@@ -1920,7 +2202,7 @@ An executor with the `process` family reports no feature ([Features](#features))
 
 ### Signed reads
 
-A read-only action (today `instance.work_read`, `http.probe`, `file.read`, `account.read`, `git.worktree.read`, `git.history.read`, `incus.instance.read`, `incus.volume.list`, `systemd.unit.read` and `docker.container.read`) needs no Operation, stream or receipt. When the Node enables such an action, the executor also subscribes to `orbit.node.<id>.reads` on core NATS. The Gateway sends one signed order there as a request (`ExecutorOrderSigner::signRead`: `operation` `read:<target>`, expiry the request's remaining budget, at most 4 s) and waits for the reply. The executor checks the order exactly as it checks every order, fetches the content it names, runs it and answers its result line as the reply. It answers no other action there, and no [journaled read](#journaled-reads), so a change always takes the durable order stream.
+A read-only action (today `instance.work_read`, `http.probe`, `file.read`, `account.read`, `machine.boot.read`, `git.worktree.read`, `git.history.read`, `git.export.scan`, `incus.instance.read`, `incus.volume.list`, `systemd.unit.read` and `docker.container.read`) needs no Operation, stream or receipt. When the Node enables such an action, the executor also subscribes to `orbit.node.<id>.reads` on core NATS. The Gateway sends one signed order there as a request (`ExecutorOrderSigner::signRead`: `operation` `read:<target>`, expiry the request's remaining budget, at most 4 s) and waits for the reply. The executor checks the order exactly as it checks every order, fetches the content it names, runs it and answers its result line as the reply. It answers no other action there, and no [journaled read](#journaled-reads), so a change always takes the durable order stream.
 
 A copy that does not run is `asleep` or `stopped` by the Node's asleep marker, and is never woken. A read writes no journal record, waits for no target lock and stores no result: a lost reply is read again with a fresh nonce, and the second read is fresh. The nonce map still refuses the same order twice, and an order that expired before it ran answers `executor.order_expired`.
 

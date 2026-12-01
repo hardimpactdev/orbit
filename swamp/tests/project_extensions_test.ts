@@ -7,8 +7,10 @@ import { projectById } from "./_support/projects.ts";
 import {
     batchReceipt,
     cleanedCancelledGroup,
+    matchesScheduleBrief,
     projectFindings,
     scheduleKey,
+    scheduleReceipt,
 } from "../extensions/behaviors/_lib/project_schedule.ts";
 import { type DependencyProject } from "../extensions/behaviors/_lib/dependency_project_schema.ts";
 const original: DependencyProject = JSON.parse(
@@ -44,6 +46,51 @@ Deno.test("weekly slots cross year boundaries and hourly inspection stays separa
     assertEquals(
         scheduleKey(20, "detect", new Date("2027-01-03T23:59:59Z")),
         "20-detect-2027-01-03T23:00",
+    );
+});
+Deno.test("schedule brief matching accepts exact and legacy briefs carrying the same schedule key", () => {
+    const desired = scheduleReceipt(
+        original,
+        "routine",
+        new Date("2026-11-01T04:00:00Z"),
+    );
+    const legacyBrief =
+        "Update dependencies within current constraints. Use this project's private Swamp extension configuration and shared maintenance extensions. Preserve version constraints and release-age policy.\n\nSwamp schedule: 20-routine-2026-10-26";
+    assertEquals(
+        matchesScheduleBrief(
+            desired.request.brief,
+            desired.key,
+            String(desired.request.brief),
+        ),
+        true,
+    );
+    assertEquals(
+        matchesScheduleBrief(
+            legacyBrief,
+            desired.key,
+            String(desired.request.brief),
+        ),
+        true,
+    );
+    assertEquals(
+        matchesScheduleBrief(
+            legacyBrief.replace("2026-10-26", "2026-10-19"),
+            desired.key,
+            String(desired.request.brief),
+        ),
+        false,
+    );
+    assertEquals(
+        matchesScheduleBrief(
+            `${legacyBrief}-extra`,
+            desired.key,
+            String(desired.request.brief),
+        ),
+        false,
+    );
+    assertEquals(
+        matchesScheduleBrief(null, desired.key, String(desired.request.brief)),
+        false,
     );
 });
 Deno.test("project findings retain reports and blocked reasons and create one deterministic whole batch receipt", async () => {

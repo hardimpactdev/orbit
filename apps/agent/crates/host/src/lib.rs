@@ -5,6 +5,7 @@
 //! - [`line_ensure`] (`file.line.ensure`): one line or one marked block of lines in one file, present or absent.
 //! - [`file_read`] (`file.read`): the digest, type, owner and mode of one path, and one range of a plain file's bytes when
 //!   asked, read only, on the Node or inside one Incus instance on it.
+//! - [`link_ensure`] (`resolved.link.ensure`): the DNS servers, routing domains and default-route flag of one link.
 //! - [`session_issue`], [`project_ensure`], [`pairing_issue`] (`conn.session.issue`, `conn.project.ensure`,
 //!   `conn.pairing.issue`): one session, one project and one pairing link of a Conn Server.
 //! - [`account_read`] (`account.read`): the uid, primary group and home of one account, read only through the host's NSS, or
@@ -12,10 +13,17 @@
 //! - [`account_ensure`] (`account.ensure`): one local user account and its primary group, or their absence.
 //! - [`dotenv_ensure`] (`dotenv.ensure`): keys of one dotenv file.
 //! - [`json_ensure`] (`json.ensure`): keys of one JSON file, each present with a value or absent.
+//! - [`boot_read`] (`machine.boot.read`): the kernel boot id, read only.
+//! - [`machine_reboot`] (`machine.reboot`): one reboot of this machine, once for the step reference the order carries,
+//!   recorded in the marker file the order names.
+//! - [`package_ensure`] (`package.ensure`): one Debian package at one exact version, or absent.
 //! - [`acl_ensure`] (`posix.acl.ensure`): one entry of the access or default list of one path, or of one folder tree.
 //! - [`trust_ensure`] (`ca.trust.ensure`): one certificate in the system trust store.
 //! - [`hostname_ensure`] (`hostname.ensure`): the host name of this machine, in the kernel and in `/etc/hostname`.
-//! - [`unit_ensure`] (`systemd.unit.ensure`): one unit, enabled and running or stopped.
+//! - [`manager_ensure`] (`systemd.manager.ensure`): the systemd manager has loaded its unit files. `files` asks for one reload
+//!   of unit names `show '*'` omits, recorded by nonce so the same nonce does not reload again.
+//! - [`unit_ensure`] (`systemd.unit.ensure`): one unit, enabled and running or stopped. `reset_failed` clears a failed unit
+//!   and does not start it. `try_restart` restarts a run when the read just before the command is still that invocation.
 //! - [`unit_read`] (`systemd.unit.read`): the load, active and boot state of one unit and its run's `InvocationID`, read only,
 //!   on the Node or inside one running Incus instance on it.
 //! - [`unit_restart`] (`systemd.unit.restart`) and [`unit_signal`] (`systemd.unit.signal`): one run of one unit, restarted
@@ -39,12 +47,15 @@ mod config;
 mod dotenv;
 mod file;
 mod fs;
+mod package;
 mod hostname;
 mod json;
+mod machine;
 mod line;
 mod lock;
 mod probe;
 mod read;
+mod resolved;
 mod statfs;
 mod trust;
 mod unit;
@@ -52,9 +63,15 @@ mod unit_once;
 mod unit_parity;
 
 #[cfg(test)]
+mod machine_tests;
+#[cfg(test)]
 mod conn_tests;
 #[cfg(test)]
 mod line_tests;
+#[cfg(test)]
+mod package_tests;
+#[cfg(test)]
+mod resolved_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -63,6 +80,8 @@ mod account_tests;
 mod at_tests;
 #[cfg(test)]
 mod guest_tests;
+#[cfg(test)]
+mod line_json_at_tests;
 #[cfg(test)]
 mod probe_tests;
 #[cfg(test)]
@@ -93,13 +112,16 @@ pub use conn::{pairing_issue, project_ensure, session_issue, IssuedPairing, Issu
 pub use config::config_apply;
 pub use dotenv::dotenv_ensure;
 pub use file::file_ensure;
+pub use package::package_ensure;
 pub use hostname::hostname_ensure;
 pub use json::json_ensure;
+pub use machine::{boot_read, machine_reboot, BootId, Reboot};
 pub use line::line_ensure;
 pub use probe::{body_output, probe, Probed, MAX_BODY as PROBE_MAX_BODY};
 pub use read::{file_read, Content, Read};
+pub use resolved::link_ensure;
 pub use trust::trust_ensure;
-pub use unit::{unit_ensure, unit_ensure_answer, Ensured};
+pub use unit::{manager_ensure, unit_ensure, unit_ensure_answer, Ensured};
 pub use unit_once::{unit_restart, unit_signal};
 pub use unit_parity::{unit_read, Attempt};
 
@@ -138,6 +160,17 @@ pub trait System {
     ///
     /// The command's standard error when it fails or cannot start.
     fn run(&self, seconds: u32, argv: &[String]) -> Result<String, String>;
+
+    /// Runs `visudo -c -f file`. Each overlay is applied in that process's mount namespace, so a managed path shows the
+    /// staged bytes there and the host's own files stay as they are. A double records the command and does not mount.
+    ///
+    /// # Errors
+    ///
+    /// The command's standard error when it fails or cannot start, including a mount that the namespace refused.
+    fn run_visudo(&self, seconds: u32, file: &Path, overlays: &[config::SudoersOverlay]) -> Result<String, String> {
+        let _ = overlays;
+        self.run(seconds, &config::visudo_command(file))
+    }
 
     /// Runs a command with a time limit and returns its exit code, `None` when a signal ended it, and its standard output as
     /// the exact bytes, whatever the code.
@@ -425,6 +458,10 @@ impl System for NodeSystem {
         }
     }
 
+    fn run_visudo(&self, seconds: u32, file: &Path, overlays: &[config::SudoersOverlay]) -> Result<String, String> {
+        config::run_visudo_mounted(seconds, file, overlays)
+    }
+
     fn change(&self, seconds: u32, argv: &[String]) -> Result<String, String> {
         let output = Command::new(TIMEOUT).arg(seconds.to_string()).args(argv).env_clear().env("PATH", CLEAN_PATH).output().map_err(|error| error.to_string())?;
         if output.status.success() {
@@ -603,12 +640,16 @@ pub(crate) fn strings(values: &[&str]) -> Vec<String> {
 #[must_use]
 pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
     &[
+        // `account.ensure` takes `assign` when a uid or gid is omitted, and `state: group` for one standalone group.
+        (5, "account.ensure", &["account.ensure_assigned"]),
         // `posix.acl.ensure` takes `scope: tree`, one entry over one folder tree (docs/reference/executor.md#primitives).
         (5, "posix.acl.ensure", &["posix.acl.tree"]),
         // `posix.acl.ensure` takes the tree options `mask`, `owner` and `walk` and answers the typed skip counts.
         (5, "posix.acl.ensure", &["posix.acl.tree_options"]),
         // `posix.acl.ensure` takes `hard_links: change`: the tree walk changes a plain file of more than one name, as `setfacl -R`.
         (5, "posix.acl.ensure", &["posix.acl.tree_hard_links"]),
+        // `config.apply` takes a `sudoers` validator: `visudo -c -f` on the candidate set, before any live write, with no command from the order.
+        (5, "config.apply", &["config.apply_sudoers"]),
         // `systemd.unit.ensure` takes `strict` and its fields `report` and `final_stop`, and an absent `state` with it. A strict
         // order runs the process family's calls, each with its own limit (`strict_parity`), which an executor without it does not.
         (5, "systemd.unit.ensure", &["systemd.unit.strict", "systemd.unit.strict_parity"]),
@@ -628,6 +669,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "http.probe", &["http.probe.prefix"]),
         // `http.probe` takes `answer: "body"`: the answer that met the expectation returns `{"body"}`, fitted to one reply.
         (5, "http.probe", &["http.probe.body"]),
+        (5, "http.probe", &["http.probe.expect"]),
         // `file.read` takes `at`: the path inside one Incus instance on the Node, read through `incus file` alone.
         (5, "file.read", &["file.read_at"]),
         // `systemd.unit.read` takes `at`: the unit inside one running Incus instance, read as root through `incus exec`.
@@ -638,19 +680,32 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "systemd.unit.restart", &["systemd.unit.restart_reset_failed"]),
         // `systemd.unit.signal` takes `at`: the unit inside one running Incus instance, signalled as root through `incus exec`.
         (5, "systemd.unit.signal", &["systemd.unit.signal_at"]),
+        // `file.line.ensure` takes `at`: one file inside one Incus instance, through `incus file` alone.
+        (5, "file.line.ensure", &["file.line.ensure_at"]),
+        // `json.ensure` takes `at`: one JSON file inside one Incus instance, through `incus file` alone.
+        (5, "json.ensure", &["json.ensure_at"]),
         // `systemd.unit.ensure` takes `at` with `strict`: the unit inside one running Incus instance, through `incus exec`, with
         // `daemon-reload` there when systemd reports `NeedDaemonReload=yes` for it.
         (5, "systemd.unit.ensure", &["systemd.unit.ensure_at"]),
+        // `systemd.unit.ensure` takes `reset_failed`: a failed unit is cleared and not started, including one systemd has not loaded.
+        (5, "systemd.unit.ensure", &["systemd.unit.ensure_reset_failed"]),
+        // `systemd.unit.ensure` takes `try_restart` and `from_invocation`: the read immediately before `try-restart` must still be
+        // that invocation. The command itself is not conditional on it, and a stopped unit stays stopped.
+        (5, "systemd.unit.ensure", &["systemd.unit.ensure_try_restart"]),
         // `file.read` takes `filesystem: true`: the type of the file system that holds the path (`fstatfs`), also inside one
         // running Incus instance under its init's root.
         (5, "file.read", &["file.read_filesystem"]),
         // `file.read` takes `seal_to` with `content`: the range comes back sealed to that X25519 key, never in clear.
         (5, "file.read", &["file.read_sealed"]),
+        // `file.read` takes `entries`: the stored symlink target or a directory's names, bounded, without following the path.
+        (5, "file.read", &["file.read_entries"]),
         // `hostname.ensure` takes `at`: one running Incus instance's `/etc/hostname` through `incus file`, and its kernel name in
         // its init's UTS namespace.
         (5, "hostname.ensure", &["hostname.ensure_at"]),
         // `systemd.unit.restart` takes `at: {instance, socket_root, socket}`: the unit inside an instance of an inner Incus,
         // restarted through that Incus's exec API.
         (5, "systemd.unit.restart", &["systemd.unit.restart_at_nested"]),
+        // `systemd.manager.ensure` takes `files`: one nonce for unit files `show '*'` omits, reloaded once and recorded.
+        (5, "systemd.manager.ensure", &["systemd.manager.ensure_files"]),
     ]
 }

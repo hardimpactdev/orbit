@@ -25,6 +25,13 @@ const NOATIME: i32 = 0o1_000_000;
 const MOST: u32 = 32 * 1024;
 /// With `at`, the most bytes one `incus file pull` may write on the Node: 1 MiB, and one byte more that marks a larger entry.
 const STAGED: u64 = 1024 * 1024 + 1;
+/// `O_DIRECTORY`: the open fails unless the path is a folder.
+const DIRECTORY: i32 = 0o200_000;
+/// The most directory names one `entries` answer holds, and the most a stored symlink target holds.
+const LIST_LIMIT: u32 = 64;
+const TARGET_BOUND: usize = 4096;
+/// How many directory names are read before the answer is truncated without a further scan.
+const SCAN: usize = 4096;
 /// The most bytes a sealed read inside a container reads: 1 MiB.
 const SEALED_BOUND: usize = 1024 * 1024;
 
@@ -40,6 +47,32 @@ struct Input {
 struct Range {
     offset: u64,
     length: u32,
+}
+
+/// How many directory names to answer. `after` is the last name a previous answer returned. A symlink answers its stored
+/// target instead, and never the path it names.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entries {
+    limit: u32,
+    /// The last directory name already returned. Absent on the first read.
+    #[serde(default)]
+    after: Option<String>,
+}
+
+/// What `entries` adds. A symlink's `target` is the stored text. A directory's `names` are its own names, at most `limit`,
+/// sorted. `truncated` is a target or a directory that does not fit. `absent` is any other type.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Listing {
+    /// The stored symlink target, not followed.
+    Target { target: String },
+    /// The stored target or the directory does not fit the bound.
+    Truncated,
+    /// The directory's own names.
+    Names { names: Vec<String>, truncated: bool },
+    /// The path is not a symlink and not a directory.
+    Absent,
 }
 
 /// The bytes of the asked range: `length` of them from `offset`, fewer at the end of the file, none at or past it.
@@ -85,6 +118,9 @@ pub enum Read {
         /// The plain file's length in bytes, with `content` only.
         #[serde(skip_serializing_if = "Option::is_none")]
         size: Option<u64>,
+        /// With `entries`: the stored symlink target or the directory's names. Absent from every other answer.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        listing: Option<Listing>,
     },
     /// With `filesystem: true`: the type of the file system that holds the path, from `fstatfs`, such as `tmpfs`, or the
     /// magic number in hex for a type without a name here.
@@ -132,20 +168,21 @@ pub enum Read {
 /// not a contributory X25519 key, is `host.input_invalid`; a range that cannot be sealed is `file.read_failed`.
 pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read, Failure> {
     let (input, at) = crate::at::take(input)?;
-    let (input, range, seal_to, filesystem) = match &input {
-        serde_json::Value::Object(fields) if ["content", "seal_to", "filesystem"].iter().any(|field| fields.contains_key(*field)) => {
+    let (input, range, seal_to, filesystem, entries) = match &input {
+        serde_json::Value::Object(fields) if ["content", "seal_to", "filesystem", "entries"].iter().any(|field| fields.contains_key(*field)) => {
             let mut fields = fields.clone();
             let filesystem = fields.remove("filesystem");
             let range = fields.remove("content");
             let seal_to = fields.remove("seal_to");
-            (serde_json::Value::Object(fields), range, seal_to, filesystem)
+            let entries = fields.remove("entries");
+            (serde_json::Value::Object(fields), range, seal_to, filesystem, entries)
         }
-        _ => (input, None, None, None),
+        _ => (input, None, None, None, None),
     };
     // Present at all, `filesystem` is `true`, alone: no range and no seal.
     match filesystem {
         None => {}
-        Some(serde_json::Value::Bool(true)) if range.is_none() && seal_to.is_none() => {
+        Some(serde_json::Value::Bool(true)) if range.is_none() && seal_to.is_none() && entries.is_none() => {
             let input: Input = parse(&input)?;
             if !crate::bounded(&input.path) {
                 return Err(invalid("path"));
@@ -161,8 +198,25 @@ pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read
         Some(_) => return Err(invalid("seal_to: an X25519 key, with content")),
     };
     let input: Input = parse(&input)?;
-    if !absolute(&input.path) || (seal_to.is_some() && !crate::bounded(&input.path)) {
+    if !absolute(&input.path) || ((seal_to.is_some() || entries.is_some()) && !crate::bounded(&input.path)) {
         return Err(invalid("path"));
+    }
+    let entries = match entries {
+        None => None,
+        Some(_) if at.is_some() || range.is_some() || seal_to.is_some() => return Err(invalid("entries: alone, on the Node")),
+        Some(value @ serde_json::Value::Object(_)) => {
+            if value.get("after").is_some_and(serde_json::Value::is_null) {
+                return Err(invalid("entries after: one directory name"));
+            }
+            Some(parse::<Entries>(&value)?)
+        }
+        Some(_) => return Err(invalid("entries: an object")),
+    };
+    if entries.as_ref().is_some_and(|entries| entries.limit == 0 || entries.limit > LIST_LIMIT) {
+        return Err(invalid("entries limit: 1 to 64"));
+    }
+    if entries.as_ref().is_some_and(|entries| entries.after.as_ref().is_some_and(|after| !one_name(after))) {
+        return Err(invalid("entries after: one directory name"));
     }
     // Present at all, `null` included, it is an object of `offset` and a `length` of 1 to 32 KiB.
     let range = match range {
@@ -174,9 +228,11 @@ pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read
         return Err(invalid("content length: 1 to 32768"));
     }
     let Some(key) = seal_to else {
-        return match at {
-            Some(at) => read_in(system, &at, &input.path, range.as_ref()),
-            None => read_node(system, &input.path, range.as_ref()),
+        return match (at, entries) {
+            (Some(at), None) => read_in(system, &at, &input.path, range.as_ref()),
+            (None, Some(entries)) => read_listed(system, &input.path, &entries),
+            (None, None) => read_node(system, &input.path, range.as_ref()),
+            (Some(_), Some(_)) => Err(invalid("entries: alone, on the Node")),
         };
     };
     // A sealed read's failure carries its step alone: no guest diagnostic, which could quote the content, reaches the log.
@@ -261,7 +317,105 @@ fn read_node(system: &impl System, shown: &str, range: Option<&Range>) -> Result
     } else {
         (None, None, None)
     };
-    Ok(Read::Present { kind, sha256, uid: meta.uid(), gid: meta.gid(), mode: format!("{:04o}", meta.mode() & 0o7777), content, size })
+    Ok(Read::Present { kind, sha256, uid: meta.uid(), gid: meta.gid(), mode: format!("{:04o}", meta.mode() & 0o7777), content, size, listing: None })
+}
+
+/// The Node path with `entries`: a symlink answers its stored target, a directory its own names up to `limit`, and any
+/// other type answers the listing absent. The open does not follow a final link, and a name is never joined onto the path.
+fn read_listed(system: &impl System, shown: &str, entries: &Entries) -> Result<Read, Failure> {
+    let failed = |error: std::io::Error| Failure::new("file.read_failed", format!("{shown}: {error}"));
+    let path = system.path(shown);
+    let held = match stdfs::File::options().read(true).custom_flags(PATH | NOFOLLOW).open(&path) {
+        Ok(held) => held,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Read::Absent),
+        Err(error) => return Err(failed(error)),
+    };
+    let meta = held.metadata().map_err(failed)?;
+    let kind = meta.file_type();
+    let (kind, listing) = if kind.is_symlink() {
+        if entries.after.is_some() {
+            return Err(invalid("entries after: a directory"));
+        }
+        // The empty path reads this descriptor, so a name replaced underneath cannot supply a different target.
+        let target = rustix::fs::readlinkat(&held, "", Vec::new()).map_err(|error| failed(error.into()))?;
+        let listing = match target.to_str() {
+            Ok(text) if text.len() <= TARGET_BOUND => Listing::Target { target: text.to_owned() },
+            Ok(_) => Listing::Truncated,
+            Err(_) => return Err(failed(std::io::Error::other("a target that is not UTF-8"))),
+        };
+        ("symlink", listing)
+    } else if kind.is_dir() {
+        let dir = stdfs::File::options().read(true).custom_flags(NOFOLLOW | DIRECTORY | NOATIME).open(&path).map_err(failed)?;
+        let again = dir.metadata().map_err(failed)?;
+        if (again.dev(), again.ino()) != (meta.dev(), meta.ino()) {
+            return Err(failed(std::io::Error::other("the path changed during the read")));
+        }
+        let mut names = Vec::new();
+        let mut scanned_out = false;
+        let errno = |error| failed(std::io::Error::from(error));
+        for entry in rustix::fs::Dir::read_from(&dir).map_err(errno)? {
+            let name = entry.map_err(errno)?.file_name().to_owned();
+            if name == c"." || name == c".." {
+                continue;
+            }
+            let Ok(text) = name.to_str() else {
+                return Err(failed(std::io::Error::other("a name that is not UTF-8")));
+            };
+            if text.contains('/') || text.contains('\0') || text == "." || text == ".." {
+                return Err(failed(std::io::Error::other("a name that leaves the directory")));
+            }
+            if names.len() == SCAN {
+                scanned_out = true;
+                break;
+            }
+            names.push(text.to_owned());
+        }
+        names.sort();
+        let after = entries.after.as_deref();
+        let mut rest = names.into_iter().filter(|name| after.is_none_or(|after| name.as_str() > after)).peekable();
+        let limit = usize::try_from(entries.limit).unwrap_or(usize::MAX);
+        let mut chosen = Vec::new();
+        while chosen.len() < limit {
+            let Some(name) = rest.next() else { break };
+            chosen.push(name);
+        }
+        let mut truncated = rest.peek().is_some() || scanned_out;
+        let present = |names: Vec<String>, truncated: bool| Read::Present {
+            kind: "directory",
+            sha256: None,
+            uid: meta.uid(),
+            gid: meta.gid(),
+            mode: format!("{:04o}", meta.mode() & 0o7777),
+            content: None,
+            size: None,
+            listing: Some(Listing::Names { names, truncated }),
+        };
+        while !listing_fits(&present(chosen.clone(), truncated)) {
+            if chosen.pop().is_none() {
+                return Err(failed(std::io::Error::other("the listing does not fit one reply")));
+            }
+            truncated = true;
+        }
+        return Ok(present(chosen, truncated));
+    } else if kind.is_file() {
+        if entries.after.is_some() {
+            return Err(invalid("entries after: a directory"));
+        }
+        ("file", Listing::Absent)
+    } else {
+        return Err(failed(std::io::Error::other("entries of a path that is not a file, directory or symlink")));
+    };
+    Ok(Read::Present { kind, sha256: None, uid: meta.uid(), gid: meta.gid(), mode: format!("{:04o}", meta.mode() & 0o7777), content: None, size: None, listing: Some(listing) })
+}
+
+/// One directory name: no slash, no NUL, and neither `.` nor `..`.
+fn one_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 255 && !name.contains(['/', '\0']) && name != "." && name != ".."
+}
+
+/// The answer's JSON string, escapes included, fits the relay's output bound.
+fn listing_fits(read: &Read) -> bool {
+    orbit_executor_core::relay::output_fits(&serde_json::json!(read).to_string())
 }
 
 /// Reads what the entry at `path` inside the instance is, itself, with [`At::kind`], and changes nothing there: `absent`, or

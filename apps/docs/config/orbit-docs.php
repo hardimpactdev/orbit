@@ -134,6 +134,7 @@ return [
     ],
 
     'components' => [
+        'apps/agent',
         'apps/cli',
         'apps/docs',
         'apps/gateway',

@@ -243,6 +243,14 @@ impl System for Incus {
     fn blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
         Err(format!("no blob {sha256}"))
     }
+
+    fn user(&self, name: &str) -> Result<u32, String> {
+        if name == "u" { Ok(1000) } else { Err(format!("no user {name}")) }
+    }
+
+    fn group(&self, name: &str) -> Result<u32, String> {
+        if name == "g" { Ok(1000) } else { Err(format!("no group {name}")) }
+    }
 }
 
 /// A change to the instance before an order runs.
@@ -648,3 +656,4 @@ fn file_read_at_answers_absent_only_for_a_path_that_is_gone_and_fails_every_othe
         assert_eq!(read(Fault::Bytes).0, Err("file.read_failed"));
     }
 }
+
