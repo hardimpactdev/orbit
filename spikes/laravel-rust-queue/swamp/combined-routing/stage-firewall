@@ -12,8 +12,9 @@ git archive "$candidate:$proof" routing/start fixture | remote tar -xf - -C "$B/
 remote bash -euo pipefail -c '
 cd "$1"
 for proof in public workers; do
-    ln -s ../rust-gateway "$proof/rust-gateway"
-    ln -s ../candidate "$proof/php"
+    # The rollback probe checks the running executable and front controller by their actual paths.
+    cp --reflink=auto rust-gateway "$proof/rust-gateway"
+    cp -a --reflink=auto candidate "$proof/php"
 done
 # Only the disposable paths change in the two published workflow definitions.
 sed "s|/home/orbit/fw-proof/routing-normal|$1/public|g" public/workflow-fw-family-ingress.yaml > repo/workflows/workflow-fw-family-ingress.yaml
