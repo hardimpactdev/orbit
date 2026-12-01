@@ -248,6 +248,8 @@ actions! {
     IncusProjectEnsure = "incus.project.ensure", Incus, Node, fenced;
     /// Read one Incus project's description, configuration and users through the Incus API (ADR 0271 N3). Read-only. Its target is the Node.
     IncusProjectRead = "incus.project.read", Incus, Node, read_only;
+    /// One snapshot of one Incus instance, or its absence, through the Incus API (ADR 0271 N3). Its target is the Node.
+    IncusSnapshotEnsure = "incus.snapshot.ensure", Incus, Node, fenced;
     /// One custom Incus storage volume copied from a source volume or snapshot, or absent, through the Incus API (ADR 0271 N3).
     /// Its target is the Node.
     IncusVolumeEnsure = "incus.volume.ensure", Incus, Node, fenced;
