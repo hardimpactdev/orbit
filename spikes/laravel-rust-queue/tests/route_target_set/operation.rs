@@ -141,3 +141,84 @@ fn target_set_retains_only_an_unconfirmed_timeout_hold() {
     ));
     assert!(!retain_publication_hold("succeeded", None, &json!({})));
 }
+
+#[test]
+fn target_set_renders_a_pool_with_the_account_numeric_gid() {
+    let mut plan = plan();
+    let phase = &mut plan["route_target"]["plan"]["publish"];
+    phase["php_files"] = json!([{
+        "node_id": 2, "path": "/etc/php/8.5/fpm/pool.d/orbit-scopes.conf",
+        "content": "listen.group = __ORBIT_NODE_GROUP__\nchdir = /__ORBIT_NODE_HOME__/app\n"
+    }]);
+    phase["php_tests"] = json!([{"node_id": 2, "argv": ["/usr/sbin/php-fpm8.5", "-t"]}]);
+    phase["php_reloads"] = json!([{"node_id": 2, "unit": "php8.5-fpm.service"}]);
+    let steps = build(&plan).unwrap();
+    let pools = steps
+        .iter()
+        .find(|step| step.name == "site-2-pools")
+        .unwrap();
+    let outputs = Outputs::from([
+        (
+            "site-2-account-0".to_owned(),
+            StepOutput {
+                output: Some(
+                    json!({
+                        "state": "present", "user": "orbit", "group": "orbit",
+                        "gid": 1734, "home": "/home/orbit"
+                    })
+                    .to_string(),
+                ),
+                done_ms: Some(1),
+            },
+        ),
+        (
+            "site-2-read-pool-0".to_owned(),
+            StepOutput {
+                output: Some(json!({"state": "absent"}).to_string()),
+                done_ms: Some(1),
+            },
+        ),
+    ]);
+    let order = input(&plan, pools, &outputs).unwrap().unwrap();
+    assert_eq!(
+        order["files"][0]["content"]["blob"]["content"],
+        "listen.group = 1734\nchdir = /home/orbit/app\n"
+    );
+}
+
+#[tokio::test]
+async fn target_set_waits_for_an_older_writer_and_both_hold_types() -> laravel::Result<()> {
+    use laravel::config::database::{ConnectionConfig, Database};
+    use laravel::db::DatabaseManager;
+
+    let db = DatabaseManager::new(&Database::default(), ".")
+        .connect(ConnectionConfig::new("sqlite::memory:"))?;
+    let mut tx = db.begin().await?;
+    tx.query("create table operations (id integer primary key, status text, state text)")
+        .statement()
+        .await?;
+    tx.query("create table route_publication_holds (node_id integer primary key, operation_id integer, created_at text)")
+        .statement().await?;
+    tx.query("create table route_withdrawal_holds (node_id integer, operation_id integer)")
+        .statement()
+        .await?;
+    tx.query("insert into operations values (4, 'waiting', '{\"hold_nodes\":[2,3]}')")
+        .statement()
+        .await?;
+    tx.query("insert into route_withdrawal_holds values (2, 1)")
+        .statement()
+        .await?;
+    assert_eq!(hold_conflict(&mut tx, 7, 2).await?, Some("older_waiter"));
+    assert_eq!(hold_conflict(&mut tx, 2, 2).await?, Some("node_held"));
+    assert_eq!(hold_conflict(&mut tx, 7, 10).await?, None);
+    tx.query("delete from route_withdrawal_holds")
+        .statement()
+        .await?;
+    assert_eq!(hold_conflict(&mut tx, 4, 2).await?, None);
+    take(&mut tx, 4, 2, "2026-12-01 00:00:00").await?;
+    tx.query("update operations set status='queued' where id=4")
+        .statement()
+        .await?;
+    assert_eq!(hold_conflict(&mut tx, 7, 2).await?, Some("node_held"));
+    Ok(())
+}
