@@ -593,7 +593,7 @@ A read that complements alert investigation: the overdue alert's payload carries
 | `operation-show` 404 | 21.3 / 47.2 ms | 0.46 / 3.51 ms |
 | `activity-show` of the alert | 29.7 / 59.2 ms | 0.43 / 1.27 ms |
 
-## firewall.allow end to end: Rust Gateway → JetStream → the real executor → ufw (`bin/firewall-e2e.sh`)
+## firewall.allow end to end: Rust Gateway → JetStream → the real executor → ufw (native Swamp proofs, `swamp/`)
 
 `POST /api/v1/nodes/{node}/firewall-rules/allow` and the MCP tool `firewall-allow` are ported into this app
 (`src/firewall.rs`). They share one handler, `firewall::admitted`. The engine is `src/engine.rs`; `engine:consume` handles
@@ -627,16 +627,19 @@ fields: sleep's `done` with its `receipt`, `first` absent or `null` or a stored 
 `operation`/`action`/`target`. `server::tests` signs Gateway-shaped orders and runs them through the executor's real
 `verify` → `run_line` → `Receipt` round trip.
 
-**Isolation.** The run sits in private network, mount and PID namespaces (`bin/firewall-netns.sh`):
+**Isolation.** Each proof run sits in its own fixture, with private network, mount and PID namespaces (`swamp/fixture/fx`):
 - **Harness side:** nats-server v2.15.2 is the Gateway's pinned release, checked against `GatewayBus::Sha256`, on
   10.231.0.1. The Gateway runs as `agent`.
 - **Target:** its own network and mount namespaces behind one veth. Its root is an overlay of `/` on a tmpfs, with ufw and
-  iptables-nft from the Ubuntu debs, and `orbit-agent execute serve` chrooted (`bin/firewall-target.sh`).
+  iptables-nft from the Ubuntu debs, and `orbit-agent execute serve` chrooted (`swamp/fixture/target.sh`).
 - **Test data:** a test key from `openssl`, a run-local SQLite migrated by the Gateway, and private fixtures.
 - **Host:** the run proves the host's `/etc/ufw`, `/usr/sbin/ufw` and `/usr/sbin/iptables` are unchanged and that no
   process is left over.
 
-**Last run: 91 checks, 0 failed.** Evidence is in `/tmp/spike/firewall.EUFstw`.
+**Proof.** The Bash runner (`bin/firewall-e2e.sh` with `bin/firewall-netns.sh`) is retired; git history keeps it. Its last green
+run had 91 checks, at 8d12a786d3, with evidence in `/tmp/spike/firewall.EUFstw`. The 21 named cases are now native Swamp
+workflows (`swamp/README.md`). The checks that stay outside them are listed in `swamp/evidence/coverage.md`. The table below
+records what the Bash runner observed.
 
 | Case | Observed |
 | --- | --- |
@@ -656,7 +659,7 @@ fields: sleep's `done` with its `receipt`, `first` absent or `null` or a stored 
 | D6 engine crash after recording the receipt, before its ack | step done, run open; after a restart the reconciler ends it; the unacknowledged receipt returns after `ack_wait` (30 s) and counts as `late` only |
 | D7 duplicate receipt with a new message id | `late` + 1; Operation, sequence, result and rule unchanged |
 
-**Common path, like for like** (`SPIKE_MODE=timing`, 30 fresh-key repeats with zero changes, one Node, the same harness).
+**Common path, like for like** (measured at the time with the retired runner's timing mode; `bin/firewall-bench.sh` now does this on the native fixture). It ran 30 fresh-key repeats with zero changes, on one Node.
 "Before" is `ed8721b537`, which started the run in a task after the commit; "after" is this durable start. The figures
 are client wall time; terminal time is polled every 10 ms plus curl and jq.
 
@@ -717,6 +720,7 @@ bin/outbox.sh                                       # opt-in transactional outbo
 bin/idempotency.sh                                  # opt-in origin guard: duplicates, in-flight, crash windows (~2 min)
 bin/recovery.sh                                     # explicit replay of unresolved claims to a cooperating receiver (~2 min)
 bin/warm.sh                                         # warm edit loop (restores src/main.rs)
-bin/firewall-e2e.sh                                 # firewall.allow: HTTP/MCP → JetStream → real executor → ufw, crash and recovery cases (~2.5 min, sudo)
-SPIKE_MODE=timing SPIKE_TIMING_RUNS=30 bin/firewall-e2e.sh   # like-for-like timing only; SPIKE_NATIVE_BIN=<other build> to compare
+swamp/fixture/stage-artifacts.sh                    # stage the firewall fixture's artifacts (see swamp/README.md, "A fresh fixture")
+bin/firewall-bench.sh 20 [GATEWAY_BIN]              # firewall.allow timing on one fixture; GATEWAY_BIN compares another build (sudo)
+# The firewall.allow proofs are native Swamp workflows; see swamp/README.md.
 ```

@@ -12,7 +12,6 @@ PKG=${SPIKE_PKG_ROOT:-/tmp/spike/tools/root}
 [[ $("$NATS" --version) == "nats-server: v2.15.2" ]] || { echo "not the pinned nats-server" >&2; exit 1; }
 rm -rf "$A"; mkdir -p "$A/bin" "$A/lib"
 cp "$SPIKE/target/release/orbit-gateway-laravel-rust-queue" "$REPO/apps/agent/target/release/orbit-agent" "$NATS" "$A/"
-cp "$SPIKE/bin/firewall-target.sh" "$A/"
 cp -a "$PKG" "$A/pkg-root"
 cp "$REPO/apps/gateway/resources/mcp/tools.json" "$A/"
 : >"$A/gateway.sqlite"
@@ -20,7 +19,9 @@ cp "$REPO/apps/gateway/resources/mcp/tools.json" "$A/"
 cp /usr/bin/jq "$A/bin/"
 for lib in $(ldd /usr/bin/jq | awk '/=>/ {print $3}' | grep -E 'libjq|libonig'); do cp "$lib" "$A/lib/"; done
 cd "$A"
-jq -n --arg commit "$(git -C "$REPO" rev-parse HEAD)" --arg dirty "$(git -C "$REPO" status --porcelain -- apps spikes/laravel-rust-queue/src | wc -l)" \
-    --argjson files "$(sha256sum orbit-gateway-laravel-rust-queue orbit-agent nats-server firewall-target.sh tools.json | jq -R -s -c 'split("\n") | map(select(length > 0) | split("  ") | {(.[1]): .[0]}) | add')" \
-    '{source_commit: $commit, uncommitted_source_files: ($dirty | tonumber), sha256: $files}' >manifest.json
+# The last commit of the sources the two binaries are built from, and whether any of them changed since.
+SRC=(apps/agent spikes/laravel-rust-queue/src spikes/laravel-rust-queue/Cargo.toml spikes/laravel-rust-queue/Cargo.lock)
+jq -n --arg commit "$(git -C "$REPO" log -1 --format=%H -- "${SRC[@]}")" --arg dirty "$(git -C "$REPO" status --porcelain -- "${SRC[@]}" | wc -l)" \
+    --argjson files "$(sha256sum orbit-gateway-laravel-rust-queue orbit-agent nats-server tools.json | jq -R -s -c 'split("\n") | map(select(length > 0) | split("  ") | {(.[1]): .[0]}) | add')" \
+    '{binary_source_commit: $commit, uncommitted_source_files: ($dirty | tonumber), sha256: $files}' >manifest.json
 cat manifest.json

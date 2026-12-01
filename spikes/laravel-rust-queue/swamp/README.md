@@ -1,9 +1,31 @@
 # firewall.allow proofs as native Swamp workflows
 
-This is the native Swamp form of `bin/firewall-e2e.sh`, the Bash and Python baseline. The baseline stays as it is until the
-native coverage is reconciled. This folder is its own Swamp repository. Its runtime state lives under `.swamp/`, which git
-ignores; point it at a run-local datastore when sharing is wanted. Nothing here reaches a fleet, production NATS or a
-production account.
+These are the firewall.allow proofs: 21 named cases, plus the extra native checks listed in `evidence/coverage.md`.
+- **What they replace:** the retired Bash runner, `bin/firewall-e2e.sh` with `bin/firewall-netns.sh`, which git history
+  keeps. Its checks that are not native yet are also listed in `evidence/coverage.md`.
+- **Repository and runs:** this folder is its own Swamp repository. Runs happen in an already provisioned disposable Swamp,
+  the nested Gateway of instance 4225, under its own service user and identity, with runtime state in that run
+  repository's `.swamp/`.
+- **Scope:** nothing here reaches a fleet, production NATS or a production account.
+- **Timing:** `../bin/firewall-bench.sh` uses the same fixture.
+
+## A fresh fixture
+`fixture/stage-artifacts.sh` copies everything a fixture needs into `artifacts/` (git-ignored) and records its digests in
+`artifacts/manifest.json`. Nothing comes from the retired scripts.
+- **Binaries:** the release builds of this checkout: `cargo build --release` in `spikes/laravel-rust-queue` and in
+  `apps/agent`. The manifest records the last commit of their sources as `binary_source_commit`.
+- **nats-server:** the Gateway's pinned release (`GatewayBus::Version`, v2.15.2), downloaded from
+  `github.com/nats-io/nats-server/releases` and checked against `GatewayBus::Sha256`. It is passed in as
+  `SPIKE_NATS_BIN`; the script refuses any other version.
+- **ufw userspace:** a package root (`SPIKE_PKG_ROOT`) unpacked with `apt-get download` and `dpkg -x`, without installing
+  anything. The packages are ufw 0.36.2-9build1, iptables, libxtables12, libip4tc2 and libip6tc2 1.8.11-2ubuntu3,
+  libnftnl11 1.3.1-1, libmnl0, libnetfilter-conntrack3 and libnfnetlink0.
+- **Schema:** a SQLite file migrated by this checkout's own `php artisan migrate` (`apps/gateway`). `fx up` copies it and
+  loads `fixture/fixtures.sql`.
+- **jq:** the host's `jq` and its two libraries, for hosts without it.
+
+To move the bundle to the Swamp host, copy `fixture/`, `workflows/` and `artifacts/` there, and copy the workflows into
+its run repository.
 
 Swamp drives each scenario: its inputs, steps, assertions (`type: assert` on step outputs), cleanup (a final job that
 runs on success or failure) and the run record (`swamp workflow history`).
@@ -65,7 +87,6 @@ fixture: `start-publish-lost`, `start-ack-lost`, `crash-after-admission-commit`,
 | `fw-proof-admission` | author `fw-proof-admission` | S04 same-key retry and conflict, S05 fresh-key repeat, S06 protected skip, S07 rejected admission |
 | `fw-proof-node` | parent | S08 executor offline and back, S09 failure receipt, S10 deadline schedule |
 | `fw-proof-recovery` | author `fw-proof-recovery` | D1–D7, S19 one order per recovered run |
-| `fw-proof-all` | parent | the groups as parallel jobs, each on its own fixture |
 
 Each workflow takes `fixture` (a name) and `fx` (the absolute path of `fx` on the Swamp host) as inputs. Its first job runs `fx up`, its last job runs `fx down` whatever the
 outcome, and the steps in between use the shared fixture.

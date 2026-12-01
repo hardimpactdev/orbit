@@ -20,8 +20,9 @@ E=$ROOT/$NAME
 
 holder_pid() { # the fixture's PID 1, seen from outside
     local pid
-    for pid in $(pgrep -f "fixture/holder.sh $E\$" 2>/dev/null); do
-        [[ $(cat /proc/"$pid"/comm 2>/dev/null) == bash ]] && { echo "$pid"; return 0; }
+    # As root: a host may hide other users' processes (`hidepid`), and the holder runs as root.
+    for pid in $(sudo -n pgrep -f "fixture/holder.sh $E\$" 2>/dev/null); do
+        [[ $(sudo -n cat /proc/"$pid"/comm 2>/dev/null) == bash ]] && { echo "$pid"; return 0; }
     done
     return 1
 }
@@ -43,8 +44,8 @@ up)
     PUBLIC=$(openssl pkey -inform DER -in "$E/keys/gateway.der" -pubout -outform DER | tail -c 32 | base64 -w0)
     echo "$PUBLIC" >"$E/keys/gateway.pub"
     cat >"$E/env.sh" <<ENV
-export DB_DATABASE=$E/gateway.sqlite SPIKE_NATIVE_DB=$E/native.sqlite B=$A/orbit-gateway-laravel-rust-queue
-export SPIKE_PKG_ROOT=$A/pkg-root SPIKE_NATS_BIN=$A/nats-server SPIKE_AGENT_BIN=$A/orbit-agent SPIKE_TARGET_SCRIPT=$A/firewall-target.sh
+export DB_DATABASE=$E/gateway.sqlite SPIKE_NATIVE_DB=$E/native.sqlite B=${FX_GATEWAY_BIN:-$A/orbit-gateway-laravel-rust-queue}
+export SPIKE_PKG_ROOT=$A/pkg-root SPIKE_NATS_BIN=$A/nats-server SPIKE_AGENT_BIN=$A/orbit-agent SPIKE_TARGET_SCRIPT=$HERE/target.sh
 export SPIKE_HTTP_HOST=127.0.0.1 SPIKE_HTTP_PORT=18431 ORBIT_ENGINE_KINDS=firewall.allow
 export ORBIT_EXECUTOR_SIGNING_KEY=$( (echo "$SEED" | base64 -d; echo "$PUBLIC" | base64 -d) | base64 -w0)
 export SPIKE_NATS_URL=nats://10.231.0.1:14222 SPIKE_MCP_MANIFEST=$A/tools.json
@@ -61,10 +62,10 @@ ENV
 down)
     if HPID=$(holder_pid); then
         sudo -n kill -KILL "$HPID"
-        for _ in $(seq 1 100); do kill -0 "$HPID" 2>/dev/null || break; sleep 0.1; done
+        for _ in $(seq 1 100); do sudo -n kill -0 "$HPID" 2>/dev/null || break; sleep 0.1; done
     fi
     sleep 0.3
-    out "down $NAME left=$(pgrep -f "$E" 2>/dev/null | wc -l)" ;;
+    out "down $NAME left=$(sudo -n pgrep -f "$E( |\$|/)" 2>/dev/null | wc -l)" ;;
 path)
     out "$E" ;;
 in) # the argv as the fixture's user, inside its harness namespaces (the Gateway's and the bus's network)

@@ -56,12 +56,101 @@ All 21 are `passed` in batch b1, each by the native asserts of its own job. The 
 | `doctor drift: 0` | none | not observed |
 | negative: delete the row, gateway-connects must fail | `negative` | observed |
 
-## Baseline assertions not ported (from `bin/firewall-netns.sh`)
-- **Isolation:** the target's own network namespace, its links, the overlay root, and the host left unchanged after the run. Only `left=0` cleanup is native.
-- **The deadline after a finished run:** a deadline that arrives after the run ended sends nothing. The native executor-offline case proves the deadline resend instead.
-- **Correlation dump:** the receipt's message id equals the order's nonce in allow-http; the dump of all runs is not ported.
-- **Engine logs:** "every receipt decoded as the shared Receipt" is ported per D-case (`one-order` = `1:0`), not for the admission and Node runs.
+## The retired Bash runner's checks
+The Bash runner, `bin/firewall-e2e.sh` with `bin/firewall-netns.sh`, was retired after batch b1; git history keeps it.
+Its asserted checks are covered as follows.
+
+**The 21 named cases** are native in batch b1. After the cleanup, each workflow ran again on its own (proof commit:
+the cleanup commit):
+- reference `9eefa33d-757f-4676-8e05-169debe2fa44`
+- admission `c222408b-3a90-44ee-b591-1834d8c8ce5d`
+- node `57a39d8c-6bda-48c7-8f82-4c3254daa5cf`
+- recovery `fa68b9fb-e0f1-4c6a-8d76-d50d92d0afb1`
+
+**Moved into the native workflows:**
+
+| Legacy check | Native step | Observed |
+| --- | --- | --- |
+| isolation | `fw-proof-reference` / `the fixture is isolated` | `harness_private=true target_private=true target_links=lo,vt target_root=overlay` |
+| host unchanged | `fw-proof-reference` / `the host firewall is unchanged`, comparing `host firewall before` (read before `fx up`) with `host firewall after` (read after `fx down`) | `tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2` both times |
+| a deadline after the run sends nothing | `fw-proof-reference` / `the deadline after the run sends nothing` | `deadlines=1 orders=1 terminated=0` |
+| every receipt decoded as the shared Receipt | `every receipt decoded as the shared Receipt`, in its own job before the fixture goes; D1–D7 also check `one-order` = `1:0` | admission `2 2 0` and node `4 4 0` (on the bus, consumed, terminated) |
+
+The host-unchanged check is broader than the legacy one, which only checked that `/etc/ufw` and `/usr/sbin/ufw` were
+absent on a host without ufw. The native check digests the host's IPv4 and IPv6 tables, without comments or counters,
+and the content of both paths, absent or not. The nested Gateway has ufw itself.
+
+**Kept as historical, printed only:**
+- the correlation dump of every run;
+- "the executor's view" log lines.
+Neither was asserted. The ported correlation is allow-http's `receipt_id_is_nonce=true` and each case's order and
+receipt counts.
+
+## The approved chart's text
+The approved allow chart, revision 2, is unchanged (blob `bea4977e…`). A comment in it still names `bin/firewall-e2e.sh`
+as the spike's proof. That reference is now stale, and changing it needs a chart review.
 
 ## Not reproduced at all
 - The PHP Gateway, the CLI, the nested fleet's real Nodes (`app-dev`, `app-prod`), IPv6 probes, and the cases file's uncovered items.
 - Workflow ids came from `swamp workflow create`. Neither `swamp/bin/check-swamp-shape.ts` nor the placement gate was run: they apply to `swamp/workflows`, and these workflows live in the spike's own repository.
+
+## The firewall family: Rust or PHP, at the cleanup commit
+
+| Surface | PHP Gateway (deployed reference) | Rust spike |
+| --- | --- | --- |
+| `firewall:allow`: `POST /api/v1/nodes/{node}/firewall-rules/allow`, MCP `firewall-allow`, CLI `orbit firewall:allow` | yes | HTTP and MCP, 21 native cases. The CLI is not exercised: it calls the API, and in production that is PHP |
+| `firewall:deny`: `POST …/firewall-rules/deny`, MCP `firewall-deny`, CLI | yes | not built. Chart proposed, draft (`8c9aeda534`) |
+| `firewall:remove`: `POST …/firewall-rules/remove`, MCP `firewall-remove`, CLI | yes | not built. Chart proposed, draft (`9d7f79b3f7`) |
+| `firewall:list`: `GET /api/v1/firewall-rules` with `--node`, `--managed` and `--live` (the last ufw observation); grant-scoped to the caller's Nodes, ordered, with drift; MCP `firewall-list`, CLI | yes, chart `list.mmd` reviewed | not built. The proofs read `firewall_rules` in SQLite |
+| `operation:show` | yes | yes (earlier slice), with parity probes |
+
+The native workflows call only `fixture/fx` and the Rust Gateway inside the fixture. The production Swamp workflow
+`swamp/workflows/workflow-operation-firewall-direct.yaml`, the PHP path, is unchanged.
+
+Read and list needs across the family:
+- one recorded-rule reader per Node (port, source, protocol, action, status, label), grant-scoped and ordered, which
+  serves list, remove's match and deny's checks;
+- the Node's desired managed rules, for `--managed`, remove's `retain` and the protected-port guard;
+- the last ufw observation and drift, for `--live`;
+- the role port catalog, the `vpn.port` setting and `public_ssh_port`;
+- `operation:show`, which exists.
+
+## Production readiness gaps
+These come from the slice and the PHP paths. They are distinct from the experiment's own limits and from chart
+approvals.
+
+**Bus authentication.** The spike connects with a plain URL. Production needs:
+- the Gateway's nkey user (`GatewayBus`, `NatsCredentials`);
+- the auth callout that hands each Node a short-lived user (`NodeBusAccess`). The executor already expects it.
+
+**Database.**
+- Each transaction claims SQLite's single writer. Shared or Postgres storage needs real row locks.
+- Gateway tables are written directly. There are no model events or broadcasts (`FirewallCreated`), no
+  `OperationBroadcaster`, and no activity rows for writes.
+- The schema comes from PHP's migrations.
+
+**Restart and recovery.**
+- The reconciler runs in every `engine:consume` and has no leader.
+- Two consumers on one push consumer each get every receipt, so a step records an extra `late`. Production needs one
+  consumer or a deliver group.
+- No service units, readiness checks or shutdown draining exist.
+
+**Rollback and cutover.**
+- No switch exists between PHP and Rust for a kind.
+- An in-flight Operation must be finished by the engine that started it.
+- The PHP and Rust `ENGINE` and `RECEIPTS` consumers share names, so running both at once would double-consume.
+
+**Admission parity.**
+- The protected entries are 22, the public SSH port and the VPN port only.
+- There are no Idempotency-Key aliases and no top-level JSON inspector.
+- There is no Swamp fallback (the request is refused).
+- The SSH-capture 503 checks are missing.
+
+**Family.** Deny, remove and list are not built in Rust. Their charts are drafts awaiting review, apart from `list.mmd`,
+which is reviewed.
+
+**Surfaces.** The CLI against the Rust Gateway and IPv6 targets are unproven.
+
+**Release.** The release binaries were built by hand with `cargo build --release` from `8d12a786d3`. That gives
+reproducible digests in `artifacts/manifest.json`, but there is no release automation: no artifact delivery,
+`bin/task-check` entry, or CI for the spike crate.

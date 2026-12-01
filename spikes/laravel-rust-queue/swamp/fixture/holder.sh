@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # The fixture's PID 1, run as root by `fx up` inside private network, mount and PID namespaces
-# (`unshare --net --mount --pid --fork --mount-proc`). It brings up the target (the baseline's bin/firewall-target.sh,
-# unchanged), the veth, nats-server, the bus tap, engine:consume and serve, then holds the namespaces until `fx down`
+# (`unshare --net --mount --pid --fork --mount-proc`). It brings up the target (fixture/target.sh), the veth, nats-server, the bus tap, engine:consume and serve, then holds the namespaces until `fx down`
 # kills it. Killing PID 1 of a PID namespace ends every process in it.
 #   holder.sh <fixture folder>
 E=$1

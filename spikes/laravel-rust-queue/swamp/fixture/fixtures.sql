@@ -1,4 +1,4 @@
--- The firewall.allow engine spike's private fixtures (bin/firewall-e2e.sh). Node 2 is the namespaced target whose executor
+-- The firewall.allow engine spike's private fixtures, loaded by `fx up`. Node 2 is the namespaced target whose executor
 -- answers on the private bus; the others exist for the admission refusals.
 insert into nodes (id, name, status, platform, public_ssh_host, public_ssh_port, wireguard_ip, created_at, updated_at) values
   (1, 'spike-gateway', 'active', 'linux', 'spike-gateway.invalid', 22, '127.0.0.1', '2026-12-01 00:00:00', '2026-12-01 00:00:00'),

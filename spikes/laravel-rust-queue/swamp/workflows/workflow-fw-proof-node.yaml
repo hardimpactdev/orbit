@@ -182,8 +182,34 @@ jobs:
     dependsOn: [{step: after, condition: {type: succeeded}}]
     task: {type: assert, expr: 'steps.after.outputs.stdout.trim() == steps.inactive.outputs.stdout.trim() + " Status: inactive" && !steps.inactive.outputs.stdout.startsWith("rules=0 ")', message: the failed order changed the target's filter tables or enabled ufw, severity: high}
 
+# The retired runner's "every receipt decoded as the shared Receipt": every receipt this fixture's bus carried was consumed by
+# the engine, and none was terminated as malformed. It runs whatever the cases above did, before the fixture goes.
+- name: receipts-decoded
+  dependsOn:
+  - {job: fixture-up, condition: {type: succeeded}}
+  - {job: executor-offline, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: inactive-firewall, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  steps:
+  - name: receipts
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-node-receipts-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        # Three numbers: receipts on the bus, receipts the engine consumed, messages it terminated as malformed.
+        run: |-
+          P=$("$FX" path "$FIXTURE")
+          printf '%s %s %s' "$(grep -c '"subject":"orbit.receipts.2"' "$P/tap.jsonl" || true)" \
+            "$(grep -c 'receipt subject="orbit.receipts.2"' "$P/engine.log" || true)" "$(grep -c 'message terminated' "$P/engine.log" || true)"
+        env: {FX: '${{ inputs.fx }}', FIXTURE: '${{ inputs.fixture }}'}
+  - name: every receipt decoded as the shared Receipt
+    dependsOn: [{step: receipts, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'int(steps.receipts.outputs.stdout.trim().split(" ")[0]) > 0 && steps.receipts.outputs.stdout.trim().split(" ")[1] == steps.receipts.outputs.stdout.trim().split(" ")[0] && steps.receipts.outputs.stdout.trim().split(" ")[2] == "0"', message: a receipt was not consumed or was terminated as malformed, severity: high}
+
 - name: fixture-down
   dependsOn:
+  - {job: receipts-decoded, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
   - {job: fixture-up, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
   - {job: executor-offline, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
   - {job: inactive-firewall, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}

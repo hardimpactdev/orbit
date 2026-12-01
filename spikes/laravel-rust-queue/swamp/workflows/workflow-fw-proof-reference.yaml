@@ -21,7 +21,23 @@ inputs:
 jobs:
 - name: fixture-up
   steps:
+  # The Swamp host's own firewall tables, read before the fixture exists; fixture-down reads them again after it is gone.
+  - name: host firewall before
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-ref-host-before-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          set -e
+          v4=$(sudo -n iptables-save); v6=$(sudo -n ip6tables-save)
+          tables=$(printf '%s\n%s\n' "$v4" "$v6" | grep -v '^#' | sed -E 's/\[[0-9]+:[0-9]+\]//' | sha256sum | cut -c1-16)
+          # The retired runner's host invariant too: the host's own ufw files, absent or with the same content.
+          f() { if sudo -n test -e "$1"; then sudo -n find "$1" -type f -exec sha256sum {} + | sort | sha256sum | cut -c1-16; else echo absent; fi; }
+          printf 'tables=%s etc_ufw=%s usr_sbin_ufw=%s' "$tables" "$(f /etc/ufw)" "$(f /usr/sbin/ufw)"
   - name: up
+    dependsOn: [{step: host firewall before, condition: {type: succeeded}}]
     task:
       type: behavior
       behaviorType: command/shell
@@ -33,6 +49,25 @@ jobs:
   - name: fixture is ready
     dependsOn: [{step: up, condition: {type: succeeded}}]
     task: {type: assert, expr: 'steps.up.outputs.stdout.trim() == "ready " + inputs.fixture', message: the fixture did not come up, severity: high}
+  - name: isolation
+    dependsOn: [{step: fixture is ready, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-ref-isolation-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          set -e
+          host=$(readlink /proc/self/ns/net); harness=$("$FX" in "$FIXTURE" -- readlink /proc/self/ns/net); target=$("$FX" target "$FIXTURE" -- readlink /proc/self/ns/net)
+          links=$("$FX" target "$FIXTURE" -- ip -o link show | awk -F': ' '{print $2}' | sed 's/@.*//' | sort | paste -sd,)
+          root=$("$FX" target "$FIXTURE" -- findmnt -no FSTYPE /)
+          printf 'harness_private=%s target_private=%s target_links=%s target_root=%s' \
+            "$([ "$harness" != "$host" ] && echo true || echo false)" "$([ "$target" != "$harness" ] && [ "$target" != "$host" ] && echo true || echo false)" "$links" "$root"
+        env: {FX: '${{ inputs.fx }}', FIXTURE: '${{ inputs.fixture }}'}
+  - name: the fixture is isolated
+    dependsOn: [{step: isolation, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps.isolation.outputs.stdout.trim() == "harness_private=true target_private=true target_links=lo,vt target_root=overlay"', message: the fixture is not isolated from the host, severity: high}
 
 - name: allow-http
   dependsOn: [{job: fixture-up, condition: {type: succeeded}}]
@@ -185,6 +220,28 @@ jobs:
   - name: one signed order and one applied receipt
     dependsOn: [{step: bus, condition: {type: succeeded}}]
     task: {type: assert, expr: 'steps.bus.outputs.stdout.trim() == "orders=1 action=ufw.ensure_rule input={\"action\":\"allow\",\"port\":\"8443\",\"protocol\":\"tcp\",\"source\":\"10.231.0.1\",\"comment\":\"orbit proof\",\"ensure\":\"present\",\"retain\":false} receipts=1 status=applied changes=1 receipt_id_is_nonce=true"', message: the order and receipt are not the one signed ufw.ensure_rule and its applied receipt, severity: high}
+  # The run's JetStream-scheduled deadline arrives about 10 s after its order, when the run has ended: it must send nothing.
+  # Every receipt the engine consumed must also have decoded as the shared Receipt.
+  - name: after the run
+    dependsOn: [{step: terminal, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-ref-after-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          OP=$(printf '%s' "$ALLOW" | cut -d' ' -f2); T=$("$FX" path "$FIXTURE")/tap.jsonl
+          timeout 20 sh -c 'until [ "$(jq -s --argjson id "$1" "[.[] | select(.via == \"jetstream\" and .subject == \"orbit.engine.deadline\" and .body.operation == \$id)] | length" "$0")" -ge 1 ]; do sleep 0.2; done' "$T" "$OP" || true
+          sleep 0.5
+          printf 'deadlines=%s orders=%s terminated=%s' \
+            "$(jq -s --argjson id "$OP" '[.[] | select(.via == "jetstream" and .subject == "orbit.engine.deadline" and .body.operation == $id)] | length' "$T")" \
+            "$(jq -s --arg op "$OP:ensure-0" '[.[] | select(.subject == "orbit.node.2.orders" and .body.payload.operation == $op)] | length' "$T")" \
+            "$(grep -c 'message terminated' "$("$FX" path "$FIXTURE")/engine.log" || true)"
+        env: {FX: '${{ inputs.fx }}', FIXTURE: '${{ inputs.fixture }}', ALLOW: '${{ steps.allow.outputs.stdout.trim() }}', PATH: '${{ inputs.artifacts + "/bin:/usr/bin:/bin:/usr/sbin:/sbin" }}', LD_LIBRARY_PATH: '${{ inputs.artifacts + "/lib" }}'}
+  - name: the deadline after the run sends nothing
+    dependsOn: [{step: after the run, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps["after the run"].outputs.stdout.trim() == "deadlines=1 orders=1 terminated=0"', message: the late deadline sent an order or a receipt did not decode, severity: high}
   # The cases' negative: with the rule's row removed, the allowed source no longer connects, so the connect above was the rule.
   - name: negative
     dependsOn:
@@ -224,3 +281,22 @@ jobs:
   - name: nothing of the fixture is left
     dependsOn: [{step: down, condition: {type: succeeded}}]
     task: {type: assert, expr: 'steps.down.outputs.stdout.trim() == "down " + inputs.fixture + " left=0"', message: processes of the fixture are left, severity: high}
+  - name: host firewall after
+    dependsOn: [{step: down, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-ref-host-after-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          set -e
+          v4=$(sudo -n iptables-save); v6=$(sudo -n ip6tables-save)
+          tables=$(printf '%s\n%s\n' "$v4" "$v6" | grep -v '^#' | sed -E 's/\[[0-9]+:[0-9]+\]//' | sha256sum | cut -c1-16)
+          # The retired runner's host invariant too: the host's own ufw files, absent or with the same content.
+          f() { if sudo -n test -e "$1"; then sudo -n find "$1" -type f -exec sha256sum {} + | sort | sha256sum | cut -c1-16; else echo absent; fi; }
+          printf 'tables=%s etc_ufw=%s usr_sbin_ufw=%s' "$tables" "$(f /etc/ufw)" "$(f /usr/sbin/ufw)"
+  # Read across jobs: fixture-down depends on fixture-up, so its step outputs resolve here.
+  - name: the host firewall is unchanged
+    dependsOn: [{step: host firewall after, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps["host firewall after"].outputs.stdout.trim() == steps["host firewall before"].outputs.stdout.trim()', message: the host's firewall tables or ufw files changed while the fixture existed, severity: high}

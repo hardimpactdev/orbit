@@ -4,7 +4,9 @@
 expected value is that assert's `expr`, and its observed values are the stdout of the steps the expr reads.
 
     record.py --proof-commit SHA --binary-commit SHA --chart-blob BLOB --scope TEXT --host HOST
-              --parent RUN.json --parent-exit N [--negative RUN.json --negative-exit N] RUN.json... > batch.json
+              [--parent RUN.json --parent-exit N] [--negative RUN.json --negative-exit N] RUN.json... > batch.json
+
+A batch is the case runs given; a parent run is recorded only when one started them (batch b1's retired fw-proof-all).
 
 Observed values are the producing steps' full stdout, untruncated.
 """
@@ -36,8 +38,8 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--proof-commit", required=True)
     p.add_argument("--binary-commit", required=True)
-    p.add_argument("--parent", required=True)
-    p.add_argument("--parent-exit", type=int, required=True)
+    p.add_argument("--parent")
+    p.add_argument("--parent-exit", type=int)
     p.add_argument("--negative")
     p.add_argument("--negative-exit", type=int)
     p.add_argument("--chart-blob", required=True)
@@ -84,7 +86,9 @@ def main():
 
     out = {"format": "fw-proof-native-case-records/2", "proof_commit": a.proof_commit, "binary_build_commit": a.binary_commit,
            "chart": {"path": "docs/cli/firewall/allow.mmd", "revision": 2, "blob": a.chart_blob}, "scope": a.scope,
-           "parent": summary(a.parent, a.parent_exit), "cases": len(records), "records": records}
+           "cases": len(records), "records": records}
+    if a.parent:
+        out["parent"] = summary(a.parent, a.parent_exit)
     if a.negative:
         out["negative_run"] = summary(a.negative, a.negative_exit)
     print(json.dumps(out, indent=1))

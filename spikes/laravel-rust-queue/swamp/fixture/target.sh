@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The disposable firewall target, run as root by bin/firewall-netns.sh inside its own network and mount namespaces
+# The disposable firewall target, run as root by fixture/holder.sh inside its own network and mount namespaces
 # (`unshare --net --mount`): a private copy of / (an overlay whose upper layer is a tmpfs, so nothing reaches the host's
 # files), ufw and iptables-nft from the unpacked Ubuntu packages, the executor's settings, and the real `orbit-agent execute
 # serve` chrooted into it. Its only link is the veth the namespace script gives it, 10.231.0.2/30.
