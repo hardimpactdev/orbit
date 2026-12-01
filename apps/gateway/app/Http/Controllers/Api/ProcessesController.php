@@ -31,6 +31,7 @@ use App\Http\Requests\Processes\SetProcessArtifactRequest;
 use App\Http\Requests\Processes\StoreProcessRequest;
 use App\Http\Requests\Processes\UpdateProcessRequest;
 use App\Http\Requests\Processes\UpgradeProcessRequest;
+use App\Infrastructure\Processes\RustProcessControl;
 use App\Models\Node;
 use App\Models\Operation;
 use App\Models\Process;
@@ -76,6 +77,11 @@ final class ProcessesController extends Controller
     #[StartsOperation('process.start')]
     public function start(Request $request, Process $process, StartProcessAction $action): JsonResponse
     {
+        $rust = app(RustProcessControl::class)->admit($request, $process, 'start');
+        if ($rust !== null) {
+            return $rust;
+        }
+
         if ($this->synchronous($process)) {
             return $this->processResponse($request, $action->execute($process));
         }
@@ -86,7 +92,8 @@ final class ProcessesController extends Controller
     #[StartsOperation('process.stop')]
     public function stop(Request $request, Process $process, StopProcessAction $action): JsonResponse
     {
-        return $this->operationResponse($request, $action->admit($process, $this->caller($request), $request->attributes->getString('orbit.request_id')));
+        return app(RustProcessControl::class)->admit($request, $process, 'stop')
+            ?? $this->operationResponse($request, $action->admit($process, $this->caller($request), $request->attributes->getString('orbit.request_id')));
     }
 
     #[StartsOperation('process.restart')]

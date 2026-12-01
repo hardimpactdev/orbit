@@ -42,6 +42,9 @@ use App\Models\Process;
 use App\Models\Project;
 use App\Models\Schedule;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
+use Illuminate\Http\Client\Request as OutboundRequest;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Orbit\Extensions\AiRouter\Domain\AiRouterProcess;
 use Orbit\Extensions\AiRouter\Infrastructure\NativeAiRouterRuntimeLifecycle;
@@ -156,6 +159,74 @@ beforeEach(function (): void {
 
         return $flow->input($operation, 'converge', new EngineRun($operation->id, ['converge' => $step], 0, null));
     };
+});
+
+it('keeps peer authentication and the Process stop lease at the ordinary ingress', function (): void {
+    config(['orbit.rust_process_socket' => '/tmp/process-admission.sock', 'orbit.rust_engine_socket' => '/tmp/process-worker.sock']);
+    Http::fake(['*' => Http::response(['data' => ['id' => 51]], 202)]);
+    $process = ($this->process)();
+    $uri = "/api/v1/processes/{$process->id}/stop";
+    $headers = ['X-Orbit-Ingress-Peer' => $this->node->wireguard_ip, 'Idempotency-Key' => 'stop.ingress'];
+    $this->withServerVariables(['REMOTE_ADDR' => '192.0.2.1'])->postJson($uri, [], $headers)
+        ->assertForbidden()->assertJsonPath('error.code', 'peer.identity_unknown');
+    $this->withServerVariables(['REMOTE_ADDR' => $this->node->wireguard_ip])->postJson($uri, [], $headers)
+        ->assertForbidden()->assertJsonPath('error.code', 'node_access.required');
+    $this->node->accessibleNodes()->attach($this->node);
+    $lease = Cache::lock("orbit:process-runtime:{$this->node->id}:{$process->id}", 60);
+    expect($lease->get())->toBeTrue();
+    $this->postJson($uri, [], $headers)->assertJsonPath('error.code', 'process.runtime_lock_failed');
+    $lease->release();
+    Http::assertNothingSent();
+    $response = $this->postJson($uri, ['input' => ['process_id' => 99, 'caller_node_id' => 99]], $headers)
+        ->assertAccepted()->assertJsonPath('data.id', 51);
+    Http::assertSent(static fn (OutboundRequest $request): bool => $request->hasHeader('Idempotency-Key', 'stop.ingress')
+        && strlen($request->header('X-Orbit-Ingress-Fingerprint')[0] ?? '') === 64
+        && $request->hasHeader('X-Orbit-Request-Id', $response->headers->get('X-Orbit-Request-Id'))
+        && $request->url() === "http://127.0.0.1{$uri}"
+        && $request['input']['process_id'] === $process->id && $request['input']['caller_node_id'] === $process->owner_id
+        && $request['input']['name'] === "orbit-process-{$process->id}-{$process->name}.service");
+});
+
+it('keeps capability and configured Swamp-worker exclusions in the stock PHP path', function (): void {
+    config(['orbit.rust_process_socket' => '/tmp/process-admission.sock', 'orbit.rust_engine_socket' => '/tmp/process-worker.sock']);
+    Http::fake();
+    $this->node->accessibleNodes()->attach($this->node);
+    $process = ($this->process)();
+    $this->bus->features = [];
+    $this->withServerVariables(['REMOTE_ADDR' => $this->node->wireguard_ip])
+        ->postJson("/api/v1/processes/{$process->id}/start")->assertAccepted();
+    $other = ($this->process)();
+    config(['operation_executor.worker_node_ids' => [$this->node->id]]);
+    $this->postJson("/api/v1/processes/{$other->id}/stop")->assertAccepted();
+    expect(Operation::query()->whereIn('kind', ['process.start', 'process.stop'])->count())->toBe(2);
+    Http::assertNothingSent();
+});
+
+it('projects only a finished Rust-owned Process run after its private delivery', function (): void {
+    config(['orbit.rust_engine_socket' => '/tmp/process-worker.sock']);
+    Http::fake(['*' => Http::response(null, 204)]);
+    $process = ($this->process)();
+    $process->update(['status' => 'provisioning', 'desired_state' => 'running']);
+    $operation = ($this->operation)($process, 'process.stop', ['desired' => 'running']);
+    $engine = app(Engine::class);
+    $stamp = Engine::nowMs();
+    $engine->start($operation, fn () => $operation->update(['lock_key' => "process:{$process->id}"]));
+    $operation->update(['state' => ['swamp_run_id' => "engine-{$operation->id}", 'engine' => ['owner' => 'rust', 'started_ms' => $stamp, 'finished_ms' => null]]]);
+    $event = ['operation' => $operation->id];
+    $engine->onEvent('orbit.engine.start', $event);
+    expect($operation->refresh()->status)->toBe(OperationStatus::Queued);
+    OperationEngineStep::query()->where('operation_id', $operation->id)->update(['status' => 'done', 'output' => '2']);
+    $operation->update(['state' => ['swamp_run_id' => "engine-{$operation->id}", 'engine' => ['owner' => 'rust', 'started_ms' => $stamp, 'finished_ms' => $stamp + 1]]]);
+    $engine->onEvent('orbit.engine.deadline', $event);
+    expect($operation->refresh()->status)->toBe(OperationStatus::Succeeded)
+        ->and($operation->result)->toBe(['ready' => true, 'state' => 'inactive'])
+        ->and($operation->lock_key)->toBeNull()
+        ->and($process->refresh()->status)->toBe(LifecycleStatus::Active)
+        ->and($process->desired_state->value)->toBe('stopped')
+        ->and($this->bus->orders)->toBe([]);
+    $sequence = $operation->sequence;
+    $engine->onEvent('orbit.engine.deadline', $event);
+    expect($operation->refresh()->sequence)->toBe($sequence);
 });
 
 it('starts a host unit on the engine with one strict systemd.unit.ensure step and projects what a Swamp run projects', function (): void {

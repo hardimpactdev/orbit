@@ -32,9 +32,13 @@ pub async fn event(Json(event): Json<Event>) -> StatusCode {
     if event.operation <= 0 {
         return StatusCode::BAD_REQUEST;
     }
-    settled(
-        super::engine::advance(event.operation, matches!(event.subject, Subject::Deadline)).await,
-    )
+    let deadline = matches!(event.subject, Subject::Deadline);
+    let status = settled(super::engine::advance(event.operation, deadline).await);
+    if std::env::var_os("SPIKE_TRACE_ENGINE_DELIVERIES").is_some() {
+        let subject = if deadline { "orbit.engine.deadline" } else { "orbit.engine.start" };
+        eprintln!("engine-delivery {}", serde_json::json!([subject, event.operation, status.as_u16()]));
+    }
+    status
 }
 
 pub async fn receipt(Json(receipt): Json<NodeReceipt>) -> Response {
@@ -48,7 +52,12 @@ pub async fn receipt(Json(receipt): Json<NodeReceipt>) -> Response {
         )
             .into_response();
     };
-    settled(super::engine::on_receipt(receipt.node, line).await).into_response()
+    let operation = line.operation().map(str::to_owned);
+    let status = settled(super::engine::on_receipt(receipt.node, line).await);
+    if std::env::var_os("SPIKE_TRACE_ENGINE_DELIVERIES").is_some() {
+        eprintln!("engine-delivery {}", serde_json::json!(["receipt", receipt.node, operation, status.as_u16()]));
+    }
+    status.into_response()
 }
 
 fn settled(result: laravel::Result<()>) -> StatusCode {
