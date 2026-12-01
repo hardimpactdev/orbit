@@ -112,8 +112,7 @@ final readonly class InstanceContainer
 
     /**
      * The Antigravity models of a task copy and the efforts `agy` offers each (docs/reference/development-containers.md#turn-model-and-effort).
-     * The one instance self::AntigravityInstance runs them all: a thread starts on the tiered model `<model>-<effort>`, which `agy`
-     * splits into the model and its thought level (self::providerModel). `agy` refuses any other pair.
+     * The one Antigravity instance runs each catalog model with its thought_level option.
      */
     public const array AntigravityModels = [
         'gemini-4-neon' => ['low', 'medium', 'high', 'xhigh'],
@@ -791,25 +790,19 @@ final readonly class InstanceContainer
     }
 
     /**
-     * The model a new thread of the provider and effort starts on in the copy's T3: the model itself, and for Antigravity the tiered
-     * model `<model>-<effort>`, such as `gemini-4-neon-medium`, which `agy` sends as `gemini-4-neon` at thought level `medium`.
-     */
-    public static function providerModel(string $provider, string $model, string $effort): string
-    {
-        return $provider === 'antigravity' ? $model.'-'.$effort : $model;
-    }
-
-    /**
      * The model options a new thread of the provider and effort starts with. T3 0.1.7 sends Codex the effort of the thread's
      * `reasoningEffort` option on every turn and none otherwise, whatever Codex's own configuration says, so a Codex thread carries it.
-     * A Claude thread carries none: its instance's `CLAUDE_CODE_EFFORT_LEVEL` sets its effort. An Antigravity thread carries none
-     * either: its tiered model names its effort (self::providerModel).
+     * A Claude instance sets `CLAUDE_CODE_EFFORT_LEVEL`. Conn takes Antigravity's thought_level in an options object.
      *
-     * @return list<array{id: string, value: string}>
+     * @return array{thought_level: string}|list<array{id: string, value: string}>
      */
     public static function providerOptions(string $provider, string $effort): array
     {
-        return $provider === 'codex' ? [['id' => 'reasoningEffort', 'value' => $effort]] : [];
+        return match ($provider) {
+            'antigravity' => ['thought_level' => $effort],
+            'codex' => [['id' => 'reasoningEffort', 'value' => $effort]],
+            default => [],
+        };
     }
 
     /**

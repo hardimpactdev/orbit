@@ -427,8 +427,13 @@ Deno.test({ name: "a continued turn whose thread list fails launches nothing and
 // The container server the copy's runtime recorded (docs/reference/development-containers.md#container-server): every call runs its program.
 Deno.test({ name: "a turn in a Conn Server copy runs the Conn Server's program for every call, and a program outside the agent folder is refused", ignore: !available, async fn() {
     const conn = "/opt/orbit-agent/current/agent/bin/conn-server";
-    const done = await phase("completed", { t3: conn });
+    const model = "gemini-4-neon";
+    const options = { thought_level: "high" };
+    const done = await phase("completed", { t3: conn, provider: "antigravity", model, options }, "clean", "questions", "",
+        { T3_INSTANCE: "antigravity", T3_MODEL: model, T3_OPTIONS: JSON.stringify(options) });
     assert(done.ok, done.output);
+    const create = done.calls.find((call) => call.args[20] === "create")!;
+    assertEquals([...create.args.slice(19, 24), JSON.parse(create.args[24])], [conn, "create", turn.title, "antigravity", model, options]);
     const programs = done.calls.map((call) => call.args.slice(15)).filter((args) => args[0] === "/usr/bin/timeout" && args.includes("thread"))
         .map((args) => args.find((arg) => arg.startsWith("/opt/orbit-agent/")));
     assertEquals([programs.length > 0, programs.every((program) => program === conn)], [true, true]);
@@ -690,12 +695,12 @@ Deno.test({ name: "an Antigravity thread starts on its admitted tiered model eve
         assertEquals(create.args.slice(20, 24), ["create", turn.title, "antigravity", model]);
     }
     // Unoffered Antigravity models and unoffered efforts for admitted models fail before reviewer checkout or launch.
-    for (const [base, model] of [
-        ["gemini-9-unknown", "gemini-9-unknown-high"],
-        ["gemini-3.1-pro", "gemini-3.1-pro-medium"],
-        ["gemini-4-carbon", "gemini-4-carbon-xhigh"],
+    for (const [base, model, options] of [
+        ["gemini-9-unknown", "gemini-9-unknown", { thought_level: "high" }],
+        ["gemini-3.1-pro", "gemini-3.1-pro", { thought_level: "medium" }],
+        ["gemini-4-carbon", "gemini-4-carbon-xhigh", []],
     ] as const) {
-        const refused = await phase("completed", { provider: "antigravity", model, base_model: base, options: [], candidate }, "clean", "questions", "",
+        const refused = await phase("completed", { provider: "antigravity", model, base_model: base, options, candidate }, "clean", "questions", "",
             { T3_INSTANCE: "antigravity", T3_MODEL: model });
         assert(!refused.ok && refused.output.includes("tasks.copy_turn_model_unoffered"), refused.output);
         assertEquals([refused.model!.accepted, refused.launched, refused.start, git(refused.calls), refused.result.error_code],
@@ -716,7 +721,9 @@ Deno.test({ name: "only the Antigravity instance takes a model that differs from
         { model: "claude-opus-5-5-high", base_model: "claude-opus-5-5" },
         { provider: "codexHigh", model: "gpt-6.1-sol-high", base_model: "gpt-6.1-sol", options: [{ id: "reasoningEffort", value: "high" }] },
         { provider: "antigravity", model: "gemini-4-neon", base_model: "gemini-4-carbon", options: [] },
-        // A bare Antigravity model with its base named runs at agy's default thought level.
+        { options: { thought_level: "high" } },
+        { provider: "antigravity", model: "gemini-4-neon-high", base_model: "gemini-4-neon", options: { thought_level: "low" } },
+        // A catalog model with its base named must carry the thought level.
         { provider: "antigravity", model: "gemini-4-neon", base_model: "gemini-4-neon", options: [] },
         { provider: "antigravity", model: "gemini-4-neon-medium-high", base_model: "gemini-4-neon", options: [] },
         // Only one effort of an Antigravity model follows its base.
