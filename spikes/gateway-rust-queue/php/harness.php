@@ -72,16 +72,29 @@ function spikeRaise(int $id, ?string $queue): void
     SendOperationOverdueAlert::dispatch($payload)->onQueue($queue)->afterCommit();
 }
 
-/** The payload raise() builds (copied from OperationOverdueAlerts). */
+/** The payload raise() builds (copied from OperationOverdueAlerts). Remembers its request id for spikeLastRequestId(). */
 function spikePayload(int $id): array
 {
     $operation = spikeOperation($id);
+    $requestId = (string) Illuminate\Support\Str::uuid();
+    spikeLastRequestId($requestId);
 
     return ['event' => 'operation.overdue', 'operation_id' => $operation->id, 'kind' => $operation->kind,
         'target_type' => $operation->target_type, 'target_id' => $operation->target_id, 'node_id' => $operation->node_id,
         'overdue_since' => now()->subMinute()->toISOString(), 'run_budget_seconds' => 900,
-        'occurred_at' => now()->toISOString(), 'request_id' => (string) Illuminate\Support\Str::uuid(),
+        'occurred_at' => now()->toISOString(), 'request_id' => $requestId,
         'text' => sprintf('Operation %d (%s) exceeded its run budget.', $operation->id, $operation->kind)];
+}
+
+/** The request id of the last payload built, so a rollback can name the alert it discarded. */
+function spikeLastRequestId(?string $set = null): string
+{
+    static $last = '';
+    if ($set !== null) {
+        $last = $set;
+    }
+
+    return $last;
 }
 
 /**
@@ -153,7 +166,7 @@ switch ($command) {
         DB::beginTransaction();
         spikeRaise(999_999, $argv[2] ?? null);
         DB::rollBack();
-        echo "rolled back\n";
+        echo 'rolled back ', spikeLastRequestId(), "\n";
         break;
 
     case 'native-dispatch':
@@ -169,7 +182,7 @@ switch ($command) {
         DB::beginTransaction();
         spikeNativeRaise(999_999);
         DB::rollBack();
-        echo "rolled back\n";
+        echo 'rolled back ', spikeLastRequestId(), "\n";
         break;
 
     case 'peek':

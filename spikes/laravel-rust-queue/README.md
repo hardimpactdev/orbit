@@ -225,6 +225,40 @@ One fresh private setup: one Valkey (PID-checked; PHP's queue on db 1, the nativ
 
 The receiver stamps delivery on its own clock, the same host clock as the commit stamp. The PHP reference's tail (hundreds of ms) appeared in both runs; it was not investigated.
 
+### End to end through MCP discovery (`bin/e2e.sh`, extended)
+
+The same setup now **discovers** each committed alert by its originating request id through MCP `activity-list`, then fetches the attempts it returned through MCP `activity-show` on both runtimes.
+
+**Observers:** per alert, two independent observer threads, one per runtime, start before the PHP command and never wait on it or on each other. Each:
+- tails the commit marker;
+- polls its runtime's `activity-list {request_id: <origin>}` as the serving host 127.0.10.5, every 2 ms;
+- records its first poll after the marker, its first observed attempt and its first observed `succeeded`.
+
+These include each observer's own call latency, so they are **first-observed** times, not exact visibility.
+
+**Show:** each runtime's `activity-show` (as 127.0.10.2) uses the attempt ids that runtime's list returned, and is timed on its own.
+
+**Checked (0 failed checks):**
+- **Rollback:** the two rolled-back origins are distinct UUIDs (the harness now prints them). Neither leaves a commit mark, producer call, delivery or Activity row, and both runtimes' `activity-list` discovers no attempt for them.
+- **Every alert:**
+  - delivered exactly once with a valid signature;
+  - both observers recorded all three timestamps (a missing one fails the run);
+  - both discovered the same attempt ids;
+  - each show returned exactly the id it was given, the same row on both runtimes, with the origin request id and the webhook receipt `done`;
+  - each show answered under its own fresh inner request id.
+- **SQL, afterwards and only to corroborate:** the discovered ids are the alert's durable rows, and every show wrote its audit row.
+- **Stability:** rediscovered through PHP's list after the run, the attempt ids are unchanged. One attempt per alert.
+
+| 20 alerts per path, 1 run (medians; max in brackets) | native: socket → laravel-rust worker | PHP reference: job → `horizon:work` |
+| --- | --- | --- |
+| commit → signed delivery | 1.2 ms (5.8) | 9.0 ms (33.3) |
+| first poll after the commit marker: PHP / Rust observer | 0.75 / 0.85 ms | 1.15 / 1.2 ms |
+| commit → first observed attempt: PHP / Rust observer | 19.8 / 2.6 ms | 23.5 / 9.7 ms |
+| commit → first observed `succeeded`: PHP / Rust observer | 19.8 / 4.2 ms | 23.8 / 11.6 ms |
+| `activity-show` of a discovered attempt: PHP / Rust | 15.0 / 0.95 ms | 17.7 / 1.0 ms |
+
+The PHP observer's first-observed times are dominated by its own `tools/call` cost (15–20 ms per call), so the Rust observer gives the finer view of when each pipeline's row becomes visible.
+
 ## HTTP: `GET /api/v1/activities` (`bin/list-probe.sh`)
 
 Next capability: a list, so a client can discover a worker-created Activity before calling `activity-show` (`src/activity_list.rs`).

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # End to end on fresh private fixtures: PHP commits an overdue alert; the native path (persistent socket producer →
 # laravel-rust worker) and the PHP reference (Laravel job → horizon:work) each deliver a signed webhook and write the
-# Activity row; that row is read back through PHP and Rust activity-show. Rollback is the negative case.
+# Activity row; each alert is discovered by its origin request id through MCP activity-list and its attempts fetched
+# through MCP activity-show on PHP and Rust. Rollback is the negative case.
 # Both workers block on Redis for 5 s when idle (PHP: the `gateway` connection's block_for 5; Rust: SPIKE_BLOCK_FOR=5).
 #   bin/e2e.sh [alerts-per-path=20]
 N=${1:-20}
