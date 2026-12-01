@@ -651,7 +651,7 @@ fn visudo_reads_the_staged_sibling_and_the_proposed_absolute_include() {
     // visudo refuses a sudoers directory that is not owned by root. The executor runs as root. A
     // non-root runner, including CI, re-enters this test through sudo, so the staged directory is
     // root-owned and both the relative include and the absolute include still run.
-    let root_owned = fs::metadata("/proc/self").map(|meta| meta.uid()).unwrap_or(1) == 0;
+    let root_owned = rustix::process::geteuid().as_raw() == 0;
     if !root_owned {
         let output = std::process::Command::new("sudo")
             .args(["-n", "--"])
