@@ -9,8 +9,8 @@
 //!   `json_encode` does.
 //!
 //! Not reproduced (see README): ActivityBroadcastObserver's record notice, ActivityShutdownFinalizer (a fatal error
-//! here cannot leave a `running` row, since reads write only at the end), nested (`a[b]=`) query input, which is left
-//! out of `input`, and the route-specific input and target rules of other commands.
+//! here cannot leave a `running` row, since reads write only at the end), and the route-specific input and target
+//! rules of other commands. A query beyond PHP's input bounds is recorded with `input: []` (see query_values).
 
 use std::net::SocketAddr;
 use std::time::Instant;
@@ -36,7 +36,7 @@ fn now() -> String {
     laravel::time::Timestamp::now().strftime("%Y-%m-%d %H:%M:%S").to_string()
 }
 
-fn percent_decode(raw: &str) -> String {
+pub fn percent_decode(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -59,22 +59,83 @@ fn percent_decode(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// `$request->collect()->all()` for a GET with a flat query string, after TrimStrings and ConvertEmptyStringsToNull,
-/// with PHP's `parse_str` name mangling (`.` and space become `_`; the last value wins). Bracketed names are left out.
-fn query_input(query: Option<&str>) -> Value {
+/// PHP's `max_input_vars` and `max_input_nesting_level` in the reference runtime (FrankenPHP and CLI: 1000 and 64).
+pub const MAX_INPUT_VARS: usize = 1000;
+pub const MAX_INPUT_NESTING: usize = 64;
+
+/// Inserts one `parse_str` assignment. `segments` are the bracketed keys after the root; `[]` appends at one past the
+/// largest canonical integer key (else 0), and an append past i64::MAX is dropped, as PHP drops it.
+fn assign(map: &mut Map<String, Value>, key: String, segments: &[String], value: Value) {
+    let Some((first, rest)) = segments.split_first() else {
+        map.insert(key, value);
+        return;
+    };
+    let slot = map.entry(key).or_insert_with(|| Value::Object(Map::new()));
+    if !slot.is_object() {
+        *slot = Value::Object(Map::new()); // the last assignment decides the type
+    }
+    let Value::Object(child) = slot else { return };
+    let next = if first.is_empty() {
+        match child.keys().filter_map(|k| sanitizer::canonical_int(k)).max() {
+            None => "0".to_owned(),
+            Some(max) => match max.checked_add(1) {
+                Some(n) => n.to_string(),
+                None => return,
+            },
+        }
+    } else {
+        first.clone()
+    };
+    assign(child, next, rest, value);
+}
+
+/// `$request->query()` for a GET, after TrimStrings and ConvertEmptyStringsToNull, with PHP's `parse_str` rules: in
+/// the root name `.` and space become `_` (a `[` without a closing `]` becomes `_` too); `a[]=` appends and `a[k]=`
+/// sets a key, at any depth; the last assignment wins, including over a value of another type.
+///
+/// Bounded before anything is built: more than MAX_INPUT_VARS parameters, or a name nested deeper than
+/// MAX_INPUT_NESTING, is an error. PHP instead drops the excess with a warning; this port refuses explicitly.
+pub fn query_values(query: Option<&str>) -> Result<Value, String> {
     let mut input = Map::new();
-    for pair in query.unwrap_or_default().split('&').filter(|p| !p.is_empty()) {
+    for (count, pair) in query.unwrap_or_default().split('&').filter(|p| !p.is_empty()).enumerate() {
+        if count == MAX_INPUT_VARS {
+            return Err(format!("The query has more than {MAX_INPUT_VARS} parameters (max_input_vars)."));
+        }
         let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
         let name = percent_decode(name);
-        if name.is_empty() || name.contains('[') {
-            continue;
-        }
-        let name: String = name.chars().map(|c| if c == '.' || c == ' ' { '_' } else { c }).collect();
+        let name = name.trim_start_matches(' ');
         let value = percent_decode(value);
         let trimmed = value.trim_matches(|c: char| c.is_whitespace() || c == '\0');
-        input.insert(name, if trimmed.is_empty() { Value::Null } else { Value::String(trimmed.to_owned()) });
+        let value = if trimmed.is_empty() { Value::Null } else { Value::String(trimmed.to_owned()) };
+        let (root, mut rest) = match name.find('[') {
+            Some(i) if name[i..].contains(']') => (&name[..i], &name[i..]),
+            _ => (name, ""),
+        };
+        let root: String = root.chars().map(|c| if matches!(c, '.' | ' ' | '[') { '_' } else { c }).collect();
+        if root.is_empty() {
+            continue;
+        }
+        let mut segments = Vec::new();
+        while let Some(inner) = rest.strip_prefix('[') {
+            let Some(end) = inner.find(']') else { break };
+            if segments.len() == MAX_INPUT_NESTING {
+                return Err(format!("A query parameter is nested deeper than {MAX_INPUT_NESTING} levels (max_input_nesting_level)."));
+            }
+            segments.push(inner[..end].to_owned());
+            rest = &inner[end + 1..];
+        }
+        assign(&mut input, root, &segments, value);
     }
-    sanitizer::sanitize_properties(input)
+    Ok(Value::Object(input))
+}
+
+/// `$request->collect()->all()` for a GET, sanitized as RecordCommandActivity's input; `[]` for a query beyond the
+/// bounds (see query_values).
+fn query_input(query: Option<&str>) -> Value {
+    match query_values(query) {
+        Ok(Value::Object(map)) => sanitizer::sanitize_properties(map),
+        _ => Value::Array(vec![]),
+    }
 }
 
 impl Read {
@@ -162,7 +223,18 @@ mod tests {
         assert_eq!(input["x_y"], "1");
         assert_eq!(input["blank"], serde_json::Value::Null);
         assert_eq!(input["api_token"], "[REDACTED]");
-        assert!(input.get("a").is_none());
+        assert_eq!(input["a"], serde_json::json!({"b": "c"}));
+        assert_eq!(query_input(Some("limit[]=1&limit[]=2"))["limit"], serde_json::json!(["1", "2"]));
+        assert_eq!(query_input(Some("deep[a][b]=1"))["deep"], serde_json::json!({"a": {"b": "1"}}));
+        assert_eq!(query_input(Some("a[5]=x&a[]=y"))["a"], serde_json::json!({"5": "x", "6": "y"}));
+        assert_eq!(query_input(Some("a[05]=x&a[]=y"))["a"], serde_json::json!({"05": "x", "0": "y"}));
+        assert_eq!(query_input(Some("a[9223372036854775807]=x&a[]=y"))["a"], serde_json::json!({"9223372036854775807": "x"}));
+        assert_eq!(query_input(Some("a=1&a[]=2"))["a"], serde_json::json!(["2"]));
+        assert_eq!(query_input(Some("a[]=2&a=1"))["a"], "1");
+        assert!(super::query_values(Some(&format!("x{}=1", "[a]".repeat(64)))).is_ok());
+        assert!(super::query_values(Some(&format!("x{}=1", "[a]".repeat(65)))).is_err());
+        assert!(super::query_values(Some(&vec!["a=1"; 1000].join("&"))).is_ok());
+        assert!(super::query_values(Some(&vec!["a=1"; 1001].join("&"))).is_err());
         assert_eq!(query_input(None), serde_json::json!([]));
     }
 }

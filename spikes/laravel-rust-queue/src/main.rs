@@ -12,6 +12,7 @@
 //! ORBIT_RELEASE_ALERT_WEBHOOK_SECRET, SPIKE_HTTP_HOST and SPIKE_HTTP_PORT (default 127.0.0.1:18400).
 
 mod activity_http;
+mod activity_list;
 mod mcp;
 mod php_json;
 mod read_audit;
@@ -296,6 +297,7 @@ fn main() -> ExitCode {
         })
         .with_routing(|routing, _| {
             routing.api(|route| {
+                route.get("/v1/activities", activity_list::list);
                 route.get("/v1/activities/{activity}", activity_http::show);
             });
             // No route group: the MCP endpoint has its own peer check, as routes/ai.php gives it.

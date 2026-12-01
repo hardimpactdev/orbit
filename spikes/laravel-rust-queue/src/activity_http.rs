@@ -38,18 +38,18 @@ pub fn respond(status: StatusCode, request_id: &str, body: Value) -> Response {
 /// A status, the API's JSON body, and the error code PHP's RecordCommandActivity takes from `orbit.error_code`.
 pub type Answer = (StatusCode, Value, Option<&'static str>);
 
-fn error(status: StatusCode, code: &'static str, message: &str, details: Value) -> Answer {
+pub fn error(status: StatusCode, code: &'static str, message: &str, details: Value) -> Answer {
     (status, json!({"error": {"code": code, "message": message, "details": details}}), Some(code))
 }
 
 #[derive(laravel::db::FromRow)]
-struct NodeRow {
+pub struct NodeRow {
     id: i64,
     name: String,
 }
 
 #[derive(laravel::db::FromRow)]
-struct ActivityRow {
+pub struct ActivityRow {
     id: i64,
     request_id: String,
     command: String,
@@ -71,7 +71,7 @@ struct One {
     value: Option<String>,
 }
 
-fn gateway_db() -> laravel::Result<laravel::db::AnyConnection> {
+pub fn gateway_db() -> laravel::Result<laravel::db::AnyConnection> {
     laravel::db::connection("gateway")
 }
 
@@ -89,15 +89,14 @@ pub async fn show(
 
 /// The operation wrapped in the read audit (crate::read_audit), as PHP's RecordCommandActivity wraps the route. Both
 /// the HTTP route and the MCP tool (crate::mcp) run it. Database errors become a 500 with PHP's envelope and the
-/// audit code `gateway.unhandled`.
+/// audit code `gateway.unhandled`, PHP's API catch-all.
 pub async fn audited(peer: SocketAddr, activity: String, request_id: &str, query: Option<&str>) -> (StatusCode, Value) {
     let audit = crate::read_audit::Read::start("activity:show", request_id, peer, format!("api/v1/activities/{activity}"), query);
     let (status, body, code) = match show_inner(peer, activity, request_id).await {
         Ok(answer) => answer,
         Err(e) => {
             tracing::error!(error = %e, "activity:show failed");
-            let (status, body, _) = error(StatusCode::INTERNAL_SERVER_ERROR, "http.500", "Server error.", json!({}));
-            (status, body, Some("gateway.unhandled"))
+            error(StatusCode::INTERNAL_SERVER_ERROR, "gateway.unhandled", "The gateway could not complete the request.", json!({}))
         }
     };
     audit.finish(status.as_u16(), code).await;
@@ -105,14 +104,9 @@ pub async fn audited(peer: SocketAddr, activity: String, request_id: &str, query
 }
 
 async fn show_inner(peer: SocketAddr, activity: String, request_id: &str) -> laravel::Result<Answer> {
-    let ip = peer.ip().to_canonical().to_string();
-    let consumer = gateway_db()?
-        .query("select id, name from nodes where wireguard_ip = ? and status = 'active' limit 1")
-        .bind(ip)
-        .select_one_as::<NodeRow>()
-        .await?;
-    let Some(consumer) = consumer else {
-        return Ok(error(StatusCode::FORBIDDEN, "peer.identity_unknown", "Active WireGuard peer identity required.", json!({})));
+    let consumer = match active_peer(peer).await? {
+        Ok(consumer) => consumer,
+        Err(denied) => return Ok(denied),
     };
 
     // Implicit binding: Activity::where('id', $value)->first(), so a non-numeric value simply finds nothing.
@@ -128,6 +122,25 @@ async fn show_inner(peer: SocketAddr, activity: String, request_id: &str) -> lar
         return Ok(error(StatusCode::NOT_FOUND, "http.404", "Resource not found.", json!({})));
     };
 
+    if let Some(denied) = gateway_access(&consumer).await? {
+        return Ok(denied);
+    }
+
+    Ok((StatusCode::OK, json!({"data": activity_data(&row), "meta": {"request_id": request_id}}), None))
+}
+
+/// RequireActiveWireGuardPeer: the active Node at the peer address, or the 403 answer.
+pub async fn active_peer(peer: SocketAddr) -> laravel::Result<Result<NodeRow, Answer>> {
+    let consumer = gateway_db()?
+        .query("select id, name from nodes where wireguard_ip = ? and status = 'active' limit 1")
+        .bind(peer.ip().to_canonical().to_string())
+        .select_one_as::<NodeRow>()
+        .await?;
+    Ok(consumer.ok_or_else(|| error(StatusCode::FORBIDDEN, "peer.identity_unknown", "Active WireGuard peer identity required.", json!({}))))
+}
+
+/// RequireNodeAccess with ServingNode::Gateway: None when allowed, else the 403 answer.
+pub async fn gateway_access(consumer: &NodeRow) -> laravel::Result<Option<Answer>> {
     let gateways = gateway_db()?
         .query(
             "select n.id, n.name from nodes n where n.status = 'active' and exists (select 1 from node_roles r
@@ -137,16 +150,15 @@ async fn show_inner(peer: SocketAddr, activity: String, request_id: &str) -> lar
         .await?;
     let consumer_ref = json!({"id": consumer.id, "name": consumer.name});
     if gateways.len() != 1 {
-        return Ok(error(StatusCode::FORBIDDEN, "node_access.required", "Node access is required.",
-            json!({"consumer_node": consumer_ref, "serving_node": null})));
+        return Ok(Some(error(StatusCode::FORBIDDEN, "node_access.required", "Node access is required.",
+            json!({"consumer_node": consumer_ref, "serving_node": null}))));
     }
     let gateway = &gateways[0];
     if !allows(consumer.id, gateway.id).await? {
-        return Ok(error(StatusCode::FORBIDDEN, "node_access.required", "Node access is required.",
-            json!({"consumer_node": consumer_ref, "serving_node": {"id": gateway.id, "name": gateway.name}})));
+        return Ok(Some(error(StatusCode::FORBIDDEN, "node_access.required", "Node access is required.",
+            json!({"consumer_node": consumer_ref, "serving_node": {"id": gateway.id, "name": gateway.name}}))));
     }
-
-    Ok((StatusCode::OK, json!({"data": activity_data(&row), "meta": {"request_id": request_id}}), None))
+    Ok(None)
 }
 
 /// NodeAccessAuthorizer::allows() for the Gateway scope. Ids come typed (i64) from the rows above, so a value of
@@ -180,7 +192,7 @@ async fn allows(consumer: i64, gateway: i64) -> laravel::Result<bool> {
 }
 
 /// ActivityData::fromModel()->toArray(), with the properties sanitizer.
-fn activity_data(row: &ActivityRow) -> Value {
+pub fn activity_data(row: &ActivityRow) -> Value {
     let subject_type = match row.subject_type.as_deref() {
         Some("App\\Models\\Node") => json!("node"),
         Some("App\\Models\\Project") => json!("project"),

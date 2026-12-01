@@ -185,6 +185,14 @@ enum Key {
     Str(String),
 }
 
+/// PHP's integer array key for a name: "0", or an optional "-" then a non-zero digit and digits, within range.
+pub fn canonical_int(name: &str) -> Option<i64> {
+    match php_key(name) {
+        Key::Int(i) => Some(i),
+        Key::Str(_) => None,
+    }
+}
+
 fn php_key(name: &str) -> Key {
     // PHP's rule: "0", or an optional "-" then a non-zero digit and digits, within the integer range ("-0" stays a string).
     let digits = name.strip_prefix('-').unwrap_or(name);

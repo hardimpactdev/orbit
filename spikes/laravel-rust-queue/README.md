@@ -225,6 +225,49 @@ One fresh private setup: one Valkey (PID-checked; PHP's queue on db 1, the nativ
 
 The receiver stamps delivery on its own clock, the same host clock as the commit stamp. The PHP reference's tail (hundreds of ms) appeared in both runs; it was not investigated.
 
+## HTTP: `GET /api/v1/activities` (`bin/list-probe.sh`)
+
+Next capability: a list, so a client can discover a worker-created Activity before calling `activity-show` (`src/activity_list.rs`).
+
+**PHP contract** (`ListActivitiesRequest`, `ListActivitiesAction`, `ActivitiesController::index`):
+- **Parameters:** `limit` (integer 1–200, default 25), `request_id` (UUID), `before_id` (integer ≥ 1), and equality filters `status`, `command`, `caller_node_id`, `target_node_id`.
+- **Results:** `id` descending, rows with the current request's own id excluded, each row through `ActivityData`, `meta {limit, count, request_id}`.
+- **Order of checks:** peer (403), then node access with `ServingNode::Gateway` (403), then validation (422 `validation.failed`, `"The request data is invalid."`, with the validator's per-field messages).
+- **Audit:** path `api/v1/activities` for every filter, so one sample per caller and window.
+
+**This slice ports** `limit`, `request_id` and `before_id`, with Laravel's rule semantics:
+- `FILTER_VALIDATE_INT` (`+5` valid; `05`, `abc` and empty invalid);
+- size rules that compare the number, else the string length (null 0, an array its count), always with the numeric message form;
+- a UUID check in any case form.
+
+The query is parsed with PHP's `parse_str` rules at any depth (last assignment wins; `[]` appends at one past the largest canonical integer key, with checked arithmetic). It is bounded **while parsing** at the reference runtime's `max_input_vars` 1000 and `max_input_nesting_level` 64. Validation and the audit's `input` read the same tree, so the show route's audit input changed too; its regression probes still pass.
+
+**Tested** (fixed private fixtures: `http/fixtures.sql` plus `http/list-fixtures.sql`, rows 101–140):
+- **26 matching HTTP cases**, counted from the harness output. Same status, request-id header and body:
+  - The unfiltered first page, first, before any audit row exists. Every later page is bounded by `before_id=141` (the fixture ceiling), so the probe's own audit rows cannot shift a compared or timed page.
+  - Paging boundaries `before_id=136/101/1`, `limit` 5/200/`+5`, and the Gateway-node caller.
+  - **Discovery:** `request_id=<origin>`, sent with a distinct HTTP request id, returns Activity ids 111 (`succeeded`) and 110 (`running`); `meta.request_id` is the read's own.
+  - An upper-case UUID (no match). Own-request-id exclusion, from the filter and from a page.
+  - 422s for `limit` 0/201/`abc`/empty/`05`/array, a bad UUID, `before_id` 0, several fields at once (with the exact messages), and a nested `request_id[a][b]` (present, so refused, not treated as absent).
+  - The 403s, and 403 before 422.
+- **Audit rows of those requests**, compared right after them: 16 per side, identical (14 failures, 2 sampled successes). That includes `input` for sparse appends (`tag[5]=x&tag[]=y` → `{"5":"x","6":"y"}`; `k[05]=a&k[]=b` → `{"05":"a","0":"b"}`).
+- **Two deliberate divergences**, checked on their own:
+  - an unported filter (`status`): PHP 200 filtered; Rust 422 naming it;
+  - 65-level nesting: PHP silently drops the parameter and answers 200; Rust answers a 422 with `details.query`.
+
+  Their audit outcome differs accordingly: PHP's successes were already sampled, so no row; Rust records 2 failures.
+
+**Warm timings** (200 verified requests per case, fixture-bounded):
+
+| median / p95 | PHP (FrankenPHP + Octane) | laravel-rust |
+| --- | --- | --- |
+| page of 25 (`before_id=141`) | 4.1–4.8 / 8.2–9.5 ms | 0.63 / 0.77–0.96 ms |
+| `request_id` filter (discovery) | 2.9–3.4 / 5.3–7.3 ms | 0.34 / 0.41–0.48 ms |
+| 422 invalid limit | 3.3–3.7 / 7.9–8.6 ms | 0.28–0.29 / 0.35 ms |
+| 403 no access | 2.7–2.8 / 5.4–6.8 ms | 0.27–0.30 / 0.35–0.40 ms |
+
+The `activity-show` behaviour for a missing id is unchanged. The list is not exposed through MCP yet.
+
 ## Run
 
 ```bash
@@ -238,5 +281,6 @@ bin/http-audit-probe.sh 200 4                       # the same with the read aud
 bin/mcp-reference.sh                                # record PHP's /mcp reference for activity-show
 bin/mcp-probe.sh 100                                # MCP activity-show, PHP vs Rust
 bin/e2e.sh 20                                       # end to end: PHP commit → both pipelines → MCP reads (~1 min)
+bin/list-probe.sh 200                               # activity:list parity, divergences, audit and timings
 bin/warm.sh                                         # warm edit loop (restores src/main.rs)
 ```
