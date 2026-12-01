@@ -1,6 +1,7 @@
 sequenceDiagram
-  %% Target design: ADR 0244 task, ADR 0241 allowlists, DECISIONS R1-R4 (rules, admission); ADR 0271 and docs/reference/gateway-engine.md (execution). Same shape as firewall.allow.
+  %% Target design: docs/cli/firewall/index.mdx; ADR 0244 and ADR 0245 (rules, admission); ADR 0271 and docs/reference/gateway-engine.md (execution). Same Node work as firewall.allow.
   %% Engine flow: the kind runs on the Gateway state machine when ORBIT_ENGINE_KINDS lists it and the target Node's executor reported `ufw.ensure_rule`; otherwise it still runs the Swamp workflow operation-firewall-direct, which goes once every Node reports.
+  %% Rust spike: spikes/laravel-rust-queue runs only firewall.allow, as an isolated spike; it is not deployed, and the PHP Gateway stays the deployed one. Nothing of firewall.deny is built in Rust: its admission and durable start are proposed, from the built and natively proven allow path.
   %% status: draft
   %% command: firewall:deny
   %% kind: firewall.deny
@@ -15,103 +16,94 @@ sequenceDiagram
   %%> Command:
   %%> - `orbit firewall:deny PORT --node=NODE`
   %%> - syntax: `<port> --node=ID [--from=SOURCE] [--protocol=tcp|udp] [--label=TEXT]`
-  %%> Input:
-  %%> - the destination port or port range
-  %%> - the Node, and optionally the source address and the protocol
-  %%> - optionally a label or short description
-  %%> Not accepted:
-  %%> - service names such as `smtp` as the port
-  %%> Who can call it:
-  %%> - the `orbit` CLI and the MCP tool send the same request
-  Note over GW: Validate, record the rule
+  Note over GW: Check, save rule and step<br/>proposed: ensure-0 in one write
   %%> Requirements:
-  %%> - the calling Node has an access grant to the target Node
-  %%> - the target is an active Linux Node
-  %%> - the port and source are valid
-  %%> - the port or range includes no protected port, with any `--from`: SSH 22, the recovery SSH port, the WireGuard port or a port one of the target's roles needs (`firewall.protected_port`), so a deny can never cut the Node off
-  %%> - no opposite rule for the same port, protocol and source; an allow and a deny for exactly the same scope is refused (`firewall.rule_conflict`)
-  %%> - no other firewall change runs on the target; the Gateway holds one lock per Node
+  %%> - the calling Node has an access grant to the target (`node_access.required`); the target is Linux (`firewall.platform_unsupported`)
+  %%> - the port, source, protocol and label pass validation
+  %%> - the port or range overlaps no protected port, for any source and protocol (`firewall.protected_port`): SSH 22, the recovery SSH port, the WireGuard port, and every port of the target's managed and role rules, so a deny can never cut the Node off
+  %%> - an opposite action for the same port, protocol and normalized source is refused (`firewall.rule_conflict`); a both-protocol rule beside a single-protocol rule on the same port and source is refused (`firewall.rule_overlap`)
+  %%> - no other firewall change holds the target (`operation.target_busy`); one lock per Node
+  %%> - every refusal comes before any write: no rule, no Operation, nothing on the Node
   %%> Allowed:
-  %%> - repeat an active or failed deny rule: reuse its record and check the Node in a new Operation
-  %%> - overlapping rules with a different scope, such as a broad allow with a deny for one source
-  Note over GW: Record step, start event<br/>ensure-0 · orbit.engine.start
-  %%> Result:
-  %%> - the new or reused rule is recorded with status provisioning, with the full intent and the engine step `ensure-0`
-  %%> - the start event goes to JetStream; the state machine takes it from there
-  %%> - nothing has happened on the Node yet
+  %%> - different source scopes may overlap, such as a broad allow with a deny for one source
+  %%> - a repeat reuses the identity record and checks the Node in a new Operation
+  %%> Start boundary:
+  %%> - one write commits the rule as provisioning with its full intent, the queued Operation under the Node's lock, and the bound run with step `ensure-0`; then the start event goes out, before the 202
+  %%> - a run whose start event was lost is nudged by the reconciler from the committed step
+  %%> Why one step:
+  %%> - deny has no record-only branch: the protected guard refuses instead of skipping, so checks and the write are one transaction
+  %%> Proposed:
+  %%> - not built for deny in Rust; allow's built path (commit 8d12a786d3) is the model, with the action, the protected guard and the full protected catalog added
   GW-->>CLI: 202 Accepted<br/>Operation ID
   %%> What you get:
-  %%> - the Operation ID, at once
-  %%> Next:
-  %%> - the CLI follows the Operation with `operation:show`
+  %%> - the Operation ID, after the step and the start event are durable
   GW->>N: Send the signed order<br/>ufw.ensure_rule · NATS
   %%> What it does:
   %%> - signs one order for the target Node: operation `<id>:ensure-0`, target the Node itself, so its firewall changes run one at a time
   %%> - publishes it to the Node's durable consumer on the ORDERS stream, over NATS on WireGuard
   %%> Inputs:
-  %%> - `action: deny`, `port`, `protocol`, `source`, `comment`, `ensure: present`, `retain`
+  %%> - `action: deny`, `port`, `protocol`, `source`, `comment`, `ensure: present`, `retain: false`
   %%> Deadline:
   %%> - a JetStream schedule wakes the step after 10 s; with no receipt by then, a new order goes out; after 120 s the step fails with `engine.step_budget_exceeded`
   %%> - an order older than its 8 s expiry is refused as `expired`, and the Gateway sends a new one
-  Note over N: Read the rules<br/>ufw status numbered
-  %%> How:
-  %%> - the executor checks the order's signature, then reads ufw's numbered rows
-  %%> - refuses an inactive firewall (`firewall.backend_inactive`) before any change
+  %%> Measured:
+  %%> - for deny: nothing yet; allow's figures do not carry over until a deny run is measured
+  Note over N: Verify, read the rules<br/>ufw status numbered
+  %%> Verify boundary:
+  %%> - the executor checks size, signature against the pinned Gateway key, action, Node, target and expiry before it reads anything; a refused order changes nothing
+  %%> What it does:
+  %%> - reads numbered UFW rows to plan insert positions and detect drift on a repeat
+  %%> - inactive UFW fails with `firewall.backend_inactive` before mutation; never enables the firewall
   Note over N: Plan the changes
   %%> What it does:
-  %%> - turns ufw's numbered rows into the ufw commands this rule needs, in order
-  %%> - an insert position counts the rows as they will be after the earlier commands
-  %%> - plans no changes when every expected line already exists in the correct position
-  %%> Order:
-  %%> - narrower rules go above broader ones, allow or deny, so an exception such as one IP wins over a rule for anywhere
-  %%> - ufw stops at the first match, so Orbit sets this order on every change
-  %%> - all operator rules sit above Orbit's own broad rules, such as WireGuard peer trust, so a deny on a port also applies to WireGuard peers
-  %%> How:
-  %%> - the typed primitive `ufw.ensure_rule` in the executor (crate `firewall`, a port of the former Swamp planner)
+  %%> - plans one deny per selected protocol and applicable address family; a port range stays a range
+  %%> - places operator lines above Orbit's broad managed rules, such as WireGuard peer trust, so a deny for any source also blocks WireGuard peers
+  %%> - places narrower sources above broader ones whatever the action, so an allow for one source still wins over a broader deny
+  %%> - plans no changes when every expected line exists in its correct position; moves a misplaced line
+  %%> Why kept:
+  %%> - the same primitive as firewall.allow (crate `firewall`); its steps stay symmetric with allow's chart
   alt changes needed
     Note over N: Change the rules<br/>one ufw argv per change
     %%> What it does:
-    %%> - adds one ufw deny line per port, protocol and family, commented with its label
-    %%> - inserts each line at the position the plan names; an existing identical, well-placed line is left as it is
-    %%> - moves a line that sits in the wrong place: deletes it, then inserts it again
-    %%> - runs the planned commands one at a time
+    %%> - runs the planned ufw commands one at a time; moves a misplaced line by deleting and reinserting it; preserves unrelated rules
+    %%> Exposure:
+    %%> - while a misplaced deny line moves, the port is open between its delete and its insert
     Note over N: Read the result<br/>ufw status numbered
-    %%> Why:
-    %%> - the rule only counts as done when ufw shows it after the changes
+    %%> What it does:
+    %%> - collects the final rows for the one end-state check
   else already applied
     Note over N: Skipped — already applied<br/>firewall.rule_exists
     %%> Result:
-    %%> - the plan contains no changes
-    %%> - there is no second read of ufw: the check runs on the first read, which nothing has changed since
+    %%> - no mutation or second UFW read; the check uses the first read and must pass before a successful skip is reported
   end
   Note over N: Check the rules
   %%> What it does:
-  %%> - checks every expected line is present, in narrow-first order
-  %%> - after changes, a line that ufw changed in between fails the check, and a rerun repairs it
+  %%> - compares every expected line and its narrow-first position
+  %%> Why kept:
+  %%> - the end-state check is the only proof of success; the second read happens only when something changed
+  %%> Failure:
+  %%> - a missing or misplaced line fails with `firewall.verify_failed`
   alt rules present and ordered
     N-->>GW: Receipt: applied<br/>changes N
-    %%> How the Gateway learns it:
-    %%> - the receipt goes to the RECEIPTS stream; the order is acknowledged only after JetStream stored it
+    %%> Receipt boundary:
+    %%> - the receipt goes to the RECEIPTS stream; the order is acknowledged only after JetStream stored it, so a lost receipt brings the order back and the journal answers it
     %%> Result:
-    %%> - the rule becomes active and the Operation succeeds, through the kind's projection
-    %%> - `changes: 0` reports `Skipped — already applied (firewall.rule_exists)`, part of the successful result, not an error
-  else adding or checking fails
+    %%> - the state machine marks the step done and calls the kind's projection: the rule becomes active and the Operation succeeds
+    %%> - `changes: 0` reports `Skipped — already applied (firewall.rule_exists)` in the successful result
+  else read, apply or check fails
     N--xGW: Receipt: failed<br/>error_code
-    %%> When:
-    %%> - ufw refuses the line, or a line is missing after the add (`firewall.verify_failed`)
     %%> Result:
-    %%> - the rule is marked failed with the Operation's `error_code` and `failed_step: ensure-0`, so `firewall:list` shows the failure
-    %%> - the Operation fails
+    %%> - the rule stays visible as failed and the Operation fails with `failed_step: ensure-0`; the rule records the `error_code` for `firewall:list`
     %%> On the Node:
-    %%> - lines added before the failure stay; there is no rollback
-    %%> - that is safe: the rule is marked failed, and a rerun skips lines that already exist
+    %%> - deny lines added before the failure remain; a deny line deleted for reordering may be absent, which leaves the port open; no rollback
     %%> Retry:
-    %%> - run the same command again after fixing the cause; it is a new Operation
+    %%> - repeat after fixing the cause; reuse the record, keep correct lines and repair missing or misplaced ones without duplicates
+    %%> - `firewall:remove` withdraws the rule instead
   end
   loop every 2 s until terminal
     CLI->>GW: operation:show OPERATION
     %%> What it does:
-    %%> - asks for the Operation's status every 2 seconds until it has ended
+    %%> - asks for the Operation's status until it has ended; the steps list shows `ensure-0`
     GW-->>CLI: status + result
     %%> Returns:
     %%> - the current status, and the result once the Operation has ended
