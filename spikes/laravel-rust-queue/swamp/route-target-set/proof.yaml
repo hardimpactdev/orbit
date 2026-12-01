@@ -1,0 +1,91 @@
+id: 862ce0d4-c340-4429-9967-a92aa5c85f04
+name: route-target-set-r2
+version: 1
+description: Move one already published private Route between two disposable checkouts and observe both over trusted HTTPS.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^wr-rt-[a-z0-9-]{1,14}$'}
+    owner: {type: string, enum: [php, rust]}
+  required: [fixture, owner]
+jobs:
+- name: setup
+  steps:
+  - name: launch
+    task:
+      <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: '${{ "rt-launch-" + inputs.fixture }}'
+      inputs:
+        env: &environ {N: '${{ inputs.fixture }}', O: '${{ inputs.owner }}'}
+        run: '/home/orbit/rt-set-r2/proof/run-step "$N" "$O" setup'
+- name: retarget
+  dependsOn: [{job: setup, condition: &ok {type: succeeded}}]
+  steps:
+  - name: before
+    task:
+      <<: *command
+      behaviorName: '${{ "rt-before-" + inputs.fixture }}'
+      inputs: {env: *environ, run: '/home/orbit/rt-set-r2/proof/run-step "$N" "$O" before'}
+  - name: a
+    dependsOn: [{step: before, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.before.outputs.stdout.contains("https=200 address=10.231.0.2 redirects=0 tls_verify=0 marker=a") && steps.before.outputs.stdout.contains("target=1 position=0 private published failed")'
+      message: The original private Route must serve exactly checkout A and have only A at position zero.
+      severity: high
+  - name: put
+    dependsOn: [{step: a, condition: *ok}]
+    task:
+      <<: *command
+      behaviorName: '${{ "rt-put-" + inputs.fixture }}'
+      inputs: {env: *environ, run: '/home/orbit/rt-set-r2/proof/run-step "$N" "$O" put'}
+  - name: accepted
+    dependsOn: [{step: put, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.put.outputs.stdout.contains("http=202 kind=route.target_set")'
+      message: The ordinary authorized PUT must return one public target-set Operation.
+      severity: high
+  - name: terminal
+    dependsOn: [{step: accepted, condition: *ok}]
+    task:
+      <<: *command
+      behaviorName: '${{ "rt-terminal-" + inputs.fixture }}'
+      inputs: {env: *environ, run: '/home/orbit/rt-set-r2/proof/run-step "$N" "$O" terminal'}
+  - name: ready
+    dependsOn: [{step: terminal, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.terminal.outputs.stdout.contains("terminal=succeeded ready=true route_id=1 owner=" + inputs.owner)'
+      message: The chosen owner must settle the original Route successfully and ready.
+      severity: high
+  - name: after
+    dependsOn: [{step: ready, condition: *ok}]
+    task:
+      <<: *command
+      behaviorName: '${{ "rt-after-" + inputs.fixture }}'
+      inputs: {env: *environ, run: '/home/orbit/rt-set-r2/proof/run-step "$N" "$O" after'}
+  - name: b
+    dependsOn: [{step: after, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.after.outputs.stdout.contains("https=200 address=10.231.0.2 redirects=0 tls_verify=0 marker=b") && steps.after.outputs.stdout.contains("target=2 position=0 private published failed bytes_changed=yes")'
+      message: The same private Route and HTTPS address must serve exactly B and have only B at position zero.
+      severity: high
+- name: cleanup
+  dependsOn:
+  - {job: setup, condition: &finished {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: retarget, condition: *finished}
+  steps:
+  - name: down
+    task:
+      <<: *command
+      behaviorName: '${{ "rt-down-" + inputs.fixture }}'
+      inputs: {env: *environ, run: '/home/orbit/rt-set-r2/proof/run-step "$N" "$O" cleanup'}
+  - name: cleaned
+    dependsOn: [{step: down, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.down.outputs.stdout.trim() == "down " + inputs.fixture + " left=0"'
+      message: Fixture processes or files remain.
+      severity: high
