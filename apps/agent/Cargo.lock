@@ -1739,6 +1739,7 @@ dependencies = [
 name = "orbit-executor-firewall"
 version = "0.1.0"
 dependencies = [
+ "orbit-executor-core",
  "regex",
  "serde",
  "serde_json",

@@ -20,6 +20,7 @@ use crate::caller::{self, Policy};
 use crate::executor::{Executor, Run, StateRefusal};
 use crate::ids::NodeId;
 use crate::order::{self, Checks, PinnedKeys, MAX_ORDER_BYTES};
+use crate::receipt::Line;
 
 /// The socket's path on a Node.
 pub const SOCKET_PATH: &str = "/run/orbit-executor.sock";
@@ -249,10 +250,16 @@ fn answer<R: Run>(
     let now = now_ms();
     let from = format!("{caller:?}");
     let line = match verify(&wire, settings, executor, now, log, &from) {
-        Err(refused) => refused,
+        Err(refused) => *refused,
         Ok(verified) => run_line(executor, &verified, now, log, &from),
     };
-    writeln!(out, "{line}")
+    let text = serde_json::to_string(&line)
+        .or_else(|error| {
+            log(&format!("result line not encoded: {error}"));
+            serde_json::to_string(&line.unencodable(now))
+        })
+        .map_err(io::Error::other)?;
+    writeln!(out, "{text}")
 }
 
 /// Runs every stateless check of one order, the target included. A refusal comes back as its result line, ready to send.
@@ -267,7 +274,7 @@ pub fn verify<R: Run>(
     now: u64,
     log: Log,
     from: &str,
-) -> Result<order::VerifiedOrder, serde_json::Value> {
+) -> Result<order::VerifiedOrder, Box<Line>> {
     let checks = Checks {
         keys: &settings.keys,
         enabled: &settings.enabled,
@@ -278,7 +285,7 @@ pub fn verify<R: Run>(
     })
     .map_err(|refusal| {
         log(&format!("refused order from {from}: {}", refusal.code()));
-        json!({ "status": "refused", "reason": refusal.code(), "node_clock_ms": now })
+        Box::new(Line::refused(refusal.code(), now))
     })
 }
 
@@ -290,51 +297,31 @@ pub fn run_line<R: Run>(
     now: u64,
     log: Log,
     from: &str,
-) -> serde_json::Value {
+) -> Line {
     match executor.handle(verified, now) {
-        Ok(reply) => match reply_value(&reply) {
-            Ok(mut value) => {
-                value["node_clock_ms"] = now.into();
-                value
-            }
-            Err(error) => {
-                log(&format!("result of {} not encoded: {error}", verified.operation()));
-                json!({ "status": "failed", "code": "executor.result_unencodable", "operation": verified.operation(), "node_clock_ms": now })
-            }
-        },
+        Ok(reply) => Line::ran(reply, now),
         Err(refusal) => {
             let first = match &refusal {
-                StateRefusal::ReplayedNonce { first } => first.as_deref().and_then(|reply| reply_value(reply).ok()),
+                StateRefusal::ReplayedNonce { first } => first.as_deref().cloned(),
                 _ => None,
             };
-            log(&format!(
-                "refused order {} from {from}: {}{}",
-                verified.operation(),
-                refusal.code(),
-                replay_suffix(&refusal, first.as_ref())
-            ));
-            json!({ "status": "refused", "reason": refusal.code(), "operation": verified.operation(), "first": first, "node_clock_ms": now })
+            let line = Line::state_refused(refusal.code(), verified.operation(), first, now);
+            log(&format!("refused order {} from {from}: {}{}", verified.operation(), refusal.code(), replay_suffix(&refusal, &line)));
+            line
         }
     }
 }
 
-fn reply_value(reply: &crate::executor::Reply) -> io::Result<serde_json::Value> {
-    let mut value = serde_json::to_value(reply).map_err(io::Error::other)?;
-    if matches!(reply.outcome, crate::journal::Outcome::Slept { .. }) {
-        value["status"] = "done".into();
-    }
-    Ok(value)
-}
-
 /// A replay's log line names the first result it carries, ` first=<status>`, or ` first=none` before that result exists, so the
 /// log alone shows what the refused caller got back. Other refusals add nothing.
-fn replay_suffix(refusal: &StateRefusal, first: Option<&serde_json::Value>) -> String {
-    match refusal {
-        StateRefusal::ReplayedNonce { .. } => format!(
+fn replay_suffix(refusal: &StateRefusal, line: &Line) -> String {
+    match (refusal, line) {
+        (StateRefusal::ReplayedNonce { .. }, Line::Refused(refused)) => format!(
             " first={}",
-            first
-                .and_then(|value| value["status"].as_str())
-                .unwrap_or("none")
+            match &refused.first {
+                Some(Some(first)) => Line::Ran((**first).clone()).status(),
+                _ => "none",
+            }
         ),
         _ => String::new(),
     }
@@ -358,27 +345,127 @@ mod tests {
             outcome: crate::journal::Outcome::Output { stdout },
             repeat: true,
         };
-        let mut value = reply_value(&reply).expect("a reply");
-        value["node_clock_ms"] = u64::MAX.into();
+        let value = Line::ran(reply, u64::MAX).to_value().expect("a reply");
         let line = format!("{value}\n");
         assert!(line.len() <= MAX_REPLY_BYTES, "{} bytes", line.len());
+    }
+
+    /// Runs every `ufw.ensure_rule` as applied with one change, and the step `fail` as `firewall.verify_failed`.
+    struct Applies;
+
+    impl Run for Applies {
+        fn run(&self, order: &order::VerifiedOrder) -> crate::journal::Outcome {
+            if order.operation().as_str().ends_with(":fail") {
+                crate::journal::Outcome::failed("firewall.verify_failed")
+            } else {
+                crate::journal::Outcome::Applied { changes: 1 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_gateway_signed_order_runs_and_its_receipt_reads_back_as_the_shared_types() {
+        use crate::journal::Outcome;
+        use crate::receipt::Receipt;
+        let key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+        let settings = Settings {
+            policy: Policy::production(None, std::path::PathBuf::from("/usr/local/bin/agent")),
+            keys: PinnedKeys::parse(&base64::Engine::encode(&base64::engine::general_purpose::STANDARD, key.verifying_key().as_bytes()))
+                .expect("key"),
+            enabled: Enabled::parse("firewall\n").expect("families"),
+            node: "7".parse().expect("node"),
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (executor, _) = Executor::start(&dir.path().join("journal"), Applies, now_ms, |_| {}).expect("start");
+        let rule = crate::ufw::RuleInput {
+            action: "allow".to_owned(),
+            port: "443".to_owned(),
+            protocol: "tcp".to_owned(),
+            source: "192.0.2.1".to_owned(),
+            comment: "orbit".to_owned(),
+            ensure: "present".to_owned(),
+            retain: false,
+            route: None,
+            interface_in: None,
+            interface_out: None,
+            destination: None,
+        };
+        let payload = |step: &str, nonce: u8, expires_ms: u64| order::Payload {
+            action: "ufw.ensure_rule".to_owned(),
+            node: "7".parse().expect("node"),
+            target: "7".parse().expect("target"),
+            operation: format!("12:{step}").parse().expect("operation"),
+            nonce: crate::ids::Nonce::from_bytes([nonce; 16]),
+            expires_ms,
+            power_check: order::PowerCheck::Default,
+            input: rule.clone(),
+        };
+        // The NATS boundary: the line the executor publishes in its receipt, and the same type read back.
+        let receipt = |line: Line| -> Line {
+            let body = serde_json::to_string(&Receipt { node: "7".to_owned(), line: line.clone() }).expect("receipt");
+            let back = serde_json::from_str::<Receipt>(&body).expect("reads").line;
+            assert_eq!(back, line, "{body}");
+            back
+        };
+        let answer = |wire: &str| match verify(wire.as_bytes(), &settings, &executor, now_ms(), |_| {}, "test") {
+            Ok(verified) => run_line(&executor, &verified, now_ms(), |_| {}, "test"),
+            Err(refused) => *refused,
+        };
+        let ran = |line: &Line| match line {
+            Line::Ran(ran) => (ran.reply.operation.as_str().to_owned(), ran.reply.outcome.clone(), ran.reply.repeat),
+            other => panic!("{other:?}"),
+        };
+        let reason = |line: &Line| match line {
+            Line::Refused(refused) => refused.reason.clone(),
+            other => panic!("{other:?}"),
+        };
+
+        let signed = payload("ensure-0", 1, now_ms() + 8_000);
+        let wire = signed.sign(&key).expect("signs");
+        // The Gateway's field order, without the default power check.
+        let encoded = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, wire.split('.').next().expect("payload")).expect("b64");
+        let text = String::from_utf8(encoded).expect("utf-8");
+        assert!(text.starts_with(r#"{"action":"ufw.ensure_rule","node":"7","target":"7","operation":"12:ensure-0","nonce":"01010101010101010101010101010101","expires_ms":"#), "{text}");
+        assert!(text.ends_with(r#","input":{"action":"allow","port":"443","protocol":"tcp","source":"192.0.2.1","comment":"orbit","ensure":"present","retain":false}}"#), "{text}");
+
+        let applied = receipt(answer(&wire));
+        assert_eq!(ran(&applied), ("12:ensure-0".to_owned(), Outcome::Applied { changes: 1 }, false));
+        assert!(matches!(&applied, Line::Ran(ran) if ran.node_clock_ms.is_some()));
+        // The same order again: a replay that carries the stored first result.
+        let replayed = receipt(answer(&wire));
+        let Line::Refused(refused) = &replayed else { panic!("{replayed:?}") };
+        let Some(Some(first)) = &refused.first else { panic!("{replayed:?}") };
+        assert_eq!((refused.reason.as_str(), &first.reply.outcome, first.node_clock_ms), ("replayed_nonce", &Outcome::Applied { changes: 1 }, None));
+        // A new order for the same step answers the stored result as a repeat.
+        let repeat = receipt(answer(&payload("ensure-0", 2, now_ms() + 8_000).sign(&key).expect("signs")));
+        assert_eq!(ran(&repeat), ("12:ensure-0".to_owned(), Outcome::Applied { changes: 1 }, true));
+        // A failure carries its code; an expired order is refused before it runs.
+        let failed = receipt(answer(&payload("fail", 3, now_ms() + 8_000).sign(&key).expect("signs")));
+        assert_eq!(ran(&failed).1, Outcome::failed("firewall.verify_failed"));
+        let expired = receipt(answer(&payload("ensure-1", 4, now_ms() - 1).sign(&key).expect("signs")));
+        assert!(matches!(&expired, Line::Refused(refused) if refused.reason == "expired" && refused.first.is_none()), "{expired:?}");
+        // An order signed by another key is refused.
+        let other = ed25519_dalek::SigningKey::from_bytes(&[8; 32]);
+        let forged = receipt(answer(&payload("ensure-2", 5, now_ms() + 8_000).sign(&other).expect("signs")));
+        assert_eq!(reason(&forged), "bad_signature");
+        let too_far = receipt(answer(&payload("ensure-3", 6, now_ms() + order::MAX_EXPIRY_AHEAD_MS + 1_000).sign(&key).expect("signs")));
+        assert_eq!(reason(&too_far), "expiry_too_far");
     }
 
     #[test]
     fn a_replay_log_line_names_the_first_result() {
         let replay = StateRefusal::ReplayedNonce { first: None };
-        assert_eq!(
-            replay_suffix(&replay, Some(&json!({"status": "done"}))),
-            " first=done"
-        );
-        assert_eq!(replay_suffix(&replay, None), " first=none");
-        assert_eq!(
-            replay_suffix(
-                &StateRefusal::JournalWrite,
-                Some(&json!({"status": "done"}))
-            ),
-            ""
-        );
+        let operation: crate::ids::OperationId = "1:a".parse().expect("operation");
+        let stored = crate::executor::Reply {
+            operation: operation.clone(),
+            action: crate::action::Action::ProofNoop,
+            target: "7".parse().expect("target"),
+            outcome: crate::journal::Outcome::Done,
+            repeat: false,
+        };
+        assert_eq!(replay_suffix(&replay, &Line::state_refused("replayed_nonce", &operation, Some(stored.clone()), 1)), " first=done");
+        assert_eq!(replay_suffix(&replay, &Line::state_refused("replayed_nonce", &operation, None, 1)), " first=none");
+        assert_eq!(replay_suffix(&StateRefusal::JournalWrite, &Line::state_refused("journal_write_failed", &operation, Some(stored), 1)), "");
     }
 
     #[test]

@@ -28,13 +28,13 @@ const PRIVATE_KINDS: &[&str] = &["conn.launch", "conn.launch_inspect", "conn.lau
 const TERMINAL: &[&str] = &["succeeded", "failed", "cancelled", "interrupted"];
 
 #[derive(laravel::db::FromRow)]
-struct OperationRow {
+pub(crate) struct OperationRow {
     id: i64,
     kind: String,
     target_type: String,
     target_id: i64,
     node_id: Option<i64>,
-    input: String,
+    pub(crate) input: String,
     state: Option<String>,
     result: Option<String>,
     status: String,
@@ -182,7 +182,7 @@ fn after_sequence_error(query: Option<&str>) -> Option<Vec<String>> {
 }
 
 /// OperationData::summary($operation, $operation->caller_node_name)->toArray().
-fn summary(row: &OperationRow) -> Value {
+pub(crate) fn summary(row: &OperationRow) -> Value {
     let input = decoded(Some(&row.input));
     let state = decoded(row.state.as_deref());
     let result = decoded(row.result.as_deref());
@@ -201,7 +201,12 @@ fn summary(row: &OperationRow) -> Value {
     };
     let steps: Vec<Value> = progress
         .and_then(|p| p.get("steps"))
-        .and_then(Value::as_array)
+        // A list, or the engine's object keyed by step name (Engine::progress): PHP's foreach reads both.
+        .and_then(|s| match s {
+            Value::Array(items) => Some(items.clone()),
+            Value::Object(map) => Some(map.values().cloned().collect()),
+            _ => None,
+        })
         .map(|rows| {
             rows.iter()
                 .filter(|r| r.get("name").is_some_and(Value::is_string) && r.get("job").is_some_and(Value::is_string) && r.get("status").is_some_and(Value::is_string))

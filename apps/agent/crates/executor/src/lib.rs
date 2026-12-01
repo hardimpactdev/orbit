@@ -844,7 +844,7 @@ mod tests {
         assert!(plain.get("content").is_none() && plain.get("size").is_none(), "{plain}");
         let wire = read_order(&key, 8, &serde_json::json!({"path": path, "content": {"offset": 0, "length": 32_769}}));
         let verified = server::verify(&wire, &settings, &executor, server::now_ms(), |_| {}, "test").expect("verified");
-        let line = server::run_line(&executor, &verified, server::now_ms(), |_| {}, "test");
+        let line = server::run_line(&executor, &verified, server::now_ms(), |_| {}, "test").to_value().expect("encodes");
         assert_eq!((line["status"].as_str(), line["code"].as_str()), (Some("failed"), Some("host.input_invalid")));
     }
 

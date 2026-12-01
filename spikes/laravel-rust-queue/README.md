@@ -593,6 +593,63 @@ A read that complements alert investigation: the overdue alert's payload carries
 | `operation-show` 404 | 21.3 / 47.2 ms | 0.46 / 3.51 ms |
 | `activity-show` of the alert | 29.7 / 59.2 ms | 0.43 / 1.27 ms |
 
+## firewall.allow end to end: Rust Gateway → JetStream → the real executor → ufw (`bin/firewall-e2e.sh`)
+
+`POST /api/v1/nodes/{node}/firewall-rules/allow` and the MCP tool `firewall-allow` are ported into this app
+(`src/firewall.rs`). They share one handler, `firewall::admitted`. The engine is `src/engine.rs`: `serve` starts the run
+after the commit, and `engine:consume` handles the `ENGINE` events and the `RECEIPTS`. PHP stays the reference and is not
+changed.
+
+**Shared types.** `orbit-executor-core` is the one crate for the boundary types, and both sides import it:
+- `order::Payload<I>` plus `Payload::sign` make the existing `base64.base64` Ed25519 wire, under the 4 KB bound.
+- `ufw::RuleInput` has moved out of the firewall crate, which re-exports it.
+- `receipt::{Receipt, Line}` is built on the executor's `Reply`/`Outcome`.
+
+The executor's `run_line`/`verify`, its socket, its signed-read reply and its bus all produce `Line`. The bus publishes
+`Receipt`, and the Gateway decodes the same `Receipt`. `receipt::tests` pins every line shape to its pre-typing wire
+fields: sleep's `done` with its `receipt`, `first` absent or `null` or a stored result, and an unverified refusal's own
+`operation`/`action`/`target`. `server::tests` signs Gateway-shaped orders and runs them through the executor's real
+`verify` → `run_line` → `Receipt` round trip.
+
+**Isolation.** The run sits in private network, mount and PID namespaces (`bin/firewall-netns.sh`):
+- **Harness side:** nats-server v2.15.2 is the Gateway's pinned release, checked against `GatewayBus::Sha256`, on
+  10.231.0.1. The Gateway runs as `agent`.
+- **Target:** its own network and mount namespaces behind one veth. Its root is an overlay of `/` on a tmpfs, with ufw and
+  iptables-nft from the Ubuntu debs, and `orbit-agent execute serve` chrooted (`bin/firewall-target.sh`).
+- **Test data:** a test key from `openssl`, a run-local SQLite migrated by the Gateway, and private fixtures.
+- **Host:** the run proves the host's `/etc/ufw`, `/usr/sbin/ufw` and `/usr/sbin/iptables` are unchanged and that no
+  process is left over.
+
+**Last run: 70 checks, 0 failed.** Evidence is in `/tmp/spike/firewall.qKWZx0`.
+
+| Case | Observed |
+| --- | --- |
+| success (HTTP) | 202 queued → one order `2:ensure-0`, receipt `applied` with 1 change and the same message id as the nonce → `operation:show` `succeeded {backend: active}`, step `ensure-0` succeeded, rule `active`; `8443/tcp ALLOW IN 10.231.0.1 # orbit web` in ufw; the port goes from dropped (`000`) to `200` |
+| same-key retry (HTTP and MCP, `k-success`) | the same Operation (now `succeeded`), no new Operation, rule, step or order; the same key with another input: 409 `operation.idempotency_conflict`. The fingerprint equals PHP's `OperationRequestFingerprint` (unit test against tinker values) |
+| fresh-key repeat (MCP, `k-repeat`) | a new Operation, the same rule row, one order, receipt `applied` with 0 changes → `skipped: firewall.rule_exists`; ufw byte-identical |
+| protected skip (22 over HTTP, 2222 over MCP) | 202 `succeeded`, `skipped: firewall.rule_exists`, sequence 2, lock released; no rule, step or order; a same-key retry replays it |
+| rejected admission | 422 validation (PHP's messages), 422 malformed key, 422 `firewall.platform_unsupported`, 403 `node_access.required`, 409 `firewall.rule_conflict`, 409 `firewall.rule_overlap`, 409 `operation.target_busy`, MCP error result; nothing recorded or sent |
+| executor offline, then restored | order 1 is not taken; the JetStream-scheduled deadline (seen by a read-only ordered consumer, which a Core NATS tap does not see) resends at about 10 s with a new nonce; once restored, order 1 is refused `expired`, the deadline's order is `applied`, the Operation succeeds, and ufw holds the rule |
+| failure receipt (ufw inactive) | receipt `failed firewall.backend_inactive` → Operation `failed`, `failed_step: ensure-0`, rule `failed` with the same code; firewall unchanged |
+
+**Timings.** From order to first receipt, measured on the tap:
+- 62 ms (repeat) and 39 ms (failure).
+- 3.0 s for the run's first order, while the executor waits for its consumer: `CONSUMER_WAIT` is 5 s and the Gateway
+  creates the consumer with the first order.
+- 10.7 s for the offline case.
+
+**Limits.**
+- **Bus security:** no nkey user or auth callout; there is a plain `SPIKE_NATS_URL`.
+- **Writes:** one writer mutex instead of row locks.
+- **The run's start:** it is a task after the commit, not a queued job.
+- **No Swamp fallback:** an unrouted kind fails `spike.swamp_fallback_unavailable`.
+- **Protected entries:** only 22, the public SSH port and the VPN port; managed and role rules are not included.
+- **Idempotency gaps:** no key aliases, and no top-level JSON inspector.
+- **Engine scope:** only this kind's single step. There are no failure, optional, wait, receipt-bound or cancel paths, and
+  no reconciler nudge.
+- **Fingerprint keys:** they are sorted bytewise, whereas PHP's `ksort` compares numeric keys as numbers.
+- **IPv6:** the target uses only the IPv4 veth.
+
 ## Run
 
 ```bash
@@ -617,4 +674,5 @@ bin/outbox.sh                                       # opt-in transactional outbo
 bin/idempotency.sh                                  # opt-in origin guard: duplicates, in-flight, crash windows (~2 min)
 bin/recovery.sh                                     # explicit replay of unresolved claims to a cooperating receiver (~2 min)
 bin/warm.sh                                         # warm edit loop (restores src/main.rs)
+bin/firewall-e2e.sh                                 # firewall.allow: HTTP/MCP → JetStream → real executor → ufw, namespaced (~45 s, sudo)
 ```

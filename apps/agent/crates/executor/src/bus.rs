@@ -13,6 +13,7 @@ use std::time::Duration;
 use async_nats::jetstream::{self, AckKind};
 use futures_util::StreamExt as _;
 use orbit_executor_core::executor::{Executor, Run};
+use orbit_executor_core::receipt::{Line, Receipt};
 use orbit_executor_core::server::{self, Log, Settings};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
@@ -135,7 +136,8 @@ async fn answer_reads<R: Run + 'static>(job: Job, settings: Arc<Settings>, execu
         tokio::spawn(async move {
             let Some(reply) = request.reply.clone() else { return };
             let line = job.read(&request.payload, &settings, &executor, log).await;
-            if let Err(error) = job.client.publish(reply, line.to_string().into()).await {
+            let text = serde_json::to_string(&line).or_else(|_| serde_json::to_string(&line.unencodable(server::now_ms()))).unwrap_or_default();
+            if let Err(error) = job.client.publish(reply, text.into()).await {
                 log(&format!("read reply failed: {error}"));
             }
         });
@@ -308,26 +310,25 @@ impl Job {
             move || server::verify(&wire, &settings, &executor, now, log, "nats")
         })
         .await
-        .unwrap_or_else(|_| Err(serde_json::json!({"status": "refused", "reason": "executor.panicked", "node_clock_ms": now})));
+        .unwrap_or_else(|_| Err(Box::new(Line::refused("executor.panicked", now))));
         let (line, dedup) = match checked {
-            Err(refused) => (with_unverified_identity(refused, &wire), format!("refused-{}", short_digest(&wire))),
+            Err(refused) => (with_unverified_identity(*refused, &wire), format!("refused-{}", short_digest(&wire))),
             Ok(verified) => {
                 let dedup = verified.nonce().to_string();
                 if let Err(code) = self.fetch_blobs(verified.action(), verified.input()).await {
                     log(&format!("content of {} unavailable: {code}", verified.operation()));
-                    let line = serde_json::json!({"status": "failed", "code": code, "operation": verified.operation(),
-                        "action": verified.action(), "target": verified.target(), "node_clock_ms": now});
+                    let line = Line::unrun(code, Some((verified.operation(), verified.action(), verified.target())), now);
                     (line, dedup)
                 } else {
                     let line = self.run(&message, executor, verified, now, log).await;
                     // Only the order's own result uses the nonce as its message id. A refusal, such as the replay of a
                     // redelivered order, must never take that id, or JetStream would drop the real result as a duplicate.
-                    let dedup = if line["status"] == "refused" { format!("refused-{dedup}") } else { dedup };
+                    let dedup = if line.is_refused() { format!("refused-{dedup}") } else { dedup };
                     (line, dedup)
                 }
             }
         };
-        if self.publish_receipt(&line, &dedup).await {
+        if self.publish_receipt(line, &dedup).await {
             if let Err(error) = message.ack().await {
                 log(&format!("order ack failed: {error}"));
             }
@@ -337,7 +338,7 @@ impl Job {
     }
 
     /// One signed read: checked as every order is, its content read, then run on a blocking thread. The line is the reply.
-    async fn read<R: Run + 'static>(&self, wire: &[u8], settings: &Arc<Settings>, executor: &Arc<Executor<R>>, log: Log) -> serde_json::Value {
+    async fn read<R: Run + 'static>(&self, wire: &[u8], settings: &Arc<Settings>, executor: &Arc<Executor<R>>, log: Log) -> Line {
         let now = server::now_ms();
         let wire = wire.to_vec();
         let checked = tokio::task::spawn_blocking({
@@ -345,11 +346,11 @@ impl Job {
             move || server::verify(&wire, &settings, &executor, now, log, "nats-read")
         })
         .await
-        .unwrap_or_else(|_| Err(serde_json::json!({"status": "refused", "reason": "executor.panicked", "node_clock_ms": now})));
+        .unwrap_or_else(|_| Err(Box::new(Line::refused("executor.panicked", now))));
         let verified = match checked {
             Ok(verified) if verified.action().outside_journal(verified.input()) => verified,
-            Ok(_) => return serde_json::json!({"status": "refused", "reason": "executor.not_a_read", "node_clock_ms": now}),
-            Err(refused) => return with_unverified_identity(refused, &wire),
+            Ok(_) => return Line::refused("executor.not_a_read", now),
+            Err(refused) => return with_unverified_identity(*refused, &wire),
         };
         // The content is read within the order's life: the Gateway takes no reply after it, and the read itself stops by then too.
         let left = verified.expires_ms().saturating_sub(server::now_ms());
@@ -360,13 +361,12 @@ impl Job {
             Err(_) => Some(orbit_executor_core::executor::ORDER_EXPIRED),
         };
         if let Some(code) = failed {
-            return serde_json::json!({"status": "failed", "code": code, "operation": verified.operation(), "action": verified.action(),
-                "target": verified.target(), "node_clock_ms": now});
+            return Line::unrun(code, Some((verified.operation(), verified.action(), verified.target())), now);
         }
         let executor = Arc::clone(executor);
         tokio::task::spawn_blocking(move || server::run_line(&executor, &verified, server::now_ms(), log, "nats-read"))
             .await
-            .unwrap_or_else(|_| serde_json::json!({"status": "failed", "code": "executor.panicked", "node_clock_ms": now}))
+            .unwrap_or_else(|_| Line::unrun("executor.panicked", None, now))
     }
 
     /// Runs the order on a blocking thread and sends progress acknowledgements until it ends.
@@ -377,7 +377,7 @@ impl Job {
         verified: orbit_executor_core::order::VerifiedOrder,
         now: u64,
         log: Log,
-    ) -> serde_json::Value {
+    ) -> Line {
         let executor = Arc::clone(executor);
         let mut work = tokio::task::spawn_blocking(move || server::run_line(&executor, &verified, now, log, "nats"));
         let mut progress = tokio::time::interval(PROGRESS_EVERY);
@@ -385,7 +385,7 @@ impl Job {
         loop {
             tokio::select! {
                 done = &mut work => {
-                    return done.unwrap_or_else(|_| serde_json::json!({"status": "failed", "code": "executor.panicked", "node_clock_ms": now}));
+                    return done.unwrap_or_else(|_| Line::unrun("executor.panicked", None, now));
                 }
                 _ = progress.tick() => {
                     if let Err(error) = message.ack_with(AckKind::Progress).await {
@@ -397,8 +397,9 @@ impl Job {
     }
 
     /// Publishes the receipt to `orbit.receipts.<node>` and waits until `JetStream` stored it.
-    async fn publish_receipt(&self, line: &serde_json::Value, dedup: &str) -> bool {
-        let body = serde_json::json!({"node": self.node, "line": line}).to_string();
+    async fn publish_receipt(&self, line: Line, dedup: &str) -> bool {
+        let receipt = Receipt { node: self.node.clone(), line };
+        let Ok(body) = serde_json::to_string(&receipt) else { return false };
         let mut headers = async_nats::HeaderMap::new();
         headers.insert("Nats-Msg-Id", dedup);
         match self.context.publish_with_headers(format!("orbit.receipts.{}", self.node), headers, body.into()).await {
@@ -446,21 +447,17 @@ impl Job {
 
 /// A refusal before verification carries the unverified Operation, action and target when the payload decodes, so the
 /// Gateway can route it. The Gateway treats it as a refusal only; nothing acts on it.
-fn with_unverified_identity(mut line: serde_json::Value, wire: &[u8]) -> serde_json::Value {
+fn with_unverified_identity(line: Line, wire: &[u8]) -> Line {
     use base64::Engine as _;
     let payload = std::str::from_utf8(wire)
         .ok()
         .and_then(|text| text.split('.').next())
         .and_then(|encoded| base64::engine::general_purpose::STANDARD.decode(encoded).ok())
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
-    if let Some(payload) = payload {
-        for field in ["operation", "action", "target"] {
-            if let Some(value) = payload.get(field) {
-                line[field] = value.clone();
-            }
-        }
+    match payload {
+        Some(payload) => line.with_unverified(&payload),
+        None => line,
     }
-    line
 }
 
 /// Whether the executor fetches an order's blobs before it runs. A `git.history.read` whose `count_set` or `reached` query
@@ -638,7 +635,8 @@ mod tests {
             let engine = base64::engine::general_purpose::STANDARD;
             let wire = format!("{}.{}", engine.encode(&bytes), engine.encode(key.sign(&bytes).to_bytes()));
             let line = job.read(wire.as_bytes(), &settings, &executor, |_| {}).await;
-            assert_eq!((line["status"].as_str(), line["code"].as_str()), (Some("failed"), Some("host.input_invalid")), "{content}: {line}");
+            let line = line.to_value().expect("encodes");
+                assert_eq!((line["status"].as_str(), line["code"].as_str()), (Some("failed"), Some("host.input_invalid")), "{content}: {line}");
             assert!(!blob_path(&uncached).exists(), "{content}: nothing is written to the cache");
         }
         // Another read that names blobs still fetches them.
@@ -656,10 +654,11 @@ mod tests {
     fn an_unverified_refusal_names_the_operation_for_routing() {
         use base64::Engine as _;
         let payload = base64::engine::general_purpose::STANDARD.encode(br#"{"operation":"41:allow-0","action":"ufw.ensure_rule","target":"3"}"#);
-        let line = with_unverified_identity(serde_json::json!({"status": "refused", "reason": "expired"}), format!("{payload}.sig").as_bytes());
+        let line = with_unverified_identity(Line::refused("expired", 1), format!("{payload}.sig").as_bytes()).to_value().expect("encodes");
         assert_eq!(line["operation"], "41:allow-0");
         assert_eq!(line["target"], "3");
         assert_eq!(line["status"], "refused");
+        assert_eq!(with_unverified_identity(Line::refused("expired", 1), b"not base64.sig"), Line::refused("expired", 1));
     }
 
     #[test]

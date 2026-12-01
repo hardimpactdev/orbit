@@ -106,6 +106,14 @@ id_type!(
 #[serde(try_from = "String", into = "String")]
 pub struct Nonce([u8; 16]);
 
+impl Nonce {
+    /// A nonce from 16 random bytes, as the Gateway makes one for each order it signs.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+}
+
 impl FromStr for Nonce {
     type Err = ParseIdError;
 

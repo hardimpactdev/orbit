@@ -9,7 +9,6 @@ use std::net::IpAddr;
 use std::sync::LazyLock;
 
 use regex::Regex;
-use serde::Deserialize;
 
 static NUMBERED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\[\s*\d+\]\s+(.+)$").expect("the numbered-row pattern is a valid regex"));
@@ -24,44 +23,8 @@ static PORTS: LazyLock<Regex> = LazyLock::new(|| {
 /// A refusal's stable code.
 pub type Refusal = &'static str;
 
-/// The primitive's typed input: one rule as the Gateway intends it.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Input {
-    /// `allow` or `deny`.
-    pub action: String,
-    /// One port or a range `first:last`.
-    pub port: String,
-    /// `tcp`, `udp` or `any`.
-    pub protocol: String,
-    /// `any`, an address or a CIDR, IPv4 or IPv6.
-    pub source: String,
-    /// `orbit` or `orbit <text>`; with the tuple fields, the exact comment that owns the rule's lines ([`crate::owned`]).
-    pub comment: String,
-    /// `present` or `absent`.
-    pub ensure: String,
-    /// An absent rule keeps its lines: the Node still needs them for another reason.
-    #[serde(default)]
-    pub retain: bool,
-    /// A `ufw route` rule. This and the fields below go with an exact comment only ([`crate::owned`]); each may be left
-    /// out, which keeps the positional forms of six and seven values, but never `null`.
-    #[serde(default, deserialize_with = "given")]
-    pub route: Option<bool>,
-    /// `in on <interface>`.
-    #[serde(default, deserialize_with = "given")]
-    pub interface_in: Option<String>,
-    /// `out on <interface>`, on a route rule with `interface_in`.
-    #[serde(default, deserialize_with = "given")]
-    pub interface_out: Option<String>,
-    /// `any` or one address; `any` when it is left out.
-    #[serde(default, deserialize_with = "given")]
-    pub destination: Option<String>,
-}
-
-/// An optional field's value when it is given: an explicit `null` is refused, not read as left out.
-fn given<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
-    T::deserialize(deserializer).map(Some)
-}
+/// The primitive's typed input, which the Gateway's order carries: one rule as the Gateway intends it.
+pub use orbit_executor_core::ufw::RuleInput as Input;
 
 /// A checked rule.
 #[derive(Debug, Clone)]

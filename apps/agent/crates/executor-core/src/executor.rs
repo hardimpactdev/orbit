@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::action::{Action, Replay};
 use crate::ids::{Nonce, OperationId, TargetId};
@@ -49,8 +49,8 @@ pub const MAX_FIRST_ANSWER_BYTES: usize = 4096;
 /// The code a journaled read journals and answers instead of an answer longer than [`MAX_FIRST_ANSWER_BYTES`].
 pub const ANSWER_TOO_LARGE: &str = "executor.answer_too_large";
 
-/// The result line for one order.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// The result for one order: the executor's own, which [`crate::receipt::Line`] sends.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reply {
     /// The Operation.
     pub operation: OperationId,

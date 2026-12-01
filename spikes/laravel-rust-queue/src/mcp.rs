@@ -1,4 +1,5 @@
-//! `POST /mcp` for three tools, `activity-show`, `activity-list` and `operation-show`, mirroring the PHP Gateway's MCP endpoint (routes/ai.php, OrbitServer,
+//! `POST /mcp` for four tools, `activity-show`, `activity-list`, `operation-show` and `firewall-allow` (which admits a
+//! firewall.allow Operation as crate::firewall does, with the `Idempotency-Key` argument sent as the header), mirroring the PHP Gateway's MCP endpoint (routes/ai.php, OrbitServer,
 //! ExtensionAwareCallTool, ApiOperationTool, ApiDispatcher) as recorded by `http/mcp_probe.py`:
 //!
 //! - EnsureRequestId on the outer request (its id is echoed; it is not linked to the tool's inner request).
@@ -35,6 +36,7 @@ use crate::activity_http::{request_id, respond};
 const SHOW: &str = "activity-show";
 const LIST: &str = "activity-list";
 const OPERATION: &str = "operation-show";
+const FIREWALL_ALLOW: &str = "firewall-allow";
 const SUPPORTED_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
 
 /// Instructions for the tools this endpoint serves (PHP's OrbitServer describes its whole catalogue).
@@ -49,7 +51,7 @@ static TOOLS: LazyLock<Vec<(String, Vec<String>, Value)>> = LazyLock::new(|| {
     let tools = manifest.get("tools").and_then(Value::as_array).or_else(|| manifest.as_array()).cloned().unwrap_or_default();
     tools
         .iter()
-        .filter(|t| t["name"] == SHOW || t["name"] == LIST || t["name"] == OPERATION)
+        .filter(|t| t["name"] == SHOW || t["name"] == LIST || t["name"] == OPERATION || t["name"] == FIREWALL_ALLOW)
         .map(|tool| {
             let method = tool["method"].as_str().unwrap_or_default();
             let mut schema = tool["input_schema"].clone();
@@ -210,7 +212,28 @@ pub async fn handle(ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderM
             let arguments = &params["arguments"];
             // Each call is an inner request: a fresh request id and the caller's address.
             let inner = uuid::Uuid::new_v4().to_string();
-            if name == OPERATION {
+            if name == FIREWALL_ALLOW {
+                // ApiDispatcher: `node` fills the path, `Idempotency-Key` is the header (a non-scalar sends an empty one), and the
+                // other arguments are the JSON body.
+                match path_argument(arguments.get("node")) {
+                    None => tool_result(json!({"status": 422, "error": {"code": "validation.failed",
+                        "message": "The node field is required and must be a scalar.",
+                        "details": {"node": ["The node field is required and must be a scalar."]}}}).to_string(), true),
+                    Some(node) => {
+                        let mut body = arguments.as_object().cloned().unwrap_or_default();
+                        body.remove("node");
+                        let key = body.remove("Idempotency-Key").map(|value| vec![match value {
+                            Value::String(s) => s,
+                            Value::Number(n) => php_scalar(&n),
+                            Value::Bool(true) => "1".to_owned(),
+                            _ => String::new(),
+                        }]);
+                        let content = crate::php_json::encode(&Value::Object(body));
+                        let (status, body) = crate::firewall::admitted(peer, &node, content.as_bytes(), key, &inner).await;
+                        api_result(status, body)
+                    }
+                }
+            } else if name == OPERATION {
                 // Validated before dispatch, as activity-show: PHP's dispatcher would empty the path segment and serve
                 // operation:list. A non-numeric id still reaches the route constraint's 404, as in PHP.
                 match path_argument(arguments.get("operation")) {

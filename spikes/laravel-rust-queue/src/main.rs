@@ -4,15 +4,20 @@
 //!   orbit-alerts alert:serve --socket PATH        a persistent producer: one native `dispatch` per JSON line
 //!   orbit-alerts queue:work [--concurrency N] ...  the framework's worker
 //!   orbit-alerts queue:failed | queue:retry all    the framework's failed-job commands
-//!   orbit-alerts serve                             HTTP: GET /api/v1/activities/{activity} (src/activity_http.rs)
+//!   orbit-alerts serve                             HTTP: GET /api/v1/activities/{activity} (src/activity_http.rs),
+//!                                                  POST /api/v1/nodes/{node}/firewall-rules/allow (src/firewall.rs)
+//!   orbit-alerts engine:consume                    the firewall engine's bus consumer (src/engine.rs)
 //!                                                  and POST /mcp with the one tool activity-show (src/mcp.rs)
 //!
 //! Environment (read explicitly, nothing else): REDIS_URL, REDIS_DB, DB_DATABASE (the Gateway SQLite file, for
 //! Activity rows), SPIKE_NATIVE_DB (this app's SQLite file, for `rust_failed_jobs`), ORBIT_RELEASE_ALERT_WEBHOOK_URL,
-//! ORBIT_RELEASE_ALERT_WEBHOOK_SECRET, SPIKE_HTTP_HOST and SPIKE_HTTP_PORT (default 127.0.0.1:18400).
+//! ORBIT_RELEASE_ALERT_WEBHOOK_SECRET, SPIKE_HTTP_HOST and SPIKE_HTTP_PORT (default 127.0.0.1:18400); for the firewall engine
+//! SPIKE_NATS_URL, ORBIT_ENGINE_KINDS and ORBIT_EXECUTOR_SIGNING_KEY.
 
 mod activity_http;
 mod activity_list;
+mod engine;
+mod firewall;
 mod mcp;
 mod operation_show;
 mod php_json;
@@ -338,6 +343,30 @@ impl ServeAlerts {
     }
 }
 
+/// The engine's consumer (EngineConsumeCommand): the streams, then receipts and engine events until stopped.
+#[derive(clap::Parser)]
+#[command(name = "engine:consume")]
+struct EngineConsume;
+
+#[laravel::console::command]
+impl EngineConsume {
+    async fn handle(self, _console: &mut Console) -> laravel::Result<()> {
+        engine::consume().await
+    }
+}
+
+/// A probe: every order, receipt and engine event on the bus, one JSON line each (src/engine.rs).
+#[derive(clap::Parser)]
+#[command(name = "bus:tap")]
+struct BusTap;
+
+#[laravel::console::command]
+impl BusTap {
+    async fn handle(self, _console: &mut Console) -> laravel::Result<()> {
+        engine::tap().await
+    }
+}
+
 fn var(name: &str, default: &str) -> String {
     std::env::var(name).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| default.to_owned())
 }
@@ -383,6 +412,7 @@ fn main() -> ExitCode {
                 route.get("/v1/activities", activity_list::list);
                 route.get("/v1/activities/{activity}", activity_http::show);
                 route.get("/v1/operations/{operation}", operation_show::show);
+                route.post("/v1/nodes/{node}/firewall-rules/allow", firewall::allow);
             });
             // No route group: the MCP endpoint has its own peer check, as routes/ai.php gives it.
             routing.routes(|route| {
@@ -392,6 +422,8 @@ fn main() -> ExitCode {
         .with_commands(|commands, _| {
             commands.add::<DispatchAlert>();
             commands.add::<ServeAlerts>();
+            commands.add::<EngineConsume>();
+            commands.add::<BusTap>();
         })
         .run()
 }

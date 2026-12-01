@@ -75,22 +75,60 @@ impl PinnedKeys {
     }
 }
 
-/// The signed payload. Unknown fields refuse.
-#[derive(Debug, Deserialize)]
+/// The signed payload, which the Gateway encodes and signs ([`Payload::sign`]) and [`check`] reads. Unknown fields refuse.
+/// The fields serialize in the order the Gateway has always signed them; a default `power_check` is left out. The Gateway signs
+/// a typed input, such as [`crate::ufw::RuleInput`], in its own field order; the executor reads it as JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Payload {
-    action: String,
-    node: NodeId,
-    target: TargetId,
-    operation: OperationId,
-    nonce: Nonce,
-    expires_ms: u64,
-    #[serde(default)]
-    power_check: PowerCheck,
+pub struct Payload<I = serde_json::Value> {
+    /// The action's wire name.
+    pub action: String,
+    /// The Node the order is for.
+    pub node: NodeId,
+    /// The action's target.
+    pub target: TargetId,
+    /// The Operation and its step.
+    pub operation: OperationId,
+    /// 128 random bits: the order's identity.
+    pub nonce: Nonce,
+    /// When the order expires, in Unix milliseconds.
+    pub expires_ms: u64,
+    /// An additional requirement of a power action.
+    #[serde(default, skip_serializing_if = "PowerCheck::is_default")]
+    pub power_check: PowerCheck,
     /// The primitive's public typed input (ADR 0271). The primitive checks it against its own schema; an action without input
     /// receives `null`.
     #[serde(default)]
-    input: serde_json::Value,
+    pub input: I,
+}
+
+/// Why a payload could not be made into an order.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SignError {
+    /// The payload does not encode.
+    #[error("payload does not encode")]
+    Unencodable,
+    /// The signed order is larger than [`MAX_ORDER_BYTES`].
+    #[error("order is larger than {MAX_ORDER_BYTES} bytes")]
+    TooLarge,
+}
+
+impl<I: Serialize> Payload<I> {
+    /// The wire form of this payload signed with `key`: `base64(payload).base64(signature)`, the form [`check`] reads.
+    ///
+    /// # Errors
+    ///
+    /// [`SignError`] when the payload does not encode or the order would be larger than [`MAX_ORDER_BYTES`].
+    pub fn sign(&self, key: &ed25519_dalek::SigningKey) -> Result<String, SignError> {
+        use ed25519_dalek::Signer as _;
+        let bytes = serde_json::to_vec(self).map_err(|_| SignError::Unencodable)?;
+        let wire = format!("{}.{}", STANDARD.encode(&bytes), STANDARD.encode(key.sign(&bytes).to_bytes()));
+        if wire.len() > MAX_ORDER_BYTES {
+            return Err(SignError::TooLarge);
+        }
+        Ok(wire)
+    }
 }
 
 /// An additional requirement or exception derived from the admitted container intent.
@@ -107,6 +145,14 @@ pub enum PowerCheck {
     NoWeb,
     /// Resume for a deploy or start. The workflow owns readiness and the marker.
     Resume,
+}
+
+impl PowerCheck {
+    /// Whether this is [`PowerCheck::Default`], which a signed payload leaves out.
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::Default
+    }
 }
 
 /// An order that passed every stateless check. Only [`check`] makes one.
