@@ -29,6 +29,7 @@ use App\Jobs\Fleet\AdmitFleetReboot;
 use App\Jobs\Fleet\AdmitFleetRollout;
 use App\Jobs\Fleet\CheckFleetRebootConfirmation;
 use App\Jobs\Instances\CheckDevelopmentDeployments;
+use App\Jobs\Instances\RefreshDefaultAgentInstructions;
 use App\Jobs\Operations\PollSwampScheduledResults;
 use App\Jobs\Operations\ReconcileExecutorWakes;
 use App\Jobs\Operations\ReconcileSwampOperations;
@@ -70,6 +71,10 @@ $app = Application::configure(basePath: dirname(__DIR__))
         // Local comparison of stored facts: no Node contact, queue or Tasks extension needed.
         $schedule->call(static fn () => app(RunDoctorAction::class)->scheduled())
             ->name('doctor:collect')->everyFiveMinutes()->withoutOverlapping(10);
+        // Every default's seed follows its agent instructions: the sweep finds a seed taken without or before them, such as one from
+        // before an upgrade (docs/reference/development-containers.md#agent-instructions). Each pass is a cheap comparison when equal.
+        $schedule->call(static fn () => RefreshDefaultAgentInstructions::dispatchAll())
+            ->name('instances:agent-instructions-sweep')->everyThirtyMinutes()->withoutOverlapping(30);
         // Work runs on the Gateway queue; the scheduler only dispatches (docs/reference/gateway-queue.md#scheduled-work).
         // Housekeeping of the Gateway's own tables and Horizon metrics: Gateway-local, no Node and no Swamp work.
         GatewaySchedule::command($schedule, 'orbit:activity-finalize-interrupted', uniqueFor: 600, overlapMinutes: 10)->everyFiveMinutes();

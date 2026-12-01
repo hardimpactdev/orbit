@@ -241,7 +241,10 @@ Deno.test({
       for (const phase of ["container", "workspace", "processes", "seed"]) {
         const result = f.run(phase);
         assert(result.ok, `${phase}: ${result.output}`);
-        assertEquals(f.result(), { commit: phase === "workspace" || phase === "seed" ? head : null });
+        assertEquals(f.result(), {
+          commit: phase === "workspace" || phase === "seed" ? head : null,
+          ...(phase === "seed" ? { seed_agent_digest: null, seed_promoted: true } : {}),
+        });
       }
       const state = f.state();
       assertEquals(state["network-acls"].find((acl: {name: string}) => acl.name === "instance-7"), { name: "instance-7", ...f.container.acl_rules });
@@ -625,7 +628,7 @@ Deno.test({
         }
       }
       // The checkout's clean is carried to the later phases' result, as the Club key's word is.
-      assertEquals(f.result(), { commit: second, phases_passed: ["seed", "check"], workspace_cleaned: { removed: [], removed_count: 0 } });
+      assertEquals(f.result(), { commit: second, phases_passed: ["seed", "check"], seed_agent_digest: null, seed_promoted: true, workspace_cleaned: { removed: [], removed_count: 0 } });
       assertEquals(f.workspace("rev-parse", "HEAD"), second);
       // Only what the workspace lacks travelled: the bundle's prerequisite is the workspace's HEAD before the fetch.
       assertEquals(f.state().bundles.at(-1).prerequisites, [first]);
@@ -813,7 +816,7 @@ Deno.test({
         assert(done.ok, `${phases}: ${done.output}`);
       }
       // Both paths must reach this independently known state, rather than merely agree with each other's bundle count.
-      assertEquals(f.result(), { commit, ...(merged ? { phases_passed: ["processes", "seed", "check"] } : {}), workspace_cleaned: { removed: [], removed_count: 0 } });
+      assertEquals(f.result(), { commit, ...(merged ? { phases_passed: ["processes", "seed", "check"], seed_agent_digest: null, seed_promoted: true } : {}), workspace_cleaned: { removed: [], removed_count: 0 } });
       assertEquals(f.workspace("rev-parse", "HEAD"), commit);
       assertEquals(f.state().containers["instance-7"].snapshots, [`seed-${commit}`]);
       assertEquals(f.state().bundles.at(-1).prerequisites, [first]);
@@ -3833,7 +3836,7 @@ Deno.test({
       assert(seeded.ok, seeded.output);
       assertEquals(f.state().containers["instance-7"].snapshots, [`seed-${commit}`]);
       assertEquals(stops(), before + 1, "the Processes stop for a new snapshot");
-      assertEquals(f.result(), { commit, fleet_refresh: refreshed });
+      assertEquals(f.result(), { commit, fleet_refresh: refreshed, seed_agent_digest: null, seed_promoted: true });
       const key = `${f.folder}/containers/instance-7/etc/orbit/swamp-club-api-key`;
       Deno.mkdirSync(`${f.folder}/containers/instance-7/etc/orbit`, { recursive: true });
       Deno.writeTextFileSync(key, "placeholder");
@@ -4383,7 +4386,7 @@ Deno.test({
       // At the application's folder, as agent, with no option of Orbit's: Phpactor finds its project and index by itself.
       assertEquals(calls(), [`${workspace} index:build --no-interaction --no-ansi`]);
       assert(f.state().workspace_calls.includes("agent /usr/bin/env"), JSON.stringify(f.state().workspace_calls));
-      assertEquals(f.result(), { commit: head, phases_passed: ["php_index", "seed"] });
+      assertEquals(f.result(), { commit: head, phases_passed: ["php_index", "seed"], seed_agent_digest: null, seed_promoted: true });
       assertEquals(f.state().containers["instance-7"].snapshots, [`seed-${head}`]);
       // Phpactor's own index and the run's fingerprint live in agent's home, which the seed holds; nothing lands in the Project.
       assert(Deno.statSync(`${home}/.cache/phpactor/index/workspace-abcdef/timestamp.v3`).isFile);
@@ -4485,7 +4488,7 @@ Deno.test({
       assertEquals(calls().length, 1);
       assertEquals(snapshots(), before + 1, refresh.output);
       assertEquals(f.state().containers["instance-7"].snapshots, [`seed-${head}`]);
-      assertEquals(f.result(), { commit: head, phases_passed: ["php_index", "seed"] });
+      assertEquals(f.result(), { commit: head, phases_passed: ["php_index", "seed"], seed_agent_digest: null, seed_promoted: true });
       // No clean, reset or checkout ran: the untracked files are there as they were.
       assertEquals(Deno.readTextFileSync(`${workspace}/notes/plan.md`), "work in progress\n");
       assertEquals(Deno.readTextFileSync(`${workspace}/Scratch.php`), "<?php class Scratch {}\n");
@@ -4611,7 +4614,7 @@ Deno.test({
       assert(unconverged.ok, unconverged.output);
       const head = git(f.source, "rev-parse", "HEAD");
       assertEquals(f.result(), { commit: head, php_index_skipped: "The Node's runtime folder has no phpactor yet: converge the Node.",
-        phases_passed: ["processes", "php_index", "seed", "check"] });
+        phases_passed: ["processes", "php_index", "seed", "check"], seed_agent_digest: null, seed_promoted: true });
       assertEquals(f.state().containers["instance-7"].snapshots, [`seed-${head}`]);
       assertThrows(() => Deno.statSync(`${home}/.cache`));
 
@@ -4621,7 +4624,7 @@ Deno.test({
       const converged = f.phases(["php_index", "seed"]);
       assert(converged.ok, converged.output);
       assertEquals(calls().length, 1);
-      assertEquals(f.result(), { commit: head, phases_passed: ["php_index", "seed"] });
+      assertEquals(f.result(), { commit: head, phases_passed: ["php_index", "seed"], seed_agent_digest: null, seed_promoted: true });
       assert(Deno.statSync(`${home}/.cache/orbit-php-index.json`).isFile);
     } finally {
       f.cleanup();

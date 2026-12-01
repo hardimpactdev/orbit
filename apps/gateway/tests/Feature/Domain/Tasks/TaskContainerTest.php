@@ -90,6 +90,7 @@ use App\Infrastructure\Ssh\RemoteCommand;
 use App\Infrastructure\Ssh\SshConnection;
 use App\Infrastructure\Ssh\SshExecutor;
 use App\Infrastructure\Ssh\SshKeyProvider;
+use App\Jobs\Instances\RefreshDefaultAgentInstructions;
 use App\Jobs\Tasks\DestroyTaskCopy;
 use App\Jobs\Tasks\RetryTaskCopyCreate;
 use App\Models\Activity;
@@ -483,12 +484,11 @@ describe('a task start on the copy path', function (): void {
             ->and($group->taskable_id)->toBe($copy->id);
     });
 
-    it('reads the Project\'s agent instructions before its admission transaction and gives the copy them', function (): void {
+    it('reads the instructions only before its transaction, to check the seed holds them, and writes none into the copy', function (): void {
         $default = copySource('app', nested: false);
         $group = copyGroup($default->project);
         // A source that reads its bodies as Documents does: never inside a transaction deeper than the test's own.
         $levels = [];
-        $outer = DB::transactionLevel();
         $source = new class($levels) implements ProjectAgentInstructionSource
         {
             /** @param list<int> $levels */
@@ -509,11 +509,16 @@ describe('a task start on the copy path', function (): void {
             }
         };
         app()->instance(InstanceAgentInstructions::class, new InstanceAgentInstructions([$source]));
+        // The default's seed holds the text as it renders now (its manifest's digest).
+        $default->runtime()->firstOrFail()->forceFill(['seed_agent_digest' => RefreshDefaultAgentInstructions::wanted($default->project)])->saveQuietly();
+        $outer = DB::transactionLevel();
+        $levels = [];
 
         $operation = startCopy($group);
 
         expect($levels)->toBe([$outer])
-            ->and(containerIntentOf($operation)['clone']['agent_instructions']['files'][0]['content'])->toEndWith("# This Project\n\nTest.\n");
+            ->and(containerIntentOf($operation)['clone'])->not->toHaveKey('agent_instructions')
+            ->and(containerIntentOf($operation)['clone']['links'])->toBe([]);
     });
 
     it('replays the same create for a retry with the request\'s key', function (): void {

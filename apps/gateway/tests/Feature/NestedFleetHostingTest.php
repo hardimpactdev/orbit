@@ -16,7 +16,6 @@ use App\Domain\Instances\ContainerServer;
 use App\Domain\Instances\Deployment\InstanceDeploymentIntent;
 use App\Domain\Instances\Deployment\InstanceDeployProjection;
 use App\Domain\Instances\DevelopmentInstanceCreateAdmission;
-use App\Domain\Instances\InstanceAgentInstructions;
 use App\Domain\Instances\InstanceContainer;
 use App\Domain\Instances\InstanceHostIntent;
 use App\Domain\Instances\InstanceImage;
@@ -1479,8 +1478,9 @@ describe('a normal Node and a normal Instance stay byte-identical to main', func
             // The fourth change: the drop-in that names the runtime's container server (development-containers.md#container-server).
             $expected['clone']['files'][] = ['path' => InstanceContainer::ServerDropIn, 'before_start' => true, 'uid' => 0, 'gid' => 0, 'mode' => '0644',
                 'content' => "# Managed by Orbit.\n[Service]\nExecStart=\nExecStart=/opt/orbit-agent/current/agent/bin/t3 serve --host=0.0.0.0 --port=3773 --no-browser\n"];
-            // The fifth change: a clone's agents read its own agent folder, which its create fills (development-containers.md#agent-instructions).
-            $expected['clone']['links'] = InstanceAgentInstructions::links();
+            // The fifth change: a clone links no instruction file; it inherits its agent folder and links from the seed
+            // (development-containers.md#agent-instructions).
+            $expected['clone']['links'] = [];
             expect(array_column($actual['clone']['files'], 'before_start', 'path'))->toBe(['/etc/orbit/instance' => true,
                 '/home/agent/.codex/config.toml' => true, '/home/agent/.claude.json' => true, '/home/agent/.t3/userdata/settings.json' => true, InstanceContainer::T3BootDropIn => true,
                 InstanceContainer::ServerDropIn => true]);
@@ -1532,7 +1532,9 @@ describe('a normal Node and a normal Instance stay byte-identical to main', func
         $runtime = InstanceRuntime::query()->sole();
         // The create path adds its `steps` beside the container intent.
         $captured = containerIntentOf($operation);
-        unset($captured['steps']);
+        // A default's first seed holds the clone files, the agent folder among them (development-containers.md#agent-instructions).
+        expect(collect($captured['seed_files'])->firstWhere('folder.path', '/home/agent/.config/orbit/agent'))->not->toBeNull();
+        unset($captured['steps'], $captured['seed_files']);
         expect($runtime->incus_project)->toBe('orbit-instances')
             ->and($instance->checkout_path)->toBe('/var/lib/incus/storage-pools/orbit-instances/containers/orbit-instances_instance-'.$instance->id.'/rootfs/srv/workspace')
             ->and(json_encode($captured, JSON_THROW_ON_ERROR))
@@ -1699,7 +1701,7 @@ describe('the id map size', function (): void {
     it('refuses a size, Instance or moment the conversion record does not fit, and changes nothing', function (string $case, string $code): void {
         $node = nestedSwitch(containerDefaultNode(), true);
         $default = recordedNestedInstance(otherProject('refused', true), $node);
-        InstanceRuntime::query()->where('instance_id', $default->id)->update(['seed_commit' => str_repeat('a', 40)]);
+        InstanceRuntime::query()->where('instance_id', $default->id)->get()->each->update(['seed_commit' => str_repeat('a', 40)]);
         $target = match ($case) {
             'a clone' => recordedNestedInstance($default->project, $node, 'feature', $default),
             'a normal default' => (function () use ($node): Instance {
@@ -1773,7 +1775,7 @@ describe('the id map size', function (): void {
 
         DB::table('nodes')->where('id', $node->id)->update(['id_ranges' => json_encode(['full' => 0, 'small' => 0, 'read_at' => '2026-11-14T13:00:00+00:00'])]);
         // An old copy keeps the full size but retakes no seed, so only the default's own size counts.
-        InstanceRuntime::query()->where('instance_id', $default->id)->update(['seed_commit' => str_repeat('a', 40)]);
+        InstanceRuntime::query()->where('instance_id', $default->id)->get()->each->update(['seed_commit' => str_repeat('a', 40)]);
         $copy = recordedNestedInstance($default->project, $node, 'feature', $default);
         expect($issues())->toHaveCount(1);
         InstanceRuntime::query()->where('instance_id', $default->id)->update(['idmap_size' => 1165536]);
@@ -1838,7 +1840,7 @@ function windowDefault(): array
 {
     $node = nestedSwitch(containerDefaultNode(), true);
     $default = recordedNestedInstance(otherProject('window', true), $node);
-    InstanceRuntime::query()->where('instance_id', $default->id)->update(['seed_commit' => str_repeat('a', 40)]);
+    InstanceRuntime::query()->where('instance_id', $default->id)->get()->each->update(['seed_commit' => str_repeat('a', 40)]);
     $old = recordedNestedInstance($default->project, $node, 'old', $default);
 
     return [$node, $default, $old];
@@ -1911,7 +1913,7 @@ describe('the inner volume of a converted default', function (): void {
         [$node, $default] = windowDefault();
         $volume = 'inner-'.$default->id;
         $this->artisan('gateway:instance-inner-volume', ['instance' => (string) $default->id, 'volume' => $volume])->assertSuccessful();
-        InstanceRuntime::query()->where('instance_id', $default->id)->update(['seed_commit' => str_repeat('b', 40)]);
+        InstanceRuntime::query()->where('instance_id', $default->id)->get()->each->update(['seed_commit' => str_repeat('b', 40)]);
         // A repeat after the deployment's seed changes nothing and keeps that seed.
         $this->artisan('gateway:instance-inner-volume', ['instance' => (string) $default->id, 'volume' => $volume])
             ->expectsOutputToContain('instance.inner_volume_unchanged')->assertFailed();

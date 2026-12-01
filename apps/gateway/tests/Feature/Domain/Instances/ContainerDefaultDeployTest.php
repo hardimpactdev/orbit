@@ -1093,7 +1093,7 @@ it('retains admission-wide PHP facts after deployment failure or cancellation wh
     $instance->project->update(['php_version' => '8.4']);
     $seed = str_repeat('a', 40);
     $commit = str_repeat('b', 40);
-    $instance->runtime()->update(['seed_commit' => $seed]);
+    $instance->runtime()->get()->each->update(['seed_commit' => $seed]);
     ProcessDefinition::query()->create(['project_id' => $instance->project_id, 'name' => 'worker', 'environments' => ['development'],
         'spec' => ['runtime' => 'systemd', 'command' => ['/usr/bin/env', 'php8.5', 'worker.php'], 'environment' => [], 'restart_policy' => 'always']]);
     app(InstantiateProjectRuntimeDefinitionsAction::class)->refreshForContainer($instance);
@@ -1374,7 +1374,7 @@ it('resumes a pinned default refresh from the Operation and records the fresh se
         ->and(app(NestedFleetRefresh::class)->advance($commit))->toBe($first);
 
     $operation->update(['status' => 'succeeded', 'lock_key' => null, 'finished_at' => now()]);
-    $instance->runtime()->update(['seed_commit' => $commit, 'seed_taken_at' => now()]);
+    $instance->runtime()->get()->each->update(['seed_commit' => $commit, 'seed_taken_at' => now()]);
     $current = app(NestedFleetRefresh::class)->advance($commit);
     expect($current['status'])->toBe('current')
         ->and($current['defaults'][$instance->id])->toMatchArray(['status' => 'current', 'operation_id' => $operation->id, 'commit' => $commit])
@@ -1577,7 +1577,7 @@ it('ends a release deployment whose probe found the checkout already past the co
     $instance = nestedFleetDefault();
     [$release, $seed, $head] = [str_repeat('a', 40), str_repeat('c', 40), str_repeat('d', 40)];
     $taken = now()->subHour()->startOfSecond();
-    $instance->runtime()->update(['seed_commit' => $seed, 'seed_taken_at' => $taken, 'power_state' => InstanceRuntimePowerState::Running]);
+    $instance->runtime()->get()->each->update(['seed_commit' => $seed, 'seed_taken_at' => $taken, 'power_state' => InstanceRuntimePowerState::Running]);
     $processes = $instance->processes()->get()->toArray();
     $operation = Operation::query()->create(['kind' => 'instance.deploy', 'target_type' => 'instance', 'target_id' => $instance->id, 'node_id' => $instance->node_id,
         'status' => OperationStatus::Running, 'triggered_by' => NestedFleetRefresh::Trigger, 'lock_key' => 'instance:'.$instance->id,
@@ -1605,12 +1605,12 @@ it('ends a release deployment whose probe found the checkout already past the co
         ->toMatchArray(['status' => 'failed', 'error_code' => 'instance.release_seed_moved']);
 
     // Only the seed of the checkout the probe read publishes.
-    $instance->runtime()->update(['seed_commit' => $head]);
+    $instance->runtime()->get()->each->update(['seed_commit' => $head]);
     expect(app(NestedFleetRefresh::class)->advance($release)['defaults'][$instance->id])
         ->toMatchArray(['status' => 'current', 'already_newer' => true, 'commit' => $head, 'operation_id' => $operation->id]);
 
     // A seed that became exactly the release commit after the no-op has moved too: the no-op said the checkout is D.
-    $instance->runtime()->update(['seed_commit' => $release]);
+    $instance->runtime()->get()->each->update(['seed_commit' => $release]);
     expect(app(NestedFleetRefresh::class)->advance($release)['defaults'][$instance->id])
         ->toMatchArray(['status' => 'failed', 'error_code' => 'instance.release_seed_moved']);
 });

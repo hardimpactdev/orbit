@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Orbit\Extensions\Documents\Actions;
 
 use App\Domain\Shared\ResourceOperationException;
+use App\Jobs\Instances\RefreshDefaultAgentInstructions;
 use App\Models\Project;
 use App\Support\ValidatedData;
 use Illuminate\Support\Facades\DB;
@@ -150,6 +151,8 @@ final readonly class DocumentTreeAction
             $pending = ProjectDocumentVersion::query()->whereIn('entry_id', array_keys($subtree))->exists()
                 || ProjectDocumentUpload::query()->whereIn('entry_id', array_keys($subtree))->where('state', 'active')->exists();
             $this->removeEntries(array_keys($subtree));
+            // A bulk delete fires no model event: the Project's default seed follows the removal (development-containers.md#agent-instructions).
+            RefreshDefaultAgentInstructions::dispatch($projectId);
 
             return $pending;
         });

@@ -562,3 +562,36 @@ Deno.test("a ready create's finish removes its run folder; a failed create keeps
     assertEquals(await run(true), [true, true, false]);
     assertEquals(await run(false), [false, false, true]);
 });
+
+Deno.test("create_result forwards seed_promoted and seed_agent_digest from result.json for ordinary and nested-fleet defaults", async () => {
+    const { behavior } = await import("./assets.ts");
+    const checkout = { status: "succeeded", outputs: { stdout: `orbit-commit=${commit}` } };
+    const containerPhases = {
+        launch: "succeeded", workspace: checkout, deploy: [], processes: "succeeded", seed: "succeeded",
+        t3: "skipped", register: "skipped", server: null,
+    };
+    for (const containerIntent of [{ mail: null }, { mail: null, club_key: {} }]) {
+        const folder = await Deno.makeTempDir({ prefix: "orbit-ansible-" });
+        await Deno.writeTextFile(`${folder}/result.json`, JSON.stringify({
+            seed_promoted: true, seed_agent_digest: "digest-123",
+        }));
+        try {
+            const done = await behavior.methods.create_result.execute({
+                intent: { ...intent, setup_steps: [], route: null, container: containerIntent },
+                folder,
+                checkout,
+                database: "succeeded",
+                setup: "skipped",
+                processes: [],
+                container: containerPhases,
+                route: "skipped",
+            }, { writeResource: async () => undefined });
+            const receipt = JSON.parse(done.stdout);
+            assertEquals(done.ready, true);
+            assertEquals(receipt.seed_promoted, true);
+            assertEquals(receipt.seed_agent_digest, "digest-123");
+        } finally {
+            await Deno.remove(folder, { recursive: true }).catch(() => undefined);
+        }
+    }
+});

@@ -2123,7 +2123,7 @@
       loop: "{{ seed_volume_nexts }}"
       changed_when: true
     # Every passed deployment retakes the seed, also at the same commit: the default's caches and built files move on, and a clone must
-    # copy them as they are now. So does a run whose `php_index` phase changed the index (instance.php_index, PhpSymbolIndexRefresh). A nested-fleet default's deployment (its intent has `fleet` too) seeds before its refresh, so a
+    # copy them as they are now. So does a run whose `php_index` phase changed the index (instance.php_index, PhpSymbolIndexRefresh), and its seed refresh of the agent instructions (`seed_refresh`). A nested-fleet default's deployment (its intent has `fleet` too) seeds before its refresh, so a
     # failure restores a seed with the fleet, and after it, so the seed holds the refreshed fleet and its record.
     - name: Snapshot the container with the Processes stopped
       when: >-
@@ -2132,6 +2132,7 @@
         or intent.deployment is defined
         or (node_runtime_result | default({})).get('seed_refresh_required', false)
         or php_index_changed | default(false) | bool
+        or intent.seed_refresh | default(false) | bool
       vars:
         # A half of this name exists: the new seed waits under `next-` until it is whole.
         seed_take: "{{ seed_next if seed_name in seed_names or seed_name in seed_volume_names else seed_name }}"
@@ -2150,6 +2151,16 @@
                  + ['python3', '-I', '-c', lookup('ansible.builtin.file', playbook_dir ~ '/instance_seed_files.py'), 'clean'] }}
             stdin: "{{ {'workspace': container.workspace} | to_json }}"
           changed_when: true
+        # The agent digest the snapshot holds: its own manifest's, read right before the snapshot with the Processes stopped. The
+        # result names it only once this snapshot is the seed (`seed_agent_digest`, RefreshDefaultAgentInstructions).
+        - name: Read the agent digest of the seed's manifest
+          ansible.builtin.command:
+            argv: >-
+              {{ ['timeout', '30', 'incus', 'exec', '--project', container.project, container.name, '--', 'python3', '-I', '-c',
+                  'import json; print(json.dumps(json.load(open("/etc/orbit/seed-manifest.json")).get("agent_digest")))'] }}
+          register: seed_agent_read
+          changed_when: false
+          failed_when: false
         # Both halves at once, with the Processes still stopped. A failure deletes only what this take made, a new name or `next-`,
         # so every older seed, a pair whole, stays for a clone and a restore.
         - name: Take the new seed beside the old one
@@ -2247,6 +2258,10 @@
               {{ incus_project + ['storage', 'volume', 'snapshot', 'rename', container.inner_volume.pool, container.inner_volume.name,
                                   seed_next, seed_name] }}
           changed_when: true
+        - name: Name the promoted seed's agent digest
+          ansible.builtin.set_fact:
+            seed_agent_promoted: >-
+              {{ {'digest': (seed_agent_read.stdout | from_json) if seed_agent_read.rc == 0 else none} }}
       always:
         - name: Start the Processes again
           when: units | length > 0

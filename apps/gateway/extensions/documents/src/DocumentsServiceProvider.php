@@ -9,6 +9,7 @@ use App\Domain\Gateway\ExactRequestBody;
 use App\Domain\GatewayReleases\GatewayReleaseCleanup;
 use App\Domain\Projects\ProjectAgentInstructionSource;
 use App\Domain\Projects\ProjectRemovalHook;
+use App\Jobs\Instances\RefreshDefaultAgentInstructions;
 use App\Providers\ExtensionServiceProvider;
 use Illuminate\Console\Events\CommandFinished;
 use Illuminate\Console\Events\CommandStarting;
@@ -32,6 +33,7 @@ use Orbit\Extensions\Documents\Infrastructure\DocumentsExactRequestBody;
 use Orbit\Extensions\Documents\Infrastructure\DocumentsFilesystem;
 use Orbit\Extensions\Documents\Infrastructure\DocumentsProjectRemoval;
 use Orbit\Extensions\Documents\Infrastructure\DocumentsReleaseCleanup;
+use Orbit\Extensions\Documents\Models\ProjectDocumentEntry;
 
 /** The documents extension: Project folders and versioned files ([Project Documents](/reference/project-documents)). */
 final class DocumentsServiceProvider extends ExtensionServiceProvider
@@ -79,6 +81,14 @@ final class DocumentsServiceProvider extends ExtensionServiceProvider
             $schedule->command('project-documents:probes:reconcile')->everyMinute()->withoutOverlapping(10);
             $schedule->command('project-documents:cleanup:work')->everyFiveMinutes()->withoutOverlapping(60);
         });
+
+        // A change in the Project's Documents may change its agent instructions: the job brings its container default's seed up to
+        // date when the rendered folder differs (docs/reference/development-containers.md#agent-instructions).
+        $instructions = static function (ProjectDocumentEntry $entry): void {
+            RefreshDefaultAgentInstructions::dispatch($entry->project_id);
+        };
+        ProjectDocumentEntry::saved($instructions);
+        ProjectDocumentEntry::deleted($instructions);
 
         Storage::extend('documents', fn (): AwsS3V3Adapter => app(DocumentsFilesystem::class)->current());
         Event::listen(CommandStarting::class, static function (CommandStarting $event): void {

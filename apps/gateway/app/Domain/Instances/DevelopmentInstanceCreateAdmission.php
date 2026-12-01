@@ -15,6 +15,7 @@ use App\Domain\Shared\ResourceOperationException;
 use App\Domain\SourceControl\GitBranchName;
 use App\Domain\SourceControl\GitRepositoryOrigin;
 use App\Domain\SourceControl\ProjectRoot;
+use App\Jobs\Instances\RefreshDefaultAgentInstructions;
 use App\Models\Instance;
 use App\Models\Node;
 use App\Models\NodeRole;
@@ -50,7 +51,8 @@ final readonly class DevelopmentInstanceCreateAdmission
         $this->assertSourceProfile($project);
     }
 
-    public function readyDefault(Project $project, ?Instance $default): Instance
+    /** `$agentDigest`: the Project's agent instructions as they render now (RefreshDefaultAgentInstructions::wanted), or null for none to hold. */
+    public function readyDefault(Project $project, ?Instance $default, ?string $agentDigest = null): Instance
     {
         $this->assertDefaultExists($project, $default);
         assert($default instanceof Instance);
@@ -58,6 +60,7 @@ final readonly class DevelopmentInstanceCreateAdmission
         $this->assertActive($default);
         $this->assertSeed($default);
         $this->assertNoSeedInFlight($default);
+        $this->assertAgentSeed($default, $agentDigest);
 
         return $default;
     }
@@ -114,6 +117,25 @@ final readonly class DevelopmentInstanceCreateAdmission
             throw new ResourceOperationException('instance.default_seed_in_flight',
                 'The Project\'s default is retaking its seed in a deployment; create the clone when that deployment ends.', 409);
         }
+    }
+
+    /**
+     * A clone copies only a seed whose recorded agent digest, read from that snapshot's own manifest, equals the Project's agent
+     * instructions as they render now. Otherwise the refresh is queued at once and the create waits with the retryable seed code
+     * (docs/reference/development-containers.md#agent-instructions).
+     */
+    public function assertAgentSeed(Instance $default, ?string $agentDigest): void
+    {
+        $recorded = $default->runtime?->seed_agent_digest;
+        if ($recorded !== null && ($agentDigest === null || $recorded === $agentDigest)) {
+            return;
+        }
+        // The refusal rolls the admission transaction back: the refresh is queued at once, not after a commit that never comes.
+        if ($agentDigest !== null) {
+            RefreshDefaultAgentInstructions::dispatch($default->project_id)->beforeCommit();
+        }
+        throw new ResourceOperationException('instance.default_seed_in_flight',
+            'The Project\'s default is bringing its seed to the current agent instructions; create the clone when that refresh ends.', 409);
     }
 
     private function missingSeed(): never

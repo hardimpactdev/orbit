@@ -20,6 +20,7 @@ use App\Domain\Operations\DirectOperationWorkflowInput;
 use App\Domain\Operations\NativeOperationProjection;
 use App\Domain\Tools\VpEnvironment;
 use App\Infrastructure\Swamp\SwampLockTimeout;
+use App\Jobs\Instances\RefreshDefaultAgentInstructions;
 use App\Models\Instance;
 use App\Models\InstanceDeployment;
 use App\Models\Operation;
@@ -179,12 +180,21 @@ final readonly class InstanceDeployProjection implements DirectOperationProjecti
                 $this->vp->recordReference($instance, $path, VpEnvironment::fromArray($runtime), ValidatedData::string($runtime['status']));
             }
             if ($variant === 'container') {
+                // The agent digest of the seed this run promoted, as its manifest holds it. Checked against the previous
+                // seed_taken_at before this run updates it, so the timestamp and digest describe the same promotion.
+                // A failed deploy that promoted a seed does not advance seed_commit, so clear seed_agent_digest to fail closed
+                // rather than pairing a new digest with an old seed_commit.
+                $seedPayload = $status === 'succeeded' ? $payload : [...$payload, 'seed_agent_digest' => null];
+                RefreshDefaultAgentInstructions::recordSeed($locked, $seedPayload, takenAt: true);
                 // A deployment starts a stopped container; clones start at the snapshot a passed deployment took. A checkout already
                 // past the commit took no snapshot and installed no Process, so the seed and the Processes stay as they are.
                 $runtime = $instance->runtime()->firstOrFail();
                 $runtime->update([...($payload['started'] ?? false) === true ? ['power_state' => InstanceRuntimePowerState::Running] : [],
-                    ...$status === 'succeeded' && ! $alreadyNewer ? ['seed_commit' => $facts['commit'], 'seed_taken_at' => now(),
-                        'seed_composable' => InstanceSeedFact::composable($payload)] : []]);
+                    ...$status === 'succeeded' && ! $alreadyNewer ? [
+                        'seed_commit' => $facts['commit'],
+                        ...($payload['seed_promoted'] ?? null) === true ? [] : ['seed_taken_at' => now()],
+                        'seed_composable' => InstanceSeedFact::composable($payload),
+                    ] : []]);
                 if (! $alreadyNewer) {
                     app(ContainerProcesses::class)->complete($instance, ValidatedData::object($admitted['container'])['processes'] ?? [],
                         $status === 'succeeded', ValidatedData::nullableString($data['error_code'] ?? null),

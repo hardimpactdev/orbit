@@ -26,7 +26,6 @@ use App\Domain\Instances\InstanceHostIntent;
 use App\Domain\Instances\InstanceImage;
 use App\Domain\Instances\InstanceLifecycleContributions;
 use App\Domain\Instances\InstanceMachineName;
-use App\Domain\Instances\InstanceNotes;
 use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Instances\InstanceState;
 use App\Domain\Nodes\RoleName;
@@ -43,6 +42,7 @@ use App\Infrastructure\AgentView\WebSocketClient;
 use App\Infrastructure\AgentView\WebSocketEndpoint;
 use App\Infrastructure\AppDev\DevelopmentSiteRepository;
 use App\Infrastructure\Swamp\NativeStepFailure;
+use App\Jobs\Instances\RefreshDefaultAgentInstructions;
 use App\Models\Activity;
 use App\Models\DatabaseConnection;
 use App\Models\DatabaseConnectionTarget;
@@ -304,7 +304,8 @@ describe('a clone of the container default', function (): void {
             ->and($clone['t3']['t3'])->toBe('/opt/orbit-agent/current/agent/bin/t3')
             ->and($clone['model_environment'])->toBe(['path' => '/home/agent/.config/orbit/model.env', 'uid' => 2750, 'gid' => 2750, 'mode' => '0600', 'frame' => '#orbit-model-environment',
                 'key_value' => '#orbit-model-key'])
-            ->and($clone['links'][0])->toBe(['path' => '/home/agent/.claude/CLAUDE.md', 'target' => '/home/agent/.config/orbit/agent/AGENTS.md'])
+            // The clone inherits the agent folder and its links from the seed.
+            ->and($clone['links'])->toBe([])
             // WireGuard peers reach T3; no rule refuses the reserved range.
             ->and($container['firewall'])->toBe([
                 ['route' => 'yes', 'interface_in' => 'orbit', 'interface_out' => 'orbitinst0', 'to_ip' => '10.253.0.3', 'to_port' => '3773', 'proto' => 'tcp',
@@ -345,7 +346,7 @@ describe('a clone of the container default', function (): void {
         expect(containerRefusal(fn () => containerCreate($default->project, $target, 'feature')))->toBe($code);
     })->with([
         'the default on another Node' => [fn (Instance $default): Node => containerDefaultNode('shark', '10.44.0.8'), 'instance.default_missing'],
-        'no seed snapshot yet' => [fn (Instance $default) => InstanceRuntime::query()->where('instance_id', $default->id)->update(['seed_commit' => null]) && false ?: null, 'instance.default_missing'],
+        'no seed snapshot yet' => [fn (Instance $default) => InstanceRuntime::query()->where('instance_id', $default->id)->get()->each->update(['seed_commit' => null]) && false ?: null, 'instance.default_missing'],
         'a failed default' => [fn (Instance $default) => $default->update(['status' => InstanceState::Reserved]) && false ?: null, 'instance.default_missing'],
     ]);
 
@@ -354,7 +355,7 @@ describe('a clone of the container default', function (): void {
         $server = databaseServerOn($node, 'pg', DatabaseDriver::Pgsql, 5432);
         $default = Instance::query()->findOrFail(containerCreate(containerDefaultProject(), $node, 'default', 'pg')->target_id);
         $default->update(['status' => InstanceState::Active, 'first_setup_pending' => false]);
-        InstanceRuntime::query()->where('instance_id', $default->id)->update(['seed_commit' => str_repeat('c', 40)]);
+        InstanceRuntime::query()->where('instance_id', $default->id)->get()->each->update(['seed_commit' => str_repeat('c', 40)]);
         $defaultOperation = Operation::query()->where('target_id', $default->id)->where('kind', 'instance.create')->firstOrFail();
 
         $operation = containerCreate($default->project, $node, 'feature');
@@ -408,7 +409,7 @@ it('starts the run with the placeholder model key in the vault and the template 
     $default = Instance::query()->findOrFail(containerCreate(containerDefaultProject(), $node, 'default', 'pg')->target_id);
     $default->project->update(['container_server' => ContainerServer::T3]);
     $default->update(['status' => InstanceState::Active, 'first_setup_pending' => false]);
-    InstanceRuntime::query()->where('instance_id', $default->id)->update(['seed_commit' => str_repeat('c', 40)]);
+    InstanceRuntime::query()->where('instance_id', $default->id)->get()->each->update(['seed_commit' => str_repeat('c', 40)]);
     $operation = containerCreate($default->project, $node, 'feature');
     $vault = vaultReadingSocket([]);
 
@@ -602,7 +603,7 @@ describe('a clone of a default with a Valkey target', function (): void {
         databaseServerOn($node, 'pg', DatabaseDriver::Pgsql, 5432);
         $default = Instance::query()->findOrFail(containerCreate(containerDefaultProject(), $node, 'default', 'pg')->target_id);
         $default->update(['status' => InstanceState::Active, 'first_setup_pending' => false]);
-        InstanceRuntime::query()->where('instance_id', $default->id)->update(['seed_commit' => str_repeat('c', 40)]);
+        InstanceRuntime::query()->where('instance_id', $default->id)->get()->each->update(['seed_commit' => str_repeat('c', 40)]);
         defaultValkeyTarget($default, databaseServerOn($node, 'kv', DatabaseDriver::Redis, 6379));
         $operation = containerCreate($default->project, $node, 'feature');
         [, $run] = completionRunOf($operation);
@@ -634,7 +635,7 @@ it('sends the clone the names that merge its render into the default\'s .env of 
     $default = Instance::query()->findOrFail(containerCreate(containerDefaultProject(), $node, 'default', 'pg')->target_id);
     $default->update(['status' => InstanceState::Active, 'first_setup_pending' => false]);
     $default->project->update(['is_laravel' => true]);
-    InstanceRuntime::query()->where('instance_id', $default->id)->update(['seed_commit' => str_repeat('c', 40)]);
+    InstanceRuntime::query()->where('instance_id', $default->id)->get()->each->update(['seed_commit' => str_repeat('c', 40)]);
     $shared = defaultValkeyTarget($default, databaseServerOn($node, 'kv', DatabaseDriver::Redis, 6379));
     $operation = containerCreate($default->project->fresh(), $node, 'feature');
     $vault = vaultReadingSocket([]);
@@ -2061,95 +2062,58 @@ function agentSource(array $files): object
 }
 
 describe('the agent instructions of a clone', function (): void {
-    it('fills the copy\'s own agent folder from the type note and the Project\'s agent files, and links both agents to it', function (): void {
+    // A clone inherits the agent folder and its four links from the default's seed: its create writes and links none, and it is
+    // admitted only from a seed that holds the instructions as they render now (docs/reference/development-containers.md#agent-instructions).
+    it('carries no agent folder or instruction link in a clone\'s create', function (array $files): void {
         $node = containerDefaultNode();
+        agentSource($files);
         $default = seededDefault($node, ProjectType::NodePackage);
-        agentSource(['AGENTS.md' => "Run composer test before you commit.\n", '.skills/release-notes/SKILL.md' => "---\nname: release-notes\n---\nWrite the notes.\n",
-            '.skills/release-notes/template.md' => "# Notes\n", 'specs.md' => 'not an instruction']);
+        // When the current instructions break a limit, the default still holds its verified last-good seed.
+        $default->runtime()->whereNull('seed_agent_digest')->update(['seed_agent_digest' => 'last-good']);
 
-        $clone = ValidatedData::object(containerIntentOf(containerCreate($default->project, $node, 'feature'))['clone']);
-        $note = InstanceNotes::all()['package'];
+        $create = containerCreate($default->project, $node, 'feature');
+        $clone = ValidatedData::object(containerIntentOf($create)['clone']);
+        $items = json_encode(containerIntentOf($create), JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
 
-        expect($clone['links'])->toBe([
-            ['path' => '/home/agent/.claude/CLAUDE.md', 'target' => '/home/agent/.config/orbit/agent/AGENTS.md'],
-            ['path' => '/home/agent/.codex/AGENTS.md', 'target' => '/home/agent/.config/orbit/agent/AGENTS.md'],
-            ['path' => '/home/agent/.claude/skills', 'target' => '/home/agent/.config/orbit/agent/.skills'],
-            ['path' => '/home/agent/.agents/skills', 'target' => '/home/agent/.config/orbit/agent/.skills'],
-        ])
-            ->and($clone['agent_instructions'])->toBe(['folder' => '/home/agent/.config/orbit/agent', 'files' => [
-                ['path' => 'AGENTS.md', 'content' => rtrim($note, "\n")."\n\n# This Project\n\nRun composer test before you commit.\n"],
-                ['path' => '.skills/release-notes/SKILL.md', 'content' => "---\nname: release-notes\n---\nWrite the notes.\n"],
-                ['path' => '.skills/release-notes/template.md', 'content' => "# Notes\n"],
-            ]]);
-    });
-
-    it('gives a copy the version of its create: the next copy gets a changed AGENTS.md, the earlier one keeps its own', function (): void {
-        $node = containerDefaultNode();
-        $default = seededDefault($node);
-        $source = agentSource(['AGENTS.md' => "First.\n"]);
-        $first = containerCreate($default->project, $node, 'first');
-        $source->files = ['AGENTS.md' => "Second.\n"];
-
-        $second = containerCreate($default->project, $node, 'second');
-
-        expect(containerIntentOf($first->refresh())['clone']['agent_instructions']['files'][0]['content'])->toEndWith("# This Project\n\nFirst.\n")
-            ->and(containerIntentOf($second)['clone']['agent_instructions']['files'][0]['content'])->toEndWith("# This Project\n\nSecond.\n")
-            // A later intent of the first copy carries no content: only its create writes the folder.
-            ->and(app(InstanceContainer::class)->intent(Instance::query()->findOrFail($first->target_id),
-                InstanceRuntime::query()->where('instance_id', $first->target_id)->firstOrFail())['clone'])->not->toHaveKey('agent_instructions');
-    });
-
-    it('gives a Project without agent files the type note alone', function (): void {
-        $node = containerDefaultNode();
-        $default = seededDefault($node);
-        agentSource([]);
-        $clone = ValidatedData::object(containerIntentOf(containerCreate($default->project, $node, 'feature'))['clone']);
-
-        expect($clone['agent_instructions'])->toBe(['folder' => '/home/agent/.config/orbit/agent', 'files' => [['path' => 'AGENTS.md', 'content' => InstanceNotes::all()['package']]]]);
-    });
-
-    it('reads no agent file for the default\'s own create', function (): void {
-        $node = containerDefaultNode();
-        $source = agentSource(['AGENTS.md' => 'x']);
-        $default = containerCreate(containerDefaultProject(), $node);
-
-        expect($source->read)->toBe([])
-            ->and(containerIntentOf($default)['clone'])->not->toHaveKey('agent_instructions');
-    });
-
-    it('refuses the create of a copy whose agent folder is too large, has a stray file in .skills, or is not text, before any record', function (array $files, string $code, int $read): void {
-        $node = containerDefaultNode();
-        $default = seededDefault($node);
-        $source = agentSource($files);
-        $before = ['instances' => Instance::query()->count(), 'runtimes' => InstanceRuntime::query()->count()];
-
-        expect(containerRefusal(fn () => containerCreate($default->project, $node, 'feature')))->toBe($code)
-            ->and(['instances' => Instance::query()->count(), 'runtimes' => InstanceRuntime::query()->count()])->toBe($before)
-            // The limits hold before any body is read.
-            ->and(count($source->read))->toBe($read);
+        expect($clone)->not->toHaveKey('agent_instructions')
+            ->and($clone['links'])->toBe([])
+            ->and($items)->not->toContain(InstanceAgentInstructions::Folder, '/home/agent/.claude/CLAUDE.md', '/home/agent/.codex/AGENTS.md');
     })->with([
-        'over 32 KiB' => [['AGENTS.md' => str_repeat('a', 20000), '.skills/a/SKILL.md' => str_repeat('b', 12769)], 'projects.agent_instructions_too_large', 0],
-        'over 32 files' => [array_combine(array_map(static fn (int $n): string => ".skills/s{$n}/SKILL.md", range(1, 33)), array_fill(0, 33, 'x')), 'projects.agent_instructions_too_large', 0],
-        'a file outside a skill folder' => [['.skills/README.md' => 'loose'], 'projects.agent_instructions_invalid', 0],
-        'a name with a space' => [['.skills/my skill/SKILL.md' => 'x'], 'projects.agent_instructions_invalid', 0],
-        'a name ..' => [['.skills/../SKILL.md' => 'x'], 'projects.agent_instructions_invalid', 0],
-        'not UTF-8' => [['AGENTS.md' => "\xff\xfe"], 'projects.agent_instructions_invalid', 1],
-        'a NUL byte' => [['AGENTS.md' => "a\0b"], 'projects.agent_instructions_invalid', 1],
-        'a control character' => [['AGENTS.md' => "a\x1bb"], 'projects.agent_instructions_invalid', 1],
+        'instructions' => [['AGENTS.md' => "Run composer test before you commit.\n", '.skills/release-notes/SKILL.md' => "Write the notes.\n"]],
+        // Instructions over the limits do not refuse a copy: the last good seed serves.
+        'too large' => [['AGENTS.md' => str_repeat('a', 20000), '.skills/a/SKILL.md' => str_repeat('b', 12769)]],
+        'not text' => [['AGENTS.md' => "a\0b"]],
     ]);
 
-    it('takes exactly 32 files of 32 KiB, and the escaped intent of the largest stays one command argument', function (): void {
+    it('holds a clone while the seed lacks the current instructions, and queues the refresh at once', function (): void {
         $node = containerDefaultNode();
-        $default = seededDefault($node);
-        // Two UTF-8 bytes that JSON escapes to six: the escape's worst case for text.
-        $files = array_combine(array_map(static fn (int $n): string => ".skills/s{$n}/SKILL.md", range(1, 32)), array_fill(0, 32, str_repeat('é', 512)));
-        agentSource($files);
+        $source = agentSource(['AGENTS.md' => "First.\n"]);
+        $default = seededDefault($node, ProjectType::NodePackage);
+        // When the current instructions break a limit, the default still holds its verified last-good seed.
+        $default->runtime()->whereNull('seed_agent_digest')->update(['seed_agent_digest' => 'last-good']);
+        Queue::fake();
+        $source->files = ['AGENTS.md' => "Second.\n"];
+        $before = Instance::query()->count();
 
-        $container = containerIntentOf(containerCreate($default->project, $node, 'feature'));
-        expect($container['clone']['agent_instructions']['files'])->toHaveCount(33)
-            ->and(array_sum(array_map(strlen(...), $files)))->toBe(InstanceAgentInstructions::MaxBytes)
-            // The guest's agent part takes the intent as one argument, which Linux holds to 128 KiB; the margin covers Python's spaced
-            // separators and a few Process units (instance_clone.py gives the other parts the intent without this content).
-            ->and(strlen(json_encode($container, JSON_THROW_ON_ERROR)))->toBeLessThan(120 * 1024);
+        expect(containerRefusal(fn () => containerCreate($default->project, $node, 'feature')))->toBe('instance.default_seed_in_flight')
+            ->and(Instance::query()->count())->toBe($before);
+        // Queued at once: the refusal rolls the admission back, so a job held for its commit would be lost.
+        Queue::assertPushed(RefreshDefaultAgentInstructions::class, static fn (RefreshDefaultAgentInstructions $job): bool => $job->projectId === $default->project_id
+            && $job->afterCommit === false);
+
+        // The refresh's seed holds the new text: the clone is admitted.
+        $default->runtime()->firstOrFail()->forceFill(['seed_agent_digest' => RefreshDefaultAgentInstructions::wanted($default->project)])->saveQuietly();
+        expect(containerCreate($default->project, $node, 'feature')->kind)->toBe('instance.create');
+    });
+
+    it('places the agent folder, its skills and its four links in the default\'s first seed', function (): void {
+        $node = containerDefaultNode();
+        agentSource(['AGENTS.md' => "x\n", '.skills/notes/SKILL.md' => "s\n"]);
+        $default = containerCreate(containerDefaultProject(), $node);
+        $seed = containerIntentOf($default)['seed_files'];
+
+        expect(collect($seed)->firstWhere('folder.path', InstanceAgentInstructions::Folder)['folder']['files'])->toHaveCount(2)
+            ->and(collect($seed)->pluck('link.path')->filter()->values()->all())->toContain(...array_column(InstanceAgentInstructions::links(), 'path'))
+            ->and(containerIntentOf($default)['clone'] ?? [])->not->toHaveKey('agent_instructions');
     });
 });
