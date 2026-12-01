@@ -53,6 +53,7 @@ mod json;
 mod machine;
 mod line;
 mod lock;
+mod nft;
 mod probe;
 mod read;
 mod resolved;
@@ -106,6 +107,7 @@ use regex::Regex;
 use serde::Deserialize;
 
 pub use account::{account_read, Account};
+pub use nft::{nft_counter_read, nft_table_ensure, Counter, Counters};
 pub use account_ensure::account_ensure;
 pub use acl::{acl_ensure, Acl, Reason, Skipped};
 pub use conn::{pairing_issue, project_ensure, session_issue, IssuedPairing, IssuedSession};

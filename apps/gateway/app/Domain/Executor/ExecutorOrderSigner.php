@@ -68,6 +68,8 @@ final readonly class ExecutorOrderSigner
         'json.ensure',
         'machine.boot.read',
         'machine.reboot',
+        'nft.counter.read',
+        'nft.table.ensure',
         'package.ensure',
         'posix.acl.ensure',
         'proof.noop',
