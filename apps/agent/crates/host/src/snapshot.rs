@@ -1,13 +1,13 @@
 //! Snapshot file, private publication, and one client session shared by `mysql` and `psql`.
 //!
-//! The file records the engine and the source database. The client is one process: a statement, then
-//! `SELECT '.snap-end.'`, so an empty answer is not an empty line. A failure reports a status or SQLSTATE and not the
-//! client's text.
+//! The file records the engine, the source server, the source connection and the source database. The client is one
+//! process: a statement, then `SELECT '.snap-end.'`, so an empty answer is not an empty line. A failure reports a status
+//! or a SQLSTATE from the client error header, and not the client's text.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt as _;
+use std::io::{BufRead, BufReader, Read as _, Write};
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,7 +23,24 @@ pub(crate) const MAX_TABLES: usize = 128;
 pub(crate) const MAX_COLUMNS: usize = 32;
 pub(crate) const MAX_ROWS: usize = 10_000;
 const SENTINEL: &str = ".snap-end.";
+/// `O_NONBLOCK`: a FIFO swapped in for the file never holds the open.
+const NONBLOCK: i32 = 0o4000;
+/// `ELOOP`: an `O_NOFOLLOW` open met a link.
+const LOOP: i32 = 40;
 static NEXT_PART: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_OPEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs the test hook after the snapshot path is open and before that descriptor is judged.
+fn after_open() {
+    #[cfg(test)]
+    if let Some(hook) = AFTER_OPEN.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+}
 
 /// The bytes a dump wrote, and whether the file changed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -57,6 +74,14 @@ pub(crate) struct ShotColumn {
     pub kind: String,
 }
 
+/// The server, connection and database a snapshot was read from.
+pub(crate) struct Origin<'a> {
+    pub engine: &'a str,
+    pub server: &'a str,
+    pub connection: &'a str,
+    pub database: &'a str,
+}
+
 /// One unquoted identifier: a letter or `_`, then letters, digits or `_`, at most `max` bytes.
 pub(crate) fn identifier(value: &str, max: usize) -> bool {
     let mut bytes = value.bytes();
@@ -65,6 +90,32 @@ pub(crate) fn identifier(value: &str, max: usize) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+/// A Database server or connection slug: lowercase letters, digits and single hyphens, at most 63 bytes.
+pub(crate) fn slug(value: &str) -> bool {
+    let mut parts = value.split('-');
+    match parts.next() {
+        Some(first) if !first.is_empty() && value.len() <= 63 => {
+            let part = |text: &str| {
+                !text.is_empty()
+                    && text
+                        .bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+            };
+            part(first) && parts.all(part)
+        }
+        _ => false,
+    }
+}
+
+/// `label` is `server` or `connection`. Anything else fails `host.input_invalid`.
+pub(crate) fn checked_slug(value: &str, label: &str) -> Result<String, Failure> {
+    if slug(value) {
+        Ok(value.to_owned())
+    } else {
+        Err(crate::invalid(&format!("{label} is not a slug")))
+    }
 }
 
 /// A `MySQL` column type this snapshot can restore: a bare name, with no width and no attribute.
@@ -101,19 +152,29 @@ pub(crate) fn postgres_type(value: &str) -> bool {
 }
 
 pub(crate) fn encode_snapshot(
-    engine: &str,
-    source: &str,
+    origin: &Origin<'_>,
     shot: &Shot,
     max_name: usize,
     type_ok: fn(&str) -> bool,
 ) -> Result<Vec<u8>, ()> {
-    if !matches!(engine, "mysql" | "postgres") || !identifier(source, max_name) {
+    if !matches!(origin.engine, "mysql" | "postgres")
+        || !slug(origin.server)
+        || !slug(origin.connection)
+        || !identifier(origin.database, max_name)
+    {
         return Err(());
     }
     if shot.tables.len() > MAX_TABLES {
         return Err(());
     }
-    let mut text = format!("DBSNAP 1\n{engine}\n{source}\n{}\n", shot.tables.len());
+    let mut text = format!(
+        "DBSNAP 1\n{}\n{}\n{}\n{}\n{}\n",
+        origin.engine,
+        origin.server,
+        origin.connection,
+        origin.database,
+        shot.tables.len()
+    );
     let mut previous = String::new();
     for table in &shot.tables {
         if table.name.as_str() <= previous.as_str() || !identifier(&table.name, max_name) {
@@ -163,6 +224,8 @@ pub(crate) fn encode_snapshot(
 
 pub(crate) struct Decoded {
     pub engine: String,
+    pub server: String,
+    pub connection: String,
     pub source: String,
     pub shot: Shot,
 }
@@ -182,6 +245,11 @@ pub(crate) fn decode_snapshot(
     }
     let engine = lines.next().ok_or(())?.to_owned();
     if !matches!(engine.as_str(), "mysql" | "postgres") {
+        return Err(());
+    }
+    let server = lines.next().ok_or(())?.to_owned();
+    let connection = lines.next().ok_or(())?.to_owned();
+    if !slug(&server) || !slug(&connection) {
         return Err(());
     }
     let source = lines.next().ok_or(())?.to_owned();
@@ -204,6 +272,8 @@ pub(crate) fn decode_snapshot(
     }
     Ok(Decoded {
         engine,
+        server,
+        connection,
         source,
         shot: Shot { tables },
     })
@@ -403,20 +473,20 @@ pub(crate) fn publish_with(
         return Err(crate::invalid("path is not an absolute path"));
     }
     let target = Path::new(path);
-    if let Ok(meta) = std::fs::symlink_metadata(target) {
-        if meta.file_type().is_symlink() {
-            return Err(Failure::new(code, "the snapshot path is a link"));
-        }
-        if !meta.is_file() {
-            return Err(Failure::new(code, "the snapshot path is not a file"));
-        }
-        let existing = std::fs::read(target)
-            .map_err(|_| Failure::new(code, "the snapshot path cannot be read"))?;
-        if existing == bytes {
-            if meta.permissions().mode() & 0o777 == 0o600 {
+    match open_held(target) {
+        Ok(Some(held)) if held.bytes == bytes => {
+            if held.mode == 0o600 {
                 return Ok(dumped(bytes, 0));
             }
             return Err(Failure::new(code, "the snapshot file is not private"));
+        }
+        Ok(_) => {}
+        Err(OpenError::Link) => return Err(Failure::new(code, "the snapshot path is a link")),
+        Err(OpenError::NotFile) => {
+            return Err(Failure::new(code, "the snapshot path is not a file"));
+        }
+        Err(OpenError::Read) => {
+            return Err(Failure::new(code, "the snapshot path cannot be read"));
         }
     }
     let scratch = scratch_path(target, code)?;
@@ -443,6 +513,43 @@ pub(crate) fn publish_with(
     rename(&part.path, target).map_err(|_| failed())?;
     part.armed = false;
     Ok(dumped(bytes, 1))
+}
+
+struct Held {
+    bytes: Vec<u8>,
+    mode: u32,
+}
+
+enum OpenError {
+    Link,
+    NotFile,
+    Read,
+}
+
+/// The plain file at `target`, from one descriptor opened without following a link. The mode and the bytes both come
+/// from that descriptor. `Ok(None)` when the path is missing.
+fn open_held(target: &Path) -> Result<Option<Held>, OpenError> {
+    let opened = std::fs::File::options()
+        .read(true)
+        .custom_flags(crate::fs::NOFOLLOW | NONBLOCK)
+        .open(target);
+    let mut file = match opened {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.raw_os_error() == Some(LOOP) => return Err(OpenError::Link),
+        Err(_) => return Err(OpenError::Read),
+    };
+    after_open();
+    let meta = file.metadata().map_err(|_| OpenError::Read)?;
+    if !meta.file_type().is_file() {
+        return Err(OpenError::NotFile);
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|_| OpenError::Read)?;
+    Ok(Some(Held {
+        bytes,
+        mode: meta.permissions().mode() & 0o777,
+    }))
 }
 
 fn scratch_path(target: &Path, code: &'static str) -> Result<PathBuf, Failure> {
@@ -492,12 +599,12 @@ pub(crate) struct SnapshotCodes {
     pub source: &'static str,
 }
 
-/// Reads a snapshot after its digest, engine and source match. A link, a mismatch, or a bad file never reaches a client.
+/// Reads a snapshot after its digest, engine, server, connection and database match. A link, a mismatch, or a bad file
+/// never reaches a client.
 pub(crate) fn load_snapshot(
     path: &str,
     digest: &str,
-    engine: &str,
-    source: &str,
+    origin: &Origin<'_>,
     max_name: usize,
     type_ok: fn(&str) -> bool,
     codes: SnapshotCodes,
@@ -527,13 +634,16 @@ pub(crate) fn load_snapshot(
     }
     let decoded = decode_snapshot(&bytes, max_name, type_ok)
         .map_err(|()| Failure::new(codes.corrupt, "the snapshot cannot be read"))?;
-    if decoded.engine != engine {
+    if decoded.engine != origin.engine {
         return Err(Failure::new(
             codes.engine,
             "the snapshot engine does not match",
         ));
     }
-    if decoded.source != source {
+    if decoded.server != origin.server
+        || decoded.connection != origin.connection
+        || decoded.source != origin.database
+    {
         return Err(Failure::new(
             codes.source,
             "the snapshot source does not match",
@@ -556,7 +666,8 @@ pub(crate) fn unreadable(code: &'static str) -> Failure {
     Failure::new(code, "the client answer cannot be read")
 }
 
-/// The detail of a client failure: the exit status and, when the text has one, the SQLSTATE. The client's own text stays out.
+/// The detail of a client failure: the exit status and, when the error header has one, the SQLSTATE. The client's own
+/// text stays out.
 pub(crate) fn status_detail(program: &str, status: &str, stderr: &str) -> String {
     match sqlstate(stderr) {
         Some(state) => format!("{program} exited {status} SQLSTATE {state}"),
@@ -564,40 +675,63 @@ pub(crate) fn status_detail(program: &str, status: &str, stderr: &str) -> String
     }
 }
 
+/// A client error header, either with a SQLSTATE or with none.
+enum Header {
+    Code(String),
+    Bare,
+}
+
+/// A SQLSTATE from a `psql` or `mysql` error header, and nothing from a later detail or row line.
 fn sqlstate(text: &str) -> Option<String> {
-    for (marker, skip) in [("SQLSTATE", 8), ("ERROR:", 6)] {
-        if let Some(found) = state_after(text, marker, skip) {
-            return Some(found);
+    for line in text.lines() {
+        let line = line.trim();
+        let header = postgres_header(line).or_else(|| mysql_header(line));
+        if let Some(header) = header {
+            return match header {
+                Header::Code(code) => Some(code),
+                Header::Bare => None,
+            };
         }
-    }
-    let bytes = text.as_bytes();
-    let mut index = 0;
-    while index + 6 < bytes.len() {
-        if bytes[index] == b'(' && bytes[index + 6] == b')' {
-            let code = &text[index + 1..index + 6];
-            if code
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || byte.is_ascii_uppercase())
-            {
-                return Some(code.to_owned());
-            }
-        }
-        index += 1;
     }
     None
 }
 
-fn state_after(text: &str, marker: &str, skip: usize) -> Option<String> {
-    let start = text.find(marker)? + skip;
-    let rest = text[start..].trim_start_matches([' ', ':']);
+/// `ERROR:  23502: message` carries the code. `ERROR:  message` is a header with none.
+fn postgres_header(line: &str) -> Option<Header> {
+    let rest = line.strip_prefix("ERROR:")?.trim_start();
     let code: String = rest
         .chars()
         .take_while(|char| char.is_ascii_digit() || char.is_ascii_uppercase())
         .collect();
-    if code.len() == 5 {
-        Some(code)
+    if code.len() == 5 && rest[code.len()..].starts_with(':') {
+        Some(Header::Code(code))
     } else {
-        None
+        Some(Header::Bare)
+    }
+}
+
+/// `ERROR 1364 (HY000): message` carries the code. `ERROR 1364: message` is a header with none.
+fn mysql_header(line: &str) -> Option<Header> {
+    let rest = line.strip_prefix("ERROR ")?;
+    let (errno, after) = rest.split_once(' ').unwrap_or((rest, ""));
+    if errno.is_empty() || !errno.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let after = after.trim_start();
+    let Some(inside) = after.strip_prefix('(') else {
+        return Some(Header::Bare);
+    };
+    let Some((code, _)) = inside.split_once(')') else {
+        return Some(Header::Bare);
+    };
+    if code.len() == 5
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte.is_ascii_uppercase())
+    {
+        Some(Header::Code(code.to_owned()))
+    } else {
+        Some(Header::Bare)
     }
 }
 
@@ -803,6 +937,24 @@ mod tests {
     }
 
     #[test]
+    fn status_detail_reads_the_header_and_ignores_row_context() {
+        let stderr = "ERROR:  23502: null value in column \"note\"\nDETAIL:  Failing row contains (AB123).\nCONTEXT:  SQLSTATE ZZ999\n";
+        let detail = status_detail("psql", "1", stderr);
+        assert_eq!(detail, "psql exited 1 SQLSTATE 23502");
+        assert!(!detail.contains("AB123"));
+        assert!(!detail.contains("ZZ999"));
+        let bare =
+            "ERROR:  null value in column \"note\"\nDETAIL:  Failing row contains (AB123).\n";
+        let detail = status_detail("psql", "1", bare);
+        assert_eq!(detail, "psql exited 1");
+        assert!(!detail.contains("AB123"));
+        let mysql = "ERROR 1364 (HY000) at line 1: Field 'id' doesn't have a default value\nDETAIL:  row (AB123)\n";
+        let detail = status_detail("mysql", "1", mysql);
+        assert_eq!(detail, "mysql exited 1 SQLSTATE HY000");
+        assert!(!detail.contains("AB123"));
+    }
+
+    #[test]
     fn a_failed_rename_removes_the_private_temp_file() {
         let dir = scratch("rename");
         let target = dir.join("db.snap");
@@ -904,6 +1056,41 @@ mod tests {
                 .expect("private")
                 .changes,
             0
+        );
+    }
+
+    #[test]
+    fn a_rotation_cannot_pair_the_old_mode_with_the_new_bytes() {
+        let dir = scratch("rotate");
+        let target = dir.join("db.snap");
+        let path = target.to_str().expect("path").to_owned();
+        let published = b"DBSNAP 1\nmysql\nalpha\nalpha-app\napp\n0\n".to_vec();
+        std::fs::write(&target, b"private-old-bytes").expect("old");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).expect("mode");
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&ran);
+        super::AFTER_OPEN.with(|slot| {
+            let path = path.clone();
+            let body = published.clone();
+            *slot.borrow_mut() = Some(Box::new(move || {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                std::fs::remove_file(&path).expect("remove");
+                std::fs::write(&path, body).expect("replacement");
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+                    .expect("mode");
+            }));
+        });
+        let dumped = publish_with(&path, &published, "mysql.dump_failed", rename).expect("publish");
+        assert!(ran.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(dumped.changes, 1);
+        assert_eq!(std::fs::read(&target).expect("bytes"), published);
+        assert_eq!(
+            std::fs::metadata(&target)
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
         );
     }
 
