@@ -261,6 +261,23 @@ class RemoteAccessTest(unittest.TestCase):
         self.assertEqual(self.acl['egress'], [{'action': 'reject'}])
         self.assertEqual([argv[argv.index('to') + 1] for argv, _ in self.calls if argv[0] == 'ufw'], ['10.44.0.11'])
 
+    def test_withdrawal_keeps_an_endpoint_a_leftover_instance_acl_still_admits(self):
+        endpoint = {'host': '10.44.0.11', 'port': 8094, 'docker': False}
+        record = dict(endpoint, admitted_at=1800000000000000, translated={'host': '10.44.0.11', 'port': 8094})
+        (self.root / 'bridge/endpoints/remote.json').write_text(json.dumps(record))
+        rule = {'action': 'allow', 'destination': '10.44.0.11/32', 'protocol': 'tcp',
+                'destination_port': '8094', 'state': 'enabled'}
+        # instance-99 is not named by this container. The live list is what still admits the endpoint.
+        self.assertNotIn('instance-99', self.container['acl'])
+        self.other_acls.append({'name': 'instance-99', 'egress': [rule]})
+        kept = services.withdrawal_endpoints(self.container, endpoint, {'egress': []}, self.node_run, self.root / 'bridge')
+        self.assertEqual(kept, [{'host': '10.44.0.11', 'port': 8094, 'docker': False}])
+        self.assertTrue(any('/network-acls?' in argv[-1] for argv, _ in self.calls))
+        self.calls.clear()
+        self.other_acls[:] = [{'name': 'manual-extra', 'egress': [rule]}]
+        dropped = services.withdrawal_endpoints(self.container, endpoint, {'egress': []}, self.node_run, self.root / 'bridge')
+        self.assertEqual(dropped, [])
+
     def test_other_container_retains_shared_bridge_endpoint_but_not_this_containers_forward_rule(self):
         self.apply()
         self.other_acls.append({'name': 'instance-12', 'egress': [self.acl['egress'][-1]]})
