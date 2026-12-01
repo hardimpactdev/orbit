@@ -14,9 +14,11 @@ db=sqlite3.connect(d/'gateway.sqlite',timeout=10)
 peer='10.231.0.1'
 def require(ok, detail):
     if not ok: raise RuntimeError(str(detail))
+posts = []
 def read(path,body=None,key=None):
     cmd=['curl','-sS','--noproxy','*','--max-time','10','--interface',peer,'--cacert',str(d/'routing/cert'),'-H','Accept: application/json','-w','\n%{http_code}']
     if body:
+        posts.append(path)
         cmd+=['-H','Content-Type: application/json','-H','Idempotency-Key: '+key,'-d',json.dumps(body)]
     raw,status=subprocess.check_output([*cmd,'https://127.0.0.1:18443/api/v1'+path],text=True).rsplit('\n',1)
     return int(status),json.loads(raw)
@@ -51,6 +53,11 @@ for action,expected in [('allow',['200',0]),('remove',['000',28])]:
         paused_replay, duplicate = read(path,body,key)
         held = {'status':queued[1]['data']['status'],'durable_starts':durable,'start_jobs':jobs,'replay':duplicate.get('data',{}).get('id')}
         require(queued[0]==200 and held['status']=='queued' and durable==1 and jobs==0 and paused_replay==202 and held['replay']==op,held)
+        row = db.execute('select state from operations where id=?',(op,)).fetchone()
+        marker = json.loads(row[0])['swamp_start']
+        require(marker=={'owner':'swamp','key':'operation:'+str(op),'workflow':'operation-firewall-direct'},marker)
+        require(db.execute('select operation_id from rust_firewall_starts').fetchall()==[(op,)],'duplicate start after retry')
+        held['swamp_start'] = marker
         os.kill(consumer, signal.SIGCONT)
     subprocess.run(gate('php',b/'observer.php',str(op)),check=True)
     status,poll=read('/operations/'+str(op))
@@ -87,8 +94,8 @@ for action,expected in [('allow',['200',0]),('remove',['000',28])]:
     final_rules=steps_by_name['Read the result']['outputs']['stdout']
     require(final_rules.count('8443/tcp')==(2 if action=='allow' else 0),final_rules)
     trace=[json.loads(line.split(' ',1)[1]) for line in (d/'routing/rust.log').read_text().splitlines() if line.startswith('family-ingress ')]
-    expected_routes=['allow'] if action=='allow' else ['allow','remove']
-    require(trace==([['POST','/api/v1/nodes/2/firewall-rules/'+a,peer,202] for a in expected_routes] if rust else []),trace)
+    expected_routes=[['POST','/api/v1'+path,peer,202] for path in posts] if rust else []
+    require(trace==expected_routes,trace)
     outboxes = None
     if rust:
         outboxes = [db.execute('select count(*) from '+table).fetchone()[0] for table in ('rust_firewall_starts','rust_firewall_notices')]
