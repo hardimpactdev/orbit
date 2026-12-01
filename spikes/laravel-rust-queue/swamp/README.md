@@ -23,6 +23,8 @@ These are the firewall.allow proofs: 21 named cases, plus the extra native check
 - **Schema:** a SQLite file migrated by this checkout's own `php artisan migrate` (`apps/gateway`). `fx up` copies it and
   loads `fixture/fixtures.sql`.
 - **jq:** the host's `jq` and its two libraries, for hosts without it.
+- **Orbit CLI:** `apps/cli` and the PHP SDK's sources from `git archive HEAD` (tracked files only), with the CLI's runtime
+  packages installed from its own `composer.lock` without dev packages or scripts. The manifest records the archived commit.
 
 To move the bundle to the Swamp host, copy `fixture/`, `workflows/` and `artifacts/` there, and copy the workflows into
 its run repository.
@@ -64,7 +66,7 @@ reach directly.
 | `fx path NAME` | Prints the fixture folder: `gateway.sqlite`, `tap.jsonl`, `serve.log`, `engine.log`, `engine2.log`, `target/executor.log`, `reconcile-N.log`. |
 | `fx in NAME -- ARGV` | Runs ARGV as the calling user inside the harness network, where the Gateway is `http://127.0.0.1:18431` and the target is `10.231.0.2`. A request from a Node without access uses `curl --interface 127.0.0.2`. The harness side has two sources for the target: `10.231.0.1` (the cases' `gateway`) and `10.231.1.1` (their `app-prod`). |
 | `fx target NAME -- ARGV` | Runs ARGV as root inside the target's own namespaces and root, for example `ufw status numbered`. |
-| `fx proc NAME ACTION [ARG...]` | Process and target mechanics for the fault cases. Prints `ok ACTION` or the observed state. Actions: `restart-serve [FAULT]`, `restart-engine [FAULT] [STALL_MS]`, `start-engine2 [FAULT] [STALL_MS]`, `stop-engine`, `stop-engine2`, `alive serve\|engine\|engine2\|executor`, `stop-executor`, `start-executor`, `ufw-disable`, `ufw-enable`, `ufw-sticky-delete` (the target's ufw reports a delete and changes nothing), `ufw-sticky-delete-off`. |
+| `fx proc NAME ACTION [ARG...]` | Process and target mechanics for the fault cases. Prints `ok ACTION` or the observed state. Actions: `restart-serve [FAULT]`, `restart-engine [FAULT] [STALL_MS]`, `start-engine2 [FAULT] [STALL_MS]`, `stop-engine`, `stop-engine2`, `alive serve\|engine\|engine2\|executor`, `stop-executor`, `start-executor`, `ufw-disable`, `ufw-enable`, `ufw-sticky-delete` (the target's ufw reports a delete and changes nothing), `ufw-sticky-delete-off`, `tls-front` (a fixture-only CA and TLS front on 127.0.0.1:18443 for the Orbit CLI, which accepts only an https Gateway; prints `ok tls-front ca=<CA path>`). |
 | `fx barrier NAME launch N` | Starts N one-shot `engine:reconcile` passes that read the runs and wait. Prints `ready <count>`. |
 | `fx barrier NAME release` | Lets them publish and prints `done <exit codes>`. |
 | `fx publish NAME SUBJECT MSG_ID BODY` | Stores one message on JetStream and prints `ok`. |
@@ -87,6 +89,7 @@ fixture: `start-publish-lost`, `start-ack-lost`, `crash-after-admission-commit`,
 | `fw-proof-admission` | author `fw-proof-admission` | S04 same-key retry and conflict, S05 fresh-key repeat, S06 protected skip, S07 rejected admission |
 | `fw-proof-node` | parent | S08 executor offline and back, S09 failure receipt, S10 deadline schedule |
 | `fw-proof-recovery` | author `fw-proof-recovery` | D1–D7, S19 one order per recovered run |
+| `fw-proof-family` | lead | family-allow-deny-remove-list: allow (HTTP), deny (MCP), allow (CLI), list through all three, a remove through each |
 
 Each workflow takes `fixture` (a name) and `fx` (the absolute path of `fx` on the Swamp host) as inputs. Its first job runs `fx up`, its last job runs `fx down` whatever the
 outcome, and the steps in between use the shared fixture.
