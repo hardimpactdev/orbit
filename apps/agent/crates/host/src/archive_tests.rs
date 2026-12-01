@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use super::{archive_unpack, Interrupt, SwapArchive};
+use super::{archive_pack, archive_unpack, Interrupt, SwapArchive};
 use crate::{sha256, Failure, System};
 
 /// A scratch root. Archive unpack runs no command and reads no blob.
@@ -956,4 +956,92 @@ fn a_descendant_bind_in_a_namespace() {
         .status()
         .expect("umount")
         .success());
+}
+
+#[test]
+fn a_pack_digest_is_stable_and_a_mismatched_unpack_is_refused() {
+    let root = root();
+    fs::create_dir_all(root.path("/work/tree/sub")).expect("tree");
+    write_file(&root, "/work/tree/file", b"one\n");
+    write_file(&root, "/work/tree/sub/nested", b"two\n");
+    fs::set_permissions(
+        root.path("/work/tree/sub"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .expect("mode");
+    fs::set_permissions(
+        root.path("/work/tree/sub/nested"),
+        fs::Permissions::from_mode(0o640),
+    )
+    .expect("mode");
+    std::os::unix::fs::symlink("../file", root.path("/work/tree/sub/up")).expect("symlink");
+    fs::hard_link(root.path("/work/tree/file"), root.path("/work/tree/alias")).expect("hard link");
+
+    let input = json!({"source": "/work/tree", "archive": "/work/out.tar", "format": "tar", "mode": "0600"});
+    let packed = archive_pack(&root, &input).expect("pack");
+    assert_eq!(packed.changes, 1);
+    assert_eq!(packed.entries, 5);
+    assert_eq!(mode(&root, "/work/out.tar"), 0o600);
+    let archive_inode = inode(&root, "/work/out.tar");
+    let again = archive_pack(&root, &input).expect("repeat");
+    assert_eq!(again.changes, 0);
+    assert_eq!(again.sha256, packed.sha256);
+    assert_eq!(again.entries, 5);
+    assert_eq!(inode(&root, "/work/out.tar"), archive_inode);
+
+    let gz_input = json!({"source": "/work/tree", "archive": "/work/out.tar.gz", "format": "tar.gz", "mode": "0600"});
+    let gz = archive_pack(&root, &gz_input).expect("gzip");
+    assert_eq!(gz.changes, 1);
+    assert_eq!(gz.entries, 5);
+    assert_ne!(gz.sha256, packed.sha256);
+    let gz_again = archive_pack(&root, &gz_input).expect("gzip repeat");
+    assert_eq!(gz_again.changes, 0);
+    assert_eq!(gz_again.sha256, gz.sha256);
+
+    let unpack = order("/work/out.tar", &packed.sha256, "/work/dest", "tar");
+    assert_eq!(archive_unpack(&root, &unpack).expect("unpack"), 1);
+    assert_eq!(text(&root, "/work/dest/file"), "one\n");
+    assert_eq!(text(&root, "/work/dest/sub/nested"), "two\n");
+    assert_eq!(mode(&root, "/work/dest/sub"), 0o700);
+    assert_eq!(mode(&root, "/work/dest/sub/nested"), 0o640);
+    assert_eq!(
+        fs::read_link(root.path("/work/dest/sub/up")).expect("link"),
+        Path::new("../file")
+    );
+    assert_eq!(
+        inode(&root, "/work/dest/alias"),
+        inode(&root, "/work/dest/file")
+    );
+    let kept = inode(&root, "/work/dest/file");
+    let refused = order(
+        "/work/out.tar",
+        &flipped(&packed.sha256),
+        "/work/dest",
+        "tar",
+    );
+    assert_eq!(
+        code(archive_unpack(&root, &refused)),
+        "archive.digest_mismatch"
+    );
+    assert_eq!(inode(&root, "/work/dest/file"), kept);
+    assert_eq!(text(&root, "/work/dest/file"), "one\n");
+}
+
+#[test]
+fn a_pack_does_not_follow_a_link_out_of_the_directory() {
+    let root = root();
+    fs::create_dir_all(root.path("/work/tree")).expect("tree");
+    fs::create_dir_all(root.path("/work/other")).expect("other");
+    write_file(&root, "/work/tree/keep", b"yes");
+    write_file(&root, "/work/other/secret", b"SECRET");
+    std::os::unix::fs::symlink("../other", root.path("/work/tree/out")).expect("symlink");
+    let input = json!({"source": "/work/tree", "archive": "/work/out.tar", "format": "tar", "mode": "0644"});
+    let packed = archive_pack(&root, &input).expect("pack");
+    assert_eq!(packed.entries, 2);
+    assert_eq!(packed.changes, 1);
+    let bytes = fs::read(root.path("/work/out.tar")).expect("archive");
+    assert!(!bytes.windows(6).any(|window| window == b"SECRET"));
+    let again = archive_pack(&root, &input).expect("repeat");
+    assert_eq!(again.changes, 0);
+    assert_eq!(again.sha256, packed.sha256);
 }
