@@ -168,6 +168,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `incus.profile.read` | One profile's description, configuration, devices and users, or its absence, read only | Built; [its contract](#incusprofileread) | A read of one profile, including keys the order leaves in place |
 | `incus.project.ensure` | Selected configuration of one project, or its absence | Built; [its contract](#incusprojectensure) | The container-host project: its feature flags, restrictions and the disk-path key that stays unset |
 | `incus.project.read` | One project's description, configuration and users, or its absence, read only | Built; [its contract](#incusprojectread) | The project read that precedes `incus.project.ensure` |
+| `incus.snapshot.ensure` | One snapshot of one instance, or its absence | Built; [its contract](#incussnapshotensure) | Creating and deleting one instance snapshot. A retake is absence then presence |
 | `incus.volume.ensure` | One storage volume; on `absent`, with its snapshots and backups (`with_snapshots`, feature `incus.volume.absent_snapshots`); on `present`, a missing volume taken by a rename from another of the same source (`take_from`, feature `incus.volume.ensure_take`) | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.volume.list` | The type and name of each storage volume of one pool in one project, read only | Built; [its contract](#incusvolumelist) | The volume inventory and read-back of `instance.destroy` |
 | `incus.volume.read` | The state, description, configuration, users and snapshots of one Incus storage volume, read only | Built; [its contract](#incusvolumeread) | The seed take of `instance.copy_volume`, the take of `instance.spare_volume`, the volume keys of `instance.start` |
@@ -2321,6 +2322,18 @@ It sends one `GET /1.0/projects/<name>`. A 404 answers `{"state": "absent"}`. Ot
 
 It meets the [five conditions](#what-a-primitive-may-be): one project, no Orbit name, the name from the Gateway, read only, and one fixed request.
 
+#### incus.snapshot.ensure
+
+`incus.snapshot.ensure` takes `project`, `instance`, `name`, `state`, `timeout_ms` (1000 to 600000) and optionally `socket`. The project and instance are checked as `incus.device.ensure` checks them. The snapshot `name` is an [Incus resource name](#incus-resource-names), so a timestamp such as `2026-11-28T13:00:00Z` passes. Present also takes `stateful` (`true` or `false`). Absent takes no `stateful`. An unknown field fails `incus.input_invalid` before any request.
+
+It sends `GET /1.0/instances/<instance>/snapshots/<name>?project=<project>`. The snapshot name is percent-encoded once in that path. A missing snapshot is created with `POST /1.0/instances/<instance>/snapshots?project=<project>` and `{name, stateful}`. An existing snapshot whose `stateful` flag already matches answers 0. One whose flag differs fails `incus.snapshot_conflict` before a write: the action does not delete it. A read-back whose name or flag differs fails `incus.not_converged`.
+
+Absent sends `DELETE` for that snapshot only. A missing snapshot answers 0. Another snapshot of the same instance is left as Incus holds it.
+
+`incus.instance.read` already lists snapshot names and creation times. This action creates or deletes one of them. A rename and a restore are not desired state of one snapshot. The Gateway retakes a snapshot as absence and then presence while it holds the instance.
+
+It meets the [five conditions](#what-a-primitive-may-be): one instance snapshot, no Orbit name, the project, instance, name and flag from the Gateway, desired state with a read-back, and fixed requests.
+
 #### Caller steps
 
 These are the Incus steps of `instance.connection_environment`, `instance.node_service_detach`, `instance.php_index`, the bridge writer and the container-host bootstrap, against the primitives that hold them. A step this table does not name yet has no primitive.
@@ -2337,6 +2350,7 @@ These are the Incus steps of `instance.connection_environment`, `instance.node_s
 | Write one network ACL, including the bridge writer's rules once the Gateway has chosen them | `incus.acl.ensure` |
 | The bridge writer's host files and its read of Docker's DNAT table | Not an Incus resource |
 | Read an instance, including its snapshot names and creation times | `incus.instance.read` |
+| Create or delete one instance snapshot. A retake is absence, then presence, while the Gateway holds the instance. Rename and restore are not a snapshot's desired state | `incus.snapshot.ensure` |
 | Copy, start, stop or remove an instance, and selected config on a copy that records its source | `incus.instance.ensure` |
 | One device of one instance. The bridge writer attaches no device | `incus.device.ensure` |
 | Read one storage pool | `incus.pool.read` |

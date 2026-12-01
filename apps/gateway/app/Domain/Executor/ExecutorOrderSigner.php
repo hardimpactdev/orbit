@@ -61,6 +61,7 @@ final readonly class ExecutorOrderSigner
         'incus.profile.read',
         'incus.project.ensure',
         'incus.project.read',
+        'incus.snapshot.ensure',
         'incus.volume.ensure',
         'incus.volume.list',
         'incus.volume.read',
