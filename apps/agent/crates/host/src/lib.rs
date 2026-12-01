@@ -16,8 +16,8 @@
 //! - [`boot_read`] (`machine.boot.read`): the kernel boot id, read only.
 //! - [`machine_reboot`] (`machine.reboot`): one reboot of this machine, once for the step reference the order carries,
 //!   recorded in the marker file the order names.
-//! - [`mysql_database_ensure`], [`mysql_role_ensure`], [`mysql_grant_ensure`]: one `MySQL` database, one `MySQL` role, or one
-//!   privilege set of one role on one database.
+//! - [`mysql_database_ensure`], [`mysql_dump`], [`mysql_role_ensure`], [`mysql_grant_ensure`], [`mysql_restore`]: one
+//!   `MySQL` database, its snapshot, one `MySQL` role, or one privilege set of one role on one database.
 //! - [`package_ensure`] (`package.ensure`): one Debian package at one exact version, or absent.
 //! - [`acl_ensure`] (`posix.acl.ensure`): one entry of the access or default list of one path, or of one folder tree.
 //! - [`trust_ensure`] (`ca.trust.ensure`): one certificate in the system trust store.
@@ -35,8 +35,9 @@
 //!   loaded by a reload or restart, and put back on failure.
 //! - [`probe`] (`http.probe`): one HTTP answer, read with a bounded wait and a typed expectation, on the Node or in the network
 //!   namespace of one Incus instance on it.
-//! - [`postgres_database_ensure`], [`postgres_role_ensure`], [`postgres_grant_ensure`]: one `PostgreSQL` database, one role,
-//!   or one privilege set of one role on one database.
+//! - [`postgres_database_ensure`], [`postgres_dump`], [`postgres_role_ensure`], [`postgres_grant_ensure`],
+//!   [`postgres_restore`]: one `PostgreSQL` database, its snapshot, one role, or one privilege set of one role on one
+//!   database.
 //!
 //! Every command is fixed here; none comes from the order. Content arrives as a blob the executor has already read and
 //! checked by its SHA-256.
@@ -120,7 +121,7 @@ pub use account_ensure::account_ensure;
 pub use acl::{acl_ensure, Acl, Reason, Skipped};
 pub use conn::{pairing_issue, project_ensure, session_issue, IssuedPairing, IssuedSession};
 pub use config::config_apply;
-pub use mysql::{mysql_database_ensure, mysql_grant_ensure, mysql_role_ensure};
+pub use mysql::{mysql_database_ensure, mysql_dump, mysql_grant_ensure, mysql_restore, mysql_role_ensure};
 pub use dotenv::dotenv_ensure;
 pub use file::file_ensure;
 pub use package::package_ensure;
@@ -135,7 +136,7 @@ pub use trust::trust_ensure;
 pub use unit::{manager_ensure, unit_ensure, unit_ensure_answer, Ensured};
 pub use unit_once::{unit_restart, unit_signal};
 pub use unit_parity::{unit_read, Attempt};
-pub use postgres::{postgres_database_ensure, postgres_grant_ensure, postgres_role_ensure};
+pub use postgres::{postgres_database_ensure, postgres_dump, postgres_grant_ensure, postgres_restore, postgres_role_ensure};
 
 const TIMEOUT: &str = "/usr/bin/timeout";
 /// The only variable a change command's environment holds.
