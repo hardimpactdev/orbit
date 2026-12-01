@@ -1,8 +1,8 @@
 //! A verified local container, reached through its init's root on this host: what `file.read` `filesystem` and `seal_to`,
 //! `hostname.ensure`, `file.line.ensure` and `json.ensure` with `at` act inside. `dotenv.ensure` with `at` uses the same root
-//! for its type check and its rename. No `incus file` call reads or writes through these walks, so no probe is ever separate
-//! from the act: every path walks from one descriptor of the container's root with `openat2`, and the entry itself is opened,
-//! read or renamed through the descriptor of its verified parent.
+//! for its type check, the read of that inode and its rename. No `incus file` call reads or writes through these walks, so no
+//! probe is ever separate from the act: every path walks from one descriptor of the container's root with `openat2`, and the
+//! entry itself is opened, read or renamed through the descriptor of its verified parent.
 //!
 //! [`At::guest`] establishes the container before any action:
 //! - `incus query /1.0/instances/<name>` reads `type: container`, and its `location` is this host's own Incus server name
@@ -347,26 +347,39 @@ fn write_access_acl(system: &impl System, fd: BorrowedFd<'_>, acl: Option<&[u8]>
     }
 }
 
-/// What [`regular`] found at a name, before any byte of it is read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RegularFile {
-    /// Nothing is at the name.
-    Absent,
-    /// A regular file of fewer than `bound` bytes.
-    Fits,
+/// A regular file opened from the inode [`open_regular`] checked. The descriptor stays open on that inode, so a later read
+/// through it is the file the type check covered, even when the name has since been replaced.
+#[derive(Debug)]
+pub(crate) struct Opened {
+    /// The inode, opened for reading and not for a path lookup.
+    pub(crate) file: OwnedFd,
+    /// Every byte of the file, fewer than the bound.
+    pub(crate) bytes: Vec<u8>,
+    /// `st_dev` of the inode.
+    pub(crate) dev: u64,
+    /// `st_ino` of the inode.
+    pub(crate) ino: u64,
+    /// The uid this host sees.
+    pub(crate) uid: u32,
+    /// The gid this host sees.
+    pub(crate) gid: u32,
+    /// The permission bits.
+    pub(crate) mode: u32,
 }
 
-/// `leaf` in `folder` when it is a regular file of fewer than `bound` bytes. The entry opens `O_PATH | O_NOFOLLOW` with
-/// [`WALK`], as [`read_plain`] does, so a link is never followed and an entry on another mount fails. `fstat` decides: a
-/// folder, link, device, FIFO or socket fails, and so does a regular file of `bound` bytes or more. Nothing is read.
+/// The regular file `leaf` in `folder`, of fewer than `bound` bytes, opened and read. `Ok(None)` when the name is absent.
+/// The entry opens `O_PATH | O_NOFOLLOW` with [`WALK`], as [`read_plain`] does, so a link is never followed and an entry on
+/// another mount fails. `fstat` decides: a folder, link, device, FIFO or socket fails before anything is opened for reading,
+/// and so does a regular file of `bound` bytes or more. Only then is that same inode opened through `/proc/self/fd/<n>`,
+/// checked again, and read. The returned descriptor is that read, and it is left open.
 ///
 /// # Errors
 ///
-/// The entry cannot be opened, it is not a regular file, or it is at least `bound` bytes.
-pub(crate) fn regular(folder: &OwnedFd, leaf: &str, bound: u64) -> Result<RegularFile, String> {
+/// The entry cannot be opened, it is not a regular file, it is at least `bound` bytes, or it changes during the read.
+pub(crate) fn open_regular(folder: &OwnedFd, leaf: &str, bound: u64) -> Result<Option<Opened>, String> {
     let entry = match rustix::fs::openat2(folder, leaf, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty(), WALK) {
         Ok(entry) => entry,
-        Err(Errno::NOENT) => return Ok(RegularFile::Absent),
+        Err(Errno::NOENT) => return Ok(None),
         Err(Errno::XDEV) => return Err(format!("{leaf}: another mount is there")),
         Err(error) => return Err(format!("{leaf}: {error}")),
     };
@@ -379,7 +392,20 @@ pub(crate) fn regular(folder: &OwnedFd, leaf: &str, bound: u64) -> Result<Regula
     if i64::try_from(bound).is_ok_and(|limit| stat.st_size >= limit) {
         return Err(format!("{leaf} is larger than the read bound"));
     }
-    Ok(RegularFile::Fits)
+    // The descriptor's own magic link names exactly the inode just looked at, so it is followed, once.
+    let file = rustix::fs::open(
+        format!("/proc/self/fd/{}", entry.as_raw_fd()),
+        OFlags::RDONLY | OFlags::NOCTTY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| format!("{leaf}: {error}"))?;
+    let again = rustix::fs::fstat(&file).map_err(|error| format!("{leaf}: {error}"))?;
+    if (again.st_dev, again.st_ino) != (stat.st_dev, stat.st_ino) || FileType::from_raw_mode(again.st_mode) != FileType::RegularFile {
+        return Err(format!("{leaf} changed during the read"));
+    }
+    let limit = usize::try_from(bound.saturating_sub(1)).unwrap_or(usize::MAX);
+    let bytes = read_up_to(&file, limit).map_err(|error| format!("{leaf}: {error}"))?.ok_or_else(|| format!("{leaf} is larger than the read bound"))?;
+    Ok(Some(Opened { file, bytes, dev: again.st_dev, ino: again.st_ino, uid: again.st_uid, gid: again.st_gid, mode: again.st_mode & 0o7777 }))
 }
 
 /// The plain file `leaf` in `folder`, read whole up to `bound` bytes. The entry opens `O_PATH | O_NOFOLLOW` with [`WALK`], as
