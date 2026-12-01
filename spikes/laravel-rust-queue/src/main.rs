@@ -4,12 +4,15 @@
 //!   orbit-alerts alert:serve --socket PATH        a persistent producer: one native `dispatch` per JSON line
 //!   orbit-alerts queue:work [--concurrency N] ...  the framework's worker
 //!   orbit-alerts queue:failed | queue:retry all    the framework's failed-job commands
+//!   orbit-alerts serve                             HTTP: GET /api/v1/activities/{activity} (src/activity_http.rs)
 //!
 //! Environment (read explicitly, nothing else): REDIS_URL, REDIS_DB, DB_DATABASE (the Gateway SQLite file, for
 //! Activity rows), SPIKE_NATIVE_DB (this app's SQLite file, for `rust_failed_jobs`), ORBIT_RELEASE_ALERT_WEBHOOK_URL,
-//! ORBIT_RELEASE_ALERT_WEBHOOK_SECRET.
+//! ORBIT_RELEASE_ALERT_WEBHOOK_SECRET, SPIKE_HTTP_HOST and SPIKE_HTTP_PORT (default 127.0.0.1:18400).
 
+mod activity_http;
 mod php_json;
+mod sanitizer;
 
 use std::io::Read as _;
 use std::process::ExitCode;
@@ -257,6 +260,8 @@ fn main() -> ExitCode {
     let database: u32 = var("REDIS_DB", "2").parse().unwrap_or(2);
     let gateway_db = var("DB_DATABASE", "gateway.sqlite");
     let native_db = var("SPIKE_NATIVE_DB", "native.sqlite");
+    let http_host = var("SPIKE_HTTP_HOST", "127.0.0.1");
+    let http_port: u16 = var("SPIKE_HTTP_PORT", "18400").parse().unwrap_or(18400);
     Application::configure()
         // laravel-rust reads Laravel's variable names (LOG_CHANNEL, DB_*, REDIS_*, QUEUE_CONNECTION) with its own
         // allowed values, so the Gateway's environment (LOG_CHANNEL=single) stops it booting. Start from an empty
@@ -270,6 +275,16 @@ fn main() -> ExitCode {
             config.queue.default = "redis".into();
             config.queue.add_connection("redis", RedisQueue::new().queue(QUEUE));
             config.queue.failed = DatabaseFailedJobs::new().connection("native").table("rust_failed_jobs").into();
+            // laravel-rust's TrustHosts answers 400 to any Host other than APP_URL's outside local/testing; trust
+            // exactly the loopback address this server binds.
+            config.app.url = format!("http://{http_host}:{http_port}");
+            config.server.host = http_host;
+            config.server.port = http_port;
+        })
+        .with_routing(|routing, _| {
+            routing.api(|route| {
+                route.get("/v1/activities/{activity}", activity_http::show);
+            });
         })
         .with_commands(|commands, _| {
             commands.add::<DispatchAlert>();

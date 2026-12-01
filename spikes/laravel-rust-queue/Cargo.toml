@@ -16,3 +16,5 @@ serde_json = "1"
 sha2 = "0.10"
 tracing = "0.1"
 tokio = { version = "1", features = ["net", "io-util", "signal", "macros"] }
+pcre2 = "0.2"
+uuid = { version = "1", features = ["v4"] }

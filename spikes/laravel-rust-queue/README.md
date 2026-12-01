@@ -83,6 +83,50 @@ Builds (4 vCPU, rustc 1.100.1, features `redis` + `database-sqlite`, no defaults
 
 The cold cached-registry release build was slower than the one that downloaded, in both implementations. That is run-to-run noise on a shared 4 vCPU host, so read the cold numbers as roughly 1 vs 5–7 minutes. An early build with only the `redis` feature failed on two type errors after 200 s; it is not counted.
 
+## HTTP coexistence: `GET /api/v1/activities/{activity}` (response only)
+
+One small, real, read-only Gateway operation, ported into the same laravel-rust application (`src/activity_http.rs`, `src/sanitizer.rs`). It is the API route `activity:show` (`ActivitiesController::show`). The generated MCP tool `activity-show` in `resources/mcp/tools.json` runs the same route as an internal API request.
+
+**Contract** (from the PHP source; the order matters):
+1. `EnsureRequestId`: keep a valid `X-Orbit-Request-Id` (UUID versions 1–8), else a new UUID v4; echo it in the header.
+2. `RequireActiveWireGuardPeer`: `REMOTE_ADDR` must be an active Node's `wireguard_ip`, else 403 `peer.identity_unknown`.
+3. Route-model binding: a missing or non-numeric id is 404 `http.404`. This runs **before** node access, so a known peer without access gets 404 for a missing row and 403 for an existing one.
+4. `RequireNodeAccess` with `ServingNode::Gateway`: exactly one active Gateway node, and the consumer is that node, the remembered serving host (Gateway setting `gateway.serving_node_id`, canonical positive decimal), or holds a `node_access` edge to it. Otherwise 403 `node_access.required`, with `consumer_node` and `serving_node` details.
+5. `ActivityData::toArray()`: the public `subject_type` map, `occurred_at` in ATOM format, and `properties` passed through `CommandActivityInputSanitizer`, nested, plus `meta.request_id`.
+
+**Probe** (`bin/http-probe.sh`; `http/fixtures.sql`, `http/Caddyfile`, `http/probe.py`):
+- The PHP side is the production worker shape: FrankenPHP running Octane's `frankenphp-worker.php` with the `gateway_worker` settings of `swamp/ansible/files/gateway-web/Caddyfile`, 4 workers.
+- The Rust side is `orbit-gateway-laravel-rust-queue serve`.
+- Both servers bind 127.0.0.1 only, and each has its own SQLite copy of the same synthetic fixtures. The fixtures register loopback aliases `127.0.10.x` as Node `wireguard_ip`s, and the client binds those as its source address, so both servers see the same genuine peer. A fresh 32-byte `APP_KEY` is generated per run.
+
+**Tested parity: 14/14 cases, in 3 runs.** Status, request-id handling and parsed JSON body are identical for:
+- success as an access-edge peer, as the Gateway node and as the serving host;
+- a row of synthetic protected and ordinary values, nested: secret names, camelCase names, public-key and counter exceptions, URL userinfo, `Bearer`, `KEY=` / `KEY:` / JSON text, GitHub tokens, PEM blocks, `environment`, `child_phases.*.key`, an invalid property name, `content_text`, integer-keyed objects, empty objects;
+- a row with no properties;
+- an unknown peer, an inactive peer, and a peer without access;
+- missing rows with and without access, a non-numeric id, and an unknown peer with a missing row;
+- an invalid request id and an absent one.
+
+**MCP:** observed on PHP only. A PHP `/mcp` `tools/call activity-show` returned the same `data` as PHP's HTTP response. The Rust app serves no MCP transport; parity covers only the HTTP operation behind the tool. With mixed runtimes, `/mcp` on PHP would keep answering this tool through the PHP route unless MCP dispatch learned to call out.
+
+**Response-only measurements** (Rust does no read audit yet; see below), 200 warm keep-alive sequential requests per case after 20 warm-ups, 3 runs:
+
+| | PHP (FrankenPHP + Octane, 4 workers) | laravel-rust |
+| --- | --- | --- |
+| 200, protected row: median / p95 | 2.6–4.9 / 3.1–18.3 ms | 0.31–0.33 / 0.38–0.54 ms |
+| 403, no access | 2.7–3.1 / 5.7–8.7 ms | 0.19–0.21 / 0.25–0.31 ms |
+| 404, missing | 1.6–1.8 / 3.7–4.2 ms | 0.14–0.16 / 0.16–0.20 ms |
+| Start to first response | 346–433 ms | 11–32 ms |
+| PSS after the probe (one process each) | 167–181 MB | 22–27 MB |
+
+**Material difference:** PHP's `RecordCommandActivity` wrote 447–452 audit rows during each probe: every failed read, plus sampled successful reads. Rust wrote none. Those writes are part of PHP's per-request cost above, so these are response-only figures, not like for like.
+
+Other differences recorded:
+- laravel-rust's `TrustHosts` answers 400 to any `Host` other than `APP_URL`'s outside `local`/`testing`, so the app sets `APP_URL` to its loopback bind. The PHP Gateway has no such check here.
+- Not ported: `GuardBrowserOrigins` (no `Origin` sent), `AnnounceDesiredCliVersion` (no client-version header sent), and decryption of an encrypted serving-host setting (Rust then grants nothing: fails closed).
+- `pcre.backtrack_limit`: PHP raises it to 10 × input length; PCRE2 in Rust uses its default, so a pathological input could answer the failure text in Rust where PHP still redacts.
+- Byte-level JSON escaping differs (PHP escapes `/` and non-ASCII); the comparison is on parsed JSON.
+
 ## Run
 
 ```bash
@@ -91,5 +135,6 @@ bin/handoff.sh                                      # broker 16393
 bin/durability.sh                                   # broker 16394, about 2 minutes
 bin/bench.sh 500 3                                  # broker 16395
 bin/socket.sh 500 3                                 # persistent producer + edge cases, broker 16396
+bin/http-probe.sh 200 4                             # activity:show parity, PHP vs Rust on 127.0.0.1:18410/18411
 bin/warm.sh                                         # warm edit loop (restores src/main.rs)
 ```

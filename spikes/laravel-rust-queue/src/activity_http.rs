@@ -1,0 +1,183 @@
+//! `GET /api/v1/activities/{activity}` (route `activity:show`, MCP tool `activity-show`) ported from the PHP Gateway
+//! for a coexistence probe. It reproduces the response contract of these PHP pieces, in their order:
+//!
+//! 1. EnsureRequestId: keep a valid `X-Orbit-Request-Id` (UUID versions 1–8), else a new UUID v4; echo it.
+//! 2. RequireActiveWireGuardPeer: the peer address must be an active Node's `wireguard_ip`, else 403
+//!    `peer.identity_unknown`.
+//! 3. SubstituteBindings: a missing Activity is 404 `http.404` (before node access, as in PHP's priority list).
+//! 4. RequireNodeAccess with `ServingNode::Gateway`: exactly one active Gateway node, and the consumer is that node,
+//!    the remembered serving host, or holds an access edge to it; else 403 `node_access.required`.
+//! 5. ActivitiesController::show / ActivityData::toArray, with `meta.request_id`.
+//!
+//! `properties` go through crate::sanitizer (CommandActivityInputSanitizer). Not reproduced (see README):
+//! RecordCommandActivity's sampled read log, GuardBrowserOrigins, AnnounceDesiredCliVersion, encrypted settings, and PHP's JSON escaping flags.
+
+use laravel::axum::extract::{ConnectInfo, Path};
+use laravel::axum::http::{HeaderMap, HeaderValue, StatusCode};
+use laravel::axum::response::{IntoResponse, Response};
+use serde_json::{Value, json};
+use std::net::SocketAddr;
+
+fn request_id(headers: &HeaderMap) -> String {
+    let sent = headers.get("x-orbit-request-id").and_then(|v| v.to_str().ok()).unwrap_or_default();
+    let valid = uuid::Uuid::parse_str(sent).ok().filter(|u| {
+        let b = u.as_bytes();
+        sent.len() == 36 && (1..=8).contains(&(b[6] >> 4)) && (0x8..=0xb).contains(&(b[8] >> 4))
+    });
+    valid.map_or_else(|| uuid::Uuid::new_v4().to_string(), |_| sent.to_owned())
+}
+
+fn respond(status: StatusCode, request_id: &str, body: Value) -> Response {
+    let mut response = (status, laravel::axum::Json(body)).into_response();
+    if let Ok(value) = HeaderValue::from_str(request_id) {
+        response.headers_mut().insert("x-orbit-request-id", value);
+    }
+    response
+}
+
+fn error(status: StatusCode, request_id: &str, code: &str, message: &str, details: Value) -> Response {
+    respond(status, request_id, json!({"error": {"code": code, "message": message, "details": details}}))
+}
+
+#[derive(laravel::db::FromRow)]
+struct NodeRow {
+    id: i64,
+    name: String,
+}
+
+#[derive(laravel::db::FromRow)]
+struct ActivityRow {
+    id: i64,
+    request_id: String,
+    command: String,
+    caller_node_id: Option<i64>,
+    target_node_id: Option<i64>,
+    caller_ip: Option<String>,
+    status: String,
+    duration_ms: Option<i64>,
+    exit_code: Option<i64>,
+    error_code: Option<String>,
+    subject_type: Option<String>,
+    subject_id: Option<i64>,
+    properties: Option<String>,
+    created_at: Option<String>,
+}
+
+#[derive(laravel::db::FromRow)]
+struct One {
+    value: Option<String>,
+}
+
+fn gateway_db() -> laravel::Result<laravel::db::AnyConnection> {
+    laravel::db::connection("gateway")
+}
+
+/// The handler. Database errors become a 500 with the same envelope PHP's catch-all uses.
+pub async fn show(ConnectInfo(peer): ConnectInfo<SocketAddr>, Path(activity): Path<String>, headers: HeaderMap) -> Response {
+    let request_id = request_id(&headers);
+    match show_inner(peer, activity, &request_id).await {
+        Ok(response) => response,
+        Err(e) => {
+            tracing::error!(error = %e, "activity:show failed");
+            error(StatusCode::INTERNAL_SERVER_ERROR, &request_id, "http.500", "Server error.", json!({}))
+        }
+    }
+}
+
+async fn show_inner(peer: SocketAddr, activity: String, request_id: &str) -> laravel::Result<Response> {
+    let ip = peer.ip().to_canonical().to_string();
+    let consumer = gateway_db()?
+        .query("select id, name from nodes where wireguard_ip = ? and status = 'active' limit 1")
+        .bind(ip)
+        .select_one_as::<NodeRow>()
+        .await?;
+    let Some(consumer) = consumer else {
+        return Ok(error(StatusCode::FORBIDDEN, request_id, "peer.identity_unknown", "Active WireGuard peer identity required.", json!({})));
+    };
+
+    // Implicit binding: Activity::where('id', $value)->first(), so a non-numeric value simply finds nothing.
+    let found = gateway_db()?
+        .query(
+            "select id, request_id, command, caller_node_id, target_node_id, caller_ip, status, duration_ms, exit_code,
+                    error_code, subject_type, subject_id, properties, created_at from activity_log where id = ? limit 1",
+        )
+        .bind(activity)
+        .select_one_as::<ActivityRow>()
+        .await?;
+    let Some(row) = found else {
+        return Ok(error(StatusCode::NOT_FOUND, request_id, "http.404", "Resource not found.", json!({})));
+    };
+
+    let gateways = gateway_db()?
+        .query(
+            "select n.id, n.name from nodes n where n.status = 'active' and exists (select 1 from node_roles r
+               where r.node_id = n.id and r.role = 'gateway' and r.status = 'active') order by n.id limit 2",
+        )
+        .select_as::<NodeRow>()
+        .await?;
+    let consumer_ref = json!({"id": consumer.id, "name": consumer.name});
+    if gateways.len() != 1 {
+        return Ok(error(StatusCode::FORBIDDEN, request_id, "node_access.required", "Node access is required.",
+            json!({"consumer_node": consumer_ref, "serving_node": null})));
+    }
+    let gateway = &gateways[0];
+    if !allows(consumer.id, gateway.id).await? {
+        return Ok(error(StatusCode::FORBIDDEN, request_id, "node_access.required", "Node access is required.",
+            json!({"consumer_node": consumer_ref, "serving_node": {"id": gateway.id, "name": gateway.name}})));
+    }
+
+    Ok(respond(StatusCode::OK, request_id, json!({"data": activity_data(&row), "meta": {"request_id": request_id}})))
+}
+
+/// NodeAccessAuthorizer::allows() for the Gateway scope. Ids come typed (i64) from the rows above, so a value of
+/// another type fails the row decode and the request answers 500 rather than granting access.
+async fn allows(consumer: i64, gateway: i64) -> laravel::Result<bool> {
+    if consumer <= 0 || gateway <= 0 {
+        return Ok(false);
+    }
+    if consumer == gateway {
+        return Ok(true); // the consumer is the active Gateway node
+    }
+    // GatewayServingHost::nodeId(): the Gateway-scope (scope_id 0) setting, a canonical positive decimal. An encrypted
+    // (is_secret) value is not decrypted here, so it grants nothing: fails closed where PHP would decrypt it.
+    let host = gateway_db()?
+        .query("select value from settings where scope_type = 'gateway' and scope_id = 0 and key = 'gateway.serving_node_id' and is_secret = 0 limit 1")
+        .select_one_as::<One>()
+        .await?
+        .and_then(|row| row.value)
+        .filter(|v| v.as_bytes().first().is_some_and(|b| (b'1'..=b'9').contains(b)) && v.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|v| v.parse::<i64>().ok());
+    if host == Some(consumer) {
+        return Ok(true); // the remembered serving host; the consumer was already found active
+    }
+    let edge = gateway_db()?
+        .query("select null as value from node_access where consumer_node_id = ? and serving_node_id = ? limit 1")
+        .bind(consumer)
+        .bind(gateway)
+        .select_one_as::<One>()
+        .await?;
+    Ok(edge.is_some())
+}
+
+/// ActivityData::fromModel()->toArray(), with the properties sanitizer.
+fn activity_data(row: &ActivityRow) -> Value {
+    let subject_type = match row.subject_type.as_deref() {
+        Some("App\\Models\\Node") => json!("node"),
+        Some("App\\Models\\Project") => json!("project"),
+        Some("instance") => json!("instance"),
+        Some("App\\Models\\OrbitProcess") => json!("process"),
+        Some("App\\Models\\FirewallRule") => json!("firewall_rule"),
+        Some("App\\Models\\Tool") => json!("tool"),
+        _ => Value::Null,
+    };
+    let properties = crate::sanitizer::activity_properties(row.properties.as_deref().unwrap_or("[]"));
+    // created_at is stored as "Y-m-d H:i:s" in UTC; PHP formats it with DateTimeInterface::ATOM.
+    let occurred_at = row.created_at.as_deref().map_or_else(String::new, |c| format!("{}+00:00", c.replacen(' ', "T", 1)));
+    json!({
+        "id": row.id, "request_id": row.request_id, "command": row.command,
+        "caller_node_id": row.caller_node_id, "target_node_id": row.target_node_id, "caller_ip": row.caller_ip,
+        "status": row.status, "duration_ms": row.duration_ms, "exit_code": row.exit_code,
+        "error_code": row.error_code, "subject_type": subject_type, "subject_id": row.subject_id,
+        "properties": properties, "occurred_at": occurred_at,
+    })
+}
