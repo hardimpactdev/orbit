@@ -10,7 +10,8 @@
 //!    Operation under `node_firewall:<id>` and the bound run with step `ensure-0`. After the commit the start event goes out
 //!    before the 202 (crate::firewall::started).
 //!
-//! Deny has no record-only branch: the guard refuses where allow would skip.
+//! Deny has no record-only branch: the guard refuses where allow would skip. The guard reads its protected ports before
+//! store_rule's transaction (PHP reads them inside it); a role or setting changing between the two is the only difference.
 
 use std::net::SocketAddr;
 
@@ -79,15 +80,17 @@ fn guard(protected: &[String], port: &str) -> Option<String> {
     None
 }
 
-/// FirewallProtectedPorts::entries' ports: SSH 22, the public (recovery) SSH port and the VPN port. The target's managed
-/// desired rules and role-owned rules join these once crate::firewall_desired ports NodeFirewallDesiredRules.
+/// FirewallProtectedPorts::entries' ports, in its order: SSH 22, the public (recovery) SSH port and the VPN port, then the
+/// target's managed desired rules and every role's owned rules (crate::firewall_desired::protected_entries).
 async fn protected_ports(node: &TargetNode) -> laravel::Result<Vec<String>> {
     let vpn_port = gateway_db()?
         .query("select value from settings where key = 'vpn.port' and is_secret = 0 order by scope_type = 'gateway' desc limit 1")
         .scalar::<String>()
         .await?
         .unwrap_or_else(|| "51820".to_owned());
-    Ok(vec!["22".to_owned(), node.public_ssh_port.to_string(), vpn_port])
+    let mut ports = vec!["22".to_owned(), node.public_ssh_port.to_string(), vpn_port];
+    ports.extend(crate::firewall_desired::protected_entries(node.id).await?.into_iter().map(|entry| entry.port));
+    Ok(ports)
 }
 
 #[cfg(test)]

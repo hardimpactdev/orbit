@@ -215,7 +215,6 @@ fn for_role(node: &NodeRow, assignment: &RoleRow) -> laravel::Result<Option<Vec<
 
 /// One protected entry of FirewallProtectedPorts::entries(): a port Orbit keeps open, and the source it is open to
 /// (empty for a managed deny).
-#[allow(dead_code, reason = "for firewall.deny's protected-port guard, which its owner wires in")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProtectedEntry {
     pub port: String,
@@ -226,7 +225,6 @@ pub(crate) struct ProtectedEntry {
 /// rules whatever its status (NodeFirewallRuleCatalog::ownedByRole: an ingress owns 80 and 443 whether or not its
 /// condition holds), as `{port, source}` without `any` ports. The caller adds the fixed entries: 22, the public SSH port
 /// and the VPN port, open to any source.
-#[allow(dead_code, reason = "for firewall.deny's protected-port guard, which its owner wires in")]
 pub(crate) async fn protected_entries(node_id: i64) -> laravel::Result<Vec<ProtectedEntry>> {
     let mut shapes = desired_rules(node_id).await?;
     if let Some(node) = gateway_db()?
