@@ -25,13 +25,16 @@ struct Input {
 
 /// Converge one managed bridge, or remove it when nothing uses it.
 ///
-/// Present creates the bridge or merges the given configuration keys. An existing address that differs is refused before
-/// any write. Absent deletes the bridge only when `used_by` is empty. A repeat answers 0.
+/// Present creates the bridge or merges the given configuration keys, and sends the description read with the `ETag`.
+/// An existing address that differs is refused before any write. Absent deletes the bridge only when it is managed,
+/// its type is `bridge` and `used_by` is empty. A project other than `default` is written only when its
+/// `features.networks` is `true`. A repeat answers 0.
 ///
 /// # Errors
 ///
 /// `incus.input_invalid`, `incus.network_type`, `incus.network_unmanaged`, `incus.network_address`,
-/// `incus.network_in_use`, `incus.operation_timeout`, `incus.api_failed` or `incus.not_converged`.
+/// `incus.network_in_use`, `incus.network_project`, `incus.operation_timeout`, `incus.api_failed` or
+/// `incus.not_converged`.
 pub fn network_ensure(raw: &Value) -> Result<u32, Failure> {
     let input: Input = input(raw)?;
     if !wanted(&input) {
@@ -48,7 +51,7 @@ pub fn network_ensure(raw: &Value) -> Result<u32, Failure> {
     let path = format!("/1.0/networks/{}?project={}", input.name, input.project);
     let found = client.get(&path)?;
     match input.state {
-        State::Absent => remove(&client, &path, &input.name, found),
+        State::Absent => remove(&client, &path, &input, found),
         State::Present => apply(&client, &path, &input, found),
     }
 }
@@ -96,23 +99,25 @@ fn cidr(value: &str) -> bool {
 fn remove(
     client: &crate::NodeSystem,
     path: &str,
-    name: &str,
+    input: &Input,
     found: Option<(Value, Option<String>)>,
 ) -> Result<u32, Failure> {
     let Some((network, _)) = found else {
         return Ok(0);
     };
-    owned(&network, name)?;
+    owned(&network, &input.name)?;
+    bridge(&network)?;
     if users(&network)? {
         return Err(Failure::new(
             "incus.network_in_use",
-            format!("{name} is in use"),
+            format!("{} is in use", input.name),
         ));
     }
+    require_owner(client, &input.project)?;
     client.change("DELETE", path, None, None)?;
     match client.get(path)? {
         None => Ok(1),
-        Some(_) => Err(not_converged(name)),
+        Some(_) => Err(not_converged(&input.name)),
     }
 }
 
@@ -123,12 +128,15 @@ fn apply(
     found: Option<(Value, Option<String>)>,
 ) -> Result<u32, Failure> {
     let change = match found {
-        None => client.change(
-            "POST",
-            &format!("/1.0/networks?project={}", input.project),
-            Some(&json!({ "name": input.name, "type": "bridge", "config": input.config })),
-            None,
-        ),
+        None => {
+            require_owner(client, &input.project)?;
+            client.change(
+                "POST",
+                &format!("/1.0/networks?project={}", input.project),
+                Some(&json!({ "name": input.name, "type": "bridge", "config": input.config })),
+                None,
+            )
+        }
         Some((network, etag)) => {
             owned(&network, &input.name)?;
             bridge(&network)?;
@@ -141,10 +149,11 @@ fn apply(
             if holds(&network, &input.config) {
                 return Ok(0);
             }
+            require_owner(client, &input.project)?;
             client.change(
                 "PATCH",
                 path,
-                Some(&json!({ "config": input.config })),
+                Some(&json!({ "config": input.config, "description": description_of(&network)? })),
                 etag.as_deref(),
             )
         }
@@ -178,13 +187,55 @@ fn bridge(network: &Value) -> Result<(), Failure> {
             "the network is not a bridge",
         ));
     }
-    if network.get("managed").and_then(Value::as_bool) == Some(false) {
+    if network.get("managed").and_then(Value::as_bool) != Some(true) {
         return Err(Failure::new(
             "incus.network_unmanaged",
             "the bridge is not managed",
         ));
     }
     Ok(())
+}
+
+/// The description on the network just read. Incus stores an empty description when a `PATCH` omits it.
+fn description_of(network: &Value) -> Result<&str, Failure> {
+    match network.get("description") {
+        None | Some(Value::Null) => Ok(""),
+        Some(Value::String(text)) => Ok(text),
+        Some(_) => Err(Failure::new(
+            "incus.api_failed",
+            "description is not a string",
+        )),
+    }
+}
+
+/// Refuses a write unless the requested project is the one Incus would store the network in.
+///
+/// Incus uses the requested project only when `features.networks` is `true`. Otherwise the network lives in `default`.
+/// The `default` project is that owner either way, so naming it needs no further read.
+fn require_owner(client: &crate::NodeSystem, project: &str) -> Result<(), Failure> {
+    if project == "default" {
+        return Ok(());
+    }
+    let Some((record, _)) = client.get(&format!("/1.0/projects/{project}"))? else {
+        return Err(Failure::new("incus.api_failed", "the project is missing"));
+    };
+    if record.get("name").and_then(Value::as_str) != Some(project) {
+        return Err(Failure::new(
+            "incus.api_failed",
+            "the project answer names another project",
+        ));
+    }
+    if record
+        .pointer("/config/features.networks")
+        .and_then(Value::as_str)
+        == Some("true")
+    {
+        return Ok(());
+    }
+    Err(Failure::new(
+        "incus.network_project",
+        "the project does not own its networks",
+    ))
 }
 
 fn address_conflict(network: &Value, config: &BTreeMap<String, String>) -> bool {
@@ -265,7 +316,14 @@ mod tests {
         stored["ipv4.dhcp.ranges"] = json!("10.0.0.10-10.0.0.20");
         fake.insert(
             "/1.0/networks/br0?project=default",
-            json!({ "name": "br0", "type": "bridge", "managed": true, "config": stored, "used_by": [] }),
+            json!({
+                "name": "br0",
+                "type": "bridge",
+                "managed": true,
+                "description": "container host",
+                "config": stored,
+                "used_by": []
+            }),
         );
         fake.insert(
             "/1.0/networks/other?project=default",
@@ -275,12 +333,11 @@ mod tests {
         assert_eq!(network_ensure(&body).expect("patch"), 1);
         assert_eq!(fake.calls()[1].method, "PATCH");
         assert_eq!(fake.calls()[1].if_match.as_deref(), Some("\"t1\""));
+        assert_eq!(fake.calls()[1].body["description"], "container host");
         assert_eq!(network_ensure(&body).expect("again"), 0);
-        assert_eq!(
-            fake.doc("/1.0/networks/br0?project=default").expect("doc")["config"]
-                ["ipv4.dhcp.ranges"],
-            "10.0.0.2-10.0.0.254"
-        );
+        let doc = fake.doc("/1.0/networks/br0?project=default").expect("doc");
+        assert_eq!(doc["config"]["ipv4.dhcp.ranges"], "10.0.0.2-10.0.0.254");
+        assert_eq!(doc["description"], "container host");
         assert_eq!(
             fake.doc("/1.0/networks/other?project=default")
                 .expect("other")["name"],
@@ -338,7 +395,7 @@ mod tests {
         let socket = fake.socket();
         fake.insert(
             "/1.0/networks/br0?project=default",
-            json!({ "name": "br0", "type": "bridge", "used_by": ["/1.0/instances/app"] }),
+            json!({ "name": "br0", "type": "bridge", "managed": true, "used_by": ["/1.0/instances/app"] }),
         );
         let absent = json!({
             "socket": socket, "project": "default", "name": "br0", "state": "absent", "timeout_ms": 5000
@@ -349,7 +406,7 @@ mod tests {
         );
         fake.insert(
             "/1.0/networks/br0?project=default",
-            json!({ "name": "br0", "type": "bridge", "used_by": [] }),
+            json!({ "name": "br0", "type": "bridge", "managed": true, "used_by": [] }),
         );
         assert_eq!(network_ensure(&absent).expect("delete"), 1);
         assert_eq!(network_ensure(&absent).expect("again"), 0);
@@ -366,5 +423,117 @@ mod tests {
             );
         }
         assert_eq!(fake.calls().len(), calls);
+    }
+
+    #[test]
+    fn absence_of_another_type_or_an_unmanaged_bridge_only_reads() {
+        let fake = Fake::new();
+        let socket = fake.socket();
+        let absent = json!({
+            "socket": socket, "project": "default", "name": "br0", "state": "absent", "timeout_ms": 5000
+        });
+        fake.insert(
+            "/1.0/networks/br0?project=default",
+            json!({ "name": "br0", "type": "physical", "managed": true, "used_by": [] }),
+        );
+        assert_eq!(
+            network_ensure(&absent).expect_err("type").code,
+            "incus.network_type"
+        );
+        assert_eq!(
+            fake.calls()
+                .iter()
+                .map(|call| call.method.as_str())
+                .collect::<Vec<_>>(),
+            ["GET"]
+        );
+        fake.insert(
+            "/1.0/networks/br0?project=default",
+            json!({ "name": "br0", "type": "bridge", "managed": false, "used_by": [] }),
+        );
+        assert_eq!(
+            network_ensure(&absent).expect_err("unmanaged").code,
+            "incus.network_unmanaged"
+        );
+        fake.insert(
+            "/1.0/networks/br0?project=default",
+            json!({ "name": "br0", "type": "bridge", "used_by": [] }),
+        );
+        assert_eq!(
+            network_ensure(&absent).expect_err("missing").code,
+            "incus.network_unmanaged"
+        );
+        assert!(fake.calls().iter().all(|call| call.method == "GET"));
+        assert!(fake.doc("/1.0/networks/br0?project=default").is_some());
+    }
+
+    #[test]
+    fn a_project_without_its_own_networks_is_not_mutated() {
+        let fake = Fake::new();
+        let socket = fake.socket();
+        fake.insert(
+            "/1.0/projects/apps",
+            json!({ "name": "apps", "config": { "features.networks": "false" } }),
+        );
+        let present = json!({
+            "socket": socket,
+            "project": "apps",
+            "name": "br0",
+            "state": "present",
+            "type": "bridge",
+            "config": config(),
+            "timeout_ms": 5000
+        });
+        assert_eq!(
+            network_ensure(&present).expect_err("create").code,
+            "incus.network_project"
+        );
+        fake.insert(
+            "/1.0/networks/br0?project=apps",
+            json!({
+                "name": "br0",
+                "type": "bridge",
+                "managed": true,
+                "description": "shared",
+                "config": { "ipv4.address": "10.0.0.1/24" },
+                "used_by": []
+            }),
+        );
+        assert_eq!(
+            network_ensure(&present).expect_err("patch").code,
+            "incus.network_project"
+        );
+        let absent = json!({
+            "socket": socket, "project": "apps", "name": "br0", "state": "absent", "timeout_ms": 5000
+        });
+        assert_eq!(
+            network_ensure(&absent).expect_err("delete").code,
+            "incus.network_project"
+        );
+        assert!(fake.calls().iter().all(|call| call.method == "GET"));
+        assert_eq!(
+            fake.doc("/1.0/networks/br0?project=apps").expect("kept")["description"],
+            "shared"
+        );
+    }
+
+    #[test]
+    fn a_project_that_owns_its_networks_is_created() {
+        let fake = Fake::new();
+        fake.insert(
+            "/1.0/projects/nets",
+            json!({ "name": "nets", "config": { "features.networks": "true" } }),
+        );
+        let mut body = present(&fake.socket(), &config());
+        body["project"] = json!("nets");
+        assert_eq!(network_ensure(&body).expect("create"), 1);
+        assert!(fake
+            .calls()
+            .iter()
+            .any(|call| call.method == "POST" && call.target == "/1.0/networks?project=nets"));
+        assert_eq!(
+            fake.doc("/1.0/networks/br0?project=nets").expect("stored")["config"]["ipv4.address"],
+            "10.0.0.1/24"
+        );
     }
 }
