@@ -1,0 +1,47 @@
+# `schedule.disable` review
+
+[Optimized chart](disable.mmd). Draft for parent review before Nick. Verified Beast `gateway-rust-spike`, Instance `4225`. The delegated branch `t3/7e9bf0ad` started clean at `3536909146aa5c05b7e9fef284a51913906acf3d`, the tracked tip of `/srv/workspace` on `spike/route-create-chart`.
+
+## Existing and reference pins
+
+Every Orbit path in this table is at PHP/docs `0517c52bf0120bfbaa7bc8259ae76aa00abf86a4` unless a different revision is given. The disable chart carries `migrated` at that pin. The only Schedule engine chart there is `docs/cli/schedule/engine/enable.mmd`, for a different operation.
+
+| Source | Git blob |
+| --- | --- |
+| `docs/cli/schedule/disable.mmd` | `f956c2842a1f385d1b886869bf1468ab9275e8ed` |
+| `docs/cli/schedule/disable.mdx` | `31d7e5e56fd4164450c8e49b4a883fc8c89dcfc1` |
+| `docs/reference/schedules.md` | `1143ad9c087f970cfd554dd88c181ac038d4bc15` |
+| `docs/reference/processes-and-schedules.md` | `fb640cdf3ffd12bb856ea097eb6729e77cf92ab3` |
+| `docs/decisions/0244-track-every-action-as-one-task.md` | `e091da2942fcfaf7b9828cc2a5e320c98e4463a1` |
+| `apps/cli/app/Commands/Schedules/DisableScheduleCommand.php` | `780a2c2c51f8bef659248d1c1539821381c8d1e6` |
+| `packages/php-sdk/src/Requests/Schedules/DisableScheduleRequest.php` | `6dde13fe6f5fb10818e60fa198d4e5bc28067440` |
+| `apps/gateway/routes/api/schedule.php` | `1227f517319f993850ebcedcdd6abae68c001fed` |
+| `apps/gateway/app/Http/Controllers/Api/SchedulesController.php` | `aa2299363bc6f79dadadc3994b687df0b31c0ebd` |
+| `apps/gateway/app/Http/Authorization/ServingNodeResolver.php` | `a62ea5ce1f08493062127134ac98b05975004170` |
+| `apps/gateway/app/Http/Middleware/HandleOperationIdempotency.php` | `8eeb0af8bc7fe0a0ba4db2a3b636cc19a308ba05` |
+| `apps/gateway/app/Domain/Schedules/NativeSchedules.php` | `cd60b7f2f2e6b12f87a0440593fae61fb0fea104` |
+| `apps/gateway/app/Domain/Schedules/ScheduleTargetResolver.php` | `b494ac4d6ff35349c4521d0cd4aa1125c5a83774` |
+| `apps/gateway/app/Actions/Operations/StartOperationAction.php` | `73aa746b9211fd84094b6bd7ec30e925358f3ecf` |
+| `apps/gateway/app/Infrastructure/Swamp/SwampScheduleWorkflows.php` | `b67dae449b0d0f7b6a7c2671be19c57b66af698d` |
+| `apps/gateway/app/Domain/Schedules/direct-operations.php` | `74589d109915340c85a395b1023331df50ce696d` |
+| `swamp/workflows/workflow-operation-schedule-control.yaml` | `14d088dcc4e4633c528a2b72347f81a567a248ee` |
+| `apps/gateway/app/Actions/Instances/InstantiateProjectRuntimeDefinitionsAction.php` | `8a791566afaf861c57e0f2c57ac7d9981a269b0f` |
+| `apps/gateway/app/Domain/Instances/Deployment/ProductionContainerUnits.php` | `e0195594ac5b4735c34d1d8d3a172a05e19b19d7` |
+| `swamp/extensions/behaviors/operations/processes-schedules/unit-templates.json` | `7b4492799834ba3ecc35cc04855f4ac21bc6b3d7` |
+| `apps/gateway/app/Domain/Schedules/ScheduleFires.php` | `7917b9f8e59a6eb33461c7d24172df5f68bfc627` |
+
+**Spike and executor.** The spike source reference is `50e40d378b93f172dcbde2e973e5898fa862db93`, the last change to `spikes/laravel-rust-queue/src` on the delegated base. The source tree is `5051419855a7b20de81de268627293daa2112d7f` at both commits. The Route native executor reference is `78bce7ff12126d5fce1b2d4ff2fdbcbf836558c9`. Its `apps/agent/crates/executor-core/src/action.rs` blob `aec3d59b7150ed5d7ed63412c2cccde20aa4f755` and `apps/agent/crates/host` tree `a6a8401c75e3fff3ac5abc3cb2b3a459c6492b16` match both the spike reference and the delegated base. The catalogue covers resource-scoped systemd actions and has no Swamp trigger action. The prior Route artifact is a reference for source comparison. Disable availability is assessed here from sources.
+
+## What the parent should check
+
+- **Ingress and ordering (steps 1–9).** `schedule:disable` and the generated `schedule-disable` MCP tool use the PHP POST. The WireGuard peer and Schedule owning-Node access checks stay at ingress, including the Node-versus-Instance selector and the existing keyed replay. `NativeSchedules::disable` checks the stored trigger and lifecycle first, then `placementOf` verifies the active Linux placement and recorded host without a Node read. It captures the prior desired state in the intent. The trigger removal is synchronous. In one Gateway transaction, `StartOperationAction::record` records a succeeded Operation with `ready=true`, then `NativeSchedules::record` writes the disabled desired state and emits the Schedule update. The 202 contains that terminal Operation and the request ID. MCP still supplies its standard `operation-show` hint. The `direct-operations.php` entry supports recording this kind. Its named control workflow only accepts `schedule.enable` and is never started by disable.
+- **Retained timers and copies (steps 4, 5 and 13).** The host templates use `OnCalendar` and `Persistent=true` and admit a run through the host service. `ProductionContainerRelease` uses `ProductionContainerUnits` to render the retained `node` or `container` rows as guest `.timer` and `.service` units. There the timer uses `Persistent=false` and `DeferReactivation=true`, the oneshot runs as `orbit`, and the desired state governs activation. Disable rejects both stored timer trigger values with `schedule.state_invalid` (409) before Placement or transport. An eligible native production definition copy starts active and desired disabled, without a workflow ID. It still sends remove by Schedule name and accepts `not_found`. Nothing in disable republishes a workflow or edits the Project definition.
+- **Swamp control (steps 5–6 and 10–12).** Orbit pins serve through `apps/gateway/resources/machine-software/core.yaml` to `20261114.210101.0-sha.537e03d1`. The PHP adapter opens one TLS WebSocket session with the configured run token. Serve authorizes workflow `write`, removes `triggers[workflowName]` in the active serve config, and calls `updateTriggerOverrides` to update the live scheduler. Removing an override exposes any built-in schedule. Orbit's generated `schedule-<uuid>` has only the override, so it unregisters. The workflow and vault copy stay, and a fire already started can finish and be projected by `SwampScheduledResults` and `ScheduleFires` as its own `schedule.run`. The stock client accepts a matching response or `not_found` and does no readback. Upstream logs scheduler-apply errors inside `applyTriggerOverrides`; the reply alone does not establish live scheduler state in that exceptional case. An unconfirmed exchange leaves the prior Gateway state and no disable Operation, even if serve applied the removal before a lost reply. The repeated remove accepts absence. [Pinned serve handler](https://github.com/swamp-club/swamp/blob/537e03d18f517965c7a0e49b9f5954365f4da70c/src/serve/handlers/workflow_handlers.ts#L3930) · [Pinned scheduler](https://github.com/swamp-club/swamp/blob/537e03d18f517965c7a0e49b9f5954365f4da70c/src/libswamp/workflows/scheduled_execution.ts#L812) · [Override tests](https://github.com/swamp-club/swamp/blob/537e03d18f517965c7a0e49b9f5954365f4da70c/src/libswamp/workflows/scheduled_execution_test.ts#L1072)
+
+**Candidate boundary.** Steps 3 and 8 depict a proposed in-request Rust handoff and result. Step 5 still requires authorized access to serve's persisted cron override and live scheduler. That control effect blocks the ordinary path from being Swamp-independent, even with zero execution work on the target Node. A Node timer action or a file write cannot supply the live control contract. The Existing happy path has six numbered rows and the draft has nine, exposing ingress, handoff and terminal return. Both paths describe one public POST and one Swamp control request with one correlated reply on an eligible fresh call, zero disable workflow runs, zero signed executor orders and zero executor receipts. The row counts do not measure transport calls. The candidate remains blocked for a Swamp-independent proof.
+
+## One proposed native case
+
+**`disable-active-native-node-schedule`**. On equivalent disposable Linux Node fixtures, create one enabled Node-owned cron Schedule through ordinary PHP and wait until one harmless, bounded fire has visibly started. From an authorized peer, submit the same empty-body disable POST once per leg before its next due tick. Use pinned PHP as the baseline and compare only against a candidate that can preserve the required control contract. Require HTTP 202 with a terminal `succeeded` `schedule.disable` Operation and `result.ready=true`, followed by the same active Schedule with desired state `disabled`. Observe the removed override and absent effective cron, retained workflow identity and content, and the same already-started fire completing with its recorded `schedule.run` and latest-run outcome. After that fire ends, observe two subsequent cron slots pass without any new root fire for that workflow. Record public request-to-terminal-response time, the Operation and native fire identities, one control call and its reply, and the actual counts of disable runs, signed orders and receipts. Proof observation calls are outside the disable counts. The case is planned and unrun.
+
+Scratch placement passed `bin/docs-flows` and `bin/check-flows`. The pinned Orbit renderer (`docs/flow.js`, blob `aba4257e38b09c1762fc8e9864c60f5c0c38d635`) rendered both raw charts in headless Chrome. All nine Existing and 14 Optimized step annotations opened, and both charts responded to keyboard navigation.
