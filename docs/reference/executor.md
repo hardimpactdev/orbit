@@ -599,7 +599,7 @@ It walks the directory without following a link. Names at each level are sorted,
 
 `entries` counts the files, directories and links in the archive. `sha256` is the digest of the archive file. `archive.unpack` refuses that file when the digest does not match.
 
-So `archive.pack` meets the [five conditions](#what-a-primitive-may-be): one archive file, no Orbit name or path, the paths, the mode and the format from the order, desired state with a read-back, and a format the order names rather than a command.
+So `archive.pack` meets the [five conditions](#what-a-primitive-may-be). It is one archive file. The name holds no Orbit path. The order sends the paths, the mode and the format. It reads the directory, writes the archive only when the bytes differ, and reads it back. The format is a named field, and the primitive runs no command.
 
 #### Inside an instance
 
