@@ -1,0 +1,9 @@
+import json
+from pathlib import Path
+import sqlite3
+import sys
+d, dest = map(Path, sys.argv[1:])
+db = sqlite3.connect(d/'gateway.sqlite')
+for id_, raw in db.execute("select id,input from operations where kind='route.update'"):
+    # Retain only the admitted route intent, excluding the operation's execution secrets.
+    (dest / f'route-update-{id_}.json').write_text(json.dumps(json.loads(raw)['route_update'],indent=2))

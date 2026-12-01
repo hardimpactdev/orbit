@@ -1,0 +1,82 @@
+#!/bin/bash
+# Called inside this run's private PID, mount and network namespaces as orbit.
+set -euo pipefail
+umask 077
+D=$1 B=$(dirname "$(realpath "$0")") owner=$2
+. "$D/env.sh"
+B=$(dirname "$(realpath "$0")")
+cd "$B/php/apps/gateway"
+mkdir -p "$D"/{cache,storage/logs,storage/framework/views,storage/framework/cache/data,storage/framework/sessions}
+ssh-keygen -q -t ed25519 -N '' -f "$D/keys/fixture-ssh"
+php -r 'require "vendor/autoload.php"; use App\Infrastructure\Engine\NatsCredentials as N; $a=N::newSeed(); file_put_contents($argv[1],$a); file_put_contents($argv[2],N::userSeed($a,"gateway"));' "$D/keys/account" "$D/keys/user"
+python3 - "$D" <<'PY'
+import sqlite3, sys
+from pathlib import Path
+d = Path(sys.argv[1])
+with sqlite3.connect(d/'gateway.sqlite') as db:
+    db.execute('update nodes set ssh_host_key_type=?, ssh_host_key=?', (d/'keys/fixture-ssh.pub').read_text().split()[:2])
+PY
+A=/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts
+export ORBIT_AGENT_DELIVERY="$D/delivery.json"
+python3 - "$A" "$ORBIT_AGENT_DELIVERY" <<'MANIFEST'
+from pathlib import Path
+import json, sys
+bundle = Path(sys.argv[1])
+meta = json.loads((bundle/'manifest.json').read_text())
+Path(sys.argv[2]).write_text(json.dumps({'commit':meta['binary_source_commit'], 'version':'0.56.0',
+    'artifacts':{'linux-x86_64':{'sha256':meta['sha256']['orbit-agent'], 'path':str(bundle/'orbit-agent')}}}))
+MANIFEST
+export HOME=$D APP_ENV=testing APP_DEBUG=false APP_URL=https://127.0.0.1:18443
+export APP_KEY="base64:$(openssl rand -base64 32)" DB_CONNECTION=sqlite DB_DATABASE="$D/gateway.sqlite"
+export LARAVEL_STORAGE_PATH="$D/storage" APP_CONFIG_CACHE="$D/cache/config.php" APP_PACKAGES_CACHE="$D/cache/packages.php" APP_SERVICES_CACHE="$D/cache/services.php" APP_ROUTES_CACHE="$D/cache/routes.php" APP_EVENTS_CACHE="$D/cache/events.php"
+export LOG_CHANNEL=stderr CACHE_STORE=file ORBIT_GATEWAY_QUEUE_DRIVER=database ORBIT_DOCUMENT_CLEANUP_RUNTIME="$D/documents"
+export ORBIT_NATS_SEED="$(cat "$D/keys/account")" ORBIT_NATS_PORT=14222 SPIKE_NATS_SEED_FILE="$D/keys/user"
+export ORBIT_SWAMP_SSH_PUBLIC_KEY="$(cat "$D/keys/fixture-ssh.pub")" ORBIT_ENGINE_KINDS=route.update SPIKE_NATS_URL=nats://10.232.0.1:14222
+launch() { local name=$1; shift; setsid "$@" </dev/null >"$D/$name.log" 2>&1 & }
+if [[ $owner == rust ]]; then
+    # Staged with the parent's shared ingress and worker revision.
+    export ORBIT_RUST_ROUTE_SOCKET="$D/route.sock" ORBIT_RUST_ENGINE_SOCKET="$D/engine.sock"
+    SPIKE_ROUTE_SOCKET="$ORBIT_RUST_ROUTE_SOCKET" launch rust-api "$B/rust-gateway" serve
+    launch rust-worker "$B/rust-gateway" engine:worker
+    for _ in {1..100}; do test -S "$ORBIT_RUST_ROUTE_SOCKET" && test -S "$ORBIT_RUST_ENGINE_SOCKET" && break; sleep .1; done
+    test -S "$ORBIT_RUST_ROUTE_SOCKET"; test -S "$ORBIT_RUST_ENGINE_SOCKET"
+else
+    [[ $owner == php ]]
+fi
+php artisan migrate --force --no-interaction
+php artisan config:cache
+php -r 'require "vendor/autoload.php"; $app=require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); echo App\Infrastructure\Engine\GatewayBus::config();' | sed "s@/var/lib/nats@$D/nats@" >"$D/nats.conf"
+launch nats "$SPIKE_NATS_BIN" -c "$D/nats.conf"
+launch subscriber php artisan orbit:engine-consume
+launch queue php artisan queue:work database --queue=operation-starts --sleep=1 --tries=1 --timeout=120
+for _ in {1..180}; do grep -q 'consuming receipts' "$D/subscriber.log" && grep -q 'nats bus waits for consumer node-2' "$D/target/executor.log" && break; sleep .15; done
+grep -q 'consuming receipts' "$D/subscriber.log"; grep -q 'nats bus waits for consumer node-2' "$D/target/executor.log"
+launch tap /home/orbit/fw-proof/worker-routing/rust-gateway bus:tap
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=route-api -addext 'subjectAltName=IP:127.0.0.1' -keyout "$D/front.key" -out "$D/front.pem" 2>/dev/null
+cat >"$D/fpm.conf" <<FPM
+[global]
+pid=$D/fpm.pid
+error_log=$D/fpm.log
+[fixture]
+listen=$D/fpm.sock
+pm=static
+pm.max_children=2
+clear_env=no
+catch_workers_output=yes
+FPM
+cat >"$D/Caddyfile" <<CADDY
+{
+    admin off
+    auto_https disable_redirects
+    persist_config off
+}
+https://127.0.0.1:18443 {
+    tls $D/front.pem $D/front.key
+    root * $PWD/public
+    php_fastcgi unix/$D/fpm.sock
+}
+CADDY
+launch php-fpm php-fpm8.5 -F -y "$D/fpm.conf"
+launch caddy caddy run --config "$D/Caddyfile"
+for _ in {1..100}; do curl --noproxy '*' -fsS --cacert "$D/front.pem" "$APP_URL/up" >/dev/null 2>&1 && exit 0; sleep .1; done
+exit 1

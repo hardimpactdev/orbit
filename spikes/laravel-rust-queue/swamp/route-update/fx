@@ -1,0 +1,6 @@
+#!/bin/bash
+set -euo pipefail
+B=$(dirname "$(realpath "$0")")
+export FX_ROOT="$B/runs" FX_ARTIFACTS=/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts
+[[ ${2:-} =~ ^ru-[a-z0-9]{1,14}$ ]]
+exec "$B/fixture/fx" "$@"

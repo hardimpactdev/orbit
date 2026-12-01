@@ -1,0 +1,101 @@
+#!/usr/bin/python3
+import collections
+import hashlib
+import json
+from pathlib import Path
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+
+d = Path(sys.argv[1])
+db = sqlite3.connect(d / 'gateway.sqlite')
+db.row_factory = sqlite3.Row
+command = sys.argv[2]
+old = 'old.ru.test'
+new = 'new.ru.test'
+def request(url, ca, method='GET', body=None, api=False):
+    args = ['curl', '--noproxy', '*', '--silent', '--show-error', '--max-time', '10',
+            '--cacert', str(ca), '-X', method, '-w', '\n%{http_code}', '-H', 'Accept: application/json']
+    if api:
+        args += ['--interface', '10.232.0.1']
+    if body is not None:
+        args += ['-H', 'Content-Type: application/json', '-H', 'Idempotency-Key: ru-' + d.name, '--data-binary', json.dumps(body)]
+    raw, status = subprocess.check_output([*args, url]).rsplit(b'\n', 1)
+    return int(status), raw
+
+def api(path, *args):
+    code, raw = request('https://127.0.0.1:18443/api/v1/' + path, d / 'front.pem', *args, api=True)
+    return code, json.loads(raw)
+
+def content(name):
+    ip = socket.gethostbyname(name)
+    status, actual = request('https://' + name + '/known.bin', d / 'ca/root.pem')
+    expected = (d / 'known.bin').read_bytes()
+    return dict(host=name, ip=ip, http=status, actual=hashlib.sha256(actual).hexdigest(),
+                expected=hashlib.sha256(expected).hexdigest(), exact_bytes=actual == expected)
+
+if command == 'before':
+    row = db.execute("select r.id,r.status,r.publication,r.provenance,r.web_root,t.instance_id from routes r join route_targets t on r.id=t.route_id where domain=?", (old,)).fetchone()
+    print(json.dumps(dict(route=dict(row), new_unclaimed=db.execute('select count(*) from routes where domain=?',(new,)).fetchone()[0]==0,
+                          new_ip=socket.gethostbyname(new), **content(old))))
+elif command == 'patch':
+    status, response = api('routes/1', 'PATCH', {'domain':new})
+    at = time.monotonic_ns()
+    if status != 202:
+        raise ValueError((status, response))
+    data = response['data']
+    (d / 'accepted.json').write_text(json.dumps({'id':data['id'], 'at':at}))
+    print(json.dumps(dict(http=status, kind=data['kind'], operation=data['id'])))
+elif command == 'terminal':
+    obs = json.loads((d / 'accepted.json').read_text())
+    deadline = obs['at'] + 300_000_000_000
+    while time.monotonic_ns() < deadline:
+        status, response = api('operations/' + str(obs['id']))
+        at = time.monotonic_ns()
+        if status != 200:
+            raise ValueError((status, response))
+        row = response['data']
+        if row['status'] in ['succeeded','failed','cancelled','timed_out']:
+            print(json.dumps(dict(status=row['status'], result=row.get('result'), error=row.get('error_code'),
+                                  elapsed_ms=(at-obs['at'])/1e6, poll_ms=100, operation=obs['id'])))
+            break
+        time.sleep(.1)
+    else:
+        raise TimeoutError('Operation did not reach terminal within 300 seconds')
+elif command == 'after':
+    operation = json.loads((d / 'accepted.json').read_text())['id']
+    _, response = api('operations/' + str(operation))
+    result = response['data']['result']
+    status, response = api('routes/' + str(result['route_id']))
+    if status != 200:
+        raise ValueError((status,response))
+    route = response['data']
+    print(json.dumps(dict(route=route, old_absent=db.execute('select count(*) from routes where id=1').fetchone()[0]==0, **content(new))))
+elif command == 'orders':
+    operation = json.loads((d / 'accepted.json').read_text())['id']
+    owner, = db.execute("select json_extract(state,'$.engine.owner') from operations where id=?", (operation,)).fetchone()
+    counts = collections.Counter()
+    orders, receipts = [], []
+    for line in (d / 'tap.log').read_text().splitlines():
+        if not line.startswith('{'):
+            continue
+        msg = json.loads(line)
+        if msg['via'] != 'core' or msg['subject'] not in ['orbit.node.2.orders','orbit.receipts.2']:
+            continue
+        is_order = msg['subject'].endswith('.orders')
+        body = msg['body']['payload' if is_order else 'line']
+        op, _, step = body.get('operation','').partition(':')
+        if op != str(operation):
+            continue
+        if is_order:
+            counts[(step.partition('-')[0],body['action'])] += 1
+            orders.append([step, body['action']])
+        else:
+            receipts.append([step,body['status']])
+    rows = db.execute('select name,action,sends from operation_engine_steps where operation_id=? and node_id>0 and sends>0 order by id',(operation,)).fetchall()
+    matched = collections.Counter((s,a) for s,a in orders)==collections.Counter({(r['name'],r['action']):r['sends'] for r in rows})
+    print(json.dumps(dict(owner=owner or 'php', operation=operation, orders=orders, receipts=receipts,
+                          by_phase_action=[[p,a,c] for (p,a),c in sorted(counts.items())], total=len(orders), matched=matched,
+                          receipts_complete=set(s for s,a in orders)==set(s for s,status in receipts))))
