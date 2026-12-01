@@ -35,7 +35,7 @@ Nick explicitly approved the two R1 pins below individually for isolated Rust im
 | `process.start` | `a6006f02d605aa894d0f46bebf1cca05e9a19612` | `1bedbaab12442277ca664e27ab420a83e8d5973c` | `control-start-unit` |
 | `process.stop` | `d644118599e7b8cf8caee96a3c4e60af07ae3d92` | `fed46097a114af122104ae94377b56fc1fdb6ad0` | `control-stop-unit` |
 
-Execution evidence is pending for both pins. These decisions cover Start and Stop.
+The approved Stop comparison passed on both owners. Start evidence remains pending.
 
 
 ### Beast 4225 execution owners
@@ -56,11 +56,15 @@ The shared implementation commit is `093accd6eedc07bcfdb96ca63c2159851449d9c9`. 
 
 The first stock Start attempt, Swamp run `2faa09e4-a7c1-4d72-b642-7850949f02e7`, stopped at the independent SSH precondition before the Start POST. The wire assertion also remained unfulfilled and the cleanup job passed. The owner is correcting access for the independent systemd observation. [Native history](/tmp/process-control-4225.4eid9wb2/start-php-run1.json)
 
-### Stop stock comparison
+### Stop native comparison
 
 The pinned PHP reference `0517c52bf0120bfbaa7bc8259ae76aa00abf86a4` passed `control-stop-unit` in Swamp run `3985c512-82c2-42e9-b0fa-9d90da0eae8a` (`ps-stock07`). All six native assertions passed, including cleanup. Operation 2 returned HTTP 202 and first polled terminal success in 6,032 ms at a 2 s cadence. Independent SSH observed the loaded unit change from active/enabled, MainPID 39 and InvocationID `9314efd78f6545dc905d7a9e4a928ae1`, to inactive/disabled and MainPID 0.
 
-The observer matched one authenticated strict `systemd.unit.ensure` order with `final_stop=true` to the applied receipt with two changes, one start, one scheduled deadline, and a single `Seen → Open → Done` journal set for `2:converge`, with zero duplicates. Cleanup reported `left=0 unit=not-found`. This is the stock baseline for the pending Rust leg on the matched shared artifact. [Native verdict](/home/agent/.t3/userdata/worktrees/workspace/t3-0454a0f0-5160a656ca12b4e9/spikes/laravel-rust-queue/swamp/process-stop/evidence/ps-stock07/run.json) · [Matched identities](/home/agent/.t3/userdata/worktrees/workspace/t3-0454a0f0-5160a656ca12b4e9/spikes/laravel-rust-queue/swamp/process-stop/evidence/ps-stock07/observations/comparison.json)
+The observer matched one authenticated strict `systemd.unit.ensure` order with `final_stop=true` to the applied receipt with two changes, one start, one scheduled deadline, and a single `Seen → Open → Done` journal set for `2:converge`, with zero duplicates. Cleanup reported `left=0 unit=not-found`. [Native verdict](/home/agent/.t3/userdata/worktrees/workspace/t3-0454a0f0-5160a656ca12b4e9/spikes/laravel-rust-queue/swamp/process-stop/evidence/ps-stock07/run.json) · [Matched identities](/home/agent/.t3/userdata/worktrees/workspace/t3-0454a0f0-5160a656ca12b4e9/spikes/laravel-rust-queue/swamp/process-stop/evidence/ps-stock07/observations/comparison.json)
+
+Rust Swamp run `1cff3963-a650-43f0-b2f7-44ba857dee44` (`ps-rust01`) passed all six native assertions and cleanup. The 202-to-first-terminal measurement was 4,044 ms at the same 2 s poll cadence. Both running Gateway executables matched release SHA-256 `f94c72edcba22d3e8d754d1b87312572c1c3bc457e273459b913e04f7d801985` from source `093accd6eedc07bcfdb96ca63c2159851449d9c9`. Both fixtures used executor SHA-256 `6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca`.
+
+The private ingress traced the original peer's ordinary `POST /api/v1/processes/1/stop` and 202. Rust owned Operation 2 and its `2:converge` step. Each leg had one authenticated strict `final_stop` order, one applied receipt with two changes, one start, one deadline, zero duplicates and one nonce-matched `Seen → Open → Done` journal set. The Rust worker returned 204 for its start, receipt and terminal deadline. The Rust SSH check observed active/enabled, MainPID 39 and InvocationID `b62f0a8e65c4471bba8d3462cee69a0f` before the POST and inactive/disabled with MainPID 0 afterward. Cleanup reported `left=0 unit=not-found`. [Rust native verdict](/home/agent/.t3/userdata/worktrees/workspace/t3-0454a0f0-5160a656ca12b4e9/spikes/laravel-rust-queue/swamp/process-stop/evidence/ps-rust01/run.json) · [Rust matched identities](/home/agent/.t3/userdata/worktrees/workspace/t3-0454a0f0-5160a656ca12b4e9/spikes/laravel-rust-queue/swamp/process-stop/evidence/ps-rust01/observations/comparison.json)
 
 #### Earlier Stop stock partial
 
