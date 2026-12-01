@@ -3833,7 +3833,7 @@ Deno.test({
       assert(seeded.ok, seeded.output);
       assertEquals(f.state().containers["instance-7"].snapshots, [`seed-${commit}`]);
       assertEquals(stops(), before + 1, "the Processes stop for a new snapshot");
-      assertEquals(f.result(), { commit, fleet_refresh: refreshed });
+      assertEquals(f.result(), { commit, fleet_refresh: refreshed, seed_agent_digest: null, seed_promoted: true });
       const key = `${f.folder}/containers/instance-7/etc/orbit/swamp-club-api-key`;
       Deno.mkdirSync(`${f.folder}/containers/instance-7/etc/orbit`, { recursive: true });
       Deno.writeTextFileSync(key, "placeholder");
