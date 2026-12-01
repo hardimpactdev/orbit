@@ -81,6 +81,7 @@ impl Run for Families {
             Action::DockerContainerEnsure => docker_ensure(order),
             Action::DockerContainerRead => docker_read(order),
             Action::DockerContainerRestart => docker_restart(order, &|_| Err("no journal".to_owned())),
+            Action::DockerVolumeEnsure => docker_volume(order),
             Action::DotenvEnsure => host(order, orbit_executor_host::dotenv_ensure, applied),
             Action::FileEnsure => host(order, orbit_executor_host::file_ensure, applied),
             Action::FileLineEnsure => host(order, orbit_executor_host::line_ensure, applied),
@@ -526,6 +527,12 @@ fn docker_restart(order: &VerifiedOrder, note: &dyn Fn(&serde_json::Value) -> Re
         orbit_executor_docker::Attempt::Fresh
     };
     orbit_executor_docker::container_restart(order.input(), attempt, note).map_or_else(|failure| docker_failed(order, &failure), json)
+}
+
+/// `docker.volume.ensure` of the docker family (ADR 0271 N3): one named Docker volume per order through the Docker Engine
+/// API, its name from the input. A failure's code goes to the Gateway, its detail only to the log.
+fn docker_volume(order: &VerifiedOrder) -> Outcome {
+    orbit_executor_docker::volume_ensure(order.input()).map_or_else(|failure| docker_failed(order, &failure), applied)
 }
 
 /// `systemd.unit.restart` of the host family: with `parity` it journals its note through `note` before it restarts, and a

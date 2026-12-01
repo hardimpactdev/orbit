@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
-use super::{container_ensure, container_read, container_restart, Attempt};
+use super::{container_ensure, container_read, container_restart, volume_ensure, Attempt};
 
 #[derive(Clone)]
 struct Container {
@@ -22,11 +22,20 @@ struct Container {
     volumes: Vec<String>,
 }
 
+/// One named volume the fake holds. `reported` is the `Name` inspect returns, which differs from the key when the
+/// volume is not the one that key names. `data` is the bytes at its mount, so a test can see that a keep left them.
+struct KeptVolume {
+    reported: String,
+    data: String,
+}
+
 #[derive(Default)]
 struct State {
     containers: BTreeMap<String, Container>,
     /// The volumes Docker holds, whether a container uses them or not.
     volumes: Vec<String>,
+    /// Volumes addressed by `docker.volume.ensure`.
+    named_volumes: BTreeMap<String, KeptVolume>,
     requests: Vec<String>,
     runs: u32,
     /// A restart that Docker accepts but that starts no new run.
@@ -120,6 +129,29 @@ impl Fake {
     fn requests(&self) -> Vec<String> {
         self.state.lock().expect("state").requests.clone()
     }
+
+    fn keep(&self, name: &str, data: &str) {
+        self.state.lock().expect("state").named_volumes.insert(
+            name.to_owned(),
+            KeptVolume { reported: name.to_owned(), data: data.to_owned() },
+        );
+    }
+
+    /// Inspect of `name` reports `reported`, a different volume.
+    fn keep_as(&self, name: &str, reported: &str, data: &str) {
+        self.state.lock().expect("state").named_volumes.insert(
+            name.to_owned(),
+            KeptVolume { reported: reported.to_owned(), data: data.to_owned() },
+        );
+    }
+
+    fn volume_data(&self, name: &str) -> Option<String> {
+        self.state.lock().expect("state").named_volumes.get(name).map(|volume| volume.data.clone())
+    }
+
+    fn volume_order(&self, state: &str) -> Value {
+        json!({"socket": self.socket, "name": "data", "state": state, "timeout_seconds": 3})
+    }
 }
 
 fn serve(mut stream: UnixStream, state: &Arc<Mutex<State>>) {
@@ -131,12 +163,26 @@ fn serve(mut stream: UnixStream, state: &Arc<Mutex<State>>) {
             Ok(read) => raw.extend_from_slice(&buffer[..read]),
         }
     }
-    let line = String::from_utf8_lossy(&raw).lines().next().unwrap_or_default().to_owned();
+    let head_end = raw.windows(4).position(|window| window == b"\r\n\r\n").unwrap_or(raw.len());
+    let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+    let length = head.lines().find_map(|line| {
+        line.split_once(':').and_then(|(key, value)| key.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().ok()))
+    }).flatten().unwrap_or(0);
+    let mut body_bytes = raw.split_off(head_end + 4);
+    while body_bytes.len() < length {
+        match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => return,
+            Ok(read) => body_bytes.extend_from_slice(&buffer[..read]),
+        }
+    }
+    body_bytes.truncate(length);
+    let body_text = String::from_utf8_lossy(&body_bytes).into_owned();
+    let line = head.lines().next().unwrap_or_default().to_owned();
     let mut parts = line.split(' ');
     let (method, target) = (parts.next().unwrap_or_default().to_owned(), parts.next().unwrap_or_default().to_owned());
     let (status, body, delay, location) = {
         let mut state = state.lock().expect("state");
-        let (mut status, found) = answer(&mut state, &method, &target);
+        let (mut status, found) = answer(&mut state, &method, &target, &body_text);
         let mut body = found.map(|mut found| {
             if target.ends_with("/json") {
                 for (pointer, value) in &state.patches {
@@ -175,9 +221,22 @@ fn patch(found: &mut Value, pointer: &str, value: Option<Value>) {
     };
 }
 
-fn answer(state: &mut State, method: &str, target: &str) -> (u16, Option<Value>) {
+fn answer(state: &mut State, method: &str, target: &str, body: &str) -> (u16, Option<Value>) {
     state.requests.push(format!("{method} {target}"));
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    if path == "/containers/json" {
+        let wanted = volume_filter(query);
+        let found: Vec<Value> = state
+            .containers
+            .iter()
+            .filter(|(_, container)| wanted.as_ref().is_some_and(|name| container.volumes.iter().any(|volume| volume == name)))
+            .map(|(name, _)| json!({"Names": [format!("/{name}")]}))
+            .collect();
+        return (200, Some(json!(found)));
+    }
+    if let Some(rest) = path.strip_prefix("/volumes") {
+        return volume_route(state, method, rest, body);
+    }
     let rest = path.strip_prefix("/containers/").unwrap_or_default();
     let (reference, verb) = rest.split_once('/').unwrap_or((rest, ""));
     // Docker resolves a name, a full ID or an ID prefix.
@@ -247,6 +306,75 @@ fn answer(state: &mut State, method: &str, target: &str) -> (u16, Option<Value>)
         }
         _ => (400, None),
     }
+}
+
+/// The volume name in a container-list `filters` query, when it names one.
+fn volume_filter(query: &str) -> Option<String> {
+    let encoded = query.split('&').find_map(|part| part.strip_prefix("filters="))?;
+    let text = percent_decode(encoded);
+    let value: Value = serde_json::from_str(&text).ok()?;
+    value.get("volume")?.as_object()?.keys().next().cloned()
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let Ok(byte) = u8::from_str_radix(&text[index + 1..index + 3], 16) {
+                out.push(byte);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn volume_route(state: &mut State, method: &str, rest: &str, body: &str) -> (u16, Option<Value>) {
+    if method == "POST" && rest == "/create" {
+        let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+        let Some(name) = parsed.get("Name").and_then(Value::as_str).filter(|name| !name.is_empty()) else {
+            return (400, Some(json!({"message": "bad volume"})));
+        };
+        if parsed.get("Driver").and_then(Value::as_str) != Some("local") {
+            return (400, Some(json!({"message": "bad volume"})));
+        }
+        state.named_volumes.entry(name.to_owned()).or_insert_with(|| KeptVolume { reported: name.to_owned(), data: String::new() });
+        return (201, Some(volume_body(state, name)));
+    }
+    let Some(name) = rest.strip_prefix('/') else { return (400, None) };
+    if name.is_empty() || name.contains('/') {
+        return (400, None);
+    }
+    match method {
+        "GET" => {
+            if !state.named_volumes.contains_key(name) {
+                return (404, Some(json!({"message": "no such volume"})));
+            }
+            (200, Some(volume_body(state, name)))
+        }
+        "DELETE" => {
+            let used = state.containers.values().any(|container| container.volumes.iter().any(|volume| volume == name));
+            if used {
+                return (409, Some(json!({"message": "volume is in use"})));
+            }
+            if state.named_volumes.remove(name).is_some() {
+                (204, None)
+            } else {
+                (404, Some(json!({"message": "no such volume"})))
+            }
+        }
+        _ => (400, None),
+    }
+}
+
+fn volume_body(state: &State, name: &str) -> Value {
+    let reported = state.named_volumes.get(name).map(|volume| volume.reported.clone()).unwrap_or_default();
+    json!({"Name": reported, "Driver": "local", "Scope": "local", "UsageData": {"RefCount": -1, "Size": -1}})
 }
 
 /// A journal for one order: what `record` wrote, and how often.
@@ -1074,5 +1202,75 @@ fn ensure_ignores_started_at_whatever_its_type() {
         fake.state.lock().expect("state").patches = vec![("/State/StartedAt", Some(started_at.clone()))];
         assert_eq!(parity_code(&fake.parity("running")), Ok(0), "{started_at}");
         assert_eq!(parity_code(&fake.parity("stopped")), Ok(1), "{started_at}");
+    }
+}
+
+fn volume_code(order: &Value) -> Result<u32, &'static str> {
+    volume_ensure(order).map_err(|failure| failure.code)
+}
+
+#[test]
+fn a_kept_volume_stays_and_a_removed_one_is_read_back_gone() {
+    let fake = Fake::new();
+    fake.keep("data", "kept");
+    fake.keep("other", "neighbor");
+    assert_eq!(volume_code(&fake.volume_order("present")), Ok(0));
+    assert_eq!(fake.volume_data("data").as_deref(), Some("kept"));
+    assert_eq!(fake.changing(), Vec::<String>::new());
+
+    assert_eq!(volume_code(&fake.volume_order("absent")), Ok(1));
+    assert_eq!(fake.volume_data("data"), None);
+    assert_eq!(fake.volume_data("other").as_deref(), Some("neighbor"));
+    let delete = fake.changing();
+    assert_eq!(delete, ["DELETE /volumes/data"]);
+    // A repeat of the removal finds nothing and changes nothing.
+    assert_eq!(volume_code(&fake.volume_order("absent")), Ok(0));
+    assert_eq!(fake.changing(), delete);
+}
+
+#[test]
+fn a_missing_volume_is_created_once_and_a_missing_removal_is_zero() {
+    let fake = Fake::new();
+    assert_eq!(volume_code(&fake.volume_order("absent")), Ok(0));
+    assert_eq!(volume_code(&fake.volume_order("absent")), Ok(0));
+    assert_eq!(fake.changing(), Vec::<String>::new());
+
+    assert_eq!(volume_code(&fake.volume_order("present")), Ok(1));
+    assert_eq!(fake.volume_data("data").as_deref(), Some(""));
+    fake.state.lock().expect("state").named_volumes.get_mut("data").expect("created").data = "kept".to_owned();
+    assert_eq!(volume_code(&fake.volume_order("present")), Ok(0));
+    assert_eq!(fake.volume_data("data").as_deref(), Some("kept"));
+    assert_eq!(fake.changing(), ["POST /volumes/create"]);
+}
+
+#[test]
+fn absent_refuses_an_in_use_volume_and_a_volume_that_is_not_the_named_one() {
+    let fake = Fake::new();
+    fake.keep("data", "kept");
+    fake.with("web-1", "abc123", "exited");
+    fake.change("web-1", |container| container.volumes = vec!["data".to_owned()]);
+    assert_eq!(volume_code(&fake.volume_order("absent")), Err("docker.volume_in_use"));
+    assert_eq!(fake.volume_data("data").as_deref(), Some("kept"));
+    assert_eq!(fake.changing(), Vec::<String>::new());
+
+    let other = Fake::new();
+    other.keep_as("data", "other", "kept");
+    assert_eq!(volume_code(&other.volume_order("absent")), Err("docker.volume_unrelated"));
+    assert_eq!(volume_code(&other.volume_order("present")), Err("docker.volume_unrelated"));
+    assert_eq!(other.volume_data("data").as_deref(), Some("kept"));
+    assert_eq!(other.changing(), Vec::<String>::new());
+}
+
+#[test]
+fn volume_input_is_typed() {
+    let fake = Fake::new();
+    for order in [
+        json!({"socket": fake.socket, "name": "data-*", "state": "absent", "timeout_seconds": 3}),
+        json!({"socket": fake.socket, "name": "data", "state": "absent", "timeout_seconds": 3, "command": ["docker", "volume", "rm"]}),
+        json!({"socket": "relative.sock", "name": "data", "state": "present", "timeout_seconds": 3}),
+        json!({"socket": fake.socket, "name": "data", "state": "gone", "timeout_seconds": 3}),
+    ] {
+        assert_eq!(volume_code(&order), Err("docker.input_invalid"), "{order}");
+        assert_eq!(fake.requests(), Vec::<String>::new(), "{order}");
     }
 }
