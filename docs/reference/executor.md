@@ -1894,9 +1894,11 @@ The primitive reads an image's `VOLUME` paths before it changes a container. A p
 | Missing | `running` or `stopped` | `POST /containers/create?name=<name>`, then `POST /containers/<id>/start` when `running`. One change |
 | Same image, mounts and env, already `running`, or `exited` or `created` when stopped is ordered | the same | Nothing. A repeat creates nothing. The answer is 0 |
 | Same image, mounts and env, and a status this order can start or stop | the other of `running` or `stopped` | The start or the stop only, after the auto-remove check. One change |
-| Image, mounts or env differ, and the status is `running`, `exited` or `created` | either | Refuses auto-remove, stages the replacement, and swaps it in only after Docker accepts it. A failure restores the old container. One change |
+| Image, mounts or env differ, and the status is `running`, `exited` or `created` | either | Refuses auto-remove, stages the replacement, and keeps the previous container until read-back succeeds. A failed read-back restores it. One change |
 | Image, mounts or env differ, and the status is anything else, such as `paused` | either | Refuses `docker.container_state_unsupported` and does not delete |
 | Not the ordered image, mounts, env or status after the change | either | `docker.readback_mismatch`. The detail says `image differs`, `mounts differ` or `env differs`, and does not include an env value |
+
+A replacement is created under another name and, when the order wants it running, started there while the current container keeps its name. The current container is then renamed aside and the replacement takes the ordered name. The previous container and its writable layer stay until the replacement reads back as ordered, and only then is the previous container removed. A failed read-back, including when Docker accepted the replacement's start and the process has exited, puts the previous container back on the ordered name, starts it when it was running, and removes the replacement.
 
 A container this order left stopped reads `created` or `exited`. The image matches the resolved local id on `Image` or `Config.Image`. Mounts match as a set, including a `VOLUME` Docker filled in. Every ordered env pair must be present.
 
