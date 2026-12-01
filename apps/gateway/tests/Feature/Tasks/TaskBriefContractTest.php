@@ -467,4 +467,136 @@ describe('brief structure and executable verification gate', function (): void {
         ])->assertStatus(422)
             ->assertJsonPath('error.code', 'tasks.brief_invalid');
     });
+
+    it('ignores completed and cancelled subtasks when checking readiness and moving backlog -> todo', function (TaskStatus $finishedStatus): void {
+        $group = Task::topLevel()->create([
+            'project_id' => $this->project->id,
+            'title' => 'Older group returned to backlog',
+            'brief' => validBoldBrief(),
+            'status' => TaskGroupStatus::Backlog,
+            'orchestration' => 'external',
+            'handoffs_gated' => false,
+            'implementer_model' => 'claude-opus-5-5',
+            'reviewer_model' => 'claude-opus-5-5',
+        ]);
+        Task::query()->create([
+            'parent_id' => $group->id,
+            'position' => 1,
+            'title' => 'Legacy finished subtask',
+            'brief' => "Pre-contract brief without Slice.\n<Owner: old question>",
+            'deliverables' => reviewOnlyDeliverables(),
+            'status' => $finishedStatus,
+        ]);
+        Task::query()->create([
+            'parent_id' => $group->id,
+            'position' => 2,
+            'title' => 'Remaining open subtask',
+            'brief' => '**Slice:** Finish the remaining slice.',
+            'deliverables' => commandDeliverables(),
+            'status' => TaskStatus::Todo,
+        ]);
+
+        $this->getJson("/api/v1/tasks/{$group->id}")
+            ->assertOk()
+            ->assertJsonPath('data.todo_readiness.ready', true)
+            ->assertJsonPath('data.todo_readiness.issues', []);
+
+        $this->patchJson("/api/v1/tasks/{$group->id}", ['status' => 'todo'])
+            ->assertOk()
+            ->assertJsonPath('data.status', 'todo')
+            ->assertJsonPath('data.todo_readiness', null);
+    })->with([
+        'completed subtask' => [TaskStatus::Completed],
+        'cancelled subtask' => [TaskStatus::Cancelled],
+    ]);
+
+    it('still enforces Slice and command-or-Proof on the sole open subtask when another subtask is completed', function (): void {
+        $group = Task::topLevel()->create([
+            'project_id' => $this->project->id,
+            'title' => 'Group with invalid remaining open subtask',
+            'brief' => validBoldBrief(),
+            'status' => TaskGroupStatus::Backlog,
+            'orchestration' => 'external',
+            'handoffs_gated' => false,
+            'implementer_model' => 'claude-opus-5-5',
+            'reviewer_model' => 'claude-opus-5-5',
+        ]);
+        Task::query()->create([
+            'parent_id' => $group->id,
+            'position' => 1,
+            'title' => 'Legacy completed subtask',
+            'brief' => 'No Slice heading here.',
+            'deliverables' => reviewOnlyDeliverables(),
+            'status' => TaskStatus::Completed,
+        ]);
+        $open = Task::query()->create([
+            'parent_id' => $group->id,
+            'position' => 2,
+            'title' => 'Invalid open subtask',
+            'brief' => 'Missing Slice heading.',
+            'deliverables' => reviewOnlyDeliverables(),
+            'status' => TaskStatus::Todo,
+        ]);
+
+        $show = $this->getJson("/api/v1/tasks/{$group->id}")->assertOk();
+        $show->assertJsonPath('data.todo_readiness.ready', false);
+        $issues = $show->json('data.todo_readiness.issues');
+        $messages = implode("\n", array_column($issues, 'message'));
+        expect(array_column($issues, 'code'))->toBe(['tasks.brief_invalid', 'tasks.command_deliverable_required'])
+            ->and($messages)->toContain('Invalid open subtask')
+            ->and($messages)->not->toContain('Legacy completed subtask');
+
+        $this->patchJson("/api/v1/tasks/{$group->id}", ['status' => 'todo'])
+            ->assertStatus(422)
+            ->assertJsonPath('error.code', 'tasks.brief_invalid');
+
+        $open->update(['brief' => '**Slice:** Valid slice now.']);
+
+        $this->getJson("/api/v1/tasks/{$group->id}")
+            ->assertOk()
+            ->assertJsonPath('data.todo_readiness.ready', false)
+            ->assertJsonPath('data.todo_readiness.issues.0.code', 'tasks.command_deliverable_required');
+
+        $this->patchJson("/api/v1/tasks/{$group->id}", ['status' => 'todo'])
+            ->assertStatus(422)
+            ->assertJsonPath('error.code', 'tasks.command_deliverable_required');
+    });
+
+    it('refuses moving a backlog group to todo when all subtasks are completed or cancelled', function (): void {
+        $group = Task::topLevel()->create([
+            'project_id' => $this->project->id,
+            'title' => 'All subtasks finished',
+            'brief' => validBoldBrief(),
+            'status' => TaskGroupStatus::Backlog,
+            'orchestration' => 'external',
+            'handoffs_gated' => false,
+            'implementer_model' => 'claude-opus-5-5',
+            'reviewer_model' => 'claude-opus-5-5',
+        ]);
+        Task::query()->create([
+            'parent_id' => $group->id,
+            'position' => 1,
+            'title' => 'Done subtask',
+            'brief' => 'Legacy done brief.',
+            'deliverables' => reviewOnlyDeliverables(),
+            'status' => TaskStatus::Completed,
+        ]);
+        Task::query()->create([
+            'parent_id' => $group->id,
+            'position' => 2,
+            'title' => 'Cancelled subtask',
+            'brief' => 'Legacy cancelled brief.',
+            'deliverables' => reviewOnlyDeliverables(),
+            'status' => TaskStatus::Cancelled,
+        ]);
+
+        $this->getJson("/api/v1/tasks/{$group->id}")
+            ->assertOk()
+            ->assertJsonPath('data.todo_readiness.ready', false)
+            ->assertJsonPath('data.todo_readiness.issues.0.code', 'tasks.no_open_subtasks');
+
+        $this->patchJson("/api/v1/tasks/{$group->id}", ['status' => 'todo'])
+            ->assertStatus(422)
+            ->assertJsonPath('error.code', 'tasks.no_open_subtasks');
+    });
 });
