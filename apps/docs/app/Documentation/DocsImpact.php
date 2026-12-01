@@ -1642,16 +1642,33 @@ final readonly class DocsImpact
 
     private function matches(string $path, string $pattern): bool
     {
-        foreach ($this->expandBraces($pattern) as $alternative) {
-            $regex = preg_quote($alternative, '#');
-            $regex = str_replace(['\\*\\*', '\\*'], ['.*', '[^/]*'], $regex);
-
-            if (preg_match('#^'.$regex.'$#', $path) === 1 || (str_ends_with($alternative, '/**') && str_starts_with($path, substr($alternative, 0, -3).'/'))) {
+        foreach ($this->alternativeExpressions($pattern) as [$alternative, $regex]) {
+            if (preg_match($regex, $path) === 1 || (str_ends_with($alternative, '/**') && str_starts_with($path, substr($alternative, 0, -3).'/'))) {
                 return true;
             }
         }
 
         return false;
+    }
+
+    /**
+     * Each brace alternative of a pattern with its expression, built once per pattern for the process: a coverage
+     * check decides each pattern against every tracked path. The class is readonly, so the store is this method's
+     * static variable.
+     *
+     * @return list<array{0: string, 1: string}>
+     */
+    private function alternativeExpressions(string $pattern): array
+    {
+        /** @var array<string, list<array{0: string, 1: string}>> $expressions */
+        static $expressions = [];
+
+        return $expressions[$pattern] ??= array_map(static function (string $alternative): array {
+            $regex = preg_quote($alternative, '#');
+            $regex = str_replace(['\\*\\*', '\\*'], ['.*', '[^/]*'], $regex);
+
+            return [$alternative, '#^'.$regex.'$#'];
+        }, $this->expandBraces($pattern));
     }
 
     /** @return list<string> */
