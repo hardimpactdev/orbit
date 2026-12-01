@@ -9,6 +9,9 @@ use App\Domain\GitHub\GitHubPullRequest;
 use App\Domain\GitHub\GitHubPullRequestState;
 use App\Domain\GitHub\GitHubRepository;
 use App\Domain\GitHub\RepositoryPullRequestAccess;
+use App\Domain\Operations\OperationKinds;
+use App\Domain\Operations\OperationStatus;
+use App\Domain\Operations\OperationStore;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskCheckStatus;
 use App\Domain\Tasks\TaskEnd;
@@ -20,6 +23,7 @@ use App\Domain\Tasks\TaskOperations;
 use App\Domain\Tasks\TaskStatus;
 use App\Domain\Tasks\TaskWork;
 use App\Models\Instance;
+use App\Models\Operation;
 use App\Models\Task;
 use Illuminate\Support\Facades\DB;
 use Throwable;
@@ -83,13 +87,11 @@ final readonly class CompleteTaskGroupAction
         if ($group->status !== TaskGroupStatus::Completed) {
             $this->assertCopyDiscardable($group);
         }
-        if ($active && $ended !== null) {
-            $this->recordEndedPullRequest($group, $ended);
-        }
-        app(TaskOperations::class)->cancelOpen($group);
-
-        if ($publishedCommit !== null && $ended !== null) {
+        if ($ended !== null) {
             $this->recordEndedPullRequest($group, $ended, parkedCommit: $publishedCommit);
+        }
+        if ($publishedCommit === null) {
+            app(TaskOperations::class)->cancelOpen($group);
         }
         if ($active) {
             $this->completeOpenSubtasks($group, $carried);
@@ -129,9 +131,22 @@ final readonly class CompleteTaskGroupAction
             || ! $group->tasks->every(static fn (Task $task): bool => in_array($task->status, [TaskStatus::Completed, TaskStatus::Failed, TaskStatus::Cancelled], true))) {
             throw $this->notReady('status');
         }
-        TaskEnd::assertFree($copy->instance);
+        $this->assertParkedTargetFree(OperationKinds::TaskGroupTarget, $group->id);
+        $this->assertParkedTargetFree(OperationKinds::InstanceTarget, $copy->instance->id);
 
         return TaskEnd::watchedPublicationCommit($group) ?? throw $this->notReady('publication');
+    }
+
+    /** A run can still own the target lock after its Operation times out. Open Operations can also run without a lock. */
+    private function assertParkedTargetFree(string $type, int $id): void
+    {
+        $holder = Operation::query()->where('lock_key', OperationStore::lockKey($type, $id))
+            ->orWhere(fn ($open) => $open->where('target_type', $type)->where('target_id', $id)->whereIn('status', OperationStatus::openValues()))
+            ->value('id');
+        if ($holder !== null) {
+            throw new ResourceOperationException('operation.target_busy', 'An Operation still holds the task group or its copy. Retry when it releases the target.', 409,
+                details: ['operation_id' => $holder]);
+        }
     }
 
     /** A parked group needs its current published commit in a PR merged into the default branch, even with a stored receipt. */

@@ -260,7 +260,7 @@ function copyApiCaller(TestCase $test): void
 
 function finishedCopy(Task $group, Operation $operation): Instance
 {
-    $operation->forceFill(['status' => 'succeeded', 'finished_at' => now()])->save();
+    $operation->forceFill(['status' => 'succeeded', 'finished_at' => now(), 'lock_key' => null])->save();
     $copy = Instance::query()->findOrFail($operation->target_id);
     $copy->update(['status' => InstanceState::Active, 'first_setup_pending' => false, 'branch' => $copy->name, 'starting_commit' => str_repeat('c', 40)]);
     $group->update(['status' => TaskGroupStatus::Running]);
@@ -1917,11 +1917,76 @@ describe('completing a parked copy group', function (): void {
         'an approved commit absent from origin' => [fn ($test) => TaskComment::query()->where('task_group_id', $test->group->id)->update(['commit_sha' => str_repeat('d', 40)]), 'tasks.approved_work_unpublished'],
         'an untracked file' => [fn ($test) => $test->ssh->answer = [...$test->ssh->answer, 'state' => 'dirty', 'untracked' => ['count' => 1, 'names' => ['new.php']]], 'tasks.copy_unpublished_work'],
         'an unreadable copy' => [fn ($test) => $test->ssh->answer = [...$test->ssh->answer, 'state' => 'unknown', 'reason' => 'stopped'], 'tasks.copy_workspace_unknown'],
-        'an Operation holds the group' => [fn ($test) => Operation::query()->create(['kind' => 'tasks.publish', 'target_type' => 'task_group', 'target_id' => $test->group->id,
-            'status' => OperationStatus::Running, 'attempts' => 1, 'input' => []]), 'operation.target_busy'],
-        'an Operation holds the copy' => [fn ($test) => Operation::query()->create(['kind' => 'instance.complete', 'target_type' => 'instance', 'target_id' => $test->copy->id,
-            'status' => OperationStatus::Running, 'attempts' => 1, 'input' => []]), 'operation.target_busy'],
     ]);
+
+    it('refuses open Operations without requesting cancellation or changing the parked group or copy', function (string $kind, string $target, OperationStatus $status): void {
+        $group = $this->group;
+        $copy = $this->copy;
+        $holder = Operation::query()->create(['kind' => $kind, 'target_type' => $target, 'target_id' => $target === 'instance' ? $copy->id : $group->id,
+            'status' => $status, 'attempts' => 1, 'input' => []]);
+        $response = $this->postJson("/api/v1/tasks/{$group->id}/complete");
+
+        expect($holder->refresh()->cancel_requested_at)->toBeNull()->and($holder->status)->toBe($status);
+        $response->assertConflict()->assertJsonPath('error.code', 'operation.target_busy')->assertJsonPath('error.details.operation_id', $holder->id);
+        expect($group->refresh()->status)->toBe(TaskGroupStatus::Backlog)->and($group->taskable_id)->toBe($copy->id)
+            ->and($group->watched_pr_state)->toBe('open')->and($group->watched_pr_completion)->toBeNull()->and($group->settled_at)->toBeNull()
+            ->and($copy->refresh()->status)->toBe(InstanceState::Active)->and(Operation::query()->where('kind', 'instance.destroy')->exists())->toBeFalse();
+    })->with([
+        'queued sync' => ['tasks.sync', 'task_group', OperationStatus::Queued],
+        'queued publish' => ['tasks.publish', 'task_group', OperationStatus::Queued],
+        'running publish' => ['tasks.publish', 'task_group', OperationStatus::Running],
+        'waiting publish' => ['tasks.publish', 'task_group', OperationStatus::Waiting],
+        'running copy completion' => ['instance.complete', 'instance', OperationStatus::Running],
+    ]);
+
+    it('preserves a timed-out Operation holding the group or copy', function (string $kind, string $target): void {
+        $group = $this->group;
+        $copy = $this->copy;
+        $id = $target === 'instance' ? $copy->id : $group->id;
+        $holder = Operation::query()->create(['kind' => $kind, 'target_type' => $target, 'target_id' => $id,
+            'lock_key' => OperationStore::lockKey($target, $id), 'status' => OperationStatus::Failed, 'error_code' => 'operation.timed_out',
+            'state' => ['swamp_run_id' => 'run-1', 'native_timeout' => ['budget_seconds' => 900]], 'input' => [], 'attempts' => 1,
+            'cancel_requested_at' => now(), 'finished_at' => now()]);
+        $original = $holder->refresh()->getRawOriginal();
+
+        $this->postJson("/api/v1/tasks/{$group->id}/complete")->assertConflict()
+            ->assertJsonPath('error.code', 'operation.target_busy')->assertJsonPath('error.details.operation_id', $holder->id);
+        expect($holder->refresh()->getRawOriginal())->toBe($original)
+            ->and($group->refresh()->status)->toBe(TaskGroupStatus::Backlog)->and($group->taskable_id)->toBe($copy->id)
+            ->and($group->watched_pr_state)->toBe('open')->and($group->watched_pr_completion)->toBeNull()->and($group->settled_at)->toBeNull()
+            ->and($copy->refresh()->status)->toBe(InstanceState::Active)->and(Operation::query()->where('kind', 'instance.destroy')->exists())->toBeFalse();
+    })->with([
+        'timed-out publish' => ['tasks.publish', 'task_group'],
+        'timed-out sleep' => ['instance.sleep', 'instance'],
+        'timed-out restore' => ['instance.restore', 'instance'],
+        'timed-out copy completion' => ['instance.complete', 'instance'],
+    ]);
+
+    it('rechecks discardability after a copy lock acquired during the GitHub read clears', function (string $kind): void {
+        $group = $this->group;
+        $copy = $this->copy;
+        $holder = new Operation(['kind' => $kind, 'target_type' => 'instance', 'target_id' => $copy->id,
+            'lock_key' => OperationStore::lockKey('instance', $copy->id), 'status' => OperationStatus::Failed, 'error_code' => 'operation.timed_out',
+            'input' => [], 'attempts' => 1, 'cancel_requested_at' => now(), 'finished_at' => now()]);
+        $this->github->shouldReceive('branchHead')->once()->andReturnUsing(function () use ($holder): string {
+            $holder->save();
+
+            return TaskDoneFixture::Commit;
+        });
+        $this->github->shouldReceive('branchHead')->andReturn(TaskDoneFixture::Commit);
+        $this->postJson("/api/v1/tasks/{$group->id}/complete")->assertConflict()
+            ->assertJsonPath('error.code', 'operation.target_busy')->assertJsonPath('error.details.operation_id', $holder->id);
+
+        $this->travel(ExpireOperationAction::HoldMinutes + 1)->minutes();
+        expect(app(ExpireOperationAction::class)->releaseStaleHolds())->toBe(1)->and($holder->refresh()->lock_key)->toBeNull();
+        $this->ssh->answer = [...$this->ssh->answer, 'state' => 'dirty', 'untracked' => ['count' => 1, 'names' => ['new.php']]];
+
+        $this->postJson("/api/v1/tasks/{$group->id}/complete")->assertConflict()
+            ->assertJsonPath('error.code', 'tasks.copy_unpublished_work')->assertJsonPath('error.details.untracked', 1);
+        expect($group->refresh()->status)->toBe(TaskGroupStatus::Backlog)->and($group->taskable_id)->toBe($copy->id)
+            ->and($group->watched_pr_state)->toBe('open')->and($group->settled_at)->toBeNull()
+            ->and($copy->refresh()->status)->toBe(InstanceState::Active)->and(Operation::query()->where('kind', 'instance.destroy')->exists())->toBeFalse();
+    })->with(['instance.restore', 'instance.complete']);
 });
 
 describe('a stop of a subtask in a copy', function (): void {

@@ -438,7 +438,9 @@ Assistance comments at the parent group level stay on the task group independent
 
 `POST /api/v1/tasks/{task}/complete` (`task:complete`) completes a `settling` group (or a group whose watched PR merged/closed), interrupts open subtasks, and destroys the task copy workspace.
 
-A group parked in `backlog` can complete by ID once every child has ended and the group still owns its task copy. Orbit checks that the watched PR is the group's current published PR, then reads GitHub to confirm it merged into the Project's default branch with the latest published commit in its head's history. A stored PR state alone cannot authorize removal. Completion applies the usual approved-work, open Operation and workspace checks, records the merge, and keeps the copy attached until its destroy succeeds.
+A group parked in `backlog` can complete by ID once every child has ended and the group still owns its task copy. An open Operation on the group or copy, or an Operation that still holds either target lock after a timeout, blocks completion with HTTP 409 `operation.target_busy`. The group stays in `backlog`, and Orbit leaves the named Operation alone.
+
+Once both targets are free, Orbit checks that the watched PR is the group's current published PR and confirms on GitHub that it merged into the Project's default branch with the latest published commit in its head's history. Each eligible attempt verifies the approved work and reads the copy for unpublished work before recording the merge. The copy stays attached until its destroy succeeds.
 
 ### Cancel a stuck task
 
