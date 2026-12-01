@@ -67,7 +67,12 @@ pub fn link_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
         apply(system, "domain", link, &input.domains)?;
         changes += 1;
     }
-    if held.default_route != input.default_route {
+    let default_route = if changes > 0 {
+        flag(&field(system, "default-route", link)?)?
+    } else {
+        held.default_route
+    };
+    if default_route != input.default_route {
         let flag = if input.default_route { "yes" } else { "no" };
         apply(system, "default-route", link, &[flag.to_owned()])?;
         changes += 1;
@@ -117,11 +122,22 @@ fn apply(system: &impl System, verb: &str, link: &str, values: &[String]) -> Res
         .map_err(|_| command_failed(link, verb))
 }
 
-/// One `Link <index> (<name>): <values>` line. Every other line, `Global:` included, is ignored. The named link twice is an error.
+/// One `Link <index> (<name>): <values>` entry and any indented continuation lines that follow it.
+/// Every other entry, `Global:` included, is ignored. The named link twice is an error.
 fn values(stdout: &str, link: &str) -> Result<Vec<String>, &'static str> {
-    let mut found = None;
+    let mut found: Option<Vec<String>> = None;
+    let mut collecting = false;
     for line in stdout.lines() {
-        let Some((name, values)) = link_line(line.trim()) else {
+        if collecting {
+            if line.starts_with([' ', '\t']) {
+                if let Some(items) = found.as_mut() {
+                    items.extend(line.split_whitespace().map(str::to_owned));
+                }
+                continue;
+            }
+            collecting = false;
+        }
+        let Some((name, items)) = link_line(line) else {
             continue;
         };
         if name != link {
@@ -130,7 +146,8 @@ fn values(stdout: &str, link: &str) -> Result<Vec<String>, &'static str> {
         if found.is_some() {
             return Err("the link is named twice");
         }
-        found = Some(values);
+        found = Some(items);
+        collecting = true;
     }
     found.ok_or("the link is absent")
 }

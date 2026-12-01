@@ -10,10 +10,26 @@ use serde_json::{json, Value};
 
 use super::*;
 
+enum DefaultRoute {
+    /// Explicitly configured via `resolvectl default-route` (or fixed in a test fixture).
+    Fixed(bool),
+    /// Unset (`-1` in systemd-resolved): derived from the link's routing domains until set explicitly.
+    Derived,
+}
+
+impl DefaultRoute {
+    fn effective(&self, domains: &[String]) -> bool {
+        match self {
+            Self::Fixed(value) => *value,
+            Self::Derived => domains.is_empty() || domains.iter().any(|domain| domain == "~."),
+        }
+    }
+}
+
 struct Setting {
     servers: Vec<String>,
     domains: Vec<String>,
-    default_route: bool,
+    default_route: DefaultRoute,
 }
 
 struct Fake {
@@ -26,6 +42,8 @@ struct Fake {
     show_all: Cell<bool>,
     /// The next change stores a different server list, so the read-back differs.
     spoil: Cell<bool>,
+    /// Wrap `resolvectl` output onto indented continuation lines at this column width, matching piped stdout.
+    wrap_at: Cell<Option<usize>>,
 }
 
 impl Fake {
@@ -37,6 +55,7 @@ impl Fake {
             fail: RefCell::default(),
             show_all: Cell::default(),
             spoil: Cell::default(),
+            wrap_at: Cell::default(),
         }
     }
 
@@ -50,7 +69,7 @@ impl Fake {
         (
             setting.servers.clone(),
             setting.domains.clone(),
-            setting.default_route,
+            setting.default_route.effective(&setting.domains),
         )
     }
 
@@ -78,16 +97,37 @@ impl Fake {
         };
         let mut out = String::new();
         if self.show_all.get() && verb == "dns" {
-            out.push_str("Global: 9.9.9.9\n");
+            let global = if self.wrap_at.get().is_some() {
+                strings(&[
+                    "9.9.9.9",
+                    "149.112.112.112",
+                    "2620:fe::fe",
+                    "2620:fe::9",
+                    "1.1.1.1",
+                    "1.0.0.1",
+                    "8.8.8.8",
+                    "8.8.4.4",
+                ])
+            } else {
+                strings(&["9.9.9.9"])
+            };
+            write_wrapped(&mut out, "Global:", &global, self.wrap_at.get());
         }
         for (offset, (name, setting)) in shown.into_iter().enumerate() {
-            let values = match verb {
-                "dns" => setting.servers.join(" "),
-                "domain" => setting.domains.join(" "),
-                "default-route" => String::from(if setting.default_route { "yes" } else { "no" }),
-                _ => String::new(),
+            let items = match verb {
+                "dns" => setting.servers.clone(),
+                "domain" => setting.domains.clone(),
+                "default-route" => vec![String::from(
+                    if setting.default_route.effective(&setting.domains) {
+                        "yes"
+                    } else {
+                        "no"
+                    },
+                )],
+                _ => Vec::new(),
             };
-            let _ = writeln!(out, "Link {} ({name}): {values}", offset + 2);
+            let prefix = format!("Link {} ({name}):", offset + 2);
+            write_wrapped(&mut out, &prefix, &items, self.wrap_at.get());
         }
         out
     }
@@ -111,8 +151,8 @@ impl Fake {
             "domain" => setting.domains = cleared(rest),
             "default-route" => {
                 setting.default_route = match rest {
-                    [value] if value == "yes" => true,
-                    [value] if value == "no" => false,
+                    [value] if value == "yes" => DefaultRoute::Fixed(true),
+                    [value] if value == "no" => DefaultRoute::Fixed(false),
                     _ => return Err(format!("default-route takes yes or no: {argv:?}")),
                 };
             }
@@ -123,6 +163,31 @@ impl Fake {
         }
         Ok(String::new())
     }
+}
+
+fn write_wrapped(out: &mut String, prefix: &str, items: &[String], wrap_at: Option<usize>) {
+    let Some(width) = wrap_at else {
+        let _ = writeln!(out, "{prefix} {}", items.join(" "));
+        return;
+    };
+    let indent = prefix.len() + 1;
+    out.push_str(prefix);
+    let mut column = prefix.len();
+    for (index, item) in items.iter().enumerate() {
+        if index > 0 && column + 1 + item.len() > width {
+            out.push('\n');
+            for _ in 0..indent {
+                out.push(' ');
+            }
+            out.push_str(item);
+            column = indent + item.len();
+        } else {
+            out.push(' ');
+            out.push_str(item);
+            column += 1 + item.len();
+        }
+    }
+    out.push('\n');
 }
 
 fn cleared(rest: &[String]) -> Vec<String> {
@@ -137,7 +202,15 @@ fn setting(servers: &[&str], domains: &[&str], route: &str) -> Setting {
     Setting {
         servers: servers.iter().copied().map(str::to_owned).collect(),
         domains: domains.iter().copied().map(str::to_owned).collect(),
-        default_route: route == "yes",
+        default_route: DefaultRoute::Fixed(route == "yes"),
+    }
+}
+
+fn derived_setting(servers: &[&str], domains: &[&str]) -> Setting {
+    Setting {
+        servers: servers.iter().copied().map(str::to_owned).collect(),
+        domains: domains.iter().copied().map(str::to_owned).collect(),
+        default_route: DefaultRoute::Derived,
     }
 }
 
@@ -409,4 +482,207 @@ fn link_ensure_refuses_a_bad_input_before_any_command() {
     }
     assert!(fake.ran.borrow().is_empty(), "a refused input runs nothing");
     assert_eq!(fake.held("eth0").0, vec!["8.8.8.8".to_owned()]);
+}
+
+#[test]
+fn link_ensure_reads_wrapped_multiline_dns_output() {
+    let fake = Fake::new();
+    fake.show_all.set(true);
+    fake.wrap_at.set(Some(80));
+    let other_servers = [
+        "2001:db8:aaaa::1",
+        "2001:db8:aaaa::2",
+        "2001:db8:aaaa::3",
+        "2001:db8:aaaa::4",
+        "2001:db8:aaaa::5",
+    ];
+    let servers = [
+        "2001:db8:1::1",
+        "2001:db8:2::2",
+        "2001:db8:3::3",
+        "2001:db8:4::4",
+        "2001:db8:5::5",
+        "2001:db8:6::6",
+    ];
+    fake.insert("eth0", setting(&other_servers, &["~public.example"], "yes"));
+    fake.insert("wg0", setting(&servers, &["~a.test"], "no"));
+    fake.insert("zz0", setting(&other_servers, &["~other.example"], "yes"));
+
+    assert!(
+        fake.render("dns", "wg0")
+            .lines()
+            .any(|line| line.starts_with(' ')),
+        "dns fixture must wrap onto indented continuation lines"
+    );
+
+    let unchanged = order("wg0", &servers, &["~a.test"], "no");
+    assert_eq!(link_ensure(&fake, &unchanged).expect("unchanged"), 0);
+    assert!(fake.sets().is_empty());
+
+    let updated_servers = [
+        "2001:db8:1::1",
+        "2001:db8:2::2",
+        "2001:db8:3::3",
+        "2001:db8:4::4",
+        "2001:db8:5::5",
+        "2001:db8:6::6",
+        "2001:db8:7::7",
+    ];
+    let updated = order("wg0", &updated_servers, &["~a.test"], "no");
+    assert_eq!(link_ensure(&fake, &updated).expect("converged"), 1);
+    let mut expected_argv = strings(&["resolvectl", "dns", "wg0"]);
+    expected_argv.extend(strings(&updated_servers));
+    assert_eq!(fake.sets(), vec![expected_argv]);
+    assert_eq!(
+        fake.held("wg0"),
+        (strings(&updated_servers), strings(&["~a.test"]), false)
+    );
+    assert_eq!(fake.held("eth0").0, strings(&other_servers));
+    assert_eq!(fake.held("zz0").0, strings(&other_servers));
+    fake.ran.borrow_mut().clear();
+    assert_eq!(link_ensure(&fake, &updated).expect("repeat"), 0);
+    assert!(fake.sets().is_empty());
+}
+
+#[test]
+fn link_ensure_reads_wrapped_multiline_domain_output() {
+    let fake = Fake::new();
+    fake.show_all.set(true);
+    fake.wrap_at.set(Some(80));
+    let other_domains = [
+        "~other-one.example.test",
+        "~other-two.example.test",
+        "~other-three.example.test",
+        "~other-four.example.test",
+    ];
+    let domains = [
+        "~alpha.internal.example",
+        "~bravo.internal.example",
+        "~charlie.internal.example",
+        "~delta.internal.example",
+        "~echo.internal.example",
+    ];
+    fake.insert("eth0", setting(&["8.8.8.8"], &other_domains, "yes"));
+    fake.insert("wg0", setting(&["10.44.0.1"], &domains, "no"));
+    fake.insert("zz0", setting(&["8.8.4.4"], &other_domains, "yes"));
+
+    assert!(
+        fake.render("domain", "wg0")
+            .lines()
+            .any(|line| line.starts_with(' ')),
+        "domain fixture must wrap onto indented continuation lines"
+    );
+
+    let unchanged = order("wg0", &["10.44.0.1"], &domains, "no");
+    assert_eq!(link_ensure(&fake, &unchanged).expect("unchanged"), 0);
+    assert!(fake.sets().is_empty());
+
+    let updated_domains = [
+        "~alpha.internal.example",
+        "~bravo.internal.example",
+        "~charlie.internal.example",
+        "~delta.internal.example",
+        "~echo.internal.example",
+        "~foxtrot.internal.example",
+    ];
+    let updated = order("wg0", &["10.44.0.1"], &updated_domains, "no");
+    assert_eq!(link_ensure(&fake, &updated).expect("converged"), 1);
+    let mut expected_argv = strings(&["resolvectl", "domain", "wg0"]);
+    expected_argv.extend(strings(&updated_domains));
+    assert_eq!(fake.sets(), vec![expected_argv]);
+    assert_eq!(
+        fake.held("wg0"),
+        (strings(&["10.44.0.1"]), strings(&updated_domains), false)
+    );
+    assert_eq!(fake.held("eth0").1, strings(&other_domains));
+    assert_eq!(fake.held("zz0").1, strings(&other_domains));
+    fake.ran.borrow_mut().clear();
+    assert_eq!(link_ensure(&fake, &updated).expect("repeat"), 0);
+    assert!(fake.sets().is_empty());
+}
+
+#[test]
+fn link_ensure_reconciles_derived_default_route_from_yes_to_no_after_domain_write() {
+    let fake = Fake::new();
+    fake.insert("eth0", setting(&["8.8.8.8"], &["~public.example"], "yes"));
+    // Derived default_route starts as `yes` with no routing domains, then flips to `no` once `~corp.example` is added.
+    fake.insert("wg0", derived_setting(&["10.44.0.1"], &[]));
+
+    let input = order("wg0", &["10.44.0.1"], &["~corp.example"], "yes");
+    assert_eq!(link_ensure(&fake, &input).expect("converged"), 2);
+    assert_eq!(
+        fake.sets(),
+        vec![
+            strings(&["resolvectl", "domain", "wg0", "~corp.example"]),
+            strings(&["resolvectl", "default-route", "wg0", "yes"]),
+        ]
+    );
+    assert_eq!(
+        fake.held("wg0"),
+        (
+            vec!["10.44.0.1".to_owned()],
+            vec!["~corp.example".to_owned()],
+            true
+        )
+    );
+    assert_named(&fake, "wg0", "eth0");
+    fake.ran.borrow_mut().clear();
+    assert_eq!(link_ensure(&fake, &input).expect("repeat"), 0);
+    assert!(fake.sets().is_empty());
+}
+
+#[test]
+fn link_ensure_reconciles_derived_default_route_from_no_to_yes_when_clearing_domains() {
+    let fake = Fake::new();
+    fake.insert("eth0", setting(&["8.8.8.8"], &["~public.example"], "yes"));
+    // Derived default_route starts as `no` with `~corp.example`, then flips to `yes` when domains are cleared.
+    fake.insert("wg0", derived_setting(&["10.44.0.1"], &["~corp.example"]));
+
+    let input = order("wg0", &["10.44.0.1"], &[], "no");
+    assert_eq!(link_ensure(&fake, &input).expect("converged"), 2);
+    assert_eq!(
+        fake.sets(),
+        vec![
+            strings(&["resolvectl", "domain", "wg0", ""]),
+            strings(&["resolvectl", "default-route", "wg0", "no"]),
+        ]
+    );
+    assert_eq!(
+        fake.held("wg0"),
+        (vec!["10.44.0.1".to_owned()], Vec::new(), false)
+    );
+    assert_named(&fake, "wg0", "eth0");
+    fake.ran.borrow_mut().clear();
+    assert_eq!(link_ensure(&fake, &input).expect("repeat"), 0);
+    assert!(fake.sets().is_empty());
+}
+
+#[test]
+fn link_ensure_reconciles_derived_default_route_from_no_to_yes_when_adding_root_domain() {
+    let fake = Fake::new();
+    fake.insert("eth0", setting(&["8.8.8.8"], &["~public.example"], "yes"));
+    // Derived default_route starts as `no` with `~corp.example`, then flips to `yes` when `~.` is added.
+    fake.insert("wg0", derived_setting(&["10.44.0.1"], &["~corp.example"]));
+
+    let input = order("wg0", &["10.44.0.1"], &["~.", "~corp.example"], "no");
+    assert_eq!(link_ensure(&fake, &input).expect("converged"), 2);
+    assert_eq!(
+        fake.sets(),
+        vec![
+            strings(&["resolvectl", "domain", "wg0", "~.", "~corp.example"]),
+            strings(&["resolvectl", "default-route", "wg0", "no"]),
+        ]
+    );
+    assert_eq!(
+        fake.held("wg0"),
+        (
+            vec!["10.44.0.1".to_owned()],
+            vec!["~.".to_owned(), "~corp.example".to_owned()],
+            false
+        )
+    );
+    assert_named(&fake, "wg0", "eth0");
+    fake.ran.borrow_mut().clear();
+    assert_eq!(link_ensure(&fake, &input).expect("repeat"), 0);
+    assert!(fake.sets().is_empty());
 }
