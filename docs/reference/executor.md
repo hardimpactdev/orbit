@@ -332,7 +332,7 @@ The exact form writes and deletes one shape, the one Orbit's rules take. Each ne
 | `interface_out` | `out on <interface>`, on a route rule that has `interface_in` |
 | `source`, `destination` | `any`, one canonical IPv4 or IPv6 address, or one canonical CIDR; `destination` is `any` when left out |
 | `port`, `protocol` | One port; `tcp` or `udp` |
-| `position` | The 1-based place in `ufw status numbered`. Left out, the rule is appended and not moved |
+| `position` | The 1-based place in `ufw status numbered`. An expanded application profile is one number. Left out, the rule is appended and not moved |
 
 Any other field or value refuses `firewall.input_invalid` before any read or write. That covers a port range or list, an action other than `allow` or `deny`, another protocol, a log, a direction, an application and `retain`. A CIDR that is not the canonical network, a position of `0`, a position on a `route` rule, and a position on a rule from and to anywhere are refused the same way.
 
@@ -342,11 +342,11 @@ An executor reports `ufw.ensure_rule_placed` when it accepts `deny`, a CIDR and 
 
 The order names the interface, the CIDR, the action and the position. The primitive builds `ufw insert` or an append from those fields and the fixed words `in`, `on`, `from`, `to`, `port`, `proto` and `comment`. It takes no command string. One rule stays one resource: an ordered pair is two rules, each with its own position.
 
-`ufw status numbered` lists every IPv4 rule, then every IPv6 rule. That is the order of the tuple records. A position names one record, so a rule from and to anywhere, which has one record per family, takes no position. Position `1` on an empty family appends, which is where ufw places the first rule of that family.
+`ufw status numbered` lists every IPv4 rule, then every IPv6 rule. An application profile that expands to several protocol and port tuples is one number, the way ufw's `get_rules_count` counts stored tuples. A position names that number, so a rule from and to anywhere, which has one record per family, takes no position. Position `1` on an empty family appends, which is where ufw places the first rule of that family.
 
-A later place among the family's rules is `ufw insert`. The next place after that family's rules appends. An appended IPv4 rule lands at the end of the IPv4 rules, ahead of the IPv6 rules. An appended IPv6 rule lands at the end. A rule that already sits at its position is left alone. A repeat changes nothing.
+A later place among the family's rules is `ufw insert`. The next place after that family's rules appends. An appended IPv4 rule lands at the end of the IPv4 rules, ahead of the IPv6 rules. An appended IPv6 rule lands at the end. Both family counts skip a repeated application tuple, so the IPv6 numbers follow the logical IPv4 count. A rule already at its number is left alone. A repeat changes nothing.
 
-A rule at another index is deleted by its specification and inserted at the position. The read-back checks the index. An absent rule is deleted by its specification wherever it sits, and the delete names that rule only. A failed `ufw` change stops. Every rule the order does not name stays where it was. A move that deletes the owned rule and then fails to insert it leaves that rule absent until a repeat.
+A rule at another number is deleted by its specification and inserted at the position. The read-back checks that number. An absent rule is deleted by its specification wherever it sits, and the delete names that rule only. A failed `ufw` change stops. Every rule the order does not name stays where it was. When the insert fails after that delete, the primitive writes the previous number back before it returns the failure.
 
 #### Records the exact form reads
 

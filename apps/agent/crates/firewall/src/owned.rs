@@ -3,7 +3,8 @@
 //!
 //! The primitive writes and deletes one shape: an `allow` (plain or `route`) or a `deny` that is not a `route` rule, with
 //! exact interfaces, one address, one canonical CIDR or `any` on each side, `tcp` or `udp`, one destination port and the
-//! exact comment. A `position` places that one rule. It reads ufw's own records, the `### tuple ###` lines of
+//! exact comment. A `position` places that one rule at ufw's logical number, where an application profile that expands
+//! to several tuples counts once. It reads ufw's own records, the `### tuple ###` lines of
 //! `/etc/ufw/user.rules` and `/etc/ufw/user6.rules`, which exist whether or not the
 //! firewall is active and keep each family and each comment (hex-encoded, so read whole) apart. A record belongs to the rule
 //! only when its traffic, action, log and comment all match. ufw keeps one rule per traffic tuple and family, replaces it on
@@ -46,7 +47,8 @@ pub struct Tuple {
     pub protocol: String,
     /// The exact comment, from the order.
     pub comment: String,
-    /// The 1-based place in ufw's numbered rules. The list omits it: a listed rule is deleted by its specification.
+    /// The 1-based place in ufw's numbered rules. An application profile that expands to several tuples is one place.
+    /// The list omits it: a listed rule is deleted by its specification.
     #[serde(skip)]
     pub position: Option<u32>,
 }
@@ -425,15 +427,77 @@ fn add_args(tuple: &Tuple, family: IpFamily, insert: Option<u32>) -> Vec<String>
     words
 }
 
+/// An application name from a tuple field, or `None` for ufw's empty `-`.
+fn app_label(raw: &str) -> Option<String> {
+    (raw != "-").then(|| raw.replace("%20", " "))
+}
+
+/// The identity ufw's `UFWRule.get_app_tuple` shares across every stored tuple of one application rule, or `None` when
+/// the record is not an application profile. The interface suffix is the stored field with `!` written as a space, which
+/// is the suffix `get_app_tuple` builds from the interface names.
+fn app_tuple(record: &Record) -> Option<String> {
+    let apps = record.apps.split_once(' ')?;
+    let body = match (app_label(apps.0), app_label(apps.1)) {
+        (None, None) => return None,
+        (None, Some(sapp)) => format!("{} {} {sapp} {}", record.port, record.destination, record.source),
+        (Some(dapp), None) => format!("{dapp} {} {} {}", record.destination, record.source_port, record.source),
+        (Some(destination_app), Some(source_app)) => {
+            format!("{destination_app} {} {source_app} {}", record.destination, record.source)
+        }
+    };
+    Some(format!("{body} {}", record.interfaces.replace('!', " ")))
+}
+
+/// Whether `record` takes the next number. ufw's `get_rules_count` and `get_rule_by_number` skip a later tuple whose
+/// `get_app_tuple` was already seen, so an expanded application profile is one rule.
+fn claims_number(record: &Record, seen: &mut Vec<String>) -> bool {
+    let Some(key) = app_tuple(record) else {
+        return true;
+    };
+    if seen.contains(&key) {
+        return false;
+    }
+    seen.push(key);
+    true
+}
+
+/// How many logical rules `family` has, as `get_rules_count` counts that family's stored tuples.
+fn family_count(records: &[Record], family: IpFamily) -> usize {
+    let mut seen = Vec::new();
+    let mut count = 0;
+    for record in records.iter().filter(|record| record.family == family) {
+        if claims_number(record, &mut seen) {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// The 1-based place of `wanted` in `ufw status numbered`, as `get_rule_by_number` walks IPv4 then IPv6.
+fn numbered_at(records: &[Record], wanted: &Record) -> Option<u32> {
+    let mut seen = Vec::new();
+    let mut count = 0u32;
+    for record in records {
+        if !claims_number(record, &mut seen) {
+            continue;
+        }
+        count = count.checked_add(1)?;
+        if record == wanted {
+            return Some(count);
+        }
+    }
+    None
+}
+
 /// Where a new record of `family` goes among `rest`, which does not yet hold it. `None` appends. `Some` is the numbered
 /// position `ufw insert` takes. A position outside that family's span refuses.
 ///
-/// `ufw status numbered` lists every IPv4 rule, then every IPv6 rule. `ufw insert` refuses an IPv4 rule past the IPv4
-/// rules and an IPv6 rule among the IPv4 rules. The next place after a family's own rules is an append, which lands at
-/// the end of that family.
+/// `ufw status numbered` lists every IPv4 rule, then every IPv6 rule, and an expanded application profile is one number.
+/// `ufw insert` refuses an IPv4 rule past the IPv4 rules and an IPv6 rule among the IPv4 rules. The next place after a
+/// family's own rules is an append, which lands at the end of that family.
 fn insertion(family: IpFamily, position: u32, rest: &[Record]) -> Result<Option<u32>, Failure> {
-    let v4 = rest.iter().filter(|record| record.family == IpFamily::Four).count();
-    let v6 = rest.iter().filter(|record| record.family == IpFamily::Six).count();
+    let v4 = family_count(rest, IpFamily::Four);
+    let v6 = family_count(rest, IpFamily::Six);
     let target = usize::try_from(position).map_err(|_| Failure::from(BAD))?;
     let (start, end) = match family {
         IpFamily::Four => (1, v4 + 1),
@@ -445,8 +509,9 @@ fn insertion(family: IpFamily, position: u32, rest: &[Record]) -> Result<Option<
     Ok((target != end).then_some(position))
 }
 
-/// Places one present rule at the position the order names. A rule already there is left alone. A rule elsewhere is
-/// deleted by its specification and inserted. A failed insert leaves every other rule where it was.
+/// Places one present rule at the position the order names. A rule already at that logical number is left alone. A rule
+/// elsewhere is deleted by its specification and inserted. If the insert fails after the delete, the previous number is
+/// written back before the failure returns.
 fn place(ufw: &impl Ufw, tuple: &Tuple, managed: &[IpFamily], before: &[Record]) -> Result<u32, Failure> {
     let position = tuple.position.ok_or(Failure::from(BAD))?;
     let family = match families(tuple, managed).as_deref() {
@@ -454,10 +519,7 @@ fn place(ufw: &impl Ufw, tuple: &Tuple, managed: &[IpFamily], before: &[Record])
         _ => return Err(Failure::from(BAD)),
     };
     let wanted = wanted(tuple, family);
-    let Some(index) = usize::try_from(position).ok().and_then(|position| position.checked_sub(1)) else {
-        return Err(Failure::from(BAD));
-    };
-    if before.iter().position(|record| record == &wanted) == Some(index) {
+    if numbered_at(before, &wanted) == Some(position) {
         return Ok(0);
     }
     let mut rest = before.to_vec();
@@ -468,13 +530,22 @@ fn place(ufw: &impl Ufw, tuple: &Tuple, managed: &[IpFamily], before: &[Record])
     let insert = insertion(family, position, &rest)?;
     let mut made = 0;
     if owned.is_some() {
+        let Some(previous) = numbered_at(before, &wanted) else {
+            return Err(Failure::from(BAD));
+        };
+        let restore = insertion(family, previous, &rest)?;
         ufw.apply(&delete_args(tuple, family))?;
         made += 1;
+        if let Err(failure) = ufw.apply(&add_args(tuple, family, insert)) {
+            ufw.apply(&add_args(tuple, family, restore))?;
+            return Err(failure);
+        }
+    } else {
+        ufw.apply(&add_args(tuple, family, insert))?;
     }
-    ufw.apply(&add_args(tuple, family, insert))?;
     made += 1;
     let after = records(ufw, managed)?;
-    if after.iter().position(|record| record == &wanted) != Some(index) {
+    if numbered_at(&after, &wanted) != Some(position) {
         return Err(Failure::from("firewall.verify_failed"));
     }
     Ok(made)

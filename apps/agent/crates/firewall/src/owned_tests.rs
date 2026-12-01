@@ -714,18 +714,61 @@ fn a_failed_change_leaves_the_other_rule_in_place() {
         Err(Failure { code: "firewall.apply_failed", detail: "refused".to_owned() })
     );
     assert_eq!(ufw.rules().iter().map(|rule| rule.comment.as_str()).collect::<Vec<_>>(), ["acme:trust"]);
-    // A move deletes the owned rule first. The insert then fails, and the neighbor stays.
+    // A move deletes the owned rule first. The insert then fails, and the previous place is written back.
     ufw.fail_at.set(None);
     ufw.calls.set(0);
     assert_eq!(ensure_rule(&ufw, &guard("deny", "any", "acme:guard-deny", 1, "present")), Ok(1));
     assert_eq!(ensure_rule(&ufw, &guard("allow", "10.44.0.128/25", "acme:guard", 2, "present")), Ok(1));
     ufw.calls.set(0);
     ufw.fail_at.set(Some(2));
+    ufw.applied.borrow_mut().clear();
     assert_eq!(
         ensure_rule(&ufw, &guard("allow", "10.44.0.128/25", "acme:guard", 1, "present")).map_err(|failure| failure.code),
         Err("firewall.apply_failed")
     );
-    assert_eq!(ufw.rules().iter().map(|rule| rule.comment.as_str()).collect::<Vec<_>>(), ["acme:guard-deny", "acme:trust"]);
+    assert_eq!(
+        *ufw.applied.borrow(),
+        [
+            "--force delete allow in on wg0 from 10.44.0.128/25 to 10.44.0.3 port 8318 proto tcp",
+            "insert 1 allow in on wg0 from 10.44.0.128/25 to 10.44.0.3 port 8318 proto tcp comment acme:guard",
+            "insert 2 allow in on wg0 from 10.44.0.128/25 to 10.44.0.3 port 8318 proto tcp comment acme:guard",
+        ]
+    );
+    assert_eq!(
+        ufw.rules().iter().map(|rule| rule.comment.as_str()).collect::<Vec<_>>(),
+        ["acme:guard-deny", "acme:guard", "acme:trust"]
+    );
+}
+
+#[test]
+fn an_expanded_app_profile_ahead_of_the_owned_rule_is_one_number() {
+    // `Apache Full` is two stored tuples and one logical rule, so three tuples number as two. `get_rules_count` does this.
+    let web80 = "### tuple ### allow tcp 80 0.0.0.0/0 any 0.0.0.0/0 Apache%20Full - in";
+    let web443 = "### tuple ### allow tcp 443 0.0.0.0/0 any 0.0.0.0/0 Apache%20Full - in";
+    let owned = with("### tuple ### allow tcp 8318 10.44.0.3 any 10.44.0.128/25 in_wg0", "acme:guard");
+    let parked = Records::new(&[web80, web443, owned.as_str()], &[]);
+    let at_two = guard("allow", "10.44.0.128/25", "acme:guard", 2, "present");
+    assert_eq!(ensure_rule(&parked, &at_two), Ok(0));
+    // Counting each stored tuple would call this place 3. That number is not the logical place, and it is past the family's span.
+    assert_eq!(ensure_rule(&parked, &guard("allow", "10.44.0.128/25", "acme:guard", 3, "present")), Err(Failure::from("firewall.input_invalid")));
+    assert!(parked.applied.borrow().is_empty(), "a rule already at its number is left alone");
+
+    let later = with("### tuple ### deny tcp 22 10.44.0.3 any 0.0.0.0/0 in_wg0", "acme:later");
+    let placed = with("### tuple ### allow tcp 8318 10.44.0.3 any 10.44.0.128/25 in_wg0", "acme:guard");
+    let moved = Records::new(&[web80, web443, later.as_str()], &[]).then(&[web80, web443, placed.as_str(), later.as_str()], &[]);
+    assert_eq!(ensure_rule(&moved, &at_two), Ok(1));
+    assert_eq!(
+        *moved.applied.borrow(),
+        ["insert 2 allow in on wg0 from 10.44.0.128/25 to 10.44.0.3 port 8318 proto tcp comment acme:guard"]
+    );
+
+    // The profile is one IPv4 number, so the first IPv6 place is 2 and that place appends.
+    let net = with("### tuple ### allow tcp 8080 ::/0 any 2001:db8::/64 in_wg0", "acme:net6");
+    let v6 = Records::new(&[web80, web443], &[]).then(&[web80, web443], &[net.as_str()]);
+    let input = json!({"action": "allow", "interface_in": "wg0", "source": "2001:db8::/64", "destination": "any", "port": "8080",
+        "protocol": "tcp", "comment": "acme:net6", "ensure": "present", "position": 2});
+    assert_eq!(ensure_rule(&v6, &input), Ok(1));
+    assert_eq!(*v6.applied.borrow(), ["allow in on wg0 from 2001:db8::/64 to any port 8080 proto tcp comment acme:net6"]);
 }
 
 #[test]
