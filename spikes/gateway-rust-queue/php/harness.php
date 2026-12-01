@@ -74,6 +74,26 @@ function spikePayload(int $id): array
 function spikeNativeRaise(int $id): void
 {
     $payload = spikePayload($id);
+    $socket = (string) getenv('SPIKE_PRODUCER_SOCKET');
+    if ($socket !== '') {
+        // Persistent producer (alert:serve): one JSON line on a kept-open private Unix socket, one `ok` line back.
+        DB::afterCommit(static function () use ($payload, $socket): void {
+            static $connection = null;
+            $started = hrtime(true);
+            $connection ??= stream_socket_client('unix://'.$socket, $code, $message, 5)
+                ?: throw new RuntimeException("alert:serve unreachable: {$message}");
+            fwrite($connection, json_encode($payload, JSON_THROW_ON_ERROR)."\n");
+            $reply = rtrim((string) fgets($connection));
+            $ms = (hrtime(true) - $started) / 1e6;
+            file_put_contents((string) getenv('SPIKE_PRODUCER_LOG'), json_encode(['request_id' => $payload['request_id'],
+                'exit' => $reply === 'ok' ? 0 : 1, 'ms' => round($ms, 3), 'mode' => 'socket'])."\n", FILE_APPEND);
+            if ($reply !== 'ok') {
+                throw new RuntimeException('alert:serve refused: '.$reply);
+            }
+        });
+
+        return;
+    }
     DB::afterCommit(static function () use ($payload): void {
         $started = hrtime(true);
         $result = Illuminate\Support\Facades\Process::input(json_encode($payload, JSON_THROW_ON_ERROR))

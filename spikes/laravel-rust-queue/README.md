@@ -44,6 +44,30 @@ Same machine and workload as implementation 1: 500 alerts, 3 concurrent jobs, th
 
 For comparison, the PHP Laravel enqueue in implementation 1 (`dispatch()->afterCommit()` onto Redis inside the running PHP process) took 30 ms for 3 jobs. The per-alert process spawn dominates this handoff: about 11 ms per alert, added to the PHP request or worker that commits.
 
+### Persistent producer (`alert:serve`, bin/socket.sh)
+
+Next slice, prompted by the per-alert spawn cost. `alert:serve --socket PATH` keeps one application booted and listens on a private Unix socket: socket 0600, directory required 0700, owner checked. It dispatches one alert per JSON line with the same native `dispatch` call, and answers `ok` or `err <reason>`. With `SPIKE_PRODUCER_SOCKET` set, the PHP `DB::afterCommit` callback writes the same payload over a kept-open connection instead of spawning `alert:dispatch`. The queue, job and worker are the same.
+
+Observed: rollback writes nothing to the socket and enqueues nothing. One commit gives one job with its `request_id`. 501 alerts give 501 signed deliveries, 501 succeeded Activity rows and no duplicate `request_id`. The serving process held 22.9–23.1 MB PSS after the batch.
+
+| 500 alerts, after-commit enqueue from PHP | Total | Per call median / p95 / max |
+| --- | --- | --- |
+| Spawn `alert:dispatch` per alert (2 runs) | 6.44 s, 4.67 s | 10.8 / 18.8 / 29.8 ms; 7.6 / 14.0 / 22.9 ms |
+| Kept-open socket to `alert:serve` (4 runs) | 0.30 s, 2.37 s, 0.47 s, 0.43 s | 0.10 / 0.12 / 0.58 ms … 2.1 / 7.6 / 19.4 ms |
+
+The socket total includes the 500 PHP transactions themselves. The 2.37 s run is an outlier on the shared host, so read the gain as one to two orders of magnitude per alert. The spawn run's worker processed the same batch in 191 ms first to last webhook on its second run (318 ms on the first).
+
+Edge cases, all asserted:
+- `alert:serve` on an existing ordinary file, or on a socket another server is live on, exits non-zero. It deletes and replaces nothing: the file content and the live socket's inode are unchanged.
+- A started request must complete within 5 s (`err request line not complete within 5 s`) and 64 KiB (`err request line longer than 64 KiB`).
+- SIGTERM with an idle client connected stops the server in 6 ms, exit 0.
+- On exit it removes only the socket it bound (checked by device and inode). A path replaced while it served is left alone.
+
+Limits:
+- **One client at a time.** Connections are served sequentially inside the command's application context, so a second PHP process waits until the first disconnects. Horizon's 11 workers or several PHP-FPM requests would queue behind each other; concurrency needs per-connection tasks that keep the framework context.
+- A broken connection is not reconnected by the PHP side. The process is a new long-running unit with its own supervision, restart and socket path to own.
+- A request accepted by the socket before a crash of `alert:serve` and not yet answered is lost to the caller as an error after commit, as with the spawn and with Laravel's own `after_commit` dispatch.
+
 Builds (4 vCPU, rustc 1.100.1, features `redis` + `database-sqlite`, no defaults):
 
 | | laravel-rust app | plain Rust worker (impl. 1) |
@@ -66,5 +90,6 @@ The cold cached-registry release build was slower than the one that downloaded, 
 bin/handoff.sh                                      # broker 16393
 bin/durability.sh                                   # broker 16394, about 2 minutes
 bin/bench.sh 500 3                                  # broker 16395
+bin/socket.sh 500 3                                 # persistent producer + edge cases, broker 16396
 bin/warm.sh                                         # warm edit loop (restores src/main.rs)
 ```

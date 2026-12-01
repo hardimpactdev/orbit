@@ -1,6 +1,7 @@
 //! SendOperationOverdueAlert as a laravel-rust 0.1.1 application: a registered job on the framework's own Redis queue.
 //!
 //!   orbit-alerts alert:dispatch < alert.json      the producer PHP runs after commit: one native `dispatch`
+//!   orbit-alerts alert:serve --socket PATH        a persistent producer: one native `dispatch` per JSON line
 //!   orbit-alerts queue:work [--concurrency N] ...  the framework's worker
 //!   orbit-alerts queue:failed | queue:retry all    the framework's failed-job commands
 //!
@@ -134,6 +135,119 @@ impl DispatchAlert {
     }
 }
 
+/// A persistent producer: listens on a private Unix socket and dispatches one alert per JSON line, answering `ok` or
+/// `err <reason>` per line. Connections are served one at a time, inside this command's application context, so
+/// each dispatch is the same native call `alert:dispatch` makes. Stops on SIGTERM or Ctrl+C, also while a client is
+/// connected and idle.
+#[derive(clap::Parser)]
+#[command(name = "alert:serve")]
+struct ServeAlerts {
+    /// The socket path, which must not exist yet. Its directory must be private (mode 0700); the socket is made 0600.
+    #[arg(long)]
+    socket: std::path::PathBuf,
+}
+
+/// The longest request line, and how long a started request may take to arrive in full.
+const MAX_LINE: u64 = 64 * 1024;
+const LINE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+enum Next {
+    Line(Vec<u8>),
+    Closed,
+    Refused(&'static str),
+    Stop,
+}
+
+/// Waits for a request's first byte as long as the client stays idle, unless SIGTERM or Ctrl+C arrives; then reads the
+/// rest of its line within LINE_TIMEOUT and MAX_LINE.
+async fn next_line(
+    reader: &mut tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>,
+    term: &mut tokio::signal::unix::Signal,
+) -> Next {
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
+    let started = tokio::select! {
+        filled = reader.fill_buf() => matches!(filled, Ok(buf) if !buf.is_empty()),
+        _ = term.recv() => return Next::Stop,
+        _ = tokio::signal::ctrl_c() => return Next::Stop,
+    };
+    if !started {
+        return Next::Closed;
+    }
+    let mut line = Vec::new();
+    match tokio::time::timeout(LINE_TIMEOUT, reader.take(MAX_LINE + 1).read_until(b'\n', &mut line)).await {
+        Err(_) => Next::Refused("err request line not complete within 5 s\n"),
+        Ok(Err(_)) => Next::Closed,
+        Ok(Ok(_)) if line.last() != Some(&b'\n') => {
+            if line.len() as u64 > MAX_LINE { Next::Refused("err request line longer than 64 KiB\n") } else { Next::Closed }
+        }
+        Ok(Ok(_)) => Next::Line(line),
+    }
+}
+
+#[laravel::console::command]
+impl ServeAlerts {
+    async fn handle(self, console: &mut Console) -> laravel::Result<()> {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let fail = |e: std::io::Error| laravel::abort_with(500, e.to_string());
+        let dir = self.socket.parent().ok_or_else(|| laravel::abort_with(400, "socket has no directory"))?;
+        if std::fs::metadata(dir).map_err(fail)?.permissions().mode() & 0o077 != 0 {
+            return Err(laravel::abort_with(400, "the socket directory must not be group or world accessible"));
+        }
+        // bind() refuses an existing path (EADDRINUSE): nothing already there is removed or replaced.
+        let listener = tokio::net::UnixListener::bind(&self.socket)
+            .map_err(|e| laravel::abort_with(409, format!("cannot bind {}: {e}", self.socket.display())))?;
+        let ours = std::fs::symlink_metadata(&self.socket).map(|m| (m.dev(), m.ino())).map_err(fail)?;
+        let result = self.serve(&listener, console).await;
+        // Remove the path only while it is still the socket this process bound.
+        if std::fs::symlink_metadata(&self.socket).is_ok_and(|m| (m.dev(), m.ino()) == ours) {
+            let _ = std::fs::remove_file(&self.socket);
+        }
+        result
+    }
+}
+
+impl ServeAlerts {
+    async fn serve(&self, listener: &tokio::net::UnixListener, console: &mut Console) -> laravel::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        use tokio::io::AsyncWriteExt as _;
+
+        let fail = |e: std::io::Error| laravel::abort_with(500, e.to_string());
+        std::fs::set_permissions(&self.socket, std::fs::Permissions::from_mode(0o600)).map_err(fail)?;
+        console.info(format!("serving {}", self.socket.display()));
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(fail)?;
+        loop {
+            let stream = tokio::select! {
+                accepted = listener.accept() => accepted.map_err(fail)?.0,
+                _ = term.recv() => return Ok(()),
+                _ = tokio::signal::ctrl_c() => return Ok(()),
+            };
+            let (read, mut write) = stream.into_split();
+            let mut reader = tokio::io::BufReader::new(read);
+            loop {
+                let reply = match next_line(&mut reader, &mut term).await {
+                    Next::Stop => return Ok(()),
+                    Next::Closed => break,
+                    Next::Refused(reason) => {
+                        let _ = write.write_all(reason.as_bytes()).await;
+                        break;
+                    }
+                    Next::Line(line) => match serde_json::from_slice::<Value>(&line) {
+                        Ok(Value::Object(payload)) => match laravel::queue::dispatch(SendOperationOverdueAlert { payload }).await {
+                            Ok(_) => "ok\n".to_owned(),
+                            Err(e) => format!("err {}\n", e.to_string().replace('\n', " ")),
+                        },
+                        _ => "err not a JSON object\n".to_owned(),
+                    },
+                };
+                if write.write_all(reply.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 fn var(name: &str, default: &str) -> String {
     std::env::var(name).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| default.to_owned())
 }
@@ -159,6 +273,7 @@ fn main() -> ExitCode {
         })
         .with_commands(|commands, _| {
             commands.add::<DispatchAlert>();
+            commands.add::<ServeAlerts>();
         })
         .run()
 }
