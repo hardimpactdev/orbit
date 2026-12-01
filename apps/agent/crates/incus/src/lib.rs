@@ -7,7 +7,7 @@
 //!   `expanded` its type, `ephemeral` and expanded disk devices, read only.
 //! - [`acl_ensure`] (`incus.acl.ensure`): one network ACL in one project, or its absence.
 //! - [`acl_read`] (`incus.acl.read`): one network ACL's description, configuration, rules and users, or its absence, read only.
-//! - [`config_ensure`] (`incus.config.ensure`): selected configuration keys of one existing instance.
+//! - [`config_ensure`] (`incus.config.ensure`): set selected configuration keys of one existing instance.
 //! - [`device_ensure`] (`incus.device.ensure`): one device key of one instance, or its absence.
 //! - [`volume_ensure`] (`incus.volume.ensure`): one custom storage volume copied from a source volume or snapshot, or its absence.
 //! - [`volume_list`] (`incus.volume.list`): the type and name of each storage volume of one pool in one project, read only.

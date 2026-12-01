@@ -1,4 +1,4 @@
-//! `incus.config.ensure`: selected keys of one instance's configuration, and nothing else.
+//! `incus.config.ensure`: set selected keys of one instance's configuration, and nothing else.
 
 use std::collections::BTreeMap;
 
@@ -19,10 +19,11 @@ struct Input {
     timeout_ms: u64,
 }
 
-/// Converge the selected configuration keys of one instance that already exists.
+/// Set the selected configuration keys of one instance that already exists.
 ///
-/// A key that already holds its value is left alone. A repeat that finds every key right changes nothing. This never
-/// creates, starts or stops the instance, and a `PATCH` merges only the given keys.
+/// A key that already holds its value is left alone. A repeat that finds every key right changes nothing. An empty
+/// value is invalid and never removes a key. This never creates, starts or stops the instance, and a `PATCH` sets only
+/// the given keys.
 ///
 /// # Errors
 ///
@@ -198,6 +199,29 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn an_empty_value_is_input_invalid_and_writes_nothing() {
+        let fake = Fake::new();
+        let socket = fake.socket();
+        for config in [
+            json!({ "limits.cpu": "" }),
+            json!({ "limits.processes": "" }),
+            json!({ "limits.memory": "" }),
+            json!({ "limits.memory.swap": "" }),
+            json!({ "boot.autostart": "" }),
+            json!({ "environment.NO_PROXY": "" }),
+            json!({ "environment.no_proxy": "" }),
+        ] {
+            assert_eq!(
+                config_ensure(&order(&socket, &config))
+                    .expect_err("empty")
+                    .code,
+                "incus.input_invalid"
+            );
+        }
+        assert_eq!(fake.calls(), Vec::new());
     }
 
     #[test]
