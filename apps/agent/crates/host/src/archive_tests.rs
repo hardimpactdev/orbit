@@ -850,19 +850,24 @@ fn an_unresolved_bind_is_not_treated_as_disjoint() {
     fs::create_dir_all(root.path("/work/dest")).expect("dest");
     fs::create_dir_all(root.path("/work/alias")).expect("alias");
     fs::write(root.path("/work/alias/pkg.tar"), b"x").expect("archive");
+    let (archive_dir, _, archive_path) =
+        super::open_parent(&root.path("/work/alias/pkg.tar")).expect("archive");
+    let (dest_dir, dest_name, dest_path) =
+        super::open_parent(&root.path("/work/dest")).expect("destination");
     let mounts = vec![super::Mount {
         id: 2,
         device: "9:9".to_owned(),
         root: Path::new("/hidden/nested").to_path_buf(),
-        point: root.path("/work/alias"),
+        point: archive_path.parent().expect("parent").to_path_buf(),
     }];
     let failure = super::prove_disjoint(
-        &root.path("/work/alias/pkg.tar"),
-        &root.path("/work/dest"),
+        &archive_path,
+        &dest_path,
         &mounts,
         &super::Proof {
-            dest: None,
-            archive_parent: None,
+            archive_dir: &archive_dir,
+            dest_dir: &dest_dir,
+            dest_name: &dest_name,
             file_mount: None,
         },
     )
@@ -893,9 +898,11 @@ fn a_file_mount_hides_the_archive_inside_the_destination() {
 fn a_mount_on_the_archive_file_is_overlap() {
     let root = root();
     fs::create_dir_all(root.path("/work/dest/nested")).expect("nested");
-    let archive = root.path("/work/pkg.tar");
+    let (archive_dir, _, archive_path) =
+        super::open_parent(&root.path("/work/pkg.tar")).expect("archive");
+    let (dest_dir, dest_name, dest_path) =
+        super::open_parent(&root.path("/work/dest")).expect("destination");
     let source = root.path("/work/dest/nested/pkg.tar");
-    let dest = root.path("/work/dest");
     let mounts = vec![
         super::Mount {
             id: 1,
@@ -907,16 +914,17 @@ fn a_mount_on_the_archive_file_is_overlap() {
             id: 2,
             device: "8:1".to_owned(),
             root: source,
-            point: archive.clone(),
+            point: archive_path.clone(),
         },
     ];
     let failure = super::prove_disjoint(
-        &archive,
-        &dest,
+        &archive_path,
+        &dest_path,
         &mounts,
         &super::Proof {
-            dest: super::directory_id(&dest).expect("dest"),
-            archive_parent: None,
+            archive_dir: &archive_dir,
+            dest_dir: &dest_dir,
+            dest_name: &dest_name,
             file_mount: None,
         },
     )
@@ -929,20 +937,24 @@ fn a_mount_on_the_archive_file_is_overlap() {
 fn an_unresolved_file_mount_is_not_treated_as_disjoint() {
     let root = root();
     fs::create_dir_all(root.path("/work/dest")).expect("dest");
-    let archive = root.path("/work/pkg.tar");
+    let (archive_dir, _, archive_path) =
+        super::open_parent(&root.path("/work/pkg.tar")).expect("archive");
+    let (dest_dir, dest_name, dest_path) =
+        super::open_parent(&root.path("/work/dest")).expect("destination");
     let mounts = vec![super::Mount {
         id: 2,
         device: "9:9".to_owned(),
         root: Path::new("/hidden/pkg.tar").to_path_buf(),
-        point: archive.clone(),
+        point: archive_path.clone(),
     }];
     let failure = super::prove_disjoint(
-        &archive,
-        &root.path("/work/dest"),
+        &archive_path,
+        &dest_path,
         &mounts,
         &super::Proof {
-            dest: None,
-            archive_parent: None,
+            archive_dir: &archive_dir,
+            dest_dir: &dest_dir,
+            dest_name: &dest_name,
             file_mount: Some(&mounts[0]),
         },
     )
@@ -1133,4 +1145,70 @@ fn an_exchange_publishes_into_the_opened_parent() {
         "two\n"
     );
     assert_eq!(hidden(&root, "/held"), Vec::<String>::new());
+}
+
+/// The archive sits inside the destination once an ancestor of its opened parent is renamed there.
+/// A decoy at the old path makes a pathname walk miss that destination. The unpack refuses before
+/// it writes, and both the kept file and the original archive stay.
+#[test]
+fn a_renamed_ancestor_is_judged_on_the_opened_tree() {
+    let root = root();
+    fs::create_dir_all(root.path("/top/mid/holder")).expect("holder");
+    fs::create_dir_all(root.path("/top/place/parent/dest")).expect("dest");
+    let (bytes, digest) = release("tar");
+    fs::write(root.path("/top/mid/holder/pkg.tar"), &bytes).expect("archive");
+    fs::write(root.path("/top/place/parent/dest/keep"), b"stay").expect("keep");
+    let from = root.path("/top/mid");
+    let to = root.path("/top/place/parent/dest/mid");
+    let decoy = root.path("/top/mid/holder/pkg.tar");
+    let _guard = super::MoveAncestor::after_open(&from, &to, &decoy, b"decoy");
+    let input = order(
+        "/top/mid/holder/pkg.tar",
+        &digest,
+        "/top/place/parent/dest",
+        "tar",
+    );
+    let failure = archive_unpack(&root, &input).expect_err("overlap");
+    assert_eq!(failure.code, "host.input_invalid");
+    assert!(failure.detail.contains("overlap"), "{}", failure.detail);
+
+    let dest_id = dir_id(&root.path("/top/place/parent/dest"));
+    let pathname = path_ancestors(&decoy);
+    assert!(
+        !pathname.contains(&dest_id),
+        "the pathname walk sees the opened destination"
+    );
+    let opened = path_ancestors(&to.join("holder/pkg.tar"));
+    assert!(
+        opened.contains(&dest_id),
+        "the opened tree does not contain the destination"
+    );
+    assert_eq!(
+        fs::read(root.path("/top/place/parent/dest/keep")).expect("keep"),
+        b"stay"
+    );
+    assert_eq!(fs::read(to.join("holder/pkg.tar")).expect("archive"), bytes);
+    assert_eq!(fs::read(&decoy).expect("decoy"), b"decoy");
+    assert!(!root.path("/top/place/parent/dest/file").exists());
+    assert_eq!(names(&root, "/top/place/parent"), vec!["dest".to_owned()]);
+    assert_eq!(hidden(&root, "/top/place/parent"), Vec::<String>::new());
+}
+
+fn dir_id(path: &Path) -> (u64, u64) {
+    let meta = fs::symlink_metadata(path).expect("meta");
+    (meta.dev(), meta.ino())
+}
+
+/// Parents of `path`, in the order a pathname walk would stat them.
+fn path_ancestors(path: &Path) -> Vec<(u64, u64)> {
+    let mut ids = Vec::new();
+    let mut current = path.parent().map(Path::to_path_buf);
+    while let Some(dir) = current {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        ids.push(dir_id(&dir));
+        current = dir.parent().map(Path::to_path_buf);
+    }
+    ids
 }

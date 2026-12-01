@@ -235,9 +235,10 @@ impl Drop for Stage {
 /// staged tree is renamed into place, `0` when the directory already holds that tree.
 ///
 /// The archive file and the destination parent are opened once. Disjointness is proved on those
-/// descriptors, including a mount on the archive file. The stage, the rename and the parent sync
-/// use that same directory. An entry that escapes the destination, an absolute path, and a symlink
-/// chain that resolves outside are refused, and the previous tree stays.
+/// descriptors, including a mount on the archive file. Ancestors above each opened directory are
+/// read from that directory. The stage, the rename and the parent sync use the opened parent. An
+/// entry that escapes the destination, an absolute path, and a symlink chain that resolves outside
+/// are refused, and the previous tree stays.
 ///
 /// # Errors
 ///
@@ -295,15 +296,14 @@ fn distinct(archive: &Path, dest: &Path) -> Result<Opened, Failure> {
     let archive_file = open_archive_at(&archive_dir, &archive_name)?;
     let mounts = load_mounts()?;
     let file_mount = mounted_file(&archive_file, &archive_dir, &mounts)?;
-    let parent_stat = rustix::fs::fstat(&archive_dir).map_err(|error| failed(error.to_string()))?;
-    let dest_id = directory_at(&dest_dir, &dest_name)?;
     prove_disjoint(
         &archive_path,
         &dest_path,
         &mounts,
         &Proof {
-            dest: dest_id,
-            archive_parent: Some((parent_stat.st_dev, parent_stat.st_ino)),
+            archive_dir: &archive_dir,
+            dest_dir: &dest_dir,
+            dest_name: &dest_name,
             file_mount,
         },
     )?;
@@ -346,46 +346,43 @@ fn nests(archive: &Path, dest: &Path) -> bool {
     archive.starts_with(dest) || dest.starts_with(archive)
 }
 
-/// Inodes of the directory handles the operation holds, and the mount on the archive file.
+/// The directories this call holds, and the mount on the archive file.
 struct Proof<'a> {
-    dest: Option<(u64, u64)>,
-    archive_parent: Option<(u64, u64)>,
+    archive_dir: &'a OwnedFd,
+    dest_dir: &'a OwnedFd,
+    dest_name: &'a OsStr,
     file_mount: Option<&'a Mount>,
 }
 
-/// Refuses when the paths nest, when one directory inode contains the other, or when a mount on the
-/// walk has no visible source. `proof.file_mount` is the mount on the opened archive file. A bind
-/// of a descendant is followed back to that source, so the destination root is not hidden by the
-/// path the caller spelled.
+/// Refuses when the paths nest, when one opened directory's tree contains the other, or when a
+/// mount on that walk has no visible source. Ancestors above an opened directory are opened from
+/// that directory. `file_mount` is the mount on the opened archive file. A bind of a descendant is
+/// followed back to that source, so the destination root is not hidden by the path the caller spelled.
 fn prove_disjoint(
     archive: &Path,
     dest: &Path,
     mounts: &[Mount],
     proof: &Proof<'_>,
 ) -> Result<(), Failure> {
-    if nests(archive, dest) || same_tree(archive, dest, mounts, proof)? {
+    if nests(archive, dest) || same_tree(archive, mounts, proof)? {
         return Err(invalid("the archive and the destination overlap"));
     }
     Ok(())
 }
 
-fn same_tree(
-    archive: &Path,
-    dest: &Path,
-    mounts: &[Mount],
-    proof: &Proof<'_>,
-) -> Result<bool, Failure> {
-    let ancestors = ancestor_ids(archive, mounts, proof.file_mount, proof.archive_parent)?;
-    if proof.dest.is_some_and(|id| ancestors.contains(&id)) {
+fn same_tree(archive: &Path, mounts: &[Mount], proof: &Proof<'_>) -> Result<bool, Failure> {
+    #[cfg(test)]
+    shift_ancestor()?;
+    let dest_id = directory_at(proof.dest_dir, proof.dest_name)?;
+    if bound_overlaps(archive, mounts, proof.file_mount, dest_id)? {
+        return Ok(true);
+    }
+    if held_overlaps(proof.archive_dir, mounts, dest_id)? {
         return Ok(true);
     }
     // The archive is a file in the operation. This direction covers a directory at that path.
-    if let Some(id) = directory_id(archive)? {
-        if ancestor_ids(dest, mounts, None, None)?.contains(&id) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    // Its ancestors are the opened destination parent and that directory's parents.
+    held_overlaps(proof.dest_dir, mounts, directory_id(archive)?)
 }
 
 fn directory_id(path: &Path) -> Result<Option<(u64, u64)>, Failure> {
@@ -409,6 +406,8 @@ fn directory_at(dir: &OwnedFd, name: &OsStr) -> Result<Option<(u64, u64)>, Failu
 
 /// How far a chain of bind mounts is followed. The next one cannot be proved disjoint.
 const MAX_BIND: usize = 40;
+/// How many parents one directory walk may open. The next one cannot be proved disjoint.
+const MAX_ANCESTOR: usize = 4096;
 
 /// One row of `/proc/self/mountinfo`: the mount id, the device, the path inside that filesystem,
 /// and the mount point.
@@ -418,13 +417,6 @@ struct Mount {
     device: String,
     root: PathBuf,
     point: PathBuf,
-}
-
-/// A parent walked from the caller's path, or from a bind mount's source.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Chain {
-    Visible,
-    Source,
 }
 
 fn undetermined() -> Failure {
@@ -520,74 +512,146 @@ fn mount_id(fd: impl AsFd) -> Result<u64, Failure> {
     Ok(held.stx_mnt_id)
 }
 
-fn ancestor_ids(
-    path: &Path,
+/// Whether a mount named on `archive` puts `target` in its source's parent chain. The opened file
+/// wins when it carries the mount. Otherwise the mount table row for the archive path, and the row
+/// for its parent directory, do. A source that is not visible cannot be proved disjoint.
+fn bound_overlaps(
+    archive: &Path,
     mounts: &[Mount],
     file_mount: Option<&Mount>,
-    parent_id: Option<(u64, u64)>,
-) -> Result<Vec<(u64, u64)>, Failure> {
-    let mut ids = Vec::new();
+    target: Option<(u64, u64)>,
+) -> Result<bool, Failure> {
     let mut seen = BTreeSet::new();
-    if let Some(id) = parent_id {
-        ids.push(id);
-    }
-    // The directory walk starts at the parent, so a mount on `path` itself is followed here.
-    // The opened archive descriptor wins when it carries that mount; otherwise the mount table
-    // row for this path does, which is how a file mount stays visible.
     let mounted = match file_mount {
         Some(mount) => Some(mount),
-        None => mount_at(path, mounts),
+        None => mount_at(archive, mounts),
     };
     if let Some(mount) = mounted {
-        if let Some(source) = bind_source(mount, mounts)? {
-            collect_ancestors(&source, mounts, &mut ids, &mut seen, Chain::Source, 1)?;
+        if mount_overlaps(mount, mounts, target, &mut seen, 1)? {
+            return Ok(true);
         }
     }
-    collect_ancestors(path, mounts, &mut ids, &mut seen, Chain::Visible, 0)?;
-    Ok(ids)
+    if let Some(parent) = archive.parent() {
+        if let Some(mount) = mount_at(parent, mounts) {
+            if mount_overlaps(mount, mounts, target, &mut seen, 1)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
-fn collect_ancestors(
-    path: &Path,
+fn mount_overlaps(
+    mount: &Mount,
     mounts: &[Mount],
-    ids: &mut Vec<(u64, u64)>,
-    seen: &mut BTreeSet<PathBuf>,
-    chain: Chain,
+    target: Option<(u64, u64)>,
+    seen: &mut BTreeSet<(u64, u64, u64)>,
     depth: usize,
-) -> Result<(), Failure> {
+) -> Result<bool, Failure> {
+    match bind_source(mount, mounts)? {
+        Some(source) => source_overlaps(&source, mounts, target, seen, depth),
+        None => Ok(false),
+    }
+}
+
+/// Ancestors of `start`, including `start`, by opening `..` from that directory. `Ok(true)` when
+/// `target` is one of them. `Ok(false)` when the walk reaches the root without it. A mount crossed
+/// here is followed from the descriptor's mount id. A source that is not visible cannot be proved.
+fn held_overlaps(
+    start: &OwnedFd,
+    mounts: &[Mount],
+    target: Option<(u64, u64)>,
+) -> Result<bool, Failure> {
+    let mut seen = BTreeSet::new();
+    walk_held(start, mounts, target, &mut seen, 0)
+}
+
+fn walk_held(
+    start: &OwnedFd,
+    mounts: &[Mount],
+    target: Option<(u64, u64)>,
+    seen: &mut BTreeSet<(u64, u64, u64)>,
+    depth: usize,
+) -> Result<bool, Failure> {
     if depth > MAX_BIND {
         return Err(undetermined());
     }
-    let mut current = path.parent().map(Path::to_path_buf);
-    while let Some(dir) = current {
-        if dir.as_os_str().is_empty() || !seen.insert(dir.clone()) {
-            break;
+    let mut current = start.try_clone().map_err(|_| undetermined())?;
+    let mut steps = 0usize;
+    loop {
+        steps += 1;
+        if steps > MAX_ANCESTOR {
+            return Err(undetermined());
         }
-        ids.push(directory_inode(&dir, chain)?);
-        if let Some(mount) = mount_at(&dir, mounts) {
-            if let Some(source) = bind_source(mount, mounts)? {
-                collect_ancestors(&source, mounts, ids, seen, Chain::Source, depth + 1)?;
+        let held = rustix::fs::fstat(&current).map_err(|_| undetermined())?;
+        let ino = (held.st_dev, held.st_ino);
+        let mnt = mount_id(&current)?;
+        if !seen.insert((mnt, ino.0, ino.1)) {
+            return Ok(false);
+        }
+        if target == Some(ino) {
+            return Ok(true);
+        }
+        let parent = open_dir(&current, OsStr::new("..")).map_err(|_| undetermined())?;
+        let parent_stat = rustix::fs::fstat(&parent).map_err(|_| undetermined())?;
+        let parent_ino = (parent_stat.st_dev, parent_stat.st_ino);
+        let parent_mnt = mount_id(&parent)?;
+        let at_root = parent_ino == ino && parent_mnt == mnt;
+        if parent_mnt != mnt || at_root {
+            let mount = mounts
+                .iter()
+                .find(|mount| mount.id == mnt)
+                .ok_or_else(undetermined)?;
+            if mount_overlaps(mount, mounts, target, seen, depth + 1)? {
+                return Ok(true);
             }
         }
-        current = dir.parent().map(Path::to_path_buf);
+        if at_root {
+            return Ok(false);
+        }
+        current = parent;
     }
-    Ok(())
 }
 
-fn directory_inode(dir: &Path, chain: Chain) -> Result<(u64, u64), Failure> {
-    let meta = match fs::symlink_metadata(dir) {
-        Ok(meta) => meta,
-        Err(_) if chain == Chain::Source => return Err(undetermined()),
-        Err(error) => return Err(failed(error.to_string())),
+fn source_overlaps(
+    source: &Path,
+    mounts: &[Mount],
+    target: Option<(u64, u64)>,
+    seen: &mut BTreeSet<(u64, u64, u64)>,
+    depth: usize,
+) -> Result<bool, Failure> {
+    let Some(parent) = source
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    else {
+        return Ok(false);
     };
-    if !meta.is_dir() {
-        return Err(if chain == Chain::Source {
-            undetermined()
-        } else {
-            failed(format!("{} is not a directory", dir.display()))
-        });
+    let fd = open_nofollow(parent)?;
+    walk_held(&fd, mounts, target, seen, depth)
+}
+
+/// `path` opened one component at a time, without following a link. A link, or any other failure
+/// to land on that directory, means the source tree is not the one this call can prove.
+fn open_nofollow(path: &Path) -> Result<OwnedFd, Failure> {
+    if !path.is_absolute() {
+        return Err(undetermined());
     }
-    Ok((meta.dev(), meta.ino()))
+    let mut fd = rustix::fs::open(
+        "/",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| undetermined())?;
+    for component in path.components() {
+        match component {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(name) => {
+                fd = open_dir(&fd, name).map_err(|_| undetermined())?;
+            }
+            Component::ParentDir | Component::Prefix(_) => return Err(undetermined()),
+        }
+    }
+    Ok(fd)
 }
 
 fn mount_at<'a>(dir: &Path, mounts: &'a [Mount]) -> Option<&'a Mount> {
@@ -1666,6 +1730,7 @@ thread_local! {
     static HASHED: Cell<u64> = const { Cell::new(0) };
     static SWAP: RefCell<Option<(PathBuf, Vec<u8>)>> = const { RefCell::new(None) };
     static MOVE_PARENT: RefCell<Option<(PathBuf, PathBuf)>> = const { RefCell::new(None) };
+    static MOVE_ANCESTOR: RefCell<Option<AncestorShift>> = const { RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -1796,6 +1861,58 @@ impl Drop for MoveParent {
     fn drop(&mut self) {
         MOVE_PARENT.with(|slot| *slot.borrow_mut() = None);
     }
+}
+
+/// After the parents are opened, rename an ancestor and leave a decoy at its old path.
+#[cfg(test)]
+#[derive(Debug)]
+struct AncestorShift {
+    from: PathBuf,
+    to: PathBuf,
+    decoy: PathBuf,
+    bytes: Vec<u8>,
+}
+
+/// Moves an ancestor of an opened directory onto another tree, then recreates the old path.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct MoveAncestor;
+
+#[cfg(test)]
+impl MoveAncestor {
+    /// Arm the rename of `from` to `to` once the parents are open, and write `bytes` at `decoy`.
+    pub(crate) fn after_open(from: &Path, to: &Path, decoy: &Path, bytes: &[u8]) -> Self {
+        MOVE_ANCESTOR.with(|slot| {
+            *slot.borrow_mut() = Some(AncestorShift {
+                from: from.to_path_buf(),
+                to: to.to_path_buf(),
+                decoy: decoy.to_path_buf(),
+                bytes: bytes.to_vec(),
+            });
+        });
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for MoveAncestor {
+    fn drop(&mut self) {
+        MOVE_ANCESTOR.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+/// Renames the armed ancestor, then writes the decoy file where the pathname walk will look.
+#[cfg(test)]
+fn shift_ancestor() -> Result<(), Failure> {
+    let Some(plan) = MOVE_ANCESTOR.with(|slot| slot.borrow_mut().take()) else {
+        return Ok(());
+    };
+    fs::rename(&plan.from, &plan.to).map_err(|error| failed(error.to_string()))?;
+    if let Some(parent) = plan.decoy.parent() {
+        fs::create_dir_all(parent).map_err(|error| failed(error.to_string()))?;
+    }
+    fs::write(&plan.decoy, plan.bytes).map_err(|error| failed(error.to_string()))?;
+    Ok(())
 }
 
 /// Moves the armed parent aside, then leaves a new directory with a `planted` file at the old path.
