@@ -531,7 +531,14 @@ fn ancestor_ids(
     if let Some(id) = parent_id {
         ids.push(id);
     }
-    if let Some(mount) = file_mount {
+    // The directory walk starts at the parent, so a mount on `path` itself is followed here.
+    // The opened archive descriptor wins when it carries that mount; otherwise the mount table
+    // row for this path does, which is how a file mount stays visible.
+    let mounted = match file_mount {
+        Some(mount) => Some(mount),
+        None => mount_at(path, mounts),
+    };
+    if let Some(mount) = mounted {
         if let Some(source) = bind_source(mount, mounts)? {
             collect_ancestors(&source, mounts, &mut ids, &mut seen, Chain::Source, 1)?;
         }
@@ -708,6 +715,8 @@ fn install(
     format: Format,
     want: &BTreeMap<PathBuf, Node>,
 ) -> Result<u32, Failure> {
+    #[cfg(test)]
+    relocate_parent()?;
     let mut stage = Stage::create(parent, dest_name)?;
     let written = finish(read_entries(file, format, Some(&stage.dir))?)?;
     if written != *want {
@@ -772,8 +781,6 @@ fn restore_after(
 }
 
 fn publish(parent: &OwnedFd, stage: &OsStr, dest: &OsStr, place: Place) -> Result<(), Failure> {
-    #[cfg(test)]
-    relocate_parent()?;
     match place {
         Place::Create => rustix::fs::renameat(parent, stage, parent, dest)
             .map_err(|error| failed(format!("rename: {error}"))),
@@ -1770,14 +1777,14 @@ impl Drop for Interrupt {
     }
 }
 
-/// Before publication, rename the destination parent aside and put a new directory at its path.
+/// Before the stage is created, rename the destination parent aside and put a new directory at its path.
 #[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct MoveParent;
 
 #[cfg(test)]
 impl MoveParent {
-    /// Arm the replacement of `from` with a new directory once the stage is ready to publish.
+    /// Arm the replacement of `from` with a new directory before staging and the exchange.
     pub(crate) fn before_publish(from: &Path, to: &Path) -> Self {
         MOVE_PARENT.with(|slot| *slot.borrow_mut() = Some((from.to_path_buf(), to.to_path_buf())));
         Self

@@ -917,7 +917,7 @@ fn a_mount_on_the_archive_file_is_overlap() {
         &super::Proof {
             dest: super::directory_id(&dest).expect("dest"),
             archive_parent: None,
-            file_mount: Some(&mounts[1]),
+            file_mount: None,
         },
     )
     .expect_err("overlap");
@@ -1097,6 +1097,40 @@ fn a_changed_parent_is_not_published_into() {
     assert_eq!(
         fs::read_to_string(to.join("dest/file")).expect("file"),
         "one\n"
+    );
+    assert_eq!(hidden(&root, "/held"), Vec::<String>::new());
+}
+
+#[test]
+fn an_exchange_publishes_into_the_opened_parent() {
+    let root = root();
+    fs::create_dir_all(root.path("/work")).expect("parent");
+    let (bytes, digest) = release("tar");
+    write_file(&root, "/work/pkg.tar", &bytes);
+    let first = order("/work/pkg.tar", &digest, "/work/dest", "tar");
+    assert_eq!(archive_unpack(&root, &first).expect("create"), 1);
+    let mut raw = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut raw);
+        append_file(&mut builder, "file", b"two\n", 0o644);
+        builder.finish().expect("finish");
+    }
+    let digest = sha256(&raw);
+    write_file(&root, "/work/pkg.tar", &raw);
+    let source = inode(&root, "/work/pkg.tar");
+    let from = root.path("/work");
+    let to = root.path("/held");
+    let _guard = super::MoveParent::before_publish(&from, &to);
+    let again = order("/work/pkg.tar", &digest, "/work/dest", "tar");
+    assert_eq!(archive_unpack(&root, &again).expect("exchange"), 1);
+    assert_eq!(fs::read(from.join("planted")).expect("planted"), b"new");
+    assert!(!from.join("dest").exists());
+    assert!(!from.join("pkg.tar").exists());
+    assert_eq!(inode(&root, "/held/pkg.tar"), source);
+    assert_eq!(fs::read(to.join("pkg.tar")).expect("source"), raw);
+    assert_eq!(
+        fs::read_to_string(to.join("dest/file")).expect("file"),
+        "two\n"
     );
     assert_eq!(hidden(&root, "/held"), Vec::<String>::new());
 }
