@@ -1,6 +1,7 @@
 //! `git.checkout`: the branch of one work tree, a detached revision, or one linked work tree, as desired state.
 
 use std::collections::HashSet;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -838,9 +839,10 @@ fn reset_hard(system: &NodeSystem, tree: &Path, commit: &str) -> Result<(), Fail
 }
 
 /// Registers `tree` as a linked work tree of `add.repository`, detached at `add.start`. An existing registration at that
-/// commit answers 0 only when the live path's git directory, common directory and registration backlink name this
-/// repository. No other work tree is added or removed, and no ref moves. With `checkout`, the tracked files are
-/// populated after the same guards as a switch. A failure after this order created the registration removes it.
+/// commit answers 0 only when the live git directory is that registration's administrative directory, and the common
+/// directory and registration backlink name this repository. No other work tree is added or removed, and no ref moves.
+/// With `checkout`, the tracked files are populated after the same guards as a switch. A failure after this order created
+/// the registration removes it, and a failed removal is returned.
 fn worktree_add(
     system: &NodeSystem,
     tree: &Path,
@@ -857,97 +859,135 @@ fn worktree_add(
     let commit = peel(system, &repository, &add.start)?;
     let tips = ref_tips(system, &repository)?;
     let listed = worktree_list(system, &repository)?;
+    let target = tree.as_os_str().as_encoded_bytes();
     let others = listed
         .iter()
-        .filter(|entry| entry.path != tree.as_os_str().as_encoded_bytes())
+        .filter(|entry| entry.path != target)
         .cloned()
         .collect::<Vec<_>>();
-    let found = listed
-        .iter()
-        .find(|entry| entry.path == tree.as_os_str().as_encoded_bytes());
-    let mut changes = 0;
-    let created = if found.is_none() {
+    let found = listed.iter().find(|entry| entry.path == target);
+    let registration = if found.is_none() {
         if system.exists(CODE, tree)? {
             return Err(Failure::new(
                 REFUSED,
                 "the path exists and is not a work tree of the repository",
             ));
         }
-        let mut args = vec![
-            "worktree",
-            "add",
-            "--quiet",
-            "--detach",
-            "--no-checkout",
-            "--",
-        ];
         let path = tree.display().to_string();
-        args.push(&path);
-        args.push(&commit);
-        system.text(CODE, &repository, &args)?;
-        changes = 1;
-        true
+        system.text(
+            CODE,
+            &repository,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                "--no-checkout",
+                "--",
+                &path,
+                &commit,
+            ],
+        )?;
+        Registration::Created
     } else if found.is_some_and(|entry| !at_commit(entry, &commit)) {
         return Err(Failure::new(
             REFUSED,
             "the work tree is registered at another commit or on a branch",
         ));
     } else {
-        false
+        Registration::Existing
     };
-    let mut added = AddedRegistration {
-        system,
-        repository: &repository,
-        tree,
-        undo: if created { Undo::Remove } else { Undo::Keep },
+    let registered = match registration {
+        Registration::Created => created_registration(system, &repository, tree, &listed)?,
+        Registration::Existing => found
+            .map(|entry| entry.admin.clone())
+            .ok_or_else(|| Failure::new(CODE, "the work tree does not read back as asked"))?,
     };
-    prove_linked(system, &repository, tree)?;
-    if add.checkout
-        && populate_tracked(
-            system,
-            tree,
-            &commit,
-            if created {
-                Registration::Created
-            } else {
-                Registration::Existing
-            },
-            local,
-        )?
-    {
-        changes = 1;
+    let settled = (|| {
+        let mut changes = match registration {
+            Registration::Created => 1,
+            Registration::Existing => 0,
+        };
+        prove_linked(system, &repository, tree, &registered)?;
+        if add.checkout && populate_tracked(system, tree, &commit, registration, local)? {
+            changes = 1;
+        }
+        let after = worktree_list(system, &repository)?;
+        let recorded = after.iter().find(|entry| entry.path == target);
+        let rest = after
+            .iter()
+            .filter(|entry| entry.path != target)
+            .cloned()
+            .collect::<Vec<_>>();
+        if recorded.is_none_or(|entry| !at_commit(entry, &commit))
+            || recorded.is_some_and(|entry| !same_place(system, &entry.admin, &registered))
+            || rest != others
+            || ref_tips(system, &repository)? != tips
+        {
+            return Err(Failure::new(
+                CODE,
+                "the work tree does not read back as asked",
+            ));
+        }
+        if add.checkout && tracked_differs(system, tree)? {
+            return Err(Failure::new(CODE, "tracked files differ after the add"));
+        }
+        Ok(CheckedOut {
+            branch: None,
+            head: Some(commit),
+            changes,
+        })
+    })();
+    match registration {
+        Registration::Created => rollback_created(system, &repository, tree, &registered, settled),
+        Registration::Existing => settled,
     }
-    let after = worktree_list(system, &repository)?;
-    let registered = after
-        .iter()
-        .find(|entry| entry.path == tree.as_os_str().as_encoded_bytes());
-    let rest = after
-        .iter()
-        .filter(|entry| entry.path != tree.as_os_str().as_encoded_bytes())
-        .cloned()
-        .collect::<Vec<_>>();
-    if registered.is_none_or(|entry| !at_commit(entry, &commit))
-        || rest != others
-        || ref_tips(system, &repository)? != tips
-    {
-        return Err(Failure::new(
+}
+
+/// Returns `settled` when it succeeded or this order created nothing. When it failed after this order created the
+/// registration, removes that registration and returns the removal's failure if the removal fails.
+fn rollback_created(
+    system: &NodeSystem,
+    repository: &Path,
+    tree: &Path,
+    admin: &Path,
+    settled: Result<CheckedOut, Failure>,
+) -> Result<CheckedOut, Failure> {
+    let Err(error) = settled else {
+        return settled;
+    };
+    remove_created(system, repository, tree, admin)?;
+    Err(error)
+}
+
+/// The administrative directory of the registration this order just added at `tree`: the owner's listed record for that
+/// path whose directory was not already registered.
+fn created_registration(
+    system: &NodeSystem,
+    repository: &Path,
+    tree: &Path,
+    before: &[Listed],
+) -> Result<PathBuf, Failure> {
+    let target = tree.as_os_str().as_encoded_bytes();
+    let mut created = worktree_list(system, repository)?
+        .into_iter()
+        .filter(|entry| {
+            entry.path == target
+                && !before
+                    .iter()
+                    .any(|old| same_place(system, &old.admin, &entry.admin))
+        });
+    match (created.next(), created.next()) {
+        (Some(entry), None) => Ok(entry.admin),
+        _ => Err(Failure::new(
             CODE,
-            "the work tree does not read back as asked",
-        ));
+            "the registration this order created cannot be read",
+        )),
     }
-    if add.checkout && tracked_differs(system, tree)? {
-        return Err(Failure::new(CODE, "tracked files differ after the add"));
-    }
-    added.undo = Undo::Keep;
-    Ok(CheckedOut {
-        branch: None,
-        head: Some(commit),
-        changes,
-    })
 }
 
 /// Populates tracked files after a work tree is registered. Answers whether anything changed. A failure returns to the
-/// caller, which removes a registration this order just created.
+/// caller, which removes a registration this order just created and returns that removal when it fails.
 fn populate_tracked(
     system: &NodeSystem,
     tree: &Path,
@@ -1014,8 +1054,7 @@ fn worktree_remove(
         .filter(|entry| entry.path != target)
         .cloned()
         .collect();
-    let found = listed.iter().any(|entry| entry.path == target);
-    if !found {
+    let Some(found) = listed.iter().find(|entry| entry.path == target) else {
         if system.exists(CODE, tree)? {
             return Err(Failure::new(
                 REFUSED,
@@ -1027,14 +1066,14 @@ fn worktree_remove(
             head: None,
             changes: 0,
         });
-    }
+    };
     if main_worktree(system, &repository)?.is_some_and(|main| main == tree) {
         return Err(Failure::new(
             REFUSED,
             "remove does not drop the repository's own work tree",
         ));
     }
-    prove_linked(system, &repository, tree)?;
+    prove_linked(system, &repository, tree, &found.admin)?;
     let path = tree.display().to_string();
     let args: &[&str] = if local == LocalChanges::Discard {
         &["worktree", "remove", "--force", "--", &path]
@@ -1059,14 +1098,61 @@ fn worktree_remove(
     })
 }
 
-/// Drops a work tree this order just added, so a refused checkout leaves no registration.
-fn remove_created(system: &NodeSystem, repository: &Path, tree: &Path) -> Result<(), Failure> {
+/// Drops the registration this order just added. Its listed administrative directory must still be `admin`, and when the
+/// path exists the live git directory must be that same directory. Afterwards that registration is gone. A failed check
+/// or a failed removal is returned.
+fn remove_created(
+    system: &NodeSystem,
+    repository: &Path,
+    tree: &Path,
+    admin: &Path,
+) -> Result<(), Failure> {
+    let target = tree.as_os_str().as_encoded_bytes();
+    let listed = worktree_list(system, repository)?;
+    let matched = listed
+        .iter()
+        .filter(|entry| entry.path == target)
+        .collect::<Vec<_>>();
+    if matched.len() != 1
+        || matched
+            .first()
+            .is_none_or(|entry| !same_place(system, &entry.admin, admin))
+    {
+        return Err(Failure::new(
+            CODE,
+            "the registration this order created is not the one registered",
+        ));
+    }
+    if system.exists(CODE, tree)? {
+        let live = absolute(system, tree, &["rev-parse", "--absolute-git-dir"])?;
+        if !same_place(system, &live, admin) {
+            return Err(Failure::new(
+                CODE,
+                "the live gitdir is not the registration this order created",
+            ));
+        }
+    }
     let path = tree.display().to_string();
     system.text(
         CODE,
         repository,
         &["worktree", "remove", "--force", "--", &path],
     )?;
+    if system.exists(CODE, admin)? {
+        return Err(Failure::new(
+            CODE,
+            "the registration this order created is still there",
+        ));
+    }
+    if worktree_list(system, repository)?
+        .iter()
+        .any(|entry| entry.path == target || same_place(system, &entry.admin, admin))
+    {
+        return Err(Failure::new(
+            CODE,
+            "the registration this order created is still registered",
+        ));
+    }
     Ok(())
 }
 
@@ -1115,6 +1201,8 @@ fn main_worktree(system: &NodeSystem, repository: &Path) -> Result<Option<PathBu
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Listed {
     path: Vec<u8>,
+    /// The administrative directory of this registration, as the owner lists it.
+    admin: PathBuf,
     recorded: Recorded,
 }
 
@@ -1175,14 +1263,136 @@ fn worktree_list(system: &NodeSystem, repository: &Path) -> Result<Vec<Listed>, 
                 ))
             }
         };
-        listed.push(Listed { path, recorded });
+        listed.push(Listed {
+            path,
+            admin: PathBuf::new(),
+            recorded,
+        });
     }
+    attach_admins(system, repository, &mut listed)?;
     Ok(listed)
 }
 
-/// The live work tree at `tree` belongs to `repository`: its git directory, the common directory and the registration
-/// backlink name each other. A missing path or another checkout refuses `git.checkout_refused` and nothing is changed.
-fn prove_linked(system: &NodeSystem, repository: &Path, tree: &Path) -> Result<(), Failure> {
+/// Binds each listed record to the administrative directory the owner registered for it. The main record is the
+/// repository's git directory. Each linked record is the `worktrees` child whose `gitdir` file names that path.
+fn attach_admins(
+    system: &NodeSystem,
+    repository: &Path,
+    listed: &mut [Listed],
+) -> Result<(), Failure> {
+    let Some((main, linked_listed)) = listed.split_first_mut() else {
+        return Err(Failure::new(
+            CODE,
+            "git listed a work tree record it could not read",
+        ));
+    };
+    main.admin = absolute(system, repository, &["rev-parse", "--absolute-git-dir"])?;
+    let common = absolute(
+        system,
+        repository,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    let mut linked = linked_registrations(system, &common)?;
+    if linked_listed.len() != linked.len() {
+        return Err(Failure::new(
+            CODE,
+            "git listed a work tree record it could not read",
+        ));
+    }
+    let unread = || {
+        Err(Failure::new(
+            CODE,
+            "git listed a work tree record it could not read",
+        ))
+    };
+    let in_order = linked_listed
+        .iter()
+        .zip(&linked)
+        .all(|(entry, (_, path))| entry.path == *path);
+    if in_order {
+        for (entry, (admin, _)) in linked_listed.iter_mut().zip(linked) {
+            entry.admin = admin;
+        }
+        return Ok(());
+    }
+    if repeated(linked_listed.iter().map(|entry| entry.path.clone()))
+        || repeated(linked.iter().map(|(_, path)| path.clone()))
+    {
+        return unread();
+    }
+    for entry in linked_listed.iter_mut() {
+        let Some(index) = linked.iter().position(|(_, path)| path == &entry.path) else {
+            return unread();
+        };
+        entry.admin = linked.swap_remove(index).0;
+    }
+    Ok(())
+}
+
+/// Linked registrations under `common`, in directory order: each administrative directory and the work tree path its
+/// `gitdir` file names. A child Git cannot read is left out, as Git leaves it out of `worktree list`.
+fn linked_registrations(
+    system: &NodeSystem,
+    common: &Path,
+) -> Result<Vec<(PathBuf, Vec<u8>)>, Failure> {
+    let folder = common.join("worktrees");
+    let mut linked = Vec::new();
+    for name in system.names(CODE, &folder)? {
+        let admin = folder.join(std::ffi::OsStr::from_bytes(&name));
+        let Some(path) = registration_path(system, &admin)? else {
+            continue;
+        };
+        linked.push((admin, path));
+    }
+    Ok(linked)
+}
+
+/// The work tree path named by `admin`'s `gitdir` file, or `None` when that file is missing or not a work tree path.
+fn registration_path(system: &NodeSystem, admin: &Path) -> Result<Option<Vec<u8>>, Failure> {
+    let bytes = match system.read_file(CODE, &admin.join("gitdir"))? {
+        crate::PlainRead::Bytes(bytes) => bytes,
+        crate::PlainRead::Unreadable => return Ok(None),
+    };
+    let end = bytes
+        .iter()
+        .rposition(|byte| !byte.is_ascii_whitespace())
+        .map_or(0, |index| index + 1);
+    Ok(bytes[..end]
+        .strip_suffix(b"/.git")
+        .filter(|path| !path.is_empty())
+        .map(<[u8]>::to_vec))
+}
+
+/// One absolute path Git printed. A failure is this checkout's own, not a refusal that the path is someone else's tree.
+fn absolute(system: &NodeSystem, at: &Path, args: &[&str]) -> Result<PathBuf, Failure> {
+    let text = system.text(CODE, at, args)?;
+    let line = text.trim();
+    if line.is_empty() || line.contains('\n') {
+        return Err(Failure::new(CODE, "rev-parse answered no path"));
+    }
+    Ok(PathBuf::from(line))
+}
+
+/// Whether `paths` names any path more than once.
+fn repeated(paths: impl Iterator<Item = Vec<u8>>) -> bool {
+    let mut seen = HashSet::new();
+    for path in paths {
+        if !seen.insert(path) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The live work tree at `tree` belongs to `repository` and its git directory is `registered`, the owner's administrative
+/// directory for this registration. The common directory and the registration backlink must name each other as well. A
+/// missing path or another checkout refuses `git.checkout_refused` and nothing is changed.
+fn prove_linked(
+    system: &NodeSystem,
+    repository: &Path,
+    tree: &Path,
+    registered: &Path,
+) -> Result<(), Failure> {
     let refused = || Failure::new(REFUSED, "the path is not this repository's work tree");
     let common = git_path(
         system,
@@ -1229,6 +1439,9 @@ fn prove_linked(system: &NodeSystem, repository: &Path, tree: &Path) -> Result<(
     if !same_place(system, &back, &git_file) {
         return Err(refused());
     }
+    if !same_place(system, &live_git, registered) {
+        return Err(refused());
+    }
     Ok(())
 }
 
@@ -1270,29 +1483,6 @@ fn registration_line(system: &NodeSystem, file: &Path) -> Result<String, Failure
         }
     };
     String::from_utf8(bytes).map_err(|_| Failure::new(CODE, "a work tree file is not UTF-8"))
-}
-
-/// Removes the registration this order created when a later step fails.
-struct AddedRegistration<'a> {
-    system: &'a NodeSystem,
-    repository: &'a Path,
-    tree: &'a Path,
-    undo: Undo,
-}
-
-/// Whether dropping the guard removes the registration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Undo {
-    Keep,
-    Remove,
-}
-
-impl Drop for AddedRegistration<'_> {
-    fn drop(&mut self) {
-        if self.undo == Undo::Remove {
-            let _ = remove_created(self.system, self.repository, self.tree);
-        }
-    }
 }
 
 /// The commit `HEAD` names, or `None` on a branch with no commit yet.

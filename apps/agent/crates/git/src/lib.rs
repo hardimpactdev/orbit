@@ -988,6 +988,59 @@ impl NodeSystem {
         Ok(Some(held))
     }
 
+    /// Names of the entries in `folder`, in directory order, without `.` or `..`. A missing path is empty. Anything that is
+    /// not a folder fails with `code`. Inside an instance the guest's `find` answers, so the names are the guest's.
+    pub(crate) fn names(&self, code: &'static str, folder: &Path) -> Result<Vec<Vec<u8>>, Failure> {
+        match self.probe(code, folder)? {
+            (Entry::Missing, _) => return Ok(Vec::new()),
+            (Entry::Folder, _) => {}
+            _ => {
+                return Err(Failure::new(
+                    code,
+                    format!("{} is not a folder", folder.display()),
+                ));
+            }
+        }
+        let Some(guest) = &self.guest else {
+            let mut names = Vec::new();
+            for entry in
+                std::fs::read_dir(folder).map_err(|error| Failure::new(code, error.to_string()))?
+            {
+                let entry = entry.map_err(|error| Failure::new(code, error.to_string()))?;
+                names.push(entry.file_name().as_encoded_bytes().to_vec());
+            }
+            return Ok(names);
+        };
+        let bound = self.bound(LOCAL_SECONDS)?;
+        let top = folder.display().to_string();
+        let ran = self.in_instance(
+            guest,
+            Path::new("/"),
+            [
+                "LC_ALL=C",
+                TIMEOUT,
+                KILL,
+                &bound,
+                FIND,
+                &top,
+                "-mindepth",
+                "1",
+                "-maxdepth",
+                "1",
+                "-printf",
+                "%f\\0",
+            ]
+            .iter()
+            .map(|part| (*part).to_owned())
+            .collect(),
+        )?;
+        let ran = self.expired(ran)?;
+        if ran.code != Some(0) {
+            return Err(Failure::new(code, format!("find: {}", ran.stderr.trim())));
+        }
+        Ok(entries(&ran.stdout).map(<[u8]>::to_vec).collect())
+    }
+
     /// Runs one fixed argument list with a cleared environment plus `env` (an `incus` call keeps the executor's own), in a
     /// process group of its own. At the order's deadline the whole group is killed: `git.read_timeout`.
     fn exec(
