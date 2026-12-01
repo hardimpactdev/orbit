@@ -1,0 +1,55 @@
+sequenceDiagram
+  %% Optimized proposal for parent review. Stock PHP and executor pins are in the adjacent brief.
+  %% status: draft
+  %% command: none · ci-runner role convergence
+  %% kind: instance.seed_copy
+  autonumber
+  %% lane PR icon=workflow pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane S icon=server pill=executor tone=amber
+  %% lane CI icon=server pill=executor tone=purple
+  participant PR as Role converge<br/>PHP projection
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant S as Source Node<br/>signed executor
+  participant CI as CI Nodes<br/>signed executors
+  PR->>GW: Converge ci-runner role<br/>record listener and proof places
+  %%> The public node:role:add NODE ci-runner --converge enters node.role_converge for an existing role under the Node grant and shared role lock. Its stock run is operation-node-role-add. Its PHP projection records listener trust and place capacity, marks the proven assignment active, then invokes ProofSeeds::admit('node_role', node: converged) after commit.
+  GW->>EN: Admit internal seed copy<br/>trigger node_role · named CI Node
+  %%> PHP invokes the selected private admission in the real callback. No public seed-copy POST or CLI/MCP tool. Its source is the active proof Project default in orbit-instances-nested with seed_commit and seed_taken_at. Admission is best effort. The caller does not wait for the copy.
+  Note over EN: Bind exact seed and cohort<br/>commit · taken_at · targets
+  %%> Select behind Nodes offering proof places, excluding the sender, whose listener trusts this sender. Prioritize the named Node before the budget cap, sort selected IDs, then recheck source identity and eligibility under the default Instance row lock. release_base requires the whole behind set.
+  Note over EN: Take the default seed hold<br/>instance_seed:ID
+  %%> Refuse a deploy's waiting or held claim or an open copy's lock. Record an independent Operation, target default Instance, root source Node, triggered_by=node_role, null request/parent for this callback. Bind one Rust plan with a budget of 900 + 2500 × target count seconds.
+  GW->>EN: Deliver the durable start<br/>orbit.engine.start
+  %%> After commit the existing durable subscriber dispatches by stored worker owner. Rust reloads the bound plan. Gate the entire candidate on every participating Node’s reported actions and features before its first mutation.
+  Note over EN: Bind each signed order<br/>Node · action · target · step
+  %%> For each host call below, publish one expiring signed order to orbit.node.<node>.orders. The executor verifies the target and reports on orbit.receipts.<node>. PHP delivers the event to the stored Rust owner. Rust persists the matched Operation:step, Node, action, target and terminal output before advancing dependants or acknowledging. Preserve the journal identity across redelivery.
+  loop Independent target plans
+  EN->>CI: Verify listener identity<br/>WireGuard address:8444 · TLS
+  %%> Read the actual listener address and server certificate on this target. Bind the observed certificate and Node to this operation's remote. A failed target keeps its old seed while other targets continue.
+  EN->>S: Pin the target remote<br/>proof-node-ID · exact cert
+  %%> Read root's Incus remotes. Serialize additions to the shared remote file. Verify the stored server certificate against this target's receipt before either push.
+  EN->>S: Read source base snapshots<br/>nested project · source container
+  %%> Read base-<commit> on the source. When present compare each target holder's snapshot names. Preserve creation time when renaming matching previous seed snapshots to that base name.
+  par Holder container inventory
+  EN->>CI: Read holder snapshots<br/>incus.instance.read
+  %%> After finding a source base, read target proof-seed snapshots using the bound project/Node. Independently of the inner volume, determine whether this holder half needs a rename.
+  and Holder volume inventory
+  EN->>CI: Read volume snapshots<br/>incus.volume.read
+  %%> When the default has an inner volume, read proof-seed-inner snapshots on the admitted pool. Rename only matching prior snapshots when the base name is absent.
+  end
+  EN->>S: Push inner volume first<br/>refresh · remote target project
+  %%> Rust requests one bounded cross-Node Incus volume push per applicable target; source and target projects are orbit-instances-nested. Retry only the stock transient freeze contention within the stated bound. Wait for the push result.
+  EN->>S: Push stopped holder copy<br/>refresh · bound CI Node
+  %%> After the volume, copy the container to proof-seed, remove the static address, use only the common ACL and point inner-pool to proof-seed-inner. The holder is never started. Different target pairs may progress independently.
+  EN->>CI: Read back both halves<br/>seed-<commit> · actual snapshots
+  %%> Only a completed push can pass. Read the instance snapshots and, when present, volume snapshots separately. Validate both contain the exact seed before marking this target passed.
+  end
+  EN->>S: Release eligible bases<br/>guarded snapshot deletes
+  %%> Only after all targets settle, reread source instance/volume snapshot lists. Require release_base, every target passed and the admitted seed still present under its name. Delete only the observed base snapshots for the applicable halves.
+  Note over EN: Project each target once<br/>proof_seeds · failed Activity
+  %%> Under the copy Operation lock upsert surviving passed Nodes with holder, commit, taken_at and this ID. Failed or missing target outputs preserve prior rows. Store passed and failed lists. Free the hold. After commit record redacted per-failure Activities and request admitAfter for a moved seed or untried Nodes.
+  EN-->>GW: Expose copy Operation<br/>its own ID and seed rows
+  %%> Ordinary Operation reads and the current proof-place view observe the result. Correlate to the triggering role run by callback, Node, target set and seed identity. The role and copy have distinct terminal states.
