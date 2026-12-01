@@ -864,7 +864,7 @@ pub fn mysql_dump(_system: &impl System, input: &serde_json::Value) -> Result<Du
 }
 
 /// Replaces the named database's base tables with the snapshot. The digest, the engine, the server, the connection and the
-/// source are checked before a client runs. Each stage is created as InnoDB and its admitted schema is read back before one
+/// source are checked before a client runs. Each stage is created as `InnoDB` and its admitted schema is read back before one
 /// rename puts the tables in place. A database that already holds the snapshot answers 0.
 ///
 /// # Errors
