@@ -18,10 +18,8 @@ sequenceDiagram
   %%> 2. Replay the saved key. Refuse a runtime container, unsupported placement, protected release removal or a server database the Instance owns. Keep the host checkout.
   Note over EN: Capture removal set<br/>Instance · Routes · Processes
   %%> 3. Prepare the non-force unregister snapshot and dry-run intent, check replication slots as stock does. A retained failed removal must have the same kind and target. Use its saved intent on repair.
-  opt Native Schedule triggers
-  Note over EN: Remove owned triggers<br/>before recording removal
-  %%> 4. For this member list remove each native Schedule's trigger through its owning schedule store. This is pre-admission orchestration, not a workflow submission for unregister.
-  end
+  Note over EN: Gate Swamp Schedule work<br/>before triggers or writes
+  %%> 4. Check the removal set before any trigger removal or target mutation. Stock PHP calls Swamp after preflight and before recording removal for each Swamp-backed Schedule. It removes the trigger, deletes the workflow if recorded and deletes the command vault copy. This branch is blocked for a Swamp-independent candidate. The selected schedule-free branch issues none of these calls.
   Note over EN: Record removal and owner<br/>mark removing · fence Processes
   %%> 5. Under transaction recheck replay, task sync and open Process locks. Store the removal/member, inventory and queued Operation; preserve Node work admission and Route write coordination. Rust owns retries and terminal processing.
   GW-->>CLI: 202 Accepted<br/>instance.unregister
