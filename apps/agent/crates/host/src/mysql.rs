@@ -1,0 +1,558 @@
+//! `mysql.database.ensure`, `mysql.role.ensure` and `mysql.grant.ensure`: one `MySQL` database, one `MySQL` role, or one
+//! privilege set of one role on one database. The Gateway names the object and the session. The client is fixed here.
+//!
+//! The password is read from the file the order names and passed as `MYSQL_PWD`. It is never an argument, and it is never
+//! copied into a receipt, a result or a log line.
+
+use std::io::Write as _;
+use std::process::{Command, Stdio};
+
+use serde::Deserialize;
+
+use crate::{parse, Failure, System};
+
+const FAILED: &str = "mysql.ensure_failed";
+const DIVERGED: &str = "mysql.not_converged";
+const PASSWORD: &str = "mysql.password_unreadable";
+/// A password file longer than this, after one trailing newline, is refused.
+const MAX_PASSWORD: usize = 4096;
+/// A `MySQL` identifier, schema and account name included, holds at most 64 bytes.
+const MAX_NAME: usize = 64;
+
+/// Privileges one grant manages, in the order of the `mysql.db` columns the read asks for.
+const PRIVILEGES: &[(&str, &str)] = &[
+    ("SELECT", "Select_priv"),
+    ("INSERT", "Insert_priv"),
+    ("UPDATE", "Update_priv"),
+    ("DELETE", "Delete_priv"),
+    ("CREATE", "Create_priv"),
+    ("DROP", "Drop_priv"),
+    ("REFERENCES", "References_priv"),
+    ("INDEX", "Index_priv"),
+    ("ALTER", "Alter_priv"),
+    ("CREATE TEMPORARY TABLES", "Create_tmp_table_priv"),
+    ("LOCK TABLES", "Lock_tables_priv"),
+    ("EXECUTE", "Execute_priv"),
+    ("CREATE VIEW", "Create_view_priv"),
+    ("SHOW VIEW", "Show_view_priv"),
+    ("CREATE ROUTINE", "Create_routine_priv"),
+    ("ALTER ROUTINE", "Alter_routine_priv"),
+    ("EVENT", "Event_priv"),
+    ("TRIGGER", "Trigger_priv"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Presence {
+    Present,
+    Absent,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DatabaseInput {
+    host: String,
+    port: u16,
+    user: String,
+    password_file: String,
+    catalog: String,
+    database: String,
+    state: Presence,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoleInput {
+    host: String,
+    port: u16,
+    user: String,
+    password_file: String,
+    catalog: String,
+    role: String,
+    state: Presence,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GrantInput {
+    host: String,
+    port: u16,
+    user: String,
+    password_file: String,
+    catalog: String,
+    database: String,
+    role: String,
+    state: Presence,
+    /// Kept so an unknown field fails. The value is read from the raw input, so a JSON null is refused.
+    #[serde(default)]
+    #[expect(
+        dead_code,
+        reason = "deny_unknown_fields keeps the key; the value is read from the raw input"
+    )]
+    privileges: Option<Vec<String>>,
+}
+
+/// Creates the named database, or drops it. A database that already holds the state answers 0. A neighbor is not named.
+///
+/// # Errors
+///
+/// `host.input_invalid`, `mysql.password_unreadable`, `mysql.ensure_failed` or `mysql.not_converged`.
+pub fn mysql_database_ensure(
+    _system: &impl System,
+    input: &serde_json::Value,
+) -> Result<u32, Failure> {
+    let parsed: DatabaseInput = parse(input)?;
+    let name = name(&parsed.database, "database")?;
+    let (args, password) = open(
+        &parsed.host,
+        parsed.port,
+        &parsed.user,
+        &parsed.password_file,
+        &parsed.catalog,
+    )?;
+    let query = format!(
+        "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = '{name}';\n"
+    );
+    let exists = read_database(&args, &password, &query, &name)?;
+    let wanted = parsed.state == Presence::Present;
+    if exists == wanted {
+        return Ok(0);
+    }
+    let statement = if wanted {
+        format!("CREATE DATABASE `{name}`;\n")
+    } else {
+        format!("DROP DATABASE `{name}`;\n")
+    };
+    run_sql("mysql", "MYSQL_PWD", &args, &password, &statement, FAILED)?;
+    if read_database(&args, &password, &query, &name)? != wanted {
+        return Err(Failure::new(DIVERGED, "the database read back differs"));
+    }
+    Ok(1)
+}
+
+/// Creates the account `role`@`%` unlocked, unlocks it when it is locked, or drops it. The statement sets no password.
+/// An account that already holds the state answers 0. An account of the same name at another host is not named.
+///
+/// # Errors
+///
+/// `host.input_invalid`, `mysql.password_unreadable`, `mysql.ensure_failed` or `mysql.not_converged`.
+pub fn mysql_role_ensure(_system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
+    let parsed: RoleInput = parse(input)?;
+    let role = name(&parsed.role, "role")?;
+    let (args, password) = open(
+        &parsed.host,
+        parsed.port,
+        &parsed.user,
+        &parsed.password_file,
+        &parsed.catalog,
+    )?;
+    let query =
+        format!("SELECT account_locked FROM mysql.user WHERE User = '{role}' AND Host = '%';\n");
+    let held = read_lock(&args, &password, &query)?;
+    match parsed.state {
+        Presence::Present if held == Some(false) => Ok(0),
+        Presence::Absent if held.is_none() => Ok(0),
+        Presence::Present => {
+            let statement = if held.is_none() {
+                format!("CREATE USER '{role}'@'%' ACCOUNT UNLOCK;\n")
+            } else {
+                format!("ALTER USER '{role}'@'%' ACCOUNT UNLOCK;\n")
+            };
+            run_sql("mysql", "MYSQL_PWD", &args, &password, &statement, FAILED)?;
+            if read_lock(&args, &password, &query)? != Some(false) {
+                return Err(Failure::new(DIVERGED, "the role read back differs"));
+            }
+            Ok(1)
+        }
+        Presence::Absent => {
+            run_sql(
+                "mysql",
+                "MYSQL_PWD",
+                &args,
+                &password,
+                &format!("DROP USER '{role}'@'%';\n"),
+                FAILED,
+            )?;
+            if read_lock(&args, &password, &query)?.is_some() {
+                return Err(Failure::new(DIVERGED, "the role read back differs"));
+            }
+            Ok(1)
+        }
+    }
+}
+
+/// Grants the named privileges on one database to one role, or revokes every managed privilege. The read compares the
+/// held set with the named set and changes only the difference. A repeat answers 0. A grant on another database or role
+/// is not named.
+///
+/// # Errors
+///
+/// `host.input_invalid`, `mysql.password_unreadable`, `mysql.ensure_failed` or `mysql.not_converged`.
+pub fn mysql_grant_ensure(
+    _system: &impl System,
+    input: &serde_json::Value,
+) -> Result<u32, Failure> {
+    let parsed: GrantInput = parse(input)?;
+    let database = name(&parsed.database, "database")?;
+    let role = name(&parsed.role, "role")?;
+    let allowed: Vec<&str> = PRIVILEGES.iter().map(|(privilege, _)| *privilege).collect();
+    let wanted = match parsed.state {
+        Presence::Present => present_privileges(input, &allowed)?,
+        Presence::Absent => absent_privileges(input)?,
+    };
+    let (args, password) = open(
+        &parsed.host,
+        parsed.port,
+        &parsed.user,
+        &parsed.password_file,
+        &parsed.catalog,
+    )?;
+    let columns = PRIVILEGES
+        .iter()
+        .map(|(_, column)| *column)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let query = format!("SELECT {columns} FROM mysql.db WHERE User = '{role}' AND Host = '%' AND Db = '{database}';\n");
+    let held = read_privileges(&args, &password, &query)?;
+    if held == wanted {
+        return Ok(0);
+    }
+    apply_grant(&args, &password, &database, &role, &held, &wanted)?;
+    if read_privileges(&args, &password, &query)? != wanted {
+        return Err(Failure::new(DIVERGED, "the grant read back differs"));
+    }
+    Ok(1)
+}
+
+fn read_database(
+    args: &[String],
+    password: &str,
+    query: &str,
+    name: &str,
+) -> Result<bool, Failure> {
+    match rows(&run_sql(
+        "mysql",
+        "MYSQL_PWD",
+        args,
+        password,
+        query,
+        FAILED,
+    )?)?
+    .as_slice()
+    {
+        [] => Ok(false),
+        [held] if *held == name => Ok(true),
+        _ => Err(Failure::new(FAILED, "the database read cannot be read")),
+    }
+}
+
+/// `None` when the account is absent, otherwise whether `account_locked` is `Y`.
+fn read_lock(args: &[String], password: &str, query: &str) -> Result<Option<bool>, Failure> {
+    match rows(&run_sql(
+        "mysql",
+        "MYSQL_PWD",
+        args,
+        password,
+        query,
+        FAILED,
+    )?)?
+    .as_slice()
+    {
+        [] => Ok(None),
+        ["N"] => Ok(Some(false)),
+        ["Y"] => Ok(Some(true)),
+        _ => Err(Failure::new(FAILED, "the role read cannot be read")),
+    }
+}
+
+fn read_privileges(args: &[String], password: &str, query: &str) -> Result<Vec<String>, Failure> {
+    let text = run_sql("mysql", "MYSQL_PWD", args, password, query, FAILED)?;
+    let lines = rows(&text)?;
+    if lines.is_empty() {
+        return Ok(Vec::new());
+    }
+    if lines.len() != 1 {
+        return Err(Failure::new(FAILED, "the grant read cannot be read"));
+    }
+    let fields: Vec<&str> = lines[0].split('\t').collect();
+    if fields.len() != PRIVILEGES.len() {
+        return Err(Failure::new(FAILED, "the grant read cannot be read"));
+    }
+    let mut held = Vec::new();
+    for (field, (privilege, _)) in fields.iter().zip(PRIVILEGES) {
+        match *field {
+            "Y" => held.push((*privilege).to_owned()),
+            "N" => {}
+            _ => return Err(Failure::new(FAILED, "the grant read cannot be read")),
+        }
+    }
+    Ok(held)
+}
+
+fn apply_grant(
+    args: &[String],
+    password: &str,
+    database: &str,
+    role: &str,
+    held: &[String],
+    wanted: &[String],
+) -> Result<(), Failure> {
+    let revoke: Vec<&str> = held
+        .iter()
+        .filter(|privilege| !wanted.iter().any(|named| named == *privilege))
+        .map(String::as_str)
+        .collect();
+    let grant: Vec<&str> = wanted
+        .iter()
+        .filter(|privilege| !held.iter().any(|named| named == *privilege))
+        .map(String::as_str)
+        .collect();
+    if !revoke.is_empty() {
+        let statement = format!(
+            "REVOKE {} ON `{database}`.* FROM '{role}'@'%';\n",
+            revoke.join(", ")
+        );
+        run_sql("mysql", "MYSQL_PWD", args, password, &statement, FAILED)?;
+    }
+    if !grant.is_empty() {
+        let statement = format!(
+            "GRANT {} ON `{database}`.* TO '{role}'@'%';\n",
+            grant.join(", ")
+        );
+        run_sql("mysql", "MYSQL_PWD", args, password, &statement, FAILED)?;
+    }
+    Ok(())
+}
+
+/// One unquoted identifier: a letter or `_`, then letters, digits or `_`, at most `max` bytes.
+pub(crate) fn identifier(value: &str, max: usize) -> bool {
+    let mut bytes = value.bytes();
+    matches!(bytes.next(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_'))
+        && value.len() <= max
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn name(value: &str, label: &str) -> Result<String, Failure> {
+    if identifier(value, MAX_NAME) {
+        Ok(value.to_owned())
+    } else {
+        Err(crate::invalid(&format!(
+            "{label} is not one unquoted identifier"
+        )))
+    }
+}
+
+/// A host name or an address the client can take as one argument: no leading `-`, no space, at most 253 bytes.
+pub(crate) fn host_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 253
+        && !value.starts_with('-')
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b':' | b'-' | b'_'))
+}
+
+pub(crate) fn checked_session(
+    host: &str,
+    port: u16,
+    user: &str,
+    catalog: &str,
+    max: usize,
+) -> Result<(), Failure> {
+    if !host_name(host) {
+        return Err(crate::invalid("host is not a host name or address"));
+    }
+    if port == 0 {
+        return Err(crate::invalid("port is outside 1 to 65535"));
+    }
+    if !identifier(user, max) {
+        return Err(crate::invalid("user is not one unquoted identifier"));
+    }
+    if !identifier(catalog, max) {
+        return Err(crate::invalid("catalog is not one unquoted identifier"));
+    }
+    Ok(())
+}
+
+fn open(
+    host: &str,
+    port: u16,
+    user: &str,
+    password_file: &str,
+    catalog: &str,
+) -> Result<(Vec<String>, String), Failure> {
+    checked_session(host, port, user, catalog, MAX_NAME)?;
+    let password = read_password(password_file, PASSWORD)?;
+    Ok((mysql_args(host, port, user, catalog), password))
+}
+
+fn mysql_args(host: &str, port: u16, user: &str, catalog: &str) -> Vec<String> {
+    vec![
+        "--no-defaults".to_owned(),
+        "--skip-commands".to_owned(),
+        "--skip-system-command".to_owned(),
+        "--protocol=TCP".to_owned(),
+        "--host".to_owned(),
+        host.to_owned(),
+        "--port".to_owned(),
+        port.to_string(),
+        "--user".to_owned(),
+        user.to_owned(),
+        "--database".to_owned(),
+        catalog.to_owned(),
+        "--batch".to_owned(),
+        "--skip-column-names".to_owned(),
+    ]
+}
+
+/// An absent grant names no privilege list.
+pub(crate) fn absent_privileges(input: &serde_json::Value) -> Result<Vec<String>, Failure> {
+    if input.get("privileges").is_some() {
+        Err(crate::invalid("an absent grant names no privileges"))
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+/// The privilege list of a present grant, in the managed order.
+pub(crate) fn present_privileges(
+    input: &serde_json::Value,
+    allowed: &[&str],
+) -> Result<Vec<String>, Failure> {
+    let Some(serde_json::Value::Array(items)) = input.get("privileges") else {
+        return Err(crate::invalid("a present grant names privileges"));
+    };
+    if items.is_empty() {
+        return Err(crate::invalid("a present grant names a privilege"));
+    }
+    let mut names = Vec::new();
+    for item in items {
+        let Some(privilege) = item.as_str() else {
+            return Err(crate::invalid("a privilege is not a string"));
+        };
+        if !allowed.contains(&privilege) {
+            return Err(crate::invalid("a privilege is outside the managed set"));
+        }
+        if names.iter().any(|held: &String| held == privilege) {
+            return Err(crate::invalid("a privilege is named twice"));
+        }
+        names.push(privilege.to_owned());
+    }
+    names.sort_by_key(|privilege| {
+        allowed
+            .iter()
+            .position(|item| item == privilege)
+            .unwrap_or(usize::MAX)
+    });
+    Ok(names)
+}
+
+/// Reads the password file without following a link. The detail never includes the bytes.
+pub(crate) fn read_password(path: &str, code: &'static str) -> Result<String, Failure> {
+    let refused = || Failure::new(code, "the password file cannot be read");
+    if !crate::absolute(path) {
+        return Err(crate::invalid("password_file is not an absolute path"));
+    }
+    let fd = rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|_| refused())?;
+    let meta = rustix::fs::fstat(&fd).map_err(|_| refused())?;
+    if !rustix::fs::FileType::from_raw_mode(meta.st_mode).is_file() {
+        return Err(refused());
+    }
+    let mut file = std::fs::File::from(fd);
+    let mut bytes = vec![0_u8; MAX_PASSWORD + 2];
+    let read = std::io::Read::read(&mut file, &mut bytes).map_err(|_| refused())?;
+    if read == bytes.len() {
+        return Err(refused());
+    }
+    bytes.truncate(read);
+    if bytes.last() == Some(&b'\n') {
+        bytes.pop();
+    }
+    if bytes.is_empty()
+        || bytes.len() > MAX_PASSWORD
+        || bytes.contains(&0)
+        || bytes.contains(&b'\n')
+        || bytes.contains(&b'\r')
+    {
+        return Err(refused());
+    }
+    String::from_utf8(bytes).map_err(|_| refused())
+}
+
+/// Runs `program` under `timeout` with a clean environment. `password_var` carries the password. The argument list is `args`.
+/// Standard input is `sql`. Standard output is returned with one trailing newline removed. A failure's detail names the
+/// exit and the scrubbed standard error, never the password and never the statement.
+pub(crate) fn run_sql(
+    program: &str,
+    password_var: &str,
+    args: &[String],
+    password: &str,
+    sql: &str,
+    code: &'static str,
+) -> Result<String, Failure> {
+    let path = std::env::var("PATH").unwrap_or_else(|_| crate::CLEAN_PATH.to_owned());
+    let mut command = Command::new(crate::TIMEOUT);
+    command.arg("30").arg(program).args(args);
+    command
+        .env_clear()
+        .env("PATH", path)
+        .env(password_var, password);
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|_| Failure::new(code, format!("{program} cannot start")))?;
+    if let Some(mut input) = child.stdin.take() {
+        let _ = input.write_all(sql.as_bytes());
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|_| Failure::new(code, format!("{program} cannot start")))?;
+    if !output.status.success() {
+        let status = output
+            .status
+            .code()
+            .map_or_else(|| "signal".to_owned(), |exit| exit.to_string());
+        let err = scrub(&String::from_utf8_lossy(&output.stderr), password);
+        let err = err.trim();
+        let err: String = err.chars().take(300).collect();
+        let detail = if err.is_empty() {
+            format!("{program} exited {status}")
+        } else {
+            format!("{program} exited {status}: {err}")
+        };
+        return Err(Failure::new(code, detail));
+    }
+    let text = String::from_utf8(output.stdout)
+        .map_err(|_| Failure::new(code, format!("{program} answered bytes that are not UTF-8")))?;
+    Ok(text.strip_suffix('\n').unwrap_or(&text).to_owned())
+}
+
+fn scrub(text: &str, password: &str) -> String {
+    if password.is_empty() {
+        text.to_owned()
+    } else {
+        text.replace(password, "[redacted]")
+    }
+}
+
+fn rows(text: &str) -> Result<Vec<&str>, Failure> {
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<&str> = text.split('\n').collect();
+    if rows.iter().any(|row| row.is_empty()) {
+        Err(Failure::new(FAILED, "the client answer cannot be read"))
+    } else {
+        Ok(rows)
+    }
+}
