@@ -12,6 +12,7 @@ use App\Domain\Operations\DirectOperationStartRefusal;
 use App\Models\AgentThread;
 use App\Models\Instance;
 use App\Models\Operation;
+use App\Models\Task;
 use App\Support\ValidatedData;
 use Illuminate\Support\Facades\DB;
 
@@ -62,12 +63,27 @@ final readonly class TaskTurnProjection implements DirectOperationProjection, Di
             $captured = ValidatedData::object($data['result'] ?? [])['turn'] ?? null;
             $result = is_string($captured) ? json_decode($captured, true, flags: JSON_THROW_ON_ERROR) : $captured;
             $result = is_array($result) ? ValidatedData::object($result) : [];
+            $effective = null;
             if ($result !== []) {
-                // The agent the thread started with, as the admission resolved and recorded it (TaskAgent).
+                $rawObservedModel = is_string($result['model'] ?? null) && $result['model'] !== '' ? $result['model'] : null;
+                $observed = TaskAgent::observedSettings(
+                    is_string($result['provider_instance'] ?? null) ? $result['provider_instance'] : null,
+                    $rawObservedModel,
+                );
+                $turnInput = is_array($operation->input['turn'] ?? null) ? $operation->input['turn'] : [];
+                $effective = $observed;
+                if ($effective === null && ($result['launched'] ?? null) === true && is_string($turnInput['provider'] ?? null) && $turnInput['provider'] !== '') {
+                    $effective = TaskAgent::observedSettings($turnInput['provider'], is_string($turnInput['model'] ?? null) ? $turnInput['model'] : null);
+                }
+                // The agent the thread ran with: copy readback when present, else the launched reconfiguration, else the recorded thread row.
                 $thread = AgentThread::query()->findOrFail(ValidatedData::integer($operation->input['thread_id']));
-                $result['provider_instance'] = $thread->provider_instance;
-                $result['model'] = $thread->model;
-                $result['effort'] = $thread->effort;
+                $result['provider_instance'] = $effective['provider_instance'] ?? $thread->provider_instance;
+                $result['model'] = $effective['model'] ?? $thread->model;
+                $result['effort'] = $effective['effort'] ?? $thread->effort;
+                if ($observed !== null && $rawObservedModel !== null
+                    && ! (($result['replaced_thread'] ?? null) === true && ($result['sent'] ?? null) === false)) {
+                    $result['observed_model'] = $rawObservedModel;
+                }
                 $result['agent_id'] = $thread->id;
                 $result['reply'] = self::reply($operation->target_id, $thread->id, $result['transcript'] ?? null);
                 // A question that this turn's run does not own, without an owner or another run's, could never be cancelled exactly: it is
@@ -88,7 +104,7 @@ final readonly class TaskTurnProjection implements DirectOperationProjection, Di
             }
             $projected = app(DirectOperation::class)->project($operation, $data, array_diff_key($result, ['transcript' => true]));
             if (! $terminal && $projected->status->terminal() && ($data['status'] ?? null) !== 'cancelled') {
-                self::record($projected, $result);
+                self::record($projected, $result, $effective);
             }
 
             return $projected;
@@ -122,13 +138,57 @@ final readonly class TaskTurnProjection implements DirectOperationProjection, Di
             ->whereNull('state')->update(['state' => AgentThreadState::Failed, 'error' => 'Swamp refused to start the turn.', 'observed_at' => now()]);
     }
 
-    /** @param array<string,mixed> $result */
-    private static function record(Operation $operation, array $result): void
+    /**
+     * @param  array<string,mixed>  $result
+     * @param  array{provider_instance: string, model: string, effort: string|null}|null  $observed
+     */
+    private static function record(Operation $operation, array $result, ?array $observed = null): void
     {
         $thread = ValidatedData::integer($operation->input['thread_id']);
         $state = AgentThreadState::tryFrom(is_string($result['state'] ?? null) ? $result['state'] : '');
         $result = [...$result, 'state' => in_array($state, [AgentThreadState::Done, AgentThreadState::AskingForInput], true) ? $state->value : AgentThreadState::Failed->value];
-        if (is_string($result['t3_thread_id'] ?? null) && $result['t3_thread_id'] !== '') {
+        if (($result['replaced_thread'] ?? null) === true) {
+            $record = AgentThread::query()->where('task_group_id', $operation->target_id)->findOrFail($thread);
+            if (($result['sent'] ?? null) === false
+                || ! is_string($result['t3_thread_id'] ?? null)
+                || $result['t3_thread_id'] === ''
+                || $record->external_id === $result['t3_thread_id']) {
+                // Replacement failed before any new T3 thread was created (or fell back to the old thread): leave the old thread's state and archive untouched.
+                TaskHandoffs::turn($operation, $result);
+
+                return;
+            }
+            $replacement = AgentThread::query()->create([
+                'task_group_id' => $record->task_group_id,
+                'task_id' => $record->task_id,
+                'node_id' => $record->node_id,
+                'driver' => $record->driver,
+                'runtime_key' => $record->runtime_key,
+                'external_id' => $result['t3_thread_id'],
+                'external_id_admission' => TaskTurn::Confirmed,
+                'role' => $record->role,
+                'model' => $observed['model'] ?? $record->model,
+                'effort' => $observed['effort'] ?? $record->effort,
+                'provider_instance' => $observed['provider_instance'] ?? $record->provider_instance,
+            ]);
+            $thread = $replacement->id;
+            $role = $record->role;
+            if ($role === TaskThreadRole::Implementer->value && $record->task_id !== null) {
+                Task::query()->whereKey($record->task_id)->update(['implementer_agent_thread_id' => $thread]);
+            } elseif ($role === TaskThreadRole::Reviewer->value) {
+                Task::topLevel()->whereKey($operation->target_id)->update(['reviewer_agent_thread_id' => $thread]);
+            }
+            if (is_array($operation->result)) {
+                $reply = self::reply($operation->target_id, $thread, $result['transcript'] ?? null);
+                $operation->forceFill(['result' => [...$operation->result, 'agent_id' => $thread, 'reply' => $reply]])->save();
+            }
+            $instance = Instance::query()->find(ValidatedData::integer($operation->input['instance_id']));
+            $title = ValidatedData::object($operation->input['turn'])['title'];
+            if ($instance instanceof Instance && is_string($title)) {
+                $threadId = $result['t3_thread_id'];
+                DB::afterCommit(static fn () => app(InstanceThreadContributions::class)->recordThread($instance, $threadId, $title));
+            }
+        } elseif (is_string($result['t3_thread_id'] ?? null) && $result['t3_thread_id'] !== '') {
             // Only the admitted ID that T3 reported back is confirmed; a reported ID that replaced it, or a report on a row from before the
             // mark, leaves an ID of no proven provenance (docs/reference/development-containers.md#admission).
             $record = AgentThread::query()->where('task_group_id', $operation->target_id)->findOrFail($thread);
@@ -142,7 +202,7 @@ final readonly class TaskTurnProjection implements DirectOperationProjection, Di
                 DB::afterCommit(static fn () => app(InstanceThreadContributions::class)->recordThread($instance, $threadId, $title));
             }
         }
-        self::recordThread($operation->target_id, $thread, $result);
+        self::recordThread($operation->target_id, $thread, $result, $observed);
         // An earlier answer turn's confirmed run used its answer: a thread whose stored request IDs are exactly the spent ones asks nothing
         // any more (docs/reference/development-containers.md#earlier-turns).
         $spent = self::requestSet(array_map(ValidatedData::string(...), is_array($result['spent'] ?? null) ? array_values($result['spent']) : []));
@@ -196,14 +256,27 @@ final readonly class TaskTurnProjection implements DirectOperationProjection, Di
 
     /**
      * Records the thread's final state and error, and archives its transcript. A result's `usage` is the T3 thread's whole token use, so
-     * it replaces the thread's metrics; a result without it, unknown or from an older worker, leaves them as they are.
+     * it replaces the thread's metrics; a result without it, unknown or from an older worker, leaves them as they are. When the copy
+     * readback reports a different provider instance or model than the thread recorded (e.g. a thread switched in place in Conn),
+     * syncs the thread row so the next turn compares against the thread's actual settings.
      *
      * @param  array<string,mixed>  $result
+     * @param  array{provider_instance: string, model: string, effort: string|null}|null  $observed
      */
-    private static function recordThread(int $group, int $thread, array $result): void
+    private static function recordThread(int $group, int $thread, array $result, ?array $observed = null): void
     {
         $record = AgentThread::query()->where('task_group_id', $group)->lockForUpdate()->findOrFail($thread);
+        $actual = [];
+        if ($observed !== null && (
+            $observed['provider_instance'] !== $record->provider_instance
+            || $observed['model'] !== $record->model
+            || ($observed['effort'] !== null && $observed['effort'] !== $record->effort)
+        )) {
+            $actual = ['provider_instance' => $observed['provider_instance'], 'model' => $observed['model'],
+                ...($observed['effort'] !== null ? ['effort' => $observed['effort']] : [])];
+        }
         $record->update(['state' => $result['state'] ?? 'failed', 'error' => $result['error'] ?? null, 'observed_at' => now(), 'observation_error' => null,
+            ...$actual,
             ...self::usage($result['usage'] ?? null)]);
         if (isset($result['transcript'])) {
             // A user message keeps only its ID, author and time, also from a worker that still sends its text: the prompt stays out of the archive.

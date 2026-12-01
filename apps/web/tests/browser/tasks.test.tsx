@@ -810,3 +810,49 @@ it("does not load cached Tasks data on a direct route when the extension is disa
         false,
     );
 });
+
+it("shows resolved implementer and reviewer agent settings on a task group and updates them on refetch", async () => {
+    let current = group(1, "running");
+    const app = await openTasks(async (_, path) => ({
+        status: 200,
+        payload: { data: path === "/api/v1/tasks?limit=100" ? [current] : current },
+    }));
+    await app.router.navigate({ to: "/tasks/$id", params: { id: "1" } });
+
+    await expect
+        .element(pane("Task"))
+        .toMatchTextContent(/Implementer\s*claude \/ claude-opus-5-5 \/ medium \(gateway\)/);
+    await expect
+        .element(pane("Task"))
+        .toMatchTextContent(/Reviewer\s*claude \/ claude-opus-5-5 \/ high \(gateway\)/);
+
+    current = {
+        ...current,
+        implementer_provider: "claude",
+        implementer_model: "claude-opus-5-5",
+        implementer_effort: "high",
+        reviewer_provider: "codex",
+        reviewer_model: "gpt-6.1-sol",
+        reviewer_effort: "high",
+        resolved_agents: {
+            implementer: {
+                provider: { value: "claude", source: "group" },
+                model: { value: "claude-opus-5-5", source: "group" },
+                effort: { value: "high", source: "group" },
+            },
+            reviewer: {
+                provider: { value: "codex", source: "group" },
+                model: { value: "gpt-6.1-sol", source: "group" },
+                effort: { value: "high", source: "group" },
+            },
+        },
+    };
+    await queryClient.invalidateQueries({ queryKey: ["tasks", "1"] });
+
+    await expect
+        .element(pane("Task"))
+        .toMatchTextContent(/Implementer\s*claude \/ claude-opus-5-5 \/ high \(group\)/);
+    await expect
+        .element(pane("Task"))
+        .toMatchTextContent(/Reviewer\s*codex \/ gpt-6\.1-sol \/ high \(group\)/);
+});

@@ -21,7 +21,7 @@ const Folder = z.string().regex(/^\/tmp\/orbit-ansible-[0-9a-f-]{36}$/);
 // read, `usage.json` with the exit code and stdout of `t3_copy_rpc.mjs usage` for the thread it found, and for a reviewer turn `restore.json` with whether the checkout is clean on its branch at its tip again.
 const Settle = z.object({ list_exit: z.number().int().nullable(), settled: z.array(z.number().int()), open: z.array(z.number().int()),
     stopped: z.array(z.object({ operation_id: z.number().int(), run: z.string() }).strict()) }).strict();
-const Resumed = z.object({ list_exit: z.number().int().nullable(), found: z.number().int() }).strict();
+const Resumed = z.object({ list_exit: z.number().int().nullable(), found: z.number().int(), replaced: z.boolean().optional() }).strict();
 const Answer = z.object({ answered_exit: z.number().int().nullable(), answered: z.string() }).strict();
 const Answered = z.object({ resolved: z.boolean(), pending: z.array(z.string()), error: z.string().nullable() });
 const Review = z.object({ ready: z.boolean(), error_code: z.enum(["tasks.copy_tree_dirty", "tasks.copy_turn_failed"]).nullable() }).strict();
@@ -137,6 +137,7 @@ export const Turn = z.object({
     // keeps its group from more work until task:cancel.
     ended: z.boolean(),
     t3_thread_id: z.string().nullable(),
+    replaced_thread: z.boolean().optional(),
     run_id: z.string().nullable(),
     // Whether the turn's message may have reached T3, and whether T3 confirmed the run it started from it. A turn sent but not launched
     // is possibly sent: it keeps the thread's stored questions (docs/reference/development-containers.md#stable-ids).
@@ -240,6 +241,7 @@ function shapeRun(evidence: Evidence): Turn {
         ended: over(evidence, started?.status, listed, cutEnded),
         // The thread the turn targeted stays named when the last read failed: a later turn settles that thread by its ID.
         t3_thread_id: started?.threadId ?? shown?.thread.threadId ?? evidence.read?.thread_id ?? null,
+        ...(evidence.resumed?.replaced === true ? { replaced_thread: true } : {}),
         run_id: started?.runId ?? null,
         // The launch mark precedes the send, so it means possibly sent; only a run that T3 reported for the send confirms the launch.
         sent: evidence.launched,

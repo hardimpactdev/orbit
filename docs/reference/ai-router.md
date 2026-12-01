@@ -109,7 +109,7 @@ Each guard or forwarder run records a config digest (Caddyfile, UFW rules, state
 
 ## Routed agent clients
 
-`AiRouterClientMap` is the one mapping from a router provider to the Conn client that uses it ([ADR 0274](/decisions/0274-provision-routed-agent-clients-on-agent-nodes)). Core reads it through `App\Domain\RoutedClients\RoutedAgentClients`.
+`AiRouterClientMap` is the one mapping from a router provider to the Conn client that uses it ([ADR 0274](/decisions/0274-provision-routed-agent-clients-on-agent-nodes)). Core reads it through `App\Domain\RoutedClients\RoutedAgentClients`, including `offeredModels()` to read the authoritative snapshot's offered models per provider when validating task agent updates and turn admissions (`tasks.copy_turn_model_unoffered`).
 
 | CLI | Conn driver and instance ID | Tool | Base URL | Key |
 | --- | --- | --- | --- | --- |

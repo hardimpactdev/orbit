@@ -749,9 +749,9 @@ final readonly class InstanceContainer
     }
 
     /**
-     * What the task copy's T3 offers: Claude and Codex, which every copy turn has always had, and Antigravity only when the settings
-     * Orbit wrote at the copy's create, kept in its `instance.create` input, hold self::AntigravityInstance. The Node converge rewrites
-     * no settings, so a copy made before Antigravity, or one on stock T3, never offers it.
+     * What the task copy's T3 offers, from the `settings.json` Orbit wrote at the copy's create (kept in its `instance.create` input).
+     * When `providerInstances` is recorded, each provider keeps only the efforts whose provider instance is present in it. A legacy
+     * copy whose create input holds no settings keeps Claude and Codex without Antigravity.
      *
      * @return array<string, list<string>>
      */
@@ -761,9 +761,127 @@ final readonly class InstanceContainer
             ->orderBy('id')->value('input');
         $files = is_array($input) ? Arr::get($input, 'direct_provisioning.container.clone.files') : null;
         $settings = collect(is_array($files) ? $files : [])->first(static fn (mixed $file): bool => is_array($file) && ($file['path'] ?? null) === self::T3Settings);
-        $antigravity = is_array($settings) && is_array(Arr::get($settings, 'json.providerInstances.'.self::AntigravityInstance));
+        $instances = is_array($settings) ? Arr::get($settings, 'json.providerInstances') : null;
+        if (! is_array($instances)) {
+            return array_diff_key(self::copyProviders(), ['antigravity' => true]);
+        }
+        $offered = [];
+        foreach (self::copyProviders() as $provider => $efforts) {
+            $present = array_values(array_filter($efforts, static function (string $effort) use ($instances, $provider): bool {
+                $instance = $instances[self::providerInstance($provider, $effort)] ?? null;
 
-        return array_diff_key(self::copyProviders(), $antigravity ? [] : ['antigravity' => true]);
+                return is_array($instance) && ($instance['enabled'] ?? true) !== false;
+            }));
+            if ($present !== []) {
+                $offered[$provider] = $present;
+            }
+        }
+
+        return $offered;
+    }
+
+    /**
+     * The model slugs the task copy's recorded `/home/agent/.t3/userdata/model-manifest.json` lists per provider, when present in
+     * its `instance.create` input; null when the copy has no recorded manifest.
+     *
+     * @return array<string, list<string>>|null
+     */
+    public static function offeredModels(InstanceRuntime $runtime): ?array
+    {
+        $providers = self::manifestProviders($runtime);
+        if (! is_array($providers)) {
+            return null;
+        }
+        $drivers = ['claude' => 'claudeAgent', 'codex' => 'codex', 'antigravity' => 'antigravity'];
+        $offered = [];
+        foreach ($drivers as $provider => $driver) {
+            $models = Arr::get($providers, $driver.'.models');
+            if (! is_array($models)) {
+                continue;
+            }
+            $slugs = [];
+            foreach ($models as $entry) {
+                if (! is_array($entry)) {
+                    continue;
+                }
+                if (is_string($entry['slug'] ?? null) && $entry['slug'] !== '') {
+                    $slugs[] = $entry['slug'];
+                }
+                if (is_array($entry['aliases'] ?? null)) {
+                    foreach ($entry['aliases'] as $alias) {
+                        if (is_string($alias) && $alias !== '') {
+                            $slugs[] = $alias;
+                        }
+                    }
+                }
+            }
+            $slugs = array_values(array_unique($slugs));
+            if ($slugs !== []) {
+                $offered[$provider] = $slugs;
+            }
+        }
+
+        return $offered === [] ? null : $offered;
+    }
+
+    /**
+     * Alias-to-canonical-slug map from the task copy's `/home/agent/.t3/userdata/model-manifest.json`, keyed by provider.
+     *
+     * @return array<string, array<string, string>>
+     */
+    public static function offeredModelAliases(InstanceRuntime $runtime): array
+    {
+        $providers = self::manifestProviders($runtime);
+        if (! is_array($providers)) {
+            return [];
+        }
+        $drivers = ['claude' => 'claudeAgent', 'codex' => 'codex', 'antigravity' => 'antigravity'];
+        $aliases = [];
+        foreach ($drivers as $provider => $driver) {
+            $models = Arr::get($providers, $driver.'.models');
+            if (! is_array($models)) {
+                continue;
+            }
+            foreach ($models as $entry) {
+                if (! is_array($entry) || ! is_string($entry['slug'] ?? null) || $entry['slug'] === '' || ! is_array($entry['aliases'] ?? null)) {
+                    continue;
+                }
+                foreach ($entry['aliases'] as $alias) {
+                    if (is_string($alias) && $alias !== '') {
+                        $aliases[$provider][$alias] = $entry['slug'];
+                    }
+                }
+            }
+        }
+
+        return $aliases;
+    }
+
+    /**
+     * @return array<array-key, mixed>|null
+     */
+    private static function manifestProviders(InstanceRuntime $runtime): ?array
+    {
+        $input = Operation::query()->where('kind', 'instance.create')->where('target_type', 'instance')->where('target_id', $runtime->instance_id)
+            ->orderBy('id')->value('input');
+        $files = is_array($input) ? Arr::get($input, 'direct_provisioning.container.clone.files') : null;
+        $manifest = collect(is_array($files) ? $files : [])->first(
+            static fn (mixed $file): bool => is_array($file) && ($file['path'] ?? null) === '/home/agent/.t3/userdata/model-manifest.json'
+        );
+        $providers = is_array($manifest) ? Arr::get($manifest, 'json.manifest.providers') : null;
+        if (is_array($providers)) {
+            return $providers;
+        }
+        $project = $runtime->incus_project !== '' ? $runtime->incus_project : InstanceHostIntent::Project;
+        $path = '/var/lib/incus/storage-pools/'.InstanceHostIntent::Pool.'/containers/'.$project.'_'.$runtime->container_name.'/rootfs/home/agent/.t3/userdata/model-manifest.json';
+        if (! is_file($path)) {
+            return null;
+        }
+        $raw = @file_get_contents($path);
+        $decoded = is_string($raw) ? json_decode($raw, true) : null;
+        $live = is_array($decoded) ? Arr::get($decoded, 'manifest.providers') : null;
+
+        return is_array($live) ? $live : null;
     }
 
     /**
