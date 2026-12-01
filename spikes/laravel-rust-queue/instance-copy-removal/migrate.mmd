@@ -1,0 +1,63 @@
+sequenceDiagram
+  %% Optimized proposal for parent review. Stock PHP and executor pins are in the adjacent brief.
+  %% status: draft
+  %% command: instance:migrate
+  %% kind: instance.migrate
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  %% lane P icon=server pill=executor tone=purple
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant N as Instance Node<br/>signed executor
+  participant P as Serving Nodes<br/>signed executors
+  CLI->>GW: Migrate a host checkout<br/>instance:migrate · confirm
+  %%> Confirm downtime and retention of the old checkout (--force answers the CLI prompt). POST /api/v1/instances/{instance}/migrate, including through instance-migrate MCP.
+  GW->>EN: Forward authorized move<br/>InstanceOwning
+  %%> The active peer needs the owning Node grant. Replay or lock the Instance. Select active app-dev host checkout, setup complete, non-nested Project. Refuse removal, unfinished transfer, deploy, clone candidate or Process cleanup, unsettled previous migration or retained unresolved reservation.
+  Note over EN: Reserve on the same Node<br/>Instance ID · address · T3 port
+  %%> Capture source, registered units/timers, DB attachments, allowed endpoints and Route before-state. Keep at most the Instance's own active published Route. Non-default needs its Project default on this Node. Reserve runtime and associate its operation_id. Keep host checkout authoritative until physical cutover. Hold affected publication Nodes and defer eligible Schedule fires.
+  EN-->>GW: Return the Operation ID
+  %%> Return the committed admission to its PHP caller. A queued publication waits for its captured Nodes before dispatch.
+  GW-->>CLI: 202 Accepted<br/>data · meta.request_id
+  %%> The HTTP envelope or MCP poll hint identifies this Operation. Execution can start before the response reaches the caller.
+  GW->>EN: Deliver the durable start<br/>orbit.engine.start
+  %%> After commit the existing durable subscriber dispatches by stored worker owner. Rust reloads the bound plan. Gate the entire candidate on every participating Node’s reported actions and features before its first mutation.
+  Note over EN: Bind each signed order<br/>Node · action · target · step
+  %%> For each host call below, publish one expiring signed order to orbit.node.<node>.orders. The executor verifies the target and reports on orbit.receipts.<node>. PHP delivers the event to the stored Rust owner. Rust persists the matched Operation:step, Node, action, target and terminal output before advancing dependants or acknowledging. Preserve the journal identity across redelivery.
+  EN->>N: Inspect the live checkout<br/>Git · paths · endpoints
+  %%> Before downtime bind source top-level, refs, index/stash/worktree identities, links, ports, service reachability and retirement boundaries. Independent read-only inputs can overlap, but validate a coherent source snapshot before using it. Never touch another Instance sharing the common store.
+  EN->>N: Prepare guest and network<br/>image · ACL · proxies · probes
+  %%> Provision the admitted guest from its image on the same Node. Apply resource-level disk, network, ACL and endpoint access, then test actual service reachability from the guest. The checkout still serves. A database server stays on its own Node.
+  EN->>N: Prepare guest runtimes<br/>read-only source mount
+  %%> Bind the source read-only while preparing pinned Node runtimes. Verify the private store and runtime version, then remove the mount. A failed preflight or runtime probe precedes quiesce.
+  EN->>N: Recheck and stop writers<br/>timers · Processes · awake marker
+  %%> Re-read the mutable source, links, endpoint and retirement guards. Capture timer activation before stopping any writer. Record quiescence, stop/disable captured host units, take down the awake marker. Rust must join the checks before the first stop.
+  EN->>N: Build guest workspace<br/>selected HEAD · private .git
+  %%> Populate /srv/workspace as a standalone repository. Carry all local branch and stash objects, index and working state including tracked changes, untracked, ignored and empty directories. Exclude source hooks, alternate stores and worktree registrations from new Git metadata.
+  EN->>N: Compare both copies<br/>refs · index · bytes · links
+  %%> Compare actual refs, HEAD, stash order, index, status and per-file hashes before path rewrites or app start. Verify Git completeness and internal symlinks. Reject broken or escaping targets. Rewrite environment paths and supported links in the guest.
+  EN->>N: Install and verify units<br/>Schedule pairs · app Processes
+  %%> Apply optional mail after files, recording its warning independently. On a non-default, install the captured agent first. Install carried timer pairs disabled, then start desired app units as www-data. Read every moved running Process, wait the stock five seconds for the set and read the same MainPID/NRestarts active with no job. Each read is separate from the start receipt.
+  alt Default checkout
+  EN->>N: Take the first seed<br/>seed-<commit>
+  %%> After Process readiness create and observe the default seed snapshot. This case does not consume an existing default seed. Coordinate shared container/seed primitives with the create owner through the parent.
+  else Non-default checkout
+  EN->>N: Register the guest server<br/>agent · T3 · sessions
+  %%> Use the captured non-default guest settings, then T3, sessions and registration after Processes. Persist the correlated server result. These are phases of migrate, with no create/complete/start child Operation.
+  end
+  opt Instance owns a Route
+  EN->>P: Publish the guest target<br/>same hostname · FrankenPHP
+  %%> Rust composes the prospective Route target and withdraws the checkout pool, orders the affected site/Router changes and checks readiness. Select only admitted publication Nodes. General same-hostname Caddy promotion remains a gap.
+  end
+  EN->>N: Retain the old checkout<br/>recheck identity · atomic move
+  %%> After readiness and route cutover recheck paths, snapshot and Git registrations. Move the admitted source under its sibling .orbit-retired-git root. For a linked worktree materialize recovery and remove only its verified registration. Keep a default checkout still needed by dependents. Capture retained path/time.
+  N-->>EN: Deliver retirement receipt<br/>moved · commit · retention
+  %%> A late retirement failure leaves the moved container authoritative. Before cutover run the reverse Route if needed, discard only introduced guest resources, restore captured writers and awake marker if quiesced. Require explicit physical restoration evidence before freeing the reservation.
+  Note over EN: Project the bound runtime<br/>moved · ready · restored
+  %%> Lock Instance, runtime and Operation. Validate finish identity, commit and readiness, project Process definitions, Schedules, workspace and rewritten environment. Drop only moved SQLite attachments/unused owned records. Record running runtime, seed or server and retention. Keep unresolved reservations and settle unavailable output through the existing deadline rules.
+  CLI->>GW: Read the Operation<br/>operation:show ID
+  %%> Poll the ordinary Operation endpoint for this ID. Read the resulting resource or absence as specified in the proposed case.
