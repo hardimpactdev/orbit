@@ -1,8 +1,8 @@
-//! `at`: one Incus instance on the Node that `file.ensure`, `file.read` and `account.read` act inside instead of the Node.
-//! They reach it through `incus file` alone, never `incus exec`, so nothing in the instance runs: the Incus daemon reads and
-//! writes the path itself, with the numeric owner and mode the order names. `file.read` `filesystem` and `seal_to`,
-//! `hostname.ensure`, `file.line.ensure` and `json.ensure` act instead through the verified root of a local container
-//! ([`crate::guest`]).
+//! `at`: one Incus instance on the Node that `file.ensure`, `file.read`, `account.read` and `dotenv.ensure` act inside instead
+//! of the Node. `file.ensure`, `file.read` and `account.read` reach it through `incus file` alone, never `incus exec`, so
+//! nothing in the instance runs: the Incus daemon reads and writes the path itself, with the numeric owner and mode the order
+//! names. `file.read` `filesystem` and `seal_to`, `hostname.ensure`, `file.line.ensure`, `json.ensure`, and the type check,
+//! inode read, owner and rename of `dotenv.ensure` act instead through the verified root of a local container ([`crate::guest`]).
 //!
 //! `systemd.unit.read` and `systemd.unit.restart` with `at` run their fixed `systemctl` calls inside the instance instead,
 //! as root through `incus exec`, after `incus query` has read the instance as running ([`At::exec`], [`At::state`]).
@@ -20,16 +20,10 @@ const INCUS: &str = "/usr/bin/incus";
 /// What runs a command inside the instance with an empty environment, and the bound it gets there.
 const ENV: &str = "/usr/bin/env";
 const TIMEOUT: &str = "/usr/bin/timeout";
-/// What moves a staged file into place inside a running instance.
-const MV: &str = "/usr/bin/mv";
 /// What bounds the bytes one `incus file pull` may write on the Node: the kernel's file size limit of the client.
 const PRLIMIT: &str = "/usr/bin/prlimit";
 /// The time limit of one `incus file` call; a pushed file can be large.
 const SECONDS: u32 = 300;
-/// The time limit of one `incus query` state check.
-const QUERY_SECONDS: u32 = 10;
-/// The time limit of one atomic rename inside the instance.
-const RENAME_SECONDS: u32 = 30;
 /// Where a pulled copy is read on the Node, in a private folder of its own that is removed again.
 const SCRATCH: &str = "/tmp";
 /// The characters Incus 7.0.2 refuses anywhere in a project name, besides Unicode white space.
@@ -258,76 +252,6 @@ impl At {
     pub(crate) fn push(&self, system: &impl System, path: &str, bytes: &[u8], uid: u32, gid: u32, mode: u32) -> Result<(), String> {
         let (uid, gid, mode) = (uid.to_string(), gid.to_string(), format!("{mode:04o}"));
         self.call(system, &["push", "--uid", &uid, "--gid", &gid, "--mode", &mode, "-", &self.target(path)], Some(bytes)).map(drop)
-    }
-
-    /// Checks that the instance is running through `incus query`, without starting it.
-    pub(crate) fn check_running(&self, system: &impl System) -> Result<(), String> {
-        let exit = system.exec(QUERY_SECONDS, &self.state(), None)?;
-        if exit.code != Some(0) {
-            let stderr = String::from_utf8_lossy(&exit.stderr).trim().to_owned();
-            return Err(if stderr.is_empty() { format!("{}: state query exited {:?}", self.instance.name, exit.code) } else { stderr });
-        }
-        self.running(&String::from_utf8_lossy(&exit.stdout))
-    }
-
-    /// Atomically replaces `to` with `from` inside a running instance: `/usr/bin/mv -T -f -- <from> <to>` via [`At::exec`].
-    pub(crate) fn rename(&self, system: &impl System, from: &str, to: &str) -> Result<(), String> {
-        let limit = std::time::Duration::from_secs(u64::from(RENAME_SECONDS));
-        let argv = self.exec(limit, &crate::strings(&[MV, "-T", "-f", "--", from, to]));
-        let exit = system.exec(RENAME_SECONDS, &argv, None)?;
-        if exit.code == Some(0) {
-            Ok(())
-        } else {
-            let stderr = String::from_utf8_lossy(&exit.stderr).trim().to_owned();
-            Err(if stderr.is_empty() { format!("{}: rename exited {:?}", self.instance.name, exit.code) } else { stderr })
-        }
-    }
-
-    /// Atomically replaces the plain file at `path` inside a running instance: verifies the instance is running, picks a fresh
-    /// sibling name in the same folder, pushes `bytes` with `(uid, gid, mode)` there, verifies the staged copy's bytes, owner
-    /// and mode, and moves it over `path` with `/usr/bin/mv -T -f --`. Any failure deletes the staged copy and leaves `path`
-    /// untouched.
-    pub(crate) fn replace(&self, system: &impl System, path: &str, bytes: &[u8], uid: u32, gid: u32, mode: u32) -> Result<(), String> {
-        let Some((parent, leaf)) = crate::guest::split(path) else {
-            return Err(format!("{path} is not a file path"));
-        };
-        self.check_running(system)?;
-        let staged = self.scratch_beside(system, parent, leaf)?;
-        let outcome = (|| -> Result<(), String> {
-            self.push(system, &staged, bytes, uid, gid, mode)?;
-            if self.kind(system, &staged)? != Some(Kind::File) {
-                return Err(format!("{staged} is not a plain file"));
-            }
-            let verified = self.archived(system, &staged, None, |copy| {
-                let owner = system.owner_of(copy)?;
-                let staged_bytes = std::fs::read(copy).map_err(|error| error.to_string())?;
-                Ok((staged_bytes, owner))
-            })?;
-            if verified.as_ref().is_none_or(|(staged_bytes, owner)| staged_bytes.as_slice() != bytes || *owner != (uid, gid, mode)) {
-                return Err(format!("{staged} read-back"));
-            }
-            self.rename(system, &staged, path)
-        })();
-        if let Err(error) = outcome {
-            let _ = self.delete(system, &staged);
-            return Err(error);
-        }
-        Ok(())
-    }
-
-    /// A sibling path in `parent` beside `leaf` that no entry currently holds.
-    fn scratch_beside(&self, system: &impl System, parent: &str, leaf: &str) -> Result<String, String> {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.subsec_nanos());
-        let prefix = if parent == "/" { "" } else { parent };
-        for _ in 0..64 {
-            let count = NEXT.fetch_add(1, Ordering::Relaxed);
-            let candidate = format!("{prefix}/.{leaf}.partial-{}-{nanos:08x}{count:04x}", std::process::id());
-            if self.kind(system, &candidate)?.is_none() {
-                return Ok(candidate);
-            }
-        }
-        Err(format!("{parent}: no free scratch name"))
     }
 
     /// Makes the folder at `path` with the owner and mode. Incus also makes missing parents and follows a final link, so the
