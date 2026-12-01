@@ -2,6 +2,7 @@
 //! in the pull request's proof.
 
 use std::cell::{Cell, RefCell};
+use std::net::IpAddr;
 
 use serde_json::{json, Value};
 
@@ -218,7 +219,8 @@ fn the_list_answers_tuples_and_marks_every_other_shape_unaddressable_without_fai
             unaddressable("acme:x-12-reject"),
             unaddressable("acme:x-12-log"),
             unaddressable("acme:x-12-x\nsecond line"),
-            unaddressable("acme:x-12-net6"),
+            {"route": false, "action": "allow", "source": "2001:db8::/64", "destination": "any",
+                "port": "8080", "protocol": "tcp", "comment": "acme:x-12-net6"},
         ]})
     );
     assert_eq!(*ufw.applied.borrow(), Vec::<String>::new(), "the list changes nothing");
@@ -306,8 +308,14 @@ fn out_of_scope_and_null_inputs_refuse_before_any_read_or_write() {
         json!({"route": false}),
         json!({"interface_in": null, "interface_out": "br0"}),
         json!({"destination": null}),
-        json!({"destination": "10.253.0.0/24"}),
-        json!({"source": "2001:db8::/64", "destination": "any"}),
+        json!({"destination": "10.253.0.1/24"}),
+        json!({"destination": "10.253.0.0/33"}),
+        json!({"destination": "0.0.0.0/0"}),
+        json!({"destination": "10.44.0.128/025"}),
+        json!({"source": "10.44.0.1/32"}),
+        json!({"position": 0}),
+        json!({"position": null}),
+        json!({"position": 1}),
         json!({"destination": "2001:DB8::1"}),
         json!({"destination": "2001:db8::1", "source": "10.0.0.1"}),
         json!({"retain": true, "ensure": "absent"}),
@@ -411,4 +419,351 @@ fn a_comment_or_prefix_is_one_plain_token_and_never_a_word_ufw_reads_as_syntax()
     for text in ["acme:x-12-t3", "orbit:instance-12-node-service-10.44.0.11-8094", "acme:x-12-log", "in:x", "a/b_c.d", &"a".repeat(MAX_COMMENT_BYTES)] {
         assert!(exact_comment(text), "{text}");
     }
+}
+
+/// One rule the live double keeps, in the order ufw numbers: every IPv4 rule, then every IPv6 rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Placed {
+    action: String,
+    protocol: String,
+    port: String,
+    /// `any`, one address, or one CIDR, as the order names it.
+    source: String,
+    destination: String,
+    interface: Option<String>,
+    comment: String,
+    family: IpFamily,
+}
+
+impl Placed {
+    fn line(&self) -> String {
+        let interfaces = self.interface.as_ref().map_or_else(|| "in".to_owned(), |name| format!("in_{name}"));
+        format!(
+            "### tuple ### {} {} {} {} any {} {} comment={}",
+            self.action,
+            self.protocol,
+            self.port,
+            stored(&self.destination, self.family),
+            stored(&self.source, self.family),
+            interfaces,
+            hex(&self.comment)
+        )
+    }
+}
+
+fn stored(side: &str, family: IpFamily) -> String {
+    if side != "any" {
+        return side.to_owned();
+    }
+    match family {
+        IpFamily::Six => "::/0".to_owned(),
+        IpFamily::Four => "0.0.0.0/0".to_owned(),
+    }
+}
+
+/// ufw's rule list for the placed form. `apply` inserts, appends and deletes the way ufw does for one rule per tuple.
+struct Live {
+    v4: RefCell<Vec<Placed>>,
+    v6: RefCell<Vec<Placed>>,
+    active: Cell<bool>,
+    ipv6: Cell<bool>,
+    applied: RefCell<Vec<String>>,
+    calls: Cell<usize>,
+    /// Fail the nth `apply` and leave the list as it was.
+    fail_at: Cell<Option<usize>>,
+}
+
+impl Live {
+    fn new() -> Self {
+        Self {
+            v4: RefCell::new(Vec::new()),
+            v6: RefCell::new(Vec::new()),
+            active: Cell::new(true),
+            ipv6: Cell::new(false),
+            applied: RefCell::new(Vec::new()),
+            calls: Cell::new(0),
+            fail_at: Cell::new(None),
+        }
+    }
+
+    fn rules(&self) -> Vec<Placed> {
+        self.v4.borrow().iter().chain(self.v6.borrow().iter()).cloned().collect()
+    }
+
+    fn family_of(from: &str, to: &str) -> IpFamily {
+        if from.contains(':') || to.contains(':') { IpFamily::Six } else { IpFamily::Four }
+    }
+
+    fn token<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
+        args.iter().position(|arg| arg == key).and_then(|index| args.get(index + 1)).map(String::as_str)
+    }
+
+    fn mutate(&self, args: &[String]) -> Result<(), Failure> {
+        let action = args.iter().find(|arg| *arg == "allow" || *arg == "deny").ok_or_else(|| Failure {
+            code: "firewall.apply_failed",
+            detail: "no action".to_owned(),
+        })?;
+        let from = Self::token(args, "from").unwrap_or("any");
+        let to = Self::token(args, "to").unwrap_or("any");
+        let family = Self::family_of(from, to);
+        let rule = Placed {
+            action: action.clone(),
+            protocol: Self::token(args, "proto").unwrap_or("tcp").to_owned(),
+            port: Self::token(args, "port").unwrap_or("0").to_owned(),
+            source: from.to_owned(),
+            destination: to.to_owned(),
+            interface: Self::token(args, "on").map(str::to_owned),
+            comment: Self::token(args, "comment").unwrap_or("").to_owned(),
+            family,
+        };
+        let list = match family {
+            IpFamily::Four => &self.v4,
+            IpFamily::Six => &self.v6,
+        };
+        if args.iter().any(|arg| arg == "delete") {
+            list.borrow_mut().retain(|old| {
+                !(old.action == rule.action
+                    && old.protocol == rule.protocol
+                    && old.port == rule.port
+                    && old.source == rule.source
+                    && old.destination == rule.destination
+                    && old.interface == rule.interface)
+            });
+            return Ok(());
+        }
+        if let Some(position) = Self::token(args, "insert") {
+            let user_pos: usize = position.parse().map_err(|_| Failure { code: "firewall.apply_failed", detail: position.to_owned() })?;
+            let v4 = self.v4.borrow().len();
+            let v6 = self.v6.borrow().len();
+            let index = match family {
+                IpFamily::Four if (1..=v4).contains(&user_pos) => user_pos - 1,
+                IpFamily::Six if user_pos > v4 && user_pos <= v4 + v6 => user_pos - v4 - 1,
+                _ => return Err(Failure { code: "firewall.apply_failed", detail: format!("insert {user_pos}") }),
+            };
+            list.borrow_mut().insert(index, rule);
+            return Ok(());
+        }
+        list.borrow_mut().push(rule);
+        Ok(())
+    }
+}
+
+fn render(rules: &[Placed]) -> String {
+    let body = rules.iter().map(|rule| format!("\n{}\n-A ufw-user-input -j ACCEPT\n", rule.line())).collect::<Vec<_>>().concat();
+    format!("*filter\n### RULES ###\n{body}\n### END RULES ###\nCOMMIT\n")
+}
+
+impl Ufw for Live {
+    fn status(&self) -> Result<String, Failure> {
+        Ok(if self.active.get() { "Status: active\n" } else { "Status: inactive\n" }.to_owned())
+    }
+
+    fn records(&self, family: IpFamily) -> Result<String, Failure> {
+        let rules = match family {
+            IpFamily::Four => self.v4.borrow().clone(),
+            IpFamily::Six => self.v6.borrow().clone(),
+        };
+        Ok(render(&rules))
+    }
+
+    fn ipv6(&self) -> Result<bool, Failure> {
+        Ok(self.ipv6.get())
+    }
+
+    fn apply(&self, args: &[String]) -> Result<(), Failure> {
+        self.applied.borrow_mut().push(args.join(" "));
+        let call = self.calls.get() + 1;
+        self.calls.set(call);
+        if self.fail_at.get() == Some(call) {
+            return Err(Failure { code: "firewall.apply_failed", detail: "refused".to_owned() });
+        }
+        self.mutate(args)
+    }
+}
+
+fn guard(action: &str, source: &str, comment: &str, position: u32, ensure: &str) -> Value {
+    json!({"action": action, "interface_in": "wg0", "source": source, "destination": "10.44.0.3", "port": "8318",
+        "protocol": "tcp", "comment": comment, "ensure": ensure, "position": position})
+}
+
+/// The first rule on `interface` and `port` whose source contains `source`.
+fn verdict<'a>(rules: &'a [Placed], interface: &str, port: &str, source: IpAddr) -> Option<&'a str> {
+    rules
+        .iter()
+        .find(|rule| rule.interface.as_deref() == Some(interface) && rule.port == port && covers(&rule.source, source))
+        .map(|rule| rule.action.as_str())
+}
+
+fn covers(rule_source: &str, source: IpAddr) -> bool {
+    if rule_source == "any" {
+        return true;
+    }
+    if let Some((address, bits)) = rule_source.split_once('/') {
+        let Ok(base) = address.parse::<IpAddr>() else { return false };
+        let Ok(bits) = bits.parse::<u32>() else { return false };
+        return match (base, source) {
+            (IpAddr::V4(base), IpAddr::V4(source)) => {
+                let host = 32 - bits;
+                let mask = !((1_u32 << host) - 1);
+                u32::from(base) & mask == u32::from(source) & mask
+            }
+            _ => false,
+        };
+    }
+    rule_source.parse::<IpAddr>().ok() == Some(source)
+}
+
+#[test]
+fn an_allow_above_its_deny_accepts_the_cidr_and_a_repeat_changes_nothing() {
+    let ufw = Live::new();
+    ufw.active.set(false);
+    assert_eq!(ensure_rule(&ufw, &guard("allow", "10.44.0.128/25", "acme:guard", 1, "present")), Err(Failure::from("firewall.backend_inactive")));
+    ufw.active.set(true);
+    assert_eq!(ensure_rule(&ufw, &guard("allow", "10.44.0.128/25", "acme:guard", 1, "present")), Ok(1));
+    assert_eq!(ensure_rule(&ufw, &guard("deny", "any", "acme:guard-deny", 2, "present")), Ok(1));
+    assert_eq!(
+        *ufw.applied.borrow(),
+        [
+            "allow in on wg0 from 10.44.0.128/25 to 10.44.0.3 port 8318 proto tcp comment acme:guard",
+            "deny in on wg0 from any to 10.44.0.3 port 8318 proto tcp comment acme:guard-deny",
+        ]
+    );
+    let rules = ufw.rules();
+    let at = |address: &str| address.parse().expect("address");
+    assert_eq!(verdict(&rules, "wg0", "8318", at("10.44.0.200")), Some("allow"));
+    assert_eq!(verdict(&rules, "wg0", "8318", at("10.44.0.128")), Some("allow"));
+    assert_eq!(verdict(&rules, "wg0", "8318", at("10.44.0.255")), Some("allow"));
+    assert_eq!(verdict(&rules, "wg0", "8318", at("10.44.0.1")), Some("deny"));
+    assert_eq!(verdict(&rules, "wg0", "8318", at("10.44.0.127")), Some("deny"));
+    // The deny is scoped to wg0, so the same source on another interface is not denied.
+    assert_eq!(verdict(&rules, "eth0", "8318", at("10.44.0.1")), None);
+    ufw.applied.borrow_mut().clear();
+    assert_eq!(ensure_rule(&ufw, &guard("allow", "10.44.0.128/25", "acme:guard", 1, "present")), Ok(0));
+    assert_eq!(ensure_rule(&ufw, &guard("deny", "any", "acme:guard-deny", 2, "present")), Ok(0));
+    assert!(ufw.applied.borrow().is_empty(), "a repeat changes nothing");
+}
+
+#[test]
+fn a_deny_above_the_allow_denies_the_cidr_until_the_allow_is_placed_first() {
+    let ufw = Live::new();
+    assert_eq!(ensure_rule(&ufw, &guard("deny", "any", "acme:guard-deny", 1, "present")), Ok(1));
+    assert_eq!(ensure_rule(&ufw, &guard("allow", "10.44.0.128/25", "acme:guard", 2, "present")), Ok(1));
+    let at = |address: &str| address.parse::<IpAddr>().expect("address");
+    assert_eq!(verdict(&ufw.rules(), "wg0", "8318", at("10.44.0.200")), Some("deny"));
+    ufw.applied.borrow_mut().clear();
+    assert_eq!(ensure_rule(&ufw, &guard("allow", "10.44.0.128/25", "acme:guard", 1, "present")), Ok(2));
+    assert_eq!(
+        *ufw.applied.borrow(),
+        [
+            "--force delete allow in on wg0 from 10.44.0.128/25 to 10.44.0.3 port 8318 proto tcp",
+            "insert 1 allow in on wg0 from 10.44.0.128/25 to 10.44.0.3 port 8318 proto tcp comment acme:guard",
+        ]
+    );
+    assert_eq!(verdict(&ufw.rules(), "wg0", "8318", at("10.44.0.200")), Some("allow"));
+    assert_eq!(verdict(&ufw.rules(), "wg0", "8318", at("10.44.0.1")), Some("deny"));
+    assert!(ufw.rules().iter().any(|rule| rule.comment == "acme:guard-deny"), "the deny stays");
+}
+
+#[test]
+fn deleting_the_allow_removes_only_that_rule_and_a_repeat_changes_nothing() {
+    let ufw = Live::new();
+    assert_eq!(ensure_rule(&ufw, &guard("allow", "10.44.0.128/25", "acme:guard", 1, "present")), Ok(1));
+    assert_eq!(ensure_rule(&ufw, &guard("deny", "any", "acme:guard-deny", 2, "present")), Ok(1));
+    ufw.applied.borrow_mut().clear();
+    assert_eq!(ensure_rule(&ufw, &guard("allow", "10.44.0.128/25", "acme:guard", 1, "absent")), Ok(1));
+    assert_eq!(*ufw.applied.borrow(), ["--force delete allow in on wg0 from 10.44.0.128/25 to 10.44.0.3 port 8318 proto tcp"]);
+    assert_eq!(ufw.rules().iter().map(|rule| rule.comment.as_str()).collect::<Vec<_>>(), ["acme:guard-deny"]);
+    assert_eq!(ensure_rule(&ufw, &guard("allow", "10.44.0.128/25", "acme:guard", 1, "absent")), Ok(0));
+}
+
+#[test]
+fn a_foreign_deny_refuses_before_any_write() {
+    let ufw = Live::new();
+    ufw.v4.borrow_mut().push(Placed {
+        action: "deny".to_owned(),
+        protocol: "tcp".to_owned(),
+        port: "8318".to_owned(),
+        source: "any".to_owned(),
+        destination: "10.44.0.3".to_owned(),
+        interface: Some("wg0".to_owned()),
+        comment: "acme:stranger".to_owned(),
+        family: IpFamily::Four,
+    });
+    assert_eq!(ensure_rule(&ufw, &guard("deny", "any", "acme:guard-deny", 1, "present")), Err(Failure::from("firewall.rule_foreign")));
+    assert_eq!(ensure_rule(&ufw, &guard("deny", "any", "acme:guard-deny", 1, "absent")), Err(Failure::from("firewall.rule_foreign")));
+    assert!(ufw.applied.borrow().is_empty());
+    assert_eq!(ufw.rules()[0].comment, "acme:stranger");
+}
+
+#[test]
+fn a_failed_change_leaves_the_other_rule_in_place() {
+    let ufw = Live::new();
+    ufw.v4.borrow_mut().push(Placed {
+        action: "allow".to_owned(),
+        protocol: "tcp".to_owned(),
+        port: "22".to_owned(),
+        source: "any".to_owned(),
+        destination: "any".to_owned(),
+        interface: Some("wg0".to_owned()),
+        comment: "acme:trust".to_owned(),
+        family: IpFamily::Four,
+    });
+    ufw.fail_at.set(Some(1));
+    assert_eq!(
+        ensure_rule(&ufw, &guard("allow", "10.44.0.128/25", "acme:guard", 1, "present")),
+        Err(Failure { code: "firewall.apply_failed", detail: "refused".to_owned() })
+    );
+    assert_eq!(ufw.rules().iter().map(|rule| rule.comment.as_str()).collect::<Vec<_>>(), ["acme:trust"]);
+    // A move deletes the owned rule first. The insert then fails, and the neighbor stays.
+    ufw.fail_at.set(None);
+    ufw.calls.set(0);
+    assert_eq!(ensure_rule(&ufw, &guard("deny", "any", "acme:guard-deny", 1, "present")), Ok(1));
+    assert_eq!(ensure_rule(&ufw, &guard("allow", "10.44.0.128/25", "acme:guard", 2, "present")), Ok(1));
+    ufw.calls.set(0);
+    ufw.fail_at.set(Some(2));
+    assert_eq!(
+        ensure_rule(&ufw, &guard("allow", "10.44.0.128/25", "acme:guard", 1, "present")).map_err(|failure| failure.code),
+        Err("firewall.apply_failed")
+    );
+    assert_eq!(ufw.rules().iter().map(|rule| rule.comment.as_str()).collect::<Vec<_>>(), ["acme:guard-deny", "acme:trust"]);
+}
+
+#[test]
+fn the_list_returns_an_interface_deny_of_a_cidr_as_one_rule() {
+    let line = with("### tuple ### deny tcp 8318 10.44.0.3 any 10.44.0.128/25 in_wg0", "acme:guard-deny");
+    let ufw = Records::new(&[&line], &[]);
+    let listed = serde_json::to_value(rule_list(&ufw, &json!({"comment_prefix": "acme:"})).expect("list")).expect("json");
+    assert_eq!(
+        listed,
+        json!({"rules": [{"route": false, "action": "deny", "interface_in": "wg0", "source": "10.44.0.128/25",
+            "destination": "10.44.0.3", "port": "8318", "protocol": "tcp", "comment": "acme:guard-deny"}]})
+    );
+}
+
+#[test]
+fn a_position_outside_the_familys_span_and_on_a_rule_from_anywhere_refuses_before_any_write() {
+    let ufw = Records::new(&[SSH4], &[]);
+    let v6 = json!({"action": "allow", "interface_in": "wg0", "source": "2001:db8::/64", "destination": "any", "port": "8080",
+        "protocol": "tcp", "comment": "acme:net6", "ensure": "present", "position": 1});
+    assert_eq!(ensure_rule(&ufw, &v6), Err(Failure::from("firewall.input_invalid")));
+    let mut anywhere = ssh("present");
+    anywhere["position"] = json!(1);
+    assert_eq!(ensure_rule(&ufw, &anywhere), Err(Failure::from("firewall.input_invalid")));
+    assert!(ufw.applied.borrow().is_empty());
+}
+
+#[test]
+fn a_v4_rule_past_its_family_is_appended_and_a_v6_rule_appends_after_it() {
+    let deny = with("### tuple ### deny tcp 8318 10.44.0.3 any 0.0.0.0/0 in_wg0", "acme:guard-deny");
+    let ufw = Records::new(&[SSH4], &[SSH6]).then(&[SSH4, &deny], &[SSH6]);
+    let input = json!({"action": "deny", "interface_in": "wg0", "source": "any", "destination": "10.44.0.3", "port": "8318",
+        "protocol": "tcp", "comment": "acme:guard-deny", "ensure": "present", "position": 2});
+    assert_eq!(ensure_rule(&ufw, &input), Ok(1));
+    assert_eq!(*ufw.applied.borrow(), ["deny in on wg0 from any to 10.44.0.3 port 8318 proto tcp comment acme:guard-deny"]);
+    let net = with("### tuple ### allow tcp 8080 ::/0 any 2001:db8::/64 in_wg0", "acme:net6");
+    let v6 = Records::new(&[SSH4], &[]).then(&[SSH4], &[&net]);
+    let input = json!({"action": "allow", "interface_in": "wg0", "source": "2001:db8::/64", "destination": "any", "port": "8080",
+        "protocol": "tcp", "comment": "acme:net6", "ensure": "present", "position": 2});
+    assert_eq!(ensure_rule(&v6, &input), Ok(1));
+    assert_eq!(*v6.applied.borrow(), ["allow in on wg0 from 2001:db8::/64 to any port 8080 proto tcp comment acme:net6"]);
 }

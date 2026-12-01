@@ -1,9 +1,10 @@
 //! Rules owned by their exact comment (ADR 0271): `ufw.ensure_rule` with the tuple fields, and `ufw.rule.list`. The comment
 //! and the list's prefix come wholly from the order, checked by charset and length only.
 //!
-//! The primitive writes and deletes one shape, the one Orbit's rules take: an `allow`, plain or `route`, with exact
-//! interfaces, one address or `any` on each side, `tcp` or `udp`, one destination port and the exact comment. It reads ufw's
-//! own records, the `### tuple ###` lines of `/etc/ufw/user.rules` and `/etc/ufw/user6.rules`, which exist whether or not the
+//! The primitive writes and deletes one shape: an `allow` (plain or `route`) or a `deny` that is not a `route` rule, with
+//! exact interfaces, one address, one canonical CIDR or `any` on each side, `tcp` or `udp`, one destination port and the
+//! exact comment. A `position` places that one rule. It reads ufw's own records, the `### tuple ###` lines of
+//! `/etc/ufw/user.rules` and `/etc/ufw/user6.rules`, which exist whether or not the
 //! firewall is active and keep each family and each comment (hex-encoded, so read whole) apart. A record belongs to the rule
 //! only when its traffic, action, log and comment all match. ufw keeps one rule per traffic tuple and family, replaces it on
 //! an add that differs in action, log or comment, and deletes by specification whatever comment it has, so any other
@@ -27,7 +28,7 @@ const BAD: Refusal = "firewall.input_invalid";
 pub struct Tuple {
     /// A `ufw route` rule.
     pub route: bool,
-    /// `allow`.
+    /// `allow`, or `deny` on a rule that is not `route`.
     pub action: String,
     /// `in on <interface>`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -35,9 +36,9 @@ pub struct Tuple {
     /// `out on <interface>`, on a route rule with `interface_in`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interface_out: Option<String>,
-    /// `any` or one address.
+    /// `any`, one address, or one canonical CIDR.
     pub source: String,
-    /// `any` or one address.
+    /// `any`, one address, or one canonical CIDR.
     pub destination: String,
     /// One destination port.
     pub port: String,
@@ -45,6 +46,9 @@ pub struct Tuple {
     pub protocol: String,
     /// The exact comment, from the order.
     pub comment: String,
+    /// The 1-based place in ufw's numbered rules. The list omits it: a listed rule is deleted by its specification.
+    #[serde(skip)]
+    pub position: Option<u32>,
 }
 
 /// One rule `ufw.rule.list` answers: a tuple, or a rule under the prefix in another shape, which this primitive never
@@ -121,7 +125,11 @@ pub fn exact_comment(text: &str) -> bool {
 /// Whether the input takes the comment-owned form: it names any tuple field, `route`, `interface_in`, `interface_out` or
 /// `destination`. Each tuple `ufw.rule.list` answers names `route` and `destination`.
 pub fn addressed(input: &Input) -> bool {
-    input.route.is_some() || input.interface_in.is_some() || input.interface_out.is_some() || input.destination.is_some()
+    input.route.is_some()
+        || input.interface_in.is_some()
+        || input.interface_out.is_some()
+        || input.destination.is_some()
+        || input.position.is_some()
 }
 
 fn interface_shape(text: &str) -> bool {
@@ -138,38 +146,85 @@ fn port_shape(text: &str) -> bool {
         && text.parse::<u32>().is_ok_and(|port| port <= 65_535)
 }
 
-/// One side of a rule: anywhere, or one address of one family.
+/// One side of a rule: anywhere, one address, or one network of one family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Side {
     Any,
     Address(IpFamily),
+    Network(IpFamily),
 }
 
-/// `any`, or one address as ufw writes it back (canonical).
+/// `any`, one address as ufw writes it back, or one canonical CIDR (the network address and its prefix). A prefix of `0`
+/// is `any`. A prefix of the full width is the address without a slash. Host bits and a non-canonical spelling refuse.
 fn address(text: &str) -> Option<Side> {
     if text == "any" {
         return Some(Side::Any);
+    }
+    if text.contains('/') {
+        return network(text);
     }
     let parsed = text.parse::<IpAddr>().ok().filter(|parsed| parsed.to_string() == text)?;
     Some(Side::Address(if parsed.is_ipv6() { IpFamily::Six } else { IpFamily::Four }))
 }
 
+/// A canonical CIDR, or `None` when the text is not the network ufw keeps.
+fn network(text: &str) -> Option<Side> {
+    let (address, prefix) = text.split_once('/')?;
+    if prefix.is_empty() || prefix.starts_with('0') || !prefix.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let bits: u32 = prefix.parse().ok()?;
+    let ip: IpAddr = address.parse().ok()?;
+    let (family, width, value) = match ip {
+        IpAddr::V4(four) => (IpFamily::Four, 32_u32, u128::from(u32::from(four))),
+        IpAddr::V6(six) => (IpFamily::Six, 128, u128::from(six)),
+    };
+    if bits == 0 || bits >= width {
+        return None;
+    }
+    let host = width - bits;
+    let mask = (1_u128 << host) - 1;
+    (value & mask == 0 && format!("{ip}/{prefix}") == text).then_some(Side::Network(family))
+}
+
 /// Both families, which a rule from and to anywhere has where ufw keeps IPv6.
 const BOTH: &[IpFamily] = &[IpFamily::Four, IpFamily::Six];
 
-/// The families the rule has records in: an address's family, or for a rule from and to anywhere the families ufw keeps
-/// (`anywhere`). `None` when the two sides disagree or one is not an address.
-fn families(tuple: &Tuple, anywhere: &[IpFamily]) -> Option<Vec<IpFamily>> {
-    match (address(&tuple.source)?, address(&tuple.destination)?) {
-        (Side::Any, Side::Any) => Some(anywhere.to_vec()),
-        (Side::Address(family), Side::Any) | (Side::Any, Side::Address(family)) => Some(vec![family]),
-        (Side::Address(a), Side::Address(b)) => (a == b).then(|| vec![a]),
+/// The family of a side that names an address or a network.
+fn side_family(side: Side) -> Option<IpFamily> {
+    match side {
+        Side::Any => None,
+        Side::Address(family) | Side::Network(family) => Some(family),
     }
 }
 
-/// Whether the tuple is in the one shape this primitive writes.
+/// The families the rule has records in: an address or network's family, or for a rule from and to anywhere the families
+/// ufw keeps (`anywhere`). `None` when the two sides disagree or one is not an address or a network.
+fn families(tuple: &Tuple, anywhere: &[IpFamily]) -> Option<Vec<IpFamily>> {
+    match (address(&tuple.source)?, address(&tuple.destination)?) {
+        (Side::Any, Side::Any) => Some(anywhere.to_vec()),
+        (left, right) => match (side_family(left), side_family(right)) {
+            (Some(a), Some(b)) if a == b => Some(vec![a]),
+            (Some(family), None) | (None, Some(family)) => Some(vec![family]),
+            _ => None,
+        },
+    }
+}
+
+/// A position places one input rule of one family. `0`, a `route` rule, and a rule from and to anywhere have none.
+fn position_ok(tuple: &Tuple) -> bool {
+    match tuple.position {
+        None => true,
+        Some(0) => false,
+        Some(_) => !(tuple.route || tuple.source == "any" && tuple.destination == "any"),
+    }
+}
+
+/// Whether the tuple is in the one shape this primitive writes. `deny` is an input rule, not a `route` rule.
 fn valid(tuple: &Tuple) -> bool {
-    tuple.action == "allow"
+    matches!(tuple.action.as_str(), "allow" | "deny")
+        && (tuple.action == "allow" || !tuple.route)
+        && position_ok(tuple)
         && tuple.interface_in.as_deref().map_or(true, interface_shape)
         && tuple.interface_out.as_deref().map_or(true, |out| tuple.route && tuple.interface_in.is_some() && interface_shape(out))
         && port_shape(&tuple.port)
@@ -304,6 +359,7 @@ fn tuple(record: &Record) -> Option<Tuple> {
         port: record.port.clone(),
         protocol: record.protocol.clone(),
         comment: record.comment.clone(),
+        position: None,
     };
     (valid(&tuple) && families(&tuple, BOTH)?.contains(&record.family) && wanted(&tuple, record.family) == *record).then_some(tuple)
 }
@@ -340,6 +396,7 @@ fn owned(input: Input) -> Result<(Tuple, bool), Refusal> {
         port: input.port,
         protocol: input.protocol,
         comment: input.comment,
+        position: input.position,
     };
     if !valid(&tuple) {
         return Err(BAD);
@@ -347,7 +404,84 @@ fn owned(input: Input) -> Result<(Tuple, bool), Refusal> {
     Ok((tuple, input.ensure == "absent"))
 }
 
-/// Converges a rule owned by its exact comment and returns how many ufw changes it made: one per family.
+/// The words that delete the rule's record of one family. The specification names that rule, not its index.
+fn delete_args(tuple: &Tuple, family: IpFamily) -> Vec<String> {
+    let words = spec(tuple, family);
+    let (scope, rule) = words
+        .split_first()
+        .filter(|(first, _)| *first == "route")
+        .map_or((None, words.as_slice()), |(first, rule)| (Some(first.as_str()), rule));
+    [vec!["--force".to_owned()], scope.map(str::to_owned).into_iter().collect(), vec!["delete".to_owned()], rule.to_vec()].concat()
+}
+
+/// The words that add the rule's record of one family. `insert` is the user-facing numbered position; `None` appends.
+fn add_args(tuple: &Tuple, family: IpFamily, insert: Option<u32>) -> Vec<String> {
+    let mut words = Vec::new();
+    if let Some(position) = insert {
+        words.extend(["insert".to_owned(), position.to_string()]);
+    }
+    words.extend(spec(tuple, family));
+    words.extend(["comment".to_owned(), tuple.comment.clone()]);
+    words
+}
+
+/// Where a new record of `family` goes among `rest`, which does not yet hold it. `None` appends. `Some` is the numbered
+/// position `ufw insert` takes. A position outside that family's span refuses.
+///
+/// `ufw status numbered` lists every IPv4 rule, then every IPv6 rule. `ufw insert` refuses an IPv4 rule past the IPv4
+/// rules and an IPv6 rule among the IPv4 rules. The next place after a family's own rules is an append, which lands at
+/// the end of that family.
+fn insertion(family: IpFamily, position: u32, rest: &[Record]) -> Result<Option<u32>, Failure> {
+    let v4 = rest.iter().filter(|record| record.family == IpFamily::Four).count();
+    let v6 = rest.iter().filter(|record| record.family == IpFamily::Six).count();
+    let target = usize::try_from(position).map_err(|_| Failure::from(BAD))?;
+    let (start, end) = match family {
+        IpFamily::Four => (1, v4 + 1),
+        IpFamily::Six => (v4 + 1, v4 + v6 + 1),
+    };
+    if target < start || target > end {
+        return Err(Failure::from(BAD));
+    }
+    Ok((target != end).then_some(position))
+}
+
+/// Places one present rule at the position the order names. A rule already there is left alone. A rule elsewhere is
+/// deleted by its specification and inserted. A failed insert leaves every other rule where it was.
+fn place(ufw: &impl Ufw, tuple: &Tuple, managed: &[IpFamily], before: &[Record]) -> Result<u32, Failure> {
+    let position = tuple.position.ok_or(Failure::from(BAD))?;
+    let family = match families(tuple, managed).as_deref() {
+        Some([family]) => *family,
+        _ => return Err(Failure::from(BAD)),
+    };
+    let wanted = wanted(tuple, family);
+    let Some(index) = usize::try_from(position).ok().and_then(|position| position.checked_sub(1)) else {
+        return Err(Failure::from(BAD));
+    };
+    if before.iter().position(|record| record == &wanted) == Some(index) {
+        return Ok(0);
+    }
+    let mut rest = before.to_vec();
+    let owned = rest.iter().position(|record| record == &wanted);
+    if let Some(found) = owned {
+        rest.remove(found);
+    }
+    let insert = insertion(family, position, &rest)?;
+    let mut made = 0;
+    if owned.is_some() {
+        ufw.apply(&delete_args(tuple, family))?;
+        made += 1;
+    }
+    ufw.apply(&add_args(tuple, family, insert))?;
+    made += 1;
+    let after = records(ufw, managed)?;
+    if after.iter().position(|record| record == &wanted) != Some(index) {
+        return Err(Failure::from("firewall.verify_failed"));
+    }
+    Ok(made)
+}
+
+/// Converges a rule owned by its exact comment and returns how many ufw changes it made: one per family, or the delete
+/// and the insert when a positioned rule moves.
 ///
 /// # Errors
 ///
@@ -365,6 +499,10 @@ pub fn ensure(ufw: &impl Ufw, input: Input) -> Result<u32, Failure> {
     if before.iter().any(|record| mine.iter().any(|own| same_traffic(record, own) && record != own)) {
         return Err(Failure::from("firewall.rule_foreign"));
     }
+    // A position places this one rule. Absent still deletes by specification, wherever the rule sits.
+    if tuple.position.is_some() && !absent {
+        return place(ufw, &tuple, managed, &before);
+    }
     let held = |all: &[Record], family: IpFamily| all.contains(&wanted(&tuple, family));
     // Absent deletes each record left in a family ufw manages, as `ufw delete` does. Present adds each needed record that is
     // missing; ufw refuses an IPv6 address it cannot use, so that add fails instead of passing unwritten.
@@ -374,13 +512,7 @@ pub fn ensure(ufw: &impl Ufw, input: Input) -> Result<u32, Failure> {
         .filter(|family| if absent { managed.contains(family) && held(&before, *family) } else { !held(&before, *family) })
         .collect();
     for family in &changes {
-        let words = spec(&tuple, *family);
-        let args = if absent {
-            let (scope, rule) = words.split_first().filter(|(first, _)| *first == "route").map_or((None, words.as_slice()), |(first, rule)| (Some(first), rule));
-            [vec!["--force".to_owned()], scope.cloned().into_iter().collect(), vec!["delete".to_owned()], rule.to_vec()].concat()
-        } else {
-            [words, vec!["comment".to_owned(), tuple.comment.clone()]].concat()
-        };
+        let args = if absent { delete_args(&tuple, *family) } else { add_args(&tuple, *family, None) };
         ufw.apply(&args)?;
     }
     if changes.is_empty() {

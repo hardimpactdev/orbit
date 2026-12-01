@@ -708,6 +708,7 @@ mod tests {
         ("firewall", &[
             "ufw.ensure_rule_tuple",
             "ufw.ensure_rule_fenced",
+            "ufw.ensure_rule_placed",
         ]),
         ("host", &[
             "posix.acl.tree",

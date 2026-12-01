@@ -170,7 +170,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `systemd.unit.restart` | One run of one unit, restarted at most once per order; with `parity` (feature `systemd.unit.restart_parity`) once per order, as `process.restart` restarts a unit | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
 | `systemd.unit.signal` | One run of one unit, signalled at most once per order | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
 | `tls.ensure_csr` | One private key and its signing request | Built; its folder, owner, modes and certificate subject arrive in the input (feature `tls.csr_input`) | |
-| `ufw.ensure_rule` | One ufw rule, port or route; with the tuple fields its full tuple, owned by its exact comment (feature `ufw.ensure_rule_tuple`); receipt-fenced (feature `ufw.ensure_rule_fenced`) | Built; [its contract](#the-firewall-family) | The `ufw route allow` call inside `instance.clone`; the rule removals of `instance.destroy` |
+| `ufw.ensure_rule` | One ufw rule, port or route; with the tuple fields its full tuple, owned by its exact comment (feature `ufw.ensure_rule_tuple`); receipt-fenced (feature `ufw.ensure_rule_fenced`); with a deny, a CIDR and a position (feature `ufw.ensure_rule_placed`) | Built; [its contract](#the-firewall-family) | The `ufw route allow` call inside `instance.clone`; the rule removals of `instance.destroy` |
 | `ufw.rule.list` | The ufw rules whose comment starts with one prefix, each a typed rule or unaddressable, read only | Built; [its contract](#the-firewall-family) | The rule list of `instance.destroy` |
 | `wake` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
 
@@ -304,7 +304,7 @@ An executor with the `route` family reports these features (`orbit_executor_rout
 
 ### The firewall family
 
-`ufw.ensure_rule` has two forms. An input that names any tuple field (`route`, `interface_in`, `interface_out` or `destination`) takes the exact form.
+`ufw.ensure_rule` has two forms. An input that names any tuple field (`route`, `interface_in`, `interface_out`, `destination` or `position`) takes the exact form.
 
 | Input | Form |
 | --- | --- |
@@ -326,14 +326,25 @@ The exact form writes and deletes one shape, the one Orbit's rules take. Each ne
 
 | Field | Value |
 | --- | --- |
-| `action` | `allow` |
+| `action` | `allow`, or `deny` on a rule that is not `route` |
 | `route` | `true` for a `ufw route` rule; `false` when left out |
 | `interface_in` | `in on <interface>`, an exact name |
 | `interface_out` | `out on <interface>`, on a route rule that has `interface_in` |
-| `source`, `destination` | `any` or one canonical IPv4 or IPv6 address; `destination` is `any` when left out |
+| `source`, `destination` | `any`, one canonical IPv4 or IPv6 address, or one canonical CIDR; `destination` is `any` when left out |
 | `port`, `protocol` | One port; `tcp` or `udp` |
+| `position` | The 1-based place in `ufw status numbered`. Left out, the rule is appended and not moved |
 
-Any other field or value refuses `firewall.input_invalid` before any read or write. That covers a network, a port range or list, another action or protocol, a log, a direction, an application and `retain`.
+Any other field or value refuses `firewall.input_invalid` before any read or write. That covers a port range or list, an action other than `allow` or `deny`, another protocol, a log, a direction, an application and `retain`. A CIDR that is not the canonical network, a position of `0`, a position on a `route` rule, and a position on a rule from and to anywhere are refused the same way.
+
+#### Placing one rule
+
+An executor reports `ufw.ensure_rule_placed` when it accepts `deny`, a CIDR and `position` on the exact form. An older executor refuses `position` as a field it does not know, and refuses `deny` and a CIDR as a rule it does not write.
+
+The order names the interface, the CIDR, the action and the position. The primitive builds `ufw insert` or an append from those fields and the fixed words `in`, `on`, `from`, `to`, `port`, `proto` and `comment`. It takes no command string. One rule stays one resource: an ordered pair is two rules, each with its own position.
+
+`ufw status numbered` lists every IPv4 rule, then every IPv6 rule. That is the order of the tuple records. A position names one record, so a rule from and to anywhere, which has one record per family, takes no position. Position `1` on an empty family appends, which is where ufw places the first rule of that family. A later place among the family's rules is `ufw insert`. The next place after that family's rules appends. An appended IPv4 rule lands at the end of the IPv4 rules, ahead of the IPv6 rules. An appended IPv6 rule lands at the end. A rule that already sits at its position is left alone. A repeat changes nothing.
+
+A rule at another index is deleted by its specification and inserted at the position. The read-back checks the index. An absent rule is deleted by its specification wherever it sits, and the delete names that rule only. A failed `ufw` change stops. Every rule the order does not name stays where it was. A move that deletes the owned rule and then fails to insert it leaves that rule absent until a repeat.
 
 #### Records the exact form reads
 
@@ -343,12 +354,12 @@ ufw keeps one rule per traffic tuple and family. An add that differs only in act
 
 | Ensure | Families | Change |
 | --- | --- | --- |
-| `present` | The address's family. A rule from and to anywhere needs both where ufw uses IPv6. | Adds each needed family's missing record: `ufw [route] <spec> comment <comment>`. Refuses an inactive ufw. |
+| `present` | The address's or the CIDR's family. A rule from and to anywhere needs both where ufw uses IPv6. | Adds each needed family's missing record, or places that one record at `position`: `ufw [insert <n>] [route] <spec> comment <comment>`. Refuses an inactive ufw. |
 | `absent` | Each family ufw manages that still holds the rule's record | Deletes each one: `ufw --force [route] delete <spec>`, on an active or an inactive ufw. A lone half goes alone. |
 
 ufw uses IPv6 as its backend's `use_ipv6` decides: its `IPV6` setting is `yes`, read from `/etc/default/ufw` and `/etc/ufw/ufw.conf` as ufw reads it, and `/proc/sys/net/ipv6` exists. Where it does not, ufw manages IPv4 alone and does not read `user6.rules`, and neither does the primitive. So after `IPV6=no`, `absent` deletes the IPv4 half and is done, as `ufw delete` is. `ufw.rule.list` then answers no entry for that rule.
 
-Addresses compare as parsed values, not as text: ufw keeps the IPv6 address `::c000:201` as `::192.0.2.1`, and both are one address to the ownership check, the read-back and the list.
+Addresses compare as parsed values, not as text: ufw keeps the IPv6 address `::c000:201` as `::192.0.2.1`, and both are one address to the ownership check, the read-back and the list. A CIDR compares as its canonical network text, the network address and the prefix.
 
 A rule from and to anywhere writes `any` as `0.0.0.0/0` or `::/0`, so each family's record is added and deleted on its own. Each answers one change per family and reads the records back: `firewall.verify_failed` or `firewall.remove_verify_failed`.
 
@@ -373,6 +384,7 @@ An executor with the `firewall` family reports these features (`orbit_executor_f
 | --- | --- | --- |
 | `ufw.ensure_rule_tuple` | `ufw.ensure_rule` | A rule's tuple, owned by its exact comment |
 | `ufw.ensure_rule_fenced` | `ufw.ensure_rule` | A receipt-fenced rule |
+| `ufw.ensure_rule_placed` | `ufw.ensure_rule` | A deny, a canonical CIDR and a position |
 
 ### The host family
 
