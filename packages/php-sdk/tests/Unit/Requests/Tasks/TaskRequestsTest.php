@@ -921,3 +921,20 @@ it('maps the releases of task:status', function (): void {
         ->and($status->toArray()['releases'])->toBe([$release])
         ->and(TasksStatusResponse::fromGatewayData(task_mode_fixture_data('task-status/enabled'), 'request-id')->releases)->toBe([]);
 });
+
+it('maps inline todo_readiness on backlog task groups and omits it when null', function (): void {
+    $readiness = [
+        'ready' => false,
+        'issues' => [
+            ['code' => 'tasks.brief_invalid', 'message' => 'Group brief is missing required section: Problem.'],
+        ],
+    ];
+    $backlog = TaskGroupResponse::fromGatewayData([...task_mode_fixture_data('task-show/default'), 'todo_readiness' => $readiness], 'request-id');
+    $todo = TaskGroupResponse::fromGatewayData([...task_mode_fixture_data('task-show/default'), 'todo_readiness' => null], 'request-id');
+
+    expect($backlog->todoReadiness?->ready)->toBeFalse()
+        ->and($backlog->todoReadiness?->issues)->toBe($readiness['issues'])
+        ->and($backlog->toArray()['todo_readiness'])->toBe($readiness)
+        ->and($todo->todoReadiness)->toBeNull()
+        ->and($todo->toArray())->not->toHaveKey('todo_readiness');
+});

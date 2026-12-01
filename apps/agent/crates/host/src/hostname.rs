@@ -144,7 +144,7 @@ fn inside(system: &impl System, at: &At, hostname: &str) -> Result<u32, Failure>
     if held.as_ref().map(|held| held.bytes.as_slice()) != Some(wanted.as_bytes()) {
         ready()?;
         let temporary = crate::guest::temporary(name);
-        crate::guest::stage(&etc, &temporary, wanted.as_bytes(), uid, gid, mode).map_err(failed)?;
+        crate::guest::stage(system, &etc, &temporary, wanted.as_bytes(), Ids { uid, gid, mode }, None).map_err(failed)?;
         if let Err(error) = rustix::fs::renameat(&etc, temporary.as_str(), &etc, name) {
             let _ = rustix::fs::unlinkat(&etc, temporary.as_str(), rustix::fs::AtFlags::empty());
             return Err(failed(format!("rename: {error}")));

@@ -12,7 +12,7 @@ use Illuminate\Support\Facades\Config;
 
 /**
  * Orders notice publication and enrolment for one managed environment ([Revision order](/reference/conn#revision-order)).
- * It is a cache lock keyed by the environment UUID, so a first enrolment takes it too, and never the database writer lock.
+ * It is a cache lock keyed by the environment ID, so a first enrolment takes it too, and never the database writer lock.
  * Its holder learns before a send whether it still owns the lock with enough lease left for the whole publish.
  */
 final class ConnManagedTargetLock
@@ -20,8 +20,8 @@ final class ConnManagedTargetLock
     /** The lease of one holder. */
     public const int LeaseSeconds = 30;
 
-    /** The longest one Reverb publish may take: its 2 s connect and 5 s request limits. */
-    public const int PublishSeconds = 7;
+    /** Allow 10 s for NATS (connection, greeting and publish) plus the Reverb connect and request budgets. */
+    public const int PublishSeconds = 17;
 
     /** Room left for clock steps and the record after the send. */
     private const int MarginSeconds = 3;

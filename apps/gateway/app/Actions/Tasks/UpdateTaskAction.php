@@ -10,6 +10,7 @@ use App\Domain\Tasks\DeliverableCorrectionKind;
 use App\Domain\Tasks\DeliverablePathChecker;
 use App\Domain\Tasks\DeliverablePathRepository;
 use App\Domain\Tasks\TaskAssistance;
+use App\Domain\Tasks\TaskBriefContract;
 use App\Domain\Tasks\TaskGroupGuard;
 use App\Domain\Tasks\TaskGroupStatus;
 use App\Domain\Tasks\TaskHandoffs;
@@ -18,6 +19,7 @@ use App\Domain\Tasks\TaskReviewBase;
 use App\Domain\Tasks\TaskStatus;
 use App\Domain\Tasks\TaskStatusMoves;
 use App\Domain\Tasks\TaskTurn;
+use App\Domain\Tasks\TaskType;
 use App\Models\Activity;
 use App\Models\Node;
 use App\Models\Task;
@@ -163,6 +165,19 @@ final readonly class UpdateTaskAction
             }
             if ($data->reason !== null) {
                 throw TaskGroupGuard::reasonUnexpected();
+            }
+            if ($todoOutsideBacklog) {
+                $label = '#'.$task->id.' "'.($data->title ?? $task->title).'"';
+                if ($data->brief !== null && $task->type !== TaskType::Work) {
+                    TaskBriefContract::assertSubtaskBrief($label, $data->brief);
+                }
+                if ($data->deliverables !== null) {
+                    TaskBriefContract::assertSubtaskDeliverables(
+                        $locked->brief,
+                        $task->type === TaskType::Work ? null : $label,
+                        $data->deliverables,
+                    );
+                }
             }
 
             $task->title = $data->title ?? $task->title;

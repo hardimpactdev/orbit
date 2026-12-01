@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Infrastructure\Engine;
 
+use App\Domain\Broadcasting\RecordEventType;
 use App\Domain\Engine\MachineBus;
 use App\Domain\Engine\NodeReadBus;
 use App\Domain\Executor\SignedExecutorOrder;
@@ -42,7 +43,13 @@ final class EngineBus implements MachineBus, NodeReadBus
 
     private ?Client $client = null;
 
+    private ?Client $relay = null;
+
+    private float $retryRelayAt = 0.0;
+
     private float $usedAt = 0.0;
+
+    private float $relayUsedAt = 0.0;
 
     /** @var array<int, true> */
     private array $nodes = [];
@@ -57,24 +64,11 @@ final class EngineBus implements MachineBus, NodeReadBus
      */
     public function client(): Client
     {
-        $now = Carbon::now()->getPreciseTimestamp(3) / 1000;
-        if ($this->client !== null && $now - $this->usedAt > self::IdleCheckAfter) {
-            try {
-                $alive = $this->client->ping();
-            } catch (Throwable) {
-                $alive = false;
-            }
-            if (! $alive) {
-                $this->client = null;
-            }
-        }
-        $this->usedAt = $now;
-
-        return $this->client ??= ($this->connector ?? static fn (): Client => self::connect(reconnect: false))();
+        return $this->liveClient($this->client, $this->usedAt, relay: false);
     }
 
     /** A connection of its own, so a subscription never shares a socket with publishes made inside its handler. */
-    public static function connect(bool $reconnect = true): Client
+    public static function connect(bool $reconnect = true, bool $relay = false): Client
     {
         $host = GatewayBus::address();
         if ($host === null) {
@@ -84,7 +78,30 @@ final class EngineBus implements MachineBus, NodeReadBus
         // The Gateway's own nkey user skips the auth callout and may use every subject of the account.
         // Request/publish connections pass `reconnect: false` so a server-closed idle socket fails `ping()` immediately
         // instead of silently reconnecting inside `getMessage()` and blocking for the full 2 s timeout waiting on an unsent PONG.
-        return new Client(new Configuration(host: $host, port: GatewayBus::port(), nkey: GatewayBus::gatewaySeed(), reconnect: $reconnect, timeout: 2));
+        return new Client(new Configuration(host: $host, port: GatewayBus::port(), nkey: $relay ? GatewayBus::relaySeed() : GatewayBus::gatewaySeed(), reconnect: $reconnect, timeout: 2));
+    }
+
+    private function relayClient(): Client
+    {
+        return $this->liveClient($this->relay, $this->relayUsedAt, relay: true);
+    }
+
+    private function liveClient(?Client &$slot, float &$usedAt, bool $relay): Client
+    {
+        $now = Carbon::now()->getPreciseTimestamp(3) / 1000;
+        if ($slot !== null && $now - $usedAt > self::IdleCheckAfter) {
+            try {
+                $alive = $slot->ping();
+            } catch (Throwable) {
+                $alive = false;
+            }
+            if (! $alive) {
+                $slot = null;
+            }
+        }
+        $usedAt = $now;
+
+        return $slot ??= ($this->connector ?? static fn (): Client => self::connect(reconnect: false, relay: $relay))();
     }
 
     /** The streams; idempotent. Work queues keep nothing once acknowledged, and every stream ages out. */
@@ -102,6 +119,95 @@ final class EngineBus implements MachineBus, NodeReadBus
         // a Node's rollup header would purge every Node's report.
         $this->stream('KV_NODES', [...$limits, 'subjects' => ['$KV.NODES.>'], 'retention' => 'limits', 'max_msgs_per_subject' => 1,
             'max_age' => 300 * self::Second, 'discard' => 'old', 'allow_direct' => true, 'allow_rollup_hdrs' => false]);
+
+        try {
+            $this->stream('EVENTS', [...$limits, 'subjects' => ['orbit.events.>'], 'retention' => 'limits', 'max_age' => 3600 * self::Second], $this->relayClient());
+            $this->stream('TARGET_NOTICES', [...$limits, 'subjects' => ['orbit.conn.target.>'], 'retention' => 'limits', 'max_age' => 600 * self::Second], $this->relayClient());
+        } catch (Throwable $exception) {
+            $this->relay = null;
+            logger()->warning('engine.relay_setup_failed', ['exception' => $exception::class]);
+        }
+    }
+
+    /** @param array<string, mixed> $data */
+    public function publishEvent(RecordEventType $type, int|string $id, string $at, array $data): void
+    {
+        $this->publishRelay('EVENTS', 'orbit.events.'.$type->value, ['type' => $type->value, 'id' => $id, 'at' => $at, 'data' => $data]);
+    }
+
+    /** @param list<int> $edgeIds */
+    public function publishTargetRevocation(string $environmentId, int $generation, int $revision, array $edgeIds): bool
+    {
+        return $this->publishRelay('TARGET_NOTICES', self::revocationSubject($environmentId, $generation),
+            ['environment_id' => $environmentId, 'generation' => $generation, 'revision' => $revision, 'edge_ids' => $edgeIds]);
+    }
+
+    public static function revocationSubject(string $environmentId, int $generation): string
+    {
+        return 'orbit.conn.target.'.hash('sha256', $environmentId).".{$generation}.revoked";
+    }
+
+    /** @param array<string, mixed> $data */
+    private function publishRelay(string $stream, string $subject, array $data): bool
+    {
+        if (! GatewayBus::enabled()) {
+            return false;
+        }
+        if (hrtime(true) / 1e9 < $this->retryRelayAt) {
+            return false;
+        }
+        try {
+            if ($this->connector === null && GatewayBus::address() === null) {
+                return false;
+            }
+            $payload = json_encode($data, JSON_THROW_ON_ERROR);
+            $connection = $this->relayClient();
+            $this->publish($stream, $subject, $payload, [], connection: $connection);
+
+            return true;
+        } catch (Throwable $exception) {
+            $this->relay = null;
+            $this->retryRelayAt = hrtime(true) / 1e9 + 30;
+            logger()->warning('engine.relay_publish_failed', ['subject' => $subject, 'reason' => $exception->getMessage()]);
+
+            return false;
+        }
+    }
+
+    /** The service subject fixes the consumer's mode, name and audience. */
+    private function openRelayConsumer(Payload $request): string
+    {
+        $parts = explode('.', (string) $request->subject, 5);
+        if (count($parts) !== 5) {
+            return '{}';
+        }
+        [, , $stream, $name, $scope] = $parts;
+        $filter = match ($stream) {
+            'EVENTS' => $scope === 'events' ? 'orbit.events.>' : null,
+            'TARGET_NOTICES' => preg_match('/\Aorbit\.conn\.target\.[0-9a-f]{64}\.[1-9][0-9]*\.revoked\z/D', $scope) === 1 ? $scope : null,
+            default => null,
+        };
+        if ($filter === null || preg_match('/\Aconn-[ct]-[A-Z0-9]+-[1-9][0-9]*\z/D', $name) !== 1) {
+            return '{}';
+        }
+        try {
+            $result = $this->relayClient()->api("CONSUMER.CREATE.{$stream}.{$name}", ['stream_name' => $stream, 'config' => [
+                'name' => $name, 'filter_subject' => $filter, 'ack_policy' => 'none', 'inactive_threshold' => 60 * self::Second,
+            ]]);
+
+            $info = $result instanceof Payload ? json_decode($result->body, true, flags: JSON_THROW_ON_ERROR) : null;
+            if (! is_array($info) || ! is_array($info['config'] ?? null) || ($info['name'] ?? null) !== $name || ($info['stream_name'] ?? null) !== $stream
+                || ($info['config']['filter_subject'] ?? null) !== $filter || isset($info['config']['deliver_subject'])) {
+                return '{}';
+            }
+
+            return json_encode(['name' => $name], JSON_THROW_ON_ERROR);
+        } catch (Throwable $exception) {
+            $this->relay = null;
+            report($exception);
+
+            return '{}';
+        }
     }
 
     /** A Node's durable order consumer, made once per process. */
@@ -310,9 +416,10 @@ final class EngineBus implements MachineBus, NodeReadBus
      * @param  Closure(array<string, mixed>): void  $receipt
      * @param  Closure(string, array<string, mixed>): void  $event
      * @param  Closure(string): string  $authorize
+     * @param  (Closure(): void)|null  $ready  Called once consumers and subscriptions exist.
+     * @param  (Closure(): void)|null  $tick  Check the separate relay worker between machine messages.
      */
-    /** @param  (Closure(): void)|null  $ready  Called once the durable consumers exist and every subscription was sent. */
-    public function consume(Closure $receipt, Closure $event, Closure $authorize, ?Closure $ready = null): never
+    public function consume(Closure $receipt, Closure $event, Closure $authorize, ?Closure $ready = null, ?Closure $tick = null): never
     {
         $this->consumer('RECEIPTS', 'gateway-receipts', ['filter_subject' => 'orbit.receipts.*', 'deliver_subject' => self::ReceiptsDeliver,
             'ack_policy' => 'explicit', 'ack_wait' => 30 * self::Second, 'max_deliver' => -1]);
@@ -338,6 +445,19 @@ final class EngineBus implements MachineBus, NodeReadBus
         }
         while (true) {
             $subscriber->process(1);
+            if ($tick !== null) {
+                $tick();
+            }
+        }
+    }
+
+    /** Serve filtered provisioning independently of machine traffic and authentication. */
+    public function serveRelay(): never
+    {
+        $provisioner = $this->connector !== null ? ($this->connector)() : self::connect(relay: true);
+        $provisioner->subscribe('relay.open.>', $this->openRelayConsumer(...));
+        while (true) {
+            $provisioner->process(1);
         }
     }
 
@@ -402,10 +522,10 @@ final class EngineBus implements MachineBus, NodeReadBus
      * @param  array<string, string>  $headers
      * @param  (Closure(): bool)|null  $claim
      */
-    private function publish(string $stream, string $subject, string $body, array $headers, ?Closure $claim = null): void
+    private function publish(string $stream, string $subject, string $body, array $headers, ?Closure $claim = null, ?Client $connection = null): void
     {
         try {
-            $client = $this->client();
+            $client = $connection ?? $this->client();
             $destination = $client->getApi()->getStream($stream);
             $payload = new Payload($body, $headers);
             if ($claim !== null) {
@@ -416,7 +536,9 @@ final class EngineBus implements MachineBus, NodeReadBus
             }
             $ack = $destination->publish($subject, $payload);
         } catch (Throwable $exception) {
-            $this->client = null; // Reconnect on the next publish.
+            if ($connection === null) {
+                $this->client = null;
+            }
             throw new RuntimeException('engine.publish_failed', previous: $exception);
         }
         $stored = json_decode(is_object($ack) && isset($ack->body) ? (string) $ack->body : '', true);
@@ -426,13 +548,14 @@ final class EngineBus implements MachineBus, NodeReadBus
     }
 
     /** @param array<string, mixed> $config */
-    private function stream(string $name, array $config): void
+    private function stream(string $name, array $config, ?Client $connection = null): void
     {
+        $connection ??= $this->client();
         $config = ['name' => $name, ...$config];
         try {
-            $this->client()->api("STREAM.CREATE.{$name}", $config);
+            $connection->api("STREAM.CREATE.{$name}", $config);
         } catch (Throwable) {
-            $this->client()->api("STREAM.UPDATE.{$name}", $config);
+            $connection->api("STREAM.UPDATE.{$name}", $config);
         }
     }
 

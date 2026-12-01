@@ -12,11 +12,11 @@ orbit task:create [title] [--project=ID | --parent=ID] [--deliverables=FILE] [--
 | --- | --- | --- |
 | `title` | prompt | Short name of the feature. |
 | `--project=ID` | prompt | Numeric Project ID. In a terminal, the CLI lists Projects to select from. |
-| `--brief=TEXT` | prompt | Goal and acceptance. Pass a file with `--brief="$(cat brief.md)"`. |
-| `--status=STATUS` | `backlog` | `backlog` or `todo`. `todo` follows the rule of [a task that leaves backlog](/reference/tasks#tasks-and-subtasks): its own `--deliverables`, or at least two `--subtasks`, each with deliverables. It leaves the task ready for `task:start`. |
+| `--brief=TEXT` | prompt | Task brief. Pass a file with `--brief="$(cat brief.md)"`. Moving to `todo` enforces the [todo brief contract](/reference/tasks#todo-brief-contract): `**Problem:**`, `**Expected outcome:**`, and `**Guardrails:**` (or Markdown `##` headings) with list items, optional `**Proof:**`, subtask `**Slice:**`, and no unresolved `<Owner:` markers. |
+| `--status=STATUS` | `backlog` | `backlog` or `todo`. `backlog` stays unrestricted and returns inline `todo_readiness`. `todo` follows the rule of [a task that leaves backlog](/reference/tasks#todo-brief-contract): own `--deliverables` (preferred) or at least two `--subtasks`, valid brief structure, and at least one `command` deliverable unless `**Proof:**` explains manual verification. It leaves the task ready for `task:start`. |
 | `--mode=MODE` | `automatic` | `automatic` or `manual`: whether Orbit drives the task automatically or waits for manual commands ([ADR 0276](/decisions/0276-drive-every-task-from-todo-to-merged-by-itself)). New tasks default to `automatic`; existing tasks and proof tasks stay `manual`. Any other value returns `task.mode_invalid`. |
-| `--deliverables=FILE` | none | JSON file with the deliverables of a [task with no subtask](/reference/tasks#a-task-with-no-subtask), or of the subtask that `--parent` appends. With `--subtasks`, the Gateway answers `validation.failed`. |
-| `--subtasks=FILE` | none | JSON file with an ordered array of at most 50 objects, each with a string `title` and `brief` and an optional `deliverables` array. |
+| `--deliverables=FILE` | none | JSON file with the typed deliverables of a [task with no subtask](/reference/tasks#a-task-with-no-subtask), or of the subtask that `--parent` appends. With `--subtasks`, the Gateway answers `validation.failed`. For `todo` tasks (or subtasks added outside `backlog`), include at least one `command` deliverable unless the group brief has a `**Proof:**` section with list items. |
+| `--subtasks=FILE` | none | JSON file with an ordered array of at most 50 objects (prefer standalone tasks; never 1 subtask for `todo`), each with a string `title` and `brief` (including `**Slice:**` for `todo`) and an optional `deliverables` array. |
 | `--orchestration=MODE` | `external` | Swamp executes task groups. The only supported mode is `external`; any other value returns `task.orchestration_invalid`. |
 | `--preview` | off | Keep the task's sandbox running during review. See [Request a preview](/reference/compute-drivers#request-a-preview). |
 | `--review=MODE` | `manual` | How the gate of the task pull request is passed. `manual`: Nick approves the exact head. `automatic`: its review rounds are removed, so the [gate check](/reference/tasks#gate-check) switches the group to manual mode when its pull request leaves draft. Any other value returns `tasks.review_invalid`. `task:show` returns the mode as `review`. |
@@ -36,7 +36,27 @@ orbit task:create "Add tasks CLI" --project=1 --brief="$(cat brief.md)" --delive
 orbit task:create "Add tasks CLI" --project=1 --brief="$(cat brief.md)" --subtasks=subtasks.json --status=todo
 ```
 
-Plan one group, and one pull request, for the whole feature. Build and prove the feature end to end in the copy before its pull request opens: [Build a feature in one copy](/reference/tasks#build-a-feature-in-one-copy).
+Prefer small, complete standalone tasks (one PR, own `--deliverables`, no subtasks) over splitting into subtasks; never leave a task with 1 subtask when moving to `todo`. Build and prove the feature end to end in the copy before its pull request opens: [Build a feature in one copy](/reference/tasks#build-a-feature-in-one-copy).
+
+For `todo` tasks, use this compact brief template (bold `**Heading:**` or Markdown `## Heading`, case-insensitive, no unresolved `<Owner:` markers):
+
+```markdown
+**Problem:**
+- What is broken or needed, with concrete evidence.
+
+**Expected outcome:**
+- Observable result when done.
+
+**Guardrails:**
+- Decided: key design choice.
+- Must hold: invariant that must not break.
+- Out of scope: what not to touch.
+
+**Proof:** (optional; only when no `command` deliverable is possible)
+- Manual verification steps.
+```
+
+When using two or more subtasks, each subtask brief must include a non-empty `**Slice:**` (or `## Slice`) section and no unresolved `<Owner:` markers. Creating in `backlog` stays unrestricted and returns inline `todo_readiness` (`ready` and `issues`).
 
 The CLI does not prompt for the status, the deliverables, the subtasks, or the notification. After the Gateway answers, the CLI shows the task as `task:show` does: a task with no subtask shows its work's status and deliverables in place of the subtask table. A task created in `todo` waits for an explicit `task:start <id>`.
 
@@ -51,6 +71,8 @@ The CLI does not prompt for the status, the deliverables, the subtasks, or the n
 | `tasks.no_subtasks` | `--status=todo` without subtasks or deliverables. Pass `--deliverables`, or at least two subtasks with deliverables. |
 | `tasks.one_subtask` | `--status=todo` with exactly one subtask, before its deliverables are checked. Add a second subtask, or fold the subtask into the task: pass its deliverables with `--deliverables` and no `--subtasks`. |
 | `tasks.subtask_deliverables_missing` | `--status=todo` while a subtask has no deliverables, or with an empty `--deliverables` list. Give every subtask, or the task, deliverables. |
+| `tasks.brief_invalid` | `--status=todo` (or `--parent` on a group outside `backlog`) with a brief missing required sections/list items (`Problem`, `Expected outcome`, `Guardrails`, or subtask `Slice`) or containing an unresolved `<Owner:` marker. `error.details` lists failing `issues` and `required_template`. |
+| `tasks.command_deliverable_required` | `--status=todo` (or `--parent` on a group outside `backlog`) without at least one `command` deliverable on the task or every subtask and no `Proof` section with list items in the group brief. `error.details` lists failing `issues` and `required_template`. |
 | `task.pr_mode_invalid` | `--pr-mode` is not `review_before_pr` or `pr_when_done`. The API answers `validation.failed` on `pr_mode`. |
 | `task.mode_invalid` | `--mode` is not `automatic` or `manual`. The API answers `validation.failed` on `mode`. |
 | `task.issue_invalid` | `--issue` is not a number from 1 up. |

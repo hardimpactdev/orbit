@@ -73,6 +73,7 @@ impl Run for Families {
             Action::AccountEnsure => host(order, orbit_executor_host::account_ensure, applied),
             Action::AccountRead => host(order, orbit_executor_host::account_read, json),
             Action::CaTrustEnsure => host(order, orbit_executor_host::trust_ensure, applied),
+            Action::CgroupBusyRead => host(order, orbit_executor_host::cgroup_busy_read, json),
             Action::ConfigApply => host(order, orbit_executor_host::config_apply, applied),
             Action::ConnPairingIssue => host(order, orbit_executor_host::pairing_issue, json),
             Action::ConnProjectEnsure => host(order, orbit_executor_host::project_ensure, applied),
@@ -88,6 +89,8 @@ impl Run for Families {
             Action::GitBundleEnsure => git(order, orbit_executor_git::bundle_ensure),
             Action::GitCheckout => git(order, orbit_executor_git::checkout),
             Action::GitConfigEnsure => git(order, orbit_executor_git::config_ensure),
+            // Not the common git arm: that arm logs `failure.detail`, and a scan failure must stay a fixed sentence.
+            Action::GitExportScan => scan_export(order),
             Action::GitFetch => git(order, orbit_executor_git::fetch),
             Action::GitHistoryRead => git(order, orbit_executor_git::history_read),
             Action::GitRefEnsure => git(order, orbit_executor_git::ref_ensure),
@@ -116,16 +119,23 @@ impl Run for Families {
             Action::InstanceT3 => instance(order, orbit_executor_instance::t3, output),
             Action::InstanceWorkRead => work_read(order),
             Action::JsonEnsure => host(order, orbit_executor_host::json_ensure, applied),
+            Action::MachineBootRead => host(order, orbit_executor_host::boot_read, json),
+            Action::MachineReboot => machine_reboot(order),
+            Action::PackageEnsure => host(order, orbit_executor_host::package_ensure, applied),
             Action::PosixAclEnsure => host(order, orbit_executor_host::acl_ensure, json),
             Action::ProofNoop => Outcome::Done,
+            Action::ResolvedLinkEnsure => host(order, orbit_executor_host::link_ensure, applied),
             Action::Sleep => self.sleep(order),
+            Action::SystemdManagerEnsure => host(order, orbit_executor_host::manager_ensure, applied),
             Action::SystemdUnitEnsure => host(order, orbit_executor_host::unit_ensure_answer, ensured),
             Action::SystemdUnitRead => host(order, orbit_executor_host::unit_read, output),
             Action::SystemdUnitRestart => unit_restart(order, &|_| Err("no journal".to_owned())),
             Action::SystemdUnitSignal => host(order, orbit_executor_host::unit_signal, output),
+            Action::TcpListenRead => host(order, orbit_executor_host::tcp_listen_read, json),
             Action::TlsEnsureCsr => route(order, orbit_executor_route::ensure_csr, output),
             Action::UfwEnsureRule => ufw(order),
             Action::UfwRuleList => ufw_list(order),
+            Action::UserTtyRead => host(order, orbit_executor_host::user_tty_read, json),
             Action::Wake => self.wake(order),
         }
     }
@@ -271,11 +281,23 @@ fn fenced_failure(code: &str, detail: &str) -> Outcome {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static LOG_LINES: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
 #[expect(
     clippy::print_stderr,
     reason = "systemd sends the executor's standard error to its journal"
 )]
 fn log(line: &str) {
+    // libtest captures `eprintln` before it reaches the descriptor, so a test that records lines reads this sink.
+    #[cfg(test)]
+    LOG_LINES.with(|slot| {
+        if let Some(lines) = slot.borrow_mut().as_mut() {
+            lines.push(line.to_owned());
+        }
+    });
     eprintln!("{line}");
 }
 
@@ -458,6 +480,20 @@ fn route<T>(
     )
 }
 
+/// `machine.reboot`: the marker is synced, then `/usr/bin/systemctl reboot` runs, unless it already holds this order's
+/// operation reference. A later send of the same step carries a new nonce and that same reference. The receipt says
+/// the reboot was requested, or that this step already requested it. It is not the Operation's success.
+fn machine_reboot(order: &VerifiedOrder) -> Outcome {
+    let system = orbit_executor_host::NodeSystem::new(bus::BLOBS_PATH);
+    orbit_executor_host::machine_reboot(&system, order.input(), order.operation().as_str()).map_or_else(
+        |failure| {
+            log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));
+            Outcome::failed(failure.code)
+        },
+        json,
+    )
+}
+
 /// The host family (ADR 0271 N3): one host resource per order, every path, name, lock and digest from the input. A failure's
 /// code goes to the Gateway, its detail only to the log. A Conn Server issue's token or code is sealed to the Gateway, and its
 /// failure's detail never holds a server answer's body.
@@ -563,6 +599,44 @@ fn bounded_output(stdout: String) -> Result<Outcome, usize> {
     } else {
         Err(stdout.len())
     }
+}
+
+/// Time the signed-read reply needs after `git.export.scan` stops, so the answer leaves before the order expires.
+const READ_REPLY_MS: u64 = 500;
+
+/// `git.export.scan` on the signed-read path. Git and the proposed body run as the account the order names, inside
+/// the admitted directory the order's `root` names, and the order's expiry bounds the walk. A failure's detail is
+/// already a fixed sentence; the log keeps that sentence and the code, and nothing the repository wrote.
+fn scan_export(order: &VerifiedOrder) -> Outcome {
+    let left = order
+        .expires_ms()
+        .saturating_sub(server::now_ms())
+        .saturating_sub(READ_REPLY_MS);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(left);
+    let system = match orbit_executor_git::bind_export(bus::BLOBS_PATH, deadline, order.input()) {
+        Ok(system) => system,
+        Err(failure) => {
+            log(&format!(
+                "git.export.scan {} failed: {} {}",
+                order.operation(),
+                failure.code,
+                failure.detail
+            ));
+            return Outcome::failed(failure.code);
+        }
+    };
+    orbit_executor_git::export_scan(&system, order.input()).map_or_else(
+        |failure| {
+            log(&format!(
+                "git.export.scan {} failed: {} {}",
+                order.operation(),
+                failure.code,
+                failure.detail
+            ));
+            Outcome::failed(failure.code)
+        },
+        json,
+    )
 }
 
 /// The git family (ADR 0271 N3): one repository, work tree or ref per order, every path, ref and URL from the input. Each
@@ -846,6 +920,133 @@ mod tests {
         let verified = server::verify(&wire, &settings, &executor, server::now_ms(), |_| {}, "test").expect("verified");
         let line = server::run_line(&executor, &verified, server::now_ms(), |_| {}, "test");
         assert_eq!((line["status"].as_str(), line["code"].as_str()), (Some("failed"), Some("host.input_invalid")));
+    }
+
+    fn effective_id(prefix: &str) -> u32 {
+        let status = std::fs::read_to_string("/proc/self/status").expect("status");
+        status
+            .lines()
+            .find(|line| line.starts_with(prefix))
+            .expect(prefix)
+            .split_whitespace()
+            .nth(2)
+            .expect("effective")
+            .parse()
+            .expect("number")
+    }
+
+    fn export_git(at: &std::path::Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("/usr/bin/git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["-c", "user.name=T", "-c", "user.email=t@t", "-c", "init.defaultBranch=main", "-C"])
+            .arg(at)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    #[test]
+    fn a_signed_export_scan_runs_as_the_copy_user_and_logs_only_a_fixed_failure() {
+        use base64::Engine as _;
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let copy = dir.path().join("copy");
+        std::fs::create_dir(&copy).expect("copy");
+        let tree = copy.join("work");
+        std::fs::create_dir(&tree).expect("work");
+        export_git(&tree, &["init", "--quiet"]);
+        std::fs::write(tree.join("a.txt"), "one\n").expect("file");
+        export_git(&tree, &["add", "a.txt"]);
+        export_git(&tree, &["commit", "--quiet", "-m", "one"]);
+        let first = export_git(&tree, &["rev-parse", "HEAD"]);
+        std::fs::write(tree.join("a.txt"), "two\n").expect("file");
+        export_git(&tree, &["commit", "--quiet", "-am", "two"]);
+        let second = export_git(&tree, &["rev-parse", "HEAD"]);
+        let uid = effective_id("Uid:");
+        let gid = effective_id("Gid:");
+        assert_ne!(uid, 0, "the copy user is not root");
+        assert_eq!(std::fs::metadata(&tree).expect("owner").uid(), uid, "the workspace is owned by the copy user");
+        let listed = export_git(
+            &tree,
+            &["--no-replace-objects", "rev-list", "--objects", &second, "--not", &first, "--"],
+        );
+        let mut object_ids: Vec<&str> = listed.lines().filter_map(|line| line.split(' ').next()).filter(|id| !id.is_empty()).collect();
+        object_ids.sort_unstable();
+        object_ids.dedup();
+        let mut body = String::new();
+        for id in object_ids {
+            body.push_str(id);
+            body.push('\n');
+        }
+        let digest = super::bus::hex_digest(body.as_bytes());
+        let input = serde_json::json!({
+            "root": copy,
+            "repository": tree,
+            "head": second,
+            "start": first,
+            "user": {"uid": uid, "gid": gid},
+            "objects_sha256": digest,
+            "sources": [],
+        });
+        let key = ed25519_dalek::SigningKey::from_bytes(&[3; 32]);
+        let settings = Settings {
+            policy: orbit_executor_core::caller::Policy::production(None, std::path::PathBuf::from("/usr/local/bin/orbit-agent")),
+            keys: orbit_executor_core::order::PinnedKeys::parse(&base64::engine::general_purpose::STANDARD.encode(key.verifying_key().as_bytes()))
+                .expect("key"),
+            enabled: orbit_executor_core::action::Enabled::parse("git").expect("families"),
+            node: "7".parse().expect("node"),
+        };
+        let families = Families(orbit_executor_power::Power::new(orbit_executor_power::MIN_THREADS).expect("power"));
+        let (executor, _) = Executor::start(&dir.path().join("journal"), families, server::now_ms, |_| {}).expect("start");
+        let sign = |nonce: u32, input: &serde_json::Value| {
+            use base64::Engine as _;
+            use ed25519_dalek::Signer as _;
+            let payload = serde_json::json!({"action": "git.export.scan", "node": "7", "target": "7", "operation": "read:7",
+                "nonce": format!("{nonce:032x}"), "expires_ms": server::now_ms() + 4_000, "input": input});
+            let bytes = serde_json::to_vec(&payload).expect("json");
+            let engine = base64::engine::general_purpose::STANDARD;
+            format!("{}.{}", engine.encode(&bytes), engine.encode(key.sign(&bytes).to_bytes())).into_bytes()
+        };
+        super::LOG_LINES.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+        let run = |nonce: u32, input: &serde_json::Value| {
+            let wire = sign(nonce, input);
+            let verified = server::verify(&wire, &settings, &executor, server::now_ms(), |_| {}, "test").expect("verified");
+            assert!(verified.action().outside_journal(verified.input()), "the read path answers it");
+            server::run_line(&executor, &verified, server::now_ms(), |_| {}, "test")
+        };
+        let clean = run(1, &input);
+        assert_eq!(clean["status"], "output", "{clean}");
+        let answer: serde_json::Value = serde_json::from_str(clean["stdout"].as_str().expect("stdout")).expect("answer");
+        assert_eq!(answer, serde_json::json!({"verdict": "clean", "count": 0}));
+        assert!(!clean.to_string().contains("one\n"));
+        export_git(&tree, &["config", "url.http://review-marker-key/.insteadOf", "review-marker-value"]);
+        let failed = run(2, &input);
+        assert_eq!((failed["status"].as_str(), failed["code"].as_str()), (Some("failed"), Some("git.repository_refused")), "{failed}");
+        assert!(failed.get("detail").is_none(), "the receipt carries no repository text");
+        let mut other = input.clone();
+        other["user"]["uid"] = serde_json::json!(if uid == 1 { 2 } else { 1 });
+        let wrong = run(3, &other);
+        assert_eq!(wrong["status"], "failed", "{wrong}");
+        let logged = super::LOG_LINES.with(|slot| slot.borrow_mut().take().expect("log").join("\n"));
+        assert!(
+            logged.contains("git.export.scan read:7 failed: git.repository_refused the repository is refused"),
+            "{logged}"
+        );
+        assert!(!logged.contains("review-marker"), "{logged}");
+        assert!(!logged.contains("insteadOf") && !logged.contains("insteadof"), "{logged}");
+        assert!(!logged.contains("fatal:"), "{logged}");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).expect("outside");
+        let mut stray = input;
+        stray["repository"] = serde_json::json!(outside);
+        let blocked = run(4, &stray);
+        assert_eq!(
+            (blocked["status"].as_str(), blocked["code"].as_str()),
+            (Some("failed"), Some("git.input_invalid")),
+            "{blocked}"
+        );
     }
 
     #[test]

@@ -83,25 +83,51 @@ export async function enqueue(
     const marker = `Swamp Horizon sync: ${expectedRepo}:${key}`;
     // The brief that names this schedule in receipts and on the Gateway. It stays as it was before tasks with no subtask, so
     // queued work keeps its identity.
-    const brief = `${marker}\n\n${
+    const brief = [
+        marker,
+        "",
+        "**Problem:**",
+        plan.baseline
+            ? "- Record the one-time parity baseline before upstream detection."
+            : `- Implement every candidate from laravel/horizon ${plan.synced_tag} to ${plan.tag} in order.`,
+        "",
+        "**Expected outcome:**",
+        plan.baseline
+            ? "- Commit and verify the parity baseline ledger."
+            : `- Implement and verify every candidate for ${plan.tag}; only the last task advances synced_tag.`,
+        "",
+        "**Guardrails:**",
+        "- Pull requests wait for Nick. Never merge.",
+    ].join("\n");
+    // Pre-brief-contract identity kept so existing receipts and Gateway groups still reconcile after upgrade.
+    const legacyBrief = `${marker}\n\n${
         plan.baseline
             ? "Record the one-time parity baseline before upstream detection."
             : `Implement every candidate from laravel/horizon ${plan.synced_tag} to ${plan.tag} in order. Only the last task advances synced_tag.`
     }\n\nPull requests wait for Nick. Never merge.`;
+    const identityBriefs = new Set([brief, legacyBrief]);
     // One planned task is a task with no subtask. Its brief is that task's brief, which the plan holds within the Gateway limit
     // and which names the candidate, so it identifies the schedule too.
     const [only] = plan.tasks.length === 1 ? plan.tasks : [];
     const posted = only ? only.brief : brief;
     const old = await deps.read(key);
-    if (old && (old.projectId !== projectId || old.brief !== brief)) {
+    if (
+        old && (old.projectId !== projectId || !identityBriefs.has(old.brief))
+    ) {
         throw new Error(
             "Horizon queue intent differs; reconcile with the orchestrator",
         );
     }
     // A previously-created group's tasks can progress; do not recreate or rewrite them.
     if (old?.state === "created") return old;
+    const candidateMarker = only ? `Swamp candidate: ${only.key}` : null;
     const found = (await projectGroups(projectId, deps.http)).filter((g) =>
-        g.brief === brief || g.brief === posted
+        typeof g.brief === "string" && (
+            identityBriefs.has(g.brief) ||
+            g.brief === posted ||
+            (candidateMarker !== null &&
+                g.brief.split(/\r?\n/).includes(candidateMarker))
+        )
     );
     if (found.length > 1) {
         throw new Error(

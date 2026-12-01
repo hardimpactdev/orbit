@@ -51,9 +51,6 @@ abstract class TaskCommand extends GatewayCommand implements GatedExtensionComma
 
     public const int AUTHOR_MAX = 255;
 
-    /** The Gateway stores at most this many deliverables on a subtask. */
-    public const int DELIVERABLES_MAX = 5;
-
     /** The largest page of task groups the Gateway serves, which the group picker reads page by page. */
     public const int PICKER_PAGE = 100;
 
@@ -346,6 +343,7 @@ abstract class TaskCommand extends GatewayCommand implements GatedExtensionComma
             'Title' => $group->title,
             'Project' => $group->project ?? $group->projectId,
             'Status' => $group->status,
+            ...($group->todoReadiness === null ? [] : ['Todo readiness' => $group->todoReadiness->ready ? 'ready' : 'not ready']),
             'Preview' => $group->preview,
             ...($group->previewUrl === null ? [] : ['Preview URL' => $group->previewUrl]),
             'Last activity' => $group->lastActivityAt,
@@ -380,6 +378,16 @@ abstract class TaskCommand extends GatewayCommand implements GatedExtensionComma
             'Duration' => self::duration($group->durationMs),
         ]));
         $this->writeText('Brief', $group->brief);
+
+        if ($group->todoReadiness !== null && ! $group->todoReadiness->ready && $group->todoReadiness->issues !== []) {
+            $this->writeText(
+                'Todo readiness issues',
+                implode("\n", array_map(
+                    static fn (array $issue): string => "- {$issue['code']}: {$issue['message']}",
+                    $group->todoReadiness->issues,
+                )),
+            );
+        }
 
         $group->work === null ? $this->writeSubtasks($group->subtasks) : $this->writeDeliverables($group->work->deliverables);
         $repros = [];
@@ -522,11 +530,11 @@ abstract class TaskCommand extends GatewayCommand implements GatedExtensionComma
     /** The refusal for a deliverables file whose shape is wrong, before a more specific fails_on_base refusal. */
     protected static function deliverablesShapeMessage(): string
     {
-        return 'The deliverables file must hold a JSON array of at most '.self::DELIVERABLES_MAX.' objects with string fields.';
+        return 'The deliverables file must hold a JSON array of objects with string fields.';
     }
 
     /**
-     * A list of at most DELIVERABLES_MAX objects with string fields, or null for any other value.
+     * A list of objects with string fields, or null for any other value.
      * A command deliverable may set fails_on_base to a JSON boolean and paths to a list of strings.
      * Any other type, or any other value, is refused.
      *
@@ -536,7 +544,7 @@ abstract class TaskCommand extends GatewayCommand implements GatedExtensionComma
     {
         self::$deliverablesRefusal = null;
 
-        if (! is_array($entries) || ! array_is_list($entries) || count($entries) > self::DELIVERABLES_MAX) {
+        if (! is_array($entries) || ! array_is_list($entries)) {
             return null;
         }
 

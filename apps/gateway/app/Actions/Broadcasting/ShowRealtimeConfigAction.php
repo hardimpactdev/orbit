@@ -6,6 +6,8 @@ namespace App\Actions\Broadcasting;
 
 use App\Data\Broadcasting\RealtimeConfigData;
 use App\Domain\Broadcasting\RealtimeConnection;
+use App\Infrastructure\Engine\GatewayBus;
+use Spatie\LaravelData\Optional;
 
 final readonly class ShowRealtimeConfigAction
 {
@@ -21,6 +23,7 @@ final readonly class ShowRealtimeConfigAction
             url: $connection?->url(),
             key: $connection?->key,
             channel: 'orbit',
+            relayUrl: GatewayBus::relayUrl() ?? Optional::create(),
         );
     }
 }
