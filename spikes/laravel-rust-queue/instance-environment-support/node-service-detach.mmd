@@ -36,16 +36,36 @@ sequenceDiagram
   %%> Apply only the changed Node-service portion of the guest ACL. A remote attachment additionally needs bridge and UFW ownership handling, outside this local path.
   N-->>R: Network receipt
   %%> Match the scoped after-state before activating unit removal.
+  R->>R: Record pending unit work
+  %%> Persist the remaining activation names and selected removals before any guest write. Keep earlier pending removals and retain activation names only for units still desired. Clear the obligation after successful convergence and readiness. This row adds no executor order.
   R->>B: Disable and stop units<br/>socket then service
-  %%> Stop and disable the owned socket first, then stop its service. Guest strict systemd ensure accepts .socket and .service names. Require full ownership and listener readback separately.
+  %%> When the selected pair exists and no retained attachment owns its port, disable and stop its socket, then stop its service. Guest strict systemd ensure accepts both suffixes. Require full ownership observations separately.
   N-->>R: Unit receipts
   %%> Require proof that the selected socket and service stopped before deleting their files.
   R->>B: Remove unit files<br/>one order per file
   %%> Block this mutation until the guest writer can compare the current resource with its inspected revision and remove only that file. Pinned file.ensure with at does not admit from_sha256.
-  R->>B: Reload and verify<br/>blocked at pin
-  %%> Reload the guest manager after unit edits and read the retained listener states. A standalone manager reload and full unit/listener readback remain explicit dependencies.
+  N-->>R: Guarded deletion receipts
+  %%> Confirm success for every required deletion before reloading. The selected files cannot be removed by an unguarded path order.
+  opt Retained unit files differ
+    R->>B: Repair retained files<br/>one order per change
+    %%> Converge only changed owned definitions with stock owner and mode. The same guest revision-guarded file contract is open. Capture success before reload.
+    N-->>R: Retained file receipts
+    %%> Require a successful receipt for each repaired file, while keeping pending activation names durable.
+  end
+  opt Pending work, removal or failed unit
+    R->>B: Reload guest manager<br/>blocked at spike pin
+    %%> Reload only after successful required file mutations. Removal, previously pending removal, pending activation or an observed failed unit can require a reload. The standalone guest manager contract remains open.
+    R->>B: Reset and try-restart<br/>only affected units
+    %%> Reset failed units in the admitted set, then try-restart retained pending services. Preserve stopped services. The guest running-only restart contract remains open.
+  end
+  opt Retained socket drift
+    R->>B: Enable retained sockets<br/>enable --now if unready
+    %%> Use the stock readiness predicate to select only drifted retained sockets. Preserve ready units. A visual row can cover several actual unit orders.
+  end
+  R->>B: Read retained sockets<br/>withdraw probe=false
+  %%> Read each retained socket's effective readiness after any repair. Stock withdrawal skips active proxy traffic probes and does not start a service just to test it.
   N-->>R: Final guest observations
-  %%> Require the selected port and units absent and retained ports ready.
+  %%> Require retained readiness and the guarded deletion receipts. The future Swamp proof independently checks selected-port absence and still-working sibling traffic.
   R->>R: Remove attachment row
   %%> Project detached and delete only the selected attachment under the terminal transaction. A refused or incomplete host operation retains the record.
   CALL->>GW: Read Operation
