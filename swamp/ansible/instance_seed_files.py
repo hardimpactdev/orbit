@@ -63,23 +63,62 @@ def write(path, data, uid, gid, mode):
     os.chmod(path, int(mode, 8))
 
 
+def resolve_dir_strict(folder):
+    """Resolves `folder` component by component in filesystem order, verifying every traversed component exists and is a
+    directory (following symlinks up to 40 hops). Returns None if any component is missing or not a directory."""
+    cur = "/"
+    pending = [p for p in folder.split("/") if p and p != "."]
+    hops = 0
+    while pending:
+        part = pending.pop(0)
+        if part == "..":
+            cur = os.path.dirname(cur)
+            continue
+        nxt = os.path.join(cur, part)
+        if os.path.islink(nxt):
+            hops += 1
+            if hops > 40:
+                return None
+            sym_target = os.readlink(nxt)
+            if os.path.isabs(sym_target):
+                cur = "/"
+            pending = [p for p in sym_target.split("/") if p and p != "."] + pending
+        elif os.path.isdir(nxt):
+            cur = nxt
+        else:
+            return None
+    return cur if os.path.isdir(cur) else None
+
+
 def resolved(path, target):
     """A link target as the absolute path it names from the directory that actually contains the link, resolving parent
-    directory symlinks in filesystem order without following the final component itself: a relative and an absolute form
-    of the same file are equal."""
-    raw = target if os.path.isabs(target) else os.path.join(os.path.realpath(os.path.dirname(path)), target)
-    raw = raw.rstrip("/")
-    if not raw:
+    directory symlinks in filesystem order without following the final component itself. Returns None if any traversed
+    directory component (or the final component when `target` ends with `/`) is missing or not a directory."""
+    if os.path.isabs(target):
+        raw = target
+    else:
+        base_dir = resolve_dir_strict(os.path.dirname(path))
+        if base_dir is None:
+            return None
+        raw = os.path.join(base_dir, target)
+    trailing_slash = target.endswith("/")
+    trimmed = raw.rstrip("/")
+    if not trimmed:
         return "/"
-    parent, base = os.path.split(raw)
+    if trailing_slash:
+        return resolve_dir_strict(trimmed)
+    parent, base = os.path.split(trimmed)
     if base in (".", ".."):
-        return os.path.realpath(raw)
-    return os.path.join(os.path.realpath(parent or "/"), base)
+        return resolve_dir_strict(trimmed)
+    real_parent = resolve_dir_strict(parent or "/")
+    if real_parent is None:
+        return None
+    return os.path.join(real_parent, base)
 
 
 def held_target(path):
-    """The resolved target of the link at `path`, or None when nothing is there. Anything else there, or a failed read, raises: a
-    failed inspection is never taken for a missing link."""
+    """The resolved target of the link at `path`, or None when nothing is there or the target is untraversable. Anything else
+    there, or a failed read, raises: a failed inspection is never taken for a missing link."""
     try:
         return resolved(path, os.readlink(path))
     except FileNotFoundError:
@@ -88,7 +127,9 @@ def held_target(path):
 
 def link(path, target):
     """Writes the link only when it is missing or names another file: a correct link is never unlinked and made again."""
-    if held_target(path) == resolved(path, target):
+    held = held_target(path)
+    wanted = resolved(path, target)
+    if held is not None and wanted is not None and held == wanted:
         return
     if os.path.lexists(path):
         os.remove(path)
@@ -272,6 +313,8 @@ def agent_digest(items):
         for kind, value in item.items():
             if kind == "link" and os.path.islink(value["path"]):
                 target = held_target(value["path"])
+                if target is None:
+                    continue
                 if target.startswith(real_folder + "/"):
                     links[value["path"]] = folder + target[len(real_folder):]
                 elif target.startswith(folder + "/"):

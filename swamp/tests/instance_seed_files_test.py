@@ -294,6 +294,32 @@ class SeedFilesTest(unittest.TestCase):
             }, sort_keys=True, separators=(',', ':')))
             self.assertEqual(seed.agent_digest(items), expected)
 
+    def test_link_rewrites_untraversable_intermediate_dir_and_trailing_slash_on_file(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            target_file = root_path / 'AGENTS.md'
+            target_file.write_text('hello\n')
+            reg_file = root_path / 'compat'
+            link_path = str(root_path / 'CLAUDE.md')
+
+            # Missing intermediate directory before `..` must be treated as broken and rewritten.
+            os.symlink('compat/../AGENTS.md', link_path)
+            seed.link(link_path, str(target_file))
+            self.assertEqual(os.readlink(link_path), str(target_file))
+
+            # Regular-file intermediate component before `..` must be treated as broken and rewritten.
+            reg_file.write_text('not a dir\n')
+            os.unlink(link_path)
+            os.symlink('compat/../AGENTS.md', link_path)
+            seed.link(link_path, str(target_file))
+            self.assertEqual(os.readlink(link_path), str(target_file))
+
+            # Trailing slash on a regular-file target must be treated as broken and rewritten.
+            os.unlink(link_path)
+            os.symlink('AGENTS.md/', link_path)
+            seed.link(link_path, str(target_file))
+            self.assertEqual(os.readlink(link_path), str(target_file))
+
 
 if __name__ == '__main__':
     unittest.main()

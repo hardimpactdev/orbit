@@ -986,9 +986,9 @@ impl<S: System> Files<'_, S> {
         }
     }
 
-    /// Resolves parent symlinks of `folder` inside the copy so relative link targets are compared from the directory that
-    /// actually contains the link.
-    fn real_dir(&self, folder: &str, refused: &'static str) -> Result<String, Failure> {
+    /// Resolves parent symlinks of `folder` inside the copy in filesystem order, verifying every traversed component exists
+    /// and is a directory. Returns `Ok(None)` if any component is missing or not a directory.
+    fn real_dir(&self, folder: &str, refused: &'static str) -> Result<Option<String>, Failure> {
         let mut cur = String::from("/");
         let mut pending: std::collections::VecDeque<String> = folder
             .split('/')
@@ -1015,41 +1015,44 @@ impl<S: System> Files<'_, S> {
             } else {
                 format!("{cur}/{part}")
             };
-            if self.kind(&nxt, refused)?.as_deref() == Some("symlink") {
-                hops += 1;
-                if hops > 40 {
-                    return Err(Failure::new(refused, format!("{folder}: symlink loop")));
+            match self.kind(&nxt, refused)?.as_deref() {
+                Some("symlink") => {
+                    hops += 1;
+                    if hops > 40 {
+                        return Err(Failure::new(refused, format!("{folder}: symlink loop")));
+                    }
+                    let sym = self
+                        .incus
+                        .curl(&["--fail", &self.url(&nxt)])
+                        .map_err(|detail| Failure::new(refused, detail))?;
+                    let sym_target = sym.trim_end_matches('\n');
+                    if sym_target.starts_with('/') {
+                        cur = String::from("/");
+                    }
+                    let mut rest: std::collections::VecDeque<String> = sym_target
+                        .split('/')
+                        .filter(|p| !p.is_empty() && *p != ".")
+                        .map(str::to_owned)
+                        .collect();
+                    rest.append(&mut pending);
+                    pending = rest;
                 }
-                let sym = self
-                    .incus
-                    .curl(&["--fail", &self.url(&nxt)])
-                    .map_err(|detail| Failure::new(refused, detail))?;
-                let sym_target = sym.trim_end_matches('\n');
-                if sym_target.starts_with('/') {
-                    cur = String::from("/");
-                }
-                let mut rest: std::collections::VecDeque<String> = sym_target
-                    .split('/')
-                    .filter(|p| !p.is_empty() && *p != ".")
-                    .map(str::to_owned)
-                    .collect();
-                rest.append(&mut pending);
-                pending = rest;
-            } else {
-                cur = nxt;
+                Some("directory") => cur = nxt,
+                None | Some(_) => return Ok(None),
             }
         }
-        Ok(cur)
+        Ok(Some(cur))
     }
 
     /// Resolves a link target to its canonical path by resolving parent directory symlinks on both the link's directory and
-    /// the target's parent directory, without following the final component itself.
+    /// the target's parent directory in filesystem order, without following the final component itself. Returns `Ok(None)` if
+    /// any traversed directory component (or the final component when `target` ends with `/`) is missing or not a directory.
     fn resolve_target(
         &self,
         link_path: &str,
         target: &str,
         refused: &'static str,
-    ) -> Result<String, Failure> {
+    ) -> Result<Option<String>, Failure> {
         let raw = if target.starts_with('/') {
             target.to_owned()
         } else {
@@ -1057,27 +1060,35 @@ impl<S: System> Files<'_, S> {
                 .rsplit_once('/')
                 .map(|(folder, _)| if folder.is_empty() { "/" } else { folder })
                 .unwrap_or("/");
-            let real = self.real_dir(parent, refused)?;
+            let Some(real) = self.real_dir(parent, refused)? else {
+                return Ok(None);
+            };
             if real == "/" {
                 format!("/{target}")
             } else {
                 format!("{real}/{target}")
             }
         };
+        let trailing_slash = target.ends_with('/');
         let trimmed = raw.trim_end_matches('/');
         if trimmed.is_empty() {
-            return Ok("/".to_owned());
+            return Ok(Some("/".to_owned()));
+        }
+        if trailing_slash {
+            return self.real_dir(trimmed, refused);
         }
         let (dir, base) = trimmed.rsplit_once('/').unwrap_or(("", trimmed));
         if base == "." || base == ".." {
             return self.real_dir(trimmed, refused);
         }
-        let real_dir = self.real_dir(if dir.is_empty() { "/" } else { dir }, refused)?;
-        Ok(if real_dir == "/" {
+        let Some(real_dir) = self.real_dir(if dir.is_empty() { "/" } else { dir }, refused)? else {
+            return Ok(None);
+        };
+        Ok(Some(if real_dir == "/" {
             format!("/{base}")
         } else {
             format!("{real_dir}/{base}")
-        })
+        }))
     }
 
     /// Writes the link at `path` only when nothing is there or it names another file than `target`, compared by the resolved path so a
@@ -1098,10 +1109,13 @@ impl<S: System> Files<'_, S> {
             if held == target {
                 return Ok(false);
             }
-            if self.resolve_target(path, held, refused)?
-                == self.resolve_target(path, target, refused)?
-            {
-                return Ok(false);
+            if let (Some(h), Some(w)) = (
+                self.resolve_target(path, held, refused)?,
+                self.resolve_target(path, target, refused)?,
+            ) {
+                if h == w {
+                    return Ok(false);
+                }
             }
         }
         self.incus.change(&[

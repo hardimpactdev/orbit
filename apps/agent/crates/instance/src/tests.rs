@@ -2681,3 +2681,49 @@ fn ensure_link_resolves_dotdot_after_target_directory_symlink() {
     );
     assert!(!fake.calls().iter().any(|c| c.contains("file create")));
 }
+
+#[test]
+fn ensure_link_rewrites_untraversable_intermediate_dir_and_trailing_slash_on_file() {
+    for (held, extra) in [
+        (
+            "compat/../orbit.pem\n",
+            ("path=/etc/compat", Ok(json!("404"))),
+        ),
+        (
+            "compat/../orbit.pem\n",
+            ("path=/etc/compat", Ok(json!("200 file"))),
+        ),
+        (
+            "orbit.pem/\n",
+            ("path=/etc/orbit.pem", Ok(json!("200 file"))),
+        ),
+    ] {
+        let fake = Fake::new(&[
+            ("--fail", Ok(json!(held))),
+            ("path=/etc/a.0", Ok(json!("200 symlink"))),
+            extra,
+            ("%{http_code}", Ok(json!("200 directory"))),
+            ("file create", Ok(json!(""))),
+        ]);
+        let incus = Incus {
+            system: &fake,
+            code: "instance.prepare_failed",
+        };
+        let files = prepare::Files {
+            incus: &incus,
+            project: "orbit-instances",
+            name: "instance-1",
+        };
+        assert_eq!(
+            files
+                .ensure_link(
+                    "/etc/a.0",
+                    "/etc/orbit.pem",
+                    "instance.clone_trust_unavailable"
+                )
+                .expect("rewrite"),
+            true
+        );
+        assert!(fake.calls().iter().any(|c| c.contains("file create")));
+    }
+}

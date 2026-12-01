@@ -1033,7 +1033,8 @@ def main():
                                         cur = os.path.dirname(cur)
                                         continue
                                     nxt = os.path.join(cur, part)
-                                    if file_type(nxt, "instance.clone_trust_unavailable") == "symlink":
+                                    kind = file_type(nxt, "instance.clone_trust_unavailable")
+                                    if kind == "symlink":
                                         hops += 1
                                         if hops > 40:
                                             raise RuntimeError("instance.clone_trust_unavailable")
@@ -1045,22 +1046,34 @@ def main():
                                         if sym_target.startswith("/"):
                                             cur = "/"
                                         pending = [p for p in sym_target.split("/") if p and p != "."] + pending
-                                    else:
+                                    elif kind == "directory":
                                         cur = nxt
+                                    else:
+                                        return None
                                 return cur
 
                             def resolve_target(link_path, target):
                                 base = "/" if target.startswith("/") else resolve_dir(os.path.dirname(link_path))
+                                if base is None:
+                                    return None
                                 raw = target if target.startswith("/") else os.path.join(base, target)
-                                raw = raw.rstrip("/")
-                                if not raw:
+                                trailing_slash = target.endswith("/")
+                                trimmed = raw.rstrip("/")
+                                if not trimmed:
                                     return "/"
-                                parent, base_name = os.path.split(raw)
+                                if trailing_slash:
+                                    return resolve_dir(trimmed)
+                                parent, base_name = os.path.split(trimmed)
                                 if base_name in (".", ".."):
-                                    return resolve_dir(raw)
-                                return os.path.join(resolve_dir(parent or "/"), base_name)
+                                    return resolve_dir(trimmed)
+                                real_parent = resolve_dir(parent or "/")
+                                if real_parent is None:
+                                    return None
+                                return os.path.join(real_parent, base_name)
 
-                            if resolve_target(item["link"], held_target) == resolve_target(item["link"], item["target"]):
+                            held_resolved = resolve_target(item["link"], held_target)
+                            wanted_resolved = resolve_target(item["link"], item["target"])
+                            if held_resolved is not None and wanted_resolved is not None and held_resolved == wanted_resolved:
                                 continue
                         change(project + ["file", "create", "--type=symlink", "--force", name + item["link"], item["target"]])
                         continue
