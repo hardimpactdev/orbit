@@ -137,7 +137,7 @@ fn repeat_deletion_invalid_input_and_neighbor() {
         fake_boundary();
         return;
     };
-    let lab = Net::open(program);
+    let lab = Net::open(&program);
     let neighbor_before = lab.install_neighbor();
     let neighbor = present_then_reject(&lab);
     remove_both(&lab, &neighbor, &neighbor_before);
@@ -560,28 +560,58 @@ struct Net {
 }
 
 impl Net {
-    fn open(program: PathBuf) -> Self {
-        let child = Command::new("unshare")
-            .args(["--user", "--map-root-user", "--net", "sleep", "infinity"])
-            .spawn()
-            .expect("unshare");
-        let lab = Self {
-            root: tempfile::tempdir().expect("root"),
-            child,
-            nft: program,
-            calls: RefCell::new(Vec::new()),
-            mark: RefCell::new(0),
-            stderr: RefCell::new(String::new()),
-        };
-        for _ in 0..50 {
-            if lab.raw(&["list", "tables"], None).0 == Some(0) {
+    /// A user namespace first, else root through `sudo -n`, as the mount proofs do. A host with neither fails.
+    fn open(program: &Path) -> Self {
+        let launchers: &[&[&str]] = &[
+            &[
+                "unshare",
+                "--user",
+                "--map-root-user",
+                "--net",
+                "sleep",
+                "infinity",
+            ],
+            &["sudo", "-n", "unshare", "--net", "sleep", "infinity"],
+        ];
+        let mut tried = Vec::new();
+        for launcher in launchers {
+            let child = match Command::new(launcher[0]).args(&launcher[1..]).spawn() {
+                Ok(child) => child,
+                Err(error) => {
+                    tried.push(format!("{launcher:?} did not start: {error}"));
+                    continue;
+                }
+            };
+            let mut lab = Self {
+                root: tempfile::tempdir().expect("root"),
+                child,
+                nft: program.to_path_buf(),
+                calls: RefCell::new(Vec::new()),
+                mark: RefCell::new(0),
+                stderr: RefCell::new(String::new()),
+            };
+            let mut ready = false;
+            for _ in 0..50 {
+                if lab.raw(&["list", "tables"], None).0 == Some(0) {
+                    ready = true;
+                    break;
+                }
+                if lab.child.try_wait().ok().flatten().is_some() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            if ready {
                 return lab;
             }
-            thread::sleep(Duration::from_millis(20));
+            tried.push(format!(
+                "{launcher:?} left no network namespace: {}",
+                lab.stderr.borrow()
+            ));
         }
         panic!(
-            "the network namespace was not ready: {}",
-            lab.stderr.borrow()
+            "no launcher could open a network namespace:\n{}",
+            tried.join("\n")
         );
     }
 
