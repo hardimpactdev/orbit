@@ -4,8 +4,8 @@
 //! go beside it with the old owner, mode and access list and move in place only while the old file is still as read, the
 //! folder is synced, and the file is read back.
 //!
-//! With `at`, the file is inside one Incus instance, reached through `incus file` alone ([`crate::at`]). The same render
-//! decides the bytes, and the push keeps the owner and mode the file already has. The Node path is not written.
+//! With `at`, the file is inside one verified local container, edited through its init's root ([`crate::guest`]). The same
+//! render decides the bytes. The file keeps the guest inode's numeric owner and mode. The Node path is not written.
 
 use std::fs as stdfs;
 use std::io::{Read as _, Write as _};
@@ -16,8 +16,9 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::acl::ACCESS;
-use crate::at::{self, Kind};
+use crate::at;
 use crate::fs;
+use crate::guest;
 use crate::{absolute, invalid, parse, sha256, Failure, Ids, System, DIGEST};
 
 /// `O_NONBLOCK`: a FIFO swapped in for the file never holds the open or the read.
@@ -146,51 +147,52 @@ pub fn line_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
     }
 }
 
-/// The file inside the instance. A link, a folder or a missing present file fails before a push, and the Node path is not used.
+/// The file inside the container. Its type and link count come from the guest inode, before a byte is staged. A link, anything
+/// else that is not a regular file, a second hard link, or a file past the read bound fails before a write. The Node path is
+/// not used.
 fn line_at(system: &impl System, input: &Input, target: &Target<'_>, at: &at::At) -> Result<u32, Failure> {
     let path = &input.path;
     let failed = |detail: String| Failure::new("file.line_failed", detail);
-    let content = match at.kind(system, path).map_err(failed)? {
-        Some(Kind::Link) => return Err(Failure::new("file.line_link", format!("{path} is a link"))),
-        Some(Kind::Folder) => return Err(Failure::new("file.line_not_file", format!("{path} is not a plain file"))),
-        None => {
-            return match input.state {
-                State::Absent => Ok(0),
-                State::Present => Err(Failure::new("file.line_missing", format!("{path} is missing"))),
-            };
-        }
-        Some(Kind::File) => at
-            .archived(system, path, None, |copy| {
-                let (uid, gid, mode) = system.owner_of(copy)?;
-                Ok((std::fs::read(copy).map_err(|error| error.to_string())?, uid, gid, mode))
-            })
-            .map_err(failed)?
-            .ok_or_else(|| failed(format!("{path} is missing")))?,
+    let guest = at.guest(system).map_err(failed)?;
+    let Some(place) = guest.place(path, guest::EDIT_BOUND).map_err(failed)? else {
+        return missing_line(path, input.state);
     };
-    let (bytes, uid, gid, mode) = content;
-    let wanted = render(&bytes, target, input.state).map_err(|detail| Failure::new("file.line_ambiguous", format!("{path}: {detail}")))?;
+    let file = match place.entry {
+        guest::Entry::Absent => return missing_line(path, input.state),
+        guest::Entry::Other("symlink") => return Err(Failure::new("file.line_link", format!("{path} is a link"))),
+        guest::Entry::Other(kind) => return Err(Failure::new("file.line_not_file", format!("{path} is a {kind}, not a plain file"))),
+        guest::Entry::File(file) if file.links > 1 => return Err(Failure::new("file.line_shared", format!("{path} has {} hard links", file.links))),
+        guest::Entry::File(file) => file,
+    };
+    let wanted = render(&file.bytes, target, input.state).map_err(|detail| Failure::new("file.line_ambiguous", format!("{path}: {detail}")))?;
     if let Some(from) = &input.from_sha256 {
-        if sha256(&bytes) != *from && wanted.is_some() {
+        if sha256(&file.bytes) != *from && wanted.is_some() {
             return Err(Failure::new("owned_revision_conflict", format!("{path} changed outside this render")));
         }
     }
     let Some(wanted) = wanted else {
         return Ok(0);
     };
-    at.push(system, path, &wanted, uid, gid, mode).map_err(failed)?;
-    if at.kind(system, path).map_err(failed)? != Some(Kind::File) {
-        return Err(failed(format!("{path} read-back")));
+    let ids = Ids { uid: file.uid, gid: file.gid, mode: file.mode };
+    at.still(system, &guest).map_err(failed)?;
+    match guest::replace_entry(&place.folder, &place.leaf, &wanted, ids, Some(&file), guest::EDIT_BOUND).map_err(failed)? {
+        guest::Swap::Conflict => return Err(Failure::new("owned_revision_conflict", format!("{path} changed while it was edited"))),
+        guest::Swap::Replaced => {}
     }
-    let read = at
-        .archived(system, path, None, |copy| {
-            let (uid, gid, mode) = system.owner_of(copy)?;
-            Ok((std::fs::read(copy).map_err(|error| error.to_string())?, uid, gid, mode))
-        })
-        .map_err(failed)?;
-    if read != Some((wanted, uid, gid, mode)) {
-        return Err(failed(format!("{path} read-back")));
+    match guest::read_entry(&place.folder, &place.leaf, guest::EDIT_BOUND).map_err(failed)? {
+        guest::Entry::File(after) if after.bytes == wanted && (after.uid, after.gid, after.mode, after.links) == (ids.uid, ids.gid, ids.mode, 1) => {}
+        _ => return Err(failed(format!("{path} read-back"))),
     }
+    at.still(system, &guest).map_err(failed)?;
     Ok(1)
+}
+
+/// A path with nothing at it: absent already holds, and present has no file to edit.
+fn missing_line(path: &str, state: State) -> Result<u32, Failure> {
+    match state {
+        State::Absent => Ok(0),
+        State::Present => Err(Failure::new("file.line_missing", format!("{path} is missing"))),
+    }
 }
 
 /// Writes `wanted` to a new file beside `dest` with the owner, mode and access list of `before`, exactly: an access list

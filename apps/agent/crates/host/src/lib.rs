@@ -74,6 +74,8 @@ mod at_tests;
 #[cfg(test)]
 mod guest_tests;
 #[cfg(test)]
+mod line_json_at_tests;
+#[cfg(test)]
 mod probe_tests;
 #[cfg(test)]
 mod probe_curl_tests;

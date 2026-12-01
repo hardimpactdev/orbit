@@ -1,5 +1,5 @@
-//! A verified local container, reached through its init's root on this host: what `file.read` `filesystem` and `seal_to`, and
-//! `hostname.ensure` with `at` act inside. No `incus file` call reads or writes the entry, so no probe is ever separate from the
+//! A verified local container, reached through its init's root on this host: what `file.read` `filesystem` and `seal_to`,
+//! `hostname.ensure`, `file.line.ensure` and `json.ensure` with `at` act inside. No `incus file` call reads or writes the entry, so no probe is ever separate from the
 //! act: every path walks from one descriptor of the container's root with `openat2`, and the entry itself is opened, read or
 //! renamed through the descriptor of its verified parent.
 //!
@@ -26,8 +26,15 @@ use crate::System;
 /// How every path inside the container resolves: beneath its root, through no link at all and on the root's own mount.
 pub(crate) const WALK: ResolveFlags = ResolveFlags::BENEATH.union(ResolveFlags::NO_SYMLINKS).union(ResolveFlags::NO_XDEV);
 
+/// How a final name is opened: beneath the root and on its mount, with `O_NOFOLLOW`, so a link at the name is the link itself.
+const LEAF: ResolveFlags = ResolveFlags::BENEATH.union(ResolveFlags::NO_XDEV);
+
 /// The most of `/proc/<pid>/cgroup` that is read.
 const CGROUP_BOUND: usize = 4096;
+
+/// The most bytes an edit reads from one regular file in the container. A larger file fails before a write, and a device is
+/// never opened for reading.
+pub(crate) const EDIT_BOUND: usize = 1024 * 1024;
 
 /// The time limit of one `incus query`.
 const QUERY_SECONDS: u32 = 10;
@@ -48,6 +55,42 @@ pub(crate) struct Plain {
     pub(crate) uid: u32,
     pub(crate) gid: u32,
     pub(crate) mode: u32,
+}
+
+/// A regular file in the container, with the inode a later replace must still find.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GuestFile {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    pub(crate) mode: u32,
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+    pub(crate) links: u64,
+}
+
+/// What [`Guest::place`] found at a path.
+#[derive(Debug)]
+pub(crate) enum Entry {
+    Absent,
+    File(GuestFile),
+    /// Anything but a regular file, by its name: a link, a folder, a device, a FIFO or a socket.
+    Other(&'static str),
+}
+
+/// The parent of a path and what its final name is, when the parent could be opened.
+pub(crate) struct Place {
+    pub(crate) folder: OwnedFd,
+    pub(crate) leaf: String,
+    pub(crate) entry: Entry,
+}
+
+/// Whether [`replace_entry`] renamed the staged file over the live name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Swap {
+    Replaced,
+    /// The live entry was no longer the revision named by `before`.
+    Conflict,
 }
 
 /// What a bounded read of an entry found.
@@ -222,6 +265,19 @@ impl Guest {
             Err(error) => Err(format!("{path}: {error}")),
         }
     }
+
+    /// The parent of `path` and what its final name is, read up to `bound` bytes. `None` when a parent component is missing.
+    /// A link on the way to the parent fails; a link at the final name is reported as a link.
+    pub(crate) fn place(&self, path: &str, bound: usize) -> Result<Option<Place>, String> {
+        let Some((parent, leaf)) = split(path) else {
+            return Err(format!("{path} has no name"));
+        };
+        let Some(folder) = self.folder(parent)? else {
+            return Ok(None);
+        };
+        let entry = read_entry(&folder, leaf, bound)?;
+        Ok(Some(Place { folder, leaf: leaf.to_owned(), entry }))
+    }
 }
 
 /// The plain file `leaf` in `folder`, read whole up to `bound` bytes. The entry opens `O_PATH | O_NOFOLLOW` with [`WALK`], as
@@ -252,6 +308,79 @@ pub(crate) fn read_plain(folder: &OwnedFd, leaf: &str, bound: usize) -> Result<F
     Ok(Found::Plain(Plain { bytes, uid: again.st_uid, gid: again.st_gid, mode: again.st_mode & 0o7777 }))
 }
 
+/// The entry `leaf` in `folder`. Its type comes from `fstat` before any byte is copied. A regular file larger than `bound`
+/// fails before the read. A link, folder, device, FIFO or socket is never opened for reading.
+pub(crate) fn read_entry(folder: &OwnedFd, leaf: &str, bound: usize) -> Result<Entry, String> {
+    let entry = match rustix::fs::openat2(folder, leaf, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty(), LEAF) {
+        Ok(entry) => entry,
+        Err(Errno::NOENT) => return Ok(Entry::Absent),
+        Err(Errno::XDEV) => return Err(format!("{leaf}: another mount is there")),
+        Err(error) => return Err(format!("{leaf}: {error}")),
+    };
+    let stat = rustix::fs::fstat(&entry).map_err(|error| format!("{leaf}: {error}"))?;
+    let kind = FileType::from_raw_mode(stat.st_mode);
+    if kind != FileType::RegularFile {
+        return Ok(Entry::Other(kind_name(kind)));
+    }
+    let limit = i64::try_from(bound).map_err(|_| format!("{leaf}: the read bound does not fit"))?;
+    if stat.st_size > limit {
+        return Err(format!("{leaf} is larger than the read bound"));
+    }
+    // The descriptor's own magic link names exactly the inode just looked at, so it is followed, once, and never blocks on a device.
+    let file = rustix::fs::open(format!("/proc/self/fd/{}", entry.as_raw_fd()), OFlags::RDONLY | OFlags::NOCTTY | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty())
+        .map_err(|error| format!("{leaf}: {error}"))?;
+    let again = rustix::fs::fstat(&file).map_err(|error| format!("{leaf}: {error}"))?;
+    if (again.st_dev, again.st_ino) != (stat.st_dev, stat.st_ino) || FileType::from_raw_mode(again.st_mode) != FileType::RegularFile {
+        return Err(format!("{leaf} changed during the read"));
+    }
+    let bytes = read_up_to(&file, bound).map_err(|error| format!("{leaf}: {error}"))?.ok_or_else(|| format!("{leaf} is larger than the read bound"))?;
+    Ok(Entry::File(GuestFile {
+        bytes,
+        uid: again.st_uid,
+        gid: again.st_gid,
+        mode: again.st_mode & 0o7777,
+        dev: again.st_dev,
+        ino: again.st_ino,
+        links: again.st_nlink,
+    }))
+}
+
+/// Stages `bytes` beside `leaf` and renames that name over it only when the live entry is still `before` (`None` when the
+/// name was absent). A second hard link of `before` refuses before the stage. A mismatch removes the staged name and
+/// answers [`Swap::Conflict`]. The folder is synced only after the rename.
+pub(crate) fn replace_entry(folder: &OwnedFd, leaf: &str, bytes: &[u8], ids: crate::Ids, before: Option<&GuestFile>, bound: usize) -> Result<Swap, String> {
+    if before.is_some_and(|file| file.links > 1) {
+        return Err(format!("{leaf} has more than one hard link"));
+    }
+    let temporary = temporary(leaf);
+    let drop_temp = |folder: &OwnedFd| {
+        let _ = rustix::fs::unlinkat(folder, temporary.as_str(), AtFlags::empty());
+    };
+    stage(folder, &temporary, bytes, ids.uid, ids.gid, ids.mode)?;
+    let live = match read_entry(folder, leaf, bound) {
+        Ok(live) => live,
+        Err(error) => {
+            drop_temp(folder);
+            return Err(error);
+        }
+    };
+    let same = match (&live, before) {
+        (Entry::Absent, None) => true,
+        (Entry::File(live), Some(before)) => live == before,
+        _ => false,
+    };
+    if !same {
+        drop_temp(folder);
+        return Ok(Swap::Conflict);
+    }
+    if let Err(error) = rustix::fs::renameat(folder, temporary.as_str(), folder, leaf) {
+        drop_temp(folder);
+        return Err(format!("rename: {error}"));
+    }
+    sync(folder)?;
+    Ok(Swap::Replaced)
+}
+
 /// Writes `bytes` to a new entry `temporary` in `folder` (`O_CREAT | O_EXCL | O_NOFOLLOW`, so a name that is there, a link or
 /// another hard link included, fails), sets its owner and mode on the descriptor, and syncs it.
 pub(crate) fn stage(folder: &OwnedFd, temporary: &str, bytes: &[u8], uid: u32, gid: u32, mode: u32) -> Result<(), String> {
@@ -260,7 +389,17 @@ pub(crate) fn stage(folder: &OwnedFd, temporary: &str, bytes: &[u8], uid: u32, g
     let written = (|| {
         let mut at = 0;
         while at < bytes.len() {
-            at += rustix::io::write(&file, &bytes[at..])?;
+            let wrote = rustix::io::write(&file, &bytes[at..])?;
+            if wrote == 0 {
+                return Err(Errno::IO);
+            }
+            at += wrote;
+            // A test stops the write after the first bytes land in the new file, which is then removed.
+            #[cfg(test)]
+            if write_fault_armed() {
+                clear_write_fault();
+                return Err(Errno::IO);
+            }
         }
         rustix::fs::fchown(&file, Some(rustix::fs::Uid::from_raw(uid)), Some(rustix::fs::Gid::from_raw(gid)))?;
         rustix::fs::fchmod(&file, Mode::from_raw_mode(mode))?;
@@ -271,6 +410,30 @@ pub(crate) fn stage(folder: &OwnedFd, temporary: &str, bytes: &[u8], uid: u32, g
         return Err(failed(error));
     }
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// When set, the next [`stage`] fails with `EIO` after its first successful write and removes the new file.
+    static WRITE_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Arms the staged-write fault for this thread.
+#[cfg(test)]
+pub(crate) fn arm_write_fault() {
+    WRITE_FAULT.with(|fault| fault.set(true));
+}
+
+/// Clears the staged-write fault.
+#[cfg(test)]
+pub(crate) fn clear_write_fault() {
+    WRITE_FAULT.with(|fault| fault.set(false));
+}
+
+/// Whether the staged-write fault is armed.
+#[cfg(test)]
+pub(crate) fn write_fault_armed() -> bool {
+    WRITE_FAULT.with(std::cell::Cell::get)
 }
 
 /// Syncs a folder's entries, so a rename in it survives a crash.

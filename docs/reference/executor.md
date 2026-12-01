@@ -429,7 +429,7 @@ When anything changes, the file is written again two-space indented with a final
 
 With `from_sha256`, a live file must still hold that digest or already the result, else `owned_revision_conflict`. A missing file holds neither, so a guard refuses it even when every key is absent; unguarded, such an order changes nothing.
 
-These refuse before any write:
+These refuse before the destination is replaced:
 
 - A link or anything but a plain file at the path: `json.ensure_failed`, and nothing behind it changes.
 - A file with more than one hard link: `json.hard_linked`, so no other name's content, owner or mode changes.
@@ -439,7 +439,11 @@ These refuse before any write:
 - A managed number the order decoder may have rounded: `json.number_inexact`.
 - A result that would nest deeper than 128, the depth the reader takes on a repeat: `json.too_deep`.
 
-`at` (feature `json.ensure_at`) names the same file inside one Incus instance, with the same `at` as `file.ensure` and numeric `owner` `{uid, gid, mode}` inside the instance (never resolved through the Node's NSS). The key counts and the validation are the ones above. A link or anything but a plain file fails `json.ensure_failed` before a push. A missing file is made in a parent folder when a key must be present. An edit inside the instance does not write the Node path. An older executor refuses `at`.
+`at` (feature `json.ensure_at`) names the same file inside one local container. `owner` is numeric `{uid, gid, mode}` inside the instance, the shape `file.ensure` takes with `at`, and is never resolved through the Node's name service. A name or a list in `owner` fails `host.input_invalid`. The key counts and the validation are the ones above.
+
+The entry is a regular file of at most 1 MiB, read from the guest inode before any byte is copied. A link, folder, device, FIFO or socket fails `json.ensure_failed`. A file with more than one hard link fails `json.hard_linked`. A larger file fails `json.ensure_failed` before a write.
+
+A change is written to a new file beside the old one, with that owner and mode, and synced. Immediately before the new name replaces the old, the live file must still be the revision that was read, or `owned_revision_conflict` and the new file is removed. The live file is never truncated. A missing file is made in a parent folder when a key must be present. An edit inside the container does not write the Node path. An older executor refuses `at`.
 
 A Gateway flow sends the `sha256` it read as the `from_sha256` of the `config.apply` or `file.ensure` that follows, under the lock that guards the file, so a write that replaces a file the Gateway cannot render byte for byte is still guarded.
 
@@ -559,7 +563,9 @@ A refused input runs no reboot command. The same is true when the boot id cannot
 
 #### Inside an instance
 
-`file.ensure`, `file.read`, `account.read`, `file.line.ensure` and `json.ensure` take an optional `at`: `{"instance": {"project", "name"}}`, one Incus instance on the Node. The resource is the path inside that instance. They reach it through the fixed `incus --project <project> file` subcommands alone, never `incus exec`, so nothing runs inside the instance: the Incus daemon reads and writes the path itself, and no user inside it is named.
+`file.ensure`, `file.read` and `account.read` take an optional `at`: `{"instance": {"project", "name"}}`, one Incus instance on the Node. The resource is the path inside that instance. They reach it through the fixed `incus --project <project> file` subcommands alone, never `incus exec`, so nothing runs inside the instance: the Incus daemon reads and writes the path itself, and no user inside it is named.
+
+`file.line.ensure` and `json.ensure` take that same `at`. Each edits one file through the verified root of a local container and runs no command inside it. `incus file` is not used. An older executor refuses `at`.
 
 Only an omitted `at` selects the Node. An `at` of `null`, and a positional array for `at`, `instance`, `owner`, `content` or `blob`, fails `host.input_invalid` before any lookup or write. The names must be ones Incus admits.
 
@@ -606,6 +612,8 @@ Known limits of `incus file`, which no subcommand can lift:
 - No subcommand reads the link count. A file with another hard link cannot be told from one without, and a write changes every name of the file.
 - `incus file push` truncates and writes the file in place. No subcommand renames, so an interrupted push can leave a partial file.
 - After a partial push, the next run reads a digest that differs and writes the file again.
+
+`file.line.ensure` and `json.ensure` with `at` do not use these calls. They stat the guest inode, refuse a device or a second hard link, and replace the name only after the staged bytes are synced.
 
 The entry is read in one call and changed in the next, so an entry swapped in between is not seen.
 
@@ -741,7 +749,11 @@ Real check after the round-4 review, 2026-11-30, on the same guest: a regular fi
 
 `file.line.ensure` changes one line, or one block of lines between a begin and an end marker, in one existing plain file. Every other byte stays as it was: the other lines, their order, their whitespace, their line endings and whether the file ends with a newline. The file keeps its owner and mode. It answers `1` when the file changed and `0` when it already held the state, so a repeat answers `0`.
 
-`at` (feature `file.line.ensure_at`) names the same file inside one Incus instance, with the same `at` as `file.ensure`. The render, the change count and the validation are the ones above. The push keeps the owner and mode the file already has. A link answers `file.line_link`, anything but a plain file `file.line_not_file`, and a missing file `file.line_missing` when the line must be present, each before a push. An edit inside the instance does not write the Node path. An older executor refuses `at`.
+`at` (feature `file.line.ensure_at`) names the same file inside one local container. The render and the change count are the ones above. The file keeps the numeric owner and mode of the guest inode. Those ids are not resolved through the Node's name service.
+
+The entry is read from the guest inode, and only a regular file of at most 1 MiB is accepted. A link answers `file.line_link`. Anything else that is not a regular file answers `file.line_not_file`. More than one hard link answers `file.line_shared`. Each of these is decided before a write. A larger file answers `file.line_failed` and is left unchanged. A missing file answers `file.line_missing` when the line must be present.
+
+The new bytes go to a new file beside the old one and are synced. Immediately before that name replaces the old, the live bytes, owner, mode, inode and link count must still match the read, or `owned_revision_conflict` and the new file is removed. An interrupted write leaves the live file as it was. An edit inside the container does not write the Node path. An older executor refuses `at`.
 
 | Input | Present | Absent |
 | --- | --- | --- |
@@ -756,7 +768,7 @@ Lines end with `\n` only. A file with CRLF endings keeps its `\r` as part of eac
 
 Every value is one line: a `\n`, `\r` or NUL refuses. The line, key and markers must not be empty, the markers must differ, and no line of a block may be a marker. An unknown field or any other combination refuses `host.input_invalid`. Content outside UTF-8 stays byte for byte.
 
-It refuses before any write:
+On the Node it refuses before any write:
 
 - `file.line_ambiguous`: two lines with the key for a present `line` and `key`.
 - `file.line_ambiguous` too: markers that do not make exactly one block, such as a marker named twice or a begin marker without its end.
@@ -1071,8 +1083,8 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `systemd.unit.restart_at` | `systemd.unit.restart` | `at`: the unit inside one running Incus instance, restarted as root through `incus exec` |
 | `systemd.unit.restart_reset_failed` | `systemd.unit.restart` | `reset_failed: true`: a `failed` unit is reset before its restart |
 | `systemd.unit.signal_at` | `systemd.unit.signal` | `at`: the unit inside one running Incus instance, signalled as root through `incus exec` |
-| `file.line.ensure_at` | `file.line.ensure` | `at`: one file inside one Incus instance, through `incus file` alone |
-| `json.ensure_at` | `json.ensure` | `at`: one JSON file inside one Incus instance, through `incus file` alone |
+| `file.line.ensure_at` | `file.line.ensure` | `at`: one regular file in a local container, bounded, staged, then renamed |
+| `json.ensure_at` | `json.ensure` | `at`: one JSON file in a local container; numeric guest owner |
 | `systemd.unit.ensure_at` | `systemd.unit.ensure` | `at` with `strict`: the unit inside one running Incus instance, with `daemon-reload` there on `NeedDaemonReload=yes` |
 | `file.read_filesystem` | `file.read` | `filesystem: true`: the file system type of the path (`fstatfs`), also with `at` |
 | `file.read_sealed` | `file.read` | `seal_to` with `content`: the range sealed to an X25519 key, never in clear |
