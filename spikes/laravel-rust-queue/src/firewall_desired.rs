@@ -28,9 +28,10 @@
 use std::net::Ipv4Addr;
 
 use laravel::axum::http::StatusCode;
+use laravel::db::AnyTransaction;
 use serde_json::{Map, Value, json};
 
-use crate::activity_http::{Answer, error, gateway_db};
+use crate::activity_http::{Answer, error};
 
 /// One desired rule: DesiredFirewallRule with its UfwRuleShape flattened. `name` is the comment, as in PHP.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -237,8 +238,8 @@ struct Count {
     n: i64,
 }
 
-async fn setting(scope_type: &str, scope_id: i64, key: &str) -> laravel::Result<Option<String>> {
-    Ok(gateway_db()?
+async fn setting(db: &mut AnyTransaction<'_>, scope_type: &str, scope_id: i64, key: &str) -> laravel::Result<Option<String>> {
+    Ok(db
         .query("select value from settings where scope_type = ? and scope_id = ? and key = ? and is_secret = 0 limit 1")
         .bind(scope_type.to_owned())
         .bind(scope_id)
@@ -248,8 +249,8 @@ async fn setting(scope_type: &str, scope_id: i64, key: &str) -> laravel::Result<
         .and_then(|row| row.value))
 }
 
-async fn node_by_id(id: i64) -> laravel::Result<Option<NodeRec>> {
-    gateway_db()?
+async fn node_by_id(db: &mut AnyTransaction<'_>, id: i64) -> laravel::Result<Option<NodeRec>> {
+    db
         .query(
             "select id, name, status, platform, public_ssh_host, public_ssh_port, wireguard_ip, wireguard_public_key, lan_ip, cluster_id,
                     instance_bridge, settings, ssh_host_fingerprint from nodes where id = ? limit 1",
@@ -277,9 +278,8 @@ pub(crate) fn fleet_marker_path(gateway_container: Option<&str>) -> &'static str
 }
 
 /// Reads every input of forNode() for one Node; None when the Node does not exist.
-pub(crate) async fn load(node_id: i64) -> laravel::Result<Option<CatalogInput>> {
-    let Some(node) = node_by_id(node_id).await? else { return Ok(None) };
-    let db = gateway_db()?;
+async fn load(db: &mut AnyTransaction<'_>, node_id: i64) -> laravel::Result<Option<CatalogInput>> {
+    let Some(node) = node_by_id(db, node_id).await? else { return Ok(None) };
     let roles = db.query("select role, status, cluster_id, failed_step from node_roles where node_id = ? order by id").bind(node_id).select_as::<RoleRec>().await?;
     let marker = fleet_marker_path(std::env::var("ORBIT_GATEWAY_CONTAINER").ok().as_deref());
     let has_instance_runtime = db.query("select count(*) as n from instance_runtimes where node_id = ?").bind(node_id).select_one_as::<Count>().await?.is_some_and(|c| c.n > 0);
@@ -296,7 +296,7 @@ pub(crate) async fn load(node_id: i64) -> laravel::Result<Option<CatalogInput>> 
     };
     let cluster_members = match node.cluster_id {
         Some(cluster) => {
-            gateway_db()?
+            db
                 .query(
                     "select id, name, status, platform, public_ssh_host, public_ssh_port, wireguard_ip, wireguard_public_key, lan_ip, cluster_id,
                             instance_bridge, settings, ssh_host_fingerprint from nodes where cluster_id = ? and id != ? order by id",
@@ -310,8 +310,8 @@ pub(crate) async fn load(node_id: i64) -> laravel::Result<Option<CatalogInput>> 
     };
     let ingress_cluster = match roles.iter().find(|r| r.role == "ingress").and_then(|r| r.cluster_id) {
         Some(cluster) => {
-            let state = gateway_db()?.query("select state as value from clusters where id = ? limit 1").bind(cluster).select_one_as::<Text>().await?.and_then(|t| t.value);
-            let roles = gateway_db()?
+            let state = db.query("select state as value from clusters where id = ? limit 1").bind(cluster).select_one_as::<Text>().await?.and_then(|t| t.value);
+            let roles = db
                 .query(
                     "select r.role, r.status, r.failed_step, n.status as node_status from node_roles r join nodes n on n.id = r.node_id
                      where r.cluster_id = ? order by r.id",
@@ -319,7 +319,7 @@ pub(crate) async fn load(node_id: i64) -> laravel::Result<Option<CatalogInput>> 
                 .bind(cluster)
                 .select_as::<ClusterRole>()
                 .await?;
-            let routes = gateway_db()?
+            let routes = db
                 .query(
                     "select kind, publication, status, replacement_step, node_id, cluster_id from routes
                      where cluster_id = ? and publication = 'public' and status in ('active', 'activating') order by id",
@@ -331,16 +331,16 @@ pub(crate) async fn load(node_id: i64) -> laravel::Result<Option<CatalogInput>> 
         }
         None => None,
     };
-    let analytics_postgres = setting("node", node_id, "analytics.postgres_process_id").await?;
-    let analytics_clickhouse = setting("node", node_id, "analytics.clickhouse_process_id").await?;
+    let analytics_postgres = setting(db, "node", node_id, "analytics.postgres_process_id").await?;
+    let analytics_clickhouse = setting(db, "node", node_id, "analytics.clickhouse_process_id").await?;
     let mut processes = Vec::new();
     for id in [analytics_postgres.as_deref(), analytics_clickhouse.as_deref()].into_iter().flatten().filter_map(|v| process_id(Some(v))) {
         processes.extend(
-            gateway_db()?.query("select id, owner_type, owner_id, runtime_config from processes where id = ? limit 1").bind(id).select_one_as::<ProcessRec>().await?,
+            db.query("select id, owner_type, owner_id, runtime_config from processes where id = ? limit 1").bind(id).select_one_as::<ProcessRec>().await?,
         );
     }
     // ProofSeeds::defaultNode(): the default Instance of the proof project (config/proof.php: 78) on its nested runtime.
-    let default_node = gateway_db()?
+    let default_node = db
         .query(
             "select r.node_id as n from instances i join instance_runtimes r on r.instance_id = i.id
              where i.project_id = 78 and i.name = 'default' and r.incus_project = 'orbit-instances-nested'
@@ -349,10 +349,10 @@ pub(crate) async fn load(node_id: i64) -> laravel::Result<Option<CatalogInput>> 
         .select_one_as::<Count>()
         .await?;
     let proof_default = match default_node {
-        Some(c) => node_by_id(c.n).await?,
+        Some(c) => node_by_id(db, c.n).await?,
         None => None,
     };
-    let metrics_nodes = gateway_db()?
+    let metrics_nodes = db
         .query(
             "select n.id, n.name, n.status, n.platform, n.public_ssh_host, n.public_ssh_port, n.wireguard_ip, n.wireguard_public_key, n.lan_ip,
                     n.cluster_id, n.instance_bridge, n.settings, n.ssh_host_fingerprint
@@ -361,8 +361,8 @@ pub(crate) async fn load(node_id: i64) -> laravel::Result<Option<CatalogInput>> 
         )
         .select_as::<NodeRec>()
         .await?;
-    let exporter_preference = setting("node", node_id, "metrics.exporter.preference").await?;
-    let gateways = gateway_db()?
+    let exporter_preference = setting(db, "node", node_id, "metrics.exporter.preference").await?;
+    let gateways = db
         .query(
             "select id, name, status, platform, public_ssh_host, public_ssh_port, wireguard_ip, wireguard_public_key, lan_ip, cluster_id,
                     instance_bridge, settings, ssh_host_fingerprint from nodes n where n.status = 'active' and exists (select 1 from node_roles r
@@ -370,7 +370,7 @@ pub(crate) async fn load(node_id: i64) -> laravel::Result<Option<CatalogInput>> 
         )
         .select_as::<NodeRec>()
         .await?;
-    let instances = gateway_db()?
+    let instances = db
         .query(
             "select i.production_user, i.production_home, i.selected_php_version, i.production_php_service, i.production_php_pool,
                     i.production_php_socket, i.root, p.root as project_root
@@ -381,7 +381,7 @@ pub(crate) async fn load(node_id: i64) -> laravel::Result<Option<CatalogInput>> 
         .bind(node_id)
         .select_as::<InstanceRec>()
         .await?;
-    let ingress_hosts = gateway_db()?
+    let ingress_hosts = db
         .query(
             "select count(*) as n from routes r where r.publication = 'public' and r.status = 'active' and r.domain is not null
                and exists (select 1 from node_roles a where a.cluster_id = r.cluster_id and a.role = 'ingress' and a.node_id = ?
@@ -391,16 +391,16 @@ pub(crate) async fn load(node_id: i64) -> laravel::Result<Option<CatalogInput>> 
         .select_one_as::<Count>()
         .await?
         .map_or(0, |c| usize::try_from(c.n).unwrap_or(0));
-    let ai_router = match setting("gateway", 0, "ai_router.node_id").await? {
+    let ai_router = match setting(db, "gateway", 0, "ai_router.node_id").await? {
         Some(v) if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) => match v.parse::<i64>() {
-            Ok(id) => node_by_id(id).await?,
+            Ok(id) => node_by_id(db, id).await?,
             Err(_) => None,
         },
         _ => None,
     };
     let (forwarder_runs, forwarder_nodes) = match &ai_router {
         Some(router) => {
-            let runs = gateway_db()?
+            let runs = db
                 .query("select target_id, input from operations where kind = 'ai_router.model_forwarder' and node_id = ? and status = 'succeeded' order by id desc")
                 .bind(router.id)
                 .select_as::<RunRec>()
@@ -408,7 +408,7 @@ pub(crate) async fn load(node_id: i64) -> laravel::Result<Option<CatalogInput>> 
             let mut nodes = Vec::new();
             for run in &runs {
                 if !nodes.iter().any(|n: &NodeRec| n.id == run.target_id)
-                    && let Some(n) = node_by_id(run.target_id).await?
+                    && let Some(n) = node_by_id(db, run.target_id).await?
                 {
                     nodes.push(n);
                 }
@@ -417,7 +417,7 @@ pub(crate) async fn load(node_id: i64) -> laravel::Result<Option<CatalogInput>> 
         }
         None => (Vec::new(), Vec::new()),
     };
-    let guard_last = gateway_db()?
+    let guard_last = db
         .query(
             "select input as value from operations where kind in ('ai_router.task_guard', 'ai_router.model_forwarder') and node_id = ?
                and status = 'succeeded' order by id desc limit 1",
@@ -433,7 +433,7 @@ pub(crate) async fn load(node_id: i64) -> laravel::Result<Option<CatalogInput>> 
         fleet_marker: std::path::Path::new(marker).is_file(),
         has_instance_runtime,
         host_fact,
-        vpn_subnet: setting("gateway", 0, "vpn.subnet").await?,
+        vpn_subnet: setting(db, "gateway", 0, "vpn.subnet").await?,
         own_cluster_state,
         cluster_members,
         ingress_cluster,
@@ -454,8 +454,8 @@ pub(crate) async fn load(node_id: i64) -> laravel::Result<Option<CatalogInput>> 
 }
 
 /// NodeFirewallDesiredRules::forNode() for a Node by id; a Node that does not exist has none.
-pub(crate) async fn desired_rules(node_id: i64) -> Desired<Vec<DesiredRule>> {
-    match load(node_id).await? {
+pub(crate) async fn desired_rules(db: &mut AnyTransaction<'_>, node_id: i64) -> Desired<Vec<DesiredRule>> {
+    match load(db, node_id).await? {
         Some(input) => catalog(&input),
         None => Ok(Vec::new()),
     }
@@ -471,8 +471,8 @@ pub(crate) struct ProtectedEntry {
 
 /// The managed part of FirewallProtectedPorts::entries() for a Node by id. The caller adds the fixed entries: 22, the
 /// public SSH port and the VPN port, open to any source.
-pub(crate) async fn protected_entries(node_id: i64) -> Desired<Vec<ProtectedEntry>> {
-    match load(node_id).await? {
+pub(crate) async fn protected_entries(db: &mut AnyTransaction<'_>, node_id: i64) -> Desired<Vec<ProtectedEntry>> {
+    match load(db, node_id).await? {
         Some(input) => protected(&input),
         None => Ok(Vec::new()),
     }

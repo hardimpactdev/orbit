@@ -149,7 +149,7 @@ async fn admit(peer: SocketAddr, node: &str, content: &[u8], key: Key, request_i
         Ok(data) => data,
         Err(details) => return Ok((error(StatusCode::UNPROCESSABLE_ENTITY, "validation.failed", "The request data is invalid.", details), None)),
     };
-    store_rule(&prelude.target, &data, Kind::Allow, prelude.consumer, prelude.keyed.as_ref(), request_id, None).await
+    store_rule(&prelude.target, &data, Kind::Allow, prelude.consumer, prelude.keyed.as_ref(), request_id).await
 }
 
 /// The shared front of every firewall mutation, in PHP's order: RequireActiveWireGuardPeer (403 `peer.identity_unknown`), the
@@ -424,11 +424,9 @@ pub fn now() -> String {
     laravel::time::Timestamp::now().strftime("%Y-%m-%d %H:%M:%S").to_string()
 }
 
-/// StoreFirewallRuleAction::execute for allow and deny, in one transaction under the process's writer: the Linux check, then
-/// `guard` (deny's protected-port refusal, computed by its handler beforehand, as PHP refuses it right after the Linux check),
+/// StoreFirewallRuleAction::execute for allow and deny, in one transaction under the process's writer: the Linux check, deny's protected-port refusal,
 /// allow's protected-access skip, the rule identity, the rule saved as `provisioning`, the Operation with its bound run and step.
-pub async fn store_rule(node: &TargetNode, data: &Allow, kind: Kind, caller: i64, keyed: Option<&(String, String)>, request_id: &str,
-    guard: Option<Answer>) -> laravel::Result<(Answer, Option<i64>)> {
+pub async fn store_rule(node: &TargetNode, data: &Allow, kind: Kind, caller: i64, keyed: Option<&(String, String)>, request_id: &str) -> laravel::Result<(Answer, Option<i64>)> {
     let action = kind.action();
     // The route is a Node read outside the transaction (EngineKinds::routes); the run is recorded only on the engine path.
     let routed = node.platform != "linux" || engine::routed(node.id, kind.name()).await?;
@@ -439,19 +437,31 @@ pub async fn store_rule(node: &TargetNode, data: &Allow, kind: Kind, caller: i64
         tx.rollback().await?;
         return Ok((error(StatusCode::UNPROCESSABLE_ENTITY, "firewall.platform_unsupported", "Firewall rules require a Linux node.", json!({"step": "platform"})), None));
     }
-    if let Some(refused) = guard {
-        tx.rollback().await?;
-        return Ok((refused, None));
-    }
     let lock_key = format!("node_firewall:{}", node.id);
     let busy = || error(StatusCode::CONFLICT, "operation.target_busy", "Another Operation owns this target.", json!({}));
     let vpn_port = tx
-        .query("select value from settings where key = 'vpn.port' and is_secret = 0 order by scope_type = 'gateway' desc limit 1")
-        .scalar::<String>()
-        .await?
-        .unwrap_or_else(|| "51820".to_owned());
-    let protected = ["22".to_owned(), node.public_ssh_port.to_string(), vpn_port];
-    if kind == Kind::Allow && protected.iter().any(|port| source_contains("any", &data.source) && within(&data.port, port)) {
+        .query("select value from settings where scope_type = 'gateway' and scope_id = 0 and key = 'vpn.port' and is_secret = 0 limit 1")
+        .scalar::<String>().await?.unwrap_or_else(|| "51820".to_owned());
+    let mut entries = vec![];
+    for port in ["22".to_owned(), node.public_ssh_port.to_string(), vpn_port] {
+        entries.push(crate::firewall_desired::ProtectedEntry { port, source: "any".to_owned() });
+    }
+    match crate::firewall_desired::protected_entries(&mut tx, node.id).await {
+        Ok(managed) => entries.extend(managed),
+        Err(error) => {
+            tx.rollback().await?;
+            return Ok((error.answer(), None));
+        }
+    }
+    if kind == Kind::Deny {
+        let ports = entries.iter().map(|entry| entry.port.as_str());
+        if let Some(port) = crate::firewall_deny::guard(ports, &data.port) {
+            tx.rollback().await?;
+            return Ok((error(StatusCode::UNPROCESSABLE_ENTITY, "firewall.protected_port",
+                &format!("A deny on port {} would block Orbit's port {port} on this Node.", data.port), json!({})), None));
+        }
+    }
+    if kind == Kind::Allow && entries.iter().any(|entry| source_contains(&entry.source, &data.source) && within(&data.port, &entry.port)) {
         // R1: Orbit's own access already admits it: a succeeded Operation, no rule, no order.
         let input = json!({"action": "allow", "source": data.source, "protocol": data.protocol, "port": data.port, "node_id": node.id,
             "caller_node_id": caller});

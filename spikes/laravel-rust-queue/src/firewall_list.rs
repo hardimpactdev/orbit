@@ -229,7 +229,15 @@ async fn for_node(node: &ListedNode, managed: bool, live: bool) -> Result<Value,
         .select_as::<RuleRow>()
         .await?;
     let ordered = order(recorded);
-    let desired = if managed || (live && node.platform.as_deref() == Some("linux")) { desired_rules(node.id).await? } else { Vec::new() };
+    let desired = if managed || (live && node.platform.as_deref() == Some("linux")) {
+        let db = gateway_db()?;
+        let mut tx = db.begin().await?;
+        let rules = desired_rules(&mut tx, node.id).await?;
+        tx.commit().await?;
+        rules
+    } else {
+        Vec::new()
+    };
     if !live {
         return Ok(entry(node.id, &node.name, &ordered, managed.then_some(&desired), None));
     }

@@ -100,7 +100,7 @@ async fn admit(peer: SocketAddr, node: &str, content: &[u8], key: Key, request_i
         tx.rollback().await?;
         return Ok((error(StatusCode::UNPROCESSABLE_ENTITY, "firewall.platform_unsupported", "Firewall rules require a Linux node.", json!({"step": "platform"})), None));
     }
-    let retain = match retained(target.id, &rule).await {
+    let retain = match retained(&mut tx, target.id, &rule).await {
         Ok(retain) => retain,
         Err(answer) => {
             tx.rollback().await?;
@@ -140,8 +140,8 @@ async fn admit(peer: SocketAddr, node: &str, content: &[u8], key: Key, request_i
 /// FirewallMutationInput::capture's `retain`: a desired (role-managed) rule with the same tuple owns the ufw line too. The
 /// rule is matched and locked by this transaction's writer; the desired rules are a read of Node and role state. Where PHP's
 /// read throws, the request answers as PHP's handler would.
-async fn retained(node: i64, rule: &RuleRow) -> Result<bool, Answer> {
-    crate::firewall_desired::desired_rules(node).await.map(|desired| retains(rule, &desired)).map_err(|e| e.answer())
+async fn retained(tx: &mut laravel::db::AnyTransaction<'_>, node: i64, rule: &RuleRow) -> Result<bool, Answer> {
+    crate::firewall_desired::desired_rules(tx, node).await.map(|desired| retains(rule, &desired)).map_err(|e| e.answer())
 }
 
 /// The predicate itself: same action, source and port, a protocol among the rule's (FirewallRule::protocols(): `any` is tcp

@@ -354,8 +354,23 @@ jobs:
     dependsOn: [{step: notfound-http, condition: {type: succeeded}}]
     task: {type: behavior, behaviorType: command/shell, behaviorName: '${{ "fwp-rm-notfound-mcp-" + inputs.fixture }}', methodName: execute,
       inputs: {run: 'eval "$LIB"; mcp ''{"node":2,"port":"8999"}''', env: *fx}}
-  - name: notfound-after
+  - name: remove-specific-refusals
     dependsOn: [{step: notfound-mcp, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rm-specific-refusals-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          eval "$LIB"
+          printf '%s | %s | %s' "$(say "$(remove '{"port":70000,"protocol":"icmp"}')")"             "$(mcp '{"node":2,"port":70000,"protocol":"icmp"}')" "$(say "$(remove '{"port":"8999"}' "" 5)")"
+        env: *fx
+  - name: invalid input and missing rule before busy lock
+    dependsOn: [{step: remove-specific-refusals, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps["remove-specific-refusals"].outputs.stdout.trim() == "422 validation.failed | true 422 validation.failed | 404 firewall.rule_not_found"', message: remove validation or refusal precedence differs, severity: high}
+  - name: notfound-after
+    dependsOn: [{step: invalid input and missing rule before busy lock, condition: {type: succeeded}}]
     task: {type: behavior, behaviorType: command/shell, behaviorName: '${{ "fwp-rm-notfound-snap-" + inputs.fixture }}', methodName: execute,
       inputs: {run: 'eval "$LIB"; snap', env: *fx}}
   - name: rule-not-found verdict
@@ -767,6 +782,24 @@ jobs:
         retained-role-line: want the order to carry retain true, an applied receipt with 0 changes, the skip, the managed line kept and still connecting, and the operator record deleted.
         Setup ${{ steps["retained-setup"].outputs.stdout.trim() }} | admitted ${{ steps["retained-remove"].outputs.stdout.trim() }} | observed ${{ steps["retained-observe"].outputs.stdout.trim() }}
       severity: high
+
+  - name: repeat-role-access
+    dependsOn: [{step: retained-role-line verdict, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rm-role-access-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          eval "$LIB"
+          R=$(allow '{"port":"80","protocol":"tcp"}' "role-access-$FIXTURE")
+          id=$(opid "$R")
+          printf '%s %s record=%s steps=%s' "$(say "$R")" "$(printf '%s' "${R#* }" | jq -r .data.result.skipped)"             "$(record 80 any)" "$(sql "select count(*) from operation_engine_steps where operation_id=$id")"
+        env: *fx
+  - name: role-owned allow is a completed skip
+    dependsOn: [{step: repeat-role-access, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps["repeat-role-access"].outputs.stdout.trim().matches("^202 [0-9]+ succeeded firewall\\.allow firewall\\.rule_exists record=0 - steps=0$")', message: allow failed to recognize the same protected role entry, severity: high}
 
 # recovered-projection: the engine dies right after the receipt's commit; the reconciler of a new engine ends the run.
 - name: recovered-projection
