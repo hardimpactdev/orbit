@@ -1765,6 +1765,7 @@ dependencies = [
  "base64 0.22.1",
  "crypto_box",
  "ed25519-dalek",
+ "flate2",
  "orbit-executor-core",
  "orbit-executor-incus",
  "regex",
@@ -1772,6 +1773,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tar",
  "tempfile",
 ]
 

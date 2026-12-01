@@ -72,6 +72,7 @@ impl Run for Families {
         match order.action() {
             Action::AccountEnsure => host(order, orbit_executor_host::account_ensure, applied),
             Action::AccountRead => host(order, orbit_executor_host::account_read, json),
+            Action::ArchiveUnpack => host(order, orbit_executor_host::archive_unpack, applied),
             Action::CaTrustEnsure => host(order, orbit_executor_host::trust_ensure, applied),
             Action::ConfigApply => host(order, orbit_executor_host::config_apply, applied),
             Action::ConnPairingIssue => host(order, orbit_executor_host::pairing_issue, json),
