@@ -246,7 +246,7 @@ final readonly class ProjectMaintenanceProjection implements DirectOperationProj
                 // The task leaves backlog by the rule every task meets, whether this run created it or reuses it. A refused task stays
                 // in backlog, is not admitted, and asks for a person with the refusal's instruction (docs/reference/projects.md#maintenance).
                 try {
-                    UpdateTaskGroupAction::leavesBacklog($group->tasks()->get());
+                    UpdateTaskGroupAction::leavesBacklog($group->brief, $group->tasks()->get());
                 } catch (ResourceOperationException $exception) {
                     // A later refusal replaces an earlier one with its current instruction; any other request stays.
                     TaskAssistance::apply($group, AssistanceKind::Failure, reason: self::BacklogRefusal.$exception->errorCode.'. '.$exception->getMessage(),

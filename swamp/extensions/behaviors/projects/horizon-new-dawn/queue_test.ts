@@ -155,11 +155,22 @@ Deno.test("queued one-task work keeps its identity: a receipt or a group from be
         const key = plan.baseline
             ? "baseline"
             : `${plan.synced_tag}-${plan.tag}`;
-        const brief = `Swamp Horizon sync: ${project.repository}:${key}\n\n${
+        const brief = [
+            `Swamp Horizon sync: ${project.repository}:${key}`,
+            "",
+            "**Problem:**",
             plan.baseline
-                ? "Record the one-time parity baseline before upstream detection."
-                : `Implement every candidate from laravel/horizon ${plan.synced_tag} to ${plan.tag} in order. Only the last task advances synced_tag.`
-        }\n\nPull requests wait for Nick. Never merge.`;
+                ? "- Record the one-time parity baseline before upstream detection."
+                : `- Implement every candidate from laravel/horizon ${plan.synced_tag} to ${plan.tag} in order.`,
+            "",
+            "**Expected outcome:**",
+            plan.baseline
+                ? "- Commit and verify the parity baseline ledger."
+                : `- Implement and verify every candidate for ${plan.tag}; only the last task advances synced_tag.`,
+            "",
+            "**Guardrails:**",
+            "- Pull requests wait for Nick. Never merge.",
+        ].join("\n");
         for (const state of ["created", "uncertain"] as const) {
             const s = setup();
             if (state === "uncertain") {

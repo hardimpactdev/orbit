@@ -133,10 +133,6 @@ Deno.test("the contract fixture rejects malformed typed deliverables at creation
             [{ ...valid, id: "Invalid_ID" }],
             [{ ...valid, path: "composer.lock" }],
             [valid, valid],
-            Array.from(
-                { length: 6 },
-                (_, i) => ({ ...valid, id: `check-${i}` }),
-            ),
         ]
     ) {
         assertEquals(
@@ -149,4 +145,15 @@ Deno.test("the contract fixture rejects malformed typed deliverables at creation
             false,
         );
     }
+    assertEquals(
+        taskInputs.safeParse([{
+            title: "Task",
+            brief: "Brief",
+            deliverables: Array.from(
+                { length: 8 },
+                (_, i) => ({ ...valid, id: `check-${i}` }),
+            ),
+        }]).success,
+        true,
+    );
 });

@@ -360,8 +360,10 @@ final readonly class ProofRunIntent
      */
     private static function groupText(string $commit, string $command): array
     {
-        return ['title' => 'Proof '.$command.' '.substr($commit, 0, 12),
-            'brief' => 'Prove '.$command.' at commit '.$commit.'. The Swamp workflow operation-proof-run-copy proves the command in its own copy.'];
+        return [
+            'title' => 'Proof '.$command.' '.substr($commit, 0, 12),
+            'brief' => "**Problem:**\n- Prove {$command} at commit {$commit} in an isolated proof copy.\n\n**Expected outcome:**\n- Every selected proof case for {$command} passes at commit {$commit}.\n\n**Guardrails:**\n- Run only against the trusted commit {$commit} inside its disposable proof copy.\n\n**Proof:**\n- The Swamp workflow operation-proof-run-copy executes the selected proof cases in this copy and records the verdict.",
+        ];
     }
 
     private function group(string $commit, string $command): Task

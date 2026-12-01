@@ -33,7 +33,7 @@ final class UpdateTaskRequest extends FormRequest
             'status' => ['sometimes', 'string', Rule::enum(TaskStatus::class)],
             'topology' => ['sometimes', 'array', 'list'],
             'reason' => ['sometimes', 'filled', 'string', 'min:1', 'max:500'],
-            'deliverables' => ['sometimes', 'array', 'list', 'max:5', new DistinctDeliverableIds],
+            'deliverables' => ['sometimes', 'array', 'list', new DistinctDeliverableIds],
             'deliverables.*' => ['required', 'array:id,type,description,path,change,command,directory,fails_on_base,paths'],
             'deliverables.*.id' => ['required', 'string', 'max:64', 'regex:/\A[a-z0-9]+(?:-[a-z0-9]+)*\z/'],
             'deliverables.*.type' => ['required', 'string', Rule::enum(TaskDeliverableType::class)],
