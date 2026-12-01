@@ -103,10 +103,16 @@ case $step in
         ;;
     terminal)
         id=$(jq -er '.data.id' "$evidence/accepted.json")
-        for _ in {1..180}; do
-            api_get "$api/api/v1/operations/$id" >"$evidence/terminal.json"
-            status=$(jq -er '.data.status' "$evidence/terminal.json")
-            [[ $status == queued || $status == running || $status == waiting ]] || break
+        deadline=$((SECONDS + 360))
+        while (( SECONDS < deadline )); do
+            if api_get "$api/api/v1/operations/$id" >"$evidence/poll.json" 2>>"$evidence/poll-errors"; then
+                mv "$evidence/poll.json" "$evidence/terminal.json"
+                status=$(jq -er '.data.status' "$evidence/terminal.json")
+                [[ $status == queued || $status == running || $status == waiting ]] || break
+            else
+                rc=$?
+                [[ $rc == 7 || $rc == 28 ]] || exit "$rc"
+            fi
             sleep .5
         done
         date +%s%3N >"$evidence/terminal.ms"
