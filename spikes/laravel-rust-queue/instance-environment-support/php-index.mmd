@@ -1,0 +1,56 @@
+sequenceDiagram
+  %% status: draft
+  %% command: php artisan instances:php-index INSTANCE
+  %% kind: instance.php_index
+  autonumber
+  %% lane OP icon=terminal pill=operator tone=gray
+  %% lane GW icon=gateway pill=entry tone=blue
+  %% lane R icon=gateway pill=worker tone=purple
+  %% lane B icon=workflow pill=async tone=green
+  %% lane N icon=server pill=executor tone=amber
+  participant OP as Operator<br/>Gateway host
+  participant GW as Gateway<br/>Artisan command
+  participant R as Rust Gateway<br/>admission · worker
+  participant B as NATS<br/>orders · receipts
+  participant N as app-dev Node<br/>executor · guest
+  OP->>GW: Refresh PHP symbol index
+  %%> The operator invokes the local Artisan command for a numbered Instance. It has no public HTTP or MCP mutation at the pin.
+  GW->>R: Admit index refresh
+  %%> Check an active running Laravel default on app-dev, with a recorded seed and no unfinished work. Exclude nested and proof defaults as stock does. Lock the target and bind the approved current seed commit, checkout and runtime identity to one Operation.
+  R-->>GW: Committed Operation
+  %%> Return the assigned Operation ID. A separate authorized read can poll that Operation.
+  GW-->>OP: Print Operation ID
+  %%> Preserve the command's JSON line behavior for an admitted Instance.
+  par Checkout HEAD
+    R->>B: Sign git.worktree.read<br/>admitted guest and user
+    %%> Read HEAD of the pinned checkout as the admitted non-root user. This does not depend on snapshot listing or fingerprint state.
+    N-->>R: HEAD receipt
+    %%> The current commit must match the admitted seed before any index build.
+  and Seed observations
+    R->>B: Sign state and file reads<br/>one order per resource
+    %%> Read the pinned Incus guest and its snapshot names and the known index fingerprint files where needed. Neither read changes runtime or Git state.
+    N-->>R: Seed observations
+    %%> Distinguish an unchanged fingerprint, absent legacy tool and an eligible change. The full stock fingerprint needs the exact required file observations.
+  end
+  R->>B: Rebuild symbol index<br/>blocked at spike pin
+  %%> Run Phpactor as the guest agent in the named app checkout with the stock bound and version checks. The pinned actions cannot build a symbol index as that account. A pending fingerprint becomes current only when the seed holds it.
+  N-->>R: Index build receipt
+  %%> Proposed contract. On changed index, continue to the already pinned seed retake. A skip stays a skip and preserves the seed.
+  R->>B: Recheck HEAD<br/>before seed mutation
+  %%> Sign another git.worktree.read after the index build. This read cannot be reused from preflight because a commit may have landed during the build.
+  N-->>R: Retake guard receipt
+  %%> Require the same admitted commit. Leave the old seed untouched on a mismatch.
+  R->>B: Quiesce planned units<br/>orders per unit
+  %%> Preserve the stock Process quiesce step before recording seed cleanliness and taking a snapshot. Capture unit outcomes and keep the precise resumption policy.
+  R->>B: Retake and promote seed<br/>snapshot actions missing
+  %%> Record seed cleanliness when configured. Take a new snapshot beside the current seed, then promote using the stock ordering and preserve the old seed until the new take exists. The pinned Incus actions can read snapshot names and clone a snapshot, but do not expose guarded take, rename and removal.
+  N-->>R: Snapshot receipts
+  %%> Proposed contract. Verify the named snapshot now holds the new index and the same commit before recording the fingerprint as seeded.
+  R->>B: Resume planned units<br/>orders per unit
+  %%> Restore the quiesced Process set using typed unit controls and correlated outcomes. Skip the entire retake sequence if stock would not retake.
+  R->>R: Project index outcome
+  %%> Preserve the stock result, skip and failure codes. No fetch, checkout, clean or deployment is part of this operation.
+  OP->>GW: Read Operation
+  %%> Follow the printed ID over the normal authorized Operation view.
+  GW-->>OP: Succeeded<br/>commit · index status
+  %%> Report the observed result for this default only.
