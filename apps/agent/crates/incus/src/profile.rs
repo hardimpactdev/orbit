@@ -39,8 +39,9 @@ struct EnsureInput {
     name: String,
     state: State,
     timeout_ms: u64,
-    #[serde(default)]
-    description: String,
+    /// Omitted keeps the description Incus holds. Present and empty clears it.
+    #[serde(default, deserialize_with = "crate::instance::given")]
+    description: Option<String>,
     #[serde(default)]
     config: BTreeMap<String, String>,
     #[serde(default)]
@@ -63,7 +64,9 @@ struct ReadInput {
 /// Merge one profile's description and admitted keys, or remove the profile when nothing uses it.
 ///
 /// Present reads the profile and merges the given description, configuration keys and device properties into that
-/// document, under the `ETag` of that read. A key or device property the order omits stays. A repeat answers 0.
+/// document, under the `ETag` of that read. A key, device property or description the order omits stays. An empty
+/// description clears the one Incus holds. The read-back refuses a profile whose name or project differs. A repeat
+/// answers 0.
 ///
 /// # Errors
 ///
@@ -114,13 +117,16 @@ pub fn profile_read(raw: &Value) -> Result<ProfileRead, Failure> {
 fn wanted(input: &EnsureInput) -> bool {
     match input.state {
         State::Present => {
-            (input.description.is_empty() || plain(&input.description))
+            input
+                .description
+                .as_deref()
+                .is_none_or(|text| text.is_empty() || plain(text))
                 && config_ok(&input.config)
                 && sources_ok(&input.host_sources)
                 && devices_ok(&input.devices, &input.host_sources)
         }
         State::Absent => {
-            input.description.is_empty()
+            input.description.as_deref().unwrap_or("").is_empty()
                 && input.config.is_empty()
                 && input.devices.is_empty()
                 && input.host_sources.is_empty()
@@ -285,12 +291,13 @@ fn apply(
     input: &EnsureInput,
     found: Option<(Value, Option<String>)>,
 ) -> Result<u32, Failure> {
-    let changed = match found {
+    let description = match found {
         None => {
             require_profiles(client, &input.project)?;
+            let description = input.description.as_deref().unwrap_or("").to_owned();
             let body = json!({
                 "name": input.name,
-                "description": input.description,
+                "description": description,
                 "config": input.config,
                 "devices": input.devices,
             });
@@ -299,27 +306,39 @@ fn apply(
                 &format!("/1.0/profiles?project={}", input.project),
                 Some(&body),
                 None,
-            )
+            )?;
+            description
         }
         Some((profile, etag)) => {
             require_profiles(client, &input.project)?;
             owned(&profile, &input.name, &input.project)?;
-            if holds(&profile, input) {
+            if holds(&profile, input, input.description.as_deref()) {
                 return Ok(0);
             }
-            let body = merged(&profile, input)?;
-            client.change("PUT", path, Some(&body), etag.as_deref())
+            let description = written_description(&profile, input.description.as_deref())?;
+            let body = merged(&profile, input, &description)?;
+            client.change("PUT", path, Some(&body), etag.as_deref())?;
+            description
         }
     };
-    changed?;
-    match client.get(path)? {
-        Some((profile, _))
-            if profile.get("name").and_then(Value::as_str) == Some(input.name.as_str())
-                && holds(&profile, input) =>
-        {
-            Ok(1)
-        }
-        _ => Err(not_converged(&input.name)),
+    read_back(client, path, input, &description)
+}
+
+/// The profile after the write. Its name and project must be the ones named, as on the pre-write read.
+fn read_back(
+    client: &crate::NodeSystem,
+    path: &str,
+    input: &EnsureInput,
+    description: &str,
+) -> Result<u32, Failure> {
+    let Some((profile, _)) = client.get(path)? else {
+        return Err(not_converged(&input.name));
+    };
+    owned(&profile, &input.name, &input.project)?;
+    if holds(&profile, input, Some(description)) {
+        Ok(1)
+    } else {
+        Err(not_converged(&input.name))
     }
 }
 
@@ -358,8 +377,8 @@ fn incus_true(value: &str) -> bool {
         || value.eq_ignore_ascii_case("on")
 }
 
-/// The profile from this read, with the order's description and admitted keys written over it.
-fn merged(profile: &Value, input: &EnsureInput) -> Result<Value, Failure> {
+/// The profile from this read, with `description` and the order's admitted keys written over it.
+fn merged(profile: &Value, input: &EnsureInput, description: &str) -> Result<Value, Failure> {
     let mut config = string_field(profile.get("config"))?;
     for (key, value) in &input.config {
         config.insert(key.clone(), value.clone());
@@ -372,19 +391,38 @@ fn merged(profile: &Value, input: &EnsureInput) -> Result<Value, Failure> {
         }
     }
     Ok(json!({
-        "description": input.description,
+        "description": description,
         "config": config,
         "devices": devices,
     }))
 }
 
-fn holds(profile: &Value, input: &EnsureInput) -> bool {
-    profile
-        .get("description")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        == input.description
-        && keys_hold(profile.get("config"), &input.config)
+/// The description a `PUT` carries. A sent description, including empty, replaces the one Incus holds. An omitted
+/// description is the one from this read, so the update does not clear it.
+fn written_description(profile: &Value, given: Option<&str>) -> Result<String, Failure> {
+    if let Some(text) = given {
+        return Ok(text.to_owned());
+    }
+    match profile.get("description") {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(text)) => Ok(text.clone()),
+        Some(_) => Err(Failure::new(
+            "incus.api_failed",
+            "description is not a string",
+        )),
+    }
+}
+
+/// Whether the profile holds every value the order names. `description` is none when the order omits it, so any
+/// current description already matches.
+fn holds(profile: &Value, input: &EnsureInput, description: Option<&str>) -> bool {
+    description.is_none_or(|wanted| {
+        profile
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            == wanted
+    }) && keys_hold(profile.get("config"), &input.config)
         && input.devices.iter().all(|(name, device)| {
             keys_hold(
                 profile.get("devices").and_then(|devices| devices.get(name)),
@@ -846,6 +884,137 @@ mod tests {
             .expect("stored");
         assert_eq!(doc["config"]["environment.PATH"], "/usr/bin:$PATH");
         assert_eq!(doc["config"]["limits.cpu"], "2");
+    }
+
+    #[test]
+    fn a_config_only_update_keeps_a_nonempty_description() {
+        let fake = Fake::new();
+        owns(&fake);
+        fake.insert(
+            "/1.0/profiles/default?project=proj",
+            json!({
+                "name": "default",
+                "project": "proj",
+                "description": "kept by the host",
+                "config": { "environment.PATH": "/bin:$PATH", "limits.memory": "2GiB" },
+                "devices": { "root": { "type": "disk", "path": "/", "pool": "old", "size": "20GiB" } },
+                "used_by": []
+            }),
+        );
+        let body = ensure(
+            &fake.socket(),
+            "present",
+            &json!({ "config": { "environment.PATH": "/usr/bin:$PATH" } }),
+        );
+        assert!(body.get("description").is_none());
+        assert_eq!(profile_ensure(&body).expect("merge"), 1);
+        let put = fake
+            .calls()
+            .into_iter()
+            .find(|call| call.method == "PUT")
+            .expect("one put");
+        assert_eq!(put.body["description"], "kept by the host");
+        assert_eq!(put.body["config"]["limits.memory"], "2GiB");
+        assert_eq!(put.body["devices"]["root"]["size"], "20GiB");
+        let doc = fake
+            .doc("/1.0/profiles/default?project=proj")
+            .expect("stored");
+        assert_eq!(doc["description"], "kept by the host");
+        assert_eq!(doc["config"]["environment.PATH"], "/usr/bin:$PATH");
+        assert_eq!(doc["config"]["limits.memory"], "2GiB");
+        assert_eq!(profile_ensure(&body).expect("again"), 0);
+        assert_eq!(
+            fake.calls()
+                .iter()
+                .filter(|call| call.method == "PUT")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn an_explicit_empty_description_clears_a_nonempty_one() {
+        let fake = Fake::new();
+        owns(&fake);
+        fake.insert(
+            "/1.0/profiles/default?project=proj",
+            json!({
+                "name": "default",
+                "project": "proj",
+                "description": "kept by the host",
+                "config": { "limits.memory": "2GiB" },
+                "devices": { "root": { "type": "disk", "path": "/", "pool": "old", "size": "20GiB" } },
+                "used_by": []
+            }),
+        );
+        let body = ensure(&fake.socket(), "present", &json!({ "description": "" }));
+        assert_eq!(profile_ensure(&body).expect("clear"), 1);
+        let put = fake
+            .calls()
+            .into_iter()
+            .find(|call| call.method == "PUT")
+            .expect("one put");
+        assert_eq!(put.body["description"], "");
+        assert_eq!(put.body["config"]["limits.memory"], "2GiB");
+        assert_eq!(put.body["devices"]["root"]["size"], "20GiB");
+        let doc = fake
+            .doc("/1.0/profiles/default?project=proj")
+            .expect("stored");
+        assert_eq!(doc["description"], "");
+        assert_eq!(doc["config"]["limits.memory"], "2GiB");
+        assert_eq!(profile_ensure(&body).expect("again"), 0);
+        assert_eq!(
+            fake.calls()
+                .iter()
+                .filter(|call| call.method == "PUT")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_foreign_owner_on_the_final_read_is_refused() {
+        let fake = Fake::new();
+        owns(&fake);
+        let target = "/1.0/profiles/default?project=proj";
+        fake.insert(
+            target,
+            json!({
+                "name": "default",
+                "project": "proj",
+                "description": "runtime",
+                "config": { "environment.PATH": "/bin:$PATH" },
+                "devices": {},
+                "used_by": []
+            }),
+        );
+        fake.answer_after_write(
+            target,
+            json!({
+                "name": "default",
+                "project": "default",
+                "description": "runtime",
+                "config": { "environment.PATH": "/usr/bin:$PATH" },
+                "devices": {}
+            }),
+        );
+        let error = profile_ensure(&ensure(
+            &fake.socket(),
+            "present",
+            &json!({
+                "description": "runtime",
+                "config": { "environment.PATH": "/usr/bin:$PATH" }
+            }),
+        ))
+        .expect_err("owner");
+        assert_eq!(error.code, "incus.api_failed");
+        assert_eq!(error.detail, "the profile belongs to another project");
+        let methods: Vec<_> = fake.calls().into_iter().map(|call| call.method).collect();
+        assert_eq!(methods, ["GET", "GET", "PUT", "GET"]);
+        let doc = fake.doc(target).expect("stored");
+        assert_eq!(doc["project"], "proj");
+        assert_eq!(doc["config"]["environment.PATH"], "/usr/bin:$PATH");
+        assert_eq!(doc["description"], "runtime");
     }
 
     fn folder(readonly: &str, source: &str, path: &str, shift: &str) -> Value {
