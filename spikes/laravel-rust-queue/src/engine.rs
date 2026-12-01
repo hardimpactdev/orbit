@@ -505,7 +505,7 @@ async fn send(id: i64, sends: Vec<Dispatch>) -> laravel::Result<bool> {
     let (input, outputs, kind) = {
         let mut tx = gateway_db()?.begin().await?;
         let row = operation(&mut tx, id).await?.ok_or_else(|| fail("engine.operation_missing"))?;
-        let outputs = if route_engine::for_kind(&row.kind) {
+        let outputs = if route_engine::for_kind(&row.kind) || row.kind == process_control::RESTART {
             completed_outputs(&steps(&mut tx, id).await?)
         } else {
             Default::default()
@@ -517,7 +517,13 @@ async fn send(id: i64, sends: Vec<Dispatch>) -> laravel::Result<bool> {
     for Dispatch { step, route_input } in sends {
         let step = &step;
         if process_control::for_kind(&kind) {
-            invalid |= send_process(id, step, &kind, &input).await?;
+            let order = if kind == process_control::RESTART {
+                let read = outputs.get(process_control::READ_STEP).and_then(|step| step.output.as_deref());
+                process_control::restart_input(&step.name, &input, read)
+            } else {
+                process_control::order_input(&kind, &input)
+            };
+            invalid |= send_process(id, step, order).await?;
             continue;
         }
         if let Some(plan) = route_engine::plan(&kind, &input).filter(|_| step.node_id == 0) {
@@ -584,8 +590,8 @@ async fn send(id: i64, sends: Vec<Dispatch>) -> laravel::Result<bool> {
 
 /// Keep the fence on an uncertain publish. The scheduled deadline can reissue the same step
 /// with a fresh nonce and the executor can replay the committed outcome from its journal.
-async fn send_process(id: i64, step: &StepRow, kind: &str, intent: &Value) -> laravel::Result<bool> {
-    let input = match process_control::order_input(kind, intent) {
+async fn send_process(id: i64, step: &StepRow, order: laravel::Result<Value>) -> laravel::Result<bool> {
+    let input = match order {
         Ok(input) => input,
         Err(_) => {
             let _writer = WRITER.lock().await;
@@ -752,7 +758,8 @@ pub async fn on_receipt(node: i64, line: Line) -> laravel::Result<()> {
         }
         // PHP can end a run when its global budget expires. A late line must not settle an
         // open step on that run. Preserve the existing late counter for already settled steps.
-        let Some(step) = steps(&mut tx, id).await?.into_iter().find(|s| s.name == name) else { return Ok(()) };
+        let all = steps(&mut tx, id).await?;
+        let Some(step) = all.iter().find(|s| s.name == name) else { return Ok(()) };
         if TERMINAL.contains(&row.status.as_str()) && !matches!(step.status.as_str(), "done" | "failed") {
             return Ok(());
         }
@@ -778,9 +785,14 @@ pub async fn on_receipt(node: i64, line: Line) -> laravel::Result<()> {
             if matches!(step.status.as_str(), "done" | "failed") {
                 step_update(&mut tx, step.id, "late = late + 1", vec![]).await?;
             } else {
-                match process_control::fenced_receipt(&line, &operation_step, &step.action, &step.target) {
+                let read = all.iter().find(|s| s.name == process_control::READ_STEP && s.status == "done")
+                    .and_then(|s| s.output.as_deref());
+                match process_control::fenced_receipt(&line, &operation_step, &step.action, &step.target, read) {
                     process_control::Receipt::Applied(changes) => {
                         step_update(&mut tx, step.id, "status='done', done_ms=?, output=?", vec![json!(now_ms()), json!(changes.to_string())]).await?;
+                    }
+                    process_control::Receipt::Output(stdout) => {
+                        step_update(&mut tx, step.id, "status='done', done_ms=?, output=?", vec![json!(now_ms()), json!(stdout)]).await?;
                     }
                     process_control::Receipt::Failed(code) => {
                         let code = bounded_receipt_code(code);
@@ -790,7 +802,7 @@ pub async fn on_receipt(node: i64, line: Line) -> laravel::Result<()> {
                 }
             }
         } else {
-            record(&mut tx, &step, &line).await?;
+            record(&mut tx, step, &line).await?;
         }
         tx.commit().await?;
     }
@@ -1207,11 +1219,11 @@ mod tests {
         row.state = Some(json!({"swamp_run_id":"engine-18","engine":{"owner":"rust"}}).to_string());
         assert!(!owns(&row), "another run");
         row.state = Some(json!({"swamp_run_id":"engine-8","engine":{"owner":"rust"}}).to_string());
-        for kind in ["firewall.allow", "firewall.deny", "firewall.remove", "process.start", "process.stop"] {
+        for kind in ["firewall.allow", "firewall.deny", "firewall.remove", "process.start", "process.stop", "process.restart"] {
             row.kind = kind.into();
             assert!(owns(&row));
         }
-        row.kind = "process.restart".into();
+        row.kind = "process.create".into();
         assert!(!owns(&row), "unported kind");
     }
 

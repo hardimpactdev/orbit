@@ -103,7 +103,8 @@ final class ProcessesController extends Controller
             return $this->processResponse($request, $action->execute($process));
         }
 
-        return $this->operationResponse($request, $action->admit($process, $this->caller($request), $request->attributes->getString('orbit.request_id')));
+        return app(RustProcessControl::class)->admit($request, $process, 'restart')
+            ?? $this->operationResponse($request, $action->admit($process, $this->caller($request), $request->attributes->getString('orbit.request_id')));
     }
 
     #[StartsOperation('process.upgrade')]

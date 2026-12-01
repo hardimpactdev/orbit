@@ -9,6 +9,7 @@ use App\Domain\Operations\OperationBroadcaster;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Operations\RoutePublicationHolds;
+use App\Domain\Processes\ProcessControlEngineFlow;
 use App\Domain\Schedules\ScheduleEnableEngineFlow;
 use App\Domain\Tasks\TaskSyncEngineFlow;
 use App\Infrastructure\Engine\RustEngineWorker;
@@ -149,7 +150,7 @@ final readonly class Engine
      */
     private function projectRustProcess(int $operationId): void
     {
-        $operation = Operation::query()->whereKey($operationId)->whereIn('kind', ['process.start', 'process.stop'])->first();
+        $operation = Operation::query()->whereKey($operationId)->whereIn('kind', ProcessControlEngineFlow::Kinds)->first();
         if ($operation === null || $operation->status->terminal() || ! self::owns($operation) || ! RustEngineWorker::owns($operation)
             || (ValidatedData::object($operation->state['engine'] ?? [])['finished_ms'] ?? null) === null) {
             return;

@@ -202,6 +202,55 @@ it('keeps capability and configured Swamp-worker exclusions in the stock PHP pat
     Http::assertNothingSent();
 });
 
+it('preserves public Restart authorization and stops on an uncertain private admission', function (): void {
+    config(['orbit.rust_process_socket' => '/tmp/process-admission.sock', 'orbit.rust_engine_socket' => '/tmp/process-worker.sock']);
+    Http::fakeSequence()->push(['data' => ['id' => 51]], 202)->pushFailedConnection();
+    $process = ($this->process)();
+    $uri = "/api/v1/processes/{$process->id}/restart";
+    $headers = ['X-Orbit-Ingress-Peer' => $this->node->wireguard_ip, 'Idempotency-Key' => 'restart.ingress'];
+    $this->withServerVariables(['REMOTE_ADDR' => '192.0.2.1'])->postJson($uri, [], $headers)
+        ->assertForbidden()->assertJsonPath('error.code', 'peer.identity_unknown');
+    $this->withServerVariables(['REMOTE_ADDR' => $this->node->wireguard_ip])->postJson($uri, [], $headers)
+        ->assertForbidden()->assertJsonPath('error.code', 'node_access.required');
+    Http::assertNothingSent();
+
+    $this->node->accessibleNodes()->attach($this->node);
+    $reply = $this->postJson($uri, [], $headers)->assertAccepted()->assertJsonPath('data.id', 51);
+    Http::assertSent(static fn (OutboundRequest $request): bool => $request->url() === "http://127.0.0.1{$uri}"
+        && $request->hasHeader('Idempotency-Key', 'restart.ingress')
+        && strlen($request->header('X-Orbit-Ingress-Fingerprint')[0] ?? '') === 64
+        && $request->hasHeader('X-Orbit-Request-Id', $reply->headers->get('X-Orbit-Request-Id'))
+        && $request['input']['process_id'] === $process->id && $request['input']['caller_node_id'] === $process->owner_id
+        && $request['input']['on_demand'] === false && $request['input']['runtime'] === 'systemd');
+
+    $this->postJson($uri, [], ['Idempotency-Key' => 'restart.uncertain'])
+        ->assertStatus(503)->assertJsonPath('error.code', 'process.gateway_unavailable');
+    expect(Operation::query()->where('kind', 'process.restart')->exists())->toBeFalse()
+        ->and($process->refresh()->status)->toBe(LifecycleStatus::Active);
+    Queue::assertNothingPushed();
+});
+
+it('selects stock Restart before forwarding when the signed capability or host scope is absent', function (string $exclusion): void {
+    config(['orbit.rust_process_socket' => '/tmp/process-admission.sock', 'orbit.rust_engine_socket' => '/tmp/process-worker.sock']);
+    Http::fake();
+    $this->node->accessibleNodes()->attach($this->node);
+    $process = match ($exclusion) {
+        'docker' => ($this->process)(runtime: 'docker'),
+        'horizon' => ($this->process)(['php', 'artisan', 'horizon']),
+        default => ($this->process)(),
+    };
+    if ($exclusion === 'read replay' || $exclusion === 'restart parity') {
+        $feature = $exclusion === 'read replay' ? 'systemd.unit.read_replay' : 'systemd.unit.restart_parity';
+        $this->bus->features = array_values(array_diff($this->bus->features, [$feature]));
+    }
+
+    $this->withServerVariables(['REMOTE_ADDR' => $this->node->wireguard_ip])
+        ->postJson("/api/v1/processes/{$process->id}/restart")->assertAccepted();
+    Http::assertNothingSent();
+    expect(Operation::query()->where('kind', 'process.restart')->sole()->target_id)->toBe($process->id)
+        ->and($process->refresh()->status)->toBe(LifecycleStatus::Provisioning);
+})->with(['read replay', 'restart parity', 'docker', 'horizon']);
+
 it('projects only a finished Rust-owned Process run after its private delivery', function (): void {
     config(['orbit.rust_engine_socket' => '/tmp/process-worker.sock']);
     Http::fake(['*' => Http::response(null, 204)]);
@@ -227,6 +276,31 @@ it('projects only a finished Rust-owned Process run after its private delivery',
     $sequence = $operation->sequence;
     $engine->onEvent('orbit.engine.deadline', $event);
     expect($operation->refresh()->sequence)->toBe($sequence);
+});
+
+it('projects a Rust Restart failure with the native phase and preserves the desired state', function (): void {
+    config(['orbit.rust_engine_socket' => '/tmp/process-worker.sock']);
+    Http::fake(['*' => Http::response(null, 204)]);
+    $process = ($this->process)();
+    $operation = ($this->operation)($process, 'process.restart');
+    $engine = app(Engine::class);
+    $engine->start($operation, fn () => $operation->update(['lock_key' => "process:{$process->id}"]));
+    $stamp = Engine::nowMs();
+    $operation->update(['state' => ['swamp_run_id' => "engine-{$operation->id}", 'engine' => ['owner' => 'rust', 'started_ms' => $stamp, 'finished_ms' => $stamp + 1]]]);
+    OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'read')
+        ->update(['status' => 'done', 'output' => '{"invocation_id":"old"}']);
+    OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'restart')
+        ->update(['status' => 'failed', 'error_code' => 'unit.restart_unverified']);
+    ($this->receipt)($operation, 'restart', ['status' => 'failed', 'code' => 'unit.restart_unverified']);
+
+    expect($operation->refresh()->status)->toBe(OperationStatus::Failed)
+        ->and($operation->error_code)->toBe('operation.native_failed')
+        ->and($operation->state['native_failure']['detail'])->toBe('process.restart process.restart_unverified')
+        ->and($operation->failed_step)->toBe('Verify the state')
+        ->and($operation->lock_key)->toBeNull()
+        ->and($process->refresh()->status)->toBe(LifecycleStatus::Failed)
+        ->and($process->desired_state->value)->toBe('stopped')
+        ->and($this->bus->orders)->toBe([]);
 });
 
 it('starts a host unit on the engine with one strict systemd.unit.ensure step and projects what a Swamp run projects', function (): void {

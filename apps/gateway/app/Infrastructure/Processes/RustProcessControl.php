@@ -19,9 +19,11 @@ use App\Domain\Processes\ProcessSwampSafety;
 use App\Domain\Shared\LifecycleStatus;
 use App\Http\Responses\ApiErrorResponse;
 use App\Infrastructure\Gateway\GatewayHorizon;
+use App\Models\InstanceNodeServiceTarget;
 use App\Models\Node;
 use App\Models\Operation;
 use App\Models\Process;
+use App\Models\RouteCustomProxy;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -47,7 +49,7 @@ final readonly class RustProcessControl
         $kind = 'process.'.$verb;
         $caller = $request->user();
         if ($socket === '' || config()->string('orbit.rust_engine_socket') === ''
-            || ! $caller instanceof Node || ! in_array($kind, ['process.start', 'process.stop'], true)
+            || ! $caller instanceof Node || ! in_array($kind, ['process.start', 'process.stop', 'process.restart'], true)
             || ! in_array($kind, config()->array('orbit.engine.kinds'), true) || ! $this->eligible($process)) {
             return null;
         }
@@ -64,9 +66,14 @@ final readonly class RustProcessControl
             });
         }
 
+        if ($verb === 'restart' && (InstanceNodeServiceTarget::query()->where('process_id', $process->id)->exists()
+            || RouteCustomProxy::query()->where('process_id', $process->id)->exists())) {
+            return null;
+        }
+
         $this->runtime->assertCanStart($process);
 
-        return $this->forward($request, $caller, $process, 'start', $socket);
+        return $this->forward($request, $caller, $process, $verb, $socket);
     }
 
     private function eligible(Process $process): bool
@@ -90,6 +97,10 @@ final readonly class RustProcessControl
     {
         $kind = 'process.'.$verb;
         $input = $this->admission->inputFor($process, $verb, caller: $caller);
+        if ($verb === 'restart' && ($input['on_demand'] !== false || $input['variant'] !== 'systemd'
+            || ($input['container'] ?? null) !== null || isset($input['production_control']))) {
+            return null;
+        }
         $probe = new Operation(['kind' => $kind, 'target_type' => 'process', 'target_id' => $process->id,
             'node_id' => $process->owner_id, 'input' => $input]);
         if (! $this->engine->routes($probe)) {

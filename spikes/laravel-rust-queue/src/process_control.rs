@@ -1,4 +1,4 @@
-//! Private admission and the signed converge input for Node-owned host Process controls.
+//! Private admission and signed orders for Node-owned host Process controls.
 use std::net::SocketAddr;
 
 use laravel::axum::{
@@ -23,9 +23,12 @@ use crate::{
 
 pub const START: &str = "process.start";
 pub const STOP: &str = "process.stop";
+pub const RESTART: &str = "process.restart";
+pub const READ_STEP: &str = "read";
+const RESTART_STEP: &str = "restart";
 
 pub fn for_kind(kind: &str) -> bool {
-    matches!(kind, START | STOP)
+    matches!(kind, START | STOP | RESTART)
 }
 
 #[derive(Deserialize)]
@@ -46,6 +49,7 @@ pub async fn admit(
     let kind = match verb.as_str() {
         "start" => START,
         "stop" => STOP,
+        "restart" => RESTART,
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     let request = request_id(&headers);
@@ -94,6 +98,7 @@ async fn admit_once(
     if node < 1 || process < 1 || input["process_id"] != process || input["caller_node_id"] != caller.id
         || input["on_demand"] != false || input["runtime"] != "systemd" || input["variant"] != "systemd"
         || !input["vite"].is_null() || !input["container"].is_null()
+        || (kind == RESTART && !input["production_control"].is_null())
     {
         return Ok(Ok(None));
     }
@@ -133,6 +138,12 @@ async fn admit_once(
     if eligible != Some(process) {
         return Ok(Ok(None));
     }
+    if kind == RESTART && tx.query("select id from instance_node_service_targets where process_id=?
+        union all select route_id from route_custom_proxies where process_id=? limit 1")
+        .bind(process).bind(process).scalar::<i64>().await?.is_some()
+    {
+        return Ok(Ok(None));
+    }
     let upgrading = tx.query("select id from operations where kind='process.upgrade' and target_type='process'
         and target_id=? and status in ('queued','running','waiting') limit 1")
         .bind(process).scalar::<i64>().await?.is_some();
@@ -165,9 +176,7 @@ async fn admit_once(
         .ok_or_else(|| laravel::abort_with(500, "process.operation_missing"))?;
     tx.query("update processes set status='provisioning', failed_step=null, error_code=null, updated_at=? where id=?")
         .bind(&at).bind(process).statement().await?;
-    let mut step = Step::host("converge", node, Action::SystemdUnitEnsure, vec![], 120_000, 15_000);
-    step.target = format!("{node}:process-{process}");
-    route_engine::bind(&mut tx, operation, &[step]).await?;
+    route_engine::bind(&mut tx, operation, &plan(kind, node, process)).await?;
     let answer = firewall::operation_data(&mut tx, operation, false).await?;
     tx.commit().await?;
     Ok(Ok(Some((answer, Some(operation)))))
@@ -175,6 +184,21 @@ async fn admit_once(
 
 fn busy(message: &str) -> Answer {
     error(StatusCode::CONFLICT, "operation.target_busy", message, json!({}))
+}
+
+fn plan(kind: &str, node: i64, process: i64) -> Vec<Step> {
+    let mut steps = if kind == RESTART {
+        vec![
+            Step::host(READ_STEP, node, Action::SystemdUnitRead, vec![], 60_000, 15_000),
+            Step::host(RESTART_STEP, node, Action::SystemdUnitRestart, vec![READ_STEP.into()], 120_000, 15_000),
+        ]
+    } else {
+        vec![Step::host("converge", node, Action::SystemdUnitEnsure, vec![], 120_000, 15_000)]
+    };
+    for step in &mut steps {
+        step.target = format!("{node}:process-{process}");
+    }
+    steps
 }
 
 pub fn order_input(kind: &str, input: &Value) -> laravel::Result<Value> {
@@ -189,18 +213,51 @@ pub fn order_input(kind: &str, input: &Value) -> laravel::Result<Value> {
     Ok(order)
 }
 
+pub fn restart_input(step: &str, input: &Value, read: Option<&str>) -> laravel::Result<Value> {
+    let unit = input["name"].as_str().filter(|name| !name.is_empty())
+        .ok_or_else(|| laravel::abort_with(422, "process.unit_missing"))?;
+    match step {
+        READ_STEP => Ok(json!({"unit":unit,"budget_ms":20_000,"replay":"first"})),
+        RESTART_STEP => {
+            let invocation = read.and_then(read_invocation)
+                .ok_or_else(|| laravel::abort_with(422, "engine.order_invalid"))?;
+            Ok(json!({"unit":unit,"budget_ms":20_000,"parity":true,"enabled":true,
+                "expect_invocation":invocation,"call_ms":60_000,"polls":30,"poll_ms":1_000}))
+        }
+        _ => Err(laravel::abort_with(422, "engine.order_invalid")),
+    }
+}
+
+fn read_invocation(stdout: &str) -> Option<String> {
+    let data: Value = serde_json::from_str(stdout).ok()?;
+    let fields = ["active_state", "invocation_id", "load_state", "unit_file_state"];
+    if data.as_object()?.len() != fields.len() || !fields.iter().all(|field| data[*field].is_string()) {
+        return None;
+    }
+    data["invocation_id"].as_str().map(str::to_owned)
+}
+
+fn replacement_verified(stdout: &str, read: Option<&str>) -> bool {
+    let Some(pinned) = read.and_then(read_invocation) else { return false };
+    let Ok(data) = serde_json::from_str::<Value>(stdout) else { return false };
+    data.as_object().is_some_and(|fields| fields.len() == 2)
+        && data["invocation_id"].as_str().is_some_and(|id| !id.is_empty() && id != pinned)
+        && matches!(data["restarted"].as_str(), Some("now" | "already" | "recovered"))
+}
+
 pub fn within_replay_window(first_expiry: Option<i64>, next_expiry: i64) -> bool {
     first_expiry.is_none_or(|first| next_expiry <= first - MAX_EXPIRY_AHEAD_MS as i64 + DONE_RETENTION_MS as i64)
 }
 
 pub enum Receipt<'a> {
     Applied(u64),
+    Output(&'a str),
     Failed(&'a str),
     Ignore,
 }
 
 /// An expired or unverifiable delivery leaves the step fenced until a terminal result arrives.
-pub fn fenced_receipt<'a>(line: &'a Line, operation: &str, action: &str, target: &str) -> Receipt<'a> {
+pub fn fenced_receipt<'a>(line: &'a Line, operation: &str, action: &str, target: &str, read: Option<&str>) -> Receipt<'a> {
     let reply = match line {
         Line::Ran(ran) => &ran.reply,
         Line::Refused(refused) if refused.reason == "replayed_nonce" => {
@@ -218,9 +275,14 @@ pub fn fenced_receipt<'a>(line: &'a Line, operation: &str, action: &str, target:
         return Receipt::Ignore;
     }
     match &reply.outcome {
-        Outcome::Applied { changes } => Receipt::Applied((*changes).into()),
+        Outcome::Applied { changes } if reply.action == Action::SystemdUnitEnsure => Receipt::Applied((*changes).into()),
+        Outcome::Output { stdout } if match reply.action {
+            Action::SystemdUnitRead => read_invocation(stdout).is_some(),
+            Action::SystemdUnitRestart => replacement_verified(stdout, read),
+            _ => false,
+        } => Receipt::Output(stdout),
         Outcome::Failed { code, .. } => terminal_failure(code),
-        Outcome::Done | Outcome::Output { .. } => Receipt::Failed("engine.receipt_invalid"),
+        Outcome::Done | Outcome::Applied { .. } | Outcome::Output { .. } => Receipt::Failed("engine.receipt_invalid"),
         _ => Receipt::Ignore,
     }
 }
@@ -254,8 +316,9 @@ mod tests {
         let read = |wire| serde_json::from_value::<Line>(wire).expect("executor line");
         let receipt = |value| {
             let line = read(value);
-            match fenced_receipt(&line, "4:converge", "systemd.unit.ensure", "2:process-1") {
+            match fenced_receipt(&line, "4:converge", "systemd.unit.ensure", "2:process-1", None) {
                 Receipt::Applied(changes) => changes.to_string(),
+                Receipt::Output(_) => "output".to_owned(),
                 Receipt::Ignore => "ignore".to_owned(),
                 Receipt::Failed(code) => code.to_owned(),
             }
@@ -271,5 +334,39 @@ mod tests {
         assert_eq!(receipt(wire.clone()), "unit.stop_failed");
         wire["status"] = json!("done");
         assert_eq!(receipt(wire), "engine.receipt_invalid");
+    }
+
+    #[test]
+    fn restart_pins_only_the_persisted_read_and_requires_a_replacement() -> laravel::Result<()> {
+        let intent = json!({"name":"orbit-process-1-chart-worker.service"});
+        let graph = plan(RESTART, 2, 1);
+        assert_eq!((graph[0].name.as_str(), graph[0].budget_ms, graph[0].resend_ms), ("read", 60_000, 15_000));
+        assert_eq!((graph[1].name.as_str(), graph[1].budget_ms, graph[1].resend_ms), ("restart", 120_000, 15_000));
+        assert_eq!(graph[1].after, ["read"]);
+        assert!(graph.iter().all(|step| step.target == "2:process-1"));
+
+        let pin = r#"{"load_state":"loaded","active_state":"active","unit_file_state":"enabled","invocation_id":"old"}"#;
+        assert_eq!(restart_input("read", &intent, None)?, json!({"unit":intent["name"],"budget_ms":20000,"replay":"first"}));
+        assert!(restart_input("restart", &intent, None).is_err());
+        assert_eq!(restart_input("restart", &intent, Some(pin))?, json!({"unit":intent["name"],"budget_ms":20000,
+            "parity":true,"enabled":true,"expect_invocation":"old","call_ms":60000,"polls":30,"poll_ms":1000}));
+        let evidence = |step: &Step, output: &str, read: Option<&str>| {
+            let operation = format!("4:{}", step.name);
+            let line = serde_json::from_value::<Line>(json!({"operation":operation,"action":step.action,"target":step.target,
+                "status":"output","stdout":output,"repeat":false,"node_clock_ms":1})).expect("executor line");
+            matches!(fenced_receipt(&line, &operation, &step.action, &step.target, read), Receipt::Output(body) if body == output)
+        };
+        assert!(evidence(&graph[0], pin, None));
+        assert!(!evidence(&graph[0], r#"{"invocation_id":"old"}"#, None));
+        for mode in ["now", "already", "recovered"] {
+            let replacement = json!({"invocation_id":"new","restarted":mode}).to_string();
+            assert!(evidence(&graph[1], &replacement, Some(pin)));
+            assert!(!evidence(&graph[1], &replacement, None));
+        }
+        for invalid in [r#"{"invocation_id":"old","restarted":"now"}"#, r#"{"invocation_id":"","restarted":"now"}"#,
+            r#"{"invocation_id":"new","restarted":"skipped"}"#] {
+            assert!(!evidence(&graph[1], invalid, Some(pin)));
+        }
+        Ok(())
     }
 }
