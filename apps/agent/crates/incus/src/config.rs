@@ -105,7 +105,7 @@ mod tests {
     use super::*;
     use crate::fake::Fake;
 
-    fn order(socket: &str, config: Value) -> Value {
+    fn order(socket: &str, config: &Value) -> Value {
         json!({
             "socket": socket,
             "project": "default",
@@ -120,7 +120,7 @@ mod tests {
         let fake = Fake::new();
         let body = order(
             &fake.socket(),
-            json!({ "environment.NO_PROXY": "127.0.0.1" }),
+            &json!({ "environment.NO_PROXY": "127.0.0.1" }),
         );
         assert_eq!(
             config_ensure(&body).expect_err("missing").code,
@@ -155,7 +155,7 @@ mod tests {
         );
         let body = order(
             &fake.socket(),
-            json!({ "environment.NO_PROXY": "127.0.0.1", "environment.no_proxy": "127.0.0.1" }),
+            &json!({ "environment.NO_PROXY": "127.0.0.1", "environment.no_proxy": "127.0.0.1" }),
         );
         assert_eq!(config_ensure(&body).expect("first"), 0);
         assert_eq!(config_ensure(&body).expect("again"), 0);
@@ -181,7 +181,7 @@ mod tests {
         );
         let body = order(
             &fake.socket(),
-            json!({ "environment.NO_PROXY": "127.0.0.1,localhost" }),
+            &json!({ "environment.NO_PROXY": "127.0.0.1,localhost" }),
         );
         assert_eq!(config_ensure(&body).expect("change"), 1);
         let calls = fake.calls();
@@ -211,7 +211,7 @@ mod tests {
             json!({ "environment.NO_PROXY": " 127.0.0.1" }),
         ] {
             assert_eq!(
-                config_ensure(&order(&socket, config))
+                config_ensure(&order(&socket, &config))
                     .expect_err("refused")
                     .code,
                 "incus.input_invalid"
@@ -229,7 +229,7 @@ mod tests {
         );
         let socket = fake.socket();
         assert_eq!(
-            config_ensure(&order(&socket, json!({ "boot.autostart": "true" })))
+            config_ensure(&order(&socket, &json!({ "boot.autostart": "true" })))
                 .expect_err("name")
                 .code,
             "incus.api_failed"
