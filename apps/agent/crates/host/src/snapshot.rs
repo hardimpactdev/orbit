@@ -59,19 +59,21 @@ pub(crate) struct Shot {
     pub tables: Vec<ShotTable>,
 }
 
-/// One base table.
+/// One base table. `collation` is the MySQL table collation, and empty for PostgreSQL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ShotTable {
     pub name: String,
+    pub collation: String,
     pub columns: Vec<ShotColumn>,
     pub rows: Vec<Vec<Option<String>>>,
 }
 
-/// One column's name and the plain type the snapshot can restore.
+/// One column's name, plain type, and collation. The collation is empty when the column has none.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ShotColumn {
     pub name: String,
     pub kind: String,
+    pub collation: String,
 }
 
 /// The server, connection and database a snapshot was read from.
@@ -116,6 +118,49 @@ pub(crate) fn checked_slug(value: &str, label: &str) -> Result<String, Failure> 
     } else {
         Err(crate::invalid(&format!("{label} is not a slug")))
     }
+}
+
+/// A MySQL collation name: letters, digits and `_`, at most 64 bytes.
+pub(crate) fn collation_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn mysql_textual(kind: &str) -> bool {
+    matches!(kind, "text" | "tinytext" | "mediumtext" | "longtext")
+}
+
+fn table_collation_ok(engine: &str, collation: &str) -> bool {
+    match engine {
+        "mysql" => collation_name(collation),
+        "postgres" => collation.is_empty(),
+        _ => false,
+    }
+}
+
+fn column_collation_ok(engine: &str, kind: &str, collation: &str) -> bool {
+    match engine {
+        "mysql" if mysql_textual(kind) => collation_name(collation),
+        "mysql" | "postgres" => collation.is_empty(),
+        _ => false,
+    }
+}
+
+fn stored_collation(value: &str) -> bool {
+    value.is_empty() || collation_name(value)
+}
+
+fn shot_matches_engine(engine: &str, shot: &Shot) -> bool {
+    shot.tables.iter().all(|table| {
+        table_collation_ok(engine, &table.collation)
+            && table
+                .columns
+                .iter()
+                .all(|column| column_collation_ok(engine, &column.kind, &column.collation))
+    })
 }
 
 /// A `MySQL` column type this snapshot can restore: a bare name, with no width and no attribute.
@@ -184,20 +229,27 @@ pub(crate) fn encode_snapshot(
         if table.columns.is_empty()
             || table.columns.len() > MAX_COLUMNS
             || table.rows.len() > MAX_ROWS
+            || !table_collation_ok(origin.engine, &table.collation)
         {
             return Err(());
         }
         let _ = writeln!(text, "{}", table.name);
+        let _ = writeln!(text, "{}", table.collation);
         let _ = writeln!(text, "{}", table.columns.len());
         let mut seen = BTreeSet::new();
         for column in &table.columns {
             if !identifier(&column.name, max_name)
                 || !type_ok(&column.kind)
+                || !column_collation_ok(origin.engine, &column.kind, &column.collation)
                 || !seen.insert(column.name.as_str())
             {
                 return Err(());
             }
-            let _ = writeln!(text, "{}\t{}", column.name, column.kind);
+            let _ = writeln!(
+                text,
+                "{}\t{}\t{}",
+                column.name, column.kind, column.collation
+            );
         }
         let _ = writeln!(text, "{}", table.rows.len());
         for row in &table.rows {
@@ -289,6 +341,10 @@ fn decode_table<'a>(
     if name.as_str() <= previous || !identifier(&name, max_name) {
         return Err(());
     }
+    let collation = lines.next().ok_or(())?.to_owned();
+    if !stored_collation(&collation) {
+        return Err(());
+    }
     let columns = number(lines.next().ok_or(())?)?;
     if columns == 0 || columns > MAX_COLUMNS {
         return Err(());
@@ -297,12 +353,20 @@ fn decode_table<'a>(
     let mut seen = BTreeSet::new();
     for _ in 0..columns {
         let line = lines.next().ok_or(())?;
-        let Some((column, kind)) = line.split_once('\t') else {
+        let mut parts = line.split('\t');
+        let Some(column) = parts.next() else {
             return Err(());
         };
-        if !identifier(column, max_name)
+        let Some(kind) = parts.next() else {
+            return Err(());
+        };
+        let Some(column_collation) = parts.next() else {
+            return Err(());
+        };
+        if parts.next().is_some()
+            || !identifier(column, max_name)
             || !type_ok(kind)
-            || kind.contains('\t')
+            || !stored_collation(column_collation)
             || !seen.insert(column)
         {
             return Err(());
@@ -310,6 +374,7 @@ fn decode_table<'a>(
         defs.push(ShotColumn {
             name: column.to_owned(),
             kind: kind.to_owned(),
+            collation: column_collation.to_owned(),
         });
     }
     let rows = number(lines.next().ok_or(())?)?;
@@ -322,6 +387,7 @@ fn decode_table<'a>(
     }
     Ok(ShotTable {
         name,
+        collation,
         columns: defs,
         rows: body,
     })
@@ -639,6 +705,9 @@ pub(crate) fn load_snapshot(
             codes.engine,
             "the snapshot engine does not match",
         ));
+    }
+    if !shot_matches_engine(&decoded.engine, &decoded.shot) {
+        return Err(Failure::new(codes.corrupt, "the snapshot cannot be read"));
     }
     if decoded.server != origin.server
         || decoded.connection != origin.connection
