@@ -797,7 +797,9 @@ These meet the [five conditions](#what-a-primitive-may-be). `systemd.manager.ens
 
 The entry is read from the guest inode, and only a regular file of at most 1 MiB is accepted. A link answers `file.line_link`. Anything else that is not a regular file answers `file.line_not_file`. More than one hard link answers `file.line_shared`. Each of these is decided before a write. A larger file answers `file.line_failed` and is left unchanged. A missing file answers `file.line_missing` when the line must be present.
 
-The new bytes go to a new file beside the old one with its owner, mode and `system.posix_acl_access` attribute (removing any inherited default ACL when the old file had none) and are synced. Immediately before that name replaces the old, the live bytes, owner, mode, access ACL, inode and link count must still match the read, or `owned_revision_conflict` and the new file is removed. The rename of an existing name has the same window as on the Node: a name replaced after that read can be overwritten. An interrupted write leaves the live file as it was. An edit inside the container does not write the Node path. An older executor refuses `at`.
+The new bytes go to a new file beside the old one with its owner, mode and `system.posix_acl_access` attribute (removing any inherited default ACL when the old file had none) and are synced. Immediately before that name replaces the old, the live bytes, owner, mode, access ACL, inode and link count must still match the read, or `owned_revision_conflict` and the new file is removed.
+
+The rename of an existing name has the same window as on the Node: a name replaced after that read can be overwritten. An interrupted write leaves the live file as it was. An edit inside the container does not write the Node path. An older executor refuses `at`.
 
 | Input | Present | Absent |
 | --- | --- | --- |
