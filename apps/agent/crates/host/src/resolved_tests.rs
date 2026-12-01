@@ -355,6 +355,83 @@ fn link_ensure_treats_another_spelling_of_an_address_as_unchanged() {
 }
 
 #[test]
+fn link_ensure_replaces_an_extended_endpoint_and_repeats() {
+    let fake = Fake::new();
+    // The same addresses, printed with a port, a TLS server name, both, or an interface index. The full endpoint
+    // differs from the plain address, so that plain address replaces it.
+    fake.insert("eth0", setting(&["8.8.8.8"], &["~public.example"], "yes"));
+    fake.insert(
+        "wg0",
+        setting(
+            &[
+                "10.44.0.1:853",
+                "2001:db8::1#dns.example.com",
+                "[2001:db8::2]:853#dns.example.com",
+                "fe80::1%2",
+            ],
+            &["~a.test"],
+            "no",
+        ),
+    );
+    let input = order(
+        "wg0",
+        &["10.44.0.1", "2001:0db8::1", "2001:db8::2", "fe80::1"],
+        &["~a.test"],
+        "no",
+    );
+    assert_eq!(link_ensure(&fake, &input).expect("converged"), 1);
+    assert_eq!(
+        fake.sets(),
+        vec![strings(&[
+            "resolvectl",
+            "dns",
+            "wg0",
+            "10.44.0.1",
+            "2001:0db8::1",
+            "2001:db8::2",
+            "fe80::1",
+        ])]
+    );
+    assert_eq!(
+        fake.held("wg0"),
+        (
+            strings(&["10.44.0.1", "2001:0db8::1", "2001:db8::2", "fe80::1"]),
+            strings(&["~a.test"]),
+            false
+        )
+    );
+    assert_eq!(fake.held("eth0").0, vec!["8.8.8.8".to_owned()]);
+    assert_named(&fake, "wg0", "eth0");
+    fake.ran.borrow_mut().clear();
+    assert_eq!(link_ensure(&fake, &input).expect("repeat"), 0);
+    assert_eq!(fake.sets(), Vec::<Vec<String>>::new());
+}
+
+#[test]
+fn link_ensure_refuses_a_server_that_is_not_an_address() {
+    for server in [
+        "not-an-address",
+        "10.44.0.1:nope",
+        "10.44.0.1#",
+        "[2001:db8::1]",
+    ] {
+        let fake = Fake::new();
+        fake.insert("eth0", setting(&["8.8.8.8"], &["~public.example"], "yes"));
+        fake.insert("wg0", setting(&[server], &["~a.test"], "no"));
+        assert_eq!(
+            link_ensure(&fake, &order("wg0", &["10.44.0.1"], &["~a.test"], "no"))
+                .expect_err("unreadable")
+                .code,
+            "resolved.ensure_failed",
+            "{server}"
+        );
+        assert_eq!(fake.sets(), Vec::<Vec<String>>::new());
+        assert_eq!(fake.held("wg0").0, vec![server.to_owned()]);
+        assert_eq!(fake.held("eth0").0, vec!["8.8.8.8".to_owned()]);
+    }
+}
+
+#[test]
 fn link_ensure_selects_dns_for_the_named_link_only() {
     let fake = Fake::new();
     // `eth0` is first and already holds the desired domains and flag, with different servers. Taking its line would set
