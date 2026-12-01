@@ -15,10 +15,11 @@ Build:
 
 Prove natively in Swamp:
 
-- **Where:** run in an already provisioned disposable Swamp, such as a nested Gateway, under its own identity, in a separate repository. Never copy a credential.
-- **Adapter:** a small one only enters isolated namespaces and drives fault processes. Requests (`curl --noproxy`), bounded waits, reads and `assert` steps stay in the workflow.
-- **Fixtures:** each run gets its own fixture: namespaces, broker, database and target. A last job tears it down whatever happened and asserts nothing is left. Gate the act on its precondition.
-- **Lanes:** one author per workflow and scenario map. The parent owns the fixture, the reference case and the `type: workflow` composition that shows the overlap.
-- **Evidence:** a case counts only with its run id, job, assert, observed output and expected expression from native history. Keep failed runs. Record what the original cases file checks and the port does not.
+- **One reference case first:** prove a single case end to end as the worked example, in an already provisioned disposable Swamp (such as a nested Gateway), under its own identity and in a separate repository. Never copy a credential.
+- **Reach the target natively:** use the existing native models (`@swamp/ssh`, `command/shell`, `@swamp/cfgmgmt`) when the target is reachable. A target in private namespaces needs a small adapter that only enters them and drives fault processes; the firewall.allow spike's is `spikes/laravel-rust-queue/swamp/fixture/fx`. There, requests use `curl --noproxy`, and curl's exit code tells a firewall drop from a missing listener.
+- **The steps own the work:** requests, bounded waits, reads and `assert` steps stay in the workflow. Gate the act on its precondition.
+- **Clean up whatever happens:** each run gets its own fixture, and a last job tears it down and asserts nothing is left.
+- **Port in parallel:** different authors convert distinct existing Bash proof cases at the same time, from the reference example. Each author owns its own workflow and scenario map. Change a shared contract once, with one owner.
+- **Evidence:** validate and record each ported case on its own: its scenario id, run id, job, assert step, observed output and expected expression, from native history. Keep failed runs. Record what the original cases check that the port does not.
 
 After each migration, keep only proven lessons and replace stale ones.
