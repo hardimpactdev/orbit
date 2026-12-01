@@ -195,6 +195,36 @@ PHP's MCP call costs about 6–8× its own direct API read (2.5 ms). Source insp
 
 **Transport features not exercised** (neither side was tested on them): SSE streaming, `GET /mcp`, session resumption, batching, cancellation, progress notifications, `_meta` protocol headers, `/mcp/search`, resources and prompts. The Rust endpoint implements none of them.
 
+## End to end (`bin/e2e.sh`)
+
+One fresh private setup: one Valkey (PID-checked; PHP's queue on db 1, the native queue on db 2), one fixture SQLite shared by both workers and both web servers, and one webhook receiver. Running:
+- the persistent `alert:serve` producer and the laravel-rust `queue:work`;
+- PHP's `horizon:work` on the `gateway` connection;
+- FrankenPHP + Octane, and `orbit-gateway-laravel-rust-queue serve`.
+
+**Idle behaviour matched:** both workers block on Redis for 5 s (PHP: the connection's `block_for 5`; Rust: `SPIKE_BLOCK_FOR=5`, opt-in, so the earlier queue benchmarks keep the framework's polling default). Latencies are raw, with nothing subtracted.
+
+**Per alert, one at a time, 20 per path:**
+- **Commit:** PHP commits the alert. The harness logs the commit time from an after-commit callback registered before the dispatch's own.
+- **Native path:** `afterCommit` → socket → native job → worker.
+- **Reference path:** `afterCommit` → Laravel job → `horizon:work`.
+- **Readiness:** a watcher, started before the PHP command, polls (`GET` as the serving host `127.0.10.5`, every 2 ms) until the new row reads `succeeded`. This is earliest observed visibility.
+- **Verification:** a real `POST /mcp tools/call activity-show` on **both** runtimes as `127.0.10.2`, a caller whose audit sample the polling does not touch.
+
+**Checked (2 runs, 0 failed checks):**
+- Rollback, on both paths, writes no commit mark, makes no producer call, sends no delivery and writes no Activity row.
+- Every alert is delivered exactly once with a valid HMAC signature (20/20 distinct per path), and every watched row is the committed alert's.
+- PHP and Rust MCP return the same row. It carries the originating request id (column and properties) and the webhook receipt `{"outcome":"done"}`.
+- Each MCP call's inner request id is fresh, distinct from the origin and from the other runtime's, and names its own `activity:show` audit row (caller `127.0.10.2`, path `api/v1/activities/<id>`).
+- No failed jobs on either side.
+
+| 20 alerts per path, 2 runs | commit → signed delivery (median / max) | commit → first observed `succeeded` (median / max) |
+| --- | --- | --- |
+| native: socket producer → laravel-rust worker | 1.4–1.7 / 12–13 ms | 5.1–6.0 / 22–28 ms |
+| PHP reference: Laravel job → `horizon:work` | 8.3–8.5 / 40–364 ms | 11.9 / 264–368 ms |
+
+The receiver stamps delivery on its own clock, the same host clock as the commit stamp. The PHP reference's tail (hundreds of ms) appeared in both runs; it was not investigated.
+
 ## Run
 
 ```bash
@@ -207,5 +237,6 @@ bin/http-probe.sh 200 4                             # activity:show parity, PHP 
 bin/http-audit-probe.sh 200 4                       # the same with the read audit, burst, restart and expiry (~90 s)
 bin/mcp-reference.sh                                # record PHP's /mcp reference for activity-show
 bin/mcp-probe.sh 100                                # MCP activity-show, PHP vs Rust
+bin/e2e.sh 20                                       # end to end: PHP commit → both pipelines → MCP reads (~1 min)
 bin/warm.sh                                         # warm edit loop (restores src/main.rs)
 ```

@@ -263,6 +263,7 @@ fn main() -> ExitCode {
     let database: u32 = var("REDIS_DB", "2").parse().unwrap_or(2);
     let gateway_db = var("DB_DATABASE", "gateway.sqlite");
     let native_db = var("SPIKE_NATIVE_DB", "native.sqlite");
+    let block_for: Option<i64> = std::env::var("SPIKE_BLOCK_FOR").ok().and_then(|v| v.parse().ok()).filter(|s| *s > 0);
     let http_host = var("SPIKE_HTTP_HOST", "127.0.0.1");
     let http_port: u16 = var("SPIKE_HTTP_PORT", "18400").parse().unwrap_or(18400);
     Application::configure()
@@ -276,7 +277,13 @@ fn main() -> ExitCode {
             config.database.add_connection("native", DatabaseConnection::new(format!("sqlite://{native_db}?mode=rwc")));
             config.database.default = "native".into();
             config.queue.default = "redis".into();
-            config.queue.add_connection("redis", RedisQueue::new().queue(QUEUE));
+            // SPIKE_BLOCK_FOR (seconds) makes idle workers BLPOP like the Gateway's queue (block_for 5); unset, they
+            // poll every --sleep seconds, the framework default used by the earlier benchmarks.
+            let mut connection = RedisQueue::new().queue(QUEUE);
+            if let Some(seconds) = block_for {
+                connection = connection.block_for(seconds.seconds());
+            }
+            config.queue.add_connection("redis", connection);
             config.queue.failed = DatabaseFailedJobs::new().connection("native").table("rust_failed_jobs").into();
             // The read-audit sample window (src/read_audit.rs): the framework's database cache store, on the Gateway file.
             config.cache.add_store("database", laravel::config::cache::DatabaseStore::new().connection("gateway").table("cache"));

@@ -45,6 +45,21 @@ function spikeOperation(int $id): Operation
 }
 
 /** raise() with the job routed to $queue: the one routing switch a gradual move needs. */
+/**
+ * With SPIKE_COMMIT_LOG set, records the moment the enclosing transaction commits, before the dispatch's own
+ * after-commit callback (callbacks run in registration order).
+ */
+function spikeCommitMark(string $requestId, string $path): void
+{
+    $log = (string) getenv('SPIKE_COMMIT_LOG');
+    if ($log === '') {
+        return;
+    }
+    DB::afterCommit(static function () use ($log, $requestId, $path): void {
+        file_put_contents($log, json_encode(['request_id' => $requestId, 'path' => $path, 'committed_at' => microtime(true)])."\n", FILE_APPEND);
+    });
+}
+
 function spikeRaise(int $id, ?string $queue): void
 {
     if ($queue === null) {
@@ -52,7 +67,9 @@ function spikeRaise(int $id, ?string $queue): void
 
         return;
     }
-    SendOperationOverdueAlert::dispatch(spikePayload($id))->onQueue($queue)->afterCommit();
+    $payload = spikePayload($id);
+    spikeCommitMark($payload['request_id'], 'laravel:'.$queue);
+    SendOperationOverdueAlert::dispatch($payload)->onQueue($queue)->afterCommit();
 }
 
 /** The payload raise() builds (copied from OperationOverdueAlerts). */
@@ -74,6 +91,7 @@ function spikePayload(int $id): array
 function spikeNativeRaise(int $id): void
 {
     $payload = spikePayload($id);
+    spikeCommitMark($payload['request_id'], getenv('SPIKE_PRODUCER_SOCKET') ? 'native:socket' : 'native:spawn');
     $socket = (string) getenv('SPIKE_PRODUCER_SOCKET');
     if ($socket !== '') {
         // Persistent producer (alert:serve): one JSON line on a kept-open private Unix socket, one `ok` line back.
