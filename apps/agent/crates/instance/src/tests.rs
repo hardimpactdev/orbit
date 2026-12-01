@@ -2866,3 +2866,67 @@ fn ensure_link_rejects_root_0700_dir_regardless_of_uid() {
     );
     assert!(fake.calls().iter().any(|c| c.contains("file create")));
 }
+
+#[test]
+fn ensure_link_counts_final_target_symlink_in_shared_40_hop_budget() {
+    // Held hash link (1) + 39 dir symlinks (l39 -> ... -> l1 -> /etc/ssl/certs) + final orbit.pem symlink (1) = 41 -> rewrite.
+    let mut rules: Vec<(String, Result<Value, &'static str>)> = vec![
+        (
+            "--fail http://incus/1.0/instances/instance-1/files?project=orbit-instances&path=/etc/ssl/certs/a.0".to_owned(),
+            Ok(json!("/etc/l39/orbit.pem\n")),
+        ),
+        (
+            "--fail http://incus/1.0/instances/instance-1/files?project=orbit-instances&path=/etc/ssl/certs/orbit.pem".to_owned(),
+            Ok(json!("/usr/local/share/ca-certificates/orbit.crt\n")),
+        ),
+    ];
+    for i in (2..=39).rev() {
+        rules.push((
+            format!("--fail http://incus/1.0/instances/instance-1/files?project=orbit-instances&path=/etc/l{i}"),
+            Ok(json!(format!("/etc/l{}\n", i - 1))),
+        ));
+    }
+    rules.push((
+        "--fail http://incus/1.0/instances/instance-1/files?project=orbit-instances&path=/etc/l1"
+            .to_owned(),
+        Ok(json!("/etc/ssl/certs\n")),
+    ));
+    rules.push((
+        "path=/etc/ssl/certs/a.0".to_owned(),
+        Ok(json!("200|symlink||0")),
+    ));
+    rules.push((
+        "path=/etc/ssl/certs/orbit.pem".to_owned(),
+        Ok(json!("200|symlink||0")),
+    ));
+    rules.push(("path=/etc/l".to_owned(), Ok(json!("200|symlink||0"))));
+    rules.push((
+        "path=/usr/local/share/ca-certificates/orbit.crt".to_owned(),
+        Ok(json!("200|file|0644|0")),
+    ));
+    rules.push(("%{http_code}".to_owned(), Ok(json!("200|directory|0755|0"))));
+    rules.push(("file create".to_owned(), Ok(json!(""))));
+    let borrowed: Vec<(&str, Result<Value, &'static str>)> =
+        rules.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+    let fake = Fake::new(&borrowed);
+    let incus = Incus {
+        system: &fake,
+        code: "instance.prepare_failed",
+    };
+    let files = prepare::Files {
+        incus: &incus,
+        project: "orbit-instances",
+        name: "instance-1",
+    };
+    assert_eq!(
+        files
+            .ensure_link(
+                "/etc/ssl/certs/a.0",
+                "/etc/ssl/certs/orbit.pem",
+                "instance.clone_trust_unavailable"
+            )
+            .expect("rewrite 41 hops"),
+        true
+    );
+    assert!(fake.calls().iter().any(|c| c.contains("file create")));
+}

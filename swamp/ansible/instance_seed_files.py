@@ -130,6 +130,17 @@ def stat_as(path, uid=None, gid=None):
     return None
 
 
+def non_root_reader():
+    """The non-root reader for world-readable CA trust links (`agent`, else `nobody`, else None)."""
+    for user in ("agent", "nobody"):
+        try:
+            pw = pwd.getpwnam(user)
+            return {"uid": pw.pw_uid, "gid": pw.pw_gid}
+        except KeyError:
+            pass
+    return None
+
+
 def consumer_identity(path, owner=None):
     """The (uid, gid) of the consumer for `path` (explicit owner, else `agent` under /home/agent, else None)."""
     if owner:
@@ -335,8 +346,9 @@ def place(item, ca):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         write(path, ca.encode(), value["uid"], value["gid"], value["mode"])
         named = folder + "/" + os.path.basename(path).removesuffix(".crt") + ".pem"
-        link(named, path)
-        link(f"{folder}/{new}.0", named)
+        reader = non_root_reader()
+        link(named, path, reader)
+        link(f"{folder}/{new}.0", named, reader)
         bundle = folder + "/ca-certificates.crt"
         text = open(bundle).read()
         if not set(certificates(ca)) <= set(certificates(text)):
@@ -381,9 +393,11 @@ def record(items, ca):
             named = folder + "/" + os.path.basename(path).removesuffix(".crt") + ".pem"
             if os.path.isfile(path):
                 files[path] = held_file(path)
+            reader = non_root_reader()
+            uid, gid = consumer_identity(named, reader)
             for name in (named, f"{folder}/{subject_hash(ca.encode())}.0"):
-                if os.path.islink(name):
-                    links[name] = held_target(name)
+                if os.path.islink(name) and stat_as(name, uid, gid) is not None:
+                    links[name] = held_target(name, reader)
             bundle = folder + "/ca-certificates.crt"
             if os.path.isfile(bundle):
                 bundles[bundle] = certificates(open(bundle).read())
@@ -410,8 +424,18 @@ def agent_digest(items):
         for kind, value in item.items():
             if kind == "link" and os.path.islink(value["path"]):
                 uid, gid = consumer_identity(value["path"], value.get("owner"))
-                if stat_as(value["path"], uid, gid) is None:
+                held_id = stat_as(value["path"], uid, gid)
+                if held_id is None:
                     continue
+                req = value.get("target")
+                if isinstance(req, str) and req.startswith(folder + "/"):
+                    try:
+                        req_st = os.stat(req)
+                        if held_id == (req_st.st_dev, req_st.st_ino):
+                            links[value["path"]] = req
+                            continue
+                    except OSError:
+                        pass
                 target = held_target(value["path"], value.get("owner"))
                 if target is None:
                     continue

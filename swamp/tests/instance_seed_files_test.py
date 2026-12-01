@@ -439,6 +439,51 @@ class SeedFilesTest(unittest.TestCase):
             seed.link(link_path, str(target_file))
             self.assertEqual(os.readlink(link_path), str(target_file))
 
+    def test_agent_digest_aligns_with_link_for_chained_instruction_symlink(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root) / 'home'
+            folder = home / '.config' / 'orbit' / 'agent'
+            (folder / '.skills').mkdir(parents=True)
+            (home / '.codex').mkdir(parents=True)
+            (home / '.claude').mkdir(parents=True)
+            agents = folder / 'AGENTS.md'
+            agents.write_text('hello\n')
+            codex_link = str(home / '.codex' / 'AGENTS.md')
+            claude_link = str(home / '.claude' / 'CLAUDE.md')
+            os.symlink(str(agents), codex_link)
+            os.symlink('../.codex/AGENTS.md', claude_link)
+
+            items = [
+                {'folder': {'path': str(folder), 'files': [{'path': 'AGENTS.md', 'content': 'hello\n'}]}},
+                {'link': {'path': codex_link, 'target': str(agents)}},
+                {'link': {'path': claude_link, 'target': str(agents)}},
+            ]
+            before = os.lstat(claude_link).st_ino
+            seed.link(claude_link, str(agents))
+            self.assertEqual(os.lstat(claude_link).st_ino, before)
+            expected = digest(json.dumps({
+                'files': {'AGENTS.md': digest('hello\n')},
+                'folder': str(folder),
+                'links': {codex_link: str(agents), claude_link: str(agents)},
+            }, sort_keys=True, separators=(',', ':')))
+            self.assertEqual(seed.agent_digest(items), expected)
+
+    def test_ca_links_use_non_root_reader_and_omit_unreadable_from_manifest(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            certs = root_path / 'certs'
+            certs.mkdir()
+            (certs / 'ca-certificates.crt').write_text('')
+            crt = root_path / 'orbit.crt'
+            crt.write_text('pem\n')
+            named = certs / 'orbit.pem'
+            os.symlink(str(crt), str(named))
+            item = {'trust': {'path': str(crt), 'hash_directory': str(certs), 'uid': UID, 'gid': GID, 'mode': '0644'}}
+            with mock.patch.object(seed, 'subject_hash', return_value='12345678'), \
+                    mock.patch.object(seed, 'stat_as', return_value=None):
+                recorded = seed.record([item], 'pem\n')
+            self.assertNotIn(str(named), recorded['links'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -23,9 +23,11 @@ cases = [
   "test_link_hop_limit_counts_held_link_itself",
   "test_link_uses_effective_consumer_access",
   "test_link_shared_hop_budget_counts_containing_dir_and_relative_target",
+  "test_agent_digest_aligns_with_link_for_chained_instruction_symlink",
+  "test_ca_links_use_non_root_reader_and_omit_unreadable_from_manifest",
 ]
 file = "swamp/tests/instance_seed_files_test.py"
-cost = 23
+cost = 25
 # The default's clone files and its seed's manifest.
 inputs = [
   "swamp/ansible/instance_seed_files.py",
@@ -54,3 +56,5 @@ inputs = [
 "test_link_hop_limit_counts_held_link_itself" = 1
 "test_link_uses_effective_consumer_access" = 1
 "test_link_shared_hop_budget_counts_containing_dir_and_relative_target" = 1
+"test_agent_digest_aligns_with_link_for_chained_instruction_symlink" = 1
+"test_ca_links_use_non_root_reader_and_omit_unreadable_from_manifest" = 1

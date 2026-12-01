@@ -1160,11 +1160,62 @@ impl<S: System> Files<'_, S> {
         else {
             return Ok(None);
         };
-        Ok(Some(if real_dir == "/" {
+        let mut candidate = if real_dir == "/" {
             format!("/{base}")
         } else {
             format!("{real_dir}/{base}")
-        }))
+        };
+        while matches!(self.stat_entry(&candidate, refused)?, Some((ref k, _, _)) if k == "symlink")
+        {
+            hops = hops.saturating_add(1);
+            if hops > 40 {
+                return Ok(None);
+            }
+            let sym = self
+                .incus
+                .curl(&["--fail", &self.url(&candidate)])
+                .map_err(|detail| Failure::new(refused, detail))?;
+            let sym_target = sym.trim_end_matches('\n');
+            let next_raw = if sym_target.starts_with('/') {
+                sym_target.to_owned()
+            } else {
+                let c_parent = candidate
+                    .rsplit_once('/')
+                    .map(|(f, _)| if f.is_empty() { "/" } else { f })
+                    .unwrap_or("/");
+                if c_parent == "/" {
+                    format!("/{sym_target}")
+                } else {
+                    format!("{c_parent}/{sym_target}")
+                }
+            };
+            let next_trailing = sym_target.ends_with('/');
+            let next_trimmed = next_raw.trim_end_matches('/');
+            if next_trimmed.is_empty() {
+                return Ok(Some("/".to_owned()));
+            }
+            if next_trailing {
+                return self.real_dir(next_trimmed, &mut hops, refused);
+            }
+            let (n_dir, n_base) = next_trimmed.rsplit_once('/').unwrap_or(("", next_trimmed));
+            if n_base == "." || n_base == ".." {
+                return self.real_dir(next_trimmed, &mut hops, refused);
+            }
+            let Some(n_real) = self.real_dir(
+                if n_dir.is_empty() { "/" } else { n_dir },
+                &mut hops,
+                refused,
+            )?
+            else {
+                return Ok(None);
+            };
+            candidate = if n_real == "/" {
+                format!("/{n_base}")
+            } else {
+                format!("{n_real}/{n_base}")
+            };
+        }
+        Ok(Some(candidate))
     }
 
     /// Writes the link at `path` only when nothing is there or it names another file than `target`, compared by the resolved path so a

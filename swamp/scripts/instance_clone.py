@@ -1094,7 +1094,31 @@ def main():
                                 real_parent = resolve_dir(parent or "/", hops)
                                 if real_parent is None:
                                     return None
-                                return os.path.join(real_parent, base_name)
+                                candidate = os.path.join(real_parent, base_name)
+                                while file_stat(candidate, "instance.clone_trust_unavailable")[0] == "symlink":
+                                    hops[0] += 1
+                                    if hops[0] > 40:
+                                        return None
+                                    sym = run(["incus", "query", "--raw", "/1.0/instances/" + name + "/files?project=" + urllib.parse.quote(container["project"])
+                                               + "&path=" + urllib.parse.quote(candidate)], check=False)
+                                    if sym.returncode:
+                                        raise RuntimeError("instance.clone_trust_unavailable")
+                                    sym_target = sym.stdout.rstrip("\n")
+                                    next_raw = sym_target if sym_target.startswith("/") else os.path.join(os.path.dirname(candidate), sym_target)
+                                    next_trailing = sym_target.endswith("/")
+                                    next_trimmed = next_raw.rstrip("/")
+                                    if not next_trimmed:
+                                        return "/"
+                                    if next_trailing:
+                                        return resolve_dir(next_trimmed, hops)
+                                    n_parent, n_base = os.path.split(next_trimmed)
+                                    if n_base in (".", ".."):
+                                        return resolve_dir(next_trimmed, hops)
+                                    n_real = resolve_dir(n_parent or "/", hops)
+                                    if n_real is None:
+                                        return None
+                                    candidate = os.path.join(n_real, n_base)
+                                return candidate
 
                             held_resolved = resolve_target(item["link"], held_target, initial_hops=1)
                             wanted_resolved = resolve_target(item["link"], item["target"], initial_hops=0)
