@@ -161,6 +161,8 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `json.ensure` | Keys of one JSON file, each present with a value or absent | Built | The JSON merges of `instance.prepare` |
 | `machine.boot.read` | The kernel boot id of the machine the executor runs on | Built; [its contract](#the-machine-boot-id) | The boot-id read of `fleet.reboot` |
 | `machine.reboot` | One reboot of that machine, once for the order that names the marker file | Built; [its contract](#the-machine-boot-id) | The reboot of `fleet.reboot` |
+| `nft.counter.read` | The anonymous counters on the rules of one nftables table, read only | Built; [its contract](#one-nftables-table) | The counter reads of the model forwarder |
+| `nft.table.ensure` | One inet nftables table: present with its typed sets, chains and rules, or absent | Built; [its contract](#one-nftables-table) | The nftables tables of the model forwarder and the instance egress proxy |
 | `package.ensure` | One Debian package at one exact version, or absent | Built; [its contract](#one-debian-package) | The pinned apt install and removal of `tool.install`, `tool.update`, `tool.remove` and `tool.converge` |
 | `posix.acl.ensure` | One entry of the access or default list of one path, or of one folder tree with `scope: tree` (feature `posix.acl.tree`), its hard-linked files with `hard_links: change` (feature `posix.acl.tree_hard_links`) | Built | The `setfacl` calls of `route.publish_site` |
 | `proof.noop` | Nothing: it proves the order path | Built | |
@@ -388,6 +390,8 @@ Each targets the Node; `file.ensure`, `file.read` and `account.read` may instead
 | `json.ensure` | Path, owner and mode, and `keys`: each a `pointer` with `state` `present` and a `value`, or `absent` | Sets or removes each key, writes a changed file as `file.ensure` does, and reads it back. See below. |
 | `machine.boot.read` | No fields | Reads `/proc/sys/kernel/random/boot_id` and answers `{"boot_id"}`. Changes nothing. See [The machine boot id](#the-machine-boot-id). |
 | `machine.reboot` | `marker`, one absolute path | Writes the order's nonce and the current boot id, syncs that file, then runs `/usr/bin/systemctl reboot` once for the order. See [The machine boot id](#the-machine-boot-id). |
+| `nft.counter.read` | `family` `inet` and `table` | Reads the anonymous counters of that table and answers `{"counters": [{"chain", "rule", "packets", "bytes"}]}`. See [One nftables table](#one-nftables-table). |
+| `nft.table.ensure` | `family` `inet`, `table`, and `state` `present` or `absent`. Present adds `chains` and may add `sets` | Converges that one table, or deletes it. A repeat answers `0`. See [One nftables table](#one-nftables-table). |
 | `package.ensure` | `package`, and `state` `present` with one `version` or `absent` | Reads the installed version with `dpkg-query`, installs or removes only that package, and reads it back. See [One Debian package](#one-debian-package). |
 | `posix.acl.ensure` | One absolute path; exactly one of `user` and `group`; `rwx` permissions, where `X` is search on folders and executables; `default`; `optional`; `scope` `path` (the default) or `tree`; `mask` `widen` (the default), `keep` or `recalculate`; and, with `tree` only, `mask` `keep`, `owner`, `walk` `{special_files}` and `hard_links` `skip` or `change` (see the features below) | Reads each list through the path's own descriptor and sets the entry only where it or the mask differs. With `path`, nothing below the path changes. Answers `{changes, skipped_mounts, skipped_hard_links}`; `tree` adds `{skipped_links, skipped_special_files, skipped_foreign_owner, skipped_inaccessible, skipped_unreachable, skipped}`. |
 | `ca.trust.ensure` | A `<name>.crt`, exactly one PEM certificate and its owner and mode, or `absent` | Places a certificate that openssl reads in `/usr/local/share/ca-certificates/` and runs the plain updater after a change |
@@ -554,6 +558,64 @@ A refused input runs no reboot command. The same is true when the boot id cannot
 | `host.input_invalid` | The read's input is not `{}`, or the reboot's input is not `{"marker"}` with one absolute path, or the nonce is not 32 lowercase hex digits. Nothing is read or written. |
 | `machine.boot_read_failed` | The boot id file is missing, a link, a folder, or not one UUID line |
 | `machine.reboot_failed` | The reboot cannot read the boot id, cannot write, sync, or read back the marker, or `/usr/bin/systemctl reboot` fails |
+
+#### One nftables table
+
+`nft.table.ensure` converges one nftables table in the `inet` family, or deletes it. `nft.counter.read` reads the anonymous counters on the rules of that same table and changes nothing. The order names the table. Neither action reads or writes ufw, and neither changes any other table.
+
+`nft.table.ensure` takes `{"family": "inet", "table", "state"}`. `state` is `present` or `absent`. Present also takes `chains`, and may take `sets`. Absent takes neither, not even an empty list. The family is exactly `inet`. A name is 1 to 64 characters: a letter or `_`, then letters, digits or `_`, and not a keyword of the nftables language (`table`, `flush`, `fwd` and the rest the executor refuses). An unknown field, or `null` where a value is required, is `host.input_invalid`.
+
+A set is `{"name", "type": "ipv4_addr", "interval"?, "elements"}`. An element is an IPv4 address or a prefix `a.b.c.d/len`. The prefix must name its network address, so `10.1.2.3/8` is refused. A prefix shorter than 32 requires `"interval": true`.
+
+A chain is `{"name", "rules"}`. A base chain also takes `"type": "filter"`, `hook` of `input`, `output` or `forward`, `priority: {"base", "offset"}` and `policy` of `accept` or `drop`. A regular chain takes none of those four. `base` is `raw`, `mangle`, `dstnat`, `filter`, `security` or `srcnat`. `offset` runs from -100 to 100. The executor compares the resulting priority number, so a repeat does not depend on how that number was spelled.
+
+A rule is `{"match"?, "counter"?, "statement"}`. `counter` defaults to false and `match` defaults to empty. A table holds at most 16 sets and 16 chains, a set at most 64 elements, a chain at most 32 rules, and a rule at most 8 matches.
+
+| Match | Shape |
+| --- | --- |
+| IPv4 destination | `{"ip": {"daddr": {"address": "a.b.c.d"}}}` or `{"ip": {"daddr": {"set": "name"}}}` |
+| TCP port | `{"tcp": {"dport": n}}`, `n` from 0 to 65535 |
+| Transport port | `{"th": {"dport": n}}` |
+| Interface | `{"iifname": {"op": "==" or "!=", "name"}}` or the same with `oifname`. The name is 1 to 15 characters, a letter then letters, digits, `_`, `.`, `:` or `-` |
+| Account | `{"meta": {"skuid": {"op": "==" or "!=", "user"}}}` |
+| Layer 4 protocol | `{"meta": {"l4proto": ["tcp", "udp"]}}`, one or two of `tcp` and `udp`, each once |
+| Network family | `{"meta": {"nfproto": "ipv4" or "ipv6"}}` |
+| Connection state | `{"ct": {"state": {"op": "==" or "!=", "value"}}}` with `new`, `established`, `related`, `invalid` or `untracked` |
+| Local destination | `{"fib": {"daddr": "local"}}` |
+
+`statement` is `"drop"`, `"return"`, `{"reject": "plain"}`, `{"reject": "tcp reset"}` or `{"jump": "chain"}`. The jump names a chain of this same table. A `meta` object holds exactly one of `skuid`, `l4proto` and `nfproto`. An address object holds exactly one of `address` and `set`, and the set is one of this table.
+
+A user name is an account name. The executor resolves it with `getent` and writes the numeric uid. An account the host does not resolve is `nft.user_unknown`, and `nft` does not run.
+
+Present reads the named table. Sets, chains and rules that already match are left in place, so the counters and the table handle stay, and the answer is `0`. Any other present table is replaced by one `nft` transaction that deletes that table and writes it again, then reads it back. The answer is `1`. A replace starts the counters from zero. The read-back must be the table asked for. A table that holds an object this action does not model, such as a map or a verdict outside the statements above, is replaced.
+
+Absent deletes that table and answers `1`, or answers `0` for a table that is already gone. A repeat of absent is `0`. The delete names that table only.
+
+`nft.counter.read` takes exactly `{"family": "inet", "table"}` and answers `{"counters": [{"chain", "rule", "packets", "bytes"}]}`. `rule` is the rule's index in that chain, from 0. A rule with no counter is omitted. Two counters on one rule are two entries with the same index. The read lists only the named table, so a neighboring table's counters are absent from the answer. More than 256 counters is `nft.counter_read_failed`.
+
+Both actions validate the typed input before the first `nft` command. Invalid input leaves the named table and every neighboring table as they were.
+
+| Code | Meaning |
+| --- | --- |
+| `host.input_invalid` | The input is outside the shape above |
+| `nft.user_unknown` | A rule names an account the host does not resolve |
+| `nft.ensure_failed` | `nft` or `getent` fails, or the check refuses the script |
+| `nft.not_converged` | The table read back is not the one asked for, or a deleted table is still there |
+| `nft.table_absent` | `nft.counter.read` names a table that is not there |
+| `nft.counter_read_failed` | The counter read fails, or the table has more than 256 counters |
+
+The commands are fixed in Rust. The order carries no script, no `nft` argument and no ruleset text. Each `nft` command runs within 10 seconds on `PATH=/usr/sbin:/usr/bin:/sbin:/bin`.
+
+- `nft -j list tables`
+- `nft -j list table inet <name>`
+- `nft --check --file -`, with the built script on stdin
+- `nft --file -`, with that same script
+- `nft delete table inet <name>`
+- `/usr/bin/getent -- passwd <user>`
+
+The script is one transaction for the named table: it creates the table, deletes it, and writes its sets and chains. It never contains `flush ruleset`.
+
+So `nft.table.ensure` meets the [five conditions](#what-a-primitive-may-be): one inet nftables table, no Orbit name or path, every set, chain and rule from the Gateway, desired state with a read-back, and typed input with no command or script from the order. `nft.counter.read` meets them for the counters of that same table, and it only reads.
 
 #### Inside an instance
 
@@ -1995,7 +2057,7 @@ An executor with the `process` family reports no feature ([Features](#features))
 
 ### Signed reads
 
-A read-only action (today `instance.work_read`, `http.probe`, `file.read`, `account.read`, `machine.boot.read`, `git.worktree.read`, `git.history.read`, `incus.instance.read`, `incus.volume.list`, `systemd.unit.read` and `docker.container.read`) needs no Operation, stream or receipt. When the Node enables such an action, the executor also subscribes to `orbit.node.<id>.reads` on core NATS. The Gateway sends one signed order there as a request (`ExecutorOrderSigner::signRead`: `operation` `read:<target>`, expiry the request's remaining budget, at most 4 s) and waits for the reply. The executor checks the order exactly as it checks every order, fetches the content it names, runs it and answers its result line as the reply. It answers no other action there, and no [journaled read](#journaled-reads), so a change always takes the durable order stream.
+A read-only action (today `instance.work_read`, `http.probe`, `file.read`, `account.read`, `machine.boot.read`, `nft.counter.read`, `git.worktree.read`, `git.history.read`, `incus.instance.read`, `incus.volume.list`, `systemd.unit.read` and `docker.container.read`) needs no Operation, stream or receipt. When the Node enables such an action, the executor also subscribes to `orbit.node.<id>.reads` on core NATS. The Gateway sends one signed order there as a request (`ExecutorOrderSigner::signRead`: `operation` `read:<target>`, expiry the request's remaining budget, at most 4 s) and waits for the reply. The executor checks the order exactly as it checks every order, fetches the content it names, runs it and answers its result line as the reply. It answers no other action there, and no [journaled read](#journaled-reads), so a change always takes the durable order stream.
 
 A copy that does not run is `asleep` or `stopped` by the Node's asleep marker, and is never woken. A read writes no journal record, waits for no target lock and stores no result: a lost reply is read again with a fresh nonce, and the second read is fresh. The nonce map still refuses the same order twice, and an order that expired before it ran answers `executor.order_expired`.
 
