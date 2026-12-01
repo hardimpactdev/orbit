@@ -1,44 +1,69 @@
 sequenceDiagram
+  %% Proposed private Rust admission and stock PHP/Swamp execution for process.update.
+  %% PHP and chart reference: 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4
+  %% First author chart: b217525f2b3aefdf9cef41ab16926a545464db94 · blob fa62afabf6ac83aaf6145a4bd4ff2ee53f70e114
   %% status: draft
   %% command: process:update
   %% kind: process.update
-  %% PHP and chart reference: 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4
   autonumber
-  %% lane C icon=terminal pill=caller tone=gray
-  %% lane G icon=gateway pill=admit tone=blue
-  %% lane S icon=workflow pill=run tone=green
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane R icon=gateway pill=intent tone=purple
+  %% lane SW icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
-  participant C as Caller<br/>ordinary PHP API
-  participant G as Gateway<br/>selected handler
-  participant S as Swamp<br/>serve and worker
-  participant N as Node<br/>host systemd
-  C->>G: Edit a running Process<br/>PATCH /api/v1/processes/{id}
-  %%> Change only the command argv of an already running Node-owned unit. Merge supplied fields over the existing runtime definition. Its name, owner and desired state stay fixed.
-  Note over G: Record the edited spec<br/>runtime lease · transaction
-  %%> Check database ownership, preset, omitted fields, attached services and Route listener invariants. Remember retired runtime on a runtime change. Persist the edited definition and provisioning status at admission.
-  Note over G: Admit installation<br/>hash · fence · Operation
-  %%> Validate start eligibility for the running Process. Check the upgrade and engine fences, compute the new hash and pending activation, record process.update and enqueue its start after commit.
-  G-->>C: Accept the Operation<br/>HTTP 202 · data.id
-  %%> Return OperationData and meta.request_id after commit. The admission enqueues StartAdmittedSwampRun. The reply does not wait for host work.
-  G->>S: Start the installer<br/>operation-process-create
-  %%> The start worker binds one native run to the Operation. Re-render and verify the admitted definition hash, pass the target and pinned SSH input, and copy any private environment to the Operation-scoped vault key. The plain Node fixture has no environment copy.
-  Note over S: Prepare the definition<br/>one local behavior
-  %%> process-command-assets.lifecycle prepares the public unit bytes once. A Node-owned unit using the default account needs no certificate-home lookup.
-  S->>N: Check required mounts<br/>one SSH stat
-  %%> After preparing the definition, stat all admitted mounts in one exec. The running fixture with no explicit mounts checks /. The same-runtime update has no retired runtime child.
-  S->>N: Apply the unit<br/>systemd.apply
-  %%> One cfgmgmt invocation publishes the unit, reloads on change and converges requested boot and runtime state. Its internal host operations are grouped inside that call.
-  S->>N: Reload systemd<br/>one SSH exec
-  %%> The admitted activation hash differs from the last applied hash. The extra daemon-reload covers pending activation even if an earlier apply already wrote the bytes.
-  S->>N: Restart if changed<br/>systemd.restart
-  %%> Wait for apply and pending reload. The edited active unit needs its new definition. Restart only when changed or pending and apply did not itself start the service.
-  S->>N: Check the unit<br/>systemd.check
-  %%> Read back loaded, active and boot state with one cfgmgmt invocation after the applicable stop or restart has settled.
-  Note over S: Verify it runs<br/>one native assert
-  %%> The assert uses the saved check data. It requires compliant policy, a loaded unit and the exact admitted active state. No additional host read.
-  S-->>G: Read terminal history<br/>process / Verify it runs
-  %%> The terminal reader binds the event and end check to this run. ProcessControlProjection derives the public state from the admitted runtime and desired state after a successful check.
-  Note over G: Confirm the edited unit<br/>ready=true · state=active
-  %%> On first completion, store the activation hash, clear pending and retired runtime, remember active and broadcast ProcessStatus. A failed installation marks the already edited row failed.
-  C->>G: Read the Operation<br/>GET /api/v1/operations/{id}
-  %%> Poll until terminal using the admitted ID. Observational HTTP requests are counted separately from runtime invocations.
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant R as Rust Gateway<br/>private handler
+  participant SW as Swamp<br/>workflow execution
+  participant N as Target Node<br/>reached over ssh
+  CLI->>GW: Edit a running Process<br/>PATCH /api/v1/processes/{id}
+  %%> Command:
+  %%> - Change only the command argv of an already running Node-owned unit. Merge supplied fields over the existing runtime definition. Its name, owner and desired state stay fixed.
+  GW->>R: Forward the update<br/>authorized Process request
+  %%> Inputs:
+  %%> - The ordinary PHP endpoint checks peer access and forwards the request and its identity to the selected private handler. Rust owns admission for this request.
+  Note over R: Record the edited spec<br/>runtime lease · transaction
+  %%> What it does:
+  %%> - Check database ownership, preset, omitted fields, attached services and Route listener invariants. Remember retired runtime on a runtime change. Persist the edited definition and provisioning status at admission.
+  Note over R: Admit installation<br/>hash · fence · Operation
+  %%> What it does:
+  %%> - Validate start eligibility for the running Process. Check the upgrade and engine fences, compute the new hash and pending activation, record the queued process.update Operation with the edited Process so the start uses the admitted definition.
+  R-->>GW: Return durable admission<br/>Operation ID · Swamp start
+  %%> Result:
+  %%> - After commit, Rust returns the queued Operation ID and its recorded Swamp dispatch to PHP. PHP uses that admission to enqueue StartAdmittedSwampRun once.
+  GW-->>CLI: Accept the Operation<br/>HTTP 202 · data.id
+  %%> Result:
+  %%> - PHP returns the committed Operation and meta.request_id. The caller can poll this ID while the native run proceeds.
+  GW->>SW: Start the installer<br/>operation-process-create
+  %%> What it does:
+  %%> - The start worker binds one native run to the Operation. Re-render and verify the admitted definition hash, pass the target and pinned SSH input, and copy any private environment to the Operation-scoped vault key. The plain Node fixture has no environment copy.
+  Note over SW: Prepare the definition<br/>one local behavior
+  %%> What it does:
+  %%> - process-command-assets.lifecycle prepares the public unit bytes once. A Node-owned unit using the default account needs no certificate-home lookup.
+  SW->>N: Check required mounts<br/>one SSH stat
+  %%> On the Node:
+  %%> - After preparing the definition, stat all admitted mounts in one exec. The running fixture with no explicit mounts checks /. The same-runtime update has no retired runtime child.
+  SW->>N: Apply the unit<br/>systemd.apply
+  %%> On the Node:
+  %%> - One cfgmgmt invocation publishes the unit, reloads on change and converges requested boot and runtime state. Its internal host operations are grouped inside that call.
+  SW->>N: Reload systemd<br/>one SSH exec
+  %%> On the Node:
+  %%> - The admitted activation hash differs from the last applied hash. The extra daemon-reload covers pending activation even if an earlier apply already wrote the bytes.
+  SW->>N: Restart if changed<br/>systemd.restart
+  %%> On the Node:
+  %%> - Wait for apply and pending reload. The edited active unit needs its new definition. Restart only when changed or pending and apply did not itself start the service.
+  SW->>N: Check the unit<br/>systemd.check
+  %%> On the Node:
+  %%> - Read back loaded, active and boot state with one cfgmgmt invocation after the applicable stop or restart has settled.
+  Note over SW: Verify it runs<br/>one native assert
+  %%> Result:
+  %%> - The assert uses the saved check data. It requires compliant policy, a loaded unit and the exact admitted active state. No additional host read.
+  SW-->>GW: Read terminal history<br/>process / Verify it runs
+  %%> Result:
+  %%> - The terminal reader binds the event and end check to this run. ProcessControlProjection derives the public state from the admitted runtime and desired state after a successful check.
+  Note over GW: Confirm the edited unit<br/>ready=true · state=active
+  %%> What it does:
+  %%> - On first completion, store the activation hash, clear pending and retired runtime, remember active and broadcast ProcessStatus. A failed installation marks the already edited row failed.
+  CLI->>GW: Read the Operation<br/>GET /api/v1/operations/{id}
+  %%> Command:
+  %%> - Poll until terminal using the admitted ID. Observational HTTP requests are counted separately from runtime invocations.
