@@ -5,6 +5,7 @@ D=$1 B=$2 leg=$3
 source "$D/env.sh"
 B=$2
 R="$D/routing"
+export USER="$(id -un)" LOGNAME="$(id -un)"
 sudo -n /usr/sbin/sysctl -w net.ipv4.ip_unprivileged_port_start=0 >/dev/null
 export ORBIT_ENGINE_KINDS=route.target_set
 export ORBIT_SWAMP_ADDRESS=127.0.0.1 ORBIT_SWAMP_CA_PATH="$D/ca/root.pem"
@@ -83,6 +84,7 @@ else
     export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
     export SWAMP_CONFIG_DIR=/home/orbit/.config/swamp SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
     export SWAMP_REPO_DIR="$B/php/swamp"
+    export ANSIBLE_LOCAL_TEMP="$D/ansible-local" ANSIBLE_REMOTE_TMP=/tmp/orbit-proof-ansible
     export SWAMP_HOME="$D/swamp-home" DENO_DIR="$D/swamp-home/deno-cache"
     mkdir -p "$DENO_DIR"
     cp -a --reflink=auto "$B/prepared-deno-cache"/{npm,remote} "$DENO_DIR/"
