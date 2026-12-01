@@ -1,0 +1,66 @@
+sequenceDiagram
+  %% Optimized draft from PHP/docs 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4. Private command execution and deferred ownership are open.
+  %% status: draft
+  %% command: schedule:run
+  %% kind: schedule.run
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane R icon=gateway pill=handler tone=purple
+  %% lane SW icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant R as Rust Gateway<br/>candidate scope
+  participant SW as Swamp<br/>serve and worker
+  participant N as Target Node<br/>host or guest
+  CLI->>GW: schedule:run SCHEDULE<br/>Schedule UUID
+  %%> Command:
+  %%> - `orbit schedule:run SCHEDULE`
+  %%> - syntax: `SCHEDULE`
+  %%> Inputs:
+  %%> - POST /api/v1/schedules/{schedule}/run with an empty body. The host timer reaches this same route with its systemd invocation ID as the key. Authorize the owning Node and require an active row. Desired disabled state still allows this run.
+  Note over GW: Resolve run admission<br/>placement · owner · UUID fence
+  %%> Requirements:
+  %%> - Instance admission shares the migration lock. Capture placement, target context, timeout plus margin, and command hash and secret reference. Check stored host identity and the Schedule fence.
+  alt Retained fire during migration
+    Note over R: Block deferred ownership<br/>migration release and skip
+    %%> Open:
+    %%> - Stock admission writes a waiting Operation before ordinary placement and fence checks. Cutover skips it. Rollback re-admits and enqueues it through Swamp. A candidate needs equivalent ownership at both admission and release.
+    GW-->>CLI: HTTP 202 · waiting<br/>stock PHP admission
+    %%> Result:
+    %%> - Migration completion either skips, re-admits, or fails the same Operation, depending on cutover and whether the target still exists.
+  else Ordinary admitted run
+    Note over R: Block protected execution<br/>host · dev guest · AppProd
+    %%> Open:
+    %%> - Resolve and verify the authoritative private command before effects. Execution needs the admitted identity, cwd and shell, private stdin, bounded transient-unit lifetime, journal attribution, terminal status, exclusion, and recovery without double execution.
+    %%> - Development guest nesting, live release validation and legacy AppProd host helper selection need their own exact contracts. The executor catalogue has no matching command action.
+    GW-->>CLI: HTTP 202 · queued<br/>stock PHP Operation
+    %%> Result:
+    %%> - Queue after commit. The worker rechecks owner, placement and digest, syncs the private command copy, and submits task-command-run.
+    GW->>SW: Submit bound run<br/>after private copy sync
+    %%> How:
+    %%> - A proved pre-submit failure can defer. An uncertain submission is recovered by the start key and exact history, without issuing a new command.
+    SW->>N: Run the command<br/>private stdin · journal
+    %%> How:
+    %%> - The worker resolves vault.get and sends bytes over pinned SSH. systemd owns execution lifetime. Use the admitted context and keep command output out of workflow captures.
+    SW-->>GW: Resolve terminal result<br/>event or exact history
+    %%> Result:
+    %%> - Project ready or failure once, map native command failure to schedule.run_failed, and update latest-run fields when the row survives and is not removing or cancelled. Keep trigger and timer desire unchanged.
+    Note over R: Block terminal recovery<br/>receipt · budget · cancel
+    %%> Open:
+    %%> - Require a matched terminal identity and durable uncertainty handling. Cancel, expiry, retry and completion take the bound owner. A lost result cannot authorize a second command.
+  else Admission refused
+    GW--xCLI: Return stock refusal<br/>state · placement · owner
+    %%> Result:
+    %%> - Keep nonactive, unsupported Container trigger, owner, migration and fence refusals at their stock checks.
+  end
+  CLI->>GW: Follow the Operation<br/>operation:show until terminal
+  %%> When:
+  %%> - An admitted waiting or queued Operation is followed through the ordinary Operation read.
+  GW-->>CLI: Return Operation state<br/>progress or terminal result
+  %%> Result:
+  %%> - Preserve the ordinary Operation response and request metadata.
+  Note over SW,GW: Separate calendar paths<br/>Swamp cron or guest timer
+  %%> When:
+  %%> - A native cron root calls task-command-run directly and projects its own fire through the finished-run poll and exact root and child history. An automatic in-guest timer runs locally and creates no Gateway Operation. Neither enters this public handler.
