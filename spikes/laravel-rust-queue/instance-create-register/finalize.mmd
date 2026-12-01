@@ -15,37 +15,48 @@ sequenceDiagram
   DEV->>GW: Finalize the reservation<br/>name · Idempotency-Key
   %%> 1. The reserving device submits its final name through the Conn reservation endpoint. Its draft clone is already running with a successful create and deferred completion.
   GW->>EN: Forward authorized submit<br/>device and profile
-  %%> 2. PHP authenticates the peer and resolves the caller-owned reservation under its current profile. Keep the 404 for another owner. Optional remote branch preparation precedes the transaction.
+  %%> 2. PHP authenticates the peer and resolves the caller-owned reservation under its current profile. Keep the 404 for another owner. Replay an existing caller-bound key before selecting work for a new submission.
+  Note over EN: Gate the rename plan<br/>strict branch and hosts contracts
+  %%> 3. For a fresh submit check the installed contracts for the selected branch mode and first-match guest hosts edit. Default rename requires a source-or-already-renamed precondition in the Git mutation. The spike lacks both contracts. End Rust selection before remote branch preparation, name reservation or any guest change.
+  opt Entire selected plan supported
   Note over EN: Bind rename and worker<br/>reservation + Instance locks
-  %%> 3. Replay the caller-bound key. Lock and recheck open, unexpired reservation, source_resolved clone, successful deferred create and name availability. Reserve any branch, rename the Instance now, store branch mode, target, files, label, owner and plan. Mark finalized with this Operation ID in the same commit.
+  %%> 4. Prepare an optional remote branch before the transaction. Under lock recheck the caller-bound key, open, unexpired reservation, source_resolved clone, successful deferred create and name availability. Reserve any branch, rename the Instance now, store branch mode, target, files, label, owner and plan. Mark finalized with this Operation ID in the same commit.
   GW-->>DEV: 202 Accepted<br/>instance.finalize
-  %%> 4. Return the committed Operation. Conn can read the reservation and follow its finalize Operation.
+  %%> 5. Return the committed Operation. Conn can read the reservation and follow its finalize Operation.
   GW->>EN: Deliver durable start<br/>bound worker
-  %%> 5. The subscriber routes the committed start to Rust. Rust owns dispatch, deadline and resumption. Each host arrow uses signed NATS ORDERS and an Operation/step/Node/order-correlated RECEIPTS result.
+  %%> 6. The subscriber routes the committed start to Rust. Rust owns dispatch, deadline and resumption. Each host arrow uses signed NATS ORDERS and an Operation/step/Node/order-correlated RECEIPTS result.
   opt Branch selection
   EN->>N: Fetch the selected branch<br/>git.fetch · Node mirror
-  %%> 6. Fetch the existing branch or the new branch's base with the bound read credential. Carry its SHA to a guest import/checkout. A default rename issues no remote fetch.
+  %%> 7. Fetch the existing branch or the new branch's base with the bound read credential. Carry its SHA to a guest import/checkout. A default rename issues no remote fetch.
   end
-  EN->>N: Move the workspace branch<br/>git.checkout · guest target
-  %%> 7. Rename only from the draft branch, or accept an already applied rename. On switch import the pinned commit, set the requested branch and write the Instance checkout mark. Refuse an unrelated HEAD.
+  alt Default rename
+  EN->>N: Rename the draft branch<br/>gap · source or already renamed
+  %%> 8. Rename only when HEAD is the source. Accept HEAD already at the target. Reject every other HEAD within the mutation. Pinned git.checkout can select an existing destination from an unrelated HEAD.
+  else Selected branch
+  EN->>N: Switch to the bound branch<br/>guest Git · checkout mark
+  %%> 9. Import the fetched commit, set the requested branch and write the Instance checkout mark.
+  end
   N-->>EN: Return branch and commit<br/>checkout receipt
-  %%> 8. Correlate and persist the actual branch and head. Name changes may proceed after this receipt.
+  %%> 10. Correlate and persist the actual branch and head. Name changes may proceed after this receipt.
   par Machine name
   EN->>N: Set the guest hostname<br/>hostname.ensure · at
-  %%> 9. Converge the persistent and live hostname of this copy. The Incus object keeps its ID-based name.
+  %%> 11. Converge the persistent and live hostname of this copy. The Incus object keeps its ID-based name.
   and Guest files
-  EN->>N: Set hosts and labels<br/>one order per file
-  %%> 10. Replace the first 127.0.1.1 entry or insert it first if missing, preserve other lines, write machine-info and /etc/orbit/instance. The keyed guest-line edit needs a matching contract. Count each file separately.
+  EN->>N: Edit guest /etc/hosts<br/>gap · first match or prepend
+  %%> 12. Replace only the first line whose first field is 127.0.1.1. Preserve later matches and other lines. Insert at the top when missing. The pin lacks a guarded guest edit with those semantics.
+  EN->>N: Write guest labels<br/>machine-info · /etc/orbit/instance
+  %%> 13. Write each admitted file with its own order and verified receipt.
   end
   EN->>N: Reload the running server<br/>systemd.unit.signal · SIGHUP
-  %%> 11. Wait for every name receipt. Signal only the main PID, bound to this order. Start the label clock here.
+  %%> 14. Wait for every name receipt. Signal only the main PID, bound to this order. Start the label clock here.
   EN->>N: Observe the served label<br/>http.probe · guest loopback
-  %%> 12. Read the environment JSON and compare its label exactly. Allow up to two seconds for live reload. Check unit activity if there is no answer.
+  %%> 15. Read the environment JSON and compare its label exactly. Allow up to two seconds for live reload. Check unit activity if there is no answer.
   opt Signal fails, server exits or label stays old
   EN->>N: Restart and recheck label<br/>unit restart · HTTP probes
-  %%> 13. Restart once, poll the same URL with the remaining 30-second label budget. Preserve reloaded and restart_ms from actual execution.
+  %%> 16. Restart once, poll the same URL with the remaining 30-second label budget. Preserve reloaded and restart_ms from actual execution.
   end
   Note over EN: End and hand off the lock<br/>actual completion Operation
-  %%> 14. Lock Instance then finalize. On success save observed branch and server label, release the Instance lock and admit deferred completion in the transaction. Store its ID or the failed completion record on refusal. On failure retain the renamed clone and release its lock.
+  %%> 17. Lock Instance then finalize. On success save observed branch and server label, release the Instance lock and admit deferred completion in the transaction. Store its ID or the failed completion record on refusal. On failure retain the renamed clone and release its lock.
   DEV->>GW: Read finalize and child<br/>Conn Operation views
-  %%> 15. Finalize succeeded means the copy took its name. Completion has its own terminal state.
+  %%> 18. Finalize succeeded means the copy took its name. Completion has its own terminal state.
+  end
