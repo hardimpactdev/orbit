@@ -233,7 +233,7 @@ fn owns(row: &OpRow) -> bool {
 }
 
 /// OperationStore::change: the fields, and the next sequence.
-async fn change(tx: &mut laravel::db::AnyTransaction<'_>, id: i64, sets: &str, binds: Vec<Value>) -> laravel::Result<()> {
+async fn change(tx: &mut laravel::db::AnyTransaction<'_>, id: i64, fleet: bool, sets: &str, binds: Vec<Value>) -> laravel::Result<()> {
     let sql = format!("update operations set {sets}, sequence = sequence + 1, updated_at = ? where id = ?");
     let mut query = tx.query(laravel::db::sqlx::AssertSqlSafe(sql));
     for value in binds {
@@ -245,7 +245,7 @@ async fn change(tx: &mut laravel::db::AnyTransaction<'_>, id: i64, sets: &str, b
         };
     }
     query.bind(now()).bind(id).statement().await?;
-    Ok(())
+    crate::firewall_notices::operation(tx, id, false, fleet).await
 }
 
 /// A probe's fault point: SPIKE_FAULT lists the points this process fails at (crash tests only).
@@ -276,8 +276,8 @@ pub async fn record_start(tx: &mut laravel::db::AnyTransaction<'_>, id: i64, nod
         .bind(id).bind(STEP).bind(node).bind(ACTION).bind(node.to_string()).bind(BUDGET_MS).bind(RESEND_MS).bind(at.clone()).bind(at.clone())
         .statement()
         .await?;
-    let state = json!({"swamp_run_id": format!("engine-{id}"), "engine": {"owner": "rust", "started_ms": now_ms(), "finished_ms": null}});
-    tx.query("update operations set state = ?, dispatched_at = ? where id = ?").bind(state.to_string()).bind(at).bind(id).statement().await?;
+    let state = json!({"swamp_run_id": format!("engine-{id}"), "engine": {"owner": "rust", "admitted_ms": now_ms(), "finished_ms": null}});
+    tx.query("update operations set state = ? where id = ?").bind(state.to_string()).bind(id).statement().await?;
     Ok(())
 }
 
@@ -360,6 +360,14 @@ pub async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             return finish(id).await;
         }
         let now = now_ms();
+        if row.status == "queued" {
+            // The durable plan and run ID already exist. Record when the worker actually begins,
+            // takes responsibility for dispatch, and starts the bound engine plan, as PHP does.
+            change(&mut tx, id, true, "status = 'running', started_at = ?", vec![json!(now_text())]).await?;
+            change(&mut tx, id, false, "dispatched_at = ?", vec![json!(now_text())]).await?;
+            state["engine"]["started_ms"] = json!(now);
+            change(&mut tx, id, false, "state = ?", vec![state.clone()]).await?;
+        }
         for step in steps(&mut tx, id).await? {
             if step.status == "sent" && step.first_sent_ms.is_some_and(|first| now - first > step.budget_ms) {
                 step_update(&mut tx, step.id, "status = 'failed', done_ms = ?, error_code = 'engine.step_budget_exceeded'", vec![json!(now)]).await?;
@@ -405,12 +413,7 @@ pub async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
         }
         state["native_progress"] = progress(id, &all);
         let current = if end.is_some() { Value::Null } else { sends.last().map_or_else(|| json!(row.current_step), |(s, _)| json!(s.name)) };
-        if row.status == "queued" {
-            // StartSwampRun::begin, folded into the run's first transition.
-            change(&mut tx, id, "state = ?, current_step = ?, status = 'running', started_at = ?", vec![state, current, json!(now_text())]).await?;
-        } else {
-            change(&mut tx, id, "state = ?, current_step = ?", vec![state, current]).await?;
-        }
+        change(&mut tx, id, false, "state = ?, current_step = ?", vec![state, current]).await?;
         tx.commit().await?;
     }
     if !sends.is_empty() {
@@ -615,11 +618,12 @@ async fn terminal(tx: &mut laravel::db::AnyTransaction<'_>, row: &OpRow, status:
     let mut state = state_of(row);
     state["native_failure"] = failed_step.map_or(Value::Null, |step| json!({"failed_step": step, "stderr_recorded": false}));
     let finished_at = times.as_ref().map_or_else(now, |(_, f)| f.replacen('T', " ", 1).chars().take(19).collect());
-    change(tx, row.id, "status = ?, finished_at = ?, lock_key = null, current_step = null, failed_step = ?, error_code = ?, result = ?, state = ?",
+    change(tx, row.id, true, "status = ?, finished_at = ?, lock_key = null, current_step = null, failed_step = ?, error_code = ?, result = ?, state = ?",
         vec![json!(status), json!(finished_at), json!(failed_step), json!(code), result.clone(), state]).await?;
     let input: Value = serde_json::from_str(&row.input).unwrap_or(Value::Null);
     // FirewallIntentProjection::apply: a removal that succeeded deletes its record; any other end updates it.
     if let Some(rule) = input["rule_id"].as_i64().filter(|_| row.kind == crate::firewall::Kind::Remove.name() && status == "succeeded") {
+        crate::firewall_notices::deleted(tx, rule).await?;
         tx.query("delete from firewall_rules where id = ?").bind(rule).statement().await?;
     } else if let Some(rule) = input["rule_id"].as_i64() {
         tx.query("update firewall_rules set status = ?, failed_step = ?, error_code = ?, updated_at = ? where id = ?")
@@ -630,6 +634,9 @@ async fn terminal(tx: &mut laravel::db::AnyTransaction<'_>, row: &OpRow, status:
             .bind(rule)
             .statement()
             .await?;
+        if status == "succeeded" {
+            crate::firewall_notices::created(tx, rule).await?;
+        }
     }
     tracing::info!(operation = row.id, kind = %row.kind, status, code, "operation projected");
     Ok(())
@@ -719,7 +726,7 @@ pub async fn reconcile_runs() -> laravel::Result<()> {
     let mut events = Vec::new();
     for run in open {
         let state: Value = run.state.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or(Value::Null);
-        let started = state["engine"]["started_ms"].as_i64().unwrap_or(now);
+        let started = state["engine"]["started_ms"].as_i64().or_else(|| state["engine"]["admitted_ms"].as_i64()).unwrap_or(now);
         let stalled = Stalled { id: run.id, status: &run.status, step: run.step_status.as_deref(), sends: run.sends.unwrap_or_default(),
             resend_at_ms: run.resend_at_ms, started_ms: started, ended: !state["engine"]["finished_ms"].is_null() };
         if let Some((subject, msg_id)) = stalled.event(now, stall) {

@@ -311,8 +311,11 @@ final class EngineBus implements MachineBus, NodeReadBus
      * @param  Closure(string, array<string, mixed>): void  $event
      * @param  Closure(string): string  $authorize
      */
-    /** @param  (Closure(): void)|null  $ready  Called once the durable consumers exist and every subscription was sent. */
-    public function consume(Closure $receipt, Closure $event, Closure $authorize, ?Closure $ready = null): never
+    /**
+     * @param  (Closure(): void)|null  $ready  Called once the durable consumers exist and every subscription was sent.
+     * @param  (Closure(): void)|null  $tick  Flush committed Rust dashboard notices in the shared-worker topology.
+     */
+    public function consume(Closure $receipt, Closure $event, Closure $authorize, ?Closure $ready = null, ?Closure $tick = null): never
     {
         $this->consumer('RECEIPTS', 'gateway-receipts', ['filter_subject' => 'orbit.receipts.*', 'deliver_subject' => self::ReceiptsDeliver,
             'ack_policy' => 'explicit', 'ack_wait' => 30 * self::Second, 'max_deliver' => -1]);
@@ -336,8 +339,19 @@ final class EngineBus implements MachineBus, NodeReadBus
         if ($ready !== null) {
             $ready();
         }
+        $nextTick = 0;
         while (true) {
             $subscriber->process(1);
+            if ($tick !== null && hrtime(true) >= $nextTick) {
+                $nextTick = hrtime(true) + 250_000_000;
+                try {
+                    $tick();
+                } catch (Throwable $exception) {
+                    // A notice relay failure cannot prevent engine acknowledgements or Node authorization.
+                    report($exception);
+                    $nextTick = hrtime(true) + 1_000_000_000;
+                }
+            }
         }
     }
 

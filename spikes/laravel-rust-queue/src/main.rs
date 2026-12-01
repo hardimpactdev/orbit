@@ -24,6 +24,7 @@ mod firewall_desired;
 mod firewall_list;
 mod firewall_ingress;
 mod firewall_remove;
+mod firewall_notices;
 mod mcp;
 mod operation_show;
 mod php_json;

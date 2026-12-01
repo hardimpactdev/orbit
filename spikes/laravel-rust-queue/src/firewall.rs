@@ -514,6 +514,7 @@ pub async fn store_rule(node: &TargetNode, data: &Allow, kind: Kind, caller: i64
             .bind(id)
             .statement()
             .await?;
+        crate::firewall_notices::operation(&mut tx, id, false, true).await?;
         let body = operation_data(&mut tx, id, false).await?;
         tx.commit().await?;
         return Ok(((StatusCode::ACCEPTED, json!({"data": body, "meta": {"request_id": request_id}}), None), None));
@@ -628,6 +629,9 @@ pub async fn create_operation(tx: &mut laravel::db::AnyTransaction<'_>, kind: Ki
         .bind(at)
         .insert_returning_id()
         .await?;
+    if let Some(id) = id {
+        crate::firewall_notices::operation(tx, id, true, true).await?;
+    }
     Ok(id.map_or(Created::Busy, Created::New))
 }
 

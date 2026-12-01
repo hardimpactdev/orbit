@@ -7,6 +7,7 @@ namespace App\Console\Commands;
 use App\Domain\Engine\Engine;
 use App\Domain\Engine\NodeBusAccess;
 use App\Infrastructure\Engine\EngineBus;
+use App\Infrastructure\Engine\RustFirewallNotices;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\Process;
 
@@ -21,7 +22,7 @@ final class EngineConsumeCommand extends Command
 
     protected $description = 'Apply executor receipts and state machine events from NATS JetStream';
 
-    public function handle(EngineBus $bus, Engine $engine): never
+    public function handle(EngineBus $bus, Engine $engine, RustFirewallNotices $notices): never
     {
         $bus->setup();
         $this->line('orbit:engine-consume: consuming receipts and engine events');
@@ -35,6 +36,7 @@ final class EngineConsumeCommand extends Command
                     Process::run(['systemd-notify', '--ready', '--pid='.getmypid()]);
                 }
             },
+            config()->string('orbit.rust_engine_socket') !== '' ? $notices->relay(...) : null,
         );
     }
 }
