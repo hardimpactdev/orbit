@@ -1,0 +1,71 @@
+sequenceDiagram
+  %% Optimized draft from PHP/docs 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4. Removal and settlement require open contracts.
+  %% status: draft
+  %% command: schedule:destroy
+  %% kind: schedule.destroy
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane R icon=gateway pill=handler tone=purple
+  %% lane SW icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant R as Rust Gateway<br/>candidate scope
+  participant SW as Swamp<br/>serve and worker
+  participant N as Target Node<br/>host or live guest
+  CLI->>GW: schedule:destroy SCHEDULE<br/>Schedule UUID
+  %%> Command:
+  %%> - `orbit schedule:destroy SCHEDULE`
+  %%> - syntax: `SCHEDULE [--yes]`
+  %%> Inputs:
+  %%> - DELETE /api/v1/schedules/{schedule} with an empty body. Require the active WireGuard peer and owning-Node access. The ordinary request is noncascade.
+  Note over GW: Select stored trigger<br/>before marking removing
+  %%> Requirements:
+  %%> - Preserve native Instance migration guard. For a retained timer resolve the removal placement, check the recorded host and UUID fence, and take the Instance admission lock where applicable.
+  alt Native Schedule
+    Note over R: Block native removal<br/>trigger · workflow · key
+    %%> Open:
+    %%> - Requires durable removal of the effective trigger, optional workflow deletion and private-key deletion, with confirmed absence and correct treatment of in-flight fires. A missing workflow ID still requires trigger and key removal.
+    GW->>SW: Withdraw native Schedule<br/>stock PHP control calls
+    %%> How:
+    %%> - Write removing first, remove the trigger, delete the workflow only with a recorded ID, then delete the key. PHP accepts missing resources. Earlier remote changes can survive an error.
+    alt Removal confirmed
+      GW-->>CLI: HTTP 202 · succeeded<br/>ready=true · record deleted
+      %%> Result:
+      %%> - Record the succeeded Operation, delete the row and broadcast the deletion in one transaction. A fire already running can finish and retains its separate completion path.
+    else Removal unconfirmed
+      GW--xCLI: Report control failure<br/>remove error on row
+      %%> Retry:
+      %%> - Keep the row removing and record the remove failure. Repeat from the trigger step, accepting already-absent resources.
+    end
+  else Retained timer
+    alt Host timer
+      Note over R: Block host timer removal<br/>stop · unlink · unload
+      %%> Open:
+      %%> - Requires scoped stops, unit and obsolete file removal, a manager reload and a verified stopped, disabled, unloaded timer plus absent files. Preserve the loaded cascade guards.
+    else Live AppProd timer
+      Note over R: Block live release removal<br/>guest and host record
+      %%> Open:
+      %%> - Requires release identity and lock, protected plan transport, timer withdrawal, guest file removal and reload, and host release-record update while an already-running command may finish.
+    end
+    GW-->>CLI: HTTP 202 · queued<br/>stock PHP timer removal
+    %%> Result:
+    %%> - Admit then mark removing. The CLI follows the Operation until it ends.
+    GW->>SW: Start removal workflow<br/>select host or live release
+    %%> How:
+    %%> - Host takes the cascade intent and pinned transport. The alternate rechecks the release and syncs the protected plan before starting.
+    SW->>N: Apply timer removal<br/>host or release-specific
+    %%> How:
+    %%> - Host noncascade stops the timer and service. Cascade checks service idle and skips the service stop. Both remove and verify. The guest helper uses the vault plan and updates release state.
+    SW-->>GW: Project timer removal<br/>native terminal
+    %%> Result:
+    %%> - Delete and broadcast only after matched success. Keep the row removing on failure. Effects before a failed check may survive.
+    CLI->>GW: Follow the Operation<br/>operation:show until terminal
+    %%> Result:
+    %%> - The stock Operation read exposes admitted progress and the terminal result.
+  else Admission refused
+    GW--xCLI: Return stock refusal<br/>state · placement · fence
+    %%> Result:
+    %%> - Noncascade Container-trigger mutations stay unsupported. Preserve the existing binding rules for authorized replay and later absent UUIDs.
+  end
