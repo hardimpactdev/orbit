@@ -235,7 +235,7 @@ Next capability: a list, so a client can discover a worker-created Activity befo
 - **Order of checks:** peer (403), then node access with `ServingNode::Gateway` (403), then validation (422 `validation.failed`, `"The request data is invalid."`, with the validator's per-field messages).
 - **Audit:** path `api/v1/activities` for every filter, so one sample per caller and window.
 
-**This slice ports** `limit`, `request_id` and `before_id`, with Laravel's rule semantics:
+**Ported:** every parameter (the filters in a second slice, below), with Laravel's rule semantics:
 - `FILTER_VALIDATE_INT` (`+5` valid; `05`, `abc` and empty invalid);
 - size rules that compare the number, else the string length (null 0, an array its count), always with the numeric message form;
 - a UUID check in any case form.
@@ -251,11 +251,11 @@ The query is parsed with PHP's `parse_str` rules at any depth (last assignment w
   - 422s for `limit` 0/201/`abc`/empty/`05`/array, a bad UUID, `before_id` 0, several fields at once (with the exact messages), and a nested `request_id[a][b]` (present, so refused, not treated as absent).
   - The 403s, and 403 before 422.
 - **Audit rows of those requests**, compared right after them: 16 per side, identical (14 failures, 2 sampled successes). That includes `input` for sparse appends (`tag[5]=x&tag[]=y` → `{"5":"x","6":"y"}`; `k[05]=a&k[]=b` → `{"05":"a","0":"b"}`).
-- **Two deliberate divergences**, checked on their own:
-  - an unported filter (`status`): PHP 200 filtered; Rust 422 naming it;
+- **Deliberate divergences**, checked on their own:
+  - first slice: an unported filter (`status`) — PHP 200 filtered, Rust 422 naming it. Since removed by the filter slice below.
   - 65-level nesting: PHP silently drops the parameter and answers 200; Rust answers a 422 with `details.query`.
 
-  Their audit outcome differs accordingly: PHP's successes were already sampled, so no row; Rust records 2 failures.
+  Their audit outcome differs accordingly: PHP's success was already sampled, so no row; Rust records the failure.
 
 **Warm timings** (200 verified requests per case, fixture-bounded):
 
@@ -265,6 +265,26 @@ The query is parsed with PHP's `parse_str` rules at any depth (last assignment w
 | `request_id` filter (discovery) | 2.9–3.4 / 5.3–7.3 ms | 0.34 / 0.41–0.48 ms |
 | 422 invalid limit | 3.3–3.7 / 7.9–8.6 ms | 0.28–0.29 / 0.35 ms |
 | 403 no access | 2.7–2.8 / 5.4–6.8 ms | 0.27–0.30 / 0.35–0.40 ms |
+
+**Filter slice:** `status` (`string`, `in:running,succeeded,failed`), `command` (`string`, `min:1`, `max:255`, with string-form messages in characters), and `caller_node_id` / `target_node_id` (`integer`, `min:1`). Each is an AND-ed equality in the action's order. The fixtures cycle `caller_node_id` 1/2/3 and set `target_node_id` 1 on every fourth row; expected ids were computed independently with SQLite on the fixture file.
+
+The probe now has **46 matching cases** (counted from the harness). The 20 new ones:
+- each filter alone;
+- three filters AND-ed (`[112, 2]`);
+- a filtered page and its `before_id` boundary;
+- origin `request_id` plus `status=running` (`[110]`);
+- a filter with no match;
+- 422s for `status` bogus/empty/array, `command` empty/256 characters/array, `caller_node_id` 0/`abc`, `target_node_id` −1, and every field invalid at once, where the message order across fields matches.
+
+The audit rows of the parity requests are identical (26 per side). Only the nesting-bound divergence remains.
+
+| median / p95, filter slice run | PHP | laravel-rust |
+| --- | --- | --- |
+| page of 25 | 4.7 / 10.1 ms | 0.66 / 1.19 ms |
+| `request_id` filter | 3.3 / 7.3 ms | 0.34 / 0.44 ms |
+| three filters AND-ed | 3.6 / 10.0 ms | 0.46 / 0.61 ms |
+| 422 invalid limit | 3.3 / 7.3 ms | 0.28 / 0.43 ms |
+| 403 no access | 2.7 / 5.9 ms | 0.29 / 0.46 ms |
 
 The `activity-show` behaviour for a missing id is unchanged. The list is not exposed through MCP yet.
 

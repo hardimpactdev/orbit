@@ -53,7 +53,28 @@ CASES = [
     ("as the Gateway node", "127.0.10.1", f"{B}&limit=2", rid(22), 200, [140, 139], False),
     ("422: nested request_id is present, not absent", "127.0.10.2", "request_id[a][b]=x", rid(24), 422, None, False),
     ("422 audit input: sparse append and a 05 key", "127.0.10.2", "limit=0&tag[5]=x&tag[]=y&k[05]=a&k[]=b", rid(25), 422, None, False),
-    ("unported filter: status", "127.0.10.2", f"{B}&status=failed", rid(23), 200, None, True),
+    ("filter status=running", "127.0.10.2", f"{B}&status=running", rid(30), 200, [110, 3], False),
+    ("filter status=failed", "127.0.10.2", f"{B}&status=failed", rid(31), 200, [140, 133, 126, 125, 119, 112, 105, 2], False),
+    ("filter command", "127.0.10.2", f"{B}&command=operation:overdue-alert", rid(32), 200, [111, 110, 1], False),
+    ("filter caller_node_id=1", "127.0.10.2", f"{B}&caller_node_id=1", rid(33), 200,
+     [138, 135, 132, 129, 126, 123, 120, 117, 114, 111, 108, 105, 102], False),
+    ("filter target_node_id=1", "127.0.10.2", f"{B}&target_node_id=1", rid(34), 200, [140, 136, 132, 128, 124, 120, 116, 112, 108, 104, 2], False),
+    ("filters AND-ed: failed, caller 2, target 1", "127.0.10.2", f"{B}&status=failed&caller_node_id=2&target_node_id=1", rid(35), 200, [112, 2], False),
+    ("filtered page 1: succeeded, caller 3, limit 3", "127.0.10.2", f"{B}&status=succeeded&caller_node_id=3&limit=3", rid(36), 200, [137, 134, 131], False),
+    ("filtered page boundary: before_id=125", "127.0.10.2", "before_id=125&status=succeeded&caller_node_id=3&limit=3", rid(37), 200, [122, 116, 113], False),
+    ("origin request_id and status=running", "127.0.10.2", f"request_id={ORIGIN}&status=running", rid(38), 200, [110], False),
+    ("filter with no match", "127.0.10.2", f"{B}&command=nope", rid(39), 200, [], False),
+    ("422: status bogus", "127.0.10.2", "status=bogus", rid(40), 422, None, False),
+    ("422: status empty", "127.0.10.2", "status=", rid(41), 422, None, False),
+    ("422: status array", "127.0.10.2", "status[]=failed", rid(42), 422, None, False),
+    ("422: command empty", "127.0.10.2", "command=", rid(43), 422, None, False),
+    ("422: command of 256 characters", "127.0.10.2", "command=" + "x" * 256, rid(44), 422, None, False),
+    ("422: command array", "127.0.10.2", "command[]=x", rid(45), 422, None, False),
+    ("422: caller_node_id 0", "127.0.10.2", "caller_node_id=0", rid(46), 422, None, False),
+    ("422: caller_node_id abc", "127.0.10.2", "caller_node_id=abc", rid(47), 422, None, False),
+    ("422: target_node_id -1", "127.0.10.2", "target_node_id=-1", rid(48), 422, None, False),
+    ("422: every field invalid (message order)", "127.0.10.2",
+     "target_node_id=x&caller_node_id=0&command=&status=no&before_id=0&request_id=x&limit=0", rid(49), 422, None, False),
     ("beyond max_input_nesting_level (65 levels)", "127.0.10.2", f"{B}&limit=2&deep" + "[a]" * 65 + "=1", rid(26), 200, None, True),
 ]
 CASES = [c for c in CASES if c[6] == (mode == "divergent")] if mode in ("parity", "divergent") else []
@@ -100,7 +121,7 @@ for name, peer, query, request_id, want, ids, divergent in CASES:
     if name.startswith("discover"):
         found = [(row["id"], row["status"]) for row in rb.get("data", [])]
         print(f"    a client finds Activity ids {found} for origin {ORIGIN}; meta.request_id {rb['meta']['request_id']} is the read's own")
-    if name.startswith("422: several"):
+    if name.startswith("422: several") or name.startswith("422: every"):
         print(f"    details: {json.dumps(pb['error']['details'])}")
 if mode != "timing":
     json.dump(seen, open(f"{out}/response-ids-{mode}.json", "w"))
@@ -112,6 +133,8 @@ timings = {}
 for label, peer, query, check in (
         ("page of 25 (before_id=141)", "127.0.10.2", f"{B}&limit=25", lambda s, b: s == 200 and [r["id"] for r in b["data"]] == list(range(140, 115, -1))),
         ("request_id filter", "127.0.10.2", f"request_id={ORIGIN}", lambda s, b: s == 200 and [r["id"] for r in b["data"]] == [111, 110]),
+        ("filters AND-ed (3 filters)", "127.0.10.2", f"{B}&status=failed&caller_node_id=2&target_node_id=1",
+         lambda s, b: s == 200 and [r["id"] for r in b["data"]] == [112, 2]),
         ("422 invalid limit", "127.0.10.2", "limit=0", lambda s, b: s == 422 and b["error"]["code"] == "validation.failed"),
         ("403 no access", "127.0.10.3", B, lambda s, b: s == 403 and b["error"]["code"] == "node_access.required")):
     for side, port in (("php", php_port), ("rust", rust_port)):

@@ -1,20 +1,19 @@
-//! `GET /api/v1/activities` (route `activity:list`, ActivitiesController::index / ListActivitiesAction), for the
-//! subset a client needs to find a worker-created Activity and page through results:
+//! `GET /api/v1/activities` (route `activity:list`, ActivitiesController::index / ListActivitiesAction):
 //!
-//! - `limit` (integer 1–200, default 25), `request_id` (UUID), `before_id` (integer ≥ 1): ListActivitiesRequest's
-//!   rules and Laravel's messages, as a 422 `validation.failed` envelope (`The request data is invalid.`).
-//! - Order `id` descending, `before_id` as the keyset boundary, and rows carrying the current request's own id left
-//!   out (`excludeRequestId`), as the action does.
+//! - ListActivitiesRequest's rules with Laravel's messages, as a 422 `validation.failed` envelope (`The request data is
+//!   invalid.`): `limit` (integer 1–200, default 25), `request_id` (UUID), `before_id` (integer ≥ 1), `status`
+//!   (string, one of running/succeeded/failed), `command` (string, 1–255 characters), `caller_node_id` and
+//!   `target_node_id` (integers ≥ 1).
+//! - Every given filter as an AND-ed equality (`before_id` as `id <`), order `id` descending, and rows carrying the
+//!   current request's own id left out (`excludeRequestId`), as the action does.
 //! - The order of checks: peer identity (403), node access with ServingNode::Gateway (403), then validation (422),
 //!   as the middleware runs before the controller's FormRequest.
 //! - Each row through ActivityData, with the properties sanitizer; `meta {limit, count, request_id}`.
 //! - Wrapped in the read audit (crate::read_audit): path `api/v1/activities`, so a caller's filtered reads share one
 //!   sample window, as in PHP.
 //!
-//! Not ported: the `status`, `command`, `caller_node_id` and `target_node_id` filters. A request that sends one is
-//! refused with a 422 naming it, rather than answered unfiltered. A query beyond PHP's `max_input_vars` (1000) or
-//! `max_input_nesting_level` (64) is refused with a 422 (`details.query`), where PHP drops the excess. A query beyond PHP's `max_input_vars` (1000) or
-//! `max_input_nesting_level` (64) is refused with a 422 (`details.query`), where PHP drops the excess.
+//! A query beyond PHP's `max_input_vars` (1000) or `max_input_nesting_level` (64) is refused with a 422
+//! (`details.query`), where PHP drops the excess.
 
 use std::net::SocketAddr;
 
@@ -24,8 +23,6 @@ use laravel::axum::response::Response;
 use serde_json::{Map, Value, json};
 
 use crate::activity_http::{ActivityRow, Answer, active_peer, activity_data, error, gateway_access, gateway_db, request_id, respond};
-
-const UNPORTED: &[&str] = &["status", "command", "caller_node_id", "target_node_id"];
 
 /// One query parameter as Laravel's request input sees it after TrimStrings and ConvertEmptyStringsToNull. A bracketed
 /// name (`limit[]=`) makes the value an array.
@@ -101,6 +98,43 @@ fn integer_rule(field: &str, label: &str, value: &Input, min: i64, max: Option<i
     }
 }
 
+/// `['sometimes', 'string', 'min:<min>', 'max:<max>']`: string-form size messages ("characters"); the size of a
+/// non-string is its count (array) or 0 (null).
+fn string_rule(field: &str, label: &str, value: &Input, min: usize, max: usize, errors: &mut Map<String, Value>) {
+    let mut messages = Vec::new();
+    if !matches!(value, Input::Text(_)) {
+        messages.push(format!("The {label} field must be a string."));
+    }
+    let size = match value {
+        Input::Text(t) => t.chars().count(),
+        Input::Null => 0,
+        Input::Array(n) => *n,
+    };
+    if size < min {
+        messages.push(format!("The {label} field must be at least {min} characters."));
+    }
+    if size > max {
+        messages.push(format!("The {label} field must not be greater than {max} characters."));
+    }
+    if !messages.is_empty() {
+        errors.insert(field.to_owned(), json!(messages));
+    }
+}
+
+/// `['sometimes', 'string', Rule::in(['running', 'succeeded', 'failed'])]`.
+fn status_rule(value: &Input, errors: &mut Map<String, Value>) {
+    let mut messages = Vec::new();
+    if !matches!(value, Input::Text(_)) {
+        messages.push("The status field must be a string.".to_owned());
+    }
+    if !matches!(value, Input::Text(t) if ["running", "succeeded", "failed"].contains(&t.as_str())) {
+        messages.push("The selected status is invalid.".to_owned());
+    }
+    if !messages.is_empty() {
+        errors.insert("status".to_owned(), json!(messages));
+    }
+}
+
 fn is_uuid(text: &str) -> bool {
     let b = text.as_bytes();
     b.len() == 36
@@ -149,10 +183,17 @@ async fn list_inner(peer: SocketAddr, query: Option<&str>, request_id: &str) -> 
     if let Some(v) = input(&params, "before_id") {
         integer_rule("before_id", "before id", &v, 1, None, &mut errors);
     }
-    for unported in UNPORTED {
-        if params.contains_key(*unported) {
-            errors.insert((*unported).to_owned(), json!([format!("The {unported} filter is not supported by this port.")]));
-        }
+    if let Some(v) = input(&params, "status") {
+        status_rule(&v, &mut errors);
+    }
+    if let Some(v) = input(&params, "command") {
+        string_rule("command", "command", &v, 1, 255, &mut errors);
+    }
+    if let Some(v) = input(&params, "caller_node_id") {
+        integer_rule("caller_node_id", "caller node id", &v, 1, None, &mut errors);
+    }
+    if let Some(v) = input(&params, "target_node_id") {
+        integer_rule("target_node_id", "target node id", &v, 1, None, &mut errors);
     }
     if !errors.is_empty() {
         return Ok(error(StatusCode::UNPROCESSABLE_ENTITY, "validation.failed", "The request data is invalid.", Value::Object(errors)));
@@ -163,26 +204,45 @@ async fn list_inner(peer: SocketAddr, query: Option<&str>, request_id: &str) -> 
         _ => None,
     };
     let limit = text("limit").and_then(|t| php_int(&t)).unwrap_or(25);
-    let filter_request_id = text("request_id");
-    let before_id = text("before_id").and_then(|t| php_int(&t));
-
+    // ListActivitiesAction: every given filter is an AND-ed equality, in the action's order.
+    enum Bind {
+        Text(String),
+        Int(i64),
+    }
+    let mut filters: Vec<(&str, Bind)> = Vec::new();
+    if let Some(r) = text("request_id") {
+        filters.push(("request_id = ?", Bind::Text(r)));
+    }
+    if let Some(b) = text("before_id").and_then(|t| php_int(&t)) {
+        filters.push(("id < ?", Bind::Int(b)));
+    }
+    if let Some(st) = text("status") {
+        filters.push(("status = ?", Bind::Text(st)));
+    }
+    if let Some(c) = text("command") {
+        filters.push(("command = ?", Bind::Text(c)));
+    }
+    if let Some(n) = text("caller_node_id").and_then(|t| php_int(&t)) {
+        filters.push(("caller_node_id = ?", Bind::Int(n)));
+    }
+    if let Some(n) = text("target_node_id").and_then(|t| php_int(&t)) {
+        filters.push(("target_node_id = ?", Bind::Int(n)));
+    }
     let mut sql = String::from(
         "select id, request_id, command, caller_node_id, target_node_id, caller_ip, status, duration_ms, exit_code,
                 error_code, subject_type, subject_id, properties, created_at from activity_log where request_id != ?",
     );
-    if filter_request_id.is_some() {
-        sql.push_str(" and request_id = ?");
-    }
-    if before_id.is_some() {
-        sql.push_str(" and id < ?");
+    for (clause, _) in &filters {
+        sql.push_str(" and ");
+        sql.push_str(clause);
     }
     sql.push_str(" order by id desc limit ?");
     let mut q = gateway_db()?.query(laravel::db::sqlx::AssertSqlSafe(sql)).bind(request_id.to_owned());
-    if let Some(r) = filter_request_id {
-        q = q.bind(r);
-    }
-    if let Some(b) = before_id {
-        q = q.bind(b);
+    for (_, bind) in filters {
+        q = match bind {
+            Bind::Text(t) => q.bind(t),
+            Bind::Int(i) => q.bind(i),
+        };
     }
     let rows = q.bind(limit).select_as::<ActivityRow>().await?;
     let data: Vec<Value> = rows.iter().map(activity_data).collect();
