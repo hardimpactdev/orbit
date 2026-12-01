@@ -7,6 +7,7 @@ namespace App\Domain\Tasks;
 use App\Actions\Instances\StartInstanceDestroyAction;
 use App\Actions\Operations\StartOperationAction;
 use App\Domain\Operations\OperationIdempotency;
+use App\Domain\Operations\OperationKinds;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Shared\ResourceOperationException;
@@ -15,6 +16,7 @@ use App\Models\Instance;
 use App\Models\Operation;
 use App\Models\Task;
 use Closure;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\DB;
 
 /**
@@ -63,9 +65,28 @@ final readonly class TaskEnd
      */
     public static function published(Task $group): array
     {
-        return array_values(Operation::query()->where('kind', 'tasks.publish')->where('target_type', 'task_group')->where('target_id', $group->id)
-            ->where('status', OperationStatus::Succeeded)->pluck('result')
+        return array_values(self::successfulPublishes($group)->pluck('result')
             ->map(static fn (mixed $result): mixed => is_array($result) ? ($result['commit'] ?? null) : null)->filter(static fn (mixed $commit): bool => is_string($commit))->unique()->all());
+    }
+
+    /** The last commit pushed, including a push-only republish, provided the group still watches its most recently published PR. */
+    public static function watchedPublicationCommit(Task $group): ?string
+    {
+        if ($group->pr_url === null || $group->pr_url !== $group->watched_pr_url) {
+            return null;
+        }
+        $publishes = self::successfulPublishes($group)->latest('id')->toBase();
+        $url = (clone $publishes)->whereNotNull('result->pull_request_url')->value('result->pull_request_url');
+        $commit = $publishes->value('result->commit');
+
+        return $url === $group->pr_url && is_string($commit) && $commit !== '' ? $commit : null;
+    }
+
+    /** @return Builder<Operation> */
+    private static function successfulPublishes(Task $group): Builder
+    {
+        return Operation::query()->where('kind', OperationKinds::TasksPublish)->where('target_type', OperationKinds::TaskGroupTarget)
+            ->where('target_id', $group->id)->where('status', OperationStatus::Succeeded);
     }
 
     /** Refuses while an Operation holds the copy: its create still runs, or an earlier destroy has not ended. Call before any change. */
@@ -74,7 +95,7 @@ final readonly class TaskEnd
         $held = Operation::query()->exceptFleetWait()->where('target_type', 'instance')->where('target_id', $copy->id)
             ->whereNotIn('status', OperationStatus::terminalValues())->value('id');
         if ($held !== null) {
-            throw new ResourceOperationException('operation.target_busy', 'An Operation still holds the task copy; cancel again when it has ended.', 409,
+            throw new ResourceOperationException('operation.target_busy', 'An Operation still holds the task copy. Retry this request when it has ended.', 409,
                 details: ['operation_id' => $held]);
         }
     }

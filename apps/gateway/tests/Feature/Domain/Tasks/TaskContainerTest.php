@@ -26,6 +26,8 @@ use App\Domain\GitHub\GitHubApi;
 use App\Domain\GitHub\GitHubApiException;
 use App\Domain\GitHub\GitHubAppCredentials;
 use App\Domain\GitHub\GitHubAppStore;
+use App\Domain\GitHub\GitHubCommitComparison;
+use App\Domain\GitHub\GitHubComparisonStatus;
 use App\Domain\GitHub\GitHubPullRequest;
 use App\Domain\GitHub\GitHubPullRequestState;
 use App\Domain\Instances\ContainerModelRoute;
@@ -114,6 +116,7 @@ use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Mockery\MockInterface;
+use Tests\Support\TaskDoneFixture;
 use Tests\TestCase;
 
 uses(LazilyRefreshDatabase::class);
@@ -1774,6 +1777,146 @@ describe('a complete of a group that owns a copy', function (): void {
             ->and($group->refresh()->status)->toBe(TaskGroupStatus::Completed)
             ->and($group->taskable_id)->toBe($copy->id);
     });
+});
+
+describe('completing a parked copy group', function (): void {
+    beforeEach(function (): void {
+        [$this->group, $this->copy] = watchedCopy();
+        $group = $this->group;
+        $group->tasks()->update(['status' => TaskStatus::Completed]);
+        $last = $group->tasks()->create(['title' => 'Second step', 'brief' => 'Done.', 'position' => 2, 'status' => TaskStatus::Completed]);
+        $this->check = TaskDoneFixture::check($group, $last, TaskDoneFixture::Commit);
+        $this->publish = TaskDoneFixture::copyPublish($group, 7);
+        $this->publish->update(['input' => [...$this->publish->input, 'check' => $this->check->id]]);
+        $group->update(['status' => TaskGroupStatus::Backlog, 'pr_url' => $group->watched_pr_url, 'watched_pr_number' => 7]);
+        TaskComment::query()->create(['task_group_id' => $group->id, 'task_id' => $last->id, 'type' => TaskCommentType::Approved,
+            'body' => 'Approved.', 'author' => 'reviewer', 'commit_sha' => TaskDoneFixture::Commit, 'posted_at' => now()]);
+        copyApiCaller($this);
+
+        $github = $this->github = Mockery::mock(GitHubApi::class);
+        $github->shouldReceive('repositoryInstallation')->andReturn(7);
+        $github->shouldReceive('repositoryPullRequestReadToken', 'repositoryReadToken')->andReturn('fixture');
+        $this->pull = new GitHubPullRequest(GitHubPullRequestState::Merged, null, null, TaskDoneFixture::Commit, 'main', mergedAt: '2026-11-30T20:11:33Z');
+        $github->shouldReceive('pullRequest')->with('fixture', Mockery::on(fn ($r) => $r->owner === 'nckrtl' && $r->name === 'trial'), 7)
+            ->andReturnUsing(fn (): GitHubPullRequest => $this->pull)->byDefault();
+        // GitHub deleted the task branch on merge. The approved-work check compares against the merged PR's head.
+        $github->shouldReceive('branchHead')->andReturn(null)->byDefault();
+        $github->shouldReceive('compareCommits')->andReturnUsing(static fn (string $token, $repo, string $base, string $head): GitHubCommitComparison => new GitHubCommitComparison($base === $head ? GitHubComparisonStatus::Identical : GitHubComparisonStatus::Diverged, $base, $head))->byDefault();
+        app()->instance(GitHubApi::class, $github);
+    });
+
+    it('reconciles the published merge over HTTP and releases only the retained copy after its destroy succeeds', function (): void {
+        $group = $this->group;
+        $source = $group->project->defaultInstance()->firstOrFail();
+        $this->getJson("/api/v1/tasks/{$group->id}")->assertOk()
+            ->assertJsonPath('data.status', 'backlog')->assertJsonPath('data.watched_pr_state', 'open')
+            ->assertJsonPath('data.publication.state', 'published')->assertJsonPath('data.publication.check_id', $this->check->id)
+            ->assertJsonPath('data.publication.commit', TaskDoneFixture::Commit)->assertJsonPath('data.publication.operation_id', $this->publish->id);
+
+        $this->postJson("/api/v1/tasks/{$group->id}/complete")->assertOk()->assertJsonPath('data.status', 'completed')
+            ->assertJsonPath('data.watched_pr_state', 'merged');
+        $destroy = Operation::query()->where('kind', 'instance.destroy')->sole();
+        expect($destroy->target_id)->toBe($this->copy->id)->and($group->refresh()->taskable_id)->toBe($this->copy->id)
+            ->and($group->watched_pr_completion)->toBe('merged')->and($group->merged_at?->toIso8601ZuluString())->toBe('2026-11-30T20:11:33Z')
+            ->and($group->settled_at)->not->toBeNull()->and($group->tasks()->where('status', TaskStatus::Completed)->count())->toBe(2);
+
+        $this->postJson("/api/v1/tasks/{$group->id}/complete")->assertOk();
+        expect(Operation::query()->where('kind', 'instance.destroy')->count())->toBe(1);
+        destroySucceeded($destroy);
+        expect($destroy->refresh()->status)->toBe(OperationStatus::Succeeded)->and(Instance::query()->find($this->copy->id))->toBeNull()
+            ->and($group->refresh()->taskable_id)->toBeNull()->and($group->status)->toBe(TaskGroupStatus::Completed)
+            ->and(Instance::query()->where('project_id', $group->project_id)->sole()->id)->toBe($source->id)
+            ->and($this->publish->refresh()->status)->toBe(OperationStatus::Succeeded);
+    });
+
+    it('accepts a push-only republish whose commit is an ancestor of the merged head', function (): void {
+        $group = $this->group;
+        $commit = str_repeat('c', 40);
+        $head = str_repeat('d', 40);
+        $later = $this->publish->replicate();
+        $later->input = [...$later->input, 'commit' => $commit];
+        $later->result = [...$later->result, 'commit' => $commit, 'pull_request_url' => null, 'pull_request_number' => null];
+        $later->save();
+        $group->tasks()->firstOrFail()->update(['status' => TaskStatus::Cancelled]);
+        $this->pull = new GitHubPullRequest(GitHubPullRequestState::Merged, null, null, $head, 'main');
+        $this->github->shouldReceive('compareCommits')->with('fixture', Mockery::any(), $commit, $head)->once()
+            ->andReturn(new GitHubCommitComparison(GitHubComparisonStatus::Ahead, $commit, $commit));
+        $this->github->shouldReceive('compareCommits')->with('fixture', Mockery::any(), TaskDoneFixture::Commit, $head)
+            ->andReturn(new GitHubCommitComparison(GitHubComparisonStatus::Ahead, TaskDoneFixture::Commit, TaskDoneFixture::Commit));
+
+        $this->postJson("/api/v1/tasks/{$group->id}/complete")->assertOk()->assertJsonPath('data.status', 'completed');
+        expect(Operation::query()->where('kind', 'instance.destroy')->sole()->target_id)->toBe($this->copy->id)
+            ->and($group->tasks()->firstOrFail()->status)->toBe(TaskStatus::Cancelled);
+    });
+
+    it('leaves a child added during the GitHub read open and retains the copy', function (): void {
+        $group = $this->group;
+        $this->github->shouldReceive('branchHead')->andReturn(TaskDoneFixture::Commit);
+        $this->github->shouldReceive('pullRequest')->andReturnUsing(function () use ($group): GitHubPullRequest {
+            $group->tasks()->create(['title' => 'Follow-up', 'brief' => 'New work.', 'position' => 3, 'status' => TaskStatus::Todo]);
+
+            return $this->pull;
+        });
+
+        $this->postJson("/api/v1/tasks/{$group->id}/complete")->assertConflict()
+            ->assertJsonPath('error.code', 'tasks.not_settling')->assertJsonPath('error.details.reason', 'status');
+        expect($group->refresh()->status)->toBe(TaskGroupStatus::Backlog)->and($group->watched_pr_completion)->toBeNull()
+            ->and($group->tasks()->where('status', TaskStatus::Todo)->count())->toBe(1)
+            ->and($group->taskable_id)->toBe($this->copy->id)->and(Operation::query()->where('kind', 'instance.destroy')->exists())->toBeFalse();
+    });
+
+    it('requires the current publication even when a previous merge was recorded', function (Closure $change, string $reason): void {
+        $group = $this->group;
+        $group->update(['watched_pr_completion' => 'merged']);
+        $change($this);
+
+        $this->postJson("/api/v1/tasks/{$group->id}/complete")->assertConflict()
+            ->assertJsonPath('error.code', 'tasks.not_settling')->assertJsonPath('error.details.reason', $reason);
+
+        expect($group->refresh()->status)->toBe(TaskGroupStatus::Backlog)->and($group->taskable_id)->toBe($this->copy->id)
+            ->and($group->settled_at)->toBeNull()->and($group->watched_pr_state)->toBe('open')
+            ->and(Operation::query()->where('kind', 'instance.destroy')->exists())->toBeFalse();
+    })->with([
+        'no children' => [fn ($test) => $test->group->tasks()->delete(), 'status'],
+        'an unfinished child' => [fn ($test) => $test->group->tasks()->firstOrFail()->update(['status' => TaskStatus::Reserved]), 'status'],
+        'no publish succeeded' => [fn ($test) => $test->publish->update(['status' => OperationStatus::Failed]), 'publication'],
+        'watching a different PR' => [fn ($test) => $test->group->update(['watched_pr_url' => 'https://github.com/nckrtl/trial/pull/8']), 'publication'],
+        'the publish opened another PR' => [fn ($test) => $test->publish->update(['result' => [...$test->publish->result, 'pull_request_url' => 'https://github.com/nckrtl/trial/pull/8']]), 'publication'],
+        'a newer publish opened another PR' => [function ($test): void {
+            $later = $test->publish->replicate();
+            $later->result = [...$later->result, 'pull_request_url' => 'https://github.com/nckrtl/trial/pull/8', 'pull_request_number' => 8];
+            $later->save();
+        }, 'publication'],
+        'the watched PR is open' => [fn ($test) => $test->pull = new GitHubPullRequest(GitHubPullRequestState::Open, null, null, TaskDoneFixture::Commit, 'main'), 'publication_not_merged'],
+        'closed without merging' => [fn ($test) => $test->pull = new GitHubPullRequest(GitHubPullRequestState::Closed, null, null, TaskDoneFixture::Commit, 'main'), 'publication_not_merged'],
+        'GitHub cannot read the PR' => [fn ($test) => $test->github->shouldReceive('pullRequest')->andThrow(GitHubApiException::unavailable()), 'publication_not_merged'],
+        'merged into a different branch' => [fn ($test) => $test->pull = new GitHubPullRequest(GitHubPullRequestState::Merged, null, null, TaskDoneFixture::Commit, 'other'), 'publication_not_merged'],
+        'a later push is absent from the merged head' => [function ($test): void {
+            $later = $test->publish->replicate();
+            $later->input = [...$later->input, 'commit' => str_repeat('c', 40)];
+            $later->result = [...$later->result, 'commit' => str_repeat('c', 40), 'pull_request_url' => null, 'pull_request_number' => null];
+            $later->save();
+        }, 'publication_not_merged'],
+    ]);
+
+    it('keeps the parked group and its copy when a normal completion guard refuses', function (Closure $change, string $code): void {
+        $group = $this->group;
+        $change($this);
+
+        $this->postJson("/api/v1/tasks/{$group->id}/complete")->assertConflict()->assertJsonPath('error.code', $code);
+
+        expect($group->refresh()->status)->toBe(TaskGroupStatus::Backlog)->and($group->taskable_id)->toBe($this->copy->id)
+            ->and($group->settled_at)->toBeNull()->and($group->watched_pr_completion)->toBeNull()->and($group->watched_pr_state)->toBe('open')
+            ->and(Operation::query()->where('kind', 'instance.destroy')->exists())->toBeFalse();
+    })->with([
+        'an approved commit absent from origin' => [fn ($test) => TaskComment::query()->where('task_group_id', $test->group->id)->update(['commit_sha' => str_repeat('d', 40)]), 'tasks.approved_work_unpublished'],
+        'an untracked file' => [fn ($test) => $test->ssh->answer = [...$test->ssh->answer, 'state' => 'dirty', 'untracked' => ['count' => 1, 'names' => ['new.php']]], 'tasks.copy_unpublished_work'],
+        'an unreadable copy' => [fn ($test) => $test->ssh->answer = [...$test->ssh->answer, 'state' => 'unknown', 'reason' => 'stopped'], 'tasks.copy_workspace_unknown'],
+        'an Operation holds the group' => [fn ($test) => Operation::query()->create(['kind' => 'tasks.publish', 'target_type' => 'task_group', 'target_id' => $test->group->id,
+            'status' => OperationStatus::Running, 'attempts' => 1, 'input' => []]), 'operation.target_busy'],
+        'an Operation holds the copy' => [fn ($test) => Operation::query()->create(['kind' => 'instance.complete', 'target_type' => 'instance', 'target_id' => $test->copy->id,
+            'status' => OperationStatus::Running, 'attempts' => 1, 'input' => []]), 'operation.target_busy'],
+    ]);
 });
 
 describe('a stop of a subtask in a copy', function (): void {
