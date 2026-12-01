@@ -2,9 +2,14 @@
 set -euo pipefail
 umask 077
 D=$1
-[[ $2 == php ]] || { echo "Rust bridge binary and private listener are required" >&2; exit 1; }
+owner=$2
 base=/home/orbit/rd-ef6e
-cd "$base/php/apps/gateway"
+bridge="$base/bridge-50e40d378b93f172dcbde2e973e5898fa862db93"
+case "$owner" in
+    php) cd "$base/php/apps/gateway" ;;
+    rust) cd "$bridge/apps/gateway" ;;
+    *) exit 2 ;;
+esac
 source "$D/env.sh"
 mkdir -p "$D"/{ca,storage/logs,storage/framework/{cache/data,views,sessions},cache}
 openssl req -x509 -newkey rsa:4096 -nodes -days 2 -subj /CN=rd-proof -addext basicConstraints=critical,CA:TRUE -keyout "$D/keys/ca.key" -out "$D/ca/root.pem" 2>/dev/null
@@ -22,6 +27,17 @@ php "$base/seed.php"
 php -r 'require "vendor/autoload.php"; $app=require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); echo App\Infrastructure\Engine\GatewayBus::config();' | sed "s@/var/lib/nats@$D/nats@" >"$D/nats.conf"
 launch() { local name=$1; shift; setsid "$@" </dev/null >"$D/$name.log" 2>&1 & }
 launch nats "$SPIKE_NATS_BIN" -c "$D/nats.conf"
+if [[ $owner == rust ]]; then
+    mkdir -m 0700 "$D/sockets"
+    export ORBIT_RUST_ROUTE_SOCKET="$D/sockets/route.sock" ORBIT_RUST_ENGINE_SOCKET="$D/sockets/engine.sock"
+    launch route env SPIKE_ROUTE_SOCKET="$ORBIT_RUST_ROUTE_SOCKET" SPIKE_TRACE_FAMILY_INGRESS=1 "$bridge/gateway" serve
+    launch worker "$bridge/gateway" engine:worker
+    for i in {1..100}; do
+        [[ -S $ORBIT_RUST_ROUTE_SOCKET && -S $ORBIT_RUST_ENGINE_SOCKET ]] && break
+        sleep .1
+    done
+    [[ -S $ORBIT_RUST_ROUTE_SOCKET && -S $ORBIT_RUST_ENGINE_SOCKET ]] || { cat "$D/route.log" "$D/worker.log" >&2; exit 1; }
+fi
 launch engine php artisan orbit:engine-consume
 launch queue php artisan queue:work database --queue=operation-starts --sleep=1 --tries=1 --timeout=120
 launch tap php "$base/observe-bus.php"
