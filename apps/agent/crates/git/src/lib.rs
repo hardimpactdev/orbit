@@ -151,6 +151,17 @@ pub struct NodeSystem {
     /// A test's clock: once the read reaches the named phase, every later reading of the clock is an hour ahead.
     #[cfg(test)]
     pub(crate) expire_at: Option<(&'static str, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+    /// A test's log of `(relative_path, identity)` passed to [`Self::read_beneath`].
+    #[cfg(test)]
+    pub(crate) read_identities: Option<Arc<std::sync::Mutex<Vec<ReadRecord>>>>,
+}
+
+/// One [`NodeSystem::read_beneath`] call recorded in a test: the relative path and the account it ran as.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReadRecord {
+    pub(crate) relative: PathBuf,
+    pub(crate) identity: Option<(u32, u32)>,
 }
 
 /// `at` in an order: one Incus instance on this host and a non-root user in it.
@@ -386,6 +397,8 @@ impl NodeSystem {
             script: None,
             #[cfg(test)]
             expire_at: None,
+            #[cfg(test)]
+            read_identities: None,
         }
     }
 
@@ -433,7 +446,7 @@ impl NodeSystem {
 
     /// Reads at most `limit` bytes of `relative` beneath `root`, as [`Self::as_user`] when the order named an account.
     ///
-    /// The directory is opened first. The file is opened from that handle after the account drop, and `head` reads that
+    /// The directory is opened first. The file is opened from that handle after any account drop, and `head` reads that
     /// same handle, so a later change to the path cannot point the read somewhere else.
     ///
     /// # Errors
@@ -447,6 +460,13 @@ impl NodeSystem {
     ) -> Result<Beneath, Failure> {
         use std::os::unix::process::CommandExt as _;
         self.within_budget()?;
+        #[cfg(test)]
+        if let Some(log) = &self.read_identities {
+            log.lock().expect("read log").push(ReadRecord {
+                relative: relative.to_path_buf(),
+                identity: self.identity,
+            });
+        }
         let parts = path_cstrings(relative)?;
         if parts.is_empty() {
             return Ok(Beneath::NotPlain);
@@ -468,8 +488,8 @@ impl NodeSystem {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        // SAFETY: `pre_exec` runs in the child after `fork` and before `exec`. It drops to the order's account, opens
-        // `relative` from the inherited directory, and leaves that file on `target` for `head`.
+        // SAFETY: `pre_exec` runs in the child after `fork` and before `exec`. When an account is set it drops to it,
+        // then opens `relative` from the inherited directory and leaves that file on `target` for `head`.
         unsafe {
             command.pre_exec(move || open_for_head(uid_gid, root_fd, &parts, target));
         }

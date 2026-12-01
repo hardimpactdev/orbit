@@ -200,33 +200,34 @@ fn scan(system: &NodeSystem, input: &Value) -> Result<Export, Failure> {
     under_root(&root, &repository)?;
     let head = commit(&input.head)?;
     let start = commit(&input.start)?;
-    let system = system.as_user(input.user.uid, input.user.gid);
-    system.within_budget()?;
-    if !system.exists(UNAVAILABLE, &repository)? {
+    let user = system.as_user(input.user.uid, input.user.gid);
+    user.within_budget()?;
+    if !user.exists(UNAVAILABLE, &repository)? {
         return Err(Failure::new(
             "git.repository_missing",
             "the repository is not there",
         ));
     }
-    require_repository(&system, FAILED, &repository, crate::Kind::Root)?;
+    require_repository(&user, FAILED, &repository, crate::Kind::Root)?;
     let repository = std::fs::canonicalize(&repository)
         .map_err(|_| Failure::new(UNAVAILABLE, "the repository is not there"))?;
     no_wildcard(&repository)?;
     under_root(&root, &repository)?;
-    let values = sources(&system, &root, &input.sources, input.discover.as_ref())?;
+    // Source files are read as the executor; Git and the proposed body run as `user`.
+    let values = sources(system, &root, &input.sources, input.discover.as_ref())?;
     let body = input
         .body
         .as_deref()
-        .map(|body| read_body(&system, &root, &repository, body))
+        .map(|body| read_body(&user, &root, &repository, body))
         .transpose()?
         .flatten();
-    if !commit_exists(&system, &repository, head)? || !commit_exists(&system, &repository, start)? {
+    if !commit_exists(&user, &repository, head)? || !commit_exists(&user, &repository, start)? {
         return Err(Failure::new(
             UNAVAILABLE,
             "the head or the start is not a commit in the repository",
         ));
     }
-    let objects = rev_list(&system, &repository, head, start)?;
+    let objects = rev_list(&user, &repository, head, start)?;
     if objects.len() > MAX_OBJECTS {
         return Err(Failure::new(
             UNAVAILABLE,
@@ -240,10 +241,10 @@ fn scan(system: &NodeSystem, input: &Value) -> Result<Export, Failure> {
         ));
     }
     // The signed deadline covers the walk, not only the Git calls above it.
-    system.mark("objects");
-    system.within_budget()?;
-    let (counts, mut count) = tally(&system, &repository, &objects, &values, body.as_deref())?;
-    let shown = public(&system, &repository, start, &values, &counts)?;
+    user.mark("objects");
+    user.within_budget()?;
+    let (counts, mut count) = tally(&user, &repository, &objects, &values, body.as_deref())?;
+    let shown = public(&user, &repository, start, &values, &counts)?;
     for (index, hits) in counts.iter().enumerate() {
         if !shown.contains(&index) {
             count = count
@@ -252,8 +253,8 @@ fn scan(system: &NodeSystem, input: &Value) -> Result<Export, Failure> {
         }
     }
     // A scan that found nothing still must not answer after the deadline.
-    system.mark("verdict");
-    system.within_budget()?;
+    user.mark("verdict");
+    user.within_budget()?;
     Ok(Export {
         verdict: if count == 0 { "clean" } else { "refused" },
         count,
@@ -1766,5 +1767,79 @@ mod tests {
         assert_eq!(failure.detail, "the repository is refused");
         assert!(!failure.detail.contains("review-marker"));
         assert!(!failure.detail.contains("instead"));
+    }
+
+    #[test]
+    fn source_reads_keep_executor_identity_while_body_reads_use_the_user_identity() {
+        let (_base, copy, mut system) = scratch();
+        let (tree, first, second) = work(&copy);
+        let (uid, gid) = ids();
+        let source = copy.join("secret.txt");
+        std::fs::write(&source, format!("{}\n", secret())).expect("source");
+        let machines = copy.join("machines");
+        std::fs::create_dir(&machines).expect("machines");
+        std::fs::create_dir(machines.join("demo-nested-1")).expect("machine");
+        std::fs::write(
+            machines.join("demo-nested-1/inner.env"),
+            "INNER=inner-source-0123456789\n",
+        )
+        .expect("inner");
+        std::fs::create_dir(tree.join("notes")).expect("notes");
+        std::fs::write(tree.join("notes/body.txt"), format!("see {}\n", secret())).expect("body");
+
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        system.read_identities = Some(std::sync::Arc::clone(&log));
+
+        let mut order = prepared(
+            &tree,
+            &second,
+            &first,
+            json!([
+                {"path": source, "kind": "file"},
+                {"path": "inner.env", "kind": "env", "scope": "inner"}
+            ]),
+        );
+        order["discover"] = json!({"path": machines, "contains": "nested"});
+        order["body"] = json!("notes/body.txt");
+
+        let done = answered(&system, &order);
+        assert_eq!(
+            done,
+            Export {
+                verdict: "refused",
+                count: 1
+            }
+        );
+        assert_eq!(
+            *log.lock().expect("read log"),
+            vec![
+                crate::ReadRecord {
+                    relative: PathBuf::from("secret.txt"),
+                    identity: None,
+                },
+                crate::ReadRecord {
+                    relative: PathBuf::from("machines/demo-nested-1/inner.env"),
+                    identity: None,
+                },
+                crate::ReadRecord {
+                    relative: PathBuf::from("work/notes/body.txt"),
+                    identity: Some((uid, gid)),
+                },
+            ]
+        );
+
+        let other_uid = if uid == 1 { 2 } else { 1 };
+        let other_user = system.as_user(other_uid, gid);
+        let listed = vec![Source {
+            path: source.display().to_string(),
+            kind: Kind::File,
+            presence: Presence::Optional,
+            scope: Scope::Copy,
+        }];
+        let values = sources(&system, &copy, &listed, None).expect("executor reads source");
+        assert_eq!(values, vec![secret().as_bytes().to_vec()]);
+        let failure =
+            read_body(&other_user, &copy, &tree, "notes/body.txt").expect_err("user drop fails");
+        assert_eq!(failure.code, UNAVAILABLE);
     }
 }
