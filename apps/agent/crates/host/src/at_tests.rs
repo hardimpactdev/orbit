@@ -28,13 +28,15 @@ struct Incus {
     pulled: RefCell<BTreeMap<PathBuf, (u32, u32, u32)>>,
     /// Whether `create` leaves a folder `0:0`, as Incus does for an id outside the instance's map.
     unmapped: Cell<bool>,
+    /// What `incus query /1.0/instances/copy-1/state?project=copies` reports as `status`.
+    status: Cell<&'static str>,
     /// The `prlimit --fsize` bound of each call, `None` for a call without it.
     bounds: RefCell<Vec<Option<u64>>>,
-    /// What goes wrong in the next pull, if anything.
+    /// What goes wrong in the next pull, push, or rename, if anything.
     fault: RefCell<Option<Fault>>,
 }
 
-/// One failure a test sets up for `file.read` with `at`.
+/// One failure a test sets up for `at` calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Fault {
     /// The probe, or the archive pull, fails with this message, as a refused or broken transport does.
@@ -46,6 +48,12 @@ enum Fault {
     /// The staged copy's owner, or its bytes, cannot be read on the Node.
     Owner,
     Bytes,
+    /// `incus file push` writes truncated partial bytes to the destination and fails, as an interrupted or disk-full push does.
+    PushPartial(&'static str),
+    /// `incus file push` succeeds but leaves an unmapped owner (`0:0`), before verification.
+    PushWrongOwner,
+    /// The atomic rename inside the instance fails with this message.
+    Rename(&'static str),
 }
 
 impl Incus {
@@ -56,6 +64,7 @@ impl Incus {
             entries: RefCell::default(),
             pulled: RefCell::default(),
             unmapped: Cell::new(false),
+            status: Cell::new("Running"),
             bounds: RefCell::default(),
             fault: RefCell::default(),
         };
@@ -71,12 +80,18 @@ impl Incus {
         self.calls.borrow().clone()
     }
 
-    /// Each call as its verb and the instance path it names: `probe`, `held`, `push`, `create`, `delete`, `delete --force`
-    /// or `pull`.
+    /// Each call as its verb and the instance path it names: `probe`, `held`, `push`, `create`, `delete`, `delete --force`,
+    /// `pull`, `query`, or `rename`.
     fn verbs(&self) -> Vec<String> {
         self.calls()
             .iter()
             .map(|argv| {
+                if argv.get(1).map(String::as_str) == Some("query") {
+                    return format!("query {}", argv[2]);
+                }
+                if argv.get(3).map(String::as_str) == Some("exec") {
+                    return format!("rename {}", argv.last().map(String::as_str).unwrap_or_default());
+                }
                 let verb = match (argv[4].as_str(), argv[5].as_str()) {
                     ("pull", "--archive") if argv[7].ends_with("/none/held") => "probe",
                     ("pull", "--archive") => "held",
@@ -115,6 +130,50 @@ impl Incus {
 
     fn reset(&self) {
         self.calls.borrow_mut().clear();
+    }
+
+    fn exec_in(&self, argv: &[String]) -> Exit {
+        let done = Exit { code: Some(0), stdout: Vec::new(), stderr: Vec::new() };
+        let error = |message: String| Exit { code: Some(1), stdout: Vec::new(), stderr: format!("Error: {message}\n").into_bytes() };
+        if let Some(Fault::Rename(message)) = self.fault.borrow().clone() {
+            return error(message.to_owned());
+        }
+        if argv.len() == 17 && argv[11..15] == ["/usr/bin/mv", "-T", "-f", "--"] {
+            let (from, to) = (&argv[15], &argv[16]);
+            if matches!(self.entry(to), Some(Entry::Folder { .. })) {
+                return error(format!("mv: cannot overwrite directory '{to}'"));
+            }
+            let Some(entry) = self.entries.borrow_mut().remove(from) else {
+                return error(format!("mv: cannot stat '{from}': No such file or directory"));
+            };
+            self.entries.borrow_mut().insert(to.clone(), entry);
+            return done;
+        }
+        error(format!("unexpected exec {argv:?}"))
+    }
+
+    fn push_in(&self, path: String, content: &[u8], uid: u32, gid: u32, mode: u32) -> Exit {
+        let done = Exit { code: Some(0), stdout: Vec::new(), stderr: Vec::new() };
+        let error = |message: String| Exit { code: Some(1), stdout: Vec::new(), stderr: format!("Error: {message}\n").into_bytes() };
+        let parent = path.rsplit_once('/').map(|(parent, _)| parent.to_owned()).unwrap_or_default();
+        if !matches!(self.followed(&parent), Some(Entry::Folder { .. })) {
+            return error(format!("Failed to open target file \"{path}\": file does not exist"));
+        }
+        match self.fault.borrow().clone() {
+            Some(Fault::PushPartial(message)) => {
+                let partial = &content[..content.len().min(4)];
+                self.entries.borrow_mut().insert(path, Entry::File { bytes: partial.to_vec(), uid, gid, mode });
+                error(message.to_owned())
+            }
+            Some(Fault::PushWrongOwner) => {
+                self.entries.borrow_mut().insert(path, Entry::File { bytes: content.to_vec(), uid: 0, gid: 0, mode });
+                done
+            }
+            _ => {
+                self.entries.borrow_mut().insert(path, Entry::File { bytes: content.to_vec(), uid, gid, mode });
+                done
+            }
+        }
     }
 }
 
@@ -158,17 +217,17 @@ impl System for Incus {
         let done = |stdout: Vec<u8>| Exit { code: Some(0), stdout, stderr: Vec::new() };
         let error = |message: String| Exit { code: Some(1), stdout: Vec::new(), stderr: format!("Error: {message}\n").into_bytes() };
         let missing = || error("file does not exist".to_owned());
+        if argv.get(1).map(String::as_str) == Some("query") {
+            return Ok(done(json!({"status": self.status.get()}).to_string().into_bytes()));
+        }
+        if argv.get(3).map(String::as_str) == Some("exec") {
+            return Ok(self.exec_in(argv));
+        }
         let last = argv.last().expect("a target");
         Ok(match (argv[4].as_str(), argv[5].as_str()) {
             ("push", _) => {
-                let path = inside(last);
-                let parent = path.rsplit_once('/').map(|(parent, _)| parent.to_owned()).unwrap_or_default();
-                if !matches!(self.followed(&parent), Some(Entry::Folder { .. })) {
-                    return Ok(error(format!("Failed to open target file \"{path}\": file does not exist")));
-                }
                 let (uid, gid, mode) = (flag("--uid").parse().expect("uid"), flag("--gid").parse().expect("gid"), u32::from_str_radix(&flag("--mode"), 8).expect("mode"));
-                self.entries.borrow_mut().insert(path, Entry::File { bytes: stdin.expect("content on standard input").to_vec(), uid, gid, mode });
-                done(Vec::new())
+                self.push_in(inside(last), stdin.expect("content on standard input"), uid, gid, mode)
             }
             ("create", _) => {
                 let (uid, gid) = if self.unmapped.get() { (0, 0) } else { (flag("--uid").parse().expect("uid"), flag("--gid").parse().expect("gid")) };
@@ -658,6 +717,7 @@ fn file_read_at_answers_absent_only_for_a_path_that_is_gone_and_fails_every_othe
 }
 
 fn env_file(incus: &Incus, bytes: &str, uid: u32) {
+    incus.file("/etc/passwd", b"root:x:0:0:root:/root:/bin/bash\nu:x:1000:1000:User:/home/u:/bin/bash\n", 0, 0, 0o644);
     incus.folder("/app", 0o755);
     incus.file("/app/.env", bytes.as_bytes(), uid, 1000, 0o640);
 }
@@ -666,20 +726,123 @@ fn env_order(value: &str) -> Value {
     json!({"path": "/app/.env", "user": "u", "at": at(), "values": [{"key": "APP_URL", "value": value}, {"key": "NEW", "value": "y"}]})
 }
 
+fn staged_siblings(incus: &Incus) -> Vec<String> {
+    incus.entries.borrow().keys().filter(|path| path.starts_with("/app/..env.partial-")).cloned().collect()
+}
+
 #[test]
 fn dotenv_ensure_at_writes_literal_references_keeps_other_keys_and_repeats() {
     let incus = Incus::new();
     env_file(&incus, "# keep\nOTHER=stay\nAPP_URL=old\nAPP_URL=older\n", 1000);
     let order = env_order("https://$HOST/${NAME}");
     assert_eq!(dotenv_ensure(&incus, &order), Ok(1));
-    assert_eq!(incus.verbs(), ["probe /app/.env", "held /app/.env", "push /app/.env", "probe /app/.env", "held /app/.env"]);
-    assert!(incus.calls().iter().all(|argv| argv[3] == "file"), "incus file, never exec");
+    let verbs = incus.verbs();
+    assert!(verbs.iter().all(|verb| verb != "push /app/.env"), "never truncates live file in place: {verbs:?}");
+    let pushed: Vec<&str> = verbs.iter().filter_map(|verb| verb.strip_prefix("push ")).collect();
+    assert_eq!(pushed.len(), 1);
+    let staged = pushed[0];
+    assert!(staged.starts_with("/app/..env.partial-"), "staged beside target: {staged}");
+    assert_eq!(
+        verbs,
+        [
+            "probe /app/.env",
+            "held /app/.env",
+            "pull /etc/passwd",
+            "query /1.0/instances/copy-1/state?project=copies",
+            &format!("probe {staged}"),
+            &format!("push {staged}"),
+            &format!("probe {staged}"),
+            &format!("held {staged}"),
+            "rename /app/.env",
+            "probe /app/.env",
+            "held /app/.env",
+        ]
+    );
+    assert_eq!(staged_siblings(&incus), Vec::<String>::new(), "no staged sibling left behind");
     let Entry::File { bytes, uid, gid, mode } = incus.entry("/app/.env").expect("file") else { panic!("a file") };
     assert_eq!(bytes, b"# keep\nOTHER=stay\nAPP_URL=old\nAPP_URL=https://$HOST/${NAME}\nNEW=y\n");
     assert_eq!((uid, gid, mode), (1000, 1000, 0o640));
     incus.reset();
     assert_eq!(dotenv_ensure(&incus, &order), Ok(0));
-    assert_eq!(incus.verbs(), ["probe /app/.env", "held /app/.env"]);
+    assert_eq!(incus.verbs(), ["probe /app/.env", "held /app/.env", "pull /etc/passwd"]);
+}
+
+#[test]
+fn dotenv_ensure_at_resolves_user_inside_the_instance_not_on_the_host() {
+    // Guest-only user absent from the host (`system.user("guestapp")` fails) succeeds when the instance's `/etc/passwd` owns the file.
+    let incus = Incus::new();
+    incus.file("/etc/passwd", b"root:x:0:0:root:/root:/bin/bash\nguestapp:x:2001:2001:App:/home/guestapp:/bin/bash\n", 0, 0, 0o644);
+    incus.folder("/app", 0o755);
+    incus.file("/app/.env", b"OTHER=keep\nAPP_URL=old\n", 2001, 2001, 0o640);
+    let guest_order = json!({"path": "/app/.env", "user": "guestapp", "at": at(), "values": [{"key": "APP_URL", "value": "https://guest.test"}]});
+    assert_eq!(dotenv_ensure(&incus, &guest_order), Ok(1));
+    assert_eq!(incus.entry("/app/.env"), Some(Entry::File { bytes: b"OTHER=keep\nAPP_URL=https://guest.test\n".to_vec(), uid: 2001, gid: 2001, mode: 0o640 }));
+
+    // Differing host and guest UIDs for the same user name `"u"` (host 1000, guest 2500): guest UID 2500 is accepted and host UID 1000 is rejected.
+    let incus = Incus::new();
+    incus.file("/etc/passwd", b"root:x:0:0:root:/root:/bin/bash\nu:x:2500:2500:Guest U:/home/u:/bin/bash\n", 0, 0, 0o644);
+    incus.folder("/app", 0o755);
+    incus.file("/app/.env", b"APP_URL=old\n", 1000, 1000, 0o640);
+    assert_eq!(dotenv_ensure(&incus, &env_order("https://new.test")).expect_err("host uid rejected").code, "dotenv.ensure_failed");
+    assert!(incus.verbs().iter().all(|verb| !verb.starts_with("push")), "no write on uid mismatch");
+    assert_eq!(incus.entry("/app/.env"), Some(Entry::File { bytes: b"APP_URL=old\n".to_vec(), uid: 1000, gid: 1000, mode: 0o640 }));
+
+    incus.reset();
+    incus.file("/app/.env", b"APP_URL=old\n", 2500, 2500, 0o640);
+    assert_eq!(dotenv_ensure(&incus, &env_order("https://new.test")), Ok(1));
+    assert_eq!(incus.entry("/app/.env"), Some(Entry::File { bytes: b"APP_URL=https://new.test\nNEW=y\n".to_vec(), uid: 2500, gid: 2500, mode: 0o640 }));
+
+    // A user present on the host (`"u"`) but absent from the instance's `/etc/passwd` fails before any write.
+    let incus = Incus::new();
+    incus.file("/etc/passwd", b"root:x:0:0:root:/root:/bin/bash\n", 0, 0, 0o644);
+    incus.folder("/app", 0o755);
+    incus.file("/app/.env", b"APP_URL=old\n", 1000, 1000, 0o640);
+    assert_eq!(dotenv_ensure(&incus, &env_order("https://new.test")).expect_err("absent guest user").code, "dotenv.ensure_failed");
+    assert!(incus.verbs().iter().all(|verb| !verb.starts_with("push")), "no write for absent guest user");
+}
+
+#[test]
+fn dotenv_ensure_at_preserves_live_file_and_metadata_when_push_verify_or_rename_fails() {
+    let original = Entry::File { bytes: b"SECRET=keep-me\nAPP_URL=old\n".to_vec(), uid: 1000, gid: 1000, mode: 0o640 };
+
+    // Interrupted / disk-full push leaves the live `.env` untouched, cleans up the partial staged file, and lets a retry succeed with all unrelated keys intact.
+    let incus = Incus::new();
+    env_file(&incus, "SECRET=keep-me\nAPP_URL=old\n", 1000);
+    *incus.fault.borrow_mut() = Some(Fault::PushPartial("write: no space left on device"));
+    assert_eq!(dotenv_ensure(&incus, &env_order("https://next.test")).expect_err("partial push").code, "dotenv.ensure_failed");
+    assert_eq!(incus.entry("/app/.env"), Some(original.clone()), "live file bytes and metadata survive partial push");
+    assert_eq!(staged_siblings(&incus), Vec::<String>::new(), "partial staged file removed");
+    assert!(incus.verbs().iter().any(|verb| verb.starts_with("delete /app/..env.partial-")), "cleanup deleted staged file");
+
+    // Retry after space returns succeeds and keeps the unrelated `SECRET` key.
+    *incus.fault.borrow_mut() = None;
+    assert_eq!(dotenv_ensure(&incus, &env_order("https://next.test")), Ok(1));
+    assert_eq!(incus.entry("/app/.env"), Some(Entry::File { bytes: b"SECRET=keep-me\nAPP_URL=https://next.test\nNEW=y\n".to_vec(), uid: 1000, gid: 1000, mode: 0o640 }));
+
+    // Staged metadata mismatch fails before rename, removes the staged copy, and leaves the live `.env` untouched.
+    let incus = Incus::new();
+    env_file(&incus, "SECRET=keep-me\nAPP_URL=old\n", 1000);
+    *incus.fault.borrow_mut() = Some(Fault::PushWrongOwner);
+    assert_eq!(dotenv_ensure(&incus, &env_order("https://next.test")).expect_err("owner mismatch").code, "dotenv.ensure_failed");
+    assert!(incus.verbs().iter().all(|verb| !verb.starts_with("rename")), "no rename after metadata mismatch");
+    assert_eq!(incus.entry("/app/.env"), Some(original.clone()));
+    assert_eq!(staged_siblings(&incus), Vec::<String>::new());
+
+    // Rename failure removes the staged copy and leaves the live `.env` untouched.
+    let incus = Incus::new();
+    env_file(&incus, "SECRET=keep-me\nAPP_URL=old\n", 1000);
+    *incus.fault.borrow_mut() = Some(Fault::Rename("mv: failed"));
+    assert_eq!(dotenv_ensure(&incus, &env_order("https://next.test")).expect_err("rename failed").code, "dotenv.ensure_failed");
+    assert_eq!(incus.entry("/app/.env"), Some(original.clone()));
+    assert_eq!(staged_siblings(&incus), Vec::<String>::new());
+
+    // Stopped instance fails before staging any file.
+    let incus = Incus::new();
+    env_file(&incus, "SECRET=keep-me\nAPP_URL=old\n", 1000);
+    incus.status.set("Stopped");
+    assert_eq!(dotenv_ensure(&incus, &env_order("https://next.test")).expect_err("stopped instance").code, "dotenv.ensure_failed");
+    assert!(incus.verbs().iter().all(|verb| !verb.starts_with("push")), "stopped instance stages nothing");
+    assert_eq!(incus.entry("/app/.env"), Some(original));
 }
 
 #[test]
@@ -698,6 +861,7 @@ fn dotenv_ensure_at_fails_a_wrong_target_before_a_write() {
     assert_eq!(wrong(&|incus| incus.folder("/app/.env", 0o755)), "dotenv.ensure_failed");
     assert_eq!(wrong(&|incus| drop(incus.entries.borrow_mut().remove("/app/.env"))), "dotenv.ensure_failed");
     assert_eq!(wrong(&|incus| incus.file("/app/.env", b"APP_URL=old\n", 0, 0, 0o640)), "dotenv.ensure_failed");
+    assert_eq!(wrong(&|incus| drop(incus.entries.borrow_mut().remove("/etc/passwd"))), "dotenv.ensure_failed");
     let incus = Incus::new();
     env_file(&incus, "APP_URL=old\n", 1000);
     for input in [json!({"path": "/app/.env", "user": "u", "at": null, "values": [{"key": "A", "value": "1"}]}), json!({"path": "/app/.env", "user": "u", "at": ["copies"], "values": [{"key": "A", "value": "1"}]}), json!({"path": "/app/.env", "user": "u", "at": {"instance": {"project": "copies", "name": "-nope"}}, "values": [{"key": "A", "value": "1"}]})] {

@@ -702,7 +702,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `hostname.ensure` takes `at`: one running Incus instance's `/etc/hostname` through `incus file`, and its kernel name in
         // its init's UTS namespace.
         (5, "hostname.ensure", &["hostname.ensure_at"]),
-        // `dotenv.ensure` takes `at`: one file inside one Incus instance, through `incus file` alone.
+        // `dotenv.ensure` takes `at`: one file inside one Incus instance, staged and renamed atomically.
         (5, "dotenv.ensure", &["dotenv.ensure_at"]),
         // `systemd.unit.restart` takes `at: {instance, socket_root, socket}`: the unit inside an instance of an inner Incus,
         // restarted through that Incus's exec API.

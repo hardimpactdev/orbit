@@ -95,19 +95,26 @@ pub(crate) fn user(system: &impl System, user: &str) -> Result<Option<Entry>, St
     Ok(Some(Entry { user: name, uid, gid, group, home, shell }))
 }
 
-/// The account `user` in the instance's own files; `None` when its `/etc/passwd` holds no line of that name. A missing file,
-/// one that is not UTF-8, a line of the name or of its gid that cannot be parsed, or no group line of its gid fails.
-fn user_in(system: &impl System, at: &At, user: &str) -> Result<Option<Entry>, String> {
-    let file = |path: &str| -> Result<String, String> {
-        let bytes = at.pull(system, path)?.ok_or_else(|| format!("{path} is missing"))?;
-        String::from_utf8(bytes).map_err(|_| format!("{path} holds bytes that are not UTF-8"))
-    };
-    let users = file("/etc/passwd")?;
+/// The passwd entry for `user` in the instance's `/etc/passwd`; `None` when it holds no line of that name. A missing file,
+/// one that is not UTF-8, or a matching line that cannot be parsed fails.
+pub(crate) fn passwd_in(system: &impl System, at: &At, user: &str) -> Result<Option<Passwd>, String> {
+    let bytes = at.pull(system, "/etc/passwd")?.ok_or_else(|| "/etc/passwd is missing".to_owned())?;
+    let users = String::from_utf8(bytes).map_err(|_| "/etc/passwd holds bytes that are not UTF-8".to_owned())?;
     let Some(line) = users.lines().find(|line| line.split(':').next() == Some(user)) else {
         return Ok(None);
     };
     let (name, uid, gid, home, shell) = passwd(line).ok_or_else(|| "an unreadable passwd entry".to_owned())?;
-    let groups = file("/etc/group")?;
+    Ok(Some(Passwd { user: name, uid, gid, home, shell }))
+}
+
+/// The account `user` in the instance's own files; `None` when its `/etc/passwd` holds no line of that name. A missing file,
+/// one that is not UTF-8, a line of the name or of its gid that cannot be parsed, or no group line of its gid fails.
+fn user_in(system: &impl System, at: &At, user: &str) -> Result<Option<Entry>, String> {
+    let Some(Passwd { user: name, uid, gid, home, shell }) = passwd_in(system, at, user)? else {
+        return Ok(None);
+    };
+    let bytes = at.pull(system, "/etc/group")?.ok_or_else(|| "/etc/group is missing".to_owned())?;
+    let groups = String::from_utf8(bytes).map_err(|_| "/etc/group holds bytes that are not UTF-8".to_owned())?;
     let line = groups.lines().find(|line| line.split(':').nth(2).and_then(|id| id.parse::<u32>().ok()) == Some(gid)).ok_or_else(|| format!("no group {gid}"))?;
     let (group, _) = group(line).ok_or_else(|| "an unreadable group entry".to_owned())?;
     Ok(Some(Entry { user: name, uid, gid, group, home, shell }))
