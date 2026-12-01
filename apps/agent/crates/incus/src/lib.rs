@@ -13,7 +13,7 @@
 //! - [`volume_ensure`] (`incus.volume.ensure`): one custom storage volume copied from a source volume or snapshot, or its absence.
 //! - [`volume_list`] (`incus.volume.list`): the type and name of each storage volume of one pool in one project, read only.
 //! - [`pool_read`] (`incus.pool.read`): the driver and configuration of one storage pool, read only.
-//! - [`profile_ensure`] (`incus.profile.ensure`): one profile's description, configuration and devices, or its absence.
+//! - [`profile_ensure`] (`incus.profile.ensure`): one profile's description and admitted keys, or its absence.
 //! - [`profile_read`] (`incus.profile.read`): one profile's description, configuration, devices and users, or its absence, read only.
 //! - [`volume_read`] (`incus.volume.read`): the state, description, configuration, users and snapshots of one storage volume,
 //!   read only.
