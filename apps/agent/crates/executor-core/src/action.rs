@@ -294,8 +294,12 @@ actions! {
     MachineReboot = "machine.reboot", Host, Node, fenced, once_per_order;
     /// Converge one `MySQL` database to present or absent. Its target is the Node.
     MysqlDatabaseEnsure = "mysql.database.ensure", Host, Node, fenced;
+    /// Write one snapshot file of one `MySQL` database. Its target is the Node.
+    MysqlDump = "mysql.dump", Host, Node, fenced;
     /// Converge one privilege set of one `MySQL` role on one database to present or absent. Its target is the Node.
     MysqlGrantEnsure = "mysql.grant.ensure", Host, Node, fenced;
+    /// Replace one `MySQL` database with a snapshot file. Its target is the Node.
+    MysqlRestore = "mysql.restore", Host, Node, fenced;
     /// Converge one `MySQL` role to present or absent. Its target is the Node.
     MysqlRoleEnsure = "mysql.role.ensure", Host, Node, fenced;
     /// Converge one Debian package to one exact version, or to absent (ADR 0271 N3). Its target is the Node.
@@ -304,8 +308,12 @@ actions! {
     PosixAclEnsure = "posix.acl.ensure", Host, Node, fenced;
     /// Converge one `PostgreSQL` database to present or absent. Its target is the Node.
     PostgresDatabaseEnsure = "postgres.database.ensure", Host, Node, fenced;
+    /// Write one snapshot file of one `PostgreSQL` database. Its target is the Node.
+    PostgresDump = "postgres.dump", Host, Node, fenced;
     /// Converge one privilege set of one `PostgreSQL` role on one database to present or absent. Its target is the Node.
     PostgresGrantEnsure = "postgres.grant.ensure", Host, Node, fenced;
+    /// Replace one `PostgreSQL` database with a snapshot file. Its target is the Node.
+    PostgresRestore = "postgres.restore", Host, Node, fenced;
     /// Converge one `PostgreSQL` role to present or absent. Its target is the Node.
     PostgresRoleEnsure = "postgres.role.ensure", Host, Node, fenced;
     /// Does nothing and reports `done`. Its target is the Node itself.
