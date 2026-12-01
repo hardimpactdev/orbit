@@ -34,7 +34,8 @@ struct ConfigInput {
     /// One of `safe.directory`, `user.name` and `user.email`, or, for a file and `absent`, also `core.worktree` or
     /// `core.bare`.
     key: String,
-    /// The values, as literal data: exactly one for an identity key, one or more for `safe.directory`.
+    /// The values, as literal data: exactly one for an identity key, one or more for `safe.directory`. Empty only for a
+    /// file removal of `core.worktree` or `core.bare`, which then removes every value of that key.
     #[serde(default)]
     values: Vec<String>,
     state: State,
@@ -65,6 +66,10 @@ const FILE_KEYS: [&str; 5] = [
     "core.worktree",
     "core.bare",
 ];
+
+/// Keys a copied repository drops entirely. The caller has no list of their old values, so an empty `values` removes
+/// every one.
+const RECOVERY_KEYS: [&str; 2] = ["core.worktree", "core.bare"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -206,8 +211,10 @@ pub fn config_ensure(system: &NodeSystem, input: &Value) -> Result<Configured, F
     })
 }
 
-/// Removes each exact value of one key from the file the order names. Every other key stays. A value that is already
-/// absent, and a missing file, answer 0. The file is a plain file: a link on its path refuses `git.config_link`.
+/// Removes values of one key from the file the order names. Every other key stays, a valueless boolean included. Exact
+/// values are removed one by one. For `core.worktree` and `core.bare`, an empty `values` removes every value of the key.
+/// A missing file whose existing prefix has no link answers 0. A link on that prefix, a dangling link or a link loop
+/// refuses `git.config_link`.
 fn file_absent(system: &NodeSystem, input: &ConfigInput) -> Result<Configured, Failure> {
     if input.at.is_some() || input.keep_existing || input.state != State::Absent {
         return Err(invalid(
@@ -221,18 +228,21 @@ fn file_absent(system: &NodeSystem, input: &ConfigInput) -> Result<Configured, F
         ));
     }
     if input.values.is_empty() {
-        return Err(invalid("absent names the value to remove"));
-    }
-    for value in &input.values {
-        if value.is_empty()
-            || value.len() > 4096
-            || value
-                .bytes()
-                .any(|byte| byte == 0 || byte == b'\n' || byte == b'\r')
-        {
-            return Err(invalid(
-                "a value holds no NUL or line break and at most 4096 bytes",
-            ));
+        if !RECOVERY_KEYS.contains(&key) {
+            return Err(invalid("absent names the value to remove"));
+        }
+    } else {
+        for value in &input.values {
+            if value.is_empty()
+                || value.len() > 4096
+                || value
+                    .bytes()
+                    .any(|byte| byte == 0 || byte == b'\n' || byte == b'\r')
+            {
+                return Err(invalid(
+                    "a value holds no NUL or line break and at most 4096 bytes",
+                ));
+            }
         }
     }
     let file = path(
@@ -242,30 +252,42 @@ fn file_absent(system: &NodeSystem, input: &ConfigInput) -> Result<Configured, F
             .ok_or_else(|| invalid("file is required"))?,
         "file",
     )?;
-    if !system.exists(CODE, &file)? {
-        return Ok(Configured {
-            values: Vec::new(),
-            changes: 0,
-            reason: None,
-        });
+    match file_place(&file)? {
+        FilePlace::Missing => {
+            return Ok(Configured {
+                values: Vec::new(),
+                changes: 0,
+                reason: None,
+            });
+        }
+        FilePlace::Plain => {}
     }
-    plain_file(&file)?;
     let before = file_list(system, &file)?;
     let mut changes = 0;
-    for value in &input.values {
-        if file_values(system, &file, key)?
-            .iter()
-            .any(|held| held == value)
-        {
-            changes += file_unset(system, &file, key, value)?;
+    if input.values.is_empty() {
+        if !file_values(system, &file, key)?.is_empty() {
+            changes += file_unset_key(system, &file, key)?;
+        }
+    } else {
+        for value in &input.values {
+            if file_values(system, &file, key)?
+                .iter()
+                .any(|held| held == value)
+            {
+                changes += file_unset(system, &file, key, value)?;
+            }
         }
     }
     let after_values = file_values(system, &file, key)?;
-    if input
-        .values
-        .iter()
-        .any(|value| after_values.iter().any(|held| held == value))
-    {
+    let lingering = if input.values.is_empty() {
+        !after_values.is_empty()
+    } else {
+        input
+            .values
+            .iter()
+            .any(|value| after_values.iter().any(|held| held == value))
+    };
+    if lingering {
         return Err(Failure::new(CODE, "the key does not read back as asked"));
     }
     let after = file_list(system, &file)?;
@@ -283,33 +305,49 @@ fn file_absent(system: &NodeSystem, input: &ConfigInput) -> Result<Configured, F
     })
 }
 
-/// Refuses `git.config_link` when the file, or any component above it, is a link. The file itself is a plain file.
-fn plain_file(file: &Path) -> Result<(), Failure> {
+/// Where the named file is, read without following a link. A missing leaf whose existing prefix has no link is
+/// [`FilePlace::Missing`]. A link anywhere on the prefix, the file included, refuses `git.config_link`.
+fn file_place(file: &Path) -> Result<FilePlace, Failure> {
     let mut at = PathBuf::from("/");
     let mut parts = file.components().skip(1).peekable();
+    if parts.peek().is_none() {
+        return Err(invalid("file is not a plain file"));
+    }
     while let Some(component) = parts.next() {
         at.push(component);
-        let meta = std::fs::symlink_metadata(&at)
-            .map_err(|error| Failure::new(CODE, error.to_string()))?;
-        if meta.file_type().is_symlink() {
-            return Err(Failure::new(
-                "git.config_link",
-                format!("{} is a link", at.display()),
-            ));
-        }
         let last = parts.peek().is_none();
-        if last && !meta.is_file() {
-            return Err(invalid("file is not a plain file"));
-        }
-        if !last && !meta.is_dir() {
-            return Err(invalid("file is not a plain file"));
+        match std::fs::symlink_metadata(&at) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(Failure::new(
+                    "git.config_link",
+                    format!("{} is a link", at.display()),
+                ));
+            }
+            Ok(meta) if last && meta.is_file() => return Ok(FilePlace::Plain),
+            Ok(_) if last => return Err(invalid("file is not a plain file")),
+            Ok(meta) if !last && meta.is_dir() => {}
+            Ok(_) => return Ok(FilePlace::Missing),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    || error.kind() == std::io::ErrorKind::NotADirectory =>
+            {
+                return Ok(FilePlace::Missing);
+            }
+            Err(error) => return Err(Failure::new(CODE, error.to_string())),
         }
     }
-    Ok(())
+    Ok(FilePlace::Missing)
 }
 
-/// Every `key=value` of the file, in Git's order.
-fn file_list(system: &NodeSystem, file: &Path) -> Result<Vec<(String, String)>, Failure> {
+/// Whether the configuration file is present as a plain file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FilePlace {
+    Missing,
+    Plain,
+}
+
+/// Every entry of the file, in Git's order. A valueless boolean has no value.
+fn file_list(system: &NodeSystem, file: &Path) -> Result<Vec<(String, Option<String>)>, Failure> {
     let path = file.display().to_string();
     let ran = system.git(
         LOCAL_SECONDS,
@@ -322,10 +360,13 @@ fn file_list(system: &NodeSystem, file: &Path) -> Result<Vec<(String, String)>, 
         .map(|field| {
             let text = String::from_utf8(field.clone())
                 .map_err(|_| Failure::new(CODE, "a value is not UTF-8"))?;
-            let (key, value) = text
-                .split_once('\n')
-                .ok_or_else(|| Failure::new(CODE, "git config answered no value"))?;
-            Ok((key.to_owned(), value.to_owned()))
+            if text.is_empty() {
+                return Err(Failure::new(CODE, "git config answered no key"));
+            }
+            Ok(match text.split_once('\n') {
+                Some((key, value)) => (key.to_owned(), Some(value.to_owned())),
+                None => (text, None),
+            })
         })
         .collect()
 }
@@ -353,6 +394,23 @@ fn file_values(system: &NodeSystem, file: &Path, key: &str) -> Result<Vec<String
             String::from_utf8(value).map_err(|_| Failure::new(CODE, "a value is not UTF-8"))
         })
         .collect()
+}
+
+fn file_unset_key(system: &NodeSystem, file: &Path, key: &str) -> Result<u32, Failure> {
+    let path = file.display().to_string();
+    let ran = system.git(
+        LOCAL_SECONDS,
+        Path::new("/"),
+        &["config", "--file", &path, "--unset-all", "--", key],
+    )?;
+    match ran.code {
+        Some(0) => Ok(1),
+        Some(NOTHING_TO_UNSET) => Ok(0),
+        _ => Err(Failure::new(
+            CODE,
+            format!("git config: {}", ran.stderr.trim()),
+        )),
+    }
 }
 
 fn file_unset(system: &NodeSystem, file: &Path, key: &str, value: &str) -> Result<u32, Failure> {

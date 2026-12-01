@@ -49,6 +49,7 @@ const ENV: &str = "/usr/bin/env";
 const FIND: &str = "/usr/bin/find";
 const GETENT: &str = "/usr/bin/getent";
 const REALPATH: &str = "/usr/bin/realpath";
+const CAT: &str = "/usr/bin/cat";
 /// `timeout`'s signal under a budget, so a Git that ignores TERM still ends at the deadline.
 const KILL: &str = "--signal=KILL";
 /// A local call's bound; a remote call has its own.
@@ -309,6 +310,13 @@ pub(crate) enum Entry {
     File,
     /// A link, FIFO, socket or device.
     Other,
+}
+
+/// Bytes of one plain file, or the fact that the path is missing, a link, or not a file.
+#[derive(Debug)]
+pub(crate) enum PlainRead {
+    Bytes(Vec<u8>),
+    Unreadable,
 }
 
 impl Entry {
@@ -770,6 +778,41 @@ impl NodeSystem {
                 format!("realpath: {}", ran.stderr.trim()),
             )),
         }
+    }
+
+    /// The bytes of one plain file, never following a final link. A missing path, a link or anything but a plain file is
+    /// [`PlainRead::Unreadable`]. Any other failure fails with `code`.
+    pub(crate) fn read_file(&self, code: &'static str, path: &Path) -> Result<PlainRead, Failure> {
+        if self.probe(code, path)?.0 != Entry::File {
+            return Ok(PlainRead::Unreadable);
+        }
+        let Some(guest) = &self.guest else {
+            return std::fs::read(path)
+                .map(PlainRead::Bytes)
+                .map_err(|error| Failure::new(code, error.to_string()));
+        };
+        let bound = self.bound(LOCAL_SECONDS)?;
+        let ran = self.in_instance(
+            guest,
+            Path::new("/"),
+            [
+                "LC_ALL=C",
+                TIMEOUT,
+                KILL,
+                &bound,
+                CAT,
+                "--",
+                &path.display().to_string(),
+            ]
+            .iter()
+            .map(|part| (*part).to_owned())
+            .collect(),
+        )?;
+        let ran = self.expired(ran)?;
+        if ran.code != Some(0) {
+            return Err(Failure::new(code, format!("cat: {}", ran.stderr.trim())));
+        }
+        Ok(PlainRead::Bytes(ran.stdout))
     }
 
     /// Whether a path resolves, following links, to anything, as `Path::exists` answers it on the Node: a path below a regular
