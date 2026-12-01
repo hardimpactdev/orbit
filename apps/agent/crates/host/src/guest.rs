@@ -14,11 +14,10 @@
 //!
 //! [`At::still`] reads the pid again at the end, and a pid that changed, or a process that ended, fails.
 
-use std::os::fd::{AsFd, AsRawFd as _, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd as _, BorrowedFd, OwnedFd};
 
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, RenameFlags, ResolveFlags};
 use rustix::io::Errno;
-use serde::Deserialize;
 use serde_json::Value;
 
 use crate::at::At;
@@ -32,6 +31,9 @@ const LEAF: ResolveFlags = ResolveFlags::BENEATH.union(ResolveFlags::NO_XDEV);
 
 /// The most of `/proc/<pid>/cgroup` that is read.
 const CGROUP_BOUND: usize = 4096;
+
+/// The most of `/proc/<pid>/uid_map` or `gid_map` that is read.
+const ID_MAP_BOUND: usize = 64 * 1024;
 
 /// The most bytes an edit reads from one regular file in the container. A larger file fails before a write, and a device is
 /// never opened for reading.
@@ -47,8 +49,6 @@ pub(crate) struct Guest {
     root: OwnedFd,
     /// The init's UTS namespace, opened through `process` at the verification and never again by its pid.
     uts: OwnedFd,
-    /// `volatile.last_state.idmap` from the instance, empty when Incus records none.
-    map: IdMap,
 }
 
 /// A plain file inside the container, read whole: its bytes, and the owner and permission bits `fstat` reports in the
@@ -61,8 +61,8 @@ pub(crate) struct Plain {
     pub(crate) mode: u32,
 }
 
-/// A regular file in the container, with the inode a later replace must still find. `uid` and `gid` are what `fstat`
-/// reports in the executor's user namespace.
+/// A regular file in the container, with the inode and access list a later replace must still find. `uid` and `gid` are
+/// what `fstat` reports in the executor's user namespace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GuestFile {
     pub(crate) bytes: Vec<u8>,
@@ -72,6 +72,8 @@ pub(crate) struct GuestFile {
     pub(crate) dev: u64,
     pub(crate) ino: u64,
     pub(crate) links: u64,
+    /// Its `system.posix_acl_access` attribute, `None` when it has only its mode bits.
+    pub(crate) acl: Option<Vec<u8>>,
 }
 
 /// What [`Guest::place`] found at a path.
@@ -91,9 +93,10 @@ pub(crate) struct Place {
 }
 
 /// Whether [`replace_entry`] renamed the staged file over the live name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Swap {
-    Replaced,
+    /// Renamed in place, holding this `system.posix_acl_access` attribute.
+    Replaced(Option<Vec<u8>>),
     /// The live entry was no longer the revision named by `before`.
     Conflict,
 }
@@ -146,7 +149,6 @@ impl At {
     pub(crate) fn guest(&self, system: &impl System) -> Result<Guest, String> {
         let name = self.name();
         let info: Value = serde_json::from_str(&system.run(QUERY_SECONDS, &self.info())?).map_err(|error| format!("{name}: {error}"))?;
-        let map = IdMap::from_instance(&info).map_err(|error| format!("{name}: {error}"))?;
         match info.get("type").and_then(Value::as_str) {
             Some("container") => {}
             other => return Err(format!("{name} is not a container: {}", other.unwrap_or("no type"))),
@@ -176,7 +178,7 @@ impl At {
         let root = rustix::fs::openat(&process, "root", OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).map_err(|error| format!("the root: {error}"))?;
         let uts = rustix::fs::openat(&process, "ns/uts", OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).map_err(|error| format!("ns/uts: {error}"))?;
         foreign_uts(&uts, &system.path("/proc/self/ns/uts")).map_err(|error| format!("{name}: {error}"))?;
-        Ok(Guest { pid, process, root, uts, map })
+        Ok(Guest { pid, process, root, uts })
     }
 
     /// That the container's init is still the verified one: its pid reads again unchanged, and through the pinned `/proc`
@@ -248,10 +250,13 @@ impl Guest {
         self.uts.as_fd()
     }
 
-    /// `ids` as the host records them. Namespace ids inside a shifted map become the host ids `fchown` sets; an id outside
-    /// every range, and every id when the instance records no map, stays as given.
-    pub(crate) fn host_owner(&self, ids: crate::Ids) -> crate::Ids {
-        self.map.owner(ids)
+    /// Translates the order's numeric guest owner to host ids through the init's `/proc/<pid>/uid_map` and `gid_map`.
+    pub(crate) fn host_ids(&self, ids: crate::Ids) -> Result<crate::Ids, String> {
+        let uid_map = bounded_read(&self.process, "uid_map", ID_MAP_BOUND)?;
+        let gid_map = bounded_read(&self.process, "gid_map", ID_MAP_BOUND)?;
+        let uid = map_id(&uid_map, ids.uid, "uid_map")?;
+        let gid = map_id(&gid_map, ids.gid, "gid_map")?;
+        Ok(crate::Ids { uid, gid, mode: ids.mode })
     }
 
     /// The folder at `path`, opened for reading from the root with [`WALK`]: no link anywhere on the way, the folder itself
@@ -280,15 +285,64 @@ impl Guest {
 
     /// The parent of `path` and what its final name is, read up to `bound` bytes. `None` when a parent component is missing.
     /// A link on the way to the parent fails; a link at the final name is reported as a link.
-    pub(crate) fn place(&self, path: &str, bound: usize) -> Result<Option<Place>, String> {
+    pub(crate) fn place(&self, system: &impl System, path: &str, bound: usize) -> Result<Option<Place>, String> {
         let Some((parent, leaf)) = split(path) else {
             return Err(format!("{path} has no name"));
         };
         let Some(folder) = self.folder(parent)? else {
             return Ok(None);
         };
-        let entry = read_entry(&folder, leaf, bound)?;
+        let entry = read_entry(system, &folder, leaf, bound)?;
         Ok(Some(Place { folder, leaf: leaf.to_owned(), entry }))
+    }
+}
+
+/// Maps one guest id to its host id through a `/proc/<pid>/{uid,gid}_map` table. Each non-empty line holds
+/// `inside outside length`.
+pub(crate) fn map_id(text: &[u8], id: u32, name: &str) -> Result<u32, String> {
+    let text = std::str::from_utf8(text).map_err(|_| format!("{name}: not UTF-8"))?;
+    let mut mapped = None;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        let (Some(second), Some(third), None) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(format!("{name}: malformed map line"));
+        };
+        let inside: u32 = first.parse().map_err(|_| format!("{name}: malformed map line"))?;
+        let outside: u32 = second.parse().map_err(|_| format!("{name}: malformed map line"))?;
+        let length: u32 = third.parse().map_err(|_| format!("{name}: malformed map line"))?;
+        if mapped.is_none() {
+            if let Some(offset) = id.checked_sub(inside).filter(|offset| *offset < length) {
+                let host = outside
+                    .checked_add(offset)
+                    .filter(|host| *host != u32::MAX)
+                    .ok_or_else(|| format!("{name}: mapped id overflows"))?;
+                mapped = Some(host);
+            }
+        }
+    }
+    mapped.ok_or_else(|| format!("{name}: guest id {id} is not mapped"))
+}
+
+fn is_unsupported(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::Unsupported || error.raw_os_error() == Some(Errno::OPNOTSUPP.raw_os_error())
+}
+
+fn read_access_acl(system: &impl System, fd: BorrowedFd<'_>) -> Result<Option<Vec<u8>>, String> {
+    match system.xattr(fd, crate::acl::ACCESS) {
+        Ok(acl) => Ok(acl),
+        Err(error) if is_unsupported(&error) => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn write_access_acl(system: &impl System, fd: BorrowedFd<'_>, acl: Option<&[u8]>) -> Result<(), String> {
+    match system.set_xattr(fd, crate::acl::ACCESS, acl) {
+        Ok(()) => Ok(()),
+        Err(error) if acl.is_none() && is_unsupported(&error) => Ok(()),
+        Err(error) => Err(error.to_string()),
     }
 }
 
@@ -322,7 +376,7 @@ pub(crate) fn read_plain(folder: &OwnedFd, leaf: &str, bound: usize) -> Result<F
 
 /// The entry `leaf` in `folder`. Its type comes from `fstat` before any byte is copied. A regular file larger than `bound`
 /// fails before the read. A link, folder, device, FIFO or socket is never opened for reading.
-pub(crate) fn read_entry(folder: &OwnedFd, leaf: &str, bound: usize) -> Result<Entry, String> {
+pub(crate) fn read_entry(system: &impl System, folder: &OwnedFd, leaf: &str, bound: usize) -> Result<Entry, String> {
     let entry = match rustix::fs::openat2(folder, leaf, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty(), LEAF) {
         Ok(entry) => entry,
         Err(Errno::NOENT) => return Ok(Entry::Absent),
@@ -346,6 +400,7 @@ pub(crate) fn read_entry(folder: &OwnedFd, leaf: &str, bound: usize) -> Result<E
         return Err(format!("{leaf} changed during the read"));
     }
     let bytes = read_up_to(&file, bound).map_err(|error| format!("{leaf}: {error}"))?.ok_or_else(|| format!("{leaf} is larger than the read bound"))?;
+    let acl = read_access_acl(system, file.as_fd()).map_err(|error| format!("{leaf}: {error}"))?;
     Ok(Entry::File(GuestFile {
         bytes,
         uid: again.st_uid,
@@ -354,32 +409,53 @@ pub(crate) fn read_entry(folder: &OwnedFd, leaf: &str, bound: usize) -> Result<E
         dev: again.st_dev,
         ino: again.st_ino,
         links: again.st_nlink,
+        acl,
     }))
 }
 
-/// Stages `bytes` beside `leaf` and publishes that name only when the live entry is still `before` (`None` when the name
-/// was absent). A second hard link of `before` refuses before the stage. A mismatch removes the staged name and answers
-/// [`Swap::Conflict`].
+/// Stages `bytes` beside `leaf` (preserving `before`'s `system.posix_acl_access` attribute and stripping any inherited
+/// default ACL when `before` had none) and publishes that name only when the live entry is still `before` (`None` when
+/// the name was absent). A second hard link of `before` refuses before the stage. A mismatch removes the staged name and
+/// answers [`Swap::Conflict`].
 ///
 /// A missing name is published with `renameat2` and `RENAME_NOREPLACE`, so a file that appears after the re-read stays.
 /// An existing name is renamed over with no further lock: the re-read and the rename are separate, as they are for
 /// `file.line.ensure` on the Node. The folder is synced only after the rename.
-pub(crate) fn replace_entry(folder: &OwnedFd, leaf: &str, bytes: &[u8], ids: crate::Ids, before: Option<&GuestFile>, bound: usize) -> Result<Swap, String> {
+pub(crate) fn replace_entry(
+    system: &impl System,
+    folder: &OwnedFd,
+    leaf: &str,
+    bytes: &[u8],
+    ids: crate::Ids,
+    before: Option<&GuestFile>,
+    bound: usize,
+) -> Result<Swap, String> {
     if before.is_some_and(|file| file.links > 1) {
         return Err(format!("{leaf} has more than one hard link"));
     }
     let temporary = temporary(leaf);
-    let outcome = stage_and_commit(folder, leaf, &temporary, bytes, ids, before, bound);
-    if !matches!(outcome, Ok(Swap::Replaced)) {
+    let outcome = stage_and_commit(system, Staging { folder, leaf, temporary: &temporary }, bytes, ids, before, bound);
+    if !matches!(outcome, Ok(Swap::Replaced(_))) {
         let _ = rustix::fs::unlinkat(folder, temporary.as_str(), AtFlags::empty());
     }
     outcome
 }
 
+#[derive(Clone, Copy)]
+struct Staging<'a> {
+    folder: &'a OwnedFd,
+    leaf: &'a str,
+    temporary: &'a str,
+}
+
 /// Stages the new file, re-reads `leaf`, and publishes it when the live entry is still `before`.
-fn stage_and_commit(folder: &OwnedFd, leaf: &str, temporary: &str, bytes: &[u8], ids: crate::Ids, before: Option<&GuestFile>, bound: usize) -> Result<Swap, String> {
-    stage(folder, temporary, bytes, ids.uid, ids.gid, ids.mode)?;
-    let live = read_entry(folder, leaf, bound)?;
+fn stage_and_commit(system: &impl System, target: Staging<'_>, bytes: &[u8], ids: crate::Ids, before: Option<&GuestFile>, bound: usize) -> Result<Swap, String> {
+    let before_acl = before.and_then(|file| file.acl.as_deref());
+    let staged_acl = stage(system, target.folder, target.temporary, bytes, ids, before_acl)?;
+    if before.is_none_or(|file| file.mode == ids.mode) && staged_acl.as_deref() != before_acl {
+        return Err(format!("{}: the new file does not hold the expected access list", target.leaf));
+    }
+    let live = read_entry(system, target.folder, target.leaf, bound)?;
     let same = match (&live, before) {
         (Entry::Absent, None) => true,
         (Entry::File(live), Some(before)) => live == before,
@@ -391,7 +467,7 @@ fn stage_and_commit(folder: &OwnedFd, leaf: &str, temporary: &str, bytes: &[u8],
     // A test can put a name here after the comparison and before the rename.
     #[cfg(test)]
     run_commit_hook();
-    commit(folder, temporary, leaf, placement(before))
+    commit(target.folder, target.temporary, target.leaf, placement(before), staged_acl)
 }
 
 /// Whether `before` names an existing file.
@@ -412,7 +488,7 @@ enum Placement {
 }
 
 /// Publishes the staged name. A create that finds the name taken answers [`Swap::Conflict`] and leaves that name.
-fn commit(folder: &OwnedFd, temporary: &str, leaf: &str, placement: Placement) -> Result<Swap, String> {
+fn commit(folder: &OwnedFd, temporary: &str, leaf: &str, placement: Placement, staged_acl: Option<Vec<u8>>) -> Result<Swap, String> {
     let flags = match placement {
         Placement::Create => RenameFlags::NOREPLACE,
         Placement::Replace => RenameFlags::empty(),
@@ -420,112 +496,66 @@ fn commit(folder: &OwnedFd, temporary: &str, leaf: &str, placement: Placement) -
     match rustix::fs::renameat_with(folder, temporary, folder, leaf, flags) {
         Ok(()) => {
             sync(folder)?;
-            Ok(Swap::Replaced)
+            Ok(Swap::Replaced(staged_acl))
         }
         Err(Errno::EXIST) if matches!(placement, Placement::Create) => Ok(Swap::Conflict),
         Err(error) => Err(format!("rename: {error}")),
     }
 }
 
-/// One range of `volatile.last_state.idmap`: host ids on disk, namespace ids inside the instance.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct MapRange {
-    isuid: bool,
-    isgid: bool,
-    hostid: u32,
-    nsid: u32,
-    maprange: u32,
-}
-
-/// The instance id map. Empty when Incus records none, which leaves every id unchanged.
-#[derive(Debug, Clone, Default)]
-struct IdMap {
-    ranges: Vec<MapRange>,
-}
-
-/// Whether a range applies to a user id or a group id.
-#[derive(Clone, Copy)]
-enum IdSide {
-    User,
-    Group,
-}
-
-impl IdMap {
-    /// The map on an instance record. A missing key is an empty map. Anything but the text Incus stores fails.
-    fn from_instance(info: &Value) -> Result<Self, String> {
-        match info.pointer("/config/volatile.last_state.idmap") {
-            None => Ok(Self::default()),
-            Some(Value::String(text)) => Self::parse(text),
-            Some(_) => Err("volatile.last_state.idmap is not text".to_owned()),
-        }
-    }
-
-    fn parse(text: &str) -> Result<Self, String> {
-        let ranges: Vec<MapRange> = serde_json::from_str(text).map_err(|error| format!("volatile.last_state.idmap: {error}"))?;
-        if ranges.iter().any(|range| range.maprange > 0 && range.hostid.checked_add(range.maprange - 1).is_none()) {
-            return Err("volatile.last_state.idmap: a range overflows".to_owned());
-        }
-        Ok(Self { ranges })
-    }
-
-    /// `ids` with each id translated into the host's user namespace.
-    fn owner(&self, ids: crate::Ids) -> crate::Ids {
-        crate::Ids { uid: self.host(ids.uid, IdSide::User), gid: self.host(ids.gid, IdSide::Group), mode: ids.mode }
-    }
-
-    fn host(&self, id: u32, side: IdSide) -> u32 {
-        self.ranges.iter().find_map(|range| range.to_host(id, side)).unwrap_or(id)
-    }
-}
-
-impl MapRange {
-    /// The host id for namespace id `id`, when this range covers it on `side`.
-    fn to_host(&self, id: u32, side: IdSide) -> Option<u32> {
-        let applies = match side {
-            IdSide::User => self.isuid,
-            IdSide::Group => self.isgid,
-        };
-        if !applies || self.maprange == 0 || id < self.nsid {
-            return None;
-        }
-        let offset = id - self.nsid;
-        if offset >= self.maprange {
-            return None;
-        }
-        self.hostid.checked_add(offset)
-    }
-}
-
 /// Writes `bytes` to a new entry `temporary` in `folder` (`O_CREAT | O_EXCL | O_NOFOLLOW`, so a name that is there, a link or
-/// another hard link included, fails), sets its owner and mode on the descriptor, and syncs it.
-pub(crate) fn stage(folder: &OwnedFd, temporary: &str, bytes: &[u8], uid: u32, gid: u32, mode: u32) -> Result<(), String> {
-    let failed = |error: Errno| format!("{temporary}: {error}");
-    let file = rustix::fs::openat(folder, temporary, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::from_raw_mode(0o600)).map_err(failed)?;
-    let written = (|| {
+/// another hard link included, fails), sets its owner, `system.posix_acl_access` attribute and mode on the descriptor,
+/// checks them back, and syncs it.
+pub(crate) fn stage(
+    system: &impl System,
+    folder: &OwnedFd,
+    temporary: &str,
+    bytes: &[u8],
+    ids: crate::Ids,
+    acl: Option<&[u8]>,
+) -> Result<Option<Vec<u8>>, String> {
+    let failed = |error: String| format!("{temporary}: {error}");
+    let file = rustix::fs::openat(folder, temporary, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::from_raw_mode(0o600))
+        .map_err(|error| failed(error.to_string()))?;
+    let written = (|| -> Result<Option<Vec<u8>>, String> {
         let mut at = 0;
         while at < bytes.len() {
-            let wrote = rustix::io::write(&file, &bytes[at..])?;
+            let wrote = rustix::io::write(&file, &bytes[at..]).map_err(|error| error.to_string())?;
             if wrote == 0 {
-                return Err(Errno::IO);
+                return Err(Errno::IO.to_string());
             }
             at += wrote;
             // A test stops the write after the first bytes land in the new file, which is then removed.
             #[cfg(test)]
             if write_fault_armed() {
                 clear_write_fault();
-                return Err(Errno::IO);
+                return Err(Errno::IO.to_string());
             }
         }
-        rustix::fs::fchown(&file, Some(rustix::fs::Uid::from_raw(uid)), Some(rustix::fs::Gid::from_raw(gid)))?;
-        rustix::fs::fchmod(&file, Mode::from_raw_mode(mode))?;
-        rustix::fs::fsync(&file)
+        rustix::fs::fchown(&file, Some(rustix::fs::Uid::from_raw(ids.uid)), Some(rustix::fs::Gid::from_raw(ids.gid))).map_err(|error| error.to_string())?;
+        write_access_acl(system, file.as_fd(), acl)?;
+        rustix::fs::fchmod(&file, Mode::from_raw_mode(ids.mode)).map_err(|error| error.to_string())?;
+        rustix::fs::fsync(&file).map_err(|error| error.to_string())?;
+        let staged = rustix::fs::fstat(&file).map_err(|error| error.to_string())?;
+        let staged_acl = read_access_acl(system, file.as_fd())?;
+        if (staged.st_uid, staged.st_gid, staged.st_mode & 0o7777) != (ids.uid, ids.gid, ids.mode) {
+            return Err("the new file does not hold the expected owner and mode".to_owned());
+        }
+        if acl.is_none() && staged_acl.is_some() {
+            return Err("the new file kept an access list".to_owned());
+        }
+        if acl.is_some() && staged_acl.is_none() {
+            return Err("the new file lost its access list".to_owned());
+        }
+        Ok(staged_acl)
     })();
-    if let Err(error) = written {
-        let _ = rustix::fs::unlinkat(folder, temporary, AtFlags::empty());
-        return Err(failed(error));
+    match written {
+        Ok(staged_acl) => Ok(staged_acl),
+        Err(error) => {
+            let _ = rustix::fs::unlinkat(folder, temporary, AtFlags::empty());
+            Err(failed(error))
+        }
     }
-    Ok(())
 }
 
 #[cfg(test)]

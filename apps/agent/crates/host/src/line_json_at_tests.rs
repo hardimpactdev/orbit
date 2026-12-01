@@ -13,6 +13,9 @@ use crate::{json_ensure, line_ensure, sha256, Exit, System};
 
 const PID: u32 = 4242;
 
+/// What a test does to the container root during staging (when `set_xattr` runs on the staged file).
+type StageHook = Box<dyn FnOnce(&Rig)>;
+
 struct Rig {
     root: tempfile::TempDir,
     /// Host name-service lookups. The guest path must not make any.
@@ -23,8 +26,11 @@ struct Rig {
     on_state: Cell<Option<fn(&Rig)>>,
     /// Bytes a state-query hook writes over a guest path.
     swap: RefCell<Option<(String, Vec<u8>)>>,
-    /// `volatile.last_state.idmap` text, when the instance records one.
-    idmap: RefCell<Option<String>>,
+    /// One-shot hook run during `set_xattr` on a staged file.
+    on_stage: RefCell<Option<StageHook>>,
+    /// When set, the `n`th `xattr` read (1-based) answers this value instead of the file's own attribute.
+    xattr_reads: Cell<usize>,
+    spoof_xattr: RefCell<Option<(usize, Option<Vec<u8>>)>>,
 }
 
 impl Rig {
@@ -36,7 +42,9 @@ impl Rig {
             hook_at: Cell::new(0),
             on_state: Cell::new(None),
             swap: RefCell::default(),
-            idmap: RefCell::default(),
+            on_stage: RefCell::default(),
+            xattr_reads: Cell::new(0),
+            spoof_xattr: RefCell::default(),
         };
         for process in ["self", "4242"] {
             for kind in ["mnt", "uts"] {
@@ -47,6 +55,8 @@ impl Rig {
             "/proc/4242/cgroup",
             b"0::/lxc.payload.copies_copy-1/init.scope\n",
         );
+        rig.write("/proc/4242/uid_map", b"         0          0 4294967295\n");
+        rig.write("/proc/4242/gid_map", b"         0          0 4294967295\n");
         let (uid, gid) = self_ids();
         rig.write_guest("/etc/passwd", format!("web:x:{uid}:{gid}::/home/web:/bin/sh\nonlyguest:x:{uid}:{gid}::/home/only:/bin/sh\n").as_bytes());
         rig.write_guest(
@@ -92,11 +102,9 @@ impl System for Rig {
                 "/1.0/instances/copy-1?project=copies",
             ])
         {
-            let mut info = json!({"type": "container", "status": "Running", "location": "none"});
-            if let Some(map) = self.idmap.borrow().clone() {
-                info["config"] = json!({"volatile.last_state.idmap": map});
-            }
-            return Ok(info.to_string());
+            return Ok(
+                json!({"type": "container", "status": "Running", "location": "none"}).to_string(),
+            );
         }
         if argv == crate::strings(&["/usr/bin/incus", "query", "/1.0"]) {
             return Ok(
@@ -171,6 +179,24 @@ impl System for Rig {
             "staff" | "hostonly" => Ok(self_ids().1.wrapping_add(1)),
             _ => Err(format!("no group {name}")),
         }
+    }
+
+    fn xattr(&self, fd: std::os::fd::BorrowedFd<'_>, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+        let count = self.xattr_reads.get() + 1;
+        self.xattr_reads.set(count);
+        if let Some((at, value)) = self.spoof_xattr.borrow().as_ref() {
+            if *at == count {
+                return Ok(value.clone());
+            }
+        }
+        crate::acl::read_xattr(fd, name)
+    }
+
+    fn set_xattr(&self, fd: std::os::fd::BorrowedFd<'_>, name: &str, value: Option<&[u8]>) -> std::io::Result<()> {
+        if let Some(hook) = self.on_stage.borrow_mut().take() {
+            hook(self);
+        }
+        crate::acl::write_xattr(fd, name, value)
     }
 }
 
@@ -594,46 +620,116 @@ fn line_at_answers_absent_for_a_missing_file_without_writing() {
     assert_eq!(present.code, "file.line_missing");
 }
 
-/// One user range and one group range. Each pair is the id on disk, then the id inside the instance.
-fn idmap(user: (u32, u32), group: (u32, u32)) -> String {
-    format!(
-        r#"[{{"Isuid":true,"Isgid":false,"Hostid":{},"Nsid":{},"Maprange":1}},{{"Isuid":false,"Isgid":true,"Hostid":{},"Nsid":{},"Maprange":1}}]"#,
-        user.0, user.1, group.0, group.1,
-    )
+/// An access or default list in the kernel's version 2 format: owner `rw`, user 65534 `r`, group `r`, mask `r`, other none.
+fn named_reader() -> Vec<u8> {
+    let entries: [(u16, u16, u32); 5] = [
+        (0x01, 6, u32::MAX),
+        (0x02, 4, 65534),
+        (0x04, 4, u32::MAX),
+        (0x10, 4, u32::MAX),
+        (0x20, 0, u32::MAX),
+    ];
+    entries.iter().fold(2_u32.to_le_bytes().to_vec(), |mut bytes, (tag, perm, id)| {
+        bytes.extend_from_slice(&tag.to_le_bytes());
+        bytes.extend_from_slice(&perm.to_le_bytes());
+        bytes.extend_from_slice(&id.to_le_bytes());
+        bytes
+    })
+}
+
+fn attribute(path: &Path, name: &str) -> Option<Vec<u8>> {
+    let file = std::fs::File::open(path).expect("open");
+    crate::acl::read_xattr(std::os::fd::AsFd::as_fd(&file), name).expect("xattr")
+}
+
+fn set_attribute(path: &Path, name: &str, value: &[u8]) {
+    let file = std::fs::File::open(path).expect("open");
+    crate::acl::write_xattr(std::os::fd::AsFd::as_fd(&file), name, Some(value)).expect("set xattr");
 }
 
 #[test]
-fn json_at_shifts_guest_ids_through_the_instance_map() {
+fn map_id_translates_shifted_ranges_and_refuses_unmapped_or_malformed() {
+    let shifted = b"         0     100000      65536\n";
+    assert_eq!(crate::guest::map_id(shifted, 0, "uid_map"), Ok(100_000));
+    assert_eq!(crate::guest::map_id(shifted, 1000, "uid_map"), Ok(101_000));
+    assert_eq!(crate::guest::map_id(shifted, 65535, "uid_map"), Ok(165_535));
+    assert!(crate::guest::map_id(shifted, 65536, "uid_map").is_err());
+
+    let multi = b"0 100000 1000\n1000 200000 1\n1001 101001 64535\n";
+    assert_eq!(crate::guest::map_id(multi, 999, "uid_map"), Ok(100_999));
+    assert_eq!(crate::guest::map_id(multi, 1000, "uid_map"), Ok(200_000));
+    assert_eq!(crate::guest::map_id(multi, 1001, "uid_map"), Ok(101_001));
+    assert!(crate::guest::map_id(multi, 65536, "uid_map").is_err());
+
+    let identity = b"         0          0 4294967295\n";
+    assert_eq!(crate::guest::map_id(identity, 0, "uid_map"), Ok(0));
+    assert_eq!(crate::guest::map_id(identity, u32::MAX - 1, "uid_map"), Ok(u32::MAX - 1));
+    assert!(crate::guest::map_id(identity, u32::MAX, "uid_map").is_err());
+
+    for bad in [
+        &b""[..],
+        b"0 100000\n",
+        b"0 100000 65536 extra\n",
+        b"0 nope 65536\n",
+        b"0 100000 65536\ngarbage\n",
+        b"0 4294967290 100\n",
+        b"\xff\xfe",
+    ] {
+        assert!(crate::guest::map_id(bad, 5, "uid_map").is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn json_at_translates_guest_ids_through_shifted_uid_and_gid_maps() {
     let rig = Rig::new();
-    let (uid, gid) = self_ids();
-    let user_inside = uid.wrapping_add(1000);
-    let group_inside = gid.wrapping_add(2000);
-    assert_ne!((user_inside, group_inside), (uid, gid), "the map has to shift");
-    *rig.idmap.borrow_mut() = Some(idmap((uid, user_inside), (gid, group_inside)));
+    let (own_user, own_group) = self_ids();
+    // Pick distinct non-zero offsets for uid_map and gid_map whose mapped host ids our process can fchown to.
+    let (guest_user, user_offset, host_user) = if own_user == 0 {
+        (1000, 100_000, 101_000)
+    } else {
+        let guest = own_user / 2;
+        (guest, own_user - guest, own_user)
+    };
+    let (guest_group, group_offset, host_group) = if own_group == 0 {
+        (2000, 200_000, 202_000)
+    } else {
+        let guest = own_group / 3;
+        (guest, own_group - guest, own_group)
+    };
+    assert!(user_offset > 0 && group_offset > 0 && guest_user != host_user && guest_group != host_group);
+    rig.write("/proc/4242/uid_map", format!("         0 {user_offset:>10}      65536\n").as_bytes());
+    rig.write("/proc/4242/gid_map", format!("         0 {group_offset:>10}      65536\n").as_bytes());
+
     let settings = rig.guest("/app/settings.json");
-    let order = json_order("/app/settings.json", user_inside, group_inside, "/added", 1);
+    let order = json_order("/app/settings.json", guest_user, guest_group, "/added", 1);
     assert_eq!(json_ensure(&rig, &order), Ok(1));
-    assert_eq!(owned(&settings), (uid, gid, 0o640), "the file is owned by the host ids the map names");
-    assert_eq!(json_ensure(&rig, &order), Ok(0), "a repeat compares the shifted host ids");
-    assert!(rig.lookups.borrow().is_empty(), "no host name lookup: {:?}", rig.lookups.borrow());
-}
+    assert_eq!(owned(&settings), (host_user, host_group, 0o640));
+    assert_eq!(json_ensure(&rig, &order), Ok(0), "idempotent repeat compares translated host ids");
+    assert_eq!(rig.lookups.borrow().clone(), Vec::<String>::new());
 
-#[test]
-fn json_at_leaves_an_id_outside_the_map_unchanged() {
-    let rig = Rig::new();
-    let (uid, gid) = self_ids();
-    *rig.idmap.borrow_mut() = Some(idmap((uid.wrapping_add(9), uid.wrapping_add(7)), (gid.wrapping_add(9), gid.wrapping_add(7))));
-    let settings = rig.guest("/app/settings.json");
-    assert_eq!(json_ensure(&rig, &json_order("/app/settings.json", uid, gid, "/added", 1)), Ok(1));
-    assert_eq!(owned(&settings), (uid, gid, 0o640));
+    // Unmapped guest uid or gid refuses before writing.
+    let before = std::fs::read(&settings).expect("settings");
+    for (uid, gid) in [(70_000, guest_group), (guest_user, 70_000)] {
+        let failed = json_ensure(&rig, &json_order("/app/settings.json", uid, gid, "/added", 2)).expect_err("unmapped");
+        assert_eq!(failed.code, "json.ensure_failed");
+    }
+    assert_eq!(std::fs::read(&settings).expect("unchanged"), before);
+
+    // Malformed id map refuses before writing.
+    rig.write("/proc/4242/uid_map", b"malformed\n");
+    let failed = json_ensure(&rig, &json_order("/app/settings.json", guest_user, guest_group, "/added", 2)).expect_err("bad map");
+    assert_eq!(failed.code, "json.ensure_failed");
+    assert_eq!(std::fs::read(&settings).expect("unchanged"), before);
+    assert_eq!(dots(&rig, "/app"), Vec::<String>::new());
 }
 
 #[test]
 fn line_at_keeps_the_host_inode_owner_on_a_shifted_map() {
     let rig = Rig::new();
     let (uid, gid) = self_ids();
-    // A translation of the inode's own ids would chown them to uid+50 and gid+50.
-    *rig.idmap.borrow_mut() = Some(idmap((uid.wrapping_add(50), uid), (gid.wrapping_add(50), gid)));
+    // A translation of the inode's own host ids would shift them by +50 and fail fchown or write the wrong owner.
+    rig.write("/proc/4242/uid_map", format!("0 {} 65536\n", uid.wrapping_add(50)).as_bytes());
+    rig.write("/proc/4242/gid_map", format!("0 {} 65536\n", gid.wrapping_add(50)).as_bytes());
     let hosts = rig.guest("/etc/hosts");
     rig.write_guest("/etc/hosts", b"127.0.0.1 localhost\n");
     std::fs::set_permissions(&hosts, std::fs::Permissions::from_mode(0o640)).expect("mode");
@@ -642,27 +738,95 @@ fn line_at_keeps_the_host_inode_owner_on_a_shifted_map() {
 }
 
 #[test]
-fn json_at_refuses_an_id_map_that_does_not_parse_before_a_write() {
+fn line_and_json_at_preserve_existing_access_acls_and_ignore_default_acls() {
     let rig = Rig::new();
-    *rig.idmap.borrow_mut() = Some("not a map".to_owned());
     let (uid, gid) = self_ids();
-    let failed = json_ensure(&rig, &json_order("/app/settings.json", uid, gid, "/added", 1)).expect_err("map");
-    assert_eq!(failed.code, "json.ensure_failed");
-    assert!(failed.detail.contains("volatile.last_state.idmap"), "{}", failed.detail);
-    assert!(rig.guest("/app/settings.json").symlink_metadata().is_err());
-    assert!(dots(&rig, "/app").is_empty(), "{:?}", dots(&rig, "/app"));
+    let hosts = rig.guest("/etc/hosts");
+    rig.write_guest("/etc/hosts", b"127.0.0.1 localhost\n");
+    std::fs::set_permissions(&hosts, std::fs::Permissions::from_mode(0o640)).expect("mode");
+    set_attribute(&hosts, crate::acl::ACCESS, &named_reader());
+
+    let line = line_order("/etc/hosts", "127.0.1.1 guest");
+    assert_eq!(line_ensure(&rig, &line), Ok(1));
+    assert_eq!(attribute(&hosts, crate::acl::ACCESS), Some(named_reader()), "line edit keeps access ACL");
+    assert_eq!(owned(&hosts), (uid, gid, 0o640));
+    assert_eq!(line_ensure(&rig, &line), Ok(0));
+
+    let settings = rig.guest("/app/settings.json");
+    rig.write_guest("/app/settings.json", b"{\"keep\":1}\n");
+    std::fs::set_permissions(&settings, std::fs::Permissions::from_mode(0o640)).expect("mode");
+    set_attribute(&settings, crate::acl::ACCESS, &named_reader());
+
+    let order = json_order("/app/settings.json", uid, gid, "/added", 2);
+    assert_eq!(json_ensure(&rig, &order), Ok(1));
+    assert_eq!(attribute(&settings, crate::acl::ACCESS), Some(named_reader()), "json edit keeps access ACL");
+    assert_eq!(owned(&settings), (uid, gid, 0o640));
+    assert_eq!(json_ensure(&rig, &order), Ok(0));
+
+    // A mode change on a JSON file with an ACL updates the mode and mask while keeping named entries.
+    let tighten = json!({"path": "/app/settings.json", "at": at(), "owner": {"uid": uid, "gid": gid, "mode": "0600"}, "keys": [{"pointer": "/added", "state": "present", "value": 2}]});
+    assert_eq!(json_ensure(&rig, &tighten), Ok(1));
+    assert_eq!(owned(&settings), (uid, gid, 0o600));
+    let tightened_acl = attribute(&settings, crate::acl::ACCESS).expect("named entry remains");
+    assert!(tightened_acl.windows(4).any(|chunk| chunk == 65534_u32.to_le_bytes()), "named user 65534 stays");
+
+    // Files without an access ACL do not inherit the parent folder's default ACL on edit.
+    let plain_hosts = rig.guest("/etc/no-acl");
+    let plain_json = rig.guest("/app/no-acl.json");
+    rig.write_guest("/etc/no-acl", b"a\n");
+    rig.write_guest("/app/no-acl.json", b"{\"keep\":1}\n");
+    std::fs::set_permissions(&plain_hosts, std::fs::Permissions::from_mode(0o640)).expect("mode");
+    std::fs::set_permissions(&plain_json, std::fs::Permissions::from_mode(0o640)).expect("mode");
+    set_attribute(&rig.guest("/etc"), crate::acl::DEFAULT, &named_reader());
+    set_attribute(&rig.guest("/app"), crate::acl::DEFAULT, &named_reader());
+    assert_eq!(line_ensure(&rig, &line_order("/etc/no-acl", "b")), Ok(1));
+    assert_eq!(attribute(&plain_hosts, crate::acl::ACCESS), None);
+    assert_eq!(owned(&plain_hosts), (uid, gid, 0o640));
+    assert_eq!(json_ensure(&rig, &json_order("/app/no-acl.json", uid, gid, "/added", 3)), Ok(1));
+    assert_eq!(attribute(&plain_json, crate::acl::ACCESS), None);
+    assert_eq!(owned(&plain_json), (uid, gid, 0o640));
 }
 
 #[test]
-fn json_at_refuses_an_id_map_range_that_overflows_before_a_write() {
+fn line_and_json_at_detect_concurrent_acl_change_and_check_acl_on_read_back() {
     let rig = Rig::new();
-    *rig.idmap.borrow_mut() = Some(r#"[{"Isuid":true,"Isgid":false,"Hostid":4294967295,"Nsid":0,"Maprange":2}]"#.to_owned());
     let (uid, gid) = self_ids();
-    let failed = json_ensure(&rig, &json_order("/app/settings.json", uid, gid, "/added", 1)).expect_err("overflow");
+    let hosts = rig.guest("/etc/hosts");
+    rig.write_guest("/etc/hosts", b"127.0.0.1 localhost\n");
+    std::fs::set_permissions(&hosts, std::fs::Permissions::from_mode(0o640)).expect("mode");
+    *rig.on_stage.borrow_mut() = Some(Box::new(|rig| {
+        set_attribute(&rig.guest("/etc/hosts"), crate::acl::ACCESS, &named_reader());
+    }));
+    let failed = line_ensure(&rig, &line_order("/etc/hosts", "127.0.1.1 guest")).expect_err("acl conflict");
+    assert_eq!(failed.code, "owned_revision_conflict");
+    assert_eq!(std::fs::read(&hosts).expect("hosts"), b"127.0.0.1 localhost\n");
+    assert_eq!(attribute(&hosts, crate::acl::ACCESS), Some(named_reader()));
+    assert_eq!(dots(&rig, "/etc"), Vec::<String>::new());
+
+    let settings = rig.guest("/app/settings.json");
+    rig.write_guest("/app/settings.json", b"{\"keep\":1}\n");
+    std::fs::set_permissions(&settings, std::fs::Permissions::from_mode(0o640)).expect("mode");
+    *rig.on_stage.borrow_mut() = Some(Box::new(|rig| {
+        set_attribute(&rig.guest("/app/settings.json"), crate::acl::ACCESS, &named_reader());
+    }));
+    let failed = json_ensure(&rig, &json_order("/app/settings.json", uid, gid, "/added", 2)).expect_err("acl conflict");
+    assert_eq!(failed.code, "owned_revision_conflict");
+    assert_eq!(std::fs::read(&settings).expect("settings"), b"{\"keep\":1}\n");
+    assert_eq!(attribute(&settings, crate::acl::ACCESS), Some(named_reader()));
+    assert_eq!(dots(&rig, "/app"), Vec::<String>::new());
+
+    // Read-back checks the access ACL (xattr read #4 is the post-rename read-back: 1=place, 2=stage, 3=live check, 4=read-back).
+    rig.xattr_reads.set(0);
+    *rig.spoof_xattr.borrow_mut() = Some((4, None));
+    let failed = line_ensure(&rig, &line_order("/etc/hosts", "127.0.1.1 guest")).expect_err("read-back");
+    assert_eq!(failed.code, "file.line_failed");
+    assert!(failed.detail.contains("read-back"), "{}", failed.detail);
+
+    rig.xattr_reads.set(0);
+    *rig.spoof_xattr.borrow_mut() = Some((4, None));
+    let failed = json_ensure(&rig, &json_order("/app/settings.json", uid, gid, "/added", 2)).expect_err("read-back");
     assert_eq!(failed.code, "json.ensure_failed");
-    assert!(failed.detail.contains("overflows"), "{}", failed.detail);
-    assert!(rig.guest("/app/settings.json").symlink_metadata().is_err());
-    assert!(dots(&rig, "/app").is_empty(), "{:?}", dots(&rig, "/app"));
+    assert!(failed.detail.contains("read-back"), "{}", failed.detail);
 }
 
 struct CommitGuard;

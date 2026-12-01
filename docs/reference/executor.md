@@ -450,11 +450,11 @@ These refuse before the destination is replaced:
 
 `at` (feature `json.ensure_at`) names the same file inside one local container. `owner` is numeric `{uid, gid, mode}` inside the instance, the shape `file.ensure` takes with `at`, and is never resolved through the Node's name service. A name or a list in `owner` fails `host.input_invalid`. The key counts and the validation are the ones above.
 
-`owner`'s `uid` and `gid` are ids inside the instance. `volatile.last_state.idmap` on the instance maps each of them to the host id `fchown` sets, and the read-back compares those host ids. A missing or empty map leaves the ids unchanged, as on an idmapped mount. An id outside every range stays as given. A map that is not that text, or a range that overflows, fails `json.ensure_failed` before a write.
+`owner`'s `uid` and `gid` are ids inside the instance. The container init's `/proc/<pid>/uid_map` and `gid_map` map each of them to the host id `fchown` sets, and the read-back compares those host ids. A missing, malformed, overflowing or unmapped id map fails `json.ensure_failed` before a write.
 
 The entry is a regular file of at most 1 MiB, read from the guest inode before any byte is copied. A link, folder, device, FIFO or socket fails `json.ensure_failed`. A file with more than one hard link fails `json.hard_linked`. A larger file fails `json.ensure_failed` before a write.
 
-A change is written to a new file beside the old one, with that host owner and mode, and synced. Immediately before the name is published, the live entry is read again. A mismatch removes the new file and answers `owned_revision_conflict`. The live file is never truncated.
+A change is written to a new file beside the old one, with that host owner, mode and existing `system.posix_acl_access` attribute (removing any inherited default ACL when the old file had none), and synced. Immediately before the name is published, the live entry (including its access ACL) is read again. A mismatch removes the new file and answers `owned_revision_conflict`. The live file is never truncated.
 
 A missing name is published with `renameat2` and `RENAME_NOREPLACE`. A file that appears after that read stays, and the order answers `owned_revision_conflict`. An existing name is renamed over with no further lock. The read and that rename are separate, as they are for `file.line.ensure` on the Node, so a name replaced in between can be overwritten. A missing file is made in a parent folder when a key must be present. An edit inside the container does not write the Node path. An older executor refuses `at`.
 
@@ -797,7 +797,7 @@ These meet the [five conditions](#what-a-primitive-may-be). `systemd.manager.ens
 
 The entry is read from the guest inode, and only a regular file of at most 1 MiB is accepted. A link answers `file.line_link`. Anything else that is not a regular file answers `file.line_not_file`. More than one hard link answers `file.line_shared`. Each of these is decided before a write. A larger file answers `file.line_failed` and is left unchanged. A missing file answers `file.line_missing` when the line must be present.
 
-The new bytes go to a new file beside the old one and are synced. Immediately before that name replaces the old, the live bytes, owner, mode, inode and link count must still match the read, or `owned_revision_conflict` and the new file is removed. The rename of an existing name has the same window as on the Node: a name replaced after that read can be overwritten. An interrupted write leaves the live file as it was. An edit inside the container does not write the Node path. An older executor refuses `at`.
+The new bytes go to a new file beside the old one with its owner, mode and `system.posix_acl_access` attribute (removing any inherited default ACL when the old file had none) and are synced. Immediately before that name replaces the old, the live bytes, owner, mode, access ACL, inode and link count must still match the read, or `owned_revision_conflict` and the new file is removed. The rename of an existing name has the same window as on the Node: a name replaced after that read can be overwritten. An interrupted write leaves the live file as it was. An edit inside the container does not write the Node path. An older executor refuses `at`.
 
 | Input | Present | Absent |
 | --- | --- | --- |

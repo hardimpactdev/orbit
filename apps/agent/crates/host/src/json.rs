@@ -175,14 +175,15 @@ fn validate(path: &str, keys: &[Key], from_sha256: Option<&str>) -> Result<Vec<V
     Ok(pointers)
 }
 
-/// The file inside the container. `guest_ids` are the order's namespace owner. The instance id map turns them into the
-/// host ids `fchown` sets and the read-back compares. The entry's type and link count come from the guest inode before a
-/// byte is staged. The Node path is not used, and the Node's name service is not asked.
+/// The file inside the container. `guest_ids` are the order's namespace owner, translated to host ids through the init's
+/// `/proc/<pid>/uid_map` and `gid_map` so `fchown` and read-back act in the executor's user namespace. The entry's type,
+/// link count and access list come from the guest inode before a byte is staged. The Node path is not used, and the Node's
+/// name service is not asked.
 fn json_at(system: &impl System, input: &Input<at::Ids>, guest_ids: Ids, pointers: &[Vec<String>], at: &at::At) -> Result<u32, Failure> {
     let failed = |detail: String| Failure::new("json.ensure_failed", detail);
     let guest = at.guest(system).map_err(failed)?;
-    let ids = guest.host_owner(guest_ids);
-    let place = guest.place(&input.path, guest::EDIT_BOUND).map_err(failed)?;
+    let ids = guest.host_ids(guest_ids).map_err(failed)?;
+    let place = guest.place(system, &input.path, guest::EDIT_BOUND).map_err(failed)?;
     let located = match place {
         None => None,
         Some(place) => match place.entry {
@@ -213,12 +214,13 @@ fn json_at(system: &impl System, input: &Input<at::Ids>, guest_ids: Ids, pointer
         return Err(failed(format!("the parent of {} is not a folder", input.path)));
     };
     at.still(system, &guest).map_err(failed)?;
-    match guest::replace_entry(&folder, &leaf, &bytes, ids, held.as_ref(), guest::EDIT_BOUND).map_err(failed)? {
+    let expected_acl = match guest::replace_entry(system, &folder, &leaf, &bytes, ids, held.as_ref(), guest::EDIT_BOUND).map_err(failed)? {
         guest::Swap::Conflict => return Err(conflict()),
-        guest::Swap::Replaced => {}
-    }
-    match guest::read_entry(&folder, &leaf, guest::EDIT_BOUND).map_err(failed)? {
-        guest::Entry::File(after) if after.bytes == bytes && Ids { uid: after.uid, gid: after.gid, mode: after.mode } == ids && after.links == 1 => {}
+        guest::Swap::Replaced(acl) => acl,
+    };
+    match guest::read_entry(system, &folder, &leaf, guest::EDIT_BOUND).map_err(failed)? {
+        guest::Entry::File(after)
+            if after.bytes == bytes && Ids { uid: after.uid, gid: after.gid, mode: after.mode } == ids && after.links == 1 && after.acl == expected_acl => {}
         _ => return Err(failed(format!("{} read-back", input.path))),
     }
     at.still(system, &guest).map_err(failed)?;

@@ -148,14 +148,14 @@ pub fn line_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
     }
 }
 
-/// The file inside the container. Its type and link count come from the guest inode, before a byte is staged. A link, anything
-/// else that is not a regular file, a second hard link, or a file past the read bound fails before a write. The Node path is
-/// not used.
+/// The file inside the container. Its type, link count and access list come from the guest inode, before a byte is staged.
+/// A link, anything else that is not a regular file, a second hard link, or a file past the read bound fails before a write.
+/// The Node path is not used.
 fn line_at(system: &impl System, input: &Input, target: &Target<'_>, at: &at::At) -> Result<u32, Failure> {
     let path = &input.path;
     let failed = |detail: String| Failure::new("file.line_failed", detail);
     let guest = at.guest(system).map_err(failed)?;
-    let Some(place) = guest.place(path, guest::EDIT_BOUND).map_err(failed)? else {
+    let Some(place) = guest.place(system, path, guest::EDIT_BOUND).map_err(failed)? else {
         return missing_line(path, input.state);
     };
     let file = match place.entry {
@@ -176,12 +176,16 @@ fn line_at(system: &impl System, input: &Input, target: &Target<'_>, at: &at::At
     };
     let ids = Ids { uid: file.uid, gid: file.gid, mode: file.mode };
     at.still(system, &guest).map_err(failed)?;
-    match guest::replace_entry(&place.folder, &place.leaf, &wanted, ids, Some(&file), guest::EDIT_BOUND).map_err(failed)? {
+    let expected_acl = match guest::replace_entry(system, &place.folder, &place.leaf, &wanted, ids, Some(&file), guest::EDIT_BOUND).map_err(failed)? {
         guest::Swap::Conflict => return Err(Failure::new("owned_revision_conflict", format!("{path} changed while it was edited"))),
-        guest::Swap::Replaced => {}
-    }
-    match guest::read_entry(&place.folder, &place.leaf, guest::EDIT_BOUND).map_err(failed)? {
-        guest::Entry::File(after) if after.bytes == wanted && (after.uid, after.gid, after.mode, after.links) == (ids.uid, ids.gid, ids.mode, 1) => {}
+        guest::Swap::Replaced(acl) => acl,
+    };
+    match guest::read_entry(system, &place.folder, &place.leaf, guest::EDIT_BOUND).map_err(failed)? {
+        guest::Entry::File(after)
+            if after.bytes == wanted
+                && (after.uid, after.gid, after.mode, after.links) == (ids.uid, ids.gid, ids.mode, 1)
+                && after.acl == file.acl
+                && after.acl == expected_acl => {}
         _ => return Err(failed(format!("{path} read-back"))),
     }
     at.still(system, &guest).map_err(failed)?;
