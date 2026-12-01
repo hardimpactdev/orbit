@@ -1,0 +1,654 @@
+{
+ "operation": "remove",
+ "source": "78bce7ff12126d5fce1b2d4ff2fdbcbf836558c9",
+ "gateway_sha256": "eaab4e44c998684ee830602ca77cd6b53433e7e5d689daa1f77bac8fd191235f",
+ "expected_values": "Verbatim native CEL expressions. Step names refer to observed stdout in that job or its recorded setup/cleanup.",
+ "runs": [
+  {
+   "workflow": "fw-proof-remove",
+   "workflow_id": "f791fa32-96dc-421d-8daf-7a6242932997",
+   "workflow_blob": "77b447ff029aa0ee32967c32c9b33c129a51ba0c",
+   "workflow_sha256": "979281e65003c09a6af493fe0537f589ee048ce4e56b33792651d2b46789ed72",
+   "native_run": "eacd2659-283e-44c6-bfca-a86daacec952",
+   "started": "2026-12-01T14:33:20.720Z",
+   "finished": "2026-12-01T14:34:50.070Z",
+   "inputs": {
+    "fixture": "rm-int-final",
+    "fx": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/fixture/fx",
+    "gateway_bin": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-gateway-laravel-rust-queue",
+    "fx_root": "/tmp/fw-proof-remove"
+   },
+   "native_history": "/home/orbit/fw-proof/repo/.swamp/workflow-runs/f791fa32-96dc-421d-8daf-7a6242932997/workflow-run-eacd2659-283e-44c6-bfca-a86daacec952.yaml",
+   "history_export": "/tmp/spike/fw/integrated/final/remove.history",
+   "history_sha256": "3dbb4674c27a510569ed9c20002399b4fb2bdc23bc67d96f2ed6f49b2f7ca445",
+   "validations": 112,
+   "validation_warnings": 0,
+   "setup_cleanup": [
+    {
+     "job": "fixture-up",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "fixture is ready",
+       "pass": true,
+       "expected": "steps.up.outputs.stdout.trim() == \"ready \" + inputs.fixture"
+      }
+     ],
+     "observed": {
+      "up": {
+       "stdout": "ready rm-int-final",
+       "data_id": "ddc353ee-3ef9-49fa-924c-85b75afe7c21",
+       "version": 1
+      }
+     }
+    },
+    {
+     "job": "fixture-down",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "nothing of the fixture is left",
+       "pass": true,
+       "expected": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\""
+      }
+     ],
+     "observed": {
+      "down": {
+       "stdout": "down rm-int-final left=0",
+       "data_id": "c8bdb9d4-6691-479e-9521-e4f110872fd4",
+       "version": 1
+      }
+     }
+    }
+   ]
+  }
+ ],
+ "cases": [
+  {
+   "case": "remove-http",
+   "native_run": "eacd2659-283e-44c6-bfca-a86daacec952",
+   "catalog": {
+    "expectation": "Setup as allow-http's blocked-port (listener on 8443 and control 8080, unrecorded `ufw insert 1 deny 8443/tcp`), then the built allow route admits 8443/tcp from 10.231.0.1 label proof and it succeeds; probes: port_gateway=200:0, port_app_prod=000:28; ufw rows saved as `before`. Act: POST /api/v1/nodes/2/firewall-rules/remove {\"port\":\"8443\",\"protocol\":\"tcp\",\"source\":\"10.231.0.1\"} answers `202 <id> queued firewall.remove`. Terminal: `succeeded {\"backend\":\"absent\"} null ensure-0:succeeded`. Traffic: control 200:0 from both, port 000:28 from both. ufw: no `8443/tcp ALLOW IN 10.231.0.1` row; every other row equals `before` minus that row, in order (the deny stays). Record: 0 firewall_rules rows for the tuple. Bus: orders=1 action=ufw.ensure_rule input={\"action\":\"allow\",\"port\":\"8443\", \"protocol\":\"tcp\",\"source\":\"10.231.0.1\",\"comment\":\"orbit proof\",\"ensure\":\"absent\",\"retain\":false} receipts=1 status=applied changes=1 receipt_id_is_nonce=true. Negative: `ufw insert 1 allow proto tcp from 10.231.0.1 to any port 8443` by hand makes port_gateway 200:0 again, so the block came from the removal."
+   },
+   "job": "remove-http",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "http-seeded",
+     "pass": true,
+     "expected": "steps[\"http-setup\"].outputs.stdout.trim() == 'seed=succeeded {\"backend\":\"active\"} null ensure-0:succeeded control_gateway=200:0 control_app_prod=200:0 port_gateway=200:0 port_app_prod=000:28'"
+    },
+    {
+     "step": "http-admitted",
+     "pass": true,
+     "expected": "steps[\"http-remove\"].outputs.stdout.trim().matches(\"^202 [0-9]+ queued firewall\\\\.remove$\")"
+    },
+    {
+     "step": "remove-http verdict",
+     "pass": true,
+     "expected": "steps[\"http-observe\"].outputs.stdout.trim() == 'terminal=succeeded {\"backend\":\"absent\"} null ensure-0:succeeded; probes=control_gateway=200:0 control_app_prod=200:0 port_gateway=000:28 port_app_prod=000:28; record=0; bus=orders=1 input={\"action\":\"allow\",\"port\":\"8443\",\"protocol\":\"tcp\",\"source\":\"10.231.0.1\",\"comment\":\"orbit proof\",\"ensure\":\"absent\",\"retain\":false} receipts=1 status=applied changes=1 receipt_id_is_nonce=true' && steps[\"http-ufw-before\"].outputs.stdout.trim().split(\"|\").exists(r, r == \"8443/tcp ALLOW IN 10.231.0.1 # orbit proof\") && steps[\"http-ufw-before\"].outputs.stdout.trim().split(\"|\").filter(r, r != \"8443/tcp ALLOW IN 10.231.0.1 # orbit proof\") == steps[\"http-ufw-after\"].outputs.stdout.trim().split(\"|\")"
+    },
+    {
+     "step": "remove-http negative",
+     "pass": true,
+     "expected": "steps[\"http-negative\"].outputs.stdout.trim() == \"with_row=200:0 without_row=000:28\""
+    }
+   ],
+   "observed": {
+    "http-setup": {
+     "stdout": "seed=succeeded {\"backend\":\"active\"} null ensure-0:succeeded control_gateway=200:0 control_app_prod=200:0 port_gateway=200:0 port_app_prod=000:28",
+     "data_id": "8bfc0c13-9678-4363-9741-b2668b090859",
+     "version": 1
+    },
+    "http-ufw-before": {
+     "stdout": "8443/tcp ALLOW IN 10.231.0.1 # orbit proof|8443/tcp DENY IN Anywhere|22/tcp ALLOW IN Anywhere|8080/tcp ALLOW IN Anywhere|8443/tcp (v6) DENY IN Anywhere (v6)|22/tcp (v6) ALLOW IN Anywhere (v6)|8080/tcp (v6) ALLOW IN Anywhere (v6)",
+     "data_id": "ed1d86ed-ae65-4a7a-b984-471ca6a5dde4",
+     "version": 1
+    },
+    "http-remove": {
+     "stdout": "202 3 queued firewall.remove",
+     "data_id": "c75b5a74-54e8-4cc8-984d-e140f5a1c317",
+     "version": 1
+    },
+    "http-observe": {
+     "stdout": "terminal=succeeded {\"backend\":\"absent\"} null ensure-0:succeeded; probes=control_gateway=200:0 control_app_prod=200:0 port_gateway=000:28 port_app_prod=000:28; record=0; bus=orders=1 input={\"action\":\"allow\",\"port\":\"8443\",\"protocol\":\"tcp\",\"source\":\"10.231.0.1\",\"comment\":\"orbit proof\",\"ensure\":\"absent\",\"retain\":false} receipts=1 status=applied changes=1 receipt_id_is_nonce=true",
+     "data_id": "7fc73b6c-43ea-4e55-8fe0-5a9c6c1d65cc",
+     "version": 1
+    },
+    "http-ufw-after": {
+     "stdout": "8443/tcp DENY IN Anywhere|22/tcp ALLOW IN Anywhere|8080/tcp ALLOW IN Anywhere|8443/tcp (v6) DENY IN Anywhere (v6)|22/tcp (v6) ALLOW IN Anywhere (v6)|8080/tcp (v6) ALLOW IN Anywhere (v6)",
+     "data_id": "d4ff0c0d-4437-4cdf-9c87-05fbda4a2149",
+     "version": 2
+    },
+    "http-negative": {
+     "stdout": "with_row=200:0 without_row=000:28",
+     "data_id": "d7d5faec-625a-42d7-b11f-4e2050387dff",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "already-absent",
+   "native_run": "eacd2659-283e-44c6-bfca-a86daacec952",
+   "catalog": {
+    "expectation": "The fixture's recorded 9000/tcp deny from any (active, no ufw line on the target). Remove {\"port\":\"9000\",\"protocol\":\"tcp\"}: 202, then succeeded with result {\"backend\":\"absent\",\"skipped\":\"firewall.rule_absent\"}; the record is deleted; one order with ensure absent and one receipt applied changes 0; ufw rows unchanged (no second read is observable only through changes 0)."
+   },
+   "job": "already-absent",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "already-absent verdict",
+     "pass": true,
+     "expected": "steps[\"absent-ufw-before\"].outputs.stdout.trim().startsWith(\"record=1 active/-/- rows=\") && steps[\"absent-remove\"].outputs.stdout.trim().matches(\"^202 [0-9]+ queued firewall\\\\.remove$\") && steps[\"absent-observe\"].outputs.stdout.trim() == 'terminal=succeeded {\"backend\":\"absent\",\"skipped\":\"firewall.rule_absent\"} null ensure-0:succeeded; record=0 -; bus=orders=1 input={\"action\":\"deny\",\"port\":\"9000\",\"protocol\":\"tcp\",\"source\":\"any\",\"comment\":\"orbit fixture deny\",\"ensure\":\"absent\",\"retain\":false} receipts=1 status=applied changes=0 receipt_id_is_nonce=true; rows=' + steps[\"absent-ufw-before\"].outputs.stdout.trim().split(\" rows=\")[1]"
+    }
+   ],
+   "observed": {
+    "absent-ufw-before": {
+     "stdout": "record=1 active/-/- rows=8443/tcp DENY IN Anywhere|22/tcp ALLOW IN Anywhere|8080/tcp ALLOW IN Anywhere|8443/tcp (v6) DENY IN Anywhere (v6)|22/tcp (v6) ALLOW IN Anywhere (v6)|8080/tcp (v6) ALLOW IN Anywhere (v6)",
+     "data_id": "bdd5128e-ce4c-4afd-8fc3-50a59aa8c537",
+     "version": 1
+    },
+    "absent-remove": {
+     "stdout": "202 4 queued firewall.remove",
+     "data_id": "5b3417b1-12d7-4ff2-bdb1-df2c1cf1485c",
+     "version": 1
+    },
+    "absent-observe": {
+     "stdout": "terminal=succeeded {\"backend\":\"absent\",\"skipped\":\"firewall.rule_absent\"} null ensure-0:succeeded; record=0 -; bus=orders=1 input={\"action\":\"deny\",\"port\":\"9000\",\"protocol\":\"tcp\",\"source\":\"any\",\"comment\":\"orbit fixture deny\",\"ensure\":\"absent\",\"retain\":false} receipts=1 status=applied changes=0 receipt_id_is_nonce=true; rows=8443/tcp DENY IN Anywhere|22/tcp ALLOW IN Anywhere|8080/tcp ALLOW IN Anywhere|8443/tcp (v6) DENY IN Anywhere (v6)|22/tcp (v6) ALLOW IN Anywhere (v6)|8080/tcp (v6) ALLOW IN Anywhere (v6)",
+     "data_id": "3352d5e8-1a7b-4415-9e6d-477abec43e3d",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "partial-lines",
+   "native_run": "eacd2659-283e-44c6-bfca-a86daacec952",
+   "catalog": {
+    "expectation": "Allow 8445 protocol any from 10.231.0.1 (two lines, tcp and udp), succeeded; delete the udp line by hand. Remove 8445 without --protocol: succeeded with result {\"backend\":\"absent\"} and no skip; receipt changes 1; no 8445 row is left; record deleted; the tcp probe from 10.231.0.1 is 000:28 if the blocked-port deny covers 8445, else 000:7."
+   },
+   "job": "partial-lines",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "partial-lines verdict",
+     "pass": true,
+     "expected": "steps[\"partial-setup\"].outputs.stdout.trim() == 'seed=succeeded {\"backend\":\"active\"} null ensure-0:succeeded; seeded=8445/tcp ALLOW IN 10.231.0.1 # orbit proof|8445/udp ALLOW IN 10.231.0.1 # orbit proof; left=8445/tcp ALLOW IN 10.231.0.1 # orbit proof; probe=000:7' && steps[\"partial-remove\"].outputs.stdout.trim().matches(\"^202 [0-9]+ queued firewall\\\\.remove$\") && steps[\"partial-observe\"].outputs.stdout.trim() == 'terminal=succeeded {\"backend\":\"absent\"} null ensure-0:succeeded; changes=1; rows=; record=0 -; probe=000:28'"
+    }
+   ],
+   "observed": {
+    "partial-setup": {
+     "stdout": "seed=succeeded {\"backend\":\"active\"} null ensure-0:succeeded; seeded=8445/tcp ALLOW IN 10.231.0.1 # orbit proof|8445/udp ALLOW IN 10.231.0.1 # orbit proof; left=8445/tcp ALLOW IN 10.231.0.1 # orbit proof; probe=000:7",
+     "data_id": "39000490-ac20-4e4b-82ac-a4686748c9f1",
+     "version": 1
+    },
+    "partial-remove": {
+     "stdout": "202 6 queued firewall.remove",
+     "data_id": "cb4c5829-17db-4007-bdad-6f2f11a9eeab",
+     "version": 1
+    },
+    "partial-observe": {
+     "stdout": "terminal=succeeded {\"backend\":\"absent\"} null ensure-0:succeeded; changes=1; rows=; record=0 -; probe=000:28",
+     "data_id": "323384e5-c3bf-498e-a5f7-28b1ebb2998b",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "both-protocols",
+   "native_run": "eacd2659-283e-44c6-bfca-a86daacec952",
+   "catalog": {
+    "expectation": "Allow 8446 protocol any from 10.231.0.1, succeeded with two rows. Remove {\"port\":\"8446\",\"protocol\":\"any\", \"source\":\"10.231.0.1\"}: succeeded, receipt changes 2, both rows gone, other rows unchanged in order."
+   },
+   "job": "both-protocols",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "both-protocols verdict",
+     "pass": true,
+     "expected": "steps[\"both-setup\"].outputs.stdout.trim() == 'seed=succeeded {\"backend\":\"active\"} null ensure-0:succeeded; seeded=8446/tcp ALLOW IN 10.231.0.1 # orbit proof|8446/udp ALLOW IN 10.231.0.1 # orbit proof' && steps[\"both-observe\"].outputs.stdout.trim() == 'terminal=succeeded {\"backend\":\"absent\"} null ensure-0:succeeded; changes=2; record=0 -' && steps[\"both-ufw-before\"].outputs.stdout.trim().split(\"|\").filter(r, !r.startsWith(\"8446/\")) == steps[\"both-ufw-after\"].outputs.stdout.trim().split(\"|\")"
+    }
+   ],
+   "observed": {
+    "both-setup": {
+     "stdout": "seed=succeeded {\"backend\":\"active\"} null ensure-0:succeeded; seeded=8446/tcp ALLOW IN 10.231.0.1 # orbit proof|8446/udp ALLOW IN 10.231.0.1 # orbit proof",
+     "data_id": "42ba9945-da36-42ad-b14c-ec36397b8614",
+     "version": 1
+    },
+    "both-ufw-before": {
+     "stdout": "8443/tcp DENY IN Anywhere|22/tcp ALLOW IN Anywhere|8080/tcp ALLOW IN Anywhere|8446/tcp ALLOW IN 10.231.0.1 # orbit proof|8446/udp ALLOW IN 10.231.0.1 # orbit proof|8443/tcp (v6) DENY IN Anywhere (v6)|22/tcp (v6) ALLOW IN Anywhere (v6)|8080/tcp (v6) ALLOW IN Anywhere (v6)",
+     "data_id": "e38f8d00-8231-460b-8be4-927c6d9c9132",
+     "version": 1
+    },
+    "both-remove": {
+     "stdout": "202 8 queued firewall.remove",
+     "data_id": "0d459562-d35e-4367-9ba8-83265f4687c6",
+     "version": 1
+    },
+    "both-observe": {
+     "stdout": "terminal=succeeded {\"backend\":\"absent\"} null ensure-0:succeeded; changes=2; record=0 -",
+     "data_id": "88e81f54-7484-40a7-bb94-4bcf79ad8eb6",
+     "version": 1
+    },
+    "both-ufw-after": {
+     "stdout": "8443/tcp DENY IN Anywhere|22/tcp ALLOW IN Anywhere|8080/tcp ALLOW IN Anywhere|8443/tcp (v6) DENY IN Anywhere (v6)|22/tcp (v6) ALLOW IN Anywhere (v6)|8080/tcp (v6) ALLOW IN Anywhere (v6)",
+     "data_id": "436512db-7687-4bcb-9866-07d012048196",
+     "version": 2
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "rule-not-found",
+   "native_run": "eacd2659-283e-44c6-bfca-a86daacec952",
+   "catalog": {
+    "expectation": "Remove 8999 on Node 2 over HTTP and MCP: 404 firewall.rule_not_found (MCP: error result with status 404); no Operation, rule change or order (before and after snapshot of operations, firewall_rules and orbit.node.*.orders)."
+   },
+   "job": "rule-not-found",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "invalid input and missing rule before busy lock",
+     "pass": true,
+     "expected": "steps[\"remove-specific-refusals\"].outputs.stdout.trim() == \"422 validation.failed | true 422 validation.failed | 404 firewall.rule_not_found\""
+    },
+    {
+     "step": "rule-not-found verdict",
+     "pass": true,
+     "expected": "steps[\"notfound-http\"].outputs.stdout.trim() == \"404 firewall.rule_not_found Node [spike-fw-target] has no firewall rule on port 8999 that matches.\" && steps[\"notfound-mcp\"].outputs.stdout.trim() == \"true 404 firewall.rule_not_found\" && steps[\"notfound-after\"].outputs.stdout.trim() == steps[\"notfound-before\"].outputs.stdout.trim()"
+    }
+   ],
+   "observed": {
+    "notfound-before": {
+     "stdout": "ops=8 rules=2:active steps=7 orders=7",
+     "data_id": "a653f4cd-7296-44bc-a41f-786f28f94a87",
+     "version": 1
+    },
+    "notfound-http": {
+     "stdout": "404 firewall.rule_not_found Node [spike-fw-target] has no firewall rule on port 8999 that matches.",
+     "data_id": "73c0ac85-e9dc-4aa7-ad46-df0bb0363a77",
+     "version": 1
+    },
+    "notfound-mcp": {
+     "stdout": "true 404 firewall.rule_not_found",
+     "data_id": "8eb0fbda-0c04-4161-acce-daaade9a4736",
+     "version": 1
+    },
+    "remove-specific-refusals": {
+     "stdout": "422 validation.failed | true 422 validation.failed | 404 firewall.rule_not_found",
+     "data_id": "fc44e11e-8929-447e-8dcb-0c2232f82e9e",
+     "version": 1
+    },
+    "notfound-after": {
+     "stdout": "ops=8 rules=2:active steps=7 orders=7",
+     "data_id": "c3e675ea-f22d-47b5-9f4f-8bd5422fd51f",
+     "version": 2
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "rule-ambiguous",
+   "native_run": "eacd2659-283e-44c6-bfca-a86daacec952",
+   "catalog": {
+    "expectation": "Allow 8447/tcp from 10.231.0.1 and 8447/tcp from 10.231.1.1, both succeeded. Remove {\"port\":\"8447\"}: 409 firewall.rule_ambiguous with details.matches listing both, ordered by protocol then source, each with port, protocol, source, action and label; nothing recorded or sent; both rows and both records stay. Then remove with --from 10.231.1.1 succeeds and only that row goes."
+   },
+   "job": "rule-ambiguous",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "rule-ambiguous verdict",
+     "pass": true,
+     "expected": "steps[\"ambiguous-setup\"].outputs.stdout.trim() == 'first=succeeded {\"backend\":\"active\"} null ensure-0:succeeded; second=succeeded {\"backend\":\"active\"} null ensure-0:succeeded' && steps[\"ambiguous-remove\"].outputs.stdout.trim() == '409 firewall.rule_ambiguous [{\"port\":\"8447\",\"protocol\":\"tcp\",\"source\":\"10.231.0.1\",\"action\":\"allow\",\"label\":\"proof\"},{\"port\":\"8447\",\"protocol\":\"tcp\",\"source\":\"10.231.1.1\",\"action\":\"allow\",\"label\":\"proof\"}]' && steps[\"ambiguous-after\"].outputs.stdout.trim() == steps[\"ambiguous-before\"].outputs.stdout.trim() && steps[\"ambiguous-before\"].outputs.stdout.trim().endsWith(\"rows=8447/tcp ALLOW IN 10.231.0.1 # orbit proof|8447/tcp ALLOW IN 10.231.1.1 # orbit proof\") && steps[\"ambiguous-narrowed\"].outputs.stdout.trim() == 'terminal=succeeded {\"backend\":\"absent\"} null ensure-0:succeeded; rows=8447/tcp ALLOW IN 10.231.0.1 # orbit proof; kept=1 active/-/-; gone=0 -'"
+    }
+   ],
+   "observed": {
+    "ambiguous-setup": {
+     "stdout": "first=succeeded {\"backend\":\"active\"} null ensure-0:succeeded; second=succeeded {\"backend\":\"active\"} null ensure-0:succeeded",
+     "data_id": "de741f7f-0c0a-45e8-8b21-f3af24fbb9b0",
+     "version": 1
+    },
+    "ambiguous-before": {
+     "stdout": "ops=10 rules=2:active,6:active,7:active steps=9 orders=9 rows=8447/tcp ALLOW IN 10.231.0.1 # orbit proof|8447/tcp ALLOW IN 10.231.1.1 # orbit proof",
+     "data_id": "50f2ae72-9ceb-4dfd-863c-4392147ed364",
+     "version": 1
+    },
+    "ambiguous-remove": {
+     "stdout": "409 firewall.rule_ambiguous [{\"port\":\"8447\",\"protocol\":\"tcp\",\"source\":\"10.231.0.1\",\"action\":\"allow\",\"label\":\"proof\"},{\"port\":\"8447\",\"protocol\":\"tcp\",\"source\":\"10.231.1.1\",\"action\":\"allow\",\"label\":\"proof\"}]",
+     "data_id": "1a4f299e-9d06-4013-8c5a-38dd708dbc6a",
+     "version": 1
+    },
+    "ambiguous-after": {
+     "stdout": "ops=10 rules=2:active,6:active,7:active steps=9 orders=9 rows=8447/tcp ALLOW IN 10.231.0.1 # orbit proof|8447/tcp ALLOW IN 10.231.1.1 # orbit proof",
+     "data_id": "ec1a3ae9-f53d-4ad0-85ed-e7a49b23849a",
+     "version": 2
+    },
+    "ambiguous-narrowed": {
+     "stdout": "terminal=succeeded {\"backend\":\"absent\"} null ensure-0:succeeded; rows=8447/tcp ALLOW IN 10.231.0.1 # orbit proof; kept=1 active/-/-; gone=0 -",
+     "data_id": "fcf939be-ea2d-4f0a-b785-7c1f91b61305",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "replay-after-delete",
+   "native_run": "eacd2659-283e-44c6-bfca-a86daacec952",
+   "catalog": {
+    "expectation": "After remove-http's Operation succeeded and its record is gone, the same Idempotency-Key over HTTP and then MCP answers 202 with the same Operation id, status succeeded, not rule_not_found; nothing new is recorded or sent. The same key with another source is 409 operation.idempotency_conflict."
+   },
+   "job": "replay-after-delete",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "replay-after-delete verdict",
+     "pass": true,
+     "expected": "steps[\"replay-before\"].outputs.stdout.trim().matches(\"^original=[0-9]+ succeeded \") && steps[\"replay-http\"].outputs.stdout.trim() == \"202 \" + steps[\"replay-before\"].outputs.stdout.trim().split(\" \")[0].split(\"=\")[1] + \" succeeded firewall.remove\" && steps[\"replay-mcp\"].outputs.stdout.trim() == \"false 202 \" + steps[\"replay-before\"].outputs.stdout.trim().split(\" \")[0].split(\"=\")[1] + \" succeeded firewall.remove\" && steps[\"replay-conflict\"].outputs.stdout.trim() == \"409 operation.idempotency_conflict\" && steps[\"replay-after\"].outputs.stdout.trim() == steps[\"replay-before\"].outputs.stdout.trim()"
+    }
+   ],
+   "observed": {
+    "replay-before": {
+     "stdout": "original=3 succeeded ops=3 rules=1:active,2:active steps=2 orders=2",
+     "data_id": "b6b3c217-7753-4d9b-a967-7aead18edea0",
+     "version": 1
+    },
+    "replay-http": {
+     "stdout": "202 3 succeeded firewall.remove",
+     "data_id": "04731f01-e9f5-4bcd-a1b0-5194fb62ee87",
+     "version": 1
+    },
+    "replay-mcp": {
+     "stdout": "false 202 3 succeeded firewall.remove",
+     "data_id": "172981a5-a99a-4c79-9e68-5f5b7e9c3144",
+     "version": 1
+    },
+    "replay-conflict": {
+     "stdout": "409 operation.idempotency_conflict",
+     "data_id": "bae9e79b-0138-4498-a2eb-b65bee54f691",
+     "version": 1
+    },
+    "replay-after": {
+     "stdout": "original=3 succeeded ops=3 rules=1:active,2:active steps=2 orders=2",
+     "data_id": "43d21071-6ede-4247-8f36-77780dbb1a9b",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "busy-target",
+   "native_run": "eacd2659-283e-44c6-bfca-a86daacec952",
+   "catalog": {
+    "expectation": "With the executor stopped (`fx proc stop-executor`), an allow of 9300 on Node 2 is admitted and holds the lock. Remove 8443 (seeded rule): 409 operation.target_busy; no Operation, rule change or order for it. After start-executor the allow ends and a remove then succeeds. Distinct from shared busy-node: Node 5 has no rule, so remove refuses there with rule_not_found first."
+   },
+   "job": "busy-target",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "busy-target verdict",
+     "pass": true,
+     "expected": "steps[\"busy-setup\"].outputs.stdout.trim().matches('^seed=succeeded \\\\{\"backend\":\"active\"\\\\} null ensure-0:succeeded; ok stop-executor; holder=202 [0-9]+ queued firewall\\\\.allow$') && steps[\"busy-remove\"].outputs.stdout.trim() == \"409 operation.target_busy\" && steps[\"busy-after\"].outputs.stdout.trim() == steps[\"busy-before\"].outputs.stdout.trim() && steps[\"busy-release\"].outputs.stdout.trim() == 'ok start-executor; holder=succeeded {\"backend\":\"active\"} null ensure-0:succeeded; remove=succeeded {\"backend\":\"absent\"} null ensure-0:succeeded'"
+    }
+   ],
+   "observed": {
+    "busy-setup": {
+     "stdout": "seed=succeeded {\"backend\":\"active\"} null ensure-0:succeeded; ok stop-executor; holder=202 13 queued firewall.allow",
+     "data_id": "5e16ab91-2389-4f11-98ef-fa46af13d787",
+     "version": 1
+    },
+    "busy-before": {
+     "stdout": "ops=13 rules=2:active,6:active,8:active,9:provisioning steps=12 orders=12",
+     "data_id": "d91b0b5b-3cac-415a-a58e-fe3b47e8dcdb",
+     "version": 1
+    },
+    "busy-remove": {
+     "stdout": "409 operation.target_busy",
+     "data_id": "5d2c724f-4e92-4bc3-8e5e-db81bb337d62",
+     "version": 1
+    },
+    "busy-after": {
+     "stdout": "ops=13 rules=2:active,6:active,8:active,9:provisioning steps=12 orders=12",
+     "data_id": "54ec6f9e-633f-48d1-ab16-3680b06c7716",
+     "version": 2
+    },
+    "busy-release": {
+     "stdout": "ok start-executor; holder=succeeded {\"backend\":\"active\"} null ensure-0:succeeded; remove=succeeded {\"backend\":\"absent\"} null ensure-0:succeeded",
+     "data_id": "aeec9b0d-608e-4b54-8ba0-5084d3489852",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "unsupported-node",
+   "native_run": "eacd2659-283e-44c6-bfca-a86daacec952",
+   "catalog": {
+    "expectation": "A recorded rule on Node 3 (darwin). Remove it over HTTP and MCP: 422 firewall.platform_unsupported; the record keeps its status; no Operation or order."
+   },
+   "job": "unsupported-node",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "unsupported-node verdict",
+     "pass": true,
+     "expected": "steps[\"unsupported-http\"].outputs.stdout.trim() == \"422 firewall.platform_unsupported\" && steps[\"unsupported-mcp\"].outputs.stdout.trim() == \"true 422 firewall.platform_unsupported\" && steps[\"unsupported-before\"].outputs.stdout.trim().endsWith(\" node3=1 active/-/-\") && steps[\"unsupported-after\"].outputs.stdout.trim() == steps[\"unsupported-before\"].outputs.stdout.trim()"
+    }
+   ],
+   "observed": {
+    "seed-darwin-rule": {
+     "stdout": "",
+     "data_id": "e75c613c-0940-4fb5-8c4a-6951a035549a",
+     "version": 1
+    },
+    "unsupported-before": {
+     "stdout": "ops=14 rules=2:active,6:active,9:active,10:active steps=13 orders=13 node3=1 active/-/-",
+     "data_id": "70ba03f6-2fd1-4488-9784-7b3b3f9c4d61",
+     "version": 1
+    },
+    "unsupported-http": {
+     "stdout": "422 firewall.platform_unsupported",
+     "data_id": "db04a185-a431-4ee7-9df8-429706960e9b",
+     "version": 1
+    },
+    "unsupported-mcp": {
+     "stdout": "true 422 firewall.platform_unsupported",
+     "data_id": "570c4549-9fbf-4f45-94f3-d7b027e04e46",
+     "version": 1
+    },
+    "unsupported-after": {
+     "stdout": "ops=14 rules=2:active,6:active,9:active,10:active steps=13 orders=13 node3=1 active/-/-",
+     "data_id": "0454223a-b975-45fc-b726-cfd113659cd1",
+     "version": 2
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "inactive-firewall",
+   "native_run": "eacd2659-283e-44c6-bfca-a86daacec952",
+   "catalog": {
+    "expectation": "Seed 8448/tcp from 10.231.0.1, succeeded; `fx proc ufw-disable`. Remove: failed with error_code firewall.backend_inactive, failed_step ensure-0; the record stays with status failed, failed_step ensure-0 and the error_code; ufw stays inactive (never enabled). After ufw-enable, a repeat (new key) succeeds, changes 1, record gone."
+   },
+   "job": "inactive-firewall",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "inactive-firewall verdict",
+     "pass": true,
+     "expected": "steps[\"inactive-setup\"].outputs.stdout.trim() == 'seed=succeeded {\"backend\":\"active\"} null ensure-0:succeeded; ok ufw-disable' && steps[\"inactive-remove\"].outputs.stdout.trim() == 'terminal=failed {\"error_code\":\"firewall.backend_inactive\"} firewall.backend_inactive ensure-0:failed; record=1 failed/ensure-0/firewall.backend_inactive; ufw=Status: inactive' && steps[\"inactive-retry\"].outputs.stdout.trim() == 'ok ufw-enable; terminal=succeeded {\"backend\":\"absent\"} null ensure-0:succeeded; changes=1; record=0 -; rows='"
+    }
+   ],
+   "observed": {
+    "inactive-setup": {
+     "stdout": "seed=succeeded {\"backend\":\"active\"} null ensure-0:succeeded; ok ufw-disable",
+     "data_id": "c503309a-11de-4862-af1f-ee8c5097777e",
+     "version": 1
+    },
+    "inactive-remove": {
+     "stdout": "terminal=failed {\"error_code\":\"firewall.backend_inactive\"} firewall.backend_inactive ensure-0:failed; record=1 failed/ensure-0/firewall.backend_inactive; ufw=Status: inactive",
+     "data_id": "f29591a8-ab03-4443-8157-5c32e553e196",
+     "version": 1
+    },
+    "inactive-retry": {
+     "stdout": "ok ufw-enable; terminal=succeeded {\"backend\":\"absent\"} null ensure-0:succeeded; changes=1; record=0 -; rows=",
+     "data_id": "3b7cedd5-e0c3-4855-89a9-1714bfa8eca8",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "remove-failed-rule",
+   "native_run": "eacd2659-283e-44c6-bfca-a86daacec952",
+   "catalog": {
+    "expectation": "With ufw disabled, allow 8449 fails (record failed, no line). Enable ufw. Remove 8449: succeeded with skipped firewall.rule_absent, record deleted. A failed rule stays removable."
+   },
+   "job": "remove-failed-rule",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "remove-failed-rule verdict",
+     "pass": true,
+     "expected": "steps[\"failedrule-setup\"].outputs.stdout.trim() == 'ok ufw-disable; seed=failed {\"error_code\":\"firewall.backend_inactive\"} firewall.backend_inactive ensure-0:failed; record=1 failed/ensure-0/firewall.backend_inactive; ok ufw-enable' && steps[\"failedrule-remove\"].outputs.stdout.trim() == 'terminal=succeeded {\"backend\":\"absent\",\"skipped\":\"firewall.rule_absent\"} null ensure-0:succeeded; record=0 -; rows='"
+    }
+   ],
+   "observed": {
+    "failedrule-setup": {
+     "stdout": "ok ufw-disable; seed=failed {\"error_code\":\"firewall.backend_inactive\"} firewall.backend_inactive ensure-0:failed; record=1 failed/ensure-0/firewall.backend_inactive; ok ufw-enable",
+     "data_id": "d5b8d06e-bffc-465c-9357-1bbbe19c2701",
+     "version": 1
+    },
+    "failedrule-remove": {
+     "stdout": "terminal=succeeded {\"backend\":\"absent\",\"skipped\":\"firewall.rule_absent\"} null ensure-0:succeeded; record=0 -; rows=",
+     "data_id": "cc6931a0-5a90-47b4-9083-56564e3f41ea",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "retained-role-line",
+   "native_run": "eacd2659-283e-44c6-bfca-a86daacec952",
+   "catalog": {
+    "expectation": "Node 2 holds a role whose desired managed rule has the same tuple as an operator rule (for example allow 8450/tcp from any), and the line is in ufw. Remove the operator rule: the order carries retain true; receipt applied changes 0; result skipped firewall.rule_absent; the line stays and still connects; the operator record is deleted."
+   },
+   "job": "retained-role-line",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "ingress role owns the reachable line",
+     "pass": true,
+     "expected": "steps[\"retained-setup\"].outputs.stdout.trim() == 'before=[] probe=000:28; managed=[[\"orbit:ingress-http\",\"ingress\",\"allow\",\"any\",\"any\",\"80\",\"tcp\",null]]; record=1 active/-/-; gateway=200:0 app_prod=200:0; rows=80/tcp ALLOW IN Anywhere # orbit:ingress-http|80/tcp (v6) ALLOW IN Anywhere (v6) # orbit:ingress-http'"
+    },
+    {
+     "step": "retained-role-line verdict",
+     "pass": true,
+     "expected": "steps[\"retained-remove\"].outputs.stdout.trim().matches(\"^202 [0-9]+ queued firewall\\\\.remove$\") && steps[\"retained-observe\"].outputs.stdout.trim() == 'terminal=succeeded {\"backend\":\"absent\",\"skipped\":\"firewall.rule_absent\"} null ensure-0:succeeded; bus=orders=1 input={\"action\":\"allow\",\"port\":\"80\",\"protocol\":\"tcp\",\"source\":\"any\",\"comment\":\"orbit operator copy\",\"ensure\":\"absent\",\"retain\":true} receipts=1 status=applied changes=0 receipt_id_is_nonce=true; record=0 -; gateway=200:0 app_prod=200:0; rows=' + steps[\"retained-setup\"].outputs.stdout.trim().split(\"; rows=\")[1]"
+    },
+    {
+     "step": "role-owned allow is a completed skip",
+     "pass": true,
+     "expected": "steps[\"repeat-role-access\"].outputs.stdout.trim().matches(\"^202 [0-9]+ succeeded firewall\\\\.allow firewall\\\\.rule_exists record=0 - steps=0$\")"
+    }
+   ],
+   "observed": {
+    "retained-setup": {
+     "stdout": "before=[] probe=000:28; managed=[[\"orbit:ingress-http\",\"ingress\",\"allow\",\"any\",\"any\",\"80\",\"tcp\",null]]; record=1 active/-/-; gateway=200:0 app_prod=200:0; rows=80/tcp ALLOW IN Anywhere # orbit:ingress-http|80/tcp (v6) ALLOW IN Anywhere (v6) # orbit:ingress-http",
+     "data_id": "0e2bbd9c-122c-460a-942b-eb49227b723f",
+     "version": 1
+    },
+    "retained-remove": {
+     "stdout": "202 23 queued firewall.remove",
+     "data_id": "97b8bd11-89d5-425a-aaf1-9491b2348f4b",
+     "version": 1
+    },
+    "retained-observe": {
+     "stdout": "terminal=succeeded {\"backend\":\"absent\",\"skipped\":\"firewall.rule_absent\"} null ensure-0:succeeded; bus=orders=1 input={\"action\":\"allow\",\"port\":\"80\",\"protocol\":\"tcp\",\"source\":\"any\",\"comment\":\"orbit operator copy\",\"ensure\":\"absent\",\"retain\":true} receipts=1 status=applied changes=0 receipt_id_is_nonce=true; record=0 -; gateway=200:0 app_prod=200:0; rows=80/tcp ALLOW IN Anywhere # orbit:ingress-http|80/tcp (v6) ALLOW IN Anywhere (v6) # orbit:ingress-http",
+     "data_id": "52cf0c07-2f03-4771-a651-f28d7dfc8363",
+     "version": 1
+    },
+    "repeat-role-access": {
+     "stdout": "202 24 succeeded firewall.allow firewall.rule_exists record=0 - steps=0",
+     "data_id": "991a7ebe-bdc5-406d-83af-40f9faf57133",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "remove-verify-failed",
+   "native_run": "eacd2659-283e-44c6-bfca-a86daacec952",
+   "catalog": {
+    "expectation": "A ufw whose delete reports success but leaves the line. Remove: failed with firewall.remove_verify_failed, record failed; after the fault is cleared a repeat succeeds and deletes the line."
+   },
+   "job": "remove-verify-failed",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "verify-fault-installed",
+     "pass": true,
+     "expected": "steps[\"verify-setup\"].outputs.stdout.trim() == 'seed=succeeded {\"backend\":\"active\"} null ensure-0:succeeded; ok ufw-sticky-delete wrapper=installed'"
+    },
+    {
+     "step": "remove-verify-failed verdict",
+     "pass": true,
+     "expected": "steps[\"verify-remove\"].outputs.stdout.trim() == 'terminal=failed {\"error_code\":\"firewall.remove_verify_failed\"} firewall.remove_verify_failed ensure-0:failed; record=1 failed/ensure-0/firewall.remove_verify_failed; rows=8451/tcp ALLOW IN 10.231.0.1 # orbit proof' && steps[\"verify-retry\"].outputs.stdout.trim() == 'ok ufw-sticky-delete-off wrapper=removed; terminal=succeeded {\"backend\":\"absent\"} null ensure-0:succeeded; changes=1; record=0 -; rows='"
+    }
+   ],
+   "observed": {
+    "verify-setup": {
+     "stdout": "seed=succeeded {\"backend\":\"active\"} null ensure-0:succeeded; ok ufw-sticky-delete wrapper=installed",
+     "data_id": "4047e778-d6b4-4f82-86e9-b4c5e574cf61",
+     "version": 1
+    },
+    "verify-remove": {
+     "stdout": "terminal=failed {\"error_code\":\"firewall.remove_verify_failed\"} firewall.remove_verify_failed ensure-0:failed; record=1 failed/ensure-0/firewall.remove_verify_failed; rows=8451/tcp ALLOW IN 10.231.0.1 # orbit proof",
+     "data_id": "c4cb72ed-c66d-4cdd-99d0-8d7d2d2a3925",
+     "version": 1
+    },
+    "verify-retry": {
+     "stdout": "ok ufw-sticky-delete-off wrapper=removed; terminal=succeeded {\"backend\":\"absent\"} null ensure-0:succeeded; changes=1; record=0 -; rows=",
+     "data_id": "31002225-433a-4f5b-ad07-abdd94c01358",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "recovered-projection",
+   "native_run": "eacd2659-283e-44c6-bfca-a86daacec952",
+   "catalog": {
+    "expectation": "Engine on crash-after-receipt-commit: remove of a seeded rule; within 10 s the engine is dead with the step done and the Operation running. After a normal engine the reconciler ends it: succeeded, the record deleted exactly once, the line gone; the late receipt counts as late only."
+   },
+   "job": "recovered-projection",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "recovered-projection verdict",
+     "pass": true,
+     "expected": "steps[\"recovered-setup\"].outputs.stdout.trim() == 'seed=succeeded {\"backend\":\"active\"} null ensure-0:succeeded; ok restart-engine' && steps[\"recovered-crash\"].outputs.stdout.trim().matches(\"^202 [0-9]+ queued firewall\\\\.remove; engine=dead step=done operation=running$\") && steps[\"recovered-restart\"].outputs.stdout.trim() == 'ok restart-engine; terminal=succeeded {\"backend\":\"absent\"} null ensure-0:succeeded; record=0 -; rows=; late=1; orders=1; after=succeeded {\"backend\":\"absent\"}'"
+    }
+   ],
+   "observed": {
+    "recovered-setup": {
+     "stdout": "seed=succeeded {\"backend\":\"active\"} null ensure-0:succeeded; ok restart-engine",
+     "data_id": "3a96d30b-6d11-4fff-b65f-239f83a0111f",
+     "version": 1
+    },
+    "recovered-crash": {
+     "stdout": "202 26 queued firewall.remove; engine=dead step=done operation=running",
+     "data_id": "988ef0f9-40b7-4249-8504-3ba04791e93c",
+     "version": 1
+    },
+    "recovered-restart": {
+     "stdout": "ok restart-engine; terminal=succeeded {\"backend\":\"absent\"} null ensure-0:succeeded; record=0 -; rows=; late=1; orders=1; after=succeeded {\"backend\":\"absent\"}",
+     "data_id": "924f5e51-f6fb-4269-b5f6-bca3899842ff",
+     "version": 1
+    }
+   },
+   "accepted": true
+  }
+ ]
+}

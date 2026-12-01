@@ -1,19 +1,36 @@
-# firewall.allow proofs as native Swamp workflows
+# Firewall family proofs
 
-These are the firewall.allow proofs: 21 named cases, plus the extra native checks listed in `evidence/coverage.md`.
-- **What they replace:** the retired Bash runner, `bin/firewall-e2e.sh` with `bin/firewall-netns.sh`, which git history
-  keeps. Its checks that are not native yet are also listed in `evidence/coverage.md`.
-- **Repository and runs:** this folder is its own Swamp repository. Runs happen in an already provisioned disposable Swamp,
-  the nested Gateway of instance 4225, under its own service user and identity, with runtime state in that run
-  repository's `.swamp/`.
-- **Scope:** nothing here reaches a fleet, production NATS or a production account.
-- **Timing:** `../bin/firewall-bench.sh` uses the same fixture.
+## Overview
+
+On instance 4225, the integrated Rust Gateway passed 67 distinct accepted cases on the same release binary. The 29 original native runs covered 21 allow, 9 deny, 14 remove and 23 list cases. Eight of the nine deny cases earned credit in that batch. A 30th run supplied the independent c2 verdict after comparison with the public PHP route. The alternate deny fixture adds zero cases. Each operation packet links the catalog expectation to the native job, assert expression, observed stdout and result version. [Integrated manifest](evidence/integrated/manifest.json)
+
+| Operation | Accepted | Evidence |
+| --- | ---: | --- |
+| Allow | 21/21 | [Admission, executor and recovery regressions](evidence/integrated/allow.json) |
+| Deny | 9/9 | [Integrated cases, earlier c2 verdict and fresh c2 rerun](evidence/integrated/deny.json) |
+| Remove | 14/14 | [Integrated cases including ingress retention](evidence/integrated/remove.json) |
+| List | 23/23 | [22 standalone runs and the cross-surface family case](evidence/integrated/list.json) |
+
+The family case starts with no operator rules on Node 2. HTTP allows 8443/tcp from the gateway, MCP denies 9000/tcp from any source, and the real CLI removes the 8443 allow. After **each** mutation, ordinary and live lists agree across HTTP, MCP and CLI. Each read preserves state as the mutation count advances from one to three. Each mutation has one order and one applied receipt. The fixture stores a fresh report from the agent’s real UFW reader in SQLite after each mutation. This exercises the live comparison. Production observer transport and refresh timing remain unmeasured.
+
+### PHP parity and acceptance
+
+For c2 and c3, the isolated PHP public route queued a real Operation in fixture SQLite. The Laravel worker ran the admitted job, the PHP engine published to private JetStream, and the real executor applied the order to namespaced UFW. SQLite was the PHP fixture’s queue driver. These results cover the engine-routed firewall path. PHP’s Swamp fallback, production authentication and deployment are outside the experiment.
+
+- **Deny c2, peer trust.** The original catalog asks for all four denies above the IPv4 trust row. PHP and Rust put the IPv4 TCP and UDP denies before trust and the IPv6 denies in UFW’s separate IPv6 block. Both sources timed out on 8443, reached the control and regained 8443 after deleting just the IPv4 TCP deny. The original integrated run remains a raw pass with c2 uncredited. The approved condition earned credit in fresh run `67adfe6b-4d39-4e06-8f81-33c1ba0d213d`. IPv6 was checked by rows only. [PHP and native c2 evidence](evidence/integrated/php-c2.json)
+- **Deny c3, narrow allow.** Original run `fa2439d1-9b90-429d-834d-d5a04f68c64c` failed its three-row assertion. The public PHP comparison showed that the broad deny replaces the old broad TCP allow below the narrow allow. The approved two-row case passed on the integrated binary, including both source probes and deletion of the narrow allow. [PHP reference and original verdict](evidence/integrated/php-c3.json)
+- **Remove retention.** Historical run `1a6c0150-cf90-4d0b-8744-04abb876c643` had 14 green verdicts and 13 accepted cases because its retention fixture used baseline SSH. The integrated case uses the ingress role’s `orbit:ingress-http`. The executor received `retain=true` and reported zero changes. The operator record disappeared while the live rules and traffic remained. [Remove cases](evidence/integrated/remove.json)
+
+### Managed list rules
+
+The list chart and the PHP action’s docblock mention task-VM image-peer rules. At pinned PHP `d6351f88a2`, the action delegates to `NodeFirewallDesiredRules::forNode`. Its direct paths add Instance bridge, baseline, active roles, the CI seed listener and Metrics. The sole tagged contributor is the AI Router task guard. Neither path produces image-peer rows. Rust follows the PHP catalog. The managed-role case passed, and task-VM image-peer behavior remains unproved. [PHP action](../../../apps/gateway/app/Actions/Firewall/ListManagedFirewallRulesAction.php) · [Direct catalog and contributors](../../../apps/gateway/app/Infrastructure/Firewall/NodeFirewallDesiredRules.php) · [AI Router registration](../../../apps/gateway/extensions/ai-router/src/AiRouterServiceProvider.php)
+
+The integrated release passed 56 Rust tests and release Clippy with warnings denied. The repository task check stopped at CI planning because `spikes/` is an unregistered source root. The [earlier allow coverage](evidence/coverage.md) describes the transition from the retired Bash runner. The [spike measurements](../README.md) describe their original binaries and workloads.
 
 ## A fresh fixture
 `fixture/stage-artifacts.sh` copies everything a fixture needs into `artifacts/` (git-ignored) and records its digests in
 `artifacts/manifest.json`. Nothing comes from the retired scripts.
-- **Binaries:** the release builds of this checkout: `cargo build --release` in `spikes/laravel-rust-queue` and in
-  `apps/agent`. The manifest records the last commit of their sources as `binary_source_commit`.
+- **Binaries:** run `cargo build --release --locked` in each of `spikes/laravel-rust-queue`, `apps/agent` and `spikes/laravel-rust-queue/fixture-tools` before staging. The last build supplies the UFW fact reader. The manifest records the last commit of their sources as `binary_source_commit`.
 - **nats-server:** the Gateway's pinned release (`GatewayBus::Version`, v2.15.2), downloaded from
   `github.com/nats-io/nats-server/releases` and checked against `GatewayBus::Sha256`. It is passed in as
   `SPIKE_NATS_BIN`; the script refuses any other version.
@@ -44,7 +61,7 @@ other:
 - a target with its own network and mount namespaces, an overlay root, ufw/iptables-nft and the real
   `orbit-agent execute serve`;
 - its own test signing key;
-- its own folder, `/tmp/spike/swamp-fx/<name>`.
+- its own folder, `$FX_ROOT/<name>` (default root `/tmp/fw-proof`).
 
 Ports are the same inside every fixture: the Gateway on 127.0.0.1:18431 and NATS on 10.231.0.1:14222. They never clash,
 because each fixture has its own network namespace.
@@ -89,10 +106,12 @@ fixture: `start-publish-lost`, `start-ack-lost`, `crash-after-admission-commit`,
 | `fw-proof-admission` | author `fw-proof-admission` | S04 same-key retry and conflict, S05 fresh-key repeat, S06 protected skip, S07 rejected admission |
 | `fw-proof-node` | parent | S08 executor offline and back, S09 failure receipt, S10 deadline schedule |
 | `fw-proof-recovery` | author `fw-proof-recovery` | D1–D7, S19 one order per recovered run |
-| `fw-proof-family` | lead | family-allow-deny-remove-list: allow (HTTP), deny (MCP), allow (CLI), list through all three, a remove through each |
+| `fw-proof-deny` | deny | Nine catalog cases and a separately recorded variant |
+| `fw-proof-remove` | remove | Fourteen catalog cases |
+| `fw-proof-list` | list | One of 22 standalone cases per run |
+| `fw-proof-family` | lead | HTTP allow 8443, MCP deny 9000, CLI remove 8443, with ordinary and live reads on all three surfaces after each mutation |
 
-Each workflow takes `fixture` (a name) and `fx` (the absolute path of `fx` on the Swamp host) as inputs. Its first job runs `fx up`, its last job runs `fx down` whatever the
-outcome, and the steps in between use the shared fixture.
+Each workflow takes `fixture` (a name) and `fx` (the absolute path of `fx` on the Swamp host) as inputs. The deny jobs each get their own fixture. Other workflows share a fixture within the run. The final job cleans up after success or failure.
 
 The scenario map (`scenarios.yaml`) records each baseline scenario's expectation, its native workflow and step, and its
 status. A status is `pending` until a real native run proves it.

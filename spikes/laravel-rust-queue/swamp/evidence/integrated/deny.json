@@ -1,0 +1,609 @@
+{
+ "operation": "deny",
+ "source": "78bce7ff12126d5fce1b2d4ff2fdbcbf836558c9",
+ "gateway_sha256": "eaab4e44c998684ee830602ca77cd6b53433e7e5d689daa1f77bac8fd191235f",
+ "expected_values": "Verbatim native CEL expressions. Step names refer to observed stdout in that job or its recorded setup/cleanup.",
+ "runs": [
+  {
+   "workflow": "fw-proof-deny",
+   "workflow_id": "ff782fc1-0ba1-4939-b495-aeec930929c0",
+   "workflow_blob": "9529a1adda2a928a4cbf91fa4a811169b2ba1352",
+   "workflow_sha256": "8a06aff401544b60309027f2a5f2dd3552d30945478cd1508aa06c26e07942c4",
+   "native_run": "32cb7200-0577-45ac-9503-094123c81dba",
+   "started": "2026-12-01T14:32:11.928Z",
+   "finished": "2026-12-01T14:34:01.973Z",
+   "inputs": {
+    "fixture": "deny-int-final",
+    "fx": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/fixture/fx",
+    "gateway": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-gateway-laravel-rust-queue"
+   },
+   "native_history": "/home/orbit/fw-proof-deny/repo/.swamp/workflow-runs/ff782fc1-0ba1-4939-b495-aeec930929c0/workflow-run-32cb7200-0577-45ac-9503-094123c81dba.yaml",
+   "history_export": "/tmp/spike/fw/integrated/final/deny.history",
+   "history_sha256": "4edb9a6fc60b62354595ef4fea6d6f2555d8473bc1b61f7243e089fae614f721",
+   "validations": 76,
+   "validation_warnings": 0,
+   "setup_cleanup": [
+    {
+     "job": "host-before",
+     "status": "succeeded",
+     "assertions": [],
+     "observed": {
+      "host firewall before": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "36ed38da-6f13-4409-8e0b-24de8e626557",
+       "version": 1
+      }
+     }
+    },
+    {
+     "job": "fixture-down",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "nothing of the fixtures is left",
+       "pass": true,
+       "expected": "steps[\"down\"].outputs.stdout.trim().split(\"\\n\").all(l, l.endsWith(\" left=0\")) && steps[\"down\"].outputs.stdout.trim().split(\"\\n\").size() == 10"
+      },
+      {
+       "step": "the host firewall is unchanged",
+       "pass": true,
+       "expected": "steps[\"host firewall after\"].outputs.stdout.trim() == steps[\"host firewall before\"].outputs.stdout.trim()"
+      }
+     ],
+     "observed": {
+      "down": {
+       "stdout": "down deny-int-final-c1 left=0\ndown deny-int-final-c2 left=0\ndown deny-int-final-c3 left=0\ndown deny-int-final-c4 left=0\ndown deny-int-final-c5 left=0\ndown deny-int-final-c6 left=0\ndown deny-int-final-c7 left=0\ndown deny-int-final-c8 left=0\ndown deny-int-final-c9 left=0\ndown deny-int-final-c10 left=0",
+       "data_id": "dd17359a-7ea8-4312-8a3f-2851ef72f1eb",
+       "version": 1
+      },
+      "host firewall after": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "af8f74bf-b9e7-4fbc-9aa4-9d231eb73507",
+       "version": 1
+      }
+     }
+    }
+   ]
+  },
+  {
+   "workflow": "fw-proof-deny-c2-parity",
+   "workflow_id": "45af87ad-5ab2-4b08-b15b-99f5f7cd777a",
+   "workflow_blob": "dae8bdfae66404cb18023c28f98048441396282f",
+   "workflow_sha256": "cf4cf94a63df26e06a3e209fb0fea7b3a9a171d21641a0aa20cfb8900d44d349",
+   "native_run": "67adfe6b-4d39-4e06-8f81-33c1ba0d213d",
+   "started": "2026-12-01T14:42:29.291Z",
+   "finished": "2026-12-01T14:42:42.924Z",
+   "inputs": {
+    "fixture": "deny-c2-parity-final",
+    "fx": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/fixture/fx",
+    "gateway": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-gateway-laravel-rust-queue"
+   },
+   "native_history": "/home/orbit/fw-proof-deny/repo/.swamp/workflow-runs/45af87ad-5ab2-4b08-b15b-99f5f7cd777a/workflow-run-67adfe6b-4d39-4e06-8f81-33c1ba0d213d.yaml",
+   "history_export": "/tmp/spike/fw/integrated/c2/c2.history",
+   "history_sha256": "188ad6f68983e4596ebae3dea9356be75d273d07ceed2084c713eba4e0db8a89",
+   "validations": 20,
+   "validation_warnings": 0,
+   "setup_cleanup": [
+    {
+     "job": "host-before",
+     "status": "succeeded",
+     "assertions": [],
+     "observed": {
+      "host firewall before": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "f2dd7d58-3a0b-4aaa-8d5c-306164eb4aff",
+       "version": 1
+      }
+     }
+    },
+    {
+     "job": "fixture-down",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "nothing of the fixtures is left",
+       "expected": "steps[\"down\"].outputs.stdout.trim().split(\"\\n\").all(l, l.endsWith(\" left=0\")) && steps[\"down\"].outputs.stdout.trim().split(\"\\n\").size() == 1",
+       "pass": true
+      },
+      {
+       "step": "the host firewall is unchanged",
+       "expected": "steps[\"host firewall after\"].outputs.stdout.trim() == steps[\"host firewall before\"].outputs.stdout.trim()",
+       "pass": true
+      }
+     ],
+     "observed": {
+      "down": {
+       "stdout": "down deny-c2-parity-final-c2 left=0",
+       "data_id": "586c561b-4fb3-4571-8f9d-e4db43224e4b",
+       "version": 1
+      },
+      "host firewall after": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "d58b8bfb-1916-4787-8799-47f44ff19e12",
+       "version": 1
+      }
+     }
+    }
+   ],
+   "workflow_file": "workflow-fw-proof-deny-c2-parity.yaml"
+  }
+ ],
+ "cases": [
+  {
+   "case": "deny-http",
+   "native_run": "32cb7200-0577-45ac-9503-094123c81dba",
+   "catalog": {
+    "expectation": "Setup: an unrecorded `ufw allow 8443/tcp` (any source) and `ufw allow 8080/tcp` as control; probes show 8443 and 8080 reach from 10.231.0.1 and 10.231.1.1 (200:0). Act: HTTP POST /api/v1/nodes/2/firewall-rules/deny {\"port\":\"8443\",\"protocol\":\"tcp\",\"source\":\"10.231.1.1\",\"label\":\"proof\"} answers `202 <id> queued firewall.deny`. operation:show ends `succeeded {\"backend\":\"active\"} null ensure-0:succeeded`. Traffic: 10.231.1.1 to 8443 is 000:28, 10.231.0.1 to 8443 still 200:0, control 200:0 from both. ufw: `8443/tcp DENY IN 10.231.1.1 # orbit proof` sits above `8443/tcp ALLOW IN Anywhere`; no other row changed. Record: one firewall_rules row (2, 8443, deny, tcp, 10.231.1.1, active). Bus: one order `ufw.ensure_rule` with input {\"action\":\"deny\",...,\"ensure\":\"present\",\"retain\":false}, one receipt applied, changes 1. Negative: `ufw delete deny proto tcp from 10.231.1.1 to any port 8443`, then 10.231.1.1 connects again (200:0), so the block was the rule.",
+    "fixture": "the same jobs and steps as allow-http with the ufw setup inverted (allow added, deny asserted); no new fx command."
+   },
+   "job": "deny-http",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "setup holds",
+     "pass": true,
+     "expected": "steps[\"up\"].outputs.stdout.trim().startsWith(\"ready \" + inputs.fixture + \"-c1 control_gateway=200:0 control_app_prod=200:0 port_gateway=200:0 port_app_prod=200:0 rows=\")"
+    },
+    {
+     "step": "deny-http",
+     "pass": true,
+     "expected": "steps[\"deny\"].outputs.stdout.trim().matches(\"^202 [0-9]+ queued firewall\\\\.deny$\") && steps[\"observe\"].outputs.stdout.trim().split(\"\\n\") == [\n  \"terminal=succeeded {\\\"backend\\\":\\\"active\\\"} null null ensure-0:succeeded\",\n  \"traffic=control_gateway=200:0 control_app_prod=200:0 port_gateway=200:0 port_app_prod=000:28\",\n  \"rows=\" + steps[\"up\"].outputs.stdout.trim().split(\" rows=\")[1].split(\"|\").map(r, r.startsWith(\"8443/tcp ALLOW IN Anywhere\") && !r.contains(\"(v6)\") ? \"8443/tcp DENY IN 10.231.1.1 # orbit proof|\" + r : r).join(\"|\"),\n  \"record=2,8443,deny,tcp,10.231.1.1,active\",\n  \"bus=orders=1 action=ufw.ensure_rule input={\\\"action\\\":\\\"deny\\\",\\\"port\\\":\\\"8443\\\",\\\"protocol\\\":\\\"tcp\\\",\\\"source\\\":\\\"10.231.1.1\\\",\\\"comment\\\":\\\"orbit proof\\\",\\\"ensure\\\":\\\"present\\\",\\\"retain\\\":false} receipts=1 status=applied changes=1 receipt_id_is_nonce=true\",\n  \"negative=port_app_prod=200:0\"]"
+    }
+   ],
+   "observed": {
+    "up": {
+     "stdout": "ready deny-int-final-c1 control_gateway=200:0 control_app_prod=200:0 port_gateway=200:0 port_app_prod=200:0 rows=22/tcp ALLOW IN Anywhere|8443/tcp ALLOW IN Anywhere|8080/tcp ALLOW IN Anywhere|22/tcp (v6) ALLOW IN Anywhere (v6)|8443/tcp (v6) ALLOW IN Anywhere (v6)|8080/tcp (v6) ALLOW IN Anywhere (v6)",
+     "data_id": "be9ccba6-540e-4d89-b766-63217eba52bb",
+     "version": 1
+    },
+    "deny": {
+     "stdout": "202 2 queued firewall.deny",
+     "data_id": "e431444c-9f9c-47f5-bbed-63c4a3ef6d28",
+     "version": 1
+    },
+    "observe": {
+     "stdout": "terminal=succeeded {\"backend\":\"active\"} null null ensure-0:succeeded\ntraffic=control_gateway=200:0 control_app_prod=200:0 port_gateway=200:0 port_app_prod=000:28\nrows=22/tcp ALLOW IN Anywhere|8443/tcp DENY IN 10.231.1.1 # orbit proof|8443/tcp ALLOW IN Anywhere|8080/tcp ALLOW IN Anywhere|22/tcp (v6) ALLOW IN Anywhere (v6)|8443/tcp (v6) ALLOW IN Anywhere (v6)|8080/tcp (v6) ALLOW IN Anywhere (v6)\nrecord=2,8443,deny,tcp,10.231.1.1,active\nbus=orders=1 action=ufw.ensure_rule input={\"action\":\"deny\",\"port\":\"8443\",\"protocol\":\"tcp\",\"source\":\"10.231.1.1\",\"comment\":\"orbit proof\",\"ensure\":\"present\",\"retain\":false} receipts=1 status=applied changes=1 receipt_id_is_nonce=true\nnegative=port_app_prod=200:0",
+     "data_id": "61dfb529-f583-4476-9efc-16e98bdadb76",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "deny-any-above-peer-trust",
+   "native_run": "67adfe6b-4d39-4e06-8f81-33c1ba0d213d",
+   "catalog": {
+    "expectation": "Setup: an unrecorded managed-style trust row `ufw allow from 10.231.0.0/16 comment 'orbit:peer-trust'` (stands in for WireGuard peer trust) and control 8080; 8443 reaches from both sources. Act: deny 8443 with no source and no protocol. Terminal succeeded. ufw: `8443/tcp DENY IN Anywhere`, `8443/udp DENY IN Anywhere` and their `(v6)` rows, all above the `orbit:peer-trust` row. Traffic: 8443/tcp from both sources 000:28; control 200:0. Record: protocol any, source any, active. Negative: delete the IPv4 8443/tcp deny row and both sources connect again through the trust row.",
+    "fixture": "one extra `fx target ufw` setup line for the trust row; IPv6 is checked by rows only (the fixture has no IPv6 probe)."
+   },
+   "job": "deny-any-above-peer-trust",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "setup holds",
+     "expected": "steps[\"up\"].outputs.stdout.trim() == \"ready \" + inputs.fixture + \"-c2 control_gateway=200:0 control_app_prod=200:0 port_gateway=200:0 port_app_prod=200:0\"",
+     "pass": true
+    },
+    {
+     "step": "deny-any-above-peer-trust",
+     "expected": "steps[\"deny\"].outputs.stdout.trim().matches(\"^202 [0-9]+ queued firewall\\\\.deny$\") && steps[\"observe\"].outputs.stdout.trim().split(\"\\n\") == [\n  \"terminal=succeeded {\\\"backend\\\":\\\"active\\\"} null null ensure-0:succeeded\",\n  \"traffic=control_gateway=200:0 control_app_prod=200:0 port_gateway=000:28 port_app_prod=000:28\",\n  \"order=8443/tcp DENY IN Anywhere # orbit|8443/udp DENY IN Anywhere # orbit|Anywhere ALLOW IN 10.231.0.0/16 # orbit:peer-trust|8443/tcp (v6) DENY IN Anywhere (v6) # orbit|8443/udp (v6) DENY IN Anywhere (v6) # orbit\",\n  \"record=8443,deny,any,any,active\",\n  \"changes=changes=4\",\n  \"negative=port_gateway=200:0 port_app_prod=200:0\"]",
+     "pass": true
+    }
+   ],
+   "observed": {
+    "up": {
+     "stdout": "ready deny-c2-parity-final-c2 control_gateway=200:0 control_app_prod=200:0 port_gateway=200:0 port_app_prod=200:0",
+     "data_id": "0a818cd2-4164-4749-8ab1-16e7dc30c360",
+     "version": 1
+    },
+    "deny": {
+     "stdout": "202 2 queued firewall.deny",
+     "data_id": "5af2afc2-9576-40f3-b551-a3e87050fe1d",
+     "version": 1
+    },
+    "observe": {
+     "stdout": "terminal=succeeded {\"backend\":\"active\"} null null ensure-0:succeeded\ntraffic=control_gateway=200:0 control_app_prod=200:0 port_gateway=000:28 port_app_prod=000:28\norder=8443/tcp DENY IN Anywhere # orbit|8443/udp DENY IN Anywhere # orbit|Anywhere ALLOW IN 10.231.0.0/16 # orbit:peer-trust|8443/tcp (v6) DENY IN Anywhere (v6) # orbit|8443/udp (v6) DENY IN Anywhere (v6) # orbit\nrecord=8443,deny,any,any,active\nchanges=changes=4\nnegative=port_gateway=200:0 port_app_prod=200:0",
+     "data_id": "34c1e7c3-cdd5-4bba-8350-79c0fc96a7b1",
+     "version": 1
+    }
+   },
+   "accepted_expectation": "Nick approved credit after PHP and the fresh integrated native rerun both showed IPv4 TCP/UDP denies above IPv4 peer trust, IPv6 TCP/UDP denies in their UFW block, and matching traffic, control and deletion results.",
+   "accepted": true
+  },
+  {
+   "case": "deny-below-narrow-allow",
+   "native_run": "32cb7200-0577-45ac-9503-094123c81dba",
+   "catalog": {
+    "expectation": "Setup through the Gateway: allow 8443/tcp from 10.231.0.1 succeeds (8443 still blocked from 10.231.1.1 by the default policy). Then an unrecorded `ufw allow 8443/tcp` so both sources connect (200:0). Verify the two IPv4 rows for 8443 in order: `8443/tcp ALLOW IN 10.231.0.1 # orbit`, then `8443/tcp ALLOW IN Anywhere`. Act: deny 8443/tcp from any. Terminal succeeded. The broad deny replaces the unrecorded broad allow. The exact ordered IPv4 rows for 8443 are `8443/tcp ALLOW IN 10.231.0.1 # orbit` and `8443/tcp DENY IN Anywhere # orbit`. Traffic: 10.231.0.1 200:0, 10.231.1.1 000:28. Two active records (allow and deny, different sources). Negative: delete the narrow allow row and 10.231.0.1 is blocked too.",
+    "fixture": "uses the allow route as setup; no new fx command."
+   },
+   "job": "deny-below-narrow-allow",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "setup holds",
+     "pass": true,
+     "expected": "steps[\"up\"].outputs.stdout.trim().split(\"\\n\") == [\n  \"ready \" + inputs.fixture + \"-c3 allow=succeeded\",\n  \"narrow_only=port_gateway=200:0 port_app_prod=000:28\",\n  \"traffic=control_gateway=200:0 control_app_prod=200:0 port_gateway=200:0 port_app_prod=200:0\",\n  \"order=8443/tcp ALLOW IN 10.231.0.1 # orbit|8443/tcp ALLOW IN Anywhere\"]"
+    },
+    {
+     "step": "deny-below-narrow-allow",
+     "pass": true,
+     "expected": "steps[\"deny\"].outputs.stdout.trim().matches(\"^202 [0-9]+ queued firewall\\\\.deny$\") && steps[\"observe\"].outputs.stdout.trim().split(\"\\n\") == [\n  \"terminal=succeeded {\\\"backend\\\":\\\"active\\\"} null null ensure-0:succeeded\",\n  \"traffic=control_gateway=200:0 control_app_prod=200:0 port_gateway=200:0 port_app_prod=000:28\",\n  \"order=8443/tcp ALLOW IN 10.231.0.1 # orbit|8443/tcp DENY IN Anywhere # orbit\",\n  \"record=8443,allow,tcp,10.231.0.1,active;8443,deny,tcp,any,active\",\n  \"negative=port_gateway=000:28\"]"
+    }
+   ],
+   "observed": {
+    "up": {
+     "stdout": "ready deny-int-final-c3 allow=succeeded\nnarrow_only=port_gateway=200:0 port_app_prod=000:28\ntraffic=control_gateway=200:0 control_app_prod=200:0 port_gateway=200:0 port_app_prod=200:0\norder=8443/tcp ALLOW IN 10.231.0.1 # orbit|8443/tcp ALLOW IN Anywhere",
+     "data_id": "dba1e75b-0559-4a79-be8d-bee67fdcf77f",
+     "version": 1
+    },
+    "deny": {
+     "stdout": "202 3 queued firewall.deny",
+     "data_id": "b26ff814-2574-4e82-bde5-848e7bc99762",
+     "version": 1
+    },
+    "observe": {
+     "stdout": "terminal=succeeded {\"backend\":\"active\"} null null ensure-0:succeeded\ntraffic=control_gateway=200:0 control_app_prod=200:0 port_gateway=200:0 port_app_prod=000:28\norder=8443/tcp ALLOW IN 10.231.0.1 # orbit|8443/tcp DENY IN Anywhere # orbit\nrecord=8443,allow,tcp,10.231.0.1,active;8443,deny,tcp,any,active\nnegative=port_gateway=000:28",
+     "data_id": "9bf8bd40-407f-4989-a99b-016f460a2163",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "deny-protected-port",
+   "native_run": "32cb7200-0577-45ac-9503-094123c81dba",
+   "catalog": {
+    "expectation": "Each over HTTP and as the MCP error result, 422 firewall.protected_port: 22 (any); 22 from 10.231.1.1 with --protocol udp; 2222 (Node 2's public SSH port); 51820/udp (the VPN port); range 20:30 (overlaps 22); range 2000:3000 (overlaps 2222). Order of refusals: deny 22 on Node 5 (busy lock) answers firewall.protected_port, not operation.target_busy; deny 22 on Node 3 answers firewall.platform_unsupported (platform first). For each: no rule, no Operation, no order, ufw rows unchanged, 22/tcp still reachable.",
+    "fixture": "existing nodes and settings; probe 22 needs a listener on 22 in the target, or assert the ufw row instead."
+   },
+   "job": "deny-protected-port",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "setup holds",
+     "pass": true,
+     "expected": "steps[\"up\"].outputs.stdout.trim().matches(\"^ready \" + inputs.fixture + \"-c4 before=ops=[0-9]+ rules=[0-9]+ steps=0 orders=0 rows=\") && steps[\"up\"].outputs.stdout.trim().contains(\"22/tcp ALLOW IN Anywhere\")"
+    },
+    {
+     "step": "deny-protected-port",
+     "pass": true,
+     "expected": "steps[\"refusals\"].outputs.stdout.trim().split(\"\\n\") == [\n  \"422 firewall.protected_port A deny on port 22 would block Orbit's port 22 on this Node.\", \"mcp true 422 firewall.protected_port\",\n  \"422 firewall.protected_port A deny on port 22 would block Orbit's port 22 on this Node.\", \"mcp true 422 firewall.protected_port\",\n  \"422 firewall.protected_port A deny on port 2222 would block Orbit's port 2222 on this Node.\", \"mcp true 422 firewall.protected_port\",\n  \"422 firewall.protected_port A deny on port 51820 would block Orbit's port 51820 on this Node.\", \"mcp true 422 firewall.protected_port\",\n  \"422 firewall.protected_port A deny on port 20:30 would block Orbit's port 22 on this Node.\", \"mcp true 422 firewall.protected_port\",\n  \"422 firewall.protected_port A deny on port 2000:3000 would block Orbit's port 2222 on this Node.\", \"mcp true 422 firewall.protected_port\",\n  \"422 firewall.protected_port A deny on port 22 would block Orbit's port 22 on this Node.\", \"mcp true 422 firewall.protected_port\",\n  \"422 firewall.platform_unsupported Firewall rules require a Linux node.\", \"mcp true 422 firewall.platform_unsupported\"]\n&& steps[\"after\"].outputs.stdout.trim() == steps[\"up\"].outputs.stdout.trim().split(\" before=\")[1]"
+    }
+   ],
+   "observed": {
+    "up": {
+     "stdout": "ready deny-int-final-c4 before=ops=1 rules=2 steps=0 orders=0 rows=22/tcp ALLOW IN Anywhere|22/tcp (v6) ALLOW IN Anywhere (v6)",
+     "data_id": "b08ea0ee-88f3-4eb4-9277-4d25019b9533",
+     "version": 1
+    },
+    "refusals": {
+     "stdout": "422 firewall.protected_port A deny on port 22 would block Orbit's port 22 on this Node.\nmcp true 422 firewall.protected_port\n422 firewall.protected_port A deny on port 22 would block Orbit's port 22 on this Node.\nmcp true 422 firewall.protected_port\n422 firewall.protected_port A deny on port 2222 would block Orbit's port 2222 on this Node.\nmcp true 422 firewall.protected_port\n422 firewall.protected_port A deny on port 51820 would block Orbit's port 51820 on this Node.\nmcp true 422 firewall.protected_port\n422 firewall.protected_port A deny on port 20:30 would block Orbit's port 22 on this Node.\nmcp true 422 firewall.protected_port\n422 firewall.protected_port A deny on port 2000:3000 would block Orbit's port 2222 on this Node.\nmcp true 422 firewall.protected_port\n422 firewall.protected_port A deny on port 22 would block Orbit's port 22 on this Node.\nmcp true 422 firewall.protected_port\n422 firewall.platform_unsupported Firewall rules require a Linux node.\nmcp true 422 firewall.platform_unsupported",
+     "data_id": "bb2ac260-1ee3-4564-89f9-83e8c8af4ec7",
+     "version": 1
+    },
+    "after": {
+     "stdout": "ops=1 rules=2 steps=0 orders=0 rows=22/tcp ALLOW IN Anywhere|22/tcp (v6) ALLOW IN Anywhere (v6)",
+     "data_id": "ba79ebf4-e842-4588-80f3-2d862508cb3a",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "deny-protected-role-port",
+   "native_run": "32cb7200-0577-45ac-9503-094123c81dba",
+   "catalog": {
+    "expectation": "With Node 2 holding a role whose catalog owns a port (and a managed desired rule on another port), a deny on each port, and on a range covering it, is 422 firewall.protected_port; a deny on an adjacent port outside them is admitted. Nothing recorded or sent for the refusals.",
+    "fixture": "a node_roles row for Node 2 in fixtures.sql (role chosen so the catalog yields a port that is not 22/2222/51820)."
+   },
+   "job": "deny-protected-role-port",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "setup holds",
+     "pass": true,
+     "expected": "steps[\"up\"].outputs.stdout.trim() == \"ready \" + inputs.fixture + \"-c5 roles=gateway:provisioning\""
+    },
+    {
+     "step": "deny-protected-role-port R role-owned only",
+     "pass": true,
+     "expected": "steps[\"provenance\"].outputs.stdout.trim() == \"desired=orbit:public-ssh-recovery:2222,orbit:wireguard-members:any roles=gateway:provisioning\" && steps[\"role-owned\"].outputs.stdout.trim().split(\"\\n\") == [\n  \"422 firewall.protected_port A deny on port 443 would block Orbit's port 443 on this Node.\", \"mcp true 422 firewall.protected_port\",\n  \"422 firewall.protected_port A deny on port 4222 would block Orbit's port 4222 on this Node.\", \"mcp true 422 firewall.protected_port\",\n  \"422 firewall.protected_port A deny on port 440:450 would block Orbit's port 443 on this Node.\", \"mcp true 422 firewall.protected_port\",\n  \"422 firewall.protected_port A deny on port 4220:4230 would block Orbit's port 4222 on this Node.\", \"mcp true 422 firewall.protected_port\",\n  \"unchanged=true\", \"adjacent=202 queued firewall.deny succeeded\"]"
+    },
+    {
+     "step": "deny-protected-role-port D desired only",
+     "pass": true,
+     "expected": "steps[\"instance-host\"].outputs.stdout.trim().contains(\"orbit:instances-dhcp:67/udp\") && steps[\"instance-host\"].outputs.stdout.trim().endsWith(\" roles=app-dev:provisioning,gateway:provisioning\") && steps[\"desired-only\"].outputs.stdout.trim().split(\"\\n\") == [\n  \"422 firewall.protected_port A deny on port 67 would block Orbit's port 67 on this Node.\", \"mcp true 422 firewall.protected_port\",\n  \"422 firewall.protected_port A deny on port 67 would block Orbit's port 67 on this Node.\", \"mcp true 422 firewall.protected_port\",\n  \"422 firewall.protected_port A deny on port 60:70 would block Orbit's port 67 on this Node.\", \"mcp true 422 firewall.protected_port\",\n  \"unchanged=true\", \"adjacent=202 queued firewall.deny succeeded\"]"
+    },
+    {
+     "step": "deny-protected-role-port",
+     "pass": true,
+     "expected": "true"
+    }
+   ],
+   "observed": {
+    "up": {
+     "stdout": "ready deny-int-final-c5 roles=gateway:provisioning",
+     "data_id": "8327c5d6-cd1c-4974-9225-17c3a6174ea1",
+     "version": 1
+    },
+    "provenance": {
+     "stdout": "desired=orbit:public-ssh-recovery:2222,orbit:wireguard-members:any roles=gateway:provisioning",
+     "data_id": "ac31d1bf-35df-49f3-af57-4510bc77e2bb",
+     "version": 1
+    },
+    "role-owned": {
+     "stdout": "422 firewall.protected_port A deny on port 443 would block Orbit's port 443 on this Node.\nmcp true 422 firewall.protected_port\n422 firewall.protected_port A deny on port 4222 would block Orbit's port 4222 on this Node.\nmcp true 422 firewall.protected_port\n422 firewall.protected_port A deny on port 440:450 would block Orbit's port 443 on this Node.\nmcp true 422 firewall.protected_port\n422 firewall.protected_port A deny on port 4220:4230 would block Orbit's port 4222 on this Node.\nmcp true 422 firewall.protected_port\nunchanged=true\nadjacent=202 queued firewall.deny succeeded",
+     "data_id": "48283772-78f4-475c-89e8-7fbd5c91a983",
+     "version": 1
+    },
+    "instance-host": {
+     "stdout": "desired=orbit:instances-dhcp:67/udp,orbit:instances-egress:3128/tcp,orbit:instances-own-site:443/tcp,orbit:instances-own-dev:444/tcp,orbit:public-ssh-recovery:2222/tcp,orbit:wireguard-members:any/any roles=app-dev:provisioning,gateway:provisioning",
+     "data_id": "da650dc7-60db-48ff-9ca9-4cd1faef5b0c",
+     "version": 1
+    },
+    "desired-only": {
+     "stdout": "422 firewall.protected_port A deny on port 67 would block Orbit's port 67 on this Node.\nmcp true 422 firewall.protected_port\n422 firewall.protected_port A deny on port 67 would block Orbit's port 67 on this Node.\nmcp true 422 firewall.protected_port\n422 firewall.protected_port A deny on port 60:70 would block Orbit's port 67 on this Node.\nmcp true 422 firewall.protected_port\nunchanged=true\nadjacent=202 queued firewall.deny succeeded",
+     "data_id": "b6537f17-61a0-43b3-80db-51e34527af2a",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "deny-repairs-recorded-drift",
+   "native_run": "32cb7200-0577-45ac-9503-094123c81dba",
+   "catalog": {
+    "expectation": "The fixture's recorded active deny 9000/tcp from any has no ufw row. A deny 9000/tcp from any reuses that record (same id, provisioning, then active), succeeds with changes 2 (IPv4 and IPv6 rows added). A second deny with a fresh key succeeds with result {\"backend\":\"active\",\"skipped\":\"firewall.rule_exists\"}, one order and one receipt applied with changes 0, ufw rows identical before and after. Negative: delete the IPv4 9000/tcp deny row and 9000 is no longer denied by a rule (the third repeat would report changes 1; asserting the row count is enough).",
+    "fixture": "the existing 9000 record; 9000 has no listener, so verdicts are ufw rows and the record, not traffic."
+   },
+   "job": "deny-repairs-recorded-drift",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "setup holds",
+     "pass": true,
+     "expected": "steps[\"up\"].outputs.stdout.trim().matches(\"^ready \" + inputs.fixture + \"-c6 record=[0-9]+,active rows9000=0$\")"
+    },
+    {
+     "step": "deny-repairs-recorded-drift",
+     "pass": true,
+     "expected": "steps[\"observe\"].outputs.stdout.trim().split(\"\\n\") == [\n  \"first=202 queued firewall.deny succeeded {\\\"backend\\\":\\\"active\\\"} null null ensure-0:succeeded\",\n  \"first_bus=orders=1 action=ufw.ensure_rule receipts=1 status=applied changes=2 receipt_id_is_nonce=true\",\n  \"record=\" + steps[\"up\"].outputs.stdout.trim().split(\"record=\")[1].split(\",\")[0] + \",active\",\n  \"rows=9000/tcp DENY IN Anywhere # orbit fixture deny|9000/tcp (v6) DENY IN Anywhere (v6) # orbit fixture deny\",\n  \"second=202 queued firewall.deny succeeded {\\\"backend\\\":\\\"active\\\",\\\"skipped\\\":\\\"firewall.rule_exists\\\"} null null ensure-0:succeeded\",\n  \"second_bus=orders=1 action=ufw.ensure_rule receipts=1 status=applied changes=0 receipt_id_is_nonce=true\",\n  \"second_rows_same=true\",\n  \"distinct_ops=true\",\n  \"negative=9000/tcp (v6) DENY IN Anywhere (v6) # orbit fixture deny\"]"
+    }
+   ],
+   "observed": {
+    "up": {
+     "stdout": "ready deny-int-final-c6 record=1,active rows9000=0",
+     "data_id": "c3677824-2225-4de7-a8a0-acabe6013353",
+     "version": 1
+    },
+    "observe": {
+     "stdout": "first=202 queued firewall.deny succeeded {\"backend\":\"active\"} null null ensure-0:succeeded\nfirst_bus=orders=1 action=ufw.ensure_rule receipts=1 status=applied changes=2 receipt_id_is_nonce=true\nrecord=1,active\nrows=9000/tcp DENY IN Anywhere # orbit fixture deny|9000/tcp (v6) DENY IN Anywhere (v6) # orbit fixture deny\nsecond=202 queued firewall.deny succeeded {\"backend\":\"active\",\"skipped\":\"firewall.rule_exists\"} null null ensure-0:succeeded\nsecond_bus=orders=1 action=ufw.ensure_rule receipts=1 status=applied changes=0 receipt_id_is_nonce=true\nsecond_rows_same=true\ndistinct_ops=true\nnegative=9000/tcp (v6) DENY IN Anywhere (v6) # orbit fixture deny",
+     "data_id": "93d4fe4b-4356-4c86-a638-3a802b93ec92",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "deny-failed-then-retry",
+   "native_run": "32cb7200-0577-45ac-9503-094123c81dba",
+   "catalog": {
+    "expectation": "With `fx proc ufw-disable`: deny 8443/tcp from 10.231.1.1 ends failed with error_code firewall.backend_inactive and failed_step ensure-0; the record is failed with the same error_code and failed_step; ufw stays inactive and is not enabled. After `fx proc ufw-enable` and an unrecorded `ufw allow 8443/tcp`, the same deny (fresh key) reuses the record id, clears error_code and failed_step, ends succeeded, and 10.231.1.1 is blocked (000:28). Negative as deny-http.",
+    "fixture": "existing fx proc ufw-disable and ufw-enable."
+   },
+   "job": "deny-failed-then-retry",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "setup holds",
+     "pass": true,
+     "expected": "steps[\"up\"].outputs.stdout.trim() == \"ready \" + inputs.fixture + \"-c7 ok ufw-disable Status: inactive\""
+    },
+    {
+     "step": "retry gate",
+     "pass": true,
+     "expected": "steps[\"re-enable\"].outputs.stdout.trim() == \"ok ufw-enable port_app_prod=200:0\""
+    },
+    {
+     "step": "deny-failed-then-retry",
+     "pass": true,
+     "expected": "steps[\"failed\"].outputs.stdout.trim().split(\"\\n\")[0] == \"admitted=202 queued firewall.deny\" && steps[\"failed\"].outputs.stdout.trim().split(\"\\n\")[1] == \"terminal=failed firewall.backend_inactive ensure-0\" && steps[\"failed\"].outputs.stdout.trim().split(\"\\n\")[2].matches(\"^record=[0-9]+,failed,firewall\\\\.backend_inactive,ensure-0$\") && steps[\"failed\"].outputs.stdout.trim().split(\"\\n\")[3] == \"ufw=Status: inactive\" && steps[\"retried\"].outputs.stdout.trim().split(\"\\n\") == [\n  \"admitted=202 queued firewall.deny\",\n  \"terminal=succeeded {\\\"backend\\\":\\\"active\\\"} null null ensure-0:succeeded\",\n  \"record=\" + steps[\"failed\"].outputs.stdout.trim().split(\"\\n\")[2].split(\"=\")[1].split(\",\")[0] + \",active,null,null\",\n  \"traffic=port_gateway=200:0 port_app_prod=000:28\",\n  \"negative=port_app_prod=200:0\"]"
+    }
+   ],
+   "observed": {
+    "up": {
+     "stdout": "ready deny-int-final-c7 ok ufw-disable Status: inactive",
+     "data_id": "74bfc4bd-8e67-40af-9520-558b1d4e5bd8",
+     "version": 1
+    },
+    "failed": {
+     "stdout": "admitted=202 queued firewall.deny\nterminal=failed firewall.backend_inactive ensure-0\nrecord=3,failed,firewall.backend_inactive,ensure-0\nufw=Status: inactive",
+     "data_id": "eedce878-b234-494b-a4ad-c0ac39bd30d8",
+     "version": 1
+    },
+    "re-enable": {
+     "stdout": "ok ufw-enable port_app_prod=200:0",
+     "data_id": "b719aef0-6f4d-4427-af4c-3bb461e55724",
+     "version": 1
+    },
+    "retried": {
+     "stdout": "admitted=202 queued firewall.deny\nterminal=succeeded {\"backend\":\"active\"} null null ensure-0:succeeded\nrecord=3,active,null,null\ntraffic=port_gateway=200:0 port_app_prod=000:28\nnegative=port_app_prod=200:0",
+     "data_id": "f9c61086-123d-4cc8-b49b-682c61f0e5aa",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "deny-conflict-with-allow",
+   "native_run": "32cb7200-0577-45ac-9503-094123c81dba",
+   "catalog": {
+    "expectation": "After the job's own allow 8443/tcp from 10.231.0.1 succeeds, deny 8443 from 10.231.0.1/32 with --protocol tcp is 409 firewall.rule_conflict over HTTP and MCP (normalized source); deny 8443 from 10.231.0.1 without --protocol is 409 firewall.rule_overlap. Nothing recorded or sent; 10.231.0.1 still connects."
+   },
+   "job": "deny-conflict-with-allow",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "setup holds",
+     "pass": true,
+     "expected": "steps[\"up\"].outputs.stdout.trim().startsWith(\"ready \" + inputs.fixture + \"-c8 allow=succeeded port_gateway=200:0 \")"
+    },
+    {
+     "step": "deny-conflict-with-allow",
+     "pass": true,
+     "expected": "steps[\"refusals\"].outputs.stdout.trim().split(\"\\n\") == [\n  \"409 firewall.rule_conflict Node [spike-fw-target] already has a allow rule for 8443/tcp from 10.231.0.1.\", \"mcp true 409 firewall.rule_conflict\",\n  \"409 firewall.rule_overlap Firewall rule 8443/tcp from 10.231.0.1 overlaps 8443/any from 10.231.0.1.\", \"mcp true 409 firewall.rule_overlap\",\n  steps[\"up\"].outputs.stdout.trim().split(\"port_gateway=200:0 \")[1] + \" port_gateway=200:0\"]"
+    }
+   ],
+   "observed": {
+    "up": {
+     "stdout": "ready deny-int-final-c8 allow=succeeded port_gateway=200:0 ops=2 rules=3 steps=1 orders=1",
+     "data_id": "2f50d135-4e27-45bc-b850-e21804cd214f",
+     "version": 1
+    },
+    "refusals": {
+     "stdout": "409 firewall.rule_conflict Node [spike-fw-target] already has a allow rule for 8443/tcp from 10.231.0.1.\nmcp true 409 firewall.rule_conflict\n409 firewall.rule_overlap Firewall rule 8443/tcp from 10.231.0.1 overlaps 8443/any from 10.231.0.1.\nmcp true 409 firewall.rule_overlap\nops=2 rules=3 steps=1 orders=1 port_gateway=200:0",
+     "data_id": "4b82d76b-5048-4a0c-a14a-ef3455ac75d1",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "deny-key-per-kind",
+   "native_run": "32cb7200-0577-45ac-9503-094123c81dba",
+   "catalog": {
+    "expectation": "Key k-shared used first for allow 8443/tcp from 10.231.0.1, then for deny 8080/tcp from 10.231.1.1: the deny is a new Operation of kind firewall.deny (not a replay and not operation.idempotency_conflict); a retry of the deny with k-shared replays the deny's Operation id. The fingerprint's target carries firewall_action deny."
+   },
+   "job": "deny-key-per-kind",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "setup holds",
+     "pass": true,
+     "expected": "steps[\"up\"].outputs.stdout.trim() == \"ready \" + inputs.fixture + \"-c9\""
+    },
+    {
+     "step": "deny-key-per-kind",
+     "pass": true,
+     "expected": "steps[\"observe\"].outputs.stdout.trim().split(\"\\n\") == [\n  \"allow=202 firewall.allow\", \"deny=202 firewall.deny\", \"retry=202 firewall.deny same_as_deny=true\", \"distinct=true\",\n  \"keyed=firewall.allow,firewall.deny\", \"fingerprint_deny=true fingerprint_allow=false\"]"
+    }
+   ],
+   "observed": {
+    "up": {
+     "stdout": "ready deny-int-final-c9",
+     "data_id": "d1a4589a-9b3e-4ba4-ad23-97970b0def12",
+     "version": 1
+    },
+    "observe": {
+     "stdout": "allow=202 firewall.allow\ndeny=202 firewall.deny\nretry=202 firewall.deny same_as_deny=true\ndistinct=true\nkeyed=firewall.allow,firewall.deny\nfingerprint_deny=true fingerprint_allow=false",
+     "data_id": "69214af7-d94f-4c1d-8986-2ba79e94c7de",
+     "version": 1
+    }
+   },
+   "accepted": true
+  }
+ ],
+ "uncounted_variant": [
+  {
+   "native_run": "32cb7200-0577-45ac-9503-094123c81dba",
+   "counted": false,
+   "job": "deny-below-narrow-allow-variant-anyproto-broad-allow",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "setup holds",
+     "pass": true,
+     "expected": "steps[\"setup\"].outputs.stdout.trim() == \"allow=succeeded control_gateway=200:0 control_app_prod=200:0 port_gateway=200:0 port_app_prod=200:0\""
+    },
+    {
+     "step": "variant-anyproto-broad-allow",
+     "pass": true,
+     "expected": "steps[\"deny\"].outputs.stdout.trim().matches(\"^202 [0-9]+ queued firewall\\\\.deny$\") && steps[\"observe\"].outputs.stdout.trim().split(\"\\n\")[0] == \"terminal=succeeded {\\\"backend\\\":\\\"active\\\"} null null ensure-0:succeeded\" && steps[\"observe\"].outputs.stdout.trim().split(\"\\n\")[1] == \"traffic=control_gateway=200:0 control_app_prod=200:0 port_gateway=200:0 port_app_prod=000:28\" && steps[\"observe\"].outputs.stdout.trim().split(\"\\n\")[2] == \"order=8443/tcp ALLOW IN 10.231.0.1 # orbit|8443/tcp DENY IN Anywhere # orbit|8443 ALLOW IN Anywhere\" && steps[\"observe\"].outputs.stdout.trim().split(\"\\n\")[4] == \"negative=port_gateway=000:28\""
+    }
+   ],
+   "observed": {
+    "up": {
+     "stdout": "ready deny-int-final-c10 rows=22/tcp ALLOW IN Anywhere|8080/tcp ALLOW IN Anywhere|22/tcp (v6) ALLOW IN Anywhere (v6)|8080/tcp (v6) ALLOW IN Anywhere (v6)",
+     "data_id": "297c49ab-e6b7-430e-9b43-2769c00a65ba",
+     "version": 1
+    },
+    "ufw-tuple": {
+     "stdout": "allow=Rule added,Rule added (v6)|deny=Skipping inserting existing rule,Skipping inserting existing rule (v6)|rows8443=8443/tcp ALLOW IN Anywhere,8443/tcp (v6) ALLOW IN Anywhere (v6)|restored=false",
+     "data_id": "bdd86fa1-8c1a-44a9-bfe9-98cde1b49693",
+     "version": 1
+    },
+    "setup": {
+     "stdout": "allow=succeeded control_gateway=200:0 control_app_prod=200:0 port_gateway=200:0 port_app_prod=200:0",
+     "data_id": "97de65db-94f4-4302-8bd8-f9a065f0baca",
+     "version": 1
+    },
+    "deny": {
+     "stdout": "202 3 queued firewall.deny",
+     "data_id": "a2035809-4e50-40d5-b31a-512d83350fe1",
+     "version": 1
+    },
+    "observe": {
+     "stdout": "terminal=succeeded {\"backend\":\"active\"} null null ensure-0:succeeded\ntraffic=control_gateway=200:0 control_app_prod=200:0 port_gateway=200:0 port_app_prod=000:28\norder=8443/tcp ALLOW IN 10.231.0.1 # orbit|8443/tcp DENY IN Anywhere # orbit|8443 ALLOW IN Anywhere\nbus=orders=1 action=ufw.ensure_rule input={\"action\":\"deny\",\"port\":\"8443\",\"protocol\":\"tcp\",\"source\":\"any\",\"comment\":\"orbit\",\"ensure\":\"present\",\"retain\":false} receipts=1 status=applied changes=2 receipt_id_is_nonce=true\nnegative=port_gateway=000:28",
+     "data_id": "cf1ab38a-1dd2-4225-a41f-ae2c3b436f24",
+     "version": 1
+    }
+   }
+  }
+ ],
+ "superseded_c2": {
+  "case": "deny-any-above-peer-trust",
+  "native_run": "32cb7200-0577-45ac-9503-094123c81dba",
+  "catalog": {
+   "expectation": "Setup: an unrecorded managed-style trust row `ufw allow from 10.231.0.0/16 comment 'orbit:peer-trust'` (stands in for WireGuard peer trust) and control 8080; 8443 reaches from both sources. Act: deny 8443 with no source and no protocol. Terminal succeeded. ufw: `8443/tcp DENY IN Anywhere`, `8443/udp DENY IN Anywhere` and their `(v6)` rows, all above the `orbit:peer-trust` row. Traffic: 8443/tcp from both sources 000:28; control 200:0. Record: protocol any, source any, active. Negative: delete the IPv4 8443/tcp deny row and both sources connect again through the trust row.",
+   "fixture": "one extra `fx target ufw` setup line for the trust row; IPv6 is checked by rows only (the fixture has no IPv6 probe)."
+  },
+  "job": "deny-any-above-peer-trust",
+  "status": "succeeded",
+  "assertions": [
+   {
+    "step": "setup holds",
+    "pass": true,
+    "expected": "steps[\"up\"].outputs.stdout.trim() == \"ready \" + inputs.fixture + \"-c2 control_gateway=200:0 control_app_prod=200:0 port_gateway=200:0 port_app_prod=200:0\""
+   },
+   {
+    "step": "deny-any-above-peer-trust",
+    "pass": true,
+    "expected": "steps[\"deny\"].outputs.stdout.trim().matches(\"^202 [0-9]+ queued firewall\\\\.deny$\") && steps[\"observe\"].outputs.stdout.trim().split(\"\\n\") == [\n  \"terminal=succeeded {\\\"backend\\\":\\\"active\\\"} null null ensure-0:succeeded\",\n  \"traffic=control_gateway=200:0 control_app_prod=200:0 port_gateway=000:28 port_app_prod=000:28\",\n  \"order=8443/tcp DENY IN Anywhere # orbit|8443/udp DENY IN Anywhere # orbit|Anywhere ALLOW IN 10.231.0.0/16 # orbit:peer-trust|8443/tcp (v6) DENY IN Anywhere (v6) # orbit|8443/udp (v6) DENY IN Anywhere (v6) # orbit\",\n  \"record=8443,deny,any,any,active\",\n  \"changes=changes=4\",\n  \"negative=port_gateway=200:0 port_app_prod=200:0\"]"
+   }
+  ],
+  "observed": {
+   "up": {
+    "stdout": "ready deny-int-final-c2 control_gateway=200:0 control_app_prod=200:0 port_gateway=200:0 port_app_prod=200:0",
+    "data_id": "97778fa9-95b4-43c7-a807-21aaa0692ff1",
+    "version": 1
+   },
+   "deny": {
+    "stdout": "202 2 queued firewall.deny",
+    "data_id": "359b7892-540e-4fac-91e6-e0dfbcffa15c",
+    "version": 1
+   },
+   "observe": {
+    "stdout": "terminal=succeeded {\"backend\":\"active\"} null null ensure-0:succeeded\ntraffic=control_gateway=200:0 control_app_prod=200:0 port_gateway=000:28 port_app_prod=000:28\norder=8443/tcp DENY IN Anywhere # orbit|8443/udp DENY IN Anywhere # orbit|Anywhere ALLOW IN 10.231.0.0/16 # orbit:peer-trust|8443/tcp (v6) DENY IN Anywhere (v6) # orbit|8443/udp (v6) DENY IN Anywhere (v6) # orbit\nrecord=8443,deny,any,any,active\nchanges=changes=4\nnegative=port_gateway=200:0 port_app_prod=200:0",
+    "data_id": "5b672004-0736-41d2-9675-49a5f5fb498d",
+    "version": 1
+   }
+  },
+  "accepted_in_that_run": false,
+  "disposition": "Raw native pass; the original all-four-above-IPv4-trust expectation differed. This run credited eight deny cases."
+ },
+ "acceptance": {
+  "first_integrated_run": {
+   "run": "32cb7200-0577-45ac-9503-094123c81dba",
+   "raw_originals": 9,
+   "accepted": 8
+  },
+  "fresh_c2_run": {
+   "run": "67adfe6b-4d39-4e06-8f81-33c1ba0d213d",
+   "raw_originals": 1,
+   "newly_accepted": 1
+  },
+  "unique_accepted": 9,
+  "variant_credits": 0
+ }
+}

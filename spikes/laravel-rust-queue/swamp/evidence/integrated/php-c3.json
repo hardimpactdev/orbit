@@ -1,0 +1,152 @@
+{
+ "php_reference": "d6351f88a2763491e96999043ffe971983e2f827",
+ "archive_commit": "b4263220dfad5c593ae43d0577949eec8c20f280",
+ "php_tree": "ec6689d5a739207f9bb7ef9ad2c80a9934ef6310",
+ "fixture": "php-1 on 4225",
+ "cleanup": "down php-1 left=0",
+ "setup": "The checkpoint fixture held the successful Gateway narrow allow and unrecorded broad TCP allow. Added port 8080 as control, verified all four probes 200:0, stopped Rust engine and copied the checkpoint SQLite. The PHP copy used its own Gateway address on the private bus, a swamp role and generated SSH metadata for admission. No SSH command executed.",
+ "runtime": "Tracked PHP tree without .env or cached config, lockfile runtime dependencies, APP_ENV=testing, private generated keys, SQLite gateway queue, PHP HTTP front controller, queue:work gateway --queue=operation-starts --once and orbit:engine-consume. The same fixture NATS and real executor/UFW applied the order.",
+ "setup_attempts": [
+  "Isolated admission first returned 503 swamp.ssh_target_unavailable on missing fixture SSH metadata.",
+  "An intermediate PHP test still selected the default gateway Redis driver and recorded swamp.start_enqueue_failed in the diagnostic database. Restored a clean checkpoint copy and selected its SQLite queue.",
+  "The first queue worker stopped at the document cleanup gate. Supplying a private testing runtime allowed the same queued job to run."
+ ],
+ "request": {
+  "method": "POST",
+  "path": "/api/v1/nodes/2/firewall-rules/deny",
+  "body": {
+   "port": "8443",
+   "protocol": "tcp"
+  }
+ },
+ "admission": {
+  "http": 202,
+  "id": 3,
+  "kind": "firewall.deny",
+  "status": "queued"
+ },
+ "terminal": {
+  "id": 3,
+  "kind": "firewall.deny",
+  "status": "succeeded",
+  "result": {
+   "backend": "active"
+  },
+  "steps": [
+   {
+    "name": "ensure-0",
+    "job": "engine",
+    "status": "succeeded",
+    "started_at": "2026-12-01T14:17:21.380Z",
+    "finished_at": "2026-12-01T14:17:21.798Z"
+   }
+  ],
+  "error_code": null
+ },
+ "wire": [
+  {
+   "subject": "orbit.node.2.orders",
+   "action": "ufw.ensure_rule",
+   "input": {
+    "action": "deny",
+    "port": "8443",
+    "protocol": "tcp",
+    "source": "any",
+    "comment": "orbit",
+    "ensure": "present",
+    "retain": false
+   }
+  },
+  {
+   "subject": "orbit.receipts.2",
+   "line": {
+    "operation": "3:ensure-0",
+    "action": "ufw.ensure_rule",
+    "target": "2",
+    "status": "applied",
+    "changes": 2,
+    "repeat": false,
+    "node_clock_ms": 1796134641454
+   }
+  }
+ ],
+ "decoded_bus_messages": [
+  {
+   "at_ms": 1796134641454,
+   "via": "core",
+   "subject": "orbit.node.2.orders",
+   "msg_id": "ff5ed98350860a7433a289edc1e82232",
+   "body": {
+    "payload": {
+     "action": "ufw.ensure_rule",
+     "node": "2",
+     "target": "2",
+     "operation": "3:ensure-0",
+     "nonce": "ff5ed98350860a7433a289edc1e82232",
+     "expires_ms": 1796134649413,
+     "input": {
+      "action": "deny",
+      "port": "8443",
+      "protocol": "tcp",
+      "source": "any",
+      "comment": "orbit",
+      "ensure": "present",
+      "retain": false
+     }
+    }
+   }
+  },
+  {
+   "at_ms": 1796134641796,
+   "via": "core",
+   "subject": "orbit.receipts.2",
+   "msg_id": "ff5ed98350860a7433a289edc1e82232",
+   "body": {
+    "node": "2",
+    "line": {
+     "operation": "3:ensure-0",
+     "action": "ufw.ensure_rule",
+     "target": "2",
+     "status": "applied",
+     "changes": 2,
+     "repeat": false,
+     "node_clock_ms": 1796134641454
+    }
+   }
+  }
+ ],
+ "rows": "Status: active\n\n     To                         Action      From\n     --                         ------      ----\n[ 1] 22/tcp                     ALLOW IN    Anywhere                  \n[ 2] 8443/tcp                   ALLOW IN    10.231.0.1                 # orbit\n[ 3] 8443/tcp                   DENY IN     Anywhere                   # orbit\n[ 4] 8080/tcp                   ALLOW IN    Anywhere                  \n[ 5] 22/tcp (v6)                ALLOW IN    Anywhere (v6)             \n[ 6] 8443/tcp (v6)              DENY IN     Anywhere (v6)              # orbit\n[ 7] 8080/tcp (v6)              ALLOW IN    Anywhere (v6)             \n\n",
+ "records": [
+  {
+   "action": "allow",
+   "source": "10.231.0.1",
+   "protocol": "tcp",
+   "port": "8443",
+   "status": "active"
+  },
+  {
+   "action": "deny",
+   "source": "any",
+   "protocol": "tcp",
+   "port": "8443",
+   "status": "active"
+  }
+ ],
+ "traffic": [
+  "10.231.0.1:8080=200:0",
+  "10.231.0.1:8443=200:0",
+  "10.231.1.1:8080=200:0",
+  "10.231.1.1:8443=000:28"
+ ],
+ "negative": "10.231.0.1:8443=000:28",
+ "original_three_row_run": "fa2439d1-9b90-429d-834d-d5a04f68c64c",
+ "original_native_history": "/tmp/spike/fw/deny-operation/history-r2.json",
+ "original_case": {
+  "passed": false,
+  "expr": "steps[\"deny\"].outputs.stdout.trim().matches(\"^202 [0-9]+ queued firewall\\\\.deny$\") && steps[\"observe\"].outputs.stdout.trim().split(\"\\n\") == [\n  \"terminal=succeeded {\\\"backend\\\":\\\"active\\\"} null null ensure-0:succeeded\",\n  \"traffic=control_gateway=200:0 control_app_prod=200:0 port_gateway=200:0 port_app_prod=000:28\",\n  \"order=8443/tcp ALLOW IN 10.231.0.1 # orbit|8443/tcp DENY IN Anywhere # orbit|8443/tcp ALLOW IN Anywhere\",\n  \"record=8443,allow,tcp,10.231.0.1,active;8443,deny,tcp,any,active\",\n  \"negative=port_gateway=000:28\"]",
+  "message": "deny-below-narrow-allow: deny 202 3 queued firewall.deny; observed terminal=succeeded {\"backend\":\"active\"} null null ensure-0:succeeded\ntraffic=control_gateway=200:0 control_app_prod=200:0 port_gateway=200:0 port_app_prod=000:28\norder=8443/tcp ALLOW IN 10.231.0.1 # orbit|8443/tcp DENY IN Anywhere # orbit\nrecord=8443,allow,tcp,10.231.0.1,active;8443,deny,tcp,any,active\nnegative=port_gateway=000:28",
+  "severity": "high"
+ },
+ "approval": "Nick approved the two-row expectation for c3. The separate any-protocol variant contributes zero to accepted counts.",
+ "original_history_sha256": "b17239a3960997fbeda42a1fd36fa69a91eabb1b8d12be77b7514f1d09cef889"
+}

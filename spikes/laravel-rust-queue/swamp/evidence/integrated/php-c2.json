@@ -1,0 +1,358 @@
+{
+ "case": "deny-any-above-peer-trust",
+ "original_catalog": "Setup: an unrecorded managed-style trust row `ufw allow from 10.231.0.0/16 comment 'orbit:peer-trust'` (stands in for WireGuard peer trust) and control 8080; 8443 reaches from both sources. Act: deny 8443 with no source and no protocol. Terminal succeeded. ufw: `8443/tcp DENY IN Anywhere`, `8443/udp DENY IN Anywhere` and their `(v6)` rows, all above the `orbit:peer-trust` row. Traffic: 8443/tcp from both sources 000:28; control 200:0. Record: protocol any, source any, active. Negative: delete the IPv4 8443/tcp deny row and both sources connect again through the trust row.",
+ "approved_expectation": "Nick approved credit after PHP and the fresh integrated native rerun both showed IPv4 TCP/UDP denies above IPv4 peer trust, IPv6 TCP/UDP denies in their UFW block, and matching traffic, control and deletion results.",
+ "php": {
+  "reference": "d6351f88a2763491e96999043ffe971983e2f827",
+  "archive_commit": "78bce7ff12126d5fce1b2d4ff2fdbcbf836558c9",
+  "tree": "ec6689d5a739207f9bb7ef9ad2c80a9934ef6310",
+  "source_blobs": {
+   "public/index.php": "6aa752c8031ee5f4690b42038e42c4ef1e92bad4",
+   "routes/api/firewall.php": "8f6f821b31e590e6b705901c08d02440e01c9eb4",
+   "app/Http/Controllers/Api/FirewallRulesController.php": "384292104e0e048da37dfcffc3bfda7819767017",
+   "app/Actions/Firewall/StoreFirewallRuleAction.php": "87ac699a7b0befe99c38aa864ae0b6399f6a1d47",
+   "composer.lock": "96b371bdba731d8f4192dd43984a08cbdebadd17"
+  },
+  "fixture": "php-c2-final, instance 4225, isolated fixture namespaces; Rust engine stopped",
+  "request": {
+   "method": "POST",
+   "url": "http://10.231.0.1:18438/api/v1/nodes/2/firewall-rules/deny",
+   "body": {
+    "port": "8443"
+   }
+  },
+  "fixture_setup_diagnostic": {
+   "code": "swamp.ssh_identity_unavailable",
+   "message": "Configure the swamp worker SSH public key before starting native SSH work.",
+   "details": {}
+  },
+  "fixture_setup_resolution": "Configured a generated fixture SSH public key for PHP admission.",
+  "admission": {
+   "http": 202,
+   "operation": {
+    "id": 2,
+    "kind": "firewall.deny",
+    "status": "queued"
+   },
+   "error": null
+  },
+  "queue": {
+   "driver": "database",
+   "database": "private fixture SQLite",
+   "before_work": [
+    {
+     "id": 1,
+     "queue": "operation-starts",
+     "attempts": 0
+    }
+   ],
+   "command": "php artisan queue:work gateway --queue=operation-starts --once",
+   "log": [
+    "  2026-12-01 14:42:11 App\\Jobs\\Operations\\StartAdmittedSwampRun ...... RUNNING",
+    "[2026-12-01 14:42:11] testing.INFO: Swamp direct start {\"operation_id\":2,\"outcome\":\"started\",\"duration_ms\":20,\"kind\":\"firewall.deny\",\"queue_wait_ms\":453} ",
+    "  2026-12-01 14:42:11 App\\Jobs\\Operations\\StartAdmittedSwampRun . 89.04ms DONE"
+   ]
+  },
+  "engine": {
+   "command": "php artisan orbit:engine-consume",
+   "log": "orbit:engine-consume: consuming receipts and engine events"
+  },
+  "executor_sha256": "6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca",
+  "terminal": {
+   "id": 2,
+   "kind": "firewall.deny",
+   "status": "succeeded",
+   "result": {
+    "backend": "active"
+   },
+   "error_code": null,
+   "steps": [
+    {
+     "name": "ensure-0",
+     "job": "engine",
+     "status": "succeeded",
+     "started_at": "2026-12-01T14:42:11.506Z",
+     "finished_at": "2026-12-01T14:42:13.470Z"
+    }
+   ]
+  },
+  "decoded_bus": [
+   {
+    "at_ms": 1796136131577,
+    "via": "core",
+    "subject": "orbit.node.2.orders",
+    "msg_id": "c26097bbc76a24b18a5f06eb7276f30a",
+    "body": {
+     "payload": {
+      "action": "ufw.ensure_rule",
+      "node": "2",
+      "target": "2",
+      "operation": "2:ensure-0",
+      "nonce": "c26097bbc76a24b18a5f06eb7276f30a",
+      "expires_ms": 1796136139534,
+      "input": {
+       "action": "deny",
+       "port": "8443",
+       "protocol": "any",
+       "source": "any",
+       "comment": "orbit",
+       "ensure": "present",
+       "retain": false
+      }
+     }
+    }
+   },
+   {
+    "at_ms": 1796136133468,
+    "via": "core",
+    "subject": "orbit.receipts.2",
+    "msg_id": "c26097bbc76a24b18a5f06eb7276f30a",
+    "body": {
+     "node": "2",
+     "line": {
+      "operation": "2:ensure-0",
+      "action": "ufw.ensure_rule",
+      "target": "2",
+      "status": "applied",
+      "changes": 4,
+      "repeat": false,
+      "node_clock_ms": 1796136132911
+     }
+    }
+   }
+  ],
+  "rows_before": [
+   "22/tcp ALLOW IN Anywhere",
+   "Anywhere ALLOW IN 10.231.0.0/16 # orbit:peer-trust",
+   "8080/tcp ALLOW IN Anywhere",
+   "22/tcp (v6) ALLOW IN Anywhere (v6)",
+   "8080/tcp (v6) ALLOW IN Anywhere (v6)"
+  ],
+  "rows_applied_numbered": "Status: active\n\n     To                         Action      From\n     --                         ------      ----\n[ 1] 22/tcp                     ALLOW IN    Anywhere                  \n[ 2] 8443/tcp                   DENY IN     Anywhere                   # orbit\n[ 3] 8443/udp                   DENY IN     Anywhere                   # orbit\n[ 4] Anywhere                   ALLOW IN    10.231.0.0/16              # orbit:peer-trust\n[ 5] 8080/tcp                   ALLOW IN    Anywhere                  \n[ 6] 22/tcp (v6)                ALLOW IN    Anywhere (v6)             \n[ 7] 8080/tcp (v6)              ALLOW IN    Anywhere (v6)             \n[ 8] 8443/tcp (v6)              DENY IN     Anywhere (v6)              # orbit\n[ 9] 8443/udp (v6)              DENY IN     Anywhere (v6)              # orbit\n\n",
+  "record": [
+   {
+    "node_id": 2,
+    "port": "8443",
+    "action": "deny",
+    "protocol": "any",
+    "source": "any",
+    "status": "active"
+   }
+  ],
+  "traffic_before": {
+   "8080 10.231.0.1": "200:0",
+   "8080 10.231.1.1": "200:0",
+   "8443 10.231.0.1": "200:0",
+   "8443 10.231.1.1": "200:0"
+  },
+  "traffic_applied": {
+   "8080 10.231.0.1": "200:0",
+   "8080 10.231.1.1": "200:0",
+   "8443 10.231.0.1": "000:28",
+   "8443 10.231.1.1": "000:28"
+  },
+  "deletion": {
+   "command": "ufw --force delete 2",
+   "output": "Rule deleted",
+   "rows_after": [
+    "22/tcp ALLOW IN Anywhere",
+    "8443/udp DENY IN Anywhere # orbit",
+    "Anywhere ALLOW IN 10.231.0.0/16 # orbit:peer-trust",
+    "8080/tcp ALLOW IN Anywhere",
+    "22/tcp (v6) ALLOW IN Anywhere (v6)",
+    "8080/tcp (v6) ALLOW IN Anywhere (v6)",
+    "8443/tcp (v6) DENY IN Anywhere (v6) # orbit",
+    "8443/udp (v6) DENY IN Anywhere (v6) # orbit"
+   ],
+   "traffic_after": {
+    "8080 10.231.0.1": "200:0",
+    "8080 10.231.1.1": "200:0",
+    "8443 10.231.0.1": "200:0",
+    "8443 10.231.1.1": "200:0"
+   }
+  },
+  "cleanup": "down php-c2-final left=0 files=removed"
+ },
+ "rust": {
+  "source": "78bce7ff12126d5fce1b2d4ff2fdbcbf836558c9",
+  "staged_sha256": {
+   "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-gateway-laravel-rust-queue": "eaab4e44c998684ee830602ca77cd6b53433e7e5d689daa1f77bac8fd191235f",
+   "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-agent": "6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca",
+   "/home/orbit/fw-proof-deny/repo/workflows/workflow-fw-proof-deny-c2-parity.yaml": "cf4cf94a63df26e06a3e209fb0fea7b3a9a171d21641a0aa20cfb8900d44d349"
+  },
+  "run": {
+   "workflow": "fw-proof-deny-c2-parity",
+   "workflow_id": "45af87ad-5ab2-4b08-b15b-99f5f7cd777a",
+   "workflow_blob": "dae8bdfae66404cb18023c28f98048441396282f",
+   "workflow_sha256": "cf4cf94a63df26e06a3e209fb0fea7b3a9a171d21641a0aa20cfb8900d44d349",
+   "native_run": "67adfe6b-4d39-4e06-8f81-33c1ba0d213d",
+   "started": "2026-12-01T14:42:29.291Z",
+   "finished": "2026-12-01T14:42:42.924Z",
+   "inputs": {
+    "fixture": "deny-c2-parity-final",
+    "fx": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/fixture/fx",
+    "gateway": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-gateway-laravel-rust-queue"
+   },
+   "native_history": "/home/orbit/fw-proof-deny/repo/.swamp/workflow-runs/45af87ad-5ab2-4b08-b15b-99f5f7cd777a/workflow-run-67adfe6b-4d39-4e06-8f81-33c1ba0d213d.yaml",
+   "history_export": "/tmp/spike/fw/integrated/c2/c2.history",
+   "history_sha256": "188ad6f68983e4596ebae3dea9356be75d273d07ceed2084c713eba4e0db8a89",
+   "validations": 20,
+   "validation_warnings": 0,
+   "setup_cleanup": [
+    {
+     "job": "host-before",
+     "status": "succeeded",
+     "assertions": [],
+     "observed": {
+      "host firewall before": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "f2dd7d58-3a0b-4aaa-8d5c-306164eb4aff",
+       "version": 1
+      }
+     }
+    },
+    {
+     "job": "fixture-down",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "nothing of the fixtures is left",
+       "expected": "steps[\"down\"].outputs.stdout.trim().split(\"\\n\").all(l, l.endsWith(\" left=0\")) && steps[\"down\"].outputs.stdout.trim().split(\"\\n\").size() == 1",
+       "pass": true
+      },
+      {
+       "step": "the host firewall is unchanged",
+       "expected": "steps[\"host firewall after\"].outputs.stdout.trim() == steps[\"host firewall before\"].outputs.stdout.trim()",
+       "pass": true
+      }
+     ],
+     "observed": {
+      "down": {
+       "stdout": "down deny-c2-parity-final-c2 left=0",
+       "data_id": "586c561b-4fb3-4571-8f9d-e4db43224e4b",
+       "version": 1
+      },
+      "host firewall after": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "d58b8bfb-1916-4787-8799-47f44ff19e12",
+       "version": 1
+      }
+     }
+    }
+   ],
+   "workflow_file": "workflow-fw-proof-deny-c2-parity.yaml"
+  },
+  "case_result": {
+   "case": "deny-any-above-peer-trust",
+   "native_run": "67adfe6b-4d39-4e06-8f81-33c1ba0d213d",
+   "catalog": {
+    "expectation": "Setup: an unrecorded managed-style trust row `ufw allow from 10.231.0.0/16 comment 'orbit:peer-trust'` (stands in for WireGuard peer trust) and control 8080; 8443 reaches from both sources. Act: deny 8443 with no source and no protocol. Terminal succeeded. ufw: `8443/tcp DENY IN Anywhere`, `8443/udp DENY IN Anywhere` and their `(v6)` rows, all above the `orbit:peer-trust` row. Traffic: 8443/tcp from both sources 000:28; control 200:0. Record: protocol any, source any, active. Negative: delete the IPv4 8443/tcp deny row and both sources connect again through the trust row.",
+    "fixture": "one extra `fx target ufw` setup line for the trust row; IPv6 is checked by rows only (the fixture has no IPv6 probe)."
+   },
+   "job": "deny-any-above-peer-trust",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "setup holds",
+     "expected": "steps[\"up\"].outputs.stdout.trim() == \"ready \" + inputs.fixture + \"-c2 control_gateway=200:0 control_app_prod=200:0 port_gateway=200:0 port_app_prod=200:0\"",
+     "pass": true
+    },
+    {
+     "step": "deny-any-above-peer-trust",
+     "expected": "steps[\"deny\"].outputs.stdout.trim().matches(\"^202 [0-9]+ queued firewall\\\\.deny$\") && steps[\"observe\"].outputs.stdout.trim().split(\"\\n\") == [\n  \"terminal=succeeded {\\\"backend\\\":\\\"active\\\"} null null ensure-0:succeeded\",\n  \"traffic=control_gateway=200:0 control_app_prod=200:0 port_gateway=000:28 port_app_prod=000:28\",\n  \"order=8443/tcp DENY IN Anywhere # orbit|8443/udp DENY IN Anywhere # orbit|Anywhere ALLOW IN 10.231.0.0/16 # orbit:peer-trust|8443/tcp (v6) DENY IN Anywhere (v6) # orbit|8443/udp (v6) DENY IN Anywhere (v6) # orbit\",\n  \"record=8443,deny,any,any,active\",\n  \"changes=changes=4\",\n  \"negative=port_gateway=200:0 port_app_prod=200:0\"]",
+     "pass": true
+    }
+   ],
+   "observed": {
+    "up": {
+     "stdout": "ready deny-c2-parity-final-c2 control_gateway=200:0 control_app_prod=200:0 port_gateway=200:0 port_app_prod=200:0",
+     "data_id": "0a818cd2-4164-4749-8ab1-16e7dc30c360",
+     "version": 1
+    },
+    "deny": {
+     "stdout": "202 2 queued firewall.deny",
+     "data_id": "5af2afc2-9576-40f3-b551-a3e87050fe1d",
+     "version": 1
+    },
+    "observe": {
+     "stdout": "terminal=succeeded {\"backend\":\"active\"} null null ensure-0:succeeded\ntraffic=control_gateway=200:0 control_app_prod=200:0 port_gateway=000:28 port_app_prod=000:28\norder=8443/tcp DENY IN Anywhere # orbit|8443/udp DENY IN Anywhere # orbit|Anywhere ALLOW IN 10.231.0.0/16 # orbit:peer-trust|8443/tcp (v6) DENY IN Anywhere (v6) # orbit|8443/udp (v6) DENY IN Anywhere (v6) # orbit\nrecord=8443,deny,any,any,active\nchanges=changes=4\nnegative=port_gateway=200:0 port_app_prod=200:0",
+     "data_id": "34c1e7c3-cdd5-4bba-8350-79c0fc96a7b1",
+     "version": 1
+    }
+   }
+  },
+  "decoded_bus": [
+   {
+    "at_ms": 1796136152462,
+    "via": "core",
+    "subject": "orbit.node.2.orders",
+    "msg_id": "4995defd04cd78d73220e995f504007c",
+    "body": {
+     "payload": {
+      "action": "ufw.ensure_rule",
+      "node": "2",
+      "target": "2",
+      "operation": "2:ensure-0",
+      "nonce": "4995defd04cd78d73220e995f504007c",
+      "expires_ms": 1796136160461,
+      "input": {
+       "action": "deny",
+       "port": "8443",
+       "protocol": "any",
+       "source": "any",
+       "comment": "orbit",
+       "ensure": "present",
+       "retain": false
+      }
+     }
+    }
+   },
+   {
+    "at_ms": 1796136157054,
+    "via": "core",
+    "subject": "orbit.receipts.2",
+    "msg_id": "4995defd04cd78d73220e995f504007c",
+    "body": {
+     "node": "2",
+     "line": {
+      "operation": "2:ensure-0",
+      "action": "ufw.ensure_rule",
+      "target": "2",
+      "status": "applied",
+      "changes": 4,
+      "repeat": false,
+      "node_clock_ms": 1796136156478
+     }
+    }
+   }
+  ]
+ },
+ "superseded_for_credit": "32cb7200-0577-45ac-9503-094123c81dba",
+ "evidence_dir": "/tmp/spike/fw/integrated/c2",
+ "evidence_sha256": {
+  "admit.json": "69b0609de66be2384bb42e643e77c2b1244aeb3b32506d788b6d27ac43f20852",
+  "before.txt": "aabad6825dc3525f6d5a58b03c172c187e007d5a870300e33d7356ab1730176a",
+  "bus.json": "046092494d031291bd43287a1a5213733e414803ff7a4d3e521aaead31d6dfb1",
+  "c2.history": "188ad6f68983e4596ebae3dea9356be75d273d07ceed2084c713eba4e0db8a89",
+  "c2.run": "38a403846d26df0b17cf70b92858ac638536864b57c95042aee849ce97417e23",
+  "c2.validation": "2e40c7ab9043077597acbcac7f2cda6f67461808ed24335d1ce5e2735b921612",
+  "delete.txt": "029c11bd71b685da6b5542e2a2617b6cb116eafbc2165c321a62ba23d492d059",
+  "diagnostic-503.json": "ab14f5c366d41f1f73da9e1552b1fc8c3c720df8e4a02ed79beb4000abf2e44f",
+  "engine.log": "527946e397ed83c491fdb26586783480276d180060978361571d619223dda78c",
+  "native-bus.json": "acba7ae96a1d72cf16cbf37b4fc25f4c9f4b833a1e8cf9c18a3c79ff3567557d",
+  "negative.txt": "aabad6825dc3525f6d5a58b03c172c187e007d5a870300e33d7356ab1730176a",
+  "queued.json": "e7928257f77a3d290170e1cd3fd3a32ccbc46f0e133dc458b35cfe8bcd16055f",
+  "record.json": "c5539d6ab7bcfce99eb50dad8ce1cb72fe2dabb6acdcbc3ac8cb9a97ea7be7bc",
+  "rows-applied.txt": "c7f227ff067c776fe0f770f084d0453346c4e6384396abce56236e43a1f5f709",
+  "rows-before.txt": "39e5cd4a4f442c0bb7e9d1f9f37d336ac492e12155b6aa78d101b601c6e33651",
+  "rows-deleted.txt": "b7696a0331bf252d599f9ad4006a22d8900ab3320fb05b874ef6f530b6bde21a",
+  "staged-sha256.txt": "403a98b4b1600c5f7e1f7e828103de65622cc44dae5f305ef373aa67c86f1ea0",
+  "terminal.json": "a4ae7ca124a656999ec8dd4d34d2df83082d317c3cc2b13662bbda8e7cdedb35",
+  "traffic.txt": "6fd4911c53344aa98a45f9969f91345f380941feb72692a7a5eafd6149a4bfb4",
+  "worker.log": "7ea0f900647c393c026b32dc185560259715434c25187af3118b33b504f30d87",
+  "workflow-fw-proof-deny-c2-parity.yaml": "cf4cf94a63df26e06a3e209fb0fea7b3a9a171d21641a0aa20cfb8900d44d349"
+ },
+ "limitations": [
+  "IPv6 was checked by rule rows. Traffic probes used the two fixture IPv4 sources."
+ ]
+}

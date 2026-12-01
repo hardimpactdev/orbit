@@ -2,6 +2,8 @@
 
 Implementation 2 of the Gateway Rust spike. Implementation 1 (plain Rust that speaks PHP Laravel's queue protocol) is in [../gateway-rust-queue](../gateway-rust-queue/README.md). This folder runs the same job, `SendOperationOverdueAlert`, as a registered [laravel-rust](https://crates.io/crates/laravel-rust) 0.1.1 job on its own Redis queue `orbit-alerts`, worked by the framework's `queue:work`. It ran in the development instance `gateway-rust-spike` only and changes no Gateway file.
 
+The [firewall family Overview](swamp/README.md#overview) records the integrated allow, deny, remove and list proofs and their PHP comparisons. The measurements below describe the workloads and builds named in each section.
+
 ## Shape
 
 - `src/main.rs`: a `#[derive(Queueable)]` struct with `#[job(name = "orbit.operation_overdue_alert", queue = "orbit-alerts", tries = 1, timeout = 30.seconds())]`. Its `handle` writes the Activity row (`running` → `succeeded`/`failed`, with PHP-compatible JSON from `src/php_json.rs`) to the Gateway SQLite through `laravel::db`, and sends the HMAC-signed webhook through `laravel::http::client`. Failed jobs go to the framework's `DatabaseFailedJobs` store, in the table `rust_failed_jobs` of a spike-owned SQLite file.
