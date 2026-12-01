@@ -1979,6 +1979,26 @@ fn a_failed_start_keeps_the_running_container_and_its_layer() {
 }
 
 #[test]
+fn an_accepted_start_that_exits_before_read_back_restores_the_original_container() {
+    let fake = Fake::new();
+    running_with_layer(&fake);
+    // The first inspect still finds the running container. Docker accepts the replacement's start, and the read-back
+    // then finds that process exited.
+    fake.state.lock().expect("state").statuses = vec!["running", "exited"];
+    let failure = container_ensure(&create_order(&fake, "running")).expect_err("exited read-back");
+    assert_eq!(failure.code, "docker.readback_mismatch");
+    assert_eq!(failure.detail, "web-1 is exited");
+    let state = fake.state.lock().expect("state");
+    assert_eq!(state.containers.len(), 1);
+    let container = &state.containers["web-1"];
+    assert_eq!(container.id, "abc123");
+    assert_eq!(container.status, "running");
+    assert_eq!(container.layer, "existing-state");
+    assert!(state.requests.iter().any(|request| request == "POST /containers/made0001/start"));
+    assert!(state.requests.iter().all(|request| !request.contains("DELETE /containers/abc123")));
+}
+
+#[test]
 fn an_image_without_create_or_parity_is_still_refused() {
     let fake = Fake::new();
     fake.with("web-1", "abc123", "running");

@@ -94,9 +94,11 @@ const NONBLOCK: i32 = 0o4_000;
 ///
 /// Mounts and the env file are checked before any request, so a bad mount does not replace a container. The manifest
 /// digest is resolved to the local image id before a create or a comparison. A replacement is created, and started when
-/// the order wants it running, under another name while the current container stays. Only then is the current container
-/// stopped and removed; a failure deletes the replacement and leaves the current container in service. Env values are
-/// read from the named file and sent only as the create body's `Env`. They are not written into an error.
+/// the order wants it running, under another name while the current container stays. The current container is then
+/// parked under a backup name. It stays, writable layer included, until the replacement reads back as ordered, and
+/// only then is it removed. A failed read-back puts it back on the ordered name, starts it again when it was running,
+/// and deletes the replacement. Env values are read from the named file and sent only as the create body's `Env`.
+/// They are not written into an error.
 ///
 /// # Errors
 ///
@@ -133,22 +135,27 @@ pub(crate) fn ensure(input: &Value) -> Result<u32, Failure> {
         env: env.as_deref(),
     };
     let found = read_spec(&docker, want.name)?;
-    let changes = match &found {
+    let (changes, backup) = match &found {
         None => {
             make(&docker, &want)?;
-            1
+            (1, None)
         }
-        Some(found) if settled(found, &want) => 0,
-        Some(found) if differs(found, &want) => {
-            replace(&docker, &want, found)?;
-            1
-        }
+        Some(found) if settled(found, &want) => (0, None),
+        Some(found) if differs(found, &want) => (1, Some(replace(&docker, &want, found)?)),
         Some(found) => {
             move_state(&docker, &want, found)?;
-            1
+            (1, None)
         }
     };
-    confirm(&docker, &want)?;
+    if let Err(error) = confirm(&docker, &want) {
+        if let Some(backup) = backup {
+            restore_backup(&docker, want.name, &backup);
+        }
+        return Err(error);
+    }
+    if let Some(backup) = backup {
+        remove(&docker, &backup.id)?;
+    }
     Ok(changes)
 }
 
@@ -202,7 +209,7 @@ fn env_matches(found: &[String], want: Option<&[String]>) -> bool {
     want.iter().all(|pair| found.contains(pair))
 }
 
-fn replace(docker: &NodeSystem, want: &Want<'_>, found: &Spec) -> Result<(), Failure> {
+fn replace(docker: &NodeSystem, want: &Want<'_>, found: &Spec) -> Result<Backup, Failure> {
     let when_stopped = if found.auto_remove {
         WhenStopped::Removed
     } else {
@@ -212,7 +219,8 @@ fn replace(docker: &NodeSystem, want: &Want<'_>, found: &Spec) -> Result<(), Fai
     if !matches!(found.status.as_str(), "running" | "exited" | "created") {
         return Err(unsupported(want.name, &found.status));
     }
-    // The current container keeps its name and writable layer until Docker has accepted the replacement.
+    // The current container keeps its name until Docker has accepted the replacement, and its writable layer until
+    // that replacement reads back.
     let staged = stand_in(&found.id, StandIn::Next)?;
     let new_id = create_only(docker, want, &staged)?;
     if want.state == Converge::Running {
@@ -221,7 +229,15 @@ fn replace(docker: &NodeSystem, want: &Want<'_>, found: &Spec) -> Result<(), Fai
             return Err(error);
         }
     }
-    move_into_place(docker, want, found, &new_id)
+    let previous = move_into_place(docker, want, found, &new_id)?;
+    Ok(Backup { id: found.id.clone(), previous, replacement: new_id })
+}
+
+/// The previous container, renamed aside and still present, and the replacement that now holds the ordered name.
+struct Backup {
+    id: String,
+    previous: PreviousRun,
+    replacement: String,
 }
 
 /// Which name a container takes while another still holds the ordered name.
@@ -286,9 +302,10 @@ fn restore_run(docker: &NodeSystem, id: &str, previous: PreviousRun) {
     }
 }
 
-/// Moves the accepted replacement onto the ordered name and removes the previous container. Any failure before that
-/// removal puts the previous container back on the ordered name and, when it was running, starts it again.
-fn move_into_place(docker: &NodeSystem, want: &Want<'_>, old: &Spec, new_id: &str) -> Result<(), Failure> {
+/// Moves the accepted replacement onto the ordered name and parks the previous container under a backup name.
+/// Any failure before that swap completes puts the previous container back on the ordered name and, when it was
+/// running, starts it again. The parked container is removed only after the replacement's read-back succeeds.
+fn move_into_place(docker: &NodeSystem, want: &Want<'_>, old: &Spec, new_id: &str) -> Result<PreviousRun, Failure> {
     let backup = stand_in(&old.id, StandIn::Previous)?;
     let previous = if old.status == "running" { PreviousRun::Running } else { PreviousRun::Idle };
     if matches!(previous, PreviousRun::Running) {
@@ -308,7 +325,15 @@ fn move_into_place(docker: &NodeSystem, want: &Want<'_>, old: &Spec, new_id: &st
         let _ = discard(docker, new_id);
         return Err(error);
     }
-    remove(docker, &old.id)
+    Ok(previous)
+}
+
+/// Puts the parked container back on `name` after the replacement's read-back failed, and removes the replacement.
+/// The parked container keeps its id and writable layer, and is started again when it was running.
+fn restore_backup(docker: &NodeSystem, name: &str, backup: &Backup) {
+    let _ = discard(docker, &backup.replacement);
+    let _ = rename(docker, &backup.id, name);
+    restore_run(docker, &backup.id, backup.previous);
 }
 
 fn move_state(docker: &NodeSystem, want: &Want<'_>, found: &Spec) -> Result<(), Failure> {
