@@ -1,0 +1,4 @@
+#!/bin/bash
+set -eu
+exec incus exec nested-gateway -- runuser -u orbit -- sh -ec 'cd /home/orbit/rd-ef6e/repo; export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1; exec swamp "$@"' sh "$@"
+

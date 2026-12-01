@@ -1,0 +1,24 @@
+<?php
+use Basis\Nats\Client;
+use Basis\Nats\Configuration;
+use Basis\Nats\Message\Payload;
+
+require getcwd().'/vendor/autoload.php';
+$dir = getenv('ORBIT_HOME');
+$public = base64_decode(trim(file_get_contents("$dir/keys/gateway.pub")), true);
+$client = new Client(new Configuration(host:'10.231.0.1', port:14222, nkey:file_get_contents("$dir/keys/user"), timeout:2));
+foreach (['orders', 'reads'] as $channel) {
+    $client->subscribe("orbit.node.*.$channel", function (Payload $message) use ($public, $channel) {
+        [$payload, $signature] = array_map(base64_decode(...), explode('.', $message->body, 2));
+        $order = json_decode($payload, true, flags: JSON_THROW_ON_ERROR);
+        echo json_encode(['channel'=>$channel,'subject'=>$message->subject,
+            'signed'=>sodium_crypto_sign_verify_detached($signature,$payload,$public),
+            'action'=>$order['action'],'operation'=>$order['operation'],'node'=>$order['node'],
+            'range'=>$order['input']['offset'] ?? null,'at_ms'=>(int) floor(microtime(true)*1000)]).PHP_EOL;
+    });
+}
+$client->ping();
+touch("$dir/observer-ready");
+while (true) {
+    $client->process(1, reply:false);
+}

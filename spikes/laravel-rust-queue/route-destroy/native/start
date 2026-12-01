@@ -1,0 +1,30 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+D=$1
+[[ $2 == php ]] || { echo "Rust bridge binary and private listener are required" >&2; exit 1; }
+base=/home/orbit/rd-ef6e
+cd "$base/php/apps/gateway"
+source "$D/env.sh"
+mkdir -p "$D"/{ca,storage/logs,storage/framework/{cache/data,views,sessions},cache}
+openssl req -x509 -newkey rsa:4096 -nodes -days 2 -subj /CN=rd-proof -addext basicConstraints=critical,CA:TRUE -keyout "$D/keys/ca.key" -out "$D/ca/root.pem" 2>/dev/null
+ssh-keygen -q -t ed25519 -N '' -f "$D/keys/fixture-ssh"
+php -r 'require "vendor/autoload.php"; use App\Infrastructure\Engine\NatsCredentials as N; $a=N::newSeed(); file_put_contents($argv[1],$a); file_put_contents($argv[2],N::userSeed($a,"gateway"));' "$D/keys/account" "$D/keys/user"
+export ORBIT_NATS_SEED="$(cat "$D/keys/account")" ORBIT_NATS_PORT=14222 SPIKE_NATS_SEED_FILE="$D/keys/user"
+export ORBIT_SWAMP_SSH_PUBLIC_KEY="$(cat "$D/keys/fixture-ssh.pub")" ORBIT_ENGINE_KINDS=route.destroy
+export HOME="$D" APP_ENV=testing APP_DEBUG=false DB_CONNECTION=sqlite DB_DATABASE="$D/gateway.sqlite"
+export APP_KEY="base64:$(openssl rand -base64 32)" LARAVEL_STORAGE_PATH="$D/storage" APP_CONFIG_CACHE="$D/cache/config.php" APP_PACKAGES_CACHE="$D/cache/packages.php" APP_SERVICES_CACHE="$D/cache/services.php" APP_ROUTES_CACHE="$D/cache/routes.php" APP_EVENTS_CACHE="$D/cache/events.php"
+export LOG_CHANNEL=stderr CACHE_STORE=file ORBIT_GATEWAY_QUEUE_DRIVER=database ORBIT_DOCUMENT_CLEANUP_RUNTIME="$D/documents" APP_URL=http://10.231.0.1:18431
+export ORBIT_AGENT_DELIVERY="$D/agent-manifest.json"
+jq -n --arg hash "$(sha256sum "$SPIKE_AGENT_BIN" | cut -d' ' -f1)" --arg path "$SPIKE_AGENT_BIN" '{commit:"78bce7ff12126d5fce1b2d4ff2fdbcbf836558c9",version:"0.56.0",artifacts:{"linux-x86_64":{sha256:$hash,path:$path}}}' >"$ORBIT_AGENT_DELIVERY"
+php artisan migrate --force -q
+php "$base/seed.php"
+php -r 'require "vendor/autoload.php"; $app=require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); echo App\Infrastructure\Engine\GatewayBus::config();' | sed "s@/var/lib/nats@$D/nats@" >"$D/nats.conf"
+launch() { local name=$1; shift; setsid "$@" </dev/null >"$D/$name.log" 2>&1 & }
+launch nats "$SPIKE_NATS_BIN" -c "$D/nats.conf"
+launch engine php artisan orbit:engine-consume
+launch queue php artisan queue:work database --queue=operation-starts --sleep=1 --tries=1 --timeout=120
+launch tap php "$base/observe-bus.php"
+launch http php -S 10.231.0.1:18431 -t public public/index.php
+for i in {1..100}; do if [[ -f $D/observer-ready ]] && grep -q 'consuming receipts' "$D/engine.log" && grep -q 'nats bus waits for consumer node-2' "$D/target/executor.log"; then exit 0; fi; sleep .2; done
+exit 1

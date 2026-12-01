@@ -1,0 +1,7 @@
+#!/bin/bash
+set -eu
+base=/home/orbit/rd-ef6e
+[[ $2 =~ ^rd-[a-z0-9-]{1,24}$ ]]
+export FX_ROOT="$base/runs" FX_ARTIFACTS=/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts
+exec "$base/fixture/fx" "$@"
+

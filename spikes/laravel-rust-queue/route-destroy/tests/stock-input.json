@@ -1,0 +1,687 @@
+{
+  "route_private_development": true,
+  "route_id": 2,
+  "offline": false,
+  "route_guards": {
+    "2": {
+      "caddy": "101778fa10bcc6713e42df878300e90cd7a834683274c97d9f48f2dc6964ab90",
+      "caddy_content": "# Managed by Orbit: Node Caddy build\n{\n    auto_https disable_certs\n    order abort first\n    metrics {\n        per_host\n    }\n}\n\n# orbit: app-dev app-instance-1\nhttps://secondary.withdraw.test {\n    bind 10.231.0.2\n    tls /etc/caddy/orbit-certificates/route-2/current/cert.pem /etc/caddy/orbit-certificates/route-2/current/key.pem\n    @orbit_probe header X-Orbit-Probe 1\nlog_skip @orbit_probe\n@orbit_asleep {\n    not header X-Orbit-Probe 1\n    not file {\n        root /dev/shm/orbit/hibernation\n        try_files /app-instance-1.awake\n    }\n}\nhandle @orbit_asleep {\n    forward_auth https://gateway.orbit {\n        uri /api/v1/runtime-activations/app-instance/1\n        header_up Host gateway.orbit\n        transport http {\n            tls_trusted_ca_certs /usr/local/share/ca-certificates/orbit-managed-root-ca.crt\n            tls_server_name gateway.orbit\n        }\n    }\n}\nlog {\n    output file /data/caddy/orbit/hibernation/app-instance-1.log\n}\nhandle {\n    root * /srv/rd-proof/secondary\nencode zstd gzip\nfile_server\n}\n}\n\n# orbit: app-dev app-instance-1\nhttps://sibling.withdraw.test {\n    bind 10.231.0.2\n    tls /etc/caddy/orbit-certificates/app-instance-1/current/cert.pem /etc/caddy/orbit-certificates/app-instance-1/current/key.pem\n    @orbit_probe header X-Orbit-Probe 1\nlog_skip @orbit_probe\n@orbit_asleep {\n    not header X-Orbit-Probe 1\n    not file {\n        root /dev/shm/orbit/hibernation\n        try_files /app-instance-1.awake\n    }\n}\nhandle @orbit_asleep {\n    forward_auth https://gateway.orbit {\n        uri /api/v1/runtime-activations/app-instance/1\n        header_up Host gateway.orbit\n        transport http {\n            tls_trusted_ca_certs /usr/local/share/ca-certificates/orbit-managed-root-ca.crt\n            tls_server_name gateway.orbit\n        }\n    }\n}\nlog {\n    output file /data/caddy/orbit/hibernation/app-instance-1.log\n}\nhandle {\n    root * /srv/rd-proof/public\nencode zstd gzip\nfile_server\n}\n}\n",
+      "php_versions": "",
+      "php_versions_after": "",
+      "records": "48417bd585fa4e77d6e33ca16cc8d421f1af55010a3692789352d461713588c9",
+      "catalog": "688b3f1e2b1d140e86e0a530334941c86cd15318738a8fc6d62fd5f522482866",
+      "catalog_file": "9cb7b28685a33a0c6c593ebf7e1e64e2ed61db96789325ec1d02f8e41b589969",
+      "catalog_swamp": "c843c4f029ab7e8318afae2a930d780528d20bda0e7b9c289451748735d02a87"
+    }
+  },
+  "route_removal": {
+    "routes": [
+      {
+        "route_id": 2,
+        "domain": "secondary.withdraw.test",
+        "replacement_of": null
+      }
+    ],
+    "nodes": [
+      {
+        "node_id": 2,
+        "user": "orbit",
+        "agent_sha256": "6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca",
+        "certificate_scopes": [
+          "route-2"
+        ],
+        "lan_route_ids": [
+          2
+        ],
+        "shared_php": true,
+        "production_instance_ids": [],
+        "url_instance_ids": [
+          1
+        ],
+        "ingress_firewall": false
+      }
+    ],
+    "dns_node_ids": [
+      2
+    ],
+    "excluded_effect_node_ids": [],
+    "offline": false
+  },
+  "route_lifecycle": {
+    "route_id": 2,
+    "result_route_id": 2,
+    "effectful": true,
+    "workloads": [
+      {
+        "node_id": 2,
+        "instance_id": 1,
+        "control_node_id": 1,
+        "host_keys": [
+          "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFPuIBTG6PufRzves8DRgjhWi28CGA+qJFgdADhq7VjL"
+        ],
+        "connection": {
+          "nodeHost": "10.231.0.2",
+          "nodeUser": "orbit",
+          "nodePort": 22,
+          "nodeIdentityFile": "/etc/orbit/swamp-role-worker/ssh-identity",
+          "become": true
+        },
+        "prepare": {
+          "source_access": {
+            "user": "orbit",
+            "sites": [
+              {
+                "checkout": "/srv/rd-proof",
+                "relative_root": "public",
+                "application": "/srv/rd-proof"
+              },
+              {
+                "checkout": "/srv/rd-proof",
+                "relative_root": "secondary",
+                "application": "/srv/rd-proof/secondary"
+              }
+            ]
+          },
+          "served_roots": null,
+          "runtime": null,
+          "acl": [
+            {
+              "node_id": 2,
+              "argv": [
+                "/usr/sbin/runuser",
+                "-u",
+                "orbit",
+                "--",
+                "/usr/bin/env",
+                "-C",
+                "/",
+                "/usr/bin/find",
+                "-P",
+                "/srv/rd-proof",
+                "-type",
+                "d",
+                "-exec",
+                "/usr/bin/setfacl",
+                "-m",
+                "d:u:caddy:---",
+                "--",
+                "{}",
+                "+"
+              ]
+            },
+            {
+              "node_id": 2,
+              "argv": [
+                "/usr/sbin/runuser",
+                "-u",
+                "orbit",
+                "--",
+                "/usr/bin/env",
+                "-C",
+                "/",
+                "/usr/bin/setfacl",
+                "-P",
+                "-R",
+                "-n",
+                "-m",
+                "u:caddy:---",
+                "--",
+                "/srv/rd-proof"
+              ]
+            },
+            {
+              "node_id": 2,
+              "argv": [
+                "/usr/bin/setfacl",
+                "-m",
+                "u:caddy:--x",
+                "--",
+                "/srv/rd-proof",
+                "/srv"
+              ]
+            },
+            {
+              "node_id": 2,
+              "argv": [
+                "/usr/sbin/runuser",
+                "-u",
+                "orbit",
+                "--",
+                "/usr/bin/env",
+                "-C",
+                "/",
+                "/usr/bin/find",
+                "-P",
+                "/srv/rd-proof/public",
+                "/srv/rd-proof/secondary",
+                "-type",
+                "d",
+                "-exec",
+                "/usr/bin/setfacl",
+                "-m",
+                "d:u:caddy:r-x",
+                "--",
+                "{}",
+                "+"
+              ]
+            },
+            {
+              "node_id": 2,
+              "argv": [
+                "/usr/sbin/runuser",
+                "-u",
+                "orbit",
+                "--",
+                "/usr/bin/env",
+                "-C",
+                "/",
+                "/usr/bin/setfacl",
+                "-P",
+                "-R",
+                "-n",
+                "-m",
+                "u:caddy:r-X",
+                "--",
+                "/srv/rd-proof/public",
+                "/srv/rd-proof/secondary"
+              ]
+            }
+          ],
+          "links": []
+        },
+        "selected": {
+          "source_access": {
+            "user": "orbit",
+            "sites": [
+              {
+                "checkout": "/srv/rd-proof",
+                "relative_root": "public",
+                "application": "/srv/rd-proof"
+              },
+              {
+                "checkout": "/srv/rd-proof",
+                "relative_root": "secondary",
+                "application": "/srv/rd-proof/secondary"
+              }
+            ]
+          },
+          "served_roots": null,
+          "runtime": null,
+          "acl": [
+            {
+              "node_id": 2,
+              "argv": [
+                "/usr/sbin/runuser",
+                "-u",
+                "orbit",
+                "--",
+                "/usr/bin/env",
+                "-C",
+                "/",
+                "/usr/bin/find",
+                "-P",
+                "/srv/rd-proof",
+                "-type",
+                "d",
+                "-exec",
+                "/usr/bin/setfacl",
+                "-m",
+                "d:u:caddy:---",
+                "--",
+                "{}",
+                "+"
+              ]
+            },
+            {
+              "node_id": 2,
+              "argv": [
+                "/usr/sbin/runuser",
+                "-u",
+                "orbit",
+                "--",
+                "/usr/bin/env",
+                "-C",
+                "/",
+                "/usr/bin/setfacl",
+                "-P",
+                "-R",
+                "-n",
+                "-m",
+                "u:caddy:---",
+                "--",
+                "/srv/rd-proof"
+              ]
+            },
+            {
+              "node_id": 2,
+              "argv": [
+                "/usr/bin/setfacl",
+                "-m",
+                "u:caddy:--x",
+                "--",
+                "/srv/rd-proof",
+                "/srv"
+              ]
+            },
+            {
+              "node_id": 2,
+              "argv": [
+                "/usr/sbin/runuser",
+                "-u",
+                "orbit",
+                "--",
+                "/usr/bin/env",
+                "-C",
+                "/",
+                "/usr/bin/find",
+                "-P",
+                "/srv/rd-proof/public",
+                "/srv/rd-proof/secondary",
+                "-type",
+                "d",
+                "-exec",
+                "/usr/bin/setfacl",
+                "-m",
+                "d:u:caddy:r-x",
+                "--",
+                "{}",
+                "+"
+              ]
+            },
+            {
+              "node_id": 2,
+              "argv": [
+                "/usr/sbin/runuser",
+                "-u",
+                "orbit",
+                "--",
+                "/usr/bin/env",
+                "-C",
+                "/",
+                "/usr/bin/setfacl",
+                "-P",
+                "-R",
+                "-n",
+                "-m",
+                "u:caddy:r-X",
+                "--",
+                "/srv/rd-proof/public",
+                "/srv/rd-proof/secondary"
+              ]
+            }
+          ],
+          "links": []
+        },
+        "restore": {
+          "source_access": {
+            "user": "orbit",
+            "sites": [
+              {
+                "checkout": "/srv/rd-proof",
+                "relative_root": "public",
+                "application": "/srv/rd-proof"
+              },
+              {
+                "checkout": "/srv/rd-proof",
+                "relative_root": "secondary",
+                "application": "/srv/rd-proof/secondary"
+              }
+            ]
+          },
+          "served_roots": null,
+          "runtime": null,
+          "acl": [
+            {
+              "node_id": 2,
+              "argv": [
+                "/usr/sbin/runuser",
+                "-u",
+                "orbit",
+                "--",
+                "/usr/bin/env",
+                "-C",
+                "/",
+                "/usr/bin/find",
+                "-P",
+                "/srv/rd-proof",
+                "-type",
+                "d",
+                "-exec",
+                "/usr/bin/setfacl",
+                "-m",
+                "d:u:caddy:---",
+                "--",
+                "{}",
+                "+"
+              ]
+            },
+            {
+              "node_id": 2,
+              "argv": [
+                "/usr/sbin/runuser",
+                "-u",
+                "orbit",
+                "--",
+                "/usr/bin/env",
+                "-C",
+                "/",
+                "/usr/bin/setfacl",
+                "-P",
+                "-R",
+                "-n",
+                "-m",
+                "u:caddy:---",
+                "--",
+                "/srv/rd-proof"
+              ]
+            },
+            {
+              "node_id": 2,
+              "argv": [
+                "/usr/bin/setfacl",
+                "-m",
+                "u:caddy:--x",
+                "--",
+                "/srv/rd-proof",
+                "/srv"
+              ]
+            },
+            {
+              "node_id": 2,
+              "argv": [
+                "/usr/sbin/runuser",
+                "-u",
+                "orbit",
+                "--",
+                "/usr/bin/env",
+                "-C",
+                "/",
+                "/usr/bin/find",
+                "-P",
+                "/srv/rd-proof/public",
+                "/srv/rd-proof/secondary",
+                "-type",
+                "d",
+                "-exec",
+                "/usr/bin/setfacl",
+                "-m",
+                "d:u:caddy:r-x",
+                "--",
+                "{}",
+                "+"
+              ]
+            },
+            {
+              "node_id": 2,
+              "argv": [
+                "/usr/sbin/runuser",
+                "-u",
+                "orbit",
+                "--",
+                "/usr/bin/env",
+                "-C",
+                "/",
+                "/usr/bin/setfacl",
+                "-P",
+                "-R",
+                "-n",
+                "-m",
+                "u:caddy:r-X",
+                "--",
+                "/srv/rd-proof/public",
+                "/srv/rd-proof/secondary"
+              ]
+            }
+          ],
+          "links": []
+        }
+      }
+    ],
+    "awake": [],
+    "offline": false,
+    "removal": true,
+    "public_activated": false,
+    "route_mutations": {
+      "schema_version": 2,
+      "artifacts": {
+        "caddy": [
+          {
+            "content": "# Managed by Orbit: Node Caddy build\n{\n    auto_https disable_certs\n    order abort first\n    metrics {\n        per_host\n    }\n}\n\n# orbit: app-dev app-instance-1\nhttps://secondary.withdraw.test {\n    bind 10.231.0.2\n    tls /etc/caddy/orbit-certificates/route-2/current/cert.pem /etc/caddy/orbit-certificates/route-2/current/key.pem\n    @orbit_probe header X-Orbit-Probe 1\nlog_skip @orbit_probe\n@orbit_asleep {\n    not header X-Orbit-Probe 1\n    not file {\n        root /dev/shm/orbit/hibernation\n        try_files /app-instance-1.awake\n    }\n}\nhandle @orbit_asleep {\n    forward_auth https://gateway.orbit {\n        uri /api/v1/runtime-activations/app-instance/1\n        header_up Host gateway.orbit\n        transport http {\n            tls_trusted_ca_certs /usr/local/share/ca-certificates/orbit-managed-root-ca.crt\n            tls_server_name gateway.orbit\n        }\n    }\n}\nlog {\n    output file /data/caddy/orbit/hibernation/app-instance-1.log\n}\nhandle {\n    root * /srv/rd-proof/secondary\nencode zstd gzip\nfile_server\n}\n}\n\n# orbit: app-dev app-instance-1\nhttps://sibling.withdraw.test {\n    bind 10.231.0.2\n    tls /etc/caddy/orbit-certificates/app-instance-1/current/cert.pem /etc/caddy/orbit-certificates/app-instance-1/current/key.pem\n    @orbit_probe header X-Orbit-Probe 1\nlog_skip @orbit_probe\n@orbit_asleep {\n    not header X-Orbit-Probe 1\n    not file {\n        root /dev/shm/orbit/hibernation\n        try_files /app-instance-1.awake\n    }\n}\nhandle @orbit_asleep {\n    forward_auth https://gateway.orbit {\n        uri /api/v1/runtime-activations/app-instance/1\n        header_up Host gateway.orbit\n        transport http {\n            tls_trusted_ca_certs /usr/local/share/ca-certificates/orbit-managed-root-ca.crt\n            tls_server_name gateway.orbit\n        }\n    }\n}\nlog {\n    output file /data/caddy/orbit/hibernation/app-instance-1.log\n}\nhandle {\n    root * /srv/rd-proof/public\nencode zstd gzip\nfile_server\n}\n}\n",
+            "version": "101778fa10bcc6713e42df878300e90c",
+            "listen_addresses": [
+              "10.231.0.2"
+            ],
+            "unserved": false,
+            "had_served_groups": true
+          },
+          {
+            "content": "# Managed by Orbit: Node Caddy build\n{\n    auto_https disable_certs\n    order abort first\n    metrics {\n        per_host\n    }\n}\n\n# orbit: app-dev app-instance-1\nhttps://sibling.withdraw.test {\n    bind 10.231.0.2\n    tls /etc/caddy/orbit-certificates/app-instance-1/current/cert.pem /etc/caddy/orbit-certificates/app-instance-1/current/key.pem\n    @orbit_probe header X-Orbit-Probe 1\nlog_skip @orbit_probe\n@orbit_asleep {\n    not header X-Orbit-Probe 1\n    not file {\n        root /dev/shm/orbit/hibernation\n        try_files /app-instance-1.awake\n    }\n}\nhandle @orbit_asleep {\n    forward_auth https://gateway.orbit {\n        uri /api/v1/runtime-activations/app-instance/1\n        header_up Host gateway.orbit\n        transport http {\n            tls_trusted_ca_certs /usr/local/share/ca-certificates/orbit-managed-root-ca.crt\n            tls_server_name gateway.orbit\n        }\n    }\n}\nlog {\n    output file /data/caddy/orbit/hibernation/app-instance-1.log\n}\nhandle {\n    root * /srv/rd-proof/public\nencode zstd gzip\nfile_server\n}\n}\n",
+            "version": "31db641255e1692f15ed4b80a3156234",
+            "listen_addresses": [
+              "10.231.0.2"
+            ],
+            "unserved": false,
+            "had_served_groups": true
+          }
+        ],
+        "php": [
+          {
+            "configurations": {},
+            "account_user": "orbit"
+          }
+        ],
+        "dns": [
+          {
+            "node_id": 2,
+            "records": "# Managed by Orbit.\nhost-record=secondary.withdraw.test,10.231.0.2\n",
+            "catalog": "{\"records\":{\"secondary.withdraw.test\":\"10.231.0.2\"}}\n",
+            "digest": "aa05ab9986dcbdce113b800219f2c749826162f94e7981154ade3894506a0d05",
+            "retired": {}
+          },
+          {
+            "node_id": 2,
+            "records": "# Managed by Orbit.\n\n",
+            "catalog": "{\"records\":{}}\n",
+            "digest": "5c26c3e9611ee888b2ecbf0ff493843c1b883dab5da7c0dcfdc44f1ba54f2a93",
+            "retired": {}
+          }
+        ]
+      },
+      "forward": {
+        "routes": [
+          {
+            "route_id": 2,
+            "domain": "secondary.withdraw.test",
+            "node_ids": [
+              2
+            ],
+            "certificate_scopes": []
+          }
+        ],
+        "certificates": [],
+        "url_writes": [],
+        "publications": [
+          {
+            "index": 0,
+            "node_id": 2,
+            "user": "orbit",
+            "serves_routes": true,
+            "control_node_id": 1,
+            "host_keys": [
+              "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFPuIBTG6PufRzves8DRgjhWi28CGA+qJFgdADhq7VjL"
+            ],
+            "connection": {
+              "nodeHost": "10.231.0.2",
+              "nodeUser": "orbit",
+              "nodePort": 22,
+              "nodeIdentityFile": "/etc/orbit/swamp-role-worker/ssh-identity",
+              "become": true
+            },
+            "prepared": {
+              "caddy": 0,
+              "php": 0,
+              "dns": 0
+            },
+            "withdrawn": {
+              "caddy": 1,
+              "php": 0,
+              "dns": 1
+            },
+            "after": {
+              "caddy": 1,
+              "php": 0,
+              "dns": 1
+            },
+            "before": {
+              "caddy": 0,
+              "php": 0,
+              "dns": 0
+            },
+            "direction": "forward"
+          }
+        ],
+        "prepare_certificates": [],
+        "cleanup": [
+          {
+            "node_id": 2,
+            "user": "orbit",
+            "scope": "route-2",
+            "agent_sha256": "6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca",
+            "in_use": false
+          }
+        ],
+        "retire_lan": [],
+        "lan": [],
+        "retire_ingress": [],
+        "ingress": []
+      }
+    },
+    "plan": {
+      "offline": false,
+      "nodes": {
+        "2": {
+          "control_node_id": 1,
+          "host": "10.231.0.2",
+          "user": "orbit",
+          "port": 22,
+          "identity_file": "/etc/orbit/swamp-role-worker/ssh-identity",
+          "host_keys": [
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFPuIBTG6PufRzves8DRgjhWi28CGA+qJFgdADhq7VjL"
+          ],
+          "account": "orbit"
+        }
+      },
+      "answer_nodes": [],
+      "answer_index": {},
+      "dns": [
+        {
+          "node_id": 2,
+          "records": "# Managed by Orbit.\naddress=/.rd.test/10.231.0.2\nhost-record=gateway.orbit,10.231.0.1\nhost-record=sibling.withdraw.test,10.231.0.2\nlocal=/rd.test/\n",
+          "catalog": "{\"requesters\":{\"10.231.0.1\":1,\"10.231.0.2\":2,\"10.231.9.3\":3,\"127.0.0.2\":4,\"10.231.9.5\":5,\"10.231.9.6\":6},\"records\":{\"gateway.orbit\":\"10.231.0.1\",\"sibling.withdraw.test\":\"10.231.0.2\"},\"suffixes\":{\"rd.test\":\"10.231.0.2\"},\"overrides\":[]}\n",
+          "from": {
+            "records": "48417bd585fa4e77d6e33ca16cc8d421f1af55010a3692789352d461713588c9",
+            "catalog": "9cb7b28685a33a0c6c593ebf7e1e64e2ed61db96789325ec1d02f8e41b589969"
+          }
+        }
+      ],
+      "grace": [
+        {
+          "seconds": 31
+        }
+      ],
+      "retire": {
+        "leaves": [],
+        "leaf_indexes": [],
+        "root_certificate": "",
+        "nodes": {
+          "2": {
+            "control_node_id": 1,
+            "host": "10.231.0.2",
+            "user": "orbit",
+            "port": 22,
+            "identity_file": "/etc/orbit/swamp-role-worker/ssh-identity",
+            "host_keys": [
+              "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFPuIBTG6PufRzves8DRgjhWi28CGA+qJFgdADhq7VjL"
+            ],
+            "account": "orbit"
+          }
+        },
+        "acl": [],
+        "links": [],
+        "php_files": [],
+        "php_tests": [],
+        "php_reloads": [],
+        "caddy": [
+          {
+            "node_id": 2,
+            "content": "# Managed by Orbit: Node Caddy build\n{\n    auto_https disable_certs\n    order abort first\n    metrics {\n        per_host\n    }\n}\n\n# orbit: app-dev app-instance-1\nhttps://sibling.withdraw.test {\n    bind 10.231.0.2\n    tls /etc/caddy/orbit-certificates/app-instance-1/current/cert.pem /etc/caddy/orbit-certificates/app-instance-1/current/key.pem\n    @orbit_probe header X-Orbit-Probe 1\nlog_skip @orbit_probe\n@orbit_asleep {\n    not header X-Orbit-Probe 1\n    not file {\n        root /dev/shm/orbit/hibernation\n        try_files /app-instance-1.awake\n    }\n}\nhandle @orbit_asleep {\n    forward_auth https://gateway.orbit {\n        uri /api/v1/runtime-activations/app-instance/1\n        header_up Host gateway.orbit\n        transport http {\n            tls_trusted_ca_certs /usr/local/share/ca-certificates/orbit-managed-root-ca.crt\n            tls_server_name gateway.orbit\n        }\n    }\n}\nlog {\n    output file /data/caddy/orbit/hibernation/app-instance-1.log\n}\nhandle {\n    root * /srv/rd-proof/public\nencode zstd gzip\nfile_server\n}\n}\n"
+          }
+        ],
+        "url_lines": [],
+        "env_files": [],
+        "lan": [],
+        "trust": [],
+        "site_nodes": [
+          2
+        ]
+      },
+      "cleanup": [
+        {
+          "node_id": 2,
+          "leaf": {
+            "user": "orbit",
+            "scope": "route-2"
+          }
+        }
+      ],
+      "lan_absent": [],
+      "retire_nodes": [
+        2,
+        2
+      ],
+      "pools": {
+        "leaves": [],
+        "leaf_indexes": [],
+        "root_certificate": "",
+        "nodes": {
+          "2": {
+            "control_node_id": 1,
+            "host": "10.231.0.2",
+            "user": "orbit",
+            "port": 22,
+            "identity_file": "/etc/orbit/swamp-role-worker/ssh-identity",
+            "host_keys": [
+              "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFPuIBTG6PufRzves8DRgjhWi28CGA+qJFgdADhq7VjL"
+            ],
+            "account": "orbit"
+          }
+        },
+        "acl": [],
+        "links": [],
+        "php_files": [],
+        "php_tests": [],
+        "php_reloads": [],
+        "caddy": [],
+        "url_lines": [],
+        "env_files": [],
+        "lan": [],
+        "trust": [],
+        "site_nodes": []
+      },
+      "lan_remove": [],
+      "ingress_close": [],
+      "firewall_nodes": [],
+      "check_nodes": [
+        2,
+        2
+      ]
+    }
+  },
+  "participant_node_ids": [
+    2,
+    1
+  ],
+  "node_ids": [
+    2
+  ]
+}
