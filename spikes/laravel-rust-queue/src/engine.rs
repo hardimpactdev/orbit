@@ -28,6 +28,9 @@ use orbit_executor_core::order::{Payload, PowerCheck};
 use orbit_executor_core::receipt::{Line, Receipt};
 use orbit_executor_core::ufw::RuleInput;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::route_engine::{self, Step, StepOutput};
 
 use crate::activity_http::gateway_db;
 
@@ -154,13 +157,17 @@ async fn schedule_deadline(operation: i64, step: &str, sends: i64, at_ms: i64) -
 }
 
 /// The Node's last report in KV `NODES`, or none.
-async fn node_actions(node: i64) -> laravel::Result<Vec<String>> {
+pub(crate) async fn node_report(node: i64) -> laravel::Result<Value> {
     let (client, _) = bus().await?;
     let reply = client.request(format!("$JS.API.DIRECT.GET.KV_NODES.$KV.NODES.n{node}"), "".into()).await.map_err(fail)?;
     if reply.status.is_some_and(|s| s != async_nats::StatusCode::OK) {
-        return Ok(Vec::new());
+        return Ok(Value::Null);
     }
-    let report: Value = serde_json::from_slice(&reply.payload).unwrap_or(Value::Null);
+    Ok(serde_json::from_slice::<Value>(&reply.payload).unwrap_or(Value::Null))
+}
+
+async fn node_actions(node: i64) -> laravel::Result<Vec<String>> {
+    let report = node_report(node).await?;
     Ok(report["actions"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default())
 }
 
@@ -195,6 +202,7 @@ struct StepRow {
     node_id: i64,
     action: String,
     target: String,
+    after: String,
     status: String,
     sends: i64,
     budget_ms: i64,
@@ -213,7 +221,7 @@ async fn operation(tx: &mut laravel::db::AnyTransaction<'_>, id: i64) -> laravel
 }
 
 async fn steps(tx: &mut laravel::db::AnyTransaction<'_>, id: i64) -> laravel::Result<Vec<StepRow>> {
-    tx.query("select id, name, node_id, action, target, status, sends, budget_ms, resend_ms, first_sent_ms, resend_at_ms, done_ms, output,
+    tx.query("select id, name, node_id, action, target, after, status, sends, budget_ms, resend_ms, first_sent_ms, resend_at_ms, done_ms, output,
               error_code from operation_engine_steps where operation_id = ? order by id")
         .bind(id)
         .select_as::<StepRow>()
@@ -227,7 +235,7 @@ fn state_of(row: &OpRow) -> Value {
 /// Engine::owns: the run this engine bound.
 fn owns(row: &OpRow) -> bool {
     let state = state_of(row);
-    matches!(row.kind.as_str(), "firewall.allow" | "firewall.deny" | "firewall.remove")
+    (matches!(row.kind.as_str(), "firewall.allow" | "firewall.deny" | "firewall.remove") || route_engine::for_kind(&row.kind))
         && state["engine"]["owner"] == "rust"
         && state["swamp_run_id"] == format!("engine-{}", row.id)
 }
@@ -337,7 +345,17 @@ async fn step_update(tx: &mut laravel::db::AnyTransaction<'_>, id: i64, sets: &s
     Ok(())
 }
 
-/// Engine::advance for this kind's one Node step.
+impl StepRow {
+    fn spec(&self) -> laravel::Result<Step> {
+        Ok(Step {
+            name: self.name.clone(), node_id: self.node_id, action: self.action.clone(),
+            target: self.target.clone(), after: serde_json::from_str(&self.after).map_err(fail)?,
+            budget_ms: self.budget_ms, resend_ms: self.resend_ms,
+        })
+    }
+}
+
+/// Engine::advance: persist ready steps together before performing any external work.
 pub async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
     let mut sends: Vec<(StepRow, i64)> = Vec::new();
     let end;
@@ -375,8 +393,10 @@ pub async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
         }
         let failed = steps(&mut tx, id).await?.iter().any(|s| s.status == "failed");
         if !failed && row.cancel_requested_at.is_none() {
-            for step in steps(&mut tx, id).await? {
-                let ready = step.status == "pending";
+            let previous = steps(&mut tx, id).await?;
+            for step in &previous {
+                let ready = step.status == "pending" && step.spec()?.after.iter()
+                    .all(|dependency| previous.iter().any(|row| row.name == *dependency && row.status == "done"));
                 let overdue = deadline && step.status == "sent" && now >= step.resend_at_ms.unwrap_or(i64::MAX);
                 if !ready && !overdue {
                     continue;
@@ -394,7 +414,7 @@ pub async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                     continue;
                 }
                 let sent = step.sends + 1;
-                sends.push((StepRow { status: "sent".into(), sends: sent, first_sent_ms: Some(first), resend_at_ms: Some(now + step.resend_ms), ..step }, sent));
+                sends.push((StepRow { status: "sent".into(), sends: sent, first_sent_ms: Some(first), resend_at_ms: Some(now + step.resend_ms), ..step.clone() }, sent));
             }
         }
         let all = steps(&mut tx, id).await?;
@@ -431,14 +451,44 @@ pub async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
 /// Engine::send: the deadline first, then the signed order. An order that cannot be made fails its step; a publish that
 /// fails returns it to pending and fails the event, which comes back.
 async fn send(id: i64, sends: &[(StepRow, i64)]) -> laravel::Result<bool> {
-    let input = {
-        let db = gateway_db()?;
-        let row = db.query("select input from operations where id = ?").bind(id).scalar::<String>().await?.unwrap_or_default();
-        serde_json::from_str::<Value>(&row).unwrap_or(Value::Null)
+    let (input, outputs, kind) = {
+        let mut tx = gateway_db()?.begin().await?;
+        let row = operation(&mut tx, id).await?.ok_or_else(|| fail("engine.operation_missing"))?;
+        let outputs = if route_engine::for_kind(&row.kind) {
+            steps(&mut tx, id).await?.into_iter().filter(|step| step.status == "done")
+                .map(|step| (step.name, StepOutput {output:step.output, done_ms:step.done_ms})).collect()
+        } else {
+            Default::default()
+        };
+        tx.commit().await?;
+        (serde_json::from_str::<Value>(&row.input).map_err(fail)?, outputs, row.kind)
     };
     let mut invalid = false;
     for (step, sends) in sends {
-        let order = rule_input(&input).and_then(|rule| sign(id, step, rule));
+        let order = if let Some(plan) = route_engine::plan(&kind, &input) {
+            let spec = step.spec()?;
+            if step.node_id == 0 {
+                schedule_deadline(id, &step.name, *sends, step.resend_at_ms.unwrap_or_default()).await?;
+                let output = route_engine::local_step(plan, &spec, &outputs).await;
+                settle_route_step(step, output).await?;
+                invalid = true;
+                continue;
+            }
+            match crate::route_create::input(plan, &spec, &outputs) {
+                Ok(Some(mut input)) => {
+                    put_content(step.node_id, &mut input).await?;
+                    sign(id, step, input)
+                }
+                Ok(None) => {
+                    settle_route_step(step, Ok(Some("not needed".into()))).await?;
+                    invalid = true;
+                    continue;
+                }
+                Err(error) => Err(error),
+            }
+        } else {
+            rule_input(&input).and_then(|rule| sign(id, step, rule))
+        };
         let (wire, nonce, expires) = match order {
             Ok(order) => order,
             Err(e) => {
@@ -468,6 +518,40 @@ async fn send(id: i64, sends: &[(StepRow, i64)]) -> laravel::Result<bool> {
     Ok(invalid)
 }
 
+async fn settle_route_step(step: &StepRow, result: laravel::Result<Option<String>>) -> laravel::Result<()> {
+    let (status, output, error) = match result {
+        Ok(output) => ("done", output, None),
+        Err(error) => {
+            tracing::warn!(step = %step.name, %error, "Route Gateway step refused");
+            ("failed", None, Some("route.gateway_step_failed"))
+        }
+    };
+    let _writer = WRITER.lock().await;
+    gateway_db()?.query("update operation_engine_steps set status = ?, output = ?, error_code = ?,
+                        done_ms = ?, updated_at = ? where id = ? and sends = ? and status = 'sent'")
+        .bind(status).bind(output).bind(error).bind(now_ms()).bind(now()).bind(step.id).bind(step.sends)
+        .statement().await?;
+    Ok(())
+}
+
+async fn put_content(node: i64, input: &mut Value) -> laravel::Result<()> {
+    let mut pending = vec![input];
+    while let Some(value) = pending.pop() {
+        if let Some(content) = value["blob"]["content"].as_str() {
+            let digest = hex::encode(Sha256::digest(content.as_bytes()));
+            publish(format!("$KV.CONTENT.n{node}.{digest}"), Default::default(), content.as_bytes().to_vec()).await?;
+            value["blob"] = json!({"sha256":digest});
+        } else {
+            match value {
+                Value::Object(object) => pending.extend(object.values_mut()),
+                Value::Array(list) => pending.extend(list.iter_mut()),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 /// FirewallEngineFlow::input: the typed rule the executor's firewall family reads.
 fn rule_input(input: &Value) -> laravel::Result<RuleInput> {
     let rule = &input["firewall"]["rule"];
@@ -488,7 +572,7 @@ fn rule_input(input: &Value) -> laravel::Result<RuleInput> {
 }
 
 /// ExecutorOrderSigner::signStep with the executor's own payload type: `<id>:<step>`, a fresh nonce, an 8 s expiry.
-fn sign(id: i64, step: &StepRow, input: RuleInput) -> laravel::Result<(String, String, u64)> {
+fn sign(id: i64, step: &StepRow, input: impl serde::Serialize) -> laravel::Result<(String, String, u64)> {
     let mut nonce = [0_u8; 16];
     getrandom::fill(&mut nonce).map_err(fail)?;
     let expires_ms = u64::try_from(now_ms()).map_err(fail)? + EXPIRES_AFTER_MS;
@@ -529,6 +613,18 @@ pub async fn on_receipt(node: i64, line: Line) -> laravel::Result<()> {
         }
         if step.node_id != node {
             return Ok(());
+        }
+        if route_engine::for_kind(&row.kind) {
+            let verified = match &line {
+                Line::Ran(ran) => Some(&ran.reply),
+                Line::Refused(refused) => refused.first.as_ref().and_then(Option::as_ref).map(|ran| &ran.reply),
+                _ => None,
+            };
+            if verified.is_some_and(|reply| reply.action.to_string() != step.action || reply.target.to_string() != step.target)
+                || step.first_sent_ms.is_none()
+            {
+                return Ok(());
+            }
         }
         record(&mut tx, &step, &line).await?;
         tx.commit().await?;
@@ -598,6 +694,10 @@ async fn finish(id: i64) -> laravel::Result<()> {
         terminal(&mut tx, &row, "failed", Some(&code), Some(&failed.name), &json!({"error_code": code}), Some(times)).await?;
     } else if row.cancel_requested_at.is_some() && all.iter().any(|step| step.status != "done") {
         terminal(&mut tx, &row, "cancelled", Some("operation.cancelled"), None, &json!([]), Some(times)).await?;
+    } else if route_engine::for_kind(&row.kind) {
+        let input: Value = serde_json::from_str(&row.input).map_err(fail)?;
+        let route = input["route_id"].as_i64().ok_or_else(|| fail("route.target_missing"))?;
+        terminal(&mut tx, &row, "succeeded", None, None, &json!({"ready":true, "route_id":route}), Some(times)).await?;
     } else {
         // FirewallEngineFlow::finish: an absent intent (remove) ends `absent`, any other `active`; zero changes is a skip.
         let absent = serde_json::from_str::<Value>(&row.input).ok().is_some_and(|input| input["firewall"]["ensure"] == "absent");
@@ -621,6 +721,18 @@ async fn terminal(tx: &mut laravel::db::AnyTransaction<'_>, row: &OpRow, status:
     change(tx, row.id, true, "status = ?, finished_at = ?, lock_key = null, current_step = null, failed_step = ?, error_code = ?, result = ?, state = ?",
         vec![json!(status), json!(finished_at), json!(failed_step), json!(code), result.clone(), state]).await?;
     let input: Value = serde_json::from_str(&row.input).unwrap_or(Value::Null);
+    if route_engine::for_kind(&row.kind) {
+        let route = input["route_id"].as_i64().ok_or_else(|| fail("route.target_missing"))?;
+        if status == "succeeded" {
+            tx.query("update routes set status = 'active', sites_published = 1, failed_step = null, error_code = null, updated_at = ? where id = ?")
+                .bind(now()).bind(route).statement().await?;
+        } else if status == "failed" {
+            tx.query("update routes set failed_step = ?, error_code = ?, updated_at = ? where id = ?")
+                .bind(failed_step).bind(code).bind(now()).bind(route).statement().await?;
+        }
+        tx.query("delete from route_publication_holds where operation_id = ?").bind(row.id).statement().await?;
+        return Ok(());
+    }
     // FirewallIntentProjection::apply: a removal that succeeded deletes its record; any other end updates it.
     if let Some(rule) = input["rule_id"].as_i64().filter(|_| row.kind == crate::firewall::Kind::Remove.name() && status == "succeeded") {
         crate::firewall_notices::deleted(tx, rule).await?;

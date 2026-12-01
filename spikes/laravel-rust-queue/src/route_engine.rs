@@ -1,0 +1,432 @@
+//! Shared representation of a bound Route graph. The executor wire types still belong to executor-core.
+use std::collections::{BTreeMap, BTreeSet};
+
+use orbit_executor_core::action::Action;
+use serde_json::{Value, json};
+
+#[derive(Debug, Clone)]
+pub(crate) struct Step {
+    pub name: String,
+    pub node_id: i64,
+    pub action: String,
+    pub target: String,
+    pub after: Vec<String>,
+    pub budget_ms: i64,
+    pub resend_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StepOutput {
+    pub output: Option<String>,
+    pub done_ms: Option<i64>,
+}
+
+pub(crate) type Outputs = BTreeMap<String, StepOutput>;
+
+pub(crate) fn invalid(code: &str) -> laravel::Error {
+    laravel::abort_with(422, code.to_owned())
+}
+
+impl Step {
+    pub(crate) fn host(
+        name: &str,
+        node_id: i64,
+        action: Action,
+        after: Vec<String>,
+        budget_ms: i64,
+        resend_ms: i64,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            node_id,
+            action: action.to_string(),
+            target: node_id.to_string(),
+            after,
+            budget_ms,
+            resend_ms,
+        }
+    }
+
+    pub(crate) fn local(name: &str, action: &str, after: Vec<String>, budget_ms: i64) -> Self {
+        Self {
+            name: name.into(),
+            node_id: 0,
+            action: action.into(),
+            target: "gateway".into(),
+            after,
+            budget_ms,
+            resend_ms: 10_000,
+        }
+    }
+}
+
+pub(crate) fn validate(graph: &[Step]) -> laravel::Result<()> {
+    let mut resolved = BTreeSet::<&str>::new();
+    if graph.is_empty() {
+        return Err(invalid("route.empty_engine_plan"));
+    }
+    for step in graph {
+        if step.name.is_empty()
+            || step.name.len() > 100
+            || !step
+                .name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+            || step.node_id < 0
+            || step.resend_ms <= 0
+            || step.budget_ms <= 0
+            || (step.node_id > 0 && step.action.parse::<Action>().is_err())
+            || step
+                .after
+                .iter()
+                .any(|name| !resolved.contains(name.as_str()))
+            || !resolved.insert(&step.name)
+        {
+            return Err(invalid("route.invalid_engine_plan"));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn result<'a>(outputs: &'a Outputs, name: &str) -> laravel::Result<&'a str> {
+    outputs
+        .get(name)
+        .and_then(|row| row.output.as_deref())
+        .ok_or_else(|| invalid("route.step_output_missing"))
+}
+
+pub(crate) fn observation(outputs: &Outputs, name: &str) -> laravel::Result<Value> {
+    serde_json::from_str(result(outputs, name)?).map_err(|_| invalid("route.step_output_invalid"))
+}
+
+pub(crate) fn text<'a>(value: &'a Value, key: &str) -> laravel::Result<&'a str> {
+    value[key]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| invalid("route.engine_input_invalid"))
+}
+
+pub(crate) fn file_guard(observation: &Value) -> laravel::Result<Option<&str>> {
+    match (observation["state"].as_str(), observation["type"].as_str()) {
+        (Some("absent"), _) | (Some("present"), Some("symlink")) => Ok(None),
+        (Some("present"), Some("file")) => {
+            let hash = text(observation, "sha256")?;
+            if hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
+                return Err(invalid("route.file_digest_invalid"));
+            }
+            Ok(Some(hash))
+        }
+        _ => Err(invalid("route.file_type_invalid")),
+    }
+}
+
+pub(crate) const CADDYFILE: &str = "/etc/caddy/Caddyfile";
+pub(crate) const CADDY_LOCK: &str = "/etc/caddy/.orbit-publish.lock";
+pub(crate) const TRUST_NAME: &str = "orbit-managed-root-ca.crt";
+pub(crate) const TRUST_FILE: &str = "/usr/local/share/ca-certificates/orbit-managed-root-ca.crt";
+
+pub(crate) fn owner(user: &str, group: &str, mode: &str) -> Value {
+    json!({"user": user, "group": group, "mode": mode})
+}
+
+pub(crate) fn blob(content: &str) -> Value {
+    json!({"blob": {"content": content}})
+}
+
+pub(crate) fn config_file(
+    path: &str,
+    content: &str,
+    ownership: Value,
+    digest: Option<&str>,
+) -> Value {
+    let mut file = json!({"path": path, "content": blob(content), "owner": ownership});
+    if let Some(digest) = digest {
+        file["from_sha256"] = json!(digest);
+    }
+    file
+}
+
+pub(crate) fn config_apply(
+    lock: &str,
+    recovery: &str,
+    files: Vec<Value>,
+    validators: Vec<Value>,
+    units: Vec<Value>,
+) -> Value {
+    json!({
+        "lock": lock, "recovery_dir": format!("/var/lib/orbit/executor/config-recovery/{recovery}"),
+        "files": files, "validators": validators, "units": units
+    })
+}
+
+pub(crate) fn for_kind(kind: &str) -> bool {
+    kind == "route.create"
+}
+
+pub(crate) fn plan<'a>(kind: &str, input: &'a Value) -> Option<&'a Value> {
+    match kind {
+        "route.create" => input.get("route_create"),
+        _ => None,
+    }
+}
+
+/// Persist the graph in the same transaction that reserves the Route and takes its publication hold.
+pub(crate) async fn bind(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    operation: i64,
+    steps: &[Step],
+) -> laravel::Result<()> {
+    validate(steps)?;
+    let timestamp = laravel::time::Timestamp::now();
+    let at = timestamp.strftime("%Y-%m-%d %H:%M:%S").to_string();
+    for step in steps {
+        tx.query("insert into operation_engine_steps (operation_id, name, node_id, action, target, after, status, sends,
+                 budget_ms, resend_ms, on_failure, optional, created_at, updated_at)
+                 values (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, 0, 0, ?, ?)")
+            .bind(operation).bind(&step.name).bind(step.node_id).bind(&step.action).bind(&step.target)
+            .bind(json!(step.after).to_string()).bind(step.budget_ms).bind(step.resend_ms)
+            .bind(&at).bind(&at).statement().await?;
+    }
+    let state: Option<String> = tx
+        .query("select state from operations where id = ?")
+        .bind(operation)
+        .scalar()
+        .await?;
+    let mut state = state
+        .as_deref()
+        .and_then(|value| serde_json::from_str::<Value>(value).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    state["swamp_run_id"] = json!(format!("engine-{operation}"));
+    state["engine"] =
+        json!({"owner":"rust", "admitted_ms":timestamp.as_millisecond(),"finished_ms":null});
+    tx.query("update operations set state = ? where id = ?")
+        .bind(state.to_string())
+        .bind(operation)
+        .statement()
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn local_step(
+    plan: &Value,
+    step: &Step,
+    outputs: &Outputs,
+) -> laravel::Result<Option<String>> {
+    match step.action.as_str() {
+        "certificate.sign" => {
+            let leaf = &plan["leaves"][0];
+            let domain = text(leaf, "domain")?;
+            if leaf["root_hash"]
+                != hex::encode(sha2::Sha256::digest(
+                    text(plan, "root_certificate")?.as_bytes(),
+                ))
+            {
+                return Err(invalid("certificate.root_changed"));
+            }
+            sign_leaf(
+                domain,
+                result(outputs, "csr-0")?,
+                text(plan, "root_certificate")?,
+            )
+            .await
+            .map(Some)
+        }
+        "route.probe" => {
+            let probe = &plan["probes"][0];
+            probe_tls(
+                text(probe, "address")?,
+                text(probe, "domain")?,
+                text(plan, "root_certificate")?,
+            )
+            .await?;
+            Ok(None)
+        }
+        _ => crate::route_create::check(plan, step, outputs).map(|()| None),
+    }
+}
+
+use sha2::Digest as _;
+use std::{io::Write as _, net::IpAddr, path::PathBuf, process::Stdio, time::Duration};
+use tokio::process::Command;
+
+pub(crate) fn valid_domain(domain: &str) -> bool {
+    domain.len() <= 253
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label.as_bytes()[0] != b'-'
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+async fn openssl(
+    args: &[&str],
+    input: Option<&[u8]>,
+    limit: Duration,
+) -> laravel::Result<std::process::Output> {
+    let mut command = Command::new("/usr/bin/openssl");
+    command
+        .args(args)
+        .kill_on_drop(true)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command.stdin(if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
+    let mut child = command
+        .spawn()
+        .map_err(|_| invalid("route.openssl_unavailable"))?;
+    let output = tokio::time::timeout(limit, async {
+        if let Some(input) = input {
+            use tokio::io::AsyncWriteExt as _;
+            let mut stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| invalid("route.openssl_input_failed"))?;
+            stdin
+                .write_all(input)
+                .await
+                .map_err(|_| invalid("route.openssl_input_failed"))?;
+        }
+        child
+            .wait_with_output()
+            .await
+            .map_err(|_| invalid("route.openssl_unavailable"))
+    })
+    .await
+    .map_err(|_| invalid("route.openssl_timed_out"))??;
+    if output.stdout.len() > 32768 || output.stderr.len() > 32768 {
+        return Err(invalid("route.openssl_output_invalid"));
+    }
+    Ok(output)
+}
+
+async fn sign_leaf(domain: &str, request: &str, root: &str) -> laravel::Result<String> {
+    if !valid_domain(domain) || request.len() > 4096 {
+        return Err(invalid("certificate.request_invalid"));
+    }
+    let inspected = openssl(
+        &["req", "-noout", "-text", "-verify", "-nameopt", "RFC2253"],
+        Some(request.as_bytes()),
+        Duration::from_secs(10),
+    )
+    .await?;
+    let stdout = std::str::from_utf8(&inspected.stdout)
+        .map_err(|_| invalid("certificate.request_invalid"))?;
+    let field = |key| {
+        stdout
+            .lines()
+            .map(str::trim)
+            .filter_map(move |line| line.strip_prefix(key))
+            .collect::<Vec<_>>()
+    };
+    let sans = stdout
+        .lines()
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .windows(2)
+        .filter(|pair| pair[0] == "X509v3 Subject Alternative Name:")
+        .map(|pair| pair[1])
+        .collect::<Vec<_>>();
+    if !inspected.status.success()
+        || !String::from_utf8_lossy(&inspected.stderr)
+            .contains("Certificate request self-signature verify OK")
+        || field("Subject: ") != ["CN=Orbit"]
+        || field("Public Key Algorithm: ") != ["rsaEncryption"]
+        || field("Public-Key: ") != ["(2048 bit)"]
+        || sans != [format!("DNS:{domain}")]
+    {
+        return Err(invalid("certificate.request_invalid"));
+    }
+    let home = std::env::var_os("ORBIT_HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| invalid("certificate.signer_unavailable"))?;
+    let ca = home.join("ca/root.pem");
+    let key = home.join("ca/root.key");
+    if std::fs::read(&ca).map_err(|_| invalid("certificate.signer_unavailable"))? != root.as_bytes()
+    {
+        return Err(invalid("certificate.root_changed"));
+    }
+    let mut ext =
+        tempfile::NamedTempFile::new().map_err(|_| invalid("certificate.signer_unavailable"))?;
+    writeln!(ext, "[leaf]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:{domain}")
+        .map_err(|_| invalid("certificate.signer_unavailable"))?;
+    let mut serial = [0_u8; 16];
+    getrandom::fill(&mut serial).map_err(|_| invalid("certificate.signer_unavailable"))?;
+    let serial = format!("0x{}", hex::encode(serial));
+    let out = openssl(
+        &[
+            "x509",
+            "-req",
+            "-CA",
+            &ca.to_string_lossy(),
+            "-CAkey",
+            &key.to_string_lossy(),
+            "-set_serial",
+            &serial,
+            "-days",
+            "397",
+            "-sha256",
+            "-extensions",
+            "leaf",
+            "-extfile",
+            &ext.path().to_string_lossy(),
+        ],
+        Some(request.as_bytes()),
+        Duration::from_secs(10),
+    )
+    .await?;
+    if !out.status.success() || !out.stdout.starts_with(b"-----BEGIN CERTIFICATE-----") {
+        return Err(invalid("certificate.sign_failed"));
+    }
+    String::from_utf8(out.stdout).map_err(|_| invalid("certificate.sign_failed"))
+}
+
+pub(crate) async fn probe_tls(address: &str, domain: &str, root: &str) -> laravel::Result<()> {
+    let address = address
+        .parse::<IpAddr>()
+        .map_err(|_| invalid("route.probe_address_invalid"))?;
+    if !valid_domain(domain) {
+        return Err(invalid("route.domain_invalid"));
+    }
+    let endpoint = std::net::SocketAddr::new(address, 443).to_string();
+    let mut ca = tempfile::NamedTempFile::new().map_err(|_| invalid("route.probe_failed"))?;
+    ca.write_all(root.as_bytes())
+        .map_err(|_| invalid("route.probe_failed"))?;
+    for attempt in 0..3 {
+        let out = openssl(
+            &[
+                "s_client",
+                "-connect",
+                &endpoint,
+                "-servername",
+                domain,
+                "-verify_hostname",
+                domain,
+                "-verify_return_error",
+                "-no-CAfile",
+                "-no-CApath",
+                "-no-CAstore",
+                "-verifyCAfile",
+                &ca.path().to_string_lossy(),
+                "-brief",
+            ],
+            None,
+            Duration::from_secs(5),
+        )
+        .await;
+        if out.is_ok_and(|reply| reply.status.success()) {
+            return Ok(());
+        }
+        if attempt != 2 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+    Err(invalid("route.probe_failed"))
+}
