@@ -35,22 +35,41 @@ sequenceDiagram
   R->>B: Rebuild symbol index<br/>blocked at spike pin
   %%> Run Phpactor as the guest agent in the named app checkout with the stock bound and version checks. The pinned actions cannot build a symbol index as that account. A pending fingerprint becomes current only when the seed holds it.
   N-->>R: Index build receipt
-  %%> Proposed contract. On changed index, continue to the already pinned seed retake. A skip stays a skip and preserves the seed.
-  R->>B: Recheck HEAD<br/>before seed mutation
-  %%> Sign another git.worktree.read after the index build. This read cannot be reused from preflight because a commit may have landed during the build.
-  N-->>R: Retake guard receipt
-  %%> Require the same admitted commit. Leave the old seed untouched on a mismatch.
-  R->>B: Quiesce planned units<br/>orders per unit
-  %%> Preserve the stock Process quiesce step before recording seed cleanliness and taking a snapshot. Capture unit outcomes and keep the precise resumption policy.
-  R->>B: Retake and promote seed<br/>snapshot actions missing
-  %%> Record seed cleanliness when configured. Take a new snapshot beside the current seed, then promote using the stock ordering and preserve the old seed until the new take exists. The pinned Incus actions can read snapshot names and clone a snapshot, but do not expose guarded take, rename and removal.
-  N-->>R: Snapshot receipts
-  %%> Proposed contract. Verify the named snapshot now holds the new index and the same commit before recording the fingerprint as seeded.
-  R->>B: Resume planned units<br/>orders per unit
-  %%> Restore the quiesced Process set using typed unit controls and correlated outcomes. Skip the entire retake sequence if stock would not retake.
-  R->>R: Project index outcome
-  %%> Preserve the stock result, skip and failure codes. No fetch, checkout, clean or deployment is part of this operation.
+  %%> Proposed contract. A changed index records a pending fingerprint first. A skip stays a skip and preserves the seed.
+  opt Index changed
+    R->>B: Recheck HEAD<br/>before seed mutation
+    %%> Sign another git.worktree.read after the index build. This read cannot be reused from preflight because a commit may have landed during the build.
+    N-->>R: Retake guard receipt
+    %%> Require the same admitted commit before entering the retake. A mismatch leaves the old seed untouched.
+    opt HEAD guard passed
+      R->>B: Quiesce planned units<br/>orders per unit
+      %%> Stop the stock Process set before any record of seed cleanliness or snapshot. The set may be empty.
+      N-->>R: Quiescence receipts
+      %%> Every required stop must succeed before the retake may proceed.
+      opt Quiescence succeeded
+        R->>B: Retake and promote seed<br/>snapshot actions missing
+        %%> Record stock seed cleanliness when configured. Take beside the existing seed, then promote in stock order once the new snapshot exists. Guarded creation, rename and removal are missing from the pinned Incus catalogue.
+        N-->>R: Retake outcome receipts
+        %%> Capture success or the take or promotion failure. If a partial take fails, apply stock cleanup while preserving the prior seed wherever the stock phase preserves it.
+      end
+      R->>B: Resume planned units<br/>always after retake block
+      %%> Start the same Process set after the entered retake block, including ordinary stop, snapshot or promotion failure. Use ordered, correlated unit receipts. There is no resume work when the set is empty.
+      N-->>R: Resumption receipts
+      %%> Keep the retake outcome and resumption outcome separately. A failed retake or failed resume cannot commit the fingerprint.
+      alt Retake and resume passed
+        R->>B: Commit seeded fingerprint<br/>guest agent · blocked
+        %%> As the guest agent, promote the pending fingerprint to the recorded stamp with the stock same-directory replacement. The pinned guest file actions cannot perform this account-scoped rename and clear the pending name as one action.
+        N-->>R: Seeded stamp receipt
+        %%> Require successful fingerprint commit before terminal success. Any following applicable stock seed housekeeping also has to settle.
+      else Retake or resume failed
+        R->>R: Keep fingerprint pending
+        %%> Preserve the stock failure outcome. A later successful attempt can record the fingerprint after a verified retake and resumption.
+      end
+    end
+  end
+  R->>R: Settle index outcome
+  %%> A changed-index run succeeds only after a successful retake, resumption and seeded stamp. Preserve the unchanged, skipped and failed outcomes and their stock codes. No checkout or deployment was requested.
   OP->>GW: Read Operation
   %%> Follow the printed ID over the normal authorized Operation view.
-  GW-->>OP: Succeeded<br/>commit · index status
+  GW-->>OP: Terminal response<br/>commit · index status
   %%> Report the observed result for this default only.
