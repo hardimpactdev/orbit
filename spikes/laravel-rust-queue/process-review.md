@@ -35,7 +35,7 @@ Nick explicitly approved the two R1 pins below individually for isolated Rust im
 | `process.start` | `a6006f02d605aa894d0f46bebf1cca05e9a19612` | `1bedbaab12442277ca664e27ab420a83e8d5973c` | `control-start-unit` |
 | `process.stop` | `d644118599e7b8cf8caee96a3c4e60af07ae3d92` | `fed46097a114af122104ae94377b56fc1fdb6ad0` | `control-stop-unit` |
 
-The approved Stop comparison passed on both owners. Start evidence remains pending.
+The approved Start and Stop comparisons each passed on both owners.
 
 
 ### Beast 4225 execution owners
@@ -54,7 +54,13 @@ The shared owner published the full source commit, executable SHA-256, staged so
 
 The shared implementation commit is `093accd6eedc07bcfdb96ca63c2159851449d9c9`. Its Gateway tree is `d7a01f8b84f882be7a9ab7b8cf90134675a51bf9` and PHP SDK tree is `91eb4cf5199ceab2c16861020f374b44fdc13827`. The recorded verification passed 81 Rust and 219 PHP tests. The locked release build from the commit archive completed. The server and worker executable has SHA-256 `f94c72edcba22d3e8d754d1b87312572c1c3bc457e273459b913e04f7d801985` and the source archive has SHA-256 `84e0713d8082456843cab7f2743ab24e385c9d93d99fdaef3a9d2f12b01147ca`. Both file hashes and the Gateway and SDK trees were checked against the manifest. PHP selects the private Process handler with `ORBIT_RUST_PROCESS_SOCKET`. The server binds that socket using `SPIKE_PROCESS_SOCKET`, and `engine:worker` uses `ORBIT_RUST_ENGINE_SOCKET`. The shared build is ready for the isolated Rust legs. [Release manifest](/tmp/process-control-4225.4eid9wb2/ready.json) · [Build log](/tmp/process-control-4225.4eid9wb2/release-build.log) [Rust tests](/tmp/process-control-4225.4eid9wb2/rust-focused.log) · [PHP tests](/tmp/process-control-4225.4eid9wb2/php-focused-final.log)
 
-The first stock Start attempt, Swamp run `2faa09e4-a7c1-4d72-b642-7850949f02e7`, stopped at the independent SSH precondition before the Start POST. The wire assertion also remained unfulfilled and the cleanup job passed. The owner is correcting access for the independent systemd observation. [Native history](/tmp/process-control-4225.4eid9wb2/start-php-run1.json)
+The first stock Start attempt, Swamp run `2faa09e4-a7c1-4d72-b642-7850949f02e7`, stopped at the independent SSH precondition before the Start POST. The wire assertion also remained unfulfilled and the cleanup job passed. The later passing comparisons are recorded below. [Native history](/tmp/process-control-4225.4eid9wb2/start-php-run1.json)
+
+### Start native comparison
+
+Both `control-start-unit` legs passed all six independent native assertions and cleanup. The PHP reference run `1c129704-951a-47b0-a78e-e134388420cb` reached the first terminal read in 8,158 ms after HTTP 202. Rust run `3c2b114d-0548-42a0-a32b-b03b138ba272` reached it in 2,070 ms at the same 2 s poll cadence. The candidate run records source `093accd6eedc07bcfdb96ca63c2159851449d9c9` and the shared executable SHA-256 `f94c72edcba22d3e8d754d1b87312572c1c3bc457e273459b913e04f7d801985`. Public result, independent SSH, correlated converge order and receipt, and fixture cleanup all passed. [PHP native verdict](/tmp/process-control-4225.4eid9wb2/start-php-run7.json) · [Rust native verdict](/tmp/process-control-4225.4eid9wb2/start-rust-run1.json)
+
+The scoped PHPStan check reports `offsetAccess.nonOffsetAccessible` at `Engine.php:154` for `finished_ms` in the mixed engine state. The proof uses the pinned candidate and verifies its native projection. `bin/task-check` stopped at CI planning because `spikes/` has no registered source root. The owner is packaging the exact observations and prior failed runs. [PHPStan result](/tmp/process-control-4225.4eid9wb2/phpstan.log) · [Task check](/tmp/process-control-4225.4eid9wb2/task-check.log)
 
 ### Stop native comparison
 
