@@ -2,7 +2,11 @@
 
 use serde_json::{json, Value};
 
-use crate::mysql_tests::{password, system, world, Call};
+use std::fs;
+
+use crate::mysql_tests::{
+    assert_row_text_stays_out, password, put_state, system, world, Call, World,
+};
 use crate::postgres::{
     postgres_database_ensure, postgres_dump, postgres_grant_ensure, postgres_restore,
     postgres_role_ensure,
@@ -344,6 +348,7 @@ fn postgres_dumps_a_stable_digest_and_restores_the_named_database() {
     assert_eq!(world.state()["pg_tables"], before["pg_tables"]);
     let calls = world.calls().len();
     let mut mismatch = order.clone();
+    mismatch["source"] = json!("app");
     mismatch["sha256"] = json!("0".repeat(64));
     assert_eq!(
         postgres_restore(&system, &mismatch)
@@ -353,6 +358,7 @@ fn postgres_dumps_a_stable_digest_and_restores_the_named_database() {
     );
     std::fs::write(world.dir.join("bad.snap"), b"not a snapshot\n").expect("bad");
     let mut corrupt = order.clone();
+    corrupt["source"] = json!("app");
     corrupt["path"] = json!(world.dir.join("bad.snap").display().to_string());
     corrupt["sha256"] = json!(crate::sha256(b"not a snapshot\n"));
     assert_eq!(
@@ -364,6 +370,7 @@ fn postgres_dumps_a_stable_digest_and_restores_the_named_database() {
     assert_eq!(world.calls().len(), calls);
     let mut restore = order;
     restore["database"] = json!("copy");
+    restore["source"] = json!("app");
     restore["sha256"] = json!(dumped.sha256);
     assert_eq!(postgres_restore(&system, &restore).expect("restore"), 1);
     assert_eq!(postgres_restore(&system, &restore).expect("retry"), 0);
@@ -374,4 +381,231 @@ fn postgres_dumps_a_stable_digest_and_restores_the_named_database() {
     );
     assert_eq!(state["pg_tables"]["app"], before["pg_tables"]["app"]);
     assert_eq!(state["pg_tables"]["other"], before["pg_tables"]["other"]);
+}
+
+fn dump_order(world: &World, database: &str) -> Value {
+    json!({
+        "host": "127.0.0.1", "port": 5432, "user": "postgres", "password_file": password(world),
+        "catalog": "postgres", "database": database, "path": world.dir.join("app.snap").display().to_string()
+    })
+}
+
+fn restore_order(world: &World, database: &str, source: &str, sha: &str) -> Value {
+    let mut order = dump_order(world, database);
+    order["source"] = json!(source);
+    order["sha256"] = json!(sha);
+    order
+}
+
+#[test]
+fn postgres_keeps_zero_rows_an_empty_string_and_null_distinct() {
+    let system = system();
+    let world = world(&json!({}));
+    let mut files = Vec::new();
+    for (name, rows) in [
+        ("zero", json!([])),
+        ("empty", json!([[""]])),
+        ("null", json!([[null]])),
+    ] {
+        put_state(
+            &world,
+            &json!({"pg_tables": {"app": {"solo": {"columns": [["note", "text"]], "rows": rows}}}}),
+        );
+        let mut order = dump_order(&world, "app");
+        let path = world.dir.join(format!("{name}.snap"));
+        order["path"] = json!(path.display().to_string());
+        let dumped = postgres_dump(&system, &order).expect(name);
+        let bytes = fs::read(&path).expect(name);
+        assert_eq!(dumped.sha256, crate::sha256(&bytes));
+        let mut restore = order.clone();
+        restore["database"] = json!("copy");
+        restore["source"] = json!("app");
+        restore["sha256"] = json!(dumped.sha256);
+        assert_eq!(postgres_restore(&system, &restore).expect(name), 1);
+        assert_eq!(world.state()["pg_tables"]["copy"]["solo"]["rows"], rows);
+        files.push(bytes);
+    }
+    assert_ne!(files[0], files[1]);
+    assert_ne!(files[1], files[2]);
+}
+
+#[test]
+fn postgres_dump_reads_one_consistent_snapshot() {
+    let world = world(&json!({
+        "drift": true,
+        "pg_tables": {
+            "app": {
+                "parent": {"columns": [["id", "integer"]], "rows": [["1"]]},
+                "child": {"columns": [["id", "integer"], ["parent_id", "integer"]], "rows": [["1", "1"]]}
+            }
+        }
+    }));
+    let system = system();
+    let dumped = postgres_dump(&system, &dump_order(&world, "app")).expect("dump");
+    let calls = world.calls();
+    let pid = calls[0].pid;
+    assert!(calls.iter().all(|call| call.pid == pid));
+    let order = restore_order(&world, "copy", "app", &dumped.sha256);
+    assert_eq!(postgres_restore(&system, &order).expect("restore"), 1);
+    let state = world.state();
+    assert_eq!(state["pg_tables"]["copy"]["parent"]["rows"], json!([["1"]]));
+    assert_eq!(
+        state["pg_tables"]["copy"]["child"]["rows"],
+        json!([["1", "1"]])
+    );
+}
+
+#[test]
+fn postgres_restore_refuses_a_different_source_or_engine_before_a_client() {
+    let world = world(&json!({
+        "pg_tables": {"app": {"widgets": {"columns": [["id", "integer"]], "rows": [["1"]]}}}
+    }));
+    let system = system();
+    let dumped = postgres_dump(&system, &dump_order(&world, "app")).expect("dump");
+    let text = fs::read_to_string(world.dir.join("app.snap")).expect("snapshot");
+    assert!(text.starts_with("DBSNAP 1\n"));
+    assert!(!text.contains("ORBIT"));
+    let calls = world.calls().len();
+    let error = postgres_restore(
+        &system,
+        &restore_order(&world, "copy", "other", &dumped.sha256),
+    )
+    .expect_err("source");
+    assert_eq!(error.code, "postgres.source_mismatch");
+    assert_eq!(world.calls().len(), calls);
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    lines[1] = "mysql".to_owned();
+    let rewritten = format!("{}\n", lines.join("\n"));
+    let path = world.dir.join("engine.snap");
+    fs::write(&path, &rewritten).expect("rewrite");
+    let mut order = restore_order(&world, "copy", "app", &crate::sha256(rewritten.as_bytes()));
+    order["path"] = json!(path.display().to_string());
+    let error = postgres_restore(&system, &order).expect_err("engine");
+    assert_eq!(error.code, "postgres.engine_mismatch");
+    assert_eq!(world.calls().len(), calls);
+}
+
+#[test]
+fn postgres_restore_keeps_the_destination_when_a_later_table_fails() {
+    let marker = "ROWMARKER9f3a";
+    let world = world(&json!({
+        "marker": marker,
+        "pg_tables": {
+            "src": {
+                "alpha": {"columns": [["note", "text"]], "rows": [[marker]]},
+                "beta": {"columns": [["note", "text"]], "rows": [["beta-new"]]}
+            },
+            "copy": {
+                "alpha": {"columns": [["note", "text"]], "rows": [["original-alpha"]]},
+                "beta": {"columns": [["note", "text"]], "rows": [["original-beta"]]}
+            }
+        }
+    }));
+    let system = system();
+    let dumped = postgres_dump(&system, &dump_order(&world, "src")).expect("dump");
+    let mut state = world.state();
+    state["fail_insert"] = json!(2);
+    put_state(&world, &state);
+    let order = restore_order(&world, "copy", "src", &dumped.sha256);
+    let error = postgres_restore(&system, &order).expect_err("insert");
+    assert_row_text_stays_out(&world, &error, "postgres.restore");
+    let state = world.state();
+    assert_eq!(
+        state["pg_tables"]["copy"]["alpha"]["rows"],
+        json!([["original-alpha"]])
+    );
+    assert_eq!(
+        state["pg_tables"]["copy"]["beta"]["rows"],
+        json!([["original-beta"]])
+    );
+    let mut state = world.state();
+    state.as_object_mut().expect("state").remove("fail_insert");
+    put_state(&world, &state);
+    assert_eq!(postgres_restore(&system, &order).expect("retry"), 1);
+    assert_eq!(
+        world.state()["pg_tables"]["copy"]["alpha"]["rows"],
+        json!([[marker]])
+    );
+    assert_eq!(
+        world.state()["pg_tables"]["copy"]["beta"]["rows"],
+        json!([["beta-new"]])
+    );
+}
+
+#[test]
+fn postgres_round_trips_integer_boolean_timestamp_text_and_null() {
+    let rows = json!([
+        ["7", "t", "2024-03-01 04:05:06.000000", "hello"],
+        [null, null, null, null]
+    ]);
+    let columns = json!([
+        ["n", "integer"],
+        ["flag", "boolean"],
+        ["when", "timestamp without time zone"],
+        ["label", "text"]
+    ]);
+    let world =
+        world(&json!({"pg_tables": {"app": {"kinds": {"columns": columns, "rows": rows}}}}));
+    let system = system();
+    let dumped = postgres_dump(&system, &dump_order(&world, "app")).expect("dump");
+    assert!(world
+        .calls()
+        .iter()
+        .any(|call| call.stdin.contains("CAST(convert_from")
+            || call.stdin.contains("encode(convert_to")));
+    let order = restore_order(&world, "copy", "app", &dumped.sha256);
+    assert_eq!(postgres_restore(&system, &order).expect("restore"), 1);
+    assert_eq!(world.state()["pg_tables"]["copy"]["kinds"]["rows"], rows);
+    assert!(world
+        .calls()
+        .iter()
+        .any(|call| call.stdin.contains("AS integer")
+            && call.stdin.contains("AS boolean")
+            && call.stdin.contains("AS timestamp without time zone")));
+}
+
+#[test]
+fn postgres_names_public_and_leaves_an_earlier_schema_alone() {
+    let world = world(&json!({
+        "search_path": ["earlier", "public"],
+        "pg_tables": {"app": {"widgets": {"columns": [["id", "integer"]], "rows": [["1"]]}}},
+        "pg_neighbors": {"app": {"earlier": {"widgets": {"columns": [["id", "integer"]], "rows": [["9"]]}}}}
+    }));
+    let system = system();
+    let dumped = postgres_dump(&system, &dump_order(&world, "app")).expect("dump");
+    assert!(world
+        .calls()
+        .iter()
+        .all(|call| { !call.stdin.contains("widgets") || call.stdin.contains("public") }));
+    let mut state = world.state();
+    state["pg_tables"]["app"]["widgets"]["rows"] = json!([["3"]]);
+    put_state(&world, &state);
+    let order = restore_order(&world, "app", "app", &dumped.sha256);
+    assert_eq!(postgres_restore(&system, &order).expect("restore"), 1);
+    let state = world.state();
+    assert_eq!(state["pg_tables"]["app"]["widgets"]["rows"], json!([["1"]]));
+    assert_eq!(
+        state["pg_neighbors"]["app"]["earlier"]["widgets"]["rows"],
+        json!([["9"]])
+    );
+}
+
+#[test]
+fn postgres_refuses_a_schema_a_snapshot_cannot_restore() {
+    let cases = [
+        json!({"columns": [["id", "integer"]], "rows": [["1"]], "constraints": 1}),
+        json!({"columns": [["id", "integer"]], "rows": [["1"]], "indexes": 1}),
+        json!({"columns": [["name", "character varying", {"max_length": 20}]], "rows": [["a"]]}),
+        json!({"columns": [["id", "integer", {"default": "0"}]], "rows": []}),
+        json!({"columns": [["id", "integer", {"identity": true}]], "rows": []}),
+        json!({"columns": [["id", "integer", {"generated": "ALWAYS"}]], "rows": []}),
+        json!({"columns": [["when", "timestamp without time zone", {"datetime_precision": "3"}]], "rows": []}),
+    ];
+    for table in cases {
+        let world = world(&json!({"pg_tables": {"app": {"widgets": table}}}));
+        let system = system();
+        let error = postgres_dump(&system, &dump_order(&world, "app")).expect_err("schema");
+        assert_eq!(error.code, "postgres.schema_unsupported", "{table}");
+        assert!(!world.dir.join("app.snap").exists(), "{table}");
+    }
 }
