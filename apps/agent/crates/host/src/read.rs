@@ -24,7 +24,8 @@ const NOATIME: i32 = 0o1_000_000;
 /// The most bytes one range holds: its base64 (about 43.7 KiB) and the rest of the answer fit one reply.
 const MOST: u32 = 32 * 1024;
 /// With `at`, the most bytes one `incus file pull` may write on the Node: 1 MiB, and one byte more that marks a larger entry.
-const STAGED: u64 = 1024 * 1024 + 1;
+/// `dotenv.ensure` with `at` uses the same bound for its guest file.
+pub(crate) const STAGED: u64 = 1024 * 1024 + 1;
 /// The most bytes a sealed read inside a container reads: 1 MiB.
 const SEALED_BOUND: usize = 1024 * 1024;
 

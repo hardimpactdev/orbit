@@ -109,7 +109,7 @@ pub(crate) fn passwd_in(system: &impl System, at: &At, user: &str) -> Result<Opt
 
 /// The account `user` in the instance's own files; `None` when its `/etc/passwd` holds no line of that name. A missing file,
 /// one that is not UTF-8, a line of the name or of its gid that cannot be parsed, or no group line of its gid fails.
-fn user_in(system: &impl System, at: &At, user: &str) -> Result<Option<Entry>, String> {
+pub(crate) fn user_in(system: &impl System, at: &At, user: &str) -> Result<Option<Entry>, String> {
     let Some(Passwd { user: name, uid, gid, home, shell }) = passwd_in(system, at, user)? else {
         return Ok(None);
     };

@@ -557,7 +557,7 @@ A refused input runs no reboot command. The same is true when the boot id cannot
 
 #### Inside an instance
 
-`file.ensure`, `file.read` and `account.read` take an optional `at`: `{"instance": {"project", "name"}}`, one Incus instance on the Node. The resource is the path inside that instance. They reach it through the fixed `incus --project <project> file` subcommands alone, never `incus exec`, so nothing runs inside the instance: the Incus daemon reads and writes the path itself, and no user inside it is named.
+`file.ensure`, `file.read`, `account.read` and `dotenv.ensure` take an optional `at`: `{"instance": {"project", "name"}}`, one Incus instance on the Node. The resource is the path inside that instance. `file.ensure`, `file.read` and `account.read` reach it through the fixed `incus --project <project> file` subcommands alone, never `incus exec`, so nothing runs inside the instance: the Incus daemon reads and writes the path itself, and no user inside it is named.
 
 Only an omitted `at` selects the Node. An `at` of `null`, and a positional array for `at`, `instance`, `owner`, `content` or `blob`, fails `host.input_invalid` before any lookup or write. The names must be ones Incus admits.
 
@@ -567,9 +567,13 @@ A project name, as Incus 7.0.2 admits it, holds 1 to 64 bytes. Its first and las
 
 Apart from the naming rule, a project name with a NUL fails too, because no command argument can carry one. The executor passes each name as one argument of `incus`.
 
-`dotenv.ensure` with `at` (feature `dotenv.ensure_at`) takes the same `at`, path, user and values as on the Node. It resolves `user` from the instance's `/etc/passwd` (as `account.read` with `at` does), reads the entry itself without following a link, and updates only a plain file owned by that uid. A missing path, link, folder, unknown user, or file of another user fails before any write (`dotenv.ensure_failed`, or `host.input_invalid` for the shape).
+`dotenv.ensure` with `at` (feature `dotenv.ensure_at`) takes the same `at`, path, user and values as on the Node. The user is resolved from that instance's `/etc/passwd` and `/etc/group`, as `account.read` with `at` does, and the file's uid inside the instance must be that uid. A guest-only account is admitted. A numeric id that names a different account on the Node is not.
 
-Once `incus query` reads the instance as running, a changed file is staged beside the target through `incus file push` and verified for bytes, owner and mode. `/usr/bin/mv -T -f --` through `incus exec` then moves it into place atomically. Any failure deletes the staged copy and leaves the live file intact. A value is written as text: `$VAR` and `${VAR}` stay those characters, and every key the order does not name stays. A repeat answers 0. An older executor refuses `at`.
+Before any byte is read, the entry is checked in the verified local container: it must be a regular file of at most 1 MiB, the same bound as `file.read` with `at`. A missing path, a link, a folder, a device, a FIFO, a larger file, another user's file, or an `at` that is not this object fails before a write (`dotenv.ensure_failed`, or `host.input_invalid` for the shape). The pull of a file that fits runs under that same bound.
+
+A value is written as text, so `$VAR` and `${VAR}` stay those characters. An existing assignment whose text holds an unescaped `${` stays, every ordinary duplicate of a named key is updated, and every other byte stays, line endings included. A bare carriage return, or a multiline value of a named key, fails `dotenv.ensure_failed` and the file is unchanged.
+
+The new bytes are written beside the file and renamed over it only when that copy's owner and mode match the live file. A transfer that stops is discarded, so the original bytes, owner and mode survive. No `incus exec` runs. The bytes move through `incus file`, and the type check and the rename use the verified root. A repeat answers 0. An older executor refuses `at`.
 
 Each state first reads what the entry at the path is, itself, without following a final link ([how](#how-the-entry-is-read)).
 
@@ -657,7 +661,7 @@ ADR 0271 row 2 (`instance.create`, `instance.complete`, `instance.finalize`) com
 
 `file.ensure` `state: "link"` with `at` (B7 of the row 2 list) is split out to a follow-up task. `file.ensure` is as on main and refuses `at` with `link` as `host.input_invalid`.
 
-**Inside a verified local container.** `file.read` `filesystem` and `seal_to`, and `hostname.ensure` with `at` act through one mechanism, and never through `incus file`. Before any action, the executor establishes the container:
+**Inside a verified local container.** `file.read` `filesystem` and `seal_to`, and `hostname.ensure` with `at` act through one mechanism, and never through `incus file`. `dotenv.ensure` with `at` uses the same verification for its type check and its rename. Before any action, the executor establishes the container:
 
 1. `incus query /1.0/instances/<name>` must read `type: container`; a virtual machine's state names the Node's QEMU process.
 2. `incus query /1.0` reads this server. A clustered server must name the instance's `location` as its own `server_name`. Incus forwards a state request to the member that holds the instance.
@@ -1075,7 +1079,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `file.read_filesystem` | `file.read` | `filesystem: true`: the file system type of the path (`fstatfs`), also with `at` |
 | `file.read_sealed` | `file.read` | `seal_to` with `content`: the range sealed to an X25519 key, never in clear |
 | `hostname.ensure_at` | `hostname.ensure` | `at`: one running Incus instance's `/etc/hostname` and its kernel name in its init's UTS namespace |
-| `dotenv.ensure_at` | `dotenv.ensure` | `at`: one dotenv file inside one Incus instance, staged and renamed atomically |
+| `dotenv.ensure_at` | `dotenv.ensure` | `at`: one regular file of at most 1 MiB in a local container, staged beside its path and renamed |
 | `systemd.unit.restart_at_nested` | `systemd.unit.restart` | `at: {instance, socket_root, socket}`: a unit of an instance of an inner Incus, through its exec API |
 
 ### The git family
