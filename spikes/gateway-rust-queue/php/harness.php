@@ -243,6 +243,33 @@ switch ($command) {
         echo $seen['request_id'], "\n";
         break;
 
+    case 'raise-observed':
+        // For failure probes: as `raise`, plus an independent durable marker row written in the same transaction
+        // (spike table spike_commit_markers, created by the probe), and the outcome reported as JSON instead of thrown.
+        $marker = (string) Illuminate\Support\Str::uuid();
+        $operation = Operation::query()->findOrFail((int) ($argv[2] ?? 0));
+        $seen = ['request_id' => null, 'committed_at' => null];
+        Illuminate\Support\Facades\Event::listen(Illuminate\Queue\Events\JobQueueing::class, static function ($event) use (&$seen): void {
+            if ($event->job instanceof SendOperationOverdueAlert) {
+                $seen['request_id'] = $event->job->payload['request_id'] ?? null;
+            }
+        });
+        $error = null;
+        DB::beginTransaction();
+        DB::table('spike_commit_markers')->insert(['marker' => $marker, 'created_at' => microtime(true)]);
+        DB::afterCommit(static function () use (&$seen): void {
+            $seen['committed_at'] = microtime(true);
+        });
+        app(OperationOverdueAlerts::class)->raise($operation, 900, now()->subMinute()->toISOString());
+        try {
+            DB::commit();
+        } catch (Throwable $e) {
+            $error = ['class' => $e::class, 'message' => mb_substr($e->getMessage(), 0, 300)];
+        }
+        echo json_encode(['marker' => $marker, 'request_id' => $seen['request_id'] ?? spikeAdapterPushedRequestId(),
+            'committed_at' => $seen['committed_at'], 'transaction_level' => DB::transactionLevel(), 'error' => $error]), "\n";
+        exit($error === null ? 0 : 1);
+
     case 'raise-rollback':
         $seen = spikeRaisePersisted((int) ($argv[2] ?? 0), 0, false);
         echo 'rolled back ', spikeAdapterPushedRequestId(), ' queued ', $seen['request_id'] ?? '-', "\n";

@@ -316,6 +316,29 @@ The earlier handoff harness rebuilt the alert payload itself (`spikePayload()`).
 - The Activity row is written by Rust, without the Eloquent observers.
 - A send that fails after commit surfaces as an exception in the committing process, as Laravel's own after-commit dispatch does when Redis is down. Nothing retries it. The failure slice below measures this.
 
+### Failure at the after-commit handoff (`bin/failure.sh`)
+
+Each scenario runs on its own fresh private setup; normal-path timings stay in `bin/raise.sh`.
+- **native:** `alert:serve` is stopped when the adapter's after-commit send runs.
+- **php:** the spike Valkey (the PHP queue broker) is stopped when Laravel's after-commit push runs.
+
+The harness command `raise-observed` writes an **independent marker** row (a spike-only table, `spike_commit_markers`) in the same transaction as `raise()`, and reports the outcome as JSON. Before stopping or restarting anything, the probe proves the process belongs to this fixture: `alert:serve` by its command line naming this run's socket, Valkey by `INFO server` reporting that PID on this run's port.
+
+**Observed, both scenarios (0 failed checks each):**
+- **Healthy control:** a healthy `raise()` is delivered once, signed, **before** the dependency goes down.
+- **Caller-visible error, after the commit:**
+  - native: `ErrorException: stream_socket_client(): Unable to connect to unix://…/alerts.sock`;
+  - php: `Predis\…\StreamInitException: Connection refused`.
+
+  The command exits non-zero, the transaction is closed, and **the marker is committed**.
+- **The alert is lost:** after the dependency restarts and both workers have had time to resume, it **never arrives**:
+  - no delivery, no Activity row;
+  - nothing queued, no failed job;
+  - both runtimes' MCP `activity-list` for its origin answers HTTP 200, `isError: false`, `data: []`.
+- **A fresh origin** after the restart is delivered once, signed. Totals: 3 committed transactions, 2 deliveries.
+
+**Decision this supports:** the loss is a property of Laravel's after-commit dispatch itself. It exists on today's PHP path as much as on the native one. A dependency outage at commit time loses the alert with no durable trace beyond the caller's exception. If such loss matters for this alert, a recovery mechanism (a transactional outbox written in the same transaction, relayed afterwards) would be warranted for **both** paths. It is not a cost Rust adoption adds.
+
 ## HTTP: `GET /api/v1/activities` (`bin/list-probe.sh`)
 
 Next capability: a list, so a client can discover a worker-created Activity before calling `activity-show` (`src/activity_list.rs`).
@@ -492,5 +515,6 @@ bin/retry.sh                                        # rejected delivery per work
 bin/operation-probe.sh 200                          # operation:show parity, audit and timings
 bin/mcp-operation-probe.sh 100                      # MCP operation-show and the alert → Operation chain
 bin/raise.sh 20                                     # unmodified raise() → adapter → native worker, vs control
+bin/failure.sh                                      # producer / broker down at the after-commit handoff (both)
 bin/warm.sh                                         # warm edit loop (restores src/main.rs)
 ```
