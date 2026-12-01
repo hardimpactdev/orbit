@@ -80,7 +80,7 @@ case $step in
         fx target "$NAME" -- sh -ec 'install -m 0644 /dev/stdin /usr/local/share/ca-certificates/orbit-managed-root-ca.crt; update-ca-certificates --fresh >/dev/null' <"$ca"
         fx target "$NAME" -- sh -ec 'cat >/etc/caddy/Caddyfile; runuser -u caddy -- caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile; systemctl reload caddy.service; systemctl is-active --quiet caddy.service' <"$D/prior.Caddyfile"
         fx target "$NAME" -- sh -ec 'sha256sum /proc/$(pidof orbit-agent)/exe /proc/$(pidof caddy)/exe' >"$evidence/running-node-binaries"
-        fx in "$NAME" -- sh -ec 'for item in "$1/nats.pid" "$1/worker.pid" "$1/swamp.pid" "$1/routing/fpm.pid"; do if [ -f "$item" ]; then sha256sum "/proc/$(cat "$item")/exe"; fi; done' _ "$D" >"$evidence/running-control-binaries"
+        fx in "$NAME" -- sh -ec 'for item in "$1/nats.pid" "$1/valkey.pid" "$1/worker.pid" "$1/swamp.pid" "$1/routing/fpm.pid"; do if [ -f "$item" ]; then sha256sum "/proc/$(cat "$item")/exe"; fi; done' _ "$D" >"$evidence/running-control-binaries"
         echo "fixture=$NAME selected=$leg"
         ;;
     before)
@@ -142,7 +142,7 @@ case $step in
             if [[ -f $D/accepted.json || -f $evidence/accepted.json ]]; then
                 sqlite3 -json "$D/gateway.sqlite" "select * from operation_engine_steps where operation_id in (select id from operations where kind='route.target_set')" >"$evidence/steps.json"
             fi
-            for log in consumer queue rust worker tap swamp swamp-worker swamp-observer reconcile-clock reconcile-queue routing/fpm-access routing/fpm routing/caddy target/executor target/manager holder dns; do
+            for log in consumer queue rust worker tap swamp swamp-worker swamp-observer reconcile-clock reconcile-queue valkey routing/fpm-access routing/fpm routing/caddy target/executor target/manager holder dns; do
                 if [[ -f "$D/$log.log" ]]; then cp "$D/$log.log" "$evidence/${log//\//-}.log"; fi
             done
         fi

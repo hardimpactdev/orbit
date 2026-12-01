@@ -53,3 +53,5 @@ replace("routing/start", 'openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curv
 replace("routing/start", "https://127.0.0.1:18443 {", "https://10.231.0.1:18443, https://gateway.orbit {")
 file = base / "routing/start"
 file.write_text(file.read_text().replace("127.0.0.1", "10.231.0.1").replace('--cacert "$R/cert"', '--cacert "$D/ca/root.pem"'))
+
+replace("routing/start", "ORBIT_GATEWAY_QUEUE_DRIVER=database", 'ORBIT_GATEWAY_QUEUE_DRIVER="${ORBIT_GATEWAY_QUEUE_DRIVER:-database}"')
