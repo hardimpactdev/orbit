@@ -199,8 +199,8 @@ fn plan(system: &impl System, input: &Present, uid: u32, gid: u32) -> Result<Gro
         if local_group(system, &input.group).map_err(failed)? != Some(held) {
             return Err(refuse("account.not_local", "the group's /etc/group record does not match"));
         }
-        if others(system, &input.user, held).map_err(failed)? {
-            return Err(refuse("account.group_in_use", "another account's primary group is the group"));
+        if others(system, &input.user, held).map_err(failed)? || members(system, &input.user, &input.group).map_err(failed)? {
+            return Err(refuse("account.group_in_use", "another account uses the group"));
         }
     }
     if group != GroupChange::None && gid_holder(system, gid).map_err(|failure| named(&failure, &input.user))?.is_some() {

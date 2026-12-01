@@ -520,7 +520,7 @@ An executor reports `account.read` in its actions from agent 0.37.0, so the Gate
 | `account.id_change_refused` | An existing account's uid or primary gid, or its group's gid, differs and `allow_id_change` is not `true` |
 | `account.home_exists` | An allowed change of the account's uid or primary gid, also through `groupmod`, while the old or new home folder exists |
 | `account.id_taken` | Another account holds the uid, or another group holds the gid |
-| `account.group_in_use` | A group to renumber or remove that is another account's primary group, in `/etc/passwd` or in NSS's enumeration; or, for removal or standalone renumbering, that lists another member |
+| `account.group_in_use` | A group to renumber or remove that is another account's primary group, in `/etc/passwd` or in NSS's enumeration, or that lists another member |
 | `account.group_conflict` | `absent` for an account whose primary group is not `group` |
 | `account.in_use` | `absent` for an account that a process in `/proc` runs as, by real, effective, saved or file-system uid |
 | `account.ensure_failed` | A lookup, a change command or the read-back fails, or `useradd` changed `/etc/subuid` or `/etc/subgid` |

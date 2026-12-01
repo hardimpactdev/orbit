@@ -318,6 +318,34 @@ fn account_ensure_refuses_to_renumber_or_remove_a_group_another_account_uses() {
 }
 
 #[test]
+fn account_ensure_refuses_to_renumber_a_numbered_group_with_supplementary_members() {
+    let db = Db::new();
+    db.write("group", &["root:x:0:", "www-data:x:33:", "env:x:2001:www-data"]);
+    let before = (db.lines("passwd"), db.lines("group"));
+    let order = json!({"state": "present", "user": "app", "uid": 2001, "group": "env", "gid": 2002, "home": "/srv/app", "shell": "/bin/bash", "allow_id_change": true});
+    assert_eq!(code(&db, &order), "account.group_in_use");
+    assert_eq!((db.lines("passwd"), db.lines("group")), before);
+    assert!(db.changed.borrow().is_empty());
+
+    // Even when the account itself is listed, another supplementary member still blocks renumbering.
+    let db = Db::new();
+    db.write("passwd", &["root:x:0:0:root:/root:/bin/bash", "www-data:x:33:33:www-data:/var/www:/usr/sbin/nologin", "app:x:2001:2001::/srv/app:/bin/bash"]);
+    db.write("group", &["root:x:0:", "www-data:x:33:", "env:x:2001:app,www-data"]);
+    let before = (db.lines("passwd"), db.lines("group"));
+    assert_eq!(code(&db, &order), "account.group_in_use");
+    assert_eq!((db.lines("passwd"), db.lines("group")), before);
+    assert!(db.changed.borrow().is_empty());
+
+    // Listing only the account itself does not block renumbering.
+    let db = Db::new();
+    db.write("passwd", &["root:x:0:0:root:/root:/bin/bash", "www-data:x:33:33:www-data:/var/www:/usr/sbin/nologin", "app:x:2001:2001::/srv/app:/bin/bash"]);
+    db.write("group", &["root:x:0:", "www-data:x:33:", "env:x:2001:app"]);
+    assert_eq!(account_ensure(&db, &order).expect("renumbered"), 1);
+    assert_eq!(*db.changed.borrow(), [strings(&["/usr/sbin/groupmod", "--gid", "2002", "--", "env"])]);
+    assert!(db.lines("group").contains(&"env:x:2002:app".to_owned()));
+}
+
+#[test]
 fn account_ensure_removes_the_account_and_its_group_and_keeps_the_home() {
     let db = Db::new();
     account_ensure(&db, &app()).expect("created");
