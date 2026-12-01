@@ -1,0 +1,90 @@
+{
+  "case": "route-update-private-hostname-serves-app",
+  "workflow_id": "ddc23ced-03ea-4ef4-8959-e1206f03d782",
+  "run_id": "27132167-f83c-4a45-9cf9-91485adb0dfc",
+  "status": "succeeded",
+  "stock_php_source": "208bdc5743f1a661642b4154fa3b4154fa3b4159fbc22a69",
+  "fixture_source": "a17f48ba0a948a95a9d2483fd8a92b14a8a85639",
+  "capture_script_sha256": "a9d0da2671445b2f222b84fedc378251896473b8a9a116ae5da5252e340adb7a",
+  "capture_sha256": "b9839e6bc8d27c3087a725c253ba255e680d3d1e96c347ae9803182162155f2b",
+  "setup": {
+    "launch": [
+      "ready ru-php13",
+      "   INFO  Running migrations.  ",
+      "",
+      "  2027_04_02_000000_create_rust_firewall_notices ................ 44.81ms DONE",
+      "  2027_04_02_000001_create_rust_firewall_starts .................. 9.38ms DONE",
+      "",
+      "",
+      "   INFO  Configuration cached successfully.  ",
+      "",
+      "208bdc5743f1a661642b4154fa3b4159fbc22a69",
+      "6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-agent",
+      "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66  /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/nats-server",
+      "555fde934423d0ee8e818b7931eeaacf164f0cd894f77666046bf4f2fa5ca97c  /home/orbit/fw-proof/worker-routing/rust-gateway",
+      "bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee  /usr/bin/php",
+      "678ade3bfc088749c81a681adc603333ee0bb023b6a6cfe3c0f58bef8ff854e9  /usr/bin/caddy",
+      "0171346a3588019a73a0e9d28e64447688ad87261e6eceb49b3febf6bd603da3  /usr/local/bin/swamp"
+    ]
+  },
+  "change": {
+    "original": [
+      "{\"route\": {\"id\": 1, \"status\": \"active\", \"publication\": \"private\", \"provenance\": \"explicit\", \"web_root\": null, \"instance_id\": 1}, \"new_unclaimed\": true, \"new_ip\": \"10.232.0.2\", \"host\": \"old.ru.test\", \"ip\": \"10.232.0.2\", \"http\": 200, \"actual\": \"6adf4a20783f2250ee360203bddad116faf27a09f3e3c0d7c60e7b59824dd9d0\", \"expected\": \"6adf4a20783f2250ee360203bddad116faf27a09f3e3c0d7c60e7b59824dd9d0\", \"exact_bytes\": true}",
+      "old-only"
+    ],
+    "serving": {
+      "passed": true,
+      "expr": "steps.original.outputs.stdout.contains('old-only') && steps.original.outputs.stdout.contains('\"new_unclaimed\": true') && steps.original.outputs.stdout.contains('\"new_ip\": \"10.232.0.2\"') && steps.original.outputs.stdout.contains('\"ip\": \"10.232.0.2\"') && steps.original.outputs.stdout.contains('\"http\": 200') && steps.original.outputs.stdout.contains('\"exact_bytes\": true') && steps.original.outputs.stdout.contains('\"status\": \"active\"') && steps.original.outputs.stdout.contains('\"publication\": \"private\"') && steps.original.outputs.stdout.contains('\"provenance\": \"explicit\"') && steps.original.outputs.stdout.contains('\"web_root\": null') && steps.original.outputs.stdout.contains('\"instance_id\": 1')",
+      "message": "The private old hostname must already serve the known file and the replacement must be available.",
+      "severity": "high"
+    },
+    "patch": [
+      "{\"http\": 202, \"kind\": \"route.update\", \"operation\": 1}"
+    ],
+    "accepted": {
+      "passed": true,
+      "expr": "steps.patch.outputs.stdout.contains('\"http\": 202') && steps.patch.outputs.stdout.contains('\"kind\": \"route.update\"')",
+      "message": "PATCH must admit route.update.",
+      "severity": "high"
+    },
+    "poll": [
+      "{\"status\": \"succeeded\", \"result\": {\"ready\": true, \"route_id\": 2}, \"error\": null, \"elapsed_ms\": 5184.217011, \"poll_ms\": 100, \"operation\": 1}"
+    ],
+    "succeeded": {
+      "passed": true,
+      "expr": "steps.poll.outputs.stdout.contains('\"status\": \"succeeded\"') && steps.poll.outputs.stdout.contains('\"ready\": true') && steps.poll.outputs.stdout.contains('\"route_id\": 2')",
+      "message": "The replacement Route must become ready within five minutes.",
+      "severity": "high"
+    },
+    "replacement": [
+      "{\"route\": {\"id\": 2, \"kind\": \"app\", \"project_id\": 1, \"node_id\": 2, \"cluster_id\": null, \"generation_basis_node_id\": null, \"domain\": \"new.ru.test\", \"provenance\": \"explicit\", \"publication\": \"private\", \"status\": \"active\", \"failed_step\": null, \"error_code\": null, \"replaces_route_id\": null, \"replaced_by_route_id\": null, \"replacement_step\": null, \"target_set_step\": null, \"target\": {\"id\": 2, \"instance_id\": 1, \"position\": 0}, \"targets\": [{\"id\": 2, \"instance_id\": 1, \"position\": 0}], \"process_id\": null, \"upstream\": null, \"analytics_instance_id\": null, \"web_root\": null}, \"old_absent\": true, \"host\": \"new.ru.test\", \"ip\": \"10.232.0.2\", \"http\": 200, \"actual\": \"6adf4a20783f2250ee360203bddad116faf27a09f3e3c0d7c60e7b59824dd9d0\", \"expected\": \"6adf4a20783f2250ee360203bddad116faf27a09f3e3c0d7c60e7b59824dd9d0\", \"exact_bytes\": true}",
+      "new-only"
+    ],
+    "serves-app": {
+      "passed": true,
+      "expr": "steps.replacement.outputs.stdout.contains('new-only') && steps.replacement.outputs.stdout.contains('\"old_absent\": true') && steps.replacement.outputs.stdout.contains('\"domain\": \"new.ru.test\"') && steps.replacement.outputs.stdout.contains('\"status\": \"active\"') && steps.replacement.outputs.stdout.contains('\"publication\": \"private\"') && steps.replacement.outputs.stdout.contains('\"instance_id\": 1') && steps.replacement.outputs.stdout.contains('\"ip\": \"10.232.0.2\"') && steps.replacement.outputs.stdout.contains('\"http\": 200') && steps.replacement.outputs.stdout.contains('\"exact_bytes\": true')",
+      "message": "The replacement must retain the Instance and serve the exact file over trusted HTTPS.",
+      "severity": "high"
+    },
+    "counts": [
+      "{\"owner\": \"php\", \"operation\": 1, \"orders\": [[\"site-2-account-0\", \"account.read\"], [\"site-2-read-trust\", \"file.read\"], [\"lasting-2-account-0\", \"account.read\"], [\"lasting-2-read-trust\", \"file.read\"], [\"csr-0\", \"tls.ensure_csr\"], [\"csr-1\", \"tls.ensure_csr\"], [\"site-2-cert-0\", \"file.ensure\"], [\"site-2-current-0\", \"file.ensure\"], [\"site-2-folder-0\", \"file.ensure\"], [\"site-2-key-0\", \"file.ensure\"], [\"site-2-copy-0\", \"file.ensure\"], [\"site-2-copylink-0\", \"file.ensure\"], [\"site-2-trust\", \"ca.trust.ensure\"], [\"site-2-read-caddy\", \"file.read\"], [\"site-2-caddy\", \"config.apply\"], [\"final-2-cert-1\", \"file.ensure\"], [\"final-2-current-1\", \"file.ensure\"], [\"final-2-folder-1\", \"file.ensure\"], [\"final-2-key-1\", \"file.ensure\"], [\"final-2-copy-1\", \"file.ensure\"], [\"final-2-copylink-1\", \"file.ensure\"], [\"final-2-trust\", \"ca.trust.ensure\"], [\"final-2-read-caddy\", \"file.read\"], [\"final-2-caddy\", \"config.apply\"], [\"withdraw-2-caddy\", \"config.apply\"], [\"withdraw-2-leaf-0\", \"file.ensure\"], [\"withdraw-2-copy-0\", \"file.ensure\"], [\"withdraw-2-check\", \"http.probe\"]], \"receipts\": [[\"site-2-read-trust\", \"output\"], [\"lasting-2-read-trust\", \"output\"], [\"lasting-2-account-0\", \"output\"], [\"site-2-account-0\", \"output\"], [\"csr-0\", \"output\"], [\"csr-1\", \"output\"], [\"site-2-cert-0\", \"applied\"], [\"site-2-current-0\", \"applied\"], [\"site-2-folder-0\", \"applied\"], [\"site-2-key-0\", \"applied\"], [\"site-2-copy-0\", \"applied\"], [\"site-2-copylink-0\", \"applied\"], [\"site-2-trust\", \"applied\"], [\"site-2-read-caddy\", \"output\"], [\"site-2-caddy\", \"applied\"], [\"final-2-cert-1\", \"applied\"], [\"final-2-current-1\", \"applied\"], [\"final-2-folder-1\", \"applied\"], [\"final-2-key-1\", \"applied\"], [\"final-2-copy-1\", \"applied\"], [\"final-2-copylink-1\", \"applied\"], [\"final-2-trust\", \"applied\"], [\"final-2-read-caddy\", \"output\"], [\"final-2-caddy\", \"applied\"], [\"withdraw-2-caddy\", \"applied\"], [\"withdraw-2-leaf-0\", \"applied\"], [\"withdraw-2-copy-0\", \"applied\"], [\"withdraw-2-check\", \"applied\"]], \"by_phase_action\": [[\"csr\", \"tls.ensure_csr\", 2], [\"final\", \"ca.trust.ensure\", 1], [\"final\", \"config.apply\", 1], [\"final\", \"file.ensure\", 6], [\"final\", \"file.read\", 1], [\"lasting\", \"account.read\", 1], [\"lasting\", \"file.read\", 1], [\"site\", \"account.read\", 1], [\"site\", \"ca.trust.ensure\", 1], [\"site\", \"config.apply\", 1], [\"site\", \"file.ensure\", 6], [\"site\", \"file.read\", 2], [\"withdraw\", \"config.apply\", 1], [\"withdraw\", \"file.ensure\", 2], [\"withdraw\", \"http.probe\", 1]], \"total\": 28, \"matched\": true, \"receipts_complete\": true}"
+    ],
+    "signed-orders": {
+      "passed": true,
+      "expr": "steps.counts.outputs.stdout.contains('\"owner\": \"' + inputs.owner + '\"') && steps.counts.outputs.stdout.contains('\"matched\": true') && steps.counts.outputs.stdout.contains('\"receipts_complete\": true') && steps.counts.outputs.stdout.contains('tls.ensure_csr')",
+      "message": "Actual signed publications and receipts must agree with the selected worker and its stored send counts.",
+      "severity": "high"
+    }
+  },
+  "cleanup": {
+    "down": [
+      "down ru-php13 left=0"
+    ],
+    "released": {
+      "passed": true,
+      "expr": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\"",
+      "message": "The run must release its processes, namespaces, private DB, sockets and keys.",
+      "severity": "high"
+    }
+  }
+}
