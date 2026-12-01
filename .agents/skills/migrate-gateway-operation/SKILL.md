@@ -11,7 +11,7 @@ Start from the kind's real chart, its PHP entry and its executor primitive. Crit
 
 Build:
 
-- One family handler serves every surface and key the kind supports, tested against values PHP produced.
+- Implement the kind’s admission and result once. Test each supported surface and idempotency key against values PHP produced.
 - Use the owning crate's boundary types (`orbit-executor-core` for orders); add no DTOs.
 - Compare PHP and Rust on like-for-like counts and timings; name what is unmeasured.
 
@@ -21,7 +21,7 @@ Prove natively in Swamp:
 - **Reach the target natively:** use the existing native models (`@swamp/ssh`, `command/shell`, `@swamp/cfgmgmt`) when the target is reachable. A target in private namespaces needs a small adapter that only enters them and drives fault processes; the firewall.allow spike's is `spikes/laravel-rust-queue/swamp/fixture/fx`. There, requests use `curl --noproxy`, and curl's exit code tells a firewall drop from a missing listener.
 - **The steps own the work:** requests, bounded waits, reads and `assert` steps stay in the workflow. Gate the act on its precondition.
 - **Clean up whatever happens:** each run gets its own fixture, and a last job tears it down and asserts nothing is left.
-- **Port in parallel:** different authors convert distinct existing Bash proof cases at the same time, from the reference example. Each author owns its own workflow and scenario map. Change a shared contract once, with one owner.
+- **Case ownership.** Preserve the approved case map. When the task assigns multiple authors, give each a distinct workflow and keep one owner for a shared contract.
 - **Evidence:** validate and record each ported case on its own: its scenario id, run id, job, assert step, observed output and expected expression, from native history. Keep failed runs. Record what the original cases check that the port does not.
 
 After each migration, keep only proven lessons and replace stale ones.

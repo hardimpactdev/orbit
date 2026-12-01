@@ -464,10 +464,10 @@ fn main() -> ExitCode {
             commands.add::<BusPublish>();
             commands.add::<EngineReconcile>();
         });
-    if std::env::args().nth(1).as_deref() == Some("serve") {
-        if let Some(path) = std::env::var_os("SPIKE_FIREWALL_SOCKET") {
-            return firewall_ingress::serve(app.try_create().map_err(std::io::Error::other), std::path::Path::new(&path));
-        }
+    if std::env::args().nth(1).as_deref() == Some("serve")
+        && let Some(path) = std::env::var_os("SPIKE_FIREWALL_SOCKET")
+    {
+        return firewall_ingress::serve(app.try_create().map_err(std::io::Error::other), std::path::Path::new(&path));
     }
     app.run()
 }
