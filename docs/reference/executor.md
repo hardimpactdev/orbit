@@ -1887,7 +1887,7 @@ Before a create or a delete, the action reads the parent instance and its `expan
 
 Absent sends `DELETE` for that snapshot only. A missing snapshot answers 0. Another snapshot of the same instance is left as Incus holds it.
 
-`incus.instance.read` already lists snapshot names and creation times. This action creates or deletes one of them. A rename and a restore are not desired state of one snapshot. The PHP-index seed retake stages the new snapshot under `next-` and keeps the old seed until the container half and the volume half both succeed. Deleting the old seed first loses that recovery point if the new snapshot fails. The old seed stays until the new snapshot is whole. Staged promotion remains the caller's step.
+`incus.instance.read` already lists snapshot names and creation times. This action creates or deletes one of them. A rename and a restore are not desired state of one snapshot. A retake of the seed for the PHP index stages the new snapshot under `next-` and keeps the old seed until both halves succeed. Deleting the old seed first loses that recovery point if the new snapshot fails. The old seed stays until the new snapshot is whole. Staged promotion remains the caller's step.
 
 It meets the [five conditions](#what-a-primitive-may-be): one instance snapshot, no Orbit name, the project, instance, name and flag from the Gateway, desired state with a read-back, and fixed requests.
 
