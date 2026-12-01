@@ -2287,13 +2287,27 @@ It meets the [five conditions](#what-a-primitive-may-be): one profile, no Orbit 
 
 `incus.project.ensure` takes `name`, `state`, `timeout_ms` (1000 to 600000) and optionally `socket`. A project is global in Incus, so the name is the project and there is no separate project field. The name, socket and time limit are checked as `incus.acl.ensure` checks them. Present also takes `config` and `unset`. Absent takes neither. An unknown field fails `incus.input_invalid` before any request.
 
-`config` is a map of selected keys. Admitted keys are `features.images`, `features.profiles`, `features.networks` and `features.storage.volumes` (`true` or `false`), `restricted` (`true` or `false`), `restricted.containers.privilege` (`unprivileged`, `isolated` or `allow`), `restricted.devices.disk`, `restricted.devices.proxy`, `restricted.snapshots`, `restricted.containers.nesting`, `restricted.containers.interception` and `restricted.containers.lowlevel` (`allow`, `block`, `managed` or `deny`), `restricted.networks.access` (one name, or several separated by commas) and `limits.virtual-machines` (`0` or a positive count). Any other key fails `incus.input_invalid`.
+`config` is a map of selected keys. `features.images`, `features.profiles`, `features.networks` and `features.storage.volumes` are `true` or `false`, as is `restricted`. `restricted.networks.access` is one name, or several separated by commas. `limits.virtual-machines` is `0` or a positive count. Any other key fails `incus.input_invalid`.
+
+Each restriction key admits only the values Incus 7.0.2 accepts for it. A value from another key's list fails `incus.input_invalid` before any request.
+
+| Key | Values |
+| --- | --- |
+| `restricted.containers.interception` | `allow`, `block`, `full` |
+| `restricted.containers.lowlevel` | `allow`, `block` |
+| `restricted.containers.nesting` | `allow`, `block` |
+| `restricted.containers.privilege` | `unprivileged`, `isolated`, `allow` |
+| `restricted.devices.disk` | `allow`, `block`, `managed` |
+| `restricted.devices.proxy` | `allow`, `block` |
+| `restricted.snapshots` | `allow`, `block` |
 
 `unset` lists keys that must be absent. The only admitted key is `restricted.devices.disk.paths`. Naming `restricted` itself, or any other key, fails `incus.input_invalid`. A key cannot be both set and unset.
 
-It sends `GET /1.0/projects/<name>`. A missing project is created with `POST /1.0/projects` and `{name, config}`. The create omits unset keys. An existing project whose given keys differ, or that still holds an unset key, is changed with `PATCH` of `{"config": ...}` under the `ETag` it read. An unset key is sent as an empty string, which removes it. Keys the input does not mention stay as Incus holds them. A read-back that does not match fails `incus.not_converged`. A repeat answers 0.
+It sends `GET /1.0/projects/<name>`. A missing project is created with `POST /1.0/projects` and `{name, config}`. The create omits unset keys. An existing project whose given keys differ, or that still holds an unset key, is replaced with `PUT` under the `ETag` of that GET.
 
-Absent sends `DELETE` only when `used_by` is empty or null. A project something uses fails `incus.project_in_use` and stays.
+The `PUT` carries the description from the GET and the complete configuration that will be stored. That map starts from the GET, writes the order's keys over it, and drops each unset key. Incus 7.0.2 stores that decoded map, so every kept key has to be in the body. A read-back that does not match fails `incus.not_converged`. A repeat answers 0.
+
+Absent sends `DELETE` when `used_by` is empty, null, or lists only this project's default profile. Incus records that profile as `/1.0/profiles/default?project=<name>`. The project `default` records `/1.0/profiles/default`. `features.profiles=true` creates the profile, and deleting the project removes it. Any other entry fails `incus.project_in_use` and the project stays.
 
 The container-host bootstrap creates the instance project with its feature flags, then sets the restrictions, and unsets the disk-path key. This action is that project. The Gateway sends the name and the values.
 
