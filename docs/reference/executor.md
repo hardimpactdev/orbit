@@ -161,6 +161,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `incus.device.ensure` | One device of one Incus instance | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.instance.ensure` | One Incus instance: copied from a snapshot, running, stopped or absent. Features: a forced stop from `Frozen` (`incus.instance.stop_frozen`), a socket inside a root (`incus.socket_root`), `config` (`incus.instance.ensure_config`), [the id-map shift](#the-id-map-shift) (`incus.instance.unshift`) | Built; [its contract](#the-incus-family) | The copy in `instance.clone`, `instance.start`, `instance.stop`, the removal in `instance.destroy`, the guest starts of `instance.fleet_ready` |
 | `incus.instance.read` | The state, configuration and snapshots of one Incus instance, read only; with `expanded` (feature `incus.instance.read_expanded`) its type, `ephemeral` and expanded disks; with `ready` (`incus.instance.read_ready`) after Incus is ready; with `devices` (`incus.instance.read_devices`); also inside a root (`incus.socket_root`) | Built; [its contract](#the-incus-family) | The seed choice of `instance.clone`; the machine id read of `instance.prepare` |
+| `incus.network.ensure` | One managed bridge in one project, or its absence | Built; [its contract](#incusnetworkensure) | The container-host bridge: its address, DHCP range, NAT, disabled DNS and ACL defaults |
 | `incus.pool.read` | The driver and configuration of one Incus storage pool, read only | Built; [its contract](#incuspoolread) | The pool driver check of `instance.clone`; the root size and the unshift's driver and `source` of `instance.start` |
 | `incus.volume.ensure` | One storage volume; on `absent`, with its snapshots and backups (`with_snapshots`, feature `incus.volume.absent_snapshots`); on `present`, a missing volume taken by a rename from another of the same source (`take_from`, feature `incus.volume.ensure_take`) | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.volume.list` | The type and name of each storage volume of one pool in one project, read only | Built; [its contract](#incusvolumelist) | The volume inventory and read-back of `instance.destroy` |
@@ -2136,6 +2137,20 @@ It sends `GET /1.0/instances/<instance>?project=<project>`. An answer for anothe
 
 It meets the [five conditions](#what-a-primitive-may-be): one instance's selected keys, set only, no Orbit name, the project, instance and keys from the Gateway, desired state with a read-back, and two fixed requests.
 
+#### incus.network.ensure
+
+`incus.network.ensure` takes `project`, `name`, `state`, `timeout_ms` (1000 to 600000) and optionally `socket`, checked as `incus.acl.ensure` checks them. Present also takes `type` and `config`. `type` is `bridge`. Any other type, a missing `ipv4.address`, a key outside the closed list, or an unknown field fails `incus.input_invalid` before any request. Absent takes no `type` and no `config`.
+
+`config` may hold `ipv4.address` (an IPv4 CIDR), `ipv4.dhcp.ranges` (a plain string), `ipv4.nat` (`true` or `false`), `ipv6.address` (`none` only), `raw.dnsmasq` (`port=0` only), `security.acls` (one name, or several separated by commas) and `security.acls.default.ingress.action` and `security.acls.default.egress.action` (`allow`, `reject` or `drop`). `ipv4.address` is required. A key the input omits stays as Incus holds it.
+
+It sends `GET /1.0/networks/<name>?project=<project>`. A missing network is created with `POST /1.0/networks?project=<project>` and `{name, type: "bridge", config}`. An existing network whose `type` is not `bridge` fails `incus.network_type`. One with `managed: false` fails `incus.network_unmanaged`. One whose `ipv4.address` is present and differs fails `incus.network_address`. Each of those refusals happens before a write. When every given key already holds its value, the action answers 0. Otherwise it sends `PATCH` of `{"config": <the given keys>}` under the `ETag` it read, then reads the network again. A read-back that does not hold the keys fails `incus.not_converged`.
+
+Absent sends `DELETE` only when `used_by` is empty or null. A network something uses fails `incus.network_in_use` and stays. A missing network answers 0.
+
+The container-host bootstrap creates this bridge in the `default` project and then sets the DHCP range, NAT, `ipv6.address`, `raw.dnsmasq` and the ACL keys. The Gateway sends that project and those values. A bridge the bootstrap does not describe, and host files, stay out of this action.
+
+It meets the [five conditions](#what-a-primitive-may-be): one network, no Orbit name, the project, name and keys from the Gateway, desired state with a read-back, and fixed requests.
+
 #### Caller steps
 
 These are the Incus steps of `instance.connection_environment`, `instance.node_service_detach`, `instance.php_index`, the bridge writer and the container-host bootstrap, against the primitives that hold them. A step this table does not name yet has no primitive.
@@ -2144,6 +2159,7 @@ These are the Incus steps of `instance.connection_environment`, `instance.node_s
 | --- | --- |
 | Read one network ACL | `incus.acl.read` |
 | Set selected configuration keys on an existing instance, such as `environment.NO_PROXY` on a running instance | `incus.config.ensure` |
+| Create or converge one managed bridge, or remove it when nothing uses it | `incus.network.ensure` |
 | Write one network ACL, including the bridge writer's rules once the Gateway has chosen them | `incus.acl.ensure` |
 | The bridge writer's host files and its read of Docker's DNAT table | Not an Incus resource |
 | Read an instance, including its snapshot names and creation times | `incus.instance.read` |

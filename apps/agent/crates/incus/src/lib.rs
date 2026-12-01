@@ -3,6 +3,7 @@
 //!
 //! - [`instance_ensure`] (`incus.instance.ensure`): one Incus instance, copied from a snapshot, running, stopped or absent;
 //!   with `unshift`, a copy's root shifted back by its source's id map before its first start.
+//! - [`network_ensure`] (`incus.network.ensure`): one managed bridge in one project, or its absence.
 //! - [`instance_read`] (`incus.instance.read`): the state, configuration and snapshots of one Incus instance, and with
 //!   `expanded` its type, `ephemeral` and expanded disk devices, read only.
 //! - [`acl_ensure`] (`incus.acl.ensure`): one network ACL in one project, or its absence.
@@ -31,6 +32,7 @@ mod exec_tests;
 mod fake;
 mod instance;
 mod list;
+mod network;
 mod pool;
 mod read;
 mod shift;
@@ -61,6 +63,7 @@ pub use device::device_ensure;
 pub use exec::{plain_path, Executed, Inner};
 pub use instance::instance_ensure;
 pub use list::{volume_list, Volume, VolumeList};
+pub use network::network_ensure;
 pub use pool::{pool_read, PoolRead};
 pub use read::{instance_read, Devices, Disk, Expanded, InstanceRead, Origin, Snapshot};
 pub use volume::volume_ensure;

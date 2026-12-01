@@ -246,6 +246,8 @@ actions! {
     /// Read the state, configuration and snapshots of one Incus instance through the Incus API over its unix socket (ADR 0271
     /// N3). Read-only. Its target is the Node, because the instance may not exist.
     IncusInstanceRead = "incus.instance.read", Incus, Node, read_only;
+    /// One managed bridge in one Incus project, or its absence, through the Incus API (ADR 0271 N3). Its target is the Node.
+    IncusNetworkEnsure = "incus.network.ensure", Incus, Node, fenced;
     /// Read the driver and configuration of one Incus storage pool through the Incus API (ADR 0271 N3). Read-only. Its target
     /// is the Node.
     IncusPoolRead = "incus.pool.read", Incus, Node, read_only;
