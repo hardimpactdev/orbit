@@ -25,6 +25,7 @@ struct Input {
 ///
 /// Present creates it when it is missing. An existing snapshot whose `stateful` flag differs fails before a write.
 /// A matching record is accepted only after an in-flight create of that snapshot has finished and the record remains.
+/// A name Incus returns percent-encoded once is decoded before it is compared with the order.
 /// Absent deletes only this snapshot. A parent with an effective dependent disk is refused before either change.
 /// A repeat answers 0.
 ///
@@ -177,7 +178,9 @@ fn settle_create(client: &crate::NodeSystem, input: &Input) -> Result<(), Failur
     Ok(())
 }
 
-/// Whether `operation` is Incus's `Snapshotting instance` for this snapshot. The resource URL carries the raw name.
+/// Whether `operation` is Incus's `Snapshotting instance` for this snapshot.
+///
+/// The resource URL may percent-encode the snapshot name once. That name is decoded before it is compared with the order.
 fn creates_this(operation: &Value, instance: &str, name: &str) -> bool {
     operation.get("description").and_then(Value::as_str) == Some("Snapshotting instance")
         && operation
@@ -195,7 +198,38 @@ fn snapshot_resource(url: &Value, instance: &str, name: &str) -> bool {
     };
     let path = url.split_once('?').map_or(url, |(path, _)| path);
     let prefix = format!("/1.0/instances/{instance}/snapshots/");
-    path.strip_prefix(&prefix) == Some(name)
+    path.strip_prefix(&prefix)
+        .is_some_and(|segment| names_this(segment, name))
+}
+
+/// Whether Incus's `returned` name is this snapshot.
+///
+/// A recovered GET or operation resource may percent-encode the name once. `release%25candidate1` is
+/// `release%candidate1`, and a single-escaped form such as `a%2Bb` is `a+b`. The name is also compared as returned, so a
+/// literal percent in the order is not rewritten into another snapshot.
+fn names_this(returned: &str, order: &str) -> bool {
+    returned == order || decode_once(returned).as_deref() == Some(order)
+}
+
+/// One `PathUnescape` of a path segment. A literal `+` stays. `None` when an escape is broken or the bytes are not UTF-8.
+fn decode_once(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while let Some(&byte) = bytes.get(index) {
+        if byte == b'%' {
+            let hex = bytes
+                .get(index + 1..index + 3)
+                .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))?;
+            let hex = std::str::from_utf8(hex).ok()?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            decoded.push(byte);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
 }
 
 /// Refuses a create or delete that would also change a custom-volume snapshot.
@@ -275,13 +309,12 @@ fn false_or_empty(value: &str) -> bool {
 }
 
 fn owned(snapshot: &Value, name: &str) -> Result<(), Failure> {
-    if snapshot.get("name").and_then(Value::as_str) == Some(name) {
-        Ok(())
-    } else {
-        Err(Failure::new(
+    match snapshot.get("name").and_then(Value::as_str) {
+        Some(returned) if names_this(returned, name) => Ok(()),
+        _ => Err(Failure::new(
             "incus.api_failed",
             "the snapshot answer names another snapshot",
-        ))
+        )),
     }
 }
 
@@ -568,5 +601,90 @@ mod tests {
             "{calls:?}"
         );
         assert_eq!(snapshot_ensure(&body).expect("again"), 0);
+    }
+
+    #[test]
+    fn a_returned_name_matches_raw_or_one_escape() {
+        assert!(names_this("release%candidate1", "release%candidate1"));
+        assert!(names_this("release%25candidate1", "release%candidate1"));
+        assert!(!names_this("release%2525candidate1", "release%candidate1"));
+        assert!(names_this("seed%41", "seed%41"));
+        assert!(names_this("seed%2541", "seed%41"));
+        assert!(names_this("a:b%c", "a:b%c"));
+        assert!(names_this("a:b%25c", "a:b%c"));
+        assert!(names_this("a%2Bb", "a+b"));
+        assert!(names_this("a+b", "a+b"));
+        assert!(!names_this("a+b", "a b"));
+        assert!(!names_this("release%25other", "release%candidate1"));
+    }
+
+    #[test]
+    fn an_escaped_return_is_the_same_snapshot_on_create_settle_and_read_back() {
+        let fake = Fake::new();
+        parent(&fake, &root_disk());
+        fake.escape_snapshot_names();
+        let name = "release%candidate1";
+        let escaped = "release%25candidate1";
+        assert_eq!(encode(name), escaped, "one encoding of a literal percent");
+        let mut body = order(&fake.socket(), "present", Some(false));
+        body["name"] = json!(name);
+
+        assert_eq!(snapshot_ensure(&body).expect("create"), 1);
+        let wire = format!(
+            "/1.0/instances/app/snapshots/{}?project=default",
+            encode(&encode(name))
+        );
+        assert_eq!(fake.doc(&wire).expect("stored")["name"], name);
+        let post = fake
+            .calls()
+            .into_iter()
+            .find(|call| call.method == "POST")
+            .expect("create");
+        assert_eq!(post.body["name"], name);
+        assert!(
+            fake.calls().iter().any(|call| {
+                call.method == "GET"
+                    && call.target == wire
+                    && call.response.get("name").and_then(Value::as_str) == Some(escaped)
+            }),
+            "the read-back answered the escaped name"
+        );
+
+        fake.insert(
+            "/1.0/operations?project=default&recursion=1",
+            json!({"running": [
+                {"id": "op2", "description": "Snapshotting instance", "resources": {"instances_snapshots": ["/1.0/instances/app/snapshots/release%2525candidate1"]}},
+                {"id": "op9", "description": "Snapshotting instance", "resources": {"instances_snapshots": ["/1.0/instances/app/snapshots/release%25other"]}},
+                {"id": "op1", "description": "Snapshotting instance", "resources": {"instances_snapshots": [format!("/1.0/instances/app/snapshots/{escaped}?project=default")]}}
+            ]}),
+        );
+        fake.insert(
+            "/1.0/operations/op1/wait",
+            json!({"status_code": 200, "status": "Success", "err": ""}),
+        );
+
+        assert_eq!(snapshot_ensure(&body).expect("settled"), 0);
+        let calls = fake.calls();
+        let waits: Vec<_> = calls
+            .iter()
+            .filter(|call| call.target.contains("/wait"))
+            .map(|call| call.target.clone())
+            .collect();
+        assert_eq!(waits.len(), 1, "{waits:?}");
+        assert!(
+            waits[0].starts_with("/1.0/operations/op1/wait"),
+            "{}",
+            waits[0]
+        );
+        assert_eq!(calls.iter().filter(|call| call.method == "POST").count(), 1);
+        let read_back = calls
+            .iter()
+            .rev()
+            .find(|call| call.method == "GET" && call.target == wire)
+            .expect("read-back");
+        assert_eq!(
+            read_back.response.get("name").and_then(Value::as_str),
+            Some(escaped)
+        );
     }
 }

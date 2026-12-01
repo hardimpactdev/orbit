@@ -5,6 +5,7 @@
 //! `ETag` of the last read, and `PATCH` merges a `config` object (an empty value removes that key). A network `PATCH`
 //! that omits `description` clears it, as Incus does when `networkPatch` delegates to `networkPut`. `DELETE` removes
 //! the document. A write whose `If-Match` is not the current `ETag` answers 412 and changes nothing.
+//! `escape_snapshot_names` makes a snapshot `GET` answer its `name` percent-encoded once. The stored name stays decoded.
 
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
@@ -26,6 +27,8 @@ pub(crate) struct Call {
     pub if_match: Option<String>,
     /// The JSON body, or null when the request had none.
     pub body: Value,
+    /// The metadata answered for this request.
+    pub response: Value,
 }
 
 struct Doc {
@@ -42,6 +45,8 @@ struct State {
     calls: Vec<Call>,
     /// A body the `GET` after the next successful write of that target answers once.
     staged_read: BTreeMap<String, Value>,
+    /// When set, a snapshot `GET` answers `name` percent-encoded once.
+    escape_snapshot_names: bool,
 }
 
 /// The socket and the documents behind it. Dropping it closes the directory; the listener thread ends on the next accept.
@@ -61,6 +66,7 @@ impl Fake {
             docs: BTreeMap::new(),
             calls: Vec::new(),
             staged_read: BTreeMap::new(),
+            escape_snapshot_names: false,
         }));
         let shared = Arc::clone(&state);
         std::thread::spawn(move || {
@@ -123,6 +129,11 @@ impl Fake {
             .expect("state")
             .staged_read
             .insert(canonical_target(target), body);
+    }
+
+    /// Later `GET`s of an instance snapshot answer `name` percent-encoded once. The stored document keeps the decoded name.
+    pub(crate) fn escape_snapshot_names(&self) {
+        self.state.lock().expect("state").escape_snapshot_names = true;
     }
 
     /// The next `GET` of `target` answers no `ETag`.
@@ -192,13 +203,14 @@ fn serve(mut stream: UnixStream, state: &Mutex<State>) {
         .find_map(|line| line.strip_prefix("If-Match: "))
         .map(str::to_owned);
     let mut state = state.lock().expect("state");
-    state.calls.push(Call {
-        method: method.clone(),
-        target: target.clone(),
-        if_match: if_match.clone(),
-        body: body.clone(),
-    });
     let (status, metadata, etag) = answer(&mut state, &method, &target, &body, if_match.as_deref());
+    state.calls.push(Call {
+        method,
+        target,
+        if_match,
+        body,
+        response: metadata.clone(),
+    });
     drop(state);
     let envelope = if (200..300).contains(&status) {
         json!({"type": "sync", "status": "Success", "status_code": status, "metadata": metadata})
@@ -223,12 +235,16 @@ fn answer(
 ) -> (u16, Value, Option<String>) {
     match method {
         "GET" => {
+            let escape = state.escape_snapshot_names;
             let key = resolve_get_key(&state.docs, target);
             let Some(doc) = state.docs.get_mut(&key) else {
                 return not_found();
             };
             let etag = doc.etag.then(|| tag(doc.version));
-            let body = doc.next_get.take().unwrap_or_else(|| doc.body.clone());
+            let mut body = doc.next_get.take().unwrap_or_else(|| doc.body.clone());
+            if escape {
+                escape_returned_snapshot_name(&key, &mut body);
+            }
             (200, body, etag)
         }
         "DELETE" => state
@@ -424,6 +440,21 @@ fn split_query(target: &str) -> (&str, Option<&str>) {
     target
         .split_once('?')
         .map_or((target, None), |(path, query)| (path, Some(query)))
+}
+
+/// A snapshot `GET` answers `name` percent-encoded once, as an operation resource does. The stored name stays decoded.
+fn escape_returned_snapshot_name(key: &str, body: &mut Value) {
+    let path = split_query(key).0;
+    if snapshot_segment(path).is_none() {
+        return;
+    }
+    let Some(name) = body.get("name").and_then(Value::as_str).map(str::to_owned) else {
+        return;
+    };
+    let Some(object) = body.as_object_mut() else {
+        return;
+    };
+    object.insert("name".to_owned(), Value::String(encode(&name)));
 }
 
 /// `/1.0/instances/<instance>/snapshots/<segment>`, the segment of one snapshot and not the collection.
