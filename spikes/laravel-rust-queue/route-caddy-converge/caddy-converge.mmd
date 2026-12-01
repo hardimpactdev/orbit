@@ -1,0 +1,62 @@
+sequenceDiagram
+  %% Proposed Rust worker for a manual whole-Node publication. PHP reference 0517c52bf0 and reviewed candidate semantics from #3461. Shared publisher requires parent review.
+  %% status: draft
+  %% command: none · Gateway Artisan orbit:caddy-build
+  %% kind: route.caddy_converge
+  autonumber
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant GW as Gateway<br/>Artisan / consumer
+  participant EN as Rust Gateway<br/>handler and worker
+  participant N as Target Node<br/>executor
+  GW->>EN: orbit:caddy-build NODE<br/>Gateway console
+  %%> Command:
+  %%> - On the Gateway, run `php artisan orbit:caddy-build NODE`. Resolve the Node by name. Forward the selected manual build privately with its Node identity and console origin.
+  %%> - An unknown name exits 1. Dry run prints the render. Dry run with diff reads the live file and prints the site comparison. Diff alone exits 1. Only a build admits an Operation.
+  Note over EN: Admit the manual build<br/>node_route_projection
+  %%> Requirements:
+  %%> - Ask the shared planner to preflight the complete render and the stock connection prerequisites. Preserve refusals before creating the Operation.
+  %%> - Bind the Operation version, Node target, run, steps and Rust worker owner together. Record the manual reason. Queue the durable start after commit.
+  EN-->>GW: Print the Operation ID<br/>console exits 0
+  %%> Result:
+  %%> - Artisan prints `Caddy publication submitted for Node [NAME]. Operation [ID].` The ID acknowledges submission. The operator can follow it on the ordinary Operation read.
+  GW->>EN: Deliver the start<br/>orbit.engine.start
+  %%> What it does:
+  %%> - The PHP durable consumer reads the saved owner and forwards the event to the private Rust worker. Work may begin while Artisan is printing. Receipts and deadlines follow the bound owner across a switch back.
+  Note over EN: Capture the publication<br/>whole-Node Caddyfile
+  %%> Inputs:
+  %%> - At worker start, capture the shared planner's bytes, version, listener addresses and unserved flag. Preserve the stock distinction between preflight and the render actually dispatched.
+  %%> - Verify the managed header and first 32 hex digits of SHA-256. Persist this capture for retries and put the bytes under the target Node's content key.
+  EN->>N: Read file and group<br/>file.read + account.read
+  %%> On the Node:
+  %%> - Two independent signed orders. Read the live path's type and whole digest for the write guard. Resolve the caddy account's primary group for the final metadata check on this standard Caddy Node.
+  %%> - Each order travels on `orbit.node.NODE.orders`. Each output returns on `orbit.receipts.NODE` through the PHP consumer. Match the authenticated Node, run and step, and record both outputs before the write.
+  EN->>N: Validate, publish, reload<br/>guarded configuration
+  %%> On the Node:
+  %%> - The shared publisher takes the Caddy lock and checks the guarded revision. Stage the captured bytes beside the live path with root:caddy ownership and mode 0640. Validate as caddy, rename the validated inode over the path, then reload caddy.service.
+  %%> - This row budgets one fenced configuration order and one applied receipt. It requires the parent to provide candidate-before-replace and retain-on-reload-failure semantics. Current config.apply differs.
+  N-->>GW: Report the reload<br/>orbit.receipts.NODE
+  %%> Result:
+  %%> - The executor sends the receipt for the bound write. A completed reload permits the independent post-reload file check.
+  GW->>EN: Deliver the receipt<br/>private worker socket
+  %%> What it does:
+  %%> - PHP takes the Node ID from the receipt subject. Rust commits the matching result before PHP acknowledges delivery. The same delivery contract applies to each read.
+  EN->>N: Check the published file<br/>file.read
+  %%> Returns:
+  %%> - Read the live path again after reload. Require a present regular file with the captured full SHA-256, uid 0, the resolved caddy gid and mode 0640. The output receipt is the end check.
+  alt publication and end check succeed
+    Note over EN: Record the version<br/>Operation succeeded
+    %%> Result:
+    %%> - Store ready=true, result=published and the captured 32-character version. The worker completes this Operation once.
+  else a step fails
+    Note over EN: Record the failed step<br/>Operation failed
+    %%> Result:
+    %%> - Record the error and failed step without a published version. On validation failure, remove the candidate and keep the live file. On reload failure keep the validated file. Report drift seen after reload without another write.
+    %%> - The operator corrects the cause and submits a fresh manual build.
+  end
+  loop Follow the submitted Operation
+    Note over GW: Read Operation status<br/>GET /api/v1/operations/ID
+    %%> Result:
+    %%> - Authorized readers can poll the printed ID through the ordinary PHP Gateway until terminal. The polling client and any independent HTTPS probe belong to the observer.
+  end
