@@ -1,0 +1,59 @@
+sequenceDiagram
+  %% Proposed Rust operation. Stock PHP/docs 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4; spike 2a8fecfcc3090e996cd60df88af48b29e6522399.
+  %% Existing (draft): docs/cli/instance/start.mmd @ 37817be0428ab212add9db0330199daadb86c9f5
+  %% Existing (draft): docs/cli/instance/container/start-engine.mmd @ ce403f211d095b772e35e4d310939027e11320ed
+  %% Review and proposed native case: start-review.md
+  %% status: draft
+  %% command: instance:wake
+  %% kind: instance.start
+  autonumber
+  %% lane CL icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  participant CL as Conn launch<br/>PHP coordinator
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant N as Target Node<br/>executor
+  CL->>GW: Admit the launch child
+  %%> 1. Existing-target conn.launch via POST /api/v1/conn/launches. Conn validates peer, caller Node/profile, workspace access and Instance target. Its durable coordinator finds the stopped runtime and calls ConnLaunchInstances::wake under the launch claim.
+  GW->>EN: Forward deferred wake
+  %%> 2. Carry conn-launch:<launch-id>:wake:initial (or launch retry id), fingerprint, trigger, request and parent version. InstanceWake changes the keyed kind to instance.start for a clone that keeps the fleet if no live freeze or fleet_start_pending. No intervening wake record.
+  Note over EN: Bind the nested start
+  %%> 3. Replay or join existing start. Lock active development clone and require no pending Process lifecycle. Capture actual project/name, fleet, marker, signed resume/boot origin and node-work admission. Hold instance:<id>, reset stale fleet readiness. Resolve the Club secret once before effects.
+  EN-->>GW: Return child identity
+  %%> 4. Atomically coordinate admission and parent recording, or recover the exact keyed row before continuing. Preserve parent_operation_id=launch.id and child version on owned admission. Joined work keeps its original lineage.
+  GW-->>CL: Record wake child slot
+  %%> 5. In launch_children.wake_operation_id store id, key and owned. Validate Node, Instance, accepted kind and triggering caller. Mark owned child's conn_launch_owner; a later join marks wake_shared. Wait for this child's terminal status.
+  GW->>EN: Deliver durable start
+  %%> 6. Rust selects and persists the whole executable plan against Node actions, optional features, target kinds and a tunnel-ready seed before the first order. Stock queues operation-instance-start.
+  EN->>N: Read the guarded copy
+  %%> 7. Signed incus.instance.read (expanded state/config, NICs and devices), pool and named volume reads can overlap. Rust validates exact nested allowlist, root size, egress guards, own inner disk, storage and placement.
+  N-->>GW: Return guard facts
+  %%> 8. Keep first acceptable identities and correlate all reads. Missing or foreign volume, unsafe device or network refuses before boot.
+  GW->>EN: Resolve boot or resume
+  %%> 9. Stopped managed boot discards scoped power state first. Running skips discard. A frozen clone owing fleet work resumes on the admitted owner; failed wake/container_stopped can hand back to verified boot, same child.
+  EN->>N: Prepare and boot the copy
+  %%> 10. Sign discard where required; await its receipt before boot. Converge allowed autostart and swap keys, root, presented hostname and recorded server drop-in before boot. Start only this verified copy. Converge app account, names and proxy environment where required.
+  N-->>GW: Return ordered receipts
+  %%> 11. Each guard, path and state mutation has its own durable step or a documented existing executor action. Recheck Incus Running. Loss of an issued lifecycle result retains its fence.
+  GW->>EN: Release post-boot work
+  %%> 12. Club key requires a running copy and the admitted target; use the approved secret path into /run. Require delivery outcome before fleet readiness. Determine enabled boot units from the guest.
+  EN->>N: Deliver key and read units
+  %%> 13. Use instance.club_key on the copy's Node-part and observe its outcome, never the material. Enumerate boot-enabled Process units; wait for FrankenPHP and each applicable unit to be active with empty Job. An active-only answer is insufficient.
+  N-->>GW: Return readiness facts
+  %%> 14. Bound each unit observation and poll separately. The key and boot-unit reads can overlap only after shared guest setup and where the targets are disjoint.
+  GW->>EN: Open the app gate
+  %%> 15. After the boot units answer, remove this Instance's marker with file.ensure absent. Await that receipt before the inner fleet phase. Later fleet failure leaves the marker removed.
+  EN->>N: Check and start guests
+  %%> 16. Reuse the instance.fleet composition inside the start plan. Read all three guests through the verified inner Incus socket; only after all reads start stopped guests independently. These steps belong to the start.
+  EN->>N: Verify the fleet tunnel
+  %%> 17. After guest receipts, read wants link and unit marker independently; observe tunnel unit, restart a failed run once and re-read. Probe Doctor until healthy, then GET Nodes. Rust checks the admitted list is online under the fleet deadline.
+  N-->>GW: Store final observations
+  %%> 18. Consume link/unit/Doctor/Nodes and any restart receipts on the same child. Keep elapsed fleet time and key outcome. A missing tunnel unit on an unsupported seed needs a different complete plan at admission.
+  GW->>EN: Deliver fleet result
+  %%> 19. Decide success from the bound child steps, with failure code and bounded redacted detail. The fleet verdict is a Gateway step with no Node call.
+  Note over EN: Project the child
+  %%> 20. Record power_state=running only on success, nested_fleet_club_key and fleet_seconds when measured. Set fleet_ready_at, clear pending or record fleet_failed_at/error on failure. Release the Instance hold after known terminal work.
+  GW-->>CL: Resume the same launch
+  %%> 21. Parent verifies exact slot and child result before workspace readiness and later launch stages. Start success is independently visible under the child's Operation ID.
