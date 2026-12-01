@@ -22,6 +22,20 @@ start-engine2) start_engine engine2 "$E/engine2.log" "${1:-}" "${2:-3000}" && ec
 stop-engine) stop_pid engine; echo "ok stop-engine" ;;
 stop-engine2) stop_pid engine2; echo "ok stop-engine2" ;;
 stop-serve) stop_pid serve; echo "ok stop-serve" ;;
+# The TLS front the Orbit CLI needs (it accepts only an https Gateway URL): a fixture-only CA and a 127.0.0.1 leaf in
+# $E/tls, and tls-front.php relaying 127.0.0.1:18443 to the Gateway. Prints the CA path for the CLI's ca_path.
+tls-front)
+    T=$E/tls; mkdir -p "$T"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=fx-ca -keyout "$T/ca.key" -out "$T/ca.pem" 2>/dev/null
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=127.0.0.1 -keyout "$T/key.pem" -out "$T/req.csr" 2>/dev/null
+    printf 'subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n' >"$T/ext"
+    openssl x509 -req -in "$T/req.csr" -CA "$T/ca.pem" -CAkey "$T/ca.key" -CAcreateserial -days 1 -extfile "$T/ext" -out "$T/cert.pem" 2>/dev/null
+    chown -R "$AGENT_UID:$AGENT_GID" "$T"
+    setsid setpriv --reuid="$AGENT_UID" --regid="$AGENT_GID" --init-groups php "$HERE/tls-front.php" 127.0.0.1:18443 127.0.0.1:18431 \
+        "$T/cert.pem" "$T/key.pem" </dev/null >>"$E/tls-front.log" 2>&1 &
+    echo $! >"$E/pid/tls-front"
+    for _ in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/18443) 2>/dev/null && { echo "ok tls-front ca=$T/ca.pem"; exit 0; }; sleep 0.1; done
+    echo "tls-front not listening" ;;
 alive)
     case $1 in executor) alive_pid "$E/target/executor.pid" ;; *) alive_pid "$E/pid/$1" ;; esac ;;
 stop-executor)
