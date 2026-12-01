@@ -589,7 +589,7 @@ A MySQL grant names a non-empty subset of `SELECT`, `INSERT`, `UPDATE`, `DELETE`
 
 A statement names one database, one role, or one role on one database. A neighboring database or role stays as it was. A new role gets no password, so credential issuance stays with the Gateway. A database create does not create its owner, and a grant does not create the role or the database. A client that fails answers `mysql.ensure_failed` or `postgres.ensure_failed`. A read-back that differs answers `mysql.not_converged` or `postgres.not_converged`. The detail stays in the log.
 
-A repeat that already holds the state runs the read and answers 0. Each action meets the [five conditions](#what-a-primitive-may-be): one database, one role, or one privilege set on one database for one role; a name that describes that object; every host, port, user, path and name from the Gateway; a read, a change only where the object differs, and a read-back; and a client and statements fixed in Rust.
+A repeat that already holds the state runs the read and answers 0. Each action meets the [five conditions](#what-a-primitive-may-be). It is one database, one role, or one privilege set on one database for one role. The name describes that object. The Gateway sends every host, port, user, path and name. The action reads, changes only where the object differs, and reads it back. The client and the statements are fixed in Rust.
 
 #### Inside an instance
 
