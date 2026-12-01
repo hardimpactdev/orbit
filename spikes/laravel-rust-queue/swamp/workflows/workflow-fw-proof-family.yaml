@@ -64,6 +64,7 @@ jobs:
           front=$("$FX" proc "$FIXTURE" tls-front)
           mkdir -m 0700 "$D/cli-home"
           printf '{"active_gateway":"fx","gateways":{"fx":{"url":"https://127.0.0.1:18443","ca_path":"%s/tls/ca.pem"}}}' "$D" >"$D/cli-home/config.json"
+          chmod 0600 "$D/cli-home/config.json"
           printf '%s rules=%s' "$(echo "$front" | cut -d' ' -f1-2)" "$(sqlite3 "$D/gateway.sqlite" 'select count(*) from firewall_rules where node_id=2')"
         env: &fx {FX: '${{ inputs.fx }}', FIXTURE: '${{ inputs.fixture }}', CLI: '${{ inputs.artifacts + "/cli/apps/cli/orbit" }}', PATH: '${{ inputs.artifacts + "/bin:/usr/bin:/bin:/usr/sbin:/sbin" }}', LD_LIBRARY_PATH: '${{ inputs.artifacts + "/lib" }}'}
   - name: fresh-target

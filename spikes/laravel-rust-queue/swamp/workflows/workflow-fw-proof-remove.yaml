@@ -440,7 +440,7 @@ jobs:
       inputs:
         run: |-
           eval "$LIB"
-          S=$(seed '{"port":"8453","protocol":"tcp","source":"10.231.0.1","label":"proof"}' "rm-seed-busy-$FIXTURE")
+          S=$(seed '{"port":"8443","protocol":"tcp","source":"10.231.0.1","label":"proof"}' "rm-seed-busy-$FIXTURE")
           P=$("$FX" proc "$FIXTURE" stop-executor)
           printf 'seed=%s; %s; holder=%s' "$S" "$P" "$(say "$(allow '{"port":"9300","protocol":"tcp","source":"10.231.0.1"}' "rm-busy-holder-$FIXTURE")")"
         env: *fx
@@ -451,7 +451,7 @@ jobs:
   - name: busy-remove
     dependsOn: [{step: busy-before, condition: {type: succeeded}}]
     task: {type: behavior, behaviorType: command/shell, behaviorName: '${{ "fwp-rm-busy-remove-" + inputs.fixture }}', methodName: execute,
-      inputs: {run: 'eval "$LIB"; say "$(remove ''{"port":"8453"}'' "rm-busy-$FIXTURE")"', env: *fx}}
+      inputs: {run: 'eval "$LIB"; say "$(remove ''{"port":"8443"}'' "rm-busy-$FIXTURE")"', env: *fx}}
   - name: busy-after
     dependsOn: [{step: busy-remove, condition: {type: succeeded}}]
     task: {type: behavior, behaviorType: command/shell, behaviorName: '${{ "fwp-rm-busy-snap-" + inputs.fixture }}', methodName: execute,
@@ -469,7 +469,7 @@ jobs:
           eval "$LIB"
           P=$("$FX" proc "$FIXTURE" start-executor)
           H=$(wait_op "$(sql "select id from operations where kind = 'firewall.allow' and idempotency_key = 'rm-busy-holder-$FIXTURE'")")
-          printf '%s; holder=%s; remove=%s' "$P" "$H" "$(wait_op "$(opid "$(remove '{"port":"8453"}' "rm-busy-retry-$FIXTURE")")")"
+          printf '%s; holder=%s; remove=%s' "$P" "$H" "$(wait_op "$(opid "$(remove '{"port":"8443"}' "rm-busy-retry-$FIXTURE")")")"
         env: *fx
   - name: busy-target verdict
     dependsOn: [{step: busy-release, condition: {type: succeeded}}]
@@ -485,25 +485,38 @@ jobs:
         Setup ${{ steps["busy-setup"].outputs.stdout.trim() }} | refusal ${{ steps["busy-remove"].outputs.stdout.trim() }} | before ${{ steps["busy-before"].outputs.stdout.trim() }} | after ${{ steps["busy-after"].outputs.stdout.trim() }} | release ${{ steps["busy-release"].outputs.stdout.trim() }}
       severity: high
 
-# unsupported-node: the darwin Node 6's recorded rule.
+# unsupported-node: the catalog's recorded rule on Darwin Node 3.
 - name: unsupported-node
   dependsOn: [{job: fixture-up, condition: {type: succeeded}}, {job: busy-target, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}]
   steps:
+  - name: seed-darwin-rule
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rm-unsupported-seed-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          eval "$LIB"
+          sql "insert into firewall_rules(node_id,action,source,protocol,port,status,created_at,updated_at)
+            values(3,'allow','any','tcp','9100','active',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
+        env: *fx
   - name: unsupported-before
+    dependsOn: [{step: seed-darwin-rule, condition: {type: succeeded}}]
     task: {type: behavior, behaviorType: command/shell, behaviorName: '${{ "fwp-rm-unsupported-snap-" + inputs.fixture }}', methodName: execute,
-      inputs: {run: 'eval "$LIB"; printf "%s node6=%s" "$(snap)" "$(record 8080 any 6)"', env: *fx}}
+      inputs: {run: 'eval "$LIB"; printf "%s node3=%s" "$(snap)" "$(record 9100 any 3)"', env: *fx}}
   - name: unsupported-http
     dependsOn: [{step: unsupported-before, condition: {type: succeeded}}]
     task: {type: behavior, behaviorType: command/shell, behaviorName: '${{ "fwp-rm-unsupported-http-" + inputs.fixture }}', methodName: execute,
-      inputs: {run: 'eval "$LIB"; say "$(remove ''{"port":"8080"}'' "" 6)"', env: *fx}}
+      inputs: {run: 'eval "$LIB"; say "$(remove ''{"port":"9100"}'' "" 3)"', env: *fx}}
   - name: unsupported-mcp
     dependsOn: [{step: unsupported-http, condition: {type: succeeded}}]
     task: {type: behavior, behaviorType: command/shell, behaviorName: '${{ "fwp-rm-unsupported-mcp-" + inputs.fixture }}', methodName: execute,
-      inputs: {run: 'eval "$LIB"; mcp ''{"node":6,"port":"8080"}''', env: *fx}}
+      inputs: {run: 'eval "$LIB"; mcp ''{"node":3,"port":"9100"}''', env: *fx}}
   - name: unsupported-after
     dependsOn: [{step: unsupported-mcp, condition: {type: succeeded}}]
     task: {type: behavior, behaviorType: command/shell, behaviorName: '${{ "fwp-rm-unsupported-snap-" + inputs.fixture }}', methodName: execute,
-      inputs: {run: 'eval "$LIB"; printf "%s node6=%s" "$(snap)" "$(record 8080 any 6)"', env: *fx}}
+      inputs: {run: 'eval "$LIB"; printf "%s node3=%s" "$(snap)" "$(record 9100 any 3)"', env: *fx}}
   - name: unsupported-node verdict
     dependsOn: [{step: unsupported-after, condition: {type: succeeded}}]
     task:
@@ -511,7 +524,7 @@ jobs:
       expr: >-
         steps["unsupported-http"].outputs.stdout.trim() == "422 firewall.platform_unsupported"
         && steps["unsupported-mcp"].outputs.stdout.trim() == "true 422 firewall.platform_unsupported"
-        && steps["unsupported-before"].outputs.stdout.trim().endsWith(" node6=1 active/-/-")
+        && steps["unsupported-before"].outputs.stdout.trim().endsWith(" node3=1 active/-/-")
         && steps["unsupported-after"].outputs.stdout.trim() == steps["unsupported-before"].outputs.stdout.trim()
       message: >-
         unsupported-node: want 422 firewall.platform_unsupported over HTTP and MCP, the record still active, and no Operation or order.
