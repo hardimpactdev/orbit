@@ -20,7 +20,10 @@ final class DirectSeedHoldRequest extends OperationPeerRequest
     public function authorize(): bool
     {
         $operation = $this->route('operation');
-        if (! $operation instanceof Operation || $operation->kind !== 'instance.deploy' || $operation->target_type !== 'instance'
+        // A deployment, or the seed refresh of the agent instructions (instance.php_index with `seed_refresh`), retakes the seed.
+        $writer = $operation instanceof Operation && ($operation->kind === 'instance.deploy'
+            || ($operation->kind === 'instance.php_index' && ($operation->input['seed_refresh'] ?? false) === true));
+        if (! $operation instanceof Operation || ! $writer || $operation->target_type !== 'instance'
             || ! Instance::query()->whereKey($operation->target_id)->where('project_id', app(ProofSettings::class)->projectId())
                 ->where('name', DefaultInstanceName::Name)->exists()) {
             throw new ResourceOperationException('operation.seed_hold_forbidden', 'This Operation holds no seed.', 403);

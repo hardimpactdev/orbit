@@ -6,9 +6,28 @@ cases = [
   "test_an_nss_entry_is_appended_once_and_the_manifest_keeps_the_stores_lines",
   "test_a_clone_keeps_the_operator_tunnels_boot_unit_and_loses_the_defaults_other_orbit_units",
   "test_the_bundle_records_each_certificate_by_the_digest_of_its_body",
+  "test_the_manifest_records_the_mail_sockets_wants_links",
+  "test_an_unchanged_agent_folder_is_left_alone_and_a_changed_one_is_made_again",
+  "test_the_agent_digest_reads_the_folder_and_its_links_from_disk_in_the_gateways_form",
+  "test_a_failed_link_inspection_fails_instead_of_counting_as_missing",
+  "test_a_correct_link_is_left_alone_in_either_form_and_a_wrong_one_is_replaced",
+  "test_folder_held_rejects_unreadable_file_and_untraversable_skill_directory",
+  "test_link_comparison_uses_real_parent_directory_when_parent_is_a_symlink",
+  "test_folder_held_rejects_posix_acl_xattr",
+  "test_link_comparison_preserves_relative_link_matching_symlinked_absolute_target",
+  "test_folder_rebuild_strips_inherited_posix_acl_and_verifies_readability",
+  "test_link_comparison_resolves_dotdot_after_target_directory_symlink",
+  "test_agent_digest_records_links_when_config_directory_is_a_symlink",
+  "test_link_rewrites_untraversable_intermediate_dir_and_trailing_slash_on_file",
+  "test_link_rewrites_untraversable_0700_dir_and_symlink_loop_in_held_target",
+  "test_link_hop_limit_counts_held_link_itself",
+  "test_link_uses_effective_consumer_access",
+  "test_link_shared_hop_budget_counts_containing_dir_and_relative_target",
+  "test_agent_digest_aligns_with_link_for_chained_instruction_symlink",
+  "test_ca_links_use_non_root_reader_and_omit_unreadable_from_manifest",
 ]
 file = "swamp/tests/instance_seed_files_test.py"
-cost = 6
+cost = 25
 # The default's clone files and its seed's manifest.
 inputs = [
   "swamp/ansible/instance_seed_files.py",
@@ -20,3 +39,22 @@ inputs = [
 "test_the_bundle_records_each_certificate_by_the_digest_of_its_body" = 1
 "test_the_manifest_records_the_services_digest_the_default_holds" = 1
 "test_a_seed_of_an_older_image_gets_the_github_token_units_in_the_folder_it_lacks" = 1
+"test_the_manifest_records_the_mail_sockets_wants_links" = 1
+"test_a_correct_link_is_left_alone_in_either_form_and_a_wrong_one_is_replaced" = 1
+"test_a_failed_link_inspection_fails_instead_of_counting_as_missing" = 1
+"test_the_agent_digest_reads_the_folder_and_its_links_from_disk_in_the_gateways_form" = 1
+"test_an_unchanged_agent_folder_is_left_alone_and_a_changed_one_is_made_again" = 1
+"test_folder_held_rejects_unreadable_file_and_untraversable_skill_directory" = 1
+"test_link_comparison_uses_real_parent_directory_when_parent_is_a_symlink" = 1
+"test_folder_held_rejects_posix_acl_xattr" = 1
+"test_link_comparison_preserves_relative_link_matching_symlinked_absolute_target" = 1
+"test_folder_rebuild_strips_inherited_posix_acl_and_verifies_readability" = 1
+"test_link_comparison_resolves_dotdot_after_target_directory_symlink" = 1
+"test_agent_digest_records_links_when_config_directory_is_a_symlink" = 1
+"test_link_rewrites_untraversable_intermediate_dir_and_trailing_slash_on_file" = 1
+"test_link_rewrites_untraversable_0700_dir_and_symlink_loop_in_held_target" = 1
+"test_link_hop_limit_counts_held_link_itself" = 1
+"test_link_uses_effective_consumer_access" = 1
+"test_link_shared_hop_budget_counts_containing_dir_and_relative_target" = 1
+"test_agent_digest_aligns_with_link_for_chained_instruction_symlink" = 1
+"test_ca_links_use_non_root_reader_and_omit_unreadable_from_manifest" = 1

@@ -50,6 +50,15 @@ final readonly class InstanceAgentInstructions
     }
 
     /**
+     * Whether a link points into the agent folder: a clone inherits such a link from its seed and writes none, also when a create
+     * admitted before that rule names it.
+     */
+    public static function inherited(string $target): bool
+    {
+        return str_starts_with($target, self::Folder.'/');
+    }
+
+    /**
      * The Project's own files, checked: `AGENTS.md`, and files under `.skills/<skill>/` with plain names; text, within the limits. Other
      * paths in the folder are not agent instructions and stay out. Runs outside a database transaction.
      *

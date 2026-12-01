@@ -209,8 +209,7 @@ function launchFixtureCreate(int $id, string $name): Operation
     return app(ConnLaunchState::class)->admitChild($id, ConnLaunchChild::Create, 'fixture-create', static fn (Operation $launch): array => [
         'operation' => app(OperationIdempotency::class)->under('instance.create', 'fixture-create', hash('sha256', $name),
             fn (): Operation => app(StartDevelopmentInstanceCreateAction::class)->execute(
-                new CreateInstanceData(test()->project->id, test()->host->id, $name, null, null, null), $launch->triggered_by, null,
-                agentFiles: [])),
+                new CreateInstanceData(test()->project->id, test()->host->id, $name, null, null, null), $launch->triggered_by, null)),
         'owned' => true,
     ]);
 }

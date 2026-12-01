@@ -64,7 +64,7 @@ it('preserves an incomplete or ambiguous projection', function (Closure $arrange
     $this->assertDatabaseHas('instances', ['id' => $instance->id, 'development_projection_pending' => true]);
 })->with([
     'no container / restored host' => fn (Instance $instance) => $instance->runtime()->delete(),
-    'seed not ready' => fn (Instance $instance) => $instance->runtime()->update(['seed_commit' => null]),
+    'seed not ready' => fn (Instance $instance) => $instance->runtime()->get()->each->update(['seed_commit' => null]),
     'not active' => fn (Instance $instance) => $instance->update(['status' => 'source_resolved']),
     'inactive app-dev role' => fn (Instance $instance) => $instance->node->roles()->where('role', RoleName::AppDev)->update(['status' => 'removing']),
     'inactive Node' => fn (Instance $instance) => $instance->node->update(['status' => 'removing']),

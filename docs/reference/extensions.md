@@ -70,7 +70,7 @@ Core calls extensions exclusively through these typed interfaces:
 | --- | --- | --- |
 | `App\Domain\Processes\Artifacts\ProcessArtifactPreset` | [`process:artifact:set --preset`](/cli/process/artifact-set) ([Upgrade a Process](/reference/processes-and-schedules#upgrade-a-process)) | `name()` and `fields()` |
 | `App\Domain\Projects\ProjectRemovalHook` | `project:destroy` | Lock and remove extension resources before deleting a Project. |
-| `App\Domain\Projects\ProjectAgentInstructionSource` | Container clone create, `project:show` | Supply Project agent instructions (`documents` returns none when off). |
+| `App\Domain\Projects\ProjectAgentInstructionSource` | The default's seed (deployment and seed refresh), `project:show` | Supply Project agent instructions (`documents` returns none when off). |
 | `App\Domain\GatewayReleases\GatewayReleaseCleanup` | `gateway:release:cleanup` | Reconcile and resume extension cleanup after release switch, once the new scheduler rotated its generation (wait: up to 90 s). |
 | `App\Domain\GatewayReleases\GatewayReleaseFollowUp` | Post-fleet release pass | Advance release follow-up phases (`ai-router` guard). |
 | `App\Domain\RoutedClients\RoutedAgentClients` (binding) | Container create, agent-role converge | Map each router provider to its Conn client and build an agent Node's client profile (`ai-router`; answers while off, as container settings need it). |

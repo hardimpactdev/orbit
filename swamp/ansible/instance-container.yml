@@ -119,6 +119,7 @@
                   | combine(failure_unit_detail) | combine(failure_fleet_detail) | combine(failure_checkout_detail) | combine(checkout_refusal_detail | default({})) | combine(failure_container_detail) | combine(seed_failure | default({})) | combine(php_index_failure | default({})) | combine(fleet_room_failure | default({})) | combine(club_key_carried)
                   | combine(wake_result | default({})) | combine(fleet_refresh_carried)
                   | combine(executor_carried) | combine(workspace_clean_carried | default({}))
+                  | combine({'seed_agent_digest': seed_agent_promoted.digest, 'seed_promoted': true} if seed_agent_promoted is defined else {})
                   | combine({'failed_phase': failure_phase, 'phases_passed': container_phases_passed}
                             if phases is defined else {}))) | to_json }}
             dest: "{{ lookup('ansible.builtin.env', 'ORBIT_RUN') }}/result.json"

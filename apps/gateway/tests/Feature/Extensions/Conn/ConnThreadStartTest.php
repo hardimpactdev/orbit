@@ -515,7 +515,7 @@ describe('the reachable Project directory', function (): void {
         if ($seeded) {
             $default->update(['status' => InstanceState::Reserved]);
         } else {
-            $default->runtime()->update(['seed_commit' => null]);
+            $default->runtime()->get()->each->update(['seed_commit' => null]);
         }
 
         $reason = threadCall($this->phone, 'GET', 'projects?include_unavailable=1')->assertOk()
@@ -759,7 +759,7 @@ describe('ordered start checks for the client', function (): void {
             if ($state === 'active') {
                 $default->update(['status' => InstanceState::Reserved]);
             } elseif ($state === 'seed_snapshot') {
-                $default->runtime()->update(['seed_commit' => null]);
+                $default->runtime()->get()->each->update(['seed_commit' => null]);
             } elseif ($state === 'source_access') {
                 $project->update(['source_access' => 'gh_cli']);
             } elseif ($state === 'node_access') {
@@ -817,7 +817,7 @@ describe('ordered start checks for the client', function (): void {
         if ($failure === 'active') {
             $default->update(['status' => InstanceState::Reserved]);
         } else {
-            $default->runtime()->update(['seed_commit' => null]);
+            $default->runtime()->get()->each->update(['seed_commit' => null]);
         }
         Instance::query()->create(['project_id' => $default->project_id, 'node_id' => $this->beast->id,
             'name' => 'visible', 'checkout_path' => '/srv/visible']);

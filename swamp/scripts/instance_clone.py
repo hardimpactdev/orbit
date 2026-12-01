@@ -400,10 +400,6 @@ def main():
     def inside(member, private="", intent=None):
         # `intent`: the checkout's own copy of the intent, so the T3 part beside it never reads a dict that it changes.
         intent = container if intent is None else intent
-        # Only the agent part reads the agent folder's content (development-containers.md#agent-instructions); every other member's one
-        # argument stays without it, beside the Node runtime helper that the workspace and services parts carry.
-        if member != "agent" and "agent_instructions" in intent.get("clone", {}):
-            intent = {**intent, "clone": {k: v for k, v in intent["clone"].items() if k != "agent_instructions"}}
         if member in {"workspace", "services"}:
             # The guest writes the shipped Node runtime helper itself, in this one exec: no Incus file call, whose helper may exit as
             # the request reaches it (docs/reference/development-containers.md#a-failed-clone-phase-names-its-command). The services
@@ -484,16 +480,38 @@ def main():
         return (f"http://incus/1.0/instances/{urllib.parse.quote(name)}/files?project={urllib.parse.quote(container['project'])}"
                 f"&path={urllib.parse.quote(path)}")
 
+    def file_stat(path, refused="instance.clone_browser_trust_refused"):
+        """What a path is in the copy, its mode, and its uid, from the files API, or (None, None, None) when missing.
+        Fails closed on missing type, or on a directory with missing or malformed octal mode."""
+        result = run(["curl", "--silent", "--output", "/dev/null", "--write-out",
+                      "%{http_code}|%header{x-incus-type}|%header{x-incus-mode}|%header{x-incus-uid}",
+                      "--unix-socket", INCUS_SOCKET, files_url(path)], check=False)
+        out = result.stdout.strip()
+        if "|" in out:
+            parts = out.split("|")
+            code = parts[0].strip() if len(parts) > 0 else ""
+            kind = parts[1].strip() if len(parts) > 1 else ""
+            mode = parts[2].strip() if len(parts) > 2 and parts[2].strip() else None
+            uid_s = parts[3].strip() if len(parts) > 3 and parts[3].strip() else None
+        else:
+            parts = out.split()
+            code = parts[0] if parts else ""
+            kind = parts[1] if len(parts) > 1 else ""
+            mode = parts[2] if len(parts) > 2 else None
+            uid_s = parts[3] if len(parts) > 3 else None
+        if code == "404":
+            return None, None, None
+        if result.returncode or code != "200" or kind not in ("file", "directory", "symlink"):
+            raise RuntimeError(refused)
+        if kind == "directory":
+            if mode is None or not re.fullmatch(r"[0-7]{3,4}", mode):
+                raise RuntimeError(refused)
+        uid = int(uid_s) if uid_s is not None and uid_s.isdigit() else None
+        return kind, mode, uid
+
     def file_type(path, refused="instance.clone_browser_trust_refused"):
         """What a path is in the copy, from the files API's `X-Incus-Type` header, or None when it is missing."""
-        result = run(["curl", "--silent", "--output", "/dev/null", "--write-out", "%{http_code} %header{x-incus-type}", "--unix-socket",
-                      INCUS_SOCKET, files_url(path)], check=False)
-        code, _, kind = result.stdout.strip().partition(" ")
-        if code == "404":
-            return None
-        if result.returncode or code != "200":
-            raise RuntimeError(refused)
-        return kind or "unknown"
+        return file_stat(path, refused)[0]
 
     def file_read(path, refused):
         """A regular file of the copy with its owner and mode, from the files API, or None when it is missing. The headers go to stderr,
@@ -1016,6 +1034,96 @@ def main():
                             changes.append("incus")
                 for item in boot:
                     if "link" in item:
+                        # A link the seed holds naming this file stays as it is, in a relative or an absolute form: only a missing or
+                        # different one is written. A failed inspection fails the copy; it is never taken for a missing link.
+                        link_kind, _, _ = file_stat(item["link"], "instance.clone_trust_unavailable")
+                        if link_kind == "symlink":
+                            held = run(["incus", "query", "--raw", "/1.0/instances/" + name + "/files?project=" + urllib.parse.quote(container["project"])
+                                        + "&path=" + urllib.parse.quote(item["link"])], check=False)
+                            if held.returncode:
+                                raise RuntimeError("instance.clone_trust_unavailable")
+                            held_target = held.stdout.rstrip("\n")
+                            if held_target == item["target"]:
+                                continue
+
+                            def resolve_dir(folder, hops):
+                                cur = "/"
+                                pending = [p for p in folder.split("/") if p and p != "."]
+                                while pending:
+                                    part = pending.pop(0)
+                                    if part == "..":
+                                        cur = os.path.dirname(cur)
+                                        continue
+                                    nxt = os.path.join(cur, part)
+                                    kind, mode, _ = file_stat(nxt, "instance.clone_trust_unavailable")
+                                    if kind == "symlink":
+                                        hops[0] += 1
+                                        if hops[0] > 40:
+                                            return None
+                                        sym = run(["incus", "query", "--raw", "/1.0/instances/" + name + "/files?project=" + urllib.parse.quote(container["project"])
+                                                   + "&path=" + urllib.parse.quote(nxt)], check=False)
+                                        if sym.returncode:
+                                            raise RuntimeError("instance.clone_trust_unavailable")
+                                        sym_target = sym.stdout.rstrip("\n")
+                                        if sym_target.startswith("/"):
+                                            cur = "/"
+                                        pending = [p for p in sym_target.split("/") if p and p != "."] + pending
+                                    elif kind == "directory":
+                                        if (int(mode, 8) & 0o111) != 0o111:
+                                            return None
+                                        cur = nxt
+                                    else:
+                                        return None
+                                return cur
+
+                            def resolve_target(link_path, target, initial_hops=0):
+                                hops = [initial_hops]
+                                base = resolve_dir(os.path.dirname(link_path), hops)
+                                if base is None:
+                                    return None
+                                raw = target if target.startswith("/") else os.path.join(base, target)
+                                trailing_slash = target.endswith("/")
+                                trimmed = raw.rstrip("/")
+                                if not trimmed:
+                                    return "/"
+                                if trailing_slash:
+                                    return resolve_dir(trimmed, hops)
+                                parent, base_name = os.path.split(trimmed)
+                                if base_name in (".", ".."):
+                                    return resolve_dir(trimmed, hops)
+                                real_parent = resolve_dir(parent or "/", hops)
+                                if real_parent is None:
+                                    return None
+                                candidate = os.path.join(real_parent, base_name)
+                                while file_stat(candidate, "instance.clone_trust_unavailable")[0] == "symlink":
+                                    hops[0] += 1
+                                    if hops[0] > 40:
+                                        return None
+                                    sym = run(["incus", "query", "--raw", "/1.0/instances/" + name + "/files?project=" + urllib.parse.quote(container["project"])
+                                               + "&path=" + urllib.parse.quote(candidate)], check=False)
+                                    if sym.returncode:
+                                        raise RuntimeError("instance.clone_trust_unavailable")
+                                    sym_target = sym.stdout.rstrip("\n")
+                                    next_raw = sym_target if sym_target.startswith("/") else os.path.join(os.path.dirname(candidate), sym_target)
+                                    next_trailing = sym_target.endswith("/")
+                                    next_trimmed = next_raw.rstrip("/")
+                                    if not next_trimmed:
+                                        return "/"
+                                    if next_trailing:
+                                        return resolve_dir(next_trimmed, hops)
+                                    n_parent, n_base = os.path.split(next_trimmed)
+                                    if n_base in (".", ".."):
+                                        return resolve_dir(next_trimmed, hops)
+                                    n_real = resolve_dir(n_parent or "/", hops)
+                                    if n_real is None:
+                                        return None
+                                    candidate = os.path.join(n_real, n_base)
+                                return candidate
+
+                            held_resolved = resolve_target(item["link"], held_target, initial_hops=1)
+                            wanted_resolved = resolve_target(item["link"], item["target"], initial_hops=0)
+                            if held_resolved is not None and wanted_resolved is not None and held_resolved == wanted_resolved:
+                                continue
                         change(project + ["file", "create", "--type=symlink", "--force", name + item["link"], item["target"]])
                         continue
                     if "entry" in item:
