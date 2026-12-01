@@ -378,14 +378,14 @@ An executor with the `firewall` family reports these features (`orbit_executor_f
 
 The `host` family (`crates/host`) holds the host-resource primitives of the [catalogue](#the-catalogue). App-dev and vpn enable it from agent 0.36.0 (`NodeExecutorInput::FamilySince`), because the Route steps run there. `route.create`'s, `route.destroy`'s and `route.update`'s flows compose them; `route.create` composes Caddy's access as `posix.acl.ensure` tree orders on a Node that reports `posix.acl.tree`, `posix.acl.tree_options` and `posix.acl.tree_hard_links` ([gateway engine](/reference/gateway-engine#routecreate)). The Route rewrite moves `route.create`, `route.destroy` and `route.update` onto them ([ADR 0271](/decisions/0271-run-operations-on-a-gateway-state-machine-over-nats#actions-that-predate-the-rule)).
 
-Each targets the Node; `file.ensure`, `file.read` and `account.read` may instead act inside one Incus instance on it ([Inside an instance](#inside-an-instance)), and `systemd.unit.read` and `systemd.unit.restart` may act on a unit inside one ([A unit inside an instance](#a-unit-inside-an-instance)). The Gateway sends every path, owner, mode, unit, lock and digest. Content arrives as a blob whose bytes must hash to its SHA-256 reference.
+Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.ensure` and `json.ensure` may instead act inside one Incus instance on it ([Inside an instance](#inside-an-instance)), and `systemd.unit.read` and `systemd.unit.restart` may act on a unit inside one ([A unit inside an instance](#a-unit-inside-an-instance)). The Gateway sends every path, owner, mode, unit, lock and digest. Content arrives as a blob whose bytes must hash to its SHA-256 reference.
 
 | Primitive | Input | Work |
 | --- | --- | --- |
 | `file.ensure` | `state` `file`, `directory`, `link` or `absent`, with path, owner and mode; a file takes exactly one of `content` (a blob) and `source_path` (an absolute path on the Node), and may carry `from_sha256`; with `source_path` it may carry `source_sha256` | Writes a changed file beside its final name and moves it in place, repairs owner and mode, and reads it back |
-| `file.line.ensure` | Path, `state` `present` or `absent`, exactly one of `line` (with an optional `key`), `key` alone when absent, and `block`; optional `from_sha256` | See [One line of a file](#one-line-of-a-file). |
+| `file.line.ensure` | Path, `state` `present` or `absent`, exactly one of `line` (with an optional `key`), `key` alone when absent, and `block`; optional `from_sha256` and `at` (feature `file.line.ensure_at`) | See [One line of a file](#one-line-of-a-file). |
 | `dotenv.ensure` | Path, the user who must own the file, and key/value pairs | Replaces each key's last line or appends it. The file keeps its owner and mode. A missing file, or a link to another user's file, fails. |
-| `json.ensure` | Path, owner and mode, and `keys`: each a `pointer` with `state` `present` and a `value`, or `absent` | Sets or removes each key, writes a changed file as `file.ensure` does, and reads it back. See below. |
+| `json.ensure` | Path, owner and mode, and `keys`: each a `pointer` with `state` `present` and a `value`, or `absent`; optionally `at` (feature `json.ensure_at`) | Sets or removes each key, writes a changed file as `file.ensure` does, and reads it back. See below. |
 | `machine.boot.read` | No fields | Reads `/proc/sys/kernel/random/boot_id` and answers `{"boot_id"}`. Changes nothing. See [The machine boot id](#the-machine-boot-id). |
 | `machine.reboot` | `marker`, one absolute path | Writes the order's nonce and the current boot id, syncs that file, then runs `/usr/bin/systemctl reboot` once for the order. See [The machine boot id](#the-machine-boot-id). |
 | `package.ensure` | `package`, and `state` `present` with one `version` or `absent` | Reads the installed version with `dpkg-query`, installs or removes only that package, and reads it back. See [One Debian package](#one-debian-package). |
@@ -417,7 +417,7 @@ For a plain file the answer adds `content: {"offset", "length", "base64"}`, the 
 
 The Gateway joins the ranges of a file larger than one reply and checks the join against one `sha256`. A file that changed between two ranges answers a different digest, so the join fails its check. `file.read` takes no blob, so the executor fetches none for it on either bus path: a bad `content`, a blob reference in it included, refuses `host.input_invalid` whatever the cache holds, and writes nothing to it. `content` on anything but a plain file, a link, a FIFO or a folder included, fails `file.read_failed`; a missing path still answers `{"state": "absent"}`. Without `content` the answer is byte for byte the one above.
 
-`json.ensure` takes `{"path", "owner": {"user", "group", "mode"}, "from_sha256"?, "keys": [{"pointer", "state": "present", "value"} | {"pointer", "state": "absent"}]}` and answers its number of changes, `0` on a repeat. A key is a JSON Pointer (RFC 6901) below the top object, through objects only: `/editor/fontSize`, with `~1` for `/` and `~0` for `~` in a name. An empty pointer, an empty token, a pointer of 128 tokens or more, a key named twice or a key inside another named key is `host.input_invalid`.
+`json.ensure` takes `{"path", "owner": {"user", "group", "mode"}, "from_sha256"?, "keys": [{"pointer", "state": "present", "value"} | {"pointer", "state": "absent"}]}` and, with feature `json.ensure_at`, the same `at` as `file.ensure`. It answers its number of changes, `0` on a repeat. A key is a JSON Pointer (RFC 6901) below the top object, through objects only: `/editor/fontSize`, with `~1` for `/` and `~0` for `~` in a name. An empty pointer, an empty token, a pointer of 128 tokens or more, a key named twice or a key inside another named key is `host.input_invalid`.
 
 Each key set or removed counts one change, and an owner or mode repaired on a file whose keys already hold counts one. A present key that is missing is added at the end of its object, and a missing object on its path is made. A missing file is made as an object when a key must be present; a missing file stays missing when every key is absent.
 
@@ -438,6 +438,8 @@ These refuse before any write:
 - A key whose path passes a value that is not an object: `json.path_conflict`.
 - A managed number the order decoder may have rounded: `json.number_inexact`.
 - A result that would nest deeper than 128, the depth the reader takes on a repeat: `json.too_deep`.
+
+`at` (feature `json.ensure_at`) names the same file inside one Incus instance, with the same `at` as `file.ensure`. The key counts, the owner and mode, and the validation are the ones above. A link or anything but a plain file fails `json.ensure_failed` before a push. A missing file is made in a parent folder when a key must be present. An edit inside the instance does not write the Node path. An older executor refuses `at`.
 
 A Gateway flow sends the `sha256` it read as the `from_sha256` of the `config.apply` or `file.ensure` that follows, under the lock that guards the file, so a write that replaces a file the Gateway cannot render byte for byte is still guarded.
 
@@ -557,7 +559,7 @@ A refused input runs no reboot command. The same is true when the boot id cannot
 
 #### Inside an instance
 
-`file.ensure`, `file.read` and `account.read` take an optional `at`: `{"instance": {"project", "name"}}`, one Incus instance on the Node. The resource is the path inside that instance. They reach it through the fixed `incus --project <project> file` subcommands alone, never `incus exec`, so nothing runs inside the instance: the Incus daemon reads and writes the path itself, and no user inside it is named.
+`file.ensure`, `file.read`, `account.read`, `file.line.ensure` and `json.ensure` take an optional `at`: `{"instance": {"project", "name"}}`, one Incus instance on the Node. The resource is the path inside that instance. They reach it through the fixed `incus --project <project> file` subcommands alone, never `incus exec`, so nothing runs inside the instance: the Incus daemon reads and writes the path itself, and no user inside it is named.
 
 Only an omitted `at` selects the Node. An `at` of `null`, and a positional array for `at`, `instance`, `owner`, `content` or `blob`, fails `host.input_invalid` before any lookup or write. The names must be ones Incus admits.
 
@@ -738,6 +740,8 @@ Real check after the round-4 review, 2026-11-30, on the same guest: a regular fi
 #### One line of a file
 
 `file.line.ensure` changes one line, or one block of lines between a begin and an end marker, in one existing plain file. Every other byte stays as it was: the other lines, their order, their whitespace, their line endings and whether the file ends with a newline. The file keeps its owner and mode. It answers `1` when the file changed and `0` when it already held the state, so a repeat answers `0`.
+
+`at` (feature `file.line.ensure_at`) names the same file inside one Incus instance, with the same `at` as `file.ensure`. The render, the change count and the validation are the ones above. The push keeps the owner and mode the file already has. A link answers `file.line_link`, anything but a plain file `file.line_not_file`, and a missing file `file.line_missing` when the line must be present, each before a push. An edit inside the instance does not write the Node path. An older executor refuses `at`.
 
 | Input | Present | Absent |
 | --- | --- | --- |
@@ -1067,6 +1071,8 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `systemd.unit.restart_at` | `systemd.unit.restart` | `at`: the unit inside one running Incus instance, restarted as root through `incus exec` |
 | `systemd.unit.restart_reset_failed` | `systemd.unit.restart` | `reset_failed: true`: a `failed` unit is reset before its restart |
 | `systemd.unit.signal_at` | `systemd.unit.signal` | `at`: the unit inside one running Incus instance, signalled as root through `incus exec` |
+| `file.line.ensure_at` | `file.line.ensure` | `at`: one file inside one Incus instance, through `incus file` alone |
+| `json.ensure_at` | `json.ensure` | `at`: one JSON file inside one Incus instance, through `incus file` alone |
 | `systemd.unit.ensure_at` | `systemd.unit.ensure` | `at` with `strict`: the unit inside one running Incus instance, with `daemon-reload` there on `NeedDaemonReload=yes` |
 | `file.read_filesystem` | `file.read` | `filesystem: true`: the file system type of the path (`fstatfs`), also with `at` |
 | `file.read_sealed` | `file.read` | `seal_to` with `content`: the range sealed to an X25519 key, never in clear |

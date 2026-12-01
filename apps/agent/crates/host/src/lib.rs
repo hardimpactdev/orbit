@@ -650,6 +650,10 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "systemd.unit.restart", &["systemd.unit.restart_reset_failed"]),
         // `systemd.unit.signal` takes `at`: the unit inside one running Incus instance, signalled as root through `incus exec`.
         (5, "systemd.unit.signal", &["systemd.unit.signal_at"]),
+        // `file.line.ensure` takes `at`: one file inside one Incus instance, through `incus file` alone.
+        (5, "file.line.ensure", &["file.line.ensure_at"]),
+        // `json.ensure` takes `at`: one JSON file inside one Incus instance, through `incus file` alone.
+        (5, "json.ensure", &["json.ensure_at"]),
         // `systemd.unit.ensure` takes `at` with `strict`: the unit inside one running Incus instance, through `incus exec`, with
         // `daemon-reload` there when systemd reports `NeedDaemonReload=yes` for it.
         (5, "systemd.unit.ensure", &["systemd.unit.ensure_at"]),

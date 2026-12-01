@@ -3,6 +3,9 @@
 //! Written with `file.ensure`'s guards: the file opens without following a link, `from_sha256` guards it, the new bytes
 //! go beside it with the old owner, mode and access list and move in place only while the old file is still as read, the
 //! folder is synced, and the file is read back.
+//!
+//! With `at`, the file is inside one Incus instance, reached through `incus file` alone ([`crate::at`]). The same render
+//! decides the bytes, and the push keeps the owner and mode the file already has. The Node path is not written.
 
 use std::fs as stdfs;
 use std::io::{Read as _, Write as _};
@@ -13,6 +16,7 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::acl::ACCESS;
+use crate::at::{self, Kind};
 use crate::fs;
 use crate::{absolute, invalid, parse, sha256, Failure, Ids, System, DIGEST};
 
@@ -109,8 +113,12 @@ enum Target<'a> {
 /// `owned_revision_conflict` when a guarded file changed outside the render; and `file.line_failed` for a failed read,
 /// write, sync or read-back.
 pub fn line_ensure(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
-    let input: Input = parse(input)?;
+    let (body, at) = at::take(input)?;
+    let input: Input = parse(&body)?;
     let target = target(&input)?;
+    if let Some(at) = at {
+        return line_at(system, &input, &target, &at);
+    }
     let failed = |detail: String| Failure::new("file.line_failed", detail);
     let path = &input.path;
     let dest = system.path(path);
@@ -136,6 +144,48 @@ pub fn line_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
         Some(after) if after.content == wanted && after.ids == before.ids && after.links == 1 && after.acl == before.acl => Ok(1),
         _ => Err(failed(format!("{path} read-back"))),
     }
+}
+
+/// The file inside the instance. A link, a folder or a missing present file fails before a push, and the Node path is not used.
+fn line_at(system: &impl System, input: &Input, target: &Target<'_>, at: &at::At) -> Result<u32, Failure> {
+    let path = &input.path;
+    let failed = |detail: String| Failure::new("file.line_failed", detail);
+    let content = match at.kind(system, path).map_err(failed)? {
+        Some(Kind::Link) => return Err(Failure::new("file.line_link", format!("{path} is a link"))),
+        Some(Kind::Folder) => return Err(Failure::new("file.line_not_file", format!("{path} is not a plain file"))),
+        None => {
+            return match input.state {
+                State::Absent => Ok(0),
+                State::Present => Err(Failure::new("file.line_missing", format!("{path} is missing"))),
+            };
+        }
+        Some(Kind::File) => at
+            .archived(system, path, None, |copy| {
+                let (uid, gid, mode) = system.owner_of(copy)?;
+                Ok((std::fs::read(copy).map_err(|error| error.to_string())?, uid, gid, mode))
+            })
+            .map_err(failed)?
+            .ok_or_else(|| failed(format!("{path} is missing")))?,
+    };
+    let (bytes, uid, gid, mode) = content;
+    let wanted = render(&bytes, target, input.state).map_err(|detail| Failure::new("file.line_ambiguous", format!("{path}: {detail}")))?;
+    if let Some(from) = &input.from_sha256 {
+        if sha256(&bytes) != *from && wanted.is_some() {
+            return Err(Failure::new("owned_revision_conflict", format!("{path} changed outside this render")));
+        }
+    }
+    let Some(wanted) = wanted else {
+        return Ok(0);
+    };
+    at.push(system, path, &wanted, uid, gid, mode).map_err(failed)?;
+    if at.kind(system, path).map_err(failed)? != Some(Kind::File) {
+        return Err(failed(format!("{path} read-back")));
+    }
+    let read = at.archived(system, path, None, |copy| std::fs::read(copy).map_err(|error| error.to_string())).map_err(failed)?;
+    if read.as_deref() != Some(wanted.as_slice()) {
+        return Err(failed(format!("{path} read-back")));
+    }
+    Ok(1)
 }
 
 /// Writes `wanted` to a new file beside `dest` with the owner, mode and access list of `before`, exactly: an access list

@@ -243,6 +243,14 @@ impl System for Incus {
     fn blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
         Err(format!("no blob {sha256}"))
     }
+
+    fn user(&self, name: &str) -> Result<u32, String> {
+        if name == "u" { Ok(1000) } else { Err(format!("no user {name}")) }
+    }
+
+    fn group(&self, name: &str) -> Result<u32, String> {
+        if name == "g" { Ok(1000) } else { Err(format!("no group {name}")) }
+    }
 }
 
 /// A change to the instance before an order runs.
@@ -647,4 +655,49 @@ fn file_read_at_answers_absent_only_for_a_path_that_is_gone_and_fails_every_othe
     if std::fs::metadata("/proc/self").map(|meta| std::os::unix::fs::MetadataExt::uid(&meta)).expect("own uid") != 0 {
         assert_eq!(read(Fault::Bytes).0, Err("file.read_failed"));
     }
+}
+
+#[test]
+fn line_ensure_at_edits_the_guest_file_keeps_its_owner_and_leaves_the_host_path() {
+    let incus = Incus::new();
+    incus.folder("/etc", 0o755);
+    incus.file("/etc/hosts", b"127.0.0.1 localhost\n", 0, 0, 0o644);
+    let order = json!({"path": "/etc/hosts", "state": "present", "line": "127.0.1.1 guest", "at": at()});
+    assert_eq!(line_ensure(&incus, &order), Ok(1));
+    let Entry::File { bytes, uid, gid, mode } = incus.entry("/etc/hosts").expect("guest file") else { panic!("a file") };
+    assert_eq!(bytes, b"127.0.0.1 localhost\n127.0.1.1 guest\n");
+    assert_eq!((uid, gid, mode), (0, 0, 0o644), "the owner and mode stay");
+    assert!(!incus.path("/etc/hosts").exists(), "the host path is untouched");
+    incus.reset();
+    assert_eq!(line_ensure(&incus, &order), Ok(0));
+    assert!(incus.verbs().iter().all(|verb| !verb.starts_with("push")));
+    incus.link("/etc/hosts", "/etc/shadow");
+    incus.file("/etc/shadow", b"secret", 0, 42, 0o640);
+    incus.reset();
+    assert_eq!(line_ensure(&incus, &order).expect_err("link").code, "file.line_link");
+    assert!(incus.verbs().iter().all(|verb| !verb.starts_with("push")));
+    assert_eq!(incus.entry("/etc/shadow"), Some(Entry::File { bytes: b"secret".to_vec(), uid: 0, gid: 42, mode: 0o640 }));
+}
+
+#[test]
+fn json_ensure_at_counts_one_key_keeps_the_rest_and_leaves_the_host_path() {
+    let incus = Incus::new();
+    incus.folder("/app", 0o755);
+    incus.file("/app/settings.json", b"{\"keep\":1}\n", 0, 0, 0o640);
+    let order = json!({"path": "/app/settings.json", "at": at(), "owner": {"user": "u", "group": "g", "mode": "0640"}, "keys": [{"pointer": "/added", "state": "present", "value": 2}]});
+    assert_eq!(json_ensure(&incus, &order), Ok(1));
+    let Entry::File { bytes, uid, gid, mode } = incus.entry("/app/settings.json").expect("guest file") else { panic!("a file") };
+    let text = String::from_utf8(bytes).expect("utf-8");
+    assert!(text.contains("\"keep\""), "{text}");
+    assert!(text.contains("\"added\": 2"), "{text}");
+    assert_eq!((uid, gid, mode), (1000, 1000, 0o640));
+    assert!(!incus.path("/app/settings.json").exists(), "the host path is untouched");
+    incus.reset();
+    assert_eq!(json_ensure(&incus, &order), Ok(0));
+    assert!(incus.verbs().iter().all(|verb| !verb.starts_with("push")));
+    incus.link("/app/settings.json", "/app/other.json");
+    incus.reset();
+    assert_eq!(json_ensure(&incus, &order).expect_err("link").code, "json.ensure_failed");
+    assert!(incus.verbs().iter().all(|verb| !verb.starts_with("push")));
+    assert!(!incus.path("/app/settings.json").exists());
 }

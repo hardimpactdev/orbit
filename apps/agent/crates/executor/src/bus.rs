@@ -727,6 +727,8 @@ mod tests {
             "systemd.unit.restart_at",
             "systemd.unit.restart_reset_failed",
             "systemd.unit.signal_at",
+            "file.line.ensure_at",
+            "json.ensure_at",
             "systemd.unit.ensure_at",
             "file.read_filesystem",
             "file.read_sealed",
