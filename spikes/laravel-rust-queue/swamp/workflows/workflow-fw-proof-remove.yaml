@@ -681,9 +681,7 @@ jobs:
         Setup ${{ steps["verify-setup"].outputs.stdout.trim() }} | failed ${{ steps["verify-remove"].outputs.stdout.trim() }} | retry ${{ steps["verify-retry"].outputs.stdout.trim() }}
       severity: high
 
-# retained-role-line: an operator rule with the tuple of Node 2's managed `orbit:public-ssh-recovery` (allow 2222/tcp from any
-# while no host role closed it); the managed line is in ufw. The allow route skips 2222 as protected, so the operator record
-# is written directly.
+# An active ingress with a publicly activated route owns HTTP on every interface. The operator record overlaps that rule.
 - name: retained-role-line
   dependsOn: [{job: fixture-up, condition: {type: succeeded}}, {job: remove-verify-failed, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}]
   steps:
@@ -696,16 +694,42 @@ jobs:
       inputs:
         run: |-
           set -e; eval "$LIB"
-          "$FX" target "$FIXTURE" -- sh -c 'setsid python3 -I -m http.server 2222 --bind 10.231.0.2 --directory /usr/share >/dev/null 2>&1 </dev/null &'
-          "$FX" target "$FIXTURE" -- ufw allow 2222/tcp comment orbit:public-ssh-recovery >/dev/null
-          timeout 10 sh -c 'until "$0" target "$1" -- ss -Hltn "sport = :2222" | grep -q LISTEN; do sleep 0.2; done' "$FX" "$FIXTURE"
-          sql "insert into firewall_rules (node_id, action, source, protocol, port, status, label, created_at, updated_at) values (2, 'allow', 'any', 'tcp', '2222', 'active', 'operator copy', '2026-12-01 00:00:00', '2026-12-01 00:00:00')"
-          printf 'record=%s; gateway=%s app_prod=%s; rows=%s' "$(record 2222 any)" "$(probe 10.231.0.1 2222)" "$(probe 10.231.1.1 2222)" "$(port_rows 2222)"
+          "$FX" target "$FIXTURE" -- sh -c 'setsid python3 -I -m http.server 80 --bind 10.231.0.2 --directory /usr/share >/dev/null 2>&1 </dev/null &'
+          timeout 10 sh -c 'until "$0" target "$1" -- ss -Hltn "sport = :80" | grep -q LISTEN; do sleep 0.2; done' "$FX" "$FIXTURE"
+          managed_http() {
+            "$FX" in "$FIXTURE" -- curl --noproxy '*' -fsS 'http://127.0.0.1:18431/api/v1/firewall-rules?node=2&managed=1' |
+              jq -cer '[.data[] | select(.node_id == 2) | .managed[] | select(.port == "80") | [.name,.role,.action,.source,.destination,.port,.protocol,.interface]]'
+          }
+          BEFORE=$(managed_http)
+          BLOCKED=$(probe 10.231.0.1 80)
+          sql "pragma foreign_keys=on;
+            begin;
+            insert into clusters (name, state) values ('remove-ingress', 'active');
+            update nodes set cluster_id=(select id from clusters where name='remove-ingress') where id=2;
+            insert into node_roles (node_id, role, status, cluster_id)
+              select id, 'ingress', 'active', cluster_id from nodes where id=2;
+            insert into routes (kind, cluster_id, domain, provenance, publication, status)
+              select 'custom_proxy', cluster_id, 'remove-ingress.invalid', 'explicit', 'public', 'pending' from nodes where id=2;
+            update routes set status='active', replacement_step='public-activated' where domain='remove-ingress.invalid';
+            insert into firewall_rules (node_id, action, source, protocol, port, status, label)
+              values (2, 'allow', 'any', 'tcp', '80', 'active', 'operator copy');
+            commit;"
+          MANAGED=$(managed_http)
+          "$FX" target "$FIXTURE" -- ufw allow 80/tcp comment orbit:ingress-http >/dev/null
+          printf 'before=%s probe=%s; managed=%s; record=%s; gateway=%s app_prod=%s; rows=%s' "$BEFORE" "$BLOCKED" "$MANAGED" "$(record 80 any)" "$(probe 10.231.0.1 80)" "$(probe 10.231.1.1 80)" "$(port_rows 80)"
         env: *fx
-  - name: retained-remove
+  - name: ingress role owns the reachable line
     dependsOn: [{step: retained-setup, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["retained-setup"].outputs.stdout.trim() == 'before=[] probe=000:28; managed=[["orbit:ingress-http","ingress","allow","any","any","80","tcp",null]]; record=1 active/-/-; gateway=200:0 app_prod=200:0; rows=80/tcp ALLOW IN Anywhere # orbit:ingress-http|80/tcp (v6) ALLOW IN Anywhere (v6) # orbit:ingress-http'
+      message: 'Ingress setup: ${{ steps["retained-setup"].outputs.stdout.trim() }}'
+      severity: high
+  - name: retained-remove
+    dependsOn: [{step: ingress role owns the reachable line, condition: {type: succeeded}}]
     task: {type: behavior, behaviorType: command/shell, behaviorName: '${{ "fwp-rm-retained-remove-" + inputs.fixture }}', methodName: execute,
-      inputs: {run: 'eval "$LIB"; say "$(remove ''{"port":"2222","protocol":"tcp"}'' "rm-retained-$FIXTURE")"', env: *fx}}
+      inputs: {run: 'eval "$LIB"; say "$(remove ''{"port":"80","protocol":"tcp"}'' "rm-retained-$FIXTURE")"', env: *fx}}
   - name: retained-observe
     dependsOn: [{step: retained-remove, condition: {type: succeeded}}]
     task:
@@ -717,16 +741,15 @@ jobs:
         run: |-
           eval "$LIB"; OP=$(printf '%s' "$ACT" | cut -d' ' -f2)
           T=$(wait_op "$OP")
-          printf 'terminal=%s; bus=%s; record=%s; gateway=%s app_prod=%s; rows=%s' "$T" "$(bus "$OP")" "$(record 2222 any)" "$(probe 10.231.0.1 2222)" "$(probe 10.231.1.1 2222)" "$(port_rows 2222)"
+          printf 'terminal=%s; bus=%s; record=%s; gateway=%s app_prod=%s; rows=%s' "$T" "$(bus "$OP")" "$(record 80 any)" "$(probe 10.231.0.1 80)" "$(probe 10.231.1.1 80)" "$(port_rows 80)"
         env: {<<: *fx, ACT: '${{ steps["retained-remove"].outputs.stdout.trim() }}'}
   - name: retained-role-line verdict
     dependsOn: [{step: retained-observe, condition: {type: succeeded}}]
     task:
       type: assert
       expr: >-
-        steps["retained-setup"].outputs.stdout.trim().startsWith("record=1 active/-/-; gateway=200:0 app_prod=200:0; rows=2222/tcp ALLOW IN Anywhere # orbit:public-ssh-recovery")
-        && steps["retained-remove"].outputs.stdout.trim().matches("^202 [0-9]+ queued firewall\\.remove$")
-        && steps["retained-observe"].outputs.stdout.trim() == 'terminal=succeeded {"backend":"absent","skipped":"firewall.rule_absent"} null ensure-0:succeeded; bus=orders=1 input={"action":"allow","port":"2222","protocol":"tcp","source":"any","comment":"orbit operator copy","ensure":"absent","retain":true} receipts=1 status=applied changes=0 receipt_id_is_nonce=true; record=0 -; gateway=200:0 app_prod=200:0; rows=' + steps["retained-setup"].outputs.stdout.trim().split("; rows=")[1]
+        steps["retained-remove"].outputs.stdout.trim().matches("^202 [0-9]+ queued firewall\\.remove$")
+        && steps["retained-observe"].outputs.stdout.trim() == 'terminal=succeeded {"backend":"absent","skipped":"firewall.rule_absent"} null ensure-0:succeeded; bus=orders=1 input={"action":"allow","port":"80","protocol":"tcp","source":"any","comment":"orbit operator copy","ensure":"absent","retain":true} receipts=1 status=applied changes=0 receipt_id_is_nonce=true; record=0 -; gateway=200:0 app_prod=200:0; rows=' + steps["retained-setup"].outputs.stdout.trim().split("; rows=")[1]
       message: >-
         retained-role-line: want the order to carry retain true, an applied receipt with 0 changes, the skip, the managed line kept and still connecting, and the operator record deleted.
         Setup ${{ steps["retained-setup"].outputs.stdout.trim() }} | admitted ${{ steps["retained-remove"].outputs.stdout.trim() }} | observed ${{ steps["retained-observe"].outputs.stdout.trim() }}
