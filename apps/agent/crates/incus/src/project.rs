@@ -273,14 +273,14 @@ mod tests {
         })
     }
 
-    fn order(socket: &str, state: &str, config: Value, unset: Value) -> Value {
+    fn order(socket: &str, state: &str, config: &Value, unset: &Value) -> Value {
         json!({ "socket": socket, "name": "inst", "state": state, "config": config, "unset": unset, "timeout_ms": 5000 })
     }
 
     #[test]
     fn a_missing_project_is_created_and_a_repeat_only_reads() {
         let fake = Fake::new();
-        let body = order(&fake.socket(), "present", config(), json!([]));
+        let body = order(&fake.socket(), "present", &config(), &json!([]));
         assert_eq!(project_ensure(&body).expect("create"), 1);
         assert_eq!(project_ensure(&body).expect("again"), 0);
         let methods: Vec<_> = fake.calls().into_iter().map(|call| call.method).collect();
@@ -307,8 +307,8 @@ mod tests {
         let body = order(
             &fake.socket(),
             "present",
-            config(),
-            json!(["restricted.devices.disk.paths"]),
+            &config(),
+            &json!(["restricted.devices.disk.paths"]),
         );
         assert_eq!(project_ensure(&body).expect("patch"), 1);
         assert_eq!(fake.calls()[1].method, "PATCH");
@@ -345,10 +345,10 @@ mod tests {
             order(
                 &socket,
                 "present",
-                json!({ "security.privileged": "true" }),
-                json!([]),
+                &json!({ "security.privileged": "true" }),
+                &json!([]),
             ),
-            order(&socket, "present", config(), json!(["restricted"])),
+            order(&socket, "present", &config(), &json!(["restricted"])),
             json!({ "socket": socket, "name": "inst", "state": "absent", "timeout_ms": 5000, "extra": 1 }),
         ] {
             assert_eq!(
@@ -364,7 +364,7 @@ mod tests {
         let fake = Fake::new();
         let socket = fake.socket();
         fake.insert("/1.0/projects/inst", json!({ "name": "inst", "description": "", "config": {}, "used_by": ["/1.0/instances/app"] }));
-        let absent = order(&socket, "absent", json!({}), json!([]));
+        let absent = order(&socket, "absent", &json!({}), &json!([]));
         assert_eq!(
             project_ensure(&absent).expect_err("used").code,
             "incus.project_in_use"
