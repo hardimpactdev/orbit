@@ -1698,15 +1698,33 @@ fn the_split_index_check_reads_the_index_header_and_writes_nothing() {
 pub(crate) struct Script {
     pub(crate) calls: std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>>,
     pub(crate) rules: Vec<(String, Option<i32>, String, String)>,
+    /// One synthetic answer per entry, applied after `skip` earlier matches of its needle run for real. Later matches
+    /// fall through to `rules`.
+    pub(crate) once: std::sync::Arc<std::sync::Mutex<Vec<Once>>>,
     /// When set, a call inside the instance that no rule matches runs for real on the Node: its `incus exec … runuser -u
     /// <user> --` dropped, its `env -i` and fixed environment kept, these entries added to it.
     pub(crate) real: Option<Vec<String>>,
+}
+
+/// One synthetic answer for a single match of `needle`, after `skip` earlier matches run for real.
+#[derive(Debug)]
+pub(crate) struct Once {
+    pub(crate) needle: String,
+    /// Matches to let through before this answer is used.
+    pub(crate) skip: usize,
+    pub(crate) code: Option<i32>,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+    pub(crate) used: bool,
 }
 
 impl Script {
     pub(crate) fn answer(&self, argv: &[String], env: &[(String, String)]) -> Result<Ran, Failure> {
         self.calls.lock().expect("calls").push(argv.to_vec());
         let joined = argv.join(" ");
+        if let Some(ran) = self.scripted_once(&joined) {
+            return Ok(ran);
+        }
         for (needle, code, stdout, stderr) in &self.rules {
             if joined.contains(needle.as_str()) {
                 return Ok(Ran {
@@ -1754,6 +1772,27 @@ impl Script {
             format!("no rule for {joined}"),
         ))
     }
+
+    /// The one-shot answer for `joined`, when an entry claims it. `None` lets the call fall through.
+    fn scripted_once(&self, joined: &str) -> Option<Ran> {
+        let mut once = self.once.lock().expect("once");
+        for rule in once.iter_mut() {
+            if rule.used || !joined.contains(rule.needle.as_str()) {
+                continue;
+            }
+            if rule.skip > 0 {
+                rule.skip -= 1;
+                return None;
+            }
+            rule.used = true;
+            return Some(Ran {
+                code: rule.code,
+                stdout: rule.stdout.clone().into_bytes(),
+                stderr: rule.stderr.clone(),
+            });
+        }
+        None
+    }
 }
 
 fn recording(rules: &[(&str, Option<i32>, &str, &str)]) -> NodeSystem {
@@ -1779,6 +1818,7 @@ fn recording(rules: &[(&str, Option<i32>, &str, &str)]) -> NodeSystem {
                 String::new(),
             )))
             .collect(),
+        ..Script::default()
     });
     system
 }
