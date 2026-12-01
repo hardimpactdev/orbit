@@ -27,6 +27,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Testing\TestResponse;
+use Tests\Support\RelayTestClient;
 use Tests\Support\SwampNodeFixture;
 
 uses(LazilyRefreshDatabase::class);
@@ -252,4 +253,43 @@ it('stamps a record event at its commit, not at the delayed send after the respo
     app()->terminate();
 
     Event::assertDispatched(RecordBroadcast::class, static fn (RecordBroadcast $event): bool => $event->at === '2026-11-18T12:00:00+00:00');
+});
+
+it('delivers the committed orbit envelope to both transports through a relay outage', function (bool $unreachable): void {
+    $client = RelayTestClient::install();
+    $client->unreachable = $unreachable;
+    Event::fake([RecordBroadcast::class]);
+    DB::transaction(function () use ($client): void {
+        app(RecordEventBroadcaster::class)->broadcast(RecordEventType::NodeUpdated, 'n1', ['sequence' => 8]);
+        expect($client->requests)->toBe([]);
+    });
+    Event::assertDispatched(RecordBroadcast::class, fn (RecordBroadcast $event): bool => $event->broadcastWith()
+        === json_decode($client->requests['orbit.events.node.updated']->body, true));
+    if ($unreachable) {
+        app(RecordEventBroadcaster::class)->broadcast(RecordEventType::NodeDeleted, 'n1', []);
+        Event::assertDispatchedTimes(RecordBroadcast::class, 2);
+        expect(array_keys($client->requests))->toBe(['orbit.events.node.updated']);
+    }
+})->with([false, true]);
+
+it('keeps rollback and private operation events off the record stream', function (): void {
+    $client = RelayTestClient::install();
+    Event::fake([RecordBroadcast::class]);
+    DB::beginTransaction();
+    app(RecordEventBroadcaster::class)->broadcast(RecordEventType::NodeUpdated, 4, []);
+    DB::rollBack();
+    app(RecordEventBroadcaster::class)->broadcast(RecordEventType::OperationUpdated, 9, [], 'operation.9');
+    expect($client->requests)->toBe([]);
+    Event::assertDispatchedTimes(RecordBroadcast::class, 1);
+});
+
+it('delivers to the Reverb event dispatcher before attempting JetStream', function (): void {
+    $client = RelayTestClient::install();
+    $client->unreachable = true;
+    $seen = null;
+    Event::listen(RecordBroadcast::class, function () use ($client, &$seen): void {
+        $seen = array_keys($client->requests);
+    });
+    app(RecordEventBroadcaster::class)->broadcast(RecordEventType::NodeUpdated, 7, []);
+    expect($seen)->toBe([])->and($client->requests)->toHaveKey('orbit.events.node.updated');
 });

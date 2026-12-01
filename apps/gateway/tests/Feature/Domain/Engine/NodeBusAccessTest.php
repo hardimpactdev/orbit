@@ -2,7 +2,9 @@
 
 declare(strict_types=1);
 
+use App\Actions\Broadcasting\ShowRealtimeConfigAction;
 use App\Domain\Engine\NodeBusAccess;
+use App\Domain\Extensions\ExtensionStore;
 use App\Domain\Nodes\NodeExecutorInput;
 use App\Domain\Nodes\RoleName;
 use App\Infrastructure\AgentCommands\AgentDelivery;
@@ -13,6 +15,7 @@ use Basis\Nats\NKeys\Base32;
 use Basis\Nats\NKeys\SecretKey;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
+use Tests\Support\RelayTestClient;
 
 uses(LazilyRefreshDatabase::class);
 
@@ -29,12 +32,12 @@ beforeEach(function (): void {
 });
 
 /** An authorization request as `nats-server` sends it; the callout reads its claims without the server's signature. */
-function busAuthRequest(string $host, string $userKey = 'UCONNECTION', string $server = 'NSERVER'): string
+function busAuthRequest(string $host, string $userKey = 'UCONNECTION', string $server = 'NSERVER', string $transport = 'nats', array $options = []): string
 {
     $part = static fn (array $value): string => rtrim(strtr(base64_encode(json_encode($value, JSON_THROW_ON_ERROR)), '+/', '-_'), '=');
 
     return $part(['typ' => 'JWT', 'alg' => 'ed25519-nkey']).'.'.$part(['iss' => $server, 'nats' => ['type' => 'authorization_request',
-        'user_nkey' => $userKey, 'server_id' => ['id' => $server], 'client_info' => ['host' => $host]]]).'.sig';
+        'user_nkey' => $userKey, 'server_id' => ['id' => $server], 'client_info' => ['id' => 17, 'host' => $host, 'kind' => 'Client', 'type' => $transport], 'connect_opts' => $options]]).'.sig';
 }
 
 /** The claims of a JWT, after checking that the issuer seed signed it. */
@@ -73,8 +76,9 @@ it('sends every connection but the Gateway\'s user to the auth callout', functio
     $config = (string) GatewayBus::config();
     $gateway = NatsCredentials::publicKey(GatewayBus::gatewaySeed());
 
-    expect($config)->toContain('issuer: '.NatsCredentials::publicKey($this->seed).", account: ORBIT, auth_users: [ {$gateway} ]")
-        ->and($config)->toContain("users: [ { nkey: {$gateway} } ]")
+    $relay = NatsCredentials::publicKey(GatewayBus::relaySeed());
+    expect($config)->toContain('issuer: '.NatsCredentials::publicKey($this->seed).", account: ORBIT, auth_users: [ {$gateway}, {$relay} ]")
+        ->and($config)->toContain("users: [ { nkey: {$gateway}, allowed_connection_types: [ STANDARD ] } ]")
         ->and($config)->not->toContain($this->seed);
 });
 
@@ -146,4 +150,53 @@ it('reads back a seed whose last byte, the CRC high byte, is zero', function ():
 
     expect(bin2hex((new Base32)->decode($seed)))->toBe('9500d3dfe71422d2e4bfe291074bc097ecca1bced932b8813286a0ce12806ae115eb9700')
         ->and(strlen(SecretKey::fromSeed($seed)->value))->toBe(SODIUM_CRYPTO_SIGN_SECRETKEYBYTES);
+});
+
+it('grants a websocket peer only the record stream and its own consumer', function (): void {
+    $client = RelayTestClient::install();
+    app(ExtensionStore::class)->set('conn', true);
+    $reply = NatsCredentials::claims(NodeBusAccess::authorize(busAuthRequest('10.44.0.2', transport: 'websocket')));
+    $jwt = NatsCredentials::claims($reply['nats']['jwt']);
+    $name = 'conn-c-NSERVER-17';
+    expect($jwt['name'])->toBe($name)
+        ->and($jwt['aud'])->toBe('RELAY_CLIENTS')
+        ->and($jwt['nats']['sub']['allow'])->toBe(["_INBOX.{$name}.>"])
+        ->and($jwt['nats']['pub']['allow'])->toBe(["relay.open.EVENTS.{$name}.events", "relay.INFO.EVENTS.{$name}", "relay.MSG.NEXT.EVENTS.{$name}"])
+        ->and($jwt['nats'])->not->toHaveKey('resp')
+        ->and($client->requests)->toBe([]);
+    app(ExtensionStore::class)->set('conn', false);
+    $reply = NatsCredentials::claims(NodeBusAccess::authorize(busAuthRequest('10.44.0.2', transport: 'websocket')));
+    expect($reply['nats'])->not->toHaveKey('jwt');
+});
+
+it('refuses executor role confusion', function (string $transport, array $opts): void {
+    $reply = NatsCredentials::claims(NodeBusAccess::authorize(busAuthRequest('10.44.0.2', transport: $transport, options: $opts)));
+    expect($reply['nats'])->not->toHaveKey('jwt');
+})->with([['websocket', ['user' => 'executor']], ['nats', ['auth_token' => 'test']], ['nats', ['user' => 'conn-client']], ['', []]]);
+
+it('only enables the websocket port with both TLS files', function (): void {
+    config(['orbit.engine.nats.ws_cert' => '/etc/nats/cert.pem']);
+    expect(GatewayBus::config())->not->toContain('websocket {');
+    config(['orbit.engine.nats.ws_key' => '/etc/nats/key.pem']);
+    expect(GatewayBus::config())->toContain('same_origin: true, listen: 10.44.0.1:4223, tls { cert_file: "/etc/nats/cert.pem", key_file: "/etc/nats/key.pem"')
+        ->and(app(ShowRealtimeConfigAction::class)->execute()->toArray()['relay_url'])->toBe('wss://10.44.0.1:4223');
+});
+
+it('refuses websocket peers after removal and unknown addresses', function (string $host): void {
+    $this->node->forceFill(['status' => 'removing'])->saveQuietly();
+    $reply = NatsCredentials::claims(NodeBusAccess::authorize(busAuthRequest($host, transport: 'websocket')));
+    expect($reply['nats']['error'])->toBe('peer.identity_unknown')->and($reply['nats'])->not->toHaveKey('jwt');
+})->with(['10.44.0.2', '10.44.0.99']);
+
+it('pins the WSS listener to a distinct transport-aware callout issuer', function (): void {
+    $request = busAuthRequest('10.44.0.2');
+    $legacy = busSignedClaims(NodeBusAccess::authorize($request), $this->seed);
+    config(['orbit.engine.nats.ws_cert' => '/cert', 'orbit.engine.nats.ws_key' => '/key']);
+    $seed = GatewayBus::calloutSeed();
+    $issuer = NatsCredentials::publicKey($seed);
+    $response = busSignedClaims(NodeBusAccess::authorize($request), $seed);
+    expect($legacy['iss'])->not->toBe($issuer)
+        ->and(GatewayBus::config())->toContain("issuer: {$issuer},")->not->toContain('issuer: '.$legacy['iss'])
+        ->and($response['iss'])->toBe($issuer)
+        ->and(busSignedClaims($response['nats']['jwt'], $seed)['iss'])->toBe($issuer);
 });

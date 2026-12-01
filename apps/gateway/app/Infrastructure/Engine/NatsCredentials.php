@@ -12,7 +12,7 @@ use SensitiveParameter;
 
 /**
  * The nkeys and JWTs of the machine bus's auth callout (ADR 0271; docs/reference/gateway-engine.md#authentication). The
- * Gateway holds one account seed, `ORBIT_NATS_SEED`. Its public key is the callout's issuer, which `nats-server` trusts, and
+ * Gateway holds one account seed, `ORBIT_NATS_SEED`. It supplies the callout issuer (domain-separated when WSS is enabled), and
  * the Gateway's own nkey user derives from it. A Node holds no credential: the callout answers each of its connections with a
  * short-lived user JWT that the issuer signs. The JWTs follow the format of `nsc`: `ed25519-nkey`, claims version 2.
  */
@@ -28,6 +28,11 @@ final readonly class NatsCredentials
     public static function newSeed(): string
     {
         return self::seed(self::PrefixAccount, random_bytes(SODIUM_CRYPTO_SIGN_SEEDBYTES));
+    }
+
+    public static function websocketCalloutSeed(#[SensitiveParameter] string $accountSeed): string
+    {
+        return self::seed(self::PrefixAccount, hash_hmac('sha256', 'orbit-nats-account:callout-v2', $accountSeed, true));
     }
 
     /** The seed of a user derived from the account seed: the same name always gives the same key. */
@@ -51,12 +56,12 @@ final readonly class NatsCredentials
      * @param  list<string>  $subscribe
      */
     public static function userJwt(#[SensitiveParameter] string $issuerSeed, string $userKey, string $name, string $account, array $publish,
-        array $subscribe, int $now, int $expires): string
+        array $subscribe, int $now, int $expires, bool $respond = true): string
     {
         return self::jwt($issuerSeed, ['iat' => $now, 'exp' => $expires, 'name' => $name, 'sub' => $userKey, 'aud' => $account,
             'nats' => ['type' => 'user', 'version' => 2, 'pub' => ['allow' => $publish], 'sub' => ['allow' => $subscribe],
                 // One reply to each request the user receives, within five seconds: a Node answers a signed read this way.
-                'resp' => ['max' => 1, 'ttl' => 5_000_000_000],
+                ...($respond ? ['resp' => ['max' => 1, 'ttl' => 5_000_000_000]] : []),
                 'subs' => -1, 'data' => -1, 'payload' => -1]]);
     }
 

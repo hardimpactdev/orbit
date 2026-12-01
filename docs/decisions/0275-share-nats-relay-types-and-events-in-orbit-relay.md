@@ -24,7 +24,7 @@ The [Gateway state machine](/decisions/0271-run-operations-on-a-gateway-state-ma
 
 | Feature | Contract |
 | --- | --- |
-| Default (empty) | Validated IDs, machine orders, outcomes, receipts, capabilities, record events, target notices and canonical bus names. The only direct dependencies are serde, serde_json and thiserror. |
+| Default (empty) | Validated IDs, machine orders, outcomes, receipts, capabilities, record events, target notices and canonical bus names. The only direct dependencies are serde, serde_json, sha2 and thiserror. |
 | `crypto` | Ed25519 signing, pinned-key verification and Curve25519 sealed boxes compatible with the PHP Gateway. |
 | `nats` | JetStream helpers over async-nats. The crate requests Tokio sync and time and supports Conn Server's single-threaded runtime. |
 | `ws` | Native WebSockets through async-nats. Apple clients supply a custom TLS configuration using rustls-platform-verifier for the iOS trust store. |

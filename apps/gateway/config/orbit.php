@@ -98,6 +98,9 @@ return [
         'kinds' => array_values(array_filter(array_map(trim(...), explode(',', (string) env('ORBIT_ENGINE_KINDS', ''))))),
         'nats' => [
             'port' => (int) env('ORBIT_NATS_PORT', 4222),
+            'ws_port' => (int) env('ORBIT_NATS_WS_PORT', 4223),
+            'ws_cert' => env('ORBIT_NATS_WS_CERT'),
+            'ws_key' => env('ORBIT_NATS_WS_KEY'),
             // The account nkey seed (`orbit:engine-keys`): it signs the auth callout's answers, and the Gateway's user derives from it.
             'seed' => env('ORBIT_NATS_SEED'),
         ],

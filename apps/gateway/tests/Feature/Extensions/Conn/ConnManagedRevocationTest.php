@@ -4,20 +4,24 @@ declare(strict_types=1);
 
 use App\Actions\Nodes\RemoveNodeAccessAction;
 use App\Domain\Broadcasting\RealtimeConnection;
+use App\Domain\Engine\NodeBusAccess;
 use App\Domain\Extensions\ExtensionStore;
 use App\Domain\Nodes\NodeAccessRemovalHook;
 use App\Domain\Nodes\NodeAccessRemovalTransactionHook;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\WebSocket\WebSocketCredentialManager;
 use App\Domain\WebSocket\WebSocketCredentials;
+use App\Infrastructure\Engine\NatsCredentials;
 use App\Models\Activity;
 use App\Models\Node;
 use App\Models\NodeAccess;
 use App\Models\NodeRole;
+use Illuminate\Contracts\Broadcasting\Broadcaster;
 use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Broadcast;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
@@ -30,11 +34,13 @@ use Orbit\Extensions\Conn\Domain\ConnSessionLifetime;
 use Orbit\Extensions\Conn\Domain\Managed\ConnManagedAuthority;
 use Orbit\Extensions\Conn\Domain\Managed\ConnManagedNoticePublisher;
 use Orbit\Extensions\Conn\Domain\Managed\ConnManagedRevocation;
+use Orbit\Extensions\Conn\Domain\Managed\RelayConnManagedNoticePublisher;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
 use Orbit\Extensions\Conn\Models\ConnManagedRevision;
 use Orbit\Extensions\Conn\Models\ConnManagedTarget;
 use Orbit\Extensions\Conn\Models\ConnManagedToken;
 use Orbit\Extensions\Conn\Models\ConnOwedGatewayRevoke;
+use Tests\Support\RelayTestClient;
 
 uses(LazilyRefreshDatabase::class);
 
@@ -202,11 +208,10 @@ describe('enrolment', function (): void {
         rmdir($directory);
     });
 
-    it('refuses an environment ID that is not a lowercase canonical UUID', function (): void {
-        managed_environment('env-beast', $this->serving);
-
-        $this->artisan('conn:managed-target:enrol', ['environment_id' => 'env-beast', '--credential-file' => sys_get_temp_dir().'/never'])
-            ->expectsOutputToContain('conn.managed_environment_id_invalid')->assertFailed();
+    it('enrols a registered environment with a non-UUID ID', function (): void {
+        managed_environment('a.1', $this->serving);
+        [$target] = managed_enrol('a.1');
+        expect($target->environment_id)->toBe('a.1');
     });
 });
 
@@ -797,4 +802,59 @@ describe('unregister', function (): void {
         expect(ConnOwedGatewayRevoke::query()->count())->toBe(0)
             ->and(ConnEnvironment::query()->where('environment_id', $this->environmentId)->sole()->admin_session)->toBe('admin-token');
     });
+});
+
+it('binds relay access to the serving peer, credential and generation', function (): void {
+    $client = RelayTestClient::install();
+    $authorize = function (string $host, int $generation, string $credential): array {
+        $claims = ['nats' => ['user_nkey' => 'UCONNECT', 'server_id' => ['id' => 'NSERVER'],
+            'client_info' => ['id' => 37, 'kind' => 'Client', 'type' => 'websocket', 'host' => $host],
+            'connect_opts' => ['user' => "conn-target:{$this->environmentId}:{$generation}", 'pass' => $credential]]];
+        $request = 'header.'.base64_encode(json_encode($claims, JSON_THROW_ON_ERROR)).'.sig';
+
+        return NatsCredentials::claims(NodeBusAccess::authorize($request))['nats'];
+    };
+    config(['orbit.engine.nats.ws_key' => '/tls/key', 'orbit.engine.nats.ws_cert' => '/tls/cert']);
+    managed_target_call($this->serving, $this->credential, $this->target, 'realtime')
+        ->assertOk()->assertJsonPath('data.relay_url', 'wss://10.44.0.2:4223');
+    $name = 'conn-t-NSERVER-37';
+    $scope = 'orbit.conn.target.'.hash('sha256', $this->environmentId).'.1.revoked';
+    $response = $authorize($this->serving->wireguard_ip, 1, $this->credential);
+    $jwt = NatsCredentials::claims($response['jwt']);
+    expect($client->requests)->toBe([])
+        ->and($jwt['aud'])->toBe('RELAY_CLIENTS')
+        ->and($jwt['nats']['sub']['allow'])->toBe(["_INBOX.{$name}.>"])
+        ->and($jwt['nats']['pub']['allow'])->toBe(["relay.open.TARGET_NOTICES.{$name}.{$scope}", "relay.INFO.TARGET_NOTICES.{$name}", "relay.MSG.NEXT.TARGET_NOTICES.{$name}"])
+        ->and($jwt['nats'])->not->toHaveKey('resp')
+        ->and($authorize($this->serving->wireguard_ip, 2, $this->credential))->not->toHaveKey('jwt')
+        ->and($authorize($this->serving->wireguard_ip, 1, 'incorrect'))->not->toHaveKey('jwt')
+        ->and($authorize($this->stranger->wireguard_ip, 1, $this->credential))->not->toHaveKey('jwt');
+    app(ExtensionStore::class)->set('conn', false);
+    expect($authorize($this->serving->wireguard_ip, 1, $this->credential))->not->toHaveKey('jwt');
+});
+
+it('sends the same revocation to Reverb even when JetStream fails', function (bool $unreachable): void {
+    $client = RelayTestClient::install();
+    $client->unreachable = $unreachable;
+    app()->forgetInstance(RealtimeConnection::class);
+    $this->mock(WebSocketCredentialManager::class)->shouldReceive('current')->andReturn(new WebSocketCredentials('app', 'key', 'secret'));
+    $data = ['environment_id' => $this->environmentId, 'generation' => 1, 'revision' => 3, 'edge_ids' => [14]];
+    $channel = 'private-conn-target.'.$this->target->id.'.1';
+    $broadcaster = Mockery::mock(Broadcaster::class);
+    $broadcaster->expects('broadcast')->withArgs(fn (array $channels, string $event, array $payload): bool => (string) $channels[0] === $channel && $event === 'conn.authority.revoked' && $payload === $data);
+    Broadcast::extend('reverb', fn () => $broadcaster);
+
+    expect(app(RelayConnManagedNoticePublisher::class)->publish($channel, $data))->toBeTrue()
+        ->and(json_decode($client->requests['orbit.conn.target.'.hash('sha256', $this->environmentId).'.1.revoked']->body, true))->toBe($data);
+})->with([false, true]);
+
+it('keeps the Reverb sent marker clear when only JetStream accepts a revocation', function (): void {
+    $client = RelayTestClient::install();
+    app()->forgetInstance(RealtimeConnection::class);
+    $this->mock(WebSocketCredentialManager::class)->shouldReceive('current')->andReturn(null);
+    app()->instance(ConnManagedNoticePublisher::class, app(RelayConnManagedNoticePublisher::class));
+    managed_remove($this->operator, $this->serving, $this->callerA)->assertOk();
+    $subject = 'orbit.conn.target.'.hash('sha256', $this->environmentId).'.1.revoked';
+    expect($client->requests)->toHaveKey($subject)
+        ->and(ConnManagedRevision::query()->sole()->notice_sent_at)->toBeNull();
 });

@@ -135,7 +135,8 @@ final readonly class NodeFirewallRuleCatalog
             RoleName::Gateway => [
                 $this->rule('orbit:gateway-https', '443', 'any', 'orbit'),
                 // The machine bus: Node executors reach nats-server over WireGuard only, once the Gateway runs it (ADR 0271).
-                ...(GatewayBus::enabled() ? [$this->rule('orbit:gateway-nats', '4222', 'any', 'orbit')] : []),
+                ...(GatewayBus::enabled() ? [$this->rule('orbit:gateway-nats', (string) GatewayBus::port(), 'any', 'orbit')] : []),
+                ...(($port = GatewayBus::wsPort()) !== null ? [$this->rule('orbit:gateway-nats-ws', (string) $port, 'any', 'orbit')] : []),
             ],
             RoleName::CiRunner => [new UfwManagedRule(
                 new UfwRuleShape('orbit-ci-runners', 'allow', 'fwd', 'any', 'any', 'any', 'any', 'orbitci0', null, null),

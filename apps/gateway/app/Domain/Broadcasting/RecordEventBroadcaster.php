@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Domain\Broadcasting;
 
+use App\Infrastructure\Engine\EngineBus;
 use Closure;
 use Illuminate\Contracts\Broadcasting\Broadcaster;
 use Illuminate\Support\Facades\Broadcast;
@@ -106,6 +107,15 @@ final class RecordEventBroadcaster
      * @param  array<string, mixed>  $context
      */
     public function deliver(RecordBroadcast|NamedBroadcast $event, array $context): void
+    {
+        $this->deliverReverb($event, $context);
+        if ($event instanceof RecordBroadcast && $event->channel === 'orbit') {
+            app(EngineBus::class)->publishEvent($event->type, $event->id, $event->at, $event->data);
+        }
+    }
+
+    /** @param array<string, mixed> $context */
+    private function deliverReverb(RecordBroadcast|NamedBroadcast $event, array $context): void
     {
         try {
             $connections = $this->realtime->all();
