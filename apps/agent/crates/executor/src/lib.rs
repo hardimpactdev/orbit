@@ -477,12 +477,12 @@ fn route<T>(
     )
 }
 
-/// `machine.reboot`: the marker is synced, then `/usr/bin/systemctl reboot` runs, unless it already holds this order's nonce.
-/// The receipt says the reboot was requested, or that this order already requested it. It is not the Operation's success.
+/// `machine.reboot`: the marker is synced, then `/usr/bin/systemctl reboot` runs, unless it already holds this order's
+/// operation reference. A later send of the same step carries a new nonce and that same reference. The receipt says
+/// the reboot was requested, or that this step already requested it. It is not the Operation's success.
 fn machine_reboot(order: &VerifiedOrder) -> Outcome {
     let system = orbit_executor_host::NodeSystem::new(bus::BLOBS_PATH);
-    let nonce = order.nonce().to_string();
-    orbit_executor_host::machine_reboot(&system, order.input(), &nonce).map_or_else(
+    orbit_executor_host::machine_reboot(&system, order.input(), order.operation().as_str()).map_or_else(
         |failure| {
             log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));
             Outcome::failed(failure.code)

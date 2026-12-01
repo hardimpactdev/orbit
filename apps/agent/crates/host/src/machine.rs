@@ -1,9 +1,9 @@
 //! `machine.boot.read` and `machine.reboot`: the kernel boot id, and one reboot of this machine.
 //!
-//! The boot id is `/proc/sys/kernel/random/boot_id`. The reboot is bound to its order: the order names the marker
-//! file, and the primitive writes the order's nonce and the current boot id there, syncs that file, then runs
-//! `/usr/bin/systemctl reboot`. The same nonce does not reboot again. The journal does not survive a reboot; the
-//! marker file does.
+//! The boot id is `/proc/sys/kernel/random/boot_id`. The reboot is bound to the step reference its order carries:
+//! the order names the marker file, and the primitive writes that reference and the current boot id there, syncs
+//! that file, then runs `/usr/bin/systemctl reboot`. The same reference does not reboot again. The journal does
+//! not survive a reboot; the marker file does.
 
 use std::fs::File;
 use std::io::Read as _;
@@ -44,9 +44,9 @@ pub enum Reboot {
         /// The boot id written to the marker.
         boot_id: String,
     },
-    /// The marker already held this order's nonce, so the reboot command did not run.
+    /// The marker already held this step reference, so the reboot command did not run.
     AlreadyRequested {
-        /// The boot id the marker holds.
+        /// The boot id written when the reboot was requested.
         boot_id: String,
     },
 }
@@ -59,7 +59,7 @@ struct RebootInput {
 }
 
 struct Marker {
-    nonce: String,
+    step: String,
     boot_id: String,
 }
 
@@ -78,43 +78,44 @@ pub fn boot_read(system: &impl System, input: &serde_json::Value) -> Result<Boot
     })
 }
 
-/// Requests one reboot, once for `nonce`. The input is `{"marker": "<absolute path>"}`. When the marker
-/// already holds `nonce`, the reboot command does not run.
+/// Requests one reboot, once for `step`. The input is `{"marker": "<absolute path>"}`. When the marker
+/// already holds `step`, the reboot command does not run, and the receipt keeps the boot id already stored.
 ///
-/// The marker is two lines, the nonce and the current boot id, synced before `/usr/bin/systemctl reboot`.
-/// A failed write, sync, or read-back removes a marker this call created and runs no command. A command that
-/// fails leaves the marker, so a repeat of this nonce does not reboot again.
+/// `step` is the stable identity the order carries, compared as text. The marker is two lines, that identity
+/// and the current boot id, synced before `/usr/bin/systemctl reboot`. A failed write, sync, or read-back
+/// removes a marker this call created and runs no command. A command that fails leaves the marker, so a
+/// repeat of this identity does not reboot again.
 ///
 /// # Errors
 ///
 /// `host.input_invalid` for an input other than the marker path, a path that is not absolute in one spelling,
-/// or a nonce that is not 32 lowercase hex digits. `machine.reboot_failed` when the boot id cannot be read,
-/// the marker cannot be written, synced, or read back, or the reboot command fails.
+/// or a step reference that is not 1 to 128 characters of `[A-Za-z0-9._:-]`. `machine.reboot_failed` when the
+/// boot id cannot be read, the marker cannot be written, synced, or read back, or the reboot command fails.
 pub fn machine_reboot(
     system: &impl System,
     input: &serde_json::Value,
-    nonce: &str,
+    step: &str,
 ) -> Result<Reboot, Failure> {
     if !input.is_object() {
         return Err(invalid("input"));
     }
     let RebootInput { marker } = parse(input)?;
-    if !nonce_ok(nonce) {
-        return Err(invalid("nonce"));
+    if !step_ok(step) {
+        return Err(invalid("step"));
     }
     if !bounded(&marker) {
         return Err(invalid("marker"));
     }
     let path = system.path(&marker);
     if let Some(held) = read_marker(&path)? {
-        if held.nonce == nonce {
+        if held.step == step {
             return Ok(Reboot::AlreadyRequested {
                 boot_id: held.boot_id,
             });
         }
     }
     let boot_id = kernel_boot_id(system, "machine.reboot_failed")?;
-    let bytes = format!("{nonce}\n{boot_id}\n").into_bytes();
+    let bytes = format!("{step}\n{boot_id}\n").into_bytes();
     store(system, &path, &bytes)?;
     if let Err(detail) = system.change(REBOOT_SECONDS, &strings(REBOOT)) {
         return Err(Failure::new("machine.reboot_failed", detail));
@@ -148,7 +149,7 @@ fn read_marker(path: &Path) -> Result<Option<Marker>, Failure> {
 }
 
 /// Writes the marker under a new name, syncs the file and the folder that holds it, and reads it back.
-/// A failure after the rename removes the new file so this nonce is not recorded, and the caller does not reboot.
+/// A failure after the rename removes the new file so this step is not recorded, and the caller does not reboot.
 fn store(system: &impl System, path: &Path, bytes: &[u8]) -> Result<(), Failure> {
     let failed = |detail: String| Failure::new("machine.reboot_failed", detail);
     fs::write_new(
@@ -202,23 +203,24 @@ fn parse_boot_id(bytes: &[u8]) -> Option<String> {
 
 fn parse_marker(bytes: &[u8]) -> Option<Marker> {
     let text = std::str::from_utf8(bytes).ok()?;
-    let (nonce, rest) = text.split_once('\n')?;
+    let (step, rest) = text.split_once('\n')?;
     let boot_id = rest.strip_suffix('\n')?;
-    if boot_id.contains('\n') || !nonce_ok(nonce) || !boot_uuid(boot_id) {
+    if boot_id.contains('\n') || !step_ok(step) || !boot_uuid(boot_id) {
         return None;
     }
     Some(Marker {
-        nonce: nonce.to_owned(),
+        step: step.to_owned(),
         boot_id: boot_id.to_owned(),
     })
 }
 
-/// An order nonce: 32 lowercase hex digits.
-fn nonce_ok(nonce: &str) -> bool {
-    nonce.len() == 32
-        && nonce
+/// The step reference an order carries: 1 to 128 characters of `[A-Za-z0-9._:-]`.
+fn step_ok(step: &str) -> bool {
+    !step.is_empty()
+        && step.len() <= 128
+        && step
             .bytes()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
 }
 
 /// The boot id's one spelling: 8-4-4-4-12 lowercase hex.

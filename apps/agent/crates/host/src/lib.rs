@@ -14,8 +14,8 @@
 //! - [`dotenv_ensure`] (`dotenv.ensure`): keys of one dotenv file.
 //! - [`json_ensure`] (`json.ensure`): keys of one JSON file, each present with a value or absent.
 //! - [`boot_read`] (`machine.boot.read`): the kernel boot id, read only.
-//! - [`machine_reboot`] (`machine.reboot`): one reboot of this machine, once for the order, recorded in the marker file
-//!   the order names.
+//! - [`machine_reboot`] (`machine.reboot`): one reboot of this machine, once for the step reference the order carries,
+//!   recorded in the marker file the order names.
 //! - [`package_ensure`] (`package.ensure`): one Debian package at one exact version, or absent.
 //! - [`acl_ensure`] (`posix.acl.ensure`): one entry of the access or default list of one path, or of one folder tree.
 //! - [`trust_ensure`] (`ca.trust.ensure`): one certificate in the system trust store.
