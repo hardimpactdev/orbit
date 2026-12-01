@@ -2,7 +2,9 @@
 //! one privilege set of one role on one database. The Gateway names the object and the session. The client is fixed here.
 //!
 //! The password is read from the file the order names and passed as `PGPASSWORD`. It is never an argument, and it is never
-//! copied into a receipt, a result or a log line. Creating a role sets no password.
+//! copied into a receipt, a result or a log line. Creating a role sets no password. An existing database is transferred
+//! only when `expected_owner` names its current owner, and an existing role's rights change only when `expected_role`
+//! names those rights.
 
 use serde::Deserialize;
 
@@ -13,6 +15,7 @@ use crate::{parse, Failure, System};
 
 const FAILED: &str = "postgres.ensure_failed";
 const DIVERGED: &str = "postgres.not_converged";
+const CONFLICT: &str = "postgres.name_conflict";
 const PASSWORD: &str = "postgres.password_unreadable";
 /// A `PostgreSQL` identifier holds at most 63 bytes (`NAMEDATALEN` minus one).
 const MAX_NAME: usize = 63;
@@ -44,6 +47,13 @@ struct DatabaseInput {
         reason = "deny_unknown_fields keeps the key; the value is read from the raw input"
     )]
     owner: Option<String>,
+    /// Kept so an unknown field fails. The value is read from the raw input, so a JSON null is refused.
+    #[serde(default)]
+    #[expect(
+        dead_code,
+        reason = "deny_unknown_fields keeps the key; the value is read from the raw input"
+    )]
+    expected_owner: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -56,6 +66,13 @@ struct RoleInput {
     catalog: String,
     role: String,
     state: Presence,
+    /// Kept so an unknown field fails. The value is read from the raw input, so a JSON null is refused.
+    #[serde(default)]
+    #[expect(
+        dead_code,
+        reason = "deny_unknown_fields keeps the key; the value is read from the raw input"
+    )]
+    expected_role: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -78,12 +95,14 @@ struct GrantInput {
     privileges: Option<Vec<String>>,
 }
 
-/// Creates the named database owned by `owner`, changes the owner when it differs, or drops the database. A database
-/// that already holds the state answers 0. A neighbor is not named. The owner is not created here.
+/// Creates the named database owned by `owner`, transfers it when `expected_owner` names the current owner, or drops the
+/// database. A database that already has another owner is left unchanged. A database that already holds the state answers
+/// 0. A neighbor is not named. The owner is not created here.
 ///
 /// # Errors
 ///
-/// `host.input_invalid`, `postgres.password_unreadable`, `postgres.ensure_failed` or `postgres.not_converged`.
+/// `host.input_invalid`, `postgres.password_unreadable`, `postgres.name_conflict`, `postgres.ensure_failed` or
+/// `postgres.not_converged`.
 pub fn postgres_database_ensure(
     _system: &impl System,
     input: &serde_json::Value,
@@ -91,6 +110,7 @@ pub fn postgres_database_ensure(
     let parsed: DatabaseInput = parse(input)?;
     let database = name(&parsed.database, "database")?;
     let owner = owner(input, parsed.state)?;
+    let expected = expected_owner(input, parsed.state)?;
     let (args, password) = open(
         &parsed.host,
         parsed.port,
@@ -100,10 +120,15 @@ pub fn postgres_database_ensure(
     )?;
     let query = format!("SELECT pg_catalog.pg_get_userbyid(datdba) FROM pg_catalog.pg_database WHERE datname = '{database}';\n");
     let held = read_owner(&args, &password, &query)?;
-    match (&held, &owner) {
-        (Some(current), Some(wanted)) if current == wanted => return Ok(0),
-        (None, None) => return Ok(0),
-        (None, Some(wanted)) => {
+    match database_plan(held.as_deref(), owner.as_deref(), expected.as_deref()) {
+        DatabasePlan::Ready => return Ok(0),
+        DatabasePlan::Refuse => {
+            return Err(Failure::new(CONFLICT, "the database has another owner"));
+        }
+        DatabasePlan::Create => {
+            let Some(wanted) = owner.as_deref() else {
+                return Err(Failure::new(CONFLICT, "the database has another owner"));
+            };
             run_sql(
                 "psql",
                 "PGPASSWORD",
@@ -113,7 +138,10 @@ pub fn postgres_database_ensure(
                 FAILED,
             )?;
         }
-        (Some(_), Some(wanted)) => {
+        DatabasePlan::Transfer => {
+            let Some(wanted) = owner.as_deref() else {
+                return Err(Failure::new(CONFLICT, "the database has another owner"));
+            };
             run_sql(
                 "psql",
                 "PGPASSWORD",
@@ -123,7 +151,7 @@ pub fn postgres_database_ensure(
                 FAILED,
             )?;
         }
-        (Some(_), None) => {
+        DatabasePlan::Drop => {
             run_sql(
                 "psql",
                 "PGPASSWORD",
@@ -140,18 +168,21 @@ pub fn postgres_database_ensure(
     Ok(1)
 }
 
-/// Creates a login role with no superuser, createdb, createrole or replication right, corrects those rights, or drops
-/// the role. The statement sets no password. A role that already holds the state answers 0.
+/// Creates a login role with no superuser, createdb, createrole or replication right, corrects those rights when
+/// `expected_role` names the current rights, or drops the role. A role that already exists with other rights is left
+/// unchanged. The statement sets no password. A role that already holds the state answers 0.
 ///
 /// # Errors
 ///
-/// `host.input_invalid`, `postgres.password_unreadable`, `postgres.ensure_failed` or `postgres.not_converged`.
+/// `host.input_invalid`, `postgres.password_unreadable`, `postgres.name_conflict`, `postgres.ensure_failed` or
+/// `postgres.not_converged`.
 pub fn postgres_role_ensure(
     _system: &impl System,
     input: &serde_json::Value,
 ) -> Result<u32, Failure> {
     let parsed: RoleInput = parse(input)?;
     let role = name(&parsed.role, "role")?;
+    let expected = expected_role(input, parsed.state)?;
     let (args, password) = open(
         &parsed.host,
         parsed.port,
@@ -161,22 +192,38 @@ pub fn postgres_role_ensure(
     )?;
     let query = format!("SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, rolreplication FROM pg_catalog.pg_roles WHERE rolname = '{role}';\n");
     let held = read_role(&args, &password, &query)?;
-    match parsed.state {
-        Presence::Present if held.as_deref() == Some(ROLE) => Ok(0),
-        Presence::Absent if held.is_none() => Ok(0),
-        Presence::Present => {
-            let statement = if held.is_none() {
-                format!("CREATE ROLE \"{role}\" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION;\n")
-            } else {
-                format!("ALTER ROLE \"{role}\" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION;\n")
-            };
-            run_sql("psql", "PGPASSWORD", &args, &password, &statement, FAILED)?;
+    match role_plan(parsed.state, held.as_deref(), expected.as_deref()) {
+        RolePlan::Ready => Ok(0),
+        RolePlan::Refuse => Err(Failure::new(CONFLICT, "the role has other rights")),
+        RolePlan::Create => {
+            run_sql(
+                "psql",
+                "PGPASSWORD",
+                &args,
+                &password,
+                &format!("CREATE ROLE \"{role}\" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION;\n"),
+                FAILED,
+            )?;
             if read_role(&args, &password, &query)?.as_deref() != Some(ROLE) {
                 return Err(Failure::new(DIVERGED, "the role read back differs"));
             }
             Ok(1)
         }
-        Presence::Absent => {
+        RolePlan::Correct => {
+            run_sql(
+                "psql",
+                "PGPASSWORD",
+                &args,
+                &password,
+                &format!("ALTER ROLE \"{role}\" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION;\n"),
+                FAILED,
+            )?;
+            if read_role(&args, &password, &query)?.as_deref() != Some(ROLE) {
+                return Err(Failure::new(DIVERGED, "the role read back differs"));
+            }
+            Ok(1)
+        }
+        RolePlan::Drop => {
             run_sql(
                 "psql",
                 "PGPASSWORD",
@@ -241,6 +288,89 @@ fn owner(input: &serde_json::Value, state: Presence) -> Result<Option<String>, F
             Ok(Some(name.clone()))
         }
         (Presence::Present, _) => Err(crate::invalid("owner is not one unquoted identifier")),
+    }
+}
+
+/// The owner the database has now. Naming it authorizes a transfer to `owner`. Omitting it adopts only a missing database.
+fn expected_owner(input: &serde_json::Value, state: Presence) -> Result<Option<String>, Failure> {
+    match (state, input.get("expected_owner")) {
+        (_, None) => Ok(None),
+        (Presence::Absent, Some(_)) => {
+            Err(crate::invalid("an absent database names no expected_owner"))
+        }
+        (Presence::Present, Some(serde_json::Value::String(name)))
+            if identifier(name, MAX_NAME) =>
+        {
+            Ok(Some(name.clone()))
+        }
+        (Presence::Present, _) => Err(crate::invalid(
+            "expected_owner is not one unquoted identifier",
+        )),
+    }
+}
+
+/// The five rights the role has now: login, superuser, createdb, createrole, replication, each `t` or `f`.
+fn expected_role(input: &serde_json::Value, state: Presence) -> Result<Option<String>, Failure> {
+    match (state, input.get("expected_role")) {
+        (_, None) => Ok(None),
+        (Presence::Absent, Some(_)) => {
+            Err(crate::invalid("an absent role names no expected_role"))
+        }
+        (Presence::Present, Some(serde_json::Value::String(flags))) if role_flags(flags) => {
+            Ok(Some(flags.clone()))
+        }
+        (Presence::Present, _) => Err(crate::invalid(
+            "expected_role is not the current login, superuser, createdb, createrole and replication flags",
+        )),
+    }
+}
+
+fn role_flags(value: &str) -> bool {
+    let parts: Vec<&str> = value.split('|').collect();
+    parts.len() == 5 && parts.iter().all(|flag| *flag == "t" || *flag == "f")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DatabasePlan {
+    Ready,
+    Refuse,
+    Create,
+    Transfer,
+    Drop,
+}
+
+fn database_plan(held: Option<&str>, owner: Option<&str>, expected: Option<&str>) -> DatabasePlan {
+    match (held, owner, expected) {
+        (Some(current), Some(wanted), _) if current == wanted => DatabasePlan::Ready,
+        (None, None, _) => DatabasePlan::Ready,
+        (None, Some(_), None) => DatabasePlan::Create,
+        (Some(current), Some(wanted), Some(named)) if named == current && current != wanted => {
+            DatabasePlan::Transfer
+        }
+        (Some(_), None, None) => DatabasePlan::Drop,
+        _ => DatabasePlan::Refuse,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RolePlan {
+    Ready,
+    Refuse,
+    Create,
+    Correct,
+    Drop,
+}
+
+fn role_plan(state: Presence, held: Option<&str>, expected: Option<&str>) -> RolePlan {
+    match (state, held, expected) {
+        (Presence::Present, Some(flags), _) if flags == ROLE => RolePlan::Ready,
+        (Presence::Absent, None, _) => RolePlan::Ready,
+        (Presence::Present, None, None) => RolePlan::Create,
+        (Presence::Present, Some(flags), Some(named)) if named == flags && flags != ROLE => {
+            RolePlan::Correct
+        }
+        (Presence::Absent, Some(_), None) => RolePlan::Drop,
+        _ => RolePlan::Refuse,
     }
 }
 

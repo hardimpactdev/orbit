@@ -1,8 +1,9 @@
 //! `mysql.database.ensure`, `mysql.role.ensure` and `mysql.grant.ensure`: one `MySQL` database, one `MySQL` role, or one
 //! privilege set of one role on one database. The Gateway names the object and the session. The client is fixed here.
 //!
-//! The password is read from the file the order names and passed as `MYSQL_PWD`. It is never an argument, and it is never
-//! copied into a receipt, a result or a log line.
+//! The session password is read from the file the order names and passed as `MYSQL_PWD`. A present role also names
+//! `credential_file`. That credential is installed while the account is locked, and the account is unlocked only after it
+//! is installed. Neither value is an argument, and neither is copied into a receipt, a result or a log line.
 
 use std::io::Write as _;
 use std::process::{Command, Stdio};
@@ -48,6 +49,24 @@ enum Presence {
     Absent,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lock {
+    Locked,
+    Unlocked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Credential {
+    Installed,
+    Missing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Account {
+    lock: Lock,
+    credential: Credential,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DatabaseInput {
@@ -70,6 +89,13 @@ struct RoleInput {
     catalog: String,
     role: String,
     state: Presence,
+    /// Kept so an unknown field fails. The value is read from the raw input, so a JSON null is refused.
+    #[serde(default)]
+    #[expect(
+        dead_code,
+        reason = "deny_unknown_fields keeps the key; the value is read from the raw input"
+    )]
+    credential_file: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -130,7 +156,8 @@ pub fn mysql_database_ensure(
     Ok(1)
 }
 
-/// Creates the account `role`@`%` unlocked, unlocks it when it is locked, or drops it. The statement sets no password.
+/// Creates the account `role`@`%` locked, installs the credential from `credential_file` while it stays locked, and unlocks
+/// it only after that credential is installed, or drops the account. A failed install or unlock leaves the account locked.
 /// An account that already holds the state answers 0. An account of the same name at another host is not named.
 ///
 /// # Errors
@@ -139,6 +166,7 @@ pub fn mysql_database_ensure(
 pub fn mysql_role_ensure(_system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
     let parsed: RoleInput = parse(input)?;
     let role = name(&parsed.role, "role")?;
+    let secret = credential_secret(input, parsed.state)?;
     let (args, password) = open(
         &parsed.host,
         parsed.port,
@@ -146,25 +174,27 @@ pub fn mysql_role_ensure(_system: &impl System, input: &serde_json::Value) -> Re
         &parsed.password_file,
         &parsed.catalog,
     )?;
-    let query =
-        format!("SELECT account_locked FROM mysql.user WHERE User = '{role}' AND Host = '%';\n");
-    let held = read_lock(&args, &password, &query)?;
-    match parsed.state {
-        Presence::Present if held == Some(false) => Ok(0),
-        Presence::Absent if held.is_none() => Ok(0),
-        Presence::Present => {
-            let statement = if held.is_none() {
-                format!("CREATE USER '{role}'@'%' ACCOUNT UNLOCK;\n")
-            } else {
-                format!("ALTER USER '{role}'@'%' ACCOUNT UNLOCK;\n")
+    let query = format!(
+        "SELECT account_locked, IF(authentication_string = '', 'N', 'Y') FROM mysql.user WHERE User = '{role}' AND Host = '%';\n"
+    );
+    let held = read_account(&args, &password, &query)?;
+    match (parsed.state, held) {
+        (
+            Presence::Present,
+            Some(Account {
+                lock: Lock::Unlocked,
+                credential: Credential::Installed,
+            }),
+        )
+        | (Presence::Absent, None) => Ok(0),
+        (Presence::Present, _) => {
+            let Some(secret) = secret else {
+                return Err(crate::invalid("a present role names a credential file"));
             };
-            run_sql("mysql", "MYSQL_PWD", &args, &password, &statement, FAILED)?;
-            if read_lock(&args, &password, &query)? != Some(false) {
-                return Err(Failure::new(DIVERGED, "the role read back differs"));
-            }
+            install_credential(&args, &password, &role, &secret, &query)?;
             Ok(1)
         }
-        Presence::Absent => {
+        (Presence::Absent, Some(_)) => {
             run_sql(
                 "mysql",
                 "MYSQL_PWD",
@@ -173,7 +203,7 @@ pub fn mysql_role_ensure(_system: &impl System, input: &serde_json::Value) -> Re
                 &format!("DROP USER '{role}'@'%';\n"),
                 FAILED,
             )?;
-            if read_lock(&args, &password, &query)?.is_some() {
+            if read_account(&args, &password, &query)?.is_some() {
                 return Err(Failure::new(DIVERGED, "the role read back differs"));
             }
             Ok(1)
@@ -247,8 +277,8 @@ fn read_database(
     }
 }
 
-/// `None` when the account is absent, otherwise whether `account_locked` is `Y`.
-fn read_lock(args: &[String], password: &str, query: &str) -> Result<Option<bool>, Failure> {
+/// `None` when the account is absent. Otherwise the lock and whether `authentication_string` holds a credential.
+fn read_account(args: &[String], password: &str, query: &str) -> Result<Option<Account>, Failure> {
     match rows(&run_sql(
         "mysql",
         "MYSQL_PWD",
@@ -260,10 +290,123 @@ fn read_lock(args: &[String], password: &str, query: &str) -> Result<Option<bool
     .as_slice()
     {
         [] => Ok(None),
-        ["N"] => Ok(Some(false)),
-        ["Y"] => Ok(Some(true)),
+        [row] => match row.split('\t').collect::<Vec<_>>().as_slice() {
+            [lock, credential] => Ok(Some(Account {
+                lock: account_lock(lock)?,
+                credential: account_credential(credential)?,
+            })),
+            _ => Err(Failure::new(FAILED, "the role read cannot be read")),
+        },
         _ => Err(Failure::new(FAILED, "the role read cannot be read")),
     }
+}
+
+fn account_lock(value: &str) -> Result<Lock, Failure> {
+    match value {
+        "Y" => Ok(Lock::Locked),
+        "N" => Ok(Lock::Unlocked),
+        _ => Err(Failure::new(FAILED, "the role read cannot be read")),
+    }
+}
+
+fn account_credential(value: &str) -> Result<Credential, Failure> {
+    match value {
+        "Y" => Ok(Credential::Installed),
+        "N" => Ok(Credential::Missing),
+        _ => Err(Failure::new(FAILED, "the role read cannot be read")),
+    }
+}
+
+/// The credential a present role installs. An absent role names no credential file.
+fn credential_secret(
+    input: &serde_json::Value,
+    state: Presence,
+) -> Result<Option<String>, Failure> {
+    match (state, input.get("credential_file")) {
+        (Presence::Absent, None) => Ok(None),
+        (Presence::Absent, Some(_)) => {
+            Err(crate::invalid("an absent role names no credential file"))
+        }
+        (Presence::Present, Some(serde_json::Value::String(path))) => {
+            Ok(Some(read_password(path, PASSWORD)?))
+        }
+        (Presence::Present, _) => Err(crate::invalid("a present role names a credential file")),
+    }
+}
+
+/// Creates a missing account locked, installs `secret` while the account stays locked, then unlocks it.
+fn install_credential(
+    args: &[String],
+    password: &str,
+    role: &str,
+    secret: &str,
+    query: &str,
+) -> Result<(), Failure> {
+    if read_account(args, password, query)?.is_none() {
+        run_sql(
+            "mysql",
+            "MYSQL_PWD",
+            args,
+            password,
+            &format!("CREATE USER '{role}'@'%' ACCOUNT LOCK;\n"),
+            FAILED,
+        )?;
+        match read_account(args, password, query)? {
+            Some(Account {
+                lock: Lock::Locked,
+                credential: Credential::Missing,
+            }) => {}
+            _ => return Err(Failure::new(DIVERGED, "the role read back differs")),
+        }
+    }
+    let quoted = sql_literal(secret);
+    let escaped = quoted[1..quoted.len() - 1].to_owned();
+    run_sql_hiding(
+        "mysql",
+        "MYSQL_PWD",
+        args,
+        password,
+        &format!("ALTER USER '{role}'@'%' IDENTIFIED BY {quoted} ACCOUNT LOCK;\n"),
+        FAILED,
+        &[secret, &escaped],
+    )?;
+    match read_account(args, password, query)? {
+        Some(Account {
+            lock: Lock::Locked,
+            credential: Credential::Installed,
+        }) => {}
+        _ => return Err(Failure::new(DIVERGED, "the role read back differs")),
+    }
+    run_sql(
+        "mysql",
+        "MYSQL_PWD",
+        args,
+        password,
+        &format!("ALTER USER '{role}'@'%' ACCOUNT UNLOCK;\n"),
+        FAILED,
+    )?;
+    match read_account(args, password, query)? {
+        Some(Account {
+            lock: Lock::Unlocked,
+            credential: Credential::Installed,
+        }) => Ok(()),
+        _ => Err(Failure::new(DIVERGED, "the role read back differs")),
+    }
+}
+
+/// A MySQL single-quoted literal. `\` and `'` are escaped so the credential stays one token.
+fn sql_literal(value: &str) -> String {
+    let mut literal = String::with_capacity(value.len() + 2);
+    literal.push('\'');
+    for ch in value.chars() {
+        match ch {
+            '\\' => literal.push_str("\\\\"),
+            '\'' => literal.push_str("''"),
+            _ => literal.push(ch),
+        }
+    }
+    literal.push('\'');
+    literal
 }
 
 fn read_privileges(args: &[String], password: &str, query: &str) -> Result<Vec<String>, Failure> {
@@ -509,7 +652,8 @@ pub(crate) fn present_privileges(
     Ok(names)
 }
 
-/// Reads the password file without following a link. The detail never includes the bytes.
+/// Reads the password file without following a link. The open is nonblocking, and only a regular file is read, so a FIFO
+/// cannot wait. The detail never includes the bytes.
 pub(crate) fn read_password(path: &str, code: &'static str) -> Result<String, Failure> {
     let refused = || Failure::new(code, "the password file cannot be read");
     if !crate::absolute(path) {
@@ -517,12 +661,15 @@ pub(crate) fn read_password(path: &str, code: &'static str) -> Result<String, Fa
     }
     let fd = rustix::fs::open(
         path,
-        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
         rustix::fs::Mode::empty(),
     )
     .map_err(|_| refused())?;
     let meta = rustix::fs::fstat(&fd).map_err(|_| refused())?;
-    if !rustix::fs::FileType::from_raw_mode(meta.st_mode).is_file() {
+    if rustix::fs::FileType::from_raw_mode(meta.st_mode) != rustix::fs::FileType::RegularFile {
         return Err(refused());
     }
     let mut file = std::fs::File::from(fd);
@@ -557,6 +704,19 @@ pub(crate) fn run_sql(
     sql: &str,
     code: &'static str,
 ) -> Result<String, Failure> {
+    run_sql_hiding(program, password_var, args, password, sql, code, &[])
+}
+
+/// [`run_sql`], also removing every string in `redact` from a failure detail. The session password is always removed.
+fn run_sql_hiding(
+    program: &str,
+    password_var: &str,
+    args: &[String],
+    password: &str,
+    sql: &str,
+    code: &'static str,
+    redact: &[&str],
+) -> Result<String, Failure> {
     let path = std::env::var("PATH").unwrap_or_else(|_| crate::CLEAN_PATH.to_owned());
     let mut command = Command::new(crate::TIMEOUT);
     command.arg("30").arg(program).args(args);
@@ -582,7 +742,10 @@ pub(crate) fn run_sql(
             .status
             .code()
             .map_or_else(|| "signal".to_owned(), |exit| exit.to_string());
-        let err = scrub(&String::from_utf8_lossy(&output.stderr), password);
+        let mut secrets = Vec::with_capacity(redact.len() + 1);
+        secrets.push(password);
+        secrets.extend_from_slice(redact);
+        let err = scrub(&String::from_utf8_lossy(&output.stderr), &secrets);
         let err = err.trim();
         let err: String = err.chars().take(300).collect();
         let detail = if err.is_empty() {
@@ -597,12 +760,18 @@ pub(crate) fn run_sql(
     Ok(text.strip_suffix('\n').unwrap_or(&text).to_owned())
 }
 
-fn scrub(text: &str, password: &str) -> String {
-    if password.is_empty() {
-        text.to_owned()
-    } else {
-        text.replace(password, "[redacted]")
+fn scrub(text: &str, secrets: &[&str]) -> String {
+    let mut ordered: Vec<&str> = secrets
+        .iter()
+        .copied()
+        .filter(|secret| !secret.is_empty())
+        .collect();
+    ordered.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+    let mut scrubbed = text.to_owned();
+    for secret in ordered {
+        scrubbed = scrubbed.replace(secret, "[redacted]");
     }
+    scrubbed
 }
 
 fn rows(text: &str) -> Result<Vec<&str>, Failure> {

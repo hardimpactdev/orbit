@@ -98,6 +98,7 @@ fn postgres_corrects_an_owner_a_superuser_and_a_wider_grant() {
     let system = system();
     let mut database = order(&world, "app", "present");
     database["owner"] = json!("owner");
+    database["expected_owner"] = json!("old");
     assert_eq!(
         postgres_database_ensure(&system, &database).expect("owner"),
         1
@@ -108,7 +109,7 @@ fn postgres_corrects_an_owner_a_superuser_and_a_wider_grant() {
     );
     let role = json!({
         "host": "127.0.0.1", "port": 5432, "user": "postgres", "password_file": password(&world),
-        "catalog": "postgres", "role": "app", "state": "present"
+        "catalog": "postgres", "role": "app", "state": "present", "expected_role": "t|t|f|f|f"
     });
     assert_eq!(postgres_role_ensure(&system, &role).expect("role"), 1);
     assert_eq!(postgres_role_ensure(&system, &role).expect("replay"), 0);
@@ -224,4 +225,86 @@ fn postgres_creates_a_role_without_a_password_clause() {
         .all(|call| !call.stdin.contains("PASSWORD") && !call.stdin.contains("other")));
     assert_eq!(world.state()["pg_roles"]["app"], "t|f|f|f|f");
     assert_eq!(world.state()["pg_roles"]["other"], "t|f|f|f|f");
+}
+
+#[test]
+fn postgres_refuses_another_owner_and_a_privileged_role_until_the_order_names_them() {
+    let world = world(&json!({
+        "pg_databases": {"app": "old", "other": "other"},
+        "pg_roles": {"app": "t|t|f|f|f", "other": "t|f|f|f|f"}
+    }));
+    let system = system();
+    let mut database = order(&world, "app", "present");
+    database["owner"] = json!("owner");
+    let error = postgres_database_ensure(&system, &database).expect_err("unowned");
+    assert_eq!(error.code, "postgres.name_conflict");
+    database["expected_owner"] = json!("owner");
+    let error = postgres_database_ensure(&system, &database).expect_err("wrong owner");
+    assert_eq!(error.code, "postgres.name_conflict");
+    let mut role = json!({
+        "host": "127.0.0.1", "port": 5432, "user": "postgres", "password_file": password(&world),
+        "catalog": "postgres", "role": "app", "state": "present"
+    });
+    let error = postgres_role_ensure(&system, &role).expect_err("privileged");
+    assert_eq!(error.code, "postgres.name_conflict");
+    role["expected_role"] = json!("t|f|f|f|f");
+    let error = postgres_role_ensure(&system, &role).expect_err("wanted flags");
+    assert_eq!(error.code, "postgres.name_conflict");
+    let state = world.state();
+    assert_eq!(state["pg_databases"]["app"], "old");
+    assert_eq!(state["pg_roles"]["app"], "t|t|f|f|f");
+    assert_eq!(state["pg_databases"]["other"], "other");
+    assert_eq!(state["pg_roles"]["other"], "t|f|f|f|f");
+    assert!(world
+        .calls()
+        .iter()
+        .all(|call| call.stdin.starts_with("SELECT")));
+
+    database["expected_owner"] = json!("old");
+    assert_eq!(
+        postgres_database_ensure(&system, &database).expect("transfer"),
+        1
+    );
+    role["expected_role"] = json!("t|t|f|f|f");
+    assert_eq!(postgres_role_ensure(&system, &role).expect("correct"), 1);
+    let state = world.state();
+    assert_eq!(state["pg_databases"]["app"], "owner");
+    assert_eq!(state["pg_roles"]["app"], "t|f|f|f|f");
+    assert_eq!(state["pg_databases"]["other"], "other");
+    assert_eq!(
+        postgres_database_ensure(&system, &database).expect("replay"),
+        0
+    );
+    assert_eq!(postgres_role_ensure(&system, &role).expect("replay"), 0);
+    assert_eq!(world.state()["pg_databases"]["app"], "owner");
+    assert_eq!(
+        world
+            .calls()
+            .iter()
+            .filter(|call| call.stdin.starts_with("ALTER DATABASE"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        world
+            .calls()
+            .iter()
+            .filter(|call| call.stdin.starts_with("ALTER ROLE"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn postgres_refuses_a_fifo_password_file_before_the_client_starts() {
+    let world = world(&json!({}));
+    let system = system();
+    let mut order = order(&world, "app", "present");
+    order["owner"] = json!("owner");
+    order["password_file"] = json!(crate::mysql_tests::fifo(&world));
+    crate::mysql_tests::assert_refused_before_client(
+        &world,
+        "postgres.password_unreadable",
+        move || postgres_database_ensure(&system, &order),
+    );
 }
