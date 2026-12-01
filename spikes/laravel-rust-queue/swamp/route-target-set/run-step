@@ -6,7 +6,7 @@ NAME=$1 leg=$2 step=$3
 [[ $NAME =~ ^wr-rt-[a-z0-9-]{1,14}$ && $leg =~ ^(php|rust)$ ]]
 B="$base"
 if [[ $leg == rust ]]; then B="$base/candidate"; fi
-export FX_ROOT="$base/runs" FX_ARTIFACTS=$(cat "$B/artifacts")
+export FX_ROOT="$base/runs" FX_ARTIFACTS=$(cat "$B/artifacts.path")
 export PATH="$FX_ARTIFACTS/bin:$PATH"
 export LD_LIBRARY_PATH="$FX_ARTIFACTS/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fx() { "$base/fixture/fx" "$@"; }
@@ -44,6 +44,10 @@ case $step in
         mkdir -p "$evidence"
         sha256sum "$FX_ARTIFACTS/orbit-agent" "$FX_ARTIFACTS/nats-server" "$base/repo/workflows/workflow-route-target-set-r2.yaml" >"$evidence/staged-hashes"
         cat "$B/source" >"$evidence/source"
+        if [[ $leg == rust ]]; then
+            cp "$B/release.json" "$evidence/release.json"
+            sha256sum "$B/rust-gateway" >>"$evidence/staged-hashes"
+        fi
         fx up "$NAME"
         fx in "$NAME" -- "$base/proof/control" "$D" "$B" "$leg"
         fx target "$NAME" -- sh -ec '
@@ -132,6 +136,7 @@ case $step in
     cleanup)
         if [[ -d $D ]]; then
             mkdir -p "$evidence"
+            if [[ -r "$D/keys/gateway.pub" ]]; then cp "$D/keys/gateway.pub" "$evidence/gateway-order-public-key"; fi
             if [[ -f $D/accepted.json || -f $evidence/accepted.json ]]; then
                 sqlite3 -json "$D/gateway.sqlite" "select * from operation_engine_steps where operation_id in (select id from operations where kind='route.target_set')" >"$evidence/steps.json"
             fi

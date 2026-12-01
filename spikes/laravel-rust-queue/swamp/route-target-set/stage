@@ -24,8 +24,8 @@ python3 worker-routing/prepare.py "$1"
 python3 proof/prepare.py "$1"
 cp proof/proof.yaml repo/workflows/workflow-route-target-set-r2.yaml
 printf "%s\n" "$2" > source
-printf "%s\n" /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts > artifacts
-LD_LIBRARY_PATH="$(cat artifacts)/lib" "$(cat artifacts)/bin/jq" -r .binary_source_commit "$(cat artifacts)/manifest.json" > executor-source
+printf "%s\n" /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts > artifacts.path
+LD_LIBRARY_PATH="$(cat artifacts.path)/lib" "$(cat artifacts.path)/bin/jq" -r .binary_source_commit "$(cat artifacts.path)/manifest.json" > executor-source
 mkdir -p php/swamp/.swamp/pulled-extensions
 cp -a --reflink=auto /home/orbit/orbit/swamp/.swamp/pulled-extensions/@swamp php/swamp/.swamp/pulled-extensions/
 cd php/swamp

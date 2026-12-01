@@ -67,6 +67,9 @@ else
     export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
     export SWAMP_CONFIG_DIR=/home/orbit/.config/swamp SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
     export SWAMP_REPO_DIR="$B/php/swamp"
+    export SWAMP_HOME="$D/swamp-home" DENO_DIR="$D/swamp-home/deno-cache"
+    mkdir -p "$DENO_DIR"
+    cp -a --reflink=auto /home/orbit/.swamp/deno-cache/{npm,remote} "$DENO_DIR/"
     launch swamp swamp serve --repo-dir "$SWAMP_REPO_DIR" --host 127.0.0.1 --port 443 --auth-mode none \
         --cert-file "$R/cert" --key-file "$R/key" --no-schedule --enable-internal-api
     until curl --noproxy '*' -fsS --max-time 1 --cacert "$D/ca/root.pem" https://swamp.orbit/ready >/dev/null 2>&1; do
@@ -77,7 +80,7 @@ else
         | jq -er .token >"$D/keys/worker-enrollment"
     launch swamp-worker swamp worker connect wss://swamp.orbit --label role=swamp --concurrency 4 \
         --ca-cert "$D/ca/root.pem" --token-file "$D/keys/worker-enrollment" --cache-dir "$D/swamp-worker-cache"
-    for _ in {1..100}; do
+    for _ in {1..12}; do
         if swamp worker list --server wss://swamp.orbit --ca-cert "$D/ca/root.pem" --json \
                 | jq -e 'any(..|objects; .labels?.role?=="swamp" and (.status=="connected" or .status=="ready" or .status=="online"))' >/dev/null; then
             break
