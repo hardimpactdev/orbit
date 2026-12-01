@@ -128,6 +128,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | --- | --- | --- | --- |
 | `account.ensure` | One local user account and its primary group, or one standalone group: present with a home and shell, a uid and gid or a system-assigned id, or absent | Built; [its contract](#the-host-family) | The app-account step of `instance.start` |
 | `account.read` | The uid, primary group and home of one account on the Node or in one Incus instance (`at`), read only; never a password or shadow data | Built | The account home and group that `route.publish_site` resolves on the Node (`NodeConvergeInput::GroupToken`, `HomeToken`); a Route flow records them and renders from them; the copy's agent gid in `instance.sync_base` |
+| `archive.unpack` | One directory unpacked from one local archive whose bytes hash to the order's digest | Built | The unpack of a release archive before its activation link, and of a transferred directory |
 | `ca.trust.ensure` | One certificate in a trust store | Built | The trust steps of `route.publish_site` and `instance.prepare` |
 | `config.apply` | One set of configuration files that share a lock | Built | `dns.publish_records`; the Caddy and PHP-FPM parts of `route.publish_site` and `route.withdraw_site` |
 | `conn.pairing.issue` | One pairing link of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
@@ -390,6 +391,7 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | Primitive | Input | Work |
 | --- | --- | --- |
 | `file.ensure` | `state` `file`, `directory`, `link` or `absent`, with path, owner and mode; a file takes exactly one of `content` (a blob) and `source_path` (an absolute path on the Node), and may carry `from_sha256`; with `source_path` it may carry `source_sha256` | Writes a changed file beside its final name and moves it in place, repairs owner and mode, and reads it back |
+| `archive.unpack` | `archive`, `sha256`, `destination`, and `format` of `tar` or `tar.gz` | Checks the digest, then unpacks into the destination, or answers 0 when that tree is already there. See [An archive](#an-archive). |
 | `file.line.ensure` | Path, `state` `present` or `absent`, exactly one of `line` (with an optional `key`), `key` alone when absent, and `block`; optional `from_sha256` and `at` (feature `file.line.ensure_at`) | See [One line of a file](#one-line-of-a-file). |
 | `dotenv.ensure` | Path, the user who must own the file, and key/value pairs | Replaces each key's last line or appends it. The file keeps its owner and mode. A missing file, or a link to another user's file, fails. |
 | `json.ensure` | Path, owner and mode, and `keys`: each a `pointer` with `state` `present` and a `value`, or `absent`; optionally `at` (feature `json.ensure_at`) | Sets or removes each key, writes a changed file as `file.ensure` does, and reads it back. See below. |
@@ -593,6 +595,30 @@ A refused input runs no reboot command. The same is true when the boot id cannot
 | `host.input_invalid` | Not `{}` for a read, not one absolute `marker` for a reboot, or a step reference outside 1 to 128 of `[A-Za-z0-9._:-]`. Nothing is read or written. |
 | `machine.boot_read_failed` | The boot id file is missing, a link, a folder, or not one UUID line |
 | `machine.reboot_failed` | The reboot cannot read the boot id, cannot write, sync, or read back the marker, or `/usr/bin/systemctl reboot` fails |
+#### An archive
+
+`archive.unpack` makes one directory from one local archive. The input is `{"archive", "sha256", "destination", "format"}`. `archive` and `destination` are absolute paths. `sha256` is 64 lower-case hex digits. `format` is `tar` or `tar.gz`. Any other shape, an unknown field included, fails `host.input_invalid` and writes nothing. The archive and the destination must not be the same path, and neither may sit inside the other.
+
+The archive is a file `file.ensure` has already placed, from a blob or from `source_path`. This primitive takes no URL and downloads nothing. A release that fetches on the Node still uses `file.ensure` for the bytes, and a later `file.ensure` for the activation link. An https source on this primitive would be a second fetch, and the download would have to be removed afterwards. A local path expresses both, so the order carries a path.
+
+It opens the archive without following a link and hashes the whole file before any write. It hashes the file again after it has read the entries, and again after it has staged them. A file that changes between those reads answers `archive.unpack_failed`. The destination's parent must already be a directory.
+
+| Answer | When |
+| --- | --- |
+| `0` | The destination already holds the archive's tree, so the directory is not replaced |
+| `1` | The staged tree was renamed into place |
+| `host.input_invalid` | The input is outside the admitted shape, or the archive and the destination overlap |
+| `archive.digest_mismatch` | The file's hash differs. Nothing is written |
+| `archive.entry_refused` | An entry is not a safe file, directory or link inside the destination. Nothing is written |
+| `archive.unpack_failed` | A read, a write, a read-back or a changed archive fails. A symlink, or anything but a directory, at the destination is left as it is |
+
+The first pass accepts only regular files, directories, symlinks and hard links. An absolute path, a `..` component, a link whose target leaves the destination, a hard link that is not a regular file in the archive, a duplicate path, a device, a fifo or a sparse entry is refused. A path of `.` is the destination itself and is skipped. Pax and GNU long-name headers are metadata. An archive of more than 1,000,000 entries, or more than 8 GiB of entry bytes, is refused.
+
+A file matches by its permission bits and its SHA-256. A directory matches by its permission bits. A symlink matches by its target bytes. A hard link matches as the file it names. Bits above `0777` are cleared, so setuid, setgid and sticky do not count. Owners stay the executor's. A directory the archive does not name is mode `0755`.
+
+A tree that differs is built in a private directory beside the destination. The archive is read again, the stage is checked against the same manifest, the stage's mode is set to `0755`, and one rename moves it into place. When the destination is absent, that rename is the only change of the name. When the destination is a different directory, the two directories exchange names and the previous tree is then removed. A failure before that rename removes only the stage, so the previous tree stays.
+
+So `archive.unpack` meets the [five conditions](#what-a-primitive-may-be): one destination directory, no Orbit name or path, the paths, the digest and the format from the order, desired state with a read-back, and a format the order names rather than a command.
 
 #### Inside an instance
 
