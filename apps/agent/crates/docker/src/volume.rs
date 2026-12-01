@@ -1,12 +1,11 @@
 //! `docker.volume.ensure`: one named Docker volume, present or absent.
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::api::{Answer, NodeSystem, API_FAILED};
+use crate::api::{encode, Answer, NodeSystem, API_FAILED};
 use crate::container::{invalid, system, target, unexpected};
 use crate::Failure;
 
@@ -252,18 +251,4 @@ fn read_labels(body: &Value) -> Result<BTreeMap<String, String>, String> {
         }
         Some(_) => Err("Labels is not an object".to_owned()),
     }
-}
-
-/// Encodes `text` for one query value.
-fn encode(text: &str) -> String {
-    let mut out = String::new();
-    for byte in text.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(char::from(byte));
-            }
-            _ => write!(out, "%{byte:02X}").expect("a byte formats"),
-        }
-    }
-    out
 }

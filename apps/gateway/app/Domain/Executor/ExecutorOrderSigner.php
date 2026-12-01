@@ -30,6 +30,7 @@ final readonly class ExecutorOrderSigner
         'docker.container.ensure',
         'docker.container.read',
         'docker.container.restart',
+        'docker.image.ensure',
         'docker.volume.ensure',
         'dotenv.ensure',
         'file.ensure',

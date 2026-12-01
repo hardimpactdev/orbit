@@ -1,18 +1,22 @@
 //! The docker family of the executor (ADR 0271 N3; docs/reference/executor.md#primitives): primitives on one Docker
-//! container or one Docker volume, through the Docker Engine API over its unix socket. No primitive here runs the
-//! `docker` command.
+//! container, one image or one Docker volume, through the Docker Engine API over its unix socket. No primitive here runs
+//! the `docker` command.
 //!
-//! - [`container_ensure`] (`docker.container.ensure`): one existing container, running, stopped or absent.
+//! - [`container_ensure`] (`docker.container.ensure`): one container, running, stopped or absent. With `create` it can
+//!   create a missing container from a pinned image.
 //! - [`container_restart`] (`docker.container.restart`): one restart of one container, at most once per order.
 //! - [`container_read`] (`docker.container.read`): one container's run, status and image; it changes nothing.
+//! - [`image_ensure`] (`docker.image.ensure`): one image at a named digest, present or absent.
 //! - [`volume_ensure`] (`docker.volume.ensure`): one named volume, present or absent. The order decides retention and names its labels.
 //!
-//! The Gateway sends every container name and every volume name. The socket is the Docker default unless the input names
-//! another one. A restart's record lives in the executor's journal, which hands it to the primitive, so this crate holds
-//! no other path.
+//! The Gateway sends every container name, image name and volume name. The socket is the Docker default unless the input
+//! names another one. A restart's record lives in the executor's journal, which hands it to the primitive, so this crate
+//! holds no other path.
 
 mod api;
 mod container;
+mod create;
+mod image;
 mod volume;
 
 #[cfg(test)]
@@ -20,6 +24,7 @@ mod tests;
 
 pub use api::NodeSystem;
 pub use container::{container_ensure, container_read, container_restart, Attempt, Container, Restart};
+pub use image::image_ensure;
 pub use volume::volume_ensure;
 
 /// Why a primitive failed: a stable code, and a detail for the executor's log only.
@@ -53,5 +58,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (7, "docker.container.restart", &["docker.container.restart_parity"]),
         // `docker.container.read` takes `replay: "first"`, as `systemd.unit.read` does.
         (7, "docker.container.read", &["docker.container.read_replay"]),
+        // `docker.container.ensure` takes `create`, and with it an image digest, mounts and an env file.
+        (7, "docker.container.ensure", &["docker.container.create"]),
     ]
 }
