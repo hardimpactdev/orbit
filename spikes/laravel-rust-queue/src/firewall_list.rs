@@ -81,7 +81,8 @@ async fn list_inner(peer: SocketAddr, query: Result<Option<&str>, String>, reque
     let live = params.get("live").and_then(Value::as_str) == Some("1");
 
     let ids = match params.get("node") {
-        None => scope.ids().await?,
+        None if scope.everything => None,
+        None => Some(scope.granted),
         Some(value) => {
             let Some(node_id) = value.as_str().and_then(positive_int) else {
                 return Ok(error(StatusCode::UNPROCESSABLE_ENTITY, "firewall.node_id_invalid", "Node ID must be a positive integer.", json!({})));
@@ -93,12 +94,12 @@ async fn list_inner(peer: SocketAddr, query: Result<Option<&str>, String>, reque
                 return Ok(error(StatusCode::FORBIDDEN, "node_access.required", "Node access is required.",
                     json!({"serving_node": {"id": node.id, "name": node.name}})));
             }
-            vec![node.id]
+            Some(vec![node.id])
         }
     };
 
     let mut data = Vec::new();
-    for node in nodes(&ids).await? {
+    for node in nodes(ids.as_deref()).await? {
         match for_node(&node, managed, live).await {
             Ok(entry) => data.push(entry),
             // An exception of the desired catalog (crate::firewall_desired) answers as PHP renders it.
@@ -160,14 +161,6 @@ impl Scope {
     fn any(&self) -> bool {
         self.everything || !self.granted.is_empty()
     }
-
-    /// accessibleNodeIds().
-    async fn ids(&self) -> laravel::Result<Vec<i64>> {
-        if !self.everything {
-            return Ok(self.granted.clone());
-        }
-        Ok(gateway_db()?.query("select id from nodes order by id").select_as::<Id>().await?.into_iter().map(|row| row.id).collect())
-    }
 }
 
 #[derive(laravel::db::FromRow)]
@@ -197,12 +190,16 @@ struct ListedNode {
 }
 
 /// `Node::query()->whereIn('id', $ids)->orderBy('id')`.
-async fn nodes(ids: &[i64]) -> laravel::Result<Vec<ListedNode>> {
-    let all = gateway_db()?
-        .query("select id, name, status, platform, wireguard_ip, ssh_host_fingerprint from nodes order by id")
-        .select_as::<ListedNode>()
-        .await?;
-    Ok(all.into_iter().filter(|n| ids.contains(&n.id)).collect())
+async fn nodes(ids: Option<&[i64]>) -> laravel::Result<Vec<ListedNode>> {
+    let db = gateway_db()?;
+    let query = match ids {
+        Some(ids) => db
+            .query("select id, name, status, platform, wireguard_ip, ssh_host_fingerprint from nodes
+                    where id in (select value from json_each(?)) order by id")
+            .bind(json!(ids).to_string()),
+        None => db.query("select id, name, status, platform, wireguard_ip, ssh_host_fingerprint from nodes order by id"),
+    };
+    query.select_as::<ListedNode>().await
 }
 
 #[derive(laravel::db::FromRow, Debug, Clone)]
