@@ -15,19 +15,9 @@ const MAX_FILES: usize = 256;
 /// stanza marked `held`, by name, with its version.
 pub fn apt_packages(status: &str) -> Vec<Value> {
     let mut packages = BTreeMap::new();
-    for stanza in status.split("\n\n") {
-        let field = |key: &str| {
-            stanza.lines().find_map(|line| {
-                line.strip_prefix(key)
-                    .and_then(|rest| rest.strip_prefix(": "))
-            })
-        };
-        let held = match field("Status") {
-            Some("install ok installed") => false,
-            Some("hold ok installed") => true,
-            _ => continue,
-        };
-        if let (Some(name), Some(version)) = (field("Package"), field("Version")) {
+    for row in orbit_agent_contract::debian::status_rows(status) {
+        if let Some((version, held)) = row.installed() {
+            let name = row.name;
             // A package is held when any of its installed architectures is held, whatever the stanza order.
             let row = packages
                 .entry(name.to_owned())

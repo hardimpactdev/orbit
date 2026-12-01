@@ -6,6 +6,7 @@ rust-version = "1.89"
 description = "Host-resource primitives of the Orbit executor: files, dotenv and JSON keys, access lists, trust, units, configuration sets, HTTP probes, the host name and Conn Server sessions, projects and pairing links (ADR 0271 N3)"
 
 [dependencies]
+orbit-agent-contract = { path = "../contract" }
 base64 = "0.22"
 orbit-executor-core = { path = "../executor-core" }
 orbit-executor-incus = { path = "../incus" }

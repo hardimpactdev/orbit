@@ -13,7 +13,12 @@ path = "src/lib.rs"
 name = "orbit-executor"
 path = "src/main.rs"
 
+[features]
+package-receipt-attestation = ["dep:ed25519-dalek", "dep:zeroize"]
+
 [dependencies]
+ed25519-dalek = { version = "2", optional = true, default-features = false, features = ["std", "zeroize"] }
+zeroize = { version = "1", optional = true }
 libc = "0.2"
 orbit-agent-contract = { path = "../contract" }
 orbit-executor-core = { path = "../executor-core" }

@@ -1,0 +1,52 @@
+#!/bin/bash
+# PID 1 of a fresh network, mount and PID namespace. All writable package state belongs to this run.
+set -euo pipefail
+D=$1 B=$2
+ip link set lo up
+mount --make-rprivate /
+for target in dut ref; do
+    r=$D/$target
+    mkdir -p "$r"/{usr,run,etc/orbit/executor,etc/apt,proc,dev,tmp,opt,root,var/lib/dpkg/{info,updates,triggers},var/lib/apt/lists/partial,var/cache/apt/archives/partial,var/log/apt,var/lib/orbit/executor}
+    mount --bind /usr "$r/usr"
+    mount -o remount,bind,ro "$r/usr"
+    for dir in bin sbin lib lib64; do ln -s "usr/$dir" "$r/$dir"; done
+    mount -t proc proc "$r/proc"
+    for dev in null zero urandom random; do touch "$r/dev/$dev"; mount --bind "/dev/$dev" "$r/dev/$dev"; done
+    cp /etc/os-release "$r/etc/os-release"
+    printf 'root:x:0:0:root:/root:/bin/sh\n_apt:x:42:65534::/nonexistent:/bin/false\n' >"$r/etc/passwd"
+    printf 'root:x:0:\nnogroup:x:65534:\n' >"$r/etc/group"
+    chmod 1777 "$r/tmp"
+    touch "$r/var/lib/dpkg/status"
+    cp -a "$D/repository" "$r/repository"
+    echo 'deb [trusted=yes] file:/repository ./' >"$r/etc/apt/sources.list"
+    chroot "$r" apt-get update >"$D/$target-index.log" 2>&1
+    chroot "$r" apt-get install -y --no-install-recommends proof-neighbor=1.0-1 >"$D/$target-seed.log" 2>&1
+    chroot "$r" apt-mark hold proof-neighbor >/dev/null
+done
+"$B/nats-server" -a 127.0.0.1 -p 14403 -js -sd "$D/jetstream" >"$D/bus.log" 2>&1 &
+for i in {1..100}; do if (exec 3<>/dev/tcp/127.0.0.1/14403) 2>/dev/null; then break; fi; sleep .1; done
+php "$B/client.php" "$D" setup
+r=$D/dut
+# Provision a distinct target signing seed. Only its public pin crosses the chroot boundary.
+chroot "$r" /usr/bin/python3 -I - >"$D/executor.pub" <<'PYKEY'
+import base64, os
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+key = Ed25519PrivateKey.generate()
+with os.fdopen(os.open("/etc/orbit/executor/package-receipt.key", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as file:
+    file.write(key.private_bytes_raw())
+print(base64.b64encode(key.public_key().public_bytes_raw()).decode())
+PYKEY
+cp "$D/gateway.pub" "$r/etc/orbit/executor/"
+echo host >"$r/etc/orbit/executor/enabled"
+echo 2 >"$r/etc/orbit/executor/node"
+echo 16 >"$r/etc/orbit/executor/restore-threads"
+echo '{"url":"nats://127.0.0.1:14403"}' >"$r/etc/orbit/executor/nats.json"
+cp "$B/orbit-agent" "$r/agent"
+chroot "$r" /agent execute serve >"$D/executor.log" 2>&1 &
+for i in {1..100}; do
+    kill -0 "$!" 2>/dev/null || exit 1
+    if php "$B/client.php" "$D" capabilities >"$D/capabilities.json" 2>/dev/null; then touch "$D/ready"; break; fi
+    sleep .1
+done
+test -f "$D/ready"
+wait

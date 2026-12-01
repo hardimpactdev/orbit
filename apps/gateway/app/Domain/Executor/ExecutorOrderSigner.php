@@ -65,6 +65,8 @@ final readonly class ExecutorOrderSigner
         'instance.t3',
         'instance.work_read',
         'json.ensure',
+        'package.ensure',
+        'package.read',
         'posix.acl.ensure',
         'proof.noop',
         'sleep',

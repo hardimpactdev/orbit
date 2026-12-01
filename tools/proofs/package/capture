@@ -1,0 +1,8 @@
+#!/bin/bash
+# Keep the signed reply, direct package database listing and neighbor's payload in the same step artifact.
+set -euo pipefail
+B=$(cd "$(dirname "$0")" && pwd)
+name=$1; shift
+"$B/fx" "$name" "$@" | python3 "$B/describe.py"
+"$B/fx" "$name" state dut
+"$B/fx" "$name" target dut sha256sum /opt/package-proof/proof-neighbor

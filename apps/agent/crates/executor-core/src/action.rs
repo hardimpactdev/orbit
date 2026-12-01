@@ -277,6 +277,10 @@ actions! {
     InstanceWorkRead = "instance.work_read", Instance, Instance, read_only;
     /// Converge keys of one JSON file, each present with a value or absent (ADR 0271 N3). Its target is the Node.
     JsonEnsure = "json.ensure", Host, Node, fenced;
+    /// One Debian package at an exact version or absent, with no sibling transaction.
+    PackageEnsure = "package.ensure", Host, Node, fenced;
+    /// Read one Debian package's installed coordinate and hold selection.
+    PackageRead = "package.read", Host, Node, read_only;
     /// Converge one entry of the access list of one path (ADR 0271 N3). Its target is the Node.
     PosixAclEnsure = "posix.acl.ensure", Host, Node, fenced;
     /// Does nothing and reports `done`. Its target is the Node itself.

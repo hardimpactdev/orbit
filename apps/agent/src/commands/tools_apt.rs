@@ -1,6 +1,7 @@
 //! APT Tool operations. The Gateway owns intent; fixed commands and package observations live here.
 use super::tool_output::safe_text as safe_version;
 use crate::command::{Command, Context, Platform, Privilege};
+use orbit_agent_contract::debian::valid_package;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 crate::command_errors! {
@@ -43,14 +44,6 @@ impl Host for Native<'_> {
         }
         Ok(output.stdout)
     }
-}
-fn valid_package(name: &str) -> bool {
-    (2..=128).contains(&name.len())
-        && name.as_bytes()[0].is_ascii_alphanumeric()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"+.-".contains(&b))
-        && name.bytes().any(|b| b.is_ascii_lowercase())
 }
 fn inventory(host: &mut impl Host) -> Result<InventoryOutput> {
     let text = host.run(

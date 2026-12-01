@@ -78,6 +78,9 @@ path = "src/lib.rs"
 name = "orbit-agent"
 path = "src/main.rs"
 
+[features]
+package-receipt-attestation = ["orbit-executor/package-receipt-attestation"]
+
 [dependencies]
 schemars = "1.2"
 orbit-agent-contract = { path = "crates/contract" }

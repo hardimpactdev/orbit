@@ -1,0 +1,822 @@
+id: 89cdb9e1-56e3-48b4-9aa4-68ceac01effa
+name: pkg4403-proof
+version: 1
+description: One independently checked package per signed order on private APT state.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^pkg4403-[a-z0-9-]{1,28}$'}
+    bundle: {type: string, const: /home/orbit/package-proof-4403/bundle}
+  required: [fixture, bundle]
+jobs:
+- name: setup
+  steps:
+  - name: up
+    task:
+      <<: &shell {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: "${{ \"pkg4403-up-\" + inputs.fixture }}"
+      inputs:
+        run: |-
+          "$B/fx" "$N" up
+        env: &env
+          B: "${{ inputs.bundle }}"
+          N: "${{ inputs.fixture }}"
+  - name: ready
+    dependsOn: [{step: up, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps.up.outputs.stdout.trim() == '["package.ensure","package.read"]'
+      message: ready failed; inspect the preceding command result
+      severity: high
+- name: package
+  dependsOn: [{job: setup, condition: &ok {type: succeeded}}]
+  steps:
+  - name: identity
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-identity-\" + inputs.fixture }}"
+      inputs:
+        run: |-
+          set -eu
+          "$B/fx" "$N" identity
+        env: *env
+  - name: identity-verdict
+    dependsOn: [{step: identity, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["identity"].outputs.stdout.trim().contains("proof-coordinate_1.0-1_all.deb")
+        && steps["identity"].outputs.stdout.trim().contains("proof-coordinate_2.0-1_all.deb")
+        && steps["identity"].outputs.stdout.trim().contains("receipt seed uid=0 gid=0 mode=600 bytes=32")
+        && steps["identity"].outputs.stdout.trim().contains("dpkg")
+        && steps["identity"].outputs.stdout.trim().contains("apt ")
+      message: identity-verdict failed; inspect the preceding command result
+      severity: high
+  - name: clean-roots
+    dependsOn: [{step: identity-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-clean-roots-\" + inputs.fixture }}"
+      inputs:
+        run: |-
+          set -eu
+          "$B/fx" "$N" state dut; "$B/fx" "$N" state ref
+        env: *env
+  - name: clean-roots-verdict
+    dependsOn: [{step: clean-roots, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["clean-roots"].outputs.stdout.trim() == "proof-neighbor hold ok installed 1.0-1\nproof-neighbor hold ok installed 1.0-1"
+      message: clean-roots-verdict failed; inspect the preceding command result
+      severity: high
+  - name: php-admission
+    dependsOn: [{step: clean-roots-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-php-admission-\" + inputs.fixture }}"
+      inputs:
+        run: |-
+          set -eu
+          php "$B/admission.php" proof-coordinate a 00 -option 'a b' a:amd64 '*.deb' ../sample UPPER a+b a. pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp
+        env: *env
+  - name: php-admission-verdict
+    dependsOn: [{step: php-admission, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["php-admission"].outputs.stdout.trim() == "[\"proof-coordinate\",true]\n[\"a\",false]\n[\"00\",false]\n[\"-option\",false]\n[\"a b\",false]\n[\"a:amd64\",false]\n[\"*.deb\",false]\n[\"..\\/sample\",false]\n[\"UPPER\",false]\n[\"a+b\",true]\n[\"a.\",true]\n[\"pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp\",true]\n[\"ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp\",false]"
+      message: php-admission-verdict failed; inspect the preceding command result
+      severity: high
+  - name: reference-install
+    dependsOn: [{step: php-admission-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-reference-install-\" + inputs.fixture }}"
+      inputs:
+        run: |-
+          set -eu
+          python3 "$B/reference.py" "$N" candidate
+          python3 "$B/reference.py" "$N" install
+          python3 "$B/reference.py" "$N" inventory
+          "$B/fx" "$N" state ref
+        env: *env
+  - name: reference-install-verdict
+    dependsOn: [{step: reference-install, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["reference-install"].outputs.stdout.trim().endsWith("\nproof-coordinate install ok installed 1.0-1\nproof-neighbor hold ok installed 1.0-1")
+      message: reference-install-verdict failed; inspect the preceding command result
+      severity: high
+  - name: reference-repeat
+    dependsOn: [{step: reference-install-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-reference-repeat-\" + inputs.fixture }}"
+      inputs:
+        run: |-
+          set -eu
+          python3 "$B/reference.py" "$N" install
+          python3 "$B/reference.py" "$N" inventory
+          "$B/fx" "$N" state ref
+        env: *env
+  - name: reference-repeat-verdict
+    dependsOn: [{step: reference-repeat, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["reference-repeat"].outputs.stdout.trim().endsWith("\nproof-coordinate install ok installed 1.0-1\nproof-neighbor hold ok installed 1.0-1")
+      message: reference-repeat-verdict failed; inspect the preceding command result
+      severity: high
+  - name: reference-remove
+    dependsOn: [{step: reference-repeat-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-reference-remove-\" + inputs.fixture }}"
+      inputs:
+        run: |-
+          set -eu
+          python3 "$B/reference.py" "$N" plan
+          python3 "$B/reference.py" "$N" remove
+          "$B/fx" "$N" state ref
+        env: *env
+  - name: reference-remove-verdict
+    dependsOn: [{step: reference-remove, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["reference-remove"].outputs.stdout.trim().endsWith("\nproof-neighbor hold ok installed 1.0-1")
+      message: reference-remove-verdict failed; inspect the preceding command result
+      severity: high
+  - name: absent-read
+    dependsOn: [{step: reference-remove-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-absent-read-\" + inputs.fixture }}"
+      inputs:
+        run: >-
+          "$B/capture" "$N" read 0 '{"name":"proof-coordinate"}'
+        env: *env
+  - name: absent-read-verdict
+    dependsOn: [{step: absent-read, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["absent-read"].outputs.stdout.trim().startsWith("core-read output proof-coordinate None held=False repeat=False\n")
+        && steps["absent-read"].outputs.stdout.trim().endsWith("\nproof-neighbor hold ok installed 1.0-1\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor")
+      message: absent-read-verdict failed; inspect the preceding command result
+      severity: high
+  - name: install
+    dependsOn: [{step: absent-read-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-install-\" + inputs.fixture }}"
+      inputs:
+        run: >-
+          "$B/capture" "$N" order 1 '{"name":"proof-coordinate","state":"present","version":"1.0-1"}'
+        env: *env
+  - name: install-verdict
+    dependsOn: [{step: install, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["install"].outputs.stdout.trim().startsWith("stored-receipt applied 1 repeat=False\n")
+        && steps["install"].outputs.stdout.contains('"verified":true,"tamper_rejected":{"body":true,"order":true,"subject":true,"message_id":true,"signature":true,"gateway_key":true}')
+        && steps["install"].outputs.stdout.trim().endsWith("\nproof-coordinate install ok installed 1.0-1\nproof-neighbor hold ok installed 1.0-1\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor")
+      message: install-verdict failed; inspect the preceding command result
+      severity: high
+  - name: journal-replay
+    dependsOn: [{step: install-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-journal-replay-\" + inputs.fixture }}"
+      inputs:
+        run: >-
+          "$B/capture" "$N" order 1 '{"name":"proof-coordinate","state":"present","version":"1.0-1"}'
+        env: *env
+  - name: journal-replay-verdict
+    dependsOn: [{step: journal-replay, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["journal-replay"].outputs.stdout.trim().startsWith("stored-receipt applied 1 repeat=True\n")
+        && steps["journal-replay"].outputs.stdout.trim().endsWith("\nproof-coordinate install ok installed 1.0-1\nproof-neighbor hold ok installed 1.0-1\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor")
+      message: journal-replay-verdict failed; inspect the preceding command result
+      severity: high
+  - name: fresh-noop
+    dependsOn: [{step: journal-replay-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-fresh-noop-\" + inputs.fixture }}"
+      inputs:
+        run: >-
+          "$B/capture" "$N" order 2 '{"name":"proof-coordinate","state":"present","version":"1.0-1"}'
+        env: *env
+  - name: fresh-noop-verdict
+    dependsOn: [{step: fresh-noop, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["fresh-noop"].outputs.stdout.trim().startsWith("stored-receipt applied 0 repeat=False\n")
+        && steps["fresh-noop"].outputs.stdout.trim().endsWith("\nproof-coordinate install ok installed 1.0-1\nproof-neighbor hold ok installed 1.0-1\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor")
+      message: fresh-noop-verdict failed; inspect the preceding command result
+      severity: high
+  - name: version
+    dependsOn: [{step: fresh-noop-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-version-\" + inputs.fixture }}"
+      inputs:
+        run: >-
+          "$B/capture" "$N" read 0 '{"name":"proof-coordinate"}'
+        env: *env
+  - name: version-verdict
+    dependsOn: [{step: version, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["version"].outputs.stdout.trim().startsWith("core-read output proof-coordinate 1.0-1 held=False repeat=False\n")
+        && steps["version"].outputs.stdout.trim().endsWith("\nproof-coordinate install ok installed 1.0-1\nproof-neighbor hold ok installed 1.0-1\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor")
+      message: version-verdict failed; inspect the preceding command result
+      severity: high
+  - name: missing-pin
+    dependsOn: [{step: version-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-missing-pin-\" + inputs.fixture }}"
+      inputs:
+        run: >-
+          "$B/capture" "$N" order 3 '{"name":"proof-coordinate","state":"present","version":"72.0-1"}'
+        env: *env
+  - name: missing-pin-verdict
+    dependsOn: [{step: missing-pin, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["missing-pin"].outputs.stdout.trim().startsWith("stored-receipt failed package.version_unavailable repeat=False\n")
+        && steps["missing-pin"].outputs.stdout.trim().endsWith("\nproof-coordinate install ok installed 1.0-1\nproof-neighbor hold ok installed 1.0-1\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor")
+      message: missing-pin-verdict failed; inspect the preceding command result
+      severity: high
+  - name: hold-target
+    dependsOn: [{step: missing-pin-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-hold-target-\" + inputs.fixture }}"
+      inputs:
+        run: |-
+          set -eu
+          "$B/fx" "$N" target dut apt-mark hold proof-coordinate >/dev/null; "$B/fx" "$N" state dut
+        env: *env
+  - name: hold-target-verdict
+    dependsOn: [{step: hold-target, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["hold-target"].outputs.stdout.trim() == "proof-coordinate hold ok installed 1.0-1\nproof-neighbor hold ok installed 1.0-1"
+      message: hold-target-verdict failed; inspect the preceding command result
+      severity: high
+  - name: read-hold
+    dependsOn: [{step: hold-target-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-read-hold-\" + inputs.fixture }}"
+      inputs:
+        run: >-
+          "$B/capture" "$N" read 0 '{"name":"proof-coordinate"}'
+        env: *env
+  - name: read-hold-verdict
+    dependsOn: [{step: read-hold, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["read-hold"].outputs.stdout.trim().startsWith("core-read output proof-coordinate 1.0-1 held=True repeat=False\n")
+        && steps["read-hold"].outputs.stdout.trim().endsWith("\nproof-coordinate hold ok installed 1.0-1\nproof-neighbor hold ok installed 1.0-1\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor")
+      message: read-hold-verdict failed; inspect the preceding command result
+      severity: high
+  - name: held-match
+    dependsOn: [{step: read-hold-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-held-match-\" + inputs.fixture }}"
+      inputs:
+        run: >-
+          "$B/capture" "$N" order 4 '{"name":"proof-coordinate","state":"present","version":"1.0-1"}'
+        env: *env
+  - name: held-match-verdict
+    dependsOn: [{step: held-match, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["held-match"].outputs.stdout.trim().startsWith("stored-receipt applied 0 repeat=False\n")
+        && steps["held-match"].outputs.stdout.trim().endsWith("\nproof-coordinate hold ok installed 1.0-1\nproof-neighbor hold ok installed 1.0-1\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor")
+      message: held-match-verdict failed; inspect the preceding command result
+      severity: high
+  - name: held-change
+    dependsOn: [{step: held-match-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-held-change-\" + inputs.fixture }}"
+      inputs:
+        run: >-
+          "$B/capture" "$N" order 5 '{"name":"proof-coordinate","state":"present","version":"2.0-1"}'
+        env: *env
+  - name: held-change-verdict
+    dependsOn: [{step: held-change, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["held-change"].outputs.stdout.trim().startsWith("stored-receipt failed package.held repeat=False\n")
+        && steps["held-change"].outputs.stdout.trim().endsWith("\nproof-coordinate hold ok installed 1.0-1\nproof-neighbor hold ok installed 1.0-1\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor")
+      message: held-change-verdict failed; inspect the preceding command result
+      severity: high
+  - name: held-remove
+    dependsOn: [{step: held-change-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-held-remove-\" + inputs.fixture }}"
+      inputs:
+        run: >-
+          "$B/capture" "$N" order 6 '{"name":"proof-coordinate","state":"absent"}'
+        env: *env
+  - name: held-remove-verdict
+    dependsOn: [{step: held-remove, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["held-remove"].outputs.stdout.trim().startsWith("stored-receipt failed package.held repeat=False\n")
+        && steps["held-remove"].outputs.stdout.trim().endsWith("\nproof-coordinate hold ok installed 1.0-1\nproof-neighbor hold ok installed 1.0-1\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor")
+      message: held-remove-verdict failed; inspect the preceding command result
+      severity: high
+  - name: unhold-target
+    dependsOn: [{step: held-remove-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-unhold-target-\" + inputs.fixture }}"
+      inputs:
+        run: |-
+          set -eu
+          "$B/fx" "$N" target dut apt-mark unhold proof-coordinate >/dev/null; "$B/fx" "$N" state dut
+        env: *env
+  - name: unhold-target-verdict
+    dependsOn: [{step: unhold-target, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["unhold-target"].outputs.stdout.trim() == "proof-coordinate install ok installed 1.0-1\nproof-neighbor hold ok installed 1.0-1"
+      message: unhold-target-verdict failed; inspect the preceding command result
+      severity: high
+  - name: proof-upgrader
+    dependsOn: [{step: unhold-target-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-proof-upgrader-\" + inputs.fixture }}"
+      inputs:
+        run: >-
+          "$B/capture" "$N" order 10 '{"name":"proof-upgrader","state":"present","version":"1.0-1"}'
+        env: *env
+  - name: proof-upgrader-verdict
+    dependsOn: [{step: proof-upgrader, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["proof-upgrader"].outputs.stdout.trim().startsWith("stored-receipt failed package.unsafe_plan repeat=False\n")
+        && steps["proof-upgrader"].outputs.stdout.trim().endsWith("\nproof-coordinate install ok installed 1.0-1\nproof-neighbor hold ok installed 1.0-1\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor")
+      message: proof-upgrader-verdict failed; inspect the preceding command result
+      severity: high
+  - name: proof-conflict
+    dependsOn: [{step: proof-upgrader-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-proof-conflict-\" + inputs.fixture }}"
+      inputs:
+        run: >-
+          "$B/capture" "$N" order 11 '{"name":"proof-conflict","state":"present","version":"1.0-1"}'
+        env: *env
+  - name: proof-conflict-verdict
+    dependsOn: [{step: proof-conflict, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["proof-conflict"].outputs.stdout.trim().startsWith("stored-receipt failed package.unsafe_plan repeat=False\n")
+        && steps["proof-conflict"].outputs.stdout.trim().endsWith("\nproof-coordinate install ok installed 1.0-1\nproof-neighbor hold ok installed 1.0-1\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor")
+      message: proof-conflict-verdict failed; inspect the preceding command result
+      severity: high
+  - name: proof-replacer
+    dependsOn: [{step: proof-conflict-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-proof-replacer-\" + inputs.fixture }}"
+      inputs:
+        run: >-
+          "$B/capture" "$N" order 12 '{"name":"proof-replacer","state":"present","version":"1.0-1"}'
+        env: *env
+  - name: proof-replacer-verdict
+    dependsOn: [{step: proof-replacer, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["proof-replacer"].outputs.stdout.trim().startsWith("stored-receipt failed package.unsafe_plan repeat=False\n")
+        && steps["proof-replacer"].outputs.stdout.trim().endsWith("\nproof-coordinate install ok installed 1.0-1\nproof-neighbor hold ok installed 1.0-1\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor")
+      message: proof-replacer-verdict failed; inspect the preceding command result
+      severity: high
+  - name: no-implicit-install
+    dependsOn: [{step: proof-replacer-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-no-implicit-install-\" + inputs.fixture }}"
+      inputs:
+        run: >-
+          "$B/capture" "$N" order 13 '{"name":"proof-needs-side","state":"present","version":"1.0-1"}'
+        env: *env
+  - name: no-implicit-install-verdict
+    dependsOn: [{step: no-implicit-install, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["no-implicit-install"].outputs.stdout.trim().startsWith("stored-receipt failed package.unsafe_plan repeat=False\n")
+        && steps["no-implicit-install"].outputs.stdout.trim().endsWith("\nproof-coordinate install ok installed 1.0-1\nproof-neighbor hold ok installed 1.0-1\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor")
+      message: no-implicit-install-verdict failed; inspect the preceding command result
+      severity: high
+  - name: withhold-archive
+    dependsOn: [{step: no-implicit-install-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-withhold-archive-\" + inputs.fixture }}"
+      inputs:
+        run: |-
+          set -eu
+          "$B/fx" "$N" target dut mv /repository/proof-coordinate_2.0-1_all.deb /repository/withheld; "$B/fx" "$N" state dut
+        env: *env
+  - name: withhold-archive-verdict
+    dependsOn: [{step: withhold-archive, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["withhold-archive"].outputs.stdout.trim() == "proof-coordinate install ok installed 1.0-1\nproof-neighbor hold ok installed 1.0-1"
+      message: withhold-archive-verdict failed; inspect the preceding command result
+      severity: high
+  - name: failed-fetch
+    dependsOn: [{step: withhold-archive-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-failed-fetch-\" + inputs.fixture }}"
+      inputs:
+        run: >-
+          "$B/capture" "$N" order 14 '{"name":"proof-coordinate","state":"present","version":"2.0-1"}'
+        env: *env
+  - name: failed-fetch-verdict
+    dependsOn: [{step: failed-fetch, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["failed-fetch"].outputs.stdout.trim().startsWith("stored-receipt failed package.transaction_failed repeat=False\n")
+        && steps["failed-fetch"].outputs.stdout.trim().endsWith("\nproof-coordinate install ok installed 1.0-1\nproof-neighbor hold ok installed 1.0-1\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor")
+      message: failed-fetch-verdict failed; inspect the preceding command result
+      severity: high
+  - name: restore-archive
+    dependsOn: [{step: failed-fetch-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-restore-archive-\" + inputs.fixture }}"
+      inputs:
+        run: |-
+          set -eu
+          "$B/fx" "$N" target dut mv /repository/withheld /repository/proof-coordinate_2.0-1_all.deb; "$B/fx" "$N" state dut
+        env: *env
+  - name: restore-archive-verdict
+    dependsOn: [{step: restore-archive, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["restore-archive"].outputs.stdout.trim() == "proof-coordinate install ok installed 1.0-1\nproof-neighbor hold ok installed 1.0-1"
+      message: restore-archive-verdict failed; inspect the preceding command result
+      severity: high
+  - name: retry-new-step
+    dependsOn: [{step: restore-archive-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-retry-new-step-\" + inputs.fixture }}"
+      inputs:
+        run: >-
+          "$B/capture" "$N" order 15 '{"name":"proof-coordinate","state":"present","version":"2.0-1"}'
+        env: *env
+  - name: retry-new-step-verdict
+    dependsOn: [{step: retry-new-step, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["retry-new-step"].outputs.stdout.trim().startsWith("stored-receipt applied 1 repeat=False\n")
+        && steps["retry-new-step"].outputs.stdout.trim().endsWith("\nproof-coordinate install ok installed 2.0-1\nproof-neighbor hold ok installed 1.0-1\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor")
+      message: retry-new-step-verdict failed; inspect the preceding command result
+      severity: high
+  - name: updated-version
+    dependsOn: [{step: retry-new-step-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-updated-version-\" + inputs.fixture }}"
+      inputs:
+        run: >-
+          "$B/capture" "$N" read 0 '{"name":"proof-coordinate"}'
+        env: *env
+  - name: updated-version-verdict
+    dependsOn: [{step: updated-version, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["updated-version"].outputs.stdout.trim().startsWith("core-read output proof-coordinate 2.0-1 held=False repeat=False\n")
+        && steps["updated-version"].outputs.stdout.trim().endsWith("\nproof-coordinate install ok installed 2.0-1\nproof-neighbor hold ok installed 1.0-1\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor")
+      message: updated-version-verdict failed; inspect the preceding command result
+      severity: high
+  - name: exact-downgrade
+    dependsOn: [{step: updated-version-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-exact-downgrade-\" + inputs.fixture }}"
+      inputs:
+        run: >-
+          "$B/capture" "$N" order 16 '{"name":"proof-coordinate","state":"present","version":"1.0-1"}'
+        env: *env
+  - name: exact-downgrade-verdict
+    dependsOn: [{step: exact-downgrade, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["exact-downgrade"].outputs.stdout.trim().startsWith("stored-receipt applied 1 repeat=False\n")
+        && steps["exact-downgrade"].outputs.stdout.trim().endsWith("\nproof-coordinate install ok installed 1.0-1\nproof-neighbor hold ok installed 1.0-1\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor")
+      message: exact-downgrade-verdict failed; inspect the preceding command result
+      severity: high
+  - name: add-dependent
+    dependsOn: [{step: exact-downgrade-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-add-dependent-\" + inputs.fixture }}"
+      inputs:
+        run: >-
+          "$B/capture" "$N" order 17 '{"name":"proof-consumer","state":"present","version":"1.0-1"}'
+        env: *env
+  - name: add-dependent-verdict
+    dependsOn: [{step: add-dependent, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["add-dependent"].outputs.stdout.trim().startsWith("stored-receipt applied 1 repeat=False\n")
+        && steps["add-dependent"].outputs.stdout.trim().endsWith("\nproof-consumer install ok installed 1.0-1\nproof-coordinate install ok installed 1.0-1\nproof-neighbor hold ok installed 1.0-1\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor")
+      message: add-dependent-verdict failed; inspect the preceding command result
+      severity: high
+  - name: protect-dependent
+    dependsOn: [{step: add-dependent-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-protect-dependent-\" + inputs.fixture }}"
+      inputs:
+        run: >-
+          "$B/capture" "$N" order 18 '{"name":"proof-coordinate","state":"absent"}'
+        env: *env
+  - name: protect-dependent-verdict
+    dependsOn: [{step: protect-dependent, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["protect-dependent"].outputs.stdout.trim().startsWith("stored-receipt failed package.unsafe_plan repeat=False\n")
+        && steps["protect-dependent"].outputs.stdout.trim().endsWith("\nproof-consumer install ok installed 1.0-1\nproof-coordinate install ok installed 1.0-1\nproof-neighbor hold ok installed 1.0-1\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor")
+      message: protect-dependent-verdict failed; inspect the preceding command result
+      severity: high
+  - name: remove-dependent
+    dependsOn: [{step: protect-dependent-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-remove-dependent-\" + inputs.fixture }}"
+      inputs:
+        run: >-
+          "$B/capture" "$N" order 19 '{"name":"proof-consumer","state":"absent"}'
+        env: *env
+  - name: remove-dependent-verdict
+    dependsOn: [{step: remove-dependent, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["remove-dependent"].outputs.stdout.trim().startsWith("stored-receipt applied 1 repeat=False\n")
+        && steps["remove-dependent"].outputs.stdout.trim().endsWith("\nproof-coordinate install ok installed 1.0-1\nproof-neighbor hold ok installed 1.0-1\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor")
+      message: remove-dependent-verdict failed; inspect the preceding command result
+      severity: high
+  - name: reject-pattern
+    dependsOn: [{step: remove-dependent-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-reject-pattern-\" + inputs.fixture }}"
+      inputs:
+        run: >-
+          "$B/capture" "$N" order 20 '{"name":"proof-*","state":"absent"}'
+        env: *env
+  - name: reject-pattern-verdict
+    dependsOn: [{step: reject-pattern, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["reject-pattern"].outputs.stdout.trim().startsWith("stored-receipt failed host.input_invalid repeat=False\n")
+        && steps["reject-pattern"].outputs.stdout.trim().endsWith("\nproof-coordinate install ok installed 1.0-1\nproof-neighbor hold ok installed 1.0-1\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor")
+      message: reject-pattern-verdict failed; inspect the preceding command result
+      severity: high
+  - name: reject-option
+    dependsOn: [{step: reject-pattern-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-reject-option-\" + inputs.fixture }}"
+      inputs:
+        run: >-
+          "$B/capture" "$N" order 21 '{"name":"--help","state":"present","version":"1.0-1"}'
+        env: *env
+  - name: reject-option-verdict
+    dependsOn: [{step: reject-option, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["reject-option"].outputs.stdout.trim().startsWith("stored-receipt failed host.input_invalid repeat=False\n")
+        && steps["reject-option"].outputs.stdout.trim().endsWith("\nproof-coordinate install ok installed 1.0-1\nproof-neighbor hold ok installed 1.0-1\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor")
+      message: reject-option-verdict failed; inspect the preceding command result
+      severity: high
+  - name: reject-arch
+    dependsOn: [{step: reject-option-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-reject-arch-\" + inputs.fixture }}"
+      inputs:
+        run: >-
+          "$B/capture" "$N" order 22 '{"name":"proof-coordinate:amd64","state":"absent"}'
+        env: *env
+  - name: reject-arch-verdict
+    dependsOn: [{step: reject-arch, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["reject-arch"].outputs.stdout.trim().startsWith("stored-receipt failed host.input_invalid repeat=False\n")
+        && steps["reject-arch"].outputs.stdout.trim().endsWith("\nproof-coordinate install ok installed 1.0-1\nproof-neighbor hold ok installed 1.0-1\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor")
+      message: reject-arch-verdict failed; inspect the preceding command result
+      severity: high
+  - name: reject-no-version
+    dependsOn: [{step: reject-arch-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-reject-no-version-\" + inputs.fixture }}"
+      inputs:
+        run: >-
+          "$B/capture" "$N" order 23 '{"name":"proof-coordinate","state":"present"}'
+        env: *env
+  - name: reject-no-version-verdict
+    dependsOn: [{step: reject-no-version, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["reject-no-version"].outputs.stdout.trim().startsWith("stored-receipt failed host.input_invalid repeat=False\n")
+        && steps["reject-no-version"].outputs.stdout.trim().endsWith("\nproof-coordinate install ok installed 1.0-1\nproof-neighbor hold ok installed 1.0-1\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor")
+      message: reject-no-version-verdict failed; inspect the preceding command result
+      severity: high
+  - name: reject-extra
+    dependsOn: [{step: reject-no-version-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-reject-extra-\" + inputs.fixture }}"
+      inputs:
+        run: >-
+          "$B/capture" "$N" order 24 '{"name":"proof-coordinate","state":"absent","purge":true}'
+        env: *env
+  - name: reject-extra-verdict
+    dependsOn: [{step: reject-extra, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["reject-extra"].outputs.stdout.trim().startsWith("stored-receipt failed host.input_invalid repeat=False\n")
+        && steps["reject-extra"].outputs.stdout.trim().endsWith("\nproof-coordinate install ok installed 1.0-1\nproof-neighbor hold ok installed 1.0-1\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor")
+      message: reject-extra-verdict failed; inspect the preceding command result
+      severity: high
+  - name: reject-range
+    dependsOn: [{step: reject-extra-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-reject-range-\" + inputs.fixture }}"
+      inputs:
+        run: >-
+          "$B/capture" "$N" order 25 '{"name":"proof-coordinate","state":"present","version":">=1"}'
+        env: *env
+  - name: reject-range-verdict
+    dependsOn: [{step: reject-range, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["reject-range"].outputs.stdout.trim().startsWith("stored-receipt failed host.input_invalid repeat=False\n")
+        && steps["reject-range"].outputs.stdout.trim().endsWith("\nproof-coordinate install ok installed 1.0-1\nproof-neighbor hold ok installed 1.0-1\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor")
+      message: reject-range-verdict failed; inspect the preceding command result
+      severity: high
+  - name: remove
+    dependsOn: [{step: reject-range-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-remove-\" + inputs.fixture }}"
+      inputs:
+        run: >-
+          "$B/capture" "$N" order 30 '{"name":"proof-coordinate","state":"absent"}'
+        env: *env
+  - name: remove-verdict
+    dependsOn: [{step: remove, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["remove"].outputs.stdout.trim().startsWith("stored-receipt applied 1 repeat=False\n")
+        && steps["remove"].outputs.stdout.trim().endsWith("\nproof-neighbor hold ok installed 1.0-1\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor")
+      message: remove-verdict failed; inspect the preceding command result
+      severity: high
+  - name: repeat-remove
+    dependsOn: [{step: remove-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-repeat-remove-\" + inputs.fixture }}"
+      inputs:
+        run: >-
+          "$B/capture" "$N" order 31 '{"name":"proof-coordinate","state":"absent"}'
+        env: *env
+  - name: repeat-remove-verdict
+    dependsOn: [{step: repeat-remove, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["repeat-remove"].outputs.stdout.trim().startsWith("stored-receipt applied 0 repeat=False\n")
+        && steps["repeat-remove"].outputs.stdout.trim().endsWith("\nproof-neighbor hold ok installed 1.0-1\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor")
+      message: repeat-remove-verdict failed; inspect the preceding command result
+      severity: high
+  - name: removed-version
+    dependsOn: [{step: repeat-remove-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-removed-version-\" + inputs.fixture }}"
+      inputs:
+        run: >-
+          "$B/capture" "$N" read 0 '{"name":"proof-coordinate"}'
+        env: *env
+  - name: removed-version-verdict
+    dependsOn: [{step: removed-version, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["removed-version"].outputs.stdout.trim().startsWith("core-read output proof-coordinate None held=False repeat=False\n")
+        && steps["removed-version"].outputs.stdout.trim().endsWith("\nproof-neighbor hold ok installed 1.0-1\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor")
+      message: removed-version-verdict failed; inspect the preceding command result
+      severity: high
+  - name: verify-dpkg
+    dependsOn: [{step: removed-version-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-verify-dpkg-\" + inputs.fixture }}"
+      inputs:
+        run: |-
+          set -eu
+          "$B/fx" "$N" target dut dpkg --audit; "$B/fx" "$N" target ref dpkg --audit; "$B/fx" "$N" target dut apt-mark showhold; "$B/fx" "$N" target ref apt-mark showhold
+        env: *env
+  - name: verify-dpkg-verdict
+    dependsOn: [{step: verify-dpkg, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["verify-dpkg"].outputs.stdout.trim() == "proof-neighbor\nproof-neighbor"
+      message: verify-dpkg-verdict failed; inspect the preceding command result
+      severity: high
+  - name: same-end-state
+    dependsOn: [{step: verify-dpkg-verdict, condition: *ok}]
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-same-end-state-\" + inputs.fixture }}"
+      inputs:
+        run: |-
+          set -eu
+          "$B/fx" "$N" state dut; "$B/fx" "$N" state ref
+        env: *env
+  - name: same-end-state-verdict
+    dependsOn: [{step: same-end-state, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["same-end-state"].outputs.stdout.trim() == "proof-neighbor hold ok installed 1.0-1\nproof-neighbor hold ok installed 1.0-1"
+      message: same-end-state-verdict failed; inspect the preceding command result
+      severity: high
+- name: cleanup
+  dependsOn:
+  - {job: setup, condition: &finished {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: package, condition: *finished}
+  steps:
+  - name: down
+    task:
+      <<: *shell
+      behaviorName: "${{ \"pkg4403-down-\" + inputs.fixture }}"
+      inputs:
+        run: |-
+          "$B/fx" "$N" down
+        env: *env
+  - name: cleaned
+    dependsOn: [{step: down, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps.down.outputs.stdout.trim() == "left=0"
+      message: cleaned failed; inspect the preceding command result
+      severity: high

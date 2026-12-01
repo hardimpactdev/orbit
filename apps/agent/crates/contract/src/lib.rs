@@ -1,5 +1,6 @@
 //! Stable Rust contracts shared by the command runner and compiled extension crates.
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
+pub mod debian;
 pub mod identity;
 pub mod redact;
 

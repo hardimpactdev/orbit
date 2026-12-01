@@ -1707,6 +1707,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -1764,6 +1765,7 @@ dependencies = [
  "base64 0.22.1",
  "crypto_box",
  "ed25519-dalek",
+ "orbit-agent-contract",
  "orbit-executor-core",
  "orbit-executor-incus",
  "regex",

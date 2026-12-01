@@ -1,0 +1,50 @@
+#!/bin/bash
+set -euo pipefail
+B=$(cd "$(dirname "$0")" && pwd)
+name=$1; action=$2; shift 2
+[[ $name =~ ^pkg4403-[a-z0-9-]{1,28}$ ]]
+D=/tmp/$name
+pid1() {
+    local pid
+    pid=$(sudo -n cat "$D/parent")
+    [[ $(sudo -n cat "/proc/$pid/comm") == unshare ]]
+    sudo -n grep -Fzxq -- "$D" "/proc/$pid/cmdline"
+    sudo -n cat "/proc/$pid/task/$pid/children" | awk '{print $1}'
+}
+case $action in
+up)
+    umask 077; mkdir "$D"
+    python3 "$B/make-repo.py" "$D/repository"
+    chmod -R a+rX "$D/repository"
+    sudo -n setsid sh -c 'echo $$ > "$1/parent"; exec unshare --net --mount --pid --fork --kill-child --mount-proc "$2/holder" "$1" "$2"' sh "$D" "$B" </dev/null >"$D/setup.log" 2>&1 &
+    for i in {1..300}; do
+        if [[ -f $D/ready ]]; then sudo -n cat "$D/capabilities.json"; exit; fi
+        kill -0 "$!" 2>/dev/null || break
+        sleep .2
+    done
+    tail -10 "$D/setup.log" >&2; exit 1 ;;
+down)
+    if [[ -e $D/parent && -d /proc/$(sudo -n cat "$D/parent") ]]; then
+        child=$(pid1); [[ $child =~ ^[0-9]+$ ]]
+        [[ $(sudo -n readlink "/proc/$child/ns/net") != "$(readlink /proc/self/ns/net)" ]]
+        sudo -n kill -KILL "$child"
+        for i in {1..100}; do [[ ! -d /proc/$child ]] && break; sleep .1; done
+        [[ ! -d /proc/$child ]]
+    fi
+    # Keep only sanitized workflow results in native history; discard this run's private keys and target roots.
+    sudo -n rm -rf --one-file-system -- "$D"; [[ ! -e $D ]]; echo 'left=0' ;;
+order|read)
+    sudo -n nsenter -t "$(pid1)" -n -- php "$B/client.php" "$D" "$action" "$@" ;;
+identity)
+    sudo -n stat -c 'receipt seed uid=%u gid=%g mode=%a bytes=%s' "$D/dut/etc/orbit/executor/package-receipt.key"
+    sudo -n cat "$D/executor.pub"
+    sudo -n sha256sum "$D"/repository/*.deb "$D/repository/Packages" "$D/dut/agent" "$B/nats-server"
+    sudo -n nsenter -t "$(pid1)" -m -n -- chroot "$D/dut" dpkg --version | sed -n '1p'
+    sudo -n nsenter -t "$(pid1)" -m -n -- chroot "$D/dut" apt-get --version | sed -n '1p' ;;
+state)
+    target=$1; [[ $target == dut || $target == ref ]]
+    sudo -n nsenter -t "$(pid1)" -m -n -- chroot "$D/$target" dpkg-query -W '-f=${Package} ${Status} ${Version}\n' | sort ;;
+target)
+    target=$1; shift; [[ $target == dut || $target == ref ]]
+    sudo -n nsenter -t "$(pid1)" -m -n -- chroot "$D/$target" "$@" ;;
+esac

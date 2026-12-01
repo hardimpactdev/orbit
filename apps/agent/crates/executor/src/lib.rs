@@ -6,6 +6,8 @@
 //! - `orbit-agent execute relay` is the one relay command, run as `orbit-executor-relay`.
 
 pub mod bus;
+#[cfg(feature = "package-receipt-attestation")]
+mod package_receipt;
 
 use std::fs;
 use std::io;
@@ -116,6 +118,8 @@ impl Run for Families {
             Action::InstanceT3 => instance(order, orbit_executor_instance::t3, output),
             Action::InstanceWorkRead => work_read(order),
             Action::JsonEnsure => host(order, orbit_executor_host::json_ensure, applied),
+            Action::PackageEnsure => host(order, orbit_executor_host::package_ensure, applied),
+            Action::PackageRead => host(order, orbit_executor_host::package_read, json),
             Action::PosixAclEnsure => host(order, orbit_executor_host::acl_ensure, json),
             Action::ProofNoop => Outcome::Done,
             Action::Sleep => self.sleep(order),

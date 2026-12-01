@@ -309,6 +309,19 @@ impl Job {
         })
         .await
         .unwrap_or_else(|_| Err(serde_json::json!({"status": "refused", "reason": "executor.panicked", "node_clock_ms": now})));
+        #[cfg(feature = "package-receipt-attestation")]
+        let signing_key = match &checked {
+            Ok(order) if order.action() == orbit_executor_core::action::Action::PackageEnsure => {
+                match crate::package_receipt::load(&Path::new(CONFIG_PATH).with_file_name("package-receipt.key")) {
+                    Ok(key) => Some(key),
+                    Err(error) => {
+                        log(&format!("package receipt key unavailable: {error}"));
+                        return;
+                    }
+                }
+            }
+            _ => None,
+        };
         let (line, dedup) = match checked {
             Err(refused) => (with_unverified_identity(refused, &wire), format!("refused-{}", short_digest(&wire))),
             Ok(verified) => {
@@ -327,7 +340,16 @@ impl Job {
                 }
             }
         };
-        if self.publish_receipt(&line, &dedup).await {
+        let subject = format!("orbit.receipts.{}", self.node);
+        let body = serde_json::json!({"node": self.node, "line": line}).to_string();
+        let mut headers = async_nats::HeaderMap::new();
+        headers.insert("Nats-Msg-Id", dedup.as_str());
+        #[cfg(feature = "package-receipt-attestation")]
+        if let Some(key) = signing_key {
+            let signature = crate::package_receipt::sign(&key, &subject, &dedup, &wire, &body);
+            headers.insert("Package-Receipt-Ed25519-V1", signature.as_str());
+        }
+        if self.publish_receipt(subject, headers, body).await {
             if let Err(error) = message.ack().await {
                 log(&format!("order ack failed: {error}"));
             }
@@ -397,11 +419,8 @@ impl Job {
     }
 
     /// Publishes the receipt to `orbit.receipts.<node>` and waits until `JetStream` stored it.
-    async fn publish_receipt(&self, line: &serde_json::Value, dedup: &str) -> bool {
-        let body = serde_json::json!({"node": self.node, "line": line}).to_string();
-        let mut headers = async_nats::HeaderMap::new();
-        headers.insert("Nats-Msg-Id", dedup);
-        match self.context.publish_with_headers(format!("orbit.receipts.{}", self.node), headers, body.into()).await {
+    async fn publish_receipt(&self, subject: String, headers: async_nats::HeaderMap, body: String) -> bool {
+        match self.context.publish_with_headers(subject, headers, body.into()).await {
             Ok(ack) => ack.await.is_ok(),
             Err(_) => false,
         }
