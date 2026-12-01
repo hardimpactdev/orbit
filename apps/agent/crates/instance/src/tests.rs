@@ -2643,3 +2643,41 @@ fn ensure_link_preserves_relative_link_when_requested_target_uses_symlinked_dir(
     );
     assert!(!fake.calls().iter().any(|c| c.contains("file create")));
 }
+
+#[test]
+fn ensure_link_resolves_dotdot_after_target_directory_symlink() {
+    // /etc/certs -> /etc/data/cert-store, so /etc/certs/../outside.pem resolves to /etc/data/outside.pem (not /etc/outside.pem).
+    let fake = Fake::new(&[
+        (
+            "--fail http://incus/1.0/instances/instance-1/files?project=orbit-instances&path=/etc/a.0",
+            Ok(json!("/etc/data/outside.pem\n")),
+        ),
+        (
+            "--fail http://incus/1.0/instances/instance-1/files?project=orbit-instances&path=/etc/certs",
+            Ok(json!("/etc/data/cert-store\n")),
+        ),
+        ("a.0", Ok(json!("200 symlink"))),
+        ("path=/etc/certs", Ok(json!("200 symlink"))),
+        ("%{http_code}", Ok(json!("200 directory"))),
+    ]);
+    let incus = Incus {
+        system: &fake,
+        code: "instance.prepare_failed",
+    };
+    let files = prepare::Files {
+        incus: &incus,
+        project: "orbit-instances",
+        name: "instance-1",
+    };
+    assert_eq!(
+        files
+            .ensure_link(
+                "/etc/a.0",
+                "/etc/certs/../outside.pem",
+                "instance.clone_trust_unavailable"
+            )
+            .expect("keep"),
+        false
+    );
+    assert!(!fake.calls().iter().any(|c| c.contains("file create")));
+}

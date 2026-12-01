@@ -1050,20 +1050,28 @@ impl<S: System> Files<'_, S> {
         target: &str,
         refused: &'static str,
     ) -> Result<String, Failure> {
-        let joined = if target.starts_with('/') {
-            resolved("/", target)
+        let raw = if target.starts_with('/') {
+            target.to_owned()
         } else {
             let parent = link_path
                 .rsplit_once('/')
                 .map(|(folder, _)| if folder.is_empty() { "/" } else { folder })
                 .unwrap_or("/");
             let real = self.real_dir(parent, refused)?;
-            resolved_from(&real, target)
+            if real == "/" {
+                format!("/{target}")
+            } else {
+                format!("{real}/{target}")
+            }
         };
-        if joined == "/" {
-            return Ok(joined);
+        let trimmed = raw.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return Ok("/".to_owned());
         }
-        let (dir, base) = joined.rsplit_once('/').unwrap_or(("", &joined));
+        let (dir, base) = trimmed.rsplit_once('/').unwrap_or(("", trimmed));
+        if base == "." || base == ".." {
+            return self.real_dir(trimmed, refused);
+        }
         let real_dir = self.real_dir(if dir.is_empty() { "/" } else { dir }, refused)?;
         Ok(if real_dir == "/" {
             format!("/{base}")

@@ -1051,10 +1051,14 @@ def main():
 
                             def resolve_target(link_path, target):
                                 base = "/" if target.startswith("/") else resolve_dir(os.path.dirname(link_path))
-                                joined = os.path.normpath(os.path.join(base, target))
-                                if joined == "/":
+                                raw = target if target.startswith("/") else os.path.join(base, target)
+                                raw = raw.rstrip("/")
+                                if not raw:
                                     return "/"
-                                return os.path.join(resolve_dir(os.path.dirname(joined)), os.path.basename(joined))
+                                parent, base_name = os.path.split(raw)
+                                if base_name in (".", ".."):
+                                    return resolve_dir(raw)
+                                return os.path.join(resolve_dir(parent or "/"), base_name)
 
                             if resolve_target(item["link"], held_target) == resolve_target(item["link"], item["target"]):
                                 continue

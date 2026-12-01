@@ -15,9 +15,12 @@ cases = [
   "test_link_comparison_uses_real_parent_directory_when_parent_is_a_symlink",
   "test_folder_held_rejects_posix_acl_xattr",
   "test_link_comparison_preserves_relative_link_matching_symlinked_absolute_target",
+  "test_folder_rebuild_strips_inherited_posix_acl_and_verifies_readability",
+  "test_link_comparison_resolves_dotdot_after_target_directory_symlink",
+  "test_agent_digest_records_links_when_config_directory_is_a_symlink",
 ]
 file = "swamp/tests/instance_seed_files_test.py"
-cost = 15
+cost = 18
 # The default's clone files and its seed's manifest.
 inputs = [
   "swamp/ansible/instance_seed_files.py",
@@ -38,3 +41,6 @@ inputs = [
 "test_link_comparison_uses_real_parent_directory_when_parent_is_a_symlink" = 1
 "test_folder_held_rejects_posix_acl_xattr" = 1
 "test_link_comparison_preserves_relative_link_matching_symlinked_absolute_target" = 1
+"test_folder_rebuild_strips_inherited_posix_acl_and_verifies_readability" = 1
+"test_link_comparison_resolves_dotdot_after_target_directory_symlink" = 1
+"test_agent_digest_records_links_when_config_directory_is_a_symlink" = 1

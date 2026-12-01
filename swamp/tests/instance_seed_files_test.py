@@ -241,6 +241,59 @@ class SeedFilesTest(unittest.TestCase):
             self.assertEqual(os.lstat(link_path).st_ino, before)
             self.assertEqual(os.readlink(link_path), 'root.pem')
 
+    def test_folder_rebuild_strips_inherited_posix_acl_and_verifies_readability(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root) / 'agent'
+            item = {'folder': {'path': str(base), 'files': [{'path': 'AGENTS.md', 'content': 'hello\n'}]}}
+            stripped = []
+            with mock.patch.object(seed.os, 'removexattr', side_effect=lambda p, a, **_: stripped.append((p, a))):
+                seed.place(item, '')
+            self.assertIn((str(base), 'system.posix_acl_access'), stripped)
+            self.assertIn((str(base), 'system.posix_acl_default'), stripped)
+            self.assertIn((str(base / 'AGENTS.md'), 'system.posix_acl_access'), stripped)
+            self.assertEqual(os.lstat(base).st_mode & 0o777, 0o755)
+            self.assertEqual(os.lstat(base / 'AGENTS.md').st_mode & 0o777, 0o644)
+
+    def test_link_comparison_resolves_dotdot_after_target_directory_symlink(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            store = root_path / 'data' / 'cert-store'
+            store.mkdir(parents=True)
+            (root_path / 'data' / 'outside.pem').write_text('data\n')
+            (root_path / 'outside.pem').write_text('root\n')
+            os.symlink(str(store), str(root_path / 'certs'))
+
+            link_path = str(root_path / 'a.0')
+            # certs/../outside.pem resolves to data/outside.pem, NOT root/outside.pem.
+            self.assertEqual(seed.resolved(link_path, str(root_path / 'certs' / '..' / 'outside.pem')),
+                             str(root_path / 'data' / 'outside.pem'))
+            self.assertNotEqual(seed.resolved(link_path, str(root_path / 'certs' / '..' / 'outside.pem')),
+                                seed.resolved(link_path, str(root_path / 'outside.pem')))
+
+    def test_agent_digest_records_links_when_config_directory_is_a_symlink(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root) / 'home'
+            real_cfg = Path(root) / 'real-config'
+            (real_cfg / 'orbit' / 'agent' / '.skills').mkdir(parents=True)
+            home.mkdir()
+            os.symlink(str(real_cfg), str(home / '.config'))
+
+            folder = str(home / '.config' / 'orbit' / 'agent')
+            link_path = str(home / '.claude' / 'CLAUDE.md')
+            items = [
+                {'folder': {'path': folder, 'files': [{'path': 'AGENTS.md', 'content': 'hi\n'}]}},
+                {'link': {'path': link_path, 'target': folder + '/AGENTS.md', 'owner': {'uid': UID, 'gid': GID}}},
+            ]
+            for item in items:
+                seed.place(item, '')
+
+            expected = digest(json.dumps({
+                'files': {'AGENTS.md': digest('hi\n')},
+                'folder': folder,
+                'links': {link_path: folder + '/AGENTS.md'},
+            }, sort_keys=True, separators=(',', ':')))
+            self.assertEqual(seed.agent_digest(items), expected)
+
 
 if __name__ == '__main__':
     unittest.main()

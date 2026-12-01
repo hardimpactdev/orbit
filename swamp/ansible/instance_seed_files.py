@@ -65,12 +65,16 @@ def write(path, data, uid, gid, mode):
 
 def resolved(path, target):
     """A link target as the absolute path it names from the directory that actually contains the link, resolving parent
-    directory symlinks on the target too without following the final component itself: a relative and an absolute form of the
-    same file are equal."""
-    joined = os.path.normpath(os.path.join(os.path.realpath(os.path.dirname(path)), target))
-    if joined == "/":
+    directory symlinks in filesystem order without following the final component itself: a relative and an absolute form
+    of the same file are equal."""
+    raw = target if os.path.isabs(target) else os.path.join(os.path.realpath(os.path.dirname(path)), target)
+    raw = raw.rstrip("/")
+    if not raw:
         return "/"
-    return os.path.join(os.path.realpath(os.path.dirname(joined)), os.path.basename(joined))
+    parent, base = os.path.split(raw)
+    if base in (".", ".."):
+        return os.path.realpath(raw)
+    return os.path.join(os.path.realpath(parent or "/"), base)
 
 
 def held_target(path):
@@ -112,6 +116,15 @@ def installed(package):
         if fields.get("Package") == package and fields.get("Architecture") == "amd64" and fields.get("Status") == "install ok installed":
             return fields.get("Version")
     return None
+
+
+def strip_posix_acl(path):
+    """Strips any inherited POSIX ACL xattrs from `path`, ignoring missing or unsupported xattrs."""
+    for attr in ("system.posix_acl_access", "system.posix_acl_default"):
+        try:
+            os.removexattr(path, attr, follow_symlinks=False)
+        except (AttributeError, OSError):
+            pass
 
 
 def has_posix_acl(path):
@@ -165,8 +178,15 @@ def place(item, ca):
             os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
             write(path, entry["content"].encode(), *FOLDER_OWNER, "0644")
         os.makedirs(value["path"] + "/.skills", mode=0o755, exist_ok=True)
-        for top, dirs, _ in os.walk(value["path"]):
+        for top, _, names in os.walk(value["path"]):
+            strip_posix_acl(top)
             os.chmod(top, 0o755)
+            for name in names:
+                full = os.path.join(top, name)
+                strip_posix_acl(full)
+                os.chmod(full, 0o644)
+        if not folder_held(value):
+            raise RuntimeError("instance.seed_folder_unreadable")
     elif kind == "trust":
         folder, path = value["hash_directory"], value["path"]
         new = subject_hash(ca.encode())
@@ -241,6 +261,7 @@ def agent_digest(items):
     folder = next((value["path"] for item in items for kind, value in item.items() if kind == "folder"), None)
     if folder is None or not os.path.isdir(folder):
         return None
+    real_folder = os.path.realpath(folder)
     files = {}
     for top, _, names in os.walk(folder):
         for name in names:
@@ -251,7 +272,9 @@ def agent_digest(items):
         for kind, value in item.items():
             if kind == "link" and os.path.islink(value["path"]):
                 target = held_target(value["path"])
-                if target.startswith(folder + "/"):
+                if target.startswith(real_folder + "/"):
+                    links[value["path"]] = folder + target[len(real_folder):]
+                elif target.startswith(folder + "/"):
                     links[value["path"]] = target
     return digest(json.dumps({"folder": folder, "files": files, "links": links}, sort_keys=True, separators=(",", ":")).encode())
 
