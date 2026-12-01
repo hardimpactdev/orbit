@@ -13,7 +13,7 @@ def replace(path: str, old: str, new: str) -> None:
 
 
 replace("fixture/target.sh", 'mount --rbind /dev "$M/dev"',
-        'mount --rbind /dev "$M/dev"\nmount -t tmpfs -o mode=1777,size=8m target-r2-shm "$M/dev/shm"')
+        'mount --rbind /dev "$M/dev"\nmount -t tmpfs -o mode=1777,size=8m target-r2-shm "$M/dev/shm"\nmount -t tmpfs -o mode=0755,size=16m target-r2-caddy "$M/etc/caddy"')
 replace("fixture/target.sh", "printf 'firewall\\nhost\\n'", "printf 'host\\nroute\\n'")
 replace("fixture/target.sh", 'bash "$(dirname "$0")/../manager"', """mkdir -p "$M/etc/orbit/worker-proof/units"
 cat >"$M/etc/orbit/worker-proof/units/caddy.service" <<'UNIT'
