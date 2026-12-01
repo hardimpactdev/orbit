@@ -5,7 +5,7 @@
 //! - [`container_ensure`] (`docker.container.ensure`): one existing container, running, stopped or absent.
 //! - [`container_restart`] (`docker.container.restart`): one restart of one container, at most once per order.
 //! - [`container_read`] (`docker.container.read`): one container's run, status and image; it changes nothing.
-//! - [`volume_ensure`] (`docker.volume.ensure`): one named volume, present or absent. The order decides retention.
+//! - [`volume_ensure`] (`docker.volume.ensure`): one named volume, present or absent. The order decides retention and names its labels.
 //!
 //! The Gateway sends every container name and every volume name. The socket is the Docker default unless the input names
 //! another one. A restart's record lives in the executor's journal, which hands it to the primitive, so this crate holds

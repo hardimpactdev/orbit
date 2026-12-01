@@ -24,9 +24,12 @@ struct Container {
 
 /// One named volume the fake holds. `reported` is the `Name` inspect returns, which differs from the key when the
 /// volume is not the one that key names. `data` is the bytes at its mount, so a test can see that a keep left them.
+/// `files` are named files at that mount. `labels` is the inspect `Labels` object, or `None` when the field is null.
 struct KeptVolume {
     reported: String,
     data: String,
+    files: BTreeMap<String, String>,
+    labels: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Default)]
@@ -131,17 +134,33 @@ impl Fake {
     }
 
     fn keep(&self, name: &str, data: &str) {
-        self.state.lock().expect("state").named_volumes.insert(
-            name.to_owned(),
-            KeptVolume { reported: name.to_owned(), data: data.to_owned() },
-        );
+        self.insert(name, name, data, BTreeMap::new(), label_map(&managed_labels()));
     }
 
     /// Inspect of `name` reports `reported`, a different volume.
     fn keep_as(&self, name: &str, reported: &str, data: &str) {
+        self.insert(name, reported, data, BTreeMap::new(), label_map(&managed_labels()));
+    }
+
+    /// A volume at `name` with one file and the given `labels`. `Null` is a volume whose inspect has `"Labels": null`.
+    fn keep_sentinel(&self, name: &str, file: &str, content: &str, labels: &Value) {
+        let mut files = BTreeMap::new();
+        files.insert(file.to_owned(), content.to_owned());
+        let labels = if labels.is_null() { None } else { label_map(labels) };
+        self.insert(name, name, "", files, labels);
+    }
+
+    fn insert(
+        &self,
+        name: &str,
+        reported: &str,
+        data: &str,
+        files: BTreeMap<String, String>,
+        labels: Option<BTreeMap<String, String>>,
+    ) {
         self.state.lock().expect("state").named_volumes.insert(
             name.to_owned(),
-            KeptVolume { reported: reported.to_owned(), data: data.to_owned() },
+            KeptVolume { reported: reported.to_owned(), data: data.to_owned(), files, labels },
         );
     }
 
@@ -149,9 +168,32 @@ impl Fake {
         self.state.lock().expect("state").named_volumes.get(name).map(|volume| volume.data.clone())
     }
 
-    fn volume_order(&self, state: &str) -> Value {
-        json!({"socket": self.socket, "name": "data", "state": state, "timeout_seconds": 3})
+    fn file(&self, volume: &str, name: &str) -> Option<String> {
+        self.state.lock().expect("state").named_volumes.get(volume).and_then(|volume| volume.files.get(name).cloned())
     }
+
+    fn volume_labels(&self, name: &str) -> Option<BTreeMap<String, String>> {
+        self.state.lock().expect("state").named_volumes.get(name).and_then(|volume| volume.labels.clone())
+    }
+
+    fn volume_order(&self, state: &str) -> Value {
+        json!({"socket": self.socket, "name": "data", "state": state, "timeout_seconds": 3, "labels": managed_labels()})
+    }
+}
+
+/// The volume labels `MetricsContainerPlan` writes for one service volume: `com.orbit.managed` is `metrics`, and
+/// `com.orbit.metrics.volume` is the service. The order carries them as data. The executor does not name them.
+fn managed_labels() -> Value {
+    json!({"com.orbit.managed": "metrics", "com.orbit.metrics.volume": "prometheus"})
+}
+
+fn label_map(value: &Value) -> Option<BTreeMap<String, String>> {
+    let map = value.as_object()?;
+    let mut labels = BTreeMap::new();
+    for (key, item) in map {
+        labels.insert(key.clone(), item.as_str()?.to_owned());
+    }
+    Some(labels)
 }
 
 fn serve(mut stream: UnixStream, state: &Arc<Mutex<State>>) {
@@ -356,7 +398,19 @@ fn volume_route(state: &mut State, method: &str, rest: &str, content_type: Optio
         if parsed.get("Driver").and_then(Value::as_str) != Some("local") {
             return (400, Some(json!({"message": "bad volume"})));
         }
-        state.named_volumes.entry(name.to_owned()).or_insert_with(|| KeptVolume { reported: name.to_owned(), data: String::new() });
+        let labels = match parsed.get("Labels") {
+            None => None,
+            Some(value) => match label_map(value) {
+                Some(labels) => Some(labels),
+                None => return (400, Some(json!({"message": "bad labels"}))),
+            },
+        };
+        state.named_volumes.entry(name.to_owned()).or_insert_with(|| KeptVolume {
+            reported: name.to_owned(),
+            data: String::new(),
+            files: BTreeMap::new(),
+            labels,
+        });
         return (201, Some(volume_body(state, name)));
     }
     let Some(name) = rest.strip_prefix('/') else { return (400, None) };
@@ -386,8 +440,16 @@ fn volume_route(state: &mut State, method: &str, rest: &str, content_type: Optio
 }
 
 fn volume_body(state: &State, name: &str) -> Value {
-    let reported = state.named_volumes.get(name).map(|volume| volume.reported.clone()).unwrap_or_default();
-    json!({"Name": reported, "Driver": "local", "Scope": "local", "UsageData": {"RefCount": -1, "Size": -1}})
+    let volume = state.named_volumes.get(name);
+    let reported = volume.map(|volume| volume.reported.clone()).unwrap_or_default();
+    let labels = volume.and_then(|volume| volume.labels.clone());
+    json!({
+        "Name": reported,
+        "Driver": "local",
+        "Scope": "local",
+        "Labels": labels.map_or(Value::Null, |labels| json!(labels)),
+        "UsageData": {"RefCount": -1, "Size": -1}
+    })
 }
 
 /// A journal for one order: what `record` wrote, and how often.
@@ -1250,6 +1312,7 @@ fn a_missing_volume_is_created_once_and_a_missing_removal_is_zero() {
 
     assert_eq!(volume_code(&fake.volume_order("present")), Ok(1));
     assert_eq!(fake.volume_data("data").as_deref(), Some(""));
+    assert_eq!(fake.volume_labels("data"), label_map(&managed_labels()));
     fake.state.lock().expect("state").named_volumes.get_mut("data").expect("created").data = "kept".to_owned();
     assert_eq!(volume_code(&fake.volume_order("present")), Ok(0));
     assert_eq!(fake.volume_data("data").as_deref(), Some("kept"));
@@ -1275,13 +1338,65 @@ fn absent_refuses_an_in_use_volume_and_a_volume_that_is_not_the_named_one() {
 }
 
 #[test]
+fn an_unused_same_name_foreign_volume_keeps_its_sentinel_file() {
+    // Someone else created the expected name. It has no ownership labels, other labels, or only part of the order's map.
+    // Either order leaves the sentinel file, and neither list nor delete runs.
+    for labels in [
+        Value::Null,
+        json!({"owner": "else"}),
+        json!({"com.orbit.managed": "metrics"}),
+        json!({"com.orbit.managed": "metrics", "com.orbit.metrics.volume": "other"}),
+    ] {
+        let fake = Fake::new();
+        fake.keep_sentinel("data", "sentinel", "survives", &labels);
+        assert_eq!(volume_code(&fake.volume_order("absent")), Err("docker.volume_label_mismatch"), "{labels}");
+        assert_eq!(volume_code(&fake.volume_order("present")), Err("docker.volume_label_mismatch"), "{labels}");
+        assert_eq!(fake.file("data", "sentinel").as_deref(), Some("survives"), "{labels}");
+        assert_eq!(fake.changing(), Vec::<String>::new(), "{labels}");
+    }
+
+    // An empty map names nothing, so it is not an ownership check and must not reach Docker.
+    let fake = Fake::new();
+    fake.keep_sentinel("data", "sentinel", "survives", &Value::Null);
+    let mut order = fake.volume_order("absent");
+    order["labels"] = json!({});
+    assert_eq!(volume_code(&order), Err("docker.input_invalid"));
+    assert_eq!(fake.file("data", "sentinel").as_deref(), Some("survives"));
+    assert_eq!(fake.requests(), Vec::<String>::new());
+}
+
+#[test]
 fn volume_input_is_typed() {
     let fake = Fake::new();
+    let mut many = serde_json::Map::new();
+    for index in 0..33 {
+        many.insert(format!("k{index}"), Value::String("v".to_owned()));
+    }
+    let mut long_key = serde_json::Map::new();
+    long_key.insert("k".repeat(257), Value::String("v".to_owned()));
+    let mut long_value = serde_json::Map::new();
+    long_value.insert("k".to_owned(), Value::String("v".repeat(257)));
+    let base = json!({"socket": fake.socket, "name": "data", "state": "absent", "timeout_seconds": 3});
+    let with_labels = |labels: Value| {
+        let mut order = base.clone();
+        order["labels"] = labels;
+        order
+    };
     for order in [
         json!({"socket": fake.socket, "name": "data-*", "state": "absent", "timeout_seconds": 3}),
         json!({"socket": fake.socket, "name": "data", "state": "absent", "timeout_seconds": 3, "command": ["docker", "volume", "rm"]}),
         json!({"socket": "relative.sock", "name": "data", "state": "present", "timeout_seconds": 3}),
         json!({"socket": fake.socket, "name": "data", "state": "gone", "timeout_seconds": 3}),
+        with_labels(json!({})),
+        with_labels(json!([])),
+        with_labels(json!({"a": 1})),
+        with_labels(json!({"": "x"})),
+        with_labels(json!({"a": ""})),
+        with_labels(json!({"a b": "c"})),
+        with_labels(json!({"a": "b\n"})),
+        with_labels(Value::Object(many)),
+        with_labels(Value::Object(long_key)),
+        with_labels(Value::Object(long_value)),
     ] {
         assert_eq!(volume_code(&order), Err("docker.input_invalid"), "{order}");
         assert_eq!(fake.requests(), Vec::<String>::new(), "{order}");

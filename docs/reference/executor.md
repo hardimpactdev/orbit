@@ -137,7 +137,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `docker.container.ensure` | One existing Docker container: running, stopped or absent | Built; [its contract](#the-docker-family) | The container branches of the process family |
 | `docker.container.read` | The run, status and image of one Docker container, read only; with `replay` (feature `docker.container.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#the-docker-family) | The container branch of `process.read_instance` |
 | `docker.container.restart` | One run of one Docker container, restarted at most once per order | Built; [its contract](#the-docker-family) | The container branches of the process family |
-| `docker.volume.ensure` | One named Docker volume: present, or absent when unused | Built; [its contract](#the-docker-family) | The named volume a flow keeps or removes |
+| `docker.volume.ensure` | One named Docker volume: present with the order's labels, or absent when those labels match and it is unused | Built; [its contract](#the-docker-family) | The named volume a flow keeps or removes |
 | `dotenv.ensure` | Keys of one dotenv file | Built | The `APP_URL` edit of `route.publish_site`; the `.env` merge of `instance.checkout` |
 | `file.ensure` | One file, folder or link on the Node or in one Incus instance (`at`): content from a blob or another file, owner, mode, a digest it must still hold, or absent | Built | Most of `instance.prepare`, `instance.club_key` and `instance.names`; the file removals of `instance.destroy`, `instance.clear_base` and `instance.sync_base`; its bundle push |
 | `file.line.ensure` | One line or one marked block of lines in a file, present or absent | Built ([contract](#one-line-of-a-file)) | The `/etc/hosts` and NSS edits of `instance.start` and `instance.prepare` |
@@ -1836,7 +1836,7 @@ The `docker` family (`crates/docker`) holds the Docker primitives of the [catalo
 | `docker.container.ensure` | `name`, `state` (`running`, `stopped` or `absent`), `timeout_seconds` (1 to 600), and optionally `stop_seconds`, `force` and `socket`; with `parity` (feature `docker.container.parity`) also `image` | Converges one existing container to the state, reads it back, and answers its changes (`applied`). See below for `parity`. |
 | `docker.container.read` | `name`, `timeout_seconds` (1 to 600), and optionally `socket` and `replay: "first"` | Answers the container's `{"id", "started_at", "status", "image"}` as JSON (`output`). Reads only, outside the journal unless `replay` asks for it. See below. |
 | `docker.container.restart` | `name`, `timeout_seconds` (1 to 600), and optionally `stop_seconds` and `socket`; with `parity` (feature `docker.container.restart_parity`) `image`, `expect` and `restart_seconds` instead of `stop_seconds` | Restarts the container at most once per order and answers `{"restarted", "started_at"}` (`output`), under `parity` `{"restarted", "id", "started_at"}`. See below for `parity`. |
-| `docker.volume.ensure` | `name`, `state` (`present` or `absent`), `timeout_seconds` (1 to 600), and optionally `socket` | Converges one named volume: `present` creates it only when missing and leaves an existing volume's data in place, and `absent` removes it only when it is that volume and unused. See below. |
+| `docker.volume.ensure` | `name`, `labels`, `state` (`present` or `absent`), `timeout_seconds` (1 to 600), and optionally `socket` | Converges one named volume: `present` creates a missing one with the order's labels, and `absent` removes it only when unused and those labels match. See below. |
 
 The input refuses an unknown field, so it carries no command or argument list. Its only image is the `parity` read-back's, which is compared and never sent to Docker. `name` is one Docker container name, `[A-Za-z0-9][A-Za-z0-9_.-]{0,127}`, with no wildcard or separator. `stop_seconds` is Docker's clean-stop wait before a kill, 10 without it, and must be under `timeout_seconds`. `socket` is an absolute path, and the Docker default `/var/run/docker.sock` without it. Anything else fails `docker.input_invalid` before any request.
 
@@ -1945,21 +1945,24 @@ An executor reports `docker.container.ensure` and `docker.container.restart` in 
 
 #### docker.volume.ensure
 
-`docker.volume.ensure` converges one named Docker volume. The order decides retention with `state`: `present` keeps the volume, and `absent` removes it. `name` is one volume name, in the same shape as a container name. `socket` and `timeout_seconds` follow the checks above. An unknown field fails `docker.input_invalid` before any request. The driver is `local`, fixed in Rust. The order sends no driver, label, or command.
+`docker.volume.ensure` converges one named Docker volume. The order decides retention with `state`: `present` keeps the volume, and `absent` removes it. `name` is one volume name, in the same shape as a container name. `socket` and `timeout_seconds` follow the checks above. An unknown field fails `docker.input_invalid` before any request. The driver is `local`, fixed in Rust. The order sends no driver or command.
+
+`labels` is the ownership map, one to 32 entries. Each key and each value is a non-empty string of at most 256 bytes, with no space or control character. Any other map fails `docker.input_invalid` before a request. Create writes the map onto the new volume. An existing volume matches when every named label is present with the same value. A label the order leaves out stays out of the comparison. A missing or different label refuses `docker.volume_label_mismatch` before any delete, and the volume's files stay.
 
 | Found | Ordered | Change |
 | --- | --- | --- |
-| Missing | `present` | `POST /volumes/create` with that name and driver `local`, then a read-back. One change |
-| The named volume | `present` | Nothing. Its data stays, because this order does not create or delete it. The answer is 0 |
+| Missing | `present` | `POST /volumes/create` with that name, driver `local` and the order's labels, then a read-back. One change |
+| The named volume whose labels match | `present` | Nothing. Its files stay. The answer is 0 |
 | A volume whose `Name` is not the ordered name | `present` or `absent` | Refuses `docker.volume_unrelated`. It does not create or delete |
+| The named volume whose labels differ | `present` or `absent` | Refuses `docker.volume_label_mismatch` before any delete. Its files stay |
 | Missing | `absent` | Nothing. A repeat is 0 |
-| `UsageData.RefCount` above 0, or any container mounts it | `absent` | Refuses `docker.volume_in_use` and does not delete |
-| The named volume, unused | `absent` | `DELETE /volumes/<name>`. A 409 is `docker.volume_in_use`. A 404 means it went meanwhile |
-| Still present after a delete, or missing after a create | either | `docker.readback_mismatch` |
+| `UsageData.RefCount` above 0, or any container mounts it, when the labels match | `absent` | Refuses `docker.volume_in_use` and does not delete |
+| The named volume, unused, labels matching | `absent` | `DELETE /volumes/<name>`. A 409 is `docker.volume_in_use`. A 404 means it went meanwhile |
+| Still present after a delete, or missing or differently labeled after a create | either | `docker.readback_mismatch` |
 
-`RefCount` of -1 or 0 does not by itself mean the volume is free. Before a delete, a `GET /containers/json?all=1` filtered to that volume name answers whether a container mounts it. A kept volume is read again and left as it is. A created or deleted volume is read back by the same name.
+`RefCount` of -1 or 0 does not by itself mean the volume is free. The label check comes first: a volume whose labels differ is refused and no container list or delete runs. When the labels match, a `GET /containers/json?all=1` filtered to that volume name answers whether a container mounts it, and only then may a delete run. A kept volume is read again and left as it is. A created or deleted volume is read back by the same name, and a created one must show the order's labels.
 
-It meets the [five conditions](#what-a-primitive-may-be). It acts on one Docker volume. It holds no Orbit name or path: the only fixed path is the Docker default socket, and the driver is fixed in Rust. The order sends the volume name and whether the volume should remain. It reads the volume, changes only a missing or unused volume, reads it back, and answers 0 on a repeat. The input is typed and carries no command.
+It meets the [five conditions](#what-a-primitive-may-be). It acts on one Docker volume. It holds no Orbit name or path: the only fixed path is the Docker default socket, and the driver is fixed in Rust. The order sends the volume name, the labels that mark it, and whether it should remain. The label keys and values come from the order. It reads the volume, creates a missing one with those labels or deletes an unused one whose labels match, reads it back, and answers 0 on a repeat. The input is typed and carries no command.
 
 #### Features of the docker family
 
