@@ -1128,6 +1128,14 @@ The probe reads that state again after each read that would answer. When the ins
 
 `answer: "body"` (feature `http.probe.body`) returns `{"body"}` as `output`: the body of the first successful answer that meets the expectation. The encoded body must fit 61,440 bytes (`MAX_OUTPUT_BYTES`, what dispatch admits): the output `{"body": "…"}`, encoded once more as the JSON string the relay's reply carries.
 
+`method: "HEAD"`, `status`, `ca` and `resolve` (feature `http.probe.expect`) add a HEAD request, an expected final status, a trusted CA file and one address. `status` is an integer from 100 to 599, including 403. With `status`, the final status must equal it and curl gets no `--fail`. Without it, `--fail` still requires a final 2xx. An explicit `null` for `status`, `ca` or `resolve` fails `host.input_invalid` before curl runs. An older executor refuses the new fields.
+
+`ca` is an absolute PEM path, sent as `--cacert`. `ca` with `insecure: true` fails `host.input_invalid` before curl runs, because curl would skip certificate and hostname verification. Neither `ca` nor `resolve` adds `--insecure`, so TLS hostname checking stays on.
+
+`HEAD` sends `--head` and no body. Curl writes the response headers on stdout ahead of the status digits. The probe keeps that status and drops the header bytes. `contains`, `lacks`, `prefix` and `answer: "body"` then see an empty body, so a header cannot meet them or come back as the body. A `GET` or `POST` still uses the body it read.
+
+`resolve` is `host:port:address`, sent as `--resolve`. The address is an IPv4 address, or an IPv6 address in one pair of brackets, and a malformed address fails `host.input_invalid`. `host` and `port` name the connection curl opens. The port is the URL port, or 80 for `http` and 443 for `https`. Curl compares the host without ASCII case, after rewriting a parsed IPv4 form and decoding a percent-encoded host. A pin for another host or port fails `host.input_invalid` before curl runs, because curl would ignore it and use the URL's own destination. A bracketed IPv6 URL host cannot be pinned.
+
 `http.probe` answers these codes:
 
 | Code | When |
@@ -1157,6 +1165,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `http.probe.request` | `http.probe` | `method`, `body`, `headers` and `insecure` |
 | `http.probe.prefix` | `http.probe` | `prefix` |
 | `http.probe.body` | `http.probe` | `answer: "body"` |
+| `http.probe.expect` | `http.probe` | `method: "HEAD"`, `status`, `ca` and `resolve` |
 | `file.read_at` | `file.read` | `at`: the path inside one Incus instance, read through `incus file` alone |
 | `systemd.unit.read_at` | `systemd.unit.read` | `at`: the unit inside one running Incus instance, read as root through `incus exec` |
 | `systemd.unit.restart_at` | `systemd.unit.restart` | `at`: the unit inside one running Incus instance, restarted as root through `incus exec` |
