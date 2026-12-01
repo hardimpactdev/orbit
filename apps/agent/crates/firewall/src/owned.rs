@@ -3,8 +3,9 @@
 //!
 //! The primitive writes and deletes one shape: an `allow` (plain or `route`) or a `deny` that is not a `route` rule, with
 //! exact interfaces, one address, one canonical CIDR or `any` on each side, `tcp` or `udp`, one destination port and the
-//! exact comment. A `position` places that one rule at ufw's logical number, where an application profile that expands
-//! to several tuples counts once. It reads ufw's own records, the `### tuple ###` lines of
+//! exact comment. A `position` places that one rule at ufw's logical number. The `ufw insert` argument is the stored
+//! position `set_rule` walks: an expanded profile counts once in the logical number and once per tuple in that position.
+//! It reads ufw's own records, the `### tuple ###` lines of
 //! `/etc/ufw/user.rules` and `/etc/ufw/user6.rules`, which exist whether or not the
 //! firewall is active and keep each family and each comment (hex-encoded, so read whole) apart. A record belongs to the rule
 //! only when its traffic, action, log and comment all match. ufw keeps one rule per traffic tuple and family, replaces it on
@@ -489,12 +490,91 @@ fn numbered_at(records: &[Record], wanted: &Record) -> Option<u32> {
     None
 }
 
-/// Where a new record of `family` goes among `rest`, which does not yet hold it. `None` appends. `Some` is the numbered
-/// position `ufw insert` takes. A position outside that family's span refuses.
+/// The `(destination, source, dapp, sapp)` key `set_rule` compares while it walks one family's stored tuples.
+#[derive(Clone, PartialEq, Eq)]
+struct InsertKey {
+    destination: String,
+    source: String,
+    dapp: String,
+    sapp: String,
+}
+
+fn insert_key(record: &Record) -> InsertKey {
+    let (dapp, sapp) = record.apps.split_once(' ').unwrap_or(("", ""));
+    InsertKey {
+        destination: record.destination.clone(),
+        source: record.source.clone(),
+        dapp: app_label(dapp).unwrap_or_default(),
+        sapp: app_label(sapp).unwrap_or_default(),
+    }
+}
+
+/// The index where ufw 0.36.2's `set_rule` inserts at `position`. `None` when `position` is outside the stored tuples.
+/// A later tuple that repeats the previous application key steps the counter on, which is the `position += 1` branch in
+/// `backend_iptables.py`.
+fn landing(rules: &[Record], position: u32) -> Option<usize> {
+    let len = u32::try_from(rules.len()).ok()?;
+    if position == 0 || position > len {
+        return None;
+    }
+    let mut pos = position;
+    let mut last = InsertKey { destination: String::new(), source: String::new(), dapp: String::new(), sapp: String::new() };
+    for (count, (index, rule)) in (1u32..).zip(rules.iter().enumerate()) {
+        let current = insert_key(rule);
+        let reached = count == pos;
+        let place_here = (last.dapp.is_empty() && last.sapp.is_empty() && count > 1)
+            || (current.dapp.is_empty() && current.sapp.is_empty())
+            || last != current;
+        if reached && place_here {
+            return Some(index);
+        }
+        if reached {
+            pos += 1;
+        }
+        last = current;
+    }
+    Some(rules.len())
+}
+
+/// Whether inserting at stored `position` puts a plain rule at within-family logical place `within`.
+fn lands(stored: &[Record], position: u32, within: usize) -> bool {
+    let Some(index) = landing(stored, position) else {
+        return false;
+    };
+    let marker = Record {
+        family: IpFamily::Four,
+        route: false,
+        action: "allow".to_owned(),
+        log: String::new(),
+        protocol: "tcp".to_owned(),
+        port: "1".to_owned(),
+        destination: "marker".to_owned(),
+        source_port: "any".to_owned(),
+        source: "marker".to_owned(),
+        apps: String::new(),
+        interfaces: "in".to_owned(),
+        comment: "marker".to_owned(),
+    };
+    let mut placed = Vec::with_capacity(stored.len() + 1);
+    for (at, rule) in stored.iter().enumerate() {
+        if at == index {
+            placed.push(marker.clone());
+        }
+        placed.push(rule.clone());
+    }
+    if index == stored.len() {
+        placed.push(marker.clone());
+    }
+    numbered_at(&placed, &marker) == u32::try_from(within).ok()
+}
+
+/// Where a new record of `family` goes among `rest`, which does not yet hold it. `None` appends. `Some` is the stored
+/// position `ufw insert` passes to ufw 0.36.2's `set_rule`: an expanded profile's extra tuples move it past the logical
+/// number. A position outside that family's span, or a logical place that walk cannot reach, refuses.
 ///
 /// `ufw status numbered` lists every IPv4 rule, then every IPv6 rule, and an expanded application profile is one number.
-/// `ufw insert` refuses an IPv4 rule past the IPv4 rules and an IPv6 rule among the IPv4 rules. The next place after a
-/// family's own rules is an append, which lands at the end of that family.
+/// The next place after a family's own rules is an append, which lands at the end of that family. A v6 number is the
+/// logical IPv4 count plus the stored position in the IPv6 rules, which is the number `ufw insert` shows.
 fn insertion(family: IpFamily, position: u32, rest: &[Record]) -> Result<Option<u32>, Failure> {
     let v4 = family_count(rest, IpFamily::Four);
     let v6 = family_count(rest, IpFamily::Six);
@@ -506,12 +586,33 @@ fn insertion(family: IpFamily, position: u32, rest: &[Record]) -> Result<Option<
     if target < start || target > end {
         return Err(Failure::from(BAD));
     }
-    Ok((target != end).then_some(position))
+    if target == end {
+        return Ok(None);
+    }
+    let stored: Vec<Record> = rest.iter().filter(|record| record.family == family).cloned().collect();
+    let within = match family {
+        IpFamily::Four => target,
+        IpFamily::Six => target - v4,
+    };
+    let preferred = u32::try_from(within).map_err(|_| Failure::from(BAD))?;
+    let backend = if lands(&stored, preferred, within) {
+        preferred
+    } else {
+        (1..=stored.len())
+            .find_map(|pos| u32::try_from(pos).ok().filter(|pos| lands(&stored, *pos, within)))
+            .ok_or(Failure::from(BAD))?
+    };
+    let shown = match family {
+        IpFamily::Four => backend,
+        IpFamily::Six => u32::try_from(v4).map_err(|_| Failure::from(BAD))? + backend,
+    };
+    Ok(Some(shown))
 }
 
 /// Places one present rule at the position the order names. A rule already at that logical number is left alone. A rule
-/// elsewhere is deleted by its specification and inserted. If the insert fails after the delete, the previous number is
-/// written back before the failure returns.
+/// elsewhere is deleted by its specification and inserted at the stored position. If the insert fails after the delete,
+/// the previous place is written back and the records are read again. A restored order that differs is
+/// `firewall.verify_failed`.
 fn place(ufw: &impl Ufw, tuple: &Tuple, managed: &[IpFamily], before: &[Record]) -> Result<u32, Failure> {
     let position = tuple.position.ok_or(Failure::from(BAD))?;
     let family = match families(tuple, managed).as_deref() {
@@ -533,11 +634,15 @@ fn place(ufw: &impl Ufw, tuple: &Tuple, managed: &[IpFamily], before: &[Record])
         let Some(previous) = numbered_at(before, &wanted) else {
             return Err(Failure::from(BAD));
         };
-        let restore = insertion(family, previous, &rest)?;
+        // A place `set_rule` cannot reach still gets the logical number, so the read-back can see where it landed.
+        let restore = insertion(family, previous, &rest).unwrap_or(Some(previous));
         ufw.apply(&delete_args(tuple, family))?;
         made += 1;
         if let Err(failure) = ufw.apply(&add_args(tuple, family, insert)) {
             ufw.apply(&add_args(tuple, family, restore))?;
+            if records(ufw, managed)? != before {
+                return Err(Failure::from("firewall.verify_failed"));
+            }
             return Err(failure);
         }
     } else {

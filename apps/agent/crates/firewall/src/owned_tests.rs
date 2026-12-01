@@ -740,6 +740,171 @@ fn a_failed_change_leaves_the_other_rule_in_place() {
     );
 }
 
+/// One `### tuple ###` line, split the way `set_rule` sees its application key.
+struct Parts {
+    action: String,
+    protocol: String,
+    port: String,
+    destination: String,
+    source: String,
+    dapp: String,
+    sapp: String,
+    iface: String,
+}
+
+fn parts(line: &str) -> Option<Parts> {
+    let body = line.strip_prefix("### tuple ### ")?;
+    let body = body.split_once(" comment=").map_or(body, |(body, _)| body);
+    let fields: Vec<&str> = body.split(' ').collect();
+    let (dapp, sapp, iface) = match fields.len() {
+        7 => ("", "", fields[6]),
+        9 => (fields[6], fields[7], fields[8]),
+        _ => return None,
+    };
+    let label = |raw: &str| if raw == "-" { String::new() } else { raw.replace("%20", " ") };
+    Some(Parts {
+        action: fields[0].to_owned(),
+        protocol: fields[1].to_owned(),
+        port: fields[2].to_owned(),
+        destination: fields[3].to_owned(),
+        source: fields[5].to_owned(),
+        dapp: label(dapp),
+        sapp: label(sapp),
+        iface: iface.to_owned(),
+    })
+}
+
+fn v4_line(action: &str, port: &str, source: &str, comment: &str) -> String {
+    let source = if source == "any" { "0.0.0.0/0" } else { source };
+    format!("### tuple ### {action} tcp {port} 10.44.0.3 any {source} in_wg0 comment={}", hex(comment))
+}
+
+/// The index `set_rule` uses for `position`. A repeated application key steps the counter on, as ufw 0.36.2 does.
+fn stored_landing(lines: &[String], position: u32) -> Option<usize> {
+    let len = u32::try_from(lines.len()).ok()?;
+    if position == 0 || position > len {
+        return None;
+    }
+    let mut pos = position;
+    let mut last = (String::new(), String::new(), String::new(), String::new());
+    for (count, (index, line)) in (1u32..).zip(lines.iter().enumerate()) {
+        let part = parts(line)?;
+        let current = (part.destination, part.source, part.dapp, part.sapp);
+        let reached = count == pos;
+        let place_here =
+            (last.2.is_empty() && last.3.is_empty() && count > 1) || (current.2.is_empty() && current.3.is_empty()) || last != current;
+        if reached && place_here {
+            return Some(index);
+        }
+        if reached {
+            pos += 1;
+        }
+        last = current;
+    }
+    Some(lines.len())
+}
+
+/// ufw 0.36.2's in-memory rule list. `apply` inserts with `set_rule`'s stored positions and writes nothing else.
+struct RuleTable {
+    v4: RefCell<Vec<String>>,
+    active: Cell<bool>,
+    applied: RefCell<Vec<String>>,
+    calls: Cell<usize>,
+    /// Fail the nth `apply` and leave the list as it was.
+    fail_at: Cell<Option<usize>>,
+}
+
+impl RuleTable {
+    fn new(lines: &[&str]) -> Self {
+        Self {
+            v4: RefCell::new(lines.iter().map(|line| (*line).to_owned()).collect()),
+            active: Cell::new(true),
+            applied: RefCell::new(Vec::new()),
+            calls: Cell::new(0),
+            fail_at: Cell::new(None),
+        }
+    }
+
+    fn ports(&self) -> Vec<String> {
+        self.v4.borrow().iter().filter_map(|line| parts(line).map(|part| part.port)).collect()
+    }
+
+    fn mutate(&self, args: &[String]) -> Result<(), Failure> {
+        let action = args.iter().find(|arg| *arg == "allow" || *arg == "deny").ok_or_else(|| Failure {
+            code: "firewall.apply_failed",
+            detail: "no action".to_owned(),
+        })?;
+        let from = Live::token(args, "from").unwrap_or("any");
+        let to = Live::token(args, "to").unwrap_or("any");
+        if from.contains(':') || to.contains(':') {
+            return Err(Failure { code: "firewall.apply_failed", detail: "v6".to_owned() });
+        }
+        let iface = Live::token(args, "on").map_or_else(|| "in".to_owned(), |name| format!("in_{name}"));
+        let proto = Live::token(args, "proto").unwrap_or("tcp");
+        let port = Live::token(args, "port").unwrap_or("0");
+        let source = if from == "any" { "0.0.0.0/0" } else { from };
+        let destination = if to == "any" { "0.0.0.0/0" } else { to };
+        if args.iter().any(|arg| arg == "delete") {
+            let mut rules = self.v4.borrow_mut();
+            if let Some(index) = rules.iter().position(|line| {
+                parts(line).is_some_and(|part| {
+                    part.action == *action
+                        && part.protocol == proto
+                        && part.port == port
+                        && part.source == source
+                        && part.destination == destination
+                        && part.iface == iface
+                })
+            }) {
+                rules.remove(index);
+            }
+            return Ok(());
+        }
+        let comment = Live::token(args, "comment").unwrap_or("");
+        let line = format!(
+            "### tuple ### {action} {proto} {port} {destination} any {source} {iface} comment={}",
+            hex(comment)
+        );
+        if let Some(position) = Live::token(args, "insert") {
+            let position: u32 = position.parse().map_err(|_| Failure { code: "firewall.apply_failed", detail: position.to_owned() })?;
+            let index = stored_landing(&self.v4.borrow(), position)
+                .ok_or_else(|| Failure { code: "firewall.apply_failed", detail: format!("insert {position}") })?;
+            self.v4.borrow_mut().insert(index, line);
+            return Ok(());
+        }
+        self.v4.borrow_mut().push(line);
+        Ok(())
+    }
+}
+
+impl Ufw for RuleTable {
+    fn status(&self) -> Result<String, Failure> {
+        Ok(if self.active.get() { "Status: active\n" } else { "Status: inactive\n" }.to_owned())
+    }
+
+    fn records(&self, family: IpFamily) -> Result<String, Failure> {
+        let lines = match family {
+            IpFamily::Four => self.v4.borrow().clone(),
+            IpFamily::Six => Vec::new(),
+        };
+        Ok(file(&lines.iter().map(String::as_str).collect::<Vec<_>>()))
+    }
+
+    fn ipv6(&self) -> Result<bool, Failure> {
+        Ok(false)
+    }
+
+    fn apply(&self, args: &[String]) -> Result<(), Failure> {
+        self.applied.borrow_mut().push(args.join(" "));
+        let call = self.calls.get() + 1;
+        self.calls.set(call);
+        if self.fail_at.get() == Some(call) {
+            return Err(Failure { code: "firewall.apply_failed", detail: "refused".to_owned() });
+        }
+        self.mutate(args)
+    }
+}
+
 #[test]
 fn an_expanded_app_profile_ahead_of_the_owned_rule_is_one_number() {
     // `Apache Full` is two stored tuples and one logical rule, so three tuples number as two. `get_rules_count` does this.
@@ -753,14 +918,15 @@ fn an_expanded_app_profile_ahead_of_the_owned_rule_is_one_number() {
     assert_eq!(ensure_rule(&parked, &guard("allow", "10.44.0.128/25", "acme:guard", 3, "present")), Err(Failure::from("firewall.input_invalid")));
     assert!(parked.applied.borrow().is_empty(), "a rule already at its number is left alone");
 
-    let later = with("### tuple ### deny tcp 22 10.44.0.3 any 0.0.0.0/0 in_wg0", "acme:later");
-    let placed = with("### tuple ### allow tcp 8318 10.44.0.3 any 10.44.0.128/25 in_wg0", "acme:guard");
-    let moved = Records::new(&[web80, web443, later.as_str()], &[]).then(&[web80, web443, placed.as_str(), later.as_str()], &[]);
+    // The profile is one logical rule, so place 2 is `insert 2`. The lines afterwards are the backend's order.
+    let later = v4_line("deny", "22", "any", "acme:later");
+    let moved = RuleTable::new(&[web80, web443, later.as_str()]);
     assert_eq!(ensure_rule(&moved, &at_two), Ok(1));
     assert_eq!(
         *moved.applied.borrow(),
         ["insert 2 allow in on wg0 from 10.44.0.128/25 to 10.44.0.3 port 8318 proto tcp comment acme:guard"]
     );
+    assert_eq!(moved.ports(), ["80", "443", "8318", "22"]);
 
     // The profile is one IPv4 number, so the first IPv6 place is 2 and that place appends.
     let net = with("### tuple ### allow tcp 8080 ::/0 any 2001:db8::/64 in_wg0", "acme:net6");
@@ -769,6 +935,75 @@ fn an_expanded_app_profile_ahead_of_the_owned_rule_is_one_number() {
         "protocol": "tcp", "comment": "acme:net6", "ensure": "present", "position": 2});
     assert_eq!(ensure_rule(&v6, &input), Ok(1));
     assert_eq!(*v6.applied.borrow(), ["allow in on wg0 from 2001:db8::/64 to any port 8080 proto tcp comment acme:net6"]);
+}
+
+#[test]
+fn a_middle_insert_after_an_expanded_profile_uses_the_stored_position() {
+    // Two stored tuples, then two ordinary rules. Logical place 3 is stored position 4: `insert 3` lands at logical 2.
+    let web80 = "### tuple ### allow tcp 80 0.0.0.0/0 any 0.0.0.0/0 Apache%20Full - in";
+    let web443 = "### tuple ### allow tcp 443 0.0.0.0/0 any 0.0.0.0/0 Apache%20Full - in";
+    let earlier = v4_line("allow", "22", "any", "acme:earlier");
+    let later = v4_line("deny", "25", "any", "acme:later");
+    let ufw = RuleTable::new(&[web80, web443, earlier.as_str(), later.as_str()]);
+    assert_eq!(ensure_rule(&ufw, &guard("allow", "10.44.0.128/25", "acme:guard", 3, "present")), Ok(1));
+    assert_eq!(
+        *ufw.applied.borrow(),
+        ["insert 4 allow in on wg0 from 10.44.0.128/25 to 10.44.0.3 port 8318 proto tcp comment acme:guard"]
+    );
+    assert_eq!(ufw.ports(), ["80", "443", "22", "8318", "25"]);
+    ufw.applied.borrow_mut().clear();
+    assert_eq!(ensure_rule(&ufw, &guard("allow", "10.44.0.128/25", "acme:guard", 3, "present")), Ok(0));
+    assert!(ufw.applied.borrow().is_empty(), "a rule already at its number is left alone");
+}
+
+#[test]
+fn a_failed_move_after_an_expanded_profile_restores_the_original_order() {
+    let web80 = "### tuple ### allow tcp 80 0.0.0.0/0 any 0.0.0.0/0 Apache%20Full - in";
+    let web443 = "### tuple ### allow tcp 443 0.0.0.0/0 any 0.0.0.0/0 Apache%20Full - in";
+    let earlier = v4_line("allow", "22", "any", "acme:earlier");
+    let owned = v4_line("allow", "8318", "10.44.0.128/25", "acme:guard");
+    let later = v4_line("deny", "25", "any", "acme:later");
+    let ufw = RuleTable::new(&[web80, web443, earlier.as_str(), owned.as_str(), later.as_str()]);
+    let original = ufw.ports();
+    ufw.fail_at.set(Some(2));
+    assert_eq!(
+        ensure_rule(&ufw, &guard("allow", "10.44.0.128/25", "acme:guard", 1, "present")).map_err(|failure| failure.code),
+        Err("firewall.apply_failed")
+    );
+    assert_eq!(ufw.ports(), original);
+    assert_eq!(
+        ufw.applied.borrow().iter().map(|line| line.split_whitespace().take(2).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>(),
+        ["--force delete", "insert 1", "insert 4"]
+    );
+}
+
+#[test]
+fn a_failed_move_fails_when_the_compensating_insert_lands_elsewhere() {
+    // Two source-application rules share `set_rule`'s key and differ by port, so no stored position is logical place 2.
+    let first = "### tuple ### allow tcp 80 10.44.0.3 any 0.0.0.0/0 - Apache%20Full in_wg0";
+    let second = "### tuple ### allow tcp 443 10.44.0.3 any 0.0.0.0/0 - Apache%20Full in_wg0";
+    let owned = v4_line("allow", "8318", "10.44.0.128/25", "acme:guard");
+    let tail = v4_line("deny", "22", "any", "acme:later");
+    let ufw = RuleTable::new(&[first, owned.as_str(), second, tail.as_str()]);
+    let original = ufw.ports();
+    ufw.fail_at.set(Some(2));
+    assert_eq!(
+        ensure_rule(&ufw, &guard("allow", "10.44.0.128/25", "acme:guard", 1, "present")).map_err(|failure| failure.code),
+        Err("firewall.verify_failed")
+    );
+    assert_eq!(ufw.ports(), ["80", "443", "8318", "22"]);
+    assert_ne!(ufw.ports(), original);
+}
+
+#[test]
+fn a_logical_place_set_rule_cannot_reach_refuses_before_any_write() {
+    let first = "### tuple ### allow tcp 80 10.44.0.3 any 0.0.0.0/0 - Apache%20Full in_wg0";
+    let second = "### tuple ### allow tcp 443 10.44.0.3 any 0.0.0.0/0 - Apache%20Full in_wg0";
+    let tail = v4_line("deny", "22", "any", "acme:later");
+    let ufw = RuleTable::new(&[first, second, tail.as_str()]);
+    assert_eq!(ensure_rule(&ufw, &guard("allow", "10.44.0.128/25", "acme:guard", 2, "present")), Err(Failure::from("firewall.input_invalid")));
+    assert!(ufw.applied.borrow().is_empty());
+    assert_eq!(ufw.ports(), ["80", "443", "22"]);
 }
 
 #[test]
