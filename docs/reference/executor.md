@@ -342,7 +342,9 @@ An executor reports `ufw.ensure_rule_placed` when it accepts `deny`, a CIDR and 
 
 The order names the interface, the CIDR, the action and the position. The primitive builds `ufw insert` or an append from those fields and the fixed words `in`, `on`, `from`, `to`, `port`, `proto` and `comment`. It takes no command string. One rule stays one resource: an ordered pair is two rules, each with its own position.
 
-`ufw status numbered` lists every IPv4 rule, then every IPv6 rule. That is the order of the tuple records. A position names one record, so a rule from and to anywhere, which has one record per family, takes no position. Position `1` on an empty family appends, which is where ufw places the first rule of that family. A later place among the family's rules is `ufw insert`. The next place after that family's rules appends. An appended IPv4 rule lands at the end of the IPv4 rules, ahead of the IPv6 rules. An appended IPv6 rule lands at the end. A rule that already sits at its position is left alone. A repeat changes nothing.
+`ufw status numbered` lists every IPv4 rule, then every IPv6 rule. That is the order of the tuple records. A position names one record, so a rule from and to anywhere, which has one record per family, takes no position. Position `1` on an empty family appends, which is where ufw places the first rule of that family.
+
+A later place among the family's rules is `ufw insert`. The next place after that family's rules appends. An appended IPv4 rule lands at the end of the IPv4 rules, ahead of the IPv6 rules. An appended IPv6 rule lands at the end. A rule that already sits at its position is left alone. A repeat changes nothing.
 
 A rule at another index is deleted by its specification and inserted at the position. The read-back checks the index. An absent rule is deleted by its specification wherever it sits, and the delete names that rule only. A failed `ufw` change stops. Every rule the order does not name stays where it was. A move that deletes the owned rule and then fails to insert it leaves that rule absent until a repeat.
 
