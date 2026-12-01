@@ -1,0 +1,47 @@
+sequenceDiagram
+  %% status: draft
+  %% command: env:sync · development host checkout
+  %% kind: instance.sync_environment
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=ingress tone=blue
+  %% lane R icon=gateway pill=worker tone=purple
+  %% lane B icon=workflow pill=async tone=green
+  %% lane N icon=server pill=executor tone=amber
+  participant CLI as CLI / MCP<br/>HTTP clients
+  participant GW as Gateway<br/>Laravel API
+  participant R as Rust Gateway<br/>admission · worker
+  participant B as NATS<br/>orders · receipts
+  participant N as Instance Node<br/>Orbit executor
+  CLI->>GW: Sync environment<br/>env:sync
+  %%> POST /api/v1/instances/{instance}/environment/sync. PHP keeps peer authentication and checks access to the owning Node. With a runtime row the same entry selects instance.connection_environment.
+  GW->>R: Admit host environment
+  %%> Admit a host checkout on an active app-dev Node. Under the existing Instance lock, check stored configuration, observed keys and force policy. Pin the rendered file digests, target, key names and worker owner in one durable Operation.
+  R-->>GW: Return acceptance
+  %%> Return the committed Operation. The chart's fixture is a development checkout with one file and an installed orbit-env group.
+  GW-->>CLI: HTTP 202<br/>Operation ID
+  %%> Expose the same status, result and polling route as PHP.
+  R->>R: Recheck and render<br/>exact file bytes
+  %%> Revalidate the pinned environment plan against the current context. Resolve template references and reproduce the sorted quoted file and digest. Keep material out of public Operation state and logs.
+  R->>B: Publish private content<br/>one blob per file
+  %%> Use the Node-scoped EngineContent path already used for engine credentials. The order contains only the digest reference. Preserve revocation, TTL and custody expectations for environment secrets in the review.
+  opt Group absent
+    R->>N: Ensure group<br/>blocked at pin
+    %%> The stock workflow ensures orbit-env on every attempt. account.ensure manages one account and its primary group. There is no independent group ensure in the pinned action registry. Do not fabricate a user or rely on a missing group.
+  end
+  R->>B: Sign file.ensure<br/>one order per file
+  %%> Require the Instance account's safe write boundary, exact 0640 mode and orbit-env group. A testing file, when the stock plan includes one, is a separate order and can be dispatched after the same group prerequisite.
+  B->>N: Apply owned file
+  %%> The pinned host file action can apply bytes and ownership through a guarded rename. The full stock app-account write authorization needs an explicit check or an equivalent constrained write as that account before using it broadly.
+  N-->>R: Write receipts<br/>correlated over NATS
+  %%> Record applied or unchanged per file and the matching order identities. An unsuccessful write cannot update owned key names.
+  R->>B: Sign file.read<br/>metadata per file
+  %%> A separate metadata read verifies digest and ownership without returning any values. The checks depend on their corresponding write receipts.
+  N-->>R: File observations<br/>hash · owner · mode
+  %%> Confirm the exact admitted digest, mode and group. The chosen development case performs no runtime refresh.
+  R->>R: Project sync result
+  %%> Commit the stock changed and testing outcomes and mark the admitted key names as owned. Clear pending runtime metadata where the stock projection does.
+  CLI->>GW: Read Operation
+  %%> Use the ordinary Operation endpoint with the original caller's access.
+  GW-->>CLI: Succeeded<br/>key names and status
+  %%> Return only the public summary. Rendered values stay private.
