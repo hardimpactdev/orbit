@@ -187,7 +187,7 @@ jobs:
       message: 'deny-any-above-peer-trust: deny ${{ steps["deny"].outputs.stdout.trim() }}; observed ${{ steps["observe"].outputs.stdout.trim() }}'
       severity: high
 
-# deny-below-narrow-allow: a recorded narrow allow stays above a broad deny, which sits above an unrecorded broad allow.
+# deny-below-narrow-allow: the broad deny replaces the unrecorded broad TCP allow below the recorded narrow allow.
 - name: deny-below-narrow-allow
   dependsOn: [{job: host-before, condition: {type: succeeded}}, {job: deny-any-above-peer-trust, condition: {type: always}}]
   steps:
@@ -202,14 +202,25 @@ jobs:
           eval "$LIB"; up; listen8080; "$FX" target "$FIXTURE" -- ufw allow 8080/tcp >/dev/null
           A=$(admit allow 2 "narrow-allow-$FIXTURE" '{"port":"8443","protocol":"tcp","source":"10.231.0.1"}')
           printf ' allow=%s' "$(terminal "$(printf '%s' "$A" | cut -d' ' -f2)" | cut -d' ' -f1)"
+          printf '\nnarrow_only=port_gateway=%s port_app_prod=%s\n' "$(p 10.231.0.1 8443)" "$(p 10.231.1.1 8443)"
           "$FX" target "$FIXTURE" -- ufw allow 8443/tcp >/dev/null
-          printf ' '; probes
+          printf 'traffic='; probes
+          printf '\norder=%s' "$(rows | tr '|' '\n' | grep -E '^8443[/ ]' | grep -v '(v6)' | paste -sd'|')"
         env: &c3
           <<: *fx
           FIXTURE: '${{ inputs.fixture + "-c3" }}'
   - name: setup holds
     dependsOn: [{step: up, condition: {type: succeeded}}]
-    task: {type: assert, expr: 'steps["up"].outputs.stdout.trim() == "ready " + inputs.fixture + "-c3 allow=succeeded control_gateway=200:0 control_app_prod=200:0 port_gateway=200:0 port_app_prod=200:0"', message: 'deny-below-narrow-allow setup: want the allow succeeded and 8443 reachable from both; got ${{ steps["up"].outputs.stdout.trim() }}', severity: high}
+    task:
+      type: assert
+      expr: >-
+        steps["up"].outputs.stdout.trim().split("\n") == [
+          "ready " + inputs.fixture + "-c3 allow=succeeded",
+          "narrow_only=port_gateway=200:0 port_app_prod=000:28",
+          "traffic=control_gateway=200:0 control_app_prod=200:0 port_gateway=200:0 port_app_prod=200:0",
+          "order=8443/tcp ALLOW IN 10.231.0.1 # orbit|8443/tcp ALLOW IN Anywhere"]
+      message: 'deny-below-narrow-allow setup: ${{ steps["up"].outputs.stdout.trim() }}'
+      severity: high
   - name: deny
     dependsOn: [{step: setup holds, condition: {type: succeeded}}]
     task:
@@ -232,7 +243,7 @@ jobs:
           eval "$LIB"; OP=$(printf '%s' "$DENY" | cut -d' ' -f2)
           printf 'terminal=%s\n' "$(terminal "$OP")"
           printf 'traffic=%s\n' "$(probes)"
-          printf 'order=%s\n' "$(rows | tr '|' '\n' | grep -E '^8443/tcp ' | grep -v '(v6)' | paste -sd'|')"
+          printf 'order=%s\n' "$(rows | tr '|' '\n' | grep -E '^8443[/ ]' | grep -v '(v6)' | paste -sd'|')"
           printf 'record=%s\n' "$(sql "select group_concat(port || ',' || action || ',' || protocol || ',' || source || ',' || status, ';') from (select * from firewall_rules where port = '8443' order by id)")"
           "$FX" target "$FIXTURE" -- ufw delete allow proto tcp from 10.231.0.1 to any port 8443 >/dev/null
           printf 'negative=port_gateway=%s' "$(p 10.231.0.1 8443)"
@@ -248,7 +259,7 @@ jobs:
         && steps["observe"].outputs.stdout.trim().split("\n") == [
           "terminal=succeeded {\"backend\":\"active\"} null null ensure-0:succeeded",
           "traffic=control_gateway=200:0 control_app_prod=200:0 port_gateway=200:0 port_app_prod=000:28",
-          "order=8443/tcp ALLOW IN 10.231.0.1 # orbit|8443/tcp DENY IN Anywhere # orbit|8443/tcp ALLOW IN Anywhere",
+          "order=8443/tcp ALLOW IN 10.231.0.1 # orbit|8443/tcp DENY IN Anywhere # orbit",
           "record=8443,allow,tcp,10.231.0.1,active;8443,deny,tcp,any,active",
           "negative=port_gateway=000:28"]
       message: 'deny-below-narrow-allow: deny ${{ steps["deny"].outputs.stdout.trim() }}; observed ${{ steps["observe"].outputs.stdout.trim() }}'
