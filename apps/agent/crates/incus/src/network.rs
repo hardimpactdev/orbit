@@ -217,7 +217,7 @@ mod tests {
     use super::*;
     use crate::fake::Fake;
 
-    fn present(socket: &str, config: Value) -> Value {
+    fn present(socket: &str, config: &Value) -> Value {
         json!({
             "socket": socket,
             "project": "default",
@@ -245,7 +245,7 @@ mod tests {
     #[test]
     fn a_missing_bridge_is_created_and_a_repeat_only_reads() {
         let fake = Fake::new();
-        let body = present(&fake.socket(), config());
+        let body = present(&fake.socket(), &config());
         assert_eq!(network_ensure(&body).expect("create"), 1);
         assert_eq!(network_ensure(&body).expect("again"), 0);
         let methods: Vec<_> = fake.calls().into_iter().map(|call| call.method).collect();
@@ -271,7 +271,7 @@ mod tests {
             "/1.0/networks/other?project=default",
             json!({ "name": "other", "type": "bridge" }),
         );
-        let body = present(&fake.socket(), config());
+        let body = present(&fake.socket(), &config());
         assert_eq!(network_ensure(&body).expect("patch"), 1);
         assert_eq!(fake.calls()[1].method, "PATCH");
         assert_eq!(fake.calls()[1].if_match.as_deref(), Some("\"t1\""));
@@ -304,7 +304,7 @@ mod tests {
             json!({ "name": "br0", "type": "bridge", "managed": true, "config": { "ipv4.address": "10.1.0.1/24" } }),
         );
         assert_eq!(
-            network_ensure(&present(&socket, config()))
+            network_ensure(&present(&socket, &config()))
                 .expect_err("address")
                 .code,
             "incus.network_address"
@@ -314,7 +314,7 @@ mod tests {
             json!({ "name": "br0", "type": "physical", "managed": true, "config": config() }),
         );
         assert_eq!(
-            network_ensure(&present(&socket, config()))
+            network_ensure(&present(&socket, &config()))
                 .expect_err("type")
                 .code,
             "incus.network_type"
@@ -324,7 +324,7 @@ mod tests {
             json!({ "name": "br0", "type": "bridge", "managed": false, "config": config() }),
         );
         assert_eq!(
-            network_ensure(&present(&socket, config()))
+            network_ensure(&present(&socket, &config()))
                 .expect_err("managed")
                 .code,
             "incus.network_unmanaged"
