@@ -1,0 +1,72 @@
+sequenceDiagram
+  %% Optimized draft from PHP/docs 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4. Selection is blocked before reservation.
+  %% status: draft
+  %% command: schedule:create
+  %% kind: schedule.create
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane R icon=gateway pill=handler tone=purple
+  %% lane SW icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant R as Rust Gateway<br/>candidate scope
+  participant SW as Swamp<br/>serve and worker
+  participant N as Target Node<br/>host or live guest
+  CLI->>GW: schedule:create NAME<br/>owner · calendar · command
+  %%> Command:
+  %%> - `orbit schedule:create NAME --node=NODE --calendar=CALENDAR --command=COMMAND`
+  %%> - syntax: `NAME (--node=NODE | --instance=INSTANCE) --calendar=CALENDAR --command=COMMAND`
+  %%> Inputs:
+  %%> - POST /api/v1/schedules for a Node or Instance. Authenticate the active WireGuard peer and authorize the owning Node before admission. Project definitions have their own API and start no schedule.create Operation.
+  Note over GW: Check intent and owner<br/>before reservation
+  %%> Requirements:
+  %%> - Under the owner lock, preserve target and name identity, match calendar, command bytes and timeout on repeat, check the UUID fence and current host, and reject removing rows. First admission records desired state from start, with enabled as default. Repeats retain the stored desire.
+  %%> - Keep the stock owner, placement, retry conflict, target fence and unsupported Container trigger refusals.
+  %%> - A fresh public record always reserves trigger=swamp. Existing records keep their stored trigger. Only the definition capture path classifies the calendar to select its trigger.
+  alt Fresh or stored native Schedule
+    Note over R: Block workflow publication<br/>private copy · workflow identity
+    %%> Open:
+    %%> - Requires durable private command publication, named workflow creation and validated editing with repeat and partial-failure semantics. Current calls are vault.put, workflow.create and workflow.edit.
+    Note over R: Block cron activation<br/>effective persisted trigger
+    %%> Open:
+    %%> - Requires set or absence semantics for the effective UTC cron, next fires, child execution and result recovery. A disabled create still publishes the workflow and removes the trigger. Keep the existing scheduler contract.
+    GW->>SW: Publish native Schedule<br/>stock PHP only
+    %%> How:
+    %%> - PHP reserves the row, copies the command, creates a workflow ID when absent, edits its content, saves the ID, then sets or removes the trigger. A publication error keeps a failed row and acknowledged earlier effects for retry.
+    alt Publication confirmed
+      GW-->>CLI: HTTP 202 · succeeded<br/>ready=true · same UUID
+      %%> Result:
+      %%> - Record a terminal Operation and activate the Schedule in one transaction. Later native fires are separate root runs with a command child and their own Schedule result.
+    else Publication unconfirmed
+      GW--xCLI: Report publication error<br/>failed row · no Operation
+      %%> Retry:
+      %%> - Keep the UUID, prior desired state and saved workflow ID. A lost reply can follow an applied effect. Preserve the stock error at the failed step.
+    end
+  else Retained timer
+    alt Host timer
+      Note over R: Block host timer install<br/>reload and verify unit state
+      %%> Open:
+      %%> - Requires exact public unit files, manager reload, desired state and verified cleanup of obsolete files. An enabled host timer needs the later run path closed over a Swamp-free executor and terminal owner.
+    else Live AppProd timer
+      Note over R: Block live release install<br/>guest units and release record
+      %%> Open:
+      %%> - Requires release identity and lock, protected plan delivery, guest service, timer and command file changes, and durable host release-record publication.
+    end
+    GW-->>CLI: HTTP 202 · queued<br/>stock PHP timer install
+    %%> Result:
+    %%> - Reserve and queue after commit. The CLI follows the Operation until it ends.
+    GW->>SW: Start timer workflow<br/>select host or live release
+    %%> How:
+    %%> - The host workflow needs public intent and pinned transport. The alternate rechecks the admitted release and syncs a per-Operation vault plan.
+    SW->>N: Apply timer installation<br/>host or release-specific
+    %%> How:
+    %%> - The host path installs 0644 files, reloads, converges the timer, removes obsolete files and verifies. The guest path passes the vault plan on stdin to the locked release helper.
+    SW-->>GW: Project installation<br/>native terminal
+    %%> Result:
+    %%> - Success activates the same UUID. Failed installation keeps the row failed and can leave partial files or guest changes for deterministic retry.
+    CLI->>GW: Follow the Operation<br/>operation:show until terminal
+    %%> Result:
+    %%> - The stock Operation read exposes admitted progress and the matching terminal result.
+  end
