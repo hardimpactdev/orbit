@@ -158,6 +158,8 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `incus.instance.read` | The state, configuration and snapshots of one Incus instance, read only; with `expanded` (feature `incus.instance.read_expanded`) its type, `ephemeral` and expanded disks; with `ready` (`incus.instance.read_ready`) after Incus is ready; with `devices` (`incus.instance.read_devices`); also inside a root (`incus.socket_root`) | Built; [its contract](#the-incus-family) | The seed choice of `instance.clone`; the machine id read of `instance.prepare` |
 | `incus.network.ensure` | One managed bridge in one project, or its absence | Built; [its contract](#incusnetworkensure) | The container-host bridge: its address, DHCP range, NAT, disabled DNS and ACL defaults |
 | `incus.pool.read` | The driver and configuration of one Incus storage pool, read only | Built; [its contract](#incuspoolread) | The pool driver check of `instance.clone`; the root size and the unshift's driver and `source` of `instance.start` |
+| `incus.profile.ensure` | One profile's description, configuration and devices, or its absence | Built; [its contract](#incusprofileensure) | The container-host default profile, after the Gateway has chosen its full configuration and devices |
+| `incus.profile.read` | One profile's description, configuration, devices and users, or its absence, read only | Built; [its contract](#incusprofileread) | The profile read that precedes `incus.profile.ensure` |
 | `incus.volume.ensure` | One storage volume; on `absent`, with its snapshots and backups (`with_snapshots`, feature `incus.volume.absent_snapshots`); on `present`, a missing volume taken by a rename from another of the same source (`take_from`, feature `incus.volume.ensure_take`) | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.volume.list` | The type and name of each storage volume of one pool in one project, read only | Built; [its contract](#incusvolumelist) | The volume inventory and read-back of `instance.destroy` |
 | `incus.volume.read` | The state, description, configuration, users and snapshots of one Incus storage volume, read only | Built; [its contract](#incusvolumeread) | The seed take of `instance.copy_volume`, the take of `instance.spare_volume`, the volume keys of `instance.start` |
@@ -1473,7 +1475,7 @@ An executor with the `git` family reports these features (`orbit_executor_git::f
 
 ### The incus family
 
-The `incus` family (`crates/incus`) holds the Incus primitives of the [catalogue](#the-catalogue). App-dev enables it from agent 0.39.0 (`NodeExecutorInput::FamilySince`), because its Incus holds the instances; vpn and the Gateway's Node hold none. No flow sends it yet. Each primitive talks to the Incus REST API over its unix socket, one HTTP/1.0 request per connection, and never runs the `incus` command. It targets the Node, because the instance may not exist yet. Every write's receipt is fenced like the host primitives that change a resource; `incus.acl.read`, `incus.instance.read`, `incus.pool.read`, `incus.volume.list` and `incus.volume.read` only read.
+The `incus` family (`crates/incus`) holds the Incus primitives of the [catalogue](#the-catalogue). App-dev enables it from agent 0.39.0 (`NodeExecutorInput::FamilySince`), because its Incus holds the instances; vpn and the Gateway's Node hold none. No flow sends it yet. Each primitive talks to the Incus REST API over its unix socket, one HTTP/1.0 request per connection, and never runs the `incus` command. It targets the Node, because the instance may not exist yet. Every write's receipt is fenced like the host primitives that change a resource; `incus.acl.read`, `incus.instance.read`, `incus.pool.read`, `incus.profile.read`, `incus.volume.list` and `incus.volume.read` only read.
 
 | Action | Input | What it does |
 | --- | --- | --- |
@@ -1800,6 +1802,30 @@ The container-host bootstrap creates this bridge in the `default` project and th
 
 It meets the [five conditions](#what-a-primitive-may-be): one network, no Orbit name, the project, name and keys from the Gateway, desired state with a read-back, and fixed requests.
 
+#### incus.profile.ensure
+
+`incus.profile.ensure` takes `project`, `name`, `state`, `timeout_ms` (1000 to 600000) and optionally `socket`, checked as `incus.acl.ensure` checks them. Present also takes `description`, `config` and `devices`. Absent takes none of those. An unknown field fails `incus.input_invalid` before any request.
+
+`description` is empty or a plain string. `config` is a map whose keys are a closed list: `environment.PATH` (colon-separated parts, each an absolute path or the token `$PATH`), `environment.VP_HOME` (an absolute path, with no `.` or `..` part), `environment.VP_NO_UPDATE_CHECK` and `environment.NODE_USE_ENV_PROXY` (only `1`), `environment.HTTP_PROXY`, `environment.HTTPS_PROXY`, `environment.http_proxy` and `environment.https_proxy` (`http://host:port`), and `environment.NO_PROXY` and `environment.no_proxy` (the same exclusion list `incus.instance.ensure` admits). Any other key fails `incus.input_invalid`.
+
+`devices` is a map of device name to a map of strings. A device name and each of its keys are one plain path part, as `incus.acl.ensure` checks a name. Each device has `type` of `disk`, `nic` or `proxy`. A `dependent` key, a `security.privileged` key, a `raw.*` key, an empty value or a padded value fails `incus.input_invalid`. The device names and paths come from the Gateway.
+
+Present sends `GET /1.0/profiles/<name>?project=<project>`. A missing profile is created with `POST /1.0/profiles?project=<project>`. An existing profile whose description, configuration or devices differ is replaced with `PUT` of those three fields under the `ETag` it read. The action writes exactly the maps it was sent. The Gateway reads with `incus.profile.read` first when it must keep a key Incus already holds, and it sends the description back. A read-back that differs fails `incus.not_converged`. A repeat answers 0.
+
+Absent sends `DELETE` only when `used_by` is empty or null. A profile something uses fails `incus.profile_in_use` and stays.
+
+The container-host bootstrap edits the `default` profile of the instance project: its environment and its disk, nic and proxy devices. This action is that profile. The Gateway chooses the project, the name and every value.
+
+It meets the [five conditions](#what-a-primitive-may-be): one profile, no Orbit name, the project, name, configuration and devices from the Gateway, desired state with a read-back, and fixed requests.
+
+#### incus.profile.read
+
+`incus.profile.read` takes `project`, `name`, `timeout_ms` (1000 to 600000) and optionally `socket`, checked as the ensure checks them. It never writes and runs outside the journal.
+
+It sends one `GET /1.0/profiles/<name>?project=<project>`. A 404 answers `{"state": "absent"}`. Otherwise it answers `{"state": "present", "description", "config", "devices", "used_by"}`. `config` and each device are maps of strings. `used_by` lists Incus's URLs; Incus answers `null` for none, which reads as `[]`. An answer for another name, or a value that is not a string, fails `incus.api_failed`. The answer is bounded at 60 KiB like the other reads.
+
+It meets the [five conditions](#what-a-primitive-may-be): one profile, no Orbit name, the project and name from the Gateway, read only, and one fixed request.
+
 #### Caller steps
 
 These are the Incus steps of `instance.connection_environment`, `instance.node_service_detach`, `instance.php_index`, the bridge writer and the container-host bootstrap, against the primitives that hold them. A step this table does not name yet has no primitive.
@@ -1809,6 +1835,8 @@ These are the Incus steps of `instance.connection_environment`, `instance.node_s
 | Read one network ACL | `incus.acl.read` |
 | Set selected configuration keys on an existing instance, such as `environment.NO_PROXY` on a running instance | `incus.config.ensure` |
 | Create or converge one managed bridge, or remove it when nothing uses it | `incus.network.ensure` |
+| Read one profile before writing it | `incus.profile.read` |
+| Replace one profile's description, configuration and devices, or remove it when nothing uses it | `incus.profile.ensure` |
 | Write one network ACL, including the bridge writer's rules once the Gateway has chosen them | `incus.acl.ensure` |
 | The bridge writer's host files and its read of Docker's DNAT table | Not an Incus resource |
 | Read an instance, including its snapshot names and creation times | `incus.instance.read` |
