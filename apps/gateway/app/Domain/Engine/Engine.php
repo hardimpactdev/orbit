@@ -151,7 +151,7 @@ final readonly class Engine
     {
         $operation = Operation::query()->whereKey($operationId)->whereIn('kind', ['process.start', 'process.stop'])->first();
         if ($operation === null || $operation->status->terminal() || ! self::owns($operation) || ! RustEngineWorker::owns($operation)
-            || ($operation->state['engine']['finished_ms'] ?? null) === null) {
+            || (ValidatedData::object($operation->state['engine'] ?? [])['finished_ms'] ?? null) === null) {
             return;
         }
 
