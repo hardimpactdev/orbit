@@ -1,6 +1,10 @@
-//! `archive.unpack`: one directory made from one local archive. The archive is copied to a private
-//! snapshot and hashed as it is copied. The manifest and the extraction read only that snapshot.
-//! The previous tree stays until the new tree has been read back and the parent directory is synced.
+//! `archive.pack` writes one archive file from one directory. `archive.unpack` makes one directory
+//! from one local archive. The archive is copied to a private snapshot and hashed as it is copied.
+//! The manifest and the extraction read only that snapshot. The previous tree stays until the new
+//! tree has been read back and the parent directory is synced.
+//!
+//! `file.ensure` places archive bytes and, later, a link. Neither primitive downloads, copies to
+//! another machine, or switches a current link.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -10,7 +14,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Component, Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::fs::{scratch, NOFOLLOW};
@@ -295,6 +299,427 @@ fn ancestor_ids(path: &Path) -> Result<Vec<(u64, u64)>, Failure> {
         current = dir.parent().map(Path::to_path_buf);
     }
     Ok(ids)
+}
+
+/// One archive file packed from `source`. `sha256` is the digest of that file, `entries` how many
+/// files, directories and links it carries, and `changes` is 0 when the file already held those bytes.
+///
+/// # Errors
+///
+/// `host.input_invalid` for an input outside the admitted shape, `archive.entry_refused` for an
+/// entry that is not a file, directory or link or for a tree past the size cap, and
+/// `archive.pack_failed` for a failed read, write or read-back.
+pub fn archive_pack(system: &impl System, input: &serde_json::Value) -> Result<Packed, Failure> {
+    let input: PackInput = parse(input)?;
+    let mode = mode_bits(&input.mode)?;
+    if !absolute(&input.source) || !absolute(&input.archive) {
+        return Err(invalid("archive"));
+    }
+    if input.source == input.archive || nested(&input.archive, &input.source) {
+        return Err(invalid("the archive sits inside the source"));
+    }
+    let source = system.path(&input.source);
+    let archive = system.path(&input.archive);
+    require_dir(&source, "the source")?;
+    let parent = archive
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or_else(|| pack_failed("the archive has no parent"))?;
+    require_dir(parent, "the parent of the archive")?;
+    let listed = list_tree(&source)?;
+    let entries =
+        u32::try_from(listed.len()).map_err(|_| refused("the archive has too many entries"))?;
+    let mut scratch = PackScratch::create(&archive)?;
+    fill(&mut scratch.file, input.format, &source, &listed)?;
+    scratch
+        .file
+        .sync_all()
+        .map_err(|error| pack_failed(error.to_string()))?;
+    let digest = hash_file(&mut scratch.file).map_err(|error| pack_failed(error.to_string()))?;
+    let changes = place_archive(&scratch.path, &archive, &digest, mode)?;
+    scratch.disarm();
+    system
+        .sync_dir(parent)
+        .map_err(|error| pack_failed(error.to_string()))?;
+    let mut written = open_packed(&archive)?;
+    let read_back = hash_file(&mut written).map_err(|error| pack_failed(error.to_string()))?;
+    if read_back != digest {
+        return Err(pack_failed("the archive read-back differs"));
+    }
+    Ok(Packed {
+        sha256: digest,
+        entries,
+        changes,
+    })
+}
+
+/// What `archive.pack` answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Packed {
+    /// The SHA-256 of the archive file.
+    pub sha256: String,
+    /// How many files, directories and links the archive carries.
+    pub entries: u32,
+    /// 0 when the file already held these bytes, else 1.
+    pub changes: u32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PackInput {
+    source: String,
+    archive: String,
+    format: Format,
+    mode: String,
+}
+
+/// One path in the source tree, relative to the source directory.
+struct Listed {
+    rel: PathBuf,
+    kind: ListedKind,
+    mode: u32,
+    dev: u64,
+    ino: u64,
+    len: u64,
+}
+
+enum ListedKind {
+    File,
+    Dir,
+    Symlink(PathBuf),
+}
+
+struct PackScratch {
+    path: PathBuf,
+    file: File,
+    armed: bool,
+}
+
+impl PackScratch {
+    fn create(archive: &Path) -> Result<Self, Failure> {
+        let (path, file) = scratch(archive, "archive", |path| {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .custom_flags(NOFOLLOW)
+                .mode(0o600)
+                .open(path)
+        })
+        .map_err(|error| pack_failed(error.to_string()))?;
+        Ok(Self {
+            path,
+            file,
+            armed: true,
+        })
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PackScratch {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn mode_bits(value: &str) -> Result<u32, Failure> {
+    if value.len() == 4
+        && value.starts_with('0')
+        && value.bytes().all(|byte| matches!(byte, b'0'..=b'7'))
+    {
+        u32::from_str_radix(value, 8).map_err(|_| invalid("mode"))
+    } else {
+        Err(invalid("mode"))
+    }
+}
+
+fn require_dir(path: &Path, name: &str) -> Result<(), Failure> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(pack_failed(format!("{name} is a link"))),
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(pack_failed(format!("{name} is not a directory"))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Err(pack_failed(format!("{name} is missing")))
+        }
+        Err(error) => Err(pack_failed(error.to_string())),
+    }
+}
+
+fn list_tree(root: &Path) -> Result<Vec<Listed>, Failure> {
+    let mut listed = Vec::new();
+    let mut bytes = 0u64;
+    list_dir(root, Path::new(""), &mut listed, &mut bytes)?;
+    Ok(listed)
+}
+
+fn list_dir(
+    root: &Path,
+    rel: &Path,
+    listed: &mut Vec<Listed>,
+    bytes: &mut u64,
+) -> Result<(), Failure> {
+    let mut names = Vec::new();
+    let dir = root.join(rel);
+    for entry in
+        fs::read_dir(&dir).map_err(|error| pack_failed(format!("{}: {error}", rel.display())))?
+    {
+        let entry = entry.map_err(|error| pack_failed(error.to_string()))?;
+        names.push(entry.file_name());
+    }
+    names.sort();
+    for name in names {
+        let bytes_name = name.as_bytes();
+        if bytes_name.is_empty()
+            || bytes_name.len() > 255
+            || bytes_name.contains(&b'\n')
+            || bytes_name.contains(&0)
+        {
+            return Err(refused("a path component is not a plain name"));
+        }
+        let child = if rel.as_os_str().is_empty() {
+            PathBuf::from(&name)
+        } else {
+            rel.join(&name)
+        };
+        if child.as_os_str().len() > 4096 {
+            return Err(refused("an entry path is too long"));
+        }
+        if listed.len() >= MAX_ENTRIES {
+            return Err(refused("the archive has too many entries"));
+        }
+        let full = root.join(&child);
+        let meta = fs::symlink_metadata(&full)
+            .map_err(|error| pack_failed(format!("{}: {error}", child.display())))?;
+        let mode = meta.mode() & MODE_BITS;
+        let kind = if meta.file_type().is_symlink() {
+            let target = fs::read_link(&full)
+                .map_err(|error| pack_failed(format!("{}: {error}", child.display())))?;
+            ListedKind::Symlink(target)
+        } else if meta.is_dir() {
+            ListedKind::Dir
+        } else if meta.is_file() {
+            account(bytes, meta.len())?;
+            ListedKind::File
+        } else {
+            return Err(refused(format!(
+                "{} is not a file, directory or link",
+                child.display()
+            )));
+        };
+        let descend = matches!(kind, ListedKind::Dir);
+        listed.push(Listed {
+            rel: child.clone(),
+            kind,
+            mode,
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+        });
+        if descend {
+            list_dir(root, &child, listed, bytes)?;
+        }
+    }
+    Ok(())
+}
+
+fn fill(file: &mut File, format: Format, root: &Path, listed: &[Listed]) -> Result<(), Failure> {
+    match format {
+        Format::Tar => {
+            write_tar(file, root, listed)?;
+            Ok(())
+        }
+        Format::TarGz => {
+            let encoder = flate2::GzBuilder::new()
+                .mtime(0)
+                .write(file, flate2::Compression::default());
+            let encoder = write_tar(encoder, root, listed)?;
+            encoder
+                .finish()
+                .map_err(|error| pack_failed(error.to_string()))?;
+            Ok(())
+        }
+    }
+}
+
+fn write_tar<W: Write>(writer: W, root: &Path, listed: &[Listed]) -> Result<W, Failure> {
+    let mut builder = tar::Builder::new(writer);
+    let mut first: BTreeMap<(u64, u64), PathBuf> = BTreeMap::new();
+    for item in listed {
+        match &item.kind {
+            ListedKind::File => {
+                if let Some(target) = first.get(&(item.dev, item.ino)).cloned() {
+                    append_link(
+                        &mut builder,
+                        &item.rel,
+                        &target,
+                        item.mode,
+                        tar::EntryType::Link,
+                    )?;
+                } else {
+                    first.insert((item.dev, item.ino), item.rel.clone());
+                    append_file(&mut builder, root, item)?;
+                }
+            }
+            ListedKind::Dir => append_empty(
+                &mut builder,
+                &item.rel,
+                item.mode,
+                tar::EntryType::Directory,
+            )?,
+            ListedKind::Symlink(target) => append_link(
+                &mut builder,
+                &item.rel,
+                target,
+                item.mode,
+                tar::EntryType::Symlink,
+            )?,
+        }
+    }
+    builder
+        .into_inner()
+        .map_err(|error| pack_failed(error.to_string()))
+}
+
+fn append_file<W: Write>(
+    builder: &mut tar::Builder<W>,
+    root: &Path,
+    item: &Listed,
+) -> Result<(), Failure> {
+    let mut header = plain_header(item.mode, item.len, tar::EntryType::Regular);
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(NOFOLLOW)
+        .open(root.join(&item.rel))
+        .map_err(|error| pack_failed(format!("{}: {error}", item.rel.display())))?;
+    let meta = file
+        .metadata()
+        .map_err(|error| pack_failed(error.to_string()))?;
+    if meta.dev() != item.dev || meta.ino() != item.ino || meta.len() != item.len {
+        return Err(pack_failed(format!(
+            "{} changed while it was packed",
+            item.rel.display()
+        )));
+    }
+    let mut limited = (&mut file).take(item.len);
+    builder
+        .append_data(&mut header, &item.rel, &mut limited)
+        .map_err(|error| pack_failed(format!("{}: {error}", item.rel.display())))?;
+    if limited.limit() != 0 {
+        return Err(pack_failed(format!(
+            "{} changed while it was packed",
+            item.rel.display()
+        )));
+    }
+    Ok(())
+}
+
+fn append_empty<W: Write>(
+    builder: &mut tar::Builder<W>,
+    rel: &Path,
+    mode: u32,
+    kind: tar::EntryType,
+) -> Result<(), Failure> {
+    let mut header = plain_header(mode, 0, kind);
+    builder
+        .append_data(&mut header, rel, io::empty())
+        .map_err(|error| pack_failed(format!("{}: {error}", rel.display())))
+}
+
+fn append_link<W: Write>(
+    builder: &mut tar::Builder<W>,
+    rel: &Path,
+    target: &Path,
+    mode: u32,
+    kind: tar::EntryType,
+) -> Result<(), Failure> {
+    let mut header = plain_header(mode, 0, kind);
+    builder
+        .append_link(&mut header, rel, target)
+        .map_err(|error| pack_failed(format!("{}: {error}", rel.display())))
+}
+
+fn plain_header(mode: u32, len: u64, kind: tar::EntryType) -> tar::Header {
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(mode);
+    header.set_uid(0);
+    header.set_gid(0);
+    header.set_mtime(0);
+    header.set_size(len);
+    header.set_entry_type(kind);
+    header
+}
+
+fn place_archive(scratch: &Path, archive: &Path, digest: &str, mode: u32) -> Result<u32, Failure> {
+    if held_digest(archive)?.as_deref() == Some(digest) {
+        set_mode(archive, mode)?;
+        fs::remove_file(scratch).map_err(|error| pack_failed(error.to_string()))?;
+        return Ok(0);
+    }
+    set_mode(scratch, mode)?;
+    fs::rename(scratch, archive).map_err(|error| pack_failed(format!("rename: {error}")))?;
+    Ok(1)
+}
+
+/// The digest of a plain archive file, or `None` when the path is absent.
+fn held_digest(path: &Path) -> Result<Option<String>, Failure> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(pack_failed("the archive is a link")),
+        Ok(meta) if !meta.is_file() => Err(pack_failed("the archive is not a file")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(pack_failed(error.to_string())),
+        Ok(_) => {
+            let mut file = open_packed(path)?;
+            hash_file(&mut file)
+                .map(Some)
+                .map_err(|error| pack_failed(error.to_string()))
+        }
+    }
+}
+
+fn open_packed(path: &Path) -> Result<File, Failure> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(pack_failed("the archive is a link"))
+        }
+        Ok(meta) if !meta.is_file() => return Err(pack_failed("the archive is not a file")),
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(pack_failed("the archive is missing"))
+        }
+        Err(error) => return Err(pack_failed(error.to_string())),
+    }
+    File::options()
+        .read(true)
+        .custom_flags(NOFOLLOW)
+        .open(path)
+        .map_err(|error| {
+            if error.raw_os_error() == Some(LOOP) {
+                pack_failed("the archive is a link")
+            } else {
+                pack_failed(error.to_string())
+            }
+        })
+}
+
+fn set_mode(path: &Path, mode: u32) -> Result<(), Failure> {
+    let held = fs::symlink_metadata(path)
+        .map_err(|error| pack_failed(error.to_string()))?
+        .mode()
+        & MODE_BITS;
+    if held != mode {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+            .map_err(|error| pack_failed(error.to_string()))?;
+    }
+    Ok(())
+}
+
+fn pack_failed(detail: impl Into<String>) -> Failure {
+    Failure::new("archive.pack_failed", detail)
 }
 
 fn open_archive(path: &Path) -> Result<File, Failure> {
