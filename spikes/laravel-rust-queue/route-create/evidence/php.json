@@ -1,0 +1,756 @@
+{
+  "id": "25e53e8d-dbe3-44f2-8e05-db77d5341cbe",
+  "workflowId": "c8ed03f3-f254-4a14-9dbb-532d5e168db1",
+  "workflowName": "route-create-r2",
+  "inputs": {
+    "fixture": "wr-rc-stock17",
+    "owner": "php"
+  },
+  "status": "succeeded",
+  "startedAt": "2026-12-01T20:39:32.744Z",
+  "completedAt": "2026-12-01T20:39:45.811Z",
+  "native_history_sha256": "a5b4f285bf077789582c9e533bc3840aea901098a851db3bfc661ee094677864",
+  "steps": [
+    {
+      "job": "setup",
+      "step": "launch",
+      "status": "succeeded",
+      "outputs": {
+        "exitCode": 0,
+        "executedAt": "2026-12-01T20:39:40.210Z",
+        "command": "/home/orbit/rc-r2/proof/run-step \"$N\" \"$O\" setup",
+        "durationMs": 7288,
+        "stdout": "01676ba5af0e25c0040711b827dfc0707ad00b2499658b4c007a3fcafcfdbbda  /home/orbit/rc-r2/rust-gateway\n6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-agent\n33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66  /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/nats-server\nccfbba26a5a184f0c1bec90a44ec362509a386e0bd6f2542c0816c68bb1485ae  /home/orbit/rc-r2/repo/workflows/workflow-route-create-r2.yaml\nsource=0517c52bf0120bfbaa7bc8259ae76aa00abf86a4\nready wr-rc-stock17php_entry=/home/orbit/rc-r2/php/apps/gateway/public/index.php firewall_owner=rust\nready: ordinary PHP ingress, private DNS and executor",
+        "stderr": "sh: 0: getcwd() failed: No such file or directory\nsh: 0: getcwd() failed: No such file or directory\nrehash: warning: skipping ca-certificates.crt, it does not contain exactly one certificate or CRL\nsh: 0: getcwd() failed: No such file or directory"
+      },
+      "dataArtifacts": [
+        {
+          "dataId": "a91d65e5-80a4-4025-b836-5ed96b095d2d",
+          "name": "result",
+          "version": 1,
+          "tags": {
+            "type": "resource",
+            "specName": "result",
+            "modelName": "rc-launch-wr-rc-stock17",
+            "source": "step-output",
+            "workflow": "route-create-r2",
+            "workflowId": "c8ed03f3-f254-4a14-9dbb-532d5e168db1",
+            "workflowRunId": "25e53e8d-dbe3-44f2-8e05-db77d5341cbe",
+            "job": "setup",
+            "step": "launch",
+            "initiatedBy": "user:nckrtl",
+            "_swamp.kind": "resource"
+          },
+          "attributes": {
+            "exitCode": 0,
+            "executedAt": "2026-12-01T20:39:40.210Z",
+            "command": "/home/orbit/rc-r2/proof/run-step \"$N\" \"$O\" setup",
+            "durationMs": 7288,
+            "stdout": "01676ba5af0e25c0040711b827dfc0707ad00b2499658b4c007a3fcafcfdbbda  /home/orbit/rc-r2/rust-gateway\n6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-agent\n33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66  /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/nats-server\nccfbba26a5a184f0c1bec90a44ec362509a386e0bd6f2542c0816c68bb1485ae  /home/orbit/rc-r2/repo/workflows/workflow-route-create-r2.yaml\nsource=0517c52bf0120bfbaa7bc8259ae76aa00abf86a4\nready wr-rc-stock17php_entry=/home/orbit/rc-r2/php/apps/gateway/public/index.php firewall_owner=rust\nready: ordinary PHP ingress, private DNS and executor",
+            "stderr": "sh: 0: getcwd() failed: No such file or directory\nsh: 0: getcwd() failed: No such file or directory\nrehash: warning: skipping ca-certificates.crt, it does not contain exactly one certificate or CRL\nsh: 0: getcwd() failed: No such file or directory"
+          }
+        },
+        {
+          "dataId": "6b6b0967-4c95-43b0-93e9-2e4705216c7a",
+          "name": "log",
+          "version": 1,
+          "tags": {
+            "type": "file",
+            "specName": "log",
+            "modelName": "rc-launch-wr-rc-stock17",
+            "source": "step-output",
+            "workflow": "route-create-r2",
+            "workflowId": "c8ed03f3-f254-4a14-9dbb-532d5e168db1",
+            "workflowRunId": "25e53e8d-dbe3-44f2-8e05-db77d5341cbe",
+            "job": "setup",
+            "step": "launch",
+            "initiatedBy": "user:nckrtl",
+            "_swamp.kind": "file"
+          }
+        },
+        {
+          "dataId": "d08a10ab-6f31-46a8-9837-ae5b906d0fe9",
+          "name": "report-swamp-method-summary",
+          "version": 1,
+          "tags": {
+            "type": "report",
+            "reportName": "@swamp/method-summary",
+            "reportScope": "method",
+            "modelName": "rc-launch-wr-rc-stock17"
+          }
+        },
+        {
+          "dataId": "2f3754aa-3882-401f-bc87-ecc38aa8ad2d",
+          "name": "report-swamp-method-summary-json",
+          "version": 1,
+          "tags": {
+            "type": "report",
+            "reportName": "@swamp/method-summary",
+            "reportScope": "method",
+            "modelName": "rc-launch-wr-rc-stock17"
+          }
+        }
+      ]
+    },
+    {
+      "job": "create",
+      "step": "before",
+      "status": "succeeded",
+      "outputs": {
+        "exitCode": 0,
+        "executedAt": "2026-12-01T20:39:40.510Z",
+        "command": "/home/orbit/rc-r2/proof/run-step \"$N\" \"$O\" before",
+        "durationMs": 176,
+        "stdout": "dns=10.231.0.2 before_https=unserved routes=0",
+        "stderr": "curl: (7) Failed to connect to hello.create-r2.test port 443 after 0 ms: Could not connect to server"
+      },
+      "dataArtifacts": [
+        {
+          "dataId": "11d1913b-cd86-4b7a-9bf2-e7180db9a498",
+          "name": "result",
+          "version": 1,
+          "tags": {
+            "type": "resource",
+            "specName": "result",
+            "modelName": "rc-before-wr-rc-stock17",
+            "source": "step-output",
+            "workflow": "route-create-r2",
+            "workflowId": "c8ed03f3-f254-4a14-9dbb-532d5e168db1",
+            "workflowRunId": "25e53e8d-dbe3-44f2-8e05-db77d5341cbe",
+            "job": "create",
+            "step": "before",
+            "initiatedBy": "user:nckrtl",
+            "_swamp.kind": "resource"
+          },
+          "attributes": {
+            "exitCode": 0,
+            "executedAt": "2026-12-01T20:39:40.510Z",
+            "command": "/home/orbit/rc-r2/proof/run-step \"$N\" \"$O\" before",
+            "durationMs": 176,
+            "stdout": "dns=10.231.0.2 before_https=unserved routes=0",
+            "stderr": "curl: (7) Failed to connect to hello.create-r2.test port 443 after 0 ms: Could not connect to server"
+          }
+        },
+        {
+          "dataId": "6452b326-fe67-4e3c-b0e2-8a950928c1b9",
+          "name": "log",
+          "version": 1,
+          "tags": {
+            "type": "file",
+            "specName": "log",
+            "modelName": "rc-before-wr-rc-stock17",
+            "source": "step-output",
+            "workflow": "route-create-r2",
+            "workflowId": "c8ed03f3-f254-4a14-9dbb-532d5e168db1",
+            "workflowRunId": "25e53e8d-dbe3-44f2-8e05-db77d5341cbe",
+            "job": "create",
+            "step": "before",
+            "initiatedBy": "user:nckrtl",
+            "_swamp.kind": "file"
+          }
+        },
+        {
+          "dataId": "55b71a48-21d8-451d-a954-e9d19533e37e",
+          "name": "report-swamp-method-summary",
+          "version": 1,
+          "tags": {
+            "type": "report",
+            "reportName": "@swamp/method-summary",
+            "reportScope": "method",
+            "modelName": "rc-before-wr-rc-stock17"
+          }
+        },
+        {
+          "dataId": "a6f3785e-fbf0-4888-a9fe-354127ead8b7",
+          "name": "report-swamp-method-summary-json",
+          "version": 1,
+          "tags": {
+            "type": "report",
+            "reportName": "@swamp/method-summary",
+            "reportScope": "method",
+            "modelName": "rc-before-wr-rc-stock17"
+          }
+        }
+      ]
+    },
+    {
+      "job": "create",
+      "step": "unserved",
+      "status": "succeeded",
+      "assertResult": {
+        "passed": true,
+        "expr": "steps.before.outputs.stdout.contains(\"dns=10.231.0.2 before_https=unserved routes=0\")",
+        "message": "The private TLD must resolve before the new hostname serves.",
+        "severity": "high"
+      }
+    },
+    {
+      "job": "create",
+      "step": "post",
+      "status": "succeeded",
+      "outputs": {
+        "exitCode": 0,
+        "executedAt": "2026-12-01T20:39:41.186Z",
+        "command": "/home/orbit/rc-r2/proof/run-step \"$N\" \"$O\" create",
+        "durationMs": 560,
+        "stdout": "{\n  \"status\": \"queued\",\n  \"id\": 2,\n  \"kind\": \"route.create\",\n  \"error\": null\n}\nhttp=202",
+        "stderr": ""
+      },
+      "dataArtifacts": [
+        {
+          "dataId": "b531181a-3945-4618-aef7-20ab5ecac4bc",
+          "name": "result",
+          "version": 1,
+          "tags": {
+            "type": "resource",
+            "specName": "result",
+            "modelName": "rc-post-wr-rc-stock17",
+            "source": "step-output",
+            "workflow": "route-create-r2",
+            "workflowId": "c8ed03f3-f254-4a14-9dbb-532d5e168db1",
+            "workflowRunId": "25e53e8d-dbe3-44f2-8e05-db77d5341cbe",
+            "job": "create",
+            "step": "post",
+            "initiatedBy": "user:nckrtl",
+            "_swamp.kind": "resource"
+          },
+          "attributes": {
+            "exitCode": 0,
+            "executedAt": "2026-12-01T20:39:41.186Z",
+            "command": "/home/orbit/rc-r2/proof/run-step \"$N\" \"$O\" create",
+            "durationMs": 560,
+            "stdout": "{\n  \"status\": \"queued\",\n  \"id\": 2,\n  \"kind\": \"route.create\",\n  \"error\": null\n}\nhttp=202",
+            "stderr": ""
+          }
+        },
+        {
+          "dataId": "43274a49-514c-4088-be22-68c39e71bf77",
+          "name": "log",
+          "version": 1,
+          "tags": {
+            "type": "file",
+            "specName": "log",
+            "modelName": "rc-post-wr-rc-stock17",
+            "source": "step-output",
+            "workflow": "route-create-r2",
+            "workflowId": "c8ed03f3-f254-4a14-9dbb-532d5e168db1",
+            "workflowRunId": "25e53e8d-dbe3-44f2-8e05-db77d5341cbe",
+            "job": "create",
+            "step": "post",
+            "initiatedBy": "user:nckrtl",
+            "_swamp.kind": "file"
+          }
+        },
+        {
+          "dataId": "4f3b3973-a06e-4ea2-87c0-18a0c365ba05",
+          "name": "report-swamp-method-summary",
+          "version": 1,
+          "tags": {
+            "type": "report",
+            "reportName": "@swamp/method-summary",
+            "reportScope": "method",
+            "modelName": "rc-post-wr-rc-stock17"
+          }
+        },
+        {
+          "dataId": "7a581283-5866-40bc-8418-9a78b5405572",
+          "name": "report-swamp-method-summary-json",
+          "version": 1,
+          "tags": {
+            "type": "report",
+            "reportName": "@swamp/method-summary",
+            "reportScope": "method",
+            "modelName": "rc-post-wr-rc-stock17"
+          }
+        }
+      ]
+    },
+    {
+      "job": "create",
+      "step": "accepted",
+      "status": "succeeded",
+      "assertResult": {
+        "passed": true,
+        "expr": "steps.post.outputs.stdout.contains(\"http=202\") && steps.post.outputs.stdout.contains(\"route.create\")",
+        "message": "Ordinary public admission must accept one route.create Operation.",
+        "severity": "high"
+      }
+    },
+    {
+      "job": "create",
+      "step": "poll",
+      "status": "succeeded",
+      "outputs": {
+        "exitCode": 0,
+        "executedAt": "2026-12-01T20:39:44.660Z",
+        "command": "/home/orbit/rc-r2/proof/run-step \"$N\" \"$O\" poll",
+        "durationMs": 3384,
+        "stdout": "{\n  \"id\": 2,\n  \"kind\": \"route.create\",\n  \"status\": \"succeeded\",\n  \"result\": {\n    \"ready\": true,\n    \"route_id\": 1\n  },\n  \"error\": null\n}\nelapsed_ms=3357\n{\n  \"id\": 1,\n  \"domain\": \"hello.create-r2.test\",\n  \"status\": \"active\",\n  \"publication\": \"private\",\n  \"target\": {\n    \"id\": 1,\n    \"instance_id\": 1,\n    \"position\": 0\n  }\n}\n{\"orders\":[{\"action\":\"account.read\",\"operation\":\"2:site-2-account-0\",\"nonce\":\"73a586f3b7b450b1c7e1ec239fdce4e9\"},{\"action\":\"file.read\",\"operation\":\"2:site-2-read-trust\",\"nonce\":\"9964e0a20f329d3dc9ee8583d5079244\"},{\"action\":\"tls.ensure_csr\",\"operation\":\"2:csr-0\",\"nonce\":\"1b0e2050fafefb761ef18c7c9863cf48\"},{\"action\":\"posix.acl.ensure\",\"operation\":\"2:site-2-acl-0\",\"nonce\":\"17ddfa60945795b718cdd44dc56d93c8\"},{\"action\":\"posix.acl.ensure\",\"operation\":\"2:site-2-acl-1\",\"nonce\":\"426661a12e168ed2fe7e64fc223c8971\"},{\"action\":\"posix.acl.ensure\",\"operation\":\"2:site-2-acl-2\",\"nonce\":\"5269594e43c2b463445d4d0751eca7f5\"},{\"action\":\"posix.acl.ensure\",\"operation\":\"2:site-2-acl-3\",\"nonce\":\"1a07a010e5c79a5ee330776ae39624d3\"},{\"action\":\"posix.acl.ensure\",\"operation\":\"2:site-2-acl-4\",\"nonce\":\"33f1cb982a1605140027bff5934c6766\"},{\"action\":\"posix.acl.ensure\",\"operation\":\"2:site-2-acl-5\",\"nonce\":\"87821b56df26d85182e6caa0a87bc015\"},{\"action\":\"posix.acl.ensure\",\"operation\":\"2:site-2-acl-6\",\"nonce\":\"8cb846bbf9c343737d4c261109a9b61a\"},{\"action\":\"file.ensure\",\"operation\":\"2:site-2-cert-0\",\"nonce\":\"0751b8eeca296d3329c4b6eae21ae94b\"},{\"action\":\"file.ensure\",\"operation\":\"2:site-2-current-0\",\"nonce\":\"9fd80ba2e632ec5a4e084a5c451329bb\"},{\"action\":\"file.ensure\",\"operation\":\"2:site-2-folder-0\",\"nonce\":\"9d2a7cf711c31ac23d9a5bf9f6285876\"},{\"action\":\"file.ensure\",\"operation\":\"2:site-2-key-0\",\"nonce\":\"5c6aa1e60ce9677c5c24fd3685808bb9\"},{\"action\":\"file.ensure\",\"operation\":\"2:site-2-copy-0\",\"nonce\":\"3d78c9d2c41e3288735b334110a24009\"},{\"action\":\"file.ensure\",\"operation\":\"2:site-2-copylink-0\",\"nonce\":\"67f099a70c2eabf7f1bc30866c9597df\"},{\"action\":\"ca.trust.ensure\",\"operation\":\"2:site-2-trust\",\"nonce\":\"2cc82da5c68923f4bc15d3271c2b3f4a\"},{\"action\":\"file.read\",\"operation\":\"2:site-2-read-caddy\",\"nonce\":\"8d5277c0def26f31f412e35a15d3be1e\"},{\"action\":\"config.apply\",\"operation\":\"2:site-2-caddy\",\"nonce\":\"5a405fe86b34f32f7940beeebc36d1d7\"}],\"receipts\":[{\"operation\":\"2:site-2-read-trust\",\"action\":\"file.read\",\"status\":\"output\"},{\"operation\":\"2:site-2-account-0\",\"action\":\"account.read\",\"status\":\"output\"},{\"operation\":\"2:csr-0\",\"action\":\"tls.ensure_csr\",\"status\":\"output\"},{\"operation\":\"2:site-2-acl-0\",\"action\":\"posix.acl.ensure\",\"status\":\"output\"},{\"operation\":\"2:site-2-acl-1\",\"action\":\"posix.acl.ensure\",\"status\":\"output\"},{\"operation\":\"2:site-2-acl-2\",\"action\":\"posix.acl.ensure\",\"status\":\"output\"},{\"operation\":\"2:site-2-acl-3\",\"action\":\"posix.acl.ensure\",\"status\":\"output\"},{\"operation\":\"2:site-2-acl-4\",\"action\":\"posix.acl.ensure\",\"status\":\"output\"},{\"operation\":\"2:site-2-acl-5\",\"action\":\"posix.acl.ensure\",\"status\":\"output\"},{\"operation\":\"2:site-2-acl-6\",\"action\":\"posix.acl.ensure\",\"status\":\"output\"},{\"operation\":\"2:site-2-cert-0\",\"action\":\"file.ensure\",\"status\":\"applied\"},{\"operation\":\"2:site-2-current-0\",\"action\":\"file.ensure\",\"status\":\"applied\"},{\"operation\":\"2:site-2-folder-0\",\"action\":\"file.ensure\",\"status\":\"applied\"},{\"operation\":\"2:site-2-key-0\",\"action\":\"file.ensure\",\"status\":\"applied\"},{\"operation\":\"2:site-2-copy-0\",\"action\":\"file.ensure\",\"status\":\"applied\"},{\"operation\":\"2:site-2-copylink-0\",\"action\":\"file.ensure\",\"status\":\"applied\"},{\"operation\":\"2:site-2-trust\",\"action\":\"ca.trust.ensure\",\"status\":\"applied\"},{\"operation\":\"2:site-2-read-caddy\",\"action\":\"file.read\",\"status\":\"output\"},{\"operation\":\"2:site-2-caddy\",\"action\":\"config.apply\",\"status\":\"applied\"}],\"signed_orders\":19,\"receipt_count\":19}\nbound_run=engine-2 owner=php",
+        "stderr": ""
+      },
+      "dataArtifacts": [
+        {
+          "dataId": "7cb9a157-135b-4196-a610-3a574ef45984",
+          "name": "result",
+          "version": 1,
+          "tags": {
+            "type": "resource",
+            "specName": "result",
+            "modelName": "rc-poll-wr-rc-stock17",
+            "source": "step-output",
+            "workflow": "route-create-r2",
+            "workflowId": "c8ed03f3-f254-4a14-9dbb-532d5e168db1",
+            "workflowRunId": "25e53e8d-dbe3-44f2-8e05-db77d5341cbe",
+            "job": "create",
+            "step": "poll",
+            "initiatedBy": "user:nckrtl",
+            "_swamp.kind": "resource"
+          },
+          "attributes": {
+            "exitCode": 0,
+            "executedAt": "2026-12-01T20:39:44.660Z",
+            "command": "/home/orbit/rc-r2/proof/run-step \"$N\" \"$O\" poll",
+            "durationMs": 3384,
+            "stdout": "{\n  \"id\": 2,\n  \"kind\": \"route.create\",\n  \"status\": \"succeeded\",\n  \"result\": {\n    \"ready\": true,\n    \"route_id\": 1\n  },\n  \"error\": null\n}\nelapsed_ms=3357\n{\n  \"id\": 1,\n  \"domain\": \"hello.create-r2.test\",\n  \"status\": \"active\",\n  \"publication\": \"private\",\n  \"target\": {\n    \"id\": 1,\n    \"instance_id\": 1,\n    \"position\": 0\n  }\n}\n{\"orders\":[{\"action\":\"account.read\",\"operation\":\"2:site-2-account-0\",\"nonce\":\"73a586f3b7b450b1c7e1ec239fdce4e9\"},{\"action\":\"file.read\",\"operation\":\"2:site-2-read-trust\",\"nonce\":\"9964e0a20f329d3dc9ee8583d5079244\"},{\"action\":\"tls.ensure_csr\",\"operation\":\"2:csr-0\",\"nonce\":\"1b0e2050fafefb761ef18c7c9863cf48\"},{\"action\":\"posix.acl.ensure\",\"operation\":\"2:site-2-acl-0\",\"nonce\":\"17ddfa60945795b718cdd44dc56d93c8\"},{\"action\":\"posix.acl.ensure\",\"operation\":\"2:site-2-acl-1\",\"nonce\":\"426661a12e168ed2fe7e64fc223c8971\"},{\"action\":\"posix.acl.ensure\",\"operation\":\"2:site-2-acl-2\",\"nonce\":\"5269594e43c2b463445d4d0751eca7f5\"},{\"action\":\"posix.acl.ensure\",\"operation\":\"2:site-2-acl-3\",\"nonce\":\"1a07a010e5c79a5ee330776ae39624d3\"},{\"action\":\"posix.acl.ensure\",\"operation\":\"2:site-2-acl-4\",\"nonce\":\"33f1cb982a1605140027bff5934c6766\"},{\"action\":\"posix.acl.ensure\",\"operation\":\"2:site-2-acl-5\",\"nonce\":\"87821b56df26d85182e6caa0a87bc015\"},{\"action\":\"posix.acl.ensure\",\"operation\":\"2:site-2-acl-6\",\"nonce\":\"8cb846bbf9c343737d4c261109a9b61a\"},{\"action\":\"file.ensure\",\"operation\":\"2:site-2-cert-0\",\"nonce\":\"0751b8eeca296d3329c4b6eae21ae94b\"},{\"action\":\"file.ensure\",\"operation\":\"2:site-2-current-0\",\"nonce\":\"9fd80ba2e632ec5a4e084a5c451329bb\"},{\"action\":\"file.ensure\",\"operation\":\"2:site-2-folder-0\",\"nonce\":\"9d2a7cf711c31ac23d9a5bf9f6285876\"},{\"action\":\"file.ensure\",\"operation\":\"2:site-2-key-0\",\"nonce\":\"5c6aa1e60ce9677c5c24fd3685808bb9\"},{\"action\":\"file.ensure\",\"operation\":\"2:site-2-copy-0\",\"nonce\":\"3d78c9d2c41e3288735b334110a24009\"},{\"action\":\"file.ensure\",\"operation\":\"2:site-2-copylink-0\",\"nonce\":\"67f099a70c2eabf7f1bc30866c9597df\"},{\"action\":\"ca.trust.ensure\",\"operation\":\"2:site-2-trust\",\"nonce\":\"2cc82da5c68923f4bc15d3271c2b3f4a\"},{\"action\":\"file.read\",\"operation\":\"2:site-2-read-caddy\",\"nonce\":\"8d5277c0def26f31f412e35a15d3be1e\"},{\"action\":\"config.apply\",\"operation\":\"2:site-2-caddy\",\"nonce\":\"5a405fe86b34f32f7940beeebc36d1d7\"}],\"receipts\":[{\"operation\":\"2:site-2-read-trust\",\"action\":\"file.read\",\"status\":\"output\"},{\"operation\":\"2:site-2-account-0\",\"action\":\"account.read\",\"status\":\"output\"},{\"operation\":\"2:csr-0\",\"action\":\"tls.ensure_csr\",\"status\":\"output\"},{\"operation\":\"2:site-2-acl-0\",\"action\":\"posix.acl.ensure\",\"status\":\"output\"},{\"operation\":\"2:site-2-acl-1\",\"action\":\"posix.acl.ensure\",\"status\":\"output\"},{\"operation\":\"2:site-2-acl-2\",\"action\":\"posix.acl.ensure\",\"status\":\"output\"},{\"operation\":\"2:site-2-acl-3\",\"action\":\"posix.acl.ensure\",\"status\":\"output\"},{\"operation\":\"2:site-2-acl-4\",\"action\":\"posix.acl.ensure\",\"status\":\"output\"},{\"operation\":\"2:site-2-acl-5\",\"action\":\"posix.acl.ensure\",\"status\":\"output\"},{\"operation\":\"2:site-2-acl-6\",\"action\":\"posix.acl.ensure\",\"status\":\"output\"},{\"operation\":\"2:site-2-cert-0\",\"action\":\"file.ensure\",\"status\":\"applied\"},{\"operation\":\"2:site-2-current-0\",\"action\":\"file.ensure\",\"status\":\"applied\"},{\"operation\":\"2:site-2-folder-0\",\"action\":\"file.ensure\",\"status\":\"applied\"},{\"operation\":\"2:site-2-key-0\",\"action\":\"file.ensure\",\"status\":\"applied\"},{\"operation\":\"2:site-2-copy-0\",\"action\":\"file.ensure\",\"status\":\"applied\"},{\"operation\":\"2:site-2-copylink-0\",\"action\":\"file.ensure\",\"status\":\"applied\"},{\"operation\":\"2:site-2-trust\",\"action\":\"ca.trust.ensure\",\"status\":\"applied\"},{\"operation\":\"2:site-2-read-caddy\",\"action\":\"file.read\",\"status\":\"output\"},{\"operation\":\"2:site-2-caddy\",\"action\":\"config.apply\",\"status\":\"applied\"}],\"signed_orders\":19,\"receipt_count\":19}\nbound_run=engine-2 owner=php",
+            "stderr": ""
+          }
+        },
+        {
+          "dataId": "03ecbd43-83c3-464c-8f9c-21e0e8c34a08",
+          "name": "log",
+          "version": 1,
+          "tags": {
+            "type": "file",
+            "specName": "log",
+            "modelName": "rc-poll-wr-rc-stock17",
+            "source": "step-output",
+            "workflow": "route-create-r2",
+            "workflowId": "c8ed03f3-f254-4a14-9dbb-532d5e168db1",
+            "workflowRunId": "25e53e8d-dbe3-44f2-8e05-db77d5341cbe",
+            "job": "create",
+            "step": "poll",
+            "initiatedBy": "user:nckrtl",
+            "_swamp.kind": "file"
+          }
+        },
+        {
+          "dataId": "97ae15fd-d2bc-42e3-9770-29fb1bc9ffcf",
+          "name": "report-swamp-method-summary",
+          "version": 1,
+          "tags": {
+            "type": "report",
+            "reportName": "@swamp/method-summary",
+            "reportScope": "method",
+            "modelName": "rc-poll-wr-rc-stock17"
+          }
+        },
+        {
+          "dataId": "d66cef39-ba96-428d-8e84-613f125d0759",
+          "name": "report-swamp-method-summary-json",
+          "version": 1,
+          "tags": {
+            "type": "report",
+            "reportName": "@swamp/method-summary",
+            "reportScope": "method",
+            "modelName": "rc-poll-wr-rc-stock17"
+          }
+        }
+      ]
+    },
+    {
+      "job": "create",
+      "step": "active",
+      "status": "succeeded",
+      "assertResult": {
+        "passed": true,
+        "expr": "steps.poll.outputs.stdout.contains(\"succeeded\") && steps.poll.outputs.stdout.contains(\"active\") && steps.poll.outputs.stdout.contains(\"owner=\" + inputs.owner) && steps.poll.outputs.stdout.contains(\"bound_run=engine-\")",
+        "message": "The selected worker must settle the Route active against the signed engine.",
+        "severity": "high"
+      }
+    },
+    {
+      "job": "create",
+      "step": "content",
+      "status": "succeeded",
+      "outputs": {
+        "exitCode": 0,
+        "executedAt": "2026-12-01T20:39:45.039Z",
+        "command": "/home/orbit/rc-r2/proof/run-step \"$N\" \"$O\" https",
+        "durationMs": 242,
+        "stdout": "https=200 digest_match=yes\n164995745acd2d4009f8ca40b1dbe39f0c79e5c23f8533d08f997c06abe28c48  /home/orbit/rc-r2/runs/wr-rc-stock17/expected\n164995745acd2d4009f8ca40b1dbe39f0c79e5c23f8533d08f997c06abe28c48  /home/orbit/rc-r2/runs/wr-rc-stock17/observed",
+        "stderr": ""
+      },
+      "dataArtifacts": [
+        {
+          "dataId": "1c385505-4226-47fe-bc4d-2a43e082f673",
+          "name": "result",
+          "version": 1,
+          "tags": {
+            "type": "resource",
+            "specName": "result",
+            "modelName": "rc-content-wr-rc-stock17",
+            "source": "step-output",
+            "workflow": "route-create-r2",
+            "workflowId": "c8ed03f3-f254-4a14-9dbb-532d5e168db1",
+            "workflowRunId": "25e53e8d-dbe3-44f2-8e05-db77d5341cbe",
+            "job": "create",
+            "step": "content",
+            "initiatedBy": "user:nckrtl",
+            "_swamp.kind": "resource"
+          },
+          "attributes": {
+            "exitCode": 0,
+            "executedAt": "2026-12-01T20:39:45.039Z",
+            "command": "/home/orbit/rc-r2/proof/run-step \"$N\" \"$O\" https",
+            "durationMs": 242,
+            "stdout": "https=200 digest_match=yes\n164995745acd2d4009f8ca40b1dbe39f0c79e5c23f8533d08f997c06abe28c48  /home/orbit/rc-r2/runs/wr-rc-stock17/expected\n164995745acd2d4009f8ca40b1dbe39f0c79e5c23f8533d08f997c06abe28c48  /home/orbit/rc-r2/runs/wr-rc-stock17/observed",
+            "stderr": ""
+          }
+        },
+        {
+          "dataId": "c7d309e1-0582-4573-a665-76b2021aa608",
+          "name": "log",
+          "version": 1,
+          "tags": {
+            "type": "file",
+            "specName": "log",
+            "modelName": "rc-content-wr-rc-stock17",
+            "source": "step-output",
+            "workflow": "route-create-r2",
+            "workflowId": "c8ed03f3-f254-4a14-9dbb-532d5e168db1",
+            "workflowRunId": "25e53e8d-dbe3-44f2-8e05-db77d5341cbe",
+            "job": "create",
+            "step": "content",
+            "initiatedBy": "user:nckrtl",
+            "_swamp.kind": "file"
+          }
+        },
+        {
+          "dataId": "44fe1232-b275-4ebf-8f73-d5cf2d59d2f4",
+          "name": "report-swamp-method-summary",
+          "version": 1,
+          "tags": {
+            "type": "report",
+            "reportName": "@swamp/method-summary",
+            "reportScope": "method",
+            "modelName": "rc-content-wr-rc-stock17"
+          }
+        },
+        {
+          "dataId": "7f184b54-2e22-4e9a-9d22-4b494053e1d3",
+          "name": "report-swamp-method-summary-json",
+          "version": 1,
+          "tags": {
+            "type": "report",
+            "reportName": "@swamp/method-summary",
+            "reportScope": "method",
+            "modelName": "rc-content-wr-rc-stock17"
+          }
+        }
+      ]
+    },
+    {
+      "job": "create",
+      "step": "served",
+      "status": "succeeded",
+      "assertResult": {
+        "passed": true,
+        "expr": "steps.content.outputs.stdout.contains(\"https=200 digest_match=yes\")",
+        "message": "The selected hostname must serve the target checkout bytes with verified TLS.",
+        "severity": "high"
+      }
+    },
+    {
+      "job": "cleanup",
+      "step": "down",
+      "status": "succeeded",
+      "outputs": {
+        "exitCode": 0,
+        "executedAt": "2026-12-01T20:39:45.726Z",
+        "command": "/home/orbit/rc-r2/proof/run-step \"$N\" \"$O\" cleanup",
+        "durationMs": 591,
+        "stdout": "down wr-rc-stock17 left=0",
+        "stderr": ""
+      },
+      "dataArtifacts": [
+        {
+          "dataId": "5fe321f7-31f4-4a19-9de0-e294fad9cf55",
+          "name": "result",
+          "version": 1,
+          "tags": {
+            "type": "resource",
+            "specName": "result",
+            "modelName": "rc-down-wr-rc-stock17",
+            "source": "step-output",
+            "workflow": "route-create-r2",
+            "workflowId": "c8ed03f3-f254-4a14-9dbb-532d5e168db1",
+            "workflowRunId": "25e53e8d-dbe3-44f2-8e05-db77d5341cbe",
+            "job": "cleanup",
+            "step": "down",
+            "initiatedBy": "user:nckrtl",
+            "_swamp.kind": "resource"
+          },
+          "attributes": {
+            "exitCode": 0,
+            "executedAt": "2026-12-01T20:39:45.726Z",
+            "command": "/home/orbit/rc-r2/proof/run-step \"$N\" \"$O\" cleanup",
+            "durationMs": 591,
+            "stdout": "down wr-rc-stock17 left=0",
+            "stderr": ""
+          }
+        },
+        {
+          "dataId": "e5b23fdb-ded8-4657-b2a6-19934a8876bd",
+          "name": "log",
+          "version": 1,
+          "tags": {
+            "type": "file",
+            "specName": "log",
+            "modelName": "rc-down-wr-rc-stock17",
+            "source": "step-output",
+            "workflow": "route-create-r2",
+            "workflowId": "c8ed03f3-f254-4a14-9dbb-532d5e168db1",
+            "workflowRunId": "25e53e8d-dbe3-44f2-8e05-db77d5341cbe",
+            "job": "cleanup",
+            "step": "down",
+            "initiatedBy": "user:nckrtl",
+            "_swamp.kind": "file"
+          }
+        },
+        {
+          "dataId": "3433a706-3902-4143-bc20-0f529edb2347",
+          "name": "report-swamp-method-summary",
+          "version": 1,
+          "tags": {
+            "type": "report",
+            "reportName": "@swamp/method-summary",
+            "reportScope": "method",
+            "modelName": "rc-down-wr-rc-stock17"
+          }
+        },
+        {
+          "dataId": "6e673fa9-0095-46df-9486-ab0d2d0b96b0",
+          "name": "report-swamp-method-summary-json",
+          "version": 1,
+          "tags": {
+            "type": "report",
+            "reportName": "@swamp/method-summary",
+            "reportScope": "method",
+            "modelName": "rc-down-wr-rc-stock17"
+          }
+        }
+      ]
+    },
+    {
+      "job": "cleanup",
+      "step": "cleaned",
+      "status": "succeeded",
+      "assertResult": {
+        "passed": true,
+        "expr": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\"",
+        "message": "Fixture processes or files remain.",
+        "severity": "high"
+      }
+    }
+  ],
+  "elapsed_ms": 3357,
+  "bus": {
+    "orders": [
+      {
+        "action": "account.read",
+        "operation": "2:site-2-account-0",
+        "nonce": "73a586f3b7b450b1c7e1ec239fdce4e9"
+      },
+      {
+        "action": "file.read",
+        "operation": "2:site-2-read-trust",
+        "nonce": "9964e0a20f329d3dc9ee8583d5079244"
+      },
+      {
+        "action": "tls.ensure_csr",
+        "operation": "2:csr-0",
+        "nonce": "1b0e2050fafefb761ef18c7c9863cf48"
+      },
+      {
+        "action": "posix.acl.ensure",
+        "operation": "2:site-2-acl-0",
+        "nonce": "17ddfa60945795b718cdd44dc56d93c8"
+      },
+      {
+        "action": "posix.acl.ensure",
+        "operation": "2:site-2-acl-1",
+        "nonce": "426661a12e168ed2fe7e64fc223c8971"
+      },
+      {
+        "action": "posix.acl.ensure",
+        "operation": "2:site-2-acl-2",
+        "nonce": "5269594e43c2b463445d4d0751eca7f5"
+      },
+      {
+        "action": "posix.acl.ensure",
+        "operation": "2:site-2-acl-3",
+        "nonce": "1a07a010e5c79a5ee330776ae39624d3"
+      },
+      {
+        "action": "posix.acl.ensure",
+        "operation": "2:site-2-acl-4",
+        "nonce": "33f1cb982a1605140027bff5934c6766"
+      },
+      {
+        "action": "posix.acl.ensure",
+        "operation": "2:site-2-acl-5",
+        "nonce": "87821b56df26d85182e6caa0a87bc015"
+      },
+      {
+        "action": "posix.acl.ensure",
+        "operation": "2:site-2-acl-6",
+        "nonce": "8cb846bbf9c343737d4c261109a9b61a"
+      },
+      {
+        "action": "file.ensure",
+        "operation": "2:site-2-cert-0",
+        "nonce": "0751b8eeca296d3329c4b6eae21ae94b"
+      },
+      {
+        "action": "file.ensure",
+        "operation": "2:site-2-current-0",
+        "nonce": "9fd80ba2e632ec5a4e084a5c451329bb"
+      },
+      {
+        "action": "file.ensure",
+        "operation": "2:site-2-folder-0",
+        "nonce": "9d2a7cf711c31ac23d9a5bf9f6285876"
+      },
+      {
+        "action": "file.ensure",
+        "operation": "2:site-2-key-0",
+        "nonce": "5c6aa1e60ce9677c5c24fd3685808bb9"
+      },
+      {
+        "action": "file.ensure",
+        "operation": "2:site-2-copy-0",
+        "nonce": "3d78c9d2c41e3288735b334110a24009"
+      },
+      {
+        "action": "file.ensure",
+        "operation": "2:site-2-copylink-0",
+        "nonce": "67f099a70c2eabf7f1bc30866c9597df"
+      },
+      {
+        "action": "ca.trust.ensure",
+        "operation": "2:site-2-trust",
+        "nonce": "2cc82da5c68923f4bc15d3271c2b3f4a"
+      },
+      {
+        "action": "file.read",
+        "operation": "2:site-2-read-caddy",
+        "nonce": "8d5277c0def26f31f412e35a15d3be1e"
+      },
+      {
+        "action": "config.apply",
+        "operation": "2:site-2-caddy",
+        "nonce": "5a405fe86b34f32f7940beeebc36d1d7"
+      }
+    ],
+    "receipts": [
+      {
+        "operation": "2:site-2-read-trust",
+        "action": "file.read",
+        "status": "output"
+      },
+      {
+        "operation": "2:site-2-account-0",
+        "action": "account.read",
+        "status": "output"
+      },
+      {
+        "operation": "2:csr-0",
+        "action": "tls.ensure_csr",
+        "status": "output"
+      },
+      {
+        "operation": "2:site-2-acl-0",
+        "action": "posix.acl.ensure",
+        "status": "output"
+      },
+      {
+        "operation": "2:site-2-acl-1",
+        "action": "posix.acl.ensure",
+        "status": "output"
+      },
+      {
+        "operation": "2:site-2-acl-2",
+        "action": "posix.acl.ensure",
+        "status": "output"
+      },
+      {
+        "operation": "2:site-2-acl-3",
+        "action": "posix.acl.ensure",
+        "status": "output"
+      },
+      {
+        "operation": "2:site-2-acl-4",
+        "action": "posix.acl.ensure",
+        "status": "output"
+      },
+      {
+        "operation": "2:site-2-acl-5",
+        "action": "posix.acl.ensure",
+        "status": "output"
+      },
+      {
+        "operation": "2:site-2-acl-6",
+        "action": "posix.acl.ensure",
+        "status": "output"
+      },
+      {
+        "operation": "2:site-2-cert-0",
+        "action": "file.ensure",
+        "status": "applied"
+      },
+      {
+        "operation": "2:site-2-current-0",
+        "action": "file.ensure",
+        "status": "applied"
+      },
+      {
+        "operation": "2:site-2-folder-0",
+        "action": "file.ensure",
+        "status": "applied"
+      },
+      {
+        "operation": "2:site-2-key-0",
+        "action": "file.ensure",
+        "status": "applied"
+      },
+      {
+        "operation": "2:site-2-copy-0",
+        "action": "file.ensure",
+        "status": "applied"
+      },
+      {
+        "operation": "2:site-2-copylink-0",
+        "action": "file.ensure",
+        "status": "applied"
+      },
+      {
+        "operation": "2:site-2-trust",
+        "action": "ca.trust.ensure",
+        "status": "applied"
+      },
+      {
+        "operation": "2:site-2-read-caddy",
+        "action": "file.read",
+        "status": "output"
+      },
+      {
+        "operation": "2:site-2-caddy",
+        "action": "config.apply",
+        "status": "applied"
+      }
+    ],
+    "signed_orders": 19,
+    "receipt_count": 19
+  },
+  "https_sha256": "164995745acd2d4009f8ca40b1dbe39f0c79e5c23f8533d08f997c06abe28c48"
+}
