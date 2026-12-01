@@ -996,9 +996,11 @@ The read and the parity mode meet the [five conditions](#what-a-primitive-may-be
 | `caddy` (`config`, `user`) | `runuser -u <user> -- caddy validate --config <config> --adapter caddyfile` |
 | `php-fpm` (`version`, optional `fpm_config`, `ini_scan_dir`) | `php-fpm<version> -t`, with `--fpm-config` and `PHP_INI_SCAN_DIR` when given |
 | `dnsmasq` (`conf_file`, `conf_dir`, `skip_suffixes`) | `dnsmasq --test --conf-file=<conf_file> --conf-dir=<conf_dir>,<suffixes>`, the configuration the service loads |
-| `sudoers` (`file`) | `visudo -c -f <staged>`, on a private staged copy of `file` before any live write |
+| `sudoers` (`file`) | `visudo -c -f` on the staged candidate set, before any live write |
 
-`sudoers` (feature `config.apply_sudoers`) stages the candidate bytes for `file` in a private temporary file under `recovery_dir` and checks it with `/usr/sbin/visudo -c -f <staged>` within 60 seconds, before any live file is written. The order names an absolute `file` from `files` and no command: a `command`, an `argv`, any other field, a relative `file`, or a `file` outside `files` fails `host.input_invalid` before a write. An older executor refuses `kind: sudoers` the same way, so the Gateway sends it only to a Node that reports the feature.
+`sudoers` (feature `config.apply_sudoers`) stages every file of the order under `recovery_dir` at the path it has on the host, then checks each named file with `/usr/sbin/visudo -c -f` within 60 seconds, before any live write. A relative include resolves beside that staged copy, so a sibling in the order is the proposed file. An absolute include of another managed path sees those proposed bytes through a private mount that ends with visudo and never changes the live file.
+
+The order names an absolute `file` from `files` and no command. A `command`, an `argv`, any other field, a relative `file`, or a `file` outside `files` fails `host.input_invalid` before a write. An include of a path outside that set, or one that cannot be resolved, fails `config.validate_failed` before visudo and before a write. An older executor refuses `kind: sudoers` the same way, so the Gateway sends it only to a Node that reports the feature.
 
 A check that fails removes the staged copy and fails `config.validate_failed` without touching any live file. The log keeps at most 512 bytes of visudo's message, and a longer one ends with the marker `[truncated]`. A repeat of settings the file already holds answers 0.
 
@@ -1058,7 +1060,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `posix.acl.tree` | `posix.acl.ensure` | `scope: tree`, one entry over one folder tree |
 | `posix.acl.tree_options` | `posix.acl.ensure` | The tree options `mask`, `owner` and `walk` |
 | `posix.acl.tree_hard_links` | `posix.acl.ensure` | `hard_links: change` |
-| `config.apply_sudoers` | `config.apply` | A `sudoers` validator: `visudo -c -f` on a staged copy of the named file before any live write |
+| `config.apply_sudoers` | `config.apply` | A `sudoers` file checked with visudo against the candidate set before any live write |
 | `systemd.unit.strict` | `systemd.unit.ensure` | `strict`, with `report`, `final_stop` and an absent `state` |
 | `systemd.unit.strict_parity` | `systemd.unit.ensure` | A strict order that runs the process family's calls |
 | `systemd.unit.restart_parity` | `systemd.unit.restart` | `parity`, the unit branch of `process.restart` |

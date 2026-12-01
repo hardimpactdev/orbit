@@ -1764,6 +1764,7 @@ dependencies = [
  "base64 0.22.1",
  "crypto_box",
  "ed25519-dalek",
+ "libc",
  "orbit-executor-core",
  "orbit-executor-incus",
  "regex",
