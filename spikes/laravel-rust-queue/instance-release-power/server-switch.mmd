@@ -2,6 +2,7 @@ sequenceDiagram
   %% Proposed Rust operation. Stock PHP/docs 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4; spike 2a8fecfcc3090e996cd60df88af48b29e6522399.
   %% Existing (draft): docs/cli/instance/server-switch.mmd @ 19774b9a7d137cccd791abab8960b72802ad8e02
   %% Review and proposed native case: server-switch-review.md
+  %% R1 chart: 06c0aeee8e5b908a40d5d462c80acdc324e312f0 at b64c68b925ea30c79ccc077ac10574b775e4820a
   %% status: draft
   %% command: instance:server:switch
   %% kind: instance.server_switch
@@ -35,29 +36,44 @@ sequenceDiagram
   GW->>EN: Deliver durable start
   %%> 8. Rust claims the switch step. Refuse an unavailable guest observation/reload capability before issuing any mutation.
   EN->>N: Read container state
-  %%> 9. Signed incus.instance.read. If now Stopped write the admitted drop-in via Incus file and finish deferred; any other non-Running state refuses.
-  N-->>GW: Return current state
-  %%> 10. Identify the exact admitted container. Only the Running reply enables live process and binary checks.
-  GW->>EN: Open live preflight
-  %%> 11. Two independent reads precede the drop-in. Recheck busy state at the mutation boundary, as the stock play does.
-  EN->>N: Inspect service and binary
-  %%> 12. Separate orders: inspect guest t3.service MainPID, descendants and tty/command processes; read pinned conn-server --version as agent and parse the T3 contract version. A nonempty service cgroup is normal.
-  N-->>GW: Return idle and version
-  %%> 13. Both observations must match expected service and contract. Save the expected version, mask diagnostic output. A busy service or unreadable version fails before writing.
-  GW->>EN: Release drop-in write
-  %%> 14. Create guest parent directory when missing, then file.ensure at the admitted path, owner 0:0, mode 0644. The write receipt determines partial-failure projection.
-  EN->>N: Install and reload
-  %%> 15. Deliver directory/file and guest daemon-reload orders in dependency order. A confirmed written drop-in selects conn even if a later step fails.
+  %%> 9. One incus.instance.read on the admitted Node, Incus project and guest name. Bind the read receipt before selecting the execution branch.
+  alt now stopped
+  Note over EN: Use the stopped file path
+  %%> 10. Gate the guest directory/file operations, create a missing parent, then ensure the admitted drop-in through Incus file. Its receipt settles switch=deferred without starting the guest.
+  else now running
+  Note over EN: Gate live preflight<br/>Running case blocked at pin
+  %%> 11. After the state read, require both guest observations, directory/file scope, guest manager reload, guest restart and guest HTTP body read before any write. The pin can describe the state read. It cannot dispatch the live sequence.
+  Note over EN,N: Blocked at pin<br/>Classify guest service processes
+  %%> 12. Required read 1. Observe t3.service MainPID, child cgroups and each member’s PID, PPID, SID, TTY and command inside the guest. Apply stock terminal/command rules. A normal server has members. Unreadable or busy refuses before writing.
+  Note over EN,N: Blocked at pin<br/>Read pinned binary version
+  %%> 13. Required read 2. Run only the admitted conn-server --version as agent in this guest, bounded. Parse its T3 contract version with the admitted pattern and require a nonempty result. The currently served descriptor answers a different question.
+  opt only with all live contracts and both preflight results
+  opt missing drop-in directory
+  EN->>N: Ensure guest directory
+  %%> 14. One file.ensure directory for the admitted guest parent. The proposed case already has this directory.
+  end
+  EN->>N: Ensure the Conn drop-in
+  %%> 15. One guest file.ensure with the admitted content, uid/gid 0:0 and mode 0644.
+  N-->>GW: Store the file receipt
+  %%> 16. Bind the receipt to this switch, Node, target and step. Preserve this evidence through reload, restart and import. A directory receipt alone cannot establish the server selection.
+  Note over EN,N: Blocked at pin<br/>Reload the guest systemd manager
+  %%> 17. A distinct daemon-reload inside this guest must acknowledge the new drop-in before restart. Host manager reload and guest unit restart cannot perform this step.
   EN->>N: Restart t3.service
-  %%> 16. After guest manager receipt, restart the recorded service in the same container. The guest restart journals its own original InvocationID and verifies a new active run. The service imports T3 threads before listening.
+  %%> 18. One guest systemd.unit.restart after manager reload. The restart journals its original InvocationID and verifies a new active run. The server imports T3 threads before listening.
   EN->>N: Read serving descriptor
-  %%> 17. After restart receipt, poll the guest loopback /.well-known/t3/environment under the 600 s import deadline. Rust compares serverVersion to the pre-read contract version.
-  N-->>GW: Return descriptor
-  %%> 18. Collect a matching descriptor, or fail with t3_unready/version_mismatch as appropriate. Do not accept the binary version or a listening socket as the serving observation.
-  GW->>EN: Deliver final receipt
-  %%> 19. Correlate each result to the bound switch. Preserve proved drop-in write across later failure. Never restart again to make an unknown import appear successful.
+  %%> 19. One guest HTTP GET of /.well-known/t3/environment per attempt, bounded by the 600 s import deadline. Compare serverVersion to the pinned contract version.
+  alt descriptor confirms imported server
   Note over EN: Record conn and version
-  %%> 20. On switched success require a nonempty version, update t3 runtime to conn, project server version to extensions, finish and unlock. On failure expose the sanitized code and conn only when the drop-in was written.
+  %%> 20. Set switch=switched, update the t3 runtime to conn, project the matching nonempty version and release the hold.
+  else reload, restart or import fails after file receipt
+  Note over EN: Keep the drop-in receipt
+  %%> 21. Fail with the sanitized cause. Project container_server=conn from the proved file, without a successful switch or verified version. A timeout is instance.t3_unready, a mismatch is instance.container_server_version_mismatch.
+  end
+  end
+  else other Incus state
+  Note over EN: Refuse the switch
+  %%> 22. The container is neither Running nor Stopped. Fail without changing the configured server.
+  end
   end
   CL->>GW: Read the switched Instance
-  %%> 21. Poll Operation, inspect runtime and Conn Environment, and independently read the descriptor on the same server.
+  %%> 23. Poll Operation, inspect runtime and Conn Environment, and independently read the descriptor on the same server.
