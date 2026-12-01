@@ -353,3 +353,240 @@ fn config_file_removes_one_value_and_leaves_other_keys() {
         .expect("file")
         .contains("Kept"));
 }
+
+fn porcelain(repository: &Path) -> String {
+    git(repository, &["worktree", "list", "--porcelain"])
+}
+
+#[test]
+fn worktree_add_replay_and_remove_on_a_bare_repository() {
+    let s = scratch();
+    let (tree, first, second) = work(&s);
+    let bare = s.at("origin.git");
+    git(
+        &tree,
+        &[
+            "clone",
+            "--bare",
+            "--quiet",
+            tree.to_str().expect("path"),
+            bare.to_str().expect("path"),
+        ],
+    );
+    assert!(
+        porcelain(&bare).contains("bare"),
+        "the owner is the bare main record"
+    );
+    let linked = s.at("linked");
+    let add = json!({"worktree": linked, "add": {"repository": bare, "start": first}});
+    let made = checkout(&s.system, &add).expect("added");
+    assert_eq!(made.changes, 1);
+    assert_eq!(made.head.as_deref(), Some(first.as_str()));
+    assert!(detached(&linked));
+    assert!(!linked.join("a.txt").exists(), "files stay unchecked");
+    assert!(porcelain(&bare).contains("bare"));
+    assert_eq!(checkout(&s.system, &add).expect("replay").changes, 0);
+    assert_eq!(git(&bare, &["rev-parse", "refs/heads/main"]), second);
+    // No checkout leaves the tracked files deleted, so Git keeps the work tree unless removal is destructive.
+    let remove = json!({"worktree": linked, "remove": true, "repository": bare});
+    assert_eq!(code(checkout(&s.system, &remove)), "git.checkout_failed");
+    assert!(linked.exists());
+    let forced =
+        json!({"worktree": linked, "remove": true, "repository": bare, "destructive": true});
+    assert_eq!(checkout(&s.system, &forced).expect("removed").changes, 1);
+    assert!(!linked.exists());
+    assert!(porcelain(&bare).contains("bare"));
+    assert!(!porcelain(&bare).contains(linked.to_str().expect("path")));
+    assert_eq!(checkout(&s.system, &remove).expect("repeat").changes, 0);
+    assert_eq!(git(&bare, &["rev-parse", "--is-bare-repository"]), "true");
+}
+
+#[test]
+fn worktree_replay_refuses_a_missing_tree_and_removal_refuses_another_checkout() {
+    let s = scratch();
+    let (tree, _, second) = work(&s);
+    let linked = s.at("linked");
+    let add = json!({"worktree": linked, "add": {"repository": tree, "start": second}});
+    assert_eq!(checkout(&s.system, &add).expect("added").changes, 1);
+    std::fs::remove_dir_all(&linked).expect("drop the tree");
+    let stale = porcelain(&tree);
+    assert_eq!(
+        code(checkout(&s.system, &add)),
+        "git.checkout_refused",
+        "a missing tree is not a successful replay"
+    );
+    assert!(!linked.exists());
+    assert_eq!(porcelain(&tree), stale);
+    std::fs::create_dir(&linked).expect("foreign");
+    git(&linked, &["init", "--quiet"]);
+    std::fs::write(linked.join("keep.txt"), "stay\n").expect("file");
+    git(&linked, &["add", "keep.txt"]);
+    git(&linked, &["commit", "--quiet", "-m", "keep"]);
+    let foreign = git(&linked, &["rev-parse", "HEAD"]);
+    let occupied = porcelain(&tree);
+    assert_eq!(
+        code(checkout(
+            &s.system,
+            &json!({"worktree": linked, "add": {"repository": tree, "start": second, "checkout": true}})
+        )),
+        "git.checkout_refused"
+    );
+    assert_eq!(
+        std::fs::read_to_string(linked.join("keep.txt")).expect("kept"),
+        "stay\n"
+    );
+    assert_eq!(git(&linked, &["rev-parse", "HEAD"]), foreign);
+    assert_eq!(
+        code(checkout(
+            &s.system,
+            &json!({"worktree": linked, "remove": true, "repository": tree, "destructive": true})
+        )),
+        "git.checkout_refused"
+    );
+    assert_eq!(
+        std::fs::read_to_string(linked.join("keep.txt")).expect("kept"),
+        "stay\n"
+    );
+    assert_eq!(git(&linked, &["rev-parse", "HEAD"]), foreign);
+    assert_eq!(porcelain(&tree), occupied);
+    assert_eq!(git(&tree, &["rev-parse", "HEAD"]), second);
+}
+
+#[test]
+fn worktree_add_refused_by_a_submodule_drops_only_its_registration() {
+    let s = scratch();
+    let (tree, _, second) = work(&s);
+    let sibling = s.at("sibling");
+    git(
+        &tree,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "sibling",
+            sibling.to_str().expect("path"),
+        ],
+    );
+    git(
+        &tree,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{second},sub"),
+        ],
+    );
+    git(&tree, &["commit", "--quiet", "-m", "sub"]);
+    let sub = git(&tree, &["rev-parse", "HEAD"]);
+    let before = porcelain(&tree);
+    let linked = s.at("linked");
+    assert_eq!(
+        code(checkout(
+            &s.system,
+            &json!({"worktree": linked, "add": {"repository": tree, "start": sub, "checkout": true}})
+        )),
+        "git.checkout_refused"
+    );
+    assert!(!linked.exists(), "the refused registration is gone");
+    assert_eq!(porcelain(&tree), before);
+    assert!(sibling.exists());
+    assert_eq!(git(&tree, &["rev-parse", "refs/heads/sibling"]), second);
+}
+
+#[test]
+fn config_file_removes_every_recovery_value_and_replays() {
+    let s = scratch();
+    let file = s.at("repo.config");
+    std::fs::write(
+        &file,
+        "[core]\n\tworktree = /tmp/one\n\tworktree = /tmp/two\n\tbare\n[user]\n\tname = Kept\n",
+    )
+    .expect("file");
+    let worktree = json!({"scope": "file", "file": file, "key": "core.worktree", "state": "absent", "values": []});
+    let removed = config_ensure(&s.system, &worktree).expect("worktree");
+    assert_eq!(removed.changes, 1);
+    assert_eq!(removed.values, Vec::<String>::new());
+    let listed = std::fs::read_to_string(&file).expect("file");
+    assert!(!listed.contains("worktree"));
+    assert!(listed.contains("Kept"));
+    assert!(listed.contains("bare"));
+    assert_eq!(
+        config_ensure(&s.system, &worktree).expect("replay").changes,
+        0
+    );
+    let bare = json!({"scope": "file", "file": file, "key": "core.bare", "state": "absent"});
+    let cleared = config_ensure(&s.system, &bare).expect("bare");
+    assert_eq!(cleared.changes, 1);
+    assert_eq!(cleared.values, Vec::<String>::new());
+    let listed = std::fs::read_to_string(&file).expect("file");
+    assert!(!listed.contains("bare"));
+    assert!(listed.contains("Kept"));
+    assert_eq!(config_ensure(&s.system, &bare).expect("replay").changes, 0);
+    assert!(std::fs::read_to_string(&file)
+        .expect("file")
+        .contains("Kept"));
+    assert_eq!(
+        code(config_ensure(
+            &s.system,
+            &json!({"scope": "file", "file": file, "key": "user.name", "state": "absent", "values": []})
+        )),
+        "git.input_invalid"
+    );
+    assert!(std::fs::read_to_string(&file)
+        .expect("file")
+        .contains("Kept"));
+}
+
+#[test]
+fn config_file_removes_a_value_beside_a_valueless_flag() {
+    let s = scratch();
+    let file = s.at("repo.config");
+    std::fs::write(
+        &file,
+        "[status]\n\tshowUntrackedFiles\n[user]\n\tname = Kept\n",
+    )
+    .expect("file");
+    let order = json!({"scope": "file", "file": file, "key": "user.name", "state": "absent", "values": ["Kept"]});
+    let removed = config_ensure(&s.system, &order).expect("removed");
+    assert_eq!(removed.changes, 1);
+    assert_eq!(removed.values, Vec::<String>::new());
+    let listed = std::fs::read_to_string(&file).expect("file");
+    assert!(listed.contains("showUntrackedFiles"));
+    assert!(!listed.contains("Kept"));
+    assert_eq!(config_ensure(&s.system, &order).expect("replay").changes, 0);
+    assert!(std::fs::read_to_string(&file)
+        .expect("file")
+        .contains("showUntrackedFiles"));
+}
+
+#[test]
+fn config_file_refuses_a_link_before_treating_the_file_as_missing() {
+    let s = scratch();
+    let order = |file: &Path| json!({"scope": "file", "file": file, "key": "user.name", "state": "absent", "values": ["Kept"]});
+    let dangling = s.at("dangling.config");
+    std::os::unix::fs::symlink(s.at("missing-target.config"), &dangling).expect("dangling");
+    assert_eq!(
+        code(config_ensure(&s.system, &order(&dangling))),
+        "git.config_link"
+    );
+    let looped = s.at("loop.config");
+    std::os::unix::fs::symlink(&looped, &looped).expect("loop");
+    assert_eq!(
+        code(config_ensure(&s.system, &order(&looped))),
+        "git.config_link"
+    );
+    let real = s.at("real");
+    std::fs::create_dir(&real).expect("dir");
+    let linked = s.at("linkdir");
+    std::os::unix::fs::symlink(&real, &linked).expect("ancestor");
+    let missing = linked.join("absent.config");
+    assert_eq!(
+        code(config_ensure(&s.system, &order(&missing))),
+        "git.config_link"
+    );
+    let absent = s.at("absent.config");
+    let done = config_ensure(&s.system, &order(&absent)).expect("missing");
+    assert_eq!(done.changes, 0);
+    assert_eq!(done.values, Vec::<String>::new());
+}
