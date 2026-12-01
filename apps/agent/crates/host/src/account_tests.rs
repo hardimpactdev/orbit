@@ -588,6 +588,30 @@ fn account_ensure_assigns_a_system_uid_and_gid_and_keeps_unrelated_accounts() {
 }
 
 #[test]
+fn account_ensure_reads_the_account_again_after_an_assigned_group_renumber() {
+    let db = Db::new();
+    account_ensure(&db, &app()).expect("created");
+    db.changed.borrow_mut().clear();
+    // `usermod` would fail, and the requested gid already holds after `groupmod`.
+    db.script.borrow_mut().fail = Some("/usr/sbin/usermod");
+    let renumber = json!({"state": "present", "user": "app", "group": "app", "gid": 2003, "home": "/srv/app", "shell": "/bin/bash", "assign": true, "allow_id_change": true});
+    assert_eq!(account_ensure(&db, &renumber).expect("gid follows the group"), 1);
+    assert_eq!(*db.changed.borrow(), [strings(&["/usr/sbin/groupmod", "--gid", "2003", "--", "app"])]);
+    assert!(db.lines("passwd").contains(&"app:x:2001:2003::/srv/app:/bin/bash".to_owned()));
+    assert!(db.lines("group").contains(&"app:x:2003:".to_owned()));
+
+    let db = Db::new();
+    account_ensure(&db, &app()).expect("created");
+    db.changed.borrow_mut().clear();
+    let shell = json!({"state": "present", "user": "app", "group": "app", "gid": 2003, "home": "/srv/app", "shell": "/bin/sh", "assign": true, "allow_id_change": true});
+    assert_eq!(account_ensure(&db, &shell).expect("shell"), 2);
+    assert_eq!(*db.changed.borrow(), [
+        strings(&["/usr/sbin/groupmod", "--gid", "2003", "--", "app"]),
+        strings(&["/usr/sbin/usermod", "--shell", "/bin/sh", "--", "app"]),
+    ]);
+}
+
+#[test]
 fn account_ensure_keeps_an_existing_group_id_when_the_order_omits_it() {
     let db = Db::new();
     db.write("group", &["root:x:0:", "www-data:x:33:", "app:x:2001:"]);
@@ -608,6 +632,26 @@ fn account_ensure_refuses_an_assigned_order_that_also_names_both_ids_or_neither_
     assert_eq!(code(&db, &omitted), "host.input_invalid");
     assert_eq!((db.lines("passwd"), db.lines("group")), before);
     assert!(db.changed.borrow().is_empty());
+}
+
+#[test]
+fn account_ensure_refuses_a_present_null_or_non_number_instead_of_omitting_the_id() {
+    let db = Db::new();
+    db.write("group", &["root:x:0:", "www-data:x:33:", "env:x:2001:"]);
+    let before = (db.lines("passwd"), db.lines("group"));
+    let assigned = json!({"state": "present", "user": "app", "group": "app", "home": "/srv/app", "shell": "/bin/bash", "assign": true});
+    for input in [
+        with(assigned.clone(), "uid", json!(null)),
+        with(assigned.clone(), "gid", json!(null)),
+        with(assigned.clone(), "uid", json!("100")),
+        with(assigned, "gid", json!(true)),
+        json!({"state": "group", "group": "env", "presence": "absent", "gid": null}),
+        json!({"state": "group", "group": "env", "presence": "present", "gid": null}),
+    ] {
+        assert_eq!(code(&db, &input), "host.input_invalid", "{input}");
+    }
+    assert_eq!((db.lines("passwd"), db.lines("group")), before, "a null gid neither assigns nor removes");
+    assert!(db.changed.borrow().is_empty(), "no account command ran");
 }
 
 #[test]
@@ -638,6 +682,23 @@ fn account_ensure_adds_and_removes_a_standalone_group_and_leaves_other_accounts(
     db.changed.borrow_mut().clear();
     assert_eq!(account_ensure(&db, &absent).expect("already absent"), 0);
     assert_eq!(unrelated(&db), before);
+}
+
+#[test]
+fn account_ensure_refuses_to_renumber_a_standalone_group_used_only_as_a_supplementary_group() {
+    let db = Db::new();
+    db.write("passwd", &["root:x:0:0:root:/root:/bin/bash", "other:x:2002:2002::/srv/other:/bin/sh"]);
+    db.write("group", &["root:x:0:", "other:x:2002:", "env:x:2001:other"]);
+    let renumber = json!({"state": "group", "group": "env", "presence": "present", "gid": 2003, "allow_id_change": true});
+    assert_eq!(code(&db, &renumber), "account.group_in_use");
+    assert!(db.changed.borrow().is_empty(), "groupmod did not run");
+    assert!(db.lines("group").contains(&"env:x:2001:other".to_owned()), "the old gid stays");
+    let absent = json!({"state": "group", "group": "env", "presence": "absent"});
+    assert_eq!(code(&db, &absent), "account.group_in_use");
+
+    db.write("group", &["root:x:0:", "other:x:2002:", "env:x:2001:"]);
+    assert_eq!(account_ensure(&db, &renumber).expect("unused group renumbered"), 1);
+    assert_eq!(*db.changed.borrow(), [strings(&["/usr/sbin/groupmod", "--gid", "2003", "--", "env"])]);
 }
 
 #[test]
