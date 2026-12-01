@@ -24,11 +24,14 @@ struct Input {
 
 /// Create one custom volume snapshot, or delete that snapshot.
 ///
-/// Present creates it when it is missing and answers 0 when it is already there. Absent deletes only this snapshot.
+/// Present creates it when it is missing. A snapshot row already listed is converged only when no create of it is still
+/// running, or that create has succeeded and the read-back still names it. Absent deletes only this snapshot. A project
+/// that does not own its storage is refused before either lookup.
 ///
 /// # Errors
 ///
-/// `incus.input_invalid`, `incus.operation_timeout`, `incus.api_failed` or `incus.not_converged`.
+/// `incus.input_invalid`, `incus.project_missing`, `incus.project_storage_not_owned`, `incus.operation_timeout`,
+/// `incus.api_failed` or `incus.not_converged`.
 pub fn volume_snapshot_ensure(raw: &Value) -> Result<u32, Failure> {
     let input: Input = input(raw)?;
     if input.kind != "custom" {
@@ -36,6 +39,8 @@ pub fn volume_snapshot_ensure(raw: &Value) -> Result<u32, Failure> {
     }
     resources(&[&input.project, &input.pool, &input.volume, &input.name])?;
     let client = connect(input.socket.as_deref(), input.timeout_ms, &[])?;
+    // Before any snapshot read or write: a project without its own volumes resolves them, and their snapshots, to `default`.
+    crate::volume::owns_storage(&client, &input.project)?;
     let path = format!(
         "/1.0/storage-pools/{}/volumes/custom/{}/snapshots/{}?project={}",
         encode(&input.pool),
@@ -75,7 +80,18 @@ fn apply(
 ) -> Result<u32, Failure> {
     if let Some((snapshot, _)) = found {
         owned(&snapshot, &input.name)?;
-        return Ok(0);
+        // Incus inserts this row before the storage driver runs and removes it if that create fails.
+        let pending = running_creates(client, input)?;
+        if pending.is_empty() {
+            return Ok(0);
+        }
+        for operation in &pending {
+            client.wait(operation)?;
+        }
+        return match client.get(path)? {
+            Some((snapshot, _)) if owned(&snapshot, &input.name).is_ok() => Ok(0),
+            _ => Err(not_converged(&input.name)),
+        };
     }
     client.change(
         "POST",
@@ -92,6 +108,56 @@ fn apply(
         Some((snapshot, _)) if owned(&snapshot, &input.name).is_ok() => Ok(1),
         _ => Err(not_converged(&input.name)),
     }
+}
+
+/// Creates of this snapshot that are still running. Incus names the snapshot on the operation, so another snapshot's create
+/// does not count. The description is Incus's `VolumeSnapshotCreate`.
+fn running_creates(client: &crate::NodeSystem, input: &Input) -> Result<Vec<String>, Failure> {
+    let path = format!("/1.0/operations?project={}&recursion=1", encode(&input.project));
+    let (operations, _) = client
+        .get(&path)?
+        .ok_or_else(|| Failure::new("incus.api_failed", "no operations list"))?;
+    let mut found = Vec::new();
+    for operation in operations["running"].as_array().into_iter().flatten() {
+        if operation["description"] != "Creating storage volume snapshot" {
+            continue;
+        }
+        let matches = operation["resources"]["storage_volume_snapshots"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|url| url.as_str().is_some_and(|url| names_this(url, input)));
+        if !matches {
+            continue;
+        }
+        let id = operation["id"]
+            .as_str()
+            .filter(|id| crate::NAME.is_match(id))
+            .ok_or_else(|| Failure::new("incus.api_failed", "an operation without an id"))?;
+        found.push(format!("/1.0/operations/{id}"));
+    }
+    Ok(found)
+}
+
+/// Whether one operation resource URL is this snapshot. Incus path-escapes the URL and omits `project` for `default`.
+fn names_this(url: &str, input: &Input) -> bool {
+    let (path, query) = url.split_once('?').unwrap_or((url, ""));
+    let project = query.split('&').find_map(|part| {
+        let (key, value) = part.split_once('=')?;
+        (key == "project").then_some(value)
+    });
+    let project_ok = match project {
+        Some(value) => crate::list::decode(value).as_deref() == Some(input.project.as_str()),
+        None => input.project == "default",
+    };
+    if !project_ok {
+        return false;
+    }
+    let expected = format!(
+        "/1.0/storage-pools/{}/volumes/custom/{}/snapshots/{}",
+        input.pool, input.volume, input.name
+    );
+    crate::list::decode(path).as_deref() == Some(expected.as_str())
 }
 
 fn owned(snapshot: &Value, name: &str) -> Result<(), Failure> {
@@ -132,20 +198,35 @@ mod tests {
         )
     }
 
+    /// The default project owns its volumes, and no snapshot create is running.
+    fn prepared(fake: &Fake) {
+        fake.insert(
+            "/1.0/projects/default",
+            json!({"name": "default", "config": {"features.storage.volumes": "true"}}),
+        );
+        fake.insert(
+            "/1.0/operations?project=default&recursion=1",
+            json!({"running": []}),
+        );
+    }
+
     #[test]
     fn a_missing_snapshot_is_created_and_a_repeat_only_reads() {
         let fake = Fake::new();
+        prepared(&fake);
         let body = order(&fake.socket(), "present");
         assert_eq!(volume_snapshot_ensure(&body).expect("create"), 1);
         assert_eq!(volume_snapshot_ensure(&body).expect("again"), 0);
         let methods: Vec<_> = fake.calls().into_iter().map(|call| call.method).collect();
-        assert_eq!(methods, ["GET", "POST", "GET", "GET"]);
+        assert_eq!(methods, ["GET", "GET", "POST", "GET", "GET", "GET", "GET"]);
+        assert_eq!(fake.calls()[0].target, "/1.0/projects/default");
         assert_eq!(fake.doc(&path()).expect("stored")["name"], NAME);
     }
 
     #[test]
     fn an_existing_snapshot_changes_nothing_and_another_stays() {
         let fake = Fake::new();
+        prepared(&fake);
         fake.insert(&path(), json!({ "name": NAME }));
         let other = format!(
             "/1.0/storage-pools/default/volumes/custom/spare/snapshots/{}?project=default",
@@ -164,7 +245,7 @@ mod tests {
             0
         );
         let methods: Vec<_> = fake.calls().into_iter().map(|call| call.method).collect();
-        assert_eq!(methods, ["GET", "GET"]);
+        assert_eq!(methods, ["GET", "GET", "GET", "GET", "GET", "GET"]);
         assert_eq!(fake.doc(&other).expect("other")["name"], "keep");
         assert_eq!(fake.doc(container).expect("container")["name"], "keep");
     }
@@ -172,6 +253,7 @@ mod tests {
     #[test]
     fn absence_deletes_only_that_snapshot_and_another_type_writes_nothing() {
         let fake = Fake::new();
+        prepared(&fake);
         let socket = fake.socket();
         fake.insert(&path(), json!({ "name": NAME }));
         let other = format!(
@@ -204,6 +286,35 @@ mod tests {
             "incus.api_failed"
         );
         assert_eq!(fake.doc(&path()).expect("untouched")["name"], "other");
-        assert_eq!(fake.calls().len(), calls + 1);
+        assert_eq!(fake.calls().len(), calls + 2);
+    }
+
+    #[test]
+    fn a_project_without_its_own_volumes_is_refused_before_the_snapshot() {
+        let fake = Fake::new();
+        let project = "p#1:a";
+        let project_path = format!("/1.0/projects/{}", encode(project));
+        fake.insert(
+            &project_path,
+            json!({"name": project, "config": {"features.storage.volumes": "false"}}),
+        );
+        let snapshot = format!(
+            "/1.0/storage-pools/default/volumes/custom/spare/snapshots/{}?project={}",
+            encode(NAME),
+            encode(project)
+        );
+        fake.insert(&snapshot, json!({ "name": NAME }));
+        for state in ["absent", "present"] {
+            let mut body = order(&fake.socket(), state);
+            body["project"] = json!(project);
+            let error = volume_snapshot_ensure(&body).expect_err(state);
+            assert_eq!(error.code, "incus.project_storage_not_owned", "{state}");
+        }
+        assert_eq!(fake.doc(&snapshot).expect("kept")["name"], NAME);
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 2);
+        assert!(calls
+            .iter()
+            .all(|call| call.method == "GET" && call.target == project_path));
     }
 }
