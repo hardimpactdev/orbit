@@ -287,6 +287,8 @@ actions! {
     PosixAclEnsure = "posix.acl.ensure", Host, Node, fenced;
     /// Does nothing and reports `done`. Its target is the Node itself.
     ProofNoop = "proof.noop", Proof, Node;
+    /// Converge the DNS servers, routing domains and default-route flag of one link (ADR 0271 N3). Its target is the Node.
+    ResolvedLinkEnsure = "resolved.link.ensure", Host, Node, fenced;
     /// Hibernate the entire Instance container.
     Sleep = "sleep", Power, Instance;
     /// Converge one systemd unit to enabled or disabled, running or stopped (ADR 0271 N3). Its target is the Node.

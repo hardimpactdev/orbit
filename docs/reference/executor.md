@@ -164,6 +164,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `package.ensure` | One Debian package at one exact version, or absent | Built; [its contract](#one-debian-package) | The pinned apt install and removal of `tool.install`, `tool.update`, `tool.remove` and `tool.converge` |
 | `posix.acl.ensure` | One entry of the access or default list of one path, or of one folder tree with `scope: tree` (feature `posix.acl.tree`), its hard-linked files with `hard_links: change` (feature `posix.acl.tree_hard_links`) | Built | The `setfacl` calls of `route.publish_site` |
 | `proof.noop` | Nothing: it proves the order path | Built | |
+| `resolved.link.ensure` | The DNS servers, routing domains and default-route flag of one link | Built; [its contract](#one-resolved-link) | The live resolver settings of `fleet.peer_dns` |
 | `sleep` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
 | `systemd.unit.ensure` | One unit: enabled, running or stopped | Built | `process.ensure_state` for units, `schedule.ensure_timer`, the pool units of `route.publish_site`, the unit starts of `instance.t3` and `instance.fleet_ready` |
 | `systemd.unit.read` | The load, active and boot state of one unit and its run's `InvocationID`, read only; with `replay` (feature `systemd.unit.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#systemdunitread-and-restart-parity) | `process.read_instance` for units |
@@ -400,6 +401,7 @@ Each targets the Node; `file.ensure`, `file.read` and `account.read` may instead
 | `file.read` | `path`, absolute, and optionally `content` `{"offset", "length"}`, `at` (feature `file.read_at`), `filesystem: true` (feature `file.read_filesystem`) and `seal_to` (feature `file.read_sealed`, [Row 2 options](#row-2-options)) | Opens the path without following a final link and answers what it holds as JSON (`output`), with `content` one range of its bytes. Reads only, outside the journal. |
 | `account.read` | `{"user": name}`, a user name, and optional `at` | Resolves the user through the host's NSS via `getent` (fixed argv), or with `at` from the instance's files, and answers it as JSON (`output`). Reads only, outside the journal. |
 | `hostname.ensure` | `{"hostname": name}`, an RFC 1123 host name, and optionally `at` (feature `hostname.ensure_at`, [Row 2 options](#row-2-options)) | Sets the kernel's host name and `/etc/hostname` where each differs, reads both back, and answers its changes. Runs no command on the Node's own name. |
+| `resolved.link.ensure` | `link`, `servers`, `domains` and `default_route` | Reads one link with `resolvectl`, changes only the servers, routing domains or default-route flag that differ, reads them back, and answers the number of changes. See [One resolved link](#one-resolved-link). |
 | `account.ensure` | `present`: user, uid, group, gid, home, shell and `allow_id_change`. `absent`: user and group | Changes only what differs with fixed shadow tools and reads it back through `account.read`'s lookup. See below. |
 | `conn.session.issue`, `conn.project.ensure`, `conn.pairing.issue` | A Conn Server's binary, home and account, and the session, project or link | See [The Conn Server primitives](#the-conn-server-primitives). |
 
@@ -780,6 +782,34 @@ It meets the [five conditions](#what-a-primitive-may-be):
 - Typed input: it runs no command.
 
 It joins the host family and the Gateway's signable actions. No flow sends it yet. The Gateway admits it only on Nodes that report it.
+
+#### One resolved link
+
+`resolved.link.ensure` converges the DNS servers, the routing domains and the default-route flag of one link. The order names the link, the servers, the domains and the flag. It reads that link, changes only the setting that differs, reads the link back, and answers how many of the three changed. A repeat answers `0`.
+
+`fleet.peer_dns` keeps two steps on the file primitives. The PostUp line in the WireGuard configuration stays on `file.line.ensure`. The DNS marker file stays on `file.ensure`. That workflow applies the peer as file content. It does not run `wg set` for one peer of one interface, so the catalogue has no `wireguard.peer.ensure`. The live resolver settings are this primitive. The workflow's later resolution check reads two names. It is not a link setting, and this primitive does not query a name. No flow sends `resolved.link.ensure` yet. The Gateway admits it only on Nodes that report it.
+
+The input is an object `{"link", "servers", "domains", "default_route"}`. `link` is an interface name of 1 to 15 bytes. It starts with a letter or digit, holds only letters, digits, `_`, `.`, `:` and `-`, and is not all digits. `servers` holds up to 8 IP addresses, in order, with no duplicate. `domains` holds up to 512 routing domains, in order, with no duplicate. Each domain is `~.` or `~` plus a lower-case DNS name of at most 253 bytes. `default_route` is a boolean. Any other shape, an array included, refuses `host.input_invalid` before a command runs.
+
+The read and the change use three fixed commands, each with the link as its own argument: `resolvectl dns`, `resolvectl domain` and `resolvectl default-route`. A line `Link <index> (<name>): <values>` names one link, and the words after the colon are the values. The primitive takes the line whose name is the order's link and ignores every other line, including `Global:` and every other link. Servers match as IP addresses, so `2001:db8::1` and `2001:0db8::1` are the same server. Domains match as text, in order. The flag is `yes` or `no`.
+
+A setting that already matches is left alone. A setting that differs is replaced by one command:
+
+| Setting | Command |
+| --- | --- |
+| Servers | `resolvectl dns <link> <server>…`, or `resolvectl dns <link> ""` for an empty list |
+| Domains | `resolvectl domain <link> <domain>…`, or `resolvectl domain <link> ""` for an empty list |
+| Flag | `resolvectl default-route <link> yes`, or `no` |
+
+The empty argument is fixed in the Rust code. It is how resolvectl clears a list. The order carries no command and no shell string. Each call has a 10 s limit. A change runs in a clean environment whose `PATH` is `/usr/sbin:/usr/bin:/sbin:/bin`. A command that fails stops the order: no later command runs, and no argument names another link. The three are read back. A read-back that differs fails `resolved.not_converged`. A command that cannot run, a link the output does not name, a link named twice, or a value that is not an address or `yes` or `no` fails `resolved.ensure_failed`. A retry changes only what still differs.
+
+It meets the [five conditions](#what-a-primitive-may-be):
+
+- One resource: the DNS servers, routing domains and default-route flag of one link.
+- No Orbit concept: the Rust code holds no link name, server or domain.
+- Explicit input: the Gateway sends the link, the servers, the domains and the flag.
+- Desired state: it reads the link, changes only what differs, reads it back, and a repeat answers `0`.
+- Typed input: `resolvectl` and its three verbs are fixed, and the order carries no command.
 
 #### The host name
 
