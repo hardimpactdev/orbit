@@ -1,12 +1,12 @@
 //! The git family (ADR 0271 N3): primitives on one Git repository or work tree on this host.
 //!
 //! - [`fetch`] (`git.fetch`): one ref fetched into one repository, from an https URL or from a bundle file.
-//! - [`checkout`] (`git.checkout`): the branch of one work tree, checked out, renamed, reset or cleaned.
+//! - [`checkout`] (`git.checkout`): the branch of one work tree, checked out, renamed, reset or cleaned, or one detached revision or linked work tree.
 //! - [`ref_ensure`] (`git.ref.ensure`): one ref, set only from an expected old value, or absent.
 //! - [`worktree_read`] (`git.worktree.read`): the state of one work tree, read only.
 //! - [`bundle_ensure`] (`git.bundle.ensure`): one bundle file of one ref, written from a repository on the Node.
 //! - [`history_read`] (`git.history.read`): answers about one repository's commit graph, read only.
-//! - [`config_ensure`] (`git.config.ensure`): one key of the `at` user's global Git configuration inside an instance, present or absent.
+//! - [`config_ensure`] (`git.config.ensure`): one key of the `at` user's global Git configuration inside an instance, present or absent, or one key's values removed from a file.
 //!
 //! An order may name `at`: one Incus instance on this host and a non-root user in it. Git then runs inside that instance,
 //! as that user, through `incus exec` with the same Git argument list; `/usr/bin/git` is the guest's own binary there.
@@ -1673,6 +1673,12 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `git.checkout` takes `recreate` and `excludes_file` on a clean; `git.worktree.read` takes `excludes_file`.
         (8, "git.checkout", &["git.checkout.recreate", "git.checkout.clean_excludes"]),
         (8, "git.worktree.read", &["git.worktree.excludes_file"]),
+        // `git.checkout` takes `detach`, and `add` or `remove` for one linked work tree.
+        (8, "git.checkout", &["git.checkout.detach", "git.checkout.worktree"]),
+        // `git.fetch` with `create` takes `layout: worktree` and makes a non-bare repository.
+        (8, "git.fetch", &["git.fetch.init"]),
+        // `git.config.ensure` takes `scope: file` and removes one key's values from that file.
+        (8, "git.config.ensure", &["git.config.file"]),
         // Every Git call of the family reads a repository whose configuration sets a key that a fixed setting overrides on
         // every call (`core.hooksPath`, `core.fsmonitor`, `core.sshCommand`, `core.askPass`) instead of refusing it.
         (8, "git.worktree.read", &["git.at_overridden_keys"]),

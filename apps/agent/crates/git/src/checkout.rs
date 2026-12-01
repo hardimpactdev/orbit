@@ -1,7 +1,7 @@
-//! `git.checkout`: the branch of one work tree, as desired state.
+//! `git.checkout`: the branch of one work tree, a detached revision, or one linked work tree, as desired state.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -20,8 +20,9 @@ const WALK_LIMIT: usize = 1_000_000;
 #[serde(deny_unknown_fields)]
 struct CheckoutInput {
     worktree: String,
-    /// The branch the work tree must be on.
-    branch: String,
+    /// The branch the work tree must be on. Left out with `detach`, `add` or `remove`.
+    #[serde(default, deserialize_with = "crate::given")]
+    branch: Option<String>,
     /// Where a missing branch starts: a full object id or a full ref name.
     #[serde(default)]
     start: Option<String>,
@@ -48,6 +49,31 @@ struct CheckoutInput {
     /// `git.checkout.clean_excludes`).
     #[serde(default, deserialize_with = "crate::given")]
     excludes_file: Option<String>,
+    /// Check `HEAD` out detached at this revision, a full object id or a full ref (feature `git.checkout.detach`).
+    #[serde(default, deserialize_with = "crate::given")]
+    detach: Option<String>,
+    /// Make this path a linked work tree of `repository` (feature `git.checkout.worktree`).
+    #[serde(default, deserialize_with = "crate::given")]
+    add: Option<WorktreeAdd>,
+    /// Remove this linked work tree from `repository` (feature `git.checkout.worktree`).
+    #[serde(default)]
+    remove: bool,
+    /// The repository that owns the linked work tree `remove` drops.
+    #[serde(default, deserialize_with = "crate::given")]
+    repository: Option<String>,
+}
+
+/// One linked work tree to add, detached at `start`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorktreeAdd {
+    /// The repository the work tree links to.
+    repository: String,
+    /// The commit the work tree detaches at: a full object id or a full ref.
+    start: String,
+    /// Populate the tracked files. Left out, the work tree is registered and its files stay unchecked.
+    #[serde(default)]
+    checkout: bool,
 }
 
 /// Checks the options of ADR 0271 row 2 against the rest of the order, before anything runs; answers `excludes_file`.
@@ -68,11 +94,13 @@ fn row_two(input: &CheckoutInput) -> Result<Option<std::path::PathBuf>, Failure>
 /// What a checkout answers: the branch, its commit and the changes made.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CheckedOut {
-    /// The branch the work tree is on.
-    pub branch: String,
-    /// The commit `HEAD` names afterwards.
-    pub head: String,
-    /// The steps that changed something: switched or renamed, reset, cleaned. 0 on a repeat.
+    /// The branch the work tree is on. Absent when `HEAD` is detached, and when a removed work tree is gone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// The commit `HEAD` names afterwards. Absent when the work tree was removed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    /// The steps that changed something: switched or renamed, reset, cleaned, detached, added or removed. 0 on a repeat.
     pub changes: u32,
 }
 
@@ -92,7 +120,15 @@ pub fn checkout(system: &NodeSystem, input: &Value) -> Result<CheckedOut, Failur
     let input: CheckoutInput = parse(input)?;
     let tree = path(&input.worktree, "worktree")?;
     crate::trustable(input.at.as_ref(), &tree)?;
-    let wanted = branch(&input.branch)?;
+    if let Some(done) = special(system, &input, &tree)? {
+        return Ok(done);
+    }
+    let wanted = branch(
+        input
+            .branch
+            .as_deref()
+            .ok_or_else(|| invalid("branch is required"))?,
+    )?;
     let start = input
         .start
         .as_deref()
@@ -187,8 +223,8 @@ pub fn checkout(system: &NodeSystem, input: &Value) -> Result<CheckedOut, Failur
         ));
     }
     Ok(CheckedOut {
-        branch: wanted.to_owned(),
-        head,
+        branch: Some(wanted.to_owned()),
+        head: Some(head),
         changes,
     })
 }
@@ -566,6 +602,472 @@ fn untracked(system: &NodeSystem, tree: &Path) -> Result<usize, Failure> {
     )?;
     let count = entries(&listed).count();
     Ok(count)
+}
+
+/// `detach`, `add` or `remove`, each an order of its own. `None` when the order is a branch checkout, which then runs as
+/// before.
+fn special(
+    system: &NodeSystem,
+    input: &CheckoutInput,
+    tree: &Path,
+) -> Result<Option<CheckedOut>, Failure> {
+    let chosen =
+        u8::from(input.detach.is_some()) + u8::from(input.add.is_some()) + u8::from(input.remove);
+    if chosen == 0 {
+        if input.repository.is_some() {
+            return Err(invalid("repository goes only with remove"));
+        }
+        return Ok(None);
+    }
+    if chosen > 1 {
+        return Err(invalid("detach, add and remove are separate orders"));
+    }
+    if input.branch.is_some()
+        || input.start.is_some()
+        || input.rename_from.is_some()
+        || input.reset.is_some()
+        || input.clean
+        || input.recreate
+        || input.excludes_file.is_some()
+    {
+        return Err(invalid(
+            "detach, add and remove take none of branch, start, rename_from, reset, clean, recreate or excludes_file",
+        ));
+    }
+    let system = &system.targeted(input.at.as_ref(), None)?;
+    if let Some(revision) = input.detach.as_deref() {
+        return detach(system, tree, revision, input.destructive).map(Some);
+    }
+    if let Some(add) = &input.add {
+        if input.repository.is_some() {
+            return Err(invalid("add takes its repository inside add"));
+        }
+        return worktree_add(system, tree, add, input.destructive, input.at.as_ref()).map(Some);
+    }
+    let repository = input
+        .repository
+        .as_deref()
+        .ok_or_else(|| invalid("remove names the repository"))?;
+    worktree_remove(
+        system,
+        tree,
+        repository,
+        input.destructive,
+        input.at.as_ref(),
+    )
+    .map(Some)
+}
+
+/// Puts `HEAD` on `revision` with no branch. A repeat, already detached at that commit, answers 0. No ref moves. With
+/// `destructive`, tracked changes give way, as `checkout --force --detach` does, after the same collision guards as a
+/// switch; without it a change Git cannot carry refuses and nothing moves.
+fn detach(
+    system: &NodeSystem,
+    tree: &Path,
+    revision: &str,
+    destructive: bool,
+) -> Result<CheckedOut, Failure> {
+    require_repository(system, CODE, tree, crate::Kind::WorkTree)?;
+    nested_repositories(system, tree)?;
+    let commit = peel(system, tree, revision)?;
+    let tips = ref_tips(system, tree)?;
+    let already = head_branch(system, CODE, tree)?.is_none()
+        && head(system, tree)?.as_deref() == Some(commit.as_str());
+    let mut changes = 0;
+    if already {
+        if destructive && dirty(system, tree)? {
+            guard_index(system, tree)?;
+            guard_tree(system, tree, &commit)?;
+            reset_hard(system, tree, &commit)?;
+            changes = 1;
+        }
+    } else {
+        guard_tree(system, tree, &commit)?;
+        if destructive {
+            guard_index(system, tree)?;
+            system.text(
+                CODE,
+                tree,
+                &[
+                    "checkout",
+                    "--quiet",
+                    "--force",
+                    "--detach",
+                    "--no-recurse-submodules",
+                    "--end-of-options",
+                    &commit,
+                ],
+            )?;
+        } else {
+            system.text(
+                CODE,
+                tree,
+                &[
+                    "switch",
+                    "--quiet",
+                    "--detach",
+                    "--no-guess",
+                    "--no-recurse-submodules",
+                    "--end-of-options",
+                    &commit,
+                ],
+            )?;
+        }
+        changes = 1;
+    }
+    if head_branch(system, CODE, tree)?.is_some()
+        || head(system, tree)?.as_deref() != Some(commit.as_str())
+    {
+        return Err(Failure::new(CODE, "HEAD is not detached at the revision"));
+    }
+    if ref_tips(system, tree)? != tips {
+        return Err(Failure::new(CODE, "a ref moved"));
+    }
+    if destructive && dirty(system, tree)? {
+        return Err(Failure::new(CODE, "tracked files differ after the detach"));
+    }
+    Ok(CheckedOut {
+        branch: None,
+        head: Some(commit),
+        changes,
+    })
+}
+
+/// The commit `revision` names: a full ref, resolved one level and peeled, or a full object id peeled to a commit.
+fn peel(system: &NodeSystem, tree: &Path, revision: &str) -> Result<String, Failure> {
+    let named = if revision.starts_with("refs/") {
+        let reference = full_ref(revision)?;
+        resolve(system, CODE, tree, reference)?
+            .ok_or_else(|| Failure::new(CODE, "the revision names no ref"))?
+    } else {
+        commit(revision)?.to_owned()
+    };
+    let peeled = format!("{named}^{{commit}}");
+    let ran = system.git(
+        LOCAL_SECONDS,
+        tree,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &peeled,
+        ],
+    )?;
+    if ran.code != Some(0) {
+        return Err(Failure::new(CODE, "the revision names no commit"));
+    }
+    Ok(String::from_utf8_lossy(&ran.stdout).trim().to_owned())
+}
+
+fn reset_hard(system: &NodeSystem, tree: &Path, commit: &str) -> Result<(), Failure> {
+    system.text(
+        CODE,
+        tree,
+        &[
+            "reset",
+            "--quiet",
+            "--hard",
+            "--no-recurse-submodules",
+            "--end-of-options",
+            commit,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Registers `tree` as a linked work tree of `add.repository`, detached at `add.start`. An existing registration at that
+/// commit answers 0. No other work tree is added or removed, and no ref moves. With `checkout`, the tracked files are
+/// populated after the same guards as a switch.
+fn worktree_add(
+    system: &NodeSystem,
+    tree: &Path,
+    add: &WorktreeAdd,
+    destructive: bool,
+    at: Option<&crate::At>,
+) -> Result<CheckedOut, Failure> {
+    let repository = path(&add.repository, "repository")?;
+    crate::trustable(at, &repository)?;
+    require_repository(system, CODE, &repository, crate::Kind::Repository)?;
+    if repository == tree {
+        return Err(invalid("add names a path other than the repository"));
+    }
+    let commit = peel(system, &repository, &add.start)?;
+    let tips = ref_tips(system, &repository)?;
+    let listed = worktree_list(system, &repository)?;
+    let others = listed
+        .iter()
+        .filter(|entry| entry.path != tree.as_os_str().as_encoded_bytes())
+        .cloned()
+        .collect::<Vec<_>>();
+    let found = listed
+        .iter()
+        .find(|entry| entry.path == tree.as_os_str().as_encoded_bytes());
+    let mut changes = 0;
+    let mut created = false;
+    if found.is_none() {
+        if system.exists(CODE, tree)? {
+            return Err(Failure::new(
+                REFUSED,
+                "the path exists and is not a work tree of the repository",
+            ));
+        }
+        let mut args = vec![
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            "--no-checkout",
+            "--",
+        ];
+        let path = tree.display().to_string();
+        args.push(&path);
+        args.push(&commit);
+        system.text(CODE, &repository, &args)?;
+        changes = 1;
+        created = true;
+    } else if found.is_some_and(|entry| !entry.detached || entry.head != commit) {
+        return Err(Failure::new(
+            REFUSED,
+            "the work tree is registered at another commit or on a branch",
+        ));
+    }
+    if add.checkout {
+        require_repository(system, CODE, tree, crate::Kind::WorkTree)?;
+        nested_repositories(system, tree)?;
+        guard_tree(system, tree, &commit)?;
+        if tracked_differs(system, tree)? {
+            if !created && !destructive {
+                return Err(Failure::new(
+                    REFUSED,
+                    "the work tree has local changes and destructive is not set",
+                ));
+            }
+            let populated = if created {
+                system
+                    .text(
+                        CODE,
+                        tree,
+                        &[
+                            "checkout",
+                            "--quiet",
+                            "--detach",
+                            "--no-recurse-submodules",
+                            "--end-of-options",
+                            "HEAD",
+                        ],
+                    )
+                    .map(|_| ())
+            } else {
+                reset_hard(system, tree, &commit)
+            };
+            if let Err(failure) = populated {
+                if created {
+                    let _ = remove_created(system, &repository, tree);
+                }
+                return Err(failure);
+            }
+            changes = 1;
+            if let Err(failure) = nested_repositories(system, tree) {
+                if created {
+                    let _ = remove_created(system, &repository, tree);
+                }
+                return Err(failure);
+            }
+        }
+    }
+    let after = worktree_list(system, &repository)?;
+    let registered = after
+        .iter()
+        .find(|entry| entry.path == tree.as_os_str().as_encoded_bytes());
+    let rest = after
+        .iter()
+        .filter(|entry| entry.path != tree.as_os_str().as_encoded_bytes())
+        .cloned()
+        .collect::<Vec<_>>();
+    if registered.is_none_or(|entry| !entry.detached || entry.head != commit)
+        || rest != others
+        || ref_tips(system, &repository)? != tips
+    {
+        return Err(Failure::new(
+            CODE,
+            "the work tree does not read back as asked",
+        ));
+    }
+    if add.checkout && tracked_differs(system, tree)? {
+        return Err(Failure::new(CODE, "tracked files differ after the add"));
+    }
+    Ok(CheckedOut {
+        branch: None,
+        head: Some(commit),
+        changes,
+    })
+}
+
+/// Drops the linked work tree at `tree` from `repository`. A path that is already unregistered and absent answers 0. The
+/// repository's own work tree, every other registration and every branch tip stay. `destructive` removes a work tree Git
+/// would otherwise keep for local changes.
+fn worktree_remove(
+    system: &NodeSystem,
+    tree: &Path,
+    repository: &str,
+    destructive: bool,
+    at: Option<&crate::At>,
+) -> Result<CheckedOut, Failure> {
+    let repository = path(repository, "repository")?;
+    crate::trustable(at, &repository)?;
+    require_repository(system, CODE, &repository, crate::Kind::Repository)?;
+    if repository == tree {
+        return Err(Failure::new(
+            REFUSED,
+            "remove does not drop the repository itself",
+        ));
+    }
+    let tips = ref_tips(system, &repository)?;
+    let listed = worktree_list(system, &repository)?;
+    let target = tree.as_os_str().as_encoded_bytes();
+    let others: Vec<Listed> = listed
+        .iter()
+        .filter(|entry| entry.path != target)
+        .cloned()
+        .collect();
+    let found = listed.iter().any(|entry| entry.path == target);
+    if !found {
+        if system.exists(CODE, tree)? {
+            return Err(Failure::new(
+                REFUSED,
+                "the path exists and is not a work tree of the repository",
+            ));
+        }
+        return Ok(CheckedOut {
+            branch: None,
+            head: None,
+            changes: 0,
+        });
+    }
+    if main_worktree(system, &repository)?.is_some_and(|main| main == tree) {
+        return Err(Failure::new(
+            REFUSED,
+            "remove does not drop the repository's own work tree",
+        ));
+    }
+    let path = tree.display().to_string();
+    let args: &[&str] = if destructive {
+        &["worktree", "remove", "--force", "--", &path]
+    } else {
+        &["worktree", "remove", "--", &path]
+    };
+    system.text(CODE, &repository, args)?;
+    let after = worktree_list(system, &repository)?;
+    if after.iter().any(|entry| entry.path == target)
+        || after != others
+        || ref_tips(system, &repository)? != tips
+    {
+        return Err(Failure::new(
+            CODE,
+            "the work tree does not read back as removed",
+        ));
+    }
+    Ok(CheckedOut {
+        branch: None,
+        head: None,
+        changes: 1,
+    })
+}
+
+/// Drops a work tree this order just added, so a refused checkout leaves no registration.
+fn remove_created(system: &NodeSystem, repository: &Path, tree: &Path) -> Result<(), Failure> {
+    let path = tree.display().to_string();
+    system.text(
+        CODE,
+        repository,
+        &["worktree", "remove", "--force", "--", &path],
+    )?;
+    Ok(())
+}
+
+/// Whether tracked files differ from `HEAD`.
+fn tracked_differs(system: &NodeSystem, tree: &Path) -> Result<bool, Failure> {
+    let ran = system.git(LOCAL_SECONDS, tree, &["diff-index", "--quiet", "HEAD"])?;
+    match ran.code {
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        _ => Err(Failure::new(
+            CODE,
+            format!("diff-index: {}", ran.stderr.trim()),
+        )),
+    }
+}
+
+/// Every `refs/heads` tip, so a later read can prove none moved.
+fn ref_tips(system: &NodeSystem, repository: &Path) -> Result<Vec<u8>, Failure> {
+    system.bytes(
+        CODE,
+        repository,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/heads",
+        ],
+    )
+}
+
+/// The work tree `rev-parse --show-toplevel` names, when the repository has one.
+fn main_worktree(system: &NodeSystem, repository: &Path) -> Result<Option<PathBuf>, Failure> {
+    let ran = system.git(LOCAL_SECONDS, repository, &["rev-parse", "--show-toplevel"])?;
+    match ran.code {
+        Some(0) => Ok(Some(PathBuf::from(
+            String::from_utf8_lossy(&ran.stdout).trim(),
+        ))),
+        Some(128) => Ok(None),
+        _ => Err(Failure::new(
+            CODE,
+            format!("rev-parse: {}", ran.stderr.trim()),
+        )),
+    }
+}
+
+/// One registered work tree, in `worktree list --porcelain -z` order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Listed {
+    path: Vec<u8>,
+    head: String,
+    detached: bool,
+}
+
+fn worktree_list(system: &NodeSystem, repository: &Path) -> Result<Vec<Listed>, Failure> {
+    let bytes = system.bytes(CODE, repository, &["worktree", "list", "--porcelain", "-z"])?;
+    let mut listed = Vec::new();
+    for record in bytes
+        .split(|byte| *byte == 0)
+        .collect::<Vec<_>>()
+        .split(|field| field.is_empty())
+    {
+        if record.is_empty() {
+            continue;
+        }
+        let mut path = None;
+        let mut head = None;
+        let mut detached = false;
+        for field in record {
+            if let Some(value) = field.strip_prefix(b"worktree ") {
+                path = Some(value.to_vec());
+            } else if let Some(value) = field.strip_prefix(b"HEAD ") {
+                head = Some(String::from_utf8_lossy(value).into_owned());
+            } else if *field == b"detached" {
+                detached = true;
+            }
+        }
+        let (Some(path), Some(head)) = (path, head) else {
+            return Err(Failure::new(CODE, "git listed a work tree without a path"));
+        };
+        listed.push(Listed {
+            path,
+            head,
+            detached,
+        });
+    }
+    Ok(listed)
 }
 
 /// The commit `HEAD` names, or `None` on a branch with no commit yet.
