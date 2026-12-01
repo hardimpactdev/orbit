@@ -1,0 +1,785 @@
+{
+  "purpose": "Input for reviewing the Gateway Migration panel on mini. Point-in-time comparison of public route families and the panel durable Operation index. A family without a matching durable kind may consist solely of reads or may start an Operation under a different name.",
+  "panel_loaded_version": "1796140797878555614-1796140797878674240-1796132027475485697-1796117569823364677-1796134047272447892-1796117430901806066-1796117430902192151",
+  "panel_inventory_commit": "2fdece380f431f9a2018857dd5a3c6695593e2d8",
+  "spike_checkout": "3b5fde0ecd0ab6326e0f9ba877071c352e892931",
+  "public_scope": "Registered Laravel API v1 routes represented in apps/gateway/resources/mcp/tools.json, keyed by the route-name prefix before the first colon. Matched method and path, ignoring parameter spelling. The pinned panel revision and spike have identical MCP and OpenAPI manifests.",
+  "counts": {
+    "public_operator_routes": 355,
+    "public_route_families": 31,
+    "durable_operation_ids_in_existing_panel": 130
+  },
+  "route_families_without_corresponding_durable_prefix": [
+    "activity",
+    "agent",
+    "ci",
+    "copy",
+    "doctor",
+    "env",
+    "extension",
+    "github",
+    "observation",
+    "operation",
+    "realtime"
+  ],
+  "rust_family_proofs_on_4225": {
+    "activity": {
+      "routes": [
+        "activity:list",
+        "activity:show"
+      ],
+      "kind": "read-only",
+      "status": "Proved in isolation behind ordinary PHP Gateway",
+      "production_enabled": false,
+      "public_surfaces": [
+        "HTTP",
+        "MCP direct tools",
+        "MCP search execution",
+        "CLI"
+      ],
+      "native_run": "a530f5bd-f3d6-4c4e-9f1b-82c99330626d",
+      "observations": {
+        "stock_php": 29,
+        "rust_selected": 36,
+        "rollback_php": 2
+      },
+      "rust_reads_completed": 22,
+      "new_operations": 0,
+      "source": "6776d0f5030752aa1254083b1664d410ee704d79",
+      "evidence_commit": "22a10c15895f7523d7584d1f87dce500cc7a75ae",
+      "evidence_path": "spikes/laravel-rust-queue/swamp/activity-routing/cases.json",
+      "cases_sha256": "c8e35e52274ce4baa5759000ea880cff8aac03b9326af24b99b4848fb12af50c"
+    },
+    "firewall": {
+      "panel_calls": [
+        {
+          "kind": "firewall.allow",
+          "nativeDefined": 21,
+          "nativeProven": 21,
+          "proven": true,
+          "status": "Verified in isolation"
+        },
+        {
+          "kind": "firewall.deny",
+          "nativeDefined": 9,
+          "nativeProven": 9,
+          "proven": true,
+          "status": "Verified in isolation"
+        },
+        {
+          "kind": "firewall.remove",
+          "nativeDefined": 14,
+          "nativeProven": 14,
+          "proven": true,
+          "status": "Verified in isolation"
+        },
+        {
+          "kind": "firewall.list",
+          "nativeDefined": 23,
+          "nativeProven": 23,
+          "proven": true,
+          "status": "Verified in isolation"
+        }
+      ],
+      "public_routing_run": "25467aad-646e-4547-ab35-8ade21721d37",
+      "worker_recovery_run": "8563d202-31e7-4178-a134-6ae6a5a0d232",
+      "worker_recovery_evidence": "spikes/laravel-rust-queue/swamp/worker-routing/worker-evidence.json"
+    }
+  },
+  "partial_or_preparation": {
+    "operation": "Standalone operation:show probe, operation:list unfinished. No family cutover proof.",
+    "process": "One PHP-owned process.start control during the firewall rehearsal.",
+    "schedule": "Preparation only."
+  },
+  "route_families": [
+    {
+      "public_family": "activity",
+      "named_routes": [
+        "activity:list",
+        "activity:show"
+      ],
+      "panel_durable_kinds_with_matching_prefix": []
+    },
+    {
+      "public_family": "agent",
+      "named_routes": [
+        "agent:facts",
+        "agent:watch"
+      ],
+      "panel_durable_kinds_with_matching_prefix": []
+    },
+    {
+      "public_family": "ai-router",
+      "named_routes": [
+        "ai-router:account:disable",
+        "ai-router:account:enable",
+        "ai-router:destroy",
+        "ai-router:model:list",
+        "ai-router:provider:list",
+        "ai-router:provider:show",
+        "ai-router:setup",
+        "ai-router:status",
+        "ai-router:task-guard"
+      ],
+      "panel_durable_kinds_with_matching_prefix": [
+        "ai_router.model_forwarder",
+        "ai_router.task_guard"
+      ]
+    },
+    {
+      "public_family": "analytics",
+      "named_routes": [
+        "analytics:credentials",
+        "analytics:credentials:set",
+        "analytics:credentials:unset",
+        "analytics:update"
+      ],
+      "panel_durable_kinds_with_matching_prefix": [
+        "analytics.disable",
+        "analytics.enable",
+        "analytics.update"
+      ]
+    },
+    {
+      "public_family": "ci",
+      "named_routes": [
+        "ci:runners"
+      ],
+      "panel_durable_kinds_with_matching_prefix": []
+    },
+    {
+      "public_family": "cluster",
+      "named_routes": [
+        "cluster:activate",
+        "cluster:create",
+        "cluster:deactivate",
+        "cluster:destroy",
+        "cluster:list",
+        "cluster:node:add",
+        "cluster:node:remove",
+        "cluster:router:set",
+        "cluster:router:unset",
+        "cluster:show",
+        "cluster:update"
+      ],
+      "panel_durable_kinds_with_matching_prefix": [
+        "cluster.router_set",
+        "cluster.router_unset"
+      ]
+    },
+    {
+      "public_family": "conn",
+      "named_routes": [
+        "conn:attention:record",
+        "conn:environment:cleanup",
+        "conn:environment:list",
+        "conn:environment:register",
+        "conn:environment:renew",
+        "conn:environment:restart",
+        "conn:environment:session",
+        "conn:environment:unregister",
+        "conn:instance:complete",
+        "conn:instance:create",
+        "conn:instance:destroy",
+        "conn:instance:name:check",
+        "conn:instance:work",
+        "conn:managed:ack",
+        "conn:managed:attention",
+        "conn:managed:authority",
+        "conn:managed:broadcasting-auth",
+        "conn:managed:introspect",
+        "conn:managed:realtime",
+        "conn:managed:token:create",
+        "conn:me",
+        "conn:me:profile",
+        "conn:me:push-device:destroy",
+        "conn:me:push-device:show",
+        "conn:me:push-device:upsert",
+        "conn:node:environments:restart",
+        "conn:operation:cancel",
+        "conn:operation:show",
+        "conn:pairing:create",
+        "conn:pairing:list",
+        "conn:pairing:revoke",
+        "conn:pairing:show",
+        "conn:profile:create",
+        "conn:profile:list",
+        "conn:profile:settings:patch",
+        "conn:profile:settings:show",
+        "conn:profile:settings:update",
+        "conn:project:branches",
+        "conn:project:list",
+        "conn:push-credentials:set",
+        "conn:push-credentials:show",
+        "conn:realtime:auth",
+        "conn:realtime:show",
+        "conn:reservation:create",
+        "conn:reservation:finalize",
+        "conn:reservation:release",
+        "conn:reservation:show",
+        "conn:task:list",
+        "conn:task:show",
+        "conn:thread:list",
+        "conn:thread:record"
+      ],
+      "panel_durable_kinds_with_matching_prefix": [
+        "conn.environment_renew",
+        "conn.environment_restart",
+        "conn.gateway_sessions_revoke",
+        "conn.launch",
+        "conn.launch_dispatch",
+        "conn.launch_inspect",
+        "conn.pairing_create",
+        "conn.pairing_revoke",
+        "conn.session_hold"
+      ]
+    },
+    {
+      "public_family": "copy",
+      "named_routes": [
+        "copy:handoff",
+        "copy:pull-request",
+        "copy:whoami"
+      ],
+      "panel_durable_kinds_with_matching_prefix": []
+    },
+    {
+      "public_family": "database",
+      "named_routes": [
+        "database:create",
+        "database:describe",
+        "database:destroy",
+        "database:import",
+        "database:list",
+        "database:query",
+        "database:schema",
+        "database:server:create",
+        "database:server:destroy",
+        "database:server:list",
+        "database:server:show",
+        "database:server:update",
+        "database:show",
+        "database:tables",
+        "database:update",
+        "database:user:create",
+        "database:user:list"
+      ],
+      "panel_durable_kinds_with_matching_prefix": [
+        "database.create",
+        "database.destroy",
+        "database.import",
+        "database.read",
+        "database.update",
+        "database.write",
+        "database_server.close",
+        "database_server.create",
+        "database_server.destroy",
+        "database_user.create"
+      ]
+    },
+    {
+      "public_family": "doctor",
+      "named_routes": [
+        "doctor"
+      ],
+      "panel_durable_kinds_with_matching_prefix": []
+    },
+    {
+      "public_family": "env",
+      "named_routes": [
+        "env:import",
+        "env:sync",
+        "env:update"
+      ],
+      "panel_durable_kinds_with_matching_prefix": []
+    },
+    {
+      "public_family": "extension",
+      "named_routes": [
+        "extension:disable",
+        "extension:enable",
+        "extension:list"
+      ],
+      "panel_durable_kinds_with_matching_prefix": []
+    },
+    {
+      "public_family": "firewall",
+      "named_routes": [
+        "firewall:allow",
+        "firewall:deny",
+        "firewall:list",
+        "firewall:remove"
+      ],
+      "panel_durable_kinds_with_matching_prefix": [
+        "firewall.allow",
+        "firewall.deny",
+        "firewall.list",
+        "firewall.remove"
+      ]
+    },
+    {
+      "public_family": "fleet",
+      "named_routes": [
+        "fleet:cli:converge",
+        "fleet:conn-server:rollout",
+        "fleet:peer-dns:reconcile",
+        "fleet:reboot",
+        "fleet:rollout"
+      ],
+      "panel_durable_kinds_with_matching_prefix": [
+        "fleet.cli_converge",
+        "fleet.conn_server_rollout",
+        "fleet.peer_dns",
+        "fleet.reboot",
+        "fleet.rollout"
+      ]
+    },
+    {
+      "public_family": "gateway",
+      "named_routes": [
+        "gateway:auto-release:disable",
+        "gateway:auto-release:enable",
+        "gateway:auto-release:resume",
+        "gateway:auto-release:status",
+        "gateway:desired-fleet-state",
+        "gateway:release:deploy",
+        "gateway:release:list",
+        "gateway:release:rollback",
+        "gateway:release:show",
+        "gateway:status",
+        "gateway:trust"
+      ],
+      "panel_durable_kinds_with_matching_prefix": [
+        "gateway.release"
+      ]
+    },
+    {
+      "public_family": "github",
+      "named_routes": [
+        "github:app:destroy",
+        "github:app:install",
+        "github:app:show",
+        "github:app:sync",
+        "github:token"
+      ],
+      "panel_durable_kinds_with_matching_prefix": []
+    },
+    {
+      "public_family": "instance",
+      "named_routes": [
+        "instance:analytics:disable",
+        "instance:analytics:enable",
+        "instance:analytics:show",
+        "instance:analytics:stats",
+        "instance:auto-deploy:disable",
+        "instance:auto-deploy:enable",
+        "instance:auto-deploy:policy:update",
+        "instance:clone",
+        "instance:complete",
+        "instance:create",
+        "instance:database:add",
+        "instance:database:remove",
+        "instance:dependencies:show",
+        "instance:deploy",
+        "instance:deploy-step:create",
+        "instance:deploy-step:destroy",
+        "instance:deploy-step:list",
+        "instance:deploy-step:update",
+        "instance:deploy:automatic",
+        "instance:deploy:automatic:receipt",
+        "instance:deploy:automatic:resolve",
+        "instance:deployment-source:checks",
+        "instance:deployment-source:commits",
+        "instance:deployment-source:head",
+        "instance:deployment:list",
+        "instance:deployment:show",
+        "instance:destroy",
+        "instance:list",
+        "instance:logs",
+        "instance:mail:update",
+        "instance:migrate",
+        "instance:node-service:attach",
+        "instance:node-service:detach",
+        "instance:node-service:list",
+        "instance:queue",
+        "instance:register",
+        "instance:release:list",
+        "instance:rename",
+        "instance:resolve",
+        "instance:resolve-directory",
+        "instance:restore",
+        "instance:rollback",
+        "instance:server:switch",
+        "instance:setup",
+        "instance:setup-step:create",
+        "instance:setup-step:destroy",
+        "instance:setup-step:list",
+        "instance:setup-step:update",
+        "instance:show",
+        "instance:sleep",
+        "instance:teardown-step:create",
+        "instance:teardown-step:destroy",
+        "instance:teardown-step:list",
+        "instance:teardown-step:update",
+        "instance:transfer",
+        "instance:unregister",
+        "instance:update",
+        "instance:wake",
+        "instance:websocket:add",
+        "instance:websocket:remove"
+      ],
+      "panel_durable_kinds_with_matching_prefix": [
+        "instance.clone",
+        "instance.complete",
+        "instance.connection_environment",
+        "instance.create",
+        "instance.deploy",
+        "instance.destroy",
+        "instance.env_import",
+        "instance.finalize",
+        "instance.fleet",
+        "instance.mail_update",
+        "instance.migrate",
+        "instance.node_service_detach",
+        "instance.php_index",
+        "instance.register",
+        "instance.restore",
+        "instance.rollback",
+        "instance.run_steps",
+        "instance.seed_copy",
+        "instance.server_switch",
+        "instance.sleep",
+        "instance.start",
+        "instance.sync_environment",
+        "instance.transfer",
+        "instance.unregister",
+        "instance.wake"
+      ]
+    },
+    {
+      "public_family": "metrics",
+      "named_routes": [
+        "metrics:credentials",
+        "metrics:credentials:reset",
+        "metrics:disable",
+        "metrics:enable",
+        "metrics:exporter:disable",
+        "metrics:exporter:enable",
+        "metrics:status"
+      ],
+      "panel_durable_kinds_with_matching_prefix": [
+        "metrics.credentials_reset",
+        "metrics.disable",
+        "metrics.enable",
+        "metrics.exporter_disable",
+        "metrics.exporter_enable"
+      ]
+    },
+    {
+      "public_family": "node",
+      "named_routes": [
+        "node:access:add",
+        "node:access:remove",
+        "node:add",
+        "node:base-inventory",
+        "node:converge",
+        "node:executor:proof",
+        "node:list",
+        "node:metrics",
+        "node:remove",
+        "node:role:add",
+        "node:role:list",
+        "node:role:relocate",
+        "node:role:remove",
+        "node:show",
+        "node:ssh-access:converge",
+        "node:ssh-host-key:record",
+        "node:update",
+        "node:wireguard-key"
+      ],
+      "panel_durable_kinds_with_matching_prefix": [
+        "node.add",
+        "node.agent_rekey",
+        "node.base_inventory",
+        "node.converge",
+        "node.remove",
+        "node.role_add",
+        "node.role_converge",
+        "node.role_relocate",
+        "node.role_remove",
+        "node.ssh_access_converge",
+        "node.update",
+        "node.worker_known_hosts"
+      ]
+    },
+    {
+      "public_family": "observation",
+      "named_routes": [
+        "observation:health",
+        "observation:plan"
+      ],
+      "panel_durable_kinds_with_matching_prefix": []
+    },
+    {
+      "public_family": "operation",
+      "named_routes": [
+        "operation:cancel",
+        "operation:direct:certificate-sign",
+        "operation:direct:github-token",
+        "operation:direct:primitive",
+        "operation:direct:result",
+        "operation:direct:route-hold",
+        "operation:direct:route-release",
+        "operation:direct:seed-hold",
+        "operation:direct:show",
+        "operation:list",
+        "operation:show"
+      ],
+      "panel_durable_kinds_with_matching_prefix": []
+    },
+    {
+      "public_family": "process",
+      "named_routes": [
+        "process:artifact:set",
+        "process:artifact:unset",
+        "process:create",
+        "process:destroy",
+        "process:list",
+        "process:logs",
+        "process:restart",
+        "process:start",
+        "process:stop",
+        "process:update",
+        "process:upgrade"
+      ],
+      "panel_durable_kinds_with_matching_prefix": [
+        "process.create",
+        "process.destroy",
+        "process.install_instance_definitions",
+        "process.restart",
+        "process.start",
+        "process.stop",
+        "process.update",
+        "process.upgrade"
+      ]
+    },
+    {
+      "public_family": "project",
+      "named_routes": [
+        "project:create",
+        "project:dependencies:show",
+        "project:destroy",
+        "project:dev-deploy-step:create",
+        "project:dev-deploy-step:destroy",
+        "project:dev-deploy-step:list",
+        "project:dev-deploy-step:update",
+        "project:document-storage:show",
+        "project:document-storage:update",
+        "project:document:archive",
+        "project:document:create",
+        "project:document:destroy",
+        "project:document:download",
+        "project:document:list",
+        "project:document:read",
+        "project:document:restore",
+        "project:document:restore-version",
+        "project:document:search",
+        "project:document:show",
+        "project:document:update",
+        "project:document:version:list",
+        "project:document:write",
+        "project:list",
+        "project:maintenance:disable",
+        "project:maintenance:enable",
+        "project:maintenance:inspect",
+        "project:maintenance:routine",
+        "project:pr-merge",
+        "project:process-definition:create",
+        "project:process-definition:destroy",
+        "project:process-definition:list",
+        "project:process-definition:show",
+        "project:process-definition:update",
+        "project:review-and-merge:disable",
+        "project:review-and-merge:enable",
+        "project:schedule-definition:create",
+        "project:schedule-definition:destroy",
+        "project:schedule-definition:list",
+        "project:schedule-definition:show",
+        "project:schedule-definition:update",
+        "project:show",
+        "project:update"
+      ],
+      "panel_durable_kinds_with_matching_prefix": [
+        "project.detect",
+        "project.observe",
+        "project.pr_merge",
+        "project.routine"
+      ]
+    },
+    {
+      "public_family": "proof",
+      "named_routes": [
+        "proof",
+        "proof:pool:drain",
+        "proof:pool:resume",
+        "proof:run"
+      ],
+      "panel_durable_kinds_with_matching_prefix": [
+        "proof.command",
+        "proof.run",
+        "proof.verify"
+      ]
+    },
+    {
+      "public_family": "realtime",
+      "named_routes": [
+        "realtime:show"
+      ],
+      "panel_durable_kinds_with_matching_prefix": []
+    },
+    {
+      "public_family": "route",
+      "named_routes": [
+        "route:create",
+        "route:destroy",
+        "route:list",
+        "route:show",
+        "route:target:set",
+        "route:target:unset",
+        "route:update"
+      ],
+      "panel_durable_kinds_with_matching_prefix": [
+        "route.caddy_converge",
+        "route.create",
+        "route.destroy",
+        "route.target_set",
+        "route.update"
+      ]
+    },
+    {
+      "public_family": "schedule",
+      "named_routes": [
+        "schedule:create",
+        "schedule:destroy",
+        "schedule:disable",
+        "schedule:enable",
+        "schedule:list",
+        "schedule:logs",
+        "schedule:run",
+        "schedule:show"
+      ],
+      "panel_durable_kinds_with_matching_prefix": [
+        "schedule.create",
+        "schedule.destroy",
+        "schedule.disable",
+        "schedule.enable",
+        "schedule.install_instance_definitions",
+        "schedule.run"
+      ]
+    },
+    {
+      "public_family": "task",
+      "named_routes": [
+        "task:agent:list",
+        "task:agent:show",
+        "task:cancel",
+        "task:check",
+        "task:check:cancel",
+        "task:comment:create",
+        "task:comment:list",
+        "task:complete",
+        "task:create",
+        "task:dependency-merge",
+        "task:destroy",
+        "task:egress",
+        "task:insights",
+        "task:list",
+        "task:pr-merge",
+        "task:pr-ready",
+        "task:publish",
+        "task:question:close",
+        "task:question:list",
+        "task:show",
+        "task:start",
+        "task:status",
+        "task:swamp-runs",
+        "task:sync",
+        "task:turn",
+        "task:update"
+      ],
+      "panel_durable_kinds_with_matching_prefix": [
+        "tasks.cancel",
+        "tasks.check",
+        "tasks.copy_turn",
+        "tasks.dependency_merge",
+        "tasks.maintenance_finish",
+        "tasks.pr_merge",
+        "tasks.pr_ready",
+        "tasks.provision",
+        "tasks.publish",
+        "tasks.sync"
+      ]
+    },
+    {
+      "public_family": "tool",
+      "named_routes": [
+        "tool:adopt",
+        "tool:apt-repository-add",
+        "tool:apt-repository-list",
+        "tool:apt-repository-remove",
+        "tool:apt-repository-show",
+        "tool:converge",
+        "tool:install",
+        "tool:list",
+        "tool:manager:list",
+        "tool:mode",
+        "tool:mode:set",
+        "tool:remove",
+        "tool:scan",
+        "tool:show",
+        "tool:update"
+      ],
+      "panel_durable_kinds_with_matching_prefix": [
+        "tool.apt_repository_add",
+        "tool.apt_repository_remove",
+        "tool.converge",
+        "tool.install",
+        "tool.release",
+        "tool.remove",
+        "tool.update"
+      ]
+    },
+    {
+      "public_family": "vault",
+      "named_routes": [
+        "vault:destroy",
+        "vault:setup",
+        "vault:status",
+        "vault:sync"
+      ],
+      "panel_durable_kinds_with_matching_prefix": [
+        "vault.setup",
+        "vault.sync",
+        "vault.teardown"
+      ]
+    },
+    {
+      "public_family": "websocket",
+      "named_routes": [
+        "websocket:app:create",
+        "websocket:app:destroy",
+        "websocket:app:list",
+        "websocket:app:rotate",
+        "websocket:app:show",
+        "websocket:operation:show",
+        "websocket:sync"
+      ],
+      "panel_durable_kinds_with_matching_prefix": [
+        "websocket.app_create",
+        "websocket.app_destroy",
+        "websocket.app_rotate",
+        "websocket.sync"
+      ]
+    }
+  ]
+}
