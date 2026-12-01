@@ -741,6 +741,7 @@ mod tests {
             "file.read_sealed",
             "file.read_entries",
             "hostname.ensure_at",
+            "dotenv.ensure_at",
             "systemd.unit.restart_at_nested",
             "systemd.manager.ensure_files",
         ]),

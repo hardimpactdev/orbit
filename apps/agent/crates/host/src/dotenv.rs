@@ -1,4 +1,6 @@
 //! `dotenv.ensure`: keys of one dotenv file. Lifted from `Site::url_line` of the route family, for any key.
+//!
+//! With `at`, the file is inside one Incus instance on the Node, reached through `incus file` alone ([`crate::at`]).
 
 use std::fs as stdfs;
 use std::os::unix::fs::MetadataExt as _;
@@ -7,6 +9,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::Deserialize;
 
+use crate::at::{self, Kind};
 use crate::fs;
 use crate::{absolute, invalid, parse, Failure, Ids, System, NAME};
 
@@ -37,7 +40,8 @@ struct Pair {
 /// `host.input_invalid` for an input outside the admitted shape, and `dotenv.ensure_failed` for a missing file, a file of
 /// another user, or a failed write.
 pub fn dotenv_ensure(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
-    let input: Input = parse(input)?;
+    let (body, at) = at::take(input)?;
+    let input: Input = parse(&body)?;
     if !absolute(&input.path)
         || !NAME.is_match(&input.user)
         || input.values.is_empty()
@@ -51,6 +55,14 @@ pub fn dotenv_ensure(system: &impl System, input: &serde_json::Value) -> Result<
     if keys.len() != input.values.len() {
         return Err(invalid("a key named twice"));
     }
+    match at {
+        Some(at) => dotenv_at(system, &input, &at),
+        None => dotenv_node(system, &input),
+    }
+}
+
+/// The file on the Node.
+fn dotenv_node(system: &impl System, input: &Input) -> Result<u32, Failure> {
     let failed = |detail: String| Failure::new("dotenv.ensure_failed", detail);
     let real = stdfs::canonicalize(system.path(&input.path)).map_err(|error| failed(error.to_string()))?;
     let uid = system.user(&input.user).map_err(failed)?;
@@ -59,9 +71,55 @@ pub fn dotenv_ensure(system: &impl System, input: &serde_json::Value) -> Result<
         return Err(failed(format!("{} is not the user's own file", input.path)));
     }
     let text = stdfs::read_to_string(&real).map_err(|error| failed(error.to_string()))?;
+    let Some(content) = revised(&text, &input.values) else {
+        return Ok(0);
+    };
+    fs::replace(&real, content.as_bytes(), Ids { uid: meta.uid(), gid: meta.gid(), mode: meta.mode() & 0o7777 }).map_err(|error| failed(error.to_string()))?;
+    if stdfs::read(&real).map_err(|error| failed(error.to_string()))? != content.as_bytes() {
+        return Err(failed(format!("{} read-back", input.path)));
+    }
+    Ok(1)
+}
+
+/// The file inside the instance. A path that is not that user's plain file fails before a push.
+fn dotenv_at(system: &impl System, input: &Input, at: &at::At) -> Result<u32, Failure> {
+    let failed = |detail: String| Failure::new("dotenv.ensure_failed", detail);
+    if at.kind(system, &input.path).map_err(failed)? != Some(Kind::File) {
+        return Err(failed(format!("{} is not the user's own file", input.path)));
+    }
+    let Some((bytes, uid, gid, mode)) = at
+        .archived(system, &input.path, None, |copy| {
+            let (uid, gid, mode) = system.owner_of(copy)?;
+            Ok((std::fs::read(copy).map_err(|error| error.to_string())?, uid, gid, mode))
+        })
+        .map_err(failed)?
+    else {
+        return Err(failed(format!("{} is not the user's own file", input.path)));
+    };
+    if uid != system.user(&input.user).map_err(failed)? {
+        return Err(failed(format!("{} is not the user's own file", input.path)));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| failed(format!("{} is not UTF-8", input.path)))?;
+    let Some(content) = revised(&text, &input.values) else {
+        return Ok(0);
+    };
+    at.push(system, &input.path, content.as_bytes(), uid, gid, mode).map_err(failed)?;
+    if at.kind(system, &input.path).map_err(failed)? != Some(Kind::File) {
+        return Err(failed(format!("{} read-back", input.path)));
+    }
+    let read = at.archived(system, &input.path, None, |copy| std::fs::read(copy).map_err(|error| error.to_string())).map_err(failed)?;
+    if read.as_deref() != Some(content.as_bytes()) {
+        return Err(failed(format!("{} read-back", input.path)));
+    }
+    Ok(1)
+}
+
+/// The file with each named key's last line replaced, or the line appended. A value is copied as text, so `$VAR` and
+/// `${VAR}` stay those characters. Keys the order does not name stay. `None` when the bytes already hold the keys.
+fn revised(text: &str, values: &[Pair]) -> Option<String> {
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     let mut changed = false;
-    for pair in &input.values {
+    for pair in values {
         let wanted = format!("{}={}", pair.key, pair.value);
         let prefix = format!("{}=", pair.key);
         match lines.iter().rposition(|line| line.starts_with(&prefix)) {
@@ -77,16 +135,9 @@ pub fn dotenv_ensure(system: &impl System, input: &serde_json::Value) -> Result<
         }
     }
     if !changed {
-        return Ok(0);
+        return None;
     }
     let mut content = lines.join("\n");
     content.push('\n');
-    if content.as_bytes() == text.as_bytes() {
-        return Ok(0);
-    }
-    fs::replace(&real, content.as_bytes(), Ids { uid: meta.uid(), gid: meta.gid(), mode: meta.mode() & 0o7777 }).map_err(|error| failed(error.to_string()))?;
-    if stdfs::read(&real).map_err(|error| failed(error.to_string()))? != content.as_bytes() {
-        return Err(failed(format!("{} read-back", input.path)));
-    }
-    Ok(1)
+    (content.as_bytes() != text.as_bytes()).then_some(content)
 }
