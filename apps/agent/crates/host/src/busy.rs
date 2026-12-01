@@ -144,7 +144,10 @@ struct Pids {
 }
 
 /// Reads whether the cgroup at `path` has a live member. `busy` only when a pid from `cgroup.procs` is still in that
-/// cgroup on a second read. A pid that has gone, or a path that is not a cgroup, is `idle` or `absent`.
+/// cgroup on a second read. The compared path is the mount's subtree root joined to the path under the mount point, so
+/// a subtree bind matches the path in the process's cgroup file. A direct member, the service main PID included, answers
+/// `busy`. Members that live only in a child cgroup do not, and the read does not separate workers from terminals. A pid
+/// that has gone, or a path that is not a cgroup, is `idle` or `absent`.
 ///
 /// # Errors
 ///
@@ -237,12 +240,13 @@ pub fn tcp_listen_read(
 }
 
 /// Reads whether one session or one tty is active. Active only when a process still has it on a second read of `stat`.
-/// A process that exits during the read is not counted.
+/// `comm` is read as bytes, so a name that is not UTF-8 keeps its session and terminal. A process that exits during the
+/// read is not counted. An unreadable or oversized `stat` fails the read.
 ///
 /// # Errors
 ///
 /// `host.input_invalid` when the input is not exactly one session or one tty, and `user.tty.read_failed` when `/proc`
-/// cannot be read.
+/// cannot be read or a `stat` is unreadable or oversized.
 pub fn user_tty_read(
     system: &impl System,
     input: &serde_json::Value,
@@ -398,7 +402,14 @@ fn self_dir(proc: &OwnedFd) -> std::io::Result<Option<OwnedFd>> {
     }
 }
 
-fn cgroup_mount(proc: &OwnedFd, path: &str) -> Result<Option<String>, Failure> {
+/// One cgroup2 mount. Field 4 is the root of the mounted subtree and field 5 is the mount point.
+#[derive(Clone)]
+struct CgroupMount {
+    root: String,
+    point: String,
+}
+
+fn cgroup_mount(proc: &OwnedFd, path: &str) -> Result<Option<CgroupMount>, Failure> {
     let Some(dir) = self_dir(proc).map_err(|error| failed(CGROUP_FAILED, &error))? else {
         return Ok(None);
     };
@@ -406,10 +417,10 @@ fn cgroup_mount(proc: &OwnedFd, path: &str) -> Result<Option<String>, Failure> {
         return Ok(None);
     };
     let mounts = cgroup_mounts(&text);
-    Ok(covering(&mounts, path).map(ToOwned::to_owned))
+    Ok(covering(&mounts, path).cloned())
 }
 
-fn cgroup_mounts(text: &str) -> Vec<String> {
+fn cgroup_mounts(text: &str) -> Vec<CgroupMount> {
     let mut mounts = Vec::new();
     for line in text.lines() {
         let Some((left, right)) = line.split_once(" - ") else {
@@ -418,35 +429,47 @@ fn cgroup_mounts(text: &str) -> Vec<String> {
         if right.split_whitespace().next() != Some(CGROUP2) {
             continue;
         }
-        let Some(point) = left.split_whitespace().nth(4).and_then(unescape) else {
+        let mut fields = left.split_whitespace();
+        let Some(root) = fields.nth(3).and_then(unescape) else {
             continue;
         };
-        if point.starts_with('/') && !point.contains('\0') {
-            mounts.push(point);
+        let Some(point) = fields.next().and_then(unescape) else {
+            continue;
+        };
+        if root.starts_with('/')
+            && point.starts_with('/')
+            && !root.contains('\0')
+            && !point.contains('\0')
+        {
+            mounts.push(CgroupMount { root, point });
         }
     }
     mounts
 }
 
-fn covering<'a>(mounts: &'a [String], path: &str) -> Option<&'a str> {
+fn covering<'a>(mounts: &'a [CgroupMount], path: &str) -> Option<&'a CgroupMount> {
     mounts
         .iter()
-        .filter(|mount| path == mount.as_str() || path.starts_with(&format!("{mount}/")))
-        .max_by_key(|mount| mount.len())
-        .map(String::as_str)
+        .filter(|mount| path == mount.point || path.starts_with(&format!("{}/", mount.point)))
+        .max_by_key(|mount| mount.point.len())
 }
 
-fn relative_cgroup(mount: &str, path: &str) -> String {
-    path.strip_prefix(mount).map_or_else(
-        || path.to_owned(),
-        |rest| {
-            if rest.is_empty() {
-                "/".to_owned()
-            } else {
-                rest.to_owned()
-            }
-        },
-    )
+/// The cgroup path of `path`: the mounted subtree's root plus the path under the mount point.
+fn relative_cgroup(mount: &CgroupMount, path: &str) -> String {
+    let Some(rest) = path.strip_prefix(&mount.point) else {
+        return path.to_owned();
+    };
+    let base = if mount.root == "/" {
+        ""
+    } else {
+        mount.root.trim_end_matches('/')
+    };
+    match (base.is_empty(), rest.is_empty()) {
+        (true, true) => "/".to_owned(),
+        (true, false) => rest.to_owned(),
+        (false, true) => base.to_owned(),
+        (false, false) => format!("{base}{rest}"),
+    }
 }
 
 fn members(text: &str) -> Result<Pids, Failure> {
@@ -718,10 +741,7 @@ fn tty_matches(proc: &OwnedFd, pid: u32, sought: &Sought) -> Result<bool, Failur
     let Some(dir) = open_dir(proc, &name).map_err(|error| failed(TTY_FAILED, &error))? else {
         return Ok(false);
     };
-    let Some(text) = process_text(&dir, "stat").map_err(|error| failed(TTY_FAILED, &error))? else {
-        return Ok(false);
-    };
-    let Some((session, tty)) = stat_fields(&text) else {
+    let Some((session, tty)) = read_stat(&dir)? else {
         return Ok(false);
     };
     Ok(match sought {
@@ -730,13 +750,29 @@ fn tty_matches(proc: &OwnedFd, pid: u32, sought: &Sought) -> Result<bool, Failur
     })
 }
 
-/// `pid (comm) state ppid pgrp session tty_nr`. `comm` keeps its parentheses, so the session is the fourth field after
-/// the last `)`.
-fn stat_fields(text: &str) -> Option<(u32, u32)> {
-    let end = text.rfind(')')?;
-    let fields: Vec<&str> = text[end + 1..].split_whitespace().collect();
-    let session = fields.get(3)?.parse().ok()?;
-    let tty = fields.get(4)?.parse().ok()?;
+/// The session and terminal in `stat`, or `None` when the process has gone. `comm` may be any bytes. An oversized or
+/// unreadable file is a read failure, not a disappearance.
+fn read_stat(dir: &OwnedFd) -> Result<Option<(u32, u32)>, Failure> {
+    match read_body(dir, "stat", PROCESS_BYTES).map_err(|error| failed(TTY_FAILED, &error))? {
+        Body::Missing => Ok(None),
+        Body::TooBig => Err(Failure::new(
+            TTY_FAILED,
+            "stat is larger than the read bound",
+        )),
+        Body::Bytes(bytes) => stat_fields(&bytes)
+            .map(Some)
+            .ok_or_else(|| Failure::new(TTY_FAILED, "stat does not hold a session and a terminal")),
+    }
+}
+
+/// `pid (comm) state ppid pgrp session tty_nr`. `comm` is arbitrary bytes inside parentheses, so the session and
+/// terminal are the fourth and fifth fields of the byte tail after the last `)`.
+fn stat_fields(bytes: &[u8]) -> Option<(u32, u32)> {
+    let end = bytes.iter().rposition(|byte| *byte == b')')?;
+    let tail = std::str::from_utf8(&bytes[end + 1..]).ok()?;
+    let mut fields = tail.split_whitespace();
+    let session = fields.nth(3)?.parse().ok()?;
+    let tty = fields.next()?.parse().ok()?;
     Some((session, tty))
 }
 
@@ -820,6 +856,7 @@ fn text_file(
 }
 
 /// A process file that is missing, too large or not UTF-8 does not confirm the process. It is not treated as a match.
+/// `stat` does not use this: its `comm` is not required to be UTF-8, and an oversized `stat` fails the read.
 fn process_text(dir: &OwnedFd, name: &str) -> std::io::Result<Option<String>> {
     match read_body(dir, name, PROCESS_BYTES)? {
         Body::Bytes(bytes) => Ok(String::from_utf8(bytes).ok()),
