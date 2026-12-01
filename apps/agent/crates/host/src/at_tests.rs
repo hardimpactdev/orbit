@@ -243,6 +243,10 @@ impl System for Incus {
     fn blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
         Err(format!("no blob {sha256}"))
     }
+
+    fn user(&self, name: &str) -> Result<u32, String> {
+        if name == "u" { Ok(1000) } else { Err(format!("no user {name}")) }
+    }
 }
 
 /// A change to the instance before an order runs.
@@ -647,4 +651,54 @@ fn file_read_at_answers_absent_only_for_a_path_that_is_gone_and_fails_every_othe
     if std::fs::metadata("/proc/self").map(|meta| std::os::unix::fs::MetadataExt::uid(&meta)).expect("own uid") != 0 {
         assert_eq!(read(Fault::Bytes).0, Err("file.read_failed"));
     }
+}
+
+fn env_file(incus: &Incus, bytes: &str, uid: u32) {
+    incus.folder("/app", 0o755);
+    incus.file("/app/.env", bytes.as_bytes(), uid, 1000, 0o640);
+}
+
+fn env_order(value: &str) -> Value {
+    json!({"path": "/app/.env", "user": "u", "at": at(), "values": [{"key": "APP_URL", "value": value}, {"key": "NEW", "value": "y"}]})
+}
+
+#[test]
+fn dotenv_ensure_at_writes_literal_references_keeps_other_keys_and_repeats() {
+    let incus = Incus::new();
+    env_file(&incus, "# keep\nOTHER=stay\nAPP_URL=old\nAPP_URL=older\n", 1000);
+    let order = env_order("https://$HOST/${NAME}");
+    assert_eq!(dotenv_ensure(&incus, &order), Ok(1));
+    assert_eq!(incus.verbs(), ["probe /app/.env", "held /app/.env", "push /app/.env", "probe /app/.env", "held /app/.env"]);
+    assert!(incus.calls().iter().all(|argv| argv[3] == "file"), "incus file, never exec");
+    let Entry::File { bytes, uid, gid, mode } = incus.entry("/app/.env").expect("file") else { panic!("a file") };
+    assert_eq!(bytes, b"# keep\nOTHER=stay\nAPP_URL=old\nAPP_URL=https://$HOST/${NAME}\nNEW=y\n");
+    assert_eq!((uid, gid, mode), (1000, 1000, 0o640));
+    incus.reset();
+    assert_eq!(dotenv_ensure(&incus, &order), Ok(0));
+    assert_eq!(incus.verbs(), ["probe /app/.env", "held /app/.env"]);
+}
+
+#[test]
+fn dotenv_ensure_at_fails_a_wrong_target_before_a_write() {
+    let wrong = |setup: &Setup| {
+        let incus = Incus::new();
+        env_file(&incus, "APP_URL=old\n", 1000);
+        setup(&incus);
+        let before = incus.entry("/app/.env");
+        let result = dotenv_ensure(&incus, &env_order("next"));
+        assert!(incus.verbs().iter().all(|verb| !verb.starts_with("push")), "no write: {}", incus.verbs().join(", "));
+        assert_eq!(incus.entry("/app/.env"), before);
+        result.expect_err("refused").code
+    };
+    assert_eq!(wrong(&|incus| incus.link("/app/.env", "/etc/shadow")), "dotenv.ensure_failed");
+    assert_eq!(wrong(&|incus| incus.folder("/app/.env", 0o755)), "dotenv.ensure_failed");
+    assert_eq!(wrong(&|incus| drop(incus.entries.borrow_mut().remove("/app/.env"))), "dotenv.ensure_failed");
+    assert_eq!(wrong(&|incus| incus.file("/app/.env", b"APP_URL=old\n", 0, 0, 0o640)), "dotenv.ensure_failed");
+    let incus = Incus::new();
+    env_file(&incus, "APP_URL=old\n", 1000);
+    for input in [json!({"path": "/app/.env", "user": "u", "at": null, "values": [{"key": "A", "value": "1"}]}), json!({"path": "/app/.env", "user": "u", "at": ["copies"], "values": [{"key": "A", "value": "1"}]}), json!({"path": "/app/.env", "user": "u", "at": {"instance": {"project": "copies", "name": "-nope"}}, "values": [{"key": "A", "value": "1"}]})] {
+        assert_eq!(dotenv_ensure(&incus, &input).expect_err("shape").code, "host.input_invalid");
+    }
+    assert!(incus.calls().is_empty(), "a refused at runs nothing");
+    assert_eq!(incus.entry("/app/.env"), Some(Entry::File { bytes: b"APP_URL=old\n".to_vec(), uid: 1000, gid: 1000, mode: 0o640 }));
 }
