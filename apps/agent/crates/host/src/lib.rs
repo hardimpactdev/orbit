@@ -33,6 +33,9 @@
 //!   loaded by a reload or restart, and put back on failure.
 //! - [`probe`] (`http.probe`): one HTTP answer, read with a bounded wait and a typed expectation, on the Node or in the network
 //!   namespace of one Incus instance on it.
+//! - [`cgroup_busy_read`] (`cgroup.busy.read`): whether one cgroup has a live member process, read only.
+//! - [`tcp_listen_read`] (`tcp.listen.read`): the listeners on one address or one port, read only.
+//! - [`user_tty_read`] (`user.tty.read`): whether one session or one tty is active, read only.
 //!
 //! Every command is fixed here; none comes from the order. Content arrives as a blob the executor has already read and
 //! checked by its SHA-256.
@@ -42,6 +45,7 @@ mod account_ensure;
 mod acl;
 mod at;
 mod guest;
+mod busy;
 mod conn;
 mod config;
 mod dotenv;
@@ -109,6 +113,7 @@ pub use account::{account_read, Account};
 pub use account_ensure::account_ensure;
 pub use acl::{acl_ensure, Acl, Reason, Skipped};
 pub use conn::{pairing_issue, project_ensure, session_issue, IssuedPairing, IssuedSession};
+pub use busy::{cgroup_busy_read, tcp_listen_read, user_tty_read};
 pub use config::config_apply;
 pub use dotenv::dotenv_ensure;
 pub use file::file_ensure;

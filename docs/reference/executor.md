@@ -129,6 +129,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `account.ensure` | One local user account and its primary group, or one standalone group: present with a home and shell, a uid and gid or a system-assigned id, or absent | Built; [its contract](#the-host-family) | The app-account step of `instance.start` |
 | `account.read` | The uid, primary group and home of one account on the Node or in one Incus instance (`at`), read only; never a password or shadow data | Built | The account home and group that `route.publish_site` resolves on the Node (`NodeConvergeInput::GroupToken`, `HomeToken`); a Route flow records them and renders from them; the copy's agent gid in `instance.sync_base` |
 | `ca.trust.ensure` | One certificate in a trust store | Built | The trust steps of `route.publish_site` and `instance.prepare` |
+| `cgroup.busy.read` | Whether one cgroup path has a live member process, read only: busy, idle or absent | Built | The service cgroup a restart reads before it proceeds |
 | `config.apply` | One set of configuration files that share a lock | Built | `dns.publish_records`; the Caddy and PHP-FPM parts of `route.publish_site` and `route.withdraw_site` |
 | `conn.pairing.issue` | One pairing link of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
 | `conn.project.ensure` | One project of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
@@ -172,9 +173,11 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `systemd.unit.read` | The load, active and boot state of one unit and its run's `InvocationID`, read only; with `replay` (feature `systemd.unit.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#systemdunitread-and-restart-parity) | `process.read_instance` for units |
 | `systemd.unit.restart` | One run of one unit, restarted at most once per order; with `parity` (feature `systemd.unit.restart_parity`) once per order, as `process.restart` restarts a unit | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
 | `systemd.unit.signal` | One run of one unit, signalled at most once per order | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
+| `tcp.listen.read` | The listeners on one address or one port, read only, at most 32 | Built | The listening socket a caller reads before it binds |
 | `tls.ensure_csr` | One private key and its signing request | Built; its folder, owner, modes and certificate subject arrive in the input (feature `tls.csr_input`) | |
 | `ufw.ensure_rule` | One ufw rule, port or route; with the tuple fields its full tuple, owned by its exact comment (feature `ufw.ensure_rule_tuple`); receipt-fenced (feature `ufw.ensure_rule_fenced`) | Built; [its contract](#the-firewall-family) | The `ufw route allow` call inside `instance.clone`; the rule removals of `instance.destroy` |
 | `ufw.rule.list` | The ufw rules whose comment starts with one prefix, each a typed rule or unaddressable, read only | Built; [its contract](#the-firewall-family) | The rule list of `instance.destroy` |
+| `user.tty.read` | Whether one session or one tty is active, read only | Built | The session and tty a restart reads on a service's processes |
 | `wake` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
 
 Three notes apply to every row.
@@ -411,6 +414,9 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | `resolved.link.ensure` | `link`, `servers`, `domains` and `default_route` | Reads one link with `resolvectl`, changes only the servers, routing domains or default-route flag that differ, reads them back, and answers the number of changes. See [One resolved link](#one-resolved-link). |
 | `account.ensure` | `present`: user, uid, group, gid, home, shell and `allow_id_change`, or with `assign` a uid or gid omitted. `group`: one standalone group, present or absent. `absent`: user and group | Changes only what differs with fixed shadow tools and reads it back through `account.read`'s lookup. See below. |
 | `conn.session.issue`, `conn.project.ensure`, `conn.pairing.issue` | A Conn Server's binary, home and account, and the session, project or link | See [The Conn Server primitives](#the-conn-server-primitives). |
+| `cgroup.busy.read` | `{"path"}`, one absolute cgroup path | Reads whether that cgroup has a live member. Answers `busy`, `idle` or `absent`. See below. |
+| `tcp.listen.read` | Exactly one of `{"port"}` and `{"address"}` | Reads listeners on that port or address. Answers `listening`, `idle` or `absent`. See below. |
+| `user.tty.read` | Exactly one of `{"session"}` and `{"tty"}` | Reads whether that session or tty is active. Answers `active`, `idle` or `absent`. See below. |
 
 On the Node, `file.read` runs no command. With `at`, the Node runs `incus file pull` ([file.read inside an instance](#fileread-inside-an-instance)).
 
@@ -593,6 +599,20 @@ A refused input runs no reboot command. The same is true when the boot id cannot
 | `host.input_invalid` | Not `{}` for a read, not one absolute `marker` for a reboot, or a step reference outside 1 to 128 of `[A-Za-z0-9._:-]`. Nothing is read or written. |
 | `machine.boot_read_failed` | The boot id file is missing, a link, a folder, or not one UUID line |
 | `machine.reboot_failed` | The reboot cannot read the boot id, cannot write, sync, or read back the marker, or `/usr/bin/systemctl reboot` fails |
+
+#### A cgroup, a listener and a session
+
+`cgroup.busy.read`, `tcp.listen.read` and `user.tty.read` report one host resource and change nothing. They run no command. The Gateway sends the path, address, port, session or tty, and decides what the answer means. A process that disappears during the read, and a path or name that is not the resource, answer idle or absent. The answer never carries a process environment, a command line or file contents.
+
+| Primitive | Input | Answer |
+| --- | --- | --- |
+| `cgroup.busy.read` | `{"path"}`, one absolute cgroup path | `busy` for a listed process that is still a member on a second read; `idle` for none; `absent` for a path that is not a cgroup |
+| `tcp.listen.read` | Exactly one of `{"port"}` (1 to 65535) and `{"address"}` (`127.0.0.1:80` or `[::1]:80`) | `listening` with at most 32 `{"address","port"}` listeners a live process still holds; `idle` for none confirmed; `absent` when the TCP tables cannot be read |
+| `user.tty.read` | Exactly one of `{"session"}` (1 to 4194304) and `{"tty"}` (`pts/<n>`, `tty<n>`, `ttyS<n>`, `tty` or `console`) | `active` for a process that still has that session or controlling terminal on a second read; `idle` for none; `absent` when `/proc` cannot be read |
+
+Any other input answers `host.input_invalid` before a descriptor opens. A read that cannot finish answers `cgroup.busy.read_failed`, `tcp.listen.read_failed` or `user.tty.read_failed`.
+
+Each meets the [five conditions](#what-a-primitive-may-be). It is one cgroup, the listeners of one address or one port, or one session or one tty. The name holds no Orbit path. The Gateway sends every path and number. The read changes nothing. The action runs no command from the order.
 
 #### Inside an instance
 
@@ -2202,7 +2222,7 @@ An executor with the `process` family reports no feature ([Features](#features))
 
 ### Signed reads
 
-A read-only action (today `instance.work_read`, `http.probe`, `file.read`, `account.read`, `machine.boot.read`, `git.worktree.read`, `git.history.read`, `git.export.scan`, `incus.instance.read`, `incus.volume.list`, `systemd.unit.read` and `docker.container.read`) needs no Operation, stream or receipt. When the Node enables such an action, the executor also subscribes to `orbit.node.<id>.reads` on core NATS. The Gateway sends one signed order there as a request (`ExecutorOrderSigner::signRead`: `operation` `read:<target>`, expiry the request's remaining budget, at most 4 s) and waits for the reply. The executor checks the order exactly as it checks every order, fetches the content it names, runs it and answers its result line as the reply. It answers no other action there, and no [journaled read](#journaled-reads), so a change always takes the durable order stream.
+A read-only action (today `instance.work_read`, `http.probe`, `file.read`, `account.read`, `machine.boot.read`, `cgroup.busy.read`, `tcp.listen.read`, `user.tty.read`, `git.worktree.read`, `git.history.read`, `git.export.scan`, `incus.instance.read`, `incus.volume.list`, `systemd.unit.read` and `docker.container.read`) needs no Operation, stream or receipt. When the Node enables such an action, the executor also subscribes to `orbit.node.<id>.reads` on core NATS. The Gateway sends one signed order there as a request (`ExecutorOrderSigner::signRead`: `operation` `read:<target>`, expiry the request's remaining budget, at most 4 s) and waits for the reply. The executor checks the order exactly as it checks every order, fetches the content it names, runs it and answers its result line as the reply. It answers no other action there, and no [journaled read](#journaled-reads), so a change always takes the durable order stream.
 
 A copy that does not run is `asleep` or `stopped` by the Node's asleep marker, and is never woken. A read writes no journal record, waits for no target lock and stores no result: a lost reply is read again with a fresh nonce, and the second read is fresh. The nonce map still refuses the same order twice, and an order that expired before it ran answers `executor.order_expired`.
 

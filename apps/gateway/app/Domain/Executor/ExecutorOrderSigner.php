@@ -22,6 +22,7 @@ final readonly class ExecutorOrderSigner
         'account.ensure',
         'account.read',
         'ca.trust.ensure',
+        'cgroup.busy.read',
         'config.apply',
         'conn.pairing.issue',
         'conn.project.ensure',
@@ -78,9 +79,11 @@ final readonly class ExecutorOrderSigner
         'systemd.unit.read',
         'systemd.unit.restart',
         'systemd.unit.signal',
+        'tcp.listen.read',
         'tls.ensure_csr',
         'ufw.ensure_rule',
         'ufw.rule.list',
+        'user.tty.read',
         'wake',
     ];
 
