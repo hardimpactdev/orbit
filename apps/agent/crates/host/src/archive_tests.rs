@@ -6,7 +6,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use super::{archive_pack, archive_unpack, Interrupt, SwapAcquire, SwapAncestor, SwapArchive};
+use super::{
+    archive_pack, archive_unpack, Interrupt, ReplaceBeforePublish, RewriteDuringRead, SwapAcquire,
+    SwapAncestor, SwapArchive,
+};
 use crate::{sha256, Failure, System};
 
 /// A scratch root. Archive unpack runs no command and reads no blob.
@@ -1246,6 +1249,67 @@ fn a_directory_changed_during_acquisition_is_not_packed() {
     assert_eq!(hidden(&root, "/work/out"), Vec::<String>::new());
     assert_eq!(hidden(&root, "/parked/out"), Vec::<String>::new());
     assert!(!root.path("/decoy/out").exists());
+}
+
+/// The file is rewritten after the first bytes are read. The old bytes are armed to return before
+/// publication, so a check that waits until then would hide the rewrite. The pack refuses at the
+/// read, the rewrite is what remains, and nothing is published.
+#[test]
+fn a_file_changed_during_the_read_is_not_packed() {
+    let root = root();
+    fs::create_dir_all(root.path("/work/tree")).expect("tree");
+    let path = root.path("/work/tree/file");
+    let old = vec![b'A'; 32 * 1024];
+    let new = vec![b'B'; old.len()];
+    write_file(&root, "/work/tree/file", &old);
+    let _rewrite = RewriteDuringRead::at(&path, &new);
+    let _restore = ReplaceBeforePublish::at(&path, &old);
+    let input = json!({
+        "source": "/work/tree",
+        "archive": "/work/out.tar",
+        "format": "tar",
+        "mode": "0644"
+    });
+    let failure = archive_pack(&root, &input).expect_err("changed");
+    assert_eq!(failure.code, "archive.pack_failed");
+    assert!(failure.detail.contains("changed"), "{}", failure.detail);
+    assert_eq!(fs::read(&path).expect("file"), new);
+    assert!(!root.path("/work/out.tar").exists());
+    assert_eq!(hidden(&root, "/work"), Vec::<String>::new());
+}
+
+/// A later hard-link name is part of the snapshot. Replacing it after the archive is filled
+/// discards the scratch file.
+#[test]
+fn a_hard_link_replaced_before_publish_is_not_packed() {
+    let root = root();
+    fs::create_dir_all(root.path("/work/tree")).expect("tree");
+    write_file(&root, "/work/tree/file", b"alpha");
+    fs::hard_link(root.path("/work/tree/file"), root.path("/work/tree/link")).expect("link");
+    let _guard = ReplaceBeforePublish::at(&root.path("/work/tree/link"), b"beta");
+    let input = json!({
+        "source": "/work/tree",
+        "archive": "/work/out.tar",
+        "format": "tar",
+        "mode": "0644"
+    });
+    let failure = archive_pack(&root, &input).expect_err("drift");
+    assert_eq!(failure.code, "archive.pack_failed");
+    assert!(failure.detail.contains("changed"), "{}", failure.detail);
+    assert_eq!(
+        fs::read(root.path("/work/tree/file")).expect("file"),
+        b"alpha"
+    );
+    assert_eq!(
+        fs::read(root.path("/work/tree/link")).expect("link"),
+        b"beta"
+    );
+    assert_ne!(
+        inode(&root, "/work/tree/link"),
+        inode(&root, "/work/tree/file")
+    );
+    assert!(!root.path("/work/out.tar").exists());
+    assert_eq!(hidden(&root, "/work"), Vec::<String>::new());
 }
 
 #[test]
