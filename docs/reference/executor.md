@@ -159,6 +159,8 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `incus.volume.list` | The type and name of each storage volume of one pool in one project, read only | Built; [its contract](#incusvolumelist) | The volume inventory and read-back of `instance.destroy` |
 | `incus.volume.read` | The state, description, configuration, users and snapshots of one Incus storage volume, read only | Built; [its contract](#incusvolumeread) | The seed take of `instance.copy_volume`, the take of `instance.spare_volume`, the volume keys of `instance.start` |
 | `json.ensure` | Keys of one JSON file, each present with a value or absent | Built | The JSON merges of `instance.prepare` |
+| `machine.boot.read` | The kernel boot id of the machine the executor runs on | Built; [its contract](#the-machine-boot-id) | The boot-id read of `fleet.reboot` |
+| `machine.reboot` | One reboot of that machine, once for the order that names the marker file | Built; [its contract](#the-machine-boot-id) | The reboot of `fleet.reboot` |
 | `posix.acl.ensure` | One entry of the access or default list of one path, or of one folder tree with `scope: tree` (feature `posix.acl.tree`), its hard-linked files with `hard_links: change` (feature `posix.acl.tree_hard_links`) | Built | The `setfacl` calls of `route.publish_site` |
 | `proof.noop` | Nothing: it proves the order path | Built | |
 | `sleep` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
@@ -383,6 +385,8 @@ Each targets the Node; `file.ensure`, `file.read` and `account.read` may instead
 | `file.line.ensure` | Path, `state` `present` or `absent`, exactly one of `line` (with an optional `key`), `key` alone when absent, and `block`; optional `from_sha256` | See [One line of a file](#one-line-of-a-file). |
 | `dotenv.ensure` | Path, the user who must own the file, and key/value pairs | Replaces each key's last line or appends it. The file keeps its owner and mode. A missing file, or a link to another user's file, fails. |
 | `json.ensure` | Path, owner and mode, and `keys`: each a `pointer` with `state` `present` and a `value`, or `absent` | Sets or removes each key, writes a changed file as `file.ensure` does, and reads it back. See below. |
+| `machine.boot.read` | No fields | Reads `/proc/sys/kernel/random/boot_id` and answers `{"boot_id"}`. Changes nothing. See [The machine boot id](#the-machine-boot-id). |
+| `machine.reboot` | `marker`, one absolute path | Writes the order's nonce and the current boot id, syncs that file, then runs `/usr/bin/systemctl reboot` once for the order. See [The machine boot id](#the-machine-boot-id). |
 | `posix.acl.ensure` | One absolute path; exactly one of `user` and `group`; `rwx` permissions, where `X` is search on folders and executables; `default`; `optional`; `scope` `path` (the default) or `tree`; `mask` `widen` (the default), `keep` or `recalculate`; and, with `tree` only, `mask` `keep`, `owner`, `walk` `{special_files}` and `hard_links` `skip` or `change` (see the features below) | Reads each list through the path's own descriptor and sets the entry only where it or the mask differs. With `path`, nothing below the path changes. Answers `{changes, skipped_mounts, skipped_hard_links}`; `tree` adds `{skipped_links, skipped_special_files, skipped_foreign_owner, skipped_inaccessible, skipped_unreachable, skipped}`. |
 | `ca.trust.ensure` | A `<name>.crt`, exactly one PEM certificate and its owner and mode, or `absent` | Places a certificate that openssl reads in `/usr/local/share/ca-certificates/` and runs the plain updater after a change |
 | `systemd.unit.ensure` | Unit, `enabled`, `state` `running` or `stopped`, and `budget_ms` from 1 s to 300 s; with `strict` (features `systemd.unit.strict` and `systemd.unit.strict_parity`) also `report`, `final_stop` and an absent `state`, and `at` (feature `systemd.unit.ensure_at`, [Row 2 options](#row-2-options)) | Reads the unit with `systemctl show`, changes only what differs, reads it back; an unreadable unit fails. See below for `strict`. |
@@ -479,6 +483,30 @@ It runs only these fixed commands, built in Rust:
 Only an account or group that neither NSS nor its local file holds is absent and may be created. It manages the home field only. It never makes, fills, re-owns or removes a home folder. Each command is under `/usr/sbin`, runs within 30 s, and gets `--` before the name. It runs in a clean environment that holds only `PATH=/usr/sbin:/usr/bin:/sbin:/bin`. Every refusal comes before the first change. The read-back reads the account and the group again through `getent`, so a repeat answers `0`.
 
 So `account.ensure` meets the [five conditions](#what-a-primitive-may-be): one account and its primary group, no Orbit name or path, every name, id and path from the Gateway, desired state with a read-back, and typed input with no command or argument from the order.
+
+#### The machine boot id
+
+`machine.boot.read` reads the kernel boot id and changes nothing. Its input is `{}`. It opens `/proc/sys/kernel/random/boot_id` without following a link and answers `{"boot_id"}`, the UUID on that one line. A missing file, a link, a folder, or any other bytes fail `machine.boot_read_failed`. It runs no command, writes no journal record, and takes no target lock.
+
+`machine.reboot` requests one reboot of the machine, once for its order. Its input is `{"marker"}`, an absolute path with one spelling. The nonce it writes is the nonce of the verified order, 32 lowercase hex digits.
+
+When the marker does not already hold this nonce, the primitive reads the current boot id. It writes the nonce and that boot id as two lines, syncs the file and its folder, and reads the file back. Only then does it run `/usr/bin/systemctl reboot`, within 30 seconds, in the clean `PATH` every change command uses.
+
+The receipt is `{"state": "requested", "boot_id"}` with the boot id written to the marker. When the marker already holds this nonce, the command does not run. The receipt is then `{"state": "already_requested", "boot_id"}` with the boot id the marker holds. Either receipt means the reboot was requested, or that this order already requested it. It is not the Operation's success. A new boot id is `machine.boot.read` after the machine is back. A timeout with no new boot id is not success.
+
+The action is fenced and once per order. A repeat while the executor still holds the order answers the stored receipt and does not run the command again.
+
+The journal does not survive a reboot. The reboot stops the executor, and the order expires, so a done record is not what a later boot reads. The marker file does survive. It is synced before the reboot command, and the same order reads it and does not reboot again. A different order carries a different nonce, replaces the marker, and requests reboot.
+
+A refused input runs no reboot command. The same is true when the boot id cannot be read, or when the marker write, sync, or read-back fails. That call leaves no marker. A link at the marker path is replaced, never followed. A reboot command that fails answers `machine.reboot_failed` and leaves the marker, so a repeat of this order does not reboot again.
+
+`machine.boot.read` and `machine.reboot` meet the [five conditions](#what-a-primitive-may-be). Each acts on the machine, one boot id or one reboot. The names and the input describe that resource and hold no Orbit path. The Gateway sends the marker path, and the nonce is the order's own. The read only reads. The reboot is bound to its order, as a restart is, because a reboot has no desired state a repeat can check. `/usr/bin/systemctl reboot` is fixed in Rust, and the order carries no command.
+
+| Code | When |
+| --- | --- |
+| `host.input_invalid` | The read's input is not `{}`, or the reboot's input is not `{"marker"}` with one absolute path, or the nonce is not 32 lowercase hex digits. Nothing is read or written. |
+| `machine.boot_read_failed` | The boot id file is missing, a link, a folder, or not one UUID line |
+| `machine.reboot_failed` | The reboot cannot read the boot id, cannot write, sync, or read back the marker, or `/usr/bin/systemctl reboot` fails |
 
 #### Inside an instance
 
@@ -1920,7 +1948,7 @@ An executor with the `process` family reports no feature ([Features](#features))
 
 ### Signed reads
 
-A read-only action (today `instance.work_read`, `http.probe`, `file.read`, `account.read`, `git.worktree.read`, `git.history.read`, `incus.instance.read`, `incus.volume.list`, `systemd.unit.read` and `docker.container.read`) needs no Operation, stream or receipt. When the Node enables such an action, the executor also subscribes to `orbit.node.<id>.reads` on core NATS. The Gateway sends one signed order there as a request (`ExecutorOrderSigner::signRead`: `operation` `read:<target>`, expiry the request's remaining budget, at most 4 s) and waits for the reply. The executor checks the order exactly as it checks every order, fetches the content it names, runs it and answers its result line as the reply. It answers no other action there, and no [journaled read](#journaled-reads), so a change always takes the durable order stream.
+A read-only action (today `instance.work_read`, `http.probe`, `file.read`, `account.read`, `machine.boot.read`, `git.worktree.read`, `git.history.read`, `incus.instance.read`, `incus.volume.list`, `systemd.unit.read` and `docker.container.read`) needs no Operation, stream or receipt. When the Node enables such an action, the executor also subscribes to `orbit.node.<id>.reads` on core NATS. The Gateway sends one signed order there as a request (`ExecutorOrderSigner::signRead`: `operation` `read:<target>`, expiry the request's remaining budget, at most 4 s) and waits for the reply. The executor checks the order exactly as it checks every order, fetches the content it names, runs it and answers its result line as the reply. It answers no other action there, and no [journaled read](#journaled-reads), so a change always takes the durable order stream.
 
 A copy that does not run is `asleep` or `stopped` by the Node's asleep marker, and is never woken. A read writes no journal record, waits for no target lock and stores no result: a lost reply is read again with a fresh nonce, and the second read is fresh. The nonce map still refuses the same order twice, and an order that expired before it ran answers `executor.order_expired`.
 

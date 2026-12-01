@@ -12,6 +12,9 @@
 //! - [`account_ensure`] (`account.ensure`): one local user account and its primary group, or their absence.
 //! - [`dotenv_ensure`] (`dotenv.ensure`): keys of one dotenv file.
 //! - [`json_ensure`] (`json.ensure`): keys of one JSON file, each present with a value or absent.
+//! - [`boot_read`] (`machine.boot.read`): the kernel boot id, read only.
+//! - [`machine_reboot`] (`machine.reboot`): one reboot of this machine, once for the order, recorded in the marker file
+//!   the order names.
 //! - [`acl_ensure`] (`posix.acl.ensure`): one entry of the access or default list of one path, or of one folder tree.
 //! - [`trust_ensure`] (`ca.trust.ensure`): one certificate in the system trust store.
 //! - [`hostname_ensure`] (`hostname.ensure`): the host name of this machine, in the kernel and in `/etc/hostname`.
@@ -41,6 +44,7 @@ mod file;
 mod fs;
 mod hostname;
 mod json;
+mod machine;
 mod line;
 mod lock;
 mod probe;
@@ -51,6 +55,8 @@ mod unit;
 mod unit_once;
 mod unit_parity;
 
+#[cfg(test)]
+mod machine_tests;
 #[cfg(test)]
 mod conn_tests;
 #[cfg(test)]
@@ -95,6 +101,7 @@ pub use dotenv::dotenv_ensure;
 pub use file::file_ensure;
 pub use hostname::hostname_ensure;
 pub use json::json_ensure;
+pub use machine::{boot_read, machine_reboot, BootId, Reboot};
 pub use line::line_ensure;
 pub use probe::{body_output, probe, Probed, MAX_BODY as PROBE_MAX_BODY};
 pub use read::{file_read, Content, Read};

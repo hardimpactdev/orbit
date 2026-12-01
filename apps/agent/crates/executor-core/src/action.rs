@@ -277,6 +277,10 @@ actions! {
     InstanceWorkRead = "instance.work_read", Instance, Instance, read_only;
     /// Converge keys of one JSON file, each present with a value or absent (ADR 0271 N3). Its target is the Node.
     JsonEnsure = "json.ensure", Host, Node, fenced;
+    /// Read the kernel boot id (ADR 0271 N3). Read-only. Its target is the Node.
+    MachineBootRead = "machine.boot.read", Host, Node, read_only;
+    /// Request one reboot of this machine, at most once for the order (ADR 0271 N3). Its target is the Node.
+    MachineReboot = "machine.reboot", Host, Node, fenced, once_per_order;
     /// Converge one entry of the access list of one path (ADR 0271 N3). Its target is the Node.
     PosixAclEnsure = "posix.acl.ensure", Host, Node, fenced;
     /// Does nothing and reports `done`. Its target is the Node itself.
