@@ -801,7 +801,9 @@ A setting that already matches is left alone. A setting that differs is replaced
 | Domains | `resolvectl domain <link> <domain>…`, or `resolvectl domain <link> ""` for an empty list |
 | Flag | `resolvectl default-route <link> yes`, or `no` |
 
-The empty argument is fixed in the Rust code. It is how resolvectl clears a list. The order carries no command and no shell string. Each call has a 10 s limit. A change runs in a clean environment whose `PATH` is `/usr/sbin:/usr/bin:/sbin:/bin`. A command that fails stops the order: no later command runs, and no argument names another link. The three are read back. A read-back that differs fails `resolved.not_converged`. A command that cannot run, a link the output does not name, a link named twice, or a value that is not an address or `yes` or `no` fails `resolved.ensure_failed`. A retry changes only what still differs.
+The empty argument is fixed in the Rust code. It is how resolvectl clears a list. The order carries no command and no shell string. Each call has a 10 s limit. A change runs in a clean environment whose `PATH` is `/usr/sbin:/usr/bin:/sbin:/bin`.
+
+A command that fails stops the order. No later command runs, and no argument names another link. The three settings are read back. A read-back that differs fails `resolved.not_converged`. A command that cannot run, a link the output does not name, a link named twice, or a value that is not an address or `yes` or `no` fails `resolved.ensure_failed`. A retry changes only what still differs.
 
 It meets the [five conditions](#what-a-primitive-may-be):
 
