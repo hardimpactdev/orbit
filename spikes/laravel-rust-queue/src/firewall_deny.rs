@@ -23,7 +23,7 @@ use serde_json::Value;
 
 use crate::firewall_ingress::PhpIngress;
 use crate::activity_http::{Answer, error, request_id, respond};
-use crate::firewall::{self, Key, Kind};
+use crate::firewall::{self, Admission, Kind};
 
 pub async fn deny(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -39,11 +39,11 @@ pub async fn deny(
 }
 
 /// HTTP and MCP share this admission path. A new run publishes its start after the database commit.
-pub async fn admitted(peer: SocketAddr, node: &str, content: &[u8], key: Key, request_id: &str) -> (StatusCode, Value) {
+pub async fn admitted(peer: SocketAddr, node: &str, content: &[u8], key: Admission, request_id: &str) -> (StatusCode, Value) {
     firewall::started(admit(peer, node, content, key, request_id).await, Kind::Deny.name()).await
 }
 
-async fn admit(peer: SocketAddr, node: &str, content: &[u8], key: Key, request_id: &str) -> laravel::Result<(Answer, Option<i64>)> {
+async fn admit(peer: SocketAddr, node: &str, content: &[u8], key: Admission, request_id: &str) -> laravel::Result<(Answer, Option<i64>)> {
     let prelude = match firewall::prelude(peer, node, content, key, Kind::Deny, request_id).await? {
         Ok(prelude) => prelude,
         Err(answer) => return Ok((answer, None)),
@@ -52,7 +52,7 @@ async fn admit(peer: SocketAddr, node: &str, content: &[u8], key: Key, request_i
         Ok(data) => data,
         Err(details) => return Ok((error(StatusCode::UNPROCESSABLE_ENTITY, "validation.failed", "The request data is invalid.", details), None)),
     };
-    firewall::store_rule(&prelude.target, &data, Kind::Deny, prelude.consumer, prelude.keyed.as_ref(), request_id).await
+    firewall::store_rule(&prelude, &data, Kind::Deny, request_id).await
 }
 
 /// FirewallProtectedPorts::overlaps: two ports or ranges share at least one port.

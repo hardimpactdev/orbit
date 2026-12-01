@@ -13,7 +13,7 @@ test -d php || cp -a --reflink=auto ../routing-normal/php .
 test -d fixture || cp -a "$2/fixture" .' _ "$B" "$OLD"
 tar -C "$S/worker-routing" -cf - . | run tar -C "$B" -xf -
 run cp "$B/workflow-fw-worker-routing.yaml" "$B/repo/workflows/workflow-fw-worker-routing.yaml"
-tar -C apps/gateway -cf - bootstrap/app.php config/orbit.php routes/api/firewall.php app/Http/Middleware/{RouteRustFamily,HandleOperationIdempotency}.php app/Domain/Engine/Engine.php app/Jobs/Operations/{ReconcileSwampOperations,StartAdmittedSwampRun}.php app/Infrastructure/Engine/{RustEngineWorker,RustFirewallNotices,EngineBus}.php app/Console/Commands/EngineConsumeCommand.php app/Domain/Broadcasting/RecordBroadcast.php database/migrations/2027_04_02_000000_create_rust_firewall_notices.php | run tar -C "$B/php/apps/gateway" -xf -
+tar -C apps/gateway -cf - bootstrap/app.php config/orbit.php routes/api/firewall.php app/Http/Middleware/{RouteRustFamily,HandleOperationIdempotency}.php app/Domain/Engine/Engine.php app/Jobs/Operations/{ReconcileSwampOperations,StartAdmittedSwampRun}.php app/Infrastructure/Engine/{RustEngineWorker,RustFirewallNotices,RustFirewallStarts,EngineBus}.php app/Console/Commands/EngineConsumeCommand.php app/Domain/Broadcasting/RecordBroadcast.php app/Infrastructure/Swamp/StartSwampRun.php database/migrations/2027_04_02_{000000_create_rust_firewall_notices,000001_create_rust_firewall_starts}.php | run tar -C "$B/php/apps/gateway" -xf -
 tar -C "$S" -cf - routing/start fixture/{fx,holder.sh,target.sh} | run tar -C "$B" -xf -
 run python3 "$B/prepare.py" "$B"
 incus file push "${1:-/tmp/fw-worker-cargo/release/orbit-gateway-laravel-rust-queue}" "nested-gateway$B/rust-gateway.next" --mode 0755

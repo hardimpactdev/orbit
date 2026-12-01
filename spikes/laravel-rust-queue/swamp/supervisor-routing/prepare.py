@@ -31,8 +31,8 @@ elif action=='php':""")
 
 # The dashboard candidate adds an outbox table. Apply its shipped migration
 # before this fixture's first ordinary FPM request or consumer startup.
-migration = "database/migrations/2027_04_02_000000_create_rust_firewall_notices.php"
-if (base / "php/apps/gateway" / migration).is_file():
+for path in sorted((base / "php/apps/gateway/database/migrations").glob("2027_04_02_*_create_rust_firewall_*.php")):
+    migration = str(path.relative_to(base / "php/apps/gateway"))
     replace("control", f"        php artisan migrate --force --path={migration}\n", "")
     hook = 'php "$gateway/artisan" config:cache --no-ansi >/dev/null'
     replace("routing/start", hook, f'if [[ $action == start ]]; then php "$gateway/artisan" migrate --force --path={migration}; fi\n{hook}')

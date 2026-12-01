@@ -29,7 +29,7 @@ use crate::activity_http::{Answer, error, request_id, respond};
 use crate::engine::{self, WRITER};
 #[cfg(test)]
 use crate::firewall::fingerprint_for;
-use crate::firewall::{self, Created, Key, Kind};
+use crate::firewall::{self, Admission, Created, Kind};
 
 /// The validated selection: RemoveFirewallRuleRequest::filters().
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,11 +63,11 @@ pub async fn remove(
 }
 
 /// HTTP and MCP share this admission path. A new run publishes its start after the database commit.
-pub async fn admitted(peer: SocketAddr, node: &str, content: &[u8], key: Key, request_id: &str) -> (StatusCode, Value) {
+pub async fn admitted(peer: SocketAddr, node: &str, content: &[u8], key: Admission, request_id: &str) -> (StatusCode, Value) {
     firewall::started(admit(peer, node, content, key, request_id).await, Kind::Remove.name()).await
 }
 
-async fn admit(peer: SocketAddr, node: &str, content: &[u8], key: Key, request_id: &str) -> laravel::Result<(Answer, Option<i64>)> {
+async fn admit(peer: SocketAddr, node: &str, content: &[u8], key: Admission, request_id: &str) -> laravel::Result<(Answer, Option<i64>)> {
     let prelude = match firewall::prelude(peer, node, content, key, Kind::Remove, request_id).await? {
         Ok(prelude) => prelude,
         Err(answer) => return Ok((answer, None)),
@@ -114,7 +114,14 @@ async fn admit(peer: SocketAddr, node: &str, content: &[u8], key: Key, request_i
             return Ok((answer, None));
         }
     };
-    let input = intent(&rule, target.id, prelude.consumer, retain);
+    let mut input = intent(&rule, target.id, prelude.consumer, retain);
+    let workflow = match crate::firewall_swamp::plan(routed, prelude.swamp.as_ref(), target.id, &mut input) {
+        Ok(workflow) => workflow,
+        Err(answer) => {
+            tx.rollback().await?;
+            return Ok((answer, None));
+        }
+    };
     let lock_key = format!("node_firewall:{}", target.id);
     let id = match firewall::create_operation(&mut tx, Kind::Remove, target.id, &lock_key, &input, prelude.keyed.as_ref(), request_id).await? {
         Created::New(id) => id,
@@ -127,21 +134,15 @@ async fn admit(peer: SocketAddr, node: &str, content: &[u8], key: Key, request_i
             return Ok((answer, None));
         }
     };
-    if !routed {
-        // The PHP Gateway would run the Swamp workflow; this spike has none, so the request is refused and nothing is kept.
-        tx.rollback().await?;
-        return Ok((error(StatusCode::SERVICE_UNAVAILABLE, "spike.swamp_fallback_unavailable",
-            "This spike runs firewall.remove only on the engine.", json!({})), None));
-    }
     tx.query("update firewall_rules set status = 'removing', failed_step = null, error_code = null, updated_at = ? where id = ?")
         .bind(firewall::now())
         .bind(rule.id)
         .statement()
         .await?;
-    engine::record_start(&mut tx, id, target.id).await?;
+    crate::firewall_swamp::start(&mut tx, id, target.id, workflow.as_deref()).await?;
     let body = firewall::operation_data(&mut tx, id, false).await?;
     tx.commit().await?;
-    Ok(((StatusCode::ACCEPTED, json!({"data": body, "meta": {"request_id": request_id}}), None), Some(id)))
+    Ok(((StatusCode::ACCEPTED, json!({"data": body, "meta": {"request_id": request_id}}), None), routed.then_some(id)))
 }
 
 /// FirewallMutationInput::capture's `retain`: a desired (role-managed) rule with the same tuple owns the ufw line too. The
@@ -319,7 +320,7 @@ mod tests {
 
     #[test]
     fn the_intent_removes_the_rules_own_lines() {
-        let input = intent(&row(4, "any", "10.231.0.1"), 2, 1, false);
+        let mut input = intent(&row(4, "any", "10.231.0.1"), 2, 1, false);
         assert_eq!(input["firewall"], json!({"rule": {"node_id": 2, "action": "allow", "port": "8447", "protocol": "any",
             "source": "10.231.0.1", "comment": "orbit proof", "retain": false}, "ensure": "absent"}));
         assert_eq!((input["rule_id"].clone(), input["caller_node_id"].clone()), (json!(4), json!(1)));

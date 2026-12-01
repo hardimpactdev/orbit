@@ -7,7 +7,9 @@ namespace App\Http\Middleware;
 use App\Http\Requests\Activities\ListActivitiesRequest;
 use App\Http\Requests\Operations\StartsOperation;
 use App\Http\Responses\ApiErrorResponse;
+use App\Infrastructure\Engine\RustFirewallStarts;
 use App\Infrastructure\Processes\CommandDeadline;
+use App\Models\Node;
 use Closure;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Request;
@@ -55,6 +57,10 @@ final readonly class RouteRustFamily
             'X-Orbit-Request-Id' => $request->attributes->getString('orbit.request_id'),
         ];
         $start = StartsOperation::forRoute($route);
+        $node = $route->parameter('node');
+        if ($family === 'firewall' && $node instanceof Node && $start !== null && config()->string('orbit.rust_engine_socket') !== '') {
+            $headers['X-Orbit-Firewall-Swamp'] = RustFirewallStarts::context($node, $start->kind);
+        }
         if ($start?->keyed) {
             $identity = HandleOperationIdempotency::identity($request, $route, $start);
             if ($identity !== null) {

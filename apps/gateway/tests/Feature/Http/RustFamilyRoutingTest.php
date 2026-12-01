@@ -140,3 +140,12 @@ it('validates access before the idempotency header and never sends invalid heade
         ->assertForbidden()->assertJsonPath('error.code', 'node_access.required');
     Http::assertNothingSent();
 })->with(['empty' => [''], 'multiple' => [['first', 'second']], 'line break' => ["key\r\nX-Orbit-Ingress-Peer: 127.0.0.1"]]);
+
+it('only sends the trusted Gateway SSH capture or its public error to the private firewall handler', function (): void {
+    config(['orbit.rust_family_sockets.firewall' => '/test/backend.sock', 'orbit.rust_engine_socket' => '/test/worker.sock']);
+    Http::fake(fn () => Http::response(['data' => []]));
+    $this->postJson($this->allow, ['port' => '9001'], ['X-Orbit-Firewall-Swamp' => 'untrusted'])->assertOk();
+    $wire = Http::recorded()->first()[0]->header('X-Orbit-Firewall-Swamp')[0];
+    $captured = json_decode(base64_decode($wire, true), true, flags: JSON_THROW_ON_ERROR);
+    expect($captured['status'])->toBe(503)->and($captured['error']['code'])->toBe('swamp.ssh_target_unavailable');
+});

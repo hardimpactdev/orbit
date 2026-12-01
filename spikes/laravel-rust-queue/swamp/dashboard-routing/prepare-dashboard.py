@@ -22,5 +22,7 @@ replace('control', '        launch nats ', '        "$B/realtime" "$D" "$B" init
 replace('fixture/holder.sh', 'ip link set lo up', 'ip link set lo up\nsysctl -qw net.ipv4.ip_unprivileged_port_start=443')
 
 if release in ('php', 'rust'):
-    migration = 'database/migrations/2027_04_02_000000_create_rust_firewall_notices.php'
-    replace('control', '        "$B/realtime" "$D" "$B" init', f'        php artisan migrate --force --path={migration}\n        "$B/realtime" "$D" "$B" init')
+    migrations = sorted((base / 'php/apps/gateway/database/migrations').glob('2027_04_02_*_create_rust_firewall_*.php'))
+    assert migrations, 'candidate has no firewall notice schema'
+    commands = ''.join(f'        php artisan migrate --force --path={p.relative_to(base / "php/apps/gateway")}\n' for p in migrations)
+    replace('control', '        "$B/realtime" "$D" "$B" init', f'{commands}        "$B/realtime" "$D" "$B" init')

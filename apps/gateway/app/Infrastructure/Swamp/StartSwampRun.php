@@ -85,7 +85,10 @@ final readonly class StartSwampRun
             // Before routing and any credential: a copy's sync never starts beside a confirmed removal of that copy, on either engine.
             TaskSyncEngineFlow::refuseConfirmedRemoval($operation);
             // A kind on the Gateway state machine starts there, not on Swamp (ADR 0271 N4).
-            $engine = app(EngineKinds::class)->routes($operation);
+            $swampStart = $operation->state['swamp_start'] ?? null;
+            $pinnedSwamp = is_array($swampStart) && in_array($operation->kind, ['firewall.allow', 'firewall.deny', 'firewall.remove'], true)
+                && ($swampStart['owner'] ?? null) === 'swamp';
+            $engine = ! $pinnedSwamp && app(EngineKinds::class)->routes($operation);
             RouteUpdateEngineFlow::assertChain($operation, $engine);
             if ($engine) {
                 // An engine-eligible copy sync never starts beside its copy's removal: it is refused, not sent to Swamp. A plan the

@@ -37,6 +37,7 @@ worker() { launch worker "$B/rust-gateway" engine:worker; for _ in {1..100}; do 
 case $action in
     init)
         php artisan migrate --force --path=database/migrations/2027_04_02_000000_create_rust_firewall_notices.php
+        php artisan migrate --force --path=database/migrations/2027_04_02_000001_create_rust_firewall_starts.php
         php -r 'require "vendor/autoload.php"; $app=require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); echo App\Infrastructure\Engine\GatewayBus::config();' | sed "s@/var/lib/nats@$D/nats@" >"$D/nats.conf"
         echo 'http: 127.0.0.1:18222' >>"$D/nats.conf"
         launch nats "$SPIKE_NATS_BIN" -c "$D/nats.conf"

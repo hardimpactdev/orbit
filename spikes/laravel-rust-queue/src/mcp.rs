@@ -245,9 +245,9 @@ pub async fn handle(ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderM
                         }));
                         let content = crate::php_json::encode(&Value::Object(body));
                         let (status, body) = match name {
-                            FIREWALL_DENY => crate::firewall_deny::admitted(peer, &node, content.as_bytes(), key, &inner).await,
-                            FIREWALL_REMOVE => crate::firewall_remove::admitted(peer, &node, content.as_bytes(), key, &inner).await,
-                            _ => crate::firewall::admitted(peer, &node, content.as_bytes(), key, &inner).await,
+                            FIREWALL_DENY => crate::firewall_deny::admitted(peer, &node, content.as_bytes(), key.into(), &inner).await,
+                            FIREWALL_REMOVE => crate::firewall_remove::admitted(peer, &node, content.as_bytes(), key.into(), &inner).await,
+                            _ => crate::firewall::admitted(peer, &node, content.as_bytes(), key.into(), &inner).await,
                         };
                         api_result(status, body)
                     }
