@@ -10,7 +10,7 @@ use crate::api::{encode, Answer, NodeSystem, API_FAILED};
 use crate::container::{
     invalid, name_ok, refuse_auto_remove, system, target, unexpected, WhenStopped,
 };
-use crate::image::{digest_ok, resolve};
+use crate::image::reference_ok;
 use crate::Failure;
 
 #[derive(Debug, Deserialize)]
@@ -20,7 +20,7 @@ struct CreateInput {
     socket: Option<String>,
     name: String,
     state: Converge,
-    /// `sha256:` and 64 hex digits, the manifest digest. Docker receives the local image id it resolves to.
+    /// `repository@sha256:` and 64 hex digits. Docker receives this same reference as `Image`.
     image: String,
     #[serde(default)]
     mounts: Vec<MountInput>,
@@ -76,7 +76,7 @@ struct Spec {
 
 struct Want<'a> {
     name: &'a str,
-    /// The local image id, not the manifest digest the order named.
+    /// The pinned `repository@digest` the order named.
     image: &'a str,
     state: Converge,
     mounts: &'a [Mount],
@@ -92,9 +92,10 @@ const NONBLOCK: i32 = 0o4_000;
 
 /// Creates or converges one container when the order sets `create`. A repeat that already matches answers 0.
 ///
-/// Mounts and the env file are checked before any request, so a bad mount does not replace a container. The manifest
-/// digest is resolved to the local image id before a create or a comparison. A replacement is created, and started when
-/// the order wants it running, under another name while the current container stays. The current container is then
+/// Mounts and the env file are checked before any request, so a bad mount does not replace a container. Create sends
+/// the order's `repository@digest` as `Image`, the reference Docker resolves when the config digest differs. A
+/// replacement is created, and started when the order wants it running, under another name while the current container
+/// stays. The current container is then
 /// parked under a backup name. It stays, writable layer included, until the replacement reads back as ordered, and
 /// only then is it removed. A failed read-back puts it back on the ordered name, starts it again when it was running,
 /// and deletes the replacement. Env values are read from the named file and sent only as the create body's `Env`.
@@ -119,19 +120,19 @@ pub(crate) fn ensure(input: &Value) -> Result<u32, Failure> {
         return Err(invalid("create must be true"));
     }
     target(input.socket.as_deref(), &input.name, input.timeout_seconds)?;
-    if !digest_ok(&input.image) {
+    if !reference_ok(&input.image) {
         return Err(invalid("image"));
     }
     let mounts = checked_mounts(&input.mounts)?;
     let env = input.env.as_deref().map(read_env).transpose()?;
     let docker = system(input.socket.as_deref(), input.timeout_seconds);
-    let local = resolve(&docker, &input.image)?;
+    let declared = image_volumes(&docker, &input.image)?;
     let want = Want {
         name: &input.name,
-        image: &local.id,
+        image: &input.image,
         state: input.state,
         mounts: &mounts,
-        declared: &local.volumes,
+        declared: &declared,
         env: env.as_deref(),
     };
     let found = read_spec(&docker, want.name)?;
@@ -373,6 +374,23 @@ fn create_only(docker: &NodeSystem, want: &Want<'_>, name: &str) -> Result<Strin
             .ok_or_else(|| Failure::new(API_FAILED, format!("{url}: HTTP 201 with no Id"))),
         Answer { status, .. } => Err(Failure::new(API_FAILED, format!("{url}: HTTP {status}"))),
     }
+}
+
+/// Destinations declared by `Config.Volumes` of one image reference.
+fn image_volumes(docker: &NodeSystem, reference: &str) -> Result<BTreeSet<String>, Failure> {
+    let url = format!("/images/{}/json", encode(reference));
+    let answer = docker.request("GET", &url)?;
+    match answer.status {
+        200 => {}
+        404 => return Err(Failure::new(API_FAILED, format!("{reference} is not local"))),
+        _ => return Err(unexpected(&url, &answer)),
+    }
+    Ok(answer
+        .body
+        .pointer("/Config/Volumes")
+        .and_then(Value::as_object)
+        .map(|paths| paths.keys().filter(|path| !path.is_empty()).cloned().collect())
+        .unwrap_or_default())
 }
 
 fn spec_body(want: &Want<'_>) -> Value {

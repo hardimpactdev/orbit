@@ -58,7 +58,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (7, "docker.container.restart", &["docker.container.restart_parity"]),
         // `docker.container.read` takes `replay: "first"`, as `systemd.unit.read` does.
         (7, "docker.container.read", &["docker.container.read_replay"]),
-        // `docker.container.ensure` takes `create`, and with it an image digest, mounts and an env file.
+        // `docker.container.ensure` takes `create`, and with it a pinned image reference, mounts and an env file.
         (7, "docker.container.ensure", &["docker.container.create"]),
     ]
 }

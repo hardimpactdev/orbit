@@ -17,6 +17,8 @@ struct Container {
     started_at: String,
     auto_remove: bool,
     image: String,
+    /// The reference create sent. Empty means `Config.Image` is `image`.
+    config_image: String,
     /// The bytes of one label, to make an inspect as large as a container with large labels.
     label_bytes: usize,
     volumes: Vec<String>,
@@ -123,6 +125,7 @@ impl Fake {
                 started_at: "2026-11-28T10:00:00.5Z".to_owned(),
                 auto_remove: false,
                 image: "redis:7".to_owned(),
+                config_image: String::new(),
                 label_bytes: 0,
                 volumes: Vec::new(),
                 mounts: Vec::new(),
@@ -318,11 +321,12 @@ fn container_body(state: &State, name: &str) -> Value {
             })
         })
         .collect();
+    let config_image = if found.config_image.is_empty() { found.image.as_str() } else { found.config_image.as_str() };
     json!({"Id": found.id, "Name": format!("/{name}"), "Image": found.image,
         "State": {"Status": found.status, "StartedAt": found.started_at},
         "HostConfig": {"AutoRemove": found.auto_remove},
         "Mounts": mounts,
-        "Config": {"Image": found.image, "Env": env, "Labels": {"big": "x".repeat(found.label_bytes)}}})
+        "Config": {"Image": config_image, "Env": env, "Labels": {"big": "x".repeat(found.label_bytes)}}})
 }
 
 fn answer(state: &mut State, method: &str, target: &str, content_type: Option<&str>, body: &str) -> (u16, Option<Value>) {
@@ -538,6 +542,7 @@ fn create_container(state: &mut State, query: &str, body: &str) -> (u16, Option<
             started_at: "2026-11-28T10:00:00.5Z".to_owned(),
             auto_remove: false,
             image,
+            config_image: requested,
             label_bytes: 0,
             volumes: Vec::new(),
             mounts: held,
@@ -1689,8 +1694,12 @@ fn image_order(fake: &Fake, state: &str) -> Value {
     json!({"socket": fake.socket, "name": "redis", "digest": DIGEST, "state": state, "timeout_seconds": 3})
 }
 
+fn pinned_image() -> String {
+    format!("redis@{DIGEST}")
+}
+
 fn create_order(fake: &Fake, state: &str) -> Value {
-    json!({"socket": fake.socket, "name": "web-1", "state": state, "image": DIGEST, "timeout_seconds": 3, "create": true})
+    json!({"socket": fake.socket, "name": "web-1", "state": state, "image": pinned_image(), "timeout_seconds": 3, "create": true})
 }
 
 fn hold_image(fake: &Fake, name: &str, digest: &str, id: &str, volumes: &[&str]) {
@@ -1773,7 +1782,10 @@ fn drift_replaces_the_container_once() {
     let fake = Fake::new();
     hold_image(&fake, "redis", DIGEST, DIGEST, &[]);
     assert_eq!(ensure_code(&create_order(&fake, "running")), Ok(1));
-    fake.change("web-1", |container| container.image = OTHER_DIGEST.to_owned());
+    fake.change("web-1", |container| {
+        container.image = OTHER_DIGEST.to_owned();
+        container.config_image = OTHER_DIGEST.to_owned();
+    });
     assert_eq!(ensure_code(&create_order(&fake, "running")), Ok(1));
     assert_eq!(fake.state.lock().expect("state").containers["web-1"].image, DIGEST);
     assert_eq!(creates(&fake).len(), 2);
@@ -1859,17 +1871,20 @@ fn absent_refuses_an_in_use_image_with_two_repository_references() {
 }
 
 #[test]
-fn create_uses_the_local_image_id_when_the_manifest_digest_differs() {
+fn create_sends_the_repository_digest_when_the_config_digest_differs() {
     let fake = Fake::new();
     hold_image(&fake, "redis", DIGEST, CONFIG, &[]);
+    let reference = pinned_image();
     assert_eq!(ensure_code(&create_order(&fake, "running")), Ok(1));
     let id = {
         let state = fake.state.lock().expect("state");
         let container = &state.containers["web-1"];
         assert_eq!(container.image, CONFIG);
+        assert_eq!(container.config_image, reference);
         let body = &state.create_bodies[0];
-        assert!(body.contains(CONFIG), "{body}");
+        assert!(body.contains(&format!("\"Image\":\"{reference}\"")), "{body}");
         assert!(!body.contains(&format!("\"Image\":\"{DIGEST}\"")), "{body}");
+        assert!(!body.contains(&format!("\"Image\":\"{CONFIG}\"")), "{body}");
         container.id.clone()
     };
     assert_eq!(ensure_code(&create_order(&fake, "running")), Ok(0));

@@ -1,7 +1,5 @@
 //! `docker.image.ensure`: one image present at a digest the order names, or absent.
 
-use std::collections::BTreeSet;
-
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -33,12 +31,6 @@ enum Presence {
 struct Inspected {
     id: String,
     digests: Vec<String>,
-}
-
-/// The local image id for a manifest digest, and the destinations its `Config.Volumes` declares.
-pub(crate) struct Resolved {
-    pub(crate) id: String,
-    pub(crate) volumes: BTreeSet<String>,
 }
 
 /// Converges one image to the digest the order names and answers the number of changes. A repeat of the same digest
@@ -152,90 +144,6 @@ fn absent(
             format!("{name}@{digest} is still there"),
         )),
     }
-}
-
-/// The local image id and declared volume paths for `digest`. A bare digest is not a create reference: on the classic
-/// store it addresses the image id, which can differ from the manifest digest.
-///
-/// # Errors
-///
-/// `docker.api_failed` when the digest is not local, names more than one image, or an inspect is not that image.
-pub(crate) fn resolve(docker: &NodeSystem, digest: &str) -> Result<Resolved, Failure> {
-    let id = local_id(docker, digest)?;
-    let volumes = declared_volumes(docker, &id)?;
-    Ok(Resolved { id, volumes })
-}
-
-/// The image id whose own id or `RepoDigests` is `digest`.
-fn local_id(docker: &NodeSystem, digest: &str) -> Result<String, Failure> {
-    let url = "/images/json?digests=1";
-    let answer = docker.request("GET", url)?;
-    if answer.status != 200 {
-        return Err(unexpected(url, &answer));
-    }
-    let Some(items) = answer.body.as_array() else {
-        return Err(Failure::new(
-            API_FAILED,
-            format!("{url}: a list that is not an array"),
-        ));
-    };
-    let mut ids = BTreeSet::new();
-    for item in items {
-        let Some(id) = item.get("Id").and_then(Value::as_str).filter(|id| !id.is_empty()) else {
-            continue;
-        };
-        if id == digest || repo_has(item, digest) {
-            ids.insert(id.to_owned());
-        }
-    }
-    match (ids.pop_first(), ids.pop_first()) {
-        (Some(id), None) => Ok(id),
-        (None, _) => Err(Failure::new(API_FAILED, format!("{digest} is not local"))),
-        (Some(_), Some(_)) => Err(Failure::new(
-            API_FAILED,
-            format!("{digest} names more than one image"),
-        )),
-    }
-}
-
-fn repo_has(item: &Value, digest: &str) -> bool {
-    item.get("RepoDigests")
-        .and_then(Value::as_array)
-        .is_some_and(|digests| {
-            digests.iter().filter_map(Value::as_str).any(|held| {
-                held == digest
-                    || held
-                        .rsplit_once('@')
-                        .is_some_and(|(_, tail)| tail == digest)
-            })
-        })
-}
-
-/// Destinations declared by `Config.Volumes` of the image `id`.
-fn declared_volumes(docker: &NodeSystem, id: &str) -> Result<BTreeSet<String>, Failure> {
-    let url = format!("/images/{}/json", encode(id));
-    let answer = docker.request("GET", &url)?;
-    if answer.status != 200 {
-        return Err(unexpected(&url, &answer));
-    }
-    match answer.body.get("Id").and_then(Value::as_str) {
-        Some(found) if found == id => {}
-        _ => {
-            return Err(Failure::new(API_FAILED, format!("{url}: Id is not {id}")));
-        }
-    }
-    Ok(answer
-        .body
-        .pointer("/Config/Volumes")
-        .and_then(Value::as_object)
-        .map(|paths| {
-            paths
-                .keys()
-                .filter(|path| !path.is_empty())
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default())
 }
 
 /// Whether any container, stopped ones included, was created from the local image `id`.
@@ -365,6 +273,14 @@ fn repository_ok(name: &str) -> bool {
         first = false;
     }
     true
+}
+
+/// `repository@sha256:` and 64 lower-case hex digits. The repository has no tag.
+pub(crate) fn reference_ok(image: &str) -> bool {
+    let Some((name, digest)) = image.rsplit_once('@') else {
+        return false;
+    };
+    repository_ok(name) && digest_ok(digest)
 }
 
 /// `sha256:` and 64 lower-case hex digits.
