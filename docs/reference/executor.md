@@ -618,7 +618,7 @@ A file matches by its permission bits and its SHA-256. A directory matches by it
 
 A tree that differs is built in a private directory beside the destination. The archive is read again, the stage is checked against the same manifest, the stage's mode is set to `0755`, and one rename moves it into place. When the destination is absent, that rename is the only change of the name. When the destination is a different directory, the two directories exchange names and the previous tree is then removed. A failure before that rename removes only the stage, so the previous tree stays.
 
-So `archive.unpack` meets the [five conditions](#what-a-primitive-may-be): one destination directory, no Orbit name or path, the paths, the digest and the format from the order, desired state with a read-back, and a format the order names rather than a command.
+So `archive.unpack` meets the [five conditions](#what-a-primitive-may-be). It is one destination directory. The name holds no Orbit path. The order sends the paths, the digest and the format. It reads the tree, changes it only where it differs, and reads it back. The format is a named field, and the primitive runs no command.
 
 #### Inside an instance
 
