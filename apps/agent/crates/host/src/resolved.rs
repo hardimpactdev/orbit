@@ -29,9 +29,17 @@ struct Input {
 }
 
 struct State {
-    servers: Vec<IpAddr>,
+    servers: Vec<Endpoint>,
     domains: Vec<String>,
     default_route: bool,
+}
+
+/// One DNS server as `resolvectl dns` prints it.
+enum Endpoint {
+    /// A plain address, with no port, interface index or TLS server name.
+    Address(IpAddr),
+    /// An address plus a port, an interface index or a TLS server name.
+    Extended,
 }
 
 /// Converges the DNS servers, routing domains and default-route flag of one link.
@@ -40,6 +48,7 @@ struct State {
 /// `resolvectl domain` and `resolvectl default-route`, changes only a setting that differs, reads the three back, and
 /// answers how many changed. A repeat answers `0`. Each command takes the link as its own argument. A failed command
 /// runs no further command. An empty server or domain list is cleared with one empty argument, fixed in this code.
+/// A server printed with a port, a TLS server name or an interface index differs from the plain address and is replaced.
 ///
 /// # Errors
 ///
@@ -59,7 +68,7 @@ pub fn link_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
     let link = input.link.as_str();
     let held = read(system, link)?;
     let mut changes = 0;
-    if held.servers != wanted {
+    if !servers_match(&held.servers, &wanted) {
         apply(system, "dns", link, &input.servers)?;
         changes += 1;
     }
@@ -78,7 +87,7 @@ pub fn link_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
         changes += 1;
     }
     let back = read(system, link)?;
-    if back.servers != wanted
+    if !servers_match(&back.servers, &wanted)
         || back.domains != input.domains
         || back.default_route != input.default_route
     {
@@ -92,7 +101,7 @@ pub fn link_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
 }
 
 fn read(system: &impl System, link: &str) -> Result<State, Failure> {
-    let servers = addresses(&field(system, "dns", link)?)?;
+    let servers = endpoints(&field(system, "dns", link)?)?;
     let domains = field(system, "domain", link)?;
     let default_route = flag(&field(system, "default-route", link)?)?;
     Ok(State {
@@ -166,15 +175,119 @@ fn link_line(line: &str) -> Option<(&str, Vec<String>)> {
     Some((name, rest.split_whitespace().map(str::to_owned).collect()))
 }
 
-fn addresses(values: &[String]) -> Result<Vec<IpAddr>, Failure> {
-    let mut servers = Vec::with_capacity(values.len());
-    for value in values {
-        let server = value
-            .parse::<IpAddr>()
-            .map_err(|_| Failure::new("resolved.ensure_failed", "a server is not an address"))?;
-        servers.push(server);
+/// The observed servers match when each one is that plain address. A port, an interface index or a TLS server name
+/// is part of the endpoint, so the endpoint differs and the plain address replaces it.
+fn servers_match(observed: &[Endpoint], wanted: &[IpAddr]) -> bool {
+    observed.len() == wanted.len()
+        && observed.iter().zip(wanted).all(
+            |(endpoint, address)| matches!(endpoint, Endpoint::Address(held) if held == address),
+        )
+}
+
+fn endpoints(values: &[String]) -> Result<Vec<Endpoint>, Failure> {
+    values.iter().map(|value| endpoint(value)).collect()
+}
+
+/// `resolvectl` prints `address`, `address:port`, `address#name`, `address%index`, and those parts together.
+/// An IPv6 address with a port is `[address]:port`. The order names a plain address, so any added part differs.
+fn endpoint(value: &str) -> Result<Endpoint, Failure> {
+    let (host, server_name) = take_server_name(value)?;
+    let (host, interface) = take_interface(host)?;
+    let (address, port) = take_address(host)?;
+    if port.is_none() && interface.is_none() && server_name.is_none() {
+        return Ok(Endpoint::Address(address));
     }
-    Ok(servers)
+    Ok(Endpoint::Extended)
+}
+
+fn take_server_name(value: &str) -> Result<(&str, Option<&str>), Failure> {
+    let Some((host, name)) = value.split_once('#') else {
+        return Ok((value, None));
+    };
+    if !tls_server_name(name) {
+        return Err(not_an_address());
+    }
+    Ok((host, Some(name)))
+}
+
+fn take_interface(value: &str) -> Result<(&str, Option<&str>), Failure> {
+    let Some((host, interface)) = value.split_once('%') else {
+        return Ok((value, None));
+    };
+    if !interface_suffix(interface) {
+        return Err(not_an_address());
+    }
+    Ok((host, Some(interface)))
+}
+
+fn take_address(value: &str) -> Result<(IpAddr, Option<u16>), Failure> {
+    if let Some(rest) = value.strip_prefix('[') {
+        let (address, port) = bracketed_address(rest)?;
+        return Ok((address, Some(port)));
+    }
+    if let Ok(address) = value.parse::<IpAddr>() {
+        return Ok((address, None));
+    }
+    let (address, port) = ipv4_with_port(value)?;
+    Ok((address, Some(port)))
+}
+
+fn bracketed_address(rest: &str) -> Result<(IpAddr, u16), Failure> {
+    let Some((inside, after)) = rest.split_once(']') else {
+        return Err(not_an_address());
+    };
+    let address = inside
+        .parse::<IpAddr>()
+        .ok()
+        .filter(IpAddr::is_ipv6)
+        .ok_or_else(not_an_address)?;
+    let Some(port) = after.strip_prefix(':') else {
+        return Err(not_an_address());
+    };
+    Ok((address, port_number(port)?))
+}
+
+fn ipv4_with_port(value: &str) -> Result<(IpAddr, u16), Failure> {
+    let Some((host, port)) = value.rsplit_once(':') else {
+        return Err(not_an_address());
+    };
+    let address = host
+        .parse::<IpAddr>()
+        .ok()
+        .filter(IpAddr::is_ipv4)
+        .ok_or_else(not_an_address)?;
+    Ok((address, port_number(port)?))
+}
+
+fn port_number(value: &str) -> Result<u16, Failure> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(not_an_address());
+    }
+    let parsed = value.parse::<u32>().ok().ok_or_else(not_an_address)?;
+    u16::try_from(parsed)
+        .ok()
+        .filter(|port| *port > 0)
+        .ok_or_else(not_an_address)
+}
+
+/// A TLS server name `resolvectl` can print after `#`: non-empty, at most 255 bytes, with no spaces.
+fn tls_server_name(value: &str) -> bool {
+    (1..=255).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| !byte.is_ascii_whitespace() && !byte.is_ascii_control())
+}
+
+/// The `%index` or `%name` `resolvectl` prints on a link-local address.
+fn interface_suffix(value: &str) -> bool {
+    (1..=15).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b':' | b'-'))
+}
+
+fn not_an_address() -> Failure {
+    Failure::new("resolved.ensure_failed", "a server is not an address")
 }
 
 fn flag(values: &[String]) -> Result<bool, Failure> {
