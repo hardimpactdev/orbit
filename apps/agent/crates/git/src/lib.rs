@@ -1074,15 +1074,22 @@ impl NodeSystem {
         Ok(PlainRead::Bytes(ran.stdout))
     }
 
-    /// Whether `path` is present beneath the opened admitted directory. `None` when this system holds no handle.
-    fn exists_opened(&self, path: &Path) -> Option<bool> {
-        let root = self.root.as_ref()?;
-        let opened = self.opened.as_ref()?;
-        let relative = path.strip_prefix(root).ok()?;
-        match file_state(opened, relative) {
-            Ok(state) => Some(state.is_some()),
-            Err(_) => Some(false),
-        }
+    /// Whether `path` is present beneath the opened admitted directory.
+    ///
+    /// `Ok(None)` when this system holds no handle. `Ok(Some(false))` is a confirmed absence. `Ok(Some(true))` means an
+    /// entry is there.
+    ///
+    /// # Errors
+    ///
+    /// `git.read_failed` when the path cannot be stated. An access or I/O error is that failure, not absence.
+    fn exists_opened(&self, path: &Path) -> Result<Option<bool>, Failure> {
+        let (Some(root), Some(opened)) = (self.root.as_ref(), self.opened.as_ref()) else {
+            return Ok(None);
+        };
+        let Ok(relative) = path.strip_prefix(root) else {
+            return Ok(None);
+        };
+        file_state(opened, relative).map(|state| Some(state.is_some()))
     }
 
     /// The live path of `at` opened from the admitted directory. `Ok(None)` when this system holds no handle.
@@ -1121,8 +1128,8 @@ impl NodeSystem {
     ///
     /// # Errors
     ///
-    /// `git.run_failed` when the handle is missing or the directory cannot be opened, or `git.input_invalid` for a path
-    /// that is not normal.
+    /// `git.read_failed` on `EACCES` or `EIO`. `git.run_failed` when the handle is missing, the directory is not there
+    /// ([`DIRECTORY_MISSING`]), or the open fails for another reason. `git.input_invalid` for a path that is not normal.
     pub(crate) fn open_held(&self, relative: &Path) -> Result<OwnedFd, Failure> {
         let Some(opened) = &self.opened else {
             return Err(Failure::new(
@@ -1135,9 +1142,10 @@ impl NodeSystem {
 
     /// Whether a path resolves, following links, to anything, as `Path::exists` answers it on the Node: a path below a regular
     /// file, a dangling link or a link loop does not. Beneath an opened admitted directory the handle answers, not the path.
+    /// An access or I/O error from that handle fails the call. It is not reported as absence.
     pub(crate) fn exists(&self, code: &'static str, path: &Path) -> Result<bool, Failure> {
         if self.guest.is_none() {
-            if let Some(found) = self.exists_opened(path) {
+            if let Some(found) = self.exists_opened(path)? {
                 return Ok(found);
             }
             return Ok(path.exists());
@@ -1537,6 +1545,21 @@ fn live_path(fd: &OwnedFd) -> Result<PathBuf, Failure> {
         .map_err(|_| Failure::new("git.run_failed", "the directory could not be opened"))
 }
 
+/// Detail of an `openat` that found no directory. A scan may treat this as absence. Access and I/O errors use another code.
+pub(crate) const DIRECTORY_MISSING: &str = "the directory is not there";
+
+/// The `openat` that just failed. `EACCES` and `EIO` are `git.read_failed`, so a scan does not treat them as absence.
+/// `ENOENT` uses [`DIRECTORY_MISSING`].
+fn directory_open_failure() -> Failure {
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(libc::EACCES | libc::EIO) => {
+            Failure::new("git.read_failed", "the directory could not be read")
+        }
+        Some(libc::ENOENT) => Failure::new("git.run_failed", DIRECTORY_MISSING),
+        _ => Failure::new("git.run_failed", "the directory could not be opened"),
+    }
+}
+
 /// Opens `relative` from `root`, refusing a symbolic link on any component. An empty `relative` is `root` itself.
 fn open_directory_at(root: &OwnedFd, relative: &Path) -> Result<OwnedFd, Failure> {
     let failed = || Failure::new("git.run_failed", "the directory could not be opened");
@@ -1551,7 +1574,7 @@ fn open_directory_at(root: &OwnedFd, relative: &Path) -> Result<OwnedFd, Failure
             )
         };
         if next < 0 {
-            return Err(failed());
+            return Err(directory_open_failure());
         }
         // SAFETY: `next` is a new descriptor. Replacing `current` closes the previous one.
         current = unsafe { OwnedFd::from_raw_fd(next) };

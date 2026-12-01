@@ -1611,6 +1611,8 @@ A `file` contributes its text and each line. An `env` file contributes each `KEY
 
 `discover`, when set, is `{path, contains?}`. `path` is an absolute directory inside `root`. A source with `scope` `inner` is a relative path under a child of that directory. The child counts only when that source exists there as a plain file, and its name contains `contains` when that fragment is set. A symlink is not a child. The name filter alone leaves the child uncounted. No counted child fails `git.export_unavailable`. An inner source without `discover` fails `git.input_invalid`.
 
+A walk of `discover`, or of the repository beneath `root`, fails `git.read_failed` on `EACCES`, `EIO`, or a failed open. The scan returns no verdict. A directory that is not there, and a discover list with no counted child, fail `git.export_unavailable`. A missing repository fails `git.repository_missing`.
+
 The scan walks `rev-list --objects <head> --not <start>` and reads each object with `cat-file`, after reading its size, then checks the object's hash without copying the bytes into a second buffer. It keeps a count per value, not a hit list. Each value's match in an object is one count, then each private-key block in a blob or a commit. A private-key block is the fixed `BEGIN`/`END PRIVATE KEY` form with at least two body lines and 100 body bytes once white space is removed. A marker alone is not a key.
 
 More than 100,000 objects, an object over 8 MiB, or a listing over 16 MiB fails `git.export_unavailable` before a verdict.
