@@ -153,12 +153,18 @@ impl Read {
 
     /// Writes the row when PHP would. Audit errors are logged and never change the response.
     pub async fn finish(self, status: u16, error_code: Option<&'static str>) {
+        self.finish_with_target(status, error_code, None).await;
+    }
+
+    /// As finish(), with CommandActivityTargetResolver's subject: (morph class, id, target node id), set when the route
+    /// bound its model.
+    pub async fn finish_with_target(self, status: u16, error_code: Option<&'static str>, target: Option<(&'static str, i64, Option<i64>)>) {
         let failed = status >= 400;
         if !failed && !self.sampled().await {
             return;
         }
         let error_code = failed.then(|| error_code.map_or_else(|| format!("http.{status}"), str::to_owned));
-        if let Err(error) = self.write(failed, error_code).await {
+        if let Err(error) = self.write(failed, error_code, target).await {
             tracing::error!(%error, command = self.command, "read audit write failed");
         }
     }
@@ -178,7 +184,7 @@ impl Read {
         }
     }
 
-    async fn write(&self, failed: bool, error_code: Option<String>) -> laravel::Result<()> {
+    async fn write(&self, failed: bool, error_code: Option<String>, target: Option<(&'static str, i64, Option<i64>)>) -> laravel::Result<()> {
         let caller_node_id: Option<i64> = laravel::db::connection("gateway")?
             .query("select id from nodes where wireguard_ip = ? and status = 'active' limit 1")
             .bind(self.caller_ip.clone())
@@ -192,8 +198,8 @@ impl Read {
         laravel::db::connection("gateway")?
             .query(
                 "insert into activity_log (log_name, description, event, properties, request_id, command, caller_node_id,
-                   caller_ip, status, duration_ms, error_code, created_at, updated_at)
-                 values ('commands', ?, 'command', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                   caller_ip, status, duration_ms, error_code, created_at, updated_at, subject_type, subject_id, target_node_id)
+                 values ('commands', ?, 'command', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(self.command)
             .bind(php_json::encode(&properties))
@@ -206,6 +212,9 @@ impl Read {
             .bind(error_code)
             .bind(self.created_at.clone())
             .bind(now())
+            .bind(target.map(|t| t.0))
+            .bind(target.map(|t| t.1))
+            .bind(target.and_then(|t| t.2))
             .insert()
             .await?;
         Ok(())

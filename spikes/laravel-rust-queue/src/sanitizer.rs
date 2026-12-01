@@ -277,6 +277,26 @@ fn properties_at(items: Vec<(Key, Value)>, path: &str) -> Value {
     php_array(out)
 }
 
+/// A decoded JSON value as PHP's json_decode(assoc) then json_encode leaves it: objects whose keys are 0..n-1 in order,
+/// and empty objects, become lists, recursively.
+pub fn php_value(value: Value) -> Value {
+    match value {
+        Value::Object(_) | Value::Array(_) => match entries(value) {
+            Some(items) => php_array(items.into_iter().map(|(k, v)| (k, php_value(v))).collect()),
+            None => Value::Array(vec![]),
+        },
+        scalar => scalar,
+    }
+}
+
+/// array_filter() over a decoded JSON object or list, keeping PHP's keys, then encoded as PHP does.
+pub fn php_filter(value: Value, keep: impl Fn(&Value) -> bool) -> Value {
+    match entries(value) {
+        Some(items) => php_array(items.into_iter().filter(|(_, v)| keep(v)).map(|(k, v)| (k, php_value(v))).collect()),
+        None => Value::Array(vec![]),
+    }
+}
+
 /// CommandActivityInputSanitizer::sanitizeProperties() for a JSON object (string keys only).
 pub fn sanitize_properties(map: Map<String, Value>) -> Value {
     properties_at(map.into_iter().map(|(k, v)| (php_key(&k), v)).collect(), "")

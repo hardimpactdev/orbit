@@ -373,6 +373,52 @@ The `activity-show` behaviour for a missing id is unchanged. The list is not exp
 | show the found attempt | 14.9 / 31.3 ms | 0.27 / 0.34 ms |
 | list 422 | 16.7 / 27.4 ms | 0.28 / 0.35 ms |
 
+## HTTP: `GET /api/v1/operations/{operation}` (`bin/operation-probe.sh`)
+
+A read that complements alert investigation: the overdue alert's payload carries `operation_id`, and the manifest's `operation-show` (GET `/api/v1/operations/{operation}`, path input `operation`, query input `after_sequence`) reads that Operation. Rust port: `src/operation_show.rs`.
+
+**PHP contract, in order:**
+1. `whereNumber('operation')`: a non-numeric id matches no route. It is a 404 with `details: []` before any route middleware: no peer check, no audit row.
+2. **Peer check:** 403 for an unknown or inactive peer.
+3. **Binding:** `resolveRouteBinding()` with `publiclyVisible()`, so private Conn kinds answer 404, plus `caller_node_name` via a subselect on `input->caller_node_id`.
+4. **Access:** `ServingNode::OperationOwning`, i.e. the Operation's Node whatever its status, else the single active Gateway. Then `NodeAccessAuthorizer::allows()`:
+   - control plane: the active Gateway node, or the remembered serving host;
+   - Gateway authority: an edge to `activeGatewayId()`, the first active Node with an active gateway role, by id;
+   - otherwise an edge to the serving node itself.
+
+   Rust's activity routes now share this general rule (`allows_serving`), and their regression probes pass.
+5. **Validation:** `ShowOperationRequest` validates `after_sequence` (`integer`, `min:0`), which is then unused.
+6. **Response:** `OperationData::summary()`:
+   - `input` keeps only scalars and strings of ≤ 512 **bytes**;
+   - `result` with PHP's array encoding;
+   - `steps` from `state.native_progress.steps`, skipping malformed rows;
+   - the current step's times from the **last** `active` entry, in insertion order;
+   - `error` with `stderr_recorded` (absent for `operation.timed_out`), `overdue_since`, `hold_wait_reason`, `ready_at`;
+   - `poll_after_seconds`.
+7. **Audit:** the read audit with the bound Operation as subject (`App\Models\Operation`, id, `node_id` as target).
+
+**Tested** on synthetic fixtures (`http/operation-fixtures.sql`: node 6 a non-Gateway owner, node 7 with an edge to node 6 only, Operations with no node, an inactive owner and a private kind). **26 of 26 cases match:**
+- **Node-6 Operation:** allowed for a Gateway-edge caller, the node-6-edge caller and the Gateway node; denied for a caller without edges and for **node 6 itself** (no edge to itself), with serving node 6.
+- **Gateway-fallback Operation:** allowed for a Gateway-edge caller and the serving host; denied for the node-6-edge caller and a caller without edges, with serving node 1.
+- **Inactive-owner (node 4) Operation:** denied for the node-6-edge caller with serving node 4; allowed for a Gateway-edge caller.
+- **Summary details:**
+  - the input boundary: `ascii_512` and `multibyte_512` (`é` × 256) kept; their 513-byte versions, a nested object and a list dropped; null, bool and float kept;
+  - `result` `{}` → `[]` and `{"0","1"}` → a list;
+  - one malformed step skipped;
+  - the last-inserted `active` entry wins;
+  - poll 15 (long running), 2 (queued / waiting), `null` (terminal);
+  - a hold reason; `caller_node_id` as a string (null) and of no Node (id kept, name null);
+  - the failure shapes, and leading zeros (`010`).
+- **Errors:** 404 for a private kind, a missing id, and a missing id before access; 403 for an unknown peer; the non-numeric 404 (no peer check); `after_sequence` 0 accepted, −1 / `x` / empty refused, and 403 before 422.
+- **Audit rows:** identical, 24 per side. 20 carry the Operation as subject (those where binding ran), and the non-numeric request wrote none on either side.
+
+| median / p95, 200 verified requests | PHP (FrankenPHP + Octane) | laravel-rust |
+| --- | --- | --- |
+| 200 node-6 Operation (boundary input) | 4.0 / 8.9 ms | 0.36 / 0.60 ms |
+| 200 Gateway-fallback Operation | 5.0 / 11.0 ms | 0.35 / 0.63 ms |
+| 403 caller without edges | 4.4 / 7.9 ms | 0.38 / 0.69 ms |
+| 404 missing | 3.1 / 6.4 ms | 0.26 / 0.32 ms |
+
 ## Run
 
 ```bash
@@ -389,5 +435,6 @@ bin/e2e.sh 20                                       # end to end: PHP commit →
 bin/list-probe.sh 200                               # activity:list parity, divergences, audit and timings
 bin/mcp-list-probe.sh 100                           # MCP activity-list and the discover-then-show chain
 bin/retry.sh                                        # rejected delivery per worker, followed through MCP (~1 min)
+bin/operation-probe.sh 200                          # operation:show parity, audit and timings
 bin/warm.sh                                         # warm edit loop (restores src/main.rs)
 ```

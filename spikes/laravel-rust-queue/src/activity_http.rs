@@ -44,8 +44,8 @@ pub fn error(status: StatusCode, code: &'static str, message: &str, details: Val
 
 #[derive(laravel::db::FromRow)]
 pub struct NodeRow {
-    id: i64,
-    name: String,
+    pub id: i64,
+    pub name: String,
 }
 
 #[derive(laravel::db::FromRow)]
@@ -67,7 +67,7 @@ pub struct ActivityRow {
 }
 
 #[derive(laravel::db::FromRow)]
-struct One {
+pub struct One {
     value: Option<String>,
 }
 
@@ -141,6 +141,12 @@ pub async fn active_peer(peer: SocketAddr) -> laravel::Result<Result<NodeRow, An
 
 /// RequireNodeAccess with ServingNode::Gateway: None when allowed, else the 403 answer.
 pub async fn gateway_access(consumer: &NodeRow) -> laravel::Result<Option<Answer>> {
+    gateway_nodes_access(consumer).await
+}
+
+/// ServingNodeResolver::gateway() and the RequireNodeAccess loop over it: exactly one active Gateway node, which the
+/// consumer must be allowed to reach; else the 403 answer (serving node null when there is not exactly one).
+pub async fn gateway_nodes_access(consumer: &NodeRow) -> laravel::Result<Option<Answer>> {
     let gateways = gateway_db()?
         .query(
             "select n.id, n.name from nodes n where n.status = 'active' and exists (select 1 from node_roles r
@@ -154,21 +160,29 @@ pub async fn gateway_access(consumer: &NodeRow) -> laravel::Result<Option<Answer
             json!({"consumer_node": consumer_ref, "serving_node": null}))));
     }
     let gateway = &gateways[0];
-    if !allows(consumer.id, gateway.id).await? {
+    if !allows_serving(consumer.id, gateway.id).await? {
         return Ok(Some(error(StatusCode::FORBIDDEN, "node_access.required", "Node access is required.",
             json!({"consumer_node": consumer_ref, "serving_node": {"id": gateway.id, "name": gateway.name}}))));
     }
     Ok(None)
 }
 
-/// NodeAccessAuthorizer::allows() for the Gateway scope. Ids come typed (i64) from the rows above, so a value of
-/// another type fails the row decode and the request answers 500 rather than granting access.
-async fn allows(consumer: i64, gateway: i64) -> laravel::Result<bool> {
-    if consumer <= 0 || gateway <= 0 {
+/// NodeAccessAuthorizer::allows(consumer, serving), for a consumer already found active. Ids come typed (i64) from
+/// their rows, so a value of another type fails the row decode and the request answers 500 rather than granting access.
+///
+/// Control-plane authority (the active Gateway node, or the remembered serving host), then Gateway authority (an edge
+/// to the active Gateway), then an edge to the serving node itself.
+pub async fn allows_serving(consumer: i64, serving: i64) -> laravel::Result<bool> {
+    if consumer <= 0 || serving <= 0 {
         return Ok(false);
     }
-    if consumer == gateway {
-        return Ok(true); // the consumer is the active Gateway node
+    let gateway_role = gateway_db()?
+        .query("select null as value from node_roles where node_id = ? and role = 'gateway' and status = 'active' limit 1")
+        .bind(consumer)
+        .select_one_as::<One>()
+        .await?;
+    if gateway_role.is_some() {
+        return Ok(true); // isGatewayNode(): the consumer is active (checked by the caller) with an active gateway role
     }
     // GatewayServingHost::nodeId(): the Gateway-scope (scope_id 0) setting, a canonical positive decimal. An encrypted
     // (is_secret) value is not decrypted here, so it grants nothing: fails closed where PHP would decrypt it.
@@ -180,15 +194,29 @@ async fn allows(consumer: i64, gateway: i64) -> laravel::Result<bool> {
         .filter(|v| v.as_bytes().first().is_some_and(|b| (b'1'..=b'9').contains(b)) && v.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|v| v.parse::<i64>().ok());
     if host == Some(consumer) {
-        return Ok(true); // the remembered serving host; the consumer was already found active
+        return Ok(true);
     }
-    let edge = gateway_db()?
-        .query("select null as value from node_access where consumer_node_id = ? and serving_node_id = ? limit 1")
-        .bind(consumer)
-        .bind(gateway)
-        .select_one_as::<One>()
+    // NodeAccessAuthorizer::activeGatewayId(): the first active Node with an active gateway role, by id (no
+    // exactly-one check; that check belongs to ServingNodeResolver::gateway()).
+    let active_gateway = gateway_db()?
+        .query(
+            "select n.id, n.name from nodes n where n.status = 'active' and exists (select 1 from node_roles r
+               where r.node_id = n.id and r.role = 'gateway' and r.status = 'active') order by n.id limit 1",
+        )
+        .select_one_as::<NodeRow>()
         .await?;
-    Ok(edge.is_some())
+    for target in active_gateway.map(|g| g.id).into_iter().chain([serving]) {
+        let edge = gateway_db()?
+            .query("select null as value from node_access where consumer_node_id = ? and serving_node_id = ? limit 1")
+            .bind(consumer)
+            .bind(target)
+            .select_one_as::<One>()
+            .await?;
+        if edge.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// ActivityData::fromModel()->toArray(), with the properties sanitizer.

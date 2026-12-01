@@ -14,6 +14,7 @@
 mod activity_http;
 mod activity_list;
 mod mcp;
+mod operation_show;
 mod php_json;
 mod read_audit;
 mod sanitizer;
@@ -299,6 +300,7 @@ fn main() -> ExitCode {
             routing.api(|route| {
                 route.get("/v1/activities", activity_list::list);
                 route.get("/v1/activities/{activity}", activity_http::show);
+                route.get("/v1/operations/{operation}", operation_show::show);
             });
             // No route group: the MCP endpoint has its own peer check, as routes/ai.php gives it.
             routing.routes(|route| {
