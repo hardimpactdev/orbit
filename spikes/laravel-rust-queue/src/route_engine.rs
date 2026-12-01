@@ -160,12 +160,13 @@ pub(crate) fn config_apply(
 }
 
 pub(crate) fn for_kind(kind: &str) -> bool {
-    kind == "route.create"
+    matches!(kind, "route.create" | "route.destroy")
 }
 
 pub(crate) fn plan<'a>(kind: &str, input: &'a Value) -> Option<&'a Value> {
     match kind {
         "route.create" => input.get("route_create"),
+        "route.destroy" => Some(input),
         _ => None,
     }
 }
@@ -209,10 +210,14 @@ pub(crate) async fn bind(
 }
 
 pub(crate) async fn local_step(
+    kind: &str,
     plan: &Value,
     step: &Step,
     outputs: &Outputs,
 ) -> laravel::Result<Option<String>> {
+    if kind == "route.destroy" {
+        return local_withdrawal(plan, step, outputs).await;
+    }
     match step.action.as_str() {
         "certificate.sign" => {
             let leaf = &plan["leaves"][0];
@@ -448,4 +453,84 @@ pub(crate) async fn probe_tls(address: &str, domain: &str, root: &str) -> larave
         }
     }
     Err(invalid("route.probe_failed"))
+}
+
+pub(crate) fn host_input(
+    kind: &str,
+    plan: &Value,
+    step: &Step,
+    outputs: &Outputs,
+) -> laravel::Result<Option<Value>> {
+    match kind {
+        "route.create" => crate::route_create::input(plan, step, outputs),
+        "route.destroy" => crate::route_destroy::input(plan, step, outputs),
+        _ => Err(invalid("route.unknown_kind")),
+    }
+}
+
+async fn local_withdrawal(
+    plan: &Value,
+    step: &Step,
+    outputs: &Outputs,
+) -> laravel::Result<Option<String>> {
+    use crate::{engine, route_destroy};
+    if step.name.starts_with("identity-") {
+        return route_destroy::identity(plan, outputs).map(Some);
+    }
+    if step.name == "grace" {
+        return Ok(None);
+    }
+    if step.name.starts_with("guard-") {
+        let node = step
+            .name
+            .strip_prefix("guard-")
+            .and_then(|value| value.parse::<i64>().ok())
+            .ok_or_else(|| invalid("route.unknown_gateway_step"))?;
+        let read = observation(outputs, &format!("caddyread-{node}"))?;
+        let mut content = None;
+        if read["type"] != "symlink" {
+            let report = engine::node_report(node).await?;
+            let features = report["features"]
+                .as_array()
+                .ok_or_else(|| invalid("route.capability_report_missing"))?;
+            if features
+                .iter()
+                .any(|feature| feature == "file.read_content")
+            {
+                let operation = plan["operation_id"]
+                    .as_i64()
+                    .ok_or_else(|| invalid("route.operation_missing"))?;
+                content = Some(
+                    route_destroy::read_caddy(|input| engine::request_file(operation, node, input))
+                        .await?,
+                );
+            }
+        }
+        return route_destroy::guard(plan, outputs, content.as_deref()).map(Some);
+    }
+    if step.name.starts_with("sibling-") {
+        let sibling = &plan["rust_sibling"];
+        if !sibling.is_null() {
+            let home = std::env::var_os("ORBIT_HOME")
+                .map(PathBuf::from)
+                .ok_or_else(|| invalid("route.probe_failed"))?;
+            let ca = home.join("ca/root.pem");
+            if std::fs::read(&ca).map_err(|_| invalid("route.probe_failed"))?
+                != text(plan, "rust_root_certificate")?.as_bytes()
+            {
+                return Err(invalid("certificate.root_changed"));
+            }
+            return route_destroy::probe_sibling(
+                text(sibling, "address")?
+                    .parse()
+                    .map_err(|_| invalid("route.probe_address_invalid"))?,
+                text(sibling, "domain")?,
+                &ca,
+            )
+            .await
+            .map(Some);
+        }
+        return Ok(None);
+    }
+    Err(invalid("route.unknown_gateway_step"))
 }

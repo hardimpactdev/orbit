@@ -31,6 +31,8 @@ mod operation_show;
 mod php_json;
 mod read_audit;
 mod route_create;
+mod route_destroy;
+mod route_ingress;
 mod route_engine;
 mod sanitizer;
 
@@ -467,7 +469,10 @@ fn main() -> ExitCode {
                 return;
             }
             if private_route {
-                routing.api(|route| { route.post("/v1/routes", route_create::admit); });
+                routing.api(|route| {
+                    route.post("/v1/routes", route_create::admit);
+                    route.delete("/v1/routes/{route}", route_ingress::destroy);
+                });
                 return;
             }
             if private_activity {

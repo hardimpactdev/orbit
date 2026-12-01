@@ -6,11 +6,13 @@ namespace App\Http\Middleware;
 
 use App\Http\Requests\Activities\ListActivitiesRequest;
 use App\Http\Requests\Operations\StartsOperation;
+use App\Http\Requests\Routes\RemoveRouteRequest;
 use App\Http\Requests\Routes\StoreRouteRequest;
 use App\Http\Responses\ApiErrorResponse;
 use App\Infrastructure\Engine\RustFirewallStarts;
 use App\Infrastructure\Processes\CommandDeadline;
 use App\Infrastructure\Routes\RustRouteCreatePlan;
+use App\Infrastructure\Routes\RustRouteWithdrawalPlan;
 use App\Models\Node;
 use Closure;
 use Illuminate\Http\Client\ConnectionException;
@@ -50,7 +52,10 @@ final readonly class RouteRustFamily
             $body = '';
         } elseif ($family === 'route') {
             $query = '';
-            $body = json_encode(app(RustRouteCreatePlan::class)->capture(app(StoreRouteRequest::class)), JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
+            $plan = $route->named('route:destroy')
+                ? app(RustRouteWithdrawalPlan::class)->capture(app(RemoveRouteRequest::class), (int) $route->originalParameter('route'))
+                : app(RustRouteCreatePlan::class)->capture(app(StoreRouteRequest::class));
+            $body = json_encode($plan, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
         } else {
             $query = $request->server->getString('QUERY_STRING');
             // Firewall writes consume parsed FormRequest input. Retry identity uses the public request below.

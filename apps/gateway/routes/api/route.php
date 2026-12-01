@@ -28,5 +28,6 @@ Route::middleware([
         ->name('route:target:unset');
     Route::delete('routes/{route}', [RoutesController::class, 'destroy'])
         ->whereNumber('route')
+        ->middleware(RouteRustFamily::class.':route')
         ->name('route:destroy');
 });
