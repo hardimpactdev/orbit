@@ -480,9 +480,6 @@ pub fn archive_pack(system: &impl System, input: &serde_json::Value) -> Result<P
     if !absolute(&input.source) || !absolute(&input.archive) {
         return Err(invalid("archive"));
     }
-    if input.source == input.archive || nested(&input.archive, &input.source) {
-        return Err(invalid("the archive sits inside the source"));
-    }
     let source = system.path(&input.source);
     let archive = system.path(&input.archive);
     require_dir(&source, "the source")?;
@@ -491,6 +488,11 @@ pub fn archive_pack(system: &impl System, input: &serde_json::Value) -> Result<P
         .filter(|path| !path.as_os_str().is_empty())
         .ok_or_else(|| pack_failed("the archive has no parent"))?;
     require_dir(parent, "the parent of the archive")?;
+    let source_at = anchor(&source)?;
+    let archive_at = anchor(&archive)?;
+    if overlaps(&archive_at, &source_at)? {
+        return Err(invalid("the archive sits inside the source"));
+    }
     let listed = list_tree(&source)?;
     let entries =
         u32::try_from(listed.len()).map_err(|_| refused("the archive has too many entries"))?;
