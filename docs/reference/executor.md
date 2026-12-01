@@ -1398,7 +1398,9 @@ Without `not_remotes`, `skip`, `tips_refs` and blob lists, or with `not_remotes:
 
 `head` and `start` are full object ids. `sources` names up to 64 absolute paths, in order, each `file`, `env` or `wireguard`. A missing file and a link are skipped. A `file` contributes its text and each line. An `env` file contributes each `KEY=VALUE`, a commented-out line included, with quotes and an inline comment removed. A `wireguard` file contributes each `PrivateKey` and `PresharedKey`. A value under 16 bytes is skipped. The first copy of a byte string wins.
 
-The scan walks `rev-list --objects <head> --not <start>` and reads each object with `cat-file`, then checks the object's hash. In that order, each remaining value's first match in an object is one hit, then each private-key block in a blob or a commit. A private-key block is the fixed `BEGIN`/`END PRIVATE KEY` form with at least two body lines and 100 body bytes once white space is removed. A marker alone is not a key. `body`, a relative path inside the repository, is read after the objects, up to 65536 bytes, and its values count the same way. A value that any blob of `start` already holds is then dropped. A private-key hit stays.
+The scan walks `rev-list --objects <head> --not <start>` and reads each object with `cat-file`, then checks the object's hash. In that order, each remaining value's first match in an object is one hit, then each private-key block in a blob or a commit. A private-key block is the fixed `BEGIN`/`END PRIVATE KEY` form with at least two body lines and 100 body bytes once white space is removed. A marker alone is not a key.
+
+`body`, a relative path inside the repository, is read after the objects, up to 65536 bytes, and its values count the same way. A value that any blob of `start` already holds is then dropped. A private-key hit stays.
 
 A head or start that is not a commit in the repository fails `git.export_unavailable` before a verdict. A missing repository fails `git.repository_missing`. The commands are fixed in the crate. The order names paths and kinds, not a script and not an argument list.
 
