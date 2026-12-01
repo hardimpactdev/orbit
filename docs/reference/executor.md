@@ -138,6 +138,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `docker.container.ensure` | One existing Docker container: running, stopped or absent | Built; [its contract](#the-docker-family) | The container branches of the process family |
 | `docker.container.read` | The run, status and image of one Docker container, read only; with `replay` (feature `docker.container.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#the-docker-family) | The container branch of `process.read_instance` |
 | `docker.container.restart` | One run of one Docker container, restarted at most once per order | Built; [its contract](#the-docker-family) | The container branches of the process family |
+| `docker.volume.ensure` | One named Docker volume: present with the order's labels, or absent when those labels match and it is unused | Built; [its contract](#the-docker-family) | The named volume a flow keeps or removes |
 | `dotenv.ensure` | Keys of one dotenv file | Built | The `APP_URL` edit of `route.publish_site`; the `.env` merge of `instance.checkout` |
 | `file.ensure` | One file, folder or link on the Node or in one Incus instance (`at`): content from a blob or another file, owner, mode, a digest it must still hold, or absent | Built | Most of `instance.prepare`, `instance.club_key` and `instance.names`; the file removals of `instance.destroy`, `instance.clear_base` and `instance.sync_base`; its bundle push |
 | `file.line.ensure` | One line or one marked block of lines in a file, present or absent | Built ([contract](#one-line-of-a-file)) | The `/etc/hosts` and NSS edits of `instance.start` and `instance.prepare` |
@@ -153,6 +154,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `hostname.ensure` | The host name of the machine the executor runs on: the kernel's and `/etc/hostname` | Built; [its contract](#the-host-name) | The host name steps of `instance.start` and `instance.names` |
 | `http.probe` | One HTTP answer, read with a bounded wait and a typed expectation, on the Node or in one Incus instance's network namespace (feature `http.probe.at`) | Built | The Caddy read-back of `route.withdraw_site`; the readiness waits of `instance.t3` and `instance.fleet_ready` |
 | `incus.acl.ensure` | One network ACL | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
+| `incus.acl.read` | One network ACL: its owner, description, configuration, rules, users and ETag, or its absence, read only | Built; [its contract](#incusaclread) | The read a flow takes before it writes that ACL |
 | `incus.device.ensure` | One device of one Incus instance | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.instance.ensure` | One Incus instance: copied from a snapshot, running, stopped or absent. Features: a forced stop from `Frozen` (`incus.instance.stop_frozen`), a socket inside a root (`incus.socket_root`), `config` (`incus.instance.ensure_config`), [the id-map shift](#the-id-map-shift) (`incus.instance.unshift`) | Built; [its contract](#the-incus-family) | The copy in `instance.clone`, `instance.start`, `instance.stop`, the removal in `instance.destroy`, the guest starts of `instance.fleet_ready` |
 | `incus.instance.read` | The state, configuration and snapshots of one Incus instance, read only; with `expanded` (feature `incus.instance.read_expanded`) its type, `ephemeral` and expanded disks; with `ready` (`incus.instance.read_ready`) after Incus is ready; with `devices` (`incus.instance.read_devices`); also inside a root (`incus.socket_root`) | Built; [its contract](#the-incus-family) | The seed choice of `instance.clone`; the machine id read of `instance.prepare` |
@@ -1733,7 +1735,7 @@ An executor with the `git` family reports these features (`orbit_executor_git::f
 
 ### The incus family
 
-The `incus` family (`crates/incus`) holds the Incus primitives of the [catalogue](#the-catalogue). App-dev enables it from agent 0.39.0 (`NodeExecutorInput::FamilySince`), because its Incus holds the instances; vpn and the Gateway's Node hold none. No flow sends it yet. Each primitive talks to the Incus REST API over its unix socket, one HTTP/1.0 request per connection, and never runs the `incus` command. It targets the Node, because the instance may not exist yet. Every write's receipt is fenced like the host primitives that change a resource; `incus.instance.read`, `incus.pool.read`, `incus.volume.list` and `incus.volume.read` only read.
+The `incus` family (`crates/incus`) holds the Incus primitives of the [catalogue](#the-catalogue). App-dev enables it from agent 0.39.0 (`NodeExecutorInput::FamilySince`), because its Incus holds the instances; vpn and the Gateway's Node hold none. No flow sends it yet. Each primitive talks to the Incus REST API over its unix socket, one HTTP/1.0 request per connection, and never runs the `incus` command. It targets the Node, because the instance may not exist yet. Every write's receipt is fenced like the host primitives that change a resource; `incus.acl.read`, `incus.instance.read`, `incus.pool.read`, `incus.volume.list` and `incus.volume.read` only read.
 
 | Action | Input | What it does |
 | --- | --- | --- |
@@ -1943,7 +1945,7 @@ Each speaks the Incus REST API over its unix socket and runs no command. The soc
 
 | Primitive | Input | Work |
 | --- | --- | --- |
-| `incus.acl.ensure` | `project`, `name`, `state` `present` or `absent`, `timeout_ms`, optional `socket`; `present` also takes `description`, `config` (string map) and `ingress` and `egress` rules | Reads `/1.0/network-acls/<name>`. Creates it, or replaces description, configuration and rules with `PUT` under the `ETag` it read, only when one differs. `absent` deletes it only when `used_by` is empty, else `incus.acl_in_use`. |
+| `incus.acl.ensure` | `project`, `name`, `state` `present` or `absent`, `timeout_ms`, optional `socket`; `present` also takes `description`, `config`, rules and `etag` | Creates the ACL, or replaces a differing description, configuration or rules with `PUT` under the given `ETag`, else its own read. `absent` deletes an unused ACL, else `incus.acl_in_use`. |
 | `incus.device.ensure` | `project`, `instance`, `device` (the device key), `state`, `timeout_ms`, optional `socket`; `present` takes `config`, a string map with a `type` | Reads the instance's own devices and writes them back with `PUT` under the `ETag` it read, with only that key set or removed |
 | `incus.volume.ensure` | `project`, `pool`, `name` (a custom volume), `state`, `timeout_ms`, optional `socket`; `present` takes `source` and optional `config` and `take_from`; `absent` takes optional `with_snapshots` | `present` copies the source without its snapshots and sets each given key that differs; `absent` deletes exactly that custom volume when nothing uses it and, without `with_snapshots`, it holds no snapshot or backup |
 
@@ -2009,6 +2011,43 @@ Their receipts are fenced like `incus.instance.ensure`'s, because they are steps
 Every input is typed. An unknown field, a name that is not one plain path part (`[A-Za-z0-9][A-Za-z0-9_.-]{0,62}`), a socket that is not a plain absolute path, or a `timeout_ms` outside its range refuses `incus.input_invalid` before any request. Each primitive reads the resource back after a change and answers `applied` with its number of changes. When the read-back differs from the input, it fails `incus.not_converged`. A socket it cannot open, an API error or a failed operation answers `incus.api_failed`; its detail goes only to the executor's log.
 
 They meet the [five conditions](#what-a-primitive-may-be). Each acts on one Incus resource, a program on the host with its own interface. Its name and input describe the ACL, device or volume, and the Gateway sends every project, pool, name, device, rule and key; the Rust code holds only the Incus default socket and the `user.source` and `user.source.copying` keys. Each is desired state with a read-back. Each sends only typed JSON that it builds itself, never a command from the order.
+
+#### incus.acl.read
+
+`incus.acl.read` takes `project`, `name`, `timeout_ms` (1000 to 600000) and optionally `socket`, checked as `incus.acl.ensure` checks them. An unknown field fails `incus.input_invalid` before any request. It never writes and runs outside the journal.
+
+It sends one `GET /1.0/network-acls/<name>?project=<project>`. A 404 answers `{"state": "absent"}`. Incus also answers 404 for a project it does not hold, which reads the same. A present ACL answers `{"state": "present", "project", "description", "config", "ingress", "egress", "used_by", "etag"}`.
+
+`project` is the project on the ACL Incus returned. It is a non-empty string and must equal the requested project, the same check as `name`. Incus serves an ACL from `default` when `features.networks` is off. A request for another project then fails `incus.api_failed`. A shared ACL is read by its effective project. `etag` is that answer's `ETag`. A present ACL with none fails `incus.api_failed`.
+
+`config` is the ACL's configuration as a map of strings. `ingress` and `egress` list the rules in Incus's order. Each rule carries every field `incus.acl.ensure` compares (`action`, `state`, `description`, `source`, `destination`, `protocol`, `source_port`, `destination_port`, `icmp_type`, `icmp_code`), and a field Incus left unset reads as `""`. `used_by` lists Incus's URLs of the resources that use the ACL. Incus answers `null` for none, which reads as `[]`.
+
+An answer for another name or project, without a string description, with a configuration or rule field that is not a string, or with a `used_by` that is not a list of strings, fails `incus.api_failed`. Any other Incus error fails the same way. The answer is bounded at 60 KiB like the other reads.
+
+The read is how a flow learns the rules it does not own. `instance.connection_environment` adds connection rules and reconciles the descriptions it owns. `instance.node_service_detach` replaces the rules whose description starts with its own prefix. The bridge writer adds and removes endpoint rules on one ACL. Each of those steps reads one ACL, decides the full desired rules in the Gateway, and writes them with `incus.acl.ensure`.
+
+`incus.acl.ensure` takes optional `etag` (feature `incus.acl.ensure_etag`). `etag` applies to the `PUT` only. The Gateway sends the `ETag` from this read, and that `PUT` uses it as `If-Match`. A live `ETag` that differs fails `incus.acl_changed` and writes nothing, so the caller reads again and plans again. Without `etag`, the `PUT` uses the `ETag` of ensure's own read. A delete is not conditional on this Incus, so `etag` with `absent` fails `incus.input_invalid` before any DELETE. An earlier executor refuses the unknown field. The feature has no version gate.
+
+The bridge writer also keeps host files and reads Docker's DNAT table. Those are not Incus resources, and no primitive holds them. Withdrawal discovery is an open migration step. It still lists every live ACL whose name is `instance-` and a number, including a leftover the Gateway does not know. `incus.acl.read` is not that inventory. Checking only names the Gateway knows can remove a shared bridge rule while another live ACL still admits the endpoint. That live list stays until a replacement is proved.
+
+It meets the [five conditions](#what-a-primitive-may-be): one network ACL, no Orbit name, the project and name from the Gateway, read only, and one fixed request.
+
+#### Caller steps
+
+These are the Incus steps of `instance.connection_environment`, `instance.node_service_detach`, `instance.php_index`, the bridge writer and the container-host bootstrap, against the primitives that hold them. A step this table does not name yet has no primitive.
+
+| Step | Primitive |
+| --- | --- |
+| Read one network ACL | `incus.acl.read` |
+| Write one network ACL, including the bridge writer's rules once the Gateway has chosen them | `incus.acl.ensure` |
+| The bridge writer's host files and its read of Docker's DNAT table | Not an Incus resource |
+| Read an instance, including its snapshot names and creation times | `incus.instance.read` |
+| Copy, start, stop or remove an instance, and selected config on a copy that records its source | `incus.instance.ensure` |
+| One device of one instance. The bridge writer attaches no device | `incus.device.ensure` |
+| Read one storage pool | `incus.pool.read` |
+| Copy or remove one custom volume | `incus.volume.ensure` |
+| List the volumes of one pool | `incus.volume.list` |
+| Read one volume, including its snapshot names and creation times | `incus.volume.read` |
 
 #### No ZFS dataset repair
 
@@ -2088,16 +2127,18 @@ An executor with the `incus` family reports these features (`orbit_executor_incu
 | `incus.instance.ensure_config` | `incus.instance.ensure` | `config` with `source` |
 | `incus.instance.read_devices` | `incus.instance.read` | `devices: true` |
 | `incus.volume.ensure_take` | `incus.volume.ensure` | `take_from` on `present` |
+| `incus.acl.ensure_etag` | `incus.acl.ensure` | `etag` on the `PUT` only |
 
 ### The docker family
 
-The `docker` family (`crates/docker`) holds the Docker primitives of the [catalogue](#the-catalogue). App-dev enables it from agent 0.42.0 (`NodeExecutorInput::FamilySince`), because its Processes run as host Docker containers. A Process's container start and stop send the parity `docker.container.ensure`, and its restart `docker.container.read` and the parity `docker.container.restart` ([`process.restart`](/reference/gateway-engine#processrestart)). Each primitive talks to the Docker Engine API over its unix socket, one HTTP/1.0 request per connection, and never runs the `docker` command. It targets the Node, because `absent` leaves no container. The receipts of `docker.container.ensure` and `docker.container.restart` are fenced like the host primitives that change a resource; `docker.container.read` only reads.
+The `docker` family (`crates/docker`) holds the Docker primitives of the [catalogue](#the-catalogue). App-dev enables it from agent 0.42.0 (`NodeExecutorInput::FamilySince`), because its Processes run as host Docker containers. A Process's container start and stop send the parity `docker.container.ensure`, and its restart `docker.container.read` and the parity `docker.container.restart` ([`process.restart`](/reference/gateway-engine#processrestart)). Each primitive talks to the Docker Engine API over its unix socket, one HTTP/1.0 request per connection, and never runs the `docker` command. It targets the Node, because `absent` leaves no container. The receipts of `docker.container.ensure`, `docker.container.restart` and `docker.volume.ensure` are fenced like the host primitives that change a resource; `docker.container.read` only reads.
 
 | Action | Input | What it does |
 | --- | --- | --- |
 | `docker.container.ensure` | `name`, `state` (`running`, `stopped` or `absent`), `timeout_seconds` (1 to 600), and optionally `stop_seconds`, `force` and `socket`; with `parity` (feature `docker.container.parity`) also `image` | Converges one existing container to the state, reads it back, and answers its changes (`applied`). See below for `parity`. |
 | `docker.container.read` | `name`, `timeout_seconds` (1 to 600), and optionally `socket` and `replay: "first"` | Answers the container's `{"id", "started_at", "status", "image"}` as JSON (`output`). Reads only, outside the journal unless `replay` asks for it. See below. |
 | `docker.container.restart` | `name`, `timeout_seconds` (1 to 600), and optionally `stop_seconds` and `socket`; with `parity` (feature `docker.container.restart_parity`) `image`, `expect` and `restart_seconds` instead of `stop_seconds` | Restarts the container at most once per order and answers `{"restarted", "started_at"}` (`output`), under `parity` `{"restarted", "id", "started_at"}`. See below for `parity`. |
+| `docker.volume.ensure` | `name`, `labels`, `state` (`present` or `absent`), `timeout_seconds` (1 to 600), and optionally `socket` | Converges one named volume: `present` creates a missing one with the order's labels, and `absent` removes it only when unused and those labels match. See below. |
 
 The input refuses an unknown field, so it carries no command or argument list. Its only image is the `parity` read-back's, which is compared and never sent to Docker. `name` is one Docker container name, `[A-Za-z0-9][A-Za-z0-9_.-]{0,127}`, with no wildcard or separator. `stop_seconds` is Docker's clean-stop wait before a kill, 10 without it, and must be under `timeout_seconds`. `socket` is an absolute path, and the Docker default `/var/run/docker.sock` without it. Anything else fails `docker.input_invalid` before any request.
 
@@ -2202,7 +2243,28 @@ They meet the [five conditions](#what-a-primitive-may-be). Each acts on one Dock
 
 `docker.container.ensure` reads back the desired state and answers 0 changes on a repeat; the restart is bound to its order, as the rule allows; the read changes nothing. The input is typed and carries no command; the Rust code fixes every request.
 
-An executor reports `docker.container.ensure` and `docker.container.restart` in its actions from agent 0.42.0, and `docker.container.read` from the next agent release, so the Gateway admits a flow that uses them only on Nodes that report them.
+An executor reports `docker.container.ensure` and `docker.container.restart` in its actions from agent 0.42.0, and `docker.container.read` from the next agent release, so the Gateway admits a flow that uses them only on Nodes that report them. It reports `docker.volume.ensure` with the other actions of the family.
+
+#### docker.volume.ensure
+
+`docker.volume.ensure` converges one named Docker volume. The order decides retention with `state`: `present` keeps the volume, and `absent` removes it. `name` is one volume name, in the same shape as a container name. `socket` and `timeout_seconds` follow the checks above. An unknown field fails `docker.input_invalid` before any request. The driver is `local`, fixed in Rust. The order sends no driver or command.
+
+`labels` is the ownership map, one to 32 entries. Each key and each value is a non-empty string of at most 256 bytes, with no space or control character. Any other map fails `docker.input_invalid` before a request. Create writes the map onto the new volume. An existing volume matches when every named label is present with the same value. A label the order leaves out stays out of the comparison. A missing or different label refuses `docker.volume_label_mismatch` before any delete, and the volume's files stay.
+
+| Found | Ordered | Change |
+| --- | --- | --- |
+| Missing | `present` | `POST /volumes/create` with that name, driver `local` and the order's labels, then a read-back. One change |
+| The named volume whose labels match | `present` | Nothing. Its files stay. The answer is 0 |
+| A volume whose `Name` is not the ordered name | `present` or `absent` | Refuses `docker.volume_unrelated`. It does not create or delete |
+| The named volume whose labels differ | `present` or `absent` | Refuses `docker.volume_label_mismatch` before any delete. Its files stay |
+| Missing | `absent` | Nothing. A repeat is 0 |
+| `UsageData.RefCount` above 0, or any container mounts it, when the labels match | `absent` | Refuses `docker.volume_in_use` and does not delete |
+| The named volume, unused, labels matching | `absent` | `DELETE /volumes/<name>`. A 409 is `docker.volume_in_use`. A 404 means it went meanwhile |
+| Still present after a delete, or missing or differently labeled after a create | either | `docker.readback_mismatch` |
+
+`RefCount` of -1 or 0 does not by itself mean the volume is free. The label check comes first: a volume whose labels differ is refused and no container list or delete runs. When the labels match, a `GET /containers/json?all=1` filtered to that volume name answers whether a container mounts it, and only then may a delete run. A kept volume is read again and left as it is. A created or deleted volume is read back by the same name, and a created one must show the order's labels.
+
+It meets the [five conditions](#what-a-primitive-may-be). It acts on one Docker volume. It holds no Orbit name or path: the only fixed path is the Docker default socket, and the driver is fixed in Rust. The order sends the volume name, the labels that mark it, and whether it should remain. The label keys and values come from the order. It reads the volume, creates a missing one with those labels or deletes an unused one whose labels match, reads it back, and answers 0 on a repeat. The input is typed and carries no command.
 
 #### Features of the docker family
 

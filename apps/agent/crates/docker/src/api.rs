@@ -55,9 +55,18 @@ impl NodeSystem {
     /// Sends one request and answers Docker's status and body. The connect, every write, every read and the answer itself
     /// share the one deadline: an answer that arrives in slow fragments fails once the deadline passes.
     pub(crate) fn request(&self, method: &str, path: &str) -> Result<Answer, Failure> {
+        self.exchange(method, path, None, &[])
+    }
+
+    /// [`Self::request`] with a JSON body (`Content-Type: application/json`). The body is never copied into an error.
+    pub(crate) fn request_json(&self, method: &str, path: &str, body: &[u8]) -> Result<Answer, Failure> {
+        self.exchange(method, path, Some("application/json"), body)
+    }
+
+    fn exchange(&self, method: &str, path: &str, content_type: Option<&str>, body: &[u8]) -> Result<Answer, Failure> {
         let late = || Failure::new(TIMEOUT, format!("{method} {path}: past the deadline"));
         let io = |error: std::io::Error| io_failure(method, path, &error);
-        let mut stream = self.send(method, path)?;
+        let mut stream = self.send(method, path, content_type, body)?;
         let mut raw = Vec::new();
         let mut buffer = [0_u8; 8192];
         loop {
@@ -93,7 +102,7 @@ impl NodeSystem {
     /// [`Self::read_fields`], reading `T` from the body of every answer whose status `carries` admits.
     pub(crate) fn read_fields_when<T: DeserializeOwned>(&self, path: &str, carries: impl Fn(u16) -> bool) -> Result<(u16, Option<T>), Failure> {
         let fail = |detail: String| Failure::new(API_FAILED, format!("GET {path}: {detail}"));
-        let stream = self.send("GET", path)?;
+        let stream = self.send("GET", path, None, &[])?;
         let mut body = std::io::BufReader::new(Within { stream, system: self }).take(MAX_INSPECT);
         let head = Self::head(&mut body, "GET", path)?;
         let status = status(&head).map_err(|detail| fail(detail.to_owned()))?;
@@ -115,7 +124,7 @@ impl NodeSystem {
 
     /// Sends one request and answers only Docker's status and whether the answer names a `Location`; its body is never read.
     pub(crate) fn status(&self, method: &str, path: &str) -> Result<(u16, bool), Failure> {
-        let stream = self.send(method, path)?;
+        let stream = self.send(method, path, None, &[])?;
         let mut answer = std::io::BufReader::new(Within { stream, system: self });
         let head = Self::head(&mut answer, method, path)?;
         let status = status(&head).map_err(|detail| Failure::new(API_FAILED, format!("{method} {path}: {detail}")))?;
@@ -144,19 +153,25 @@ impl NodeSystem {
         Ok(head)
     }
 
-    /// Connects and sends one request without a body, within the deadline, and answers the open connection.
-    fn send(&self, method: &str, path: &str) -> Result<UnixStream, Failure> {
+    /// Connects and sends one request, within the deadline, and answers the open connection. `body` is sent after the
+    /// headers and is never copied into an error.
+    fn send(&self, method: &str, path: &str, content_type: Option<&str>, body: &[u8]) -> Result<UnixStream, Failure> {
         let late = || Failure::new(TIMEOUT, format!("{method} {path}: past the deadline"));
         let io = |error: std::io::Error| io_failure(method, path, &error);
         let mut stream = self.connect().map_err(io)?;
-        let request =
-            format!("{method} {path} HTTP/1.0\r\nHost: docker\r\nContent-Length: 0\r\n\r\n");
+        let content_type = content_type.map_or_else(String::new, |kind| format!("Content-Type: {kind}\r\n"));
+        let header = format!(
+            "{method} {path} HTTP/1.0\r\nHost: docker\r\n{content_type}Content-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let mut request = header.into_bytes();
+        request.extend_from_slice(body);
         let mut sent = 0;
         while sent < request.len() {
             stream
                 .set_write_timeout(Some(self.remaining().ok_or_else(late)?))
                 .map_err(io)?;
-            match stream.write(&request.as_bytes()[sent..]) {
+            match stream.write(&request[sent..]) {
                 Ok(0) => {
                     return Err(Failure::new(
                         API_FAILED,

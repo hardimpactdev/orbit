@@ -191,6 +191,8 @@ actions! {
     DockerContainerRead = "docker.container.read", Docker, Node, read_only;
     /// Restart one Docker container at most once per order, through the Docker Engine API (ADR 0271 N3). Its target is the Node.
     DockerContainerRestart = "docker.container.restart", Docker, Node, fenced, once_per_order;
+    /// Converge one named Docker volume: present, or absent when it is unused (ADR 0271 N3). Its target is the Node.
+    DockerVolumeEnsure = "docker.volume.ensure", Docker, Node, fenced;
     /// Converge keys of one dotenv file (ADR 0271 N3). Its target is the Node.
     DotenvEnsure = "dotenv.ensure", Host, Node, fenced;
     /// Converge one file, folder or link, or its absence (ADR 0271 N3). Its target is the Node.
@@ -227,6 +229,9 @@ actions! {
     HttpProbe = "http.probe", Host, Node, read_only;
     /// One network ACL in one Incus project, with its rules, or absent, through the Incus API (ADR 0271 N3). Its target is the Node.
     IncusAclEnsure = "incus.acl.ensure", Incus, Node, fenced;
+    /// Read one network ACL's description, configuration, rules and users through the Incus API (ADR 0271 N3). Read-only.
+    /// Its target is the Node, because the ACL may not exist.
+    IncusAclRead = "incus.acl.read", Incus, Node, read_only;
     /// One device key of one Incus instance, or absent, through the Incus API (ADR 0271 N3). Its target is the Node.
     IncusDeviceEnsure = "incus.device.ensure", Incus, Node, fenced;
     /// Converge one Incus instance: copied from a snapshot, running, stopped or absent, through the Incus API over its unix
