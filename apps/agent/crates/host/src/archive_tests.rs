@@ -851,6 +851,7 @@ fn an_unresolved_bind_is_not_treated_as_disjoint() {
     fs::create_dir_all(root.path("/work/alias")).expect("alias");
     fs::write(root.path("/work/alias/pkg.tar"), b"x").expect("archive");
     let mounts = vec![super::Mount {
+        id: 2,
         device: "9:9".to_owned(),
         root: Path::new("/hidden/nested").to_path_buf(),
         point: root.path("/work/alias"),
@@ -859,6 +860,11 @@ fn an_unresolved_bind_is_not_treated_as_disjoint() {
         &root.path("/work/alias/pkg.tar"),
         &root.path("/work/dest"),
         &mounts,
+        &super::Proof {
+            dest: None,
+            archive_parent: None,
+            file_mount: None,
+        },
     )
     .expect_err("disjointness is unknown");
     assert_eq!(failure.code, "host.input_invalid");
@@ -875,11 +881,86 @@ fn an_unresolved_bind_is_not_treated_as_disjoint() {
 
 #[test]
 fn a_descendant_bind_hides_the_destination_from_the_path_walk() {
+    in_private_mounts("archive::archive_tests::a_descendant_bind_in_a_namespace");
+}
+
+#[test]
+fn a_file_mount_hides_the_archive_inside_the_destination() {
+    in_private_mounts("archive::archive_tests::a_file_mount_in_a_namespace");
+}
+
+#[test]
+fn a_mount_on_the_archive_file_is_overlap() {
+    let root = root();
+    fs::create_dir_all(root.path("/work/dest/nested")).expect("nested");
+    let archive = root.path("/work/pkg.tar");
+    let source = root.path("/work/dest/nested/pkg.tar");
+    let dest = root.path("/work/dest");
+    let mounts = vec![
+        super::Mount {
+            id: 1,
+            device: "8:1".to_owned(),
+            root: Path::new("/").to_path_buf(),
+            point: Path::new("/").to_path_buf(),
+        },
+        super::Mount {
+            id: 2,
+            device: "8:1".to_owned(),
+            root: source,
+            point: archive.clone(),
+        },
+    ];
+    let failure = super::prove_disjoint(
+        &archive,
+        &dest,
+        &mounts,
+        &super::Proof {
+            dest: super::directory_id(&dest).expect("dest"),
+            archive_parent: None,
+            file_mount: Some(&mounts[1]),
+        },
+    )
+    .expect_err("overlap");
+    assert_eq!(failure.code, "host.input_invalid");
+    assert!(failure.detail.contains("overlap"), "{}", failure.detail);
+}
+
+#[test]
+fn an_unresolved_file_mount_is_not_treated_as_disjoint() {
+    let root = root();
+    fs::create_dir_all(root.path("/work/dest")).expect("dest");
+    let archive = root.path("/work/pkg.tar");
+    let mounts = vec![super::Mount {
+        id: 2,
+        device: "9:9".to_owned(),
+        root: Path::new("/hidden/pkg.tar").to_path_buf(),
+        point: archive.clone(),
+    }];
+    let failure = super::prove_disjoint(
+        &archive,
+        &root.path("/work/dest"),
+        &mounts,
+        &super::Proof {
+            dest: None,
+            archive_parent: None,
+            file_mount: Some(&mounts[0]),
+        },
+    )
+    .expect_err("disjointness is unknown");
+    assert_eq!(failure.code, "host.input_invalid");
+    assert!(
+        failure.detail.contains("cannot be proved disjoint"),
+        "{}",
+        failure.detail
+    );
+}
+
+fn in_private_mounts(test: &str) {
     use std::fmt::Write as _;
-    let test = std::env::current_exe().expect("the test binary");
+    let binary = std::env::current_exe().expect("the test binary");
     let inner = [
         "--exact",
-        "archive::archive_tests::a_descendant_bind_in_a_namespace",
+        test,
         "--ignored",
         "--nocapture",
         "--test-threads=1",
@@ -899,7 +980,7 @@ fn a_descendant_bind_hides_the_destination_from_the_path_walk() {
     ] {
         let held = std::process::Command::new(launcher[0])
             .args(&launcher[1..])
-            .arg(&test)
+            .arg(&binary)
             .args(inner)
             .output()
             .expect("a launcher");
@@ -956,4 +1037,66 @@ fn a_descendant_bind_in_a_namespace() {
         .status()
         .expect("umount")
         .success());
+}
+
+/// The archive path is a bind mount of a file inside the destination. The mount on that file is
+/// part of the check, and the source entry stays.
+#[test]
+#[ignore = "runs inside the namespace that a_file_mount_hides_the_archive_inside_the_destination makes"]
+fn a_file_mount_in_a_namespace() {
+    let root = root();
+    fs::create_dir_all(root.path("/work/dest/nested")).expect("nested");
+    fs::write(root.path("/work/dest/keep"), b"stay").expect("keep");
+    let (bytes, digest) = release("tar");
+    fs::write(root.path("/work/dest/nested/pkg.tar"), &bytes).expect("source");
+    fs::write(root.path("/work/pkg.tar"), b"placeholder").expect("mount point");
+    let mounted = std::process::Command::new("mount")
+        .arg("--bind")
+        .arg(root.path("/work/dest/nested/pkg.tar"))
+        .arg(root.path("/work/pkg.tar"))
+        .status()
+        .expect("mount");
+    assert!(mounted.success(), "bind mount");
+    println!("bind mounts made");
+    let input = order("/work/pkg.tar", &digest, "/work/dest", "tar");
+    let failure = archive_unpack(&root, &input).expect_err("overlap");
+    assert_eq!(failure.code, "host.input_invalid");
+    assert!(failure.detail.contains("overlap"), "{}", failure.detail);
+    assert_eq!(
+        fs::read(root.path("/work/dest/keep")).expect("keep"),
+        b"stay"
+    );
+    assert_eq!(
+        fs::read(root.path("/work/dest/nested/pkg.tar")).expect("source"),
+        bytes
+    );
+    assert!(!root.path("/work/dest/file").exists());
+    assert_eq!(hidden(&root, "/work"), Vec::<String>::new());
+    assert!(std::process::Command::new("umount")
+        .arg(root.path("/work/pkg.tar"))
+        .status()
+        .expect("umount")
+        .success());
+}
+
+#[test]
+fn a_changed_parent_is_not_published_into() {
+    let root = root();
+    fs::create_dir_all(root.path("/work")).expect("parent");
+    let (bytes, digest) = release("tar");
+    write_file(&root, "/work/pkg.tar", &bytes);
+    let from = root.path("/work");
+    let to = root.path("/held");
+    let _guard = super::MoveParent::before_publish(&from, &to);
+    let input = order("/work/pkg.tar", &digest, "/work/dest", "tar");
+    assert_eq!(archive_unpack(&root, &input).expect("held parent"), 1);
+    assert_eq!(fs::read(from.join("planted")).expect("planted"), b"new");
+    assert!(!from.join("dest").exists());
+    assert!(!from.join("pkg.tar").exists());
+    assert_eq!(fs::read(to.join("pkg.tar")).expect("source"), bytes);
+    assert_eq!(
+        fs::read_to_string(to.join("dest/file")).expect("file"),
+        "one\n"
+    );
+    assert_eq!(hidden(&root, "/held"), Vec::<String>::new());
 }

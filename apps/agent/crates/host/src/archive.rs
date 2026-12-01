@@ -1,23 +1,29 @@
 //! `archive.unpack`: one directory made from one local archive. The archive is copied to a private
 //! snapshot and hashed as it is copied. The manifest and the extraction read only that snapshot.
-//! The previous tree stays until the new tree has been read back and the parent directory is synced.
+//! The previous tree stays until the new tree has been read back and the held parent is synced.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Seek as _, Write};
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::MetadataExt as _;
+#[cfg(test)]
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, RenameFlags, StatxFlags};
+use rustix::io::Errno;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
-use crate::fs::{scratch, NOFOLLOW};
+#[cfg(test)]
+use crate::fs::NOFOLLOW;
 use crate::{absolute, invalid, parse, Failure, System, DIGEST};
 
-/// `ELOOP` from an `O_NOFOLLOW` open.
-const LOOP: i32 = 40;
 /// Permission bits stored from an archive entry. Setuid, setgid and sticky are cleared on write.
 const MODE_BITS: u32 = 0o777;
 /// Mode bits compared on disk, including setuid, setgid and sticky.
@@ -112,40 +118,47 @@ enum Place {
     Exchange,
 }
 
+/// The archive file and the destination parent this call uses. Later steps read this file and
+/// publish through this directory, not through a second lookup of either path.
+struct Opened {
+    archive: File,
+    parent: OwnedFd,
+    name: OsString,
+}
+
 /// The archive bytes this call will read. The file is private to this call and is unlinked before
 /// the digest is checked, so later reads cannot observe a replacement of the caller's path.
 struct Snapshot {
-    path: PathBuf,
     file: File,
+    parent: OwnedFd,
+    name: OsString,
+    linked: bool,
     digest: String,
 }
 
 impl Drop for Snapshot {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        if self.linked {
+            let _ = rustix::fs::unlinkat(&self.parent, &self.name, AtFlags::empty());
+        }
     }
 }
 
 impl Snapshot {
-    /// Copies `archive` into a new file beside `dest`, hashing the bytes that are written.
-    fn capture(archive: &Path, dest: &Path) -> Result<Self, Failure> {
-        let mut source = open_archive(archive)?;
-        let (path, file) = scratch(dest, "snapshot", |path| {
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .custom_flags(NOFOLLOW)
-                .mode(0o600)
-                .open(path)
-        })
-        .map_err(|error| failed(error.to_string()))?;
+    /// Copies `archive` into a new file in `parent`, hashing the bytes that are written.
+    fn capture(mut archive: File, parent: &OwnedFd, dest_name: &OsStr) -> Result<Self, Failure> {
+        let parent = parent
+            .try_clone()
+            .map_err(|error| failed(error.to_string()))?;
+        let (name, file) = create_file(&parent, dest_name, "snapshot")?;
         let mut snapshot = Self {
-            path,
             file,
+            parent,
+            name,
+            linked: true,
             digest: String::new(),
         };
-        snapshot.digest = copy_hashed(&mut source, &mut snapshot.file)
+        snapshot.digest = copy_hashed(&mut archive, &mut snapshot.file)
             .map_err(|error| failed(error.to_string()))?;
         snapshot
             .file
@@ -155,28 +168,54 @@ impl Snapshot {
             .file
             .seek(io::SeekFrom::Start(0))
             .map_err(|error| failed(error.to_string()))?;
-        fs::remove_file(&snapshot.path).map_err(|error| failed(error.to_string()))?;
-        drop(source);
+        rustix::fs::unlinkat(&snapshot.parent, &snapshot.name, AtFlags::empty())
+            .map_err(|error| failed(error.to_string()))?;
+        snapshot.linked = false;
         Ok(snapshot)
     }
 }
 
-/// A directory beside the destination. Dropping it armed removes the stage, never the destination.
-/// `archive.restore_failed` disarms it so the previous tree at that path is kept.
+/// A directory in the destination parent. Dropping it armed removes the stage, never the destination.
+/// `archive.restore_failed` disarms it so the previous tree at that name is kept.
 struct Stage {
-    path: PathBuf,
+    parent: OwnedFd,
+    name: OsString,
+    dir: OwnedFd,
     armed: bool,
 }
 
 impl Stage {
-    fn create(dest: &Path) -> Result<Self, Failure> {
-        let (path, ()) = scratch(dest, "archive", |path| fs::create_dir(path))
-            .map_err(|error| failed(error.to_string()))?;
-        if let Err(error) = fs::set_permissions(&path, fs::Permissions::from_mode(STAGE_MODE)) {
-            let _ = fs::remove_dir(&path);
-            return Err(failed(error.to_string()));
+    fn create(parent: &OwnedFd, dest_name: &OsStr) -> Result<Self, Failure> {
+        for _ in 0..64 {
+            let name = scratch_name(dest_name, "archive");
+            match rustix::fs::mkdirat(parent, &name, Mode::from_raw_mode(STAGE_MODE)) {
+                Ok(()) => {
+                    let dir = match open_dir(parent, &name) {
+                        Ok(dir) => dir,
+                        Err(error) => {
+                            let _ = rustix::fs::unlinkat(parent, &name, AtFlags::REMOVEDIR);
+                            return Err(failed(error.to_string()));
+                        }
+                    };
+                    if let Err(error) = rustix::fs::fchmod(&dir, Mode::from_raw_mode(STAGE_MODE)) {
+                        let _ = rustix::fs::unlinkat(parent, &name, AtFlags::REMOVEDIR);
+                        return Err(failed(error.to_string()));
+                    }
+                    let parent = parent
+                        .try_clone()
+                        .map_err(|error| failed(error.to_string()))?;
+                    return Ok(Self {
+                        parent,
+                        name,
+                        dir,
+                        armed: true,
+                    });
+                }
+                Err(Errno::EXIST) => {}
+                Err(error) => return Err(failed(error.to_string())),
+            }
         }
-        Ok(Self { path, armed: true })
+        Err(failed("no free scratch name"))
     }
 
     fn disarm(&mut self) {
@@ -187,7 +226,7 @@ impl Stage {
 impl Drop for Stage {
     fn drop(&mut self) {
         if self.armed {
-            let _ = fs::remove_dir_all(&self.path);
+            let _ = remove_tree(&self.parent, &self.name);
         }
     }
 }
@@ -195,8 +234,9 @@ impl Drop for Stage {
 /// Unpacks one local archive into `destination` and answers how many changes it made: `1` when the
 /// staged tree is renamed into place, `0` when the directory already holds that tree.
 ///
-/// The archive is copied to a private snapshot and hashed as it is copied. Listing and extraction
-/// read only that snapshot. An entry that escapes the destination, an absolute path, and a symlink
+/// The archive file and the destination parent are opened once. Disjointness is proved on those
+/// descriptors, including a mount on the archive file. The stage, the rename and the parent sync
+/// use that same directory. An entry that escapes the destination, an absolute path, and a symlink
 /// chain that resolves outside are refused, and the previous tree stays.
 ///
 /// # Errors
@@ -213,11 +253,11 @@ pub fn archive_unpack(system: &impl System, input: &serde_json::Value) -> Result
     {
         return Err(invalid("archive"));
     }
-    let (archive, dest) = distinct(
+    let opened = distinct(
         &system.path(&input.archive),
         &system.path(&input.destination),
     )?;
-    let mut snapshot = Snapshot::capture(&archive, &dest)?;
+    let mut snapshot = Snapshot::capture(opened.archive, &opened.parent, &opened.name)?;
     if snapshot.digest != input.sha256 {
         return Err(Failure::new(
             "archive.digest_mismatch",
@@ -230,11 +270,11 @@ pub fn archive_unpack(system: &impl System, input: &serde_json::Value) -> Result
     #[cfg(test)]
     note_snapshot()?;
     let want = manifest(&mut snapshot.file, input.format)?;
-    match disposition(&dest, &want)? {
+    match disposition(&opened.parent, &opened.name, &want)? {
         None => Ok(0),
         Some(place) => install(
-            system,
-            &dest,
+            &opened.parent,
+            &opened.name,
             place,
             &mut snapshot.file,
             input.format,
@@ -243,24 +283,48 @@ pub fn archive_unpack(system: &impl System, input: &serde_json::Value) -> Result
     }
 }
 
-/// The anchored archive and destination, or `host.input_invalid` when one location contains the other
-/// or a mount hides whether the two are disjoint.
-fn distinct(archive: &Path, dest: &Path) -> Result<(PathBuf, PathBuf), Failure> {
-    let archive = anchor(archive)?;
-    let dest = anchor(dest)?;
-    prove_disjoint(&archive, &dest, &load_mounts()?)?;
-    Ok((archive, dest))
+/// The opened archive and destination parent, or `host.input_invalid` when one location contains
+/// the other or a mount hides whether the two are disjoint.
+fn distinct(archive: &Path, dest: &Path) -> Result<Opened, Failure> {
+    let (archive_dir, archive_name, archive_path) = open_parent(archive)?;
+    let (dest_dir, dest_name, dest_path) = open_parent(dest)?;
+    // A missing archive under the destination is still overlap. Opening the file comes after.
+    if nests(&archive_path, &dest_path) {
+        return Err(invalid("the archive and the destination overlap"));
+    }
+    let archive_file = open_archive_at(&archive_dir, &archive_name)?;
+    let mounts = load_mounts()?;
+    let file_mount = mounted_file(&archive_file, &archive_dir, &mounts)?;
+    let parent_stat = rustix::fs::fstat(&archive_dir).map_err(|error| failed(error.to_string()))?;
+    let dest_id = directory_at(&dest_dir, &dest_name)?;
+    prove_disjoint(
+        &archive_path,
+        &dest_path,
+        &mounts,
+        &Proof {
+            dest: dest_id,
+            archive_parent: Some((parent_stat.st_dev, parent_stat.st_ino)),
+            file_mount,
+        },
+    )?;
+    Ok(Opened {
+        archive: archive_file,
+        parent: dest_dir,
+        name: dest_name,
+    })
 }
 
-/// The path with its parent resolved. The final component is not followed.
-fn anchor(path: &Path) -> Result<PathBuf, Failure> {
+/// The parent directory, the final name, and the path with that parent resolved. The final
+/// component is not followed.
+fn open_parent(path: &Path) -> Result<(OwnedFd, OsString, PathBuf), Failure> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .ok_or_else(|| failed("the path has no parent"))?;
     let name = path
         .file_name()
-        .ok_or_else(|| failed("the path has no name"))?;
+        .ok_or_else(|| failed("the path has no name"))?
+        .to_os_string();
     let resolved = match fs::canonicalize(parent) {
         Ok(resolved) => resolved,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -268,28 +332,60 @@ fn anchor(path: &Path) -> Result<PathBuf, Failure> {
         }
         Err(error) => return Err(failed(error.to_string())),
     };
-    Ok(resolved.join(name))
+    let fd = rustix::fs::open(
+        &resolved,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| failed(error.to_string()))?;
+    let anchored = resolved.join(&name);
+    Ok((fd, name, anchored))
+}
+
+fn nests(archive: &Path, dest: &Path) -> bool {
+    archive.starts_with(dest) || dest.starts_with(archive)
+}
+
+/// Inodes of the directory handles the operation holds, and the mount on the archive file.
+struct Proof<'a> {
+    dest: Option<(u64, u64)>,
+    archive_parent: Option<(u64, u64)>,
+    file_mount: Option<&'a Mount>,
 }
 
 /// Refuses when the paths nest, when one directory inode contains the other, or when a mount on the
-/// walk has no visible source. A bind of a descendant is followed back to that source, so the
-/// destination root is not hidden by the path the caller spelled.
-fn prove_disjoint(archive: &Path, dest: &Path, mounts: &[Mount]) -> Result<(), Failure> {
-    if archive.starts_with(dest) || dest.starts_with(archive) || same_tree(archive, dest, mounts)? {
+/// walk has no visible source. `proof.file_mount` is the mount on the opened archive file. A bind
+/// of a descendant is followed back to that source, so the destination root is not hidden by the
+/// path the caller spelled.
+fn prove_disjoint(
+    archive: &Path,
+    dest: &Path,
+    mounts: &[Mount],
+    proof: &Proof<'_>,
+) -> Result<(), Failure> {
+    if nests(archive, dest) || same_tree(archive, dest, mounts, proof)? {
         return Err(invalid("the archive and the destination overlap"));
     }
     Ok(())
 }
 
-fn same_tree(archive: &Path, dest: &Path, mounts: &[Mount]) -> Result<bool, Failure> {
-    Ok(holds(archive, dest, mounts)? || holds(dest, archive, mounts)?)
-}
-
-fn holds(path: &Path, dir: &Path, mounts: &[Mount]) -> Result<bool, Failure> {
-    let Some(id) = directory_id(dir)? else {
-        return Ok(false);
-    };
-    Ok(ancestor_ids(path, mounts)?.contains(&id))
+fn same_tree(
+    archive: &Path,
+    dest: &Path,
+    mounts: &[Mount],
+    proof: &Proof<'_>,
+) -> Result<bool, Failure> {
+    let ancestors = ancestor_ids(archive, mounts, proof.file_mount, proof.archive_parent)?;
+    if proof.dest.is_some_and(|id| ancestors.contains(&id)) {
+        return Ok(true);
+    }
+    // The archive is a file in the operation. This direction covers a directory at that path.
+    if let Some(id) = directory_id(archive)? {
+        if ancestor_ids(dest, mounts, None, None)?.contains(&id) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn directory_id(path: &Path) -> Result<Option<(u64, u64)>, Failure> {
@@ -301,12 +397,24 @@ fn directory_id(path: &Path) -> Result<Option<(u64, u64)>, Failure> {
     }
 }
 
+fn directory_at(dir: &OwnedFd, name: &OsStr) -> Result<Option<(u64, u64)>, Failure> {
+    match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Directory => {
+            Ok(Some((stat.st_dev, stat.st_ino)))
+        }
+        Ok(_) | Err(Errno::NOENT) => Ok(None),
+        Err(error) => Err(failed(error.to_string())),
+    }
+}
+
 /// How far a chain of bind mounts is followed. The next one cannot be proved disjoint.
 const MAX_BIND: usize = 40;
 
-/// One row of `/proc/self/mountinfo`: the device, the path inside that filesystem, and the mount point.
+/// One row of `/proc/self/mountinfo`: the mount id, the device, the path inside that filesystem,
+/// and the mount point.
 #[derive(Debug)]
 struct Mount {
+    id: u64,
     device: String,
     root: PathBuf,
     point: PathBuf,
@@ -334,7 +442,7 @@ fn load_mounts() -> Result<Vec<Mount>, Failure> {
 
 fn parse_mount_line(line: &str) -> Option<Mount> {
     let mut fields = line.split_whitespace();
-    let _id = fields.next()?;
+    let id = fields.next()?.parse().ok()?;
     let _parent = fields.next()?;
     let device = fields.next()?.to_owned();
     let root = unescape(fields.next()?);
@@ -343,6 +451,7 @@ fn parse_mount_line(line: &str) -> Option<Mount> {
         return None;
     }
     Some(Mount {
+        id,
         device,
         root,
         point,
@@ -384,9 +493,49 @@ fn escaped_byte(bytes: &[u8], index: usize) -> Option<u8> {
     u8::try_from(value).ok()
 }
 
-fn ancestor_ids(path: &Path, mounts: &[Mount]) -> Result<Vec<(u64, u64)>, Failure> {
+/// The mount of the opened archive file when that file is a mount point, from the file descriptor
+/// rather than a second lookup of its path.
+fn mounted_file<'a>(
+    file: &File,
+    parent: &OwnedFd,
+    mounts: &'a [Mount],
+) -> Result<Option<&'a Mount>, Failure> {
+    let file_id = mount_id(file)?;
+    if file_id == mount_id(parent)? {
+        return Ok(None);
+    }
+    mounts
+        .iter()
+        .find(|mount| mount.id == file_id)
+        .map(Some)
+        .ok_or_else(undetermined)
+}
+
+fn mount_id(fd: impl AsFd) -> Result<u64, Failure> {
+    let held = rustix::fs::statx(fd, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
+        .map_err(|_| undetermined())?;
+    if held.stx_mask & StatxFlags::MNT_ID.bits() == 0 {
+        return Err(undetermined());
+    }
+    Ok(held.stx_mnt_id)
+}
+
+fn ancestor_ids(
+    path: &Path,
+    mounts: &[Mount],
+    file_mount: Option<&Mount>,
+    parent_id: Option<(u64, u64)>,
+) -> Result<Vec<(u64, u64)>, Failure> {
     let mut ids = Vec::new();
     let mut seen = BTreeSet::new();
+    if let Some(id) = parent_id {
+        ids.push(id);
+    }
+    if let Some(mount) = file_mount {
+        if let Some(source) = bind_source(mount, mounts)? {
+            collect_ancestors(&source, mounts, &mut ids, &mut seen, Chain::Source, 1)?;
+        }
+    }
     collect_ancestors(path, mounts, &mut ids, &mut seen, Chain::Visible, 0)?;
     Ok(ids)
 }
@@ -438,8 +587,8 @@ fn mount_at<'a>(dir: &Path, mounts: &'a [Mount]) -> Option<&'a Mount> {
     mounts.iter().rev().find(|mount| mount.point == dir)
 }
 
-/// The host path of a bind whose filesystem root is a subdirectory, or `None` when the mount is
-/// that filesystem's own root. No visible mount of the same device means the source is hidden.
+/// The host path of a bind whose filesystem root is a subdirectory or a file, or `None` when the
+/// mount is that filesystem's own root. No visible mount of the same device means the source is hidden.
 fn bind_source(mount: &Mount, mounts: &[Mount]) -> Result<Option<PathBuf>, Failure> {
     if mount.root == Path::new("/") {
         return Ok(None);
@@ -462,27 +611,42 @@ fn bind_source(mount: &Mount, mounts: &[Mount]) -> Result<Option<PathBuf>, Failu
     Ok(Some(base.point.join(rest)))
 }
 
-fn open_archive(path: &Path) -> Result<File, Failure> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => return Err(failed("the archive is a link")),
-        Ok(meta) if !meta.is_file() => return Err(failed("the archive is not a file")),
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Err(failed("the archive is missing"))
-        }
+/// The archive named in `dir`, opened without following a link. A file bind is opened, and its
+/// mount is part of the disjointness proof.
+fn open_archive_at(dir: &OwnedFd, name: &OsStr) -> Result<File, Failure> {
+    let stat = match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => stat,
+        Err(Errno::NOENT) => return Err(failed("the archive is missing")),
         Err(error) => return Err(failed(error.to_string())),
+    };
+    let kind = FileType::from_raw_mode(stat.st_mode);
+    if kind == FileType::Symlink {
+        return Err(failed("the archive is a link"));
     }
-    File::options()
-        .read(true)
-        .custom_flags(NOFOLLOW)
-        .open(path)
-        .map_err(|error| {
-            if error.raw_os_error() == Some(LOOP) {
-                failed("the archive is a link")
-            } else {
-                failed(error.to_string())
-            }
-        })
+    if kind != FileType::RegularFile {
+        return Err(failed("the archive is not a file"));
+    }
+    let fd = rustix::fs::openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| {
+        if error == Errno::LOOP {
+            failed("the archive is a link")
+        } else {
+            failed(error.to_string())
+        }
+    })?;
+    let held = rustix::fs::fstat(&fd).map_err(|error| failed(error.to_string()))?;
+    if (held.st_dev, held.st_ino) != (stat.st_dev, stat.st_ino) {
+        return Err(failed("the archive changed while it was opened"));
+    }
+    if FileType::from_raw_mode(held.st_mode) != FileType::RegularFile {
+        return Err(failed("the archive is not a file"));
+    }
+    Ok(File::from(fd))
 }
 
 fn copy_hashed(source: &mut File, dest: &mut File) -> io::Result<String> {
@@ -516,90 +680,79 @@ fn manifest(file: &mut File, format: Format) -> Result<BTreeMap<PathBuf, Node>, 
 }
 
 /// `None` when `dest` already holds `want`. `Some` is how a differing or absent destination is replaced.
-fn disposition(dest: &Path, want: &BTreeMap<PathBuf, Node>) -> Result<Option<Place>, Failure> {
-    match fs::symlink_metadata(dest) {
-        Ok(meta) if meta.is_dir() => {
-            if agrees(dest, want)? {
+fn disposition(
+    parent: &OwnedFd,
+    name: &OsStr,
+    want: &BTreeMap<PathBuf, Node>,
+) -> Result<Option<Place>, Failure> {
+    match rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Directory => {
+            let dir = open_dir(parent, name).map_err(|error| failed(error.to_string()))?;
+            if agrees(&dir, want)? {
                 Ok(None)
             } else {
                 Ok(Some(Place::Exchange))
             }
         }
         Ok(_) => Err(failed("the destination is not a directory")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Some(Place::Create)),
+        Err(Errno::NOENT) => Ok(Some(Place::Create)),
         Err(error) => Err(failed(error.to_string())),
     }
 }
 
 fn install(
-    system: &impl System,
-    dest: &Path,
+    parent: &OwnedFd,
+    dest_name: &OsStr,
     place: Place,
     file: &mut File,
     format: Format,
     want: &BTreeMap<PathBuf, Node>,
 ) -> Result<u32, Failure> {
-    let parent = dest
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .ok_or_else(|| failed("the destination has no parent"))?;
-    let mut stage = Stage::create(dest)?;
-    let written = finish(read_entries(file, format, Some(&stage.path))?)?;
+    let mut stage = Stage::create(parent, dest_name)?;
+    let written = finish(read_entries(file, format, Some(&stage.dir))?)?;
     if written != *want {
         return Err(failed("the snapshot did not yield the same manifest"));
     }
-    fs::set_permissions(&stage.path, fs::Permissions::from_mode(DIR_MODE))
+    rustix::fs::fchmod(&stage.dir, Mode::from_raw_mode(DIR_MODE))
         .map_err(|error| failed(error.to_string()))?;
-    if !agrees(&stage.path, want)? {
+    if !agrees(&stage.dir, want)? {
         return Err(failed("the stage does not match the archive"));
     }
-    sync_tree(&stage.path)?;
-    publish(&stage.path, dest, place)?;
-    if let Err(error) = confirm(system, parent, dest, want) {
-        return Err(restore_after(
-            system, parent, &mut stage, dest, place, error,
-        ));
+    sync_tree(&stage.dir)?;
+    publish(parent, &stage.name, dest_name, place)?;
+    if let Err(error) = confirm(parent, dest_name, want) {
+        return Err(restore_after(parent, &mut stage, dest_name, place, error));
     }
-    // Commit point. The destination holds the new tree, the read-back matched, and the parent
-    // directory is synced. The previous tree, when there was one, still sits at the stage path.
-    // A failure past this point is cleanup of that previous tree, not a failed unpack.
     stage.disarm();
     if place == Place::Exchange {
-        remove_previous(system, parent, &stage.path)?;
+        remove_previous(parent, &stage.name)?;
     }
     Ok(1)
 }
 
-fn confirm(
-    system: &impl System,
-    parent: &Path,
-    dest: &Path,
-    want: &BTreeMap<PathBuf, Node>,
-) -> Result<(), Failure> {
+fn confirm(parent: &OwnedFd, name: &OsStr, want: &BTreeMap<PathBuf, Node>) -> Result<(), Failure> {
     #[cfg(test)]
     if fault_is(Fault::BeforeCommit) {
         return Err(failed("the read-back was interrupted"));
     }
-    if !agrees(dest, want)? {
+    let dir = open_dir(parent, name).map_err(|error| failed(error.to_string()))?;
+    if !agrees(&dir, want)? {
         return Err(failed("the destination read-back differs"));
     }
-    system
-        .sync_dir(parent)
-        .map_err(|error| failed(error.to_string()))
+    rustix::fs::fsync(parent).map_err(|error| failed(error.to_string()))
 }
 
 fn restore_after(
-    system: &impl System,
-    parent: &Path,
+    parent: &OwnedFd,
     stage: &mut Stage,
-    dest: &Path,
+    dest: &OsStr,
     place: Place,
     error: Failure,
 ) -> Failure {
-    match undo(system, parent, &stage.path, dest, place) {
+    match undo(parent, &stage.name, dest, place) {
         Ok(()) => error,
         Err(Undo::Kept(detail)) => {
-            // The reverse exchange failed. The stage path still holds the previous tree, and
+            // The reverse exchange failed. The stage name still holds the previous tree, and
             // dropping an armed stage would delete that recovery copy.
             stage.disarm();
             Failure::new(
@@ -607,7 +760,7 @@ fn restore_after(
                 format!(
                     "{}; {detail}; the previous tree remains at {}",
                     error.detail,
-                    stage.path.display()
+                    stage.name.to_string_lossy()
                 ),
             )
         }
@@ -618,57 +771,45 @@ fn restore_after(
     }
 }
 
-fn publish(stage: &Path, dest: &Path, place: Place) -> Result<(), Failure> {
+fn publish(parent: &OwnedFd, stage: &OsStr, dest: &OsStr, place: Place) -> Result<(), Failure> {
+    #[cfg(test)]
+    relocate_parent()?;
     match place {
-        Place::Create => {
-            fs::rename(stage, dest).map_err(|error| failed(format!("rename: {error}")))
-        }
-        Place::Exchange => exchange(stage, dest),
+        Place::Create => rustix::fs::renameat(parent, stage, parent, dest)
+            .map_err(|error| failed(format!("rename: {error}"))),
+        Place::Exchange => exchange(parent, stage, dest),
     }
 }
 
-/// Why putting the previous tree back failed. `Kept` means that tree is still at the stage path.
+/// Why putting the previous tree back failed. `Kept` means that tree is still at the stage name.
 enum Undo {
     Kept(String),
     Lost(String),
 }
 
-fn undo(
-    system: &impl System,
-    parent: &Path,
-    stage: &Path,
-    dest: &Path,
-    place: Place,
-) -> Result<(), Undo> {
+fn undo(parent: &OwnedFd, stage: &OsStr, dest: &OsStr, place: Place) -> Result<(), Undo> {
     match place {
         Place::Create => {
-            fs::remove_dir_all(dest).map_err(|error| Undo::Lost(format!("restore: {error}")))?;
+            remove_tree(parent, dest).map_err(|error| Undo::Lost(format!("restore: {error}")))?;
         }
         Place::Exchange => {
-            exchange(stage, dest).map_err(|error| Undo::Kept(error.detail))?;
+            exchange(parent, stage, dest).map_err(|error| Undo::Kept(error.detail))?;
         }
     }
-    system
-        .sync_dir(parent)
-        .map_err(|error| Undo::Lost(format!("restore: {error}")))
+    rustix::fs::fsync(parent).map_err(|error| Undo::Lost(format!("restore: {error}")))?;
+    Ok(())
 }
 
-fn exchange(left: &Path, right: &Path) -> Result<(), Failure> {
+fn exchange(parent: &OwnedFd, left: &OsStr, right: &OsStr) -> Result<(), Failure> {
     #[cfg(test)]
     if block_reverse_exchange() {
         return Err(failed("exchange: the reverse exchange was interrupted"));
     }
-    rustix::fs::renameat_with(
-        rustix::fs::CWD,
-        left,
-        rustix::fs::CWD,
-        right,
-        rustix::fs::RenameFlags::EXCHANGE,
-    )
-    .map_err(|error| failed(format!("exchange: {error}")))
+    rustix::fs::renameat_with(parent, left, parent, right, RenameFlags::EXCHANGE)
+        .map_err(|error| failed(format!("exchange: {error}")))
 }
 
-fn remove_previous(system: &impl System, parent: &Path, path: &Path) -> Result<(), Failure> {
+fn remove_previous(parent: &OwnedFd, name: &OsStr) -> Result<(), Failure> {
     #[cfg(test)]
     if fault_is(Fault::Cleanup) {
         return Err(Failure::new(
@@ -676,13 +817,13 @@ fn remove_previous(system: &impl System, parent: &Path, path: &Path) -> Result<(
             "the previous tree could not be removed: the cleanup was interrupted",
         ));
     }
-    fs::remove_dir_all(path).map_err(|error| {
+    remove_tree(parent, name).map_err(|error| {
         Failure::new(
             "archive.cleanup_failed",
             format!("the previous tree could not be removed: {error}"),
         )
     })?;
-    system.sync_dir(parent).map_err(|error| {
+    rustix::fs::fsync(parent).map_err(|error| {
         Failure::new(
             "archive.cleanup_failed",
             format!("the previous tree was removed but the parent could not be synced: {error}"),
@@ -690,10 +831,83 @@ fn remove_previous(system: &impl System, parent: &Path, path: &Path) -> Result<(
     })
 }
 
+fn open_dir(dir: &OwnedFd, name: &OsStr) -> Result<OwnedFd, Errno> {
+    rustix::fs::openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+}
+
+fn create_file(parent: &OwnedFd, hint: &OsStr, tag: &str) -> Result<(OsString, File), Failure> {
+    for _ in 0..64 {
+        let name = scratch_name(hint, tag);
+        match rustix::fs::openat(
+            parent,
+            &name,
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        ) {
+            Ok(fd) => return Ok((name, File::from(fd))),
+            Err(Errno::EXIST) => {}
+            Err(error) => return Err(failed(error.to_string())),
+        }
+    }
+    Err(failed("no free scratch name"))
+}
+
+fn scratch_name(hint: &OsStr, tag: &str) -> OsString {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let name = hint.to_string_lossy();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.subsec_nanos());
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    OsString::from(format!(".{name}.{tag}-{pid}-{nanos:08x}{count:04x}"))
+}
+
+fn list_names(dir: &OwnedFd) -> io::Result<Vec<OsString>> {
+    let mut names = Vec::new();
+    for entry in rustix::fs::Dir::read_from(dir)? {
+        let entry = entry?;
+        let bytes = entry.file_name().to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        names.push(OsString::from(OsStr::from_bytes(bytes)));
+    }
+    Ok(names)
+}
+
+fn remove_tree(parent: &OwnedFd, name: &OsStr) -> io::Result<()> {
+    let dir = open_dir(parent, name)?;
+    clear_dir(&dir)?;
+    rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR)?;
+    Ok(())
+}
+
+fn clear_dir(dir: &OwnedFd) -> io::Result<()> {
+    for name in list_names(dir)? {
+        match rustix::fs::statat(dir, &name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Directory => {
+                let child = open_dir(dir, &name)?;
+                clear_dir(&child)?;
+                rustix::fs::unlinkat(dir, &name, AtFlags::REMOVEDIR)?;
+            }
+            Ok(_) => rustix::fs::unlinkat(dir, &name, AtFlags::empty())?,
+            Err(Errno::NOENT) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
 fn read_entries(
     file: &mut File,
     format: Format,
-    stage: Option<&Path>,
+    stage: Option<&OwnedFd>,
 ) -> Result<Vec<Raw>, Failure> {
     file.seek(io::SeekFrom::Start(0))
         .map_err(|error| failed(error.to_string()))?;
@@ -720,7 +934,7 @@ macro_rules! note_write {
     }};
 }
 
-fn scan(reader: impl Read, stage: Option<&Path>) -> Result<Vec<Raw>, Failure> {
+fn scan(reader: impl Read, stage: Option<&OwnedFd>) -> Result<Vec<Raw>, Failure> {
     #[cfg(test)]
     WRITTEN.with(|cell| cell.set(0));
     let mut archive = tar::Archive::new(reader);
@@ -748,7 +962,7 @@ fn scan(reader: impl Read, stage: Option<&Path>) -> Result<Vec<Raw>, Failure> {
 
 fn one(
     entry: &mut tar::Entry<'_, impl Read>,
-    stage: Option<&Path>,
+    stage: Option<&OwnedFd>,
     links: &mut Vec<(PathBuf, PathBuf)>,
     expanded: &mut u64,
     seen: &mut usize,
@@ -820,7 +1034,7 @@ fn prepare(
 }
 
 fn materialize(
-    stage: Option<&Path>,
+    stage: Option<&OwnedFd>,
     prepared: &Prepared,
     entry: &mut tar::Entry<'_, impl Read>,
     size: u64,
@@ -1060,74 +1274,90 @@ fn drain(
 }
 
 fn write_file(
-    stage: &Path,
+    stage: &OwnedFd,
     rel: &Path,
     reader: &mut impl Read,
     size: u64,
     mode: u32,
 ) -> Result<String, Failure> {
-    let path = stage.join(rel);
-    if let Some(parent) = path.parent() {
-        ensure_dir(parent)?;
-    }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(NOFOLLOW)
-        .mode(0o600)
-        .open(&path)
-        .map_err(|error| failed(format!("{}: {error}", rel.display())))?;
+    let parent = parent_dir(stage, rel)?;
+    let name = leaf(rel)?;
+    let fd = rustix::fs::openat(
+        &parent,
+        name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(|error| failed(format!("{}: {error}", rel.display())))?;
+    let mut file = File::from(fd);
     let digest = drain(reader, Some(&mut file), size)
         .map_err(|error| failed(format!("{}: {error}", rel.display())))?;
-    file.set_permissions(fs::Permissions::from_mode(mode))
+    rustix::fs::fchmod(&file, Mode::from_raw_mode(mode))
         .map_err(|error| failed(format!("{}: {error}", rel.display())))?;
     file.sync_all()
         .map_err(|error| failed(format!("{}: {error}", rel.display())))?;
     Ok(digest)
 }
 
-fn write_dir(stage: &Path, rel: &Path, mode: u32) -> Result<(), Failure> {
-    let path = stage.join(rel);
-    ensure_dir(&path)?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(mode))
+fn write_dir(stage: &OwnedFd, rel: &Path, mode: u32) -> Result<(), Failure> {
+    let dir = ensure_dir(stage, rel)?;
+    rustix::fs::fchmod(&dir, Mode::from_raw_mode(mode))
         .map_err(|error| failed(format!("{}: {error}", rel.display())))
 }
 
-fn write_symlink(stage: &Path, rel: &Path, target: &Path) -> Result<(), Failure> {
-    let path = stage.join(rel);
-    if let Some(parent) = path.parent() {
-        ensure_dir(parent)?;
+fn write_symlink(stage: &OwnedFd, rel: &Path, target: &Path) -> Result<(), Failure> {
+    let parent = parent_dir(stage, rel)?;
+    rustix::fs::symlinkat(target, &parent, leaf(rel)?)
+        .map_err(|error| failed(format!("{}: {error}", rel.display())))
+}
+
+fn write_hardlink(stage: &OwnedFd, rel: &Path, target: &Path) -> Result<(), Failure> {
+    let parent = parent_dir(stage, rel)?;
+    rustix::fs::linkat(stage, target, &parent, leaf(rel)?, AtFlags::empty())
+        .map_err(|error| failed(format!("{}: {error}", rel.display())))
+}
+
+fn parent_dir(stage: &OwnedFd, rel: &Path) -> Result<OwnedFd, Failure> {
+    match rel.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => ensure_dir(stage, parent),
+        _ => stage.try_clone().map_err(|error| failed(error.to_string())),
     }
-    std::os::unix::fs::symlink(target, &path)
-        .map_err(|error| failed(format!("{}: {error}", rel.display())))
 }
 
-fn write_hardlink(stage: &Path, rel: &Path, target: &Path) -> Result<(), Failure> {
-    let path = stage.join(rel);
-    if let Some(parent) = path.parent() {
-        ensure_dir(parent)?;
+fn leaf(rel: &Path) -> Result<&OsStr, Failure> {
+    rel.file_name()
+        .ok_or_else(|| failed(format!("{} has no name", rel.display())))
+}
+
+/// The directory `rel` under `stage`, created as mode `0755` when it is missing.
+fn ensure_dir(stage: &OwnedFd, rel: &Path) -> Result<OwnedFd, Failure> {
+    let mut at = stage
+        .try_clone()
+        .map_err(|error| failed(error.to_string()))?;
+    if rel.as_os_str().is_empty() {
+        return Ok(at);
     }
-    fs::hard_link(stage.join(target), &path)
-        .map_err(|error| failed(format!("{}: {error}", rel.display())))
-}
-
-fn ensure_dir(path: &Path) -> Result<(), Failure> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => Ok(()),
-        Ok(_) => Err(refused(format!("{} is not a directory", path.display()))),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            if let Some(parent) = path
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-            {
-                ensure_dir(parent)?;
+    for component in rel.components() {
+        let Component::Normal(name) = component else {
+            return Err(refused(format!("{} is not a directory", rel.display())));
+        };
+        match open_dir(&at, name) {
+            Ok(next) => at = next,
+            Err(Errno::NOENT) => {
+                rustix::fs::mkdirat(&at, name, Mode::from_raw_mode(DIR_MODE))
+                    .map_err(|error| failed(error.to_string()))?;
+                let next = open_dir(&at, name).map_err(|error| failed(error.to_string()))?;
+                rustix::fs::fchmod(&next, Mode::from_raw_mode(DIR_MODE))
+                    .map_err(|error| failed(error.to_string()))?;
+                at = next;
             }
-            fs::create_dir(path).map_err(|error| failed(error.to_string()))?;
-            fs::set_permissions(path, fs::Permissions::from_mode(DIR_MODE))
-                .map_err(|error| failed(error.to_string()))
+            Err(Errno::NOTDIR | Errno::LOOP) => {
+                return Err(refused(format!("{} is not a directory", rel.display())));
+            }
+            Err(error) => return Err(failed(error.to_string())),
         }
-        Err(error) => Err(failed(error.to_string())),
     }
+    Ok(at)
 }
 
 fn finish(items: Vec<Raw>) -> Result<BTreeMap<PathBuf, Node>, Failure> {
@@ -1216,10 +1446,12 @@ fn installed_owner() -> (u32, u32) {
 
 /// Whether `root` holds `want`, including the root directory. The walk stops at the first
 /// difference and does not read a file once its name, type, owner, mode or length already differs.
-fn agrees(root: &Path, want: &BTreeMap<PathBuf, Node>) -> Result<bool, Failure> {
+fn agrees(root: &OwnedFd, want: &BTreeMap<PathBuf, Node>) -> Result<bool, Failure> {
     let owner = installed_owner();
-    let meta = fs::symlink_metadata(root).map_err(|error| failed(error.to_string()))?;
-    if !meta.is_dir() || (meta.uid(), meta.gid()) != owner || meta.mode() & COMPARE_MODE != DIR_MODE
+    let stat = rustix::fs::fstat(root).map_err(|error| failed(error.to_string()))?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory
+        || (stat.st_uid, stat.st_gid) != owner
+        || stat.st_mode & COMPARE_MODE != DIR_MODE
     {
         return Ok(false);
     }
@@ -1242,30 +1474,35 @@ fn child_index(nodes: &BTreeMap<PathBuf, Node>) -> BTreeMap<PathBuf, BTreeSet<Os
 }
 
 fn walk_agree(
-    dir: &Path,
+    dir: &OwnedFd,
     prefix: &Path,
     want: &BTreeMap<PathBuf, Node>,
     kids: &BTreeMap<PathBuf, BTreeSet<OsString>>,
     owner: (u32, u32),
 ) -> Result<bool, Failure> {
     let mut seen = BTreeSet::new();
-    let listed =
-        fs::read_dir(dir).map_err(|error| failed(format!("{}: {error}", dir.display())))?;
-    for entry in listed {
-        let entry = entry.map_err(|error| failed(error.to_string()))?;
-        let name = entry.file_name();
+    let names = list_names(dir).map_err(|error| failed(format!("{}: {error}", label(prefix))))?;
+    for name in names {
         let expected = kids.get(prefix);
         if !expected.is_some_and(|names| names.contains(&name)) {
             return Ok(false);
         }
-        seen.insert(name.clone());
         let rel = child_path(prefix, &name);
-        if !entry_agrees(&dir.join(&name), &rel, want, kids, owner)? {
+        if !entry_agrees(dir, &name, &rel, want, kids, owner)? {
             return Ok(false);
         }
+        seen.insert(name);
     }
     let expected_len = kids.get(prefix).map_or(0, BTreeSet::len);
     Ok(seen.len() == expected_len)
+}
+
+fn label(prefix: &Path) -> String {
+    if prefix.as_os_str().is_empty() {
+        ".".to_owned()
+    } else {
+        prefix.display().to_string()
+    }
 }
 
 fn child_path(prefix: &Path, name: &OsStr) -> PathBuf {
@@ -1277,51 +1514,84 @@ fn child_path(prefix: &Path, name: &OsStr) -> PathBuf {
 }
 
 fn entry_agrees(
-    path: &Path,
+    dir: &OwnedFd,
+    name: &OsStr,
     rel: &Path,
     want: &BTreeMap<PathBuf, Node>,
     kids: &BTreeMap<PathBuf, BTreeSet<OsString>>,
     owner: (u32, u32),
 ) -> Result<bool, Failure> {
-    let meta = fs::symlink_metadata(path)
+    let stat = rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
         .map_err(|error| failed(format!("{}: {error}", rel.display())))?;
     let Some(node) = want.get(rel) else {
         return Ok(false);
     };
-    let same_owner = (meta.uid(), meta.gid()) == owner;
+    let same_owner = (stat.st_uid, stat.st_gid) == owner;
+    let bits = stat.st_mode & COMPARE_MODE;
+    let kind = FileType::from_raw_mode(stat.st_mode);
     match node {
         Node::Dir { mode } => {
-            if !meta.is_dir() || !same_owner || meta.mode() & COMPARE_MODE != *mode {
+            if kind != FileType::Directory || !same_owner || bits != *mode {
                 return Ok(false);
             }
-            walk_agree(path, rel, want, kids, owner)
+            let child = open_dir(dir, name)
+                .map_err(|error| failed(format!("{}: {error}", rel.display())))?;
+            walk_agree(&child, rel, want, kids, owner)
         }
         Node::File { mode, size, sha256 } => {
-            if !meta.is_file()
+            if kind != FileType::RegularFile
                 || !same_owner
-                || meta.mode() & COMPARE_MODE != *mode
-                || meta.len() != *size
+                || bits != *mode
+                || u64::try_from(stat.st_size).ok() != Some(*size)
             {
                 return Ok(false);
             }
-            match file_digest(path, *size)? {
+            match file_digest_at(dir, name, rel, *size)? {
                 Some(digest) => Ok(digest == *sha256),
                 None => Ok(false),
             }
         }
         Node::Symlink { target } => {
-            if !meta.file_type().is_symlink() || !same_owner {
+            if kind != FileType::Symlink || !same_owner {
                 return Ok(false);
             }
-            let got = fs::read_link(path)
+            let got = rustix::fs::readlinkat(dir, name, Vec::new())
                 .map_err(|error| failed(format!("{}: {error}", rel.display())))?;
-            Ok(&got == target)
+            Ok(Path::new(OsStr::from_bytes(got.to_bytes())) == target)
         }
+    }
+}
+
+fn file_digest_at(
+    dir: &OwnedFd,
+    name: &OsStr,
+    rel: &Path,
+    size: u64,
+) -> Result<Option<String>, Failure> {
+    let fd = rustix::fs::openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| failed(format!("{}: {error}", rel.display())))?;
+    let mut file = File::from(fd);
+    let meta = file
+        .metadata()
+        .map_err(|error| failed(format!("{}: {error}", rel.display())))?;
+    if !meta.is_file() || meta.len() != size {
+        return Ok(None);
+    }
+    match hash_bounded(&mut file, size) {
+        Ok(digest) => Ok(Some(digest)),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+        Err(error) => Err(failed(format!("{}: {error}", rel.display()))),
     }
 }
 
 /// The digest of the opened file when it is still a regular file of `size` bytes. A different
 /// length returns `None` before any byte is read. The read itself stops at `size`.
+#[cfg(test)]
 fn file_digest(path: &Path, size: u64) -> Result<Option<String>, Failure> {
     let mut file = File::options()
         .read(true)
@@ -1349,21 +1619,16 @@ fn hash_bounded(file: &mut File, size: u64) -> io::Result<String> {
     Ok(digest)
 }
 
-fn sync_tree(dir: &Path) -> Result<(), Failure> {
-    let listed = fs::read_dir(dir).map_err(|error| failed(error.to_string()))?;
-    for entry in listed {
-        let entry = entry.map_err(|error| failed(error.to_string()))?;
-        let path = entry.path();
-        if fs::symlink_metadata(&path)
-            .map_err(|error| failed(error.to_string()))?
-            .is_dir()
-        {
-            sync_tree(&path)?;
+fn sync_tree(dir: &OwnedFd) -> Result<(), Failure> {
+    for name in list_names(dir).map_err(|error| failed(error.to_string()))? {
+        let stat = rustix::fs::statat(dir, &name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|error| failed(error.to_string()))?;
+        if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
+            let child = open_dir(dir, &name).map_err(|error| failed(error.to_string()))?;
+            sync_tree(&child)?;
         }
     }
-    fs::File::open(dir)
-        .and_then(|file| file.sync_all())
-        .map_err(|error| failed(error.to_string()))
+    rustix::fs::fsync(dir).map_err(|error| failed(error.to_string()))
 }
 
 fn failed(detail: impl Into<String>) -> Failure {
@@ -1393,6 +1658,7 @@ thread_local! {
     static EXCHANGES: Cell<usize> = const { Cell::new(0) };
     static HASHED: Cell<u64> = const { Cell::new(0) };
     static SWAP: RefCell<Option<(PathBuf, Vec<u8>)>> = const { RefCell::new(None) };
+    static MOVE_PARENT: RefCell<Option<(PathBuf, PathBuf)>> = const { RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -1502,6 +1768,39 @@ impl Drop for Interrupt {
         REVERSE.with(|cell| cell.set(false));
         EXCHANGES.with(|cell| cell.set(0));
     }
+}
+
+/// Before publication, rename the destination parent aside and put a new directory at its path.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct MoveParent;
+
+#[cfg(test)]
+impl MoveParent {
+    /// Arm the replacement of `from` with a new directory once the stage is ready to publish.
+    pub(crate) fn before_publish(from: &Path, to: &Path) -> Self {
+        MOVE_PARENT.with(|slot| *slot.borrow_mut() = Some((from.to_path_buf(), to.to_path_buf())));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for MoveParent {
+    fn drop(&mut self) {
+        MOVE_PARENT.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+/// Moves the armed parent aside, then leaves a new directory with a `planted` file at the old path.
+#[cfg(test)]
+fn relocate_parent() -> Result<(), Failure> {
+    let Some((from, to)) = MOVE_PARENT.with(|slot| slot.borrow_mut().take()) else {
+        return Ok(());
+    };
+    fs::rename(&from, &to).map_err(|error| failed(error.to_string()))?;
+    fs::create_dir(&from).map_err(|error| failed(error.to_string()))?;
+    fs::write(from.join("planted"), b"new").map_err(|error| failed(error.to_string()))?;
+    Ok(())
 }
 
 /// After the snapshot is sealed, replace the archive path with `bytes`.
