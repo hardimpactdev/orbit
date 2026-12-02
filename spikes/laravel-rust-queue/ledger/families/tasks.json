@@ -180,7 +180,8 @@
     },
     "tasks.dependency_merge": {
       "blockers": [
-        "Typed repository, registry and provenance adapters and ambiguous write reconciliation."
+        "Typed repository, registry and provenance adapters and ambiguous write reconciliation.",
+        "The Rust handler registry in src/families/conn_tasks/mod.rs and the local-plan capability response in src/engine_worker.rs must expose this operation before the PHP bridge can route it."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:17Z",
@@ -296,7 +297,8 @@
     },
     "tasks.pr_merge": {
       "blockers": [
-        "Typed GitHub adapter and authoritative readback after an uncertain SHA-guarded merge."
+        "Typed GitHub adapter and authoritative readback after an uncertain SHA-guarded merge.",
+        "The Rust handler registry in src/families/conn_tasks/mod.rs and the local-plan capability response in src/engine_worker.rs must expose this operation before the PHP bridge can route it."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:17Z",
@@ -344,7 +346,8 @@
     },
     "tasks.pr_ready": {
       "blockers": [
-        "Typed GitHub adapter. PR-ID ready mutation lacks expected-head CAS."
+        "Typed GitHub adapter. PR-ID ready mutation lacks expected-head CAS.",
+        "The Rust handler registry in src/families/conn_tasks/mod.rs and the local-plan capability response in src/engine_worker.rs must expose this operation before the PHP bridge can route it."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:17Z",
@@ -638,5 +641,5 @@
   },
   "owner_instance": "mig-tasks-sabre",
   "schema_version": 1,
-  "updated_at": "2026-12-02T21:47:15.086Z"
+  "updated_at": "2026-12-02T21:50:45Z"
 }
