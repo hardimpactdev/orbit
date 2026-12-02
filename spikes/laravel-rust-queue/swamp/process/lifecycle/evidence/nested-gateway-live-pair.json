@@ -1,0 +1,314 @@
+{
+  "case_id": "nested-gateway-process-lifecycle",
+  "run_id": "7f407b8b-c1da-4dbb-8650-17fae93b6413",
+  "workflow": "process-lifecycle-paired",
+  "comparison": {
+    "job": "paired",
+    "step": "parity",
+    "passed": true
+  },
+  "cleanup": {
+    "job": "cleanup",
+    "step": "no-leg-state",
+    "leftovers": 0
+  },
+  "revisions": {
+    "php": "6330e684c3f99c98f20386cece1121f42c72f563",
+    "rust": "53aa6c9443506cf19b41405324e9639338533970"
+  },
+  "verified_at": "2026-12-02T20:55:56.679Z",
+  "cases": [
+    {
+      "kind": "process.create",
+      "observed": {
+        "kind": "process.create",
+        "result": {
+          "ready": true,
+          "state": "inactive"
+        },
+        "load": "loaded",
+        "active": "inactive",
+        "boot": "disabled",
+        "mode": "0644",
+        "unit": "[Unit]\nDescription=Orbit process paired-worker\nX-Orbit-Process-ID=1\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nUser=orbit\nWorkingDirectory=/home/orbit\nEnvironment=PATH=/usr/local/bin:/opt/orbit/composer/vendor/bin:/usr/bin:/bin\nEnvironment=NODE_USE_SYSTEM_CA=1\nExecStart=\"/bin/sleep\" \"infinity\"\nRestart=no\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n"
+      },
+      "php": {
+        "operation": 1,
+        "owner": "php",
+        "admission_ms": 255,
+        "settle_ms": 5208,
+        "poll_interval_ms": 250,
+        "worker": {
+          "stock_run": "e730fbf1-e18f-4041-9cdc-7e7261b1efb5",
+          "stock_steps": [
+            "Prepare the definition",
+            "Apply the unit",
+            "Reload systemd",
+            "Stop the unit",
+            "Check the unit",
+            "Verify it runs"
+          ]
+        }
+      },
+      "rust": {
+        "operation": 1,
+        "owner": "rust",
+        "admission_ms": 307,
+        "settle_ms": 469,
+        "poll_interval_ms": 250,
+        "worker": {
+          "engine_run": "engine-1",
+          "receipted_steps": [
+            {
+              "step": "publish-unit",
+              "action": "file.ensure",
+              "orders": 1,
+              "receipts": 1
+            },
+            {
+              "step": "load-unit-file",
+              "action": "systemd.manager.ensure",
+              "orders": 1,
+              "receipts": 1
+            },
+            {
+              "step": "apply-unit",
+              "action": "systemd.unit.ensure",
+              "orders": 1,
+              "receipts": 1
+            },
+            {
+              "step": "activate-unit-file",
+              "action": "systemd.manager.ensure",
+              "orders": 1,
+              "receipts": 1
+            },
+            {
+              "step": "final-stop",
+              "action": "systemd.unit.ensure",
+              "orders": 1,
+              "receipts": 1
+            },
+            {
+              "step": "verify-unit",
+              "action": "systemd.unit.read",
+              "orders": 1,
+              "read_outcome": "done"
+            },
+            {
+              "step": "clear-reload-marker",
+              "action": "file.ensure",
+              "orders": 1,
+              "receipts": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "kind": "process.update",
+      "observed": {
+        "kind": "process.update",
+        "result": {
+          "ready": true,
+          "state": "active"
+        },
+        "load": "loaded",
+        "active": "active",
+        "boot": "enabled",
+        "argv": [
+          "/bin/sleep",
+          "3000"
+        ],
+        "unit": "[Unit]\nDescription=Orbit process paired-worker\nX-Orbit-Process-ID=1\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nUser=orbit\nWorkingDirectory=/home/orbit\nEnvironment=PATH=/usr/local/bin:/opt/orbit/composer/vendor/bin:/usr/bin:/bin\nEnvironment=NODE_USE_SYSTEM_CA=1\nExecStart=\"/bin/sleep\" \"3000\"\nRestart=no\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n"
+      },
+      "php": {
+        "operation": 3,
+        "owner": "php",
+        "admission_ms": 79,
+        "settle_ms": 4604,
+        "poll_interval_ms": 250,
+        "worker": {
+          "stock_run": "7f55e8a7-d70c-4a5d-9fa2-66944f5e35ac",
+          "stock_steps": [
+            "Prepare the definition",
+            "Check required mounts",
+            "Apply the unit",
+            "Reload systemd",
+            "Restart if changed",
+            "Check the unit",
+            "Verify it runs"
+          ]
+        }
+      },
+      "rust": {
+        "operation": 3,
+        "owner": "rust",
+        "admission_ms": 89,
+        "settle_ms": 790,
+        "poll_interval_ms": 250,
+        "worker": {
+          "engine_run": "engine-3",
+          "receipted_steps": [
+            {
+              "step": "check-mount",
+              "action": "file.read",
+              "orders": 1,
+              "read_outcome": "done"
+            },
+            {
+              "step": "publish-unit",
+              "action": "file.ensure",
+              "orders": 1,
+              "receipts": 1
+            },
+            {
+              "step": "load-unit-file",
+              "action": "systemd.manager.ensure",
+              "orders": 1,
+              "receipts": 1
+            },
+            {
+              "step": "pin-invocation",
+              "action": "systemd.unit.read",
+              "orders": 1,
+              "read_outcome": "done"
+            },
+            {
+              "step": "apply-unit",
+              "action": "systemd.unit.ensure",
+              "orders": 1,
+              "receipts": 1
+            },
+            {
+              "step": "activate-unit-file",
+              "action": "systemd.manager.ensure",
+              "orders": 1,
+              "receipts": 1
+            },
+            {
+              "step": "restart-pinned-run",
+              "action": "systemd.unit.ensure",
+              "orders": 1,
+              "receipts": 1
+            },
+            {
+              "step": "verify-unit",
+              "action": "systemd.unit.read",
+              "orders": 1,
+              "read_outcome": "done"
+            },
+            {
+              "step": "clear-reload-marker",
+              "action": "file.ensure",
+              "orders": 1,
+              "receipts": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "kind": "process.destroy",
+      "observed": {
+        "kind": "process.destroy",
+        "result": {
+          "ready": true
+        },
+        "load": "not-found",
+        "active": "inactive",
+        "main_pid": 0,
+        "control_pid": 0,
+        "control": "active"
+      },
+      "php": {
+        "operation": 4,
+        "owner": "php",
+        "admission_ms": 79,
+        "settle_ms": 5542,
+        "poll_interval_ms": 250,
+        "worker": {
+          "stock_run": "2a0adc13-2f49-4c08-a406-ebc285ebfb81",
+          "stock_steps": [
+            "Disable and stop the unit",
+            "Stop the unit",
+            "Remove the unit",
+            "Remove the environment",
+            "Reload systemd",
+            "Read removed unit state",
+            "Check unit removal",
+            "Check boot removal",
+            "Check the unit",
+            "Verify it is gone"
+          ]
+        }
+      },
+      "rust": {
+        "operation": 4,
+        "owner": "rust",
+        "admission_ms": 98,
+        "settle_ms": 800,
+        "poll_interval_ms": 250,
+        "worker": {
+          "engine_run": "engine-4",
+          "receipted_steps": [
+            {
+              "step": "stop-unit",
+              "action": "systemd.unit.ensure",
+              "orders": 1,
+              "receipts": 1
+            },
+            {
+              "step": "remove-unit",
+              "action": "file.ensure",
+              "orders": 1,
+              "receipts": 1
+            },
+            {
+              "step": "remove-environment",
+              "action": "file.ensure",
+              "orders": 1,
+              "receipts": 1
+            },
+            {
+              "step": "reload-manager",
+              "action": "systemd.manager.ensure",
+              "orders": 1,
+              "receipts": 1
+            },
+            {
+              "step": "read-unloaded-unit",
+              "action": "systemd.unit.read",
+              "orders": 1,
+              "read_outcome": "done"
+            },
+            {
+              "step": "verify-unit-path",
+              "action": "file.read",
+              "orders": 1,
+              "read_outcome": "done"
+            },
+            {
+              "step": "verify-boot-link",
+              "action": "file.read",
+              "orders": 1,
+              "read_outcome": "done"
+            },
+            {
+              "step": "verify-unloaded-unit",
+              "action": "systemd.unit.read",
+              "orders": 1,
+              "read_outcome": "done"
+            },
+            {
+              "step": "clear-reload-marker",
+              "action": "file.ensure",
+              "orders": 1,
+              "receipts": 1
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

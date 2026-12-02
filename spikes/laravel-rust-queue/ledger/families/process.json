@@ -3,9 +3,7 @@
   "family": "process",
   "operations": {
     "process.create": {
-      "blockers": [
-        "Live paired PHP and Rust persistent Swamp proof is pending."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:52:38Z",
         "approved_by": "delegated-parent",
@@ -27,13 +25,22 @@
         "uses_orbit_nats": true
       },
       "kind": "process.create",
-      "stage": "implemented",
-      "swamp_proofs": []
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "nested-gateway-process-lifecycle",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/process/lifecycle/evidence/nested-gateway-live-pair.json",
+          "notes": "Ordinary stopped Node-owned systemd creation. Both Gateway owners replayed the same keyed admission, settled ready/inactive, and left matching root-owned 0644 unit bytes and disabled boot state.",
+          "php_vs_rust_parity": true,
+          "run_id": "7f407b8b-c1da-4dbb-8650-17fae93b6413",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T20:55:56.679Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/process/lifecycle/proof.yaml"
+        }
+      ]
     },
     "process.destroy": {
-      "blockers": [
-        "Live paired PHP and Rust persistent Swamp proof is pending."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:52:38Z",
         "approved_by": "delegated-parent",
@@ -55,8 +62,19 @@
         "uses_orbit_nats": true
       },
       "kind": "process.destroy",
-      "stage": "implemented",
-      "swamp_proofs": []
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "nested-gateway-process-lifecycle",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/process/lifecycle/evidence/nested-gateway-live-pair.json",
+          "notes": "Ordinary running Node-owned unit removal. Both owners removed the row and host unit and boot link while preserving the control unit. Two independent signed Rust observations returned the unloaded state.",
+          "php_vs_rust_parity": true,
+          "run_id": "7f407b8b-c1da-4dbb-8650-17fae93b6413",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T20:55:56.679Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/process/lifecycle/proof.yaml"
+        }
+      ]
     },
     "process.install_instance_definitions": {
       "blockers": [
@@ -192,9 +210,7 @@
       ]
     },
     "process.update": {
-      "blockers": [
-        "Live paired PHP and Rust persistent Swamp proof is pending."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:52:38Z",
         "approved_by": "delegated-parent",
@@ -216,8 +232,19 @@
         "uses_orbit_nats": true
       },
       "kind": "process.update",
-      "stage": "implemented",
-      "swamp_proofs": []
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "nested-gateway-process-lifecycle",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/process/lifecycle/evidence/nested-gateway-live-pair.json",
+          "notes": "Ordinary argv-only update after a live start. Both Gateway owners replayed the same admission and settled with a new invocation, matching live argv and unit bytes, and enabled boot state.",
+          "php_vs_rust_parity": true,
+          "run_id": "7f407b8b-c1da-4dbb-8650-17fae93b6413",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T20:55:56.679Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/process/lifecycle/proof.yaml"
+        }
+      ]
     },
     "process.upgrade": {
       "blockers": [
@@ -252,5 +279,5 @@
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T17:36:40.047Z"
+  "updated_at": "2026-12-02T20:55:56.679Z"
 }
