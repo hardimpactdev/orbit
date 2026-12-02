@@ -4,7 +4,7 @@ An owned unheld Debian package with no repository or reverse dependency. Preserv
 
 ## Existing and source pins
 
-PHP and docs use source `e41b21770bcdcebab1299b8476b61246484a48c5`. The table records the exact blobs.
+PHP and docs use source `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`. The table records the exact blobs.
 
 | Source | Blob |
 | --- | --- |
@@ -29,8 +29,14 @@ The physical route preserves APT simulated-removal refusal, hold handling and dp
 
 Move Prepare package commands and Choose package action into the Gateway planner. Replace the manager-version probe, installed probe and candidate/removal-plan probe with separate typed reads. Replace Apply/Remove the package with one guarded package.ensure. Replace the final APT inventory with a new package.read, leaving Decode and Assert in the Gateway. The successful mutation is four signed read requests with four core replies and one signed mutation order with one durable receipt. A completed no-write decision uses three read requests and replies. The stock workflow dispatches no signed executor orders on this slice.
 
-Package owner workspace executor-package-4403 provides exact primitive source a5dbda97eb0e2c3b606c238f2264e4b694de6aad and native evidence 756d327ac9d3b7181f615be811da06a1446e6015. It is a local branch contract, with tested isolated fixture predicates and optional receipt attestation. Its package.read covers installed versions and holds, not the manager-version, candidate or removal-plan observations. Those narrow typed reads and any action advertisement or signer deployment remain eligibility gaps. Never treat its synthetic-package proof as public Tool parity. Retire only after the remaining manager/source/ownership branches and old-writer retirement are proved.
+The landed `package.ensure` (#4429, hardened by #4475) accepts only a Debian package and exact version or absence. It reads installed state and holds internally. Install checks the pin and simulates the exact apt arguments before refusing neighbor changes. Removal checks holds and uses `dpkg --remove`, which preserves conffiles. The action exposes no separate read reply, expected prior revision, or shared lock spanning planner reads and mutation. Independent metadata reads and stock decision mapping remain prerequisites.
 
 ## Planned comparison
 
 apt-tool-remove-single-coordinate. Use equivalent already-provisioned disposable Linux hosts with active APT records, identical trusted default-style fixture indexes, an Orbit-owned installed package with no reverse dependency and a retained conffile. Independently record package status, hold, neighbor package and membership. Submit one ordinary keyed request per owner and replay the key. Compare 202, the final Tool decision and resource evidence, then independently check the dpkg database, unchanged neighbor and any conffile behavior. Compare zero signed stock exchanges to the five candidate exchanges, recording four read replies separately from the durable receipt and retry traffic. Purge only fixture artifacts in cleanup. Native comparison pending.
+
+## Phase 1 source review
+
+Membership-only relinquish stays on the synchronous PHP path. Physical removal requires a separate stock-equivalent dependency plan before the write and a final installed-state read even after a known failure where stock requests one. Timeout, cancellation and late reports retain the admission generation until reconciled.
+
+The PHP reference is `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`. #4474 updates the Gateway Composer lock (Laravel framework 13.45.0, Laravel AI 1.4.3 and Symfony YAML 8.2.0) without changing these application routes or projections. The migration base `f9f06d2cb1` adds #4490 over the shared bus contracts in ADR 0275. Candidate machine orders, receipts and subject builders use `orbit_nats::machine` and `orbit_nats::subjects`. Keep existing PHP Operation notices and Activity on their stock surfaces. [ADR 0275](../../../docs/decisions/0275-share-nats-types-and-events-in-orbit-nats.md)

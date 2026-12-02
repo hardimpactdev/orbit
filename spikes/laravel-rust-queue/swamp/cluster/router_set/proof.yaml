@@ -1,0 +1,47 @@
+id: 553820d5-43f9-4fc3-9e09-ba67350aa38c
+name: cluster-router-set-php-baseline
+version: 1
+description: Verify the stock PHP cluster-router-set Operation on a disposable fleet.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^slice-a-[a-z0-9][a-z0-9-]{0,40}$'}
+  required: [fixture]
+jobs:
+  - name: baseline
+    steps:
+      - name: exchange
+        task:
+          <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
+          behaviorName: cluster-router-set-exchange
+          inputs:
+            env: &env {FIXTURE: '${{ inputs.fixture }}'}
+            run: 'python3 /home/orbit/slice-a-proofs/baseline.py run cluster.router_set "$FIXTURE"'
+      - name: effects
+        dependsOn: [{step: exchange, condition: &ok {type: succeeded}}]
+        task:
+          type: assert
+          expr: >-
+            steps.exchange.outputs.stdout.contains('"http":202') &&
+            steps.exchange.outputs.stdout.contains('"terminal":"succeeded"') &&
+            steps.exchange.outputs.stdout.contains('"replay":true') &&
+            steps.exchange.outputs.stdout.contains('"effects_verified":true')
+          message: The public Operation replayed and the independent resource observations matched.
+          severity: high
+  - name: cleanup
+    dependsOn: [{job: baseline, condition: {type: always}}]
+    steps:
+      - name: retire
+        task:
+          <<: *command
+          behaviorName: cluster-router-set-retire
+          inputs:
+            env: *env
+            run: 'python3 /home/orbit/slice-a-proofs/baseline.py cleanup cluster.router_set "$FIXTURE"'
+      - name: retired
+        dependsOn: [{step: retire, condition: *ok}]
+        task:
+          type: assert
+          expr: 'steps.retire.outputs.stdout.contains(''"leftovers":0'')'
+          message: The disposable fleet resources and fixture directory were removed.
+          severity: high
