@@ -215,14 +215,15 @@ def cleanup():
     print(json.dumps({"case": case, "leftovers": 0}))
 
 
-try:
-    if phase == "exercise":
-        exercise()
-    elif phase == "cleanup":
-        cleanup()
-    else:
-        raise RuntimeError("unknown phase")
-except Exception as error:
-    print(json.dumps({"case": case, "phase": phase, "failure": type(error).__name__,
-                      "line": __import__("traceback").extract_tb(error.__traceback__)[-1].lineno}))
-    sys.exit(1)
+if __name__ == "__main__":
+    try:
+        if phase == "exercise":
+            exercise()
+        elif phase == "cleanup":
+            cleanup()
+        else:
+            raise RuntimeError("unknown phase")
+    except Exception as error:
+        print(json.dumps({"case": case, "phase": phase, "failure": type(error).__name__,
+                          "line": __import__("traceback").extract_tb(error.__traceback__)[-1].lineno}))
+        sys.exit(1)
