@@ -17,6 +17,7 @@ use App\Domain\Tasks\TaskPullRequestMergeProjection;
 use App\Infrastructure\Swamp\NativeRunResult;
 use App\Models\Operation;
 use App\Support\ValidatedData;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
 
 /** The native run guards and performs the squash. Rust can settle its verified success after token cleanup. */
@@ -90,7 +91,7 @@ final readonly class ProjectPullRequestMergeProjection implements DirectOperatio
      * repository read grant after token cleanup has completed. The read never issues another PUT.
      *
      * @param  array<string, mixed>  $data
-     * @return array<string, mixed>|null
+     * @return array{status: 'ambiguous', readback: array{repository: string, number: int, head_sha: string, merged: true, merge_commit_sha: string}}|null
      */
     private function ambiguousSquash(Operation $operation, array $data): ?array
     {
@@ -100,30 +101,32 @@ final readonly class ProjectPullRequestMergeProjection implements DirectOperatio
             return null;
         }
         $result = ValidatedData::object($data['result'] ?? []);
-        if (($result['steps']['Squash on expected head']['exit_code'] ?? null) !== 124
+        if (Arr::get($result, 'steps.Squash on expected head.exit_code') !== 124
             || NativeRunResult::stepStatus($result, 'Clean up the token') !== 'succeeded') {
             return null;
         }
         app(DirectOperation::class)->assertRun($operation, ValidatedData::string($data['run_id']));
         $base = $operation->state['project_merge_base'] ?? null;
-        $repository = GitHubRepository::fromOrigin('https://github.com/'.$operation->input['repository']);
+        $name = ValidatedData::string($operation->input['repository']);
+        $repository = GitHubRepository::fromOrigin('https://github.com/'.$name);
         if ($repository === null || ! is_string($base)) {
             return null;
         }
-        $number = $operation->input['pr_number'];
+        $number = ValidatedData::integer($operation->input['pr_number']);
+        $head = ValidatedData::string($operation->input['head_sha']);
         try {
             $token = app(RepositoryPullRequestAccess::class)->reviewsToken($repository);
             $pull = app(GitHubApi::class)->pullRequest($token, $repository, $number);
         } catch (GitHubApiException) {
             return null;
         }
-        if ($pull->baseRef !== $base || $pull->fromFork || $pull->headSha !== $operation->input['head_sha'] || $pull->state !== GitHubPullRequestState::Merged
+        if ($pull->baseRef !== $base || $pull->fromFork || $pull->headSha !== $head || $pull->state !== GitHubPullRequestState::Merged
             || ! is_string($pull->mergeCommitSha) || preg_match('/\A[0-9a-f]{40}\z/D', $pull->mergeCommitSha) !== 1) {
             return null;
         }
 
         return ['status' => 'ambiguous', 'readback' => [
-            'repository' => $operation->input['repository'], 'number' => $number, 'head_sha' => $pull->headSha,
+            'repository' => $name, 'number' => $number, 'head_sha' => $head,
             'merged' => true, 'merge_commit_sha' => $pull->mergeCommitSha,
         ]];
     }

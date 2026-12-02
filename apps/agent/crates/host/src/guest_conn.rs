@@ -104,8 +104,7 @@ impl<'a, S: System> Server<'a, S> {
                 .is_ok_and(|(uid, _)| uid == 0);
             // Nested development hosts expose Orbit's shared agent folder as an unshifted
             // read-only mount. Its files are owned by host root outside the guest's ID map.
-            let shared_root = path.starts_with("/opt/orbit-agent")
-                && info.st_uid == 0
+            let shared_root = info.st_uid == 0
                 && fstatvfs(&fd).is_ok_and(|fs| fs.f_flag.contains(StatVfsMountFlags::RDONLY));
             let kind = if index == 0 {
                 FileType::RegularFile
