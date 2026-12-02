@@ -111,6 +111,9 @@ impl Run for Families {
             Action::IncusPoolRead => incus_read(order, orbit_executor_incus::pool_read),
             Action::IncusProfileEnsure => incus(order, orbit_executor_incus::profile_ensure),
             Action::IncusProfileRead => incus_read(order, orbit_executor_incus::profile_read),
+            Action::IncusProjectEnsure => incus(order, orbit_executor_incus::project_ensure),
+            Action::IncusProjectRead => incus_read(order, orbit_executor_incus::project_read),
+            Action::IncusSnapshotEnsure => incus(order, orbit_executor_incus::snapshot_ensure),
             Action::IncusVolumeEnsure => incus(order, orbit_executor_incus::volume_ensure),
             Action::IncusVolumeList => incus_read(order, orbit_executor_incus::volume_list),
             Action::IncusVolumeRead => incus_read(order, orbit_executor_incus::volume_read),
@@ -131,14 +134,18 @@ impl Run for Families {
             Action::MachineBootRead => host(order, orbit_executor_host::boot_read, json),
             Action::MachineReboot => machine_reboot(order),
             Action::MysqlDatabaseEnsure => host(order, orbit_executor_host::mysql_database_ensure, applied),
+            Action::MysqlDump => host(order, orbit_executor_host::mysql_dump, json),
             Action::MysqlGrantEnsure => host(order, orbit_executor_host::mysql_grant_ensure, applied),
+            Action::MysqlRestore => host(order, orbit_executor_host::mysql_restore, applied),
             Action::MysqlRoleEnsure => host(order, orbit_executor_host::mysql_role_ensure, applied),
             Action::NftCounterRead => host(order, orbit_executor_host::nft_counter_read, json),
             Action::NftTableEnsure => host(order, orbit_executor_host::nft_table_ensure, applied),
             Action::PackageEnsure => host(order, orbit_executor_host::package_ensure, applied),
             Action::PosixAclEnsure => host(order, orbit_executor_host::acl_ensure, json),
             Action::PostgresDatabaseEnsure => host(order, orbit_executor_host::postgres_database_ensure, applied),
+            Action::PostgresDump => host(order, orbit_executor_host::postgres_dump, json),
             Action::PostgresGrantEnsure => host(order, orbit_executor_host::postgres_grant_ensure, applied),
+            Action::PostgresRestore => host(order, orbit_executor_host::postgres_restore, applied),
             Action::PostgresRoleEnsure => host(order, orbit_executor_host::postgres_role_ensure, applied),
             Action::ProofNoop => Outcome::Done,
             Action::ResolvedLinkEnsure => host(order, orbit_executor_host::link_ensure, applied),
@@ -600,7 +607,7 @@ fn docker_failed(order: &VerifiedOrder, failure: &orbit_executor_docker::Failure
     Outcome::failed(failure.code)
 }
 
-/// A read of the incus family, `incus.acl.read`, `incus.instance.read`, `incus.pool.read`, `incus.profile.read`, `incus.volume.list` or `incus.volume.read`: what it read as JSON in the receipt's output,
+/// A read of the incus family, `incus.acl.read`, `incus.instance.read`, `incus.pool.read`, `incus.profile.read`, `incus.project.read`, `incus.volume.list` or `incus.volume.read`: what it read as JSON in the receipt's output,
 /// only when it fits one reply. It changes nothing.
 fn incus_read<T: serde::Serialize>(order: &VerifiedOrder, read: fn(&serde_json::Value) -> Result<T, orbit_executor_incus::Failure>) -> Outcome {
     read(order.input()).map_or_else(

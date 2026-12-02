@@ -257,6 +257,12 @@ actions! {
     IncusProfileEnsure = "incus.profile.ensure", Incus, Node, fenced;
     /// Read one Incus profile's description, configuration, devices and users through the Incus API (ADR 0271 N3). Read-only. Its target is the Node.
     IncusProfileRead = "incus.profile.read", Incus, Node, read_only;
+    /// Selected configuration of one Incus project, or its absence, through the Incus API (ADR 0271 N3). Its target is the Node.
+    IncusProjectEnsure = "incus.project.ensure", Incus, Node, fenced;
+    /// Read one Incus project's description, configuration and users through the Incus API (ADR 0271 N3). Read-only. Its target is the Node.
+    IncusProjectRead = "incus.project.read", Incus, Node, read_only;
+    /// One snapshot of one Incus instance, or its absence, through the Incus API (ADR 0271 N3). Its target is the Node.
+    IncusSnapshotEnsure = "incus.snapshot.ensure", Incus, Node, fenced;
     /// One custom Incus storage volume copied from a source volume or snapshot, or absent, through the Incus API (ADR 0271 N3).
     /// Its target is the Node.
     IncusVolumeEnsure = "incus.volume.ensure", Incus, Node, fenced;
@@ -308,8 +314,12 @@ actions! {
     MachineReboot = "machine.reboot", Host, Node, fenced, once_per_order;
     /// Converge one `MySQL` database to present or absent. Its target is the Node.
     MysqlDatabaseEnsure = "mysql.database.ensure", Host, Node, fenced;
+    /// Write one snapshot file of one `MySQL` database. Its target is the Node.
+    MysqlDump = "mysql.dump", Host, Node, fenced;
     /// Converge one privilege set of one `MySQL` role on one database to present or absent. Its target is the Node.
     MysqlGrantEnsure = "mysql.grant.ensure", Host, Node, fenced;
+    /// Replace one `MySQL` database with a snapshot file. Its target is the Node.
+    MysqlRestore = "mysql.restore", Host, Node, fenced;
     /// Converge one `MySQL` role to present or absent. Its target is the Node.
     MysqlRoleEnsure = "mysql.role.ensure", Host, Node, fenced;
     /// Read the anonymous counters of one inet nftables table (ADR 0271 N3). Read-only. Its target is the Node.
@@ -322,8 +332,12 @@ actions! {
     PosixAclEnsure = "posix.acl.ensure", Host, Node, fenced;
     /// Converge one `PostgreSQL` database to present or absent. Its target is the Node.
     PostgresDatabaseEnsure = "postgres.database.ensure", Host, Node, fenced;
+    /// Write one snapshot file of one `PostgreSQL` database. Its target is the Node.
+    PostgresDump = "postgres.dump", Host, Node, fenced;
     /// Converge one privilege set of one `PostgreSQL` role on one database to present or absent. Its target is the Node.
     PostgresGrantEnsure = "postgres.grant.ensure", Host, Node, fenced;
+    /// Replace one `PostgreSQL` database with a snapshot file. Its target is the Node.
+    PostgresRestore = "postgres.restore", Host, Node, fenced;
     /// Converge one `PostgreSQL` role to present or absent. Its target is the Node.
     PostgresRoleEnsure = "postgres.role.ensure", Host, Node, fenced;
     /// Does nothing and reports `done`. Its target is the Node itself.

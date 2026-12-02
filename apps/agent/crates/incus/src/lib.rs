@@ -15,6 +15,9 @@
 //! - [`pool_read`] (`incus.pool.read`): the driver and configuration of one storage pool, read only.
 //! - [`profile_ensure`] (`incus.profile.ensure`): one profile's description and admitted keys, or its absence.
 //! - [`profile_read`] (`incus.profile.read`): one profile's description, configuration, devices and users, or its absence, read only.
+//! - [`project_ensure`] (`incus.project.ensure`): selected configuration of one project, or its absence.
+//! - [`project_read`] (`incus.project.read`): one project's description, configuration and users, or its absence, read only.
+//! - [`snapshot_ensure`] (`incus.snapshot.ensure`): one snapshot of one instance, or its absence.
 //! - [`volume_read`] (`incus.volume.read`): the state, description, configuration, users and snapshots of one storage volume,
 //!   read only.
 //!
@@ -37,8 +40,10 @@ mod list;
 mod network;
 mod pool;
 mod profile;
+mod project;
 mod read;
 mod shift;
+mod snapshot;
 mod volume;
 mod volume_read;
 
@@ -69,7 +74,9 @@ pub use list::{volume_list, Volume, VolumeList};
 pub use network::network_ensure;
 pub use pool::{pool_read, PoolRead};
 pub use profile::{profile_ensure, profile_read, ProfileRead};
+pub use project::{project_ensure, project_read, ProjectRead};
 pub use read::{instance_read, Devices, Disk, Expanded, InstanceRead, Origin, Snapshot};
+pub use snapshot::snapshot_ensure;
 pub use volume::volume_ensure;
 pub use volume_read::{volume_read, VolumeRead};
 
