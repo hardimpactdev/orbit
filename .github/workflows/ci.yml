@@ -516,7 +516,7 @@ jobs:
     needs: changes
     if: ${{ toJSON(fromJSON(needs.changes.outputs.jobs)['web']) != 'false' }}
     runs-on: ubuntu-26.04
-    timeout-minutes: 4
+    timeout-minutes: 12
     defaults:
       run:
         working-directory: apps/web
@@ -542,6 +542,13 @@ jobs:
       - name: Build API contracts
         working-directory: .
         run: composer install --working-dir=apps/gateway --no-dev --no-interaction --prefer-dist
+      - name: Cache installed Web dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            apps/web/node_modules
+            apps/web/tools/api-types/node_modules
+          key: web-deps-${{ runner.os }}-${{ runner.arch }}-bun-1.4.2-${{ hashFiles('apps/web/bun.lock', '.node-version') }}
       - run: bun install --frozen-lockfile
       - uses: ./.github/actions/web-browsers
       - name: Unit and verification tests
