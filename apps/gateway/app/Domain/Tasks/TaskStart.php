@@ -178,6 +178,10 @@ final readonly class TaskStart
         }
 
         DB::transaction(static function () use ($groupId, $idempotencyKey): void {
+            $locked = Task::topLevel()->lockForUpdate()->find($groupId);
+            if (! $locked instanceof Task || $locked->status !== TaskGroupStatus::Running || $locked->taskable_id !== null) {
+                return;
+            }
             $claim = TaskDriveClaim::query()
                 ->where('idempotency_key', $idempotencyKey)
                 ->where('task_id', $groupId)
@@ -188,14 +192,11 @@ final readonly class TaskStart
                 return;
             }
             $claim->update(['status' => 'released']);
-            $locked = Task::topLevel()->lockForUpdate()->find($groupId);
-            if ($locked instanceof Task && $locked->status === TaskGroupStatus::Running && $locked->taskable_id === null) {
-                $locked->update([
-                    'status' => TaskGroupStatus::Todo,
-                    'reserved_at' => null,
-                    'capacity_wait_reason' => null,
-                ]);
-            }
+            $locked->update([
+                'status' => TaskGroupStatus::Todo,
+                'reserved_at' => null,
+                'capacity_wait_reason' => null,
+            ]);
         });
     }
 

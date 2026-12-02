@@ -104,6 +104,19 @@ final readonly class ClaimTaskDriveAction
                     );
                 }
 
+                // Check that the requested project scope has at least one eligible waiting task on this Node
+                // BEFORE checking Node capacity or comparing against the Node-wide FIFO head.
+                if ($projectId !== null && ! $this->waitingQuery($node->id, $projectId)->exists()) {
+                    return [
+                        'claimed' => false,
+                        'replayed' => false,
+                        'status' => 'empty',
+                        'node_id' => $node->id,
+                        'reason' => 'No waiting automatic tasks.',
+                        'task' => null,
+                    ];
+                }
+
                 // Always inspect the full Node FIFO queue (ignoring project_id) so a later task on the same Node
                 // can never jump ahead of an older eligible task on that Node.
                 $waiting = $this->waitingQuery($node->id, null)->lockForUpdate()->get();

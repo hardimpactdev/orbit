@@ -627,13 +627,43 @@ it('releases claim and task atomically only for the matching claimant on keyed s
         ->assertJsonPath('error.code', 'tasks.already_claimed');
     expect(Task::topLevel()->findOrFail($claimed['id'])->groupStatus())->toBe(TaskGroupStatus::Running);
 
-    // Matching claimant's start hits a definitive refusal (source unreadable -> 502) and atomically releases both task and claim row.
+    // Matching claimant's start hits a deterministic pre-create refusal (missing seed, with source facts already captured so no git fetch runs)
+    // and atomically releases both task and claim row.
+    $this->project->forceFill(['source_facts_captured_at' => now()])->save();
+    InstanceRuntime::query()->where('instance_id', $this->defaultInstance->id)->update(['seed_commit' => null]);
     $this->withHeaders(['Idempotency-Key' => 'drive:keyed-rollback'])
         ->postJson("/api/v1/tasks/{$claimed['id']}/start")
-        ->assertStatus(502);
+        ->assertStatus(409)
+        ->assertJsonPath('error.code', 'tasks.copy_source_unavailable');
 
     expect(Task::topLevel()->findOrFail($claimed['id'])->groupStatus())->toBe(TaskGroupStatus::Todo);
     expect(TaskDriveClaim::query()->where('idempotency_key', 'drive:keyed-rollback')->value('status'))->toBe('released');
+
+    // Late start with the released drive:* key must NOT fall through as an ordinary manual todo start.
+    InstanceRuntime::query()->where('instance_id', $this->defaultInstance->id)->update(['seed_commit' => str_repeat('a', 40)]);
+    $this->withHeaders(['Idempotency-Key' => 'drive:keyed-rollback'])
+        ->postJson("/api/v1/tasks/{$claimed['id']}/start")
+        ->assertStatus(409)
+        ->assertJsonPath('error.code', 'tasks.already_claimed');
+
+    // Late releaseClaimedGroup after another retry already bound a copy leaves both the reserved task and its active claim untouched.
+    $this->withHeaders(['Idempotency-Key' => 'drive:late-release'])
+        ->postJson('/api/v1/tasks/drive/claim', ['node_id' => $this->gateway->id])
+        ->assertOk();
+    $group = Task::topLevel()->findOrFail($claimed['id']);
+    $boundCopy = Instance::query()->create([
+        'project_id' => $this->project->id,
+        'node_id' => $this->gateway->id,
+        'name' => "task-{$group->id}",
+        'status' => InstanceState::Reserved,
+        'checkout_path' => "/srv/workspace-bound-{$group->id}",
+        'task_workspace_owner_id' => $group->id,
+    ]);
+    $group->taskable()->associate($boundCopy);
+    $group->update(['status' => TaskGroupStatus::Reserved]);
+    app(TaskStart::class)->releaseClaimedGroup($group->id, 'drive:late-release');
+    expect($group->fresh()->groupStatus())->toBe(TaskGroupStatus::Reserved);
+    expect(TaskDriveClaim::query()->where('idempotency_key', 'drive:late-release')->value('status'))->toBe('claimed');
 });
 
 it('resolves drive:<TASK_ID> to its own Node across two Nodes and prevents project_id from jumping FIFO on one Node', function (): void {
@@ -668,6 +698,22 @@ it('resolves drive:<TASK_ID> to its own Node across two Nodes and prevents proje
 
     $olderA = createTaskViaApi($this, $this->project->id, ['title' => 'Older project A']);
     Task::topLevel()->whereKey($olderA['id'])->update(['auto_queued_at' => now()->subMinutes(5)->format('Y-m-d H:i:s.u')]);
+    // Requesting project B when project B has NO waiting tasks returns empty (both when Node has room and when Node is full),
+    // never 409 tasks.claim_not_head or node_full.
+    $this->withHeaders(['Idempotency-Key' => 'drive:empty-project-room'])
+        ->postJson('/api/v1/tasks/drive/claim', ['node_id' => $this->gateway->id, 'project_id' => $projectB->id])
+        ->assertOk()
+        ->assertJsonPath('data.status', 'empty')
+        ->assertJsonPath('data.claimed', false);
+
+    $this->gateway->update(['tasks_max' => 0]);
+    $this->withHeaders(['Idempotency-Key' => 'drive:empty-project-full'])
+        ->postJson('/api/v1/tasks/drive/claim', ['node_id' => $this->gateway->id, 'project_id' => $projectB->id])
+        ->assertOk()
+        ->assertJsonPath('data.status', 'empty')
+        ->assertJsonPath('data.claimed', false);
+    $this->gateway->update(['tasks_max' => 2]);
+
     createTaskViaApi($this, $projectB->id, ['title' => 'Newer project B']);
 
     // Requesting project B cannot jump ahead of older project A on the same Node.
@@ -725,4 +771,100 @@ it('resolves drive:<TASK_ID> to its own Node across two Nodes and prevents proje
         ->assertJsonPath('data.claimed', true)
         ->assertJsonPath('data.node_id', $node2->id)
         ->assertJsonPath('data.task.id', $taskOnNode2['id']);
+});
+
+it('serializes overlapping two-process 1-slot claim-vs-claim and claim-vs-manual-start without SQLITE_BUSY', function (): void {
+    $tmpDir = sys_get_temp_dir().'/orbit-drive-race-'.bin2hex(random_bytes(6));
+    mkdir($tmpDir, 0777, true);
+    $dbPath = $tmpDir.'/gateway.sqlite';
+    touch($dbPath);
+
+    try {
+        $env = array_merge($_ENV, [
+            'APP_ENV' => 'testing',
+            'DB_CONNECTION' => 'sqlite',
+            'DB_DATABASE' => $dbPath,
+            'CACHE_STORE' => 'file',
+            'CACHE_PREFIX' => 'race_'.basename($tmpDir),
+        ]);
+
+        $setupScript = <<<'PHP'
+<?php
+require '/srv/workspace/apps/gateway/vendor/autoload.php';
+$app = require '/srv/workspace/apps/gateway/bootstrap/app.php';
+$app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+Illuminate\Support\Facades\Artisan::call('migrate', ['--force' => true]);
+$node = App\Models\Node::withoutEvents(fn () => App\Models\Node::query()->create([
+    'name' => 'race-node', 'status' => 'active', 'platform' => 'linux',
+    'public_ssh_host' => '10.44.0.2', 'wireguard_ip' => '10.44.0.2', 'user' => 'orbit', 'tasks_max' => 1,
+]));
+$node->forceFill(['instance_bridge' => '10.210.0.0/24'])->save();
+$node->roles()->create(['role' => App\Domain\Nodes\RoleName::Gateway, 'status' => 'active']);
+app(App\Domain\Tasks\TaskExtensionState::class)->enable();
+$project = App\Models\Project::query()->create([
+    'name' => 'race', 'slug' => 'race', 'repository_url' => 'https://github.com/example/race.git',
+    'default_branch' => 'main', 'root' => 'public', 'source_facts_captured_at' => now(),
+]);
+$default = App\Models\Instance::query()->create([
+    'project_id' => $project->id, 'node_id' => $node->id, 'name' => App\Domain\Instances\DefaultInstanceName::Name,
+    'status' => App\Domain\Instances\InstanceState::Active, 'branch' => 'main', 'checkout_path' => '/srv/workspace',
+]);
+App\Models\InstanceRuntime::query()->create([
+    'instance_id' => $default->id, 'node_id' => $node->id, 'incus_project' => 'default',
+    'container_name' => 'race-default', 'bridge_address' => '10.210.0.10',
+    'power_state' => App\Domain\Instances\InstanceRuntimePowerState::Running,
+    'runtime_version' => 'v1', 'agent_version' => 'v1', 'seed_commit' => str_repeat('a', 40), 'seed_taken_at' => now(),
+]);
+$brief = "**Problem:**\n- Race.\n\n**Expected outcome:**\n- One wins.\n\n**Guardrails:**\n- Cap 1.\n\n**Proof:**\n- Test.";
+$t1 = App\Models\Task::topLevel()->create(['project_id' => $project->id, 'title' => 'T1', 'brief' => $brief, 'status' => App\Domain\Tasks\TaskGroupStatus::Todo, 'mode' => App\Domain\Tasks\TaskMode::Automatic]);
+$t2 = App\Models\Task::topLevel()->create(['project_id' => $project->id, 'title' => 'T2', 'brief' => $brief, 'status' => App\Domain\Tasks\TaskGroupStatus::Todo, 'mode' => App\Domain\Tasks\TaskMode::Automatic]);
+echo json_encode(['node_id' => $node->id, 't1' => $t1->id, 't2' => $t2->id]);
+PHP;
+        $setupFile = $tmpDir.'/setup.php';
+        file_put_contents($setupFile, $setupScript);
+        $setupOut = shell_exec(sprintf('DB_CONNECTION=sqlite DB_DATABASE=%s CACHE_STORE=file php %s', escapeshellarg($dbPath), escapeshellarg($setupFile)));
+        $ids = json_decode((string) $setupOut, true, 512, JSON_THROW_ON_ERROR);
+
+        $workerScript = <<<'PHP'
+<?php
+require '/srv/workspace/apps/gateway/vendor/autoload.php';
+$app = require '/srv/workspace/apps/gateway/bootstrap/app.php';
+$app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+$key = $argv[1];
+$nodeId = (int) $argv[2];
+$res = app(App\Actions\Tasks\ClaimTaskDriveAction::class)->execute($key, $nodeId);
+echo json_encode(['claimed' => $res['claimed'], 'status' => $res['status'], 'task_id' => $res['task']['id'] ?? null]);
+PHP;
+        $workerFile = $tmpDir.'/worker.php';
+        file_put_contents($workerFile, $workerScript);
+
+        $pipes1 = $pipes2 = [];
+        $p1 = proc_open(['php', $workerFile, 'drive:conc-1', (string) $ids['node_id']], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes1, base_path(), $env);
+        $p2 = proc_open(['php', $workerFile, 'drive:conc-2', (string) $ids['node_id']], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes2, base_path(), $env);
+
+        $out1 = stream_get_contents($pipes1[1]);
+        $err1 = stream_get_contents($pipes1[2]);
+        $out2 = stream_get_contents($pipes2[1]);
+        $err2 = stream_get_contents($pipes2[2]);
+        fclose($pipes1[1]);
+        fclose($pipes1[2]);
+        fclose($pipes2[1]);
+        fclose($pipes2[2]);
+        $code1 = proc_close($p1);
+        $code2 = proc_close($p2);
+
+        expect($code1)->toBe(0, (string) $err1);
+        expect($code2)->toBe(0, (string) $err2);
+        $r1 = json_decode((string) $out1, true, 512, JSON_THROW_ON_ERROR);
+        $r2 = json_decode((string) $out2, true, 512, JSON_THROW_ON_ERROR);
+        $claimedCount = ($r1['claimed'] ? 1 : 0) + ($r2['claimed'] ? 1 : 0);
+        $fullCount = ($r1['status'] === 'node_full' ? 1 : 0) + ($r2['status'] === 'node_full' ? 1 : 0);
+        expect($claimedCount)->toBe(1);
+        expect($fullCount)->toBe(1);
+    } finally {
+        @unlink($dbPath);
+        @unlink($tmpDir.'/setup.php');
+        @unlink($tmpDir.'/worker.php');
+        @rmdir($tmpDir);
+    }
 });

@@ -50,17 +50,21 @@ final readonly class TaskProvisionIntent
             throw new ResourceOperationException('tasks.copy_removing',
                 'The copy of a failed create is still bound to this task. Orbit removes it, unless it holds work: then the task asks for assistance. Start the task again once the copy is gone.', 409, details: ['instance_id' => $group->taskable_id]);
         }
-        if ($group->status === TaskGroupStatus::Running && $group->taskable_id === null) {
+        if ($idempotencyKey !== null && str_starts_with($idempotencyKey, 'drive:')) {
             $claim = TaskDriveClaim::query()
+                ->where('idempotency_key', $idempotencyKey)
                 ->where('task_id', $group->id)
                 ->where('status', 'claimed')
                 ->latest('id')
                 ->first();
-            if (! $claim instanceof TaskDriveClaim || $idempotencyKey === null || $claim->idempotency_key !== $idempotencyKey) {
+            if (! $claim instanceof TaskDriveClaim || $group->status !== TaskGroupStatus::Running || $group->taskable_id !== null) {
                 throw TaskGroupGuard::alreadyClaimed();
             }
 
             return;
+        }
+        if ($group->status === TaskGroupStatus::Running && $group->taskable_id === null) {
+            throw TaskGroupGuard::alreadyClaimed();
         }
         if ($group->status !== TaskGroupStatus::Todo || $group->taskable_id !== null) {
             throw TaskGroupGuard::alreadyClaimed();
