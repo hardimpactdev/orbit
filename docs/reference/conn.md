@@ -55,7 +55,7 @@ Any agent or client on any active Node can patch `panels` via `PATCH /api/v1/con
 
 ### Profile events
 
-When a profile write commits, the Gateway dual-publishes `conn.profile.updated` (`{ profile_id, version }`, without the standard Realtime envelope) to both Reverb (`private-conn-profile.{key}`) and the NATS JetStream `PROFILE_NOTICES` stream (`orbit.conn.profile.{key}.updated`). Keys live for 15 minutes and renew every 5 minutes on `GET /me`. Clients discover Reverb and NATS WebSocket endpoints via `GET /api/v1/conn/realtime` (`url`, `key`, and `nats_url` when NATS WebSockets are enabled); Reverb subscriptions authorize via `POST /api/v1/conn/broadcasting/auth`, and NATS WebSocket clients connect as `conn-profile:{key}` with a user JWT capped to the key's remaining lifetime.
+When a profile write commits, the Gateway publishes `conn.profile.updated` (`{ profile_id, version }`, without the standard Realtime envelope) to the NATS JetStream `PROFILE_NOTICES` stream (`orbit.conn.profile.{key}.updated`). Keys live for 15 minutes and renew every 5 minutes on `GET /me` (`profile_channel`: `private-conn-profile.{key}`). Clients discover the NATS WebSocket endpoint via `GET /api/v1/conn/realtime` (`nats_url`), and connect as `conn-profile:{key}` with a user JWT capped to the key's remaining lifetime.
 
 ## Registration
 

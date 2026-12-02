@@ -106,7 +106,7 @@ final class RecordEventBroadcaster
      *
      * @param  array<string, mixed>  $context
      */
-    public function deliver(RecordBroadcast|NamedBroadcast $event, array $context): void
+    public function deliver(RecordBroadcast $event, array $context): void
     {
         $this->deliverReverb($event, $context);
         if ($event instanceof RecordBroadcast && $event->channel === 'orbit') {
@@ -115,7 +115,7 @@ final class RecordEventBroadcaster
     }
 
     /** @param array<string, mixed> $context */
-    private function deliverReverb(RecordBroadcast|NamedBroadcast $event, array $context): void
+    private function deliverReverb(RecordBroadcast $event, array $context): void
     {
         try {
             $connections = $this->realtime->all();

@@ -220,11 +220,11 @@ On `private-operation.{id}`, output changes throttle to once per second while st
 
 Conn profile updates bypass the standard envelope and never publish on `orbit`:
 
-| Event | Channel / NATS subject | Fires when | Payload |
+| Event | NATS subject | Fires when | Payload |
 | --- | --- | --- | --- |
-| `conn.profile.updated` | `private-conn-profile.{key}` / `orbit.conn.profile.{key}.updated` (`PROFILE_NOTICES`) | A Conn profile write commits | `{ profile_id, version }` |
+| `conn.profile.updated` | `orbit.conn.profile.{key}.updated` (`PROFILE_NOTICES`) | A Conn profile write commits | `{ profile_id, version }` |
 
-Only `POST /api/v1/conn/broadcasting/auth` (Reverb) or the NATS auth callout as `conn-profile:{key}` (capped to the key's remaining 15-minute lifetime) authorizes profile update delivery for the bound Node ([Profile events](/reference/conn#profile-events)).
+Only the NATS auth callout as `conn-profile:{key}` (capped to the key's remaining 15-minute lifetime) authorizes profile update delivery for the bound Node ([Profile events](/reference/conn#profile-events)).
 
 ### Tasks
 
