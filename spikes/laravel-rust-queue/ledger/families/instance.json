@@ -99,10 +99,7 @@
       ]
     },
     "instance.connection_environment": {
-      "blockers": [
-        "Persistent paired stored-key fixture and key-level result verification are pending.",
-        "Composed guest proxy-environment convergence and pre-application-account migration remain outside the selected Rust scope."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:25:56Z",
         "approved_by": "delegated-parent",
@@ -122,24 +119,28 @@
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/instance/connection_environment.rs"
         ],
-        "status": "in_progress",
+        "status": "proven",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": true,
         "verification": [
-          "Focused Gateway Pest tests passed (14 tests, 66 assertions). Guest dotenv key-list and literal edit tests and bridge endpoint tests passed."
+          "Focused Gateway Pest tests passed (14 tests, 66 assertions). Guest dotenv key-list and literal edit tests and bridge endpoint tests passed.",
+          "Paired nested-fleet stored-key proof passed with 8 signed Rust orders and zero leftovers in both legs. Focused bridge endpoint tests cover endpoint ownership reconciliation. The paired stored-key fixture supplied no endpoint."
+        ],
+        "scope_exclusions": [
+          "Composed guest proxy-environment convergence and pre-application-account migration remain with stock PHP."
         ]
       },
       "kind": "instance.connection_environment",
-      "stage": "in_progress",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "container-sync-sets-one-stored-key",
-          "evidence_path": null,
-          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
-          "php_vs_rust_parity": false,
-          "run_id": null,
-          "verdict": "planned",
-          "verified_at": null,
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/connection_environment/evidence/stored-key-pair.json",
+          "notes": "PHP run 791ed7f7-e3f5-4887-8877-d406dcd14802. Both owners returned HTTP 202 and identical public results. The stored-key fixture verified file bytes and metadata, a real Laravel configuration cache clear, selected web unit restart, key ownership, private values and zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "3cf0566f-b754-40b7-ad60-f0a2a53a02d5",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:43:03Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/connection_environment/proof.yaml"
         }
       ]
