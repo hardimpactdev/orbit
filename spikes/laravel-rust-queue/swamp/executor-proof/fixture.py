@@ -99,7 +99,8 @@ def running_delivery(lease):
 
 
 def qualify(lease, leg):
-    pin = guest(lease, "gateway", "git", "-C", lease["source"], "rev-parse", "HEAD").decode().strip()
+    pin = guest(lease, "gateway", "runuser", "-u", "orbit", "--",
+                "git", "-C", lease["source"], "rev-parse", "HEAD").decode().strip()
     if pin != (STOCK if leg == "php" else lease["candidate"]):
         raise RuntimeError("The Gateway release does not match the selected source pin.")
     if leg == "rust":
