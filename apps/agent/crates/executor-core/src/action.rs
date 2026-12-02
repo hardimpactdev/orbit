@@ -167,6 +167,8 @@ actions! {
     AccountEnsure = "account.ensure", Host, Node, fenced;
     /// Read the uid, primary group and home of one account through the host's NSS (ADR 0271 N3). Read-only. Its target is the Node.
     AccountRead = "account.read", Host, Node, read_only;
+    /// Pack one directory into one archive file (ADR 0271 N3). Its target is the Node.
+    ArchivePack = "archive.pack", Host, Node, fenced;
     /// Unpack one local archive into one directory after its digest matches (ADR 0271 N3). Its target is the Node.
     ArchiveUnpack = "archive.unpack", Host, Node, fenced;
     /// Converge one certificate in the host's trust store (ADR 0271 N3). Its target is the Node.
@@ -246,9 +248,15 @@ actions! {
     /// Read the state, configuration and snapshots of one Incus instance through the Incus API over its unix socket (ADR 0271
     /// N3). Read-only. Its target is the Node, because the instance may not exist.
     IncusInstanceRead = "incus.instance.read", Incus, Node, read_only;
+    /// One managed bridge in one Incus project, or its absence, through the Incus API (ADR 0271 N3). Its target is the Node.
+    IncusNetworkEnsure = "incus.network.ensure", Incus, Node, fenced;
     /// Read the driver and configuration of one Incus storage pool through the Incus API (ADR 0271 N3). Read-only. Its target
     /// is the Node.
     IncusPoolRead = "incus.pool.read", Incus, Node, read_only;
+    /// One Incus profile's description, configuration and devices, or its absence, through the Incus API (ADR 0271 N3). Its target is the Node.
+    IncusProfileEnsure = "incus.profile.ensure", Incus, Node, fenced;
+    /// Read one Incus profile's description, configuration, devices and users through the Incus API (ADR 0271 N3). Read-only. Its target is the Node.
+    IncusProfileRead = "incus.profile.read", Incus, Node, read_only;
     /// One custom Incus storage volume copied from a source volume or snapshot, or absent, through the Incus API (ADR 0271 N3).
     /// Its target is the Node.
     IncusVolumeEnsure = "incus.volume.ensure", Incus, Node, fenced;
@@ -304,6 +312,10 @@ actions! {
     MysqlGrantEnsure = "mysql.grant.ensure", Host, Node, fenced;
     /// Converge one `MySQL` role to present or absent. Its target is the Node.
     MysqlRoleEnsure = "mysql.role.ensure", Host, Node, fenced;
+    /// Read the anonymous counters of one inet nftables table (ADR 0271 N3). Read-only. Its target is the Node.
+    NftCounterRead = "nft.counter.read", Host, Node, read_only;
+    /// Converge one inet nftables table, or delete it (ADR 0271 N3). Its target is the Node.
+    NftTableEnsure = "nft.table.ensure", Host, Node, fenced;
     /// Converge one Debian package to one exact version, or to absent (ADR 0271 N3). Its target is the Node.
     PackageEnsure = "package.ensure", Host, Node, fenced;
     /// Converge one entry of the access list of one path (ADR 0271 N3). Its target is the Node.

@@ -21,6 +21,7 @@ final readonly class ExecutorOrderSigner
     public const array Actions = [
         'account.ensure',
         'account.read',
+        'archive.pack',
         'archive.unpack',
         'ca.trust.ensure',
         'cgroup.busy.read',
@@ -53,8 +54,11 @@ final readonly class ExecutorOrderSigner
             'incus.config.ensure',
         'incus.device.ensure',
         'incus.instance.ensure',
-        'incus.instance.read',
+            'incus.instance.read',
+            'incus.network.ensure',
         'incus.pool.read',
+        'incus.profile.ensure',
+        'incus.profile.read',
         'incus.volume.ensure',
         'incus.volume.list',
         'incus.volume.read',
@@ -77,6 +81,8 @@ final readonly class ExecutorOrderSigner
         'mysql.database.ensure',
         'mysql.grant.ensure',
         'mysql.role.ensure',
+        'nft.counter.read',
+        'nft.table.ensure',
         'package.ensure',
         'posix.acl.ensure',
         'postgres.database.ensure',
@@ -276,6 +282,7 @@ final readonly class ExecutorOrderSigner
                 throw new InvalidArgumentException("The executor order's {$field} is not 1 to 128 characters of [A-Za-z0-9._:-].");
             }
         }
+        NftTableAdmission::admit($action, $node, $target, $input);
 
         return json_encode([
             'action' => $action,

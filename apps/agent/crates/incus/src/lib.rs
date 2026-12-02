@@ -3,6 +3,7 @@
 //!
 //! - [`instance_ensure`] (`incus.instance.ensure`): one Incus instance, copied from a snapshot, running, stopped or absent;
 //!   with `unshift`, a copy's root shifted back by its source's id map before its first start.
+//! - [`network_ensure`] (`incus.network.ensure`): one managed bridge in one project, or its absence.
 //! - [`instance_read`] (`incus.instance.read`): the state, configuration and snapshots of one Incus instance, and with
 //!   `expanded` its type, `ephemeral` and expanded disk devices, read only.
 //! - [`acl_ensure`] (`incus.acl.ensure`): one network ACL in one project, or its absence.
@@ -12,6 +13,8 @@
 //! - [`volume_ensure`] (`incus.volume.ensure`): one custom storage volume copied from a source volume or snapshot, or its absence.
 //! - [`volume_list`] (`incus.volume.list`): the type and name of each storage volume of one pool in one project, read only.
 //! - [`pool_read`] (`incus.pool.read`): the driver and configuration of one storage pool, read only.
+//! - [`profile_ensure`] (`incus.profile.ensure`): one profile's description and admitted keys, or its absence.
+//! - [`profile_read`] (`incus.profile.read`): one profile's description, configuration, devices and users, or its absence, read only.
 //! - [`volume_read`] (`incus.volume.read`): the state, description, configuration, users and snapshots of one storage volume,
 //!   read only.
 //!
@@ -31,7 +34,9 @@ mod exec_tests;
 mod fake;
 mod instance;
 mod list;
+mod network;
 mod pool;
+mod profile;
 mod read;
 mod shift;
 mod volume;
@@ -61,7 +66,9 @@ pub use device::device_ensure;
 pub use exec::{plain_path, Executed, Inner};
 pub use instance::instance_ensure;
 pub use list::{volume_list, Volume, VolumeList};
+pub use network::network_ensure;
 pub use pool::{pool_read, PoolRead};
+pub use profile::{profile_ensure, profile_read, ProfileRead};
 pub use read::{instance_read, Devices, Disk, Expanded, InstanceRead, Origin, Snapshot};
 pub use volume::volume_ensure;
 pub use volume_read::{volume_read, VolumeRead};

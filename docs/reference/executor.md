@@ -128,6 +128,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | --- | --- | --- | --- |
 | `account.ensure` | One local user account and its primary group, or one standalone group: present with a home and shell, a uid and gid or a system-assigned id, or absent | Built; [its contract](#the-host-family) | The app-account step of `instance.start` |
 | `account.read` | The uid, primary group and home of one account on the Node or in one Incus instance (`at`), read only; never a password or shadow data | Built | The account home and group that `route.publish_site` resolves on the Node (`NodeConvergeInput::GroupToken`, `HomeToken`); a Route flow records them and renders from them; the copy's agent gid in `instance.sync_base` |
+| `archive.pack` | One archive file packed from one directory | Built | The archive a transfer writes on the source Node |
 | `archive.unpack` | One directory unpacked from one local archive whose bytes hash to the order's digest | Built | The unpack of a release archive before its activation link, and of a transferred directory |
 | `ca.trust.ensure` | One certificate in a trust store | Built | The trust steps of `route.publish_site` and `instance.prepare` |
 | `cgroup.busy.read` | Whether one cgroup path has a live member process, read only: busy, idle or absent | Built | Partial. A restart still needs the main PID, allowed workers, terminals and a readable child-cgroup layout. |
@@ -161,7 +162,10 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `incus.device.ensure` | One device of one Incus instance | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.instance.ensure` | One Incus instance: copied from a snapshot, running, stopped or absent. Features: a forced stop from `Frozen` (`incus.instance.stop_frozen`), a socket inside a root (`incus.socket_root`), `config` (`incus.instance.ensure_config`), [the id-map shift](#the-id-map-shift) (`incus.instance.unshift`) | Built; [its contract](#the-incus-family) | The copy in `instance.clone`, `instance.start`, `instance.stop`, the removal in `instance.destroy`, the guest starts of `instance.fleet_ready` |
 | `incus.instance.read` | The state, configuration and snapshots of one Incus instance, read only; with `expanded` (feature `incus.instance.read_expanded`) its type, `ephemeral` and expanded disks; with `ready` (`incus.instance.read_ready`) after Incus is ready; with `devices` (`incus.instance.read_devices`); also inside a root (`incus.socket_root`) | Built; [its contract](#the-incus-family) | The seed choice of `instance.clone`; the machine id read of `instance.prepare` |
+| `incus.network.ensure` | One managed bridge in one project, or its absence | Built; [its contract](#incusnetworkensure) | The container-host bridge: its address, DHCP range, NAT, disabled DNS and ACL defaults |
 | `incus.pool.read` | The driver and configuration of one Incus storage pool, read only | Built; [its contract](#incuspoolread) | The pool driver check of `instance.clone`; the root size and the unshift's driver and `source` of `instance.start` |
+| `incus.profile.ensure` | One profile's description, configuration and devices, or its absence | Built; [its contract](#incusprofileensure) | The container-host default profile, merging the keys and device properties named |
+| `incus.profile.read` | One profile's description, configuration, devices and users, or its absence, read only | Built; [its contract](#incusprofileread) | A read of one profile, including keys the order leaves in place |
 | `incus.volume.ensure` | One storage volume; on `absent`, with its snapshots and backups (`with_snapshots`, feature `incus.volume.absent_snapshots`); on `present`, a missing volume taken by a rename from another of the same source (`take_from`, feature `incus.volume.ensure_take`) | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.volume.list` | The type and name of each storage volume of one pool in one project, read only | Built; [its contract](#incusvolumelist) | The volume inventory and read-back of `instance.destroy` |
 | `incus.volume.read` | The state, description, configuration, users and snapshots of one Incus storage volume, read only | Built; [its contract](#incusvolumeread) | The seed take of `instance.copy_volume`, the take of `instance.spare_volume`, the volume keys of `instance.start` |
@@ -171,6 +175,8 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `mysql.database.ensure` | One MySQL database, present or absent | Built | The database of `database.create` and `database.destroy` |
 | `mysql.grant.ensure` | One privilege set of one MySQL role on one database, present or absent | Built | The grants of `database.create` and `database_user.create` |
 | `mysql.role.ensure` | One MySQL role, present or absent | Built | The owner of `database.create` and `database_user.create` |
+| `nft.counter.read` | The anonymous counters on the rules of one nftables table, read only | Built; [its contract](#one-nftables-table) | The counter reads of the model forwarder |
+| `nft.table.ensure` | One inet nftables table: present with its typed sets, chains and rules, or absent | Built; [its contract](#one-nftables-table) | The nftables tables of the model forwarder and the instance egress proxy |
 | `package.ensure` | One Debian package at one exact version, or absent | Built; [its contract](#one-debian-package) | The pinned apt install and removal of `tool.install`, `tool.update`, `tool.remove` and `tool.converge` |
 | `posix.acl.ensure` | One entry of the access or default list of one path, or of one folder tree with `scope: tree` (feature `posix.acl.tree`), its hard-linked files with `hard_links: change` (feature `posix.acl.tree_hard_links`) | Built | The `setfacl` calls of `route.publish_site` |
 | `postgres.database.ensure` | One PostgreSQL database, present or absent | Built | The database of `database.create` and `database.destroy` |
@@ -434,6 +440,7 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | Primitive | Input | Work |
 | --- | --- | --- |
 | `file.ensure` | `state` `file`, `directory`, `link` or `absent`, with path, owner and mode; a file takes exactly one of `content` (a blob) and `source_path` (an absolute path on the Node), and may carry `from_sha256`; with `source_path` it may carry `source_sha256` | Writes a changed file beside its final name and moves it in place, repairs owner and mode, and reads it back |
+| `archive.pack` | `source`, `archive`, `format` of `tar` or `tar.gz`, and `mode` | Packs the directory into the archive file and answers its digest, entry count and changes. See [An archive](#an-archive). |
 | `archive.unpack` | `archive`, `sha256`, `destination`, and `format` of `tar` or `tar.gz` | Checks the digest, then unpacks into the destination, or answers 0 when that tree is already there. See [An archive](#an-archive). |
 | `file.line.ensure` | Path, `state` `present` or `absent`, exactly one of `line` (with an optional `key`), `key` alone when absent, and `block`; optional `from_sha256` and `at` (feature `file.line.ensure_at`) | See [One line of a file](#one-line-of-a-file). |
 | `dotenv.ensure` | Path, the user who must own the file, and key/value pairs; optionally `at` (feature `dotenv.ensure_at`) | Replaces each named key and copies a value as text. See below. |
@@ -443,6 +450,8 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | `mysql.database.ensure` | `host`, `port`, `user`, `password_file`, `catalog`, `database`, `state` `present` or `absent` | Creates or drops that one database and reads it back. See [Databases](#databases). |
 | `mysql.grant.ensure` | The session fields, `database`, `role`, `state`, and for `present` a `privileges` list | Grants or revokes that privilege set and reads it back. See [Databases](#databases). |
 | `mysql.role.ensure` | The session fields, `role`, `state`, and `credential_file` when `present` | Creates the account locked, installs that credential, then unlocks it, or drops it. See [Databases](#databases). |
+| `nft.counter.read` | `family` `inet` and `table` | Reads the anonymous counters of that table and answers `{"counters": [{"chain", "rule", "packets", "bytes"}]}`. See [One nftables table](#one-nftables-table). |
+| `nft.table.ensure` | `family` `inet`, `table`, and `state` `present` or `absent`. Present adds `chains` and may add `sets` | Converges that one table, or deletes it. A repeat answers `0`. See [One nftables table](#one-nftables-table). |
 | `package.ensure` | `package`, and `state` `present` with one `version` or `absent` | Reads the installed version with `dpkg-query`, installs or removes only that package, and reads it back. See [One Debian package](#one-debian-package). |
 | `posix.acl.ensure` | One absolute path; exactly one of `user` and `group`; `rwx` permissions, where `X` is search on folders and executables; `default`; `optional`; `scope` `path` (the default) or `tree`; `mask` `widen` (the default), `keep` or `recalculate`; and, with `tree` only, `mask` `keep`, `owner`, `walk` `{special_files}` and `hard_links` `skip` or `change` (see the features below) | Reads each list through the path's own descriptor and sets the entry only where it or the mask differs. With `path`, nothing below the path changes. Answers `{changes, skipped_mounts, skipped_hard_links}`; `tree` adds `{skipped_links, skipped_special_files, skipped_foreign_owner, skipped_inaccessible, skipped_unreachable, skipped}`. |
 | `postgres.database.ensure` | The session fields, `database`, `state`, `owner` when `present`, and optional `expected_owner` | Creates the database, transfers it only when `expected_owner` matches, or drops it. See [Databases](#databases). |
@@ -678,6 +687,28 @@ The previous tree is kept until the destination reads back and the parent direct
 
 So `archive.unpack` meets the [five conditions](#what-a-primitive-may-be). It is one destination directory. The name holds no Orbit path. The order sends the paths, the digest and the format. It reads the tree, changes it only where it differs, and reads it back. The format is a named field, and the primitive runs no command.
 
+`archive.pack` writes one archive file from one directory. The input is `{"source", "archive", "format", "mode"}`. `source` and `archive` are absolute paths. `format` is `tar` or `tar.gz`. `mode` is four octal digits from `0000` to `0777`. The archive must not sit inside the source. This primitive does not copy the file to another machine, and it does not check a remote identity. The directory is the one the order names: a checkout's git exclusions stay in the Operation.
+
+The pack opens the source directory and the archive parent and holds those handles. It proves those opened directories are disjoint before it creates the scratch file. A bind mount of a descendant is followed back to its source, the same proof `archive.unpack` uses. A directory that changes while the handles are acquired is not packed as the opened tree. Listing, the scratch file and publication use the handles. A later change to an ancestor leaves the published file in the directory that was checked.
+
+It walks the directory without following a link. Names at each level are sorted while they are collected. The count includes names still waiting in outer directories, and an over-limit directory is refused before the rest of its names are held. A later name of the same file is a hard link to the first. Owners and times are cleared. Permission bits are the file's own, masked to `0777`. A socket, a fifo or a device is refused. The archive is written beside its final name and moved into place when the bytes or the full mode differ.
+
+A repeat keeps the existing inode only when the bytes and the full mode both match. Setuid, setgid and sticky are part of that mode. A difference publishes the new inode in place of the name, so another hard link keeps the previous mode.
+
+While a file is read, the pack checks that opened inode again. Its length and change times must still match the snapshot. The pack refuses growth or an in-place edit, and the archive is one generation of the source. Before the copy beside the destination replaces it, the source is listed again. Names, inode identity, link targets and change times must match that snapshot. Drift removes the copy and leaves the destination unchanged.
+
+| Answer | When |
+| --- | --- |
+| `{"sha256", "entries", "changes": 0}` | The file already holds those bytes and the full mode |
+| `{"sha256", "entries", "changes": 1}` | The bytes or the full mode differed, so the new file replaced that name |
+| `host.input_invalid` | The input is outside the admitted shape, the archive sits inside the source, or disjointness cannot be established |
+| `archive.entry_refused` | An entry is not a file, directory or link, or the tree is past 1,000,000 entries or 8 GiB of file bytes |
+| `archive.pack_failed` | A read, a write or the read-back fails, or the source changes during the pack. A link at the archive path is left as it is |
+
+`entries` counts the files, directories and links in the archive. `sha256` is the digest of the archive file. `archive.unpack` refuses that file when the digest does not match.
+
+So `archive.pack` meets the [five conditions](#what-a-primitive-may-be). It is one archive file. The name holds no Orbit path. The order sends the paths, the mode and the format. It reads the directory, writes the archive only when the bytes or the full mode differ, and reads it back. The format is a named field, and the primitive runs no command.
+
 #### A cgroup, a listener and a session
 
 `cgroup.busy.read`, `tcp.listen.read` and `user.tty.read` report one host resource and change nothing. They run no command. The Gateway sends the path, address, port, session or tty, and decides what the answer means. A process that disappears during the read, and a path or name that is not the resource, answer idle or absent. The answer never carries a process environment, a command line or file contents.
@@ -726,6 +757,70 @@ An existing PostgreSQL database whose owner is not `owner` stays as it is unless
 A statement names one database, one role, or one role on one database. A neighboring database or role stays as it was. A database create does not create its owner, and a grant does not create the role or the database. A client that fails answers `mysql.ensure_failed` or `postgres.ensure_failed`. A read-back that differs answers `mysql.not_converged` or `postgres.not_converged`. A PostgreSQL object held under another owner or other rights answers `postgres.name_conflict`. The detail stays in the log.
 
 A repeat that already holds the state runs the read and answers 0. Each action meets the [five conditions](#what-a-primitive-may-be). It is one database, one role, or one privilege set on one database for one role. The name describes that object. The Gateway sends every host, port, user, path and name. The action reads, changes only where the object differs, and reads it back. The client and the statements are fixed in Rust.
+
+#### One nftables table
+
+`nft.table.ensure` converges one nftables table in the `inet` family, or deletes it. `nft.counter.read` reads the anonymous counters on the rules of that same table and changes nothing. The order names the table. Neither action reads or writes ufw, and neither changes any other table.
+
+The order's target is `<node>:<scope>`, the Node's part for that caller. The Gateway signs both actions only for that scope's table. The model forwarder signs as `ai-router-forwarder` and may name only `orbit_ai_router_forwarder`. The instance egress proxy signs as `instance-egress` and may name only `orbit_instance_egress`. Another scope's table, a bare node id, and any other name, such as `neighbor` or `filter`, are refused before the order is signed, so removal never deletes it.
+
+`nft.table.ensure` takes `{"family": "inet", "table", "state"}`. `state` is `present` or `absent`. Present also takes `chains`, and may take `sets`. Absent takes neither, not even an empty list. The family is exactly `inet`. A name is 1 to 64 characters: a letter or `_`, then letters, digits or `_`, and not a keyword of the nftables language (`table`, `flush`, `fwd` and the rest the executor refuses). An unknown field, or `null` where a value is required, is `host.input_invalid`.
+
+A set is `{"name", "type": "ipv4_addr", "interval"?, "elements"}`. An element is an IPv4 address or a prefix `a.b.c.d/len`. The prefix must name its network address, so `10.1.2.3/8` is refused. A prefix shorter than 32 requires `"interval": true`.
+
+A chain is `{"name", "rules"}`. A base chain also takes `"type": "filter"`, `hook` of `input`, `output` or `forward`, `priority: {"base", "offset"}` and `policy` of `accept` or `drop`. A regular chain takes none of those four. `base` is `raw`, `mangle`, `dstnat`, `filter`, `security` or `srcnat`. `offset` runs from -100 to 100. The executor compares the resulting priority number, so a repeat does not depend on how that number was spelled.
+
+A rule is `{"match"?, "counter"?, "statement"}`. `counter` defaults to false and `match` defaults to empty. A table holds at most 16 sets and 16 chains, a set at most 64 elements, a chain at most 32 rules, and a rule at most 8 matches.
+
+| Match | Shape |
+| --- | --- |
+| IPv4 destination | `{"ip": {"daddr": {"address": "a.b.c.d"}}}` or `{"ip": {"daddr": {"set": "name"}}}` |
+| TCP port | `{"tcp": {"dport": n}}`, `n` from 0 to 65535 |
+| Transport port | `{"th": {"dport": n}}` |
+| Interface | `{"iifname": {"op": "==" or "!=", "name"}}` or the same with `oifname`. The name is 1 to 15 characters, a letter then letters, digits, `_`, `.`, `:` or `-` |
+| Account | `{"meta": {"skuid": {"op": "==" or "!=", "user"}}}` |
+| Layer 4 protocol | `{"meta": {"l4proto": ["tcp", "udp"]}}`, one or two of `tcp` and `udp`, each once |
+| Network family | `{"meta": {"nfproto": "ipv4" or "ipv6"}}` |
+| Connection state | `{"ct": {"state": {"op": "==" or "!=", "value"}}}` with `new`, `established`, `related`, `invalid` or `untracked` |
+| Local destination | `{"fib": {"daddr": "local"}}` |
+
+`statement` is `"drop"`, `"return"`, `{"reject": "plain"}`, `{"reject": "tcp reset"}` or `{"jump": "chain"}`. The jump names a chain of this same table. A `meta` object holds exactly one of `skuid`, `l4proto` and `nfproto`. An address object holds exactly one of `address` and `set`, and the set is one of this table.
+
+A user name is an account name. The executor resolves it with `getent` and writes the numeric uid. An account the host does not resolve is `nft.user_unknown`, and `nft` does not run.
+
+Present reads the named table. Sets, chains and rules that already match are left in place, so the counters and the table handle stay, and the answer is `0`. Any other present table is replaced by one `nft` transaction that deletes that table and writes it again, then reads it back. The answer is `1`. A replace starts the counters from zero. The read-back must be the table asked for. A table that holds an object this action does not model, such as a map or a verdict outside the statements above, is replaced.
+
+The comparison includes the table's flags. No flags and an empty list are the same, and that is what this action writes. A flag such as `dormant`, which leaves the base chains unregistered, means the table differs even when its sets, chains and rules match. Install then replaces it and answers `1`.
+
+Absent deletes that table and answers `1`, or answers `0` for a table that is already gone. A repeat of absent is `0`. The delete names that table only. The signer has already admitted that this caller owns the name.
+
+`nft.counter.read` takes exactly `{"family": "inet", "table"}` and answers `{"counters": [{"chain", "rule", "packets", "bytes"}]}`. `rule` is the rule's index in that chain, from 0. A rule with no counter is omitted. Two counters on one rule are two entries with the same index. The read lists only the named table, so a neighboring table's counters are absent from the answer. More than 256 counters is `nft.counter_read_failed`.
+
+A named counter reference is a string and is skipped. An anonymous counter is an object and is returned with that rule's index. A named reference leaves the anonymous counters in place, at the same rule indexes.
+
+Both actions validate the typed input before the first `nft` command. Invalid input leaves the named table and every neighboring table as they were.
+
+| Code | Meaning |
+| --- | --- |
+| `host.input_invalid` | The input is outside the shape above |
+| `nft.user_unknown` | A rule names an account the host does not resolve |
+| `nft.ensure_failed` | `nft` or `getent` fails, or the check refuses the script |
+| `nft.not_converged` | The table read back is not the one asked for, or a deleted table is still there |
+| `nft.table_absent` | `nft.counter.read` names a table that is not there |
+| `nft.counter_read_failed` | The counter read fails, or the table has more than 256 counters |
+
+The commands are fixed in Rust. The order carries no script, no `nft` argument and no ruleset text. Each `nft` command runs within 10 seconds on `PATH=/usr/sbin:/usr/bin:/sbin:/bin`.
+
+- `nft -j list tables`
+- `nft -j list table inet <name>`
+- `nft --check --file -`, with the built script on stdin
+- `nft --file -`, with that same script
+- `nft delete table inet <name>`
+- `/usr/bin/getent -- passwd <user>`
+
+The script is one transaction for the named table: it creates the table, deletes it, and writes its sets and chains. It never contains `flush ruleset`.
+
+So `nft.table.ensure` meets the [five conditions](#what-a-primitive-may-be). It is one inet nftables table. The name holds no Orbit path. The Gateway sends every set, chain and rule. It reads, replaces the table only where it differs, and reads it back. The script is fixed in Rust. `nft.counter.read` meets the same conditions for the counters of that table, and it only reads.
 
 #### Inside an instance
 
@@ -1723,9 +1818,9 @@ Without `not_remotes`, `skip`, `tips_refs` and blob lists, or with `not_remotes:
 
 `git.export.scan` reads the objects `start..head` would publish and answers only `verdict` and `count`. `verdict` is `clean` when `count` is 0 and `refused` otherwise. A refused verdict succeeds and carries no value. The receipt, the log and the result hold no source value, no matched line and no file bytes.
 
-`root` is the admitted directory. The repository, every source and `discover` are opened beneath it. A path outside it fails `git.input_invalid`. Git runs in a directory handle opened under `root`, and a file is read from that same handle.
+The scan opens `root` once and keeps that directory handle. The repository, each source, discovery and the proposed body are read through it. A later rename of an ancestor does not point those reads at another directory. A path outside the directory fails `git.input_invalid`.
 
-`user` is `{uid, gid}`. Git and the proposed body run as that account. A uid or gid of 0 fails `git.input_invalid`. Source files are read by the executor, apart from Git. The signed read's expiry, less half a second for the reply, bounds Git, the source reads, discovery, the object walk, each match and the verdict. A scan that found nothing still fails `git.read_timeout` once that budget is spent. One Git call keeps at most 64 KiB of standard error, then fails closed.
+`user` is `{uid, gid}`. Git and the proposed body run as that account. A uid or gid of 0 fails `git.input_invalid`. Source files are read by the executor, apart from Git. The signed read's expiry, less half a second for the reply, bounds Git, each source read, discovery, the object walk, each match and the verdict. A scan still reading a source or walking discover after that budget is spent fails `git.read_timeout` and does not answer clean. One Git call keeps at most 64 KiB of standard error, then fails closed.
 
 `objects_sha256` is the SHA-256 of the sorted unique object ids in the range, one id and a newline each. The scan computes that digest from the ids it read and fails `git.export_unavailable` when they differ, before any verdict. A clean result is therefore the range the order named.
 
@@ -1733,13 +1828,15 @@ Without `not_remotes`, `skip`, `tips_refs` and blob lists, or with `not_remotes:
 
 A `file` contributes its text and each line. An `env` file contributes each `KEY=VALUE`, a commented-out line included, with quotes removed and an inline comment removed together with the whole Unicode white-space run before the `#`. A `wireguard` file contributes each `PrivateKey` and `PresharedKey`. A value under 16 bytes is skipped. The first copy of a byte string wins.
 
-`discover`, when set, is `{path, contains?}`. `path` is an absolute directory inside `root`. A source with `scope` `inner` is a relative path read under each real child whose name contains `contains` when that fragment is set. A symlink is not a child that counts. Discover with no inner source, or no matching child, fails `git.export_unavailable`. An inner source without `discover` fails `git.input_invalid`.
+`discover`, when set, is `{path, contains?}`. `path` is an absolute directory inside `root`. A source with `scope` `inner` is a relative path under a child of that directory. The child counts only when that source exists there as a plain file, and its name contains `contains` when that fragment is set. A symlink is not a child. The name filter alone leaves the child uncounted. No counted child fails `git.export_unavailable`. An inner source without `discover` fails `git.input_invalid`.
+
+A walk of `discover`, or of the repository beneath `root`, fails `git.read_failed` on `EACCES`, `EIO`, or a failed open. The scan returns no verdict. A directory that is not there, and a discover list with no counted child, fail `git.export_unavailable`. A missing repository fails `git.repository_missing`.
 
 The scan walks `rev-list --objects <head> --not <start>` and reads each object with `cat-file`, after reading its size, then checks the object's hash without copying the bytes into a second buffer. It keeps a count per value, not a hit list. Each value's match in an object is one count, then each private-key block in a blob or a commit. A private-key block is the fixed `BEGIN`/`END PRIVATE KEY` form with at least two body lines and 100 body bytes once white space is removed. A marker alone is not a key.
 
 More than 100,000 objects, an object over 8 MiB, or a listing over 16 MiB fails `git.export_unavailable` before a verdict.
 
-`body`, a relative path inside the repository, is opened beneath `root` as the order's user and read from that handle, up to 65536 bytes, and its values count the same way. A path that is not there is an absent body: the scan continues with no body bytes. A link, a directory or a failed read fails `git.export_unavailable`. A value that any blob of `start` already holds is then dropped. A private-key hit stays.
+`body`, a relative path inside the repository, is read through the admitted directory's handle as the order's user, up to 65536 bytes, and its values count the same way. A path that is not there is an absent body: the scan continues with no body bytes. A link, a directory or a failed read fails `git.export_unavailable`. A value that any blob of `start` already holds is then dropped. A private-key hit stays.
 
 A head or start that is not a commit fails `git.export_unavailable` before a verdict. A missing repository fails `git.repository_missing`. A refused repository fails `git.repository_refused`. Every failure detail is one fixed sentence: the log does not include Git's own text or a key the repository set. The commands are fixed in the crate. The order names the paths, the account and the digest, not a script and not an argument list.
 
@@ -1827,7 +1924,7 @@ An executor with the `git` family reports these features (`orbit_executor_git::f
 
 ### The incus family
 
-The `incus` family (`crates/incus`) holds the Incus primitives of the [catalogue](#the-catalogue). App-dev enables it from agent 0.39.0 (`NodeExecutorInput::FamilySince`), because its Incus holds the instances; vpn and the Gateway's Node hold none. No flow sends it yet. Each primitive talks to the Incus REST API over its unix socket, one HTTP/1.0 request per connection, and never runs the `incus` command. It targets the Node, because the instance may not exist yet. Every write's receipt is fenced like the host primitives that change a resource; `incus.acl.read`, `incus.instance.read`, `incus.pool.read`, `incus.volume.list` and `incus.volume.read` only read.
+The `incus` family (`crates/incus`) holds the Incus primitives of the [catalogue](#the-catalogue). App-dev enables it from agent 0.39.0 (`NodeExecutorInput::FamilySince`), because its Incus holds the instances; vpn and the Gateway's Node hold none. No flow sends it yet. Each primitive talks to the Incus REST API over its unix socket, one HTTP/1.0 request per connection, and never runs the `incus` command. It targets the Node, because the instance may not exist yet. Every write's receipt is fenced like the host primitives that change a resource; `incus.acl.read`, `incus.instance.read`, `incus.pool.read`, `incus.profile.read`, `incus.volume.list` and `incus.volume.read` only read.
 
 | Action | Input | What it does |
 | --- | --- | --- |
@@ -2136,6 +2233,54 @@ It sends `GET /1.0/instances/<instance>?project=<project>`. An answer for anothe
 
 It meets the [five conditions](#what-a-primitive-may-be): one instance's selected keys, set only, no Orbit name, the project, instance and keys from the Gateway, desired state with a read-back, and two fixed requests.
 
+#### incus.network.ensure
+
+`incus.network.ensure` takes `project`, `name`, `state`, `timeout_ms` (1000 to 600000) and optionally `socket`, checked as `incus.acl.ensure` checks them. Present also takes `type` and `config`. `type` is `bridge`. Any other type, a missing `ipv4.address`, a key outside the closed list, or an unknown field fails `incus.input_invalid` before any request. Absent takes no `type` and no `config`.
+
+`config` may hold `ipv4.address` (an IPv4 CIDR), `ipv4.dhcp.ranges` (a plain string), `ipv4.nat` (`true` or `false`), `ipv6.address` (`none` only), `raw.dnsmasq` (`port=0` only), `security.acls` (one name, or several separated by commas) and `security.acls.default.ingress.action` and `security.acls.default.egress.action` (`allow`, `reject` or `drop`). `ipv4.address` is required. A key the input omits stays as Incus holds it.
+
+It sends `GET /1.0/networks/<name>?project=<project>`. A missing network is created with `POST /1.0/networks?project=<project>` and `{name, type: "bridge", config}`. An existing network whose `type` is not `bridge` fails `incus.network_type`. One whose `managed` is not `true` fails `incus.network_unmanaged`. One whose `ipv4.address` is present and differs fails `incus.network_address`. Each refusal happens before a write. When every given key already holds its value, the action answers 0. Otherwise it sends `PATCH` of the given config keys and the description from that read, under the `ETag`, then reads the network again. A read-back that does not hold the keys fails `incus.not_converged`.
+
+Before that match counts, and before an update or a delete, the `project` on the network Incus returned must be the requested project. Incus sets `project` to the project that holds the network. A restricted project with `features.networks` set to `true` can still be served a named bridge from `default` when `restricted.networks.access` lists it, and the body's `project` is then `default`. A same-name bridge whose `project` is another project fails `incus.api_failed`. It does not answer 0 and it is not patched. The same comparison on the read-back after a write fails `incus.not_converged` when `project` differs.
+
+Incus clears a bridge description a `PATCH` omits. The action sends the description from the read, so the update keeps it.
+
+Incus stores the network in the requested project only when that project's `features.networks` is `true`. Otherwise the effective owner is `default`, so an order that names `default` may write. Before a create in any other project, and before an update or delete of a network whose `project` is the requested project, the action reads `GET /1.0/projects/<project>`. A feature other than `true` fails `incus.network_project` and does not write. A missing project, or an answer that names another project, fails `incus.api_failed` and does not write.
+
+Absent applies the same type and managed checks, then sends `DELETE` only when `used_by` is empty or null. A network something uses fails `incus.network_in_use` and stays. A missing network answers 0.
+
+The container-host bootstrap creates this bridge in the `default` project and then sets the DHCP range, NAT, `ipv6.address`, `raw.dnsmasq` and the ACL keys. The Gateway sends that project and those values. A bridge the bootstrap does not describe, and host files, stay out of this action.
+
+It meets the [five conditions](#what-a-primitive-may-be): one network, no Orbit name, the project, name and keys from the Gateway, desired state with a read-back, and fixed requests.
+
+#### incus.profile.ensure
+
+`incus.profile.ensure` takes `project`, `name`, `state`, `timeout_ms` (1000 to 600000) and optionally `socket`, checked as `incus.acl.ensure` checks them. Present also takes `description`, `config`, `devices` and `host_sources`. Absent takes none of those. An unknown field fails `incus.input_invalid` before any request.
+
+A sent `description` is empty or a plain string. An empty `description` clears the profile's description. An omitted `description` keeps the description from the profile read, and the `PUT` sends that text. `config` keys are a closed list. `environment.PATH` is colon-separated parts, each an absolute path or `$PATH`. `environment.VP_HOME` is an absolute path with no `.` or `..` part. `environment.VP_NO_UPDATE_CHECK` and `environment.NODE_USE_ENV_PROXY` are only `1`. `environment.HTTP_PROXY`, `environment.HTTPS_PROXY`, `environment.http_proxy` and `environment.https_proxy` are `http://host:port`. `environment.NO_PROXY` and `environment.no_proxy` use the exclusion list `incus.instance.ensure` admits. Any other key fails `incus.input_invalid`. A key the input omits stays as Incus holds it.
+
+`devices` names each device. A device name is one plain path part, as `incus.acl.ensure` checks a name. A pool disk has `type` `disk`, `path` `/` or an absolute path, and `pool` as one plain name, and no other key. A folder disk has `type` `disk`, `source` and `path` set to the same absolute path, `readonly` `true`, and `shift` `true` or `false`. `host_sources` lists those absolute paths, and a folder `source` must be one of them. A writable folder disk, a source outside that list, or any other device type fails `incus.input_invalid` before any request.
+
+A NIC has `type` `nic`, `name` equal to the device name, `network` as one plain name, and `security.acls` as one or more plain names separated by commas. It may also set `security.port_isolation` to `true`, and `security.acls.default.egress.action` and `security.acls.default.ingress.action` to `reject`. Any other key fails `incus.input_invalid`.
+
+Present reads `GET /1.0/projects/<project>`, then `GET /1.0/profiles/<name>?project=<project>`. A missing project fails `incus.project_missing`. Incus treats `features.profiles` as on only for `true`, `1`, `yes` or `on`. A project other than `default` whose flag is off fails `incus.project_profiles_not_owned` before it creates, updates or accepts the profile. The `default` project keeps its profiles, which is where that flag sends every other project.
+
+A missing profile is created with `POST /1.0/profiles?project=<project>`. An existing profile is kept when every sent value already matches. Otherwise the action merges those changes into the profile from that GET and sends `PUT` under that GET's `ETag`. An omitted description in that `PUT` is the text from the GET. A profile whose `project` differs from the order fails `incus.api_failed` before the write. The read-back refuses another name or project with `incus.api_failed`, the same check as before the write. A read-back that misses a sent value or the kept description fails `incus.not_converged`. A repeat answers 0.
+
+Absent sends `DELETE` only when `used_by` is empty or null, and only after the same project and owner checks. A profile something uses fails `incus.profile_in_use` and stays. A missing profile answers 0.
+
+The container-host bootstrap edits the `default` profile of the instance project: its environment, its pool disk, its NIC and its read-only folder disks. This action is that profile. The Gateway chooses the project, the name, the admitted values and the host sources. A description, key or device property the order omits stays on the profile.
+
+It meets the [five conditions](#what-a-primitive-may-be): one profile, no Orbit name, the project, name, admitted values and host sources from the Gateway, desired state with a read-back, and fixed requests.
+
+#### incus.profile.read
+
+`incus.profile.read` takes `project`, `name`, `timeout_ms` (1000 to 600000) and optionally `socket`, checked as the ensure checks them. It never writes and runs outside the journal.
+
+It sends one `GET /1.0/profiles/<name>?project=<project>`. A 404 answers `{"state": "absent"}`. A missing project reads the same. When the profile's `name` and `project` are the ones named, it answers `present` with `description`, `config`, `devices` and `used_by`. A profile owned by another project fails `incus.api_failed`. `config` and each device are maps of strings. `used_by` lists Incus's URLs. Incus answers `null` for none, which reads as `[]`. An answer for another name, or a value that is not a string, fails `incus.api_failed`. The answer is bounded at 60 KiB like the other reads.
+
+It meets the [five conditions](#what-a-primitive-may-be): one profile, no Orbit name, the project and name from the Gateway, read only, and one fixed request.
+
 #### Caller steps
 
 These are the Incus steps of `instance.connection_environment`, `instance.node_service_detach`, `instance.php_index`, the bridge writer and the container-host bootstrap, against the primitives that hold them. A step this table does not name yet has no primitive.
@@ -2144,6 +2289,9 @@ These are the Incus steps of `instance.connection_environment`, `instance.node_s
 | --- | --- |
 | Read one network ACL | `incus.acl.read` |
 | Set selected configuration keys on an existing instance, such as `environment.NO_PROXY` on a running instance | `incus.config.ensure` |
+| Create or converge one managed bridge, or remove it when nothing uses it | `incus.network.ensure` |
+| Read one profile, including keys the order leaves in place | `incus.profile.read` |
+| Merge admitted profile keys and device properties, or remove the profile when unused | `incus.profile.ensure` |
 | Write one network ACL, including the bridge writer's rules once the Gateway has chosen them | `incus.acl.ensure` |
 | The bridge writer's host files and its read of Docker's DNAT table | Not an Incus resource |
 | Read an instance, including its snapshot names and creation times | `incus.instance.read` |
@@ -2487,7 +2635,7 @@ An executor with the `process` family reports no feature ([Features](#features))
 
 ### Signed reads
 
-A read-only action (today `instance.work_read`, `http.probe`, `file.read`, `account.read`, `machine.boot.read`, `cgroup.busy.read`, `tcp.listen.read`, `user.tty.read`, `git.worktree.read`, `git.history.read`, `git.export.scan`, `incus.instance.read`, `incus.volume.list`, `systemd.unit.read` and `docker.container.read`) needs no Operation, stream or receipt.
+A read-only action (today `instance.work_read`, `http.probe`, `file.read`, `account.read`, `machine.boot.read`, `cgroup.busy.read`, `tcp.listen.read`, `user.tty.read`, `nft.counter.read`, `git.worktree.read`, `git.history.read`, `git.export.scan`, `incus.instance.read`, `incus.volume.list`, `systemd.unit.read` and `docker.container.read`) needs no Operation, stream or receipt.
 
 When the Node enables such an action, the executor also subscribes to `orbit.node.<id>.reads` on core NATS. The Gateway sends one signed order there as a request (`ExecutorOrderSigner::signRead`: `operation` `read:<target>`, expiry the request's remaining budget, at most 4 s) and waits for the reply. The executor checks the order exactly as it checks every order, fetches the content it names, runs it and answers its result line as the reply. It answers no other action there, and no [journaled read](#journaled-reads), so a change always takes the durable order stream.
 

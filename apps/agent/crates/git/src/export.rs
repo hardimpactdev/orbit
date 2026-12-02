@@ -160,11 +160,12 @@ fn bind(
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(invalid("root is not a directory"));
     }
-    // Opening it here refuses a symlink on the way before any Git call. The handle is not kept: each call opens again.
-    crate::open_directory(&root)?;
+    // The handle stays open for the scan. Later reads use it, so a renamed ancestor cannot retarget them.
+    let opened = crate::open_directory(&root)?;
     Ok(NodeSystem::new(blobs)
         .until(deadline)
         .beneath(root)
+        .hold(opened)
         .limit_stderr(STDERR_CAP))
 }
 
@@ -195,9 +196,10 @@ fn scan(system: &NodeSystem, input: &Value) -> Result<Export, Failure> {
         .root()
         .ok_or_else(|| Failure::new(FAILED, "the scan is not bound to a directory"))?;
     same_directory(&root, bound)?;
+    let system = system.pin_directory(&root)?;
     let repository = path(&input.repository, "repository")?;
     no_wildcard(&repository)?;
-    under_root(&root, &repository)?;
+    relative_under(&root, &repository)?;
     let head = commit(&input.head)?;
     let start = commit(&input.start)?;
     let user = system.as_user(input.user.uid, input.user.gid);
@@ -209,12 +211,10 @@ fn scan(system: &NodeSystem, input: &Value) -> Result<Export, Failure> {
         ));
     }
     require_repository(&user, FAILED, &repository, crate::Kind::Root)?;
-    let repository = std::fs::canonicalize(&repository)
-        .map_err(|_| Failure::new(UNAVAILABLE, "the repository is not there"))?;
     no_wildcard(&repository)?;
-    under_root(&root, &repository)?;
+    relative_under(&root, &repository)?;
     // Source files are read as the executor; Git and the proposed body run as `user`.
-    let values = sources(system, &root, &input.sources, input.discover.as_ref())?;
+    let values = sources(&system, &root, &input.sources, input.discover.as_ref())?;
     let body = input
         .body
         .as_deref()
@@ -422,8 +422,8 @@ fn inner_sources(
         relative_parts(&source.path)?;
     }
     let directory = path(&spec.path, "discover")?;
-    under_root(root, &directory)?;
-    let children = child_directories(&directory)?;
+    relative_under(root, &directory)?;
+    let children = child_directories(system, root, &directory)?;
     let mut found = 0_u32;
     for name in children {
         if let Some(fragment) = &spec.contains {
@@ -431,9 +431,12 @@ fn inner_sources(
                 continue;
             }
         }
+        // A name match is not a machine. The child counts only when an inner source is a plain file there.
+        system.reading("discover")?;
+        if !child_has_source(system, root, &directory, &name, &inners)? {
+            continue;
+        }
         found = found.saturating_add(1);
-        system.mark("discover");
-        system.within_budget()?;
         for source in &inners {
             let file = directory.join(&name).join(&source.path);
             take(
@@ -454,6 +457,26 @@ fn inner_sources(
         ));
     }
     Ok(())
+}
+
+/// At least one inner source of the order is a plain file in this child. A missing file, a link or a directory is not.
+/// An error stating the source, including access and I/O, fails the scan.
+fn child_has_source(
+    system: &NodeSystem,
+    root: &Path,
+    directory: &Path,
+    name: &std::ffi::OsStr,
+    inners: &[&Source],
+) -> Result<bool, Failure> {
+    for source in inners {
+        let relative = relative_under(root, &directory.join(name).join(&source.path))?;
+        match system.plain_file(&relative) {
+            Ok(Some(true)) => return Ok(true),
+            Ok(Some(false) | None) => {}
+            Err(failure) => return Err(failure),
+        }
+    }
+    Ok(false)
 }
 
 fn take(
@@ -482,6 +505,8 @@ fn take(
         Err(failure) if failure.code == "git.read_timeout" => return Err(failure),
         Err(_) => return Err(Failure::new(UNAVAILABLE, "a source could not be read")),
     };
+    // The bytes are in hand. A budget spent while they were read is still a timeout, not a clean verdict.
+    system.reading("source")?;
     for value in kind_values(kind, &raw) {
         let bytes = value.into_bytes();
         if bytes.len() < MINIMUM || !seen.insert(bytes.clone()) {
@@ -620,6 +645,10 @@ fn read_body(
 }
 
 fn same_directory(left: &Path, right: &Path) -> Result<(), Failure> {
+    // The opened handle is the directory. A renamed ancestor still names the same path string.
+    if left == right {
+        return Ok(());
+    }
     let left = std::fs::canonicalize(left)
         .map_err(|_| Failure::new(UNAVAILABLE, "the admitted directory is not there"))?;
     let right = std::fs::canonicalize(right)
@@ -631,37 +660,18 @@ fn same_directory(left: &Path, right: &Path) -> Result<(), Failure> {
     }
 }
 
-/// `full` is inside `root`, or its missing tail hangs off a directory that is. A path that resolves outside is refused.
-fn under_root(root: &Path, full: &Path) -> Result<(), Failure> {
-    let root = std::fs::canonicalize(root)
-        .map_err(|_| Failure::new(UNAVAILABLE, "the admitted directory is not there"))?;
-    if let Ok(full) = std::fs::canonicalize(full) {
-        return if full == root || full.starts_with(&root) {
-            Ok(())
-        } else {
-            Err(invalid("the path is outside the admitted directory"))
-        };
-    }
-    let mut cursor = full.to_path_buf();
-    while !cursor.exists() {
-        if !cursor.pop() {
-            return Err(invalid("the path is outside the admitted directory"));
-        }
-    }
-    let cursor = std::fs::canonicalize(&cursor)
-        .map_err(|_| invalid("the path is outside the admitted directory"))?;
-    if cursor == root || cursor.starts_with(&root) {
-        Ok(())
-    } else {
-        Err(invalid("the path is outside the admitted directory"))
-    }
-}
-
+/// `full` as a path beneath `root`, with no `.` or `..` component. The opened handle resolves it; the path is not walked again.
 fn relative_under(root: &Path, full: &Path) -> Result<PathBuf, Failure> {
-    under_root(root, full)?;
-    full.strip_prefix(root)
-        .map(Path::to_path_buf)
-        .map_err(|_| invalid("the path is outside the admitted directory"))
+    let relative = full
+        .strip_prefix(root)
+        .map_err(|_| invalid("the path is outside the admitted directory"))?;
+    if relative
+        .components()
+        .any(|part| !matches!(part, std::path::Component::Normal(_)))
+    {
+        return Err(invalid("the path is outside the admitted directory"));
+    }
+    Ok(relative.to_path_buf())
 }
 
 fn relative_parts(relative: &str) -> Result<(), Failure> {
@@ -685,12 +695,23 @@ fn errno_location() -> *mut i32 {
     unsafe { libc::__errno_location() }
 }
 
-/// Real child directories of `path`, opened without following a link. Names are the directory's own.
-fn child_directories(path: &Path) -> Result<Vec<std::ffi::OsString>, Failure> {
+/// Real child directories of `path`, opened from the admitted handle without following a link. Names are the directory's own.
+/// `EACCES`, `EIO`, a failed open, or a failed read fails `git.read_failed`. A missing directory is absence.
+fn child_directories(
+    system: &NodeSystem,
+    root: &Path,
+    path: &Path,
+) -> Result<Vec<std::ffi::OsString>, Failure> {
     use std::os::fd::IntoRawFd;
     use std::os::unix::ffi::OsStrExt;
-    let failed = || Failure::new(UNAVAILABLE, "the nested copy shows no inner machine");
-    let directory = crate::open_directory(path).map_err(|_| failed())?;
+    let absent = || Failure::new(UNAVAILABLE, "the nested copy shows no inner machine");
+    system.reading("discover")?;
+    let relative = relative_under(root, path)?;
+    let directory = match system.open_held(&relative) {
+        Ok(directory) => directory,
+        Err(failure) if failure.detail == crate::DIRECTORY_MISSING => return Err(absent()),
+        Err(failure) => return Err(failure),
+    };
     // `fdopendir` owns the descriptor from here. `closedir` releases it.
     let raw = directory.into_raw_fd();
     // SAFETY: `fdopendir` takes ownership of a directory descriptor this function opened.
@@ -698,7 +719,10 @@ fn child_directories(path: &Path) -> Result<Vec<std::ffi::OsString>, Failure> {
     if dir.is_null() {
         // SAFETY: `fdopendir` failed, so the descriptor is still owned here.
         unsafe { libc::close(raw) };
-        return Err(failed());
+        return Err(Failure::new(
+            "git.read_failed",
+            "the directory could not be read",
+        ));
     }
     let mut names = Vec::new();
     loop {
@@ -712,7 +736,10 @@ fn child_directories(path: &Path) -> Result<Vec<std::ffi::OsString>, Failure> {
             if error != 0 {
                 // SAFETY: `closedir` releases the directory this function owns.
                 unsafe { libc::closedir(dir) };
-                return Err(failed());
+                return Err(Failure::new(
+                    "git.read_failed",
+                    "the directory could not be read",
+                ));
             }
             break;
         }
@@ -723,6 +750,11 @@ fn child_directories(path: &Path) -> Result<Vec<std::ffi::OsString>, Failure> {
         let bytes = name.to_bytes();
         if bytes == b"." || bytes == b".." {
             continue;
+        }
+        if let Err(failure) = system.reading("discover") {
+            // SAFETY: `closedir` releases the directory this function owns.
+            unsafe { libc::closedir(dir) };
+            return Err(failure);
         }
         // SAFETY: `dirfd` returns the descriptor of the open directory.
         let dirfd = unsafe { libc::dirfd(dir) };
@@ -737,7 +769,15 @@ fn child_directories(path: &Path) -> Result<Vec<std::ffi::OsString>, Failure> {
             )
         };
         if rc < 0 {
-            continue;
+            // SAFETY: `errno` is the `fstatat` failure. A vanished entry is absence. Access and I/O fail the scan.
+            let error = unsafe { *errno_location() };
+            let failure = walk_failure(error);
+            if failure.code == UNAVAILABLE {
+                continue;
+            }
+            // SAFETY: `closedir` releases the directory this function owns.
+            unsafe { libc::closedir(dir) };
+            return Err(failure);
         }
         // SAFETY: `fstatat` succeeded, so `stat` is initialized.
         let stat = unsafe { stat.assume_init() };
@@ -748,6 +788,15 @@ fn child_directories(path: &Path) -> Result<Vec<std::ffi::OsString>, Failure> {
     // SAFETY: `closedir` releases the directory this function owns.
     unsafe { libc::closedir(dir) };
     Ok(names)
+}
+
+/// A directory walk that did not finish. Only `ENOENT` is absence. `EACCES`, `EIO`, and every other errno fail the scan.
+fn walk_failure(errno: i32) -> Failure {
+    if errno == libc::ENOENT {
+        Failure::new(UNAVAILABLE, "the nested copy shows no inner machine")
+    } else {
+        Failure::new("git.read_failed", "the directory could not be read")
+    }
 }
 
 fn commit_exists(system: &NodeSystem, repository: &Path, id: &str) -> Result<bool, Failure> {
@@ -1841,5 +1890,686 @@ mod tests {
         let failure =
             read_body(&other_user, &copy, &tree, "notes/body.txt").expect_err("user drop fails");
         assert_eq!(failure.code, UNAVAILABLE);
+    }
+
+    #[test]
+    fn a_renamed_ancestor_does_not_retarget_the_scan() {
+        let base = tempfile::tempdir().expect("base");
+        let blobs = base.path().join("blobs");
+        std::fs::create_dir(&blobs).expect("blobs");
+        let ancestor = base.path().join("ancestor");
+        let copy = ancestor.join("copy");
+        std::fs::create_dir_all(&copy).expect("copy");
+        let (tree, first, second) = work(&copy);
+        let value = secret();
+        std::fs::write(tree.join("a.txt"), format!("{value}\n")).expect("blob");
+        git(&tree, &["commit", "--quiet", "-am", "holds the value"]);
+        let third = git(&tree, &["rev-parse", "HEAD"]);
+        std::fs::write(copy.join("secret.txt"), format!("{value}\n")).expect("source");
+        let machines = copy.join("machines");
+        std::fs::create_dir_all(machines.join("demo-nested-1")).expect("machine");
+        std::fs::write(
+            machines.join("demo-nested-1/app.env"),
+            format!("TOKEN={value}\n"),
+        )
+        .expect("inner");
+        std::fs::create_dir(tree.join("notes")).expect("notes");
+        std::fs::write(tree.join("notes/body.txt"), format!("see {value}\n")).expect("body");
+
+        let source_order = prepared(
+            &tree,
+            &third,
+            &second,
+            json!([{"path": copy.join("secret.txt"), "kind": "file"}]),
+        );
+        let mut discover_order = prepared(
+            &tree,
+            &third,
+            &second,
+            json!([{"path": "app.env", "kind": "env", "scope": "inner"}]),
+        );
+        discover_order["discover"] = json!({"path": &machines, "contains": "nested"});
+        // The value is not in this range. It refuses only when the body is read from the opened directory.
+        let mut body_order = prepared(
+            &tree,
+            &second,
+            &first,
+            json!([{"path": copy.join("secret.txt"), "kind": "file"}]),
+        );
+        body_order["body"] = json!("notes/body.txt");
+
+        let system = bind_export(
+            &blobs,
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+            &source_order,
+        )
+        .expect("bound");
+        std::fs::rename(&ancestor, base.path().join("moved")).expect("rename");
+        let decoy = base.path().join("ancestor/copy");
+        std::fs::create_dir_all(decoy.join("work/notes")).expect("decoy");
+        std::fs::create_dir_all(decoy.join("machines/demo-nested-1")).expect("decoy machine");
+        std::fs::write(decoy.join("work/a.txt"), "clean\n").expect("decoy file");
+        git(&decoy.join("work"), &["init", "--quiet"]);
+
+        for (label, order) in [
+            ("source", &source_order),
+            ("discover", &discover_order),
+            ("body", &body_order),
+        ] {
+            let done = export_scan(&system, order)
+                .unwrap_or_else(|failure| panic!("{label}: {} {}", failure.code, failure.detail));
+            assert_eq!(done.verdict, "refused", "{label}");
+            assert!(done.count >= 1, "{label}");
+            assert!(
+                !serde_json::to_string(&done).expect("json").contains(value),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_source_read_or_a_discover_walk_past_the_deadline_is_not_clean() {
+        let (_base, copy, mut system) = scratch();
+        let (tree, first, second) = work(&copy);
+        let env = copy.join("app.env");
+        std::fs::write(&env, format!("TOKEN={}\n", secret())).expect("env");
+        let quiet = prepared(
+            &tree,
+            &second,
+            &first,
+            json!([{"path": env, "kind": "env"}]),
+        );
+        system.fail_at = Some("source");
+        let failure = export_scan(&system, &quiet).expect_err("source");
+        assert_eq!(failure.code, "git.read_timeout");
+        assert_eq!(failure.detail, "stopped at the order's budget");
+
+        let machines = copy.join("machines");
+        std::fs::create_dir_all(machines.join("demo-nested-1")).expect("machine");
+        std::fs::write(
+            machines.join("demo-nested-1/app.env"),
+            format!("TOKEN={}\n", secret()),
+        )
+        .expect("inner");
+        let mut nested = prepared(
+            &tree,
+            &second,
+            &first,
+            json!([{"path": "app.env", "kind": "env", "scope": "inner"}]),
+        );
+        nested["discover"] = json!({"path": machines, "contains": "nested"});
+        system.fail_at = Some("discover");
+        let failure = export_scan(&system, &nested).expect_err("discover");
+        assert_eq!(failure.code, "git.read_timeout");
+        assert_eq!(failure.detail, "stopped at the order's budget");
+    }
+
+    #[test]
+    fn an_empty_matching_child_is_not_a_nested_source() {
+        let (_base, copy, system) = scratch();
+        let (tree, _first, second) = work(&copy);
+        let value = secret();
+        std::fs::write(tree.join("a.txt"), format!("{value}\n")).expect("blob");
+        git(&tree, &["commit", "--quiet", "-am", "holds the value"]);
+        let third = git(&tree, &["rev-parse", "HEAD"]);
+        let machines = copy.join("machines");
+        std::fs::create_dir_all(machines.join("demo-nested-1")).expect("empty");
+        std::fs::create_dir_all(machines.join("demo-nested-link")).expect("link dir");
+        let real = copy.join("real.env");
+        std::fs::write(&real, format!("TOKEN={value}\n")).expect("real");
+        std::os::unix::fs::symlink(&real, machines.join("demo-nested-link/app.env")).expect("link");
+        std::fs::create_dir_all(machines.join("other")).expect("other");
+        std::fs::write(machines.join("other/app.env"), format!("TOKEN={value}\n"))
+            .expect("other file");
+        let mut nested = prepared(
+            &tree,
+            &third,
+            &second,
+            json!([{"path": "app.env", "kind": "env", "scope": "inner"}]),
+        );
+        nested["discover"] = json!({"path": machines, "contains": "nested"});
+        let failure = export_scan(&system, &nested).expect_err("empty");
+        assert_eq!(failure.code, UNAVAILABLE);
+        assert_eq!(failure.detail, "the export cannot be scanned");
+        assert!(!failure.detail.contains(value));
+    }
+
+    fn mode(path: &Path, bits: u32) {
+        let mut permissions = std::fs::symlink_metadata(path).expect("meta").permissions();
+        permissions.set_mode(bits);
+        std::fs::set_permissions(path, permissions).expect("mode");
+    }
+
+    fn inner_order(tree: &Path, head: &str, start: &str, discover: &Path) -> Value {
+        let mut order = prepared(
+            tree,
+            head,
+            start,
+            json!([{"path": "app.env", "kind": "env", "scope": "inner"}]),
+        );
+        order["discover"] = json!({"path": discover, "contains": "nested"});
+        order
+    }
+
+    #[test]
+    fn a_directory_scan_access_or_io_error_is_not_swallowed() {
+        assert_eq!(walk_failure(libc::EACCES).code, "git.read_failed");
+        assert_eq!(walk_failure(libc::EIO).code, "git.read_failed");
+        assert_eq!(walk_failure(libc::ENOENT).code, UNAVAILABLE);
+
+        let (_base, copy, system) = scratch();
+        let (tree, first, second) = work(&copy);
+        let listed = copy.join("listed");
+        std::fs::create_dir_all(listed.join("demo-nested-1")).expect("child");
+        std::fs::write(
+            listed.join("demo-nested-1/app.env"),
+            format!("TOKEN={}\n", secret()),
+        )
+        .expect("listed env");
+        mode(&listed, 0o444);
+        assert!(
+            std::fs::read_dir(&listed).is_ok(),
+            "the directory can be listed"
+        );
+        assert_eq!(
+            std::fs::metadata(listed.join("demo-nested-1"))
+                .expect_err("stat")
+                .raw_os_error(),
+            Some(libc::EACCES),
+            "a listed child that cannot be stated"
+        );
+        let failure = export_scan(&system, &inner_order(&tree, &second, &first, &listed))
+            .expect_err("unstatable");
+        assert_eq!(failure.code, "git.read_failed");
+        assert_eq!(failure.detail, "the export scan failed");
+        mode(&listed, 0o755);
+
+        let closed = copy.join("closed");
+        std::fs::create_dir_all(closed.join("demo-nested-1")).expect("closed child");
+        std::fs::write(
+            closed.join("demo-nested-1/app.env"),
+            format!("TOKEN={}\n", secret()),
+        )
+        .expect("closed env");
+        mode(&closed, 0o0);
+        assert_eq!(
+            std::fs::File::open(&closed)
+                .expect_err("open")
+                .raw_os_error(),
+            Some(libc::EACCES)
+        );
+        let failure =
+            export_scan(&system, &inner_order(&tree, &second, &first, &closed)).expect_err("open");
+        assert_eq!(failure.code, "git.read_failed");
+        mode(&closed, 0o755);
+
+        let machines = copy.join("machines");
+        std::fs::create_dir_all(machines.join("demo-nested-open")).expect("open machine");
+        std::fs::create_dir_all(machines.join("demo-nested-shut")).expect("shut machine");
+        std::fs::write(
+            machines.join("demo-nested-open/app.env"),
+            "TOKEN=harmless-token-0123456789\n",
+        )
+        .expect("open env");
+        let value = secret();
+        std::fs::write(
+            machines.join("demo-nested-shut/app.env"),
+            format!("TOKEN={value}\n"),
+        )
+        .expect("shut env");
+        std::fs::write(tree.join("a.txt"), format!("{value}\n")).expect("blob");
+        git(&tree, &["commit", "--quiet", "-am", "holds the value"]);
+        let third = git(&tree, &["rev-parse", "HEAD"]);
+        mode(&machines.join("demo-nested-shut"), 0o0);
+        let failure = export_scan(&system, &inner_order(&tree, &third, &second, &machines))
+            .expect_err("closed child");
+        assert_eq!(failure.code, "git.read_failed");
+        assert!(!failure.detail.contains(value));
+        mode(&machines.join("demo-nested-shut"), 0o755);
+
+        let blocked = copy.join("blocked");
+        let hidden = blocked.join("workspace");
+        std::fs::create_dir_all(&hidden).expect("hidden");
+        git(&hidden, &["init", "--quiet"]);
+        std::fs::write(hidden.join("a.txt"), "one\n").expect("file");
+        git(&hidden, &["add", "a.txt"]);
+        git(&hidden, &["commit", "--quiet", "-m", "one"]);
+        let start = git(&hidden, &["rev-parse", "HEAD"]);
+        std::fs::write(hidden.join("a.txt"), "two\n").expect("file");
+        git(&hidden, &["commit", "--quiet", "-am", "two"]);
+        let head = git(&hidden, &["rev-parse", "HEAD"]);
+        let mut repository = prepared(&hidden, &head, &start, json!([]));
+        repository["root"] = json!(&copy);
+        mode(&blocked, 0o0);
+        let failure = export_scan(&system, &repository).expect_err("repository");
+        assert_eq!(failure.code, "git.read_failed");
+        assert_ne!(failure.code, "git.repository_missing");
+        mode(&blocked, 0o755);
+    }
+
+    #[test]
+    fn a_signed_export_keeps_the_opened_directory_after_its_ancestor_moves() {
+        // The directory is a scratch directory owned by the test process. `bind_export` opens the path the
+        // order names, and the scan keeps that handle after the ancestor is renamed.
+        let base = tempfile::tempdir().expect("base");
+        let blobs = base.path().join("blobs");
+        std::fs::create_dir(&blobs).expect("blobs");
+        let ancestor = base.path().join("ancestor");
+        let root = ancestor.join("rootfs");
+        let tree = root.join("srv/workspace");
+        std::fs::create_dir_all(&tree).expect("workspace");
+        git(&tree, &["init", "--quiet"]);
+        std::fs::write(tree.join("a.txt"), "one\n").expect("file");
+        git(&tree, &["add", "a.txt"]);
+        git(&tree, &["commit", "--quiet", "-m", "one"]);
+        let first = git(&tree, &["rev-parse", "HEAD"]);
+        std::fs::write(tree.join("a.txt"), "two\n").expect("file");
+        git(&tree, &["commit", "--quiet", "-am", "two"]);
+        let second = git(&tree, &["rev-parse", "HEAD"]);
+        let value = secret();
+        let gateway = root.join(
+            "var/lib/incus/storage-pools/inner/containers/nested-gateway/rootfs/var/lib/orbit-checkout-state/apps/gateway",
+        );
+        std::fs::create_dir_all(&gateway).expect("gateway");
+        std::fs::write(
+            gateway.join(".env"),
+            format!("ORBIT_SWAMP_RUN_TOKEN={value}\n"),
+        )
+        .expect("env");
+        let containers = root.join("var/lib/incus/storage-pools/inner/containers");
+        let mut clean = prepared(
+            &tree,
+            &second,
+            &first,
+            json!([{
+                "path": "rootfs/var/lib/orbit-checkout-state/apps/gateway/.env",
+                "kind": "env",
+                "scope": "inner"
+            }]),
+        );
+        clean["root"] = json!(&root);
+        clean["discover"] = json!({"path": &containers, "contains": "nested"});
+        let system = bind_export(
+            &blobs,
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+            &clean,
+        )
+        .expect("admitted");
+        assert_eq!(system.root(), Some(root.as_path()));
+        let done = answered(&system, &clean);
+        assert_eq!(
+            done,
+            Export {
+                verdict: "clean",
+                count: 0
+            }
+        );
+
+        std::fs::write(tree.join("a.txt"), format!("{value}\n")).expect("leak");
+        git(
+            &tree,
+            &["commit", "--quiet", "-am", "holds the inner value"],
+        );
+        let third = git(&tree, &["rev-parse", "HEAD"]);
+        let mut refused = clean.clone();
+        refused["head"] = json!(third);
+        refused["start"] = json!(second);
+        refused["objects_sha256"] = json!(digest_of(&tree, &third, &second));
+        let done = answered(&system, &refused);
+        assert_eq!(done.verdict, "refused");
+        assert!(done.count >= 1);
+        assert!(!serde_json::to_string(&done).expect("json").contains(value));
+
+        std::fs::rename(&ancestor, base.path().join("moved")).expect("rename");
+        let decoy = ancestor.join("rootfs");
+        std::fs::create_dir_all(decoy.join("srv/workspace")).expect("decoy");
+        std::fs::create_dir_all(containers.join("nested-gateway/rootfs")).expect("decoy machine");
+        std::fs::write(decoy.join("srv/workspace/a.txt"), "clean\n").expect("decoy file");
+        git(&decoy.join("srv/workspace"), &["init", "--quiet"]);
+        let again = answered(&system, &refused);
+        assert_eq!(again.verdict, "refused");
+        assert!(again.count >= 1);
+    }
+
+    /// `nobody` from the password database owns the workspace. The scan starts as root through `sudo -n`.
+    /// Git and the proposed body then run as `nobody` through the handle `bind_export` opened.
+    /// The mode 0600 body is read by that scan. The same file stays closed when opened as the test uid.
+    #[test]
+    fn a_signed_export_reads_a_private_body_as_the_copy_user() {
+        let caller = Account::process();
+        let status = Command::new("sudo")
+            .args(["-n", "true"])
+            .status()
+            .unwrap_or_else(|error| panic!("sudo -n true failed: {error}"));
+        assert!(status.success(), "sudo -n true failed: {status}");
+        let output = Command::new("sudo")
+            .args(["-n", "--preserve-env=COPY_TEST_UID,COPY_TEST_GID"])
+            .arg(std::env::current_exe().expect("test binary"))
+            .args([
+                "--ignored",
+                "--exact",
+                "export::tests::signed_export_as_the_copy_user",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("COPY_TEST_UID", caller.user.to_string())
+            .env("COPY_TEST_GID", caller.group.to_string())
+            .output()
+            .unwrap_or_else(|error| panic!("sudo -n test binary failed: {error}"));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "sudo -n signed_export_as_the_copy_user failed: {stdout}{stderr}"
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "sudo -n signed_export_as_the_copy_user ran no proof: {stdout}{stderr}"
+        );
+        let copy = Account::from_marker(&stdout, &stderr);
+        assert_ne!(copy.user, 0, "the copy user is root");
+        assert_ne!(copy.group, 0, "the copy group is root");
+        assert_ne!(copy.user, caller.user, "the copy user is the test process");
+        assert_ne!(
+            copy.group, caller.group,
+            "the copy group is the test process"
+        );
+    }
+
+    /// Runs as root from [`a_signed_export_reads_a_private_body_as_the_copy_user`].
+    #[test]
+    #[ignore = "runs as root from a_signed_export_reads_a_private_body_as_the_copy_user"]
+    fn signed_export_as_the_copy_user() {
+        let caller = Account::from_env();
+        // SAFETY: `geteuid` returns this process's effective user id.
+        let euid = unsafe { libc::geteuid() };
+        assert_eq!(
+            euid, 0,
+            "sudo -n must run this proof as root, euid is {euid}"
+        );
+        let copy = account("nobody");
+        copy.distinct_from(caller);
+        let held = owned_export(copy);
+        private_file(&held, copy, caller);
+        let order = held.order(copy);
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut system = bind_export(
+            &held.blobs,
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+            &order,
+        )
+        .unwrap_or_else(|failure| {
+            panic!("bind_export failed: {} {}", failure.code, failure.detail)
+        });
+        system.read_identities = Some(std::sync::Arc::clone(&log));
+        let done = export_scan(&system, &order).unwrap_or_else(|failure| {
+            panic!(
+                "export_scan as uid {} failed: {} {}",
+                copy.user, failure.code, failure.detail
+            )
+        });
+        assert_eq!(done.verdict, "refused");
+        assert!(done.count >= 1, "the body was not scanned");
+        assert!(!serde_json::to_string(&done)
+            .expect("json")
+            .contains(held.value));
+        let reads = log.lock().expect("read log").clone();
+        assert!(
+            reads.iter().any(|record| {
+                record.relative == Path::new("secret.txt") && record.identity.is_none()
+            }),
+            "the source read left the executor: {reads:?}"
+        );
+        assert!(
+            reads.iter().any(|record| {
+                record.relative.ends_with("notes/body.txt") && record.identity == Some(copy.pair())
+            }),
+            "the body was not read as the copy user: {reads:?}"
+        );
+        let mut other = order;
+        other["user"] = json!({"uid": caller.user, "gid": caller.group});
+        let failure = export_scan(&system, &other).expect_err("the test uid reads the body");
+        assert_eq!(failure.code, UNAVAILABLE);
+        assert_eq!(failure.detail, "the export cannot be scanned");
+        assert!(!failure.detail.contains(held.value));
+        println!("copy-user uid={} gid={}", copy.user, copy.group);
+    }
+
+    #[derive(Clone, Copy)]
+    struct Account {
+        user: u32,
+        group: u32,
+    }
+
+    impl Account {
+        fn process() -> Self {
+            let (user, group) = ids();
+            Self { user, group }
+        }
+
+        fn from_env() -> Self {
+            Self {
+                user: env_id("COPY_TEST_UID"),
+                group: env_id("COPY_TEST_GID"),
+            }
+        }
+
+        fn pair(self) -> (u32, u32) {
+            (self.user, self.group)
+        }
+
+        fn distinct_from(self, caller: Self) {
+            assert_ne!(self.user, 0, "nobody is root");
+            assert_ne!(self.group, 0, "nobody's group is root");
+            assert_ne!(self.user, caller.user, "nobody is the test process");
+            assert_ne!(
+                self.group, caller.group,
+                "nobody's group is the test process"
+            );
+        }
+
+        fn from_marker(stdout: &str, stderr: &str) -> Self {
+            let marker = stdout
+                .lines()
+                .find_map(|line| line.split("copy-user ").nth(1))
+                .unwrap_or_else(|| panic!("the copy-user line is missing: {stdout}{stderr}"));
+            let mut words = marker.split_whitespace();
+            Self {
+                user: marker_id(words.next(), "uid", marker),
+                group: marker_id(words.next(), "gid", marker),
+            }
+        }
+    }
+
+    fn env_id(name: &str) -> u32 {
+        std::env::var(name)
+            .unwrap_or_else(|error| panic!("{name} failed: {error}"))
+            .parse()
+            .unwrap_or_else(|error| panic!("{name} failed: {error}"))
+    }
+
+    fn marker_id(word: Option<&str>, key: &str, marker: &str) -> u32 {
+        word.and_then(|word| word.strip_prefix(&format!("{key}=")))
+            .unwrap_or_else(|| panic!("copy-user {key} is missing: {marker}"))
+            .parse()
+            .unwrap_or_else(|error| panic!("copy-user {key} failed: {error}"))
+    }
+
+    struct OwnedExport {
+        _base: tempfile::TempDir,
+        blobs: PathBuf,
+        root: PathBuf,
+        tree: PathBuf,
+        body: PathBuf,
+        source: PathBuf,
+        first: String,
+        second: String,
+        digest: String,
+        value: &'static str,
+    }
+
+    impl OwnedExport {
+        fn order(&self, copy: Account) -> Value {
+            json!({
+                "root": &self.root,
+                "repository": &self.tree,
+                "head": &self.second,
+                "start": &self.first,
+                "user": {"uid": copy.user, "gid": copy.group},
+                "objects_sha256": &self.digest,
+                "sources": [{"path": &self.source, "kind": "file"}],
+                "body": "notes/body.txt",
+            })
+        }
+    }
+
+    /// `root` is the directory the order names. `bind_export` opens it. The workspace belongs to `copy`.
+    fn owned_export(copy: Account) -> OwnedExport {
+        let base = tempfile::tempdir().expect("base");
+        let blobs = base.path().join("blobs");
+        std::fs::create_dir(&blobs).expect("blobs");
+        let root = base.path().join("admitted");
+        let tree = root.join("srv/workspace");
+        std::fs::create_dir_all(&tree).expect("workspace");
+        mode(base.path(), 0o755);
+        mode(&root, 0o755);
+        mode(&root.join("srv"), 0o755);
+        git(&tree, &["init", "--quiet"]);
+        std::fs::write(tree.join("a.txt"), "one\n").expect("file");
+        git(&tree, &["add", "a.txt"]);
+        git(&tree, &["commit", "--quiet", "-m", "one"]);
+        let first = git(&tree, &["rev-parse", "HEAD"]);
+        std::fs::write(tree.join("a.txt"), "two\n").expect("file");
+        git(&tree, &["commit", "--quiet", "-am", "two"]);
+        let second = git(&tree, &["rev-parse", "HEAD"]);
+        let value = secret();
+        std::fs::create_dir(tree.join("notes")).expect("notes");
+        let body = tree.join("notes/body.txt");
+        std::fs::write(&body, format!("see {value}\n")).expect("body");
+        mode(&body, 0o600);
+        let source = root.join("secret.txt");
+        std::fs::write(&source, format!("{value}\n")).expect("source");
+        mode(&source, 0o644);
+        let digest = digest_of(&tree, &second, &first);
+        give(&tree, copy.user, copy.group);
+        let owned = std::fs::metadata(&tree).expect("workspace owner");
+        assert_eq!(
+            owned.uid(),
+            copy.user,
+            "the workspace is owned by the copy user"
+        );
+        assert_eq!(
+            owned.gid(),
+            copy.group,
+            "the workspace group is the copy user"
+        );
+        OwnedExport {
+            _base: base,
+            blobs,
+            root,
+            tree,
+            body,
+            source,
+            first,
+            second,
+            digest,
+            value,
+        }
+    }
+
+    fn private_file(held: &OwnedExport, copy: Account, caller: Account) {
+        let private = std::fs::metadata(&held.body).expect("body owner");
+        assert_eq!(
+            private.uid(),
+            copy.user,
+            "the body is owned by the copy user"
+        );
+        assert_eq!(private.gid(), copy.group, "the body group is the copy user");
+        assert_eq!(private.mode() & 0o777, 0o600, "the body is mode 0600");
+        let seen = run_as(copy, "/bin/cat", &held.body);
+        assert!(
+            seen.status.success(),
+            "setuid {} cat failed: {}",
+            copy.user,
+            String::from_utf8_lossy(&seen.stderr)
+        );
+        assert!(String::from_utf8_lossy(&seen.stdout).contains(held.value));
+        let stated = run_as(caller, "/usr/bin/stat", &held.body);
+        assert!(
+            stated.status.success(),
+            "setuid {} stat failed: {}",
+            caller.user,
+            String::from_utf8_lossy(&stated.stderr)
+        );
+        let denied = run_as(caller, "/bin/cat", &held.body);
+        assert!(
+            !denied.status.success(),
+            "setuid {} read the mode 0600 body",
+            caller.user
+        );
+        assert!(!String::from_utf8_lossy(&denied.stdout).contains(held.value));
+        assert!(
+            String::from_utf8_lossy(&denied.stderr).contains("Permission denied"),
+            "{}",
+            String::from_utf8_lossy(&denied.stderr)
+        );
+    }
+
+    fn account(name: &str) -> Account {
+        let output = Command::new("getent")
+            .args(["passwd", name])
+            .output()
+            .unwrap_or_else(|error| panic!("getent passwd {name} failed: {error}"));
+        assert!(
+            output.status.success(),
+            "getent passwd {name} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let line = String::from_utf8(output.stdout).expect("passwd is utf-8");
+        let mut fields = line.trim().split(':');
+        assert_eq!(
+            fields.next(),
+            Some(name),
+            "getent passwd {name} returned {line}"
+        );
+        let user = fields
+            .nth(1)
+            .unwrap_or("")
+            .parse::<u32>()
+            .unwrap_or_else(|error| panic!("getent passwd {name} uid failed: {error}"));
+        let group = fields
+            .next()
+            .unwrap_or("")
+            .parse::<u32>()
+            .unwrap_or_else(|error| panic!("getent passwd {name} gid failed: {error}"));
+        Account { user, group }
+    }
+
+    fn give(path: &Path, uid: u32, gid: u32) {
+        if let Ok(entries) = std::fs::read_dir(path) {
+            for entry in entries {
+                let entry = entry
+                    .unwrap_or_else(|error| panic!("read_dir {} failed: {error}", path.display()));
+                give(&entry.path(), uid, gid);
+            }
+        }
+        std::os::unix::fs::chown(path, Some(uid), Some(gid))
+            .unwrap_or_else(|error| panic!("chown {} failed: {error}", path.display()));
+    }
+
+    fn run_as(account: Account, program: &str, path: &Path) -> std::process::Output {
+        use std::os::unix::process::CommandExt as _;
+        let mut command = Command::new(program);
+        command.arg(path);
+        // SAFETY: `pre_exec` runs in the child after `fork` and before `exec`, and drops to the account.
+        unsafe {
+            command.pre_exec(move || crate::drop_to(account.user, account.group));
+        }
+        command.output().unwrap_or_else(|error| {
+            panic!(
+                "setuid {}:{} for {program} failed: {error}",
+                account.user, account.group
+            )
+        })
     }
 }

@@ -72,6 +72,7 @@ impl Run for Families {
         match order.action() {
             Action::AccountEnsure => host(order, orbit_executor_host::account_ensure, applied),
             Action::AccountRead => host(order, orbit_executor_host::account_read, json),
+            Action::ArchivePack => host(order, orbit_executor_host::archive_pack, json),
             Action::ArchiveUnpack => host(order, orbit_executor_host::archive_unpack, applied),
             Action::CaTrustEnsure => host(order, orbit_executor_host::trust_ensure, applied),
             Action::CgroupBusyRead => host(order, orbit_executor_host::cgroup_busy_read, json),
@@ -106,7 +107,10 @@ impl Run for Families {
             Action::IncusDeviceEnsure => incus(order, orbit_executor_incus::device_ensure),
             Action::IncusInstanceEnsure => incus(order, orbit_executor_incus::instance_ensure),
             Action::IncusInstanceRead => incus_read(order, orbit_executor_incus::instance_read),
+            Action::IncusNetworkEnsure => incus(order, orbit_executor_incus::network_ensure),
             Action::IncusPoolRead => incus_read(order, orbit_executor_incus::pool_read),
+            Action::IncusProfileEnsure => incus(order, orbit_executor_incus::profile_ensure),
+            Action::IncusProfileRead => incus_read(order, orbit_executor_incus::profile_read),
             Action::IncusVolumeEnsure => incus(order, orbit_executor_incus::volume_ensure),
             Action::IncusVolumeList => incus_read(order, orbit_executor_incus::volume_list),
             Action::IncusVolumeRead => incus_read(order, orbit_executor_incus::volume_read),
@@ -129,6 +133,8 @@ impl Run for Families {
             Action::MysqlDatabaseEnsure => host(order, orbit_executor_host::mysql_database_ensure, applied),
             Action::MysqlGrantEnsure => host(order, orbit_executor_host::mysql_grant_ensure, applied),
             Action::MysqlRoleEnsure => host(order, orbit_executor_host::mysql_role_ensure, applied),
+            Action::NftCounterRead => host(order, orbit_executor_host::nft_counter_read, json),
+            Action::NftTableEnsure => host(order, orbit_executor_host::nft_table_ensure, applied),
             Action::PackageEnsure => host(order, orbit_executor_host::package_ensure, applied),
             Action::PosixAclEnsure => host(order, orbit_executor_host::acl_ensure, json),
             Action::PostgresDatabaseEnsure => host(order, orbit_executor_host::postgres_database_ensure, applied),
@@ -594,7 +600,7 @@ fn docker_failed(order: &VerifiedOrder, failure: &orbit_executor_docker::Failure
     Outcome::failed(failure.code)
 }
 
-/// A read of the incus family, `incus.acl.read`, `incus.instance.read`, `incus.pool.read`, `incus.volume.list` or `incus.volume.read`: what it read as JSON in the receipt's output,
+/// A read of the incus family, `incus.acl.read`, `incus.instance.read`, `incus.pool.read`, `incus.profile.read`, `incus.volume.list` or `incus.volume.read`: what it read as JSON in the receipt's output,
 /// only when it fits one reply. It changes nothing.
 fn incus_read<T: serde::Serialize>(order: &VerifiedOrder, read: fn(&serde_json::Value) -> Result<T, orbit_executor_incus::Failure>) -> Outcome {
     read(order.input()).map_or_else(
