@@ -26,6 +26,16 @@ final class TaskBriefLinter
 
     private const int StandaloneMaxNonEmptyLines = 45;
 
+    /** @var list<string> */
+    private const array TopLevelSectionNames = [
+        'problem',
+        'expected outcome',
+        'guardrails',
+        'proof',
+        'technical notes',
+        'slice',
+    ];
+
     /**
      * @param  list<array<string, mixed>|TaskDeliverable>|null  $ownDeliverables
      * @param  array<string, array{brief: string, deliverables: list<array<string, mixed>|TaskDeliverable>}>  $subtasks
@@ -66,7 +76,8 @@ final class TaskBriefLinter
 
     /**
      * Extracts plain prose by normalized heading name, supporting both bold (`**Heading:**` / `**Heading**:`)
-     * and Markdown ATX (`## Heading`) headings, while skipping fenced code blocks and `Technical notes`.
+     * and Markdown ATX (`## Heading`) headings, while skipping fenced code blocks (including inside
+     * blockquotes and list items) and `Technical notes` (including nested headings and bold sub-labels).
      *
      * @return array<string, string>
      */
@@ -83,8 +94,10 @@ final class TaskBriefLinter
         $fenceLength = 0;
 
         foreach ($lines as $line) {
+            $unquoted = (string) preg_replace('/^[ \t]*(?:>[ \t]*)+/u', '', $line);
+
             if ($fenceChar !== null) {
-                if (preg_match('/^[ \t]*'.preg_quote($fenceChar, '/').'{'.$fenceLength.',}[ \t]*$/u', $line) === 1) {
+                if (preg_match('/^[ \t]*'.preg_quote($fenceChar, '/').'{'.$fenceLength.',}[ \t]*$/u', $unquoted) === 1) {
                     $fenceChar = null;
                     $fenceLength = 0;
                 }
@@ -92,7 +105,8 @@ final class TaskBriefLinter
                 continue;
             }
 
-            if (preg_match('/^[ \t]*(`{3,}|~{3,})/u', $line, $fenceMatch) === 1) {
+            $fenceCandidate = (string) preg_replace('/^[ \t]*(?:[-*+]|\d+\.)[ \t]+/u', '', $unquoted);
+            if (preg_match('/^[ \t]*(`{3,}|~{3,})/u', $fenceCandidate, $fenceMatch) === 1) {
                 $fenceChar = $fenceMatch[1][0];
                 $fenceLength = strlen($fenceMatch[1]);
 
@@ -102,13 +116,26 @@ final class TaskBriefLinter
             $heading = self::matchHeading($line);
             if ($heading !== null) {
                 if ($heading['level'] === 0) {
-                    $stack = [];
+                    if (in_array($heading['name'], self::TopLevelSectionNames, true)) {
+                        $stack = [];
+                        $stack[] = ['name' => $heading['name'], 'level' => 0];
+                    } else {
+                        // Bold sub-label (e.g. **Example:**): keep the enclosing section on the stack.
+                        if (! self::isInTechnicalNotes($stack) && $heading['inline'] !== '') {
+                            foreach ($stack as $active) {
+                                $buffers[$active['name']][] = $heading['inline'];
+                            }
+                        }
+
+                        continue;
+                    }
                 } else {
                     while ($stack !== [] && ($stack[array_key_last($stack)]['level'] === 0 || $stack[array_key_last($stack)]['level'] >= $heading['level'])) {
                         array_pop($stack);
                     }
+                    $stack[] = ['name' => $heading['name'], 'level' => $heading['level']];
                 }
-                $stack[] = ['name' => $heading['name'], 'level' => $heading['level']];
+
                 if ($heading['inline'] !== '' && ! self::isInTechnicalNotes($stack)) {
                     foreach ($stack as $active) {
                         $buffers[$active['name']][] = $heading['inline'];
@@ -195,6 +222,12 @@ final class TaskBriefLinter
             '/->[A-Za-z_][A-Za-z0-9_]*\(/u',
             '/\$[a-z_][A-Za-z0-9_]*\b/u',
             '/\b[A-Z][A-Za-z0-9_]*\\\\[A-Z][A-Za-z0-9_\\\\]+/u',
+            // Backticked function/method calls (e.g. `fetchTasks()`, `obj.render()`).
+            '/`[^`\r\n]*[A-Za-z_][A-Za-z0-9_]*\([^`\r\n]*\)`/u',
+            // Backticked snake_case or camelCase code fields/identifiers.
+            '/`(?:[a-z][a-z0-9]*_[a-z0-9_]+|[a-z][a-z0-9]*[A-Z][A-Za-z0-9]*)`/u',
+            // Multi-word PascalCase class/DTO names (3+ humps, e.g. TaskTodoReadinessData).
+            '/\b(?:[A-Z][a-z0-9]+){3,}\b/u',
         ];
 
         $hits = 0;
@@ -225,11 +258,18 @@ final class TaskBriefLinter
             }
         }
 
-        $corpusParts = [$groupBrief];
+        // Ignore `Out of scope:` lines/clauses when computing which areas the task actually touches.
+        $scopedBrief = (string) preg_replace('/(?:^|\R)[^\r\n]*\bout\s+of\s+scope\s*:[^\r\n]*/iu', '', $groupBrief);
+
+        $corpusParts = [$scopedBrief];
         foreach ($ownDeliverables as $deliverable) {
             $corpusParts[] = self::deliverableField($deliverable, 'path');
+            $corpusParts[] = self::deliverableField($deliverable, 'directory');
             $corpusParts[] = self::deliverableField($deliverable, 'command');
             $corpusParts[] = self::deliverableField($deliverable, 'description');
+            foreach (self::deliverablePaths($deliverable) as $path) {
+                $corpusParts[] = $path;
+            }
         }
         $corpus = strtolower(implode("\n", $corpusParts));
 
@@ -295,14 +335,16 @@ final class TaskBriefLinter
             return;
         }
 
-        if (self::hasMultiPathPestParallel($command)) {
+        $simpleCommands = self::splitShellCommands($command);
+
+        if (self::hasMultiPathPestParallel($simpleCommands)) {
             $warnings[] = new TaskTodoReadinessWarningData(
                 code: self::CodeWeakCommandDeliverable,
                 message: "{$label} passes multiple paths to pest --parallel, which fails in ParaTest. Run one path or drop --parallel.",
             );
         }
 
-        if (self::isGrepOrTestOnlyCommand($command)) {
+        if (self::isGrepOrTestOnlyCommand($simpleCommands)) {
             $warnings[] = new TaskTodoReadinessWarningData(
                 code: self::CodeWeakCommandDeliverable,
                 message: "{$label} only runs grep/test without a real test or check runner. Pair it with a test suite or check command.",
@@ -310,48 +352,217 @@ final class TaskBriefLinter
         }
     }
 
-    private static function hasMultiPathPestParallel(string $command): bool
+    /**
+     * Tokenizes a shell command line into simple commands split on `&&`, `||`, `;`, `|`, `&`, and newlines,
+     * respecting single/double quotes and backslash escapes, and stripping I/O redirections.
+     *
+     * @return list<list<string>>
+     */
+    private static function splitShellCommands(string $command): array
     {
-        $segments = preg_split('/\s*(?:&&|\|\||;)\s*/', $command);
-        if ($segments === false) {
-            return false;
+        $commands = [];
+        $current = [];
+        $token = '';
+        $inToken = false;
+        $quote = null;
+        $skipRedirectTarget = false;
+        $len = strlen($command);
+
+        $flushToken = static function () use (&$current, &$token, &$inToken, &$skipRedirectTarget): void {
+            if (! $inToken) {
+                return;
+            }
+            if ($skipRedirectTarget) {
+                $skipRedirectTarget = false;
+            } else {
+                $current[] = $token;
+            }
+            $token = '';
+            $inToken = false;
+        };
+
+        $flushCommand = static function () use (&$commands, &$current, $flushToken, &$skipRedirectTarget): void {
+            $flushToken();
+            $skipRedirectTarget = false;
+            if ($current !== []) {
+                $commands[] = $current;
+                $current = [];
+            }
+        };
+
+        for ($i = 0; $i < $len; $i++) {
+            $ch = $command[$i];
+
+            if ($quote !== null) {
+                if ($quote === '"' && $ch === '\\' && $i + 1 < $len) {
+                    $token .= $command[++$i];
+                } elseif ($ch === $quote) {
+                    $quote = null;
+                } else {
+                    $token .= $ch;
+                }
+
+                continue;
+            }
+
+            if ($ch === '\\' && $i + 1 < $len) {
+                $next = $command[++$i];
+                if ($next !== "\n") {
+                    $token .= $next;
+                    $inToken = true;
+                }
+
+                continue;
+            }
+
+            if ($ch === '\'' || $ch === '"') {
+                $quote = $ch;
+                $inToken = true;
+
+                continue;
+            }
+
+            if ($ch === "\n" || $ch === ';') {
+                $flushCommand();
+
+                continue;
+            }
+
+            if ($ch === '&' || $ch === '|') {
+                if ($i + 1 < $len && $command[$i + 1] === $ch) {
+                    $i++;
+                }
+                $flushCommand();
+
+                continue;
+            }
+
+            // Redirections like `>`, `>>`, `2>`, `2>&1`, `<`.
+            if ($ch === '>' || $ch === '<') {
+                if ($inToken && ctype_digit($token)) {
+                    $token = '';
+                    $inToken = false;
+                } else {
+                    $flushToken();
+                }
+                if ($i + 1 < $len && $command[$i + 1] === $ch) {
+                    $i++;
+                }
+                if ($i + 1 < $len && $command[$i + 1] === '&') {
+                    $i++;
+                    while ($i + 1 < $len && ! ctype_space($command[$i + 1]) && ! in_array($command[$i + 1], [';', '&', '|', "\n"], true)) {
+                        $i++;
+                    }
+                } else {
+                    $skipRedirectTarget = true;
+                }
+
+                continue;
+            }
+
+            if (ctype_space($ch)) {
+                $flushToken();
+
+                continue;
+            }
+
+            $token .= $ch;
+            $inToken = true;
         }
 
-        foreach ($segments as $segment) {
-            if (preg_match('/\bpest\b/', $segment) !== 1 || preg_match('/(?:^|\s)--parallel(?:\s|=|$)/', $segment) !== 1) {
+        $flushCommand();
+
+        return $commands;
+    }
+
+    /**
+     * Strips leading env assignments (`FOO=bar`) and wrapper prefixes (`!`, `env`, `sudo`, `command`, `exec`, `time`).
+     *
+     * @param  list<string>  $tokens
+     * @return list<string>
+     */
+    private static function normalizeCommandTokens(array $tokens): array
+    {
+        $i = 0;
+        $count = count($tokens);
+        while ($i < $count) {
+            $t = $tokens[$i];
+            if ($t === '!' || in_array($t, ['env', 'sudo', 'command', 'exec', 'time', 'nice'], true)) {
+                $i++;
+
+                continue;
+            }
+            if (preg_match('/^[A-Za-z_][A-Za-z0-9_]*=/', $t) === 1) {
+                $i++;
+
+                continue;
+            }
+            break;
+        }
+
+        return array_slice($tokens, $i);
+    }
+
+    /** @param  list<list<string>>  $simpleCommands */
+    private static function hasMultiPathPestParallel(array $simpleCommands): bool
+    {
+        $valueFlags = [
+            '--filter', '--group', '--exclude-group', '--processes', '-p',
+            '--configuration', '-c', '--testsuite', '--bootstrap', '--include-path',
+            '--printer', '--repeat', '--order-by', '--random-order-seed', '--shard',
+            '--min', '--memory-limit', '-d', '--colors', '--columns',
+        ];
+
+        foreach ($simpleCommands as $rawTokens) {
+            $tokens = self::normalizeCommandTokens($rawTokens);
+            if ($tokens === []) {
                 continue;
             }
 
-            $tokens = preg_split('/\s+/', trim($segment));
-            if ($tokens === false) {
+            $startIndex = null;
+            if (basename($tokens[0]) === 'pest') {
+                $startIndex = 1;
+            } elseif (basename($tokens[0]) === 'php' && isset($tokens[1]) && basename($tokens[1]) === 'pest') {
+                $startIndex = 2;
+            }
+
+            if ($startIndex === null) {
                 continue;
             }
 
-            $afterPest = false;
+            $args = array_slice($tokens, $startIndex);
+            $hasParallel = false;
+            foreach ($args as $arg) {
+                if ($arg === '--parallel' || str_starts_with($arg, '--parallel=')) {
+                    $hasParallel = true;
+                    break;
+                }
+            }
+            if (! $hasParallel) {
+                continue;
+            }
+
             $paths = 0;
             $skipNext = false;
-            foreach ($tokens as $token) {
-                if (! $afterPest) {
-                    if (preg_match('/(?:^|\/)pest$/', $token) === 1) {
-                        $afterPest = true;
-                    }
-
-                    continue;
-                }
+            foreach ($args as $arg) {
                 if ($skipNext) {
                     $skipNext = false;
 
                     continue;
                 }
-                if (in_array($token, ['--filter', '--group', '--exclude-group', '--processes', '-p', '--configuration', '-c', '--testsuite'], true)) {
+                if ($arg === '--') {
+                    continue;
+                }
+                if (in_array($arg, $valueFlags, true)
+                    || preg_match('/^--(?:log|coverage|testdox|cache)-[a-z0-9-]+$/', $arg) === 1) {
                     $skipNext = true;
 
                     continue;
                 }
-                if (str_starts_with($token, '-')) {
+                if (str_starts_with($arg, '-')) {
                     continue;
                 }
-                if ($token !== '') {
+                if ($arg !== '') {
                     $paths++;
                 }
             }
@@ -364,24 +575,102 @@ final class TaskBriefLinter
         return false;
     }
 
-    private static function isGrepOrTestOnlyCommand(string $command): bool
+    /** @param  list<list<string>>  $simpleCommands */
+    private static function isGrepOrTestOnlyCommand(array $simpleCommands): bool
     {
-        $hasGrepOrTest = preg_match('/(?:^|[;&|]\s*)(?:!\s*)?(?:grep|egrep|fgrep|rg|test|\[|\[\[)\b/', $command) === 1;
-        if (! $hasGrepOrTest) {
-            return false;
+        $hasWeakCheck = false;
+        $hasRealRunner = false;
+
+        foreach ($simpleCommands as $rawTokens) {
+            $tokens = self::normalizeCommandTokens($rawTokens);
+            if ($tokens === []) {
+                continue;
+            }
+
+            $head = $tokens[0];
+            $base = basename($head);
+            $sub = $tokens[1] ?? '';
+            $sub2 = $tokens[2] ?? '';
+
+            if (in_array($base, ['grep', 'egrep', 'fgrep', 'rg', 'test', '[', '[['], true)) {
+                $hasWeakCheck = true;
+
+                continue;
+            }
+
+            if (self::isRealRunnerCommand($head, $base, $sub, $sub2, $tokens)) {
+                $hasRealRunner = true;
+            }
         }
 
-        $hasRunner = preg_match(
-            '/\b(?:pest|phpunit|vitest|jest|tsc|phpstan|pint|eslint|prettier|swamp)\b|\b(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?(?:test|types|lint|check|build)\b|\bcargo\s+(?:test|clippy|check)\b|\bdeno\s+test\b|\bcomposer\s+\S+|\b(?:php\s+)?artisan\s+test\b|\bbin\/(?:task-check|check-[a-z0-9-]+|build-[a-z0-9-]+|swamp-[a-z0-9-]+)\b/i',
-            $command,
-        ) === 1;
+        return $hasWeakCheck && ! $hasRealRunner;
+    }
 
-        return ! $hasRunner;
+    /** @param  list<string>  $tokens */
+    private static function isRealRunnerCommand(string $head, string $base, string $sub, string $sub2, array $tokens): bool
+    {
+        if (in_array($base, [
+            'pest', 'phpunit', 'vitest', 'jest', 'tsc', 'phpstan', 'pint',
+            'eslint', 'prettier', 'swamp', 'pytest', 'rspec', 'mocha', 'playwright',
+            'check-crates', 'task-check',
+        ], true)) {
+            return true;
+        }
+
+        if (preg_match('/^(?:check|build|swamp)-[a-z0-9-]+$/', $base) === 1) {
+            return true;
+        }
+
+        if ($base === 'composer' && $sub !== '') {
+            return true;
+        }
+
+        if ($base === 'artisan' && $sub === 'test') {
+            return true;
+        }
+
+        if ($base === 'php' && (
+            ($sub === 'artisan' && $sub2 === 'test')
+            || in_array(basename($sub), ['pest', 'phpunit', 'phpstan', 'pint'], true)
+        )) {
+            return true;
+        }
+
+        if (in_array($base, ['bun', 'npm', 'pnpm', 'yarn'], true)) {
+            if (in_array($sub, ['test', 'types', 'lint', 'check', 'build'], true)) {
+                return true;
+            }
+            if ($sub === 'run' && preg_match('/^(?:test|types|typecheck|lint|check|build)/i', $sub2) === 1) {
+                return true;
+            }
+        }
+
+        if ($base === 'cargo' && in_array($sub, ['test', 'clippy', 'check', 'nextest'], true)) {
+            return true;
+        }
+
+        if ($base === 'deno' && in_array($sub, ['test', 'check', 'lint'], true)) {
+            return true;
+        }
+
+        if ($base === 'go' && in_array($sub, ['test', 'vet'], true)) {
+            return true;
+        }
+
+        if ($base === 'node' && in_array('--test', $tokens, true)) {
+            return true;
+        }
+
+        if (in_array($base, ['python', 'python3'], true) && $sub === '-m' && in_array($sub2, ['pytest', 'unittest'], true)) {
+            return true;
+        }
+
+        return false;
     }
 
     private static function hasVagueOutcomeHedge(string $expectedOutcome): bool
     {
-        return preg_match('/\b(?:etc\.?|and\s+so\s+on|tbd|figure\s+out)\b/i', $expectedOutcome) === 1;
+        return preg_match('/(?<![\/\w])(?:etc\.?(?![\/\w])|and\s+so\s+on\b|tbd\b|figure\s+out\b)/i', $expectedOutcome) === 1;
     }
 
     /** @param  array<string, mixed>|TaskDeliverable  $deliverable */
@@ -413,5 +702,23 @@ final class TaskBriefLinter
         }
 
         return is_string($deliverable[$field] ?? null) ? $deliverable[$field] : '';
+    }
+
+    /**
+     * @param  array<string, mixed>|TaskDeliverable  $deliverable
+     * @return list<string>
+     */
+    private static function deliverablePaths(array|TaskDeliverable $deliverable): array
+    {
+        if ($deliverable instanceof TaskDeliverable) {
+            return $deliverable->paths;
+        }
+
+        $raw = $deliverable['paths'] ?? null;
+        if (! is_array($raw)) {
+            return [];
+        }
+
+        return array_values(array_filter($raw, is_string(...)));
     }
 }

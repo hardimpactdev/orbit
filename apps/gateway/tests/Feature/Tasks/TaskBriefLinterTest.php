@@ -338,4 +338,309 @@ MARKDOWN;
                 TaskBriefLinter::CodeVagueOutcome,
             ]);
     });
+
+    it('classifies invoked shell commands accurately for weak-command detection', function (): void {
+        $weakCommands = [
+            'grep-pest' => 'grep -q pest composer.json',
+            'test-pest' => 'test -x vendor/bin/pest',
+            'test-swamp' => 'test -f swamp/workflows/build.yaml',
+            'bracket-single' => '[ -f README.md ]',
+            'bracket-double' => '[[ -f README.md ]]',
+            'abs-grep' => '/usr/bin/grep -q warnings docs/reference/tasks.md',
+            'env-grep' => 'LC_ALL=C grep -q warnings docs/reference/tasks.md',
+        ];
+
+        $deliverables = [];
+        foreach ($weakCommands as $id => $cmd) {
+            $deliverables[] = [
+                'id' => $id,
+                'type' => 'command',
+                'description' => "Check {$id}.",
+                'command' => $cmd,
+                'directory' => '.',
+            ];
+        }
+
+        $flagged = $this->postJson('/api/v1/tasks', [
+            'project_id' => $this->project->id,
+            'title' => 'Weak command edge cases',
+            'brief' => cleanBrief(),
+            'status' => 'backlog',
+            'deliverables' => $deliverables,
+        ])->assertCreated();
+
+        $warnings = $flagged->json('data.todo_readiness.warnings');
+        expect($warnings)->toHaveCount(count($weakCommands));
+        foreach (array_keys($weakCommands) as $idx => $id) {
+            expect($warnings[$idx]['code'])->toBe(TaskBriefLinter::CodeWeakCommandDeliverable)
+                ->and($warnings[$idx]['message'])->toContain($id);
+        }
+
+        $pairedRunners = [
+            'check-crates' => 'grep -q foo Cargo.toml && scripts/check-crates test --locked',
+            'go-test' => 'test -f go.mod && go test ./...',
+            'pytest' => 'grep -q def app.py && pytest',
+            'node-test' => 'grep -q export index.js && node --test',
+        ];
+        $pairedDeliverables = [];
+        foreach ($pairedRunners as $id => $cmd) {
+            $pairedDeliverables[] = [
+                'id' => $id,
+                'type' => 'command',
+                'description' => "Paired {$id}.",
+                'command' => $cmd,
+                'directory' => '.',
+            ];
+        }
+
+        $clean = $this->postJson('/api/v1/tasks', [
+            'project_id' => $this->project->id,
+            'title' => 'Paired real test runners',
+            'brief' => cleanBrief(),
+            'status' => 'backlog',
+            'deliverables' => $pairedDeliverables,
+        ])->assertCreated();
+
+        $clean->assertJsonPath('data.todo_readiness.warnings', []);
+    });
+
+    it('counts only positional paths in pest --parallel invocations', function (): void {
+        $safeCommands = [
+            'filter-spaces' => "vendor/bin/pest --parallel --filter 'flags weak grep' tests/Feature/Tasks/TaskBriefLinterTest.php",
+            'log-junit' => 'vendor/bin/pest --parallel --log-junit report.xml tests/Feature/Tasks/TaskBriefLinterTest.php',
+            'pipe-tee' => 'vendor/bin/pest --parallel tests/Feature/Tasks/TaskBriefLinterTest.php | tee test.log',
+            'redirect-out' => 'vendor/bin/pest --parallel tests/Feature/Tasks/TaskBriefLinterTest.php > test.log 2>&1',
+            'newline-next' => "vendor/bin/pest --parallel tests/Feature/Tasks/TaskBriefLinterTest.php\necho done",
+        ];
+
+        $deliverables = [];
+        foreach ($safeCommands as $id => $cmd) {
+            $deliverables[] = [
+                'id' => $id,
+                'type' => 'command',
+                'description' => "Safe {$id}.",
+                'command' => $cmd,
+                'directory' => 'apps/gateway',
+            ];
+        }
+
+        $clean = $this->postJson('/api/v1/tasks', [
+            'project_id' => $this->project->id,
+            'title' => 'Single-path pest parallel with flags, pipes, redirections, newlines',
+            'brief' => cleanBrief(),
+            'status' => 'backlog',
+            'deliverables' => $deliverables,
+        ])->assertCreated();
+
+        $clean->assertJsonPath('data.todo_readiness.warnings', []);
+
+        $quoted = $this->postJson('/api/v1/tasks', [
+            'project_id' => $this->project->id,
+            'title' => 'Quoted pest binary with two paths',
+            'brief' => cleanBrief(),
+            'status' => 'backlog',
+            'deliverables' => [[
+                'id' => 'quoted-pest',
+                'type' => 'command',
+                'description' => 'Quoted pest with two paths.',
+                'command' => '"vendor/bin/pest" --parallel tests/Feature/Tasks/A.php tests/Feature/Tasks/B.php',
+                'directory' => 'apps/gateway',
+            ]],
+        ])->assertCreated();
+
+        expect(array_column($quoted->json('data.todo_readiness.warnings'), 'code'))
+            ->toBe([TaskBriefLinter::CodeWeakCommandDeliverable]);
+    });
+
+    it('preserves fence and section boundaries across blockquotes, list markers, and bold sub-labels', function (): void {
+        $blockquoteAndTechNotes = <<<'MARKDOWN'
+## Problem
+- Authors need clean lint boundaries.
+
+> ```php
+> // apps/gateway/app/Domain/Tasks/TaskBriefContract.php
+> $x = TaskBriefContract::fromRows($group->tasks);
+> $res->assertJsonPath('data.todo_readiness.warnings', []);
+> App\Data\Tasks\TaskTodoReadinessData::from($x);
+> // TBD etc.
+> ```
+
+## Expected outcome
+- Concrete resolvers are returned cleanly.
+
+## Guardrails
+- Decided: keep warnings advisory.
+
+## Technical notes
+**Example:**
+- Sample output format.
+
+### Expected outcome
+- Placeholder text is TBD here inside Technical notes.
+MARKDOWN;
+
+        $clean = $this->postJson('/api/v1/tasks', [
+            'project_id' => $this->project->id,
+            'title' => 'Blockquote fence and nested Technical notes heading',
+            'brief' => $blockquoteAndTechNotes,
+            'status' => 'backlog',
+            'deliverables' => cleanCommandDeliverables(),
+        ])->assertCreated();
+
+        $clean->assertJsonPath('data.todo_readiness.warnings', []);
+
+        $listFenceThenHedge = <<<'MARKDOWN'
+## Problem
+- List item contains a fenced example:
+- ```php
+  $x = TaskBriefContract::fromRows($group->tasks);
+  $res->assertJsonPath('a', 'b');
+  App\Data\Tasks\TaskTodoReadinessData::from($x);
+  apps/gateway/app/Domain/Tasks/TaskBriefLinter.php
+  ```
+
+## Expected outcome
+- Handle notifications and figure out the rest later.
+
+## Guardrails
+- Decided: keep warnings advisory.
+MARKDOWN;
+
+        $hedged = $this->postJson('/api/v1/tasks', [
+            'project_id' => $this->project->id,
+            'title' => 'List fence closes properly before Expected outcome hedge',
+            'brief' => $listFenceThenHedge,
+            'status' => 'backlog',
+            'deliverables' => cleanCommandDeliverables(),
+        ])->assertCreated();
+
+        expect(array_column($hedged->json('data.todo_readiness.warnings'), 'code'))
+            ->toBe([TaskBriefLinter::CodeVagueOutcome]);
+    });
+
+    it('ignores Out of scope mentions and inspects deliverable directory and paths for standalone_oversized', function (): void {
+        $outOfScope = $this->postJson('/api/v1/tasks', [
+            'project_id' => $this->project->id,
+            'title' => 'Gateway + SDK + CLI with out-of-scope agent/desktop',
+            'brief' => cleanBrief()."\n- Out of scope: changes to apps/agent or apps/desktop.\n\n## Technical notes\n- Update apps/gateway, packages/php-sdk, and apps/cli.",
+            'status' => 'backlog',
+            'deliverables' => cleanCommandDeliverables(),
+        ])->assertCreated();
+
+        $outOfScope->assertJsonPath('data.todo_readiness.warnings', []);
+
+        $viaDirectories = $this->postJson('/api/v1/tasks', [
+            'project_id' => $this->project->id,
+            'title' => 'Three areas via deliverable directory',
+            'brief' => cleanBrief(),
+            'status' => 'backlog',
+            'deliverables' => [
+                [
+                    'id' => 'gw',
+                    'type' => 'command',
+                    'description' => 'Gateway tests.',
+                    'command' => 'vendor/bin/pest tests/Feature/Tasks/TaskBriefLinterTest.php',
+                    'directory' => 'apps/gateway',
+                ],
+                [
+                    'id' => 'agent',
+                    'type' => 'command',
+                    'description' => 'Agent tests.',
+                    'command' => 'scripts/check-crates test --locked',
+                    'directory' => 'apps/agent',
+                ],
+                [
+                    'id' => 'desktop',
+                    'type' => 'command',
+                    'description' => 'Desktop check.',
+                    'command' => 'cargo clippy',
+                    'directory' => 'apps/desktop',
+                ],
+            ],
+        ])->assertCreated();
+
+        expect(array_column($viaDirectories->json('data.todo_readiness.warnings'), 'code'))
+            ->toBe([TaskBriefLinter::CodeStandaloneOversized]);
+
+        $viaPaths = TaskBriefLinter::lint(cleanBrief(), [[
+            'id' => 'multi-area',
+            'type' => 'command',
+            'description' => 'Run tests.',
+            'command' => 'vendor/bin/pest tests/Feature/Tasks/TaskBriefLinterTest.php',
+            'directory' => 'apps/gateway',
+            'paths' => ['apps/agent/src/lib.rs', 'apps/desktop/src/main.rs'],
+        ]], []);
+
+        expect(array_map(static fn ($w): string => $w->code, $viaPaths))
+            ->toBe([TaskBriefLinter::CodeStandaloneOversized]);
+    });
+
+    it('allows literal filesystem paths like /etc/resolv.conf without triggering brief.vague_outcome', function (): void {
+        $brief = <<<'MARKDOWN'
+## Problem
+- DNS resolver configuration is not read from the host.
+
+## Expected outcome
+- Read the configured resolvers from `/etc/resolv.conf`.
+
+## Guardrails
+- Decided: keep warnings advisory.
+MARKDOWN;
+
+        $clean = $this->postJson('/api/v1/tasks', [
+            'project_id' => $this->project->id,
+            'title' => 'Read /etc/resolv.conf',
+            'brief' => $brief,
+            'status' => 'backlog',
+            'deliverables' => cleanCommandDeliverables(),
+        ])->assertCreated();
+
+        $clean->assertJsonPath('data.todo_readiness.warnings', []);
+    });
+
+    it('detects dense inline method calls, response fields, and DTO class names as jargon_heavy', function (): void {
+        $jsMethodsBrief = <<<'MARKDOWN'
+## Problem
+- Task list updates are inconsistent.
+
+## Expected outcome
+- Call `fetchTasks()`, `parseResponse()`, `normalizeRows()`, `renderList()`, `updateState()`, and `dispatchEvent()` on refresh.
+
+## Guardrails
+- Decided: keep warnings advisory.
+MARKDOWN;
+
+        $jsFlagged = $this->postJson('/api/v1/tasks', [
+            'project_id' => $this->project->id,
+            'title' => 'Six backticked JS method calls',
+            'brief' => $jsMethodsBrief,
+            'status' => 'backlog',
+            'deliverables' => cleanCommandDeliverables(),
+        ])->assertCreated();
+
+        expect(array_column($jsFlagged->json('data.todo_readiness.warnings'), 'code'))
+            ->toBe([TaskBriefLinter::CodeJargonHeavy]);
+
+        $fieldsAndDtosBrief = <<<'MARKDOWN'
+## Problem
+- Task readiness payload is incomplete.
+
+## Expected outcome
+- Populate `todo_readiness`, `taskable_id`, `pr_mode_source`, `last_activity_at`, `deployed_at`, and `pr_opened_at` on `TaskTodoReadinessData` and `TaskGroupResponse`.
+
+## Guardrails
+- Decided: keep warnings advisory.
+MARKDOWN;
+
+        $dtoFlagged = $this->postJson('/api/v1/tasks', [
+            'project_id' => $this->project->id,
+            'title' => 'Six backticked response fields and two DTO class names',
+            'brief' => $fieldsAndDtosBrief,
+            'status' => 'backlog',
+            'deliverables' => cleanCommandDeliverables(),
+        ])->assertCreated();
+
+        expect(array_column($dtoFlagged->json('data.todo_readiness.warnings'), 'code'))
+            ->toBe([TaskBriefLinter::CodeJargonHeavy]);
+    });
 });
