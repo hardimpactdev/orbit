@@ -451,7 +451,7 @@ Existing host-checkout defaults move to containers via [`instance:migrate`](/cli
 
 ### Create
 
-Non-default container creation (`instance.create`) clones the default's `seed-<commit>` snapshot, sets up ACLs, NICs, T3 proxy, and branch checkout, and hands off to `instance.complete`.
+Non-default container creation (`instance.create`) clones the default's `seed-<commit>` snapshot — on the default's Node, or on another active `app-dev` Node that holds the default's current [proof seed](#the-seed-on-each-ci-node) — sets up ACLs, NICs, T3 proxy, and branch checkout, and hands off to `instance.complete`.
 
 #### The address during the create
 
