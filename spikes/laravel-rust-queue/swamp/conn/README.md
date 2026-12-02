@@ -8,8 +8,14 @@ The helper removes its unique fixture on exit, including a test error or timeout
 
 ## Revocation component comparison
 
-[pairing_revoke/component-proof.yaml](pairing_revoke/component-proof.yaml) runs the stock Swamp behavior and the Rust tests for five synthetic selection and receipt cases. Use a disposable Swamp repository on the nested Gateway. Compile the candidate test harness with Rust 2024 by declaring the candidate `src/families/conn_tasks/conn.rs` file as `mod conn` in a temporary crate root and running `rustc --edition 2024 --test`. Name the executable `conn-unit`.
+[pairing_revoke/component-proof.yaml](pairing_revoke/component-proof.yaml) runs the stock Swamp behavior and the Rust tests for five synthetic selection and receipt cases. Use a disposable Swamp repository on the nested Gateway. Compile the candidate test harness with Rust 2024 by declaring the candidate `src/families/conn_tasks/conn/selection.rs` file as `mod conn` in a temporary crate root and running `rustc --edition 2024 --test`. Name the executable `conn-unit`.
 
 Stage `conn-unit` and [compare.ts](pairing_revoke/compare.ts) in an orbit-owned `mktemp -d /home/orbit/conn-component.XXXXXXXX` directory. Install the workflow in the disposable repository’s `workflows/` directory, pass the staged directory as `fixture`, and pass a checkout of the pinned stock behavior as `stock`. Run Swamp in the nested Gateway as `orbit` with `HOME=/home/orbit` and `SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key`. Remove the staged directory and the disposable repository when the workflow returns. The comparison removes its synthetic provider replies and checks their removal before emitting counts.
 
 This comparison covers the component boundaries with synthetic inputs. Full parity requires an authenticated Conn 0.7.0 snapshot, live provider revocation, and exact Gateway settlement for both owners.
+
+## Paired PHP and Rust contracts
+
+Use [paired/proof.yaml](paired/proof.yaml) in a disposable Swamp repository on `nested-gateway`. Stage [paired/run.sh](paired/run.sh) and the crate's compiled main test binary as `run.sh` and `conn-tests` in an orbit-owned `mktemp -d /home/orbit/conn-paired.XXXXXXXX` directory. Compile with `CARGO_TARGET_DIR=/home/agent/cargo-target cargo test --locked --no-run` from the spike crate. Name the workflow file `workflows/workflow-conn-php-rust-paired.yaml`. Run with `HOME=/home/orbit`, `SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key`, and `--input bundle=<staged-directory>`. Remove the staged directory and disposable repository after the run. The workflow removes its own stock source, vendor, and log fixture on exit.
+
+The stock side exercises PHP admission and projection fixtures. The launch filter covers existing-target authorization, encrypted intent, the child version pins, and late cancel refusal. The Rust side uses a disposable loopback HTTP and WebSocket provider and checks launch settlement against an exact child identity. The proof leaves end-to-end Gateway ownership and live Conn effects pending.
