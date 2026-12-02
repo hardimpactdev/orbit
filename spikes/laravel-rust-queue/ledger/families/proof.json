@@ -81,6 +81,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T18:21:15.308Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/proof.yaml"
+        },
+        {
+          "case_id": "proof-report-reducer-parity",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/evidence/shark-d7c164da74.json",
+          "notes": "Shark component parity recheck on twelve synthetic reports. Native copy admission and execution remain open.",
+          "php_vs_rust_parity": false,
+          "run_id": "fb0f267d-95d9-40eb-98ea-f6d7c98d95e3",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T21:15:58.802Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/proof.yaml"
         }
       ]
     },
@@ -231,6 +241,16 @@
           "run_id": "cfaa1688-1318-4bda-af89-dc7f00f6d42d",
           "verdict": "passed",
           "verified_at": "2026-12-02T18:21:15.308Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/proof.yaml"
+        },
+        {
+          "case_id": "proof-report-reducer-parity",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/evidence/shark-d7c164da74.json",
+          "notes": "Shark component parity recheck on twelve synthetic reports. Native copy admission and execution remain open.",
+          "php_vs_rust_parity": false,
+          "run_id": "fb0f267d-95d9-40eb-98ea-f6d7c98d95e3",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T21:15:58.802Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/proof.yaml"
         }
       ]
