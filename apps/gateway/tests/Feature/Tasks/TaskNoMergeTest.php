@@ -314,12 +314,13 @@ function noMergeCallers(string $root, array $folders): array
     return $callers;
 }
 
-const NO_MERGE_CALL = '/pulls\/[^\n]*\/merge\b|merge_method|mergePullRequest|gh pr merge|PullRequestAutoMerge/';
+const NO_MERGE_CALL = '/pulls\/[^\n]*\/merge\b|merge_method|mergePullRequest|enqueuePullRequest|gh pr merge|PullRequestAutoMerge/';
 
 it('knows every Swamp source that calls GitHub\'s merge, and each kind that runs one has a copy refusal test', function (): void {
     expect(noMergeCallers(base_path('app'), ['.']))->toBe([])
         ->and(preg_match(NO_MERGE_CALL, "\$path = 'repos/'.\$repository.'/pulls/'.\$number.'/merge';"))->toBe(1)
         ->and(preg_match(NO_MERGE_CALL, 'url: https://api.github.com/repos/example/trial/pulls/7/merge'))->toBe(1)
+        ->and(preg_match(NO_MERGE_CALL, 'mutation($id: ID!) { enqueuePullRequest(input: { pullRequestId: $id }) { mergeQueueEntry { id state } } }'))->toBe(1)
         ->and(preg_match(NO_MERGE_CALL, '# diff/merge drivers stay off'))->toBe(0);
     $callers = noMergeCallers(base_path('../../swamp'), ['workflows', 'extensions', 'ansible']);
 

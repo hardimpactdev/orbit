@@ -49,8 +49,36 @@ final readonly class TaskPullRequestEvidence
             throw new ResourceOperationException('tasks_pr.draft', 'The pull request is still a draft; take it out of draft first.', 409);
         }
         $this->requireApproval($group, $target, $head);
+        $mergeMode = $this->mergeMode($target);
 
-        return $target;
+        return new TaskPullRequestTarget($target->repository, $target->number, $target->pull, $target->checks, $mergeMode);
+    }
+
+    /**
+     * Reads effective rulesets for the pull request's actual base ref. A required SQUASH merge queue admits an enqueue;
+     * a confirmed absence of a merge_queue rule admits direct squash; any read failure or non-SQUASH queue stops the write.
+     */
+    private function mergeMode(TaskPullRequestTarget $target): string
+    {
+        $baseRef = $target->pull->baseRef;
+        if (! is_string($baseRef) || $baseRef === '') {
+            throw new ResourceOperationException('tasks_pr.github_unreadable', 'The Gateway could not determine the pull request base branch.', 502);
+        }
+        try {
+            $method = $this->github->branchMergeQueueMethod($this->access->metadataToken($target->repository), $target->repository, $baseRef);
+            if ($method === null) {
+                return 'squash';
+            }
+            if ($method !== 'SQUASH') {
+                throw new ResourceOperationException('tasks_pr.merge_queue_unsupported', 'The base branch merge queue requires '.$method.', not SQUASH.', 409);
+            }
+            // Verify the merge queue state is readable before admitting an enqueue.
+            $this->github->pullRequestMergeQueueEntry($this->access->reviewsToken($target->repository), $target->repository, $target->number);
+        } catch (GitHubApiException $exception) {
+            throw $this->unreadable($exception);
+        }
+
+        return 'enqueue';
     }
 
     /** The reviewer approved the head, or the approved commit whose approval carries to the head's check (docs/reference/tasks.md#a-carried-approval). */

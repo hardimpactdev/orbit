@@ -14,9 +14,11 @@ use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskExecutionLock;
 use App\Domain\Tasks\TaskOperations;
 use App\Domain\Tasks\TaskPullRequestEvidence;
+use App\Domain\Tasks\TaskPullRequestMergeQueueReconciler;
 use App\Domain\Tasks\TaskPullRequestTarget;
 use App\Models\Operation;
 use App\Models\Task;
+use App\Models\TaskPullRequestMergeQueue;
 use Closure;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
@@ -27,8 +29,14 @@ use Illuminate\Support\Str;
  */
 final readonly class StartTaskPullRequestStepAction
 {
-    public function __construct(private RequireTasksExtensionAction $extension, private StartOperationAction $operations,
-        private OperationIdempotency $idempotency, private TaskOperations $groups, private TaskPullRequestEvidence $evidence) {}
+    public function __construct(
+        private RequireTasksExtensionAction $extension,
+        private StartOperationAction $operations,
+        private OperationIdempotency $idempotency,
+        private TaskOperations $groups,
+        private TaskPullRequestEvidence $evidence,
+        private TaskPullRequestMergeQueueReconciler $mergeQueue,
+    ) {}
 
     public function ready(Task $group, string $head, string $mode, string $caller, string $request): Operation
     {
@@ -51,29 +59,53 @@ final readonly class StartTaskPullRequestStepAction
     {
         $this->extension->execute();
         if (($existing = $this->idempotency->replay($kind)) !== null) {
-            return $existing;
+            return $kind === OperationKinds::TasksPrMerge ? $this->mergeQueue->reconcileOperation($existing) : $existing;
         }
 
         return app(TaskExecutionLock::class)->synchronized($group->id, function () use ($kind, $group, $prefix, $caller, $request, $read, $extra): Operation {
             if (($existing = $this->idempotency->replay($kind)) !== null) {
-                return $existing;
+                return $kind === OperationKinds::TasksPrMerge ? $this->mergeQueue->reconcileOperation($existing) : $existing;
             }
             $group->refresh();
             $this->groups->requireOpenExternal($group);
+            if ($kind === OperationKinds::TasksPrMerge) {
+                $reconciled = $this->mergeQueue->reconcileGroup($group, (string) $extra['head_sha']);
+                if ($reconciled instanceof Operation) {
+                    return $this->idempotency->bind($reconciled);
+                }
+            }
             if (Operation::query()->exceptCancelWait()->where('target_type', OperationKinds::TaskGroupTarget)->where('target_id', $group->id)
                 ->whereNotIn('status', OperationStatus::terminalValues())->exists()) {
                 throw new ResourceOperationException('operation.target_busy', 'Another Task Operation owns this group.', 409);
             }
             $target = $read();
-            $intent = [...$target->intent($group), ...$extra, 'node_id' => SwampNode::id()];
+            $intent = [
+                ...$target->intent($group),
+                ...$extra,
+                ...($kind === OperationKinds::TasksPrMerge ? ['merge_mode' => $target->mergeMode, 'base_ref' => $target->pull->baseRef] : []),
+                'node_id' => SwampNode::id(),
+            ];
             // Only the vault key name is admitted. The step mints its token when it runs ({@see TaskGitHubTokens}).
             $secrets = ['write_token' => ['vault' => 'orbit-control-inputs', 'key' => $prefix.'-write-'.Str::uuid()]];
 
-            return DB::transaction(function () use ($kind, $group, $intent, $secrets, $caller, $request): Operation {
+            return DB::transaction(function () use ($kind, $group, $target, $intent, $secrets, $caller, $request): Operation {
                 Task::topLevel()->whereKey($group->id)->lockForUpdate()->firstOrFail();
                 $operation = $this->operations->execute($kind, OperationKinds::TaskGroupTarget, $group->id,
                     SwampNode::id(), [...$intent, 'execution_secrets' => $secrets], $caller, $request,
                     lockKey: OperationStore::lockKey(OperationKinds::TaskGroupTarget, $group->id));
+
+                if ($kind === OperationKinds::TasksPrMerge && $target->mergeMode === 'enqueue') {
+                    TaskPullRequestMergeQueue::query()->create([
+                        'operation_id' => $operation->id,
+                        'project_id' => $group->project_id,
+                        'task_id' => $group->id,
+                        'repository' => $target->repository->owner.'/'.$target->repository->name,
+                        'pr_number' => $target->number,
+                        'head_sha' => (string) $intent['head_sha'],
+                        'base_ref' => (string) $target->pull->baseRef,
+                        'status' => TaskPullRequestMergeQueue::Pending,
+                    ]);
+                }
 
                 return $operation;
             });

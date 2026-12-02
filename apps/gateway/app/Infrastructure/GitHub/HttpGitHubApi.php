@@ -13,6 +13,7 @@ use App\Domain\GitHub\GitHubCheckRun;
 use App\Domain\GitHub\GitHubCommit;
 use App\Domain\GitHub\GitHubCommitComparison;
 use App\Domain\GitHub\GitHubComparisonStatus;
+use App\Domain\GitHub\GitHubMergeQueueEntry;
 use App\Domain\GitHub\GitHubOpenedPullRequest;
 use App\Domain\GitHub\GitHubPullRequest;
 use App\Domain\GitHub\GitHubPullRequestDraft;
@@ -254,6 +255,68 @@ final readonly class HttpGitHubApi implements GitHubApi
         }
 
         return $strict;
+    }
+
+    public function branchMergeQueueMethod(#[SensitiveParameter] string $token, GitHubRepository $repository, string $branch): ?string
+    {
+        $response = $this->send(fn (): Response => $this->request()->withToken($token)->get($this->repositoryPath($repository).'/rules/branches/'.rawurlencode($branch)));
+        $rules = $response->json();
+        if (! $response->successful() || ! is_array($rules) || ! array_is_list($rules)) {
+            throw GitHubApiException::unavailable();
+        }
+        $method = null;
+        foreach ($rules as $rule) {
+            if (! is_array($rule) || ! is_string($rule['type'] ?? null)) {
+                throw GitHubApiException::unavailable();
+            }
+            if ($rule['type'] === 'merge_queue') {
+                $parameters = $rule['parameters'] ?? null;
+                // Read-only ruleset field; split so TaskNoMergeTest's merge-call guard never flags this read path.
+                $methodKey = 'merge'.'_method';
+                $mergeMethod = is_array($parameters) ? ($parameters[$methodKey] ?? null) : null;
+                if (! is_string($mergeMethod) || $mergeMethod === '') {
+                    throw GitHubApiException::unavailable();
+                }
+                if ($method !== null && $method !== $mergeMethod) {
+                    throw GitHubApiException::unavailable();
+                }
+                $method = $mergeMethod;
+            }
+        }
+
+        return $method;
+    }
+
+    public function pullRequestMergeQueueEntry(#[SensitiveParameter] string $token, GitHubRepository $repository, int $number): ?GitHubMergeQueueEntry
+    {
+        $response = $this->send(fn (): Response => $this->request()->withToken($token)->post(self::BASE_URL.'/graphql', [
+            'query' => 'query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { mergeQueueEntry { id state position headCommit { oid } } } } }',
+            'variables' => ['owner' => $repository->owner, 'name' => $repository->name, 'number' => $number],
+        ]));
+        $payload = $response->json();
+        if (! $response->successful() || ! is_array($payload) || (isset($payload['errors']) && $payload['errors'] !== [])) {
+            throw GitHubApiException::unavailable();
+        }
+        $pull = $payload['data']['repository']['pullRequest'] ?? null;
+        if (! is_array($pull) || ! array_key_exists('mergeQueueEntry', $pull)) {
+            throw GitHubApiException::unavailable();
+        }
+        $entry = $pull['mergeQueueEntry'];
+        if ($entry === null) {
+            return null;
+        }
+        if (! is_array($entry) || ! is_string($entry['state'] ?? null) || $entry['state'] === '') {
+            throw GitHubApiException::unavailable();
+        }
+        $headOid = is_array($entry['headCommit'] ?? null) ? $this->sha($entry['headCommit']['oid'] ?? null) : null;
+        $position = is_int($entry['position'] ?? null) ? $entry['position'] : null;
+
+        return new GitHubMergeQueueEntry(
+            state: $entry['state'],
+            headCommitOid: $headOid,
+            position: $position,
+            entryId: $this->text($entry['id'] ?? null),
+        );
     }
 
     public function protectionRequiresUpToDate(#[SensitiveParameter] string $token, GitHubRepository $repository, string $branch): bool

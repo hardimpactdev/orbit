@@ -12,7 +12,13 @@ use App\Models\Task;
 final readonly class TaskPullRequestTarget
 {
     /** @param list<array{name: string, conclusion: string|null, status: string|null, head: string|null, app: string|null}> $checks */
-    public function __construct(public GitHubRepository $repository, public int $number, public GitHubPullRequest $pull, public array $checks = []) {}
+    public function __construct(
+        public GitHubRepository $repository,
+        public int $number,
+        public GitHubPullRequest $pull,
+        public array $checks = [],
+        public string $mergeMode = 'squash',
+    ) {}
 
     /** @return array{project_id:int,group_id:int,repository:string,pr_number:int} */
     public function intent(Task $group): array
