@@ -1,6 +1,6 @@
 # conn.launch_dispatch
 
-Draft for owner review on Beast 4225. [Numbered chart](launch-dispatch.mmd) · chart blob `9204c20cf61d694ba34e1fea0911ffb19192f70a`.
+Draft for owner review on Beast 4225. [Numbered chart](launch-dispatch.mmd) · chart blob `4f5fe3e4537a304fc6ce137b857d658781778af0`.
 
 ## Scope and ownership
 
@@ -11,6 +11,8 @@ Provider acceptance is distinct from later turn work. PHP uses a private Swamp e
 On already running disposable existing Instances use one ordinary Conn launch with known provider/model and a unique first-message identity. Assert one typed submit, one acceptance receipt and no duplicate provider message. Independently read the exact thread, project, incarnation and message identity, then verify private copy retirement. Happy path has zero recovery reads. Count recovery reads separately if the provider response is ambiguous.
 
 Comparison proposed and unrun.
+
+The private children are in OperationKinds::PrivateConnKinds. Keep public visibility on the launch snapshot and the controller’s profile checks. Match exact child ID, run/attempt and incarnation before applying the receipt. The coordinator uses its own stage-aware recovery sequence when the launch attempt fails or times out.
 
 ## Source pins
 

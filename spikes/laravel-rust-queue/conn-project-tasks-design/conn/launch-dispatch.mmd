@@ -22,6 +22,6 @@ sequenceDiagram
   EN->>T3: Read exact message on loss
   %%> Retry:
   %%> - Settlement queries the same server and thread. Incomplete or wrong incarnation stays unconfirmed. Neither cancellation nor a route switch may start another send.
-  Note over GW: Record acceptance and retire
+  Note over GW: Record acceptance
   %%> Result:
   %%> - Validate the bound receipt, erase the private copy and publish once from the accepted state. Late provider completion cannot replace a different attempt.
