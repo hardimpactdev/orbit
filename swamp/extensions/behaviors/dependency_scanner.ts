@@ -29,6 +29,10 @@ export const scanResources = {
     },
 };
 
+type FindingsRefresh =
+    | { status: "no_index" | "unqualified" }
+    | { status: "refreshed"; revision: string };
+
 const RefreshInput = z.object({
     result: z.record(z.string(), z.unknown()).optional(),
     rows: z.array(
@@ -58,6 +62,9 @@ export const refreshMethod = {
                 return handle;
             },
         };
+        let findings: FindingsRefresh = {
+            status: rows.length === 0 ? "no_index" : "unqualified",
+        };
         for (const row of rows) {
             if (row.project.projectId !== row.index.project_id) {
                 throw new Error("dependency_refresh_input_mismatch");
@@ -66,12 +73,25 @@ export const refreshMethod = {
                 await indexName(row.project.projectId, row.index.source_ref),
             );
             if (current?.publication_id !== row.index.publication_id) continue;
-            await reconcileDependencyIndex(row.index, context, row.evidence);
+            const updated = await reconcileDependencyIndex(
+                row.index,
+                context,
+                row.evidence,
+            );
+            if (
+                rows.length === 1 &&
+                updated.publication_id !== row.index.publication_id
+            ) {
+                findings = {
+                    status: "refreshed",
+                    revision: updated.publication_id,
+                };
+            }
         }
         if (result !== undefined) {
             handles.push(
                 await ctx.writeResource("maintenanceResult", "refresh-result", {
-                    result,
+                    result: { ...result, findings_refresh: findings },
                 }),
             );
         }

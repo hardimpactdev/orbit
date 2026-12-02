@@ -4,20 +4,25 @@ declare(strict_types=1);
 
 namespace Orbit\Extensions\Conn\Domain;
 
+use App\Domain\Engine\EngineRun;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
+use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Swamp\SwampSshExecutionInput;
 use App\Models\Node;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
 use App\Support\ValidatedData;
 use Carbon\CarbonImmutable;
+use RuntimeException;
 
 /**
  * Records a T3 restart for the machine name from the run's one report: `restarted`, `skipped` when the container stopped or froze after
  * the Gateway's read or holds no name yet, `busy` when T3's service runs a terminal or a turn's command (the run's last guard), or `failed` with the `conn.*` code of a T3 that did not come back. Nothing is retried.
  */
-final readonly class ConnEnvironmentRestartProjection implements DirectOperationProjection
+final readonly class ConnEnvironmentRestartProjection implements DirectOperationProjection, DirectOperationReceiptProjection
 {
     public function __construct(private DirectOperation $direct) {}
 
@@ -53,6 +58,38 @@ final readonly class ConnEnvironmentRestartProjection implements DirectOperation
         }
 
         return $this->direct->project($operation, $data, $result);
+    }
+
+    public function applyReceipt(Operation $operation): void
+    {
+        $engine = ValidatedData::object($operation->state['engine'] ?? []);
+        $outcome = ValidatedData::object($engine['receipt_outcome'] ?? []);
+        $status = ValidatedData::string($outcome['status'] ?? null);
+        if (! RustReceiptPlan::owns($operation) || ! in_array($status, ['succeeded', 'failed', 'cancelled'], true)) {
+            throw new RuntimeException('conn.restart_receipt_invalid');
+        }
+        $data = [...(new EngineRun($operation->id, [],
+            ValidatedData::integer($engine['started_ms'] ?? null), ValidatedData::integer($engine['finished_ms'] ?? null)))->times(),
+            'status' => $status];
+        $steps = OperationEngineStep::query()->where('operation_id', $operation->id)->get()->keyBy('name');
+        $result = [];
+        if ($status === 'succeeded') {
+            $result = ValidatedData::object($engine['restart_result'] ?? []);
+            if ($result === []) {
+                $restart = $steps->get('restart');
+                if ($steps->get('label')?->status !== 'done' || $restart?->status !== 'done'
+                    || $restart->first_order_expires_ms === null || $restart->first_sent_ms === null) {
+                    throw new RuntimeException('conn.restart_receipt_invalid');
+                }
+                $result = ['answer' => 'restarted',
+                    'restart_at' => CarbonImmutable::createFromTimestampMsUTC($restart->first_sent_ms)->format('Y-m-d\TH:i:s.v\Z')];
+            }
+        } elseif ($status === 'failed') {
+            $failedStep = $outcome['failed_step'] ?? null;
+            $code = $steps->get(is_string($failedStep) ? $failedStep : '')?->error_code;
+            $result = ['error_code' => in_array($code, ['conn.t3_unready', 'conn.t3_label_mismatch'], true) ? $code : 'conn.t3_restart_failed'];
+        }
+        $this->apply($operation, [...$data, 'result' => $result]);
     }
 
     /**

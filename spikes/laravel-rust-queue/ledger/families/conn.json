@@ -50,13 +50,23 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T18:56:36.384Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/environment_renew/guest-pair.yaml"
+        },
+        {
+          "case_id": "conn-environment-renew-guest-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/environment_renew/evidence/wave7-guest-rerun.json",
+          "notes": "Guest pair rerun verifies old credentials no longer authenticate. Ordinary Gateway admission, native stock Swamp, and JetStream delivery remain open.",
+          "php_vs_rust_parity": false,
+          "run_id": "4d713bc4-8ad0-4182-a8ce-b189a224075e",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T19:57:32.108Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/environment_renew/guest-pair.yaml"
         }
       ]
     },
     "conn.environment_restart": {
       "blockers": [
-        "Bind the signed guest machine-info and process reads, guarded restart and attempt recovery to the admitted Instance lock.",
-        "Project the busy or skipped result and poll for the admitted label after restart. Run paired real-guest proofs."
+        "Exercise public admission and projection with the Rust worker, authenticated JetStream and real guests in one paired run.",
+        "Conn 0.7.0 did not read the fixture machine-info label by default. The guest pair supplies the label through the fixture unit."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:50Z",
@@ -70,17 +80,18 @@
       },
       "family": "conn",
       "implementation": {
-        "commit": null,
-        "missing_primitives": [
-          "Signed guest unit process facts for Gateway classification, tied to the same unit invocation."
+        "commit": "2b94808de898daece746cae4af8141777edf593b",
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/conn_tasks/environment_restart.rs",
+          "spikes/laravel-rust-queue/src/families/receipt_plan.rs"
         ],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "conn.environment_restart",
-      "stage": "blocked",
+      "stage": "implemented",
       "swamp_proofs": [
         {
           "case_id": "conn-environment-restart-php-baseline",
@@ -91,6 +102,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T13:38:11.807Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/environment_restart/proof.yaml"
+        },
+        {
+          "case_id": "conn-environment-restart-guest-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/environment_restart/evidence/conn-environment-restart-guest-pair.json",
+          "notes": "Live guest comparison of stock Ansible and signed executor relay. Both fixtures used the explicit Conn label argument. This run did not exercise the admitted Gateway worker or JetStream.",
+          "php_vs_rust_parity": false,
+          "run_id": "4b551379-adae-488a-b829-407fdc88b630",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T19:58:25Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/environment_restart/guest-pair.yaml"
         }
       ]
     },

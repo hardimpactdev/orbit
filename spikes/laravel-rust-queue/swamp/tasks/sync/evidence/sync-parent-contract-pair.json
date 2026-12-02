@@ -1,0 +1,19 @@
+{
+  "run_id": "b8b0830a-676f-4585-8137-ebc470775e07",
+  "status": "succeeded",
+  "started_at": "2026-12-02T19:28:11.025Z",
+  "completed_at": "2026-12-02T19:28:44.936Z",
+  "jobs": {
+    "contract": {
+      "php": "succeeded",
+      "rust": "succeeded",
+      "both-contracts-pass": "succeeded"
+    }
+  },
+  "base_commit": "59ea7853b55e",
+  "fixture_leftovers": 0,
+  "live_executor_receipts": 0,
+  "stock_source": "583e98713036fd58d8d999f0d699a3a32fc8e690",
+  "rust_tests": 5,
+  "scope": "stock PHP and Rust transition contract fixtures"
+}

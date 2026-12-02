@@ -1496,6 +1496,8 @@ They meet the [five conditions](#what-a-primitive-may-be). Each acts on one run 
 
 `systemd.unit.restart` with `expect_invocation` and local `at` takes a nonzero 32-digit lowercase hexadecimal invocation ID. It verifies the local guest and checks that the unit is active in that invocation before journaling the attempt. It reads the invocation again before `systemctl try-restart --no-block`. A stale invocation fails `unit.invocation_changed`. Recovery with a matching note reads for a new active invocation in the recorded host boot and guest init, identified by its PID, start time and UTS namespace. A missing or mismatched note fails `unit.restart_unresolved`. The Gateway supplies the expected invocation, the unit, and the budget. The feature is `systemd.unit.restart_guest_guard`.
 
+With local `at` and `processes: true`, `systemd.unit.read` returns the active unit's `invocation_id`, `main_pid` and sorted `processes` rows with `pid`, `ppid`, `sid`, `tty` and `comm`. It verifies the local guest and requires the same invocation, main PID and membership across the read. A missing process row, child cgroup or changed invocation fails `unit.members_unreadable`. The Gateway classifies these facts and can pass their invocation and member IDs to the guarded restart. The feature is `systemd.unit.read_guest_processes`.
+
 A guarded guest restart can also take `expect_members`, a sorted list of 1 to 256 distinct nonzero guest PIDs. The executor re-reads the active unit’s cgroup before the restart and requires the exact members with zero child cgroups. A changed membership or any child cgroup fails `unit.members_changed`. An unreadable cgroup fails `unit.members_unreadable`. The Gateway decides which members can be interrupted. The feature is `systemd.unit.restart_guest_members`.
 
 #### systemd.unit.read and restart parity
@@ -1655,6 +1657,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `file.read_entries` | `file.read` | `entries: {limit, after}`: a symlink target or directory names, continued with `after` |
 | `hostname.ensure_at` | `hostname.ensure` | `at`: one running Incus instance's `/etc/hostname` and its kernel name in its init's UTS namespace |
 | `dotenv.ensure_at` | `dotenv.ensure` | `at`: one file of at most 1 MiB; owner from the open file; the original stays linked until verified |
+| `systemd.unit.read_guest_processes` | `systemd.unit.read` | `processes: true` with local `at` returns facts for one active invocation |
 | `systemd.unit.restart_guest_guard` | `systemd.unit.restart` | `expect_invocation` with local `at`: journaled restart of the expected active invocation |
 | `systemd.unit.restart_guest_members` | `systemd.unit.restart` | `expect_members` on a guarded guest restart |
 | `systemd.unit.restart_at_nested` | `systemd.unit.restart` | `at: {instance, socket_root, socket}`: a unit of an instance of an inner Incus, through its exec API |

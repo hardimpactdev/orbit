@@ -1,0 +1,39 @@
+{
+  "scenario_id": "project-native-forge-pair",
+  "verified_at": "2026-12-02T20:03:56.650Z",
+  "source_commit": "8f1848f475c578313bb924988f176d3ea9942543",
+  "rust_worker_sha256": "f64fd130398e65e02e7b5df259a4d54f911b29b535d5f453a23532ab7eaae068",
+  "nats_server_sha256": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66",
+  "gh_sha256": "2a50166c5728e8fdbe5ea924c008c7ba09b476dfe448f6af17c1b3ecb471a791",
+  "php_vs_rust_parity": true,
+  "legs": [
+    {
+      "owner": "stock",
+      "native_runs": {
+        "detect": "793c9eeb-d5f1-435b-b779-3e022f97fe81",
+        "observe": "8c32d039-ce04-496f-840f-71374fe24b9c",
+        "pr_merge": "58ee566b-5bff-4c4f-8f10-5b33afac4a03"
+      },
+      "findings_refreshed": true
+    },
+    {
+      "owner": "rust",
+      "native_runs": {
+        "detect": "54178c87-f616-4fd2-9f92-8ea97fbd7513",
+        "observe": "ec55cbfa-0f43-4306-8b72-06b6975906ea",
+        "pr_merge": "539d2fe2-1426-4bec-9541-afc0b3a3f57d"
+      },
+      "findings_refreshed": true
+    }
+  ],
+  "asserted": [
+    "ordinary inspect admission and native head/tree reads for unchanged manifests",
+    "scheduled Observe admission with a closed watched PR and refreshed existing findings index",
+    "ordinary merge admission, scoped write grant, one expected-head squash and revocation",
+    "native terminal subscriber delivery for both owners",
+    "Rust worker settlement via JetStream",
+    "equal public results and persisted Project state"
+  ],
+  "fixture_leftovers": 0,
+  "scope": "Disposable native Swamp with real Gateway execution vault and loopback TLS forge. The squash returns a successful receipt. Timeout verdicts are recorded in the separate Wave 6 TLS forge pair."
+}

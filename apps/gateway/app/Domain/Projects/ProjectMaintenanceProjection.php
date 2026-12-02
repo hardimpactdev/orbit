@@ -116,6 +116,7 @@ final readonly class ProjectMaintenanceProjection implements DirectOperationProj
                 }
                 $this->observe($operation, $result);
             }
+            unset($result['findings_refresh']);
             $result = $this->admit($operation, $result, $data['status'] === 'succeeded');
 
             return app(DirectOperation::class)->project($operation, $data, $result);

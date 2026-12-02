@@ -122,5 +122,5 @@ fi
 jq -e '.status == "succeeded"' "$scratch/results" >/dev/null
 jq '{scenario_id:.workflowName,run_id:.id,verified_at:.completedAt,duration_ms:.duration,
     job:"compare",assert_step:"verify-guest-results-and-cleanup",assert_step_status:.jobs[0].steps[1].status,
-    observed:{stock_authenticated:true,signed_authenticated:true,replay_returns_original_session:true,old_session_revoked_both_legs:true}}' \
+    observed:{stock_authenticated:true,signed_authenticated:true,replay_returns_original_session:true,old_session_revoked_both_legs:true,old_credential_refused_both_legs:true}}' \
     "$scratch/results" >"$scratch/evidence"

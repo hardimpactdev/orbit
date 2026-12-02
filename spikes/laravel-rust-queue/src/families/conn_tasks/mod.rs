@@ -3,6 +3,7 @@ mod conn;
 pub(crate) mod executor;
 pub(crate) mod proof;
 mod environment_renew;
+pub(crate) mod environment_restart;
 pub(crate) mod project;
 mod tasks_sync;
 mod tasks_sync_plan;
@@ -17,4 +18,5 @@ pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
     project::ENGINE_HANDLER,
     tasks_sync::ENGINE_HANDLER,
     environment_renew::ENGINE_HANDLER,
+    environment_restart::ENGINE_HANDLER,
 ];

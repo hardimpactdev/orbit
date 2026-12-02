@@ -1,0 +1,20 @@
+{
+  "scenario_id": "conn-environment-renew-guest-pair",
+  "run_id": "4d713bc4-8ad0-4182-a8ce-b189a224075e",
+  "verified_at": "2026-12-02T19:57:32.108Z",
+  "duration_ms": 96055,
+  "job": "compare",
+  "assert_step": "verify-guest-results-and-cleanup",
+  "assert_step_status": "succeeded",
+  "observed": {
+    "stock_authenticated": true,
+    "signed_authenticated": true,
+    "replay_returns_original_session": true,
+    "old_session_revoked_both_legs": true,
+    "old_credential_refused_both_legs": true
+  },
+  "release_sha256": "bfa310147dc9b1b7611a91979066b16865368d8d090e4b99a6fc2764e1f40781",
+  "fixture_leftovers": 0,
+  "source_commit": "9d66f579d6863736f1384ba03788af3d60221930",
+  "scope": "Stock CLI issuance and signed executor relay on Conn 0.7.0 guests, including an authenticated check of each revoked credential."
+}

@@ -276,20 +276,21 @@ export async function reconcileDependencyIndex(
     evidence.pr = coalescePr(index.batch_pr, evidence.pr);
     // Lookup uncertainty retains existing finding links as well as the last known PR value.
     if (evidence.pr.status === "unknown") {
-        if (evidence.pr === index.batch_pr) return;
+        if (evidence.pr === index.batch_pr) return index;
         const store = resultStore(ctx);
+        const updated = IndexSchema.parse({
+            ...index,
+            publication_id: crypto.randomUUID(),
+            generated_at: new Date().toISOString(),
+            batch_pr: evidence.pr,
+        });
         await store.writeIndex(
             await indexName(index.project_id, index.source_ref),
-            IndexSchema.parse({
-                ...index,
-                publication_id: crypto.randomUUID(),
-                generated_at: new Date().toISOString(),
-                batch_pr: evidence.pr,
-            }),
+            updated,
         );
-        return;
+        return updated;
     }
-    await refreshLifecycle(
+    return await refreshLifecycle(
         index,
         evidence.pr,
         evidence.links,

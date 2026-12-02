@@ -758,7 +758,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "systemd.unit.restart", &["systemd.unit.restart_parity", "systemd.unit.restart_guest_guard", "systemd.unit.restart_guest_members"]),
         // `systemd.unit.read` takes `replay: "first"`: the journal answers its first answer to every later delivery of its order.
         (5, "systemd.unit.read", &["systemd.unit.read_replay"]),
-        (5, "systemd.unit.read", &["systemd.unit.read_runtime"]),
+        (5, "systemd.unit.read", &["systemd.unit.read_runtime", "systemd.unit.read_guest_processes"]),
         // `file.read` takes `content: {offset, length}`: one range of a plain file's bytes, beside the whole file's digest.
         (5, "file.read", &["file.read_content"]),
         (5, "file.read", &["file.read_root"]),

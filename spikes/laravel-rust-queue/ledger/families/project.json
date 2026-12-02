@@ -3,9 +3,7 @@
   "family": "project",
   "operations": {
     "project.detect": {
-      "blockers": [
-        "Pair live native Swamp dispatch, vault custody and terminal delivery through the Gateway. The TLS pair runs the real head/tree commands and unchanged selector with fixture Swamp frames."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:37:58Z",
         "approved_by": "delegated-parent",
@@ -29,7 +27,7 @@
         "uses_orbit_nats": false
       },
       "kind": "project.detect",
-      "stage": "implemented",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "stock-project-detect",
@@ -130,13 +128,31 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T18:59:26.476Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/project/forge-pair.yaml"
+        },
+        {
+          "case_id": "project-forge-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/project/evidence/wave7-forge-rerun.json",
+          "notes": "TLS forge rerun with fixture Swamp frames. Live delivery remains open.",
+          "php_vs_rust_parity": true,
+          "run_id": "3d4958b9-c757-46da-bf1c-2b0919402b65",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T19:18:10.125Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/project/forge-pair.yaml"
+        },
+        {
+          "case_id": "project-native-forge-pair-detect",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/project/evidence/wave7-native-pair.json",
+          "notes": "Scoped live Project pair. The Rust leg's native run ID anchors the evidence, which also records the stock native run. Runner: spikes/laravel-rust-queue/swamp/project/live/run.",
+          "php_vs_rust_parity": true,
+          "run_id": "54178c87-f616-4fd2-9f92-8ea97fbd7513",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T20:03:56.650Z",
+          "workflow_path": "swamp/workflows/workflow-project-maintenance-inspect.yaml"
         }
       ]
     },
     "project.observe": {
-      "blockers": [
-        "Pair live native Swamp dispatch and the refresh of an existing findings index. The TLS pair runs the real watched-PR command with fixture Swamp frames and an empty index."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:37:58Z",
         "approved_by": "delegated-parent",
@@ -161,7 +177,7 @@
         "uses_orbit_nats": false
       },
       "kind": "project.observe",
-      "stage": "implemented",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "stock-project-observe",
@@ -242,13 +258,31 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T18:59:26.476Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/project/forge-pair.yaml"
+        },
+        {
+          "case_id": "project-forge-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/project/evidence/wave7-forge-rerun.json",
+          "notes": "TLS forge rerun with fixture Swamp frames. Live delivery remains open.",
+          "php_vs_rust_parity": true,
+          "run_id": "3d4958b9-c757-46da-bf1c-2b0919402b65",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T19:18:10.125Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/project/forge-pair.yaml"
+        },
+        {
+          "case_id": "project-native-forge-pair-observe",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/project/evidence/wave7-native-pair.json",
+          "notes": "Scoped live Project pair. The Rust leg's native run ID anchors the evidence, which also records the stock native run. Runner: spikes/laravel-rust-queue/swamp/project/live/run.",
+          "php_vs_rust_parity": true,
+          "run_id": "ec55cbfa-0f43-4306-8b72-06b6975906ea",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T20:03:56.650Z",
+          "workflow_path": "swamp/workflows/workflow-project-observe.yaml"
         }
       ]
     },
     "project.pr_merge": {
-      "blockers": [
-        "Pair live native Swamp dispatch and vault/terminal delivery. The TLS pair runs the authenticated mint route, scoped grant, one expected-head PUT, revoke and both timeout verdicts using fixture Swamp frames."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:37:58Z",
         "approved_by": "delegated-parent",
@@ -273,7 +307,7 @@
         "uses_orbit_nats": false
       },
       "kind": "project.pr_merge",
-      "stage": "implemented",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "stock-project-pr-merge",
@@ -354,6 +388,26 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T18:59:26.476Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/project/forge-pair.yaml"
+        },
+        {
+          "case_id": "project-forge-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/project/evidence/wave7-forge-rerun.json",
+          "notes": "TLS forge rerun with fixture Swamp frames. Live delivery remains open.",
+          "php_vs_rust_parity": true,
+          "run_id": "3d4958b9-c757-46da-bf1c-2b0919402b65",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T19:18:10.125Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/project/forge-pair.yaml"
+        },
+        {
+          "case_id": "project-native-forge-pair-pr-merge",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/project/evidence/wave7-native-pair.json",
+          "notes": "Scoped live Project pair. The Rust leg's native run ID anchors the evidence, which also records the stock native run. Runner: spikes/laravel-rust-queue/swamp/project/live/run.",
+          "php_vs_rust_parity": true,
+          "run_id": "539d2fe2-1426-4bec-9541-afc0b3a3f57d",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T20:03:56.650Z",
+          "workflow_path": "swamp/workflows/workflow-operation-task-pr-merge.yaml"
         }
       ]
     },
