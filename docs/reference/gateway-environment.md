@@ -18,6 +18,8 @@ The Gateway is a Laravel application that reads its settings from a `.env` file.
 
 ## Rust development sockets
 
+For observer-only Fleet Rollout, set `ORBIT_RUST_OBSERVER_ROLLOUT_NODES` to the comma-separated IDs of qualified Nodes whose executors run independently of the observer service. Include `fleet.rollout` in `ORBIT_RUST_RECEIPT_PLANS` and configure `ORBIT_RUST_ENGINE_SOCKET`.
+
 `ORBIT_RUST_FIREWALL_SOCKET` and `ORBIT_RUST_ACTIVITY_SOCKET` select private listeners for those public API families. `ORBIT_RUST_ENGINE_SOCKET` identifies the worker for persisted Rust-owned Operations. Set `ORBIT_RUST_NODE_ROLES_SOCKET` to select the private listener that records changes to the agent role after PHP authorizes and validates the request. These settings default to empty. [Rust development worker](/reference/gateway-engine#rust-development-worker)
 
 ### Task cancel writer

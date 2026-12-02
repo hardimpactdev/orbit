@@ -151,7 +151,9 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `docker.container.read` | The run, status and image of one Docker container, read only; with `replay` (feature `docker.container.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#the-docker-family) | The container branch of `process.read_instance` |
 | `docker.container.restart` | One run of one Docker container, restarted at most once per order | Built; [its contract](#the-docker-family) | The container branches of the process family |
 | `docker.image.ensure` | One Docker image at a named digest: present, or absent | Built; [its contract](#the-docker-family) | The pinned image of a container create |
+| `docker.promtool.validate` | Check one Prometheus configuration using a pinned local Docker image | Built | Validate a Metrics configuration |
 | `docker.volume.ensure` | One named Docker volume: present with the order's labels, or absent when those labels match and it is unused | Built; [its contract](#the-docker-family) | The named volume a flow keeps or removes |
+| `docker.volume.read` | Read one named Docker volume and compare its ownership labels | Built | Check an admitted volume |
 | `dotenv.ensure` | Keys of one dotenv file, on the Node or inside one Incus instance (`at`, feature `dotenv.ensure_at`) | Built | The `APP_URL` edit of `route.publish_site`; the `.env` merge of `instance.checkout` |
 | `file.create_if_absent` | Publish one file at a vacant name. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `file.delete_if_digest` | Delete one plain file matching a digest. | Built ([contract](#conditional-files-and-apt-observations)) |  The guarded peer-file deletion of `node.remove` |
@@ -1255,7 +1257,9 @@ A failed unit is cleared only while it is `failed`, and the final read must be o
 
 #### Download an immutable file
 
-`file.download.ensure` takes `path`, an HTTPS `url`, `sha256`, `max_bytes` (1–268435456), `budget_ms` (1–90000), `owner` and `expected`. Use `"absent"` to require an absent destination or `{"sha256":"…"}` to replace an existing revision (feature `file.download.ensure_expected_digest`). For replacement, the caller holds its publication lease across the signed orders. The executor checks the old digest before the transfer and again before the atomic rename. The executor owns the file and its parent directory. Their modes disallow writes by other users, and the file mode disallows special bits. The fixed client follows up to three HTTPS redirects to the original host or an explicit host in `redirect_hosts`. It validates the digest before publishing the name atomically. The result reports `changes`, `sha256`, `uid`, `gid` and `mode`. An existing entry with unexpected content or metadata returns `owned_revision_conflict`.
+`file.download.ensure` takes `path`, an HTTPS `url`, `sha256`, `max_bytes` (1–268435456), `budget_ms` (1–90000), `owner` and `expected`. Use `"absent"` to require an absent destination or `{"sha256":"…"}` to replace an existing revision (feature `file.download.ensure_expected_digest`). For replacement, the caller holds its publication lease across the signed orders. The executor checks the old digest before the transfer and again before the atomic rename.
+
+The executor owns the file and its parent directory. Their modes disallow writes by other users, and the file mode disallows special bits. The fixed client follows up to three HTTPS redirects to the original host or an explicit host in `redirect_hosts`. It validates the digest before publishing the name atomically. The result reports `changes`, `sha256`, `uid`, `gid` and `mode`. An existing entry with unexpected content or metadata returns `owned_revision_conflict`.
 
 #### One line of a file
 

@@ -18,6 +18,8 @@ covers:
 
 ## Desired fleet state
 
+Fleet CLI Converge shares a per-Node publication lease with Fleet Rollout and Node Converge. A conflicting publication request returns HTTP 409.
+
 The Gateway exposes the target CLI and agent binaries for its deployed commit as **desired fleet state**:
 
 | Field | Contents |

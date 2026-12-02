@@ -24,17 +24,17 @@ final readonly class FleetReleaseProjection implements DirectOperationProjection
 
     public function applyReceipt(Operation $operation): void
     {
-        $engine = $operation->state['engine'];
-        $outcome = $engine['receipt_outcome'];
+        $engine = ValidatedData::object($operation->state['engine'] ?? []);
+        $outcome = ValidatedData::object($engine['receipt_outcome'] ?? []);
         $nodes = $engine['rollout_nodes'] ?? null;
         $status = $outcome['status'] ?? null;
         if ($operation->kind !== 'fleet.rollout' || ! is_array($nodes)
-            || array_column($nodes, 'node_id') !== array_column($operation->input['nodes'], 'node_id')
+            || array_column($nodes, 'node_id') !== array_column((array) ($operation->input['nodes'] ?? []), 'node_id')
             || ! in_array($status, ['succeeded', 'failed', 'cancelled'], true)
             || ! is_int($engine['started_ms'] ?? null) || ! is_int($engine['finished_ms'] ?? null)) {
             throw new RuntimeException('engine.rollout_outcome_invalid');
         }
-        $failed = array_find($nodes, static fn (array $node): bool => $node['outcome'] === 'failed');
+        $failed = array_find(array_map(ValidatedData::object(...), $nodes), static fn (array $node): bool => ($node['outcome'] ?? null) === 'failed');
         $code = ($outcome['timed_out'] ?? false) ? 'operation.timed_out'
             : ($failed['error_code'] ?? ($status === 'cancelled' ? 'operation.cancelled' : null));
         $this->apply($operation, [
