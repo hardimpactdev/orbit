@@ -54,6 +54,10 @@ case "$action" in
             printf 'Fixture seed failed\n' >&2
             exit 1
         }
+        export PROOF_OWNER="$owner"
+        if [[ "$case_name" != role_converge ]]; then
+            sed -i "s/'default' => 'null'/'default' => 'log'/" config/broadcasting.php
+        fi
         if [[ "$owner" == php ]]; then
             php -S 127.0.0.1:18431 -t public public/index.php >"$fixture/http.log" 2>&1 &
         else

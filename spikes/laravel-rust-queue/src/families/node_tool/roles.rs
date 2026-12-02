@@ -299,6 +299,15 @@ async fn settle(
     .statement()
     .await?;
     crate::firewall_notices::operation(tx, id, false, true).await?;
+    if kind != Kind::Converge {
+        tx.query("insert into rust_firewall_notices (type, fleet, notice)
+            select 'node.updated', 1, json_object('id', nodes.id, 'primary_agent', primary_agent,
+                'assignments', (select json_group_array(json_object(
+                    'id', id, 'role', role, 'status', status, 'failed_step', failed_step, 'error_code', error_code))
+                    from node_roles where node_id = nodes.id))
+            from nodes where id = ?")
+            .bind(node).statement().await?;
+    }
     accepted(tx, id).await
 }
 

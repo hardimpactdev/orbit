@@ -6,6 +6,7 @@ use App\Actions\Nodes\RecordAgentClientsAction;
 use App\Domain\Settings\SettingRepository;
 use App\Domain\Settings\SettingScope;
 use App\Domain\Settings\SettingScopeType;
+use App\Infrastructure\Engine\RustFirewallNotices;
 use App\Models\Node;
 use App\Models\Operation;
 use Illuminate\Contracts\Console\Kernel;
@@ -53,6 +54,10 @@ $observe = static function (string $name): array {
         'primary_agent' => $node->primary_agent,
     ];
 };
+
+if (getenv('PROOF_OWNER') === 'rust' && $case !== 'role_converge') {
+    app(RustFirewallNotices::class)->relay();
+}
 
 echo json_encode([
     'target' => $observe('target'),

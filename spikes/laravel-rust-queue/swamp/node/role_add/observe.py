@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 import sys
 import time
@@ -14,7 +15,18 @@ def require(condition, label):
 
 def observe():
     raw = subprocess.check_output(["php", str(bundle / "fixture.php"), "observe", case])
-    return json.loads(raw)
+    state = json.loads(raw)
+    if case != "role_converge":
+        log = Path("storage/logs/laravel.log")
+        entries = [] if not log.exists() else re.findall(
+            r"Broadcasting \[node.updated\] on channels \[private-orbit\] with payload:\s*(\{.*?\n\})",
+            log.read_text(), re.DOTALL,
+        )
+        events = [json.loads(entry) for entry in entries]
+        state["node_events"] = [
+            event["data"] for event in events if event["id"] == state["target"]["id"]
+        ]
+    return state
 
 
 def request(method, path, body=None, key=None):
@@ -72,6 +84,13 @@ def exercise(method, path, body, expected_target, expected_result):
     result = expected_result(after["target"])
     require(receipt["result"] == result, "receipt projection")
 
+    event_payload = None
+    if case != "role_converge":
+        require(len(after["node_events"]) == len(before["node_events"]) + 1, "one NodeUpdated notice")
+        event_payload = after["node_events"][-1]
+        require(event_payload["primary_agent"] == expected["primary_agent"], "notice primary agent")
+        require(event_payload["roles"] == (["agent"] if expected["assignment"] else []), "notice roles")
+
     replay_status, replay = request(method, path, body, key)
     require(replay_status == 202 and replay["data"] == receipt, "keyed replay")
     require(observe() == after, "replay preserved persisted state")
@@ -86,6 +105,7 @@ def exercise(method, path, body, expected_target, expected_result):
         "neighbor_unchanged": True, "product_swamp_run": False,
         "queued_jobs": after["jobs"],
         "engine_steps": after["engine_steps"],
+        **({"node_updated": event_payload} if event_payload is not None else {}),
     }
 
 

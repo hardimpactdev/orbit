@@ -43,6 +43,8 @@ if [[ "$mode" == pair ]]; then
     spike=$(cd -- "$here/../../.." && pwd -P)
     [[ -z $(git -C "$spike" status --porcelain -- src/families/node_tool) ]]
     candidate_commit=$(git -C "$spike" rev-parse HEAD)
+    relay=apps/gateway/app/Infrastructure/Engine/RustFirewallNotices.php
+    git -C "$spike" show "$candidate_commit:$relay" | nested "cat > '$repo/source/$relay'"
     (cd -- "$spike" && cargo build --locked) >&2
     nested "umask 077; cat > '$repo/bundle/candidate'; chmod 700 '$repo/bundle/candidate'" \
         < "$CARGO_TARGET_DIR/debug/orbit-gateway-laravel-rust-queue"
