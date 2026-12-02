@@ -189,19 +189,29 @@ fn describe(unit: &str, shown: &Shown, invocation: &str) -> String {
 /// Reads one plain unit and changes nothing: the read `process.read_instance` pins. Answers `{"load_state",
 /// "active_state", "unit_file_state", "invocation_id"}`, the invocation empty while the unit runs none. With `at`, the unit
 /// inside that instance: `incus query` reads its state first, within the budget, and never starts it.
+/// With `runtime: true` on the host, one `show` returns the load, active, sub and boot states, both PIDs, cgroup and job
+/// even for an unloaded unit. Every property must be present.
 ///
 /// # Errors
 ///
 /// `host.input_invalid` for a unit name, budget or `at` outside the admitted shape, `unit.read_failed` for a failed `show` or
 /// one that leaves a property out, or with `at` an instance that is not running or whose state does not read, and
-/// `unit.missing` for a unit systemd has not loaded.
+/// `unit.missing` for a unit systemd has not loaded on a read without `runtime`.
 pub fn unit_read(system: &impl System, input: &Value) -> Result<String, Failure> {
-    let (input, at) = crate::at::take(&without_replay(input)?)?;
+    let (mut input, at) = crate::at::take(&without_replay(input)?)?;
+    let runtime = match input.as_object_mut().and_then(|fields| fields.remove("runtime")) {
+        None => false,
+        Some(Value::Bool(true)) if at.is_none() => true,
+        Some(_) => return Err(invalid("runtime: true, on the host")),
+    };
     let input: ReadInput = parse(&input)?;
     if !crate::unit_once::plain(&input.unit)
         || !(MIN_CALL_MS..=MAX_CALL_MS).contains(&input.budget_ms)
     {
         return Err(invalid("unit"));
+    }
+    if runtime {
+        return runtime_snapshot(system, &input);
     }
     if let Some(at) = &at {
         let limit = Duration::from_millis(input.budget_ms);
@@ -230,6 +240,48 @@ pub fn unit_read(system: &impl System, input: &Value) -> Result<String, Failure>
         ));
     }
     Ok(serde_json::json!({"load_state": shown.load, "active_state": shown.active, "unit_file_state": shown.file, "invocation_id": id}).to_string())
+}
+
+/// One fresh read of a unit's runtime properties, including those of a unit systemd no longer loads.
+/// The caller binds independent observations to separate steps.
+fn runtime_snapshot(system: &impl System, input: &ReadInput) -> Result<String, Failure> {
+    let code = "unit.read_failed";
+    let shown = systemctl(
+        system,
+        None,
+        &input.unit,
+        input.budget_ms,
+        &[
+            "show",
+            "--property=LoadState,ActiveState,SubState,UnitFileState,MainPID,ControlPID,ControlGroup,Job",
+        ],
+        code,
+    )?;
+    let get = |name| {
+        let mut values = shown.lines().filter_map(|line| {
+            let (property, value) = line.split_once('=')?;
+            (property == name).then_some(value)
+        });
+        match (values.next(), values.next()) {
+            (Some(value), None) => Ok(value),
+            _ => Err(Failure::new(code, format!("{}: systemd must answer {name} once", input.unit))),
+        }
+    };
+    let pid = |name| {
+        get(name)?.parse::<u32>().map_err(|_| {
+            Failure::new(code, format!("{}: systemd gave an invalid {name}", input.unit))
+        })
+    };
+    Ok(serde_json::json!({
+        "load_state": get("LoadState")?,
+        "active_state": get("ActiveState")?,
+        "sub_state": get("SubState")?,
+        "unit_file_state": get("UnitFileState")?,
+        "main_pid": pid("MainPID")?,
+        "control_pid": pid("ControlPID")?,
+        "control_group": get("ControlGroup")?,
+        "job": get("Job")?,
+    }).to_string())
 }
 
 /// Whether the parity fields are in their admitted shape.

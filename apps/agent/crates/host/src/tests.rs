@@ -1431,10 +1431,28 @@ fn trust_ensure_counts_only_a_conclusive_answer_from_the_named_bundle() {
 fn file_read_answers_absent_only_for_a_missing_path() {
     let fake = Fake::new();
     assert_eq!(file_read(&fake, &json!({"path": "/etc/gone.conf"})).expect("absent"), Read::Absent);
-    for path in ["etc/app.conf", "/etc/./app.conf", "/etc/../app.conf", "/", "/etc/"] {
+    for path in ["etc/app.conf", "/etc/./app.conf", "/etc/../app.conf", "//", "/etc/"] {
         assert_eq!(file_read(&fake, &json!({"path": path})).expect_err(path).code, "host.input_invalid", "{path}");
     }
     assert_eq!(file_read(&fake, &json!({"path": "/etc/app.conf", "content": true})).expect_err("unknown field").code, "host.input_invalid");
+}
+
+#[test]
+fn file_read_stats_the_host_root_without_admitting_other_root_operations() {
+    let fake = Fake::new();
+    assert!(matches!(
+        file_read(&fake, &json!({"path": "/"})),
+        Ok(Read::Present { kind: "directory", sha256: None, listing: None, .. })
+    ));
+    for input in [
+        json!({"path": "/", "content": {"offset": 0, "length": 1}}),
+        json!({"path": "/", "entries": {"limit": 1}}),
+        json!({"path": "/", "filesystem": true}),
+        json!({"path": "/", "link_revision": true}),
+        json!({"path": "/", "at": {"instance": {"project": "test", "name": "guest"}}}),
+    ] {
+        assert_eq!(file_read(&fake, &input).unwrap_err().code, "host.input_invalid", "{input}");
+    }
 }
 
 #[test]

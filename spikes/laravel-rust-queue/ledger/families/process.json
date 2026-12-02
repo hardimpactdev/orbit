@@ -4,7 +4,7 @@
   "operations": {
     "process.create": {
       "blockers": [
-        "Paired operation proof requires an eligible Rust candidate."
+        "Rust operation admission and receipt handling must be wired before the paired proof."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:52:38Z",
@@ -17,9 +17,7 @@
       },
       "family": "process",
       "implementation": {
-        "missing_primitives": [
-          "Explicit host daemon-reload at the post-apply activation boundary even when the manager reports all files clean."
-        ],
+        "missing_primitives": [],
         "rust_modules": [],
         "status": "blocked",
         "uses_laravel_rust_012": false,
@@ -31,7 +29,7 @@
     },
     "process.destroy": {
       "blockers": [
-        "Paired operation proof requires an eligible Rust candidate."
+        "Rust operation admission and receipt handling must be wired before the paired proof."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:52:38Z",
@@ -44,9 +42,7 @@
       },
       "family": "process",
       "implementation": {
-        "missing_primitives": [
-          "Two independent successful reads of the full unloaded-unit state, including both PIDs, cgroup and job."
-        ],
+        "missing_primitives": [],
         "rust_modules": [],
         "status": "blocked",
         "uses_laravel_rust_012": false,
@@ -58,7 +54,7 @@
     },
     "process.install_instance_definitions": {
       "blockers": [
-        "Paired operation proof requires an eligible Rust candidate."
+        "Rust operation admission and receipt handling must be wired before the paired proof."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:52:38Z",
@@ -71,9 +67,7 @@
       },
       "family": "process",
       "implementation": {
-        "missing_primitives": [
-          "Host stat of / before applying the running member."
-        ],
+        "missing_primitives": [],
         "rust_modules": [],
         "status": "blocked",
         "uses_laravel_rust_012": false,
@@ -190,7 +184,7 @@
     },
     "process.update": {
       "blockers": [
-        "Paired operation proof requires an eligible Rust candidate."
+        "Rust operation admission and receipt handling must be wired before the paired proof."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:52:38Z",
@@ -203,10 +197,7 @@
       },
       "family": "process",
       "implementation": {
-        "missing_primitives": [
-          "Host stat of / before applying a running unit with no explicit mounts.",
-          "Explicit post-apply daemon-reload for pending activation even after an equal-byte apply."
-        ],
+        "missing_primitives": [],
         "rust_modules": [],
         "status": "blocked",
         "uses_laravel_rust_012": false,
