@@ -48,7 +48,9 @@
     "instance.complete": {
       "blockers": [
         "The disposable fixture driver must be implemented and staged under the shared fleet lock.",
-        "R5 requires prepared clone and correlated zero-order, zero-receipt and zero-product-Swamp observations. Candidate requires the R5 Gateway binding."
+        "R5 requires prepared clone and correlated zero-order, zero-receipt and zero-product-Swamp observations. Candidate requires the R5 Gateway binding.",
+        "PHP admission must bind Rust ownership and checked outcome projection must complete before delivery acknowledgement.",
+        "R5 requires zero-step recovery and timeout hooks."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:27:43Z",
@@ -62,17 +64,19 @@
       },
       "family": "instance",
       "implementation": {
-        "commit": null,
+        "commit": "c01c7d3a33",
         "missing_primitives": [
           "Composed only: Guest inventory, workspace ownership traversal, runtime setup and PHP check, guest manager reload, and complete unit diagnostics"
         ],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/instance_fleet/complete.rs"
+        ],
+        "status": "in_progress",
+        "uses_laravel_rust_012": true,
         "uses_orbit_nats": false
       },
       "kind": "instance.complete",
-      "stage": "approved",
+      "stage": "in_progress",
       "swamp_proofs": [
         {
           "case_id": "instance-complete-no-work-stock",
@@ -227,7 +231,8 @@
     "instance.destroy": {
       "blockers": [
         "Isolated stock fixture driver pending.",
-        "Task-check CI planner has no spikes/ source-root mapping."
+        "Task-check CI planner has no spikes/ source-root mapping.",
+        "Rust worker and disposable clone fixture driver are outstanding."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:25:56Z",
@@ -985,7 +990,9 @@
       ]
     },
     "instance.unregister": {
-      "blockers": [],
+      "blockers": [
+        "PHP admission must bind Rust ownership and checked outcome projection must complete before delivery acknowledgement."
+      ],
       "chart": {
         "approved_at": "2026-12-02T13:27:43Z",
         "approved_by": "delegated-parent",
@@ -998,24 +1005,26 @@
       },
       "family": "instance",
       "implementation": {
-        "commit": null,
+        "commit": "c01c7d3a33",
         "missing_primitives": [],
-        "rust_modules": [],
-        "status": "not_started",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/instance_fleet/unregister.rs"
+        ],
+        "status": "in_progress",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "instance.unregister",
-      "stage": "approved",
+      "stage": "in_progress",
       "swamp_proofs": [
         {
           "case_id": "instance-unregister-stock",
-          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/unregister/evidence/stock.json",
-          "notes": "Live stock PHP baseline passed using a private database and a namespaced Linux guest with an overlay root. Cleanup verified zero leftovers.",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/unregister/evidence/phase-2-stock.json",
+          "notes": "Stock PHP rerun passed, confirming hibernation cleanup, checkout preservation and zero fixture leftovers. Rust parity remains pending.",
           "php_vs_rust_parity": false,
-          "run_id": "dcc2c448-a753-4af7-8fb5-6183cabb6a6f",
+          "run_id": "65a191b4-69ca-4756-9fb4-4d6628f7bad4",
           "verdict": "passed",
-          "verified_at": "2026-12-02T14:16:40Z",
+          "verified_at": "2026-12-02T14:44:29Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/unregister/proof.yaml"
         }
       ]
@@ -1061,5 +1070,5 @@
   },
   "owner_instance": "mig-instance-fleet",
   "schema_version": 1,
-  "updated_at": "2026-12-02T14:43:41Z"
+  "updated_at": "2026-12-02T14:44:29Z"
 }
