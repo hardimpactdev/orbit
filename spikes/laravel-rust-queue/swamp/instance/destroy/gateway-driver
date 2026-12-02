@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+base=$(dirname -- "$(realpath -- "$0")")
+[[ ${1:-} == destroy && ${3:-} =~ ^mig-[a-f0-9]{24}$ && $base == "/home/orbit/mig-complete-$3" ]]
+for arg; do
+  [[ $arg =~ ^[[:alnum:].:/_-]+$ ]]
+done
+read -r port < "$base/port"
+[[ $port =~ ^[0-9]{5}$ ]]
+exec ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=5 -o IdentitiesOnly=yes \
+  -o "UserKnownHostsFile=$base/known_hosts" -o StrictHostKeyChecking=yes \
+  -i "$base/client" -p "$port" root@10.45.0.2 "$@"

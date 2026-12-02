@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Called by complete/run-stock while it owns the outer fleet lock.
+set -euo pipefail
+umask 077
+
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+action=${1:?}
+fixture=${2:?}
+gateway_base=${3:?}
+[[ $fixture =~ ^mig-[a-f0-9]{24}$ && $gateway_base == "/home/orbit/mig-complete-$fixture" ]]
+base="/var/lib/$fixture"
+unit="$fixture-ssh.service"
+port=$((30000 + 16#${fixture:4:4} % 25000))
+node() { sudo -n incus exec nested-app-dev -- "$@"; }
+gateway() { sudo -n incus exec nested-gateway -- "$@"; }
+orbit() { gateway runuser -u orbit -- "$@"; }
+
+case "$action" in
+  prepare)
+    bundle=${MIG_DESTROY_NODE_BUNDLE:?Supply the node fixture bundle directory}
+    [[ -x $bundle/driver && -x $bundle/incus-fixture ]]
+    node df -P / | awk 'NR == 2 { sub(/%/, "", $5); exit !($5 + 0 < 75) }'
+    node mkdir -m 700 "$base"
+    orbit touch "$gateway_base/node-owned"
+    tar -cf - -C "$bundle" . | node tar -xf - --no-same-owner --no-overwrite-dir -C "$base"
+    node ssh-keygen -q -t ed25519 -N '' -f "$base/host"
+    orbit ssh-keygen -q -t ed25519 -N '' -f "$gateway_base/client"
+    orbit cat "$gateway_base/client.pub" | node sh -ec '
+      umask 077
+      printf "restrict " > "$1/authorized_keys"
+      cat >> "$1/authorized_keys"
+    ' _ "$base"
+    { printf '[10.45.0.2]:%s ' "$port"; node cat "$base/host.pub"; } |
+      orbit sh -ec 'umask 077; cat > "$1/known_hosts"' _ "$gateway_base"
+    printf '%s\n' "$port" | orbit sh -ec 'cat > "$1/port"' _ "$gateway_base"
+    node sh -ec 'umask 077; cat > "$1/sshd.conf"' _ "$base" <<CONFIG
+Port $port
+ListenAddress 10.45.0.2
+HostKey $base/host
+PidFile $base/sshd.pid
+AuthorizedKeysFile $base/authorized_keys
+PubkeyAuthentication yes
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AllowUsers root@10.45.0.1
+DisableForwarding yes
+ForceCommand $base/driver
+CONFIG
+    node /usr/sbin/sshd -t -f "$base/sshd.conf"
+    node systemd-run --quiet --unit="$unit" --property=RuntimeMaxSec=25min \
+      /usr/sbin/sshd -D -f "$base/sshd.conf" -E "$base/sshd.log"
+    for _ in {1..20}; do
+      if orbit "$gateway_base/fleet-driver" destroy ping "$fixture" 2>/dev/null | grep -Fxq '"ready"'; then
+        exit 0
+      fi
+      sleep .25
+    done
+    printf 'Could not reach the disposable Destroy driver for %s\n' "$fixture" >&2
+    exit 1
+    ;;
+  cleanup)
+    if ! orbit test -f "$gateway_base/node-owned"; then
+      exit 0
+    fi
+    if [[ $(node systemctl show "$unit" -p LoadState --value) != not-found ]]; then
+      node systemctl stop "$unit"
+      node systemctl reset-failed "$unit" 2>/dev/null || true
+    fi
+    [[ $(node systemctl show "$unit" -p LoadState --value) == not-found ]]
+    if node test -x "$base/driver"; then
+      node "$base/driver" destroy cleanup "$fixture" 2>/dev/null | jq -e '.leftovers == 0' >/dev/null
+    elif node test -x "$base/incus-fixture"; then
+      node "$base/incus-fixture" cleanup "$fixture" 2>/dev/null | jq -e '.leftovers == 0' >/dev/null
+    fi
+    node rm -rf -- "$base"
+    node test ! -e "$base"
+    orbit rm -- "$gateway_base/node-owned"
+    ;;
+  *) exit 2 ;;
+esac

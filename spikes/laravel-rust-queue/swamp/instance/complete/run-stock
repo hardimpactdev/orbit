@@ -5,6 +5,7 @@ export CARGO_TARGET_DIR=/home/agent/cargo-target
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 scenario=${1:-}
 driver=${2:?Provide --validate or the coordinated disposable fleet driver}
+transport=${3:-}
 workflow_name="instance-$scenario-stock"
 case $scenario in
   complete-no-work) workflow="$here/proof.yaml" ;;
@@ -13,6 +14,7 @@ case $scenario in
   *) exit 2 ;;
 esac
 [[ $driver == --validate || -f $driver ]]
+[[ -z $transport || ( $scenario == destroy && $driver != --validate && -x $transport ) ]]
 exec 9>/run/lock/mig-instance-fleet-proof.lock
 flock -w 60 9
 for volume in / /srv/inner-pool; do
@@ -31,6 +33,15 @@ cleanup() {
   if [[ $driver != --validate && ${staged:-} == yes ]]; then
     if ! as_orbit "$base/step" "$scenario" cleanup >/dev/null 2>&1; then
       printf '%s\n' "Fixture teardown needs intervention: $fixture" >&2
+      status=1
+      preserve_fixture=yes
+    fi
+  fi
+  if [[ -n $transport ]]; then
+    if "$transport" cleanup "$fixture" "$base"; then
+      preserve_fixture=no
+    else
+      printf '%s\n' "Transport teardown needs intervention: $fixture" >&2
       status=1
       preserve_fixture=yes
     fi
@@ -78,6 +89,9 @@ if [[ $driver == --validate ]]; then
 fi
 as_orbit sh -ec 'umask 077; cat > "$1"; chmod 700 "$1"' _ "$base/step" < "$here/step"
 as_orbit sh -ec 'umask 077; cat > "$1"; chmod 700 "$1"' _ "$base/fleet-driver" < "$driver"
+if [[ -n $transport ]]; then
+  "$transport" prepare "$fixture" "$base"
+fi
 staged=yes
 run_status=0
 run_id=$(
@@ -104,6 +118,9 @@ fi
 evidence=$(as_orbit cat -- "$base/observed.json")
 as_orbit "$base/step" "$scenario" cleanup >/dev/null 2>&1
 staged=no
+if [[ -n $transport ]]; then
+  "$transport" cleanup "$fixture" "$base"
+fi
 as_orbit rm -rf -- "$base"
 as_orbit test ! -e "$base"
 sudo -n incus config device remove nested-gateway "$relay" >/dev/null
