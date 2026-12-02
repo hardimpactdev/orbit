@@ -1,0 +1,26 @@
+sequenceDiagram
+  %% Target design: Extension List on the ordinary Gateway. Source: docs/reference/extensions.md and the 4225 List brief.
+  %% status: draft
+  %% command: extension:list
+  %% kind: extension.list
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  participant CLI as CLI / API<br/>orbit · clients
+  participant GW as Gateway<br/>extension settings
+  CLI->>GW: extension:list<br/>GET /extensions
+  %%> Command:
+  %%> - orbit extension:list
+  %%> - syntax: extension:list [--json]
+  alt Gateway access granted
+    Note over GW: Read extension switches<br/>registered slug order
+    %%> Result:
+    %%> - Each registered slug maps to true only for the stored value 1 under its Gateway setting.
+    GW-->>CLI: Return switch states<br/>200 with request ID
+    %%> Result:
+    %%> - The CLI renders one row per returned slug.
+  else Gateway access refused
+    GW--xCLI: Return access error
+    %%> Result:
+    %%> - The CLI can show its offline list with unknown state and the original error details.
+  end
