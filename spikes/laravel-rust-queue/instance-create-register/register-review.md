@@ -6,7 +6,7 @@ Delegated design approval for existing reserved host checkout repair protecting 
 
 In-place regular-file metadata convergence. Wider setup/member scope also needs root filesystem stat and typed ordered Project setup.
 
-The landed guest dotenv and host file convergence actions provide no inode-preserving host group/mode update. Host systemd manager reload shipped in #4451 and #4463.
+Host `file.ensure` can repair group/mode on the same inode if the supplied bytes equal the live bytes. Its content input and replacement branch prevent using it as metadata-only convergence for a shared .env. See the [Phase 2 contract audit](phase-2-audit.md). Host systemd manager reload shipped in #4451 and #4463.
 
 `POST /api/v1/instances/register` and MCP `instance-register` use the authenticated caller’s Node (ServingNode::Caller). A new host checkout refuses `instance.container_required`. The public chart’s “record the Instance” is a repair of an existing row carrying a registration request ID. Validate the managed apps/Project path, configured non-root account, online agent, exact application, owner, repository identity, layout and .env entry. Under the transaction recheck placement and overlap, and match the registered name/root and active or reserved state. A presented domain must be in the caller TLD and agree with the reserved exclusive target. Stock admission can return an active Instance (201) or the durable Operation (202). [Controller](../../../apps/gateway/app/Http/Controllers/Api/InstancesController.php) · [RegisterInstanceAction](../../../apps/gateway/app/Actions/Instances/RegisterInstanceAction.php) · [RegistrationFacts](../../../apps/gateway/app/Domain/Instances/RegistrationFacts.php)
 
