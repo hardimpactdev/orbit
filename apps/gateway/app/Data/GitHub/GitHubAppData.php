@@ -25,7 +25,25 @@ final readonly class GitHubAppData
         $app = $store->credentials();
         $registrationStatus = $app !== null ? 'registered' : 'pending';
 
-        return new self($app, is_array($observation['installations'] ?? null) ? array_values(array_map(ValidatedData::object(...), $observation['installations'])) : [], $status, $observedAt, $registrationStatus);
+        return new self($app, self::installationRows($observation), $status, $observedAt, $registrationStatus);
+    }
+
+    /**
+     * @param  array<array-key, mixed>|null  $observation
+     * @return list<array<string, mixed>>
+     */
+    public static function installationRows(?array $observation): array
+    {
+        return is_array($observation['installations'] ?? null) ? array_values(array_map(ValidatedData::object(...), $observation['installations'])) : [];
+    }
+
+    /** @return array{name: ?string, slug: ?string, app_id: ?int, owner: ?string, url: ?string, settings_url: ?string} */
+    public static function appFields(?GitHubAppCredentials $app): array
+    {
+        return [
+            'name' => $app?->name, 'slug' => $app?->slug, 'app_id' => $app?->appId,
+            'owner' => $app?->owner, 'url' => $app?->url, 'settings_url' => $app?->settingsUrl(),
+        ];
     }
 
     /** @return array<string,mixed> */
@@ -33,8 +51,7 @@ final readonly class GitHubAppData
     {
         return [
             'status' => $this->status,
-            'name' => $this->app?->name, 'slug' => $this->app?->slug, 'app_id' => $this->app?->appId,
-            'owner' => $this->app?->owner, 'url' => $this->app?->url, 'settings_url' => $this->app?->settingsUrl(),
+            ...self::appFields($this->app),
             'installations' => $this->installations, 'installations_status' => $this->installationsStatus, 'observed_at' => $this->observedAt,
         ];
     }
