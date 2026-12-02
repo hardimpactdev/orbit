@@ -1,0 +1,100 @@
+{
+  "assertion": "settlement-notices-and-cleanup",
+  "candidate_source": "8d059f82617de9a41beacebb79f25c01709aa4a8",
+  "case_id": "tasks-cancel-current-native-pair",
+  "comparison": {
+    "result": "passed",
+    "rust": {
+      "counts": {
+        "php_cancel_sql": {
+          "activity_write": 2,
+          "insight_write": 2,
+          "node_version_read": 9,
+          "operation_read": 9,
+          "other_read": 7,
+          "qualification_read": 1,
+          "relay_read": 2,
+          "relay_write": 2,
+          "settings_read": 4,
+          "task_read": 9
+        },
+        "php_cancel_tx": {
+          "TransactionBeginning": 1,
+          "TransactionCommitted": 1
+        },
+        "php_replay_sql": {
+          "activity_write": 2,
+          "node_version_read": 8,
+          "operation_read": 1,
+          "settings_read": 3,
+          "task_read": 1
+        },
+        "private_exchanges": 1,
+        "rust_sql": {
+          "node_version_read": 1,
+          "operation_read": 2,
+          "operation_write": 5,
+          "qualification_read": 1,
+          "relay_write": 3,
+          "sqlite_transaction": 2,
+          "task_read": 1,
+          "task_write": 2
+        }
+      },
+      "elapsed_seconds": {
+        "cancel": 0.89359,
+        "replay": 0.044596,
+        "show": 0.065871
+      }
+    },
+    "stock": {
+      "counts": {
+        "php_cancel_sql": {
+          "activity_write": 2,
+          "insight_write": 2,
+          "node_version_read": 9,
+          "operation_read": 16,
+          "operation_write": 3,
+          "other_read": 7,
+          "settings_read": 4,
+          "task_read": 12,
+          "task_write": 3
+        },
+        "php_cancel_tx": {
+          "TransactionBeginning": 5,
+          "TransactionCommitted": 5
+        },
+        "php_replay_sql": {
+          "activity_write": 2,
+          "node_version_read": 8,
+          "operation_read": 1,
+          "settings_read": 3,
+          "task_read": 1
+        },
+        "private_exchanges": 0,
+        "rust_sql": {}
+      },
+      "elapsed_seconds": {
+        "cancel": 0.294988,
+        "replay": 0.58903,
+        "show": 0.092317
+      }
+    }
+  },
+  "executable_sha256": "7d691ddcb007fe3c98d98c0b04cde924e1cbacd4f3bbd6c05ef23167f3407b21",
+  "job": "comparison",
+  "run": {
+    "completedAt": "2026-12-02T18:25:10.341Z",
+    "id": "17a9a1d4-5d4e-40ff-8461-906793caf392",
+    "startedAt": "2026-12-02T18:24:55.447Z",
+    "status": "succeeded"
+  },
+  "stock_source": "583e98713036fd58d8d999f0d699a3a32fc8e690",
+  "verified": [
+    "authorized public HTTP 202 and independent Task read",
+    "terminal receipt and workspace-free group and child settlement",
+    "committed Rust provenance, insight facts, two Operation snapshots and one board notice",
+    "same-key replay returns the same receipt without repeating settlement or notices",
+    "no outbound dispatch, no pending effects, both runtimes and staging removed"
+  ]
+}

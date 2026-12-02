@@ -1,0 +1,69 @@
+{
+  "candidate_source": "8d059f82617de9a41beacebb79f25c01709aa4a8",
+  "case_id": "executor-gateway-transition-wave-6b",
+  "executable_sha256": "7d691ddcb007fe3c98d98c0b04cde924e1cbacd4f3bbd6c05ef23167f3407b21",
+  "fixture_preflight": {
+    "authorized_observer_and_result_listener": false,
+    "guests_removed": true,
+    "isolated_app_dev_boot": true,
+    "kvm_available": false,
+    "pinned_executor_socket_ready": true,
+    "qualified_swap_backed_target": false,
+    "shared_swap_changed": false
+  },
+  "fixtures_removed": true,
+  "live_executor_orders": 0,
+  "run": {
+    "completedAt": "2026-12-02T18:21:24.477Z",
+    "id": "bc491f7f-749d-49c0-bc48-08a5ba48703c",
+    "jobs": {
+      "case": {
+        "compare": "succeeded",
+        "verify": "succeeded"
+      },
+      "cleanup": {
+        "remove-runtime": "succeeded"
+      }
+    },
+    "startedAt": "2026-12-02T18:21:21.708Z",
+    "status": "succeeded"
+  },
+  "simulated_waiter_results": [
+    {
+      "accepted": true,
+      "error_code": null,
+      "kind": "executor.proof",
+      "status": "succeeded",
+      "wait": "done"
+    },
+    {
+      "accepted": false,
+      "error_code": "executor.proof_not_accepted",
+      "kind": "executor.proof",
+      "status": "failed",
+      "wait": "done"
+    },
+    {
+      "accepted": true,
+      "error_code": "executor.proof_timeout",
+      "kind": "executor.proof",
+      "status": "failed",
+      "wait": "timeout"
+    },
+    {
+      "accepted": true,
+      "error_code": null,
+      "kind": "executor.power_proof",
+      "status": "succeeded",
+      "wait": "partial"
+    },
+    {
+      "accepted": true,
+      "error_code": "executor.proof_timeout",
+      "kind": "executor.power_proof",
+      "status": "failed",
+      "wait": "timeout"
+    }
+  ],
+  "stock_source": "583e98713036fd58d8d999f0d699a3a32fc8e690"
+}
