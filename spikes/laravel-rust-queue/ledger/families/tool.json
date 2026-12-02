@@ -3,9 +3,7 @@
   "family": "tool",
   "operations": {
     "tool.apt_repository_add": {
-      "blockers": [
-        "Provision isolated PHP and Rust Gateway legs with a locally served signed APT repository and run the paired add proof."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:26:57Z",
         "approved_by": "delegated-parent",
@@ -29,24 +27,22 @@
         "uses_orbit_nats": true
       },
       "kind": "tool.apt_repository_add",
-      "stage": "implemented",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "apt-repository-add-one-signed-source",
-          "evidence_path": null,
-          "notes": "Validated the Swamp workflow as orbit with the managed key file. Both private Gateway runtimes started, the candidate verified the advertised worker plan on its SQLite store, and staging cleanup passed. The stock Swamp service and Operation fixture provisioning are pending.",
-          "php_vs_rust_parity": false,
-          "run_id": null,
-          "verdict": "planned",
-          "verified_at": null,
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tool/apt_repository_add/evidence/nested-gateway-live-pair.json",
+          "notes": "The live pair matched ordinary HTTPS receipts and keyed replay. Independent observation verified the signed repository, held pins and visible APT index with unchanged package state. Rust emitted seven signed reads and four correlated durable orders and receipts. Both fixture namespaces and staging trees retired.",
+          "php_vs_rust_parity": true,
+          "run_id": "8d4ca8aa-67b2-477b-9d02-82fba161896e",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T19:24:42Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tool/apt_repository_add/proof.yaml"
         }
       ]
     },
     "tool.apt_repository_remove": {
-      "blockers": [
-        "Provision isolated PHP and Rust Gateway legs with a seeded signed APT repository and run the paired removal proof."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:26:57Z",
         "approved_by": "delegated-parent",
@@ -70,16 +66,16 @@
         "uses_orbit_nats": true
       },
       "kind": "tool.apt_repository_remove",
-      "stage": "implemented",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "apt-repository-remove-one-signed-source",
-          "evidence_path": null,
-          "notes": "Validated the Swamp workflow as orbit with the managed key file. Both private Gateway runtimes started, the candidate verified the advertised worker plan on its SQLite store, and staging cleanup passed. The stock Swamp service and Operation fixture provisioning are pending.",
-          "php_vs_rust_parity": false,
-          "run_id": null,
-          "verdict": "planned",
-          "verified_at": null,
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tool/apt_repository_remove/evidence/nested-gateway-live-pair.json",
+          "notes": "The live pair matched ordinary HTTPS receipts and keyed replay. Independent observation verified removal of the row and all three managed files with unchanged package state and APT indexes. Rust emitted seven signed reads and three correlated durable orders and receipts. Both fixture namespaces and staging trees retired.",
+          "php_vs_rust_parity": true,
+          "run_id": "b5c3ebbe-3e2b-4a1a-b69b-78c8c47dcf96",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T19:27:55Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tool/apt_repository_remove/proof.yaml"
         }
       ]
@@ -141,8 +137,7 @@
     },
     "tool.release": {
       "blockers": [
-        "Provision isolated PHP and Rust Gateway legs with a pinned private release archive and run the paired install proof.",
-        "Qualify a small recipe archive and prove cleanup on interruption. The current worker retains a version tree after possible link publication."
+        "Prove interruption cleanup and publication-boundary recovery in a paired live release run. The current worker retains a version tree after possible link publication."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:23:05Z",
@@ -167,16 +162,26 @@
         "uses_orbit_nats": true
       },
       "kind": "tool.release",
-      "stage": "implemented",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "release-tool-fresh-pinned-archive",
-          "evidence_path": null,
-          "notes": "Validated the Swamp workflow as orbit with the managed key file. Both private Gateway runtimes started, the candidate verified the advertised worker plan on its SQLite store, and staging cleanup passed. The stock Swamp service and Operation fixture provisioning are pending.",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tool/release/evidence/nested-gateway-live-pair.json",
+          "notes": "Both owners matched the ordinary HTTPS receipt and keyed replay for a fresh install. Independent target checks verified the version link, both markers, the pinned executable, Tool and manager state and no staging residue. Rust emitted three admission reads plus three execution reads and six correlated durable orders and receipts. Both fixture namespaces and staging trees retired.",
+          "php_vs_rust_parity": true,
+          "run_id": "83082a6a-a1ee-4198-96dc-b5a6906269e4",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T20:05:31Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tool/release/proof.yaml"
+        },
+        {
+          "case_id": "release-tool-fresh-pinned-archive-earlier-attempt",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tool/release/evidence/nested-gateway-live-attempt.json",
+          "notes": "Stock PHP passed live admission, keyed replay and independent release effects. The Rust operation failed at archive unpack after staging and retired its archive. Full parity remains pending.",
           "php_vs_rust_parity": false,
-          "run_id": null,
-          "verdict": "planned",
-          "verified_at": null,
+          "run_id": "f9f37e82-f43f-4fe1-9c86-2cb12dff540d",
+          "verdict": "failed",
+          "verified_at": "2026-12-02T19:43:34Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tool/release/proof.yaml"
         }
       ]

@@ -1,17 +1,21 @@
 # Tool and first-Router paired proofs
 
-Run [validate-stage](validate-stage) from the Orbit Instance to build the agent and worker serially, verify the staged SHA-256 digests, and validate the four workflows on `nested-gateway` as `orbit`. The command uses the managed Swamp key file and removes its staging tree. The staging check also boots both archived PHP Gateways in isolated namespaces and verifies the candidate worker's advertised plans against the migrated SQLite store. See [runtime preflight evidence](../evidence/runtime-preflight.json).
+Build the executor and the Rust Gateway worker serially from the candidate revision, then run one persistent workflow per Operation from the Orbit Instance.
 
-For a live run, use a fresh directory matching `/home/orbit/slice-a-stage.XXXXXXXX` on `nested-gateway`. Stage [baseline.py](baseline.py), [observe.py](observe.py), and [run-proof](run-proof) there, and register the operation's `proof.yaml` in a private Swamp repository at `repo/`. Run `run-proof <operation> <php-fixture> <rust-fixture>` as `orbit` with `SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key`. The workflow compares the ordinary API results, verifies independent effects on both fixtures, and always runs the cleanup job. The launcher checks cleanup and emits only allowlisted evidence.
+```bash
+export CARGO_TARGET_DIR=/home/agent/cargo-target CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2
+export PATH=/home/agent/.cargo/bin:$PATH
+cargo build --locked --manifest-path apps/agent/Cargo.toml -p orbit-agent
+cargo build --locked --manifest-path spikes/laravel-rust-queue/Cargo.toml
 
-Each leg lives in `fixtures/<name>`, where names match `slice-a-<unique-name>`. Put [fixture](fixture) in each leg, the private fixture harness under `harness/fixture/`, and its artifacts under `artifacts/`. The adapter uses `fx` to enter the fixture and reads `caller.pid` in that fixture's PID namespace. Use a disposable WireGuard caller with neither an IPv4 nor an IPv6 default route. Place the fixture's CA in `ca.pem` alongside the owner-only `config.json`.
+stage=spikes/laravel-rust-queue/swamp/tool/apt_repository_add/nested/stage
+for operation in cluster.router_set tool.apt_repository_add tool.apt_repository_remove tool.release; do
+    "$stage" "$operation"
+done
+```
 
-Provision each leg with separate Gateway stores, Node state, NATS, and disposable credentials. Point stock PHP at a private Swamp service running the archived stock workflows. Leave `ORBIT_RUST_RECEIPT_PLANS` empty on the PHP leg. On the Rust leg, set it to the dotted Operation kind and point `ORBIT_RUST_ENGINE_SOCKET` at the private worker sharing that Gateway's SQLite store and NATS configuration. Install a target executor advertising the required actions and features. For APT add, set `ORBIT_RUST_TOOL_KEY_HOSTS` to the private HTTPS key host. For Router Set, set `ORBIT_RUST_ROUTER_APT_SOURCE` to the qualified system source list.
+The launcher archives the PHP Gateway from `STOCK_REF` (default `origin/main`) and the PHP front door for the candidate from `CANDIDATE_REF` (default `HEAD`). Both must match the installed Composer lock on `nested-gateway`. The stage uses the existing Swamp managed key file to initialize private repositories and mints fixture-local access and worker tokens. Each leg starts a separate Swamp server and worker, Gateway store, NATS server, and executor. The candidate enables Rust receipts for the selected Operation. The two legs run in sequence in separate PID, mount, and network namespaces without default routes.
 
-Config holds `owner` (`php` or `rust`), the dotted `case`, `url`, and `node_id`. Use matching inputs and pins in both legs.
+The signed APT repository exposes one amd64 package over private HTTPS. The launcher destroys the OpenPGP signing key after signing the index. Router Set uses the same repository as its system source and the pinned Caddy DEB with its recipe digest intact. Release installs a small single-binary archive pinned in both staged recipes. The fixture changes the artifact URLs in the archived recipes to use its private HTTPS server. APT sources, indexes, package state, CAs, and release paths sit on private mounts. The Router fixture assigns its private Swamp worker the control Node ID required by the stock firewall workflow. The release executor sees a private filesystem root so it can resolve the full ancestor chain during archive validation.
 
-- Router Set takes `cluster_id`, `ubuntu_codename`, `package_floors` for Caddy and OpenSSL, and the staged DEB's `artifact_path` and expected `artifact_digest`. The observer checks the active Router assignment and hashes neighboring routes, firewall, Caddy and DNS resources.
-- Repository cases take `name`, the signed archive `definition`, the `keyring_digest`, the name of the `fixture_package`, and the APT list filename `index_prefixes` for this repository. Remove also takes the seeded `repository_id`. The observer reads the managed files and independently checks the package database, keyring fingerprint, pins, source and APT index.
-- Release takes `package`, the pinned `version`, expected `binary_digest`, and `release` with `root`, `link` and `source`. The observer checks the active link against the version tree owned by the persisted Operation and reads both markers and the linked binary.
-
-Live fixture provisioning is pending. The ledger records these operations as implemented with planned parity proofs.
+Each workflow sends keyed requests to the ordinary HTTPS API, polls the Operation, replays the request, and checks the archived Gateway's SQLite state and target files independently. The final job removes both fixture trees after confirming their PID namespaces have exited. The stage also checks the outer runner and staging directories. Successful evidence goes to standard output. Sanitized failures and outer cleanup go to standard error. Use [validate-stage](validate-stage) for the staging-only check. [Runtime preflight evidence](../evidence/runtime-preflight.json)

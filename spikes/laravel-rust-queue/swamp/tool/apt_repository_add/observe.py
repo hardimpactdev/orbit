@@ -33,7 +33,7 @@ def tree(path, skip=lambda path: False):
 
 def command(root, *args):
     return subprocess.run(
-        ["chroot", str(root), *args], capture_output=True, timeout=15, check=False,
+        list(args) if root == Path("/") else ["chroot", str(root), *args], capture_output=True, timeout=15, check=False,
         env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"},
     )
 
@@ -172,7 +172,13 @@ def router(root, db, config):
 
 def observe(config, root, database):
     # A fixture must supply a live, private mount, never use the host root.
-    if not root.is_mount() or root == Path("/"):
+    if root == Path("/"):
+        for path in ("/etc/apt", "/var/lib/dpkg", "/opt/orbit-clients", "/run"):
+            if not Path(path).is_mount():
+                raise ValueError("Missing target namespace mount")
+        if not Path("/run/router-tool").is_dir():
+            raise ValueError("Missing target namespace marker")
+    elif not root.is_mount():
         raise ValueError("Target root is not an isolated mount")
     case = config["case"]
     node = config["node_id"]

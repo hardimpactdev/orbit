@@ -33,6 +33,20 @@ name=$(printf '%s' "$case_id" | tr '._' '--')-paired
 if ! swamp workflow run "$name" --repo-dir repo --input "proof_root=$PWD" \
     --input "php_fixture=$php_fixture" --input "rust_fixture=$rust_fixture" --timeout 22m --json >run.json 2>run.log; then
     printf 'Swamp did not complete the paired workflow for %s\n' "$case_id" >&2
+    python3 - "$case_id" >&2 <<'PYTHON'
+import json
+import sys
+import uuid
+from pathlib import Path
+
+try:
+    run = json.loads(Path("run.json").read_text())
+    run_id = str(uuid.UUID(run.get("runId") or run["id"]))
+except (OSError, KeyError, TypeError, ValueError):
+    sys.exit(0)
+print(json.dumps({"case": sys.argv[1], "run_id": run_id, "paired": False,
+                  "job": "pair", "assert_step": "parity"}))
+PYTHON
     exit 1
 fi
 # Check the workflow's always-run cleanup before the EXIT trap can retry it.
@@ -70,7 +84,10 @@ for owner in ("php", "rust"):
     assert row["owner"] == owner and row["case"] == case and row["http"] == 202
     assert row["terminal"] == "succeeded" and row["replay"] is True and row["effects_verified"] is True
     assert type(row["elapsed_seconds"]) in (int, float) and 0 <= row["elapsed_seconds"] < 1000
-    observed[owner] = {field: row[field] for field in ("http", "terminal", "replay", "effects_verified", "elapsed_seconds")}
+    wire = row["wire"]
+    assert set(wire) == {"signed_reads", "signed_orders", "durable_receipts"}
+    assert all(type(count) is int and 0 <= count <= 12 for count in wire.values())
+    observed[owner] = {field: row[field] for field in ("http", "terminal", "replay", "effects_verified", "elapsed_seconds", "wire")}
 print(json.dumps({
     "case": case, "run_id": str(run_id), "job": "pair", "assert_step": "parity",
     "cleanup_assert_step": "retired", "fixture_leftovers": 0, "observed": observed,

@@ -3,9 +3,7 @@
   "family": "cluster",
   "operations": {
     "cluster.router_set": {
-      "blockers": [
-        "Provision isolated PHP and Rust Gateway legs with a qualified Router target, private Caddy DEB and APT source, then run the paired proof."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:26:57Z",
         "approved_by": "delegated-parent",
@@ -29,16 +27,26 @@
         "uses_orbit_nats": true
       },
       "kind": "cluster.router_set",
-      "stage": "implemented",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "cluster-router-set-first-empty-cluster",
-          "evidence_path": null,
-          "notes": "Validated the Swamp workflow as orbit with the managed key file. Both private Gateway runtimes started, the candidate verified the advertised worker plan on its SQLite store, and staging cleanup passed. The stock Swamp service and Operation fixture provisioning are pending.",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/cluster/router_set/evidence/nested-gateway-live-pair.json",
+          "notes": "Both owners matched the ordinary HTTPS receipt and keyed replay. The target had the active Router assignment, the qualified packages, the exact Caddy DEB and unchanged neighboring resources. Rust emitted three admission reads plus six execution reads and four correlated durable orders and receipts. Both fixture namespaces and staging trees retired.",
+          "php_vs_rust_parity": true,
+          "run_id": "2bf5bf10-76eb-46e7-9cd7-25777440ac40",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T20:02:52Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/cluster/router_set/proof.yaml"
+        },
+        {
+          "case_id": "cluster-router-set-first-empty-cluster-earlier-attempt",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/cluster/router_set/evidence/nested-gateway-live-attempt.json",
+          "notes": "Rust passed live admission, keyed replay, signed exchanges and independent Router effects. Stock PHP failed in Router preparation. Full parity remains pending.",
           "php_vs_rust_parity": false,
-          "run_id": null,
-          "verdict": "planned",
-          "verified_at": null,
+          "run_id": "650be5a5-db00-49f7-9019-3b5c1312bcdc",
+          "verdict": "failed",
+          "verified_at": "2026-12-02T19:33:07Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/cluster/router_set/proof.yaml"
         }
       ]

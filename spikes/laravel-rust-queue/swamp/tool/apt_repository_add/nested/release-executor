@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Give archive.unpack a visible filesystem root without changing its overlap checks.
+set -euo pipefail
+base=$1
+[[ -d /run/router-tool && $(readlink /proc/self/ns/pid) == "$(cat "$base/namespace")" ]]
+root="$base/executor-root"
+mkdir -p "$root" "$base/executor-layer/"{upper,work}
+mount -t overlay router-tool-executor \
+    -o "lowerdir=/,upperdir=$base/executor-layer/upper,workdir=$base/executor-layer/work" "$root"
+[[ $(findmnt -no FSROOT "$root") == / ]]
+for path in /proc /run/orbit /etc/orbit/executor /var/lib/orbit /opt/orbit-clients; do
+    mkdir -p "$root$path"
+    mount --bind "$path" "$root$path"
+done
+mkdir -p "$root/dev"
+touch "$root/dev/null"
+mount --bind /dev/null "$root/dev/null"
+chroot "$root" /usr/bin/timeout 5 /usr/bin/getent passwd root >/dev/null
+exec chroot "$root" "$base/agent" execute serve
