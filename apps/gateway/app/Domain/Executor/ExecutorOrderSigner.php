@@ -93,6 +93,7 @@ final readonly class ExecutorOrderSigner
         'instance.work_read',
         'json.ensure',
         'machine.boot.read',
+        'machine.kernel.read',
         'machine.reboot',
         'mysql.database.ensure',
         'mysql.dump',

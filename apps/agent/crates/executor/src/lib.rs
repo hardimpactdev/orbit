@@ -149,6 +149,7 @@ impl Run for Families {
             Action::InstanceWorkRead => work_read(order),
             Action::JsonEnsure => host(order, orbit_executor_host::json_ensure, applied),
             Action::MachineBootRead => host(order, orbit_executor_host::boot_read, json),
+            Action::MachineKernelRead => host(order, orbit_executor_host::kernel_read, json),
             Action::MachineReboot => machine_reboot(order),
             Action::MysqlDatabaseEnsure => host(order, orbit_executor_host::mysql_database_ensure, applied),
             Action::MysqlDump => host(order, orbit_executor_host::mysql_dump, json),
