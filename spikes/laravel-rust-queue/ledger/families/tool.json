@@ -1,0 +1,103 @@
+{
+  "branch": "migration/node-tool",
+  "family": "tool",
+  "operations": {
+    "tool.converge": {
+      "blockers": [
+        "Required host executor contracts are absent. See implementation.missing_primitives."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:23:05Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "2578072c30a6828482a8278e5fa5a73d949f83f6",
+        "brief_path": "spikes/laravel-rust-queue/cluster-tool-node-design/tool-converge-review.md",
+        "path": "spikes/laravel-rust-queue/cluster-tool-node-design/tool-converge.mmd",
+        "revision": "R2",
+        "scope_notes": "Explicit set of registered active ordinary Linux APT Tools with exact pins, default sources, stable absent Linux Homebrew prefix and no release retry. Preserve PHP for empty and release-only selection, named repositories, non-APT Tools and Homebrew repair.",
+        "status": "approved"
+      },
+      "family": "tool",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Signed package.read for one Debian package: present/absent, exact coordinate and hold, with bounded probe failures.",
+          "Signed bounded APT manager-version read matching stock manager_version.",
+          "Signed bounded exact APT candidate and install-plan read for the admitted package and pin.",
+          "Guarded package.ensure that binds the expected installed state and rejects neighboring changes through the live APT transaction.",
+          "Bounded signed APT index refresh for the qualified default sources."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "tool.converge",
+      "stage": "blocked",
+      "swamp_proofs": []
+    },
+    "tool.release": {
+      "blockers": [
+        "Required host executor contracts are absent. See implementation.missing_primitives."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:23:05Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "1fbda1b9b7092380ffa3379999aeaf5cac68f30c",
+        "brief_path": "spikes/laravel-rust-queue/cluster-tool-node-design/tool-release-review.md",
+        "path": "spikes/laravel-rust-queue/cluster-tool-node-design/tool-release.mmd",
+        "revision": "R2",
+        "scope_notes": "Fresh Linux x86_64 install with an absent activation link, established managed parents, supported tar.gz layout and a verified archive within the CONTENT message limit. Existing-link installs, update and remove, external Conn Server ownership and larger artifacts stay on PHP.",
+        "status": "approved"
+      },
+      "family": "tool",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Atomic publish-if-absent symlink write with idempotent retry only for the exact desired target."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "tool.release",
+      "stage": "blocked",
+      "swamp_proofs": []
+    },
+    "tool.update": {
+      "blockers": [
+        "Required host executor contracts are absent. See implementation.missing_primitives."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:23:05Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "4a2a3037d601f3769db47919b8d182fea9b8d7e4",
+        "brief_path": "spikes/laravel-rust-queue/cluster-tool-node-design/tool-update-review.md",
+        "path": "spikes/laravel-rust-queue/cluster-tool-node-design/tool-update.mmd",
+        "revision": "R2",
+        "scope_notes": "Owned installed ordinary Linux APT Tool with an active registered manager and an explicit higher pin, no named source. Unpinned selection, other managers, external Conn Server ownership, release dispatch and wider APT transactions stay on PHP.",
+        "status": "approved"
+      },
+      "family": "tool",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Signed package.read for one Debian package: present/absent, exact coordinate and hold, with bounded probe failures.",
+          "Signed bounded APT manager-version read matching stock manager_version.",
+          "Signed bounded exact APT candidate and install-plan read for the admitted package and pin.",
+          "Guarded package.ensure that binds the expected installed state and rejects neighboring changes through the live APT transaction."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "tool.update",
+      "stage": "blocked",
+      "swamp_proofs": []
+    }
+  },
+  "owner_instance": "mig-node-tool",
+  "schema_version": 1,
+  "updated_at": "2026-12-02T13:23:05Z"
+}

@@ -1,5 +1,5 @@
 sequenceDiagram
-  %% Optimized R1. PHP and documentation source e41b21770bcdcebab1299b8476b61246484a48c5.
+  %% R2. PHP and documentation source 3c2770a9d8422540e6dfd48c8af2491ee4e4cd96.
   %% status: draft
   %% command: tool:converge
   %% kind: tool.converge
@@ -8,7 +8,7 @@ sequenceDiagram
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane EN icon=workflow pill=engine tone=purple
   %% lane N icon=server pill=executor tone=amber
-  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant CLI as Caller<br/>CLI · MCP · API
   participant GW as Gateway<br/>Laravel API
   participant EN as Rust Gateway<br/>handler and worker
   participant N as Target Node<br/>executor
@@ -18,41 +18,46 @@ sequenceDiagram
   Note over GW: Select valid memberships
   %%> Requirements:
   %%> - Require an active managed Node, validate every requested ID, resolve catalog and excludes, and determine whether release retry or repository publication would occur. Evaluate read-only before capture can create a catalog repository row.
-  Note over GW: Qualify before effects
+  GW->>N: Check Homebrew prefix<br/>Core · file.read
   %%> Requirements:
-  %%> - Only eligible ordinary active APT records with exact pins and no named repository or release work. One file.read must independently confirm no Linux Homebrew prefix. All candidate reads, refresh and package actions must be advertised.
+  %%> - Qualify active APT records with exact pins and no named repository or release work. Require the signed read, refresh and guarded write capabilities. Read the prefix before recording effects.
+  N-->>GW: Confirm prefix absent
+  %%> Result:
+  %%> - Require a stable managed fixture where the prefix stays absent through the phase.
   GW->>EN: Bind Tool scope and owner
   %%> How:
-  %%> - Freeze plan, per-member receipt generation and APT scope under the usual idle guard. A release-only or empty selection keeps the existing receipt and separate release admission path. No nested Tool operation for this selected set.
+  %%> - Freeze the plan, per-member receipt generation and APT scope under the idle guard. Empty or release-only selections keep the PHP record-only path and separate release admission.
   GW-->>CLI: 202 Accepted<br/>Operation data
   %%> Result:
   %%> - Return the ordinary queued or record-only Operation. Keyed replay does not repeat the preflight or effects.
-  EN->>N: Read manager and Tools<br/>ORDERS · 1 + N reads
-  %%> How:
-  %%> - One shared manager-version read and one package.read per member run independently. Gateway uses the stock inspect/constraint decisions. Manager-version reuse requires the same stable manager generation across the run.
-  N-->>EN: Deliver initial evidence
-  %%> Result:
-  %%> - Record installed version, presence and hold. One bad member does not suppress independent verification of the rest.
-  opt Repair needed
-    EN->>N: Refresh and pick a pin<br/>ORDERS · two per repair
+  loop Each selected Tool
+    EN->>N: Read manager and Tools<br/>Core · two reads per Tool
     %%> How:
-    %%> - Retain the per-member stock APT refresh and then read the exact candidate and transaction plan. Scope default indexes to approved fixture policy. Stop that member on failed guard.
-    EN->>N: Apply the exact package<br/>ORDERS · package.ensure
-    %%> On the Node:
-    %%> - One single-package write per repair. Serialize APT changes under the shared lock. Refuse holds, neighboring transactions and unbound versions.
-    N-->>EN: Deliver repair receipt
+    %%> - Read the manager version and installed package for each member. Gateway uses the stock inspect and constraint decisions. Process members in capture order.
+    N-->>EN: Deliver initial evidence
     %%> Result:
-    %%> - Reconcile the bound step before any post-read.
+    %%> - Record installed version, presence and hold. One bad member does not suppress independent verification of the rest.
+    opt Repair needed
+      EN->>N: Refresh and pick a pin<br/>Refresh order + core read
+      %%> How:
+      %%> - Retain the per-member stock APT refresh and then read the exact candidate and transaction plan. Refresh the default sources selected by the stock APT phase in the qualified fixture. Stop that member on failed guard.
+      EN->>N: Apply the exact package<br/>ORDERS · package.ensure
+      %%> On the Node:
+      %%> - One single-package write per repair. Share the Tool APT scope and require the expected installed-state and transaction guard through the live write.
+      N-->>EN: Deliver repair receipt
+      %%> Result:
+      %%> - Reconcile the bound step before any post-read.
+    end
+    EN->>N: Read resulting Tools<br/>Core · package.read
+    %%> Why:
+    %%> - Independently verify every successful member, including conforming members. Checkpoint failures and continue with the next member.
+    N-->>EN: Deliver observations
+    %%> Result:
+    %%> - With N members and D successful repairs, count 1 + 3N + 3D signed exchanges including the preflight. There are 1 + 3N + D read replies and 2D durable mutation receipts.
   end
-  EN->>N: Read resulting Tools<br/>ORDERS · N package reads
-  %%> Why:
-  %%> - After each member's decision, independently read resulting state even for an already compliant member. Checkpoint each result before proceeding past that member.
-  N-->>EN: Deliver observations
-  %%> Result:
-  %%> - With N members and D successful repairs, count 2 + 2N + 3D signed exchanges including the preflight. There are 2 + 2N + D read replies and 2D durable mutation receipts.
   Note over EN: Settle bounded results
   %%> Result:
-  %%> - Preserve per-member status and ownership generation, aggregate changed count, release IDs, cleanup and tool.converge_failed. Keep confirmed member observations on partial failure or cancellation, then release when all potentially executing steps settle.
+  %%> - Preserve per-member status and ownership generation, aggregate changed count, release IDs, cleanup and tool.converge_failed. Preserve operation.native_failed for incomplete reports or cleanup. On cancellation or timeout, stop new work and preserve usable checkpoints and late observations under receipt precedence. Hold the scope until published writes settle.
   CLI->>GW: operation:show ID
   %%> Input:
   %%> - Return the authorized status, outcome and bounded Tool results.
