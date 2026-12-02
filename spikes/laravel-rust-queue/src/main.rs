@@ -25,6 +25,7 @@ mod firewall_list;
 mod firewall_ingress;
 mod firewall_remove;
 mod firewall_notices;
+mod vault_retention;
 mod firewall_swamp;
 mod mcp;
 mod operation_show;
@@ -427,12 +428,14 @@ fn main() -> ExitCode {
     let activity_socket = std::env::var_os("SPIKE_ACTIVITY_SOCKET");
     let firewall_socket = std::env::var_os("SPIKE_FIREWALL_SOCKET");
     let route_socket = std::env::var_os("SPIKE_ROUTE_SOCKET");
-    if serving && [&activity_socket, &firewall_socket, &route_socket].into_iter().filter(|s| s.is_some()).count() > 1 {
+    let vault_socket = std::env::var_os("SPIKE_VAULT_SOCKET");
+    if serving && [&activity_socket, &firewall_socket, &route_socket, &vault_socket].into_iter().filter(|s| s.is_some()).count() > 1 {
         eprintln!("configure one family socket per serve process");
         return ExitCode::FAILURE;
     }
     let private_activity = serving && activity_socket.is_some();
     let private_route = serving && route_socket.is_some();
+    let private_vault = serving && vault_socket.is_some();
     let app = Application::configure()
         // laravel-rust reads Laravel's variable names (LOG_CHANNEL, DB_*, REDIS_*, QUEUE_CONNECTION) with its own
         // allowed values, so the Gateway's environment (LOG_CHANNEL=single) stops it booting. Start from an empty
@@ -477,6 +480,10 @@ fn main() -> ExitCode {
                 });
                 return;
             }
+            if private_vault {
+                routing.api(|route| route.delete("/v1/vault", vault_retention::retain));
+                return;
+            }
             if private_activity {
                 routing.api(|route| {
                     route.get("/v1/activities", activity_list::from_gateway);
@@ -517,7 +524,7 @@ fn main() -> ExitCode {
         }
         return firewall_ingress::serve(app.try_create().map_err(std::io::Error::other), std::path::Path::new(&path), false);
     }
-    if serving && let Some(path) = activity_socket.or(firewall_socket).or(route_socket) {
+    if serving && let Some(path) = activity_socket.or(firewall_socket).or(route_socket).or(vault_socket) {
         return firewall_ingress::serve(app.try_create().map_err(std::io::Error::other), std::path::Path::new(&path), true);
     }
     app.run()

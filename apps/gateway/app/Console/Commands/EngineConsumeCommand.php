@@ -25,6 +25,8 @@ final class EngineConsumeCommand extends Command
 
     public function handle(EngineBus $bus, Engine $engine, RustFirewallNotices $notices, RustFirewallStarts $starts): never
     {
+        $rustEngine = config()->string('orbit.rust_engine_socket') !== '';
+        $rustVault = config()->string('orbit.rust_family_sockets.vault') !== '';
         $bus->setup();
         $this->line('orbit:engine-consume: consuming receipts and engine events');
         $bus->consume(
@@ -37,9 +39,11 @@ final class EngineConsumeCommand extends Command
                     Process::run(['systemd-notify', '--ready', '--pid='.getmypid()]);
                 }
             },
-            config()->string('orbit.rust_engine_socket') !== '' ? static function () use ($notices, $starts): void {
+            $rustEngine || $rustVault ? static function () use ($notices, $starts, $rustEngine): void {
                 $notices->relay();
-                $starts->dispatch();
+                if ($rustEngine) {
+                    $starts->dispatch();
+                }
             } : null,
         );
     }

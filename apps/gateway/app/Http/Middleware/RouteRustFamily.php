@@ -37,6 +37,12 @@ final readonly class RouteRustFamily
             return $next($request);
         }
 
+        return $this->forward($request, $family, $socket);
+    }
+
+    /** @param array<string,mixed>|null $privateInput */
+    public function forward(Request $request, string $family, string $socket, ?array $privateInput = null): Response
+    {
         $route = $request->route();
         if (! $route instanceof Route) {
             throw new LogicException('Family routing requires a matched API route.');
@@ -46,7 +52,10 @@ final readonly class RouteRustFamily
         foreach ($route->parameterNames() as $name) {
             $path = str_replace('{'.$name.'}', rawurlencode((string) $route->originalParameter($name)), $path);
         }
-        if ($family === 'activity') {
+        if ($privateInput !== null) {
+            $query = '';
+            $body = json_encode($privateInput, JSON_THROW_ON_ERROR);
+        } elseif ($family === 'activity') {
             // Validate the same Laravel input as the controller, including a JSON body on GET.
             $query = $route->named('activity:list')
                 ? http_build_query(app(ListActivitiesRequest::class)->validated(), '', '&', PHP_QUERY_RFC3986)
