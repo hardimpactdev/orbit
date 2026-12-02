@@ -107,27 +107,22 @@
         "brief_path": "spikes/laravel-rust-queue/instance-environment-support/connection-environment-review.md",
         "path": "spikes/laravel-rust-queue/instance-environment-support/connection-environment.mmd",
         "revision": "phase1-f9f06d2cb1",
-        "scope_notes": "Running development container selected by ordinary env:sync, one stored key and one eligible managed web unit.",
+        "scope_notes": "Running development container selected by ordinary env:sync, one stored key and one eligible managed web unit. Composed NO_PROXY convergence and older guest app-account migration remain on PHP.",
         "status": "approved"
       },
       "family": "instance",
       "implementation": {
         "commit": "21fa97bc9a",
-        "missing_primitives": [
-          "Composed guest proxy-environment convergence for paths requiring a non-default NO_PROXY value."
-        ],
+        "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/instance/connection_environment.rs"
         ],
-        "status": "proven",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": true,
         "verification": [
           "Focused Gateway Pest tests passed (14 tests, 66 assertions). Guest dotenv key-list and literal edit tests and bridge endpoint tests passed.",
           "Paired nested-fleet stored-key proof passed with 8 signed Rust orders and zero leftovers in both legs. Focused bridge endpoint tests cover endpoint ownership reconciliation. The paired stored-key fixture supplied no endpoint."
-        ],
-        "scope_exclusions": [
-          "Composed guest proxy-environment convergence and pre-application-account migration remain with stock PHP."
         ]
       },
       "kind": "instance.connection_environment",
