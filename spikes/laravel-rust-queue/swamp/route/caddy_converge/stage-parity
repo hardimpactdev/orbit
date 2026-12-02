@@ -45,13 +45,14 @@ for name in ('gateway', 'serve'):
         script = script[:first] + '''    jq -n --arg file "$SPIKE_AGENT_BIN" --arg digest "$(sha256sum "$SPIKE_AGENT_BIN" | cut -d' ' -f1)" \\
         '{commit:"fixture",version:"0.56.0",artifacts:{"linux-x86_64":{sha256:$digest,path:$file}}}' >"$ORBIT_AGENT_DELIVERY"''' + script[last:]
         script = script.replace('php-fpm8.5', '/usr/sbin/php-fpm8.5')
+        script = script.replace('nats bus waits for consumer node-2', 'nats bus joined as node-2')
         script = script.replace('launch starts php artisan queue:work database', 'launch starts php artisan queue:work gateway')
         script = script.replace('launch projections php artisan queue:work database', 'launch projections php artisan queue:work gateway')
-        script = script.replace('export APP_ENV=testing', 'export ORBIT_GATEWAY_CHECKOUT="$php_root" VIEW_COMPILED_PATH="$D/storage/framework/views"\nexport APP_ENV=testing')
+        script = script.replace('export APP_ENV=testing', 'export HOME="$D" ORBIT_GATEWAY_CHECKOUT="$php_root" VIEW_COMPILED_PATH="$D/storage/framework/views"\nexport APP_ENV=testing')
         script = script.replace('    export ORBIT_RUST_CADDY_CONVERGE=true\n', '')
         position = '            launch subscriber php artisan orbit:engine-consume'
         script = script.replace(position, position + """
-            timeout 15 bash -c 'until grep -q "consuming receipts" "$1/subscriber.log"; do sleep .1; done' _ "$D"
+            timeout 15 bash -c 'until grep -qs "consuming receipts" "$1/subscriber.log"; do sleep .1; done' _ "$D"
             php -r 'require "vendor/autoload.php"; $app=require "bootstrap/app.php"; $app->make(Illuminate\\Contracts\\Console\\Kernel::class)->bootstrap(); $bus=app(App\\Infrastructure\\Engine\\EngineBus::class); $bus->ensureNode(2); for ($i=0; $i<100; $i++) { if (in_array("config.apply", $bus->nodeActions(2), true)) { printf("staged_caddy_publication=%s\\n", in_array("config.caddy_staged_publication", $bus->nodeFeatures(2), true) ? "true" : "false"); exit(0); } usleep(200000); } exit(1);'
 """.rstrip())
     else:

@@ -14,7 +14,9 @@ def replace(file: str, original: str, updated: str) -> None:
 
 replace("holder", "mount -t tmpfs -o mode=0755 caddy-gateway /run", """mount --bind "$E/ca/root.pem" /usr/local/share/ca-certificates/orbit-managed-root-ca.crt
 mount -t tmpfs -o mode=0755 caddy-gateway /run""")
-replace("holder", "--address=/swamp.orbit/10.233.0.1", "--address=/swamp.orbit/10.233.0.1 --address=/gateway.orbit/10.233.0.1")
+replace("holder", "--address=/swamp.orbit/10.233.0.1", "--address=/swamp.orbit/127.0.0.1 --address=/gateway.orbit/10.233.0.1")
+replace("serve", "bind 10.233.0.1", "bind 127.0.0.1")
+replace("gateway", "ORBIT_SWAMP_ADDRESS=10.233.0.1", "ORBIT_SWAMP_ADDRESS=127.0.0.1")
 replace("target", 'printf \'Caddy Converge backend A\\n\' >"$M/srv/caddy-a/index.html"\nprintf \'Caddy Converge backend B\\n\' >"$M/srv/caddy-b/index.html"', """install -d -o orbit -g orbit -m 755 "$M/srv/caddy-a/public" "$M/srv/caddy-b/public"
 printf 'Caddy Converge backend A\n' >"$M/srv/caddy-a/public/index.html"
 printf 'Caddy Converge backend B\n' >"$M/srv/caddy-b/public/index.html"
@@ -32,8 +34,9 @@ replace("gateway", 'openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-25
 replace("gateway", "https://10.233.0.1:18443 {", """https://10.233.0.1:18443, https://gateway.orbit {
     bind 10.233.0.1""")
 replace("gateway", '--cacert "$D/front.pem"', '--cacert "$D/ca/root.pem"')
+replace("serve", 'cp "$B/stock/swamp/extensions/behaviors/operations/routes/caddy-input.ts" extensions/models/orbit/\n', "")
 replace("serve", 'cp "$B/stock/swamp/workflows/workflow-operation-route-caddy.yaml" workflows/', """cp "$B/stock/swamp/workflows/"workflow-{operation-route-target-set,route-create-csr,route-create-sign,route-create-site,route-target-stage,route-target-retire,route-create-dns,route-certificate-remove}.yaml workflows/
 cp -a "$B/stock/swamp/ansible" .
-mkdir -p extensions/behaviors/operations
-cp -a "$B/stock/swamp/extensions/behaviors/operations/"{ansible-input,certificates} extensions/behaviors/operations/
+cp -a "$B/stock/swamp/extensions/behaviors" extensions/
+find extensions/behaviors -name "*_test.ts" -delete
 swamp vault create local_encryption orbit-control-inputs --json >/dev/null""")
