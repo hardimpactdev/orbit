@@ -3,22 +3,18 @@
   "family": "route",
   "operations": {
     "route.caddy_converge": {
-      "blockers": [
-        "The current executor does not report config.caddy_staged_publication or accept the staged Caddy publication input."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:51:38Z",
         "approved_by": "delegated-parent",
         "blob_sha": "fe655ff1c2624d12f2812d4a51b9be8249f05a5f",
         "path": "spikes/laravel-rust-queue/route-caddy-converge/caddy-converge.mmd",
-        "scope_notes": "Approval recorded for the reviewed chart at this blob. Runtime and proof status are recorded separately.",
+        "scope_notes": "Delegated approval is recorded at the original chart blob. Wave 4 documented the staged input on the same scope. The paired proof covers a changed regular Caddyfile, one serving Node and a private HTTPS site.",
         "status": "approved"
       },
       "family": "route",
       "implementation": {
-        "missing_primitives": [
-          "config.caddy_staged_publication"
-        ],
+        "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/core_ops/route_caddy.rs"
         ],
@@ -27,7 +23,7 @@
         "uses_orbit_nats": true
       },
       "kind": "route.caddy_converge",
-      "stage": "blocked",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "route-caddy-converge-php",
@@ -55,6 +51,16 @@
           "run_id": "5c838fca-57a4-4df8-a42f-d4e326b5758e",
           "verdict": "failed",
           "verified_at": "2026-12-02T15:49:24Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/route/caddy_converge/proof.yaml"
+        },
+        {
+          "case_id": "private-route-caddy-converge-wave4",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/route/caddy_converge/evidence/wave4cc03.json",
+          "notes": "Artisan admission and public Operation read on both legs. Trusted HTTPS switched from backend A to B, the desired digest matched, and teardown passed.",
+          "php_vs_rust_parity": true,
+          "run_id": "a626aae2-0f3f-419b-95c3-0fcc9cd68a2b",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T17:29:13.121Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/route/caddy_converge/proof.yaml"
         }
       ]
@@ -225,5 +231,5 @@
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T14:58:25Z"
+  "updated_at": "2026-12-02T17:38:36Z"
 }

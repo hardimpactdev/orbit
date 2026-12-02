@@ -1,5 +1,5 @@
 sequenceDiagram
-  %% Proposed Rust worker for a manual whole-Node publication. PHP reference 0517c52bf0 and reviewed candidate semantics from #3461. Shared publisher requires parent review.
+  %% Proposed Rust worker for a manual whole-Node publication. PHP reference 0517c52bf0 and reviewed candidate semantics from #3461. The worker requires the staged Caddy publication capability.
   %% status: draft
   %% command: none · Gateway Artisan orbit:caddy-build
   %% kind: route.caddy_converge
@@ -30,12 +30,12 @@ sequenceDiagram
   %%> - Verify the managed header and first 32 hex digits of SHA-256. Persist this capture for retries and put the bytes under the target Node's content key.
   EN->>N: Read file and group<br/>file.read + account.read
   %%> On the Node:
-  %%> - Two independent signed orders. Read the live path's type and whole digest for the write guard. Resolve the caddy account's primary group for the final metadata check on this standard Caddy Node.
+  %%> - Two independent signed orders. Read the live path with link_revision: true. Guard absence, the file digest, or the digest of the stored symlink target. Resolve the caddy account's primary group for the final metadata check on this standard Caddy Node.
   %%> - Each order travels on `orbit.node.NODE.orders`. Each output returns on `orbit.receipts.NODE` through the PHP consumer. Match the authenticated Node, run and step, and record both outputs before the write.
   EN->>N: Validate, publish, reload<br/>guarded configuration
   %%> On the Node:
   %%> - The shared publisher takes the Caddy lock and checks the guarded revision. Stage the captured bytes beside the live path with root:caddy ownership and mode 0640. Validate as caddy, rename the validated inode over the path, then reload caddy.service.
-  %%> - This row budgets one fenced configuration order and one applied receipt. It requires the parent to provide candidate-before-replace and retain-on-reload-failure semantics. Current config.apply differs.
+  %%> - This row sends one fenced config.apply order with caddy_publication and replace: always. A reload failure leaves the validated file installed.
   N-->>GW: Report the reload<br/>orbit.receipts.NODE
   %%> Result:
   %%> - The executor sends the receipt for the bound write. A completed reload permits the independent post-reload file check.
