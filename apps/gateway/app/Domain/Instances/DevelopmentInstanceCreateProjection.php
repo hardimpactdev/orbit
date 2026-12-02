@@ -75,8 +75,11 @@ final readonly class DevelopmentInstanceCreateProjection implements DirectOperat
             $handover = false;
         }
 
-        return DB::transaction(function () use ($operation, $data, $container, $server, $baseline, $handover, $runtimePower): Operation {
-            $operation = $this->recordEnd($operation, $data, $container, $server, $baseline, $handover);
+        $rustFleet = $handover && ! $operation->status->terminal() && data_get($data, 'result.fleet_start') === 'background'
+            && app(RustInstanceFleet::class)->available();
+
+        return DB::transaction(function () use ($operation, $data, $container, $server, $baseline, $handover, $runtimePower, $rustFleet): Operation {
+            $operation = $this->recordEnd($operation, $data, $container, $server, $baseline, $handover, $rustFleet);
             // A failed create's copy power, in the transaction of its end: neither commits without the other, so a failed write
             // leaves the end to the engine's retry.
             if ($runtimePower !== null) {
@@ -93,7 +96,7 @@ final readonly class DevelopmentInstanceCreateProjection implements DirectOperat
      * @param  array<string, mixed>  $data
      * @param  array<string, mixed>|null  $server
      */
-    private function recordEnd(Operation $operation, array $data, mixed $container, ?array $server, mixed $baseline, bool $handover): Operation
+    private function recordEnd(Operation $operation, array $data, mixed $container, ?array $server, mixed $baseline, bool $handover, bool $rustFleet): Operation
     {
         $operation->refresh();
         $this->direct->assertRun($operation, ValidatedData::string($data['run_id']));
@@ -255,7 +258,7 @@ final readonly class DevelopmentInstanceCreateProjection implements DirectOperat
         }
         if ($handover && ! $ended && ($result['fleet_start'] ?? null) === 'background') {
             // The clone's fleet starts beside its completion: its wait holds no lock and never fails the create.
-            app(InstanceFleetOperation::class)->admit($operation);
+            app(InstanceFleetOperation::class)->admit($operation, $rustFleet);
         }
 
         return $operation;

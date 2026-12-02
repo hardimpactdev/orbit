@@ -7,6 +7,7 @@ namespace App\Domain\Engine;
 use App\Domain\Executor\ExecutorOrderSigner;
 use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Instances\RustInstanceDestroy;
+use App\Domain\Instances\RustInstanceFleet;
 use App\Domain\Instances\RustInstanceSettlement;
 use App\Domain\Nodes\RustWorkerKnownHosts;
 use App\Domain\Operations\OperationBroadcaster;
@@ -606,7 +607,7 @@ final readonly class Engine
         $receiptProjection = self::requiresReceipt($operation) && (RustHostControl::owns($operation)
             || RustInstanceDestroy::owns($operation)
             || ($operation->kind === TaskSyncEngineFlow::Kind && data_get($operation->state, 'engine.plan') === TaskSyncEngineFlow::RustPlan));
-        if (! $receiptProjection && ! RustInstanceAdmission::ownsComplete($operation)) {
+        if (! $receiptProjection && ! RustInstanceAdmission::ownsComplete($operation) && ! RustInstanceFleet::projects($operation)) {
             return false;
         }
         if (! $operation->status->terminal()) {
