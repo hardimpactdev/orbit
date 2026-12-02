@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-02T16:34:37Z",
+  "updated_at": "2026-12-02T16:38:55Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -8,9 +8,9 @@
     "implemented_operations": 37,
     "proven_operations": 21,
     "passed_swamp_baselines": 66,
-    "active_instances": 1,
-    "running_subagents": 1,
-    "in_progress_families_count": 1,
+    "active_instances": 2,
+    "running_subagents": 2,
+    "in_progress_families_count": 2,
     "in_progress_operations_count": 44
   },
   "instances": [
@@ -97,8 +97,8 @@
       "env_id": "01029dfc-7403-41a9-a0bd-b9fcb851a92a",
       "thread_id": "orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
-      "status": "idle",
-      "coordinator_run_status": "completed",
+      "status": "running",
+      "coordinator_run_status": "running",
       "root_disk_pct": "53%",
       "inner_pool_pct": "56%",
       "owned_families": [
@@ -108,24 +108,28 @@
         "proof",
         "executor"
       ],
-      "active_families": [],
-      "active_operations": [],
+      "active_families": [
+        "proof"
+      ],
+      "active_operations": [
+        "proof.verify"
+      ],
       "running_subagents": [],
       "completed_subagents_count": 22,
-      "summary": "broader task check reproduced a Project PR merge projection registration failure on the unchanged base.  The ledger still has **one proven operation**, `proof.run` for the trusted equal-base scope. Disk usage is **52%** on `/` and **56%** on `/srv/inner-pool`."
+      "summary": "I\u2019ll use the migration skill for Wave 5. I\u2019ll merge the delivered ref, preserve both sides of any overlapping changes, and verify the merged branch before starting the two proof slices."
     },
     {
       "name": "mig-instance-fleet",
       "instance_id": 4257,
       "branch": "migration/instance-fleet",
-      "head_sha": "ce337c399f",
+      "head_sha": "2b956c91eb",
       "env_id": "2393c89f-51ab-4173-b8d3-e6cee1a2a047",
       "thread_id": "orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "status": "running",
-      "coordinator_run_status": "running",
-      "root_disk_pct": "35%",
-      "inner_pool_pct": "58%",
+      "coordinator_run_status": "completed",
+      "root_disk_pct": "40%",
+      "inner_pool_pct": "60%",
       "owned_families": [
         "instance",
         "fleet",
@@ -196,10 +200,27 @@
             "instance.unregister",
             "instance.wake"
           ]
+        },
+        {
+          "id": "node:delegated-task:command:mcp:993a20cf-e992-4aa4-b1fe-9afb5f444acc:delegate-task:4adcb6c7-af47-41f6-9b20-cda6b941d258",
+          "title": "Resume Wave 3 C \u2014 Instance environment",
+          "status": "running",
+          "families": [
+            "instance"
+          ],
+          "operations": [
+            "instance.connection_environment",
+            "instance.env_import",
+            "instance.mail_update",
+            "instance.node_service_detach",
+            "instance.php_index",
+            "instance.run_steps",
+            "instance.sync_environment"
+          ]
         }
       ],
       "completed_subagents_count": 14,
-      "summary": "I\u2019ll cancel C first, preserve its worktree, then verify the delivered branch and the two-job Cargo limit."
+      "summary": "e private fixture socket. I\u2019ll reconcile `RouteRustFamily.php`, `RustEngineWorker.php`, and the family registry during integration, preserving `c2dbc717b4` as shared ancestry. The ledger will stay at the current stage until both legs and teardown are verified."
     }
   ],
   "in_progress_families": {
@@ -207,9 +228,17 @@
       "instance": "mig-instance-fleet",
       "branch": "migration/instance-fleet",
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
-      "activity": "Wave 3 A \u2014 Prove Instance workers",
+      "activity": "Resume Wave 3 C \u2014 Instance environment",
       "status": "running",
-      "updated_at": "2026-12-02T16:34:37Z"
+      "updated_at": "2026-12-02T16:38:55Z"
+    },
+    "proof": {
+      "instance": "mig-conn-tasks",
+      "branch": "migration/conn-tasks",
+      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
+      "activity": "Coordinator active on migration/conn-tasks",
+      "status": "running",
+      "updated_at": "2026-12-02T16:38:55Z"
     }
   },
   "in_progress_operations": {
@@ -311,7 +340,7 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Wave 3 A \u2014 Prove Instance workers",
       "status": "running",
-      "updated_at": "2026-12-02T16:34:37Z"
+      "updated_at": "2026-12-02T16:38:55Z"
     },
     "instance.complete": {
       "instance": "mig-instance-fleet",
@@ -320,16 +349,16 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Wave 3 A \u2014 Prove Instance workers",
       "status": "running",
-      "updated_at": "2026-12-02T16:34:37Z"
+      "updated_at": "2026-12-02T16:38:55Z"
     },
     "instance.connection_environment": {
       "instance": "mig-instance-fleet",
       "family": "instance",
       "branch": "migration/instance-fleet",
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
-      "activity": "Wave 3 A \u2014 Prove Instance workers",
+      "activity": "Resume Wave 3 C \u2014 Instance environment",
       "status": "running",
-      "updated_at": "2026-12-02T16:34:37Z"
+      "updated_at": "2026-12-02T16:38:55Z"
     },
     "instance.create": {
       "instance": "mig-instance-fleet",
@@ -338,7 +367,7 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Wave 3 A \u2014 Prove Instance workers",
       "status": "running",
-      "updated_at": "2026-12-02T16:34:37Z"
+      "updated_at": "2026-12-02T16:38:55Z"
     },
     "instance.deploy": {
       "instance": "mig-instance-fleet",
@@ -347,7 +376,7 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Wave 3 A \u2014 Prove Instance workers",
       "status": "running",
-      "updated_at": "2026-12-02T16:34:37Z"
+      "updated_at": "2026-12-02T16:38:55Z"
     },
     "instance.destroy": {
       "instance": "mig-instance-fleet",
@@ -356,16 +385,16 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Wave 3 A \u2014 Prove Instance workers",
       "status": "running",
-      "updated_at": "2026-12-02T16:34:37Z"
+      "updated_at": "2026-12-02T16:38:55Z"
     },
     "instance.env_import": {
       "instance": "mig-instance-fleet",
       "family": "instance",
       "branch": "migration/instance-fleet",
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
-      "activity": "Wave 3 A \u2014 Prove Instance workers",
+      "activity": "Resume Wave 3 C \u2014 Instance environment",
       "status": "running",
-      "updated_at": "2026-12-02T16:34:37Z"
+      "updated_at": "2026-12-02T16:38:55Z"
     },
     "instance.finalize": {
       "instance": "mig-instance-fleet",
@@ -374,7 +403,7 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Wave 3 A \u2014 Prove Instance workers",
       "status": "running",
-      "updated_at": "2026-12-02T16:34:37Z"
+      "updated_at": "2026-12-02T16:38:55Z"
     },
     "instance.fleet": {
       "instance": "mig-instance-fleet",
@@ -383,16 +412,16 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Wave 3 A \u2014 Prove Instance workers",
       "status": "running",
-      "updated_at": "2026-12-02T16:34:37Z"
+      "updated_at": "2026-12-02T16:38:55Z"
     },
     "instance.mail_update": {
       "instance": "mig-instance-fleet",
       "family": "instance",
       "branch": "migration/instance-fleet",
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
-      "activity": "Wave 3 A \u2014 Prove Instance workers",
+      "activity": "Resume Wave 3 C \u2014 Instance environment",
       "status": "running",
-      "updated_at": "2026-12-02T16:34:37Z"
+      "updated_at": "2026-12-02T16:38:55Z"
     },
     "instance.migrate": {
       "instance": "mig-instance-fleet",
@@ -401,25 +430,25 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Wave 3 A \u2014 Prove Instance workers",
       "status": "running",
-      "updated_at": "2026-12-02T16:34:37Z"
+      "updated_at": "2026-12-02T16:38:55Z"
     },
     "instance.node_service_detach": {
       "instance": "mig-instance-fleet",
       "family": "instance",
       "branch": "migration/instance-fleet",
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
-      "activity": "Wave 3 A \u2014 Prove Instance workers",
+      "activity": "Resume Wave 3 C \u2014 Instance environment",
       "status": "running",
-      "updated_at": "2026-12-02T16:34:37Z"
+      "updated_at": "2026-12-02T16:38:55Z"
     },
     "instance.php_index": {
       "instance": "mig-instance-fleet",
       "family": "instance",
       "branch": "migration/instance-fleet",
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
-      "activity": "Wave 3 A \u2014 Prove Instance workers",
+      "activity": "Resume Wave 3 C \u2014 Instance environment",
       "status": "running",
-      "updated_at": "2026-12-02T16:34:37Z"
+      "updated_at": "2026-12-02T16:38:55Z"
     },
     "instance.register": {
       "instance": "mig-instance-fleet",
@@ -428,7 +457,7 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Wave 3 A \u2014 Prove Instance workers",
       "status": "running",
-      "updated_at": "2026-12-02T16:34:37Z"
+      "updated_at": "2026-12-02T16:38:55Z"
     },
     "instance.restore": {
       "instance": "mig-instance-fleet",
@@ -437,7 +466,7 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Wave 3 A \u2014 Prove Instance workers",
       "status": "running",
-      "updated_at": "2026-12-02T16:34:37Z"
+      "updated_at": "2026-12-02T16:38:55Z"
     },
     "instance.rollback": {
       "instance": "mig-instance-fleet",
@@ -446,16 +475,16 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Wave 3 A \u2014 Prove Instance workers",
       "status": "running",
-      "updated_at": "2026-12-02T16:34:37Z"
+      "updated_at": "2026-12-02T16:38:55Z"
     },
     "instance.run_steps": {
       "instance": "mig-instance-fleet",
       "family": "instance",
       "branch": "migration/instance-fleet",
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
-      "activity": "Wave 3 A \u2014 Prove Instance workers",
+      "activity": "Resume Wave 3 C \u2014 Instance environment",
       "status": "running",
-      "updated_at": "2026-12-02T16:34:37Z"
+      "updated_at": "2026-12-02T16:38:55Z"
     },
     "instance.seed_copy": {
       "instance": "mig-instance-fleet",
@@ -464,7 +493,7 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Wave 3 A \u2014 Prove Instance workers",
       "status": "running",
-      "updated_at": "2026-12-02T16:34:37Z"
+      "updated_at": "2026-12-02T16:38:55Z"
     },
     "instance.server_switch": {
       "instance": "mig-instance-fleet",
@@ -473,7 +502,7 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Wave 3 A \u2014 Prove Instance workers",
       "status": "running",
-      "updated_at": "2026-12-02T16:34:37Z"
+      "updated_at": "2026-12-02T16:38:55Z"
     },
     "instance.sleep": {
       "instance": "mig-instance-fleet",
@@ -482,7 +511,7 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Wave 3 A \u2014 Prove Instance workers",
       "status": "running",
-      "updated_at": "2026-12-02T16:34:37Z"
+      "updated_at": "2026-12-02T16:38:55Z"
     },
     "instance.start": {
       "instance": "mig-instance-fleet",
@@ -491,16 +520,16 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Wave 3 A \u2014 Prove Instance workers",
       "status": "running",
-      "updated_at": "2026-12-02T16:34:37Z"
+      "updated_at": "2026-12-02T16:38:55Z"
     },
     "instance.sync_environment": {
       "instance": "mig-instance-fleet",
       "family": "instance",
       "branch": "migration/instance-fleet",
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
-      "activity": "Wave 3 A \u2014 Prove Instance workers",
+      "activity": "Resume Wave 3 C \u2014 Instance environment",
       "status": "running",
-      "updated_at": "2026-12-02T16:34:37Z"
+      "updated_at": "2026-12-02T16:38:55Z"
     },
     "instance.transfer": {
       "instance": "mig-instance-fleet",
@@ -509,7 +538,7 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Wave 3 A \u2014 Prove Instance workers",
       "status": "running",
-      "updated_at": "2026-12-02T16:34:37Z"
+      "updated_at": "2026-12-02T16:38:55Z"
     },
     "instance.unregister": {
       "instance": "mig-instance-fleet",
@@ -518,7 +547,7 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Wave 3 A \u2014 Prove Instance workers",
       "status": "running",
-      "updated_at": "2026-12-02T16:34:37Z"
+      "updated_at": "2026-12-02T16:38:55Z"
     },
     "instance.wake": {
       "instance": "mig-instance-fleet",
@@ -527,7 +556,7 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Wave 3 A \u2014 Prove Instance workers",
       "status": "running",
-      "updated_at": "2026-12-02T16:34:37Z"
+      "updated_at": "2026-12-02T16:38:55Z"
     },
     "node.add": {
       "instance": "mig-node-tool",
