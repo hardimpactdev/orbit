@@ -1,0 +1,40 @@
+{
+  "scenario_id": "empty-project-setup",
+  "run_id": "d725ea83-a975-40c9-9f28-a60cadf064ac",
+  "php_build": "d7abb269eca9206d1c30408f2be24e4f1ba1a2ff",
+  "owner": "php",
+  "status": "succeeded",
+  "steps": {
+    "empty-setup": {
+      "setup": "succeeded",
+      "check-setup": "succeeded",
+      "act": "succeeded",
+      "check-act": "succeeded",
+      "observe": "succeeded",
+      "check-observe": "succeeded"
+    },
+    "cleanup": {
+      "cleanup": "succeeded",
+      "check-cleanup": "succeeded"
+    }
+  },
+  "operation_id": 1,
+  "product_run_id": "c79eeb04-4b3c-4eba-a561-440ca9adcbd6",
+  "http_status": 202,
+  "result": {
+    "instance_id": 1,
+    "outcome": "succeeded",
+    "no_op": true
+  },
+  "accepted_to_terminal_ms": 3239,
+  "checks": {
+    "public_identity_and_status": true,
+    "public_result_matches": true,
+    "setup_state_cleared": true,
+    "checkout_unchanged": true,
+    "no_machine_steps": true,
+    "no_member_executed": true,
+    "owner_matches": true
+  },
+  "leftovers": 0
+}

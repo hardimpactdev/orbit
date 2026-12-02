@@ -20,3 +20,5 @@ Both legs admit through the ordinary PHP setup endpoint and poll the public Oper
 The workflow checks the exact successful no-op result, cleared setup failure and pending state, unchanged checkout, zero machine steps, zero setup members and the worker owner that settled the Operation. The nonempty case above requires an approved runner.
 
 The prior [PHP evidence](evidence/php-empty.json) and [fixture-driven Rust evidence](evidence/rust-empty.json) used an earlier execution path. The earlier Rust run bound ownership in its fixture.
+
+The production-entry pair passed on both owners. [PHP run](evidence/php-empty-public.json) · [Rust run](evidence/rust-empty-public.json)

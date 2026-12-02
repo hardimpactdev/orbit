@@ -1,0 +1,43 @@
+{
+  "scenario_id": "empty-project-setup",
+  "run_id": "34b72886-a36a-475a-b0fc-ed4e8a065793",
+  "php_build": "d7abb269eca9206d1c30408f2be24e4f1ba1a2ff",
+  "owner": "rust",
+  "rust_source": "d7abb269eca9206d1c30408f2be24e4f1ba1a2ff",
+  "rust_binary_sha256": "3aab66ee0fabcb22171c6dff8a2d54efc2ec52d23755f27c621f7778515c2b80",
+  "status": "succeeded",
+  "steps": {
+    "empty-setup": {
+      "setup": "succeeded",
+      "check-setup": "succeeded",
+      "act": "succeeded",
+      "check-act": "succeeded",
+      "observe": "succeeded",
+      "check-observe": "succeeded"
+    },
+    "cleanup": {
+      "cleanup": "succeeded",
+      "check-cleanup": "succeeded"
+    }
+  },
+  "operation_id": 1,
+  "product_run_id": "engine-1",
+  "http_status": 202,
+  "result": {
+    "instance_id": 1,
+    "outcome": "succeeded",
+    "no_op": true
+  },
+  "accepted_to_terminal_ms": 139,
+  "checks": {
+    "public_identity_and_status": true,
+    "public_result_matches": true,
+    "setup_state_cleared": true,
+    "checkout_unchanged": true,
+    "no_machine_steps": true,
+    "no_member_executed": true,
+    "owner_matches": true,
+    "owner_bound_at_public_admission": true
+  },
+  "leftovers": 0
+}
