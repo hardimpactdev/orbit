@@ -1,0 +1,86 @@
+sequenceDiagram
+  %% Optimized R5 for the ordinary prepared-clone no-work completion.
+  %% R4 83e449c8a0875f35da9ab9980f14cb1e9a018143, chart 1833ad478d6275d791b5ba907ca0fca337adb1f5, brief 84062d046c32c9aeac44ea9f5efe48a0232eb692.
+  %% Stock PHP/docs 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4.
+  %% R3 3bd1e4d4478c36b2403445ead552bd788c9dc04a, chart c3bc10240cca81e8b55b7e3a4e11e904bb9f9fbb, brief 7109ee3969964ac8c706bed17636a6d438ae87e2.
+  %% Metrics bridge review 424efbd57c8a74aadc6c084f9fec5a6b1e1b62e6, blob 6f28b25f8dd916e1a48bd7e6359ae1d47fc3a561.
+  %% status: draft
+  %% command: instance:complete
+  %% kind: instance.complete
+  autonumber
+  %% lane CL icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane DB icon=server pill=records tone=amber
+  %% lane BUS icon=workflow pill=delivery tone=purple
+  %% lane EN icon=gateway pill=worker tone=purple
+  participant CL as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>PHP · projection
+  participant DB as Gateway state<br/>SQLite
+  participant BUS as JetStream<br/>Gateway engine
+  participant EN as Rust worker<br/>zero-step plan
+  CL->>GW: Complete prepared clone<br/>regular public POST
+  %%> Requirements:
+  %%> - Authenticate the active WireGuard peer and enforce owning-Node access. Retain the numeric Instance ID, node:<id> caller, no-options/no-body contract, request ID and caller-bound replay.
+  GW->>EN: Qualify Complete plan<br/>private compatibility GET
+  %%> How:
+  %%> - Reuse the Metrics compatibility probe outside the writer. Require matching SQLite device and inode, an advertised Complete plan and a PHP subscriber that can project it. Missing qualification keeps stock selection before effects.
+  GW->>DB: Capture and bind intent<br/>instance:<id> hold
+  %%> Requirements:
+  %%> - Under the stock admission transaction check source_resolved, starting commit, the clone runtime and environment registration. Read the actual ended create and capture current development definitions. Require services=seed and reuse InstanceCompleteEngineFlow::nothingLeft with no Route, database, Process or fleet work. Require the stock zero-step engine route with instance.create enabled. Exclude Task-copy and Conn launch ownership.
+  %%> - Keep the authenticated caller, target and owning Node, request ID, exact version, input and instance:<id> lock. Bind a Complete-specific plan, stable engine identity, pending start and created_at + 600 seconds under the same writer. Compatibility and the shape checks precede ownership selection.
+  GW-->>CL: 202 Accepted<br/>queued Operation
+  %%> Returns:
+  %%> - Preserve the ordinary envelope and redacted created notice. Exact replay returns the same Operation, including after settlement. Publication can overlap the response.
+  GW->>BUS: Publish bound start<br/>stable start ID
+  %%> How:
+  %%> - Reuse the existing publisher and single PHP sweep. An open zero-step Operation stays recoverable from its row. Lost publication replays start-<id>. Cancel, due and projection retry wakes use their own identities.
+  alt Cancel or expiry before claim
+    GW->>DB: End unclaimed intent<br/>cancel or admission expiry
+    %%> Result:
+    %%> - A pre-claim cancel uses cancelledBeforeRun under the writer and records stock recovery and cancellation notice. If removal owns the clone, leave its state alone. Release the hold through the stock cancellation write.
+    %%> - Queued expiry at 600 seconds writes the stock timeout, including cancel and finish time, and retains the hold in that write. The early synthetic ID must not create a started-run alert or native cancellation for an unclaimed intent.
+    opt Unclaimed timeout verified
+      GW->>DB: Verify no worker claim<br/>release in a separate write
+      %%> Result:
+      %%> - Stock can release early after a correlated native run search proves no start. For the exclusively bound candidate, recheck the same timed-out row, plan and pending phase under the writer. Terminal state blocks every later claim. Clear the hold and record native_timeout.no_run_verified_at only when local non-start is proven.
+    end
+  else Process bound start
+    BUS->>GW: Deliver start or wake<br/>existing PHP subscriber
+    %%> How:
+    %%> - Use the existing engine ingress and check the bound identity. Ignore early deadline wakes without losing pending recovery. A terminal row is an idempotent delivery.
+    GW->>EN: Forward bound event<br/>private worker POST
+    %%> Requirements:
+    %%> - The worker validates the Complete plan, Operation, version, ended create, target Node and Instance fence. It competes with pre-claim cancellation or expiry under the writer. A terminal timeout prevents the claim. An earlier committed claim switches the deadline phase.
+    EN->>DB: Claim and record outcome<br/>started budget · no steps
+    %%> Result:
+    %%> - Persist actual started_at and its 1,800-second deadline, plus the checked zero-step end with its bound identities and engine timestamps. Keep the public row and its Instance lock open for projection. Recover the same outcome after a lost reply. No machine order, receipt or Swamp call is needed.
+    EN-->>GW: Confirm durable outcome<br/>same bound identity
+    %%> Result:
+    %%> - Private acceptance confirms only the durable worker write. The PHP subscriber still owns the outcome handoff and checks the stored record before acknowledging JetStream.
+    alt Started timeout commits first
+      GW->>DB: Record started expiry<br/>stock timeout and hold
+      %%> Result:
+      %%> - The PHP sweep rechecks the started deadline under the writer and records the stock timeout, notice and overdue alert. The engine timeout wake follows the bound owner. A terminal timeout suppresses projection and retries even when the worker result was recorded before the deadline. The started hold waits for the stale sweep.
+    else Project checked outcome
+      GW->>DB: Apply PHP projection<br/>success or claimed cancel
+      %%> Requirements:
+      %%> - Bind the stored outcome again under the Operation and Instance locks. Projection can win before the timeout write even if the deadline clock is already due. A cancel recorded before projection wins here, with ready=false and the stock post-claim recovery. Success requires ready=true and the exact Instance ID. Removal protects the Instance fields from late writes.
+      %%> - Stock success clears first-setup and prior errors and makes the clone active. Commit the public terminal record and notices with the projection and release its hold. A failed projection uses the stock three-attempt engine retry with a durable deadline. Exhaustion records engine.projection_failed and releases the hold.
+    end
+    GW-->>BUS: Acknowledge delivery<br/>terminal or durable retry
+    %%> Result:
+    %%> - Acknowledge after the PHP terminal decision or a durably scheduled projection retry. If retry scheduling fails, keep the message eligible for redelivery with its recorded attempt. Zero step rows must not suppress recovery while the outcome awaits projection.
+  end
+  opt Timed-out hold still present
+    GW->>DB: Release stale hold<br/>more than 60 minutes
+    %%> Result:
+    %%> - The stock sweep selects failed operation.timed_out rows with a lock, no Conn launch owner and finished_at strictly earlier than now minus 60 minutes. Recheck timed-out and held state and Conn exclusion under lock, clear the hold and write native_terminal_status=unproven with its observation time.
+  end
+  loop Read authorized status
+    CL->>GW: Read admitted Operation<br/>and Instance
+    %%> How:
+    %%> - Use ordinary public status reads in the preserved prepared-clone case. Polling observes state and does not settle it.
+    GW-->>CL: Report projected result<br/>active clone on success
+    %%> Result:
+    %%> - The ordinary matched case must independently observe the unchanged running guest checkout and original T3 session. Use native Swamp for proof only and retain the actual request, delivery, notice and cleanup observations.
+  end
