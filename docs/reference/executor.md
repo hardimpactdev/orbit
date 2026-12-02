@@ -136,9 +136,10 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `conn.project.ensure` | One project of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
 | `conn.session.issue` | One session of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
 | `discard` | The frozen state of one container; fenced (feature `discard.fenced`); with `legacy` (feature `discard.legacy`) the legacy power helper's state too | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | The power helper call and the state removal of `instance.destroy` |
-| `docker.container.ensure` | One existing Docker container: running, stopped or absent | Built; [its contract](#the-docker-family) | The container branches of the process family |
+| `docker.container.ensure` | One Docker container: running, stopped or absent; with `create` (feature `docker.container.create`) a missing container is created from a pinned image | Built; [its contract](#the-docker-family) | The container branches of the process family |
 | `docker.container.read` | The run, status and image of one Docker container, read only; with `replay` (feature `docker.container.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#the-docker-family) | The container branch of `process.read_instance` |
 | `docker.container.restart` | One run of one Docker container, restarted at most once per order | Built; [its contract](#the-docker-family) | The container branches of the process family |
+| `docker.image.ensure` | One Docker image at a named digest: present, or absent | Built; [its contract](#the-docker-family) | The pinned image of a container create |
 | `docker.volume.ensure` | One named Docker volume: present with the order's labels, or absent when those labels match and it is unused | Built; [its contract](#the-docker-family) | The named volume a flow keeps or removes |
 | `dotenv.ensure` | Keys of one dotenv file, on the Node or inside one Incus instance (`at`, feature `dotenv.ensure_at`) | Built | The `APP_URL` edit of `route.publish_site`; the `.env` merge of `instance.checkout` |
 | `file.ensure` | One file, folder or link on the Node or in one Incus instance (`at`): content from a blob or another file, owner, mode, a digest it must still hold, or absent | Built | Most of `instance.prepare`, `instance.club_key` and `instance.names`; the file removals of `instance.destroy`, `instance.clear_base` and `instance.sync_base`; its bundle push |
@@ -2221,16 +2222,17 @@ An executor with the `incus` family reports these features (`orbit_executor_incu
 
 ### The docker family
 
-The `docker` family (`crates/docker`) holds the Docker primitives of the [catalogue](#the-catalogue). App-dev enables it from agent 0.42.0 (`NodeExecutorInput::FamilySince`), because its Processes run as host Docker containers. A Process's container start and stop send the parity `docker.container.ensure`, and its restart `docker.container.read` and the parity `docker.container.restart` ([`process.restart`](/reference/gateway-engine#processrestart)). Each primitive talks to the Docker Engine API over its unix socket, one HTTP/1.0 request per connection, and never runs the `docker` command. It targets the Node, because `absent` leaves no container. The receipts of `docker.container.ensure`, `docker.container.restart` and `docker.volume.ensure` are fenced like the host primitives that change a resource; `docker.container.read` only reads.
+The `docker` family (`crates/docker`) holds the Docker primitives of the [catalogue](#the-catalogue). App-dev enables it from agent 0.42.0 (`NodeExecutorInput::FamilySince`), because its Processes run as host Docker containers. A Process's container start and stop send the parity `docker.container.ensure`, and its restart `docker.container.read` and the parity `docker.container.restart` ([`process.restart`](/reference/gateway-engine#processrestart)). Each primitive talks to the Docker Engine API over its unix socket, one HTTP/1.0 request per connection, and never runs the `docker` command. It targets the Node, because `absent` leaves no container. The receipts of `docker.container.ensure`, `docker.container.restart`, `docker.image.ensure` and `docker.volume.ensure` are fenced like the host primitives that change a resource; `docker.container.read` only reads.
 
 | Action | Input | What it does |
 | --- | --- | --- |
-| `docker.container.ensure` | `name`, `state` (`running`, `stopped` or `absent`), `timeout_seconds` (1 to 600), and optionally `stop_seconds`, `force` and `socket`; with `parity` (feature `docker.container.parity`) also `image` | Converges one existing container to the state, reads it back, and answers its changes (`applied`). See below for `parity`. |
+| `docker.container.ensure` | `name`, `state` (`running`, `stopped` or `absent`), `timeout_seconds` (1 to 600), and optionally `stop_seconds`, `force` and `socket`; with `parity` (feature `docker.container.parity`) also `image`; with `create` (feature `docker.container.create`) `image`, `mounts` and `env` | Converges one container to the state, reads it back, and answers its changes (`applied`). Without `create` it does not create a container. See below for `parity` and for `create`. |
 | `docker.container.read` | `name`, `timeout_seconds` (1 to 600), and optionally `socket` and `replay: "first"` | Answers the container's `{"id", "started_at", "status", "image"}` as JSON (`output`). Reads only, outside the journal unless `replay` asks for it. See below. |
 | `docker.container.restart` | `name`, `timeout_seconds` (1 to 600), and optionally `stop_seconds` and `socket`; with `parity` (feature `docker.container.restart_parity`) `image`, `expect` and `restart_seconds` instead of `stop_seconds` | Restarts the container at most once per order and answers `{"restarted", "started_at"}` (`output`), under `parity` `{"restarted", "id", "started_at"}`. See below for `parity`. |
+| `docker.image.ensure` | `name`, `digest`, `state` (`present` or `absent`), `timeout_seconds` (1 to 600), and optionally `socket` | Converges one image to the digest the order names: `present` pulls only when that digest is not local, and `absent` removes that image. See below. |
 | `docker.volume.ensure` | `name`, `labels`, `state` (`present` or `absent`), `timeout_seconds` (1 to 600), and optionally `socket` | Converges one named volume: `present` creates a missing one with the order's labels, and `absent` removes it only when unused and those labels match. See below. |
 
-The input refuses an unknown field, so it carries no command or argument list. Its only image is the `parity` read-back's, which is compared and never sent to Docker. `name` is one Docker container name, `[A-Za-z0-9][A-Za-z0-9_.-]{0,127}`, with no wildcard or separator. `stop_seconds` is Docker's clean-stop wait before a kill, 10 without it, and must be under `timeout_seconds`. `socket` is an absolute path, and the Docker default `/var/run/docker.sock` without it. Anything else fails `docker.input_invalid` before any request.
+The input refuses an unknown field, so it carries no command or argument list. On an order without `create` or `parity`, `image` is an unknown field. A `parity` order's `image` is only compared and is never sent to Docker. A `create` order's `image` is `repository@digest`, the reference sent to Docker, below. `name` is one Docker container name, `[A-Za-z0-9][A-Za-z0-9_.-]{0,127}`, with no wildcard or separator. `stop_seconds` is Docker's clean-stop wait before a kill, 10 without it, and must be under `timeout_seconds`. `socket` is an absolute path, and the Docker default `/var/run/docker.sock` without it. Anything else fails `docker.input_invalid` before any request.
 
 Each read is `GET /containers/<name>/json`; a 404 is a missing container. Docker also resolves an ID prefix, so an answer whose `Name` is not `/<name>` fails `docker.api_failed` before any change. So does an answer without `HostConfig.AutoRemove`. Every change addresses the container by the `Id` that read answered.
 
@@ -2238,7 +2240,7 @@ Docker deletes a container with `HostConfig.AutoRemove` once it stops, so a star
 
 | Found | Ordered | Change |
 | --- | --- | --- |
-| Missing | `running` or `stopped` | Refuses `docker.container_missing`: the primitive never creates a container |
+| Missing | `running` or `stopped`, without `create` | Refuses `docker.container_missing`. Without `create`, the primitive does not create a container |
 | `exited` or `created` | `running` | `POST /containers/<id>/start`; a 304, Docker's answer for a container already running, counts 0 changes |
 | `running` | `stopped` | `POST /containers/<id>/stop?t=<stop_seconds>`; a 304 counts 0 changes |
 | `running` or `exited` as ordered | the same | Nothing: 0 changes |
@@ -2266,6 +2268,33 @@ A parity read parses the inspect as it arrives and keeps only the fields below. 
 | Read-back | the first read's request | `docker.readback_failed` as the first read; then `docker.readback_mismatch` unless `State.Status` is exactly `running` or `exited`, then `docker.image_mismatch` when `image` is named and `Config.Image` is another string |
 
 Any status other than the ordered one runs the change, as before. A `created` container starts; its stop gets a 304 and fails `docker.readback_mismatch`. A `paused` container stops; Docker refuses its start, which fails `docker.api_failed`. A `restarting` container stops; its start gets a 304 and fails `docker.readback_mismatch`. The image is checked only by the read-back, so a container of another image is still started or stopped first. The auto-remove refusal does not apply: a parity stop stops such a container, as the old action did, and its read-back fails when Docker has removed it or reads `removing`.
+
+#### Creating a container
+
+`create: true` (feature `docker.container.create`) lets `docker.container.ensure` create the named container. An executor reports the feature. An order without the field keeps the behaviour above, including `docker.container_missing` when the container is not there, and still refuses `image` as an unknown field. An order with the field needs `create: true`. It takes `name`, `state` (`running` or `stopped`), `image`, `timeout_seconds` (1 to 600), and optionally `mounts`, `env` and `socket`. It has no `absent`, `stop_seconds` or `force`. An unknown field or an explicit `null` fails `docker.input_invalid` before any request.
+
+`image` is one repository and a digest, `name@sha256:` plus 64 lower-case hex digits, with no tag. The create request sends that same reference as `Image`. Docker resolves the repository reference when the manifest digest and the config digest differ. Pulling stays with `docker.image.ensure`.
+
+`mounts` is the whole list the container should have. An omitted list means no mounts. Each mount is `type` (`bind` or `volume`), `source`, `target` and optionally `read_only`. A bind `source` is an absolute path that exists. A volume `source` is one volume name. `target` is an absolute path inside the container, not `/`, with no empty, `.` or `..` segment, and no two mounts share a target. A mount that fails these checks fails `docker.mount_invalid` before any request, so a container that is already there is not replaced.
+
+The primitive reads an image's `VOLUME` paths before it changes a container. A path the order does not mount is the anonymous volume Docker adds. That volume is not drift, and a repeat keeps the container and its data. An explicit mount at that path is used instead.
+
+`env` is an absolute path opened once without following a link, and kept only when fstat shows a regular file of mode `0600`. The primitive reads `KEY=VALUE` lines, skips blank lines and lines that start with `#`, and rejects a bad key, a duplicate key or a NUL. The values go only in the create request's `Env`. A failure names `env` and does not copy the file into the receipt, the result or the log. Extra keys already on the container, such as an image `PATH`, are not drift. An omitted `env` is not compared and is not sent.
+
+| Found | Ordered | Change |
+| --- | --- | --- |
+| Missing | `running` or `stopped` | `POST /containers/create?name=<name>`, then `POST /containers/<id>/start` when `running`. One change |
+| Same image, mounts and env, already `running`, or `exited` or `created` when stopped is ordered | the same | Nothing. A repeat creates nothing. The answer is 0 |
+| Same image, mounts and env, and a status this order can start or stop | the other of `running` or `stopped` | The start or the stop only, after the auto-remove check. One change |
+| Image, mounts or env differ, and the status is `running`, `exited` or `created` | either | Refuses auto-remove, stages the replacement, and keeps the previous container until read-back succeeds. A failed read-back restores it. One change |
+| Image, mounts or env differ, and the status is anything else, such as `paused` | either | Refuses `docker.container_state_unsupported` and does not delete |
+| Not the ordered image, mounts, env or status after the change | either | `docker.readback_mismatch`. The detail says `image differs`, `mounts differ` or `env differs`, and does not include an env value |
+
+A replacement is created under another name and, when the order wants it running, started there while the current container keeps its name. The current container is then renamed aside and the replacement takes the ordered name. The previous container and its writable layer stay until the replacement reads back as ordered, and only then is the previous container removed. A failed read-back, including when Docker accepted the replacement's start and the process has exited, puts the previous container back on the ordered name, starts it when it was running, and removes the replacement.
+
+A container this order left stopped reads `created` or `exited`. The image matches that reference on `Image` or `Config.Image`. Mounts match as a set, including a `VOLUME` Docker filled in. Every ordered env pair must be present.
+
+It meets the [five conditions](#what-a-primitive-may-be). It acts on one container. The order sends the name, the image reference, the mounts and the env file path. It reads the container, changes only a difference, reads it back, and answers 0 on a repeat. The input is typed. The requests are fixed in Rust.
 
 A restart is bound to its order. Its `open` record is synced to disk before it runs (`Journal::append_synced`). Before it calls Docker, `docker.container.restart` writes a `note` record to the executor's [journal](#journal-and-recovery) and syncs it; when the sync is not confirmed, it fails `docker.record_failed` and sends no restart. The note holds the container's `Id` and `State.StartedAt`, under the order's nonce and its `operation`, `action` and `target`. Each order has its own note, whatever its Operation reference holds. Then it sends `POST /containers/<id>/restart?t=<stop_seconds>`. The journal keeps the note while the order is open, through compaction, and hands it to the order's repeat after a crash. The `done` record ends it.
 
@@ -2333,7 +2362,25 @@ They meet the [five conditions](#what-a-primitive-may-be). Each acts on one Dock
 
 `docker.container.ensure` reads back the desired state and answers 0 changes on a repeat; the restart is bound to its order, as the rule allows; the read changes nothing. The input is typed and carries no command; the Rust code fixes every request.
 
-An executor reports `docker.container.ensure` and `docker.container.restart` in its actions from agent 0.42.0, and `docker.container.read` from the next agent release, so the Gateway admits a flow that uses them only on Nodes that report them. It reports `docker.volume.ensure` with the other actions of the family.
+An executor reports `docker.container.ensure` and `docker.container.restart` in its actions from agent 0.42.0, and `docker.container.read` from the next agent release, so the Gateway admits a flow that uses them only on Nodes that report them. It reports `docker.image.ensure` and `docker.volume.ensure` with the other actions of the family.
+
+#### docker.image.ensure
+
+`docker.image.ensure` converges one image to the digest the order names. `present` pulls that digest when it is not already local. `absent` removes that image. `name` is the repository, with an optional registry host and port, and no tag, digest, `..` or `//`. `digest` is `sha256:` and 64 lower-case hex digits. `socket` and `timeout_seconds` follow the checks above. An unknown field fails `docker.input_invalid` before any request.
+
+| Found | Ordered | Change |
+| --- | --- | --- |
+| The digest is the image id, or a `RepoDigests` entry ending in `@` and that digest | `present` | Nothing. A repeat pulls nothing. The answer is 0 |
+| Missing, or another digest | `present` | `POST /images/create?fromImage=<name>&tag=<digest>`. One change |
+| The pull answers HTTP other than 200, an empty stream, or a JSON object with `error` | `present` | `docker.pull_failed` with detail `the pull failed`, and the registry text is omitted |
+| Missing | `absent` | Nothing. A repeat is 0 |
+| The named digest | `absent` | Refuses `docker.image_in_use` when any container's image id matches, stopped ones included, or Docker answers 409. Otherwise deletes that reference |
+| An inspect that is not that digest | `absent` | `docker.api_failed`. It does not delete |
+| Not the digest after a pull, or still there after a delete | either | `docker.readback_mismatch` |
+
+The pull is one HTTP/1.0 request. Docker's stream of JSON objects is read up to the inspect limit. The primitive does not follow a chunked body. An `error` object fails `docker.pull_failed` with the detail `the pull failed`. The registry text stays out of the log and the receipt.
+
+It meets the [five conditions](#what-a-primitive-may-be). It acts on one image. It holds no Orbit name or path: the only fixed path is the Docker default socket. The order sends the repository and the digest. It reads the image, pulls or removes only a difference, reads it back, and answers 0 on a repeat. The input is typed and carries no command.
 
 #### docker.volume.ensure
 
@@ -2365,6 +2412,7 @@ An executor with the `docker` family reports these features (`orbit_executor_doc
 | `docker.container.parity` | `docker.container.ensure` | `parity` and its `image` |
 | `docker.container.restart_parity` | `docker.container.restart` | `parity` and its `image`, `expect` and `restart_seconds` |
 | `docker.container.read_replay` | `docker.container.read` | `replay: "first"` |
+| `docker.container.create` | `docker.container.ensure` | `create`, and with it `image`, `mounts` and `env` |
 
 ### The instance family
 
