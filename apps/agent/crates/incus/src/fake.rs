@@ -1,10 +1,10 @@
 //! A fake Incus for this crate's tests: one unix socket, one JSON document per request target.
 //!
-//! `GET` answers the document. `POST` to a collection stores the body at `<collection>/<name><query>`. `PUT` and `PATCH`
-//! replace the keys they carry, under the `ETag` of the last read, and `PATCH` merges a `config` object (an empty value
-//! removes that key). A network `PATCH` that omits `description` clears it, as Incus does when `networkPatch` delegates
-//! to `networkPut`. `DELETE` removes the document. A write whose `If-Match` is not the current `ETag` answers 412 and
-//! changes nothing.
+//! `GET` answers the document. `POST` to a collection stores the body at `<collection>/<name><query>`, and a profile
+//! create records `project` from the query, as Incus does. `PUT` and `PATCH` replace the keys they carry, under the
+//! `ETag` of the last read, and `PATCH` merges a `config` object (an empty value removes that key). A network `PATCH`
+//! that omits `description` clears it, as Incus does when `networkPatch` delegates to `networkPut`. `DELETE` removes
+//! the document. A write whose `If-Match` is not the current `ETag` answers 412 and changes nothing.
 
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
@@ -33,11 +33,15 @@ struct Doc {
     version: u32,
     /// When false, a `GET` answers no `ETag`, as a malformed Incus.
     etag: bool,
+    /// When set, the next `GET` answers this once, then the stored body.
+    next_get: Option<Value>,
 }
 
 struct State {
     docs: BTreeMap<String, Doc>,
     calls: Vec<Call>,
+    /// A body the `GET` after the next successful write of that target answers once.
+    staged_read: BTreeMap<String, Value>,
 }
 
 /// The socket and the documents behind it. Dropping it closes the directory; the listener thread ends on the next accept.
@@ -56,6 +60,7 @@ impl Fake {
         let state = Arc::new(Mutex::new(State {
             docs: BTreeMap::new(),
             calls: Vec::new(),
+            staged_read: BTreeMap::new(),
         }));
         let shared = Arc::clone(&state);
         std::thread::spawn(move || {
@@ -83,7 +88,15 @@ impl Fake {
     /// holds the network. A body that already names one, such as `default` for a shared bridge, keeps it.
     pub(crate) fn insert(&self, target: &str, mut body: Value) {
         stamp_network_project(target, &mut body);
-        self.state.lock().expect("state").docs.insert(target.to_owned(), Doc { body, version: 1, etag: true });
+        self.state.lock().expect("state").docs.insert(
+            target.to_owned(),
+            Doc {
+                body,
+                version: 1,
+                etag: true,
+                next_get: None,
+            },
+        );
     }
 
     /// Replaces the document and bumps its `ETag`, as a writer other than this order.
@@ -96,8 +109,18 @@ impl Fake {
                 body,
                 version,
                 etag: true,
+                next_get: None,
             },
         );
+    }
+
+    /// After the next successful `PUT` or `PATCH` of `target`, one `GET` answers `body` and stores nothing of it.
+    pub(crate) fn answer_after_write(&self, target: &str, body: Value) {
+        self.state
+            .lock()
+            .expect("state")
+            .staged_read
+            .insert(target.to_owned(), body);
     }
 
     /// The next `GET` of `target` answers no `ETag`.
@@ -195,10 +218,14 @@ fn answer(
     if_match: Option<&str>,
 ) -> (u16, Value, Option<String>) {
     match method {
-        "GET" => state.docs.get(target).map_or_else(not_found, |doc| {
+        "GET" => {
+            let Some(doc) = state.docs.get_mut(target) else {
+                return not_found();
+            };
             let etag = doc.etag.then(|| tag(doc.version));
-            (200, doc.body.clone(), etag)
-        }),
+            let body = doc.next_get.take().unwrap_or_else(|| doc.body.clone());
+            (200, body, etag)
+        }
         "DELETE" => state
             .docs
             .remove(target)
@@ -213,13 +240,13 @@ fn create(state: &mut State, target: &str, body: &Value) -> (u16, Value, Option<
     let Some(name) = body["name"].as_str() else {
         return (400, json!({"error": "no name"}), None);
     };
-    let (collection, query) = target
+    let (collection, raw_query) = target
         .split_once('?')
         .map_or((target, ""), |(path, query)| (path, query));
-    let query = if query.is_empty() {
+    let query = if raw_query.is_empty() {
         String::new()
     } else {
-        format!("?{query}")
+        format!("?{raw_query}")
     };
     let key = format!("{collection}/{}{query}", encode(name));
     if state.docs.contains_key(&key) {
@@ -235,6 +262,14 @@ fn create(state: &mut State, target: &str, body: &Value) -> (u16, Value, Option<
         if collection == "/1.0/networks" {
             object.entry("managed").or_insert(json!(true));
         }
+        if collection.ends_with("/profiles") {
+            if let Some(project) = raw_query
+                .split('&')
+                .find_map(|part| part.strip_prefix("project="))
+            {
+                object.entry("project").or_insert_with(|| json!(project));
+            }
+        }
     }
     // Incus also sets `project` to the project that holds the network. The query names that project.
     stamp_network_project(&key, &mut stored);
@@ -244,6 +279,7 @@ fn create(state: &mut State, target: &str, body: &Value) -> (u16, Value, Option<
             body: stored.clone(),
             version: 1,
             etag: true,
+            next_get: None,
         },
     );
     (200, stored, None)
@@ -288,12 +324,14 @@ fn write(
     if method == "PATCH" && body.get("description").is_none() && network_document(target) {
         object.insert("description".to_owned(), json!(""));
     }
+    let next_get = state.staged_read.remove(target);
     state.docs.insert(
         target.to_owned(),
         Doc {
             body: stored.clone(),
             version,
             etag: true,
+            next_get,
         },
     );
     (200, stored, Some(tag(version)))

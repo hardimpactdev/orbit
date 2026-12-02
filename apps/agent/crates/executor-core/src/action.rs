@@ -253,6 +253,10 @@ actions! {
     /// Read the driver and configuration of one Incus storage pool through the Incus API (ADR 0271 N3). Read-only. Its target
     /// is the Node.
     IncusPoolRead = "incus.pool.read", Incus, Node, read_only;
+    /// One Incus profile's description, configuration and devices, or its absence, through the Incus API (ADR 0271 N3). Its target is the Node.
+    IncusProfileEnsure = "incus.profile.ensure", Incus, Node, fenced;
+    /// Read one Incus profile's description, configuration, devices and users through the Incus API (ADR 0271 N3). Read-only. Its target is the Node.
+    IncusProfileRead = "incus.profile.read", Incus, Node, read_only;
     /// One custom Incus storage volume copied from a source volume or snapshot, or absent, through the Incus API (ADR 0271 N3).
     /// Its target is the Node.
     IncusVolumeEnsure = "incus.volume.ensure", Incus, Node, fenced;
