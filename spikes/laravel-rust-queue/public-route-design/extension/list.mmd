@@ -1,26 +1,53 @@
 sequenceDiagram
-  %% Target design: Extension List on the ordinary Gateway. Source: docs/reference/extensions.md and the 4225 List brief.
+  %% Target design: Extension List R2 on the ordinary Gateway. Source: docs/reference/extensions.md and the 4225 List brief.
   %% status: draft
   %% command: extension:list
   %% kind: extension.list
   autonumber
   %% lane CLI icon=terminal pill=caller tone=gray
-  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane PHP icon=gateway pill=intent tone=blue
+  %% lane R icon=server pill=executes tone=green
   participant CLI as CLI / API<br/>orbit · clients
-  participant GW as Gateway<br/>extension settings
-  CLI->>GW: extension:list<br/>GET /extensions
+  participant PHP as PHP Gateway<br/>ordinary ingress
+  participant R as Rust Gateway<br/>private read
+  CLI->>PHP: extension:list<br/>GET /extensions
   %%> Command:
   %%> - orbit extension:list
   %%> - syntax: extension:list [--json]
+  Note over PHP: Admit Gateway read
+  %%> Requirements:
+  %%> - Authenticate the active WireGuard peer and enforce ServingNode::Gateway before resolving the provider catalog.
   alt Gateway access granted
-    Note over GW: Read extension switches<br/>registered slug order
-    %%> Result:
-    %%> - Each registered slug maps to true only for the stored value 1 under its Gateway setting.
-    GW-->>CLI: Return switch states<br/>200 with request ID
-    %%> Result:
-    %%> - The CLI renders one row per returned slug.
+    PHP->>R: Read extension switches<br/>ordered PHP provider catalog
+    %%> Input:
+    %%> - Registered slugs in the active PHP release's provider order, through one private Gateway-local call.
+    Note over R: Read one settings snapshot
+    %%> How:
+    %%> - Bulk read the exact enabled keys in Gateway scope 0. Check the nullable value and protection marker in that same snapshot.
+    alt Compatible settings
+      R-->>PHP: Return ordered booleans
+      %%> Result:
+      %%> - Follow catalog order. Only the exact logical string 1 enables a slug. Missing, null and other plain values are false.
+      PHP-->>CLI: Return switch states<br/>200 with request ID
+      %%> Result:
+      %%> - PHP writes the stock data map and meta.request_id. The CLI renders rows using its existing discovery logic.
+    else Settings need PHP decoding
+      R-->>PHP: Decline the private read
+      %%> Result:
+      %%> - A protected non-null switch leaves response ownership with the stock reader and its normal decryption behavior.
+      PHP-->>CLI: Return stock outcome
+      %%> Result:
+      %%> - Use the existing PHP read and public envelope for this scope.
+    else Private read fails
+      R--xPHP: Return reader error
+      %%> Result:
+      %%> - A query, projection or private transport error fails the selected read.
+      PHP--xCLI: Return API error
+      %%> Result:
+      %%> - Keep the ordinary Gateway error envelope and request ID.
+    end
   else Gateway access refused
-    GW--xCLI: Return access error
+    PHP--xCLI: Return access error
     %%> Result:
     %%> - The CLI can show its offline list with unknown state and the original error details.
   end
