@@ -1,0 +1,83 @@
+#!/bin/bash
+set -euo pipefail
+trap 'printf "namespace failed at line %s\n" "$LINENO" >&2' ERR
+umask 077
+owner=$1
+attempt=$2
+proof=$(dirname "$0")
+runtime="$attempt/runtime"
+install -d -m700 -o orbit -g orbit "$runtime"
+install -d -m700 "$runtime/target"
+ip link set lo up
+sysctl -qw net.ipv4.ip_unprivileged_port_start=443
+unshare --net sleep infinity &
+target=$!
+for _ in {1..100}; do
+    net=$(readlink "/proc/$target/ns/net")
+    [[ $net != "$(readlink /proc/self/ns/net)" ]] && break
+    sleep .02
+done
+[[ $net != "$(readlink /proc/self/ns/net)" ]]
+printf '%s\n%s\n' "$(readlink /proc/self/ns/net)" "$net" > "$attempt/namespaces"
+ip link add md3gateway type veth peer name md3target
+ip link set md3target netns "$target"
+ip addr add 10.231.0.1/30 dev md3gateway
+ip link set md3gateway up
+enter() { nsenter --target "$target" --net -- "$@"; }
+enter ip addr add 10.231.0.2/30 dev md3target
+enter ip link set md3target up
+enter ip link set lo up
+
+T="$runtime/target"
+ssh-keygen -q -t ed25519 -N '' -f "$T/host"
+cat > "$T/sshd.conf" <<CONF
+Port 22
+ListenAddress 10.231.0.2
+HostKey $T/host
+AuthorizedKeysFile none
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+UsePAM no
+PidFile $T/sshd.pid
+LogLevel VERBOSE
+CONF
+enter /usr/sbin/sshd -D -e -f "$T/sshd.conf" > "$T/sshd.log" 2>&1 &
+sshd=$!
+printf '%s\n' "Disable fixture host-state canary" > "$T/canary"
+export LC_ALL=C
+snapshot() {
+    printf 'sshd_pid=%s\n' "$sshd"
+    printf 'listener_state\n'
+    enter ss -H -ltn | sort
+    printf 'network\n'
+    enter ip -j addr show
+    printf 'exporter_package\n'
+    dpkg-query -W -f='${Status} ${Version}\n' prometheus-node-exporter 2>/dev/null || true
+    printf 'state_checksums\n'
+    (cd "$T"; sha256sum canary host.pub sshd.conf sshd.log)
+}
+ready=
+for _ in {1..40}; do
+    if keyscan=$(ssh-keyscan -T 1 -t ed25519 10.231.0.2 2>/dev/null); then
+        if [[ $(cut -d' ' -f2-3 <<< "$keyscan") == "$(cut -d' ' -f1-2 "$T/host.pub")" ]]; then
+            ready=yes
+            break
+        fi
+    fi
+    kill -0 "$sshd" || { cat "$T/sshd.log" >&2; exit 1; }
+    sleep .05
+done
+[[ $ready == yes ]] || { cat "$T/sshd.log" >&2; exit 1; }
+sleep .2
+install -m600 -o orbit -g orbit "$T/host.pub" "$runtime/target.pub"
+snapshot > "$attempt/host-before.txt"
+status=0
+runuser -u orbit -- env -i PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin HOME=/home/orbit \
+    PYTHONDONTWRITEBYTECODE=1 python3 "$proof/probe.py" run "$owner" "$attempt" || status=$?
+snapshot > "$attempt/host-after.txt"
+if ! cmp "$attempt/host-before.txt" "$attempt/host-after.txt"; then
+    printf 'Target host state changed\n' >&2
+    exit 1
+fi
+printf 'host_unchanged=yes sshd_host_key_verified=yes\n'
+exit "$status"
