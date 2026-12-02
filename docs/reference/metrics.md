@@ -2,9 +2,7 @@
 title: "Metrics role"
 description: "What the metrics role runs, how to enable, inspect, and disable it, and how Grafana access is authorized."
 covers:
-  - apps/gateway/app/Actions/Metrics/{AdmitMetricsRoleAction,AdmitMetricsCredentialResetAction}.php
-  - apps/gateway/app/Infrastructure/Metrics/**
-  - apps/gateway/app/Domain/Metrics/**
+  - apps/gateway/app/{Actions/Metrics/{AdmitMetricsRoleAction,AdmitMetricsCredentialResetAction}.php,Infrastructure/Metrics/**,Domain/Metrics/**}
   - apps/gateway/app/Actions/Nodes/ShowNodeMetricsAction.php
   - apps/gateway/app/Domain/Nodes/ManagedNodeEligibility.php
   - apps/gateway/app/Http/{Controllers/Api/MetricsController,Controllers/Api/GrafanaAccessAuthorizationController,Controllers/Api/TaskInsightsMetricsController,Middleware/RequireMetricsNode}.php
