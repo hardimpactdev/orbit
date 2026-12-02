@@ -102,7 +102,8 @@ final readonly class StartVaultOperationAction
         if ($operation->wasRecentlyCreated) {
             $digest = $this->secrets->store($operation, [...$configuration, 'ca_file' => rtrim(Config::string('orbit.home'), '/').'/ca/root.pem']);
             $state = $operation->state;
-            $state['engine']['vault_snapshot'] = $digest;
+            $engine = ValidatedData::object($state['engine'] ?? []);
+            $state['engine'] = [...$engine, 'vault_snapshot' => $digest];
             $operation->update(['state' => $state]);
         }
 

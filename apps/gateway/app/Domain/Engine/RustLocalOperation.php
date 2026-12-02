@@ -91,13 +91,14 @@ final readonly class RustLocalOperation
     private static function ownsVault(Operation $operation, array $engine): bool
     {
         $fence = OperationStore::lockKey('vault', $operation->target_id);
+        $receiptPlan = $engine['receipt_plan'] ?? null;
 
         return in_array($operation->kind, self::VaultKinds, true) && $operation->operation_version === 1
             && $operation->parent_operation_id === null && $operation->target_type === 'vault'
             && $operation->node_id === $operation->target_id && $engine['local_plan'] === $operation->kind.'.r1'
             && ($operation->status->terminal() || $operation->lock_key === $fence)
-            && ($engine['receipt_plan']['kind'] ?? null) === $operation->kind
-            && ($engine['receipt_plan']['fence'] ?? null) === $fence;
+            && is_array($receiptPlan) && ($receiptPlan['kind'] ?? null) === $operation->kind
+            && ($receiptPlan['fence'] ?? null) === $fence;
     }
 
     private static function ownsMetricsCredentialReset(Operation $operation, mixed $source): bool

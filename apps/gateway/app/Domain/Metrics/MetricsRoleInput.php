@@ -23,7 +23,7 @@ final readonly class MetricsRoleInput
      */
     public static function publicationNodes(array $input): array
     {
-        $nodes = [data_get($input, 'caddy.node_id'), ...data_get($input, 'fleet.*.service.caddy.node_id', [])];
+        $nodes = [data_get($input, 'caddy.node_id'), ...(array) data_get($input, 'fleet.*.service.caddy.node_id', [])];
         $nodes = array_values(array_unique(array_filter($nodes, is_int(...))));
         sort($nodes);
 

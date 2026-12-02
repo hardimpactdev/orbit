@@ -53,7 +53,7 @@ final readonly class RustAnalyticsUpdate
         $read = ['name' => $after['container'], 'labels' => self::Labels, 'timeout_seconds' => 3];
         $observation = $this->worker->read($node->id, ['container' => ['docker.container.read', $read]])['container'] ?? [];
         $labels = $observation['labels'] ?? null;
-        if (! is_array($labels) || $labels != array_combine(self::Labels, ['true', 'process', (string) $input['process_id'], $after['spec']])
+        if (! is_array($labels) || $labels != array_combine(self::Labels, ['true', 'process', (string) ValidatedData::integer($input['process_id']), $after['spec']])
             || ($observation['status'] ?? null) !== 'running' || ($observation['image'] ?? null) !== $after['image']
             || ! is_string($observation['id'] ?? null) || ! is_string($observation['started_at'] ?? null)) {
             return null;

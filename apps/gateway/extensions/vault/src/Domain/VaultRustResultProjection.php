@@ -39,13 +39,13 @@ final readonly class VaultRustResultProjection implements DirectOperationProject
             $outcome = ValidatedData::object($engine['receipt_outcome'] ?? []);
             $status = $outcome['status'] ?? null;
             $result = ValidatedData::object($outcome['result'] ?? []);
-            $effects = $engine['vault_effects'] ?? [];
+            $effects = ValidatedData::object($engine['vault_effects'] ?? []);
             $revision = $this->secrets->protectedRevision($current);
             if (! RustLocalOperation::owns($current) || ! in_array($status, ['succeeded', 'failed', 'cancelled'], true)
                 || $revision === null || $revision !== ($engine['vault_snapshot'] ?? null)
                 || isset($engine['vault_workspace_until'])
                 || ! is_int($engine['started_ms'] ?? null) || ! is_int($engine['finished_ms'] ?? null)
-                || ! is_array($effects) || array_any($effects, static fn (mixed $effect): bool => ! is_array($effect) || ($effect['phase'] ?? null) !== 'confirmed')) {
+                || array_any($effects, static fn (mixed $effect): bool => ! is_array($effect) || ($effect['phase'] ?? null) !== 'confirmed')) {
                 throw new VaultException('operation.completion_unproven', 'The Vault worker has not settled every admitted effect.', 409);
             }
             if ($status === 'succeeded') {
@@ -78,8 +78,11 @@ final readonly class VaultRustResultProjection implements DirectOperationProject
             return;
         }
 
-        $wanted = ValidatedData::object($operation->input['intent']['wanted'][0] ?? []);
-        $cipher = $effects['cipher-create']['cipher'] ?? null;
+        $intent = ValidatedData::object($operation->input['intent'] ?? []);
+        $entries = $intent['wanted'] ?? null;
+        $wanted = is_array($entries) ? ValidatedData::object($entries[0] ?? []) : [];
+        $create = ValidatedData::object($effects['cipher-create'] ?? []);
+        $cipher = $create['cipher'] ?? null;
         if ($wanted === [] || ($data['sources'] ?? null) !== [$wanted['source']] || ($data['fingerprints'] ?? null) !== [$wanted['fingerprint']]
             || ($cipher !== null && ($data['cipher_ids'] ?? null) !== [$cipher])) {
             throw new VaultException('operation.completion_unproven', 'The Vault sync result does not match the admitted item.', 409);
