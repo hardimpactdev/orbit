@@ -78,8 +78,8 @@
       "swamp_proofs": [
         {
           "case_id": "instance-complete-no-work-stock",
-          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/complete/evidence/phase-1-preflight.json",
-          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/complete/evidence/wave4-preflight.json",
+          "notes": "Native workflow validation and scoped Gateway and Rust checks passed. Live execution awaits a fixture-owned worker and isolated app-dev placement with a genuine retaken seed.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -88,8 +88,8 @@
         },
         {
           "case_id": "instance-complete-composed-stock",
-          "evidence_path": null,
-          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver. Composed R1 uses product Swamp in the stock PHP path. Approved chart is instance-create-register/complete.mmd.",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/complete/evidence/wave4-preflight.json",
+          "notes": "Native workflow validation and scoped Gateway and Rust checks passed. Live execution awaits a fixture-owned worker and isolated app-dev placement with a genuine retaken seed. The composed case also needs a Rust guest execution plan.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -395,8 +395,8 @@
       "swamp_proofs": [
         {
           "case_id": "instance-fleet-stock",
-          "evidence_path": null,
-          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/fleet/evidence/wave4-component.json",
+          "notes": "Native workflow validation passed. Component checks cover the lock-free PHP handover and the Rust claim, graph, signed order persistence and stable retry identity. Live paired execution awaits a qualified nested-fleet placement.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
