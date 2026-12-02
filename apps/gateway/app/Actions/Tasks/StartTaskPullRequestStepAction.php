@@ -46,7 +46,7 @@ final readonly class StartTaskPullRequestStepAction
 
     /**
      * @param  Closure(): TaskPullRequestTarget  $read
-     * @param  array<string, mixed>  $extra
+     * @param  array{head_sha:string, mode?:string, reviewer?:string}  $extra
      */
     private function admit(string $kind, Task $group, string $prefix, string $caller, string $request, Closure $read, array $extra): Operation
     {

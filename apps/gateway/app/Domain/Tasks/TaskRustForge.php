@@ -18,6 +18,7 @@ use App\Infrastructure\Engine\RustEngineWorker;
 use App\Infrastructure\GitHub\HttpGitHubApi;
 use App\Models\Operation;
 use App\Models\Task;
+use App\Support\ValidatedData;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 
@@ -56,7 +57,7 @@ final readonly class TaskRustForge
     public function admit(string $kind, Task $group, TaskPullRequestTarget $target, array $input, string $caller, string $request): Operation
     {
         return $this->local->admit(
-            $kind, OperationKinds::TaskGroupTarget, $group->id, $input['node_id'], $input,
+            $kind, OperationKinds::TaskGroupTarget, $group->id, ValidatedData::integer($input['node_id']), $input,
             $request, $kind.'.r1', ['base_ref' => $target->pull->baseRef],
             OperationStore::lockKey(OperationKinds::TaskGroupTarget, $group->id), $caller,
         );
@@ -77,7 +78,8 @@ final readonly class TaskRustForge
     /** The NATS subscriber issues the write grant once for the durable local plan before handing it to Rust. */
     public function prepare(Operation $operation): void
     {
-        if (! self::binds($operation, $operation->state['engine'] ?? [])) {
+        $engine = $operation->state['engine'] ?? null;
+        if (! is_array($engine) || ! self::binds($operation, ValidatedData::object($engine))) {
             return;
         }
         $this->execution->synchronized($operation->target_id, fn () => $this->grant($operation->refresh()));
@@ -87,7 +89,7 @@ final readonly class TaskRustForge
     {
         $state = $operation->state ?? [];
         $engine = $state['engine'] ?? [];
-        if (! is_array($engine) || ! self::binds($operation, $engine) || $operation->status->terminal()
+        if (! is_array($engine) || ! self::binds($operation, ValidatedData::object($engine)) || $operation->status->terminal()
             || ($engine['start_pending'] ?? null) !== true || $operation->cancel_requested_at !== null
             || ! is_int($engine['deadline_ms'] ?? null) || Engine::nowMs() >= $engine['deadline_ms']
             || isset($engine['forge_grant']) || isset($engine['forge_grant_refused'])) {
@@ -122,7 +124,7 @@ final readonly class TaskRustForge
         DB::transaction(function () use ($operation, $engine): void {
             $current = Operation::query()->lockForUpdate()->findOrFail($operation->id);
             $state = $current->state ?? [];
-            $state['engine'] = [...$state['engine'], ...array_intersect_key($engine, array_flip(['forge_grant', 'forge_grant_refused']))];
+            $state['engine'] = [...ValidatedData::object($state['engine']), ...array_intersect_key($engine, array_flip(['forge_grant', 'forge_grant_refused']))];
             $this->store->change($current, ['state' => $state], onlyWhileOpen: true);
         });
     }
@@ -130,7 +132,9 @@ final readonly class TaskRustForge
     private function dependencyLineage(Operation $operation, Task $group): bool
     {
         try {
-            $current = app(DependencyBatchMergeGuard::class)->lineage($group, $operation->input['publish_operation_id'], $operation->input['head_sha']);
+            $current = app(DependencyBatchMergeGuard::class)->lineage(
+                $group, ValidatedData::integer($operation->input['publish_operation_id']), ValidatedData::string($operation->input['head_sha']),
+            );
         } catch (ResourceOperationException) {
             return false;
         }

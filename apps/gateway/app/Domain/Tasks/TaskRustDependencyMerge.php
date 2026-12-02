@@ -46,7 +46,8 @@ final readonly class TaskRustDependencyMerge
         }
         $state = $operation->state ?? [];
         $state[self::Provider] = true;
-        $state['swamp_start']['workflow'] = self::Workflow;
+        $start = ValidatedData::object($state['swamp_start']);
+        $state['swamp_start'] = [...$start, 'workflow' => self::Workflow];
         $this->store->change($operation, ['state' => $state]);
         app(SwampDispatch::class)->start($operation);
     }
