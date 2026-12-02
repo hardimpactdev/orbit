@@ -1,6 +1,6 @@
 # tasks.sync
 
-Draft for owner review on Beast 4225. [Numbered chart](sync.mmd) · chart blob `aab25c558c32aa0a81ae2c1c7107a569dc41a705`.
+Draft for owner review on Beast 4225. [Numbered chart](sync.mmd) · chart blob `3c78aabb482d98d880cbfac3641bcdf54908aeae`.
 
 ## Selected scope
 
@@ -13,6 +13,8 @@ The candidate ports the existing Gateway DAG and evidence checks. It adds zero h
 Use an already admitted disposable copy per leg with its real UID, a populated mirror, the new default object already present in the copy, the origin-tracking ref still at the old value, and no admitted approval or stale pin. Use the same authorized POST, scope and executor version on stock signed PHP and the candidate. Keep a clean copy whose task branch stays behind by a known amount. Record before and after the origin-tracking ref, task branch, HEAD, status and stash count. Compare the public terminal `default_commit`, `branch_commit`, `behind_by` and `work` to an independent Git read under the real copy identity.
 
 The selected fixture has **12 distinct signed orders and 12 terminal receipts** on each leg. Fetch and two pre-reads are three, move is one, post-reads are three, cleanup is five. The cleanup's mirror HEAD exists and pin is absent, so it reads the pin and skips unpin. There is one logical origin fetch and no bundle transfer. Report retries, one logical start event, deadline deliveries and caller polls separately. A same-head comparison would omit move. Stock may use a signed journal query over its pinned SSH recovery channel when receipts go missing. No ordinary admitted copy is assumed available for this design pass. The comparison is proposed and unrun.
+
+The 12-order path exercises the signed contract that already exists in PHP. Missing-object import, absent mirror HEAD, old pin, approved ancestry checks and removal/cancellation are documented as conditional source branches. Their order counts differ. In the retained scope the candidate must support those bound terminal/recovery branches if encountered after eligibility. Never adopt the Swamp fallback for an unresolved signed effect.
 
 ## Source pins
 

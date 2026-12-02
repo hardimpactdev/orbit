@@ -38,11 +38,13 @@ sequenceDiagram
   %%> - Two signed reads capture remote ref and object availability plus branch, repository root and work counts. Use agent in the admitted guest.
   opt missing object
     EN->>N: Import the pinned objects<br/>10 signed orders
-    |How: | - Pin the mirror ref, create a bundle, stage it with tight ownership, check its hash and fetch objects only. Dependencies are fixed by TaskSyncEngineFlow. Six drop rows then remove owned scratch before the ref can move, with absent pin or mirror skipping orders.
+    %%> How:
+    %%> - Pin the mirror ref, create a bundle, stage it with tight ownership, check its hash and fetch objects only. Dependencies are fixed by TaskSyncEngineFlow. Six drop rows then remove owned scratch before the ref can move, with absent pin or mirror skipping orders.
   end
   opt remote ref differs
     EN->>N: Move the remote ref<br/>git.ref.ensure · CAS
-    |How: | - Compare with the observed old value. Preserve HEAD, the task branch, the worktree and stashes. A concurrent value returns the parity refusal.
+    %%> How:
+    %%> - Compare with the observed old value. Preserve HEAD, the task branch, the worktree and stashes. A concurrent value returns the parity refusal.
   end
   EN->>N: Read back copy evidence
   %%> How:
