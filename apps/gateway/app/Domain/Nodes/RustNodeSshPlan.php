@@ -50,7 +50,7 @@ final readonly class RustNodeSshPlan
         if (Operation::query()->where('kind', $competingKind)->where('target_type', 'node')->where('target_id', $node->id)
             ->where(static fn (Builder $query) => $query->whereIn('status', OperationStatus::openValues())
                 ->orWhereNotNull('lock_key')
-                ->orWhere(static fn (Builder $timeout) => $timeout->where('error_code', 'operation.timed_out')
+                ->orWhere(static fn (Builder $timeout) => $timeout->where('status', OperationStatus::Failed)->whereNotNull('state->native_timeout')
                     ->whereNotNull('state->swamp_start')->whereNull('state->native_cancel_confirmed_at')
                     ->where(static fn (Builder $state) => $state->whereNull('state->native_timeout->native_terminal_status')
                         ->orWhere('state->native_timeout->native_terminal_status', 'unproven'))))
