@@ -172,9 +172,14 @@ pub use trust::trust_ensure;
 pub use unit::{manager_ensure, unit_ensure, unit_ensure_answer, Ensured};
 pub use unit_once::{unit_restart, unit_signal};
 pub use unit_parity::{unit_read, Attempt};
-pub use postgres_acl::{postgres_acl_ensure, postgres_acl_read, postgres_schema_acl_read};
+pub use postgres_acl::{
+    postgres_acl_ensure, postgres_acl_read, postgres_acl_restrict, postgres_schema_acl_read,
+};
 pub use postgres_login::postgres_login_read;
-pub use postgres_create::{postgres_role_create, postgres_role_credential_ensure};
+pub use postgres_create::{
+    postgres_database_create, postgres_database_read, postgres_role_create,
+    postgres_role_credential_ensure,
+};
 pub use postgres_load::postgres_plain_load;
 pub use postgres_managed::{postgres_catalog_read, postgres_row_update};
 pub use postgres_removal::{postgres_database_drop, postgres_database_guard, postgres_role_drop, postgres_role_read};

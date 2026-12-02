@@ -16,7 +16,7 @@ Route::middleware([
     Route::get('database-connections', [DatabaseConnectionsController::class, 'index'])
         ->middleware(RouteRustFamily::class.':database')->name('database:list');
     Route::post('database-connections', [DatabaseConnectionsController::class, 'store'])
-        ->name('database:create');
+        ->middleware(RouteRustFamily::class.':database_create')->name('database:create');
     Route::get('database-connections/{database_connection}', [DatabaseConnectionsController::class, 'show'])
         ->where('database_connection', '[a-z0-9]+(?:-[a-z0-9]+)*')
         ->middleware(RouteRustFamily::class.':database')->name('database:show');

@@ -374,14 +374,20 @@ actions! {
     PostgresAclEnsure = "postgres.acl.ensure", Host, Node, fenced, once_per_order;
     /// Direct privilege read of one identified PostgreSQL resource.
     PostgresAclRead = "postgres.acl.read", Host, Node, fenced, once_per_order;
+    /// Converge one typed PUBLIC or owner privilege on an identified PostgreSQL resource.
+    PostgresAclRestrict = "postgres.acl.restrict", Host, Node, fenced, once_per_order;
     /// Read the fixed current-schema catalogue of one exact PostgreSQL run.
     PostgresCatalogRead = "postgres.catalog.read", Host, Node, fenced, once_per_order;
+    /// Create a fresh database for the identified PostgreSQL owner.
+    PostgresDatabaseCreate = "postgres.database.create", Host, Node, fenced, at_most_once;
     /// Drop one PostgreSQL database with a previously attested identity.
     PostgresDatabaseDrop = "postgres.database.drop", Host, Node, fenced, once_per_order;
     /// Converge one `PostgreSQL` database to present or absent. Its target is the Node.
     PostgresDatabaseEnsure = "postgres.database.ensure", Host, Node, fenced;
     /// Read live identity and blockers for one PostgreSQL database and its owner.
     PostgresDatabaseGuard = "postgres.database.guard", Host, Node, fenced, once_per_order;
+    /// Read a named PostgreSQL database's OID or verify its absence.
+    PostgresDatabaseRead = "postgres.database.read", Host, Node, fenced, once_per_order;
     /// Write one snapshot file of one `PostgreSQL` database. Its target is the Node.
     PostgresDump = "postgres.dump", Host, Node, fenced;
     /// Converge one privilege set of one `PostgreSQL` role on one database to present or absent. Its target is the Node.
@@ -602,9 +608,11 @@ mod tests {
         for action in [
             Action::PostgresAclEnsure,
             Action::PostgresAclRead,
+            Action::PostgresAclRestrict,
             Action::PostgresCatalogRead,
             Action::PostgresDatabaseDrop,
             Action::PostgresDatabaseGuard,
+            Action::PostgresDatabaseRead,
             Action::PostgresLoginRead,
             Action::PostgresPlainLoad,
             Action::PostgresRoleCreate,
@@ -620,6 +628,8 @@ mod tests {
             assert_eq!(action.replay(&input), Replay::OncePerOrder, "{action}");
             assert!(!action.outside_journal(&input), "{action}");
         }
+        assert_eq!(Action::PostgresDatabaseCreate.replay(&input), Replay::AtMostOnce);
+        assert!(!Action::PostgresDatabaseCreate.outside_journal(&input));
     }
 
     #[test]

@@ -28,6 +28,7 @@ pub(super) fn register(routing: &mut Routing) {
 
 // A definition becomes routable only alongside its guarded admission and host contract.
 const ENGINE_DEFINITIONS: &[&engine::Definition] = &[
+    &create::worker::ENGINE,
     &server_destroy::ENGINE,
     &server_close::ENGINE,
     &server_create::ENGINE,
@@ -94,11 +95,7 @@ mod tests {
         for kind in ["database.read", "database.update", "database.write", "database.destroy", "database.import", "database_user.create"] {
             assert!((handler.supports)(kind), "{kind}");
         }
-        for kind in [
-            "database.create",
-        ] {
-            assert!(!(handler.supports)(kind), "{kind}");
-        }
+        assert!((handler.supports)("database.create"));
     }
 
     #[test]

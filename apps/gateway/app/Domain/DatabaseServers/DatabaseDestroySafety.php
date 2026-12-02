@@ -53,9 +53,11 @@ final readonly class DatabaseDestroySafety
 
     public function assertNoRustMutation(int $server): void
     {
-        if (Operation::query()->whereIn('kind', ['database.destroy', 'database.import'])
+        if (Operation::query()->whereIn('kind', ['database.create', 'database.destroy', 'database.import'])
             ->where('lock_key', OperationStore::lockKey('database_server', $server))
-            ->where('state->engine->owner', 'rust')->whereIn('status', OperationStatus::openValues())->exists()) {
+            ->where('state->engine->owner', 'rust')
+            ->where(static fn ($query) => $query->whereIn('status', OperationStatus::openValues())
+                ->orWhere('state->engine->hold_resource', true))->exists()) {
             throw new ResourceOperationException('operation.target_busy', 'Another Operation owns this target.', 409);
         }
     }

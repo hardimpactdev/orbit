@@ -24,11 +24,13 @@ if (is_string($configuredHome) && $configuredHome !== '') {
 $gatewayPath = static fn (string $path): string => str_starts_with($path, '/') ? $path : base_path($path);
 
 return [
+    'rust_database_create_server' => env('ORBIT_RUST_DATABASE_CREATE_SERVER', ''),
     'rust_database_server_create_node' => env('ORBIT_RUST_DATABASE_SERVER_CREATE_NODE', ''),
     'rust_family_sockets' => [
         'activity' => env('ORBIT_RUST_ACTIVITY_SOCKET', ''),
         'firewall' => env('ORBIT_RUST_FIREWALL_SOCKET', ''),
         'database' => env('ORBIT_RUST_DATABASE_SOCKET', ''),
+        'database_create' => env('ORBIT_RUST_DATABASE_CREATE_SOCKET', ''),
         'database_import' => env('ORBIT_RUST_DATABASE_IMPORT_SOCKET', ''),
         'database_server_create' => env('ORBIT_RUST_DATABASE_SERVER_CREATE_SOCKET', ''),
         'database_server' => env('ORBIT_RUST_DATABASE_SERVER_SOCKET', ''),

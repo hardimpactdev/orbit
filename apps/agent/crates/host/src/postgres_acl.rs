@@ -90,6 +90,94 @@ enum Resource {
     Default { object: Kind },
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Restriction {
+    DatabasePublic,
+    SchemaPublic,
+    SchemaOwner,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Restrict {
+    run: Target,
+    cluster: Cluster,
+    database: String,
+    database_oid: u32,
+    owner: String,
+    owner_oid: u32,
+    schema_oid: Option<u32>,
+    restriction: Restriction,
+    #[serde(rename = "sealed")]
+    _sealed: String,
+}
+
+/// Applies and reads back one database or public-schema ACL change.
+///
+/// # Errors
+///
+/// The cluster, owner, database, schema, ACL or commit could not be verified.
+pub fn postgres_acl_restrict(order: &VerifiedOrder, key: &Path) -> Result<Value, Failure> {
+    let input: Restrict = database_run::input(order)?;
+    validate_role(&input.run, &input.owner)?;
+    validate_names(&[&input.database])?;
+    let login: Login = database_run::secret(order, key)?;
+    let run = Run::attach(&input.run)?;
+    within(run.deadline, async {
+        let client = session(&run, &input.database, &login.password).await?;
+        input.cluster.check(&client).await?;
+        lock_roles(&client).await?;
+        check_role(&client, &input.owner, input.owner_oid).await?;
+        if database_oid(&client, &input.database, input.owner_oid).await? != Some(input.database_oid) {
+            return Err(stale());
+        }
+        let schema_oid: u32 = client.query_one(
+            "SELECT n.oid FROM pg_namespace n JOIN pg_roles r ON r.oid=n.nspowner
+             WHERE n.nspname='public' AND (r.oid=$1 OR r.rolname='pg_database_owner')",
+            &[&input.owner_oid],
+        ).await.map_err(|_| stale())?.try_get(0).map_err(|_| query_failed())?;
+        if input.schema_oid.is_some_and(|expected| expected != schema_oid) {
+            return Err(stale());
+        }
+        let (sql, verify, target) = match input.restriction {
+            Restriction::DatabasePublic => (
+                format!("REVOKE ALL ON DATABASE \"{}\" FROM PUBLIC", input.database),
+                "SELECT NOT EXISTS (SELECT FROM pg_database d, LATERAL aclexplode(d.datacl)
+                   WHERE d.oid=$1 AND grantee=$2)",
+                input.database_oid,
+            ),
+            Restriction::SchemaPublic => (
+                "REVOKE CREATE ON SCHEMA public FROM PUBLIC".to_owned(),
+                "SELECT NOT EXISTS (SELECT FROM pg_namespace n, LATERAL aclexplode(n.nspacl)
+                   WHERE n.oid=$1 AND grantee=$2 AND privilege_type='CREATE')",
+                schema_oid,
+            ),
+            Restriction::SchemaOwner => (
+                format!("GRANT ALL ON SCHEMA public TO \"{}\"", input.owner),
+                "SELECT count(DISTINCT privilege_type)=2 FROM pg_namespace n,
+                   LATERAL aclexplode(n.nspacl) WHERE n.oid=$1 AND grantee=$2
+                   AND privilege_type IN ('CREATE','USAGE')",
+                schema_oid,
+            ),
+        };
+        let grantee = if matches!(input.restriction, Restriction::SchemaOwner) {
+            input.owner_oid
+        } else {
+            0
+        };
+        client.batch_execute(&sql).await.map_err(|_| query_failed())?;
+        let applied = client.query_one(verify, &[&target, &grantee]).await
+            .map_err(|_| query_failed())?.try_get::<_,bool>(0).map_err(|_| query_failed())?;
+        if !applied {
+            return Err(stale());
+        }
+        commit(&client, &run).await?;
+        Ok(json!({"cluster": input.cluster,"database_oid":input.database_oid,
+            "owner_oid":input.owner_oid,"schema_oid":schema_oid}))
+    })
+}
+
 async fn session(run: &Run<'_>, database: &str, password: &str) -> Result<Client, Failure> {
     let client = login_service(run, database, "postgres", password).await?;
     check_login(&client, database, "postgres").await?;

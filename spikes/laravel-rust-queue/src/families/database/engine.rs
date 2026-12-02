@@ -377,6 +377,9 @@ pub(super) async fn advance(def: &Definition, id: i64, deadline: bool) -> larave
         _ => None,
     };
     let secret = match run.spec.action {
+        _ if def.kind == super::create::worker::KIND => {
+            super::create::worker::order_secret(run.spec.action, &run.intent).await?
+        }
         _ if def.kind == super::user_create::KIND => {
             super::user_create::order_secret(run.spec.action, &run.intent).await?
         }
@@ -480,7 +483,7 @@ async fn fail_run(
         Some(project) => project(tx, &run.intent, status, run.spec.name, code).await?,
         None => run.spec.name,
     };
-    if def.kind == super::user_create::KIND
+    if matches!(def.kind, super::user_create::KIND | super::create::worker::KIND)
         && run
             .previous
             .as_ref()
@@ -539,7 +542,10 @@ pub(super) async fn on_receipt(def: &Definition, node: i64, line: Value) -> lara
         };
         let proof = match outcome {
             orbit_nats::machine::Outcome::Failed { code, .. } => {
-                if def.kind == super::user_create::KIND && code == "postgres.write_outcome_unknown"
+                if matches!(def.kind, super::user_create::KIND | super::create::worker::KIND)
+                    && code == "postgres.write_outcome_unknown"
+                    || def.kind == super::create::worker::KIND
+                        && run.spec.action == Action::PostgresRoleCreate
                 {
                     run.state["engine"]["hold_resource"] = json!(true);
                 }
@@ -550,7 +556,8 @@ pub(super) async fn on_receipt(def: &Definition, node: i64, line: Value) -> lara
             outcome => (run.spec.evidence)(&run.intent, run.previous.as_ref(), outcome),
         };
         let Some(proof) = proof else {
-            if def.kind == super::user_create::KIND && run.spec.action == Action::PostgresRoleCreate
+            if matches!(def.kind, super::user_create::KIND | super::create::worker::KIND)
+                && run.spec.action == Action::PostgresRoleCreate
             {
                 run.state["engine"]["hold_resource"] = json!(true);
             }
@@ -558,9 +565,10 @@ pub(super) async fn on_receipt(def: &Definition, node: i64, line: Value) -> lara
             fail_run(&mut tx, id, def, &mut run, "failed", code).await?;
             return tx.commit().await;
         };
-        if def.kind == super::user_create::KIND
-            && name == super::user_create::ROLE_ABSENCE
-            && proof["name_taken"] == true
+        if proof["name_taken"] == true
+            && (def.kind == super::user_create::KIND && name == super::user_create::ROLE_ABSENCE
+                || def.kind == super::create::worker::KIND
+                    && matches!(name.as_str(), super::create::worker::ROLE_ABSENCE | super::create::worker::DATABASE_ABSENCE))
         {
             fail_run(
                 &mut tx,

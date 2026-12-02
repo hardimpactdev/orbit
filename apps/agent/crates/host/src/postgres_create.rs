@@ -5,11 +5,11 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use orbit_executor_core::order::VerifiedOrder;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio_postgres::Client;
+use tokio_postgres::{error::SqlState, Client};
 use zeroize::Zeroize as _;
 
 use crate::database_run::{self, Login, Run, Target};
-use crate::postgres_managed::{query_failed, within};
+use crate::postgres_managed::{query_failed, validate_names, within};
 use crate::postgres_removal::{admin, cluster, validate_role};
 use crate::{invalid, Failure};
 
@@ -48,6 +48,28 @@ struct Assign {
     cluster: Cluster,
     role: String,
     role_oid: u32,
+    #[serde(rename = "sealed")]
+    _sealed: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateDatabase {
+    run: Target,
+    cluster: Cluster,
+    role: String,
+    role_oid: u32,
+    database: String,
+    #[serde(rename = "sealed")]
+    _sealed: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadDatabase {
+    run: Target,
+    cluster: Cluster,
+    database: String,
     #[serde(rename = "sealed")]
     _sealed: String,
 }
@@ -102,6 +124,78 @@ fn unknown() -> Failure {
         "postgres.write_outcome_unknown",
         "the PostgreSQL transaction outcome could not be verified",
     )
+}
+
+/// Reads the OID of a named database in the pinned cluster, if present.
+///
+/// # Errors
+///
+/// The cluster, database query or container run could not be verified.
+pub fn postgres_database_read(order: &VerifiedOrder, key: &Path) -> Result<Value, Failure> {
+    let input: ReadDatabase = database_run::input(order)?;
+    validate_names(&[&input.database])?;
+    if input.run.user != "postgres" {
+        return Err(invalid("invalid administrative PostgreSQL login"));
+    }
+    let login: Login = database_run::secret(order, key)?;
+    let run = Run::attach(&input.run)?;
+    within(run.deadline, async {
+        let client = admin(&run, &login.password).await?;
+        input.cluster.check(&client).await?;
+        let oid = client.query_opt(
+            "SELECT oid FROM pg_database WHERE datname=$1",
+            &[&input.database],
+        ).await.map_err(|_| query_failed())?.map(|row| row.try_get::<_,u32>(0))
+            .transpose().map_err(|_| query_failed())?;
+        run.check()?;
+        Ok(json!({"cluster":input.cluster,"database_oid":oid}))
+    })
+}
+
+/// Creates a fresh database and reads back its OID on the exact container run.
+///
+/// # Errors
+///
+/// The cluster, role, name absence or database creation could not be verified.
+pub fn postgres_database_create(order: &VerifiedOrder, key: &Path) -> Result<Value, Failure> {
+    let input: CreateDatabase = database_run::input(order)?;
+    validate_role(&input.run, &input.role)?;
+    validate_names(&[&input.database])?;
+    let name = input.database.to_ascii_lowercase();
+    if matches!(
+        name.as_str(),
+        "postgres" | "mysql" | "sys" | "information_schema" | "performance_schema"
+    ) || name.starts_with("template")
+    {
+        return Err(invalid("protected PostgreSQL database"));
+    }
+    let login: Login = database_run::secret(order, key)?;
+    let run = Run::attach(&input.run)?;
+    within(run.deadline, async {
+        let client = admin(&run, &login.password).await?;
+        input.cluster.check(&client).await?;
+        check_role(&client, &input.role, input.role_oid).await?;
+        run.check()?;
+        client
+            .batch_execute(&format!(
+                "CREATE DATABASE \"{}\" OWNER \"{}\"",
+                input.database, input.role
+            ))
+            .await
+            .map_err(|error| {
+                if error.code() == Some(&SqlState::DUPLICATE_DATABASE) {
+                    Failure::new("postgres.name_conflict", "the PostgreSQL database already exists")
+                } else {
+                    unknown()
+                }
+            })?;
+        let oid = crate::postgres_removal::database_oid(&client, &input.database, input.role_oid)
+            .await
+            .map_err(|_| unknown())?
+            .ok_or_else(unknown)?;
+        run.check().map_err(|_| unknown())?;
+        Ok(json!({"cluster": input.cluster, "database_oid": oid, "role_oid": input.role_oid}))
+    })
 }
 
 /// Creates a fresh, unprivileged login and returns the role OID issued by this transaction.

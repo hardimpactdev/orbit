@@ -15,6 +15,7 @@ use App\Domain\Processes\ProcessSpecification;
 use App\Domain\Processes\ProcessTargetResolver;
 use App\Http\Requests\Activities\ListActivitiesRequest;
 use App\Http\Requests\DatabaseConnections\ImportDatabaseConnectionRequest;
+use App\Http\Requests\DatabaseConnections\StoreDatabaseConnectionRequest;
 use App\Http\Requests\DatabaseConnections\StoreDatabaseUserRequest;
 use App\Http\Requests\DatabaseServers\StoreDatabaseServerRequest;
 use App\Http\Requests\Operations\StartsOperation;
@@ -71,6 +72,25 @@ final readonly class RouteRustFamily
 
         if ($family === 'database_import') {
             return $this->forward($request, 'database', $socket, ['file' => app(ImportDatabaseConnectionRequest::class)->dumpFile()]);
+        }
+
+        if ($family === 'database_create') {
+            $server = config()->string('orbit.rust_database_create_server');
+            if ($server === '' || $request->input('server') !== $server) {
+                return $next($request);
+            }
+
+            return app(HandleOperationIdempotency::class)->handle(
+                $request, function (Request $request) use ($server, $socket, $next): Response {
+                    $input = app(StoreDatabaseConnectionRequest::class);
+                    if (array_diff(array_keys($input->validationData()), ['slug', 'server']) !== []
+                        || ! DatabaseServer::query()->where('slug', $server)->where('driver', DatabaseDriver::Pgsql->value)->exists()) {
+                        return $next($request);
+                    }
+
+                    return $this->forward($request, 'database', $socket);
+                },
+            );
         }
 
         if ($family === 'database_user_create') {

@@ -388,7 +388,7 @@ async fn ready(node: i64) -> bool {
         })
 }
 
-fn scram(password: &[u8], salt: &[u8; 16]) -> String {
+pub(super) fn scram(password: &[u8], salt: &[u8; 16]) -> String {
     fn mac(key: &[u8], data: &[u8]) -> [u8; 32] {
         let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key size");
         mac.update(data);
@@ -419,7 +419,7 @@ fn id(value: &Value) -> laravel::Result<i64> {
     value.as_i64().ok_or_else(read::intent_invalid)
 }
 
-async fn held_admin(intent: &Value) -> laravel::Result<String> {
+pub(super) async fn held_admin(intent: &Value) -> laravel::Result<String> {
     gateway_db()?
         .query(
             r#"select s.root_password from database_servers s

@@ -105,11 +105,11 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for ScramRequired<T> {
     }
 }
 
-/// Attests a fresh SCRAM login and the expected reader privileges on one database.
+/// Attests a fresh SCRAM login and the expected owner or reader privileges on one database.
 ///
 /// # Errors
 ///
-/// The connection, SCRAM exchange, identity or reader privilege facts could not be verified.
+/// The connection, SCRAM exchange, identity or privilege facts could not be verified.
 pub fn postgres_login_read(order: &VerifiedOrder, key: &Path) -> Result<Value, Failure> {
     let input: Input = database_run::input(order)?;
     validate_role(&input.run, &input.role)?;
@@ -136,11 +136,15 @@ pub fn postgres_login_read(order: &VerifiedOrder, key: &Path) -> Result<Value, F
                    AND n.nspname=$3 AND n.oid=$4 AND r.rolname=current_user AND r.oid=$5
                    AND r.rolcanlogin AND NOT (r.rolreplication OR r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR r.rolbypassrls)
                    AND (extract(epoch FROM pg_postmaster_start_time()) * 1000000)::bigint=$6
-                   AND has_database_privilege(d.oid,'CONNECT') AND NOT has_database_privilege(d.oid,'CREATE')
-                   AND has_schema_privilege(n.oid,'USAGE') AND NOT has_schema_privilege(n.oid,'CREATE')
-                   AND EXISTS (SELECT FROM pg_catalog.pg_default_acl a, LATERAL pg_catalog.aclexplode(a.defaclacl) x
-                               WHERE a.defaclrole=$2 AND a.defaclnamespace=n.oid AND a.defaclobjtype='r'
-                                 AND x.grantee=r.oid AND x.grantor=$2 AND x.privilege_type='SELECT' AND NOT x.is_grantable))",
+                   AND has_database_privilege(d.oid,'CONNECT') AND has_schema_privilege(n.oid,'USAGE')
+                   AND CASE WHEN r.oid=d.datdba THEN
+                       has_database_privilege(d.oid,'CREATE') AND has_schema_privilege(n.oid,'CREATE')
+                   ELSE
+                       NOT has_database_privilege(d.oid,'CREATE') AND NOT has_schema_privilege(n.oid,'CREATE')
+                       AND EXISTS (SELECT FROM pg_catalog.pg_default_acl a, LATERAL pg_catalog.aclexplode(a.defaclacl) x
+                                   WHERE a.defaclrole=$2 AND a.defaclnamespace=n.oid AND a.defaclobjtype='r'
+                                     AND x.grantee=r.oid AND x.grantor=$2 AND x.privilege_type='SELECT' AND NOT x.is_grantable)
+                   END)",
             &[&input.database_oid, &input.owner_oid, &input.schema, &input.schema_oid, &input.role_oid, &input.epoch],
         ).await.map_err(|_| query_failed())?.get(0);
         if !verified {
