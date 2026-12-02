@@ -1,12 +1,12 @@
 {
   "scenario_id": "development-host-sync-publishes-exact-env",
   "rust_registry_source": "overlay",
-  "executor_entrypoint": "orbit-executor",
+  "executor_entrypoint": "orbit-agent execute serve",
   "reproducible_from_branch": false,
   "php_vs_rust_parity": true,
   "php": {
     "scenario_id": "development-host-sync-publishes-exact-env",
-    "run_id": "ff7ded72-a0da-4216-b551-9710768f8992",
+    "run_id": "e7afb56a-a669-493e-93f8-8a770bc75e90",
     "php_build": "dc53c3d03d8c55262f4c11e0d9a71e31503872b1",
     "owner": "php",
     "php_vs_rust_parity": false,
@@ -26,7 +26,7 @@
       }
     },
     "operation_id": 1,
-    "product_run_id": "863e0bae-520b-42b1-b382-08de9acfe3a6",
+    "product_run_id": "b0f3f803-3239-4b74-aea0-213679a5e2f4",
     "http_status": 202,
     "result": {
       "instance_id": 1,
@@ -41,7 +41,7 @@
       "runtime_refresh": "skipped_development",
       "restarted_process_ids": []
     },
-    "accepted_to_terminal_ms": 4987,
+    "accepted_to_terminal_ms": 9247,
     "checks": {
       "public_identity_and_status": true,
       "stock_owner": true,
@@ -57,13 +57,13 @@
   },
   "rust": {
     "scenario_id": "development-host-sync-publishes-exact-env",
-    "run_id": "3f8c64df-4937-42db-86a7-88b6207c469f",
+    "run_id": "27a93722-b994-4ab6-b95a-290cd44041c1",
     "php_build": "dc53c3d03d8c55262f4c11e0d9a71e31503872b1",
     "owner": "rust",
     "php_vs_rust_parity": false,
     "rust_source": "dc53c3d03d8c55262f4c11e0d9a71e31503872b1",
-    "rust_binary_sha256": "3d3ba95665f230e05a14722b76e66b7850c27d7e92ff4d9c800f9f37cba32c2b",
-    "executor_sha256": "a67d23d12fc70417f8aabe052620e68f3b61627a19e03fbfebea4b40cbadf374",
+    "rust_binary_sha256": "de64e8a1ba604e536c3a40ac5a36620c35c4bf459764112fcb85e138f7fdcfc8",
+    "executor_sha256": "1f85ad4d735737c57ab6a5d00eb55fb22363d6e1baadf4631cedd01b472f87a4",
     "status": "succeeded",
     "steps": {
       "stock": {
@@ -95,7 +95,7 @@
       "runtime_refresh": "skipped_development",
       "restarted_process_ids": []
     },
-    "accepted_to_terminal_ms": 4402,
+    "accepted_to_terminal_ms": 3827,
     "checks": {
       "public_identity_and_status": true,
       "rust_owner": true,

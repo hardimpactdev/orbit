@@ -4,7 +4,7 @@ umask 077
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 worker=${1:?pass the Rust Gateway binary}
 nats=${2:?pass the pinned NATS server binary}
-executor=${3:?pass the executor binary}
+executor=${3:?pass the orbit-agent binary}
 registry=${4:?pass branch or overlay for the Rust registration source}
 [[ $registry == branch || $registry == overlay ]]
 export MIG_GATEWAY_REVISION
@@ -34,7 +34,7 @@ assert all(php["checks"].values()) and all(rust["checks"].values())
 print(json.dumps({
     "scenario_id": php["scenario_id"],
     "rust_registry_source": registry,
-    "executor_entrypoint": "orbit-executor",
+    "executor_entrypoint": "orbit-agent execute serve",
     "reproducible_from_branch": registry == "branch",
     "php_vs_rust_parity": True,
     "php": php,
