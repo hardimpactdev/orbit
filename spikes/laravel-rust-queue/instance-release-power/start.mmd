@@ -4,6 +4,7 @@ sequenceDiagram
   %% Existing (draft): docs/cli/instance/container/start-engine.mmd @ ce403f211d095b772e35e4d310939027e11320ed
   %% Review and proposed native case: start-review.md
   %% R1 chart: b5dce408a7d9b7a250b364faef9910499f93dbf9 at 9099e4097eb7befe50bad760c6e2f06466477324
+  %% Phase 1 audit: f9f06d2cb1 (#4490), ADR 0275; scope and remaining contracts in the review.
   %% status: draft
   %% command: instance:wake
   %% kind: instance.start
@@ -39,8 +40,8 @@ sequenceDiagram
   %%> 10. One read per named volume. Verify the inner disk belongs to this copy before any lifecycle change.
   EN->>N: Discard scoped power state
   %%> 11. For the selected physically stopped, managed boot issue discard.fenced for this child and await its receipt. A running copy skips discard. A frozen clone owing fleet work requires the admitted resume branch. Only container_stopped hands it back to verified boot on the same child.
-  Note over EN,N: Preboot config blocked<br/>Guard each admitted key at pin
-  %%> 12. Compare boot.autostart and limits.memory.swap with effective config. Change each differing admitted key separately. Only grow a qualifying smaller root and recheck all effective NIC guards. The existing start input cannot express this guarded sequence.
+  Note over EN,N: Converge preboot config<br/>Verify root and egress guards
+  %%> 12. Compare boot.autostart and limits.memory.swap with effective config. Change each differing admitted key separately. Only grow a qualifying smaller root and recheck all effective NIC guards. Use standalone incus.config.ensure for supported values. Root growth and effective NIC predicates need independent verification before boot.
   Note over EN,N: Prepare the presented name
   %%> 13. For a stopped clone without pending templates, read /etc/hostname, /etc/machine-info and /etc/hosts separately. Render the desired names and write each changed file. Preserve an absent hosts file.
   Note over EN,N: Preboot drop-in blocked<br/>Guard stopped guest write at pin

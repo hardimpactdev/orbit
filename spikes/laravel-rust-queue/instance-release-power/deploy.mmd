@@ -6,6 +6,7 @@ sequenceDiagram
   %% Existing (draft): docs/cli/instance/container/fleet-refresh.mmd @ 32f75b3bd266b42ba3aa87c3409067ac29800be2
   %% Review and proposed native case: deploy-review.md
   %% R1 chart: 8fc4228961332cfaa3296199f4875e1005442c35 at f19ca54f8a88c084b98adc5e66362dea9eff241d
+  %% Phase 1 audit: f9f06d2cb1 (#4490), ADR 0275; scope and remaining contracts in the review.
   %% status: draft
   %% command: instance:deploy
   %% kind: instance.deploy
@@ -75,7 +76,7 @@ sequenceDiagram
   %%> 24. After cleanup settles even on failure, read actual selected live/old, Instance, Node, Operation and artifact. Reverse an unverified switch unless a committed legacy adoption requires forward recovery.
   end
   N-->>GW: Store observed results
-  %%> 25. NATS receipt per signed execution step; intermediate receipts open only the next dependent step. Preserve actual selection and optional step exit codes even when later work fails.
+  %%> 25. Use stored receipts for mutations and correlated direct replies for signed Git reads. Each result opens only the next dependent step. Preserve actual selection and optional step exit codes even when later work fails.
   GW->>EN: Deliver bound receipts
   %%> 26. Match the durable step, Node, target, action and expected predecessor. Never certify the release from a success exit without admissible ownership evidence.
   Note over EN: Record deployment outcome

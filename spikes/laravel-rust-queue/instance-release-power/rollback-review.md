@@ -1,5 +1,11 @@
 # instance.rollback
 
+## Phase 1 audit at f9f06d2cb1 (#4490)
+
+Delegated scope is one retained container release on an already converted AppProd Node. Hosted rollback is inventory only. #4454 supplies verified running guest dotenv, #4457 supplies exact HTTP status, and #4444 supplies standalone autostart config. Physical release selection with guarded publication/reversal, guest unit manager and PHP verification, queue drain and complete ownership readback still need contracts.
+
+For the proposed Rust leg use ADR 0275 and the typed `orbit_nats::machine` and `orbit_nats::subjects` APIs. Durable orders and receipts use ORDERS and RECEIPTS; signed reads with direct replies have their own correlation and no stored execution receipt. PHP keeps its wire and projection contract at this pin. Historical links and counts below describe their named baselines.
+
 Roll back an already converted AppProd Instance from live B to its retained old A. PHP accepts the previous full commit or its exact first 12 characters. Physical and recorded identity must both match. A release for another Instance, a non-retained commit, or an unconfirmed first adoption cannot enter this path. For a still-hosted production checkout, PHP instead resolves the exact retained release name from history and captures its production account, served directories, optional PHP identity and member restart list.
 
 **Ownership and lineage.** The active AppProd Node must carry AppProd and no active AppDev role. The material digest covers release/Project ownership, expected live, member definitions, same-Project active app Routes and serving inputs. The separate admitted environment plan is rehydrated privately. The target resolver blocks runtime changes while a release selection is held/unconfirmed. The production record starts at admission to pause automatic deployment. Refused/expired work closes its own history row. The registered workflow chooses `production-release` or `operation-instance-rollback` based on the saved input. Its handover is the *Swamp child workflow* `production-release-activate`, under this rollback’s Operation ID. It creates no `instance.wake`, `instance.sleep`, `route.update` or `process.restart` Operation. The PHP host checkout path likewise restarts its frozen list inside the run.
