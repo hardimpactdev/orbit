@@ -10,3 +10,9 @@ Provisioning and wiring the fixture driver to stock PHP and the Nodes are pendin
 - **cleanup** settles in-flight work, deletes only this fixture's resources and verifies zero leftovers, including staging, vault copies, credentials, workload and isolated database.
 
 Run the idempotent cleanup again on interruption. Remove the driver directory after verifying cleanup. Use only disposable authentication inside the driver. Store no raw requests, environment values or logs. For an executed case, save only the scenario ID, run ID, Operation ID, stock owner/build, checks, timings and cleanup verdict.
+
+## Empty Project setup
+
+Run `./run-empty php` and `./run-empty rust /path/to/locked-build` from the outer Instance. Both use [proof-empty.yaml](proof-empty.yaml) as `orbit` on `nested-gateway`. The launcher starts each leg with a unique private repository, database, network namespace and identity, holds the outer fleet lock, and verifies teardown. Both legs admit through the ordinary PHP setup endpoint and poll the public Operation. The Rust leg binds only the fixture's queued Operation, then invokes the PHP engine event entry point twice to exercise the production PHP-to-Rust worker relay on a private socket. It does not publish to the fleet bus.
+
+The workflow checks the exact successful no-op result, cleared setup failure and pending state, unchanged checkout, zero machine steps, zero setup members and stable duplicate delivery on Rust. The nonempty case above requires an approved runner.
