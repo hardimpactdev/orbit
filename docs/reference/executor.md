@@ -153,8 +153,10 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `docker.container.read` | The run, status and image of one Docker container, read only; with `replay` (feature `docker.container.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#the-docker-family) | The container branch of `process.read_instance` |
 | `docker.container.restart` | One run of one Docker container, restarted at most once per order | Built; [its contract](#the-docker-family) | The container branches of the process family |
 | `docker.image.ensure` | One Docker image at a named digest: present, or absent | Built; [its contract](#the-docker-family) | The pinned image of a container create |
+| `docker.promtool.validate` | Validate one regular configuration file with the fixed promtool command in a disposable, digest-pinned container | Built ([contract](#the-docker-family)) | |
 | `docker.volume.dedicated` | Create or attest one unused local volume with exact labels, default options and a mountpoint under Docker’s data root | Built | |
 | `docker.volume.ensure` | One named Docker volume: present with the order's labels, or absent when those labels match and it is unused | Built; [its contract](#the-docker-family) | The named volume a flow keeps or removes |
+| `docker.volume.read` | Read one volume's name and requested ownership labels or confirm absence | Built ([contract](#the-docker-family)) | |
 | `dotenv.ensure` | Keys of one dotenv file, on the Node or inside one Incus instance (`at`, feature `dotenv.ensure_at`) | Built | The `APP_URL` edit of `route.publish_site`; the `.env` merge of `instance.checkout` |
 | `file.create_if_absent` | Publish one file at a vacant name. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `file.delete_if_digest` | Delete one plain file matching a digest. | Built ([contract](#conditional-files-and-apt-observations)) |  The guarded peer-file deletion of `node.remove` |
@@ -211,10 +213,13 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `posix.acl.ensure` | One entry of the access or default list of one path, or of one folder tree with `scope: tree` (feature `posix.acl.tree`), its hard-linked files with `hard_links: change` (feature `posix.acl.tree_hard_links`) | Built | The `setfacl` calls of `route.publish_site` |
 | `postgres.acl.ensure` | Direct privilege of one identified PostgreSQL resource | Built | |
 | `postgres.acl.read` | Direct privilege read of one identified PostgreSQL resource | Built | |
+| `postgres.acl.restrict` | Converge one PUBLIC or owner privilege on an identified PostgreSQL database or schema | Built ([contract](#database-actions-bound-to-a-container-run)) | |
 | `postgres.catalog.read` | The table names of one PostgreSQL database in one exact container run | Built | |
+| `postgres.database.create` | Create one fresh database for an OID-bound owner in an identified PostgreSQL cluster | Built ([contract](#database-actions-bound-to-a-container-run)) | |
 | `postgres.database.drop` | One OID-bound PostgreSQL database in one exact container run | Built | |
 | `postgres.database.ensure` | One PostgreSQL database, present or absent | Built | The database of `database.create` and `database.destroy` |
 | `postgres.database.guard` | Identity and blockers of one PostgreSQL database and its login owner | Built | |
+| `postgres.database.read` | Read the OID or absence of one database in an identified PostgreSQL cluster | Built ([contract](#database-actions-bound-to-a-container-run)) | |
 | `postgres.dump` | One snapshot file of one PostgreSQL database | Built | The database copy of `instance.clone` |
 | `postgres.grant.ensure` | One privilege set of one PostgreSQL role on one database, present or absent | Built | The grants of `database.create` and `database_user.create` |
 | `postgres.login.read` | Fresh SCRAM login on one identified PostgreSQL database | Built | |
@@ -234,6 +239,9 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `ssh.authorized_key.ensure` | One public key entry in an SSH authorized keys file | Built ([contract](#host-identity-and-network-checks)) | File update of `node.ssh_access_converge` |
 | `symlink.digest.read` | One symlink bound to the digest of its resolved file | Built ([contract](#host-identity-and-network-checks)) | CLI link check of `node.converge` |
 | `symlink.publish_if_absent` | Publish one symlink at a vacant name. | Built ([contract](#conditional-files-and-apt-observations)) | |
+| `systemd.guest_service.read` | Observe the invocation and exit state of one transient systemd service in an identified Incus guest | Built ([contract](#transient-services-in-incus-guests)) | |
+| `systemd.guest_service.start` | Submit one bounded transient guest service as a non-privileged account | Built ([contract](#transient-services-in-incus-guests)) | |
+| `systemd.guest_service.stop` | Stop and remove one matching transient guest service invocation | Built ([contract](#transient-services-in-incus-guests)) | |
 | `systemd.manager.ensure` | The systemd manager on the machine: its unit files are loaded, so no unit answers `NeedDaemonReload=yes` | Built; [its contract](#the-systemd-manager) | The explicit `daemon-reload` of schedule create, schedule destroy and an instance server switch |
 | `systemd.transient.exec.read` | One transient service's invocation and main process result from the systemd manager | Built. [Its contract](#transient-service-observation) | Observe an admitted transient invocation |
 | `systemd.transient.exec.start` | Submit one transient service with a local profile and protected standard input | Built. [Its contract](#transient-service-start-and-stop) | Submit one transient invocation |
@@ -931,9 +939,12 @@ The executor reads its X25519 secret from `/etc/orbit/executor/database.key`, a 
 | --- | --- | --- | --- |
 | `postgres.acl.ensure` | `cluster`, `database`, `owner`, `schema`, `identity`, `role`, `role_oid`, and `resource` | `password` | `identity`, `role_oid`, and `present: true`. |
 | `postgres.acl.read` | Same as `postgres.acl.ensure` | `password` | `identity`, `role_oid`, and `present`. |
+| `postgres.acl.restrict` | `cluster`, `database`, `database_oid`, `owner`, `owner_oid`, optional `schema_oid`, and `restriction` | Administrative `password` | `cluster`, `database_oid`, `owner_oid`, and `schema_oid`. |
 | `postgres.catalog.read` | `database`, `selector: "tables_current_schema"`, `seal_to` | `password` | `id`, `started_at`, `database` and `sealed`. The box opens to ordered `tables` and a boolean `truncated`, with at most 500 names and a 44,000-byte plaintext limit. |
+| `postgres.database.create` | `cluster`, `database`, `role`, and `role_oid` | Administrative `password` | `cluster`, `database_oid`, and `role_oid`. |
 | `postgres.database.drop` | `database`, `owner`, `identity` | `password` | `absent: true` and the admitted identity. |
 | `postgres.database.guard` | `database`, `owner` | `password` | PostgreSQL system ID, postmaster start in microseconds, database OID and role OID. |
+| `postgres.database.read` | `cluster` and `database` | Administrative `password` | `cluster` and `database_oid`, with null recording absence. |
 | `postgres.login.read` | `database`, `schema`, `role`, `database_oid`, `owner_oid`, `schema_oid`, `role_oid`, and `epoch` | The named role's `password` | `database_oid`, `role_oid`, `epoch`, and `authenticated: true`. |
 | `postgres.plain.load` | `database`, `owner`, `identity`, absolute `path`, Node login `file_account` | `password`, `owner_password` | `exit_code: 0`, `bytes_read`, `tables`. |
 | `postgres.role.create` | `cluster` and `role` | Administrative `password` | `cluster` and the OID assigned by this order as `role_oid`. |
@@ -1235,6 +1246,14 @@ Real check after the round-3 review, 2026-11-30: the host primitives ran on the 
 Over 200 sealed reads, while a link and a file were swapped at the path, every sealed answer held the file's digest and none held the link target's. A hard link of the old `/etc/hostname` kept its bytes.
 
 Real check after the round-4 review, 2026-11-30, on the same guest: a regular file bind-mounted inside the container at a sealed path failed `file.read_failed`, and the same path read sealed once unmounted.
+
+#### Transient services in Incus guests
+
+Send all three guest service actions to the Node hosting the Incus guest. The shared `service` object names the Incus `project`, container `name`, exact `generation` from `volatile.uuid`, a unique 32-digit hexadecimal `token`, and a transient `unit` ending in `-<token>.service`. The executor checks the guest generation at admission and readback.
+
+Start also accepts numeric `uid` and `gid` of at least 1000, an absolute working `directory`, a bounded `argv` beginning with an absolute executable, and `seconds` from 1 to 3600. The order can submit the service at most once. Systemd bounds the service runtime and discards all three standard streams.
+
+Read accepts an optional `invocation` for recovery after an ambiguous start. It reports null for absence when the caller supplied no invocation. Start and read return the systemd invocation, service state, result and exit code when available. Stop requires the matching invocation and confirms the unit is gone.
 
 #### The systemd manager
 
@@ -2937,6 +2956,12 @@ The fenced `docker.volume.dedicated` order takes a `name` and exact ownership `l
 The fenced `docker.container.configured.create` order takes the container `name`, digest-pinned `image`, `command`, `working_directory`, dedicated `volume` identity, `volume_target`, TCP `ports`, `labels` and `health_command`. The process starts at a vacant name with private IPv4 bindings and the `unless-stopped` restart policy. The receipt gives the immutable container ID and the exact start timestamp.
 
 The fenced `docker.container.configured.health` order takes that same `profile` plus `id` and `started_at`. It checks the image, command, working directory, volume, labels, bindings, restart policy and probe before accepting Docker's healthy report for the exact run. The health wait has a 60-second budget.
+
+#### Docker validation and volume reads
+
+`docker.promtool.validate` accepts a validator container `name`, a digest-pinned `image`, an absolute regular file `path`, `timeout_seconds` greater than 5 and at most 600, and optional `socket`. The executor mounts the file read-only and runs the fixed configuration check without network access. It removes its validator after success or failure. A nonzero validator exit answers `docker.promtool_invalid_config`.
+
+`docker.volume.read` accepts the volume `name`, expected `labels`, `timeout_seconds`, and optional `socket`. It returns null for an absent volume and reports only the name and requested labels for a matching volume.
 
 #### docker.volume.ensure
 
