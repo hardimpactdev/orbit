@@ -9,7 +9,7 @@ use App\Models\Node;
 
 /**
  * The machine bus's server on the Gateway host (ADR 0271; docs/reference/gateway-engine.md#the-machine-bus): `nats-server` with
- * JetStream accounts for the machine bus and relay. Each Gateway nkey joins its own account. Peer connections go to the auth
+ * JetStream accounts for the machine bus and realtime delivery. Each Gateway nkey joins its own account. Peer connections go to the auth
  * callout, which admits only an active Node's WireGuard address. The server listens on the Gateway's WireGuard address alone, so
  * the bus is never reachable from the Internet, whatever the host's firewall. The configuration holds only public keys; the seed
  * stays in the Gateway's environment. Only a Gateway with the engine's key and a WireGuard address runs it.
@@ -21,6 +21,22 @@ final readonly class GatewayBus
     public const string Binary = '/usr/local/bin/nats-server';
 
     public const string Version = '2.15.2';
+
+    /**
+     * The service subject prefixes a WebSocket client may use. `nats` is the canonical prefix of `orbit-nats`. `relay` is a
+     * temporary alias for `conn-server 0.6.6`, which opens and pulls consumers on `relay.*`; the alias mirrors every `nats.*`
+     * subject. Remove it once no Node runs `conn-server 0.6.6`.
+     */
+    public const array ClientPrefixes = ['nats', 'relay'];
+
+    /**
+     * The account that holds the EVENTS and TARGET_NOTICES streams, and the JetStream-less account of WebSocket clients. Their
+     * names, and the Gateway user derived as `gateway-relay`, predate `orbit-nats` and stay: JetStream stores streams per
+     * account, so the retained streams survive an upgrade or a rollback of the Gateway and `nats-server` in either order.
+     */
+    public const string RealtimeAccount = 'RELAY';
+
+    public const string RealtimeClientsAccount = 'RELAY_CLIENTS';
 
     /** The release tarball's SHA-256, as nats-io publishes it in the release's SHA256SUMS. */
     public const string Sha256 = '67cb8e10bc6f0c4b47f75a728529a20953dbae2a4f9a4a52ae8517d65ae303ff';
@@ -34,14 +50,22 @@ final readonly class GatewayBus
         }
         $gateway = self::gatewayKey();
 
-        $relay = NatsCredentials::publicKey(self::relaySeed());
-        $exports = ['{ service: "relay.open.>", accounts: [RELAY_CLIENTS] }'];
-        $imports = ['{ service: { account: RELAY, subject: "relay.open.>" } }'];
+        $realtime = NatsCredentials::publicKey(self::realtimeSeed());
+        [$account, $clients] = [self::RealtimeAccount, self::RealtimeClientsAccount];
+        $exports = [];
+        $imports = [];
+        foreach (self::ClientPrefixes as $prefix) {
+            $exports[] = "{ service: \"{$prefix}.open.>\", accounts: [{$clients}] }";
+            $imports[] = "{ service: { account: {$account}, subject: \"{$prefix}.open.>\" } }";
+        }
         foreach (['EVENTS', 'TARGET_NOTICES'] as $stream) {
             foreach (['INFO' => 'singleton', 'MSG.NEXT' => 'stream'] as $operation => $response) {
                 $subject = "\$JS.API.CONSUMER.{$operation}.{$stream}.*";
-                $exports[] = "{ service: \"{$subject}\", accounts: [RELAY_CLIENTS], response_type: {$response} }";
-                $imports[] = "{ service: { account: RELAY, subject: \"{$subject}\" }, to: \"relay.{$operation}.{$stream}.*\" }";
+                $exports[] = "{ service: \"{$subject}\", accounts: [{$clients}], response_type: {$response} }";
+                // nats-server 2.15.2 accepts one remote subject imported under several local subjects.
+                foreach (self::ClientPrefixes as $prefix) {
+                    $imports[] = "{ service: { account: {$account}, subject: \"{$subject}\" }, to: \"{$prefix}.{$operation}.{$stream}.*\" }";
+                }
             }
         }
 
@@ -57,11 +81,11 @@ final readonly class GatewayBus
             .$ws
             ."jetstream { store_dir: /var/lib/nats, max_memory_store: 64MB, max_file_store: 4GB }\n"
             ."accounts {\n  ORBIT { jetstream: enabled, users: [ { nkey: {$gateway}, allowed_connection_types: [ STANDARD ] } ] }\n"
-            ."  RELAY { jetstream: enabled, users: [ { nkey: {$relay}, allowed_connection_types: [ STANDARD ] } ], exports: [".implode(', ', $exports)."] }\n"
-            .'  RELAY_CLIENTS { jetstream: disabled, imports: ['.implode(', ', $imports)."] }\n}\n"
+            ."  {$account} { jetstream: enabled, users: [ { nkey: {$realtime}, allowed_connection_types: [ STANDARD ] } ], exports: [".implode(', ', $exports)."] }\n"
+            ."  {$clients} { jetstream: disabled, imports: [".implode(', ', $imports)."] }\n}\n"
             ."# Every connection but the Gateway's asks the Gateway, which answers for an active Node's WireGuard address.\n"
             .'authorization { auth_callout { issuer: '.NatsCredentials::publicKey(self::calloutSeed())
-            .", account: ORBIT, auth_users: [ {$gateway}, {$relay} ] } }\n";
+            .", account: ORBIT, auth_users: [ {$gateway}, {$realtime} ] } }\n";
     }
 
     /** The Gateway runs the machine bus only once it holds the engine's key (`orbit:engine-keys`). */
@@ -101,7 +125,8 @@ final readonly class GatewayBus
             && is_int($port) && $port > 0 && $port <= 65535 && $port !== self::port() ? $port : null;
     }
 
-    public static function relayUrl(): ?string
+    /** The WebSocket URL of the bus for Conn clients, or null without a WebSocket listener. */
+    public static function natsUrl(): ?string
     {
         $port = self::wsPort();
         $address = $port === null ? null : self::address();
@@ -128,7 +153,8 @@ final readonly class GatewayBus
         return NatsCredentials::userSeed(self::seed(), 'gateway');
     }
 
-    public static function relaySeed(): string
+    /** The Gateway's user seed in {@see self::RealtimeAccount}, derived under its original name (see there). */
+    public static function realtimeSeed(): string
     {
         return NatsCredentials::userSeed(self::seed(), 'gateway-relay');
     }

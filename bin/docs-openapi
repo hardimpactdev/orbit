@@ -1526,6 +1526,11 @@ PHP_ARRAY_OBJECT_FIELDS = {
     ('ConnProfileSettings', 'settings'),
 }
 
+# Temporary aliases. `relay_url` repeats `nats_url` for conn-server 0.6.6; remove it once no Node runs conn-server 0.6.6.
+DEPRECATED_SCHEMA_FIELDS = {
+    ('RealtimeConfig', 'relay_url'),
+}
+
 
 def ref(cls):
     name = comp_name(cls)
@@ -1546,6 +1551,8 @@ def ref(cls):
                 if nullable:
                     variants.append({'type': 'null'})
                 sch = {'oneOf': variants}
+            if (name, key) in DEPRECATED_SCHEMA_FIELDS:
+                sch['deprecated'] = True
             props[key] = sch
         if name == 'ConnPushDevice':
             props['preferences'] = closed_object({key: {'type': 'boolean'} for key in ('approval', 'input', 'turn_finished', 'turn_failed', 'hide_titles')})
@@ -2057,7 +2064,9 @@ def register_conn_schemas():
     components['ConnManagedRealtime'] = closed_object({
         'url': nullable_text, 'key': nullable_text, 'channel': text,
     })
-    components['ConnManagedRealtime']['properties']['relay_url'] = text
+    # `relay_url` is a temporary alias of `nats_url` for conn-server 0.6.6; remove it once no Node runs conn-server 0.6.6.
+    components['ConnManagedRealtime']['properties']['nats_url'] = text
+    components['ConnManagedRealtime']['properties']['relay_url'] = {**text, 'deprecated': True}
     components['ConnManagedAuthority'] = {
         'type': 'object', 'additionalProperties': False,
         'required': ['nonce', 'environment_id', 'generation', 'head_revision', 'server_time', 'kind', 'owed'],

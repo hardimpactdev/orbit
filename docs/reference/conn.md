@@ -131,7 +131,7 @@ The `conn:owed-work:advance` command runs every five minutes while Conn is on. I
 
 When `ORBIT_CONN_MANAGED_TARGETS=true` (default `false`; returns `404 conn.managed_disabled` while off), Conn enforces revision-fenced revocation of target grants using `conn_svc_` and `conn_mt_` credentials enrolled via `php artisan conn:managed-target:enrol`. Targets poll or receive grant revisions, acknowledge revocation leases, and reject stale tokens (`conn.managed_*` error codes).
 
-Managed realtime discovery includes `relay_url` when the Gateway offers [JetStream replay](/reference/events#jetstream-replay). The target uses its registered environment ID, existing service credential and current generation to read revocations. Enrolment accepts the same environment IDs as registration.
+Managed realtime discovery includes `nats_url`, repeated as `relay_url` for `conn-server 0.6.6`, when the Gateway offers [JetStream replay](/reference/events#jetstream-replay). The target uses its registered environment ID, existing service credential and current generation to read revocations. Enrolment accepts the same environment IDs as registration.
 
 ## Thread index
 

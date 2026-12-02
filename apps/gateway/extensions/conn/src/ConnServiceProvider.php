@@ -6,7 +6,7 @@ namespace Orbit\Extensions\Conn;
 
 use App\Console\Scheduling\GatewaySchedule;
 use App\Domain\Activity\ActivityInputRedaction;
-use App\Domain\Engine\RelayTargetAuthenticator;
+use App\Domain\Engine\NatsTargetAuthenticator;
 use App\Domain\Extensions\ExtensionStore;
 use App\Domain\Gateway\GatewayQueue;
 use App\Domain\Instances\InstanceLifecycleContribution;
@@ -44,7 +44,7 @@ use Orbit\Extensions\Conn\Domain\ConnThreadIndex;
 use Orbit\Extensions\Conn\Domain\Managed\ConnManagedNoticePublisher;
 use Orbit\Extensions\Conn\Domain\Managed\ConnManagedRevocation;
 use Orbit\Extensions\Conn\Domain\Managed\ConnManagedTargets;
-use Orbit\Extensions\Conn\Domain\Managed\RelayConnManagedNoticePublisher;
+use Orbit\Extensions\Conn\Domain\Managed\NatsConnManagedNoticePublisher;
 use Orbit\Extensions\Conn\Domain\Push\ApnsClient;
 use Orbit\Extensions\Conn\Domain\Push\ApnsJwtProvider;
 use Orbit\Extensions\Conn\Domain\T3ServerClient;
@@ -60,10 +60,10 @@ final class ConnServiceProvider extends ExtensionServiceProvider
 {
     /** @var array<class-string, class-string> */
     public array $bindings = [
-        RelayTargetAuthenticator::class => ConnManagedTargets::class,
+        NatsTargetAuthenticator::class => ConnManagedTargets::class,
         T3ServerClient::class => HttpT3ServerClient::class,
         ConnServerLifetimes::class => HttpConnServerLifetimes::class,
-        ConnManagedNoticePublisher::class => RelayConnManagedNoticePublisher::class,
+        ConnManagedNoticePublisher::class => NatsConnManagedNoticePublisher::class,
         RoutedClientApply::class => ConnRoutedClientApply::class,
     ];
 

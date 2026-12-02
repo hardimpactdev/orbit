@@ -46,7 +46,7 @@ pub struct DoneKey {
     pub target: TargetId,
 }
 
-pub use orbit_relay::machine::Outcome;
+pub use orbit_nats::machine::Outcome;
 
 /// Whether this outcome settles the order's step, so a later order for the step gets it. An order that expired before it
 /// ran settles neither a fenced action nor a read: a read is in the journal only to keep the first answer of a read that
