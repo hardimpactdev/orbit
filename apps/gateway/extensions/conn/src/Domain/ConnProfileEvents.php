@@ -6,10 +6,14 @@ namespace Orbit\Extensions\Conn\Domain;
 
 use App\Domain\Broadcasting\NamedBroadcast;
 use App\Domain\Broadcasting\RecordEventBroadcaster;
+use App\Domain\Engine\NatsProfileAuthenticator;
+use App\Domain\Engine\NodeBusAccess;
 use App\Domain\Extensions\ExtensionStore;
 use App\Domain\Nodes\NodeAccessAuthorizer;
 use App\Domain\Shared\LifecycleStatus;
+use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Shared\StoredInteger;
+use App\Infrastructure\Engine\EngineBus;
 use App\Models\Node;
 use App\Models\NodeAccess;
 use Illuminate\Support\Carbon;
@@ -25,7 +29,7 @@ use Throwable;
  * ends 15 minutes after it was issued. A write captures the keys of its audience under the profile lock and, after the
  * outermost commit, sends only to a key that is still current.
  */
-final readonly class ConnProfileEvents
+final readonly class ConnProfileEvents implements NatsProfileAuthenticator
 {
     public const string Event = 'conn.profile.updated';
 
@@ -40,7 +44,35 @@ final readonly class ConnProfileEvents
         private RecordEventBroadcaster $broadcaster,
         private NodeAccessAuthorizer $access,
         private ExtensionStore $extensions,
+        private EngineBus $bus,
     ) {}
+
+    public function authorizeProfileNats(Node $peer, string $eventKey): int
+    {
+        if (! $this->extensions->enabled('conn')) {
+            throw new ResourceOperationException('extension.disabled', 'Conn is disabled.', 409);
+        }
+
+        if ($peer->status !== LifecycleStatus::Active || ! $this->access->hasAnyAccess($peer)) {
+            throw new ResourceOperationException('conn.profile_nats_forbidden', 'Node is not authorized for Conn profile events.', 403);
+        }
+
+        $binding = ConnProfileBinding::query()->where('node_id', $peer->id)->first();
+
+        if ($binding === null || ! self::current($binding) || ! hash_equals((string) $binding->event_key, $eventKey)) {
+            throw new ResourceOperationException('conn.profile_nats_forbidden', 'Profile event key is not authorized.', 403);
+        }
+
+        $issuedAt = $binding->event_key_issued_at;
+        assert($issuedAt !== null);
+        $remaining = $issuedAt->copy()->addMinutes(self::LifetimeMinutes)->getTimestamp() - Carbon::now()->getTimestamp();
+
+        if ($remaining <= 0) {
+            throw new ResourceOperationException('conn.profile_nats_expired', 'Profile event key has expired.', 403);
+        }
+
+        return min($remaining, NodeBusAccess::LifetimeSeconds);
+    }
 
     /** The binding's channel, or null without a key. */
     public static function channel(?ConnProfileBinding $binding): ?string
@@ -133,14 +165,28 @@ final readonly class ConnProfileEvents
                 // A notice never fails the committed write, nor the notices of the other recipients.
                 try {
                     // The switch is read for each recipient, so a switch-off stops every send that has not started.
-                    if ($this->extensions->enabled('conn') && $this->stillCurrent($captured['id'], $captured['key'], $profileId)) {
-                        $this->broadcaster->deliver(
-                            new NamedBroadcast('conn-profile.'.$captured['key'], self::Event, ['profile_id' => $profileId, 'version' => $version]),
-                            ['type' => self::Event, 'id' => $profileId],
-                        );
+                    if (! $this->extensions->enabled('conn') || ! $this->stillCurrent($captured['id'], $captured['key'], $profileId)) {
+                        continue;
                     }
                 } catch (Throwable $exception) {
                     Log::warning('conn.profile_event_failed', ['profile_id' => $profileId, 'binding_id' => $captured['id'], 'exception' => $exception->getMessage()]);
+
+                    continue;
+                }
+
+                try {
+                    $this->broadcaster->deliver(
+                        new NamedBroadcast('conn-profile.'.$captured['key'], self::Event, ['profile_id' => $profileId, 'version' => $version]),
+                        ['type' => self::Event, 'id' => $profileId],
+                    );
+                } catch (Throwable $exception) {
+                    Log::warning('conn.profile_event_failed', ['profile_id' => $profileId, 'binding_id' => $captured['id'], 'transport' => 'reverb', 'exception' => $exception->getMessage()]);
+                }
+
+                try {
+                    $this->bus->publishProfileUpdated($captured['key'], $profileId, $version);
+                } catch (Throwable $exception) {
+                    Log::warning('conn.profile_event_failed', ['profile_id' => $profileId, 'binding_id' => $captured['id'], 'transport' => 'nats', 'exception' => $exception->getMessage()]);
                 }
             }
         });

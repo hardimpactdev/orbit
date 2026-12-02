@@ -2,8 +2,8 @@
 use std::{marker::PhantomData, time::Duration};
 
 use crate::{
-    events::{AuthorityRevokedNotice, EventEnvelope, SequencedEvent},
-    ids::EnvironmentId,
+    events::{AuthorityRevokedNotice, EventEnvelope, ProfileUpdatedNotice, SequencedEvent},
+    ids::{EnvironmentId, ProfileEventKey},
     subjects,
 };
 use async_nats::{jetstream, Client, Request};
@@ -59,6 +59,27 @@ impl NatsClient {
             environment: environment.clone(),
             generation,
         })
+    }
+
+    /// Opens the consumer for the authenticated Conn profile binding event key. The subscription
+    /// fails closed: it never recreates its consumer, so a reconnect, key rotation, or lost
+    /// consumer ends it with an error, and the caller must refresh `/api/v1/conn/me` and settings
+    /// before opening a fresh subscription.
+    /// # Errors
+    /// Returns provisioning or transport errors.
+    pub async fn profile_notices(
+        &self,
+        key: &ProfileEventKey,
+    ) -> Result<ProfileNoticeSubscription, NatsError> {
+        let subscription = Subscription::open(
+            self.0.clone(),
+            "p",
+            subjects::PROFILE_NOTICES,
+            subjects::profile_updated(key),
+            OnLoss::Fail,
+        )
+        .await?;
+        Ok(ProfileNoticeSubscription { subscription })
     }
 }
 
@@ -197,7 +218,7 @@ impl<T> Subscription<T> {
         loop {
             if self.name != self.connection_name() {
                 if !recovery.renamed() {
-                    return Err("revocation subscription connection changed".into());
+                    return Err("subscription connection changed".into());
                 }
                 self.provision().await?;
             }
@@ -244,6 +265,11 @@ pub struct RevocationSubscription {
     environment: EnvironmentId,
     generation: u64,
 }
+/// Conn profile update notice stream.
+#[derive(Debug)]
+pub struct ProfileNoticeSubscription {
+    subscription: Subscription<ProfileUpdatedNotice>,
+}
 
 impl EventSubscription {
     /// Reads a broadcast and returns its `JetStream` message with the delivery metadata.
@@ -289,6 +315,31 @@ impl RevocationSubscription {
         Ok(notice)
     }
 }
+impl ProfileNoticeSubscription {
+    /// Reads a profile update notice and returns its `JetStream` message with the delivery
+    /// metadata.
+    /// # Errors
+    /// Reports delivery errors, a reconnect, a lost consumer, invalid JSON, and notices with
+    /// non-positive `profile_id` or `version`. After an error, refresh `/api/v1/conn/me` and
+    /// profile settings, then open a new subscription.
+    pub async fn next(
+        &mut self,
+    ) -> Result<Option<(ProfileUpdatedNotice, jetstream::Message)>, NatsError> {
+        let Some(message) = self.subscription.pull().await? else {
+            return Ok(None);
+        };
+        let notice = Self::decode(&message.payload)?;
+        Ok(Some((notice, message)))
+    }
+
+    fn decode(payload: &[u8]) -> Result<ProfileUpdatedNotice, NatsError> {
+        let notice: ProfileUpdatedNotice = serde_json::from_slice(payload)?;
+        if notice.profile_id <= 0 || notice.version <= 0 {
+            return Err("profile update notice requires positive profile_id and version".into());
+        }
+        Ok(notice)
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -329,5 +380,27 @@ mod tests {
         assert!(
             RevocationSubscription::decode(payload, &"a".parse().expect("environment"), 2).is_err()
         );
+    }
+
+    #[test]
+    fn decodes_profile_notices_and_rejects_invalid_payloads() {
+        let valid = br#"{"profile_id":1,"version":2}"#;
+        assert_eq!(
+            ProfileNoticeSubscription::decode(valid).expect("valid notice"),
+            ProfileUpdatedNotice {
+                profile_id: 1,
+                version: 2,
+            }
+        );
+        for invalid in [
+            br#"{"profile_id":0,"version":2}"#.as_slice(),
+            br#"{"profile_id":-1,"version":2}"#.as_slice(),
+            br#"{"profile_id":1,"version":0}"#.as_slice(),
+            br#"{"profile_id":1,"version":-3}"#.as_slice(),
+            br#"{"profile_id":1}"#.as_slice(),
+            b"not-json".as_slice(),
+        ] {
+            assert!(ProfileNoticeSubscription::decode(invalid).is_err());
+        }
     }
 }

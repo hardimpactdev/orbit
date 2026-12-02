@@ -126,6 +126,7 @@ final class EngineBus implements MachineBus, NodeReadBus
         try {
             $this->stream('EVENTS', [...$limits, 'subjects' => ['orbit.events.>'], 'retention' => 'limits', 'max_age' => 3600 * self::Second], $this->realtimeClient());
             $this->stream('TARGET_NOTICES', [...$limits, 'subjects' => ['orbit.conn.target.>'], 'retention' => 'limits', 'max_age' => 600 * self::Second], $this->realtimeClient());
+            $this->stream('PROFILE_NOTICES', [...$limits, 'subjects' => ['orbit.conn.profile.>'], 'retention' => 'limits', 'max_age' => 900 * self::Second], $this->realtimeClient());
         } catch (Throwable $exception) {
             $this->realtime = null;
             logger()->warning('engine.realtime_setup_failed', ['exception' => $exception::class]);
@@ -148,6 +149,17 @@ final class EngineBus implements MachineBus, NodeReadBus
     public static function revocationSubject(string $environmentId, int $generation): string
     {
         return 'orbit.conn.target.'.hash('sha256', $environmentId).".{$generation}.revoked";
+    }
+
+    public static function profileUpdatedSubject(string $eventKey): string
+    {
+        return "orbit.conn.profile.{$eventKey}.updated";
+    }
+
+    public function publishProfileUpdated(string $eventKey, int $profileId, int $version): bool
+    {
+        return $this->publishRealtime('PROFILE_NOTICES', self::profileUpdatedSubject($eventKey),
+            ['profile_id' => $profileId, 'version' => $version]);
     }
 
     /** @param array<string, mixed> $data */
@@ -191,9 +203,10 @@ final class EngineBus implements MachineBus, NodeReadBus
         $filter = match ($stream) {
             'EVENTS' => $scope === 'events' ? 'orbit.events.>' : null,
             'TARGET_NOTICES' => preg_match('/\Aorbit\.conn\.target\.[0-9a-f]{64}\.[1-9][0-9]*\.revoked\z/D', $scope) === 1 ? $scope : null,
+            'PROFILE_NOTICES' => preg_match('/\Aorbit\.conn\.profile\.[0-9a-f]{32}\.updated\z/D', $scope) === 1 ? $scope : null,
             default => null,
         };
-        if ($filter === null || preg_match('/\Aconn-[ct]-[A-Z0-9]+-[1-9][0-9]*\z/D', $name) !== 1) {
+        if ($filter === null || preg_match('/\Aconn-[ctp]-[A-Z0-9]+-[1-9][0-9]*\z/D', $name) !== 1) {
             return '{}';
         }
         $create = static fn (Client $client): mixed => $client->api("CONSUMER.CREATE.{$stream}.{$name}", ['stream_name' => $stream, 'config' => [

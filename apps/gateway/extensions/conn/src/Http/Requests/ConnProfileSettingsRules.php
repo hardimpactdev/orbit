@@ -41,7 +41,10 @@ final class ConnProfileSettingsRules
 
     private const string ThreadId = '/\A\S{1,255}\z/';
 
-    private const string PanelId = '/\A[a-z0-9][a-z0-9-]{0,47}\z/';
+    public const string PanelId = '/\A[a-z0-9][a-z0-9-]{0,47}\z/';
+
+    /** @var list<string> */
+    public const array PanelKeys = ['id', 'name', 'url', 'previewUrl', 'orbitProject', 'icon', 'needsProject', 'platforms', 'capabilities', 'tools'];
 
     private const string OrbitProjectSlug = '/\A[a-z0-9][a-z0-9-]{0,99}\z/';
 
@@ -157,23 +160,41 @@ final class ConnProfileSettingsRules
             $path => ['array:schema,items'],
             "{$path}.schema" => ['required', 'integer:strict', 'min:1', 'max:1000'],
             "{$path}.items" => ['present', 'list', 'max:'.ConnProfileSections::MaxPanels],
-            "{$path}.items.*" => ['array:id,name,url,previewUrl,orbitProject,icon,needsProject,platforms,capabilities,tools'],
-            "{$path}.items.*.id" => ['required', 'string', 'regex:'.self::PanelId, 'distinct'],
-            "{$path}.items.*.name" => ['required', 'string', 'min:1', 'max:100'],
-            "{$path}.items.*.url" => ['required', 'string', 'max:'.self::MaxPanelUrlChars, self::panelUrl(...)],
-            "{$path}.items.*.previewUrl" => ['sometimes', 'nullable', 'string', 'max:'.self::MaxPanelUrlChars, self::panelUrl(...)],
-            "{$path}.items.*.orbitProject" => ['sometimes', 'nullable', 'string', 'regex:'.self::OrbitProjectSlug],
-            "{$path}.items.*.icon" => ['sometimes', 'nullable', 'string', 'max:64'],
-            "{$path}.items.*.needsProject" => ['sometimes', 'boolean'],
-            "{$path}.items.*.platforms" => ['sometimes', 'list', 'max:4', self::distinctStrings(...)],
-            "{$path}.items.*.platforms.*" => ['required', 'string', 'in:desktop,mobile'],
-            "{$path}.items.*.capabilities" => ['sometimes', 'list', 'max:8', self::distinctStrings(...)],
-            "{$path}.items.*.capabilities.*" => ['required', 'string', 'in:orbit.gateway'],
-            "{$path}.items.*.tools" => ['sometimes', 'list', 'max:'.ConnProfileSections::MaxPanelTools, self::distinctToolNames(...)],
-            "{$path}.items.*.tools.*" => ['array:name,description,inputSchema'],
-            "{$path}.items.*.tools.*.name" => ['required', 'string', 'regex:'.self::PanelToolName],
-            "{$path}.items.*.tools.*.description" => ['sometimes', 'string', 'max:500'],
-            "{$path}.items.*.tools.*.inputSchema" => ['sometimes', 'nullable', 'array'],
+            "{$path}.items.*" => ['array:'.implode(',', self::PanelKeys)],
+            ...self::panelFields("{$path}.items.*"),
+        ];
+    }
+
+    /**
+     * Validation rules for a single panel entry, either nested inside `panels.items.*` or at the root of an atomic upsert.
+     *
+     * @return array<string, list<mixed>>
+     */
+    public static function panelFields(string $prefix = '', bool $idRequired = true, bool $distinctId = true): array
+    {
+        $p = $prefix === '' ? '' : "{$prefix}.";
+        $idRules = [$idRequired ? 'required' : 'sometimes', 'string', 'regex:'.self::PanelId];
+        if ($distinctId) {
+            $idRules[] = 'distinct';
+        }
+
+        return [
+            "{$p}id" => $idRules,
+            "{$p}name" => ['required', 'string', 'min:1', 'max:100'],
+            "{$p}url" => ['required', 'string', 'max:'.self::MaxPanelUrlChars, self::panelUrl(...)],
+            "{$p}previewUrl" => ['sometimes', 'nullable', 'string', 'max:'.self::MaxPanelUrlChars, self::panelUrl(...)],
+            "{$p}orbitProject" => ['sometimes', 'nullable', 'string', 'regex:'.self::OrbitProjectSlug],
+            "{$p}icon" => ['sometimes', 'nullable', 'string', 'max:64'],
+            "{$p}needsProject" => ['sometimes', 'boolean'],
+            "{$p}platforms" => ['sometimes', 'list', 'max:4', self::distinctStrings(...)],
+            "{$p}platforms.*" => ['required', 'string', 'in:desktop,mobile'],
+            "{$p}capabilities" => ['sometimes', 'list', 'max:8', self::distinctStrings(...)],
+            "{$p}capabilities.*" => ['required', 'string', 'in:orbit.gateway'],
+            "{$p}tools" => ['sometimes', 'list', 'max:'.ConnProfileSections::MaxPanelTools, self::distinctToolNames(...)],
+            "{$p}tools.*" => ['array:name,description,inputSchema'],
+            "{$p}tools.*.name" => ['required', 'string', 'regex:'.self::PanelToolName],
+            "{$p}tools.*.description" => ['sometimes', 'string', 'max:500'],
+            "{$p}tools.*.inputSchema" => ['sometimes', 'nullable', 'array'],
         ];
     }
 

@@ -113,6 +113,14 @@ pub struct AuthorityRevokedNotice {
     /// Removed access edges.
     pub edge_ids: Vec<u64>,
 }
+/// Notice that a Conn profile's synced settings changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileUpdatedNotice {
+    /// Conn profile database identifier.
+    pub profile_id: i64,
+    /// Monotonic profile version after the change.
+    pub version: i64,
+}
 
 #[cfg(test)]
 mod tests {
@@ -121,6 +129,13 @@ mod tests {
     fn managed_revocation_wire_contract() {
         let wire = serde_json::json!({"environment_id": "lab", "generation": 2, "revision": 7, "edge_ids": [11, 12]});
         let notice: AuthorityRevokedNotice = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(notice).unwrap(), wire);
+    }
+
+    #[test]
+    fn profile_updated_wire_contract() {
+        let wire = serde_json::json!({"profile_id": 1, "version": 2});
+        let notice: ProfileUpdatedNotice = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(serde_json::to_value(notice).unwrap(), wire);
     }
 

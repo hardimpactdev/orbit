@@ -17,6 +17,8 @@ final readonly class ConnActivityInputRedaction implements ActivityInputRedactio
             'conn:environment:register',
             'conn:profile:settings:update',
             'conn:profile:settings:patch',
+            'conn:profile:panel:upsert',
+            'conn:profile:panel:delete',
             'conn:thread:record',
             'conn:me:push-device:upsert',
             'conn:attention:record',
@@ -51,6 +53,14 @@ final readonly class ConnActivityInputRedaction implements ActivityInputRedactio
         if ($command === 'conn:push-credentials:set') {
             // The APNs .p8 private key never enters Activity.
             return array_intersect_key($values, array_flip(['key_id', 'team_id']));
+        }
+        if ($command === 'conn:profile:panel:upsert' || $command === 'conn:profile:panel:delete') {
+            $panelId = $values['panel_id'] ?? $values['id'] ?? request()->route('panel_id');
+
+            return [
+                ...(is_string($panelId) ? ['panel_id' => $panelId] : []),
+                'action' => $command === 'conn:profile:panel:upsert' ? 'upsert' : 'delete',
+            ];
         }
 
         return $this->settingsInput($command, $values);
