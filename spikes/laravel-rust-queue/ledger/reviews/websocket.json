@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "family": "websocket",
+  "status": "approved",
+  "reviewer": "claude-opus-5-5",
+  "reviewed_at": "2026-12-02T22:47:54Z",
+  "commit": "5f67d6b8cd83463beb531e522fc75de0b6ab0ae2",
+  "blocking_findings": [],
+  "notes": [
+    "websocket.sync: Rust checks operation-level replay before the active-Gateway check, so a keyed replay after the Gateway node disappears returns 202 where PHP returns websocket.gateway_missing 409. Very unlikely to happen.",
+    "Named ops: Rust replay fills in caller_node_name (operation_data named=true); PHP OperationData::fromModel returns null on first response and on replay.",
+    "Ledger uses_orbit_nats=true is crate-level only; websocket_admission.rs does not use orbit-nats. The PHP Gateway closes these operations when Reverb reports the applied revision.",
+    "Swamp evidence JSON does not record the tested commit or binary hash; currency was checked by timeline (Rust module 14:29, PHP bridge 15:27, runs 15:30-15:53, later shared-file changes only add other families).",
+    "Refusal paths are covered by tests/websocket-*-admission.py and RustWebSocketRotateAdmissionTest.php rather than paired Swamp runs; Swamp covers success, replay, Reverb apply, signed events, socket close codes and teardown."
+  ]
+}

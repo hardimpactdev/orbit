@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "family": "database_user",
+  "status": "approved",
+  "reviewer": "claude-opus-5-5",
+  "reviewed_at": "2026-12-02T22:47:54Z",
+  "commit": "d1bb99ec43ee78d3cf0b652c92faf0e747082041",
+  "blocking_findings": [],
+  "notes": [
+    "The PHP middleware validates with StoreDatabaseUserRequest (boolean:strict), forwards only read-only, non-replication requests, and falls back to stock on database.candidate_scope_unavailable. Status codes, error codes and the stored privilege text match PHP.",
+    "After a partial failure the held database_user:{server} fence is enforced only by Rust admission. PHP DatabaseDestroySafety::assertNoRustMutation does not check it, nothing releases it, and later read-only creates on that server get a permanent 409 operation.target_busy. This is documented as intentional; consider a release or reconcile path and PHP enforcement.",
+    "Only the SCRAM verifier reaches PostgreSQL, with statement logging suppressed. Admin and user secrets are sealed per order, and the committed evidence has no credentials.",
+    "The signed reader-pair proof (13 signed steps, zero leftovers) ran on code that differs from HEAD only by a pub(super) visibility change. The evidence has no build-hash provenance."
+  ]
+}

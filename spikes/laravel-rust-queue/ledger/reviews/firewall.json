@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "family": "firewall",
+  "status": "changes_requested",
+  "reviewer": "claude-opus-5-5",
+  "reviewed_at": "2026-12-02T22:41:03Z",
+  "commit": "5f67d6b8cd83463beb531e522fc75de0b6ab0ae2",
+  "blocking_findings": [
+    {
+      "operation": "firewall.allow, firewall.deny, firewall.remove",
+      "path": "spikes/laravel-rust-queue/swamp/firewall/{allow,deny,remove}/evidence/paired.json; spikes/laravel-rust-queue/ledger/families/firewall.json",
+      "defect": "Paired evidence is stale: base_commit 89ae3aace3 (recorded in 5447457a24) is 561 commits behind the reviewed head. Since then the firewall execution path has changed: engine.rs (+290: on_receipt/rust_kind routing, sign_order refactor, send, terminal), firewall_notices.rs snapshot writes, RouteRustFamily.php, EngineBus::receipt intake, RustFirewallNotices relay, RustEngineWorker, the OperationStore::create PHP baseline, and the ufw executor primitive owned.rs. The bundle's executor is the host /usr/local/bin/orbit-agent, not a branch build.",
+      "required_fix": "Stage a new bundle from 5f67d6b8 or later with the Rust Gateway binary and orbit-agent both built from that commit, re-run all three paired workflows, commit new evidence with base_commit set to that commit and both binary hashes recorded, and update run_id and verified_at in the ledger."
+    }
+  ],
+  "notes": [
+    "No code defect found: allow, deny and remove match origin/main PHP on order of checks, status codes, error codes and messages, validation, idempotency fingerprint and replay, R1 skip, protected-port guard, conflict/overlap, remove matching (not_found/ambiguous), retain, and Swamp fallback rollback.",
+    "No secrets in code, logs or committed evidence; X-Orbit-Firewall-Swamp carries only public SSH material, and only the Unix-socket listener can set the ingress fingerprint.",
+    "Each op has only one happy-path paired case, and admission is compared as [status, data.status, kind] only; add live paired cases for Idempotency-Key replay and one error per op.",
+    "The proof's PHP baseline is the branch's PHP (git archive HEAD), not origin/main.",
+    "Admission transactions in store_rule and remove read before their first write on a deferred SQLite transaction; a concurrent PHP commit can cause BUSY and a 500. Consider a claim-first write or BEGIN IMMEDIATE, as advance_core does with claim.",
+    "RouteRustFamily:firewall also forwards GET firewall-rules (firewall:list) to Rust, but firewall.list is not in this family's ledger; add it with its chart and proof, or limit forwarding to the three write routes.",
+    "firewall.rs lines 19-20 say managed and role protected entries are not reproduced, but protected_entries includes them."
+  ]
+}

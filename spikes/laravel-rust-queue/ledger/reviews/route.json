@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "family": "route",
+  "status": "changes_requested",
+  "reviewer": "claude-opus-5-5",
+  "reviewed_at": "2026-12-02T22:47:54Z",
+  "commit": "5f67d6b8cd83463beb531e522fc75de0b6ab0ae2",
+  "blocking_findings": [
+    {
+      "operations": [
+        "route.update",
+        "route.destroy",
+        "route.create"
+      ],
+      "file": "apps/gateway/app/Http/Middleware/RouteRustFamily.php",
+      "symbol": "RouteRustFamily::handle / forward (route family)",
+      "defect": "RouteRustFamily runs before HandleOperationIdempotency (bootstrap/app.php:134), and only route:target:set is wrapped for PHP replay. Keyed retries of create/update/destroy run the PHP plan capture first, which rejects them before Rust's replay check: update returns 409 route.update_engine_chain while running (reserve sets replaced_by_route_id) and 404 after cutover; destroy returns 404 after withdrawal (route row deleted) or 422 route.rust_scope_unsupported. Stock PHP replays the original 202 Operation, and the CLI documents --idempotency-key as the retry contract. No create/update/destroy proof exercises a replay.",
+      "required_fix": "Wrap route:create, route:update and route:destroy in HandleOperationIdempotency::handle(...) as route:target:set already is, and add a same-key replay assertion (running and after terminal) to the create/update/destroy paired Swamp proofs, then re-run them."
+    }
+  ],
+  "notes": [
+    "Locking/holds, signed receipts, and caddy_converge guarded replacement look correct; PHP caddy_converge also takes no publication hold.",
+    "No credential exposure: execution_secrets must be empty, fixture NATS seeds are generated at runtime and not committed, only the public root certificate is forwarded.",
+    "Same-instance target set differs: Rust returns 409 reconciliation_required (active Route) or 422 engine_plan_unavailable (non-effectful plan). The PHP response for the same request was not confirmed; verify.",
+    "With the route socket set, out-of-scope mutations return 422 instead of falling back to PHP (documented dev behavior); the RustRouteUpdatePlan docblock 'Null leaves selection with PHP' is misleading.",
+    "Wave-4 evidence (wave4cc03, wave4ts11) lacks binary/commit/workflow hash pins, though each was committed with its code.",
+    "create/update/destroy evidence predates the commit (base 89ae3aac), but later Rust changes on those paths are a refactor and the workflow hashes match the current proof.yaml files."
+  ]
+}
