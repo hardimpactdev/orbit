@@ -1,11 +1,9 @@
 {
-  "branch": "migration/conn-tasks",
+  "branch": "migration/conn-proof",
   "family": "conn",
   "operations": {
     "conn.environment_renew": {
-      "blockers": [
-        "Pair the ordinary Gateway renew route and stock Swamp workflow with the Rust worker, real JetStream delivery and Gateway custody through cleanup in one real guest fixture. The guest pair exercises the real stock issuer and signed executor journal in isolation."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:38:50Z",
         "approved_by": "delegated-parent",
@@ -18,7 +16,7 @@
       },
       "family": "conn",
       "implementation": {
-        "commit": "3dc1576da69de49465c425360c09924e4cee7747",
+        "commit": "9b5bff59522cabfdb8730da7a4ab9583afa5e89b",
         "missing_primitives": [],
         "rust_modules": [
           "src/families/conn_tasks/environment_renew.rs",
@@ -29,7 +27,7 @@
         "uses_orbit_nats": true
       },
       "kind": "conn.environment_renew",
-      "stage": "implemented",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "conn-environment-renew-php-baseline",
@@ -70,6 +68,26 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T20:42:32.837Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/environment_renew/guest-pair.yaml"
+        },
+        {
+          "case_id": "conn-environment-renew-guest-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/environment_renew/evidence/shark-guest-pair.json",
+          "notes": "Shark rerun of the guest component comparison, with zero disposable leftovers.",
+          "php_vs_rust_parity": false,
+          "run_id": "8ab561ca-624b-4d28-8de1-2fe4486f80ba",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T21:43:43.984Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/environment_renew/guest-pair.yaml"
+        },
+        {
+          "case_id": "conn-environment-live-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/environment_renew/evidence/shark-live-pair.json",
+          "notes": "Ordinary Gateway admission on Conn 0.7.0. Native stock Swamp versus the Rust worker with authenticated JetStream order and receipt settlement. Both replaced custody, revoked the old credential, and exposed the same effective scopes. Disposable guests, services, files, firewall rule and link were removed.",
+          "php_vs_rust_parity": true,
+          "run_id": "62f87fa4-b0c9-4f97-8393-f56d5d95993f",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T21:56:24.067Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/environment-live/live-pair.yaml"
         }
       ]
     },
@@ -130,6 +148,16 @@
           "php_vs_rust_parity": false,
           "run_id": "07b89f22-6e05-4fcb-906b-17d092081a6e",
           "verdict": "passed",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/environment_restart/guest-pair.yaml"
+        },
+        {
+          "case_id": "conn-environment-restart-guest-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/environment_restart/evidence/shark-guest-pair.json",
+          "notes": "Shark rerun of the guest component comparison, with zero disposable leftovers.",
+          "php_vs_rust_parity": false,
+          "run_id": "45616572-334b-42e7-8e44-daa3565715d2",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T21:44:00Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/environment_restart/guest-pair.yaml"
         }
       ]
@@ -743,7 +771,7 @@
       ]
     }
   },
-  "owner_instance": "mig-conn-tasks",
+  "owner_instance": "mig-conn-shark",
   "schema_version": 1,
-  "updated_at": "2026-12-02T16:26:22.449Z"
+  "updated_at": "2026-12-02T21:56:24.067Z"
 }
