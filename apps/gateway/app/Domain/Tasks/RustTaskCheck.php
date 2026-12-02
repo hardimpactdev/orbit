@@ -30,13 +30,18 @@ final readonly class RustTaskCheck
             return null;
         }
         $node = $intent['node_id'];
+        $workspace = $intent['workspace'];
+        if (! is_int($node) || ! is_array($workspace)
+            || ! is_array($runtime = $workspace['runtime'] ?? null)
+            || ! is_string($branch = $workspace['branch'] ?? null)
+            || ! is_string($snapshotId = $workspace['snapshot_id'] ?? null)) {
+            return null;
+        }
         if (! $this->plans->available('tasks.check', $node, self::Actions, [
             'git.worktree.counts_only', 'git.worktree.head_tree', ...TaskSyncEngineFlow::GuestFeatures,
         ])) {
             return null;
         }
-        $workspace = $intent['workspace'];
-        $runtime = $workspace['runtime'];
         $at = ['instance' => $runtime, 'user' => 'agent'];
         $git = ['worktree' => TaskInstanceWorkspace::Root, 'at' => $at, 'budget_ms' => 3000, 'counts_only' => true, 'head_tree' => true];
         $facts = $this->plans->read($node, [
@@ -47,23 +52,24 @@ final readonly class RustTaskCheck
         if ($facts === null) {
             return null;
         }
-        $generation = $facts['runtime']['config']['volatile.uuid'] ?? null;
+        $config = $facts['runtime']['config'] ?? null;
+        $generation = is_array($config) ? ($config['volatile.uuid'] ?? null) : null;
         $uid = $facts['account']['uid'] ?? null;
         $gid = $facts['account']['gid'] ?? null;
         $snapshot = $facts['snapshot'];
         if (($facts['runtime']['status'] ?? null) !== 'Running' || ! is_string($generation)
             || preg_match('/\A[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\z/D', $generation) !== 1
             || ! is_int($uid) || $uid < 1000 || ! is_int($gid) || $gid < 1000
-            || ! self::snapshot($snapshot, $workspace['branch'])) {
+            || ! self::snapshot($snapshot, $branch)) {
             return null;
         }
-        $token = str_replace('-', '', $workspace['snapshot_id']);
+        $token = str_replace('-', '', $snapshotId);
         $service = [...$runtime, 'generation' => $generation, 'token' => $token, 'unit' => 'task-check-'.$token.'.service'];
         $launch = ['service' => $service, 'uid' => $uid, 'gid' => $gid, 'directory' => TaskInstanceWorkspace::Root,
             'argv' => ['/usr/bin/true'], 'seconds' => 2];
         $invocation = static fn (string $step): array => ['step' => $step, 'field' => 'invocation', 'target' => 'invocation'];
         $read = static fn (string $action, array $input): array => ['action' => $action, 'input' => $input, 'receipt_expect' => (object) []];
-        $pin = ['state' => 'present', 'branch' => $workspace['branch'], 'head' => $snapshot['head'], 'head_tree' => $snapshot['head_tree'],
+        $pin = ['state' => 'present', 'branch' => $branch, 'head' => $snapshot['head'], 'head_tree' => $snapshot['head_tree'],
             'modified' => 0, 'untracked' => 0, 'toplevel' => TaskInstanceWorkspace::Root];
         $observe = ['action' => 'git.worktree.read', 'input' => $git, 'expect' => $pin, 'capture' => true];
 
@@ -84,7 +90,7 @@ final readonly class RustTaskCheck
         ];
     }
 
-    /** @param array<string,mixed> $snapshot */
+    /** @param array<array-key,mixed> $snapshot */
     private static function snapshot(array $snapshot, string $branch): bool
     {
         return ($snapshot['state'] ?? null) === 'present' && ($snapshot['branch'] ?? null) === $branch
@@ -103,18 +109,22 @@ final readonly class RustTaskCheck
     {
         $state = data_get($operation->state, 'engine.receipt_outcome');
         $engine = $operation->state['engine'] ?? [];
-        if (! is_int($engine['started_ms'] ?? null) || ! is_int($engine['finished_ms'] ?? null)) {
+        if (! is_array($engine) || ! is_int($engine['started_ms'] ?? null) || ! is_int($engine['finished_ms'] ?? null)) {
             throw new RuntimeException('engine.receipt_outcome_invalid');
         }
         $times = (new EngineRun($operation->id, [], $engine['started_ms'], $engine['finished_ms']))->times();
         $steps = OperationEngineStep::query()->where('operation_id', $operation->id)->get()->keyBy('name');
-        $receipt = static fn (string $name): mixed => json_decode($steps->get($name)?->output ?? 'null', true, flags: JSON_THROW_ON_ERROR);
+        $receipt = static function (string $name) use ($steps): ?array {
+            $value = json_decode($steps->get($name)->output ?? 'null', true, flags: JSON_THROW_ON_ERROR);
+
+            return is_array($value) ? $value : null;
+        };
         $before = $receipt('snapshot-before');
         $after = $receipt('snapshot-after');
         $launch = $receipt('launch-check');
         $observed = $receipt('observe-check');
         $removed = $receipt('remove-check');
-        $status = $state['status'] ?? null;
+        $status = is_array($state) ? ($state['status'] ?? null) : null;
         if (! in_array($status, ['succeeded', 'failed', 'cancelled'], true)) {
             throw new RuntimeException('engine.receipt_outcome_invalid');
         }
@@ -125,8 +135,8 @@ final readonly class RustTaskCheck
         if ($status === 'cancelled') {
             return [...$times, 'status' => 'cancelled', 'result' => $base];
         }
-        $branch = $operation->input['workspace']['branch'];
-        $valid = $status === 'succeeded' && is_array($before) && is_array($after)
+        $branch = data_get($operation->input, 'workspace.branch');
+        $valid = $status === 'succeeded' && is_string($branch) && $before !== null && $after !== null
             && self::snapshot($before, $branch) && self::snapshot($after, $branch)
             && $before['head'] === $after['head'] && $before['head_tree'] === $after['head_tree']
             && is_string($invocation = $launch['invocation'] ?? null)
@@ -135,7 +145,7 @@ final readonly class RustTaskCheck
             && ($observed['state'] ?? null) === 'finished' && ($observed['exit_code'] ?? null) === 0;
         if (! $valid) {
             return [...$times, 'status' => 'failed', 'result' => [...$base,
-                'error_code' => ($state['timed_out'] ?? false) ? 'operation.timed_out' : 'tasks.repository_execution_unknown']];
+                'error_code' => data_get($state, 'timed_out') === true ? 'operation.timed_out' : 'tasks.repository_execution_unknown']];
         }
 
         return [...$times, 'status' => 'succeeded', 'result' => [...$base,

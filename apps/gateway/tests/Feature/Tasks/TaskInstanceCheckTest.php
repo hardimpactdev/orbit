@@ -79,10 +79,10 @@ function instanceCheckWorld(): array
 }
 
 it('projects a signed baseline only when both snapshots and the retired invocation match', function (bool $valid): void {
-    [$group, $subtask] = instanceCheckWorld();
+    [$group, $subtask, $instance] = instanceCheckWorld();
     $operation = app(TaskCheckIntent::class)->start($group, new StartTaskCheckData($subtask->id, TaskCheckKind::Baseline), 'test', null);
     $operation->forceFill([
-        'status' => OperationStatus::Running, 'lock_key' => 'instance:'.$operation->input['instance_id'],
+        'status' => OperationStatus::Running, 'lock_key' => 'instance:'.$instance->id,
         'state' => [
             'swamp_run_id' => 'engine-'.$operation->id,
             'engine' => ['owner' => 'rust', 'receipt_plan' => ['kind' => 'tasks.check'],
@@ -208,11 +208,13 @@ it('mints the read token of a copy handoff check as the run starts, and none for
 
         public function receive(float $timeoutSeconds): array
         {
-            $frame = end($this->frames);
-            $this->puts[] = ['key' => $frame['payload']['key'], 'value' => (string) $frame['payload']['value']];
+            $frame = ValidatedData::object(end($this->frames));
+            $payload = ValidatedData::object($frame['payload']);
+            $key = ValidatedData::string($payload['key']);
+            $this->puts[] = ['key' => $key, 'value' => ValidatedData::string($payload['value'])];
 
             return [['id' => $frame['id'], 'type' => $frame['type'], 'payload' => ['data' => [
-                'vaultName' => $frame['payload']['vaultName'], 'secretKey' => $frame['payload']['key'], 'vaultType' => 'local_encryption']]]];
+                'vaultName' => $payload['vaultName'], 'secretKey' => $key, 'vaultType' => 'local_encryption']]]];
         }
 
         public function close(): void {}
@@ -237,7 +239,12 @@ it('mints the read token of a copy handoff check as the run starts, and none for
     $inputs = app(DirectOperation::class)->workflowInputs($handoff);
 
     // A Project without GitHub App source access fetches anonymously: the header is empty, but the run gets its own key.
-    $patterns = array_column(ValidatedData::object(app(DirectOperation::class)->definition('tasks.check'))['execution_copies'], 'key_pattern');
+    $definition = ValidatedData::object(app(DirectOperation::class)->definition('tasks.check'));
+    $copies = $definition['execution_copies'];
+    if (! is_array($copies)) {
+        throw new RuntimeException('Expected execution copies in the task check definition.');
+    }
+    $patterns = ValidatedData::stringList(array_column($copies, 'key_pattern'));
     expect($vault->puts)->toBe([['key' => $key, 'value' => '']])
         ->and(data_get($inputs, 'intent.copy_base.git_authorization'))->toBe(['vault' => 'orbit-control-inputs', 'key' => $key])
         ->and($inputs['execution_secrets'])->toEqual((object) [])
