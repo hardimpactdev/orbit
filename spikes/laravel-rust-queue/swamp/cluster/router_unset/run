@@ -25,14 +25,23 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
-source=$(git rev-parse "${STOCK_REF:-origin/main}^{commit}")
+if [[ -n ${WRITER:-} ]]; then
+    test -x "$WRITER"
+    private install -m 0500 /dev/null "$base/writer"
+    guest sh -c 'cat > "$1"' _ "$base/writer" <"$WRITER"
+fi
+if [[ -n ${WRITER:-} ]]; then
+    source=$(git rev-parse "${CANDIDATE_REF:-80cf3908b7}^{commit}")
+else
+    source=$(git rev-parse "${STOCK_REF:-origin/main}^{commit}")
+fi
 stock=/home/orbit/orbit/apps/gateway
 git show "$source:apps/gateway/composer.lock" | guest cmp - "$stock/composer.lock"
 private mkdir "$base/source"
 git -C "$(git rev-parse --show-toplevel)" archive "$source" apps/gateway packages/php-sdk | private tar -xf - -C "$base/source"
 guest cp -a --reflink=auto "$stock/vendor" "$base/source/apps/gateway/vendor"
 guest chown -R orbit:orbit "$base/source/apps/gateway/vendor"
-tar -cf - proof.yaml scenario observe.php snapshot.py check.py | private tar -xf - -C "$base"
+tar -cf - proof.yaml scenario observe.php snapshot.py check.py candidate.php stage-candidate.py reservation.py | private tar -xf - -C "$base"
 private bash -s -- "$base" "$source" <<'BASH'
 set -euo pipefail
 umask 077
@@ -44,10 +53,21 @@ stage=validate
 cp proof.yaml repo/workflows/workflow-router-unset.yaml
 swamp workflow validate cluster-router-unset-stock-php --repo-dir repo --json >validate.log 2>&1
 stage=run
-swamp workflow run cluster-router-unset-stock-php --repo-dir repo --input "runner=$PWD/scenario" --timeout 120s --json >run.json 2>run.log
+run_started=$SECONDS
+if ! swamp workflow run cluster-router-unset-stock-php --repo-dir repo --input "runner=$PWD/scenario" --timeout 120s --json >run.json 2>run.log; then
+    # Keep raw Gateway and Swamp output in the disposable fixture.
+    if [[ -f failure-stage ]]; then
+        awk '/^[a-z0-9_-]+$/ {print "Scenario failed during " $0}' failure-stage >&2
+    fi
+    if [[ -f scenario.stderr ]]; then
+        grep -Eo 'private Cluster Router writer: [a-zA-Z _]+|AssertionError|candidate.php", line [0-9]+' scenario.stderr >&2 || true
+    fi
+    exit 1
+fi
 stage=collect
 test ! -e source && test ! -e live
-python3 - "$2" <<'PY'
+python3 - "$2" "$((SECONDS - run_started))" <<'PY'
+import hashlib
 import json
 import re
 import sys
@@ -56,10 +76,16 @@ from pathlib import Path
 run = json.loads(Path("run.json").read_text())
 run_id = run.get("runId") or run.get("id")
 assert re.fullmatch(r"[a-f0-9-]{36}", run_id or ""), sorted(run)
+writer = Path("writer")
+build = {}
+if writer.exists():
+    with writer.open("rb") as binary:
+        build["writer_sha256"] = hashlib.file_digest(binary, "sha256").hexdigest()
 print(json.dumps({
-    "case_id": "cluster-router-unset-stock-php", "stock_source": sys.argv[1],
-    "run_id": run_id, "job": "router-unset", "assert_step": "durable-result",
+    "case_id": "cluster-router-unset-" + ("rust" if Path("writer").exists() else "stock-php"), "gateway_source": sys.argv[1],
+    "run_id": run_id, "elapsed_seconds": int(sys.argv[2]), "job": "router-unset", "assert_step": "durable-result",
     "cleanup_assert_step": "zero leftovers", "fixture_leftovers": 0,
+    **build,
     "observed": json.loads(Path("effects.json").read_text()),
 }, indent=2, sort_keys=True))
 PY

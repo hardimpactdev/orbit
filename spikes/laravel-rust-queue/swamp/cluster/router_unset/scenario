@@ -37,10 +37,12 @@ if [[ ${1:-} != isolated ]]; then
     trap 'exit 130' INT
     wait "$child"
     trap - EXIT
-    printf '%s\n' 'stock observations verified'
+    printf '%s\n' 'router unset observations verified'
     exit
 fi
 
+stage=bootstrap
+trap 'rc=$?; if (( rc )); then printf "%s\n" "$stage" >"$base/failure-stage"; fi' EXIT
 export ORBIT_HOME="$base/source/home" TMPDIR="$base/source/tmp"
 export UNSET_GATEWAY="$base/source/apps/gateway" UNSET_EVIDENCE="$base/source/observations"
 mkdir -p "$ORBIT_HOME" "$TMPDIR" "$UNSET_EVIDENCE"
@@ -54,7 +56,37 @@ export ORBIT_AGENT_DELIVERY="$PWD/resources/agent/frozen-manifest.json"
 export ORBIT_SWAMP_SSH_PUBLIC_KEY="$(cat "$ORBIT_HOME/worker.pub")"
 php artisan package:discover --quiet
 php artisan migrate --force --quiet
+owner=php
+if [[ -x "$base/writer" ]]; then
+    stage=writer
+    owner=rust
+    python3 "$base/stage-candidate.py" "$UNSET_GATEWAY"
+    mkdir -m 700 "$ORBIT_HOME/writer"
+    export ORBIT_RUST_CLUSTER_ROUTER_UNSET_SOCKET="$ORBIT_HOME/writer/owner.sock"
+    python3 - "$DB_DATABASE" <<'PYSQL'
+import sqlite3
+import sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("""CREATE TABLE rust_cluster_router_unset_notices (
+        operation_id INTEGER PRIMARY KEY REFERENCES operations(id),
+        cluster_id INTEGER NOT NULL REFERENCES clusters(id),
+        created_notice_id INTEGER NOT NULL,
+        updated_notice_id INTEGER NOT NULL
+    )""")
+PYSQL
+    "$base/writer" &
+    writer_pid=$!
+    for attempt in {1..30}; do
+        [[ ! -S "$ORBIT_RUST_CLUSTER_ROUTER_UNSET_SOCKET" ]] || break
+        kill -0 "$writer_pid"
+        sleep .1
+    done
+    [[ -S "$ORBIT_RUST_CLUSTER_ROUTER_UNSET_SOCKET" ]]
+fi
+export UNSET_OWNER="$owner"
 
+
+stage=network
 # The caller namespace shares the private user namespace and has no default route.
 unshare --net sleep infinity &
 peer=$!
@@ -83,6 +115,7 @@ caller ip link set orbit up
 test -z "$(ip route show default)"
 test -z "$(caller ip route show default)"
 
+stage=seed
 python3 - "$ORBIT_HOME/worker.pub" "$server_pub" "$caller_pub" <<'PY' | php "$base/observe.php" seed
 import json
 import sys
@@ -91,6 +124,11 @@ key = Path(sys.argv[1]).read_text().strip()
 print(json.dumps({role: {"host_key": key, "fingerprint": "fixture-" + role, "wireguard": pub}
                   for role, pub in zip(("gateway", "router", "neighbor"), (*sys.argv[2:], None))}))
 PY
+if [[ $owner == rust ]]; then
+    stage=reservation
+    python3 "$base/reservation.py"
+    printf '1\n' >"$UNSET_EVIDENCE/reservation-checked"
+fi
 # Preserve the archived seed and install an observer which only listens to events.
 mv bootstrap/cache/packages.php bootstrap/cache/stock-packages.php
 cat >bootstrap/cache/packages.php <<'PHP'
@@ -99,6 +137,7 @@ $packages = require __DIR__.'/stock-packages.php';
 $packages['proof/router-unset'] = ['providers' => [RouterUnsetProbe::class]];
 return $packages;
 PHP
+stage=http
 php -d "auto_prepend_file=$base/observe.php" -S 10.247.45.1:18443 -t public public/index.php &
 http() { caller curl --noproxy '*' --interface orbit -sS --max-time 5 "$@"; }
 for attempt in {1..20}; do
@@ -108,10 +147,16 @@ done
 http -f -o /dev/null "$APP_URL/up"
 wg show orbit latest-handshakes | awk '$2 > 0 {ok=1} END {exit !ok}'
 capture() {
-    ip -j addr show
-    ip -j route show
-    caller ip -j addr show
-    caller ip -j route show
+    ip -j -4 addr show
+    ip -j -4 route show
+    caller ip -j -4 addr show
+    caller ip -j -4 route show
+    for field in public-key listen-port peers allowed-ips; do
+        wg show orbit "$field"
+    done
+    for field in public-key peers allowed-ips; do
+        caller wg show orbit "$field"
+    done
 }
 capture >"$UNSET_EVIDENCE/network-before"
 python3 "$base/snapshot.py" "$DB_DATABASE" >"$UNSET_EVIDENCE/before.json"
@@ -123,4 +168,5 @@ for request in clear replay; do
 done
 capture >"$UNSET_EVIDENCE/network-after"
 python3 "$base/snapshot.py" "$DB_DATABASE" >"$UNSET_EVIDENCE/after.json"
+stage=assertions
 python3 "$base/check.py" "$UNSET_EVIDENCE" >"$base/effects.json"

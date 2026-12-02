@@ -12,6 +12,9 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\ServiceProvider;
 
 require_once getenv('UNSET_GATEWAY').'/vendor/autoload.php';
+if (getenv('UNSET_OWNER') === 'rust') {
+    require_once __DIR__.'/candidate.php';
+}
 
 final class RouterUnsetProbe extends ServiceProvider
 {

@@ -1,5 +1,7 @@
 """Assert the ordinary HTTP exchange against independent store and network reads."""
+import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -43,11 +45,40 @@ assert notices == [
     ["operation.updated", "orbit", "succeeded", 2],
 ]
 writes = [json.loads(line)["sql"] for line in (directory / "php-writes.jsonl").read_text().splitlines()]
-assert sum(sql.startswith('delete from "node_roles"') for sql in writes) == 1
+owner = os.environ["UNSET_OWNER"]
+assert sum(sql.startswith('delete from "node_roles"') for sql in writes) == (owner == "php")
+if owner == "rust":
+    assert (directory / "rust-owner").read_text() == "1\n"
+    assert (directory / "reservation-checked").read_text() == "1\n"
+    assert not any(sql.startswith('insert into "operations"') for sql in writes)
+assert read("clear")["meta"]["request_id"] != read("replay")["meta"]["request_id"]
+assert operation["request_id"] == read("clear")["meta"]["request_id"]
+assert operation["operation_version"] == 1 and operation["child_versions"] == []
+assert operation["state"] == {"swamp_start": {"key": f"operation:{operation['id']}", "workflow": "operation-cluster-router-unset"}}
+
+def canonical_digest(value):
+    replacements = {
+        str(directory.parent): "<fixture>",
+    }
+    # The disposable SSH pin is regenerated for each leg.
+    for node in operation["input"]["cluster_router_plan"]["nodes"].values():
+        keys = node["host_keys"]
+        for key in keys or []:
+            kind, public = key.split()
+            assert kind == "ssh-ed25519"
+            replacements[public] = "<fixture-ssh-pin>"
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"))
+    for source, target in replacements.items():
+        encoded = encoded.replace(source, target)
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+public = {key: value for key, value in payload.items() if not key.endswith("_at")}
+
 assert not (directory / "outbound.jsonl").exists()
 assert (directory / "network-before").read_bytes() == (directory / "network-after").read_bytes()
 print(json.dumps({
-    "http_statuses": statuses, "payload_replayed": True, "operation_id": operation["id"],
+    "owner": owner, "close_only_rollback_verified": owner == "rust", "input_sha256": canonical_digest(operation["input"]),
+    "public_sha256": canonical_digest(public), "http_statuses": statuses, "payload_replayed": True, "operation_id": operation["id"],
     "status": operation["status"], "write_nodes": operation["write_nodes"],
     "result": operation["result"], "removed_router_assignment": 4,
     "preserved_router_assignment": 5, "activity_count": len(after["activity"]),

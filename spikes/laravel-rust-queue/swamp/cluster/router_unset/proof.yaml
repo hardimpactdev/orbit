@@ -1,7 +1,7 @@
 id: 09a308fb-aa8f-46a1-b8d9-78efc300d2bc
 name: cluster-router-unset-stock-php
 version: 1
-description: Clear and replay the dormant Router assignment through stock PHP.
+description: Clear and replay a dormant Router assignment through the staged Gateway.
 inputs:
   type: object
   properties:
@@ -15,7 +15,7 @@ jobs:
         task:
           type: behavior
           behaviorType: command/shell
-          behaviorName: router-unset-stock-delete
+          behaviorName: router-unset-delete
           methodName: execute
           inputs:
             env: {RUNNER: '${{ inputs.runner }}'}
@@ -24,8 +24,8 @@ jobs:
         dependsOn: [{step: delete-and-replay, condition: {type: succeeded}}]
         task:
           type: assert
-          expr: 'steps["delete-and-replay"].outputs.stdout.trim() == "stock observations verified"'
-          message: The stock Operation and independent observations must agree.
+          expr: 'steps["delete-and-replay"].outputs.stdout.trim() == "router unset observations verified"'
+          message: The recorded Operation and independent observations must agree.
           severity: high
   - name: cleanup
     dependsOn:
@@ -35,7 +35,7 @@ jobs:
         task:
           type: behavior
           behaviorType: command/shell
-          behaviorName: router-unset-stock-down
+          behaviorName: router-unset-down
           methodName: execute
           inputs:
             env: {RUNNER: '${{ inputs.runner }}'}
