@@ -133,7 +133,8 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `account.ensure` | One local user account and its primary group, or one standalone group: present with a home and shell, a uid and gid or a system-assigned id, or absent | Built; [its contract](#the-host-family) | The app-account step of `instance.start` |
 | `account.read` | The uid, primary group and home of one account on the Node or in one Incus instance (`at`), read only; never a password or shadow data | Built | The account home and group that `route.publish_site` resolves on the Node (`NodeConvergeInput::GroupToken`, `HomeToken`); a Route flow records them and renders from them; the copy's agent gid in `instance.sync_base` |
 | `apt.apply` | Apply an exact conditional Debian package change under the frontend lock. | Built ([contract](#conditional-apt-change)) | |
-| `apt.index_refresh` | Refresh one system APT source list. | Built ([contract](#conditional-files-and-apt-observations)) | |
+| `apt.candidates_install` | Install named Debian package candidates in one APT transaction with removals forbidden and verify presence and optional version floors. | Built | |
+| `apt.index_refresh` | Refresh the configured APT sources or one system source list. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `apt.manager_version` | Read the host APT version. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `apt.plan` | Read the APT candidate and simulated transaction for one Debian package. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `archive.pack` | One archive file packed from one directory | Built | The archive a transfer writes on the source Node |
@@ -649,7 +650,7 @@ These actions take object inputs on the Node. Signed reads run outside the journ
 | `package.read` | `package` | `present`, the exact installed `coordinate` (or null), and `held`. Installed architectures must agree on the coordinate. |
 | `apt.manager_version` | Empty object | `version` is the first line of the APT version banner. |
 | `apt.plan` | `package`, `state` (`present` or `absent`), and optional exact `version` for `present` | `candidate` is the exact Debian version or null. `install` lists package names and exact versions. `remove` lists package names. |
-| `apt.index_refresh` | `source_list`, a plain system source file, and optional `require_package_index` | Refreshes the named source and returns 1 on success. APT skips other source files and retains their cached lists. |
+| `apt.index_refresh` | `source_list` (a plain system source file or null) and optional `require_package_index` | Returns 1 on success. With a named source, APT retains the cached lists for other sources. With null, APT refreshes all configured sources and fails on any update error. |
 | `file.create_if_absent` | `path`, blob `content`, and `owner` as for `file.ensure` | Publishes the complete file with its owner and mode. An existing regular file with those bytes, owner and mode answers 0. |
 | `file.delete_if_digest` | `path` and lower-case SHA-256 `sha256` | Unlinks a regular file with that digest. Absence answers 0. |
 | `symlink.publish_if_absent` | `path`, absolute `target`, `user` and `group` | Publishes a symlink with the requested owner. An existing symlink holding the exact target text answers 0. |

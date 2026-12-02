@@ -21,6 +21,17 @@ Description: Disposable repository package for the Orbit proof
 CONTROL
 deb=pool/main/o/orbit-proof-fixture/orbit-proof-fixture_1.0.0_amd64.deb
 case ${3:-} in
+    cluster.router_set)
+        dpkg-deb --root-owner-group --build "$work/deb" "public/apt/$deb"
+        mkdir public/router-prior
+        for package in caddy openssl; do
+            sed -i "s/^Package: .*/Package: $package/; s/^Version: .*/Version: 99.0+orbitproof1/" "$work/deb/DEBIAN/control"
+            dpkg-deb --root-owner-group --build "$work/deb" "public/router-prior/$package.deb"
+            sed -i 's/^Version: .*/Version: 99.0+orbitproof2/' "$work/deb/DEBIAN/control"
+            dpkg-deb --root-owner-group --build "$work/deb" "public/apt/pool/main/o/orbit-proof-fixture/$package.deb"
+        done
+        ln -s apt public/apt-extra
+        ;;
     tool.install|tool.remove|tool.update|tool.converge)
         mkdir -p "$work/deb/opt/orbit-clients/proof-client"
         printf 'fixture default\n' >"$work/deb/opt/orbit-clients/proof-client/proof-fixture.conf"

@@ -22,6 +22,7 @@ final readonly class ExecutorOrderSigner
         'account.ensure',
         'account.read',
         'apt.apply',
+        'apt.candidates_install',
         'apt.index_refresh',
         'apt.manager_version',
         'apt.plan',

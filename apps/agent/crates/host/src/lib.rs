@@ -161,7 +161,7 @@ pub use dotenv::dotenv_ensure;
 pub use download::download_ensure;
 pub use file::file_ensure;
 pub use file_stat::{file_stat, FileStat};
-pub use apt::{apt_apply, apt_index_refresh, apt_manager_version, apt_plan, ManagerVersion, Plan};
+pub use apt::{apt_apply, apt_candidates_install, apt_index_refresh, apt_manager_version, apt_plan, ManagerVersion, Plan};
 pub use conditional::{file_create_if_absent, file_delete_if_digest, symlink_publish_if_absent};
 pub use observe::{platform_read, private_dns_query, symlink_digest_read};
 pub use private_file::{authorized_key_ensure, private_file_match, sealed_file_ensure};
@@ -830,7 +830,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `file.read` takes `entries`: the stored symlink target or a directory's names, bounded, without following the path.
         (5, "file.read", &["file.read_entries"]),
         // A refresh can require a package index, and a package ensure can verify its pin without writing.
-        (5, "apt.index_refresh", &["apt.index_refresh_require_packages"]),
+        (5, "apt.index_refresh", &["apt.index_refresh_require_packages", "apt.index_refresh_all_sources"]),
         (5, "package.ensure", &["package.ensure_verify_only"]),
         // `hostname.ensure` takes `at`: one running Incus instance's `/etc/hostname` through `incus file`, and its kernel name in
         // its init's UTS namespace.

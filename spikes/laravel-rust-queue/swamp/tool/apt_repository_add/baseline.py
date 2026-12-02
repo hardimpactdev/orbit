@@ -65,7 +65,9 @@ def run(fixture, case, owner):
     key = str(uuid.uuid4())
     node = int(config["node_id"])
     if case == "cluster.router_set":
-        require(before["router_ids"] == [], "Expected an empty Router assignment set")
+        require(before["router_ids"] == [] and before["apt_indexes"] == []
+                and before["package_versions"] == dict.fromkeys(("caddy", "openssl"), "99.0+orbitproof1"),
+                "Expected an empty Router assignment set and prequalified older packages")
         path = f'clusters/{int(config["cluster_id"])}/router/{node}'
         method, body = "PUT", None
     elif case == "tool.apt_repository_add":
@@ -149,7 +151,9 @@ def run(fixture, case, owner):
         require(all(result[field] is True for field in ("ready", "selected", "cleanup_complete")),
                 "Incomplete Router projection")
         require(after["router_ids"] == [node] and after["packages_at_floor"]
-                and after["artifact_digest"] == config["artifact_digest"],
+                and after["artifact_digest"] == config["artifact_digest"]
+                and after["apt_indexes"] == ["apt", "apt-extra"]
+                and after["package_versions"] == dict.fromkeys(("caddy", "openssl"), "99.0+orbitproof2"),
                 "Unexpected Router assignment, packages or artifact")
     elif case in ("tool.install", "tool.remove", "tool.update", "tool.converge"):
         want = "1.0.0" if case == "tool.install" else "2.0.0"
@@ -215,6 +219,8 @@ def run(fixture, case, owner):
                 "archive_leftovers": after["archives"], "terminal_hold": after["held"],
                 "public_error": operation["error_code"], "tool_status": after["tool_status"],
                 "manager_status": after["manager_status"]} if interruption else {}),
+            **({"package_versions_before": before["package_versions"], "package_versions_after": after["package_versions"],
+                "apt_indexes": after["apt_indexes"]} if case == "cluster.router_set" else {}),
             "replay": True, "effects_verified": True, "result": result,
             "elapsed_seconds": round(time.monotonic() - started, 3)}
 

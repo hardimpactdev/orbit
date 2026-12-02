@@ -68,6 +68,11 @@ for path in /etc/apt /var/lib/apt /var/lib/dpkg /var/cache/apt /var/log /etc/ssl
     chmod --reference="$path" "$upper"
     mount -t overlay router-tool-overlay -o "lowerdir=$path,upperdir=$upper,workdir=$work" "$path"
 done
+if [[ $(cat "$base/case") == cluster.router_set ]]; then
+    mount -t tmpfs -o mode=0755 router-tool-dpkg /var/lib/dpkg
+    touch /var/lib/dpkg/status
+    dpkg --install "$base/public/router-prior/"*.deb >"$base/dpkg-seed.log" 2>&1
+fi
 mkdir -p /opt/orbit-clients
 mount -t tmpfs -o mode=0755 router-tool-clients /opt/orbit-clients
 install -d -m 0755 /opt/orbit-clients/{bin,proof-client}

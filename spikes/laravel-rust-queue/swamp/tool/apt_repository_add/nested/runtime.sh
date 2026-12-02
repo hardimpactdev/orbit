@@ -82,7 +82,6 @@ cp /home/orbit/.ssh/known_hosts "$base/orbit/ssh/known_hosts"
 export ORBIT_HOME="$base/orbit" APP_ENV=local APP_DEBUG=false DB_CONNECTION=sqlite DB_DATABASE="$base/gateway.sqlite"
 export QUEUE_CONNECTION=gateway ORBIT_GATEWAY_QUEUE_DRIVER=database BROADCAST_CONNECTION=null CACHE_STORE=file SESSION_DRIVER=array LOG_CHANNEL=single
 export ORBIT_GATEWAY_CHECKOUT="$PWD" ORBIT_RUST_TOOL_KEY_HOSTS=fixture.test
-export ORBIT_RUST_ROUTER_APT_SOURCE=/etc/apt/sources.list.d/proof-system.sources
 export ORBIT_SWAMP_ADDRESS=127.0.0.1 ORBIT_SWAMP_CA_PATH="$base/cert.pem"
 export ORBIT_SWAMP_SSH_PUBLIC_KEY="$(cat "$base/id.pub")"
 export ORBIT_SWAMP_RUN_TOKEN ORBIT_SWAMP_READ_TOKEN APP_KEY

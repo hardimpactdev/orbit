@@ -15,7 +15,7 @@ if owner == "php":
     assert not (reads or orders or receipts), "Stock operation used the fixture executor"
 else:
     expected_reads, expected_orders = {
-        "cluster.router_set": (9, 4),  # Three admission reads precede the ten Operation exchanges.
+        "cluster.router_set": (7, 3),  # Three admission reads precede the seven Operation exchanges.
         "tool.apt_repository_add": (7, 4),
         "tool.apt_repository_remove": (7, 3),
         "tool.install": (7, 1),

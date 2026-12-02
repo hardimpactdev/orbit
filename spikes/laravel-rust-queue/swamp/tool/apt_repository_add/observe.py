@@ -172,9 +172,11 @@ def router(root, db, config):
     ).fetchall()
     floors = config["package_floors"]
     installed = True
+    versions = {}
     for package in ("caddy", "openssl"):
         query = command(root, "dpkg-query", "-W", "-f=${db:Status-Status} ${Version}", package)
         status, _, version = query.stdout.decode().partition(" ")
+        versions[package] = version
         installed &= query.returncode == 0 and status == "installed" and (
             command(root, "dpkg", "--compare-versions", version, "ge", floors[package]).returncode == 0
         )
@@ -185,6 +187,9 @@ def router(root, db, config):
     return {
         "router_ids": [row[0] for row in routers],
         "packages_at_floor": installed,
+        "package_versions": versions,
+        "apt_indexes": sorted(path.name.split("_")[1] for path in (root / "var/lib/apt/lists").iterdir()
+                              if path.name.startswith("fixture.test_") and "_Packages" in path.name),
         "artifact_digest": digest(artifact.read_bytes()) if artifact.is_file() else None,
     }, neighbors
 

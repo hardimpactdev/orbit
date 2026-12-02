@@ -65,7 +65,6 @@ return [
     'rust_receipt_plans' => array_values(array_filter(explode(',', (string) env('ORBIT_RUST_RECEIPT_PLANS', '')))),
     'rust_tool_key_hosts' => array_values(array_filter(explode(',', (string) env('ORBIT_RUST_TOOL_KEY_HOSTS', '')))),
     'rust_cluster_router_unset_socket' => env('ORBIT_RUST_CLUSTER_ROUTER_UNSET_SOCKET', ''),
-    'rust_router_apt_source' => env('ORBIT_RUST_ROUTER_APT_SOURCE', ''),
     'rust_tasks_sync' => (bool) env('ORBIT_RUST_TASKS_SYNC', false),
     'rust_conn_operations_socket' => env('ORBIT_RUST_CONN_OPERATIONS_SOCKET'),
     'rust_analytics_disable_socket' => env('ORBIT_RUST_ANALYTICS_DISABLE_SOCKET', ''),

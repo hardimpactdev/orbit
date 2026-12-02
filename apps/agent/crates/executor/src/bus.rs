@@ -776,6 +776,7 @@ mod tests {
             "file.read_sealed_guard",
             "file.read_entries",
             "apt.index_refresh_require_packages",
+            "apt.index_refresh_all_sources",
             "package.ensure_verify_only",
             "hostname.ensure_at",
             "dotenv.ensure_at",

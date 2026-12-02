@@ -169,7 +169,9 @@ actions! {
     AccountRead = "account.read", Host, Node, read_only;
     /// Apply one exact Debian package change under the frontend lock. Its target is the Node.
     AptApply = "apt.apply", Host, Node, fenced, at_most_once;
-    /// Refresh one system APT source list. Its target is the Node.
+    /// Install default candidates in one APT transaction with removals forbidden.
+    AptCandidatesInstall = "apt.candidates_install", Host, Node, fenced, at_most_once;
+    /// Refresh configured APT sources or one system source list. Its target is the Node.
     AptIndexRefresh = "apt.index_refresh", Host, Node, fenced;
     /// Read the host APT version. Its target is the Node.
     AptManagerVersion = "apt.manager_version", Host, Node, read_only;

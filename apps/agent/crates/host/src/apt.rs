@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::package::{package_ok, pin_available, plan_install_argv, plan_name, version_ok};
+use crate::package::{package_ok, pin_available, plan_install_argv, plan_name, read, version_ok};
 use crate::{bounded, invalid, parse, strings, Failure, System};
 
 #[derive(Debug, Deserialize)]
@@ -209,8 +209,97 @@ fn candidate(system: &impl System, package: &str) -> Result<Option<String>, Fail
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct InstallRequest {
+    packages: Vec<Package>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Package {
+    name: String,
+    minimum_version: Option<String>,
+}
+
+/// Installs APT's candidates in one resolver transaction, with removals forbidden.
+///
+/// # Errors
+///
+/// Invalid package names, failed APT transaction, missing packages or a version below its bound.
+pub fn apt_candidates_install(
+    system: &impl System,
+    input: &serde_json::Value,
+) -> Result<u32, Failure> {
+    let InstallRequest { packages } = object(input)?;
+    let mut names = std::collections::BTreeSet::new();
+    if !(1..=32).contains(&packages.len())
+        || packages.iter().any(|package| {
+            !package_ok(&package.name)
+                || package.name.ends_with(['+', '-'])
+                || !names.insert(&package.name)
+                || package
+                    .minimum_version
+                    .as_deref()
+                    .is_some_and(|version| !version_ok(version))
+        })
+    {
+        return Err(invalid("packages"));
+    }
+    let failed = || {
+        Failure::new(
+            "apt.candidates_install_failed",
+            "APT candidate installation failed",
+        )
+    };
+    let mut argv = apt_command();
+    argv.extend(strings(&[
+        "--no-remove",
+        "install",
+        "--yes",
+        "--no-install-recommends",
+        "--",
+    ]));
+    argv.extend(packages.iter().map(|package| package.name.clone()));
+    system.change(900, &argv).map_err(|_| failed())?;
+    for package in packages {
+        let installed = read(system, &package.name)?.ok_or_else(failed)?;
+        if let Some(minimum) = package.minimum_version {
+            system
+                .run_clean(
+                    Duration::from_secs(10),
+                    &strings(&[
+                        "/usr/bin/dpkg",
+                        "--compare-versions",
+                        &installed.version,
+                        "ge",
+                        &minimum,
+                    ]),
+                )
+                .map_err(|_| {
+                    Failure::new(
+                        "apt.minimum_version",
+                        "Installed package is below its minimum version",
+                    )
+                })?;
+        }
+    }
+
+    Ok(1)
+}
+
+fn apt_command() -> Vec<String> {
+    strings(&[
+        "/usr/bin/env",
+        "LC_ALL=C",
+        "DEBIAN_FRONTEND=noninteractive",
+        "NEEDRESTART_MODE=l",
+        "/usr/bin/apt-get",
+    ])
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Refresh {
-    source_list: String,
+    source_list: Option<String>,
     #[serde(default)]
     require_package_index: bool,
 }
@@ -225,15 +314,25 @@ pub fn apt_index_refresh(system: &impl System, input: &serde_json::Value) -> Res
         source_list,
         require_package_index,
     } = object(input)?;
-    if !bounded(&source_list) || !default_source(&source_list) {
-        return Err(invalid("source_list"));
-    }
     let failed = || {
         Failure::new(
             "apt.index_refresh_failed",
             "APT source index refresh failed",
         )
     };
+    let Some(source_list) = source_list else {
+        if require_package_index {
+            return Err(invalid("require_package_index"));
+        }
+        let mut argv = apt_command();
+        argv.extend(strings(&["-o", "APT::Update::Error-Mode=any", "update"]));
+        system.change(300, &argv).map_err(|_| failed())?;
+
+        return Ok(1);
+    };
+    if !bounded(&source_list) || !default_source(&source_list) {
+        return Err(invalid("source_list"));
+    }
     let source_file = match openat2(
         CWD,
         system.path(&source_list),
