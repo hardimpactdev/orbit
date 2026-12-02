@@ -18,11 +18,20 @@ pub(super) type Planner = fn(&Value, &[StepRow]) -> laravel::Result<Next>;
 
 fn plan(row: &OpRow, state: &Value) -> laravel::Result<Value> {
     let plan = state["engine"]["receipt_plan"].clone();
+    let fence_bound = match plan.get("fence") {
+        Some(Value::String(fence)) => row.lock_key.as_ref() == Some(fence),
+        Some(Value::Null) if row.kind == "instance.deploy" && plan["dynamic"] == true => {
+            row.lock_key.is_none()
+                && serde_json::from_str::<Value>(&row.input).is_ok_and(|input| {
+                    input["deployment"]["variant"] == "development" && input.get("origin").is_none()
+                })
+        }
+        _ => false,
+    };
     if state["engine"]["owner"] != "rust"
         || state["swamp_run_id"] != format!("engine-{}", row.id)
         || plan["kind"] != row.kind
-        || plan["fence"].as_str().is_none()
-        || row.lock_key.as_deref() != plan["fence"].as_str()
+        || !fence_bound
     {
         return Err(engine::fail("engine.fence_missing"));
     }
@@ -188,7 +197,7 @@ pub(super) async fn advance_plan(
                         step,
                         spec,
                         conn_restart,
-                        plan["fence"].as_str().unwrap_or_default().to_owned(),
+                        plan["fence"].as_str().map(str::to_owned),
                     ))
                 }
             } else {
@@ -271,7 +280,7 @@ pub(super) async fn advance_plan(
         if !is_read(&spec) {
             let mut input = spec["input"].clone();
             engine::put_content(step.node_id, &mut input).await?;
-            if !receipt_bound::publish_step(id, &step, input, &fence).await? {
+            if !receipt_bound::publish_plan_step(id, &step, input, fence.as_deref()).await? {
                 return Ok(());
             }
         } else {
@@ -600,6 +609,32 @@ mod tests {
             &spec,
             r#"{"state":"present","type":"symlink","uid":0,"mode":"0777"}"#
         ));
+    }
+
+    #[test]
+    fn only_a_manual_host_deploy_can_bind_a_null_database_fence() {
+        let mut row = OpRow {
+            id: 1,
+            kind: "instance.deploy".into(),
+            input: json!({"deployment": {"variant": "development"}}).to_string(),
+            state: None,
+            status: "running".into(),
+            current_step: None,
+            cancel_requested_at: None,
+            lock_key: None,
+        };
+        let mut state = json!({"swamp_run_id": "engine-1", "engine": {"owner": "rust", "receipt_plan": {
+            "kind": row.kind, "fence": null, "dynamic": true
+        }}});
+        assert!(plan(&row, &state).is_ok());
+        row.input =
+            json!({"deployment": {"variant": "development"}, "origin": "automatic"}).to_string();
+        assert!(plan(&row, &state).is_err());
+        row.input = json!({"deployment": {"variant": "container"}}).to_string();
+        assert!(plan(&row, &state).is_err());
+        row.kind = "instance.rollback".into();
+        state["engine"]["receipt_plan"]["kind"] = json!(row.kind);
+        assert!(plan(&row, &state).is_err());
     }
 
     #[test]

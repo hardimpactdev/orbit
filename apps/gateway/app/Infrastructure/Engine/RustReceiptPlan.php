@@ -65,7 +65,10 @@ final readonly class RustReceiptPlan
         if (! $operation->wasRecentlyCreated) {
             return;
         }
-        if ($operation->lock_key === null || ($steps === [] && ! $dynamic)) {
+        $hostDeploy = $dynamic && $operation->kind === 'instance.deploy'
+            && data_get($operation->input, 'deployment.variant') === 'development'
+            && ! array_key_exists('origin', $operation->input);
+        if (($operation->lock_key === null && ! $hostDeploy) || ($steps === [] && ! $dynamic)) {
             throw new RuntimeException('engine.fence_missing');
         }
         $after = [];
