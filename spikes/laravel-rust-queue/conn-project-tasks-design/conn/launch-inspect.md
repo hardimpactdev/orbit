@@ -1,6 +1,6 @@
 # conn.launch_inspect
 
-Draft for owner review on Beast 4225. [Numbered chart](launch-inspect.mmd) · chart blob `2b060508fbb68f6f29f4eff5a3cff31c706efee2`.
+Draft for owner review on Beast 4225. [Numbered chart](launch-inspect.mmd) · chart blob `9ae998be0b063843546a2f03dd0e4810a2e03210`.
 
 ## Scope and ownership
 

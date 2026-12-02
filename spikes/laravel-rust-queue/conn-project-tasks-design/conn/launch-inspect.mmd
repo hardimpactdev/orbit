@@ -6,11 +6,9 @@ sequenceDiagram
   autonumber
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane EN icon=workflow pill=executes tone=purple
-  %% lane N icon=server pill=target tone=amber
   %% lane T3 icon=server pill=target tone=amber
   participant GW as Gateway<br/>Laravel API
   participant EN as Rust Gateway<br/>Durable worker
-  participant N as Target Node<br/>Signed executor
   participant T3 as T3 server<br/>Scoped API
   Note over GW: Qualify owned launch stage
   %%> Requirements:
