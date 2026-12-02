@@ -8,6 +8,7 @@ use App\Domain\Operations\DirectOperation;
 use App\Models\Operation;
 use App\Models\OperationEngineStep;
 use App\Models\Tool;
+use App\Support\ValidatedData;
 
 final readonly class RustAptToolSettlement
 {
@@ -20,18 +21,22 @@ final readonly class RustAptToolSettlement
         if ($operation->kind === 'tool.converge') {
             $tools = [];
             $changed = 0;
-            foreach ($operation->input['intent']['tools'] as $tool) {
-                $prefix = $tool['id'].'-';
+            $intent = ValidatedData::object($operation->input['intent']);
+            $members = is_array($intent['tools'] ?? null) ? $intent['tools'] : [];
+            foreach ($members as $member) {
+                $tool = ValidatedData::object($member);
+                $id = ValidatedData::integer($tool['id']);
+                $prefix = $id.'-';
                 $after = self::observation($steps->get($prefix.'verify'));
                 if ($after === null) {
                     continue;
                 }
                 $apply = $steps->get($prefix.'apply');
                 $installed = $apply?->status !== 'failed' && $after['coordinate'] === $tool['desired_version'];
-                $tools[] = ['id' => $tool['id'], 'status' => $installed ? 'installed' : 'failed', 'installed_version' => $after['coordinate']];
+                $tools[] = ['id' => $id, 'status' => $installed ? 'installed' : 'failed', 'installed_version' => $after['coordinate']];
                 $changed += (int) ($apply?->output === '1');
             }
-            $complete = count($tools) === count($operation->input['intent']['tools']);
+            $complete = count($tools) === count($members);
             $this->converge->apply($operation, [...$data,
                 'status' => $timedOut ? 'interrupted' : ($complete && $data['status'] !== 'cancelled' ? 'succeeded' : $data['status']),
                 'error_code' => $timedOut ? 'operation.timed_out' : null,
@@ -48,10 +53,10 @@ final readonly class RustAptToolSettlement
         $apply = $steps->get('apply');
         $desired = $remove ? null : $operation->input['desired_version'];
         $verified = $after !== null && $after['coordinate'] === $desired;
-        $ready = $prior !== null && ($steps->get('candidate')?->status ?? 'done') === 'done';
+        $ready = $prior !== null && ($steps->get('candidate')->status ?? 'done') === 'done';
         if (($timedOut || $data['status'] === 'cancelled') && $published && $after === null && $remove && $apply?->status === 'sent') {
             $ended = $this->direct->project($operation, [...$data, 'error_code' => $timedOut ? 'operation.timed_out' : null], []);
-            $tool = Tool::query()->find($operation->input['tool_id']);
+            $tool = Tool::query()->find(ValidatedData::integer($operation->input['tool_id']));
             $tool?->suspend($ended->id, ['status' => ToolStatus::Failed, 'failed_operation' => ToolOperation::Remove,
                 'error_code' => 'operation.timed_out']);
 

@@ -7,6 +7,7 @@ namespace App\Domain\Tools;
 use App\Domain\Shared\LifecycleStatus;
 use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\ToolManagerRecord;
+use App\Support\ValidatedData;
 use Illuminate\Process\Exceptions\ProcessTimedOutException;
 use Illuminate\Support\Facades\Process;
 
@@ -61,7 +62,7 @@ final readonly class RustAptToolAdmission
                 return null;
             }
             foreach ($member as $name => $spec) {
-                $steps[$tool['id'].'-'.$name] = $spec;
+                $steps[ValidatedData::integer($tool['id']).'-'.$name] = $spec;
             }
         }
 
@@ -114,7 +115,7 @@ final readonly class RustAptToolAdmission
         }
         $mutate = $before !== $version;
         if (($verb === 'install' && $before !== null) || ($mutate && $held)
-            || ($verb === 'update' && ($before === null || ($mutate && ! self::higher($before, $version))))) {
+            || ($verb === 'update' && ($before === null || (is_string($version) && $mutate && ! self::higher($before, $version))))) {
             return null;
         }
 
