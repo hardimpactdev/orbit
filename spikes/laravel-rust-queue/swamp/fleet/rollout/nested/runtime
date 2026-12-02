@@ -41,14 +41,29 @@ https://artifact.orbit {
 }
 CADDY
 XDG_DATA_HOME="$base/caddy-data" XDG_CONFIG_HOME="$base/caddy-config" caddy run --config "$base/Caddyfile" >"$base/caddy.log" 2>&1 &
+caddy_pid=$!
+curl_status=0
 for attempt in {1..20}; do
     if curl --noproxy '*' -fsS --cacert "$base/artifact.pem" --max-time 2 \
+        --resolve artifact.orbit:443:192.0.2.1 \
         https://artifact.orbit/orbit-agent -o "$base/artifact-check" 2>"$base/artifact-check.log"; then
+        curl_status=0
+        break
+    else
+        curl_status=$?
+    fi
+    if ! kill -0 "$caddy_pid" 2>/dev/null; then
+        caddy_status=0
+        wait "$caddy_pid" || caddy_status=$?
+        printf 'artifact readiness: Caddy exit %s\n' "$caddy_status" >&2
         break
     fi
     sleep .25
 done
-cmp "$base/artifact-check" "$base/assets/orbit-agent"
+if ! cmp -s "$base/artifact-check" "$base/assets/orbit-agent"; then
+    printf 'artifact readiness: curl exit %s\n' "$curl_status" >&2
+    exit 1
+fi
 rm "$base/artifact-check"
 cd "$base/source/apps/gateway"
 mkdir "$base/orbit/ssh"

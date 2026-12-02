@@ -173,9 +173,7 @@
       ]
     },
     "fleet.rollout": {
-      "blockers": [
-        "Paired live proof is pending in the nested fleet. It requires the pinned NATS archive and disposable signed executor fixtures."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:25:43Z",
         "approved_by": "delegated-parent",
@@ -198,16 +196,16 @@
         "uses_orbit_nats": true
       },
       "kind": "fleet.rollout",
-      "stage": "implemented",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "observer-delivery-in-order",
-          "evidence_path": "spikes/laravel-rust-queue/swamp/fleet/rollout/evidence/validation.json",
-          "notes": "Persistent paired fixture committed. Live stock PHP and Rust execution and sanitized evidence are pending.",
-          "php_vs_rust_parity": false,
-          "run_id": null,
-          "verdict": "planned",
-          "verified_at": null,
+          "evidence_path": "spikes/laravel-rust-queue/swamp/fleet/rollout/evidence/observer-delivery-in-order.json",
+          "notes": "Public Rust observer rollout matched PHP run 17e94b81-c00c-4acf-8040-2268a271a1e9. Both verified ordered results, one and zero restarts, unchanged CLI/profile/converge state and zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "938a20ee-edd3-4601-8dfc-e83d3457ca6f",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T22:20:58Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/fleet/rollout/proof.yaml"
         }
       ]
@@ -215,5 +213,5 @@
   },
   "owner_instance": "mig-instance-fleet",
   "schema_version": 1,
-  "updated_at": "2026-12-02T22:05:52Z"
+  "updated_at": "2026-12-02T22:20:58Z"
 }

@@ -41,6 +41,9 @@ run_owner() (
         if (( original != 0 )); then
             printf 'observer proof failed for %s (%s)\n' "$owner" "$fixture" >&2
         fi
+        if (( original != 0 && owns_base )); then
+            orbit grep -E '^(gateway (launch|runtime) error line [0-9]+|artifact readiness: (Caddy|curl) exit [0-9]+)$' "$base/launch.err" >&2 || true
+        fi
         if (( owns_unit )); then
             remote systemctl stop "$unit" 2>/dev/null || true
             remote systemctl reset-failed "$unit" 2>/dev/null || true
@@ -115,6 +118,7 @@ C
         sudo -n bash -s "$root" "$source_root" "$name" <"$here/../../reboot/nested/rootfs"
         sudo -n install -D -m 0755 "$private/$suffix" "$root/usr/local/bin/orbit-agent"
         sudo -n install -d "$root/etc/ssl/certs"
+        sudo -n install -m 0644 "$source_root/etc/ca-certificates.conf" "$root/etc/ca-certificates.conf"
         sudo -n install -D -m 0644 "$private/artifact.pem" "$root/usr/local/share/ca-certificates/proof-artifact.crt"
         sudo -n tee -a "$root/etc/hosts" >/dev/null <<<"192.0.2.1 artifact.orbit"
         sudo -n tee "$root/etc/systemd/system/orbit-agent.service" >/dev/null <<'UNIT'
