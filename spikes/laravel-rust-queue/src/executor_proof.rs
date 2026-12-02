@@ -1,5 +1,9 @@
 //! The managed fixture's durable Node no-op. PHP admits the bound row and runs the existing wire path.
-use laravel::axum::{Json, http::StatusCode, response::IntoResponse};
+use laravel::axum::{
+    Json,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
 use laravel::db::AnyTransaction;
 use orbit_executor_core::{action::Action, receipt::Line};
 use serde::{Deserialize, Serialize};
@@ -57,7 +61,7 @@ pub async fn start(Json(request): Json<Transition>) -> StatusCode {
     }
 }
 
-pub async fn finish(Json(request): Json<Transition>) -> impl IntoResponse {
+pub async fn finish(Json(request): Json<Transition>) -> Response {
     match settle(request).await {
         Ok(Some(reply)) => Json(reply).into_response(),
         Ok(None) => StatusCode::NO_CONTENT.into_response(),
