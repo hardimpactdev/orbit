@@ -44,6 +44,8 @@ struct Locate {
 struct Inspect {
     service: Service,
     invocation: Option<String>,
+    #[serde(default)]
+    wait_seconds: u8,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -320,11 +322,22 @@ pub fn start(system: &impl System, input: &Value) -> Result<Value, Failure> {
 pub fn read(system: &impl System, input: &Value) -> Result<Value, Failure> {
     let input: Inspect = serde_json::from_value(input.clone()).map_err(|_| invalid())?;
     input.service.validate()?;
-    if input.invocation.as_deref().is_some_and(|id| !hex(id, 32)) {
+    if input.invocation.as_deref().is_some_and(|id| !hex(id, 32))
+        || input.wait_seconds > 3
+        || (input.wait_seconds > 0 && input.invocation.is_none())
+    {
         return Err(invalid());
     }
     input.service.assert_generation(system)?;
-    let observed = input.service.observe(system)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(input.wait_seconds.into());
+    let observed = loop {
+        let current = input.service.observe(system)?;
+        if current.as_ref().is_none_or(|value| value.state != "running")
+            || std::time::Instant::now() >= deadline {
+            break current;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
     if input.invocation.as_ref().is_some_and(|expected| {
         observed
             .as_ref()

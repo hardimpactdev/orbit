@@ -79,6 +79,7 @@ pub async fn local_plans() -> Result<Json<serde_json::Value>, StatusCode> {
         "cluster.router_set.r1",
         "conn.environment_renew.r1",
         "conn.environment_restart.r1",
+        crate::families::conn_tasks::tasks_check::PLAN,
     ]
     .into_iter()
     .chain(crate::families::node_tool::ssh_operations::plans())

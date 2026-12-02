@@ -22,6 +22,7 @@ use App\Models\Instance;
 use App\Models\InstanceRuntime;
 use App\Models\Node;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
 use App\Models\Project;
 use App\Models\ProjectLifecycleStep;
 use App\Models\Task;
@@ -76,6 +77,47 @@ function instanceCheckWorld(): array
 
     return [$group->refresh(), $subtask, $instance, $runtime];
 }
+
+it('projects a signed baseline only when both snapshots and the retired invocation match', function (bool $valid): void {
+    [$group, $subtask] = instanceCheckWorld();
+    $operation = app(TaskCheckIntent::class)->start($group, new StartTaskCheckData($subtask->id, TaskCheckKind::Baseline), 'test', null);
+    $operation->forceFill([
+        'status' => OperationStatus::Running, 'lock_key' => 'instance:'.$operation->input['instance_id'],
+        'state' => [
+            'swamp_run_id' => 'engine-'.$operation->id,
+            'engine' => ['owner' => 'rust', 'receipt_plan' => ['kind' => 'tasks.check'],
+                'started_ms' => 1000, 'finished_ms' => 2000, 'receipt_outcome' => ['status' => 'succeeded']],
+        ],
+    ])->save();
+    $snapshot = ['state' => 'present', 'branch' => 'proof-branch', 'modified' => 0, 'untracked' => 0,
+        'head' => str_repeat('c', 40), 'head_tree' => str_repeat('d', 40), 'toplevel' => '/srv/workspace'];
+    $id = str_repeat('a', 32);
+    foreach ([
+        'snapshot-before' => $snapshot,
+        'launch-check' => ['invocation' => $id],
+        'observe-check' => ['invocation' => $id, 'state' => 'finished', 'exit_code' => 0],
+        'remove-check' => ['invocation' => $valid ? $id : str_repeat('b', 32), 'state' => 'removed'],
+        'snapshot-after' => $snapshot,
+    ] as $name => $receipt) {
+        OperationEngineStep::query()->create([
+            'operation_id' => $operation->id, 'name' => $name, 'node_id' => $operation->node_id,
+            'action' => 'proof.noop', 'target' => (string) $operation->node_id, 'after' => [],
+            'status' => 'done', 'budget_ms' => 1000, 'resend_ms' => 1000, 'output' => json_encode($receipt, JSON_THROW_ON_ERROR),
+        ]);
+    }
+
+    app(TaskCheckProjection::class)->applyReceipt($operation);
+
+    expect($operation->refresh()->status)->toBe($valid ? OperationStatus::Succeeded : OperationStatus::Failed)
+        ->and($operation->lock_key)->toBeNull();
+    $check = TaskCheck::query()->sole();
+    expect($check->status->value)->toBe($valid ? 'passed' : 'failed');
+    if ($valid) {
+        expect($check->head_after)->toBe($snapshot['head'])
+            ->and($check->tree_after)->toBe($snapshot['head_tree'])
+            ->and($check->output)->toBe('Task check PASSED');
+    }
+})->with([true, false]);
 
 it('admits a check in the recorded container Instance without a task VM', function (): void {
     [$group, $subtask, $instance, $runtime] = instanceCheckWorld();
