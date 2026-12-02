@@ -109,6 +109,12 @@ pub struct Content {
 pub enum Read {
     /// Nothing is at the path.
     Absent,
+    /// With `resolve: true`, the absolute canonical path of an existing host entry.
+    #[serde(rename = "present")]
+    Resolved {
+        /// Absolute path with each symlink component resolved.
+        resolved_path: String,
+    },
     /// Something is at the path.
     Present {
         /// `file`, `directory`, `symlink`, `fifo`, `socket`, `char_device` or `block_device`.
@@ -184,6 +190,22 @@ pub enum Read {
 /// A guarded read that finds an unsuitable or changing file fails with `file.read_guard_unmet`.
 pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read, Failure> {
     let (input, at) = crate::at::take(input)?;
+    if let Some(resolve) = input.get("resolve") {
+        if resolve != &true || at.is_some() || input.as_object().is_none_or(|fields| fields.len() != 2) {
+            return Err(invalid("resolve: true needs a Node path alone"));
+        }
+        let path = input.get("path").and_then(serde_json::Value::as_str)
+            .filter(|path| crate::bounded(path)).ok_or_else(|| invalid("path"))?;
+        let fail = || Failure::new("file.read_failed", format!("{path}: canonical path is unavailable"));
+        let root = system.root().canonicalize().map_err(|_| fail())?;
+        let resolved = system.path(path).canonicalize().map_err(|_| fail())?;
+        let relative = resolved.strip_prefix(root).map_err(|_| fail())?;
+        let resolved_path = format!("/{}", relative.to_str().ok_or_else(fail)?);
+        if resolved_path != "/" && !crate::bounded(&resolved_path) {
+            return Err(fail());
+        }
+        return Ok(Read::Resolved { resolved_path });
+    }
     if let Some(revision) = input.get("link_revision") {
         let path = input.get("path").and_then(serde_json::Value::as_str);
         if revision != &true || at.is_some() || input.as_object().is_none_or(|fields| fields.len() != 2) {

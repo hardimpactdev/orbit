@@ -223,6 +223,8 @@ actions! {
     FileDownloadEnsure = "file.download.ensure", Host, Node, fenced;
     /// Converge one file, folder or link, or its absence (ADR 0271 N3). Its target is the Node.
     FileEnsure = "file.ensure", Host, Node, fenced;
+    /// Ask one checked non-root executable to confirm its version in a bounded service.
+    FileExecutableVersion = "file.executable.version", Host, Node, fenced, at_most_once;
     /// Converge one line or one marked block of lines in one file, present or absent (ADR 0271 N3). Its target is the Node.
     FileLineEnsure = "file.line.ensure", Host, Node, fenced;
     /// Compare one private file to a digest and answer only a boolean.

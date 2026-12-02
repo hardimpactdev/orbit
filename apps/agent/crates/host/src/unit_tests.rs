@@ -161,7 +161,7 @@ impl Units {
                 let properties = [
                     ("LoadState", *self.load.borrow()), ("ActiveState", active), ("SubState", sub),
                     ("UnitFileState", *self.file.borrow()), ("MainPID", "0"), ("ControlPID", "0"),
-                    ("ControlGroup", ""), ("Job", ""),
+                    ("ControlGroup", ""), ("Job", ""), ("NRestarts", "0"),
                 ];
                 let back = |(name, value): (&'static str, &'static str)| {
                     let changed = self.back.borrow().iter().find(|(changed, _)| *changed == name).map(|(_, value)| *value);
@@ -763,6 +763,37 @@ fn runtime_read_preserves_live_pids_cgroup_and_job() {
 
     units.back.borrow_mut().insert(0, ("MainPID", "-1"));
     assert_eq!(unit_read(&units, &input).unwrap_err().code, "unit.read_failed");
+}
+
+#[test]
+fn stability_reads_are_independent_and_require_a_complete_host_service_answer() {
+    let input = json!({"unit": "web.service", "budget_ms": 5000, "stability": true});
+    let units = Units::new("loaded", "active", "enabled");
+    units.back.borrow_mut().extend([("NRestarts", "1"), ("ActiveState", "inactive")]);
+    assert_eq!(serde_json::from_str::<Value>(&unit_read(&units, &input).unwrap()).unwrap(),
+        json!({"active_state":"active", "n_restarts":0}));
+    assert_eq!(serde_json::from_str::<Value>(&unit_read(&units, &input).unwrap()).unwrap(),
+        json!({"active_state":"inactive", "n_restarts":1}));
+    assert_eq!(*units.calls.borrow(),
+        [["/usr/bin/systemctl", "show", "--property=LoadState,ActiveState,NRestarts", "--", "web.service"]; 2]);
+    for property in ["LoadState", "ActiveState", "NRestarts"] {
+        let incomplete = Units::new("loaded", "active", "enabled");
+        incomplete.omit.borrow_mut().push((property, 0));
+        assert_eq!(unit_read(&incomplete, &input).unwrap_err().code, "unit.read_failed");
+    }
+    let missing = Units::new("not-found", "inactive", "");
+    assert_eq!(unit_read(&missing, &input).unwrap_err().code, "unit.missing");
+    for input in [
+        json!({"unit": "web.timer", "budget_ms": 5000, "stability": true}),
+        json!({"unit": "web.service", "budget_ms": 5000, "stability": true, "runtime": true}),
+        json!({"unit": "web.service", "budget_ms": 5000, "stability": null}),
+        json!({"unit": "web.service", "budget_ms": 5000, "stability": false}),
+        json!({"unit": "web.service", "budget_ms": 5000, "stability": true, "at": {"instance": {"project": "test", "name": "guest"}}}),
+    ] {
+        let units = Units::new("loaded", "active", "enabled");
+        assert_eq!(unit_read(&units, &input).unwrap_err().code, "host.input_invalid");
+        assert!(units.calls.borrow().is_empty());
+    }
 }
 
 #[test]

@@ -193,6 +193,7 @@ fn describe(unit: &str, shown: &Shown, invocation: &str) -> String {
 /// inside that instance: `incus query` reads its state first, within the budget, and never starts it.
 /// With `runtime: true` on the host, one `show` returns the load, active, sub and boot states, both PIDs, cgroup and job
 /// even for an unloaded unit. Every property must be present.
+/// With `stability: true`, one host service observation returns `active_state` and `n_restarts`.
 ///
 /// # Errors
 ///
@@ -209,6 +210,11 @@ pub fn unit_read(system: &impl System, input: &Value) -> Result<String, Failure>
         Some(Value::Bool(true)) if at.is_none() => true,
         Some(_) => return Err(invalid("runtime: true, on the host")),
     };
+    let stability = match input.as_object_mut().and_then(|fields| fields.remove("stability")) {
+        None => false,
+        Some(Value::Bool(true)) if at.is_none() && !runtime => true,
+        Some(_) => return Err(invalid("stability: true, on the host without runtime")),
+    };
     let input: ReadInput = parse(&input)?;
     if !crate::unit_once::plain(&input.unit)
         || !(MIN_CALL_MS..=MAX_CALL_MS).contains(&input.budget_ms)
@@ -220,6 +226,12 @@ pub fn unit_read(system: &impl System, input: &Value) -> Result<String, Failure>
     }
     if runtime {
         return runtime_snapshot(system, &input);
+    }
+    if stability {
+        if !input.unit.ends_with(".service") {
+            return Err(invalid("stability requires a service unit"));
+        }
+        return stability_snapshot(system, &input);
     }
     if input.processes {
         let at = at.as_ref().ok_or_else(|| invalid("processes requires a local guest"))?;
@@ -254,6 +266,30 @@ pub fn unit_read(system: &impl System, input: &Value) -> Result<String, Failure>
     Ok(serde_json::json!({"load_state": shown.load, "active_state": shown.active, "unit_file_state": shown.file, "invocation_id": id}).to_string())
 }
 
+fn one_property<'a>(shown: &'a str, unit: &str, name: &str) -> Result<&'a str, Failure> {
+    let mut values = shown.lines().filter_map(|line| {
+        let (property, value) = line.split_once('=')?;
+        (property == name).then_some(value)
+    });
+    match (values.next(), values.next()) {
+        (Some(value), None) => Ok(value),
+        _ => Err(Failure::new("unit.read_failed", format!("{unit}: systemd must answer {name} once"))),
+    }
+}
+
+fn stability_snapshot(system: &impl System, input: &ReadInput) -> Result<String, Failure> {
+    let code = "unit.read_failed";
+    let shown = systemctl(system, None, &input.unit, input.budget_ms,
+        &["show", "--property=LoadState,ActiveState,NRestarts"], code)?;
+    let get = |name| one_property(&shown, &input.unit, name);
+    if get("LoadState")? != "loaded" {
+        return Err(Failure::new("unit.missing", format!("{}: systemd has not loaded this service", input.unit)));
+    }
+    let restarts = get("NRestarts")?.parse::<u64>()
+        .map_err(|_| Failure::new(code, format!("{}: systemd gave an invalid NRestarts", input.unit)))?;
+    Ok(serde_json::json!({"active_state": get("ActiveState")?, "n_restarts": restarts}).to_string())
+}
+
 /// One fresh read of a unit's runtime properties, including those of a unit systemd no longer loads.
 /// The caller binds independent observations to separate steps.
 fn runtime_snapshot(system: &impl System, input: &ReadInput) -> Result<String, Failure> {
@@ -269,16 +305,7 @@ fn runtime_snapshot(system: &impl System, input: &ReadInput) -> Result<String, F
         ],
         code,
     )?;
-    let get = |name| {
-        let mut values = shown.lines().filter_map(|line| {
-            let (property, value) = line.split_once('=')?;
-            (property == name).then_some(value)
-        });
-        match (values.next(), values.next()) {
-            (Some(value), None) => Ok(value),
-            _ => Err(Failure::new(code, format!("{}: systemd must answer {name} once", input.unit))),
-        }
-    };
+    let get = |name| one_property(&shown, &input.unit, name);
     let pid = |name| {
         get(name)?.parse::<u32>().map_err(|_| {
             Failure::new(code, format!("{}: systemd gave an invalid {name}", input.unit))

@@ -56,6 +56,15 @@ struct Input {
     sha256: String,
     destination: String,
     format: Format,
+    #[serde(default)]
+    owner: Option<ArchiveOwner>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArchiveOwner {
+    uid: u32,
+    gid: u32,
 }
 
 /// How the archive bytes are read. The order names one; the commands are fixed here.
@@ -257,15 +266,26 @@ impl Drop for Stage {
 /// copy stays beside the destination when the exchange back fails), and `archive.cleanup_failed`
 /// when removing the previous tree fails after the commit.
 pub fn archive_unpack(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
+    if input.get("owner").is_some_and(serde_json::Value::is_null)
+        || input.as_array().is_some_and(|fields| fields.len() > 4)
+    {
+        return Err(invalid("archive owner"));
+    }
     let input: Input = parse(input)?;
     if !absolute(&input.archive) || !absolute(&input.destination) || !DIGEST.is_match(&input.sha256)
     {
         return Err(invalid("archive"));
     }
-    let opened = distinct(
-        &system.path(&input.archive),
-        &system.path(&input.destination),
-    )?;
+    if input.owner.is_some_and(|owner| owner.uid == 0 || owner.gid == 0 || owner.uid == u32::MAX || owner.gid == u32::MAX) {
+        return Err(invalid("archive owner"));
+    }
+    let archive = system.path(&input.archive);
+    let destination = system.path(&input.destination);
+    let opened = if input.owner.is_some() {
+        owned_stage(&archive, &destination)?
+    } else {
+        distinct(&archive, &destination)?
+    };
     let mut snapshot = Snapshot::capture(opened.archive, &opened.parent, &opened.name)?;
     if snapshot.digest != input.sha256 {
         return Err(Failure::new(
@@ -279,8 +299,10 @@ pub fn archive_unpack(system: &impl System, input: &serde_json::Value) -> Result
     #[cfg(test)]
     note_snapshot()?;
     let want = manifest(&mut snapshot.file, input.format)?;
-    match disposition(&opened.parent, &opened.name, &want)? {
+    let owner = input.owner.map_or_else(installed_owner, |owner| (owner.uid, owner.gid));
+    match disposition(&opened.parent, &opened.name, &want, owner)? {
         None => Ok(0),
+        Some(Place::Exchange) if input.owner.is_some() => Err(failed("the owned stage already has a different tree")),
         Some(place) => install(
             &opened.parent,
             &opened.name,
@@ -288,8 +310,34 @@ pub fn archive_unpack(system: &impl System, input: &serde_json::Value) -> Result
             &mut snapshot.file,
             input.format,
             &want,
+            owner,
         ),
     }
+}
+
+/// An owned stage derives both distinct names from one canonical parent descriptor. Neither child can be a mount.
+fn owned_stage(archive: &Path, destination: &Path) -> Result<Opened, Failure> {
+    let parent = archive.parent().filter(|parent| Some(*parent) == destination.parent())
+        .ok_or_else(|| invalid("an owned archive and its destination must be siblings"))?;
+    let archive_name = archive.file_name().ok_or_else(|| invalid("archive name"))?;
+    let name = destination.file_name().filter(|name| *name != archive_name)
+        .ok_or_else(|| invalid("archive destination"))?.to_os_string();
+    let parent = open_nofollow(parent)?;
+    let stat = rustix::fs::fstat(&parent).map_err(|_| undetermined())?;
+    if stat.st_uid != installed_owner().0 || stat.st_mode & 0o022 != 0 {
+        return Err(failed("the destination parent must be owned by the executor and protected from other writers"));
+    }
+    let archive = open_archive_at(&parent, archive_name)?;
+    let parent_mount = mount_id(&parent)?;
+    if mount_id(&archive)? != parent_mount {
+        return Err(undetermined());
+    }
+    match open_dir(&parent, &name) {
+        Ok(existing) if mount_id(&existing)? == parent_mount => {}
+        Err(Errno::NOENT) => {}
+        _ => return Err(undetermined()),
+    }
+    Ok(Opened { archive, parent, name })
 }
 
 /// The opened archive and destination parent, or `host.input_invalid` when one location contains
@@ -1602,11 +1650,12 @@ fn disposition(
     parent: &OwnedFd,
     name: &OsStr,
     want: &BTreeMap<PathBuf, Node>,
+    owner: (u32, u32),
 ) -> Result<Option<Place>, Failure> {
     match rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Directory => {
             let dir = open_dir(parent, name).map_err(|error| failed(error.to_string()))?;
-            if agrees(&dir, want)? {
+            if agrees(&dir, want, owner)? {
                 Ok(None)
             } else {
                 Ok(Some(Place::Exchange))
@@ -1625,6 +1674,7 @@ fn install(
     file: &mut File,
     format: Format,
     want: &BTreeMap<PathBuf, Node>,
+    owner: (u32, u32),
 ) -> Result<u32, Failure> {
     #[cfg(test)]
     relocate_parent()?;
@@ -1633,14 +1683,17 @@ fn install(
     if written != *want {
         return Err(failed("the snapshot did not yield the same manifest"));
     }
+    if owner != installed_owner() {
+        set_owner(&stage.dir, want, owner)?;
+    }
     rustix::fs::fchmod(&stage.dir, Mode::from_raw_mode(DIR_MODE))
         .map_err(|error| failed(error.to_string()))?;
-    if !agrees(&stage.dir, want)? {
+    if !agrees(&stage.dir, want, owner)? {
         return Err(failed("the stage does not match the archive"));
     }
     sync_tree(&stage.dir)?;
     publish(parent, &stage.name, dest_name, place)?;
-    if let Err(error) = confirm(parent, dest_name, want) {
+    if let Err(error) = confirm(parent, dest_name, want, owner) {
         return Err(restore_after(parent, &mut stage, dest_name, place, error));
     }
     stage.disarm();
@@ -1650,16 +1703,27 @@ fn install(
     Ok(1)
 }
 
-fn confirm(parent: &OwnedFd, name: &OsStr, want: &BTreeMap<PathBuf, Node>) -> Result<(), Failure> {
+fn confirm(parent: &OwnedFd, name: &OsStr, want: &BTreeMap<PathBuf, Node>, owner: (u32, u32)) -> Result<(), Failure> {
     #[cfg(test)]
     if fault_is(Fault::BeforeCommit) {
         return Err(failed("the read-back was interrupted"));
     }
     let dir = open_dir(parent, name).map_err(|error| failed(error.to_string()))?;
-    if !agrees(&dir, want)? {
+    if !agrees(&dir, want, owner)? {
         return Err(failed("the destination read-back differs"));
     }
     rustix::fs::fsync(parent).map_err(|error| failed(error.to_string()))
+}
+
+/// Transfer the validated entries while the root still has its private executor-owned mode.
+fn set_owner(root: &OwnedFd, want: &BTreeMap<PathBuf, Node>, owner: (u32, u32)) -> Result<(), Failure> {
+    let uid = rustix::process::Uid::from_raw(owner.0);
+    let gid = rustix::process::Gid::from_raw(owner.1);
+    let failed = |error: Errno| failed(error.to_string());
+    for path in want.keys() {
+        rustix::fs::chownat(root, path, Some(uid), Some(gid), AtFlags::SYMLINK_NOFOLLOW).map_err(failed)?;
+    }
+    rustix::fs::fchown(root, Some(uid), Some(gid)).map_err(failed)
 }
 
 fn restore_after(
@@ -1693,7 +1757,7 @@ fn restore_after(
 
 fn publish(parent: &OwnedFd, stage: &OsStr, dest: &OsStr, place: Place) -> Result<(), Failure> {
     match place {
-        Place::Create => rustix::fs::renameat(parent, stage, parent, dest)
+        Place::Create => rustix::fs::renameat_with(parent, stage, parent, dest, RenameFlags::NOREPLACE)
             .map_err(|error| failed(format!("rename: {error}"))),
         Place::Exchange => exchange(parent, stage, dest),
     }
@@ -2364,8 +2428,7 @@ fn installed_owner() -> (u32, u32) {
 
 /// Whether `root` holds `want`, including the root directory. The walk stops at the first
 /// difference and does not read a file once its name, type, owner, mode or length already differs.
-fn agrees(root: &OwnedFd, want: &BTreeMap<PathBuf, Node>) -> Result<bool, Failure> {
-    let owner = installed_owner();
+fn agrees(root: &OwnedFd, want: &BTreeMap<PathBuf, Node>, owner: (u32, u32)) -> Result<bool, Failure> {
     let stat = rustix::fs::fstat(root).map_err(|error| failed(error.to_string()))?;
     if FileType::from_raw_mode(stat.st_mode) != FileType::Directory
         || (stat.st_uid, stat.st_gid) != owner

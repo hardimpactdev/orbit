@@ -66,6 +66,7 @@ mod observe;
 mod private_file;
 mod wireguard;
 mod download;
+mod file_version;
 mod file;
 mod file_stat;
 mod fs;
@@ -156,6 +157,7 @@ pub use config::config_apply;
 pub use mysql::{mysql_database_ensure, mysql_dump, mysql_grant_ensure, mysql_restore, mysql_role_ensure};
 pub use dotenv::dotenv_ensure;
 pub use download::download_ensure;
+pub use file_version::file_version_check;
 pub use file::file_ensure;
 pub use file_stat::{file_stat, FileStat};
 pub use apt::{apt_apply, apt_index_refresh, apt_manager_version, apt_plan, ManagerVersion, Plan};
@@ -769,6 +771,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `systemd.unit.read` takes `replay: "first"`: the journal answers its first answer to every later delivery of its order.
         (5, "systemd.unit.read", &["systemd.unit.read_replay"]),
         (5, "systemd.unit.read", &["systemd.unit.read_runtime", "systemd.unit.read_guest_processes"]),
+        (5, "systemd.unit.read", &["systemd.unit.read_stability"]),
         // `file.read` takes `content: {offset, length}`: one range of a plain file's bytes, beside the whole file's digest.
         (5, "file.read", &["file.read_content"]),
         (5, "file.read", &["file.read_root"]),
@@ -815,6 +818,8 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "file.read", &["file.read_sealed_guard"]),
         // `file.read` takes `entries`: the stored symlink target or a directory's names, bounded, without following the path.
         (5, "file.read", &["file.read_entries"]),
+        (5, "file.read", &["file.read_resolve"]),
+        (5, "archive.unpack", &["archive.unpack_owner"]),
         // A refresh can require a package index, and a package ensure can verify its pin without writing.
         (5, "apt.index_refresh", &["apt.index_refresh_require_packages"]),
         (5, "package.ensure", &["package.ensure_verify_only"]),
