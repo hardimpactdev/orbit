@@ -21,6 +21,7 @@ final readonly class ExecutorOrderSigner
     public const array Actions = [
         'account.ensure',
         'account.read',
+        'archive.pack',
         'archive.unpack',
         'ca.trust.ensure',
         'cgroup.busy.read',
@@ -56,6 +57,10 @@ final readonly class ExecutorOrderSigner
             'incus.instance.read',
             'incus.network.ensure',
         'incus.pool.read',
+        'incus.profile.ensure',
+        'incus.profile.read',
+        'incus.project.ensure',
+        'incus.project.read',
         'incus.volume.ensure',
         'incus.volume.list',
         'incus.volume.read',
