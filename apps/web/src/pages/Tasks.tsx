@@ -16,6 +16,7 @@ import {
     formatDurationMs,
     formatCardDuration,
     formatLineDiff,
+    formatResolvedAgent,
     formatSignedLineChanges,
     formatTokens,
     isActiveTaskGroup,
@@ -133,6 +134,11 @@ function taskProperties(
     openProject?: () => void,
     openInstance?: () => void,
 ) {
+    const implementerAgent =
+        detail === group ? formatResolvedAgent(group.resolved_agents, "implementer") : null;
+    const reviewerAgent =
+        detail === group ? formatResolvedAgent(group.resolved_agents, "reviewer") : null;
+
     return [
         { name: "Title", value: detail.title },
         {
@@ -163,6 +169,26 @@ function taskProperties(
               ]
             : []),
         ...pullRequestProperty(group.pr_url),
+        ...(implementerAgent === null
+            ? []
+            : [
+                  {
+                      name: "Implementer",
+                      value: implementerAgent,
+                      node: (
+                          <span className="whitespace-normal break-words">{implementerAgent}</span>
+                      ),
+                  },
+              ]),
+        ...(reviewerAgent === null
+            ? []
+            : [
+                  {
+                      name: "Reviewer",
+                      value: reviewerAgent,
+                      node: <span className="whitespace-normal break-words">{reviewerAgent}</span>,
+                  },
+              ]),
         {
             name: "Tokens",
             value: formatCompactCount(detail.tokens),

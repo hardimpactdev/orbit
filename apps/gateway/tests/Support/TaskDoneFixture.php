@@ -5,14 +5,17 @@ declare(strict_types=1);
 namespace Tests\Support;
 
 use App\Domain\GitHub\GitHubRepository;
+use App\Domain\Instances\InstanceContainer;
 use App\Domain\Instances\InstanceState;
 use App\Domain\Operations\OperationKinds;
 use App\Domain\Operations\OperationStatus;
+use App\Domain\Tasks\TaskAgent;
 use App\Domain\Tasks\TaskCheckKind;
 use App\Domain\Tasks\TaskCheckStatus;
 use App\Domain\Tasks\TaskGroupStatus;
 use App\Domain\Tasks\TaskPrMode;
 use App\Domain\Tasks\TaskStatus;
+use App\Domain\Tasks\TaskThreadRole;
 use App\Models\AgentThread;
 use App\Models\Instance;
 use App\Models\InstanceRuntime;
@@ -57,8 +60,11 @@ final class TaskDoneFixture
         $group->update(['taskable_type' => $instance->getMorphClass(), 'taskable_id' => $instance->id]);
         $subtask = Task::query()->create(['parent_id' => $group->id, 'position' => 1, 'title' => 'Write the export', 'brief' => 'Write it.', 'status' => TaskStatus::Running]);
         $check = self::check($group, $subtask, self::Commit, $recorded);
+        $reviewerAgent = TaskAgent::resolve($group, TaskThreadRole::Reviewer);
         $reviewer = AgentThread::query()->create(['task_group_id' => $group->id, 'task_id' => $subtask->id, 'node_id' => $node->id, 'driver' => 't3',
-            'runtime_key' => 'instance:'.$instance->id, 'external_id' => 'reviewer-thread', 'role' => 'reviewer', 'model' => 'claude', 'effort' => 'high']);
+            'runtime_key' => 'instance:'.$instance->id, 'external_id' => 'reviewer-thread', 'role' => 'reviewer',
+            'provider_instance' => InstanceContainer::providerInstance($reviewerAgent['provider']['value'], $reviewerAgent['effort']['value']),
+            'model' => $reviewerAgent['model']['value'], 'effort' => $reviewerAgent['effort']['value']]);
         $group->update(['reviewer_agent_thread_id' => $reviewer->id]);
         $turn = self::reviewerTurn($group, $subtask, $reviewer, self::Commit, now()->subMinutes(2));
         if ($text) {
@@ -85,7 +91,8 @@ final class TaskDoneFixture
     /** A succeeded publish from a task copy that opened pull request `$number`: the record that outlives the copy. */
     public static function copyPublish(Task $group, int $number): Operation
     {
-        $repository = GitHubRepository::fromOrigin($group->project->repository_url);
+        $origin = $group->project->repository_url;
+        $repository = is_string($origin) ? GitHubRepository::fromOrigin($origin) : null;
         $name = $repository === null ? 'example/trial' : $repository->owner.'/'.$repository->name;
 
         return Operation::query()->create(['kind' => OperationKinds::TasksPublish, 'target_type' => OperationKinds::TaskGroupTarget, 'target_id' => $group->id, 'node_id' => null,
