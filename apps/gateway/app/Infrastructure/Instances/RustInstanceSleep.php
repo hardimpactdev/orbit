@@ -63,7 +63,7 @@ final readonly class RustInstanceSleep
         if ($runtime->power_state !== InstanceRuntimePowerState::Running || ($input['route'] ?? false) !== true
             || $runtime->incus_project !== InstanceHostIntent::Project || $runtime->container_name !== InstanceContainer::name($instance)
             || $runtime->node_id !== $instance->node_id || $instance->name === DefaultInstanceName::Name
-            || ! $instance->node?->roles->contains(static fn ($role): bool => $role->role === RoleName::AppDev && $role->status === LifecycleStatus::Active)
+            || ! $instance->node->roles->contains(static fn ($role): bool => $role->role === RoleName::AppDev && $role->status === LifecycleStatus::Active)
             || app(OperationIdempotency::class)->parent(InstanceSleep::Kind) !== null) {
             return null;
         }
@@ -126,8 +126,8 @@ final readonly class RustInstanceSleep
     public function deadline(Operation $operation): array
     {
         $step = OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', self::Step)->first();
-        $nonce = $operation->state['engine']['sleep_nonce'] ?? null;
-        $signed = $operation->state[ExecutorFence::Signed][self::Step]['signed_ms'] ?? null;
+        $nonce = data_get($operation->state, 'engine.sleep_nonce');
+        $signed = data_get($operation->state, ExecutorFence::Signed.'.'.self::Step.'.signed_ms');
         if ($step === null || $step->status !== 'sent' || $step->sends !== 1 || $step->first_sent_ms === null
             || $step->first_order_expires_ms === null || $step->resend_at_ms === null || $step->resend_at_ms > Engine::nowMs()
             || ! is_string($nonce) || ! is_int($signed) || ! ExecutorFence::holds($operation) || $operation->lock_key === null
