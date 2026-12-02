@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+# Runs inside the disposable nested app-dev Node while the proof launcher holds the fleet lock.
+set -euo pipefail
+umask 077
+base=$(dirname "$(realpath "$0")")
+fixture=${base##*/}
+[[ $EUID == 0 && $fixture =~ ^p1-[a-f0-9]{16}$ && $base == "/var/lib/mig-detach/$fixture" ]]
+id=$((1000000000 + 16#${fixture:3:7}))
+guest="instance-$id"
+project=orbit-instances
+link="d${fixture:3:10}"
+peer="p${fixture:3:10}"
+octet=$((100 + 16#${fixture:13:2} % 120))
+bridge="10.251.$octet.1"
+cidr="$bridge/24"
+subnet="10.251.$octet.0/24"
+address="10.251.$octet.2"
+ports=(32641 32642)
+owner="detach-proof:$fixture"
+inc() { incus --force-local --project "${1:?}" "${@:2}"; }
+inside() { inc "$project" exec "$guest" -- "$@"; }
+query() { incus --force-local query "$1"; }
+exists() { query "$1" >/dev/null 2>&1; }
+path="/1.0/instances/$guest?project=$project"
+acl_path="/1.0/network-acls/$guest?project=default"
+http() { inside curl --noproxy '*' -fsS --connect-timeout 2 --max-time 4 "http://127.0.0.1:$1/"; }
+
+prepare() {
+    ! exists "$path"
+    ! exists "$acl_path"
+    ! ip link show "$link" >/dev/null 2>&1
+    ! ip link show "$peer" >/dev/null 2>&1
+    inc default network acl create "$guest" --description "$owner" >/dev/null
+    jq -nc --arg description "$owner" --arg address "$bridge/32" '
+      {description:$description, ingress:[], egress:([32641,32642] | map({
+      action:"allow",destination:$address,protocol:"tcp",destination_port:tostring,
+      state:"enabled",description:("Orbit Node service:" + tostring)}))
+      + [{action:"reject",destination:"192.0.2.1/32",protocol:"tcp",destination_port:"1",state:"enabled",description:"Unrelated fixture rule"}]}' |
+        inc default network acl edit "$guest"
+    image=0b121a91976b4101a5dabf56cf8198d19fa119e617f235fec562f84e56b55155
+    inc "$project" init "$image" "$guest" --no-profiles --storage orbit-instances \
+        -c "user.migration-fixture=$owner" -c boot.autostart=false >/dev/null
+    inc "$project" start "$guest"
+    for try in {1..120}; do
+        if inside systemctl is-system-running >/dev/null 2>&1 || [[ $(inside systemctl is-system-running 2>/dev/null || true) == degraded ]]; then
+            break
+        fi
+        sleep .25
+    done
+    pid=$(query "/1.0/instances/$guest/state?project=$project" | jq -er '.pid | select(. > 1)')
+    ip link add "$link" type veth peer name "$peer"
+    touch "$base/link-owned"
+    ip link set "$peer" netns "$pid"
+    ip addr add "$cidr" dev "$link"
+    ip link set "$link" up
+    nsenter -t "$pid" -n ip addr add "$address/24" dev "$peer"
+    nsenter -t "$pid" -n ip link set "$peer" up
+    inside test -x /usr/lib/systemd/systemd-socket-proxyd
+    for port in "${ports[@]}"; do
+        dir="$base/site-$port"
+        mkdir -m 755 "$dir"
+        printf '%s:%s\n' "$fixture" "$port" >"$dir/index.html"
+        systemd-run --quiet --unit="$fixture-http-$port" --property=RuntimeMaxSec=15min \
+            /usr/bin/python3 -m http.server "$port" --bind "$bridge" --directory "$dir"
+        unit="orbit-node-service-$port"
+        inc "$project" file push --uid 0 --gid 0 --mode 0644 - "$guest/etc/systemd/system/$unit.socket" <<UNIT
+# Managed by Orbit: attached Node service.
+[Unit]
+Description=Orbit attached Node service $port
+[Socket]
+ListenStream=127.0.0.1:$port
+NoDelay=true
+[Install]
+WantedBy=sockets.target
+UNIT
+        inc "$project" file push --uid 0 --gid 0 --mode 0644 - "$guest/etc/systemd/system/$unit.service" <<UNIT
+# Managed by Orbit: attached Node service.
+[Unit]
+Description=Orbit attached Node service proxy $port
+Requires=$unit.socket
+After=network.target
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --connections-max=256 $bridge:$port
+PrivateTmp=true
+NoNewPrivileges=true
+DynamicUser=yes
+UNIT
+    done
+    inside systemctl daemon-reload
+    for port in "${ports[@]}"; do
+        inside systemctl enable --now "orbit-node-service-$port.socket" >/dev/null 2>&1
+        passed=false
+        for try in {1..35}; do
+            if http "$port" 2>/dev/null | grep -Fxq "$fixture:$port"; then
+                passed=true
+                break
+            fi
+            sleep .25
+        done
+        [[ $passed == true ]]
+    done
+    inside systemctl show -p InvocationID --value orbit-node-service-32642.service >"$base/sibling-invocation"
+    test -s "$base/sibling-invocation"
+    jq -nc --argjson id "$id" --arg guest "$guest" --arg project "$project" --arg bridge "$subnet" --arg address "$address" \
+        '{id:$id,guest:$guest,project:$project,bridge:$bridge,address:$address}'
+}
+
+observe() {
+    inside test ! -e /etc/systemd/system/orbit-node-service-32641.socket
+    inside test ! -e /etc/systemd/system/orbit-node-service-32641.service
+    inside test ! -L /etc/systemd/system/sockets.target.wants/orbit-node-service-32641.socket
+    [[ -z $(inside ss -H -ltn 'sport = :32641') ]]
+    inside systemctl is-active --quiet orbit-node-service-32642.socket
+    inside systemctl is-enabled --quiet orbit-node-service-32642.socket
+    inside systemctl show -p InvocationID --value orbit-node-service-32642.service | cmp -s "$base/sibling-invocation"
+    http 32642 | grep -Fxq "$fixture:32642"
+    query "$acl_path" | jq -e '
+      [.egress[].description] | sort == ["Orbit Node service:32642", "Unrelated fixture rule"]' >/dev/null
+    test ! -e "/var/lib/orbit/instance-node-services/$guest/activation.json"
+    printf '{"selected_units_links_and_port_absent":true,"retained_proxy_unchanged":true,"acl_ownership_scope":true,"activation_cleared":true}\n'
+}
+
+cleanup() {
+    local failed=0
+    for port in "${ports[@]}"; do
+        unit="$fixture-http-$port.service"
+        if [[ $(systemctl show -p LoadState --value "$unit") != not-found ]]; then
+            systemctl stop "$unit" || failed=1
+            systemctl reset-failed "$unit" >/dev/null 2>&1 || :
+        fi
+        [[ $(systemctl show -p LoadState --value "$unit") == not-found ]] || failed=1
+    done
+    if exists "$path"; then
+        if [[ $(inc "$project" config get "$guest" user.migration-fixture) == "$owner" ]]; then
+            inc "$project" delete "$guest" --force >/dev/null || failed=1
+            rm -rf -- "/var/lib/orbit/instance-node-services/$guest"
+        else
+            failed=1
+        fi
+    fi
+    if exists "$acl_path"; then
+        if [[ $(inc default network acl get "$guest" description --property) == "$owner" ]]; then
+            inc default network acl delete "$guest" || failed=1
+        else
+            failed=1
+        fi
+    fi
+    if [[ -f $base/link-owned ]] && ip link show "$link" >/dev/null 2>&1; then
+        ip link delete "$link" || failed=1
+    fi
+    ! ip link show "$link" >/dev/null 2>&1 || failed=1
+    ! ip link show "$peer" >/dev/null 2>&1 || failed=1
+    ! exists "$path" || failed=1
+    ! exists "$acl_path" || failed=1
+    ! inc "$project" storage volume list orbit-instances -c n --format csv | grep -Fxq "$guest" || failed=1
+    test ! -e "/var/lib/orbit/instance-node-services/$guest" || failed=1
+    (( failed == 0 ))
+    printf '{"leftovers":0}\n'
+}
+
+case "${1:?}" in
+    prepare) prepare ;;
+    observe) observe ;;
+    cleanup) cleanup ;;
+    *) exit 2 ;;
+esac
