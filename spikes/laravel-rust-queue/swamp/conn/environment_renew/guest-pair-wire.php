@@ -71,17 +71,19 @@ switch ($argv[1]) {
         $issued = $read($leg.'/new');
         $prior = $read($leg.'/old');
         $session = $read($leg.'/session');
+        $revoked = $read($leg.'/revoked-session');
         $rows = $read($leg.'/sessions');
         $matching = array_values(array_filter($rows['sessions'] ?? $rows,
             static fn (array $row): bool => ($row['client']['label'] ?? null) === 'Orbit Gateway'));
-        if (($session['authenticated'] ?? null) !== true || $prior['sessionId'] === $issued['sessionId']
+        if (($session['authenticated'] ?? null) !== true || ($revoked['authenticated'] ?? null) !== false
+            || $prior['sessionId'] === $issued['sessionId']
             || strtotime($issued['expiresAt']) !== strtotime($session['expiresAt'])
             || strtotime($session['expiresAt']) < time() + 3600 * 24 * 3600
             || array_diff(['access:read', 'access:write'], $session['scopes']) !== []
             || array_column($matching, 'sessionId') !== [$issued['sessionId']]) {
             throw new RuntimeException('Guest session, expiry or cleanup does not match issuance.');
         }
-        echo json_encode(['leg' => $argv[3], 'authenticated' => true, 'older_session_revoked' => true, 'remaining_gateway_sessions' => 1], JSON_THROW_ON_ERROR)."\n";
+        echo json_encode(['leg' => $argv[3], 'authenticated' => true, 'older_session_revoked' => true, 'old_credential_refused' => true, 'remaining_gateway_sessions' => 1], JSON_THROW_ON_ERROR)."\n";
         break;
 
     default:
