@@ -207,7 +207,7 @@
     "database.read": {
       "blockers": [
         "Durable worker fencing and database operation dispatch and receipt integration",
-        "Executor capabilities listed in implementation.missing_primitives"
+        "Node database X25519 key provisioning and public-key enrollment for signed fleet orders"
       ],
       "chart": {
         "approved_at": "2026-12-02T13:35:11Z",
@@ -222,11 +222,7 @@
       "family": "database",
       "implementation": {
         "commit": "b0b4806d1a",
-        "missing_primitives": [
-          "postgres.catalog.read",
-          "Bounded sealed result transport",
-          "Inbound sealed credentials bound to the pinned Node decryption identity"
-        ],
+        "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/database/read.rs"
         ],
@@ -272,7 +268,7 @@
     "database.update": {
       "blockers": [
         "Durable worker fencing and database operation dispatch and receipt integration",
-        "Executor capabilities listed in implementation.missing_primitives"
+        "Node database X25519 key provisioning and public-key enrollment for signed fleet orders"
       ],
       "chart": {
         "approved_at": "2026-12-02T13:35:11Z",
@@ -287,10 +283,7 @@
       "family": "database",
       "implementation": {
         "commit": "b0b4806d1a",
-        "missing_primitives": [
-          "valkey.config.read",
-          "Inbound sealed credentials bound to the pinned Node decryption identity"
-        ],
+        "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/database/update.rs"
         ],
@@ -336,7 +329,7 @@
     "database.write": {
       "blockers": [
         "Durable worker fencing and database operation dispatch and receipt integration",
-        "Executor capabilities listed in implementation.missing_primitives"
+        "Node database X25519 key provisioning and public-key enrollment for signed fleet orders"
       ],
       "chart": {
         "approved_at": "2026-12-02T13:35:11Z",
@@ -351,10 +344,7 @@
       "family": "database",
       "implementation": {
         "commit": "b0b4806d1a",
-        "missing_primitives": [
-          "postgres.row.update with recoverable commit evidence",
-          "Inbound sealed credentials bound to the pinned Node decryption identity"
-        ],
+        "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/database/write.rs"
         ],
@@ -400,5 +390,5 @@
   },
   "owner_instance": "mig-database",
   "schema_version": 1,
-  "updated_at": "2026-12-02T14:26:18Z"
+  "updated_at": "2026-12-02T15:11:46Z"
 }
