@@ -531,7 +531,9 @@
     },
     "tasks.publish": {
       "blockers": [
-        "Qualify the landed git.export.scan with the admitted user. Typed forge adapters and ambiguous write reconciliation remain open."
+        "Bind the signed object scan to the protected guest .env and Gateway-rendered environment sources checked by stock publish.",
+        "Implement durable publish admission and settlement, qualify stable base and matching draft reuse, and retire the scoped push grant.",
+        "Run the paired stock and Rust publish operation on disposable nested fixtures."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:17Z",
@@ -545,11 +547,15 @@
       },
       "family": "tasks",
       "implementation": {
-        "commit": null,
+        "commit": "dd6e78fb8ea1a88f527172d1073eb5106d538187",
         "missing_primitives": [
-          "Guest bundle export or equivalent digest-bound artifact handoff and signed scoped Git push."
+          "Protected guest and Gateway environment value-source handoff for git.export.scan."
         ],
-        "rust_modules": [],
+        "rust_modules": [
+          "apps/agent/crates/git/src/bundle.rs",
+          "apps/agent/crates/git/src/export.rs",
+          "apps/agent/crates/git/src/push.rs"
+        ],
         "status": "blocked",
         "uses_laravel_rust_012": false,
         "uses_orbit_nats": false
@@ -560,7 +566,7 @@
         {
           "case_id": "tasks-publish-stock-contract",
           "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/publish/evidence/stock-contract.json",
-          "notes": "Stock publish admission, draft request and projection contracts.",
+          "notes": "Stock publish admission, draft request and projection contracts. Direct nested executor probes subsequently passed for bounded guest bundle export, authenticated leased HTTPS push bound to the scanned object-set digest, and readback-only replay. The disposable probe fixtures were removed.",
           "php_vs_rust_parity": false,
           "run_id": "6f479e81-0be0-4325-913a-b81fe715ed42",
           "verdict": "passed",
