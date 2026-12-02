@@ -3,6 +3,8 @@
 declare(strict_types=1);
 
 use App\Domain\Broadcasting\RecordBroadcast;
+use App\Infrastructure\Engine\GatewayBus;
+use App\Infrastructure\Engine\NatsCredentials;
 use App\Models\Node;
 use Illuminate\Contracts\Console\Kernel as ConsoleKernel;
 use Illuminate\Database\Events\QueryExecuted;
@@ -24,6 +26,10 @@ final class RouterUnsetProbe extends ServiceProvider
 
     public function boot(): void
     {
+        if (PHP_SAPI === 'cli-server' && getenv('UNSET_OWNER') === 'rust') {
+            // Simulate losing the request process after the public response and before its notice relay.
+            $this->app->terminating(static fn () => exit);
+        }
         $events = $this->app->make('events');
         $events->listen(RecordBroadcast::class, static fn (RecordBroadcast $notice) => self::observe('notices',
             ['channel' => $notice->channel, 'notice' => $notice->broadcastWith()]));
@@ -44,6 +50,15 @@ if (realpath($_SERVER['SCRIPT_FILENAME']) !== __FILE__) {
 $app = require getenv('UNSET_GATEWAY').'/bootstrap/app.php';
 
 $app->make(ConsoleKernel::class)->bootstrap();
+if (($argv[1] ?? null) === 'bus') {
+    $base = dirname(getenv('UNSET_EVIDENCE'), 2);
+    config(['orbit.engine.nats.seed' => NatsCredentials::newSeed()]);
+    file_put_contents("$base/nats.seed", GatewayBus::seed());
+    file_put_contents("$base/nats.conf", str_replace('/var/lib/nats', "$base/jetstream", GatewayBus::config()));
+
+    return;
+}
+
 $keys = json_decode(stream_get_contents(STDIN), true, flags: JSON_THROW_ON_ERROR);
 DB::transaction(static function () use ($keys): void {
     DB::table('clusters')->insert([

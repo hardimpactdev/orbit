@@ -1,4 +1,4 @@
-//! Observations of the host APT resolver and refresh of one system source list.
+//! Observes and changes the host APT package database and source indexes.
 
 use rustix::fs::{fstat, openat2, FileType, Mode, OFlags, ResolveFlags, CWD};
 use rustix::io::Errno;
@@ -299,12 +299,13 @@ fn apt_command() -> Vec<String> {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Refresh {
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     source_list: Option<String>,
     #[serde(default)]
     require_package_index: bool,
 }
 
-/// Refreshes the package index for one file in APT's standard system source locations.
+/// Refreshes the configured APT sources, or one file in APT's standard system source locations.
 ///
 /// # Errors
 ///

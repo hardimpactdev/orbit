@@ -3088,3 +3088,43 @@ mod staged_caddy {
         assert!(!candidate(&fake).exists());
     }
 }
+
+
+#[test]
+fn apt_full_refresh_uses_the_configured_sources_and_fails_on_any_error() {
+    let host = Fake::new();
+    assert!(apt_index_refresh(&host, &json!({})).is_err());
+    assert!(apt_index_refresh(&host, &json!({"source_list": null, "require_package_index": true})).is_err());
+    assert!(host.ran.borrow().is_empty());
+
+    assert_eq!(apt_index_refresh(&host, &json!({"source_list": null})).unwrap(), 1);
+    assert_eq!(host.ran.borrow()[0], [
+        "/usr/bin/env", "LC_ALL=C", "DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=l",
+        "/usr/bin/apt-get", "-o", "APT::Update::Error-Mode=any", "update",
+    ]);
+    host.fail.borrow_mut().push("/usr/bin/apt-get");
+    assert_eq!(apt_index_refresh(&host, &json!({"source_list": null})).unwrap_err().code, "apt.index_refresh_failed");
+}
+
+#[test]
+fn apt_candidates_install_refuses_apt_errors_and_a_success_below_the_floor() {
+    let host = Fake::new();
+    host.answers.borrow_mut().push(("/usr/bin/dpkg-query", "caddy\tinstall ok installed\t2.1\n".to_owned()));
+    let input = json!({"packages": [
+        {"name": "caddy", "minimum_version": "2.2"},
+        {"name": "openssl"},
+    ]});
+    host.fail.borrow_mut().push("/usr/bin/apt-get");
+    assert_eq!(apt_candidates_install(&host, &input).unwrap_err().code, "apt.candidates_install_failed");
+    assert_eq!(&host.ran.borrow()[0][3..], [
+        "NEEDRESTART_MODE=l", "/usr/bin/apt-get", "--no-remove", "install", "--yes",
+        "--no-install-recommends", "--", "caddy", "openssl",
+    ]);
+    assert_eq!(host.ran.borrow().len(), 1);
+
+    host.fail.replace(vec!["/usr/bin/dpkg"]);
+    assert_eq!(apt_candidates_install(&host, &input).unwrap_err().code, "apt.minimum_version");
+    assert_eq!(host.ran.borrow().last().unwrap(), &[
+        "/usr/bin/dpkg", "--compare-versions", "2.1", "ge", "2.2",
+    ]);
+}

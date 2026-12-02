@@ -29,7 +29,7 @@ final readonly class RustRouterSetAdmission
             || ValidatedData::stringList($prerequisites['packages']) !== ['caddy', 'openssl']
             || ! $this->worker->available('cluster.router_set', $node->id, [
                 'account.read', 'file.read', 'apt.index_refresh', 'apt.candidates_install', 'package.read', 'file.download.ensure', 'ufw.rule.list',
-            ], ['file.read_content', 'apt.index_refresh_all_sources'])) {
+            ], ['file.read_content', 'apt.index_refresh_all_sources'], revision: 2)) {
             return null;
         }
         $releasePath = ['path' => '/usr/lib/os-release'];

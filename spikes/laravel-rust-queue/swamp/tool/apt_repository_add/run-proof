@@ -107,6 +107,12 @@ for owner in ("php", "rust"):
             "hold_verified", "tree_retained", "archive_leftovers", "terminal_hold", "public_error",
             "tool_status", "manager_status",
         )})
+    if case == "cluster.router_set":
+        assert row["package_versions_before"] == dict.fromkeys(("caddy", "openssl"), "99.0+orbitproof1")
+        assert row["package_versions_after"] == dict.fromkeys(("caddy", "openssl"), "99.0+orbitproof2")
+        assert row["apt_indexes"] == ["apt", "apt-extra"]
+        for field in ("package_versions_before", "package_versions_after", "apt_indexes"):
+            observed[owner][field] = row[field]
     if oversized:
         assert row["public_error"] == "tool.removal_plan_unsafe"
         observed[owner]["public_error"] = row["public_error"]

@@ -108,6 +108,9 @@ if [[ $owner == rust ]]; then
     curl --noproxy '*' -fsS -H 'Accept: application/json' --unix-socket "$ORBIT_RUST_ENGINE_SOCKET" http://127.0.0.1/engine/local-plans >"$base/plans.json"
     export ORBIT_RUST_RECEIPT_PLANS="$(cat "$base/case")"
     case $ORBIT_RUST_RECEIPT_PLANS in
+        cluster.router_set)
+            python3 -c 'import json,sys; assert "cluster.router_set.r2" in json.load(open(sys.argv[1]))["plans"]' "$base/plans.json"
+            ;;
         tool.install|tool.remove|tool.update|tool.converge)
             python3 -c 'import json,sys; assert sys.argv[2] + ".r1" in json.load(open(sys.argv[1]))["plans"]' \
                 "$base/plans.json" "$ORBIT_RUST_RECEIPT_PLANS"

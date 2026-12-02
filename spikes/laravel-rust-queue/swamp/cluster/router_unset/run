@@ -12,12 +12,14 @@ for utilization in "$(df --output=pcent / | tail -1)" "$(guest df --output=pcent
     (( ${utilization%%%} < 75 ))
 done
 base=$(private mktemp -d /home/orbit/router-unset.XXXXXXXX)
+archive=
 cleanup() {
     local rc=$?
     trap - EXIT
     if private test -x "$base/scenario"; then
         private "$base/scenario" down >/dev/null || rc=1
     fi
+    if [[ -n $archive ]]; then rm -f -- "$archive"; fi
     guest rm -rf -- "$base"
     guest test ! -e "$base"
     exit "$rc"
@@ -34,6 +36,21 @@ if [[ -n ${WRITER:-} ]]; then
     source=$(git rev-parse "${CANDIDATE_REF:-HEAD}^{commit}")
 else
     source=$(git rev-parse "${STOCK_REF:-HEAD}^{commit}")
+fi
+if [[ -n ${WRITER:-} ]]; then
+    bus=apps/gateway/app/Infrastructure/Engine/GatewayBus.php
+    version=$(git show "$source:$bus" | sed -n "s/.*const string Version = '\([^']*\)';/\1/p")
+    digest=$(git show "$source:$bus" | sed -n "s/.*const string Sha256 = '\([^']*\)';/\1/p")
+    asset="nats-server-v$version-linux-amd64"
+    archive=$(mktemp)
+    if ! (curl -fsSL --max-time 60 "https://github.com/nats-io/nats-server/releases/download/v$version/$asset.tar.gz" -o "$archive" &&
+        printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --status &&
+        tar -xOf "$archive" "$asset/nats-server" | private sh -c 'cat >"$1/nats"; chmod 0500 "$1/nats"' _ "$base"); then
+        rm -f -- "$archive"
+        exit 1
+    fi
+    rm -f -- "$archive"
+    archive=
 fi
 stock=/home/orbit/orbit/apps/gateway
 git show "$source:apps/gateway/composer.lock" | guest cmp - "$stock/composer.lock"
