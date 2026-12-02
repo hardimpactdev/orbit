@@ -19,10 +19,9 @@ trap 'rm -rf -- "$bundle"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 mkdir "$bundle/stock"
-revision=$(git -C "$repo" rev-parse HEAD)
+revision=$(git -C "$repo" rev-parse --verify "${MIG_GATEWAY_REVISION:-HEAD}^{commit}")
 git -C "$repo" archive "$revision" apps/gateway packages/php-sdk swamp/ansible/files |
     tar -xf - -C "$bundle/stock"
-# Candidate-only Gateway edits may be underway. The PHP leg uses its stock source.
 cp -a --reflink=auto "$repo/apps/gateway/vendor" "$bundle/stock/apps/gateway/vendor"
 install -m 700 "$here/"{driver,runtime,incus-fixture} "$bundle"
 install -m 600 "$here/fixture.php" "$here/swamp-relay.py" "$here/../sleep/node-bus.py" "$bundle"
@@ -57,13 +56,6 @@ if [[ $owner == php || $owner == pair ]]; then
     fi
 fi
 install -m 755 "$MIG_DESTROY_RUST" "$bundle/rust-gateway"
-for path in \
-    app/Actions/Instances/StartInstanceDestroyAction.php \
-    app/Domain/Instances/RustInstanceDestroy.php \
-    app/Domain/Engine/Engine.php \
-    app/Infrastructure/Engine/RustEngineWorker.php; do
-    cp "$repo/apps/gateway/$path" "$bundle/stock/apps/gateway/$path"
-done
 rust=$(run rust)
 if [[ $owner == rust ]]; then
     printf '%s\n' "$rust"
