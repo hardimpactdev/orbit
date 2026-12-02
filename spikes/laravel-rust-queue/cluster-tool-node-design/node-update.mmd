@@ -27,40 +27,41 @@ sequenceDiagram
     %%> Result:
     %%> - The Node envelope includes meta.skipped=node.unchanged on the record-only skip. This branch uses zero Operations and zero signed calls.
   else Apps preparation
-    Note over GW: Qualify before effects<br/>Linux host apps-root only
+    Note over GW: Qualify before binding<br/>Linux host apps-root only
     %%> Requirements:
-    %%> - Require opt-in, an active enrolled Linux app-dev Node, explicit apps-only path, known managed account and approved path scope, and compatible file.ensure and file.read reports.
-    %%> - Combined patches, default-root reset, other placements and any unresolved Node or same-root writer use stock selection before saving fields or admitting a run. Revalidate under the same name lock at bind.
-    GW->>EN: Forward authorized intent
+    %%> - Require opt-in, an active enrolled Linux app-dev Node, explicit apps-only path, the managed account, and support for account.read, file.ensure and file.read.
+    %%> - Combined patches, default-root reset and other placements use stock selection. An overlapping settings or lifecycle writer refuses a qualified Rust admission.
+    GW->>N: Qualify account and parent directories<br/>READS · account.read and file.read
+    N-->>GW: Return signed-read evidence
     %%> Inputs:
-    %%> - Bind the caller, request identity, Node, normalized patch and exact root. Pass only the approved host path, user, group and mode 0755 to execution.
-    Note over EN: Bind Operation and hold<br/>Node and apps-root writers
+    %%> - Read the canonical user, primary group, home and numeric IDs, and check each ancestor directory above the exact validated root. Existing parents must be root-owned and non-writable by other users.
+    Note over GW: Bind Operation and hold<br/>Node and apps-root writers
     %%> How:
-    %%> - Bind the Rust owner, steps and coordinated Node/root hold before publishing. Retain the current name lock for admission. Stock has the admission name lock and Node work checks but supplies no persistent lock_key for this kind.
-    %%> - Candidate eligibility depends on mutual exclusion with existing PHP settings and Node lifecycle writers. Until that is available the slice is design-only.
-    EN-->>GW: Return queued Operation
-    %%> Result:
-    %%> - Preserve the admitted input and request metadata. A keyed replay returns the same Operation and schedules no second writer.
+    %%> - Commit the Rust owner, qualified evidence, steps and Node hold together under the same name lock. PHP keeps keyed replay and applies the terminal projection.
     GW-->>CLI: 202 Accepted<br/>Operation data
     %%> Result:
     %%> - The API returns the Operation envelope and MCP carries the normal poll hint.
     GW->>EN: Deliver durable start
     %%> How:
     %%> - Deliver the committed start to the bound owner. Use orbit_nats::machine and orbit_nats::subjects for signed orders and receipt correlation. Receipt, cancellation, deadline and reconcile events follow the same owner.
+    EN->>N: Recheck admitted parent and account evidence<br/>READS · file.read and account.read
+    N-->>EN: Return signed-read evidence
+    %%> Requirements:
+    %%> - Verify root-owned parents from the top of the path down, then verify the admitted account before publishing the directory write.
     EN->>N: Prepare apps folder<br/>ORDERS · file.ensure
     %%> On the Node:
-    %%> - Ensure one directory at the exact root with the managed user/group and mode 0755. This replaces Create the apps folder. The host primitive creates missing parents and rejects a final link or non-directory. Count one distinct signed order.
+    %%> - Ensure one directory at the exact root with the managed user/group and mode 0755. This replaces Create the apps folder. The host primitive rejects a final link or non-directory. Count one distinct signed order.
     N-->>EN: Deliver write receipt<br/>RECEIPTS · change count
     %%> Requirements:
     %%> - Correlate Node, Operation and step. A successful zero-change receipt permits the end check.
-    EN->>N: Check apps folder<br/>ORDERS · file.read
+    EN->>N: Check apps folder<br/>READS · file.read
     %%> Why:
     %%> - Replace Check owner and mode with one separately signed, dependent metadata read. Require a real directory with the admitted UID, GID and 0755.
-    N-->>EN: Deliver end check<br/>RECEIPTS · type, IDs, mode
+    N-->>EN: Deliver end check<br/>READ reply · type, IDs, mode
     %%> Result:
-    %%> - Two orders and two result receipts on success. A write failure stops after one order. Delivery retries keep the original step IDs.
-    alt Both steps verified
-      Note over EN: Merge settings and end<br/>prepared=true
+    %%> - Success uses one fenced order and receipt, plus preflight and verification reads. A write failure stops before the final metadata read. Delivery retries keep the original step IDs.
+    alt Directory write and metadata verified
+      Note over GW: Merge settings and end<br/>prepared=true
       %%> Result:
       %%> - Apply only admitted patch members over the current settings through the stock completion contract. Preserve unrelated settings, emit NodeUpdated once and release the hold after terminal commit.
     else Failure or lost result

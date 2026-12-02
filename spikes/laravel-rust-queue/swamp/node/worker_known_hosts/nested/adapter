@@ -20,7 +20,7 @@ case "$action" in
         printf 'ready %s %s disposable\n' "$fixture" "$owner"
         ;;
     observe)
-        if ! bash "$base/launch.sh" "$base" "$owner" >"$base/verdict.json" 2>"$base/observe.log"; then
+        if ! bash "$base/launch.sh" "$base" "$owner" >"$base/verdict.json" 2>"$base/observe.log" || [[ ! -s $base/verdict.json ]]; then
             python3 - "$base" "$bundle/$owner-failure.json" <<'PYTHON'
 import json
 import re
@@ -70,8 +70,13 @@ PYTHON
         if [[ -f $base/namespace ]]; then
             namespace=$(<"$base/namespace")
             [[ $namespace =~ ^pid:\[([0-9]+)\]$ ]]
-            live_namespaces=$(sudo -n lsns -t pid -n -o NS)
-            if grep -Fxq "${BASH_REMATCH[1]}" <<<"$live_namespaces"; then exit 1; fi
+            namespace_id=${BASH_REMATCH[1]}
+            for _ in {1..15}; do
+                live_namespaces=$(sudo -n lsns -t pid -n -o NS)
+                if ! grep -Fxq "$namespace_id" <<<"$live_namespaces"; then break; fi
+                sleep 1
+            done
+            if grep -Fxq "$namespace_id" <<<"$live_namespaces"; then exit 1; fi
         fi
         rm -rf -- "$base"
         [[ ! -e $base ]]
