@@ -4,6 +4,7 @@ sequenceDiagram
   %% Existing (migrated): docs/cli/instance/container/rollback-production.mmd @ f4c7caedc832d168c7f0160ca3de19b58b0ee552
   %% Review and proposed native case: rollback-review.md
   %% R1 chart: f831097dc74b650b2f9e3dd358a00065142a6753 at 8ce8630056805822b5b408555b63992d56dfa2bf
+  %% Phase 1 audit: f9f06d2cb1 (#4490), ADR 0275; scope and remaining contracts in the review.
   %% status: draft
   %% command: instance:rollback
   %% kind: instance.rollback
@@ -44,8 +45,8 @@ sequenceDiagram
   %%> 12. Read A separately. Require the exact retained full SHA, owner and sealed artifact before allowing resume.
   EN->>N: Resume retained A
   %%> 13. Start the verified retained guest on its recorded Node. Keep B serving during preparation.
-  Note over EN,N: Prepare retained A<br/>Guest inputs blocked at pin
-  %%> 14. One guest dotenv update for the changed environment, one SQL action per applicable target, a cache-file check and a bounded config:cache only if present. Guest dotenv and cache refresh require contracts.
+  Note over EN,N: Prepare retained A<br/>Guest cache refresh open
+  %%> 14. One guest dotenv update for the changed environment, one SQL action per applicable target, a cache-file check and a bounded config:cache only if present. Use dotenv.ensure_at where the running guest and existing file qualify. Keep the cache refresh gate separate.
   Note over EN,N: Install candidate units<br/>Guest manager reload blocked
   %%> 15. Enumerate installed units, remove obsolete units, write each admitted file, reload the guest manager, then disable each candidate worker. Count each file, manager call and unit independently. No build or clone on rollback.
   EN->>N: Recheck candidate identity
@@ -60,8 +61,8 @@ sequenceDiagram
   %%> 20. Exclude pcov and php_data_bridge in the candidate runtime.
   EN->>N: Read A’s address
   %%> 21. Resolve the candidate IPv4 while B still serves the hostname.
-  Note over EN,N: Probe A directly<br/>Exact HTTP 200 blocked at pin
-  %%> 22. One request per admitted domain per round with Host and X-Forwarded-Proto. Require three consecutive 200 rounds under the common deadline. Join readiness with preparation park bookkeeping before handover.
+  Note over EN,N: Probe A directly<br/>Exact HTTP 200 · #4457
+  %%> 22. Use http.probe with the admitted expected status. One request per admitted domain per round with Host and X-Forwarded-Proto. Require three consecutive 200 rounds under the common deadline. Join readiness with preparation park bookkeeping before handover.
   Note over EN: Capture predecessor
   %%> 23. Recheck B’s live selector and identity, ensure it is running, save actual upstream bytes, enumerate its member units and read each active/enabled policy before touching traffic.
   Note over EN,N: Publication blocked at pin<br/>Guard selector and Caddy together
@@ -80,7 +81,7 @@ sequenceDiagram
   %%> 30. Enable/start FrankenPHP on A.
   EN->>N: Set A autostart
   %%> 31. Set boot.autostart=true on the candidate.
-  Note over EN,N: Verify public selection<br/>Exact HTTP 200 blocked at pin
+  Note over EN,N: Verify public selection<br/>Exact HTTP 200 · #4457
   %%> 32. Re-read the selector, issue one public HTTPS probe per Route, read the web unit and each desired unit, then persist release metadata and live=A, old=B inventory. A verified switch can survive a later failure.
   alt publicly verified A
   EN->>N: Quiesce B web

@@ -1,5 +1,11 @@
 # instance.server_switch
 
+## Phase 1 audit at f9f06d2cb1 (#4490)
+
+Delegated scope covers T3-to-Conn deferred selection and running switch, including the physically stopped branch after running admission. #4451 supplies host manager reload only and #4459 supplies machine cgroup/session/listener observations. Live execution still needs guest service tree and terminal classification, the pinned program version read as agent, and guest manager reload.
+
+For the proposed Rust leg use ADR 0275 and the typed `orbit_nats::machine` and `orbit_nats::subjects` APIs. Durable orders and receipts use ORDERS and RECEIPTS; signed reads with direct replies have their own correlation and no stored execution receipt. PHP keeps its wire and projection contract at this pin. Historical links and counts below describe their named baselines.
+
 The ordinary switch changes the server for one running T3 container while preserving its threads. `InstanceServerSwitchController` returns 202 for both a live switch and an immediately successful deferred one. A stopped runtime at admission needs no Node work; a runtime observed Running at admission but Stopped at execution gets the file through the stopped Incus file API, then reports deferred. A newer deferred switch forces a full wake to apply the drop-in and restart/import before the usual server check.
 
 Stock uses `operation-instance-server-switch`, a single Ansible switch phase and `switch/result` selector. The phase reads the actual container, evaluates `templates/t3-service-processes.j2`, probes the binary as agent, installs the file, daemon-reloads, restarts and reads the descriptor. Failure after writing follows the observed unit configuration and records conn. No reverse conn-to-t3 path is admitted.

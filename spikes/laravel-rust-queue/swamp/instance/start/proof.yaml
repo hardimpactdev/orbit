@@ -1,0 +1,108 @@
+id: 8e728ec0-c661-4f73-b28b-ae99ac34ab51
+name: instance-start-php-conn-owned-stopped-clone
+version: 1
+description: Exercise the stock PHP start case in an isolated nested fleet.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^ifp-start-[a-f0-9]{12}$'}
+  required: [fixture]
+jobs:
+- name: php
+  steps:
+  - name: setup
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "setup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: |
+          set -eu
+          ulimit -c 0
+          test "$(df -P / | awk 'NR == 2 {sub(/%/, "", $5); print $5}')" -lt 80
+          verdict="$(timeout --kill-after=10s 180s /home/orbit/instance-phase1/driver start "$FIXTURE" setup 2>/dev/null)"
+          test "$verdict" = "incus_stopped kept_fleet tunnel_seed no_qualifying_freeze"
+          printf '%s\n' "incus_stopped kept_fleet tunnel_seed no_qualifying_freeze"
+  - name: assert-setup
+    dependsOn: [{step: setup, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["setup"].outputs.stdout.trim() == "incus_stopped kept_fleet tunnel_seed no_qualifying_freeze"'
+      message: Check the fixed sanitized setup verdict for this fixture.
+      severity: high
+  - name: request-and-poll
+    dependsOn: [{step: assert-setup, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "request-and-poll-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: |
+          set -eu
+          ulimit -c 0
+          test "$(df -P / | awk 'NR == 2 {sub(/%/, "", $5); print $5}')" -lt 80
+          verdict="$(timeout --kill-after=10s 900s /home/orbit/instance-phase1/driver start "$FIXTURE" request-and-poll 2>/dev/null)"
+          test "$verdict" = "http_202 kind_start succeeded php_owner owned_wake_slot bound_parent_and_target"
+          printf '%s\n' "http_202 kind_start succeeded php_owner owned_wake_slot bound_parent_and_target"
+  - name: assert-request-and-poll
+    dependsOn: [{step: request-and-poll, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["request-and-poll"].outputs.stdout.trim() == "http_202 kind_start succeeded php_owner owned_wake_slot bound_parent_and_target"'
+      message: Check the fixed sanitized request-and-poll verdict for this fixture.
+      severity: high
+  - name: observe
+    dependsOn: [{step: assert-request-and-poll, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "observe-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: |
+          set -eu
+          ulimit -c 0
+          test "$(df -P / | awk 'NR == 2 {sub(/%/, "", $5); print $5}')" -lt 80
+          verdict="$(timeout --kill-after=10s 180s /home/orbit/instance-phase1/driver start "$FIXTURE" observe 2>/dev/null)"
+          test "$verdict" = "incus_running units_active_idle key_in_tmpfs marker_absent inner_guests_running doctor_healthy nodes_online fleet_ready fence_released"
+          printf '%s\n' "incus_running units_active_idle key_in_tmpfs marker_absent inner_guests_running doctor_healthy nodes_online fleet_ready fence_released"
+  - name: assert-observe
+    dependsOn: [{step: observe, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["observe"].outputs.stdout.trim() == "incus_running units_active_idle key_in_tmpfs marker_absent inner_guests_running doctor_healthy nodes_online fleet_ready fence_released"'
+      message: Check the fixed sanitized observe verdict for this fixture.
+      severity: high
+- name: cleanup
+  dependsOn: [{job: php, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}]
+  steps:
+  - name: cleanup
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "cleanup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: |
+          set -eu
+          ulimit -c 0
+          verdict="$(timeout --kill-after=10s 180s /home/orbit/instance-phase1/driver start "$FIXTURE" cleanup 2>/dev/null)"
+          test "$verdict" = "fixture_absent rows_absent resources_absent files_absent"
+          printf '%s\n' "fixture_absent rows_absent resources_absent files_absent"
+  - name: assert-cleanup
+    dependsOn: [{step: cleanup, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["cleanup"].outputs.stdout.trim() == "fixture_absent rows_absent resources_absent files_absent"'
+      message: Check the fixed sanitized cleanup verdict for this fixture.
+      severity: high

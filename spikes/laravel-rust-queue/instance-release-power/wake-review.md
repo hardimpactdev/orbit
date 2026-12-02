@@ -1,5 +1,11 @@
 # Instance Wake R2 · manual managed frozen web container
 
+## Phase 1 audit at f9f06d2cb1 (#4490)
+
+Delegated scope is a manual managed signed Wake of a routed, non-nested AppDev guest. Include the same-row stopped handoff, the journal fence and pending callback delivery. Exclude visitor timing, deferred server switches and nested Start from this proof. The stopped fallback and signed journal reconciliation still need a recoverable Rust-owned PHP handoff.
+
+For the proposed Rust leg use ADR 0275 and the typed `orbit_nats::machine` and `orbit_nats::subjects` APIs. Durable orders and receipts use ORDERS and RECEIPTS; signed reads with direct replies have their own correlation and no stored execution receipt. PHP keeps its wire and projection contract at this pin. Historical links and counts below describe their named baselines.
+
 The manual caller asks to wake one non-nested development web Instance. Its runtime records stopped, its last qualifying sleep froze it using signed power, and there is no deferred server switch. The Node can still find the container stopped when the signed wake executes. Stock PHP then keeps the same Wake and target hold through a product Swamp boot. **Rust admission for this case is blocked at the spike and at `12e31ef8c`.** R2 describes the missing stage and its acknowledgement boundaries, including for a caller whose container resumes normally. [Optimized raw chart](wake.mmd) · [Stock routing cases][routing]
 
 ## Admission and issuance
