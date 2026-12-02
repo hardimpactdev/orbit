@@ -8,13 +8,15 @@ use laravel::time::{Timestamp, ToSpan, tz::TimeZone};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+pub(crate) const LOCAL_PLANS: &[&str] = &[
+    "project.detect",
+    "project.observe",
+    "project.pr_merge",
+    "project.routine",
+];
+
 pub(super) const ENGINE_HANDLER: super::super::EngineHandler = super::super::EngineHandler {
-    supports: |kind| {
-        matches!(
-            kind,
-            "project.detect" | "project.observe" | "project.pr_merge" | "project.routine"
-        )
-    },
+    supports: |kind| LOCAL_PLANS.contains(&kind),
     advance: |id, deadline| Box::pin(settlement::advance(id, deadline)),
     // These plans have no machine steps.
     on_receipt: |_, _| Box::pin(async { Ok(()) }),

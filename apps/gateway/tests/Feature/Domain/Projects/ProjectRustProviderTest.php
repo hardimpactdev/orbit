@@ -2,8 +2,6 @@
 
 declare(strict_types=1);
 
-use App\Domain\Engine\Engine;
-use App\Domain\Engine\MachineBus;
 use App\Domain\GitHub\GitHubApi;
 use App\Domain\GitHub\GitHubAppCredentials;
 use App\Domain\GitHub\GitHubAppStore;
@@ -12,20 +10,30 @@ use App\Domain\GitHub\GitHubPullRequest;
 use App\Domain\GitHub\GitHubPullRequestState;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\DirectOperation;
-use App\Domain\Projects\ProjectMaintenanceIntent;
 use App\Domain\Projects\ProjectRustSettlement;
+use App\Domain\Projects\ScheduledProjectMaintenance;
+use App\Domain\Settings\SettingScopeType;
+use App\Domain\Shared\ResourceOperationException;
+use App\Domain\Tasks\TaskExtensionState;
 use App\Models\Operation;
 use App\Models\Project;
 use App\Models\ProjectInspection;
+use App\Models\Setting;
 use App\Models\Task;
 use Illuminate\Foundation\Testing\DatabaseTruncation;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Facades\Queue;
+use Tests\Support\ProjectWorkerProof;
 use Tests\Support\SwampNodeFixture;
 
-uses(getenv('PROJECT_PROOF_WORKER_SOCKET') === false ? LazilyRefreshDatabase::class : DatabaseTruncation::class);
+if (getenv('PROJECT_PROOF_WORKER_SOCKET') === false) {
+    uses(LazilyRefreshDatabase::class);
+} else {
+    uses(DatabaseTruncation::class);
+    ProjectWorkerProof::useMigratedDatabase();
+}
 
-it('pins the authenticated native result before waking the Project worker', function (string $kind, bool $timeout = false): void {
+it('pins the authenticated native result before waking the Project worker', function (string $kind, bool $timeout = false, bool $refused = false): void {
     Queue::fake();
     $gateway = SwampNodeFixture::ensure();
     $gateway->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
@@ -47,7 +55,7 @@ it('pins the authenticated native result before waking the Project worker', func
         $github->shouldReceive('repositoryChecksToken')->andReturn('fixture-check-read');
         $open = new GitHubPullRequest(GitHubPullRequestState::Open, true, 'clean', $head, 'main', headRef: 'topic');
         $merged = new GitHubPullRequest(GitHubPullRequestState::Merged, null, null, $head, 'main', mergeCommitSha: $sha, headRef: 'topic');
-        $github->shouldReceive('pullRequest')->times($timeout ? 3 : 2)->andReturn($open, $open, $merged);
+        $github->shouldReceive('pullRequest')->times(getenv('PROJECT_PROOF_WORKER_SOCKET') === false ? 1 : ($timeout ? 3 : 2))->andReturn($open, $open, $merged);
         $github->shouldReceive('checkRuns')->andReturn([
             new GitHubCheckRun('Required checks', 'success', null, status: 'completed', headSha: $head, appSlug: 'github-actions'),
         ]);
@@ -70,9 +78,28 @@ it('pins the authenticated native result before waking the Project worker', func
         ]],
         'project.pr_merge' => ['pr_receipt' => json_encode(['merged' => true, 'sha' => $sha], JSON_THROW_ON_ERROR)],
     };
+    if ($kind === 'project.observe') {
+        app(TaskExtensionState::class)->enable();
+        Setting::withoutEvents(fn () => Setting::query()->create([
+            'scope_type' => SettingScopeType::Gateway, 'scope_id' => 0,
+            'key' => ScheduledProjectMaintenance::StateKey, 'is_secret' => false,
+            'value' => json_encode(['admissions' => ['32:routine' => ['key' => '32-routine-2026-11-02']]], JSON_THROW_ON_ERROR),
+        ]));
+    }
     $admit = function (bool $worker) use ($kind, $project, $head): Operation {
         if ($kind === 'project.observe') {
-            return app(ProjectMaintenanceIntent::class)->start($project, 'observe');
+            $minute = $worker ? '31' : '30';
+            app(ScheduledProjectMaintenance::class)->applyScheduled(
+                ScheduledProjectMaintenance::Workflow,
+                ['id' => 'fixture-tick-'.$minute, 'startedAt' => "2026-11-04T10:{$minute}:00Z", 'status' => 'succeeded'],
+                ['tick_json' => json_encode(['projects' => [[
+                    'id' => $project->id, 'repository' => 'github.com/nckrtl/launch',
+                    'default_branch' => 'main', 'check' => 'composer check',
+                    'keys' => ['routine' => '32-routine-2026-11-02', 'observe' => "32-observe-2026-11-04T10:{$minute}"],
+                ]]], JSON_THROW_ON_ERROR)],
+            );
+
+            return Operation::query()->where('kind', $kind)->latest('id')->firstOrFail();
         }
         $url = '/api/v1/projects/'.$project->id;
         $response = $kind === 'project.detect'
@@ -87,9 +114,10 @@ it('pins the authenticated native result before waking the Project worker', func
             'Clean up the token' => ['status' => 'succeeded'],
         ]];
     }
-    $settle = static function (Operation $operation) use ($capture, $timeout): Operation {
+    $settle = static function (Operation $operation) use ($capture, $timeout, $refused): Operation {
         $operation->update(['state' => [...$operation->state, 'swamp_run_id' => 'fixture-'.$operation->id]]);
-        $result = ['run_id' => 'fixture-'.$operation->id, 'status' => $timeout ? 'failed' : 'succeeded', 'result' => $capture,
+        $result = ['run_id' => 'fixture-'.$operation->id, 'status' => $timeout || $refused ? 'failed' : 'succeeded', 'result' => $capture,
+            'failure' => ['failed_step' => 'Squash on expected head', 'detail' => 'tasks_pr.merge_refused'],
             'started_at' => now()->toIso8601String(), 'finished_at' => now()->toIso8601String(),
             'native_run' => ['jobs' => [['name' => 'observe', 'steps' => [[
                 'name' => 'Read the watched PRs', 'status' => 'succeeded', 'outputs' => ['evidence' => ['previous_index' => null]],
@@ -100,42 +128,65 @@ it('pins the authenticated native result before waking the Project worker', func
     };
 
     $stock = $settle($admit(false));
-    expect($stock->status->value)->toBe($timeout ? 'failed' : 'succeeded');
+    expect($stock->status->value)->toBe($timeout || $refused ? 'failed' : 'succeeded');
     $inspection->refresh()->update(['source_commit' => str_repeat('a', 40)]);
     $group->refresh()->update(['watched_pr_state' => 'open', 'watched_pr_number' => null]);
 
     $socket = getenv('PROJECT_PROOF_WORKER_SOCKET');
     config(['orbit.rust_engine_socket' => $socket ?: '/fixture/worker.sock', 'orbit.engine.kinds' => [$kind]]);
-    $bus = Mockery::mock(MachineBus::class);
-    $bus->shouldReceive('publishStart')->once()->with(Mockery::type('int'))->andReturnNull();
-    app()->instance(MachineBus::class, $bus);
+    config(['orbit.rust_family_sockets.project' => $socket ?: '/fixture/worker.sock']);
+    if ($socket === false) {
+        expect(fn () => ProjectRustSettlement::enabled($kind))
+            ->toThrow(ResourceOperationException::class, 'The Gateway could not reach the handler for this family.');
+
+        return;
+    }
+    $proof = ProjectWorkerProof::connect($socket, $kind);
     $operation = $admit(true);
     expect($operation->state[ProjectRustSettlement::Provider])->toBeTrue();
     $operation = $settle($operation);
+    if ($refused) {
+        expect($operation->fresh()->status->value)->toBe('failed')
+            ->and($operation->fresh()->result)->toEqual($stock->fresh()->result)
+            ->and($operation->fresh()->lock_key)->toBeNull()
+            ->and($operation->fresh()->state)->not->toHaveKey('engine');
+        $proof->assertNoStart();
+
+        return;
+    }
     $key = str_replace('.', '_', $kind);
     expect($operation->state['engine']['owner'])->toBe('rust')
         ->and($operation->state['engine'][$key]['operation_id'])->toBe($operation->id)
         ->and($operation->state['project_native_run_id'])->toBe('fixture-'.$operation->id)
         ->and($operation->lock_key)->toBe($kind === 'project.pr_merge' ? 'project:32' : null);
 
-    if ($socket !== false) {
-        app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $operation->id]);
-        expect($operation->refresh()->status->value)->toBe('succeeded')
-            ->and($operation->result)->toEqual($timeout ? [
-                'pull_request_number' => 42, 'head_sha' => $head, 'merged' => true, 'merge_sha' => $sha,
-            ] : $stock->result)
-            ->and($operation->lock_key)->toBeNull();
-        if ($kind === 'project.detect') {
-            expect($inspection->fresh()->source_commit)->toBe($head);
-        }
-        if ($kind === 'project.observe') {
-            expect($group->fresh()->watched_pr_state)->toBe('closed')
-                ->and($group->fresh()->watched_pr_number)->toBe(42);
-        }
+    // The operation must drain after the family switch has rolled back to PHP.
+    config(['orbit.rust_family_sockets.project' => '']);
+    $proof->deliverStart($operation);
+    $this->getJson('/api/v1/operations/'.$operation->id)->assertOk()->assertJsonPath('data.status', 'succeeded');
+    expect($operation->refresh()->status->value)->toBe('succeeded')
+        ->and($operation->result)->toEqual($timeout ? [
+            'pull_request_number' => 42, 'head_sha' => $head, 'merged' => true, 'merge_sha' => $sha,
+        ] : $stock->result)
+        ->and($operation->lock_key)->toBeNull();
+    if ($kind === 'project.detect') {
+        expect($inspection->fresh()->source_commit)->toBe($head);
     }
+    if ($kind === 'project.observe') {
+        expect($group->fresh()->watched_pr_state)->toBe('closed')
+            ->and($group->fresh()->watched_pr_number)->toBe(42);
+    }
+    $sequence = $operation->sequence;
+    $proof->deliverStart($operation);
+    expect($operation->refresh()->sequence)->toBe($sequence);
+    if ($kind !== 'project.detect') {
+        expect($admit(true)->id)->toBe($operation->id);
+    }
+    expect(Operation::query()->where('kind', $kind)->count())->toBe(2);
 })->with([
     'unchanged Detect' => ['project.detect'],
     'Observe without a findings index' => ['project.observe'],
+    'PR merge refusal' => ['project.pr_merge', false, true],
     'PR merge receipt' => ['project.pr_merge'],
     'PR merge with confirmed timeout readback' => ['project.pr_merge', true],
 ]);

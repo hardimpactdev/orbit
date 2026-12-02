@@ -9,10 +9,13 @@ use App\Domain\Engine\MachineBus;
 use App\Domain\Operations\OperationRunBudgets;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Operations\OperationVersions;
+use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Engine\RustEngineWorker;
 use App\Infrastructure\Swamp\NativeRunTimestamp;
 use App\Infrastructure\Swamp\SwampDispatch;
 use App\Models\Operation;
 use Illuminate\Support\Facades\DB;
+use LogicException;
 use Throwable;
 
 /** Persists the local plan while the caller still owns the admission or projection lock. */
@@ -24,21 +27,29 @@ final readonly class ProjectRustSettlement
 
     public static function enabled(string $kind): bool
     {
-        return config()->string('orbit.rust_engine_socket') !== ''
-            && in_array($kind, config()->array('orbit.engine.kinds'), true)
-            && OperationVersions::admit($kind) === 1;
+        $socket = config()->string('orbit.rust_family_sockets.project');
+        if ($socket === '' || ! in_array($kind, config()->array('orbit.engine.kinds'), true)
+            || OperationVersions::admit($kind) !== 1) {
+            return false;
+        }
+        if ($socket !== config()->string('orbit.rust_engine_socket') || ! app(RustEngineWorker::class)->supportsLocalPlan($kind)) {
+            throw new ResourceOperationException('project.gateway_unavailable', 'The Gateway could not reach the handler for this family.', 503);
+        }
+
+        return true;
     }
 
     public static function hasCompletedProvider(Operation $operation): bool
     {
-        return ($operation->state['engine']['owner'] ?? null) === 'rust'
-            && isset($operation->state['engine']['provider_terminal']);
+        $engine = $operation->state['engine'] ?? null;
+
+        return is_array($engine) && ($engine['owner'] ?? null) === 'rust' && isset($engine['provider_terminal']);
     }
 
     public function startProvider(Operation $operation, ?string $mergeBase = null): void
     {
         if ($operation->wasRecentlyCreated) {
-            $this->store->change($operation, ['state' => [...$operation->state, self::Provider => true, ...($mergeBase === null ? [] : ['project_merge_base' => $mergeBase])]]);
+            $this->store->change($operation, ['state' => [...($operation->state ?? []), self::Provider => true, ...($mergeBase === null ? [] : ['project_merge_base' => $mergeBase])]]);
             app(SwampDispatch::class)->start($operation);
         }
     }
@@ -77,12 +88,13 @@ final readonly class ProjectRustSettlement
         $state['swamp_run_id'] = EngineRun::runIdOf($operation->id);
         $operation->state = $state;
         $budget = OperationRunBudgets::seconds($operation);
+        $started = $operation->started_at ?? $operation->created_at ?? throw new LogicException('A Project plan requires a persisted admission timestamp.');
         $state['engine'] = [
             'owner' => 'rust',
             'local_plan' => $operation->kind,
             'start_pending' => true,
             'budget_seconds' => $budget,
-            'deadline_ms' => (int) ($operation->started_at ?? $operation->created_at)->getPreciseTimestamp(3) + $budget * 1000,
+            'deadline_ms' => (int) $started->getPreciseTimestamp(3) + $budget * 1000,
             ...$provider,
         ];
         $this->store->change($operation, ['state' => $state]);

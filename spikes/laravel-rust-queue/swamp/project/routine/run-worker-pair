@@ -6,16 +6,21 @@ bundle=$2
 mode=${3:-routine}
 fixture=$(mktemp -d)
 worker=
+broker=
 root=
 cleanup() {
-  if [[ -n "$worker" ]]; then
-    kill "$worker" 2>/dev/null || true
-    wait "$worker" 2>/dev/null || true
-    if kill -0 "$worker" 2>/dev/null; then return 1; fi
-  fi
+  local pid failed=0
+  for pid in "$worker" "$broker"; do
+    if [[ -n "$pid" ]]; then
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+      if kill -0 "$pid" 2>/dev/null; then failed=1; fi
+    fi
+  done
   if [[ -n "$root" ]]; then rm -rf -- "$root"; fi
   rm -rf -- "$fixture"
   [[ ! -e "$fixture" ]] && [[ -z "$root" || ! -e "$root" ]] || return 1
+  [[ $failed == 0 ]] || return 1
   printf 'leftovers=0\n'
 }
 trap 'status=$?; cleanup || exit 1; exit "$status"' EXIT
@@ -42,11 +47,27 @@ cp -a --reflink=auto "$source_repo/apps/gateway/vendor" vendor
 mkdir -p bootstrap/cache storage/framework/{cache,sessions,views} storage/logs
 db="$fixture/tmp/orbit-gateway-test-project.sqlite"
 touch "$db"
-socket="$fixture/routine.sock"
-# The local plan makes no external calls. The worker requires a seed file path at startup.
-touch "$fixture/unused-seed"
-env -i HOME="$fixture" PATH="$PATH" DB_DATABASE="$db" ORBIT_RUST_ENGINE_SOCKET="$socket" \
-  SPIKE_NATS_SEED_FILE="$fixture/unused-seed" SPIKE_NATIVE_DB="$fixture/native.sqlite" \
+socket="$fixture/rust.sock"
+seed="$fixture/worker.seed"
+php "$bundle/start-broker.php" "$fixture"
+"$bundle/nats-server" -c "$fixture/nats.conf" > "$fixture/nats.log" 2>&1 &
+broker=$!
+ports="$fixture/nats-server_$broker.ports"
+for (( attempt=0; attempt<100; attempt++ )); do
+  [[ -s "$ports" ]] && break
+  kill -0 "$broker" 2>/dev/null || break
+  sleep 0.1
+done
+[[ -s "$ports" ]] || { printf 'fixture_broker=failed\n'; exit 1; }
+nats_url=$(php -r 'echo json_decode(file_get_contents($argv[1]), true, flags: JSON_THROW_ON_ERROR)["nats"][0];' "$ports")
+export HOME="$fixture" APP_ENV=testing DB_CONNECTION=sqlite DB_DATABASE="$db" SPIKE_NATS_SEED_FILE="$seed" SPIKE_NATS_URL="$nats_url"
+php artisan migrate --force > "$fixture/migrate.log" 2>&1 ||
+  { printf 'fixture_migration=failed\n'; exit 1; }
+# Set up only the stream used by these operations.
+php -r 'require "vendor/autoload.php"; $nats = new Basis\Nats\Client(new Basis\Nats\Configuration(
+  host: "127.0.0.1", port: (int) $argv[1], nkey: trim(file_get_contents($argv[2])), reconnect: false, timeout: 2));
+  $nats->api("STREAM.CREATE.ENGINE", ["name" => "ENGINE", "subjects" => ["orbit.engine.>"], "storage" => "file"]);' "${nats_url##*:}" "$seed"
+ORBIT_RUST_ENGINE_SOCKET="$socket" SPIKE_NATIVE_DB="$fixture/native.sqlite" \
   "$bundle/rust-gateway" engine:worker > "$fixture/worker.log" 2>&1 &
 worker=$!
 for (( attempt=0; attempt<100; attempt++ )); do
@@ -57,8 +78,10 @@ done
 [[ -S "$socket" ]] || { printf 'rust_worker=failed\n'; exit 1; }
 if ! timeout -k 5s 100s env -i HOME="$fixture" PATH="$PATH" TMPDIR="$fixture/tmp" ORBIT_TEST_TMPDIR="$fixture/tmp" ORBIT_TEST_DATABASE="$db" \
   PROJECT_PROOF_WORKER_SOCKET="$socket" PROJECT_PROOF_STOCK_CAPTURE="$fixture/routine.json" \
+  PROJECT_PROOF_NATS_PORT="${nats_url##*:}" PROJECT_PROOF_NATS_SEED_FILE="$seed" \
   php vendor/bin/pest --colors=never --no-progress --default-time-limit 60 \
   tests/Feature/Domain/Projects/"$suite".php > "$fixture/pest.log" 2>&1; then
+  tail -80 "$fixture/pest.log" >&2
   printf 'php_rust_pair=failed\n'
   exit 1
 fi

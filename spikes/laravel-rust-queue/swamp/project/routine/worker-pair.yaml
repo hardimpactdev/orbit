@@ -1,7 +1,7 @@
 id: 5cdc09b7-1098-4470-be11-2daf54fb1690
 name: project-routine-worker-pair
 version: 1
-description: Compare a fulfilled routine through PHP admission and projection and the durable Rust worker.
+description: Compare a fulfilled routine through public Gateway admission and the configured Rust socket.
 inputs:
   type: object
   properties:

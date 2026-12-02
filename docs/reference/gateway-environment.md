@@ -24,6 +24,12 @@ Set `ORBIT_RUST_CONN_OPERATIONS_SOCKET` on both the PHP Gateway and the candidat
 
 Set `ORBIT_RUST_TASKS_SYNC=true` with `ORBIT_RUST_ENGINE_SOCKET` to select the Rust worker for eligible signed task-copy syncs. Admission uses the existing engine capability and copy checks. The flag defaults to false. [Task sync engine](/reference/gateway-engine#taskssync)
 
+### Project worker
+
+Set `ORBIT_RUST_PROJECT_SOCKET` to the private listener used by `ORBIT_RUST_ENGINE_SOCKET` and include the desired Project kinds in `ORBIT_ENGINE_KINDS`. PHP admits requests and keeps the existing provider workflows. The worker settles eligible unchanged-source Detect runs, Observe runs without a findings index, Project PR merges with a verified receipt, and manual keyed Routine runs with a fulfilled weekly slot. A selected admission returns `project.gateway_unavailable` if the listener cannot confirm the plan and the same SQLite store. Clear the Project setting to restore PHP admission for new work. Keep the engine listener and subscriber available until outstanding Rust-owned work settles.
+
+### Vault, Analytics, and Metrics
+
 Set `ORBIT_RUST_VAULT_SOCKET` on PHP to the listener configured by Rust's `SPIKE_VAULT_SOCKET` to opt in to keep-items teardown. Keep the Gateway engine subscriber running to relay the committed notices.
 
 Set `ORBIT_RUST_ANALYTICS_DISABLE_SOCKET` on PHP to the listener configured by Rust's `SPIKE_ANALYTICS_DISABLE_SOCKET` to opt in to record-only Analytics detachment. Set `SPIKE_ANALYTICS_DISABLE_GATEWAY` on Rust to the deployed PHP Gateway directory so the private planner reads the same configuration. The Gateway engine subscriber relays the committed notices.

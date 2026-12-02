@@ -1,7 +1,7 @@
 id: e74293cf-5e69-4c7a-8be8-8c5ed19a6c85
 name: project-native-provider-pair
 version: 1
-description: Compare Project Detect, Observe and PR merge native result projection with the durable Rust worker.
+description: Compare Project Detect, Observe and PR merge through Gateway admission and the configured Rust socket.
 inputs:
   type: object
   properties:

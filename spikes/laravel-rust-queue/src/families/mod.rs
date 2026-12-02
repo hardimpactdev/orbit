@@ -7,7 +7,7 @@ use serde_json::Value;
 pub(crate) mod core_ops;
 mod database;
 pub(crate) mod node_tool;
-mod conn_tasks;
+pub(crate) mod conn_tasks;
 mod instance_fleet;
 
 pub(crate) fn register(routing: &mut Routing) {

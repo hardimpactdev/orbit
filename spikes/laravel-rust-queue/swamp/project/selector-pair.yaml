@@ -20,6 +20,9 @@ jobs:
           methodName: execute
           inputs:
             env:
+              CARGO_TARGET_DIR: /home/agent/cargo-target
+              CARGO_BUILD_JOBS: '2'
+              RUST_TEST_THREADS: '2'
               ORBIT_PROOF_SOURCE: '${{ inputs.source }}'
               ORBIT_PROOF_BUNDLE: '${{ inputs.bundle }}'
             run: |-
@@ -51,14 +54,14 @@ jobs:
               test ! -e "$root"
               export ORBIT_PROJECT_ROUTINE_STOCK_CAPTURE="$fixture/routine.json"
               export ORBIT_PROJECT_DETECT_STOCK_CAPTURE="$fixture/detect.json"
-              if ! timeout -k 5s 30s "$ORBIT_PROOF_BUNDLE/project-tests" --list > "$fixture/tests.list" ||
+              if ! timeout -k 5s 30s "$ORBIT_PROOF_BUNDLE/project-tests" --list --test-threads=2 > "$fixture/tests.list" ||
                 [ "$(grep -c 'stock_selector: test$' "$fixture/tests.list")" -ne 2 ] ||
-                ! timeout -k 5s 30s "$ORBIT_PROOF_BUNDLE/project-tests" stock_selector > "$fixture/rust.log" 2>&1; then
+                ! timeout -k 5s 30s "$ORBIT_PROOF_BUNDLE/project-tests" stock_selector --test-threads=2 > "$fixture/rust.log" 2>&1; then
                 printf 'rust_capture=failed\n'
                 exit 1
               fi
               if ! timeout -k 5s 30s "$ORBIT_PROOF_BUNDLE/project-tests" --exact \
-                families::conn_tasks::project::settlement::tests::detect_projects_once_and_preserves_registry_data \
+                families::conn_tasks::project::settlement::tests::detect_projects_once_and_preserves_registry_data --test-threads=2 \
                 > "$fixture/settlement.log" 2>&1 ||
                 ! grep -q '1 passed; 0 failed' "$fixture/settlement.log"; then
                 printf 'rust_settlement=failed\n'

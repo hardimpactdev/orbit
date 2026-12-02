@@ -1,6 +1,6 @@
 use laravel::routing::Routing;
 mod conn;
-mod project;
+pub(crate) mod project;
 mod tasks_sync;
 mod tasks_sync_plan;
 

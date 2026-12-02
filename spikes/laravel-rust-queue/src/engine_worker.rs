@@ -58,8 +58,12 @@ fn settled(result: laravel::Result<()>) -> StatusCode {
 pub async fn local_plans() -> Result<Json<serde_json::Value>, StatusCode> {
     let store = std::fs::metadata(super::var("DB_DATABASE", "gateway.sqlite"))
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let plans = [crate::families::core_ops::metrics_exporter::METRICS_EXPORTER]
+        .into_iter()
+        .chain(crate::families::conn_tasks::project::LOCAL_PLANS.iter().copied())
+        .collect::<Vec<_>>();
     Ok(Json(serde_json::json!({
-        "plans": [crate::families::core_ops::metrics_exporter::METRICS_EXPORTER],
+        "plans": plans,
         "store": {"device": store.dev(), "inode": store.ino()},
     })))
 }
