@@ -1,0 +1,65 @@
+sequenceDiagram
+  %% Candidate design from pinned PHP. See destroy-r2.md.
+  %% status: draft
+  %% command: database:destroy
+  %% kind: database.destroy
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane R icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant CLI as CLI / MCP<br/>orbit · API
+  participant GW as Gateway<br/>PHP admission
+  participant R as Rust Gateway<br/>operation worker
+  participant N as Database Node<br/>signed executor
+  CLI->>GW: database:destroy SLUG
+  %%> Command:
+  %%> - `orbit database:destroy SLUG [--force] [--json]`
+  %%> - syntax: `orbit database:destroy SLUG [--force] [--json]`
+  Note over GW: Select and bind plan
+  %%> Requirements:
+  %%> - Select one unattached standalone PostgreSQL database and its proven exclusive owner. Require the exact-run host session and safe drop capability before binding candidate.
+  %%> - Reserve Connection, Server and names under the same fence as competing admissions. The landed name-only drop cannot pass this gate on its own.
+  GW-->>CLI: 202 Accepted<br/>OPERATION
+  %%> Result:
+  %%> - Return the committed Operation ID for ordinary polling.
+  GW->>R: Wake bound worker
+  %%> Inputs:
+  %%> - Load the persisted target, revision, capabilities and exact sequence. Sign one order per resource call.
+  R->>N: Bind Docker run and TCP<br/>read plus session guard
+  %%> How:
+  %%> - Hold the exact run, private endpoint and admin credential for each host psql call.
+  R->>N: Prove database and owner<br/>separate catalog reads
+  %%> How:
+  %%> - Compare exact database and role OIDs, ownership and admitted names. Bind the existing connection policy.
+  R->>N: Fence new connections<br/>durable OID-scoped hold
+  %%> How:
+  %%> - Save prior ALLOW_CONNECTIONS in the same transaction that closes the exact database. Read back the flag.
+  R->>N: Check blockers and drop<br/>separate guarded orders
+  %%> How:
+  %%> - Check stock blockers over the affected set before any drop. Drop database then role, each under a continuing identity and blocker guard.
+  R->>N: Verify planned absence<br/>separate signed reads
+  %%> How:
+  %%> - Require authoritative absence of original OIDs and planned names. A replacement is a conflict.
+  opt Failure after fencing
+  R->>N: Restore prior access<br/>exact surviving OID
+  %%> How:
+  %%> - Wait for outstanding drops to settle, then restore only from the owned fence on the original surviving database and verify the result.
+  end
+  alt Confirmed outcome
+  Note over GW,R: Project terminal result
+  %%> Result:
+  %%> - Delete and broadcast the admitted Connection only after definitive absence and correlated receipts.
+  else Refusal or uncertain effect
+  Note over GW,R: Settle failure
+  %%> Result:
+  %%> - Preserve the Connection, stock failure and any exact partial evidence. Retain the fence while restore or a prior drop remains unresolved.
+  end
+  loop Until terminal
+  CLI->>GW: operation:show OPERATION
+  %%> How:
+  %%> - Read the authorized Operation through the normal endpoint.
+  GW-->>CLI: Status and result
+  %%> Returns:
+  %%> - Return its stock public result or bounded error.
+  end
