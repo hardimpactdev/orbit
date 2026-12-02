@@ -17,6 +17,7 @@ ListenAddress 127.0.0.2
 HostKey $D/target/host
 AuthorizedKeysFile $D/target/authorized
 PermitRootLogin prohibit-password
+StrictModes no
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 UsePAM no

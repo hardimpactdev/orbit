@@ -15,7 +15,7 @@ use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\ServiceProvider;
 
-require_once getcwd().'/vendor/autoload.php';
+require_once getenv('FIXTURE_GATEWAY').'/vendor/autoload.php';
 
 function fixtureAppend(string $stream, array $row): void
 {

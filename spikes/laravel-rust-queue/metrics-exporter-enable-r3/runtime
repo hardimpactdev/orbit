@@ -25,6 +25,7 @@ export ORBIT_NATS_SEED="$(cat "$D/nats-account")"
 export SPIKE_NATS_SEED_FILE="$D/nats-user" SPIKE_NATS_URL=nats://127.0.0.1:14222
 export TOKIO_WORKER_THREADS=2
 cd "$release/apps/gateway"
+export FIXTURE_GATEWAY="$PWD"
 observe() { php "$tools/observe.php" "$@"; }
 php_observed() { php -d "auto_prepend_file=$tools/observe.php" "$@"; }
 launch() {
@@ -89,7 +90,7 @@ PHP
     wait_for grep -q 'consuming receipts' "$D/consumer.log"
     launch queue php -d "auto_prepend_file=$tools/observe.php" artisan queue:work database         --queue=operation-starts,operations-prompt,operations --sleep=1 --tries=1 --timeout=90
     launch php php -d "auto_prepend_file=$tools/observe.php" -S 127.0.0.1:18443 -t public
-    wait_for curl --noproxy '*' -sS --max-time 1 "$APP_URL/api/v1/operations/2147483647" -o /dev/null
+    wait_for http "$APP_URL/up"
     for service in nats bus consumer queue php; do fixture_exe "$service"; done
     printf 'fixture_releases_verified=yes gateway_ready=yes\n'
     ;;

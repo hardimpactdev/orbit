@@ -192,7 +192,7 @@ def collect():
     notices = rows("notices.jsonl")
     notice_counts = validate_notices(notices, operation_id, terminal)
     ingress = rows("ingress.jsonl")
-    case_ingress = [line for line in ingress if not line["path"].endswith("2147483647")]
+    case_ingress = [line for line in ingress if line["path"] != "/up"]
     require([(line["method"], line["path"], line["remote_addr"]) for line in case_ingress] ==
             [(r["method"], r["path"], "127.0.0.1") for r in [fresh, *polls, load("replay.json")]], ingress)
     bus = rows("bus.jsonl")
