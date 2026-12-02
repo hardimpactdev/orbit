@@ -1416,6 +1416,32 @@ class WebCheckTest(unittest.TestCase):
                 self.assertLess(argvs.index(['bin/docs-openapi']), argvs.index(['composer', 'docs-build']))
                 self.assertIn(['bun', 'run', 'types'], argvs)
 
+    def test_build_api_artifacts_clears_inherited_reuse_openapi_when_not_built_in_this_run(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            seen_env = root / 'seen-env.txt'
+            fake_build_api = root / 'bin/build-api'
+            fake_build_api.parent.mkdir(parents=True)
+            fake_build_api.write_text(f'#!/bin/sh\nprintf "%s" "${{ORBIT_REUSE_OPENAPI:-unset}}" > {shlex.quote(str(seen_env))}\n')
+            fake_build_api.chmod(0o755)
+            with patch.dict(os.environ, {'ORBIT_REUSE_OPENAPI': '1'}), \
+                    patch.dict(check['build_api_artifacts'].__globals__, {'ROOT': root}):
+                failed, _seconds, openapi_built, mcp_built = check['build_api_artifacts'](
+                    'docs-impact', time.monotonic() + 30, openapi_built=False, mcp_built=False, need_mcp=True)
+            self.assertIsNone(failed)
+            self.assertTrue(openapi_built)
+            self.assertTrue(mcp_built)
+            self.assertEqual(seen_env.read_text(), '0')
+
+            with patch.dict(os.environ, {'ORBIT_REUSE_OPENAPI': '0'}), \
+                    patch.dict(check['build_api_artifacts'].__globals__, {'ROOT': root}):
+                failed, _seconds, openapi_built, mcp_built = check['build_api_artifacts'](
+                    'pest apps/gateway', time.monotonic() + 30, openapi_built=True, mcp_built=False, need_mcp=True)
+            self.assertIsNone(failed)
+            self.assertTrue(openapi_built)
+            self.assertTrue(mcp_built)
+            self.assertEqual(seen_env.read_text(), '1')
+
 
 if __name__ == '__main__':
     unittest.main()

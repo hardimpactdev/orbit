@@ -442,7 +442,7 @@ def build_api_artifacts(name, deadline, openapi_built=False, mcp_built=False, ne
     if openapi_built and mcp_built:
         return None, 0.0, True, True
     before = None if openapi_built else openapi_stat()
-    env = {'ORBIT_REUSE_OPENAPI': '1'} if openapi_built else None
+    env = {'ORBIT_REUSE_OPENAPI': '1' if openapi_built else '0'}
     build = timed(name, [['bin/build-api']], deadline, cwd=ROOT, env=env)
     if build.status != 'passed':
         if not openapi_built:

@@ -1,6 +1,9 @@
 """Extension metadata follows route middleware, including a new slug and unrelated route names."""
 import ast
+import os
+import pathlib
 import re
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock
@@ -20,7 +23,8 @@ class OpenApiExtensionsTest(unittest.TestCase):
             {'method': 'GET', 'uri': 'health', 'name': 'health',
              'action': 'HealthController@index', 'middleware': []},
         ]
-        namespace = {'GW': ROOT / 'apps/gateway', 'run_json': Mock(return_value=rows)}
+        namespace = {'GW': ROOT / 'apps/gateway', 'os': os, 'pathlib': pathlib,
+                     'run_json': Mock(return_value=rows), 'tempfile': tempfile}
         function = next(node for node in SOURCE.body if isinstance(node, ast.FunctionDef) and node.name == 'load_routes')
         exec(compile(ast.Module(body=[function], type_ignores=[]), '<load_routes>', 'exec'), namespace)
 
