@@ -10,12 +10,16 @@ ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o IdentitiesOnly
 cd "$base/repo"
 swamp serve --repo-dir "$base/repo" --port 9418 --host 127.0.0.1 --auth-mode token --admins user:nckrtl --club-api-key-file "$SWAMP_API_KEY_FILE" --trusted-hosts swamp.orbit --remote-only >"$base/serve.log" 2>&1 &
 serve=$!
-for i in {1..90}; do
-    if curl --noproxy '*' -sf -o /dev/null http://127.0.0.1:9418/ready; then break; fi
+ready_attempts=90
+case $(cat "$base/case") in
+    tool.install|tool.remove|tool.update|tool.converge) ready_attempts=210 ;;
+esac
+for ((i=1; i<=ready_attempts; i++)); do
+    if curl --max-time 2 --noproxy '*' -sf -o /dev/null http://127.0.0.1:9418/ready; then break; fi
     kill -0 "$serve" 2>/dev/null || { echo private-serve-exited; exit 1; }
     sleep 1
 done
-curl --noproxy '*' -sf -o /dev/null http://127.0.0.1:9418/ready
+curl --max-time 2 --noproxy '*' -sf -o /dev/null http://127.0.0.1:9418/ready
 worker_node=1
 if [[ $(cat "$base/case") == cluster.router_set ]]; then worker_node=209; fi
 swamp worker connect ws://127.0.0.1:9418 --token-file="$base/enrollment.token" --server-token-file="$base/worker-access.token" --cache-dir="$base/worker-cache" --concurrency 1 --label role=swamp --label "node=$worker_node" >"$base/worker.log" 2>&1 &
