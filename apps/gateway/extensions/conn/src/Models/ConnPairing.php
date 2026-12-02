@@ -28,6 +28,7 @@ use Illuminate\Support\Carbon;
  * @property Carbon|null $session_expires_at
  * @property Carbon|null $withdrawn_at
  * @property Carbon|null $extending_at
+ * @property string|null $extend_claim
  * @property Carbon $created_at
  * @property Carbon $updated_at
  * @property-read Node $node
@@ -37,7 +38,7 @@ final class ConnPairing extends Model
 {
     /** @var list<string> */
     #[\Override]
-    protected $fillable = ['node_id', 'conn_environment_id', 'pairing_link_id', 'client_label', 'expires_at', 'revoked_at', 'credential', 'issue_started_at', 'held', 'session', 'session_expires_at', 'withdrawn_at', 'extending_at'];
+    protected $fillable = ['node_id', 'conn_environment_id', 'pairing_link_id', 'client_label', 'expires_at', 'revoked_at', 'credential', 'issue_started_at', 'held', 'session', 'session_expires_at', 'withdrawn_at', 'extending_at', 'extend_claim'];
 
     #[\Override]
     protected $hidden = ['credential', 'session'];

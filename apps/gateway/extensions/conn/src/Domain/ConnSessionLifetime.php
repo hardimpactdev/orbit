@@ -5,11 +5,15 @@ declare(strict_types=1);
 namespace Orbit\Extensions\Conn\Domain;
 
 use Carbon\CarbonImmutable;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
 use Orbit\Extensions\Conn\Models\ConnOwedGatewayRevoke;
 use Orbit\Extensions\Conn\Models\ConnPairing;
+use SensitiveParameter;
 
 /**
  * The until-revoked lifetime of the sessions Orbit keeps on a Conn Server ([Session lifetimes](/reference/conn#session-lifetimes)).
@@ -64,47 +68,65 @@ final readonly class ConnSessionLifetime
         $held = ConnPairing::query()->where('conn_environment_id', $environment->id)->where('held', true)->whereNotNull('session')
             ->whereNull('withdrawn_at')->whereNull('revoked_at')->where('session_expires_at', '>', Carbon::now())->where('session_expires_at', '<', $longLived)->get();
         foreach ($held as $pairing) {
-            // Marked before the call: a withdrawal meanwhile, or a crash, then keeps an end the server may have moved from being
-            // settled at its earlier date. A served session stays served while it is marked.
-            if (ConnPairing::query()->whereKey($pairing->id)->whereNull('revoked_at')->update(['extending_at' => Carbon::now()]) === 0) {
-                continue;
-            }
-            $expires = $this->extend($environment, (string) $pairing->session, null, 'held');
-            // Only a session no revoke covered yet: a withdrawn one still owes its revoke, now until its real end.
-            $unsettled = ConnPairing::query()->whereKey($pairing->id)->whereNull('revoked_at');
-            if ($expires instanceof CarbonImmutable) {
-                $unsettled->update(['session_expires_at' => $expires, 'extending_at' => null]);
-            } elseif ($expires === self::Gone) {
-                // Nothing of it is left to renew or revoke; the Node's next read holds a new session.
-                $unsettled->update(['session' => null, 'withdrawn_at' => null, 'revoked_at' => Carbon::now(), 'extending_at' => null]);
-            } elseif ($expires === self::Refused) {
-                $unsettled->update(['extending_at' => null]);
-            } else {
-                // The server may have moved the end. A withdrawn session's end is now unknown, so it owes its revoke until a revoke by
-                // its pairing id covers it. A served one keeps its mark, so its later withdrawal is never settled by date either.
-                (clone $unsettled)->whereNotNull('withdrawn_at')->update(['session_expires_at' => null, 'extending_at' => null]);
-            }
+            $this->extendHeld($environment, $pairing);
+        }
+    }
+
+    /**
+     * Extends one held session. The pairing is marked with `extending_at` before the call, so a withdrawal meanwhile, or a crash,
+     * keeps an end the server may have moved from being settled at its earlier date; a served session stays served while marked.
+     * Each attempt takes the claim, and only the attempt that holds it may clear the mark. A refusal clears it only when this attempt
+     * raised it: an earlier attempt whose answer was lost may have moved the end. Only a session no revoke covered yet changes; a
+     * withdrawn one still owes its revoke, then until its real end.
+     */
+    private function extendHeld(ConnEnvironment $environment, ConnPairing $pairing): void
+    {
+        $claim = (string) Str::uuid();
+        $unsettled = static fn (): Builder => ConnPairing::query()->whereKey($pairing->id)->whereNull('revoked_at');
+        $mine = static fn (): Builder => $unsettled()->where('extend_claim', $claim);
+        $raised = $unsettled()->whereNull('extending_at')->update(['extending_at' => Carbon::now(), 'extend_claim' => $claim]) === 1;
+        if (! $raised && $unsettled()->update(['extend_claim' => $claim]) === 0) {
+            return;
+        }
+        $expires = $this->extend($environment, (string) $pairing->session, null, 'held');
+        if ($expires instanceof CarbonImmutable) {
+            // The latest end the server gave, later than one an earlier attempt moved it to. A withdrawn session of unknown end
+            // keeps that: it owes its revoke until a revoke covers it.
+            $unsettled()->where('session_expires_at', '<', $expires)->update(['session_expires_at' => $expires]);
+            $mine()->update(['extending_at' => null, 'extend_claim' => null]);
+        } elseif ($expires === self::Gone) {
+            // Nothing of it is left to renew or revoke; the Node's next read holds a new session.
+            $unsettled()->update(['session' => null, 'withdrawn_at' => null, 'revoked_at' => Carbon::now(), 'extending_at' => null, 'extend_claim' => null]);
+        } elseif ($expires === self::Refused) {
+            $mine()->update($raised ? ['extending_at' => null, 'extend_claim' => null] : ['extend_claim' => null]);
+        } else {
+            // The server may have moved the end. A withdrawn session's end is now unknown, so it owes its revoke until a revoke by
+            // its pairing id covers it. A served one keeps its mark, so its later withdrawal is never settled by date either.
+            $unsettled()->whereNotNull('withdrawn_at')->update(['session_expires_at' => null, 'extending_at' => null, 'extend_claim' => null]);
+            $mine()->update(['extend_claim' => null]);
         }
     }
 
     /**
      * Revokes what an unregistered host server still holds of the Gateway, once the server passes the gate; until then it stays owed.
-     * First the held sessions the row names, with the kept admin session, then that session itself. After the gate it reads the row
-     * fresh, and before the logout it checks for a holder, then logs out at once with no transaction open, so a registration with the
-     * same bearer that commits meanwhile leaves no logout to send. Such a registration never drops the held revokes: they run first.
+     * First the held sessions the row names, then the kept admin session itself. When the server is registered again, its current
+     * admin session revokes the held sessions, so a cleanup that ended the kept session strands none. No transaction or lock spans a
+     * network call: the logout is claimed in one transaction that finds no registered server and no other owed row using the
+     * bearer, and a registration with that bearer is refused once the claim is recorded ([Unregister a host server](/reference/conn#unregister-a-host-server)).
      */
     public function revokeOwed(ConnOwedGatewayRevoke $owed): bool
     {
-        // The kept session ended, so the server refuses it already, and nothing is left that could revoke the held sessions.
-        if (! $owed->admin_session_expires_at->isFuture()) {
-            if (($owed->held_labels ?? []) !== []) {
-                Log::warning('conn.held_owed_revoke_lapsed', ['environment_id' => $owed->environment_id, 'held_sessions' => count($owed->held_labels ?? [])]);
-            }
+        $live = ConnEnvironment::query()->where('environment_id', $owed->environment_id)->first();
+        $live = $live instanceof ConnEnvironment && $live->admin_session_expires_at->isFuture() ? $live : null;
+        $url = $live->url ?? $owed->url;
+        // The kept session ended and no registration of the server has one: nothing is left that could revoke the held sessions.
+        if ($live === null && ! $owed->admin_session_expires_at->isFuture()) {
+            $this->lapse($owed);
             $owed->delete();
 
             return true;
         }
-        if (! $this->server->untilRevoked($owed->url)) {
+        if (! $this->server->untilRevoked($url)) {
             return false;
         }
         // A registration that committed during the gate deleted the row.
@@ -113,20 +135,32 @@ final readonly class ConnSessionLifetime
             return true;
         }
         try {
-            $this->revokeHeld($owed);
-            // A server registered again with the same bearer uses this session, so its logout is no longer owed; never send it.
-            if (! ConnEnvironment::query()->get()->contains(fn (ConnEnvironment $environment): bool => hash_equals($environment->admin_session, $owed->admin_session))) {
-                $this->server->revokeSelf($owed->url, $owed->admin_session);
-            }
+            $this->revokeHeld($owed, $url, $live->admin_session ?? $owed->admin_session);
         } catch (T3ServerException $error) {
-            // A 401: an earlier logout revoked it already, or the server no longer has it, so it can revoke nothing more.
+            // A 401 on the kept session: the server no longer has it, so nothing it could revoke or log out is left.
+            if ($error->errorCode === 'conn.session_rejected' && $live === null) {
+                $this->lapse($owed);
+                $owed->delete();
+
+                return true;
+            }
+            Log::warning('conn.gateway_revoke_failed', ['environment_id' => $owed->environment_id, 'error_code' => $error->errorCode]);
+
+            return false;
+        }
+        $claim = $this->claimLogout($owed->id);
+        if ($claim !== 'logout') {
+            return $claim === 'done';
+        }
+        try {
+            $this->server->revokeSelf($url, $owed->admin_session);
+        } catch (T3ServerException $error) {
+            // A 401: an earlier logout revoked it already, or the server no longer has it. Any other failure keeps the claim, so no
+            // registration takes the bearer whose logout may have gone through.
             if ($error->errorCode !== 'conn.session_rejected') {
                 Log::warning('conn.gateway_revoke_failed', ['environment_id' => $owed->environment_id, 'error_code' => $error->errorCode]);
 
                 return false;
-            }
-            if (($owed->held_labels ?? []) !== []) {
-                Log::warning('conn.held_owed_revoke_lapsed', ['environment_id' => $owed->environment_id, 'held_sessions' => count($owed->held_labels ?? [])]);
             }
         }
         $owed->delete();
@@ -136,20 +170,65 @@ final readonly class ConnSessionLifetime
 
     /**
      * Revokes each held session the row names that the server still has, matched by its exact label as a revoke by pairing id matches
-     * it, then records that none is owed. A failed call throws and leaves every label owed; the next try lists the server again.
+     * it, with `$bearer`. Then it drops the labels it covered; one an unregister added meanwhile stays owed. A failed list or revoke
+     * throws and leaves every label owed: the next try lists the server again.
      */
-    private function revokeHeld(ConnOwedGatewayRevoke $owed): void
+    private function revokeHeld(ConnOwedGatewayRevoke $owed, string $url, #[SensitiveParameter] string $bearer): void
     {
         $labels = $owed->held_labels ?? [];
         if ($labels === []) {
             return;
         }
-        foreach ($this->server->clients($owed->url, $owed->admin_session) as $client) {
+        foreach ($this->server->clients($url, $bearer) as $client) {
             if (! $client['current'] && $client['subject'] === self::HeldSubject && in_array($client['label'], $labels, true)) {
-                $this->server->revokeClient($owed->url, $owed->admin_session, $client['session_id']);
+                $this->server->revokeClient($url, $bearer, $client['session_id']);
             }
         }
-        $owed->forceFill(['held_labels' => null])->save();
+        DB::transaction(static function () use ($owed, $labels): void {
+            $row = ConnOwedGatewayRevoke::query()->lockForUpdate()->find($owed->id);
+            if ($row instanceof ConnOwedGatewayRevoke) {
+                $left = array_values(array_diff($row->held_labels ?? [], $labels));
+                $row->forceFill(['held_labels' => $left === [] ? null : $left])->save();
+            }
+        });
+    }
+
+    /**
+     * Decides in one transaction whether this row logs its bearer out: `logout` records the claim, `done` deletes a row that owes no
+     * logout, `pending` keeps a row that an unregister gave new held labels. A registered server that uses the bearer, or another
+     * owed row with it, means no logout from this row; that row logs it out after its own held revokes.
+     *
+     * @return 'logout'|'done'|'pending'
+     */
+    private function claimLogout(int $id): string
+    {
+        return DB::transaction(static function () use ($id): string {
+            $owed = ConnOwedGatewayRevoke::query()->lockForUpdate()->find($id);
+            if (! $owed instanceof ConnOwedGatewayRevoke) {
+                return 'done';
+            }
+            if (($owed->held_labels ?? []) !== []) {
+                return 'pending';
+            }
+            // Sessions are stored encrypted, so only the decrypted rows compare.
+            if (! $owed->admin_session_expires_at->isFuture()
+                || ConnEnvironment::query()->get()->contains(static fn (ConnEnvironment $row): bool => hash_equals($row->admin_session, $owed->admin_session))
+                || ConnOwedGatewayRevoke::query()->whereKeyNot($owed->id)->get()->contains(static fn (ConnOwedGatewayRevoke $row): bool => hash_equals($row->admin_session, $owed->admin_session))) {
+                $owed->delete();
+
+                return 'done';
+            }
+            $owed->forceFill(['logout_started_at' => $owed->logout_started_at ?? Carbon::now()])->save();
+
+            return 'logout';
+        });
+    }
+
+    private function lapse(ConnOwedGatewayRevoke $owed): void
+    {
+        if (($owed->held_labels ?? []) !== []) {
+            Log::warning('conn.held_owed_revoke_lapsed', ['environment_id' => $owed->environment_id, 'held_sessions' => count($owed->held_labels ?? [])]);
+        }
     }
 
     /**

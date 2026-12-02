@@ -70,15 +70,21 @@ final readonly class UnregisterConnEnvironmentAction
                 );
             }
 
-            // The server keeps the Gateway's admin session until it revokes it, and each held session the Gateway did not settle, active
-            // or withdrawn; the removal below deletes their pairings. The owed-work reconcile revokes the held sessions by their labels
-            // with that admin session, then the session itself, once the server can.
-            $held = ConnPairing::query()->where('conn_environment_id', $environment->id)->where('held', true)->whereNull('revoked_at')
+            // The server keeps the Gateway's admin session until it revokes it, and each held session the Gateway did not settle:
+            // active, withdrawn, or withdrawn after an earlier revoke set its revoked_at, as handOver() reads them. The removal below
+            // deletes their pairings. The owed-work reconcile revokes the held sessions by their labels, then the admin session.
+            $held = ConnPairing::query()->where('conn_environment_id', $environment->id)->where('held', true)
+                ->where(static fn (Builder $query): Builder => $query->whereNull('revoked_at')->orWhereNotNull('withdrawn_at'))
                 ->where(static fn (Builder $query): Builder => $query->whereNull('session_expires_at')->orWhere('session_expires_at', '>', Carbon::now())->orWhereNotNull('extending_at'))
-                ->orderBy('id')->pluck('client_label')->filter(static fn (mixed $label): bool => is_string($label) && $label !== '')->unique()->values()->all();
-            ConnOwedGatewayRevoke::query()->create(['environment_id' => $environment->environment_id, 'url' => $environment->url,
-                'admin_session' => $environment->admin_session, 'admin_session_expires_at' => $environment->admin_session_expires_at,
-                'held_labels' => $held === [] ? null : $held]);
+                ->orderBy('id')->pluck('client_label')->filter(static fn (mixed $label): bool => is_string($label) && $label !== '')->values()->all();
+            // An earlier unregister of the same server with the same bearer, whose logout has not started, takes these labels too: one
+            // row per bearer, so its logout waits for every held revoke it owes.
+            $earlier = ConnOwedGatewayRevoke::query()->where('environment_id', $environment->environment_id)->whereNull('logout_started_at')->get()
+                ->first(fn (ConnOwedGatewayRevoke $owed): bool => hash_equals($owed->admin_session, $environment->admin_session));
+            $labels = array_values(array_unique([...$earlier->held_labels ?? [], ...$held]));
+            ($earlier ?? new ConnOwedGatewayRevoke(['environment_id' => $environment->environment_id, 'admin_session' => $environment->admin_session]))
+                ->fill(['url' => $environment->url, 'admin_session_expires_at' => $environment->admin_session_expires_at, 'held_labels' => $labels === [] ? null : $labels])
+                ->save();
             $this->removal->remove([$environment]);
 
             return true;

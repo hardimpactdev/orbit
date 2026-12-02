@@ -71,12 +71,19 @@ final readonly class ConnHeldSessions
             ->where('session_expires_at', '<', $now->addDays(ConnRenewalSweep::MarginDays));
     }
 
-    /** Admits the revoke of one withdrawn pairing by its id; a refusal waits for the server's next owed work. */
+    /**
+     * Admits the revoke of one withdrawn pairing by its id; a refusal waits for the server's next owed work. A pairing, Node or server
+     * removed since the caller read it, as an unregister removes them, revokes nothing here: the unregister owes it.
+     */
     public function revoke(ConnPairing $pairing): ?Operation
     {
-        $environment = $pairing->environment;
+        $node = Node::query()->find($pairing->node_id);
+        $environment = ConnEnvironment::query()->find($pairing->conn_environment_id);
+        if (! $node instanceof Node || ! $environment instanceof ConnEnvironment) {
+            return null;
+        }
         try {
-            return app(RevokeConnPairingsAction::class)->execute($pairing->node, $environment, $pairing->node, $pairing->id);
+            return app(RevokeConnPairingsAction::class)->execute($node, $environment, $node, $pairing->id);
         } catch (ResourceOperationException $error) {
             Log::info('conn.held_revoke_deferred', ['environment_id' => $environment->environment_id, 'pairing_id' => $pairing->id, 'error_code' => $error->errorCode]);
 
@@ -132,12 +139,10 @@ final readonly class ConnHeldSessions
     public function renewDue(ConnEnvironment $environment, ?CarbonImmutable $now = null, bool $retryQueueFailure = false): void
     {
         $now ??= CarbonImmutable::now();
-        $due = self::due($now)->where('conn_environment_id', $environment->id)->with(['node', 'environment.node'])->get();
-        foreach ($due as $pairing) {
-            // A Node that lost its access gets no new session; the sweep withdraws its old one.
-            if ($this->access->allows($pairing->node, $pairing->environment)) {
-                $this->renew($pairing, $retryQueueFailure);
-            }
+        // The admission checks each again under the server's lock, the Node's access too: one that lost it gets no new session, and
+        // the sweep withdraws its old one.
+        foreach (self::due($now)->where('conn_environment_id', $environment->id)->orderBy('id')->get() as $pairing) {
+            $this->renew($pairing, $retryQueueFailure);
         }
     }
 

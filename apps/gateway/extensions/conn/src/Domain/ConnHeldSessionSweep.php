@@ -7,11 +7,13 @@ namespace Orbit\Extensions\Conn\Domain;
 use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Instances\InstanceState;
 use App\Domain\Operations\OperationStatus;
+use App\Models\Node;
 use App\Models\Operation;
 use App\Support\ValidatedData;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\DB;
+use Orbit\Extensions\Conn\Models\ConnEnvironment;
 use Orbit\Extensions\Conn\Models\ConnPairing;
 
 /**
@@ -31,10 +33,15 @@ final readonly class ConnHeldSessionSweep
     {
         $now ??= CarbonImmutable::now();
         $admitted = [];
-        foreach (ConnPairing::query()->where('held', true)->whereNull('withdrawn_at')->whereNull('revoked_at')->whereHas('node')->whereHas('environment')
-            ->with(['node', 'environment.node'])->get() as $pairing) {
-            // A server unregistered since the read took its pairings with it; withdraw() finds no row then.
-            if (! $this->access->allows($pairing->node, $pairing->environment)) {
+        $served = ConnPairing::query()->where('held', true)->whereNull('withdrawn_at')->whereNull('revoked_at')->get();
+        $nodes = Node::query()->whereIn('id', $served->pluck('node_id')->unique()->all())->get()->keyBy('id');
+        $environments = ConnEnvironment::query()->with('node')->whereIn('id', $served->pluck('conn_environment_id')->unique()->all())->get()->keyBy('id');
+        foreach ($served as $pairing) {
+            // A server unregistered since the reads took its pairings with it: it may be missing from them, and withdraw() then
+            // finds no row. Its revoke is the unregister's.
+            $node = $nodes->get($pairing->node_id);
+            $environment = $environments->get($pairing->conn_environment_id);
+            if ($node instanceof Node && $environment instanceof ConnEnvironment && ! $this->access->allows($node, $environment)) {
                 DB::transaction(fn () => $this->held->withdraw($pairing));
             }
         }

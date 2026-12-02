@@ -76,11 +76,15 @@ final readonly class RegisterConnEnvironmentAction
                 'server_version' => $descriptor->serverVersion, 'admin_session' => $session->token,
                 'admin_session_expires_at' => $session->expiresAt, 'registered_at' => $now,
                 'cleanup_version' => $environment->cleanup_version + 1])->save();
-            // A host server that registers again with the bearer it kept uses that session again, so the Gateway no longer owes its
-            // logout. The held sessions of the earlier registration stay owed: the reconcile revokes them with that session and then,
-            // finding it registered, sends no logout ([Unregister a host server](/reference/conn#unregister-a-host-server)).
+            // A host server that registers again with the bearer it kept uses that session again, so the Gateway owes it no logout.
+            // The held sessions of the earlier registration stay owed: the reconcile revokes them and then, finding the bearer
+            // registered, sends no logout. Once that logout was claimed the bearer may be revoked already, so it is refused
+            // ([Unregister a host server](/reference/conn#unregister-a-host-server)).
             foreach (ConnOwedGatewayRevoke::query()->where(fn ($owed) => $owed->where('environment_id', $data->environmentId)->orWhere('url', $data->url))->get()
                 ->filter(fn (ConnOwedGatewayRevoke $owed): bool => hash_equals($owed->admin_session, $session->token)) as $owed) {
+                if ($owed->logout_started_at !== null) {
+                    throw new ResourceOperationException('conn.session_revoking', 'The Gateway is revoking this admin session on the server. Register with a new admin session.', 409);
+                }
                 if (($owed->held_labels ?? []) === []) {
                     $owed->delete();
                 } else {

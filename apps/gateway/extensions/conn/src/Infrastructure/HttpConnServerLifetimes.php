@@ -9,10 +9,12 @@ use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Http;
+use JsonException;
 use Orbit\Extensions\Conn\Domain\ConnServerLifetimes;
 use Orbit\Extensions\Conn\Domain\ConnSessionLifetime;
 use Orbit\Extensions\Conn\Domain\T3ServerException;
 use SensitiveParameter;
+use stdClass;
 use Throwable;
 
 /** Speaks the Conn Server's session lifetime and client session routes (conn-server `http.rs`, from 0.5.0). */
@@ -55,23 +57,39 @@ final readonly class HttpConnServerLifetimes implements ConnServerLifetimes
         $this->json($baseUrl, 'logout', fn (): Response => $this->request($bearer)->send('POST', $this->endpoint($baseUrl, ConnSessionLifetime::SelfRevokeRoute)), empty: true);
     }
 
+    /**
+     * The reply must be a JSON array of objects, each with a non-empty `sessionId` and, where present, a string `subject`, a boolean
+     * `current` and a `client` object or null whose `label` is a string or null. Anything else, as `{}` or one malformed row, is
+     * refused whole: a partial read would let the caller think a held session gone that the server still has.
+     */
     public function clients(string $baseUrl, #[SensitiveParameter] string $bearer): array
     {
-        $body = $this->json($baseUrl, 'clients', fn (): Response => $this->request($bearer)->get($this->endpoint($baseUrl, '/api/auth/clients')));
-        if (! array_is_list($body)) {
+        $response = $this->send($baseUrl, 'clients', fn (): Response => $this->request($bearer)->get($this->endpoint($baseUrl, '/api/auth/clients')));
+        try {
+            $rows = json_decode($response->body(), false, 64, JSON_THROW_ON_ERROR);
+        } catch (JsonException) {
+            throw T3ServerException::malformed($baseUrl, 'clients');
+        }
+        if (! is_array($rows)) {
             throw T3ServerException::malformed($baseUrl, 'clients');
         }
 
-        return array_map(function (mixed $row) use ($baseUrl): array {
-            $client = is_array($row) ? ($row['client'] ?? null) : null;
-            if (! is_array($row) || ! is_string($row['sessionId'] ?? null) || ($client !== null && ! is_array($client))) {
+        return array_map(static function (mixed $row) use ($baseUrl): array {
+            if (! $row instanceof stdClass) {
                 throw T3ServerException::malformed($baseUrl, 'clients');
             }
-            $label = $client['label'] ?? null;
+            $fields = get_object_vars($row);
+            $client = $fields['client'] ?? null;
+            $label = $client instanceof stdClass ? (get_object_vars($client)['label'] ?? null) : null;
+            if (! is_string($fields['sessionId'] ?? null) || $fields['sessionId'] === ''
+                || (array_key_exists('subject', $fields) && ! is_string($fields['subject']))
+                || (array_key_exists('current', $fields) && ! is_bool($fields['current']))
+                || ($client !== null && ! $client instanceof stdClass) || ($label !== null && ! is_string($label))) {
+                throw T3ServerException::malformed($baseUrl, 'clients');
+            }
 
-            return ['session_id' => $row['sessionId'], 'subject' => is_string($row['subject'] ?? null) ? $row['subject'] : null,
-                'label' => is_string($label) ? $label : null, 'current' => ($row['current'] ?? false) === true];
-        }, $body);
+            return ['session_id' => $fields['sessionId'], 'subject' => $fields['subject'] ?? null, 'label' => $label, 'current' => ($fields['current'] ?? false) === true];
+        }, array_values($rows));
     }
 
     public function revokeClient(string $baseUrl, #[SensitiveParameter] string $bearer, string $sessionId): bool
@@ -102,6 +120,21 @@ final readonly class HttpConnServerLifetimes implements ConnServerLifetimes
      */
     private function json(string $baseUrl, string $operation, \Closure $send, bool $empty = false): array
     {
+        $body = $this->send($baseUrl, $operation, $send)->json();
+        if (! is_array($body)) {
+            if ($empty) {
+                return [];
+            }
+
+            throw T3ServerException::malformed($baseUrl, $operation);
+        }
+
+        return $body;
+    }
+
+    /** @param  \Closure(): Response  $send */
+    private function send(string $baseUrl, string $operation, \Closure $send): Response
+    {
         try {
             $response = $send();
         } catch (ConnectionException $exception) {
@@ -112,16 +145,8 @@ final readonly class HttpConnServerLifetimes implements ConnServerLifetimes
 
             throw T3ServerException::refused($baseUrl, $operation, $response->status(), is_string($reason) ? $reason : 'unknown');
         }
-        $body = $response->json();
-        if (! is_array($body)) {
-            if ($empty) {
-                return [];
-            }
 
-            throw T3ServerException::malformed($baseUrl, $operation);
-        }
-
-        return $body;
+        return $response;
     }
 
     private function timestamp(string $baseUrl, string $operation, string $value): CarbonImmutable

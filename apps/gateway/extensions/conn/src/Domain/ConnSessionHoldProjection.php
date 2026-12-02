@@ -60,15 +60,27 @@ final readonly class ConnSessionHoldProjection implements DirectOperationProject
     }
 
     /**
-     * The Gateway refused the start, so no request reached T3 and no session exists: the pairing owes nothing. The hold held the
-     * server, so the work it kept waiting starts after the commit.
+     * The Gateway refused the start, so no request reached T3 and no session exists: the pairing owes nothing. The start may have
+     * copied the admin session to the vault before it was refused, so that copy goes after the commit, as on every terminal path of
+     * a run; a missing key is done. The hold held the server, so the work it kept waiting starts then too.
      */
     public function refused(Operation $operation): void
     {
         ConnPairing::query()->where('held', true)->where('conn_environment_id', $operation->input['conn_environment_id'])->whereKey($operation->target_id)
             ->whereNull('revoked_at')->update(['session' => null, 'withdrawn_at' => null, 'revoked_at' => Carbon::now()]);
         $environment = ValidatedData::integer($operation->input['conn_environment_id']);
-        DB::afterCommit(static fn () => app(ConnOwedWork::class)->advance($environment));
+        $copy = ValidatedData::object(ValidatedData::object($operation->input['execution_secrets'] ?? [])['admin_session'] ?? []);
+        $mutations = $this->mutations;
+        DB::afterCommit(static function () use ($copy, $environment, $operation, $mutations): void {
+            if (is_string($copy['vault'] ?? null) && is_string($copy['key'] ?? null)) {
+                try {
+                    $mutations->deleteSecret($copy['vault'], $copy['key']);
+                } catch (Throwable $error) {
+                    Log::warning('conn.held_vault_cleanup_failed', ['operation_id' => $operation->id, 'exception' => $error::class]);
+                }
+            }
+            app(ConnOwedWork::class)->advance($environment);
+        });
     }
 
     public function apply(Operation $operation, array $data): Operation

@@ -38,6 +38,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Queue;
+use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
 use Orbit\Extensions\Conn\Actions\AdmitConnSessionHoldAction;
 use Orbit\Extensions\Conn\Actions\RegisterConnEnvironmentAction;
@@ -45,6 +46,7 @@ use Orbit\Extensions\Conn\Actions\RevokeConnPairingsAction;
 use Orbit\Extensions\Conn\Actions\UnregisterConnEnvironmentAction;
 use Orbit\Extensions\Conn\Data\RegisterConnEnvironmentData;
 use Orbit\Extensions\Conn\Domain\ConnCleanupProjection;
+use Orbit\Extensions\Conn\Domain\ConnEnvironmentRemoval;
 use Orbit\Extensions\Conn\Domain\ConnHeldSessions;
 use Orbit\Extensions\Conn\Domain\ConnHeldSessionSweep;
 use Orbit\Extensions\Conn\Domain\ConnInstanceLifecycle;
@@ -420,6 +422,8 @@ describe('renewal', function (): void {
         readHeld($this->phone, $this->environment)->assertStatus(202);
         $original = holdOperation($this->phone, $this->environment);
         endHold($original);
+        // A renewal admits only a session that ends within the margin.
+        ConnPairing::query()->whereKey($original->target_id)->update(['session_expires_at' => now()->addDays(3)]);
         $pairing = ConnPairing::query()->findOrFail($original->target_id);
         $admit = app(AdmitConnSessionHoldAction::class);
 
@@ -439,6 +443,8 @@ describe('renewal', function (): void {
         readHeld($this->phone, $this->environment)->assertStatus(202);
         $original = holdOperation($this->phone, $this->environment);
         endHold($original);
+        // A renewal admits only a session that ends within the margin.
+        ConnPairing::query()->whereKey($original->target_id)->update(['session_expires_at' => now()->addDays(3)]);
         $pairing = ConnPairing::query()->findOrFail($original->target_id);
         $admit = app(AdmitConnSessionHoldAction::class);
         $renewal = $admit->renew($pairing);
@@ -1229,7 +1235,10 @@ describe('until-revoked lifetimes, with the hourly tick disabled', function (): 
     it('asks every pairing-token request for an until-revoked session, and keeps the 5-minute code', function (): void {
         $intent = holdOperation($this->phone, $this->environment)->input['intent'];
 
-        expect(json_decode($intent['request_body'], true, flags: JSON_THROW_ON_ERROR)['sessionTtl'])->toBe('until-revoked')
+        $body = json_decode($intent['request_body'], true, flags: JSON_THROW_ON_ERROR);
+        expect($body['sessionTtl'])->toBe('until-revoked')
+            // A Conn Server from 0.7.1 records the session as Orbit-held; an older one ignores the field.
+            ->and($body['orbitHeld'])->toBeTrue()
             ->and($this->held->fresh()->expires_at->getTimestamp())->toBe(now()->addMinutes(5)->getTimestamp());
     });
 
@@ -1626,5 +1635,313 @@ describe('an extension that a withdrawal races, with the hourly tick disabled', 
 
         expect($this->held->fresh())->extending_at->toBeNull()->withdrawn_at->toBeNull()
             ->and($this->held->fresh()->session_expires_at->getTimestamp())->toBe(now()->addDays(30)->getTimestamp());
+    });
+});
+
+/**
+ * A 0.5.0 server that answers each call through `$answer`, which sees the path, the bearer and the request; returns the calls it saw
+ * after the gate.
+ *
+ * @param  Closure(string, ?string, Request): mixed  $answer
+ */
+function scriptedServer(Closure $answer): ArrayObject
+{
+    $seen = new ArrayObject;
+    Http::fake(function (Request $request) use ($seen, $answer) {
+        $path = (string) parse_url($request->url(), PHP_URL_PATH);
+        if ($path === '/health') {
+            return Http::response(['server' => 'conn-server', 'version' => '0.5.0']);
+        }
+        $bearer = $request->header('Authorization')[0] ?? null;
+        $seen[] = ['path' => $path, 'body' => $request->data(), 'bearer' => $bearer];
+
+        return $answer($path, $bearer, $request) ?? Http::response([], 404);
+    });
+
+    return $seen;
+}
+
+describe('owed revokes of an unregistered host server, after review', function (): void {
+    beforeEach(function (): void {
+        $this->hostServer = heldHostServer($this->host);
+        $this->hostServer->forceFill(['admin_session_expires_at' => now()->addDays(3650)])->save();
+        endHold(app(AdmitConnSessionHoldAction::class)->hold($this->phone, $this->hostServer));
+        $this->active = ConnPairing::query()->where('held', true)->sole();
+        $this->row = fn (string $id, string $label): array => ['sessionId' => $id, 'subject' => 'one-time-token', 'current' => false, 'client' => ['label' => $label]];
+        app()->instance(T3ServerClient::class, hostT3Client());
+        $this->register = fn (string $bearer, string $url = 'http://10.44.1.1:3773'): ConnEnvironment => app(RegisterConnEnvironmentAction::class)
+            ->execute($this->host, new RegisterConnEnvironmentData('env-host', 'host', $url, $bearer));
+    });
+
+    it('owes one row for a bearer that two unregisters of the same server kept, and logs it out only after every held revoke', function (): void {
+        app(UnregisterConnEnvironmentAction::class)->execute($this->phone, 'env-host');
+        connServer('0.4.2');
+        // The server registers again with the kept bearer, holds a newer session, and is unregistered again before any reconcile.
+        $again = ($this->register)('private-admin-host');
+        // Its registration cleanup ran.
+        endCleanup(cleanups()[0], 'failed');
+        $again->forceFill(['cleanup_completed_version' => $again->cleanup_version])->save();
+        endHold(app(AdmitConnSessionHoldAction::class)->hold($this->phone, $again));
+        $newer = ConnPairing::query()->where('conn_environment_id', $again->id)->where('held', true)->sole();
+        app(UnregisterConnEnvironmentAction::class)->execute($this->phone, 'env-host');
+        expect(ConnOwedGatewayRevoke::query()->sole()->held_labels)->toBe([$this->active->client_label, $newer->client_label]);
+
+        Http::swap(new HttpFactory);
+        $seen = connServer('0.5.0', clients: [($this->row)('older', $this->active->client_label), ($this->row)('newer', $newer->client_label)]);
+        app(ConnOwedWork::class)->reconcile();
+
+        expect(owedCalls($seen))->toBe(['/api/auth/clients', '/api/auth/clients/revoke older', '/api/auth/clients/revoke newer', '/api/auth/logout'])
+            ->and(ConnOwedGatewayRevoke::query()->count())->toBe(0);
+    });
+
+    it('logs a bearer out once, from the last of two owed rows that share it, after both rows\' held revokes', function (): void {
+        app(UnregisterConnEnvironmentAction::class)->execute($this->phone, 'env-host');
+        ConnOwedGatewayRevoke::query()->create(['environment_id' => 'env-host', 'url' => 'http://10.44.1.1:3773', 'admin_session' => 'private-admin-host',
+            'admin_session_expires_at' => now()->addDays(3650), 'held_labels' => ['phone via Orbit second00']]);
+
+        $seen = connServer('0.5.0', clients: [($this->row)('first', $this->active->client_label), ($this->row)('second', 'phone via Orbit second00')]);
+        app(ConnOwedWork::class)->reconcile();
+
+        expect(owedCalls($seen))->toBe(['/api/auth/clients', '/api/auth/clients/revoke first', '/api/auth/clients', '/api/auth/clients/revoke second', '/api/auth/logout'])
+            ->and(ConnOwedGatewayRevoke::query()->count())->toBe(0);
+    });
+
+    it('sends no logout when the server registers again with the kept bearer while the held revokes run', function (): void {
+        app(UnregisterConnEnvironmentAction::class)->execute($this->phone, 'env-host');
+        $registered = false;
+        $seen = scriptedServer(function (string $path) use (&$registered) {
+            if ($path === '/api/auth/clients/revoke' && ! $registered) {
+                $registered = true;
+                ($this->register)('private-admin-host');
+            }
+
+            return match ($path) {
+                '/api/auth/clients' => Http::response([($this->row)('active', $this->active->client_label)]),
+                '/api/auth/clients/revoke' => Http::response(['revoked' => true]),
+                '/api/auth/clients/extend' => Http::response(['code' => 'forbidden', 'reason' => 'forbidden'], 409),
+                default => null,
+            };
+        });
+
+        app(ConnOwedWork::class)->reconcile();
+
+        expect($registered)->toBeTrue()
+            ->and(collect(owedCalls($seen))->contains('/api/auth/logout'))->toBeFalse()
+            ->and(ConnOwedGatewayRevoke::query()->count())->toBe(0)
+            ->and(ConnEnvironment::query()->where('environment_id', 'env-host')->sole()->admin_session)->toBe('private-admin-host');
+    });
+
+    it('refuses a registration with the kept bearer once its logout was claimed, and keeps the claim while the logout fails', function (): void {
+        app(UnregisterConnEnvironmentAction::class)->execute($this->phone, 'env-host');
+        $refused = null;
+        scriptedServer(function (string $path) use (&$refused) {
+            if ($path === ConnSessionLifetime::SelfRevokeRoute) {
+                try {
+                    ($this->register)('private-admin-host');
+                } catch (ResourceOperationException $error) {
+                    $refused = $error;
+                }
+
+                return Http::response(['code' => 'internal'], 500);
+            }
+
+            return match ($path) {
+                '/api/auth/clients' => Http::response([($this->row)('active', $this->active->client_label)]),
+                '/api/auth/clients/revoke' => Http::response(['revoked' => true]),
+                default => null,
+            };
+        });
+
+        app(ConnOwedWork::class)->reconcile();
+
+        expect($refused?->errorCode)->toBe('conn.session_revoking')->and($refused?->status)->toBe(409)
+            ->and(ConnEnvironment::query()->where('environment_id', 'env-host')->exists())->toBeFalse()
+            ->and(ConnOwedGatewayRevoke::query()->sole())->logout_started_at->not->toBeNull()->held_labels->toBeNull();
+        expect(fn () => ($this->register)('private-admin-host'))
+            ->toThrow(fn (ResourceOperationException $error) => expect($error->errorCode)->toBe('conn.session_revoking'));
+    });
+
+    it('revokes the held sessions with the replacement admin session after the registration cleanup ended the kept one', function (): void {
+        app(UnregisterConnEnvironmentAction::class)->execute($this->phone, 'env-host');
+        connServer('0.4.2');
+        ($this->register)('private-admin-replacement');
+        // The registration's cleanup revoked the earlier Gateway session: the server refuses the kept bearer now.
+        Http::swap(new HttpFactory);
+        $seen = scriptedServer(fn (string $path, ?string $bearer) => $bearer === 'Bearer private-admin-host'
+            ? Http::response(['code' => 'unauthorized'], 401)
+            : match ($path) {
+                '/api/auth/clients' => Http::response([($this->row)('active', $this->active->client_label)]),
+                '/api/auth/clients/revoke' => Http::response(['revoked' => true]),
+                default => null,
+            });
+
+        app(ConnOwedWork::class)->reconcile();
+
+        expect(collect($seen->getArrayCopy())->map(fn (array $call): string => $call['path'].' '.($call['body']['sessionId'] ?? '').' '.$call['bearer'])->filter(fn (string $call): bool => ! str_contains($call, 'gateway_sessions'))->values()->all())
+            ->toBe(['/api/auth/clients  Bearer private-admin-replacement', '/api/auth/clients/revoke active Bearer private-admin-replacement', '/api/auth/logout  Bearer private-admin-host'])
+            ->and(ConnOwedGatewayRevoke::query()->count())->toBe(0);
+    });
+
+    it('keeps the labels owed and sends no logout when the client list is malformed', function (string $body): void {
+        app(UnregisterConnEnvironmentAction::class)->execute($this->phone, 'env-host');
+        $seen = scriptedServer(fn (string $path) => match ($path) {
+            '/api/auth/clients' => Http::response($body, 200, ['Content-Type' => 'application/json']),
+            '/api/auth/clients/revoke', ConnSessionLifetime::SelfRevokeRoute => Http::response(['revoked' => true]),
+            default => null,
+        });
+
+        app(ConnOwedWork::class)->reconcile();
+
+        expect(owedCalls($seen))->toBe(['/api/auth/clients'])
+            ->and(ConnOwedGatewayRevoke::query()->sole()->held_labels)->toBe([$this->active->client_label]);
+    })->with([
+        'an object' => ['{}'],
+        'an object of rows' => ['{"0":{"sessionId":"active","subject":"one-time-token"}}'],
+        'a row that is no object' => ['[5]'],
+        'an empty session id' => ['[{"sessionId":"","subject":"one-time-token"}]'],
+        'a subject that is no string' => ['[{"sessionId":"active","subject":7,"client":{"label":"x"}}]'],
+        'a label that is no string' => ['[{"sessionId":"active","subject":"one-time-token","client":{"label":5}}]'],
+        'a client that is no object' => ['[{"sessionId":"active","subject":"one-time-token","client":"x"}]'],
+        'a current that is no boolean' => ['[{"sessionId":"active","subject":"one-time-token","current":"no"}]'],
+        'one good and one malformed row' => ['[{"sessionId":"good","subject":"one-time-token","client":{"label":"x"}},{"sessionId":7}]'],
+        'no JSON' => ['<html>'],
+    ]);
+
+    it('owes at unregister a held session that a revoke settled before its hold ended, and revokes it after a failed retry', function (): void {
+        $laptop = heldNode('laptop', '10.44.0.78');
+        NodeAccess::query()->create(['consumer_node_id' => $laptop->id, 'serving_node_id' => $this->host->id]);
+        $hold = app(AdmitConnSessionHoldAction::class)->hold($laptop, $this->hostServer);
+        // A revoke settled the pairing while its hold ran; the hold's end withdraws the session it made and owes its revoke.
+        ConnPairing::query()->whereKey($hold->target_id)->update(['revoked_at' => now()]);
+        endHold($hold);
+        $raced = ConnPairing::query()->findOrFail($hold->target_id);
+        expect($raced)->withdrawn_at->not->toBeNull()->revoked_at->not->toBeNull()
+            ->and(revokes()[0]->input['pairing_ids'])->toBe([$raced->id]);
+        endRevoke(revokes()[0], 'failed', 'conn.revocation_failed');
+
+        app(UnregisterConnEnvironmentAction::class)->execute($this->phone, 'env-host');
+        expect(ConnOwedGatewayRevoke::query()->sole()->held_labels)->toBe([$this->active->client_label, $raced->client_label]);
+
+        $seen = connServer('0.5.0', clients: [($this->row)('active', $this->active->client_label), ($this->row)('raced', $raced->client_label)]);
+        app(ConnOwedWork::class)->reconcile();
+        expect(owedCalls($seen))->toBe(['/api/auth/clients', '/api/auth/clients/revoke active', '/api/auth/clients/revoke raced', '/api/auth/logout']);
+    });
+});
+
+describe('held sessions that their server lost during the sweep or admission', function (): void {
+    beforeEach(function (): void {
+        $this->servers = collect(['first', 'second'])->map(fn (string $name): ConnEnvironment => heldHostServer($this->host, $name))->all();
+        foreach ($this->servers as $server) {
+            endHold(app(AdmitConnSessionHoldAction::class)->hold($this->phone, $server));
+        }
+        $this->pairings = collect($this->servers)->map(fn (ConnEnvironment $server): ConnPairing => ConnPairing::query()->where('conn_environment_id', $server->id)->sole())->all();
+    });
+
+    it('skips in the grant check a server unregistered after the sweep read its sessions, and still withdraws the next lost grant', function (): void {
+        // The phone lost its grant to the host another way; the first server is unregistered as the sweep reads the sessions.
+        NodeAccess::query()->where('consumer_node_id', $this->phone->id)->delete();
+        NodeAccess::query()->create(['consumer_node_id' => $this->phone->id, 'serving_node_id' => $this->phone->id]);
+        $unregistered = false;
+        ConnPairing::retrieved(function () use (&$unregistered): void {
+            if (! $unregistered) {
+                $unregistered = true;
+                ConnEnvironment::withoutEvents(fn () => app(ConnEnvironmentRemoval::class)->remove([$this->servers[0]]));
+            }
+        });
+
+        app(ConnHeldSessionSweep::class)->run();
+
+        expect($unregistered)->toBeTrue()
+            ->and(ConnEnvironment::query()->find($this->servers[0]->id))->toBeNull()
+            ->and($this->pairings[1]->fresh())->withdrawn_at->not->toBeNull();
+    });
+
+    it('revokes nothing, and throws nothing, for a pairing whose server or row went before its owed revoke', function (): void {
+        $gone = $this->pairings[0];
+        app(ConnEnvironmentRemoval::class)->remove([$this->servers[0]]);
+        expect(app(ConnHeldSessions::class)->revoke($gone))->toBeNull();
+
+        $removed = $this->pairings[1];
+        ConnPairing::query()->whereKey($removed->id)->delete();
+        expect(app(ConnHeldSessions::class)->revoke($removed))->toBeNull()
+            ->and(revokes())->toBe([]);
+    });
+
+    it('admits no renewal of a pairing withdrawn, not due, ungranted or removed by the time admission holds the server lock', function (): void {
+        $admit = app(AdmitConnSessionHoldAction::class);
+        [$first, $second] = $this->pairings;
+        // Not due yet: 30 days remain.
+        expect($admit->renew($first))->toBeNull();
+
+        ConnPairing::query()->whereIn('id', [$first->id, $second->id])->update(['session_expires_at' => now()->addDays(3)]);
+        // Withdrawn after the caller read it, before the admission took the lock.
+        DB::transaction(fn () => app(ConnHeldSessions::class)->withdraw($first));
+        $holds = Operation::query()->where('kind', 'conn.session_hold')->count();
+        expect($admit->renew($first))->toBeNull();
+
+        // The Node lost its grant.
+        NodeAccess::query()->where('consumer_node_id', $this->phone->id)->delete();
+        expect($admit->renew($second))->toBeNull();
+
+        // Its server was unregistered.
+        NodeAccess::query()->create(['consumer_node_id' => $this->phone->id, 'serving_node_id' => $this->host->id]);
+        app(ConnEnvironmentRemoval::class)->remove([$this->servers[1]]);
+        expect($admit->renew($second))->toBeNull()
+            ->and(Operation::query()->where('kind', 'conn.session_hold')->count())->toBe($holds);
+    });
+});
+
+describe('a refused hold start', function (): void {
+    it('deletes the admin session copy the start made before it was refused', function (): void {
+        $hold = app(AdmitConnSessionHoldAction::class)->hold($this->phone, heldHostServer($this->host));
+        app(ConnSessionHoldProjection::class)->workflowInput($hold->fresh());
+        $key = $hold->input['execution_secrets']['admin_session']['key'];
+        expect(collect($this->vault->sent)->where('type', 'vault.put')->pluck('payload.key')->all())->toContain($key);
+
+        DB::transaction(fn () => app(ConnSessionHoldProjection::class)->refused($hold->fresh()));
+
+        expect(collect($this->vault->sent)->where('type', 'vault.delete')->pluck('payload.key')->all())->toBe([$key])
+            ->and(ConnPairing::query()->findOrFail($hold->target_id))->revoked_at->not->toBeNull();
+    });
+});
+
+describe('extension attempts that overlap or lose their answer, with the hourly tick disabled', function (): void {
+    beforeEach(function (): void {
+        endHold(app(AdmitConnSessionHoldAction::class)->hold($this->phone, $this->environment));
+        $this->held = ConnPairing::query()->where('held', true)->sole();
+    });
+
+    it('keeps the uncertainty an earlier attempt left when a later one is refused, so a withdrawal is never settled at the old end', function (): void {
+        connServer('0.5.0', 503);
+        app(ConnSessionLifetime::class)->migrate($this->environment);
+        expect($this->held->fresh()->extending_at)->not->toBeNull();
+
+        Http::swap(new HttpFactory);
+        connServer('0.5.0', 429, 'rate_limited');
+        app(ConnSessionLifetime::class)->migrate($this->environment);
+        expect($this->held->fresh())->extending_at->not->toBeNull()->extend_claim->toBeNull();
+
+        DB::transaction(fn () => app(ConnHeldSessions::class)->withdraw($this->held));
+        $this->travel(31)->days();
+        app(ConnHeldSessions::class)->settleEnded(CarbonImmutable::now());
+        expect($this->held->fresh())->withdrawn_at->not->toBeNull()->revoked_at->toBeNull();
+    });
+
+    it('records a confirmed end but leaves the mark to a newer attempt that took the claim meanwhile', function (): void {
+        Http::fake(function (Request $request) {
+            if (parse_url($request->url(), PHP_URL_PATH) === '/health') {
+                return Http::response(['server' => 'conn-server', 'version' => '0.5.0']);
+            }
+            if (($request->header('Authorization')[0] ?? null) === 'Bearer held-session-sentinel') {
+                ConnPairing::query()->whereKey($this->held->id)->update(['extend_claim' => (string) Str::uuid()]);
+            }
+
+            return Http::response(['sessionId' => 'own', 'expiresAt' => now()->addDays(3650)->toJSON()]);
+        });
+
+        app(ConnSessionLifetime::class)->migrate($this->environment);
+
+        expect($this->held->fresh())->extending_at->not->toBeNull()
+            ->and($this->held->fresh()->session_expires_at->gt(ConnSessionLifetime::longLived()))->toBeTrue();
     });
 });
