@@ -1,5 +1,9 @@
 pub(crate) mod metrics_exporter;
 mod vault_retention;
+pub(crate) mod route_caddy;
+pub(crate) mod route_target_set;
+mod websocket_admission;
+
 #[cfg(test)]
 mod ai_router_result;
 #[cfg(test)]
@@ -19,11 +23,33 @@ pub(super) fn register(routing: &mut Routing) {
 }
 
 pub(crate) fn register_private_routes(routing: &mut Routing) {
+    routing.routes(|route| {
+        route.post("/internal/caddy-build", route_caddy::admit);
+    });
     routing.api(|route| {
         route.post("/v1/routes", route_create::admit);
         route.delete("/v1/routes/{route}", route_ingress::destroy);
         route.patch("/v1/routes/{route}", route_ingress::update);
+        route.put("/v1/routes/{route}/target", route_target_set::admit);
     });
+}
+
+pub(crate) fn register_websocket_routes(routing: &mut Routing) {
+    routing.api(|route| {
+        route.post("/v1/websocket-apps", websocket_admission::create);
+        route.post("/v1/websocket-apps/{app}/rotate", websocket_admission::rotate);
+        route.delete("/v1/websocket-apps/{app}", websocket_admission::destroy);
+        route.post("/v1/websocket-sync", websocket_admission::sync);
+    });
+}
+
+pub(crate) fn trace_websocket_queries() {
+    if std::env::var_os("SPIKE_TRACE_WEBSOCKET_ATTACHMENTS").is_some() {
+        websocket_admission::trace_attachment_queries();
+    }
+    if std::env::var_os("SPIKE_TRACE_WEBSOCKET_ROTATE_SQL").is_some() {
+        websocket_admission::trace_rotate_queries();
+    }
 }
 
 

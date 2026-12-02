@@ -29,6 +29,7 @@ use orbit_nats::subjects;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::families::core_ops::{route_caddy, route_target_set};
 use crate::route_engine::{self, Outputs, Step, StepOutput};
 
 use crate::activity_http::gateway_db;
@@ -469,7 +470,7 @@ pub(crate) async fn advance_core(id: i64, deadline: bool) -> laravel::Result<()>
         if !owns(&row) {
             return Err(fail("engine.owner_mismatch"));
         }
-        if TERMINAL.contains(&row.status.as_str()) {
+        if TERMINAL.contains(&row.status.as_str()) || (row.kind == route_target_set::KIND && row.status == "waiting") {
             return Ok(());
         }
         let mut state = state_of(&row);
@@ -743,7 +744,28 @@ pub(crate) async fn on_receipt_core(node: i64, line: Value) -> laravel::Result<(
                 return Ok(());
             }
         }
-        record(&mut tx, &step, &line).await?;
+        let reply = if line["status"] == "refused" && line["reason"] == "replayed_nonce" {
+            &line["first"]
+        } else {
+            &line
+        };
+        if row.kind == route_caddy::KIND && name == route_caddy::POST_CHECK
+            && step.status == "sent"
+            && matches!(reply["status"].as_str(), Some("applied" | "output" | "done" | "slept"))
+        {
+            let outputs = completed_outputs(&steps(&mut tx, id).await?);
+            let verified = reply["stdout"].as_str()
+                .and_then(|stdout| serde_json::from_str(stdout).ok())
+                .is_some_and(|observed| route_caddy::verify(&outputs, &observed).is_ok());
+            if !verified {
+                step_update(&mut tx, step.id, "status = 'failed', done_ms = ?, error_code = 'config.verify_failed'",
+                    vec![json!(now_ms())]).await?;
+            } else {
+                record(&mut tx, &step, &line).await?;
+            }
+        } else {
+            record(&mut tx, &step, &line).await?;
+        }
         tx.commit().await?;
     }
     crash("crash-after-receipt-commit");
@@ -808,6 +830,8 @@ async fn finish(id: i64) -> laravel::Result<()> {
                 mapped["error_code"].as_str().ok_or_else(|| fail("route.failure_missing"))?)
         } else if row.kind == "route.destroy" {
             crate::route_destroy::failure(&failed.spec()?)
+        } else if row.kind == route_target_set::KIND {
+            route_target_set::failure(&failed.spec()?)
         } else {
             (failed.name.as_str(), failed.error_code.as_deref().unwrap_or_default())
         };
@@ -816,11 +840,12 @@ async fn finish(id: i64) -> laravel::Result<()> {
         terminal(&mut tx, &row, "cancelled", Some("operation.cancelled"), None, &json!([]), Some(times)).await?;
     } else if route_engine::for_kind(&row.kind) {
         let input: Value = serde_json::from_str(&row.input).map_err(fail)?;
-        let route = input["route_id"].as_i64().ok_or_else(|| fail("route.target_missing"))?;
         let result = match row.kind.as_str() {
+            route_caddy::KIND => route_caddy::success(&completed_outputs(&all))?,
+            route_target_set::KIND => route_target_set::project_success(&mut tx, &input).await?,
             "route.destroy" => crate::route_destroy::project_success(&mut tx, &input).await?,
             "route.update" => crate::route_update::settle(&mut tx, &input["route_update"]).await?,
-            _ => json!({"ready":true, "route_id":route}),
+            _ => json!({"ready":true, "route_id":input["route_id"].as_i64().ok_or_else(|| fail("route.target_missing"))?}),
         };
         terminal(&mut tx, &row, "succeeded", None, None, &result, Some(times)).await?;
     } else {
@@ -844,7 +869,10 @@ async fn terminal(tx: &mut laravel::db::AnyTransaction<'_>, row: &OpRow, status:
     state["native_failure"] = failed_step.map_or(Value::Null, |step| json!({"failed_step": step, "stderr_recorded": false}));
     let finished_at = times.as_ref().map_or_else(now, |(_, f)| f.replacen('T', " ", 1).chars().take(19).collect());
     change(tx, row.id, true, "status = ?, finished_at = ?, lock_key = null, current_step = null, failed_step = ?, error_code = ?, result = ?, state = ?",
-        vec![json!(status), json!(finished_at), json!(failed_step), json!(code), result.clone(), state]).await?;
+        vec![json!(status), json!(finished_at), json!(failed_step), json!(code), result.clone(), state.clone()]).await?;
+    if row.kind == route_caddy::KIND {
+        return Ok(());
+    }
     let input: Value = serde_json::from_str(&row.input).unwrap_or(Value::Null);
     if route_engine::for_kind(&row.kind) {
         let route = input["route_id"].as_i64().ok_or_else(|| fail("route.target_missing"))?;
@@ -855,7 +883,9 @@ async fn terminal(tx: &mut laravel::db::AnyTransaction<'_>, row: &OpRow, status:
             tx.query("update routes set failed_step = ?, error_code = ?, updated_at = ? where id = ?")
                 .bind(failed_step).bind(code).bind(now()).bind(route).statement().await?;
         }
-        tx.query("delete from route_publication_holds where operation_id = ?").bind(row.id).statement().await?;
+        if row.kind != route_target_set::KIND || !route_target_set::retain_publication_hold(status, code, &state) {
+            tx.query("delete from route_publication_holds where operation_id = ?").bind(row.id).statement().await?;
+        }
         return Ok(());
     }
     // FirewallIntentProjection::apply: a removal that succeeded deletes its record; any other end updates it.
@@ -938,6 +968,8 @@ pub async fn consume() -> laravel::Result<()> {
 /// overdue or pending step, or projects an ended run. Message ids make concurrent reconcilers publish each event once within
 /// the duplicate window; past it, the transition's compare-and-set makes a second event change nothing.
 pub async fn reconcile_runs() -> laravel::Result<()> {
+    route_target_set::promote_waiters().await?;
+    reconcile_caddy_runs().await?;
     #[derive(laravel::db::FromRow)]
     struct Open {
         id: i64,
@@ -974,6 +1006,33 @@ pub async fn reconcile_runs() -> laravel::Result<()> {
     for (id, subject, msg_id) in events {
         tracing::warn!(operation = id, subject, msg_id, "reconcile: stalled run");
         publish(subject.into(), headers(&[("Nats-Msg-Id", msg_id)]), json!({"operation": id}).to_string().into_bytes()).await?;
+    }
+    Ok(())
+}
+
+/// Nudge these multi-step graphs through the same durable event consumer after an interrupted send.
+async fn reconcile_caddy_runs() -> laravel::Result<()> {
+    #[derive(laravel::db::FromRow)]
+    struct Run {
+        id: i64,
+        status: String,
+        updated_at: String,
+    }
+
+    let runs = gateway_db()?.query(
+        "select id,status,updated_at from operations where kind in (?,?) and status in ('queued','running')
+         and json_extract(state,'$.engine.owner')='rust' and json_extract(state,'$.swamp_run_id')='engine-'||id
+         and updated_at <= datetime('now','-5 seconds')",
+    ).bind(route_caddy::KIND).bind(route_target_set::KIND).select_as::<Run>().await?;
+    for run in runs {
+        if run.status == "queued" {
+            publish_start(run.id).await?;
+        } else {
+            let id = run.id;
+            let tick = now_ms().div_euclid(5_000);
+            publish(subjects::ENGINE_DEADLINE.into(), headers(&[("Nats-Msg-Id", format!("nudge-caddy-{id}-{}-{tick}",run.updated_at))]),
+                json!({"operation":id}).to_string().into_bytes()).await?;
+        }
     }
     Ok(())
 }

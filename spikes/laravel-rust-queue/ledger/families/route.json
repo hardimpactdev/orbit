@@ -4,8 +4,8 @@
   "operations": {
     "route.caddy_converge": {
       "blockers": [
-        "Archive handler is not wired into the upgraded binary.",
-        "Persistent paired Swamp proof on the upgraded runtime is pending."
+        "The PHP console entry point still submits through the stock workflow.",
+        "The paired Swamp attempts failed during archived fixture setup before any live parity assertion."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:51:38Z",
@@ -19,15 +19,34 @@
       "implementation": {
         "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/route_caddy.rs"
+          "spikes/laravel-rust-queue/src/families/core_ops/route_caddy.rs"
         ],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "route.caddy_converge",
       "stage": "blocked",
-      "swamp_proofs": []
+      "swamp_proofs": [
+        {
+          "case_id": "route-caddy-converge-php",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/route-caddy-converge/evidence/core-ops-php-attempt.json",
+          "notes": "Fixture setup failed before any operation parity assertion. Fixture directory and scope were removed.",
+          "php_vs_rust_parity": false,
+          "run_id": "3bfe885f-f2fb-4492-afd6-d5ad535f6c92",
+          "verdict": "failed",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/route-caddy-converge/proof.yaml"
+        },
+        {
+          "case_id": "route-caddy-converge-rust",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/route-caddy-converge/evidence/core-ops-rust-attempt.json",
+          "notes": "Fixture setup failed before any operation parity assertion. Fixture directory and scope were removed.",
+          "php_vs_rust_parity": false,
+          "run_id": "e714fbae-f11c-4410-9489-d03de138053d",
+          "verdict": "failed",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/route-caddy-converge/proof.yaml"
+        }
+      ]
     },
     "route.create": {
       "blockers": [
@@ -83,8 +102,8 @@
     },
     "route.target_set": {
       "blockers": [
-        "Archive handler is not wired into the upgraded binary.",
-        "Persistent paired Swamp proof on the upgraded runtime is pending."
+        "The current PHP ingress does not supply the prospective target plan or defer Rust-owned publication waiters.",
+        "The paired Swamp attempts failed during archived fixture setup before any live parity assertion."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:51:38Z",
@@ -98,15 +117,34 @@
       "implementation": {
         "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/route_target_set.rs"
+          "spikes/laravel-rust-queue/src/families/core_ops/route_target_set.rs"
         ],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "route.target_set",
       "stage": "blocked",
-      "swamp_proofs": []
+      "swamp_proofs": [
+        {
+          "case_id": "route-target-set-php",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/route-target-set/evidence/core-ops-php-attempt.json",
+          "notes": "Fixture setup failed before any operation parity assertion. Fixture directory and scope were removed.",
+          "php_vs_rust_parity": false,
+          "run_id": "3c7f28a2-5550-42d3-9951-7f2fef7df996",
+          "verdict": "failed",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/route-target-set/proof.yaml"
+        },
+        {
+          "case_id": "route-target-set-rust",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/route-target-set/evidence/core-ops-rust-attempt.json",
+          "notes": "Fixture setup failed before any operation parity assertion. Fixture directory and scope were removed.",
+          "php_vs_rust_parity": false,
+          "run_id": "81cb72c3-e453-41b6-8391-a2e1fb776add",
+          "verdict": "failed",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/route-target-set/proof.yaml"
+        }
+      ]
     },
     "route.update": {
       "blockers": [

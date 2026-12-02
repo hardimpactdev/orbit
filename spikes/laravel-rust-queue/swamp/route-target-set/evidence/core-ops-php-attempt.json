@@ -1,0 +1,89 @@
+{
+  "scenario": "route-target-set",
+  "owner": "php",
+  "id": "3c7f28a2-5550-42d3-9951-7f2fef7df996",
+  "status": "failed",
+  "duration": 4343,
+  "jobs": [
+    {
+      "name": "setup",
+      "status": "failed",
+      "steps": [
+        {
+          "name": "launch",
+          "status": "failed",
+          "duration": 1799
+        }
+      ]
+    },
+    {
+      "name": "retarget",
+      "status": "skipped",
+      "steps": [
+        {
+          "name": "before",
+          "status": "skipped",
+          "duration": null
+        },
+        {
+          "name": "a",
+          "status": "skipped",
+          "duration": null
+        },
+        {
+          "name": "put",
+          "status": "skipped",
+          "duration": null
+        },
+        {
+          "name": "accepted",
+          "status": "skipped",
+          "duration": null
+        },
+        {
+          "name": "terminal",
+          "status": "skipped",
+          "duration": null
+        },
+        {
+          "name": "ready",
+          "status": "skipped",
+          "duration": null
+        },
+        {
+          "name": "after",
+          "status": "skipped",
+          "duration": null
+        },
+        {
+          "name": "b",
+          "status": "skipped",
+          "duration": null
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "failed",
+      "steps": [
+        {
+          "name": "down",
+          "status": "failed",
+          "duration": 1560
+        },
+        {
+          "name": "cleaned",
+          "status": "skipped",
+          "duration": null
+        }
+      ]
+    }
+  ],
+  "observed": "Fixture setup failed before operation parity assertions.",
+  "expected": "The operation assertions and teardown succeed on both PHP and Rust.",
+  "cleanup_verified": {
+    "fixture_directory_removed": true,
+    "scope_inactive": true,
+    "staging_directory_removed": true
+  }
+}
