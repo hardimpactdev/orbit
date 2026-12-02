@@ -801,9 +801,7 @@
       ]
     },
     "instance.sleep": {
-      "blockers": [
-        "The disposable fixture driver must be implemented and staged under the shared fleet lock."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:23:06Z",
         "approved_by": "delegated-parent",
@@ -828,12 +826,12 @@
       "swamp_proofs": [
         {
           "case_id": "instance-sleep-php-signed-routed",
-          "evidence_path": null,
-          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/sleep/evidence/php-signed-routed.json",
+          "notes": "Live stock PHP baseline passed at f9f06d2cb1; cleanup verified zero leftovers.",
           "php_vs_rust_parity": false,
-          "run_id": null,
-          "verdict": "planned",
-          "verified_at": null,
+          "run_id": "1a5f2b3c-6341-4679-a250-2e7269d04698",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:23:21Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/sleep/proof.yaml"
         },
         {
@@ -850,7 +848,8 @@
     },
     "instance.start": {
       "blockers": [
-        "The disposable fixture driver must be implemented and staged under the shared fleet lock."
+        "The disposable fixture driver must be implemented and staged under the shared fleet lock.",
+        "Stock proof needs a disposable tunnel-ready kept-fleet seed and nested-fleet Incus project on nested-app-dev."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:23:06Z",
@@ -1012,7 +1011,6 @@
     },
     "instance.wake": {
       "blockers": [
-        "The disposable fixture driver must be implemented and staged under the shared fleet lock.",
         "Rust-owned PHP boot handoff, journal reconciliation, and callback delivery require a recoverable runtime design."
       ],
       "chart": {
@@ -1039,12 +1037,12 @@
       "swamp_proofs": [
         {
           "case_id": "instance-wake-php-frozen-web",
-          "evidence_path": null,
-          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/wake/evidence/php-frozen-web.json",
+          "notes": "Live stock PHP baseline passed at f9f06d2cb1; cleanup verified zero leftovers.",
           "php_vs_rust_parity": false,
-          "run_id": null,
-          "verdict": "planned",
-          "verified_at": null,
+          "run_id": "0f57fe67-f93f-490c-9291-7a75bc695d2f",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:23:21Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/wake/proof.yaml"
         }
       ]
@@ -1052,5 +1050,5 @@
   },
   "owner_instance": "mig-instance-fleet",
   "schema_version": 1,
-  "updated_at": "2026-12-02T14:16:40Z"
+  "updated_at": "2026-12-02T14:23:21Z"
 }
