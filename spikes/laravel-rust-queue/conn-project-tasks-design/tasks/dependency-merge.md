@@ -1,6 +1,6 @@
 # tasks.dependency_merge
 
-Draft for owner review on Beast 4225. [Numbered chart](dependency-merge.mmd) · chart blob `29a162d92875268602a94dd4f92df03050e0a354`.
+Draft for owner review on Beast 4225. [Numbered chart](dependency-merge.mmd) · chart blob `b63695d4a301e51fbeecb7ec2e2f321bf2077e34`.
 
 ## Scope and ownership
 

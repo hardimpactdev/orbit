@@ -20,7 +20,7 @@ sequenceDiagram
   %%> - Require the allowed maintenance group and exact successful publication, stable repository and configured dependency policy. Pin the group lock and immutable expected SHA.
   GW-->>CLI: 202 · Operation
   %%> Returns:
-  %%> - Public and internal caller use the same guarded result projection.
+  %%> - The loaded caller is the public controller. Later evidence still binds the exact admitted publish and head.
   EN->>GH: Read exact provider facts
   %%> How:
   %%> - Use scoped read lease for PR, repository policy, changed files, definitions and head workflow/check evidence. Read exact admitted blob/registry versions before deciding.
