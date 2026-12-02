@@ -16,7 +16,7 @@ covers:
 
 The Gateway engine runs an Operation as a state machine inside the Gateway. Each step is a typed primitive that the [executor](/reference/executor) runs on its target Node, with NATS JetStream carrying orders, receipts, and engine events ([ADR 0271](/decisions/0271-run-operations-on-a-gateway-state-machine-over-nats)).
 
-Operation kinds move off Swamp one at a time, per Operation. Each Operation runs entirely on the engine or entirely on Swamp, never split across both.
+Operation kinds move off Swamp one at a time. The owner recorded on the Operation controls its transitions. A signed Wake that needs to boot the guest keeps the same Operation through the native boot.
 
 ## Preference-only Metrics exporter Operations in the development spike
 
