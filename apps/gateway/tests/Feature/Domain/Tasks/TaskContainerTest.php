@@ -86,6 +86,7 @@ use App\Domain\Tasks\TaskTurn;
 use App\Domain\Tasks\TaskTurnProjection;
 use App\Domain\Tasks\TaskTurnPrompt;
 use App\Domain\Tasks\TaskVmRemoved;
+use App\Domain\Tasks\ThreadUsage;
 use App\Infrastructure\Processes\CommandResult;
 use App\Infrastructure\Ssh\KnownHostsStore;
 use App\Infrastructure\Ssh\RemoteCommand;
@@ -2054,7 +2055,7 @@ function copyTurn(Task $group, array $change = []): Operation
 }
 
 /** The copy turn's run ended with this shaped turn, as `@nckrtl/task-copy-turn` writes it. */
-function copyTurnEnded(Operation $turn, string $status, array $shaped): Operation
+function copyTurnEnded(Operation $turn, string $status, array|string $shaped): Operation
 {
     $turn = runningOperation($turn);
 
@@ -3236,6 +3237,110 @@ describe('a turn of a group that owns a copy', function (): void {
         foreach ([[], ['usage' => [...$usage, 'tokens' => -1]], ['usage' => [...$usage, 'tokens' => '5']], ['usage' => Arr::except($usage, 'model_calls')]] as $change) {
             copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), ...$change]);
             expect($metrics())->toBe($usage);
+        }
+    });
+
+    it('maps a copy turn\'s family snapshot through the shared mapper, skips a stale one, and still takes a legacy usage', function (): void {
+        $group = copyGroup(copySource()->project);
+        finishedCopy($group, startCopy($group));
+        $thread = static fn (): AgentThread => AgentThread::query()->where('task_group_id', $group->id)->sole();
+        $columns = ['tokens', 'input_tokens', 'cached_input_tokens', 'cache_creation_tokens', 'output_tokens', 'reasoning_tokens', 'model_calls',
+            'peak_context_tokens', 'tool_uses', 'duration_ms', 'cost_usd', 'usage_revision'];
+        $rich = ['revision' => 5, 'status' => 'completed', 'tokens' => 2300, 'input_tokens' => 2000, 'cached_input_tokens' => 1500,
+            'cache_creation_tokens' => 200, 'output_tokens' => 300, 'reasoning_tokens' => 40, 'peak_context_tokens' => 1800, 'model_calls' => 6,
+            'tool_uses' => 9, 'turn_count' => 2, 'duration_ms' => 61000, 'cost_usd' => 1.5,
+            'by_model' => ['claude-opus-5-5' => ['tokens' => 2300, 'input_tokens' => 2000, 'cached_input_tokens' => 1500, 'output_tokens' => 300]]];
+
+        // On a legacy (unversioned) thread, a rich payload missing revision changes nothing, while a 5-field payload sets those five counts.
+        copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), 'usage' => Arr::except($rich, ['revision'])]);
+        expect($thread()->tokens)->toBeNull();
+        copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'),
+            'usage' => ['tokens' => 2400, 'input_tokens' => 550, 'cached_input_tokens' => 1500, 'output_tokens' => 350, 'model_calls' => 7]]);
+        expect(Arr::only($thread()->toArray(), $columns))->toMatchArray(['tokens' => 2400, 'input_tokens' => 550, 'cached_input_tokens' => 1500,
+            'output_tokens' => 350, 'model_calls' => 7, 'usage_revision' => null]);
+
+        // A family snapshot counts input with its cache; the agent thread holds it without.
+        copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), 'usage' => $rich]);
+        $stored = ['tokens' => 2300, 'input_tokens' => 500, 'cached_input_tokens' => 1500, 'cache_creation_tokens' => 200, 'output_tokens' => 300,
+            'reasoning_tokens' => 40, 'model_calls' => 6, 'peak_context_tokens' => 1800, 'tool_uses' => 9, 'duration_ms' => 61000, 'cost_usd' => 1.5, 'usage_revision' => 5];
+        expect(Arr::only($thread()->toArray(), $columns))->toEqual($stored)
+            ->and($thread()->by_model['claude-opus-5-5'] ?? null)->toMatchArray(['input_tokens' => 500, 'cached_input_tokens' => 1500]);
+
+        // A lower family revision, a Conn push's total already newer, changes nothing; an equal one applies.
+        copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), 'usage' => [...$rich, 'revision' => 4, 'tokens' => 99, 'output_tokens' => 1]]);
+        expect(Arr::only($thread()->toArray(), $columns))->toEqual($stored);
+        copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), 'usage' => [...$rich, 'cost_usd' => null]]);
+        expect($thread()->cost_usd)->toBeNull();
+
+        // An unrevisioned 5-field payload cannot displace a versioned family.
+        copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'),
+            'usage' => ['tokens' => 2400, 'input_tokens' => 550, 'cached_input_tokens' => 1500, 'output_tokens' => 350, 'model_calls' => 7]]);
+        expect(Arr::only($thread()->toArray(), $columns))->toMatchArray(['tokens' => 2300, 'input_tokens' => 500, 'cached_input_tokens' => 1500,
+            'output_tokens' => 300, 'model_calls' => 6, 'reasoning_tokens' => 40, 'usage_revision' => 5]);
+
+        // A family snapshot whose cached input exceeds its input, or without a revision count, changes nothing.
+        foreach ([[...$rich, 'revision' => 9, 'cached_input_tokens' => 2001], [...$rich, 'revision' => '9']] as $usage) {
+            copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), 'usage' => $usage]);
+            expect($thread()->tokens)->toBe(2300);
+        }
+    });
+
+    it('preserves by_model object shape and rejects lists on copy turns', function (): void {
+        $group = copyGroup(copySource()->project);
+        finishedCopy($group, startCopy($group));
+        $thread = static fn (): AgentThread => AgentThread::query()->where('task_group_id', $group->id)->sole();
+        $rich = ['revision' => 5, 'status' => 'completed', 'tokens' => 2300, 'input_tokens' => 2000, 'cached_input_tokens' => 1500,
+            'output_tokens' => 300, 'model_calls' => 6, 'by_model' => ['claude-opus-5-5' => ['tokens' => 2300]]];
+        copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), 'usage' => $rich]);
+        expect($thread()->tokens)->toBe(2300)->and($thread()->usage_revision)->toBe(5);
+
+        // Invalid by_model lists (both JSON-string and already-decoded) leave stored revision and metrics intact.
+        foreach ([[], ['sonnet' => []]] as $badByModel) {
+            $badTurn = [...copyTurnDone('mcp:66105c2c'), 'usage' => [...$rich, 'revision' => 6, 'tokens' => 1200, 'by_model' => $badByModel]];
+            copyTurnEnded(copyTurn($group), 'succeeded', $badTurn);
+            expect($thread()->tokens)->toBe(2300)->and($thread()->usage_revision)->toBe(5);
+            copyTurnEnded(copyTurn($group), 'succeeded', json_encode($badTurn, JSON_THROW_ON_ERROR));
+            expect($thread()->tokens)->toBe(2300)->and($thread()->usage_revision)->toBe(5);
+        }
+
+        // Valid by_model objects ({}, {"0":...}, {"0":...,"1":...} in either key order) apply for both JSON-string and decoded results.
+        $jsonCases = [
+            [6, 1200, '{"0":{"tokens":10}}'],
+            [7, 1300, '{"0":{"tokens":10},"1":{"tokens":20}}'],
+            [8, 1400, '{"1":{"tokens":20},"0":{"tokens":10}}'],
+            [9, 1500, '{}'],
+        ];
+        foreach ($jsonCases as [$rev, $tokens, $byModelJson]) {
+            $turnJson = json_encode([...copyTurnDone('mcp:66105c2c'), 'usage' => [...$rich, 'revision' => $rev, 'tokens' => $tokens, 'by_model' => null]], JSON_THROW_ON_ERROR);
+            $turnJson = str_replace('"by_model":null', '"by_model":'.$byModelJson, $turnJson);
+            copyTurnEnded(copyTurn($group), 'succeeded', $turnJson);
+            expect($thread()->tokens)->toBe($tokens)->and($thread()->usage_revision)->toBe($rev);
+        }
+        $decodedObj = (object) ['0' => (object) ['tokens' => 10], '1' => (object) ['tokens' => 20]];
+        copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), 'usage' => [...$rich, 'revision' => 10, 'tokens' => 1600, 'by_model' => $decodedObj]]);
+        expect($thread()->tokens)->toBe(1600)->and($thread()->usage_revision)->toBe(10);
+        copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), 'usage' => [...$rich, 'revision' => 11, 'tokens' => 1700, 'by_model' => new stdClass]]);
+        expect($thread()->tokens)->toBe(1700)->and($thread()->usage_revision)->toBe(11);
+
+        // Native object turns decoded through Gateway's Swamp result reader (StreamWebSocketClient / SwampCommandStep) preserve by_model shape.
+        $readerDecode = static fn (string $json): array => ThreadUsage::preserveByModel(
+            json_decode($json, true, flags: JSON_THROW_ON_ERROR),
+            json_decode($json, false, flags: JSON_THROW_ON_ERROR),
+        );
+        foreach (['[]', '{"sonnet":[]}'] as $badByModelJson) {
+            $wire = str_replace('"by_model":null', '"by_model":'.$badByModelJson, json_encode([
+                'data' => ['jobs' => [['steps' => [['outputs' => ['turn' => [...copyTurnDone('mcp:66105c2c'), 'usage' => [...$rich, 'revision' => 12, 'tokens' => 999, 'by_model' => null]]]]]]]],
+            ], JSON_THROW_ON_ERROR));
+            $turn = $readerDecode($wire)['data']['jobs'][0]['steps'][0]['outputs']['turn'];
+            copyTurnEnded(copyTurn($group), 'succeeded', $turn);
+            expect($thread()->tokens)->toBe(1700)->and($thread()->usage_revision)->toBe(11);
+        }
+        foreach ([[12, 1800, '{}'], [13, 1900, '{"sonnet":{}}'], [14, 2000, '{"0":{"tokens":10}}'], [15, 2100, '{"0":{"tokens":10},"1":{"tokens":20}}']] as [$rev, $tokens, $goodByModelJson]) {
+            $wire = str_replace('"by_model":null', '"by_model":'.$goodByModelJson, json_encode([
+                'turn' => [...copyTurnDone('mcp:66105c2c'), 'usage' => [...$rich, 'revision' => $rev, 'tokens' => $tokens, 'by_model' => null]],
+            ], JSON_THROW_ON_ERROR));
+            copyTurnEnded(copyTurn($group), 'succeeded', $readerDecode($wire)['turn']);
+            expect($thread()->tokens)->toBe($tokens)->and($thread()->usage_revision)->toBe($rev);
         }
     });
 

@@ -77,14 +77,26 @@ final class ConnProfilesController extends Controller
         ]);
     }
 
+    public function panels(Request $request, ConnProfile $profile): JsonResponse
+    {
+        $panels = $profile->settings['panels'] ?? null;
+
+        return response()->json([
+            'data' => [
+                'items' => is_array($panels) ? $panels['items'] : [],
+                'version' => $profile->section_meta['panels']['version'] ?? ($panels === null ? null : 0),
+            ],
+            'meta' => $this->meta($request),
+        ]);
+    }
+
     public function upsertPanel(
         UpsertConnProfilePanelRequest $request,
         ConnProfile $profile,
-        string $panel_id,
         UpsertConnProfilePanelAction $action,
     ): JsonResponse {
         return response()->json([
-            'data' => ConnProfileSettingsData::fromModel($action->execute($profile, $this->caller($request), $panel_id, $request->panel($panel_id)))->toArray(),
+            'data' => ConnProfileSettingsData::fromModel($action->execute($profile, $this->caller($request), $request->panel()))->toArray(),
             'meta' => $this->meta($request),
         ]);
     }

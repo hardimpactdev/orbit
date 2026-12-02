@@ -839,7 +839,7 @@ SUMMARIES = {
     'conn:realtime:show': 'Show the NATS WebSocket endpoint for profile events',
     'conn:profile:list': 'List Conn profiles', 'conn:profile:create': 'Create a Conn profile',
     'conn:profile:settings:show': 'Show profile settings', 'conn:profile:settings:update': 'Replace profile settings sections', 'conn:profile:settings:patch': 'Patch profile settings sections',
-    'conn:profile:panel:upsert': 'Upsert one synced profile panel', 'conn:profile:panel:delete': 'Delete one synced profile panel',
+    'conn:profile:panel:list': 'List profile panels', 'conn:profile:panel:upsert': 'Upsert one synced profile panel', 'conn:profile:panel:delete': 'Delete one synced profile panel',
     'conn:environment:cleanup': 'Admit stale Gateway session cleanup',
     'conn:environment:renew': "Renew the Gateway's session on an Instance's T3 server",
     'conn:environment:unregister': 'Unregister a host T3 server',
@@ -1009,9 +1009,12 @@ DESCRIPTIONS = {
     'conn:realtime:show': 'Returns the NATS WebSocket URL (`nats_url`) for Conn profile events on `PROFILE_NOTICES`, or `null` when NATS WebSockets are not configured. The profile event key comes from `GET /me` (`profile_channel`). Requires node access to at least one Node. See /reference/conn#profile-events.',
     'conn:profile:list': 'Lists every Conn profile. Every Node with node access to at least one Node sees every profile.',
     'conn:profile:create': 'Requires node access to at least one Node. Creates a profile with an empty settings document at version 1. A taken name returns `validation.failed` (422).',
-    'conn:profile:settings:show': 'Requires node access to at least one Node. Returns the profile settings document, its version, and when it last changed. `sections` lists the sections that were written (`workspaces`, `appearance`, `attachedThreads`, `sidebarHiddenThreads`, `panels`, `devices.<type>`) with their version, the time of the last write, and the name of the Node that wrote it, or null when Orbit wrote it. A section that is not listed is at version 0. `attachedThreads` leaves out the threads of an environment that is gone. See /reference/conn#attached-threads. Once `sidebarHiddenThreads` has a version, the document always holds its value, `{"schema": 1, "threads": []}` when empty. See /reference/conn#sidebar-hidden-threads. `panels` holds synced Orbit-hosted web panel descriptors shared across desktop and mobile devices bound to the profile. See /reference/conn#panels.',
+    'conn:profile:panel:list': 'Returns items in profile order and the panels section version, null before its first write. Stored panels without a driver read as orbit.',
+    'conn:profile:panel:upsert': 'Insert an item or replace it in place by id. Validates the same driver fields and Project route hosts as a settings patch. Returns the updated profile settings.',
+    'conn:profile:panel:delete': 'Remove one item by id. Returns the updated profile settings or 404 conn.panel_not_found.',
+    'conn:profile:settings:show': 'Requires node access to at least one Node. Returns the profile settings document, its version, and when it last changed. `sections` lists the sections that were written (`workspaces`, `appearance`, `attachedThreads`, `sidebarHiddenThreads`, `panels`, `devices.<type>`) with their version, the time of the last write, and the name of the Node that wrote it, or null when Orbit wrote it. A section that is not listed is at version 0. `attachedThreads` leaves out the threads of an environment that is gone. See /reference/conn#attached-threads. Once `sidebarHiddenThreads` has a version, the document always holds its value, `{"schema": 1, "threads": []}` when empty. See /reference/conn#sidebar-hidden-threads. `panels` holds the schema 2 panel list for the profile. See /reference/conn#panels.',
     'conn:profile:settings:update': 'Requires node access to at least one Node. Replaces the sections of the settings document that the body holds (`workspaces`, `appearance`, `devices`; at least one) and keeps every section it does not hold. A body that holds any other section, such as `attachedThreads`, `sidebarHiddenThreads`, or `panels`, returns `validation.failed` (422) and writes nothing; patch that section instead. A replace keeps `sidebarHiddenThreads` and `panels` at their value and version. `devices` replaces every device type and must hold at least one; a patch removes one type. Send the document version you last read; a stale version returns `conn.settings_version_conflict` (409) with `details.current_version`. Prefer `conn:profile:settings:patch`, which versions each section. An empty object is refused, a write that grows the document past 4 MB returns `validation.failed` (422), and the document keys keep Conn camelCase.',
-    'conn:profile:settings:patch': 'Requires node access to at least one Node. Changes sections of the settings document, each with the version the client last read: `{"sections": {"appearance": {"version": 3, "value": {...}}, "panels": {"version": 0, "value": {"schema": 1, "items": [...]}}, "devices.iphone": {"version": 0, "value": null}}}`. A section is `workspaces`, `appearance`, `attachedThreads`, `sidebarHiddenThreads`, `panels`, or `devices.<type>`; an unknown name returns `validation.failed` (422). A section with no recorded version reads as 0, including one written before sections had versions. A null value removes any section but `workspaces` and `sidebarHiddenThreads`, which it stores as `{"schema": 1, "threads": []}`; `sidebarHiddenThreads` is checked for form only and attaches nothing (/reference/conn#sidebar-hidden-threads); `panels` stores synced Orbit-hosted web panels shared across desktop and mobile clients (/reference/conn#panels); a new attached thread whose environment is gone or not visible to the caller returns `validation.failed` (422), while a thread already attached may be carried by any caller (/reference/conn#attached-threads); an empty string returns `validation.failed` (422). The request is all or nothing: if any section is at another version it returns `conn.settings_version_conflict` (409) with `details.current_version` and `details.sections`, the current version of each section sent, and writes nothing. A write adds 1 to each section version and to the document version.',
+    'conn:profile:settings:patch': 'Requires node access to at least one Node. Changes sections of the settings document, each with the version the client last read: `{"sections": {"appearance": {"version": 3, "value": {...}}, "panels": {"version": 0, "value": {"schema": 2, "items": [...]}}, "devices.iphone": {"version": 0, "value": null}}}`. A section is `workspaces`, `appearance`, `attachedThreads`, `sidebarHiddenThreads`, `panels`, or `devices.<type>`; an unknown name returns `validation.failed` (422). A section with no recorded version reads as 0, including one written before sections had versions. A null value removes any section but `workspaces` and `sidebarHiddenThreads`, which it stores as `{"schema": 1, "threads": []}`; `sidebarHiddenThreads` is checked for form only and attaches nothing (/reference/conn#sidebar-hidden-threads); `panels` stores schema 2 panel items (/reference/conn#panels); a new attached thread whose environment is gone or not visible to the caller returns `validation.failed` (422), while a thread already attached may be carried by any caller (/reference/conn#attached-threads); an empty string returns `validation.failed` (422). The request is all or nothing: if any section is at another version it returns `conn.settings_version_conflict` (409) with `details.current_version` and `details.sections`, the current version of each section sent, and writes nothing. A write adds 1 to each section version and to the document version.',
     'project:list': 'Lists the Projects with an Instance on a Node the caller has node access to; the Gateway sees every Project. Each item carries the Project fields plus a summary for Conn clients that tag a General thread to a Project: `repository` (the credential-free `host/owner/name` identity), `node_name` (the Node of the `default` Instance when the caller has Gateway authority or access to that Node; otherwise null, also without a `default` Instance), `icon` and `color` (always null: Orbit stores neither), and `instance_count` (the Instances on Nodes the caller can reach). See /reference/projects#project-summary.',
     'conn:environment:list': 'Lists the registered T3 servers whose registering Node the caller has node access to, with their URL, server version, registration time, admin session expiry, `roles` (the registering Node\'s active role names), and `is_primary_agent` (true only for a host server registered by the fleet\'s primary `agent`-role Node). `status` is `session_expired` when the server must register again; cleanup_pending records a newer registration revision awaiting Swamp cleanup. A server of a container Instance names its `instance_id` and the container\'s `power_state` (`running` or `stopped`); it also supplies `project_id`, `project_name`, `project_slug`, `instance_name`, `node_name`, and `instance_url` for Conn to display Orbit facts while container T3 servers stay stock. `instance_url` follows the Instance URL rule (authoritative Route, otherwise first Route, or null without a Route), separately from the T3 `url`. Other servers have null for all eight Instance fields.',
     'conn:environment:register': 'Needs no node access. The calling Node becomes the server\'s Node; an environment id that another Node registered, or whose Node was removed while the caller has no Gateway access, returns `conn.environment_owned` (409). Called from a T3 server\'s host on startup with an admin session from `t3 auth session issue --label "Orbit Gateway"`. The Gateway checks that `url` serves `environment_id` and that T3 accepts `admin_session` with admin scopes, stores the session encrypted, and records a cleanup revision. Swamp later revokes earlier Gateway sessions while preserving the current session. Returns `conn.environment_mismatch` or `conn.admin_scope_missing` (422), and `conn.server_unreachable`, `conn.session_rejected`, `conn.request_refused`, or `conn.response_invalid` (502).',
@@ -1842,6 +1845,38 @@ ACTIVITY_LIST_EXAMPLES = {
 }
 
 
+def conn_panel_driver():
+    return {'type': 'string', 'enum': ['builtin', 'orbit']}
+
+
+def conn_panel_item():
+    common = {
+        'name': {'type': 'string'}, 'icon': {'type': 'string'},
+        'enabled': {'type': 'boolean'}, 'needsProject': {'type': 'boolean'},
+        'order': {'type': 'integer'}, 'settings': {'type': 'object'},
+    }
+    url = {'type': 'string', 'format': 'uri', 'pattern': '^[Hh][Tt][Tt][Pp][Ss]://',
+           'description': 'HTTPS URL without credentials on a route domain of an Instance of orbitProject.'}
+    orbit = {
+        'driver': {'const': 'orbit'}, **common, 'name': {'type': 'string', 'minLength': 1},
+        'orbitProject': {'type': 'string', 'description': 'Existing Project slug.'},
+        'url': url, 'previewUrl': url,
+        'tools': {'type': 'array', 'maxItems': 32, 'items': {'type': 'object', 'additionalProperties': False, 'required': ['name'], 'properties': {
+            'name': {'type': 'string', 'minLength': 1, 'maxLength': 100, 'pattern': '^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}$(?![\\s\\S])'},
+            'description': {'type': 'string', 'maxLength': 500},
+            'inputSchema': {'type': ['object', 'array', 'null']},
+        }}},
+    }
+    builtin = {'driver': {'const': 'builtin'}, **common, **dict.fromkeys(('url', 'previewUrl', 'orbitProject', 'tools'), False)}
+    return {'type': 'object', 'required': ['id', 'driver'], 'additionalProperties': True,
+            'description': 'Unknown fields round-trip for every driver. IDs are unique in the panel list.',
+            'properties': {'id': {'type': 'string', 'pattern': r'^[a-z0-9-]{1,64}$(?![\s\S])'}, 'driver': conn_panel_driver()},
+            'oneOf': [
+                {'properties': builtin},
+                {'properties': orbit, 'required': ['name', 'orbitProject', 'url']},
+            ]}
+
+
 def conn_settings_body(name):
     """The request body of the two Conn settings writes.
 
@@ -1897,27 +1932,11 @@ def conn_settings_body(name):
         }}},
     }}
     sidebar_hidden_threads = {**attached_threads, 'description': 'Serialized at most 64 KB. The whole list of threads the sidebar hides: each thread once. Only the form is checked; it attaches nothing and opens no access. Null stores an empty list. See /reference/conn#sidebar-hidden-threads.'}
-    panel_item = {'type': 'object', 'additionalProperties': False, 'required': ['id', 'name', 'url'], 'properties': {
-        'id': {'type': 'string', 'minLength': 1, 'maxLength': 48, 'pattern': '^[a-z0-9][a-z0-9-]{0,47}$(?![\\s\\S])', 'description': 'Unique panel slug in the list.'},
-        'name': {'type': 'string', 'minLength': 1, 'maxLength': 100},
-        'url': {'type': 'string', 'minLength': 1, 'maxLength': 1024, 'description': 'Canonical default HTTPS URL (or loopback http://127.0.0.1 / localhost / [::1]) without embedded credentials.'},
-        'previewUrl': {'type': ['string', 'null'], 'maxLength': 1024, 'description': 'Optional active preview/feature-instance route URL overriding `url` without losing the canonical default route. Send null to reset back to `url`.'},
-        'orbitProject': {'type': ['string', 'null'], 'maxLength': 100, 'pattern': '^[a-z0-9][a-z0-9-]{0,99}$(?![\\s\\S])', 'description': 'Optional Orbit Project slug backing this panel so clients and agents can discover or create feature Instances instead of editing `default`.'},
-        'icon': {'type': ['string', 'null'], 'maxLength': 64},
-        'needsProject': {'type': 'boolean'},
-        'platforms': {'type': 'array', 'maxItems': 4, 'items': {'type': 'string', 'enum': ['desktop', 'mobile']}, 'description': 'Optional target platforms. Omit or leave empty for all platforms.'},
-        'capabilities': {'type': 'array', 'maxItems': 8, 'items': {'type': 'string', 'enum': ['orbit.gateway']}, 'description': 'Optional client bridge capabilities. Only `orbit.gateway` (scoped strictly to https://gateway.orbit/api/v1/*) is permitted on profile panels.'},
-        'tools': {'type': 'array', 'maxItems': 32, 'items': {'type': 'object', 'additionalProperties': False, 'required': ['name'], 'properties': {
-            'name': {'type': 'string', 'minLength': 1, 'maxLength': 100, 'pattern': '^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}$(?![\\s\\S])'},
-            'description': {'type': 'string', 'maxLength': 500},
-            'inputSchema': {'type': ['object', 'array', 'null']},
-        }}},
-    }}
     if name == 'conn:profile:panel:upsert':
-        return {**panel_item, 'required': ['name', 'url'], 'description': 'Single synced Orbit-hosted web panel descriptor. `id` is optional and defaults to the `panel_id` path parameter; if supplied it must match.'}
-    panels = {'type': 'object', 'additionalProperties': False, 'required': ['schema', 'items'], 'description': 'Serialized at most 128 KB. Synced Orbit-hosted web panels shared across Conn clients bound to this profile. Null removes the section. See /reference/conn#panels.', 'properties': {
-        'schema': {'type': 'integer', 'minimum': 1, 'maximum': 1000},
-        'items': {'type': 'array', 'maxItems': 32, 'items': panel_item},
+        return {'type': 'object', 'required': ['item'], 'properties': {'item': conn_panel_item()}}
+    panels = {'type': 'object', 'additionalProperties': False, 'required': ['schema', 'items'], 'description': 'The profile panel list. Serialized at most 128 KB. Null removes the section. See /reference/conn#panels.', 'properties': {
+        'schema': {'type': 'integer', 'const': 2},
+        'items': {'type': 'array', 'maxItems': 64, 'items': conn_panel_item()},
     }}
     device_type = '^[a-z][a-z0-9-]{1,23}$'
     if name == 'conn:profile:settings:update':
@@ -2527,6 +2546,8 @@ for route in sorted(routes, key=lambda r: (r['uri'], r['method'])):
     env_route = '/environment/' in path or ('/instances/' in path and ('/database-connections/' in path or '/websocket-apps/' in path))
     for p in params:
         sch, desc = PARAM_SCHEMAS.get(p, ({'type': 'string'}, ''))
+        if p == 'profile' and route['name'].startswith('conn:profile:'):
+            sch, desc = {'type': ['string', 'integer']}, 'Conn profile name or numeric ID. A matching numeric ID takes precedence.'
         if p == 'target' and route['name'] == 'instance:node-service:detach':
             sch, desc = {'type': 'integer', 'minimum': 1}, 'Numeric Node service target attachment ID.'
         if p == 'entry' and route['name'].startswith('project:document:'):
@@ -2645,6 +2666,24 @@ for route in sorted(routes, key=lambda r: (r['uri'], r['method'])):
         body_schema, body_required = direct_run_body(), True
     if route['name'] in ('conn:profile:settings:update', 'conn:profile:settings:patch', 'conn:profile:panel:upsert'):
         body_schema, body_required = conn_settings_body(route['name']), True
+    if route['name'] == 'conn:thread:usage:record' and body_schema:
+        model_usage = {
+            'type': 'object',
+            'additionalProperties': False,
+            'properties': {
+                **{k: {'type': ['integer', 'null'], 'minimum': 0} for k in (
+                    'tokens', 'input_tokens', 'cached_input_tokens', 'cache_creation_tokens',
+                    'output_tokens', 'reasoning_tokens', 'peak_context_tokens', 'model_calls',
+                    'tool_uses', 'turn_count', 'duration_ms',
+                )},
+                'cost_usd': {'type': ['number', 'null'], 'minimum': 0},
+            },
+        }
+        body_schema['properties']['usage']['properties']['by_model'] = {
+            'type': ['object', 'null'],
+            'additionalProperties': model_usage,
+            'description': 'Per-model usage keyed by model name.',
+        }
     if route['name'] in ('process:create', 'process:update') and body_schema:
         props = body_schema['properties']
         props['environment'] = {'type': 'object', 'maxProperties': 100,
@@ -2922,6 +2961,10 @@ for route in sorted(routes, key=lambda r: (r['uri'], r['method'])):
                 'operation_id': {'type': ['integer', 'null'], 'description': 'The conn.environment_restart Operation of a restarting answer, or the failed one of a failed dispatch.'}}}
             responses['200'] = envelope({'type': 'object', 'required': ['restarts'], 'additionalProperties': False, 'properties': {'restarts': {'type': 'array', 'items': restart}}},
                 'One answer per Instance; a restarting answer names its Operation, whose result says restarted, skipped or failed.')
+        elif route['name'] == 'conn:profile:panel:list':
+            responses['200'] = envelope({'type': 'object', 'required': ['items', 'version'], 'properties': {
+                'items': {'type': 'array', 'items': {'type': 'object', 'required': ['id', 'driver'], 'properties': {'driver': conn_panel_driver()}, 'additionalProperties': True}},
+                'version': {'type': ['integer', 'null']}}}, 'Panel items and their section version.')
         elif route['name'] == 'conn:environment:session':
             responses['200'] = envelope(ref('ConnHeldSessionData'), "The calling Node's held session; no Operation runs. Cache-Control: no-store.")
             responses['202'] = envelope(ref('OperationData'), 'Accepted conn.session_hold, or the open one of this Node. Follow conn:operation:show, then read again.')

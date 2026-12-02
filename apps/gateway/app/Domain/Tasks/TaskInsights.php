@@ -178,12 +178,40 @@ final class TaskInsights
         }
         $threads = [];
         $threadRows = AgentThread::query()->whereIn('task_group_id', $ids)->orderBy('id')->toBase()
-            ->get(['id', 'task_group_id', 'task_id', 'role', 'model', 'tokens', 'input_tokens', 'cached_input_tokens', 'cost_usd']);
+            ->get(['id', 'task_group_id', 'task_id', 'node_id', 'external_id', 'role', 'model', 'tokens', 'input_tokens', 'cached_input_tokens', 'cost_usd',
+                'usage_revision', 'usage_root_thread_id']);
+        // A Conn root thread's family total already holds each child's usage, so a child thread of a root in the same group on the same
+        // Node counts no tokens of its own: the group counts each token once.
+        $families = [];
         foreach ($threadRows as $thread) {
+            if ($thread->usage_revision !== null && $thread->usage_root_thread_id === null) {
+                $families[$thread->task_group_id.'|'.$thread->node_id.'|'.$thread->external_id] = true;
+            }
+        }
+        $childTokensByFamily = [];
+        foreach ($threadRows as $thread) {
+            $familyKey = $thread->task_group_id.'|'.$thread->node_id.'|'.$thread->usage_root_thread_id;
+            if ($thread->usage_root_thread_id !== null && isset($families[$familyKey])) {
+                $own = self::tokenCount($thread->tokens);
+                if ($own !== null) {
+                    $childTokensByFamily[$familyKey] = ($childTokensByFamily[$familyKey] ?? 0) + $own;
+                }
+            }
+        }
+        foreach ($threadRows as $thread) {
+            $isMatchedChild = $thread->usage_root_thread_id !== null && isset($families[$thread->task_group_id.'|'.$thread->node_id.'|'.$thread->usage_root_thread_id]);
+            $ownTokens = self::tokenCount($thread->tokens);
+            if ($isMatchedChild) {
+                $thread->tokens = $thread->input_tokens = $thread->cached_input_tokens = $thread->cost_usd = null;
+            } elseif ($thread->usage_revision !== null && $thread->usage_root_thread_id === null && $ownTokens !== null) {
+                $rootKey = $thread->task_group_id.'|'.$thread->node_id.'|'.$thread->external_id;
+                $ownTokens = max(0, $ownTokens - ($childTokensByFamily[$rootKey] ?? 0));
+            }
             $threads[self::number($thread->task_group_id)][] = [
                 'id' => self::number($thread->id), 'task' => self::number($thread->task_id),
                 'role' => ValidatedData::string($thread->role), 'model' => ValidatedData::nullableString($thread->model),
-                'tokens' => self::tokenCount($thread->tokens), 'input' => self::tokenCount($thread->input_tokens),
+                'tokens' => self::tokenCount($thread->tokens), 'own_tokens' => $ownTokens,
+                'input' => self::tokenCount($thread->input_tokens),
                 'cached' => self::tokenCount($thread->cached_input_tokens),
                 'cost' => is_numeric($thread->cost_usd) ? (float) $thread->cost_usd : null,
             ];
@@ -237,11 +265,13 @@ final class TaskInsights
             $input = $split === [] ? null : array_sum(array_column($split, 'input'));
             $cached = $split === [] ? null : array_sum(array_column($split, 'cached'));
             $replaced = 0;
+            foreach ($groupThreads as $thread) {
+                if ($thread['own_tokens'] !== null && $thread['role'] === 'implementer' && $newest[$thread['task']] !== $thread['id']) {
+                    $replaced += $thread['own_tokens'];
+                }
+            }
             $cost = $tokens === null ? null : 0.0;
             foreach ($known as $thread) {
-                if ($thread['role'] === 'implementer' && $newest[$thread['task']] !== $thread['id']) {
-                    $replaced += $thread['tokens'];
-                }
                 $cost = $cost === null || ($thread['cost'] === null && $thread['tokens'] > 0) ? null : $cost + ($thread['cost'] ?? 0.0);
             }
             // A task's pull request merged, by Orbit or by a person, when it has a merge time.

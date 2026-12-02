@@ -39,6 +39,8 @@ A Node reaches the servers it registered and the server of each Instance it host
 
 Devices bind to a shared profile (`GET /me`, `PUT /me/profile`) storing settings JSON up to 4 MB across top-level sections (`workspaces`, `appearance`, `devices.<type>`, `attachedThreads`, `sidebarHiddenThreads`, `panels`) at `GET/PUT/PATCH /api/v1/conn/profiles/{profile}/settings`. `PATCH` updates individual sections with per-section optimistic versioning (`409 conn.settings_version_conflict` on stale versions). `PUT` checks the profile `version` and replaces only the included `workspaces`, `appearance`, and `devices` sections while preserving omitted sections; sending `attachedThreads`, `sidebarHiddenThreads`, or `panels` to `PUT` returns HTTP `422` (`validation.failed`). Profiles have no `DELETE` endpoint.
 
+Every profile URL accepts the profile name or numeric ID in `{profile}`. An existing numeric ID takes precedence over a name with the same digits.
+
 ### Attached threads
 
 `attachedThreads` tracks threads pinned to the user's profile across devices so switching devices preserves open thread tabs.
@@ -49,9 +51,28 @@ Devices bind to a shared profile (`GET /me`, `PUT /me/profile`) storing settings
 
 ### Panels
 
-`panels` stores descriptors for web panels hosted on Orbit (`{"schema": 1, "items": [{"id", "name", "url", "previewUrl"?, "orbitProject"?, "icon"?, "needsProject"?, "platforms"?, "capabilities"?, "tools"?}]}`), up to 32 panels and 128 KB. `url` holds the canonical default route, usually the `default` Instance. Optional `previewUrl` temporarily points clients at a route for a feature Instance without changing `url`. Optional `orbitProject` names the slug of the backing Orbit Project so clients and agents can discover or create feature Instances instead of modifying `default`. Optional `capabilities` accepts `"orbit.gateway"` so trusted Orbit panels can call the Gateway API through the client's local bridge.
+The `panels` section holds the profile's ordered panel list. It accepts up to 64 items and 128 KB. Each item has a unique `id` of 1 to 64 lowercase letters, digits or hyphens and a `driver` of `builtin` or `orbit`. Stored descriptors without a driver read as `orbit` in schema 2.
 
-Any agent or client on any active Node can patch `panels` via `PATCH /api/v1/conn/profiles/{profile}/settings` (`conn-profile-settings-patch`), or atomically upsert or remove a single panel via `PUT /api/v1/conn/profiles/{profile}/panels/{panel_id}` (`conn-profile-panel-upsert`) and `DELETE /api/v1/conn/profiles/{profile}/panels/{panel_id}` (`conn-profile-panel-delete`, returning `404 conn.panel_not_found` when absent), broadcasting `conn.profile.updated` to every device bound to that profile.
+```json
+{"schema": 2, "items": [{"id": "radar", "driver": "orbit", "name": "Radar", "url": "https://radar.conn-radar.test", "orbitProject": "conn-radar"}]}
+```
+
+| Driver | Fields |
+| --- | --- |
+| `builtin` | Optional strings `name` and `icon`, booleans `enabled` and `needsProject`, integer `order`, and JSON object `settings`. Orbit refuses `url`, `previewUrl`, `orbitProject`, and `tools`, even when empty. |
+| `orbit` | Requires `name`, an existing Project slug in `orbitProject`, and `url`. Accepts `previewUrl`, `tools`, and the display and settings fields of `builtin`. |
+
+Both drivers preserve unknown item fields, including empty strings, objects, and lists. A panel upsert or settings patch with an unsupported driver returns `validation.failed` (422).
+
+Both Orbit URLs must use HTTPS and a Route domain of a default or feature Instance of the named Project. An Orbit panel can declare up to 32 tools. Each tool needs a unique `name` of 1 to 100 characters starting with a letter or digit and containing only letters, digits, underscores, dots, or hyphens. Optional `description` is a string up to 500 characters. Optional `inputSchema` is a JSON object, array, or null.
+
+| MCP tool | HTTP operation under `/api/v1/conn/profiles/{profile}` | Result |
+| --- | --- | --- |
+| `conn-profile-panel-list` | `GET /panels` | Returns `items` in stored order and their section `version`. Before the first write, an absent section returns `[]` and `null`. |
+| `conn-profile-panel-upsert` | `PUT /panels` with `{"item": {...}}` | Replaces the item with that ID in place or appends a new item. Returns the updated settings document. |
+| `conn-profile-panel-delete` | `DELETE /panels/{panel_id}` | Removes the item and returns the updated settings document. An unknown ID returns `404 conn.panel_not_found`. |
+
+To replace the whole list, patch `sections.panels` with its last-read version and the schema 2 value. Send version 0 for an unwritten section. A stale version returns `409 conn.settings_version_conflict`. Every successful write publishes the usual [profile event](#profile-events). For shell usage, see [Conn commands](/cli/conn).
 
 ### Profile events
 
@@ -204,6 +225,35 @@ The thread index exposes the librarian's `classification`: `existing` with a Pro
 
 A model outage or invalid answer leaves the thread unfiled. The job has at most three attempts, with retries after 15 seconds and then 60 seconds. On exhaustion the index shows `given_up` with the last `error_code`, and later pushes and polls do not restart the job.
 
+### Thread usage
+
+Conn Server pushes each thread's usage with `POST /api/v1/conn/environments/{environment}/threads/{threadId}/usage` (`conn:thread:usage:record`). It reads the usage back with `GET` on the same path (`conn:thread:usage:show`). Both take the access of `conn:thread:record` and record no Activity.
+
+The body is the snapshot of one thread: `{thread_id, parent_thread_id, root_thread_id, revision, driver, provider_instance_id, model, usage}`. The `usage` object holds `status`, `tokens`, `input_tokens`, `cached_input_tokens`, `cache_creation_tokens`, `output_tokens`, `reasoning_tokens`, `peak_context_tokens`, `model_calls`, `tool_uses`, `turn_count`, `duration_ms`, `cost_usd` and `by_model`. `by_model` is an object keyed by model name holding the same counts and `cost_usd` for each model. `tokens`, `input_tokens`, `cached_input_tokens`, `output_tokens` and `model_calls` are required integers; the other counts and `cost_usd` may be null. `input_tokens` includes `cached_input_tokens`.
+
+A root names itself as `root_thread_id` and has no parent. A child names both. A body whose `thread_id` differs from the path's fails with `conn.thread_usage_thread_mismatch` (422).
+
+The Gateway stores the snapshot as sent in `conn_thread_usages`, one row per environment and thread:
+
+- A higher `revision` replaces the row.
+- A lower revision changes nothing and answers `200` with the stored row.
+- The same body again changes nothing and answers `200`.
+- The same revision with another body fails with `conn.thread_usage_conflict` (409).
+- A thread's first snapshot answers `201`.
+- `GET` answers `conn.thread_usage_missing` (404) for a thread with no snapshot.
+
+The answer holds the stored row and its `family`. The family has its root, its `revision`, its number of `threads`, and its `usage` total over every stored row with that root. The family revision is the sum of its members' revisions. The total's peak context is the largest member's. Its cost is null when a member with tokens sent no cost.
+
+Every accepted push (higher revision) recomputes the family total from the stored rows, one recompute per root at a time; lower revisions and identical replays return early without recomputing. When a push changes a thread's `root_thread_id`, both affected families are locked and recomputed, clearing an emptied root's Conn-projected usage. Recompute updates the task agent threads on the environment's Node:
+
+- The agent thread of the root takes the family total. A former root whose own row names another root takes its own row.
+- The agent thread of a child takes only its own row.
+- Within an unchanged family, an agent thread keeps the highest revision it took; a membership move can legitimately lower a former root's family sum.
+
+So children that arrive before their root get counted, and an agent thread that links to its Conn thread after the pushes gets its stored usage immediately without waiting for another push.
+
+An agent thread's `input_tokens` excludes the cache, as [task insights](/reference/tasks#task-insights) read it. A group's insights skip a child's tokens when the root of its family is in the same group, so each token counts once.
+
 ## Tasks panel
 
 When the `tasks` extension is enabled, Conn reads tasks and detail snapshots via `GET /api/v1/conn/tasks` and `GET /api/v1/conn/tasks/{task}` and stays current through [task realtime events](/reference/events#tasks).
@@ -292,11 +342,13 @@ All Conn endpoints live under `/api/v1/conn` and are summarized below:
 | `GET /me`, `PUT /me/profile` | Caller identity, profile binding, and profile event key |
 | `PUT/GET /me/push-device`, `DELETE /me/push-device/{device}` | iOS push device registration, lookup, and removal (behind `ORBIT_CONN_PUSH`) |
 | `GET /realtime` | NATS WebSocket endpoint discovery (`data.nats_url`, nullable) for `PROFILE_NOTICES` |
+| `GET/PUT /profiles/{profile}/panels`, `DELETE /profiles/{profile}/panels/{panel_id}` | List, upsert or remove [profile panels](#panels) |
 | `GET/POST /profiles`, `GET/PUT/PATCH /profiles/{profile}/settings` | Profile creation, listing, and settings document management |
 | `GET/POST /environments`, `DELETE /environments/{env}` | T3 server listing, registration, and idempotent host-server unregistration (`conn.environment_is_instance` 409 for container servers) |
 | `GET/POST /environments/{env}/pairings`, `GET /environments/{env}/pairings/{pairing}`, `POST /environments/{env}/pairings/revoke` | Device pairing creation, lookup, and revocation |
 | `GET /environments/{env}/session`, `POST /environments/{env}/sessions/cleanup` | Held session retrieval and stale session cleanup |
 | `GET /threads`, `POST /environments/{env}/threads` | Thread index reads and recording |
+| `GET/POST /environments/{env}/threads/{thread}/usage` | [Thread usage](#thread-usage) snapshots and family totals |
 | `POST /environments/{env}/attention`, `POST /managed/attention` | Native and managed Conn Server attention event ingestion (behind `ORBIT_CONN_PUSH`) |
 | `GET /projects`, `GET /projects/{project}/branches`, `GET /projects/{project}/instances/check`, `POST /projects/{project}/instances` | Project discovery, branch listing, and clone creation |
 | `GET /instances/{instance}/work`, `POST /instances/{instance}/{complete,destroy,t3-restart}`, `POST /nodes/{node}/t3-restart` | Clone workspace inspection, completion, removal, and T3 restarts |

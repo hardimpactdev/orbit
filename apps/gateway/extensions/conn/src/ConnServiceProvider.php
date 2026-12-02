@@ -21,8 +21,10 @@ use App\Domain\Operations\OperationRecordCoordinator;
 use App\Domain\Operations\OperationSecretSource;
 use App\Domain\RoutedClients\RoutedClientApply;
 use App\Infrastructure\Gateway\GatewayQueueRedis;
+use App\Models\AgentThread;
 use App\Providers\ExtensionServiceProvider;
 use Illuminate\Console\Scheduling\Schedule;
+use Orbit\Extensions\Conn\Actions\RecordConnThreadUsageAction;
 use Orbit\Extensions\Conn\Console\AdvanceConnOwedWorkCommand;
 use Orbit\Extensions\Conn\Console\EnrolConnManagedTargetCommand;
 use Orbit\Extensions\Conn\Console\PruneConnAttentionEventsCommand;
@@ -103,6 +105,18 @@ final class ConnServiceProvider extends ExtensionServiceProvider
     public function boot(): void
     {
         $this->loadRoutesFrom(__DIR__.'/../routes/api.php');
+        // Late-linking an agent thread to a Conn thread applies any already-stored Conn usage without waiting for another push.
+        AgentThread::saved(static function (AgentThread $thread): void {
+            if (! app(ExtensionStore::class)->enabled('conn')) {
+                return;
+            }
+            if (($thread->wasRecentlyCreated || $thread->wasChanged(['external_id', 'node_id']))
+                && $thread->node_id !== null
+                && $thread->external_id !== ''
+                && ! $thread->isPending()) {
+                app(RecordConnThreadUsageAction::class)->applyStoredToAgentThread($thread);
+            }
+        });
         $this->commands([
             RenewConnEnvironmentsCommand::class,
             AdvanceConnOwedWorkCommand::class,

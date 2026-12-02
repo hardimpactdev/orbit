@@ -21,19 +21,17 @@ final readonly class UpsertConnProfilePanelAction
     /**
      * @param  array<string, mixed>  $panel
      */
-    public function execute(ConnProfile $profile, Node $caller, string $panelId, array $panel): ConnProfile
+    public function execute(ConnProfile $profile, Node $caller, array $panel): ConnProfile
     {
-        return DB::transaction(function () use ($profile, $caller, $panelId, $panel): ConnProfile {
+        return DB::transaction(function () use ($profile, $caller, $panel): ConnProfile {
             $locked = ConnProfile::query()->lockForUpdate()->findOrFail($profile->id);
             $existing = $locked->settings[ConnProfileSections::Panels] ?? null;
-            $schema = is_array($existing) && is_int($existing['schema'] ?? null) ? $existing['schema'] : 1;
             $items = is_array($existing) && is_array($existing['items'] ?? null) ? array_values($existing['items']) : [];
 
-            $panel['id'] = $panelId;
             $replaced = false;
 
             foreach ($items as $index => $item) {
-                if (is_array($item) && ($item['id'] ?? null) === $panelId) {
+                if (is_array($item) && ($item['id'] ?? null) === $panel['id']) {
                     $items[$index] = $panel;
                     $replaced = true;
                     break;
@@ -50,7 +48,7 @@ final readonly class UpsertConnProfilePanelAction
                 ]);
             }
 
-            $nextPanels = ['schema' => $schema, 'items' => $items];
+            $nextPanels = ['schema' => ConnProfileSections::PanelsSchema, 'items' => $items];
 
             if (ConnProfileSections::encodedSize($nextPanels) > ConnProfileSections::MaxPanelsBytes) {
                 throw ValidationException::withMessages([

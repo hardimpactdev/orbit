@@ -45,6 +45,7 @@ A task that owns a [task copy](/reference/tasks#task-copy) runs its turns in it.
 - Orbit stops a run that asks only while it waits for exactly the questions Orbit stored. A run that someone answered meanwhile, or that now asks for an approval or something else, goes on, and the turn fails with `tasks.copy_question_unstopped` or `tasks.copy_question_unread`.
 - The transcript holds message text only.
 - The thread's token metrics are the sum over every provider turn that T3 holds for its T3 thread. When a provider turn has no complete usage, or the read fails, they stay as they were: null on a new thread, never 0.
+- A turn's `usage` is either a family snapshot or five legacy counts. A family snapshot has the fields of a [Conn thread usage](/reference/conn#thread-usage) `usage`, with input that includes the cache, and the family `revision`. It replaces the thread's metrics only when the thread is not a matched Conn child and that revision is not lower than the one the thread holds, so it never undoes a newer Conn push or overwrites a child's own row. Five legacy counts, `tokens`, `input_tokens`, `cached_input_tokens`, `output_tokens` and `model_calls`, with input that excludes the cache, replace those five only on an unversioned thread that is not a matched Conn child, so they never displace a versioned family. One mapper handles both, and the thread's `input_tokens` always excludes the cache.
 
 
 ## How it works

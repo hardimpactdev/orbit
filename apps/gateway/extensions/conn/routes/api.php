@@ -26,6 +26,7 @@ use Orbit\Extensions\Conn\Http\Controllers\ConnReservationsController;
 use Orbit\Extensions\Conn\Http\Controllers\ConnSessionsController;
 use Orbit\Extensions\Conn\Http\Controllers\ConnTasksController;
 use Orbit\Extensions\Conn\Http\Controllers\ConnThreadsController;
+use Orbit\Extensions\Conn\Http\Controllers\ConnThreadUsageController;
 use Orbit\Extensions\Conn\Http\Middleware\AuthenticateConnManagedTarget;
 use Orbit\Extensions\Conn\Http\Middleware\RequireConnManagedTargets;
 use Orbit\Extensions\Conn\Http\Middleware\RequireConnPush;
@@ -65,21 +66,14 @@ Route::middleware([
         });
         Route::get('profiles', [ConnProfilesController::class, 'index'])->name('conn:profile:list');
         Route::post('profiles', [ConnProfilesController::class, 'store'])->name('conn:profile:create');
-        Route::get('profiles/{profile}/settings', [ConnProfilesController::class, 'settings'])
-            ->whereNumber('profile')
-            ->name('conn:profile:settings:show');
-        Route::put('profiles/{profile}/settings', [ConnProfilesController::class, 'replaceSettings'])
-            ->whereNumber('profile')
-            ->name('conn:profile:settings:update');
-        Route::patch('profiles/{profile}/settings', [ConnProfilesController::class, 'patchSettings'])
-            ->whereNumber('profile')
-            ->name('conn:profile:settings:patch');
-        Route::put('profiles/{profile}/panels/{panel_id}', [ConnProfilesController::class, 'upsertPanel'])
-            ->whereNumber('profile')
-            ->name('conn:profile:panel:upsert');
-        Route::delete('profiles/{profile}/panels/{panel_id}', [ConnProfilesController::class, 'deletePanel'])
-            ->whereNumber('profile')
-            ->name('conn:profile:panel:delete');
+        Route::prefix('profiles/{profile}')->where(['profile' => '.+'])->controller(ConnProfilesController::class)->group(function (): void {
+            Route::get('settings', 'settings')->name('conn:profile:settings:show');
+            Route::put('settings', 'replaceSettings')->name('conn:profile:settings:update');
+            Route::patch('settings', 'patchSettings')->name('conn:profile:settings:patch');
+            Route::get('panels', 'panels')->name('conn:profile:panel:list');
+            Route::put('panels', 'upsertPanel')->name('conn:profile:panel:upsert');
+            Route::delete('panels/{panel_id}', 'deletePanel')->name('conn:profile:panel:delete');
+        });
         Route::get('projects/{project}/branches', [ConnProjectBranchesController::class, 'index'])->whereNumber('project')->name('conn:project:branches');
         Route::get('projects', [ConnProjectsController::class, 'index'])->withoutMiddleware(RecordCommandActivity::class)->name('conn:project:list');
         Route::get('projects/{project}/instances/check', [ConnProjectsController::class, 'checkInstanceName'])
@@ -110,6 +104,11 @@ Route::middleware([
         });
         Route::get('threads', [ConnThreadsController::class, 'index'])->withoutMiddleware(RecordCommandActivity::class)->name('conn:thread:list');
         Route::post('environments/{environment}/threads', [ConnThreadsController::class, 'store'])->name('conn:thread:record');
+        // Thread usage (/reference/conn#thread-usage): Conn Server pushes it after every run, so it records no activity.
+        Route::withoutMiddleware(RecordCommandActivity::class)->group(function (): void {
+            Route::post('environments/{environment}/threads/{threadId}/usage', [ConnThreadUsageController::class, 'store'])->name('conn:thread:usage:record');
+            Route::get('environments/{environment}/threads/{threadId}/usage', [ConnThreadUsageController::class, 'show'])->name('conn:thread:usage:show');
+        });
         Route::get('environments/{environment}/pairings', [ConnPairingsController::class, 'index'])->name('conn:pairing:list');
         Route::get('environments/{environment}/pairings/{pairing}', [ConnPairingsController::class, 'show'])->whereNumber('pairing')->name('conn:pairing:show');
         Route::post('environments/{environment}/pairings', [ConnPairingsController::class, 'store'])->name('conn:pairing:create');

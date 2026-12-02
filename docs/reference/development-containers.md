@@ -395,6 +395,8 @@ Developers interact with a clone's T3 server directly through Conn; task copies 
 
 `operation-task-copy-turn` drives container T3 turns using `swamp/ansible/t3_copy_rpc.mjs`.
 
+The Gateway projects a turn's `usage` onto its agent thread through the shared thread usage mapper. A family snapshot applies only when its revision is not lower than the thread's, and five legacy counts still apply ([task:turn](/cli/task/turn), [Thread usage](/reference/conn#thread-usage)).
+
 #### Idle task copies
 
 A task copy runs Orbit's turns, and its user may also run turns of their own in it. When the Gateway builds a Node converge's input (`InstanceHostIntent`), it names in each copy's `t3_files` entry the runs that no Orbit turn owns any more: `abandoned` (`TaskTurn::abandoned`). Each comes from a `tasks.copy_turn` that ended unsettled, for example by a cancel, a failure or a timeout, and whose Swamp run has a recorded end.

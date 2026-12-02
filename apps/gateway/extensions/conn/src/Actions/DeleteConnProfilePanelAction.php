@@ -23,7 +23,6 @@ final readonly class DeleteConnProfilePanelAction
         return DB::transaction(function () use ($profile, $caller, $panelId): ConnProfile {
             $locked = ConnProfile::query()->lockForUpdate()->findOrFail($profile->id);
             $existing = $locked->settings[ConnProfileSections::Panels] ?? null;
-            $schema = is_array($existing) && is_int($existing['schema'] ?? null) ? $existing['schema'] : 1;
             $items = is_array($existing) && is_array($existing['items'] ?? null) ? array_values($existing['items']) : [];
 
             $remaining = [];
@@ -47,7 +46,7 @@ final readonly class DeleteConnProfilePanelAction
                 );
             }
 
-            $nextPanels = ['schema' => $schema, 'items' => $remaining];
+            $nextPanels = ['schema' => ConnProfileSections::PanelsSchema, 'items' => $remaining];
 
             return $this->apply->execute($locked, $caller, [ConnProfileSections::Panels => $nextPanels]);
         });
