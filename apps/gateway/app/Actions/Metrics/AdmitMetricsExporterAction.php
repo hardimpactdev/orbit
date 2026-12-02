@@ -47,9 +47,7 @@ final readonly class AdmitMetricsExporterAction
         if ($node->platform !== 'linux') {
             throw new ResourceOperationException('metrics.platform_unsupported', 'Metrics exporters require Linux.', 422);
         }
-        if (! $enabled && $node->roles()->where('role', RoleName::Metrics)->exists()) {
-            throw new ResourceOperationException('node.role_conflict', 'The metrics node exporter cannot be disabled.', 422);
-        }
+        $this->rejectDisableOnMetricsNode($node, $enabled);
         if (! $this->eligibility->allows($node)) {
             throw new ResourceOperationException('metrics.exporter_node_ineligible', 'Metrics exporters require managed WireGuard SSH access.', 409);
         }
@@ -69,6 +67,7 @@ final readonly class AdmitMetricsExporterAction
             if (($existing = $idempotency->replay($kind)) !== null) {
                 return $existing;
             }
+            $this->rejectDisableOnMetricsNode($node, $enabled);
             $preference = $enabled ? ExporterPreference::Enabled : ExporterPreference::Disabled;
             $local = $localReady && $metrics === null && $this->qualifiesForLocalPlan($locked, $kind, $enabled, $idempotency);
             $this->preferences->put($node->id, $preference);
@@ -102,6 +101,13 @@ final readonly class AdmitMetricsExporterAction
 
             return $this->operations->execute($kind, 'metrics', $metrics?->id ?? $node->id, $node->id, $input, 'operator', $requestId);
         });
+    }
+
+    private function rejectDisableOnMetricsNode(Node $node, bool $enabled): void
+    {
+        if (! $enabled && $node->roles()->where('role', RoleName::Metrics)->exists()) {
+            throw new ResourceOperationException('node.role_conflict', 'The metrics node exporter cannot be disabled.', 422);
+        }
     }
 
     private function qualifiesForLocalPlan(Node $node, string $kind, bool $enabled, OperationIdempotency $idempotency): bool
