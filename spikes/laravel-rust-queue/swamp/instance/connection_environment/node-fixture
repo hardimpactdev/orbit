@@ -57,7 +57,8 @@ case "${1:?}" in
                 storage/framework/cache storage/framework/cache/data storage/framework/views \
                 storage/framework/sessions storage/logs
         '
-        inside tar --extract --no-same-owner --directory /srv/workspace <"$base/vendor.tar"
+        inside runuser -u www-data -- tar --extract --no-same-owner --directory /srv/workspace <"$base/vendor.tar"
+        inside runuser -u www-data -- test -r /srv/workspace/vendor/autoload.php
         inside test -x "$php"
         inc "$project" file push --uid 33 --gid 33 --mode 0640 - "$guest/srv/workspace/.env" <<'ENV'
 PROOF_CONNECTION="before"
