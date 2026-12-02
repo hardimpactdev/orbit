@@ -511,7 +511,8 @@
     "tasks.sync": {
       "blockers": [
         "A live paired Swamp run needs a reserved disposable app-dev copy, authenticated NATS and executor, and a trusted HTTPS fixture origin.",
-        "Qualify cancellation and retry against delivered Node receipts. Rust retains the bounded error code and omits the stock diagnostic detail."
+        "Qualify cancellation and retry against delivered Node receipts. Rust retains the bounded error code and omits the stock diagnostic detail.",
+        "Parent 665356872e readiness check blocked before admission. Qualify two disposable external task copies and provide authenticated NATS, a live executor, and an isolated TLS Git origin. Evidence at spikes/laravel-rust-queue/swamp/tasks/sync/evidence/parent-665356872e-preflight.json."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:17Z",

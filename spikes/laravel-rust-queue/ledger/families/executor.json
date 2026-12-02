@@ -85,7 +85,8 @@
     },
     "executor.proof": {
       "blockers": [
-        "An isolated app-dev clone booted a release-pinned executor and exposed its private socket. Live parity requires paired enrolled observers, a serving Reverb and an authorized result listener with dedicated Valkey."
+        "An isolated app-dev clone booted a release-pinned executor and exposed its private socket. Live parity requires paired enrolled observers, a serving Reverb and an authorized result listener with dedicated Valkey.",
+        "Parent 665356872e readiness check blocked before admission. Provision two enrolled executor leases with a serving Reverb, authorized result listener, and dedicated Valkey. Evidence at spikes/laravel-rust-queue/swamp/executor/proof/evidence/parent-665356872e-preflight.json."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:29:07Z",
