@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+assets=${1:?asset directory}
+skopeo=${SKOPEO:-/opt/incus/bin/skopeo}
+for volume in / /srv/inner-pool; do
+    [[ $(df --output=pcent "$volume" | tail -1 | tr -dc 0-9) -lt 75 ]]
+done
+mkdir -p "$assets/images/grafana"
+scratch=$(mktemp -d "$assets/download-XXXXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+curl -fsSL --retry 3 https://download.docker.com/linux/static/stable/x86_64/docker-29.1.3.tgz \
+    -o "$scratch/docker-29.1.3.tgz"
+curl -fsSL --retry 3 https://github.com/nats-io/nats-server/releases/download/v2.15.2/nats-server-v2.15.2-linux-amd64.tar.gz \
+    -o "$scratch/nats-server-v2.15.2-linux-amd64.tar.gz"
+(
+    cd "$scratch"
+    sha256sum --check <<'DIGESTS'
+c019c608ba2bb009dd673f3230e4d743f36a78d36166c6c2444c05d0aa9ff0d9  docker-29.1.3.tgz
+67cb8e10bc6f0c4b47f75a728529a20953dbae2a4f9a4a52ae8517d65ae303ff  nats-server-v2.15.2-linux-amd64.tar.gz
+DIGESTS
+)
+repo=docker.io/grafana/grafana
+index=sha256:a1701c2180249361737a99a01bc770db39381640e4d631825d38ff4535efa47d
+platform=sha256:5749a0e982878aedaa2d320ed14d3bdce7a040a938f482258670009d419a597f
+mkdir "$scratch/grafana"
+"$skopeo" inspect --raw "docker://$repo@$index" >"$scratch/grafana/index.json"
+[[ sha256:$(sha256sum <"$scratch/grafana/index.json" | cut -d' ' -f1) == "$index" ]]
+jq -e --arg digest "$platform" 'any(.manifests[]; .digest == $digest and .platform.os == "linux" and .platform.architecture == "amd64")' \
+    "$scratch/grafana/index.json" >/dev/null
+printf '%s\n' "$index" >"$scratch/grafana/index.digest"
+printf '%s\n' "$platform" >"$scratch/grafana/platform.digest"
+printf '12.1.1\n' >"$scratch/grafana/tag"
+printf '%s\n' '{"default":[{"type":"reject"}],"transports":{"docker":{"docker.io/grafana/grafana":[{"type":"insecureAcceptAnything"}]}}}' >"$scratch/policy.json"
+"$skopeo" --policy "$scratch/policy.json" copy --preserve-digests "docker://$repo@$platform" "dir:$scratch/grafana/platform"
+[[ sha256:$(sha256sum <"$scratch/grafana/platform/manifest.json" | cut -d' ' -f1) == "$platform" ]]
+# A previous verified asset tree can coexist with the new one until staging finishes.
+mkdir -p "$assets/images/grafana/grafana"
+cp -R "$scratch/grafana/." "$assets/images/grafana/grafana/"
+mv "$scratch/"*.tgz "$assets/"

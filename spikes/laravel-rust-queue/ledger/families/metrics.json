@@ -4,9 +4,8 @@
   "operations": {
     "metrics.credentials_reset": {
       "blockers": [
-        "Bind Metrics role convergence, removal and relocation through the generic Node role paths to the durable metrics:role fence. Dedicated Metrics enable, removal and reset admission already share this fence.",
-        "Wire protected Laravel setting reads and guarded generation promotion to the persisted Rust owner.",
-        "Qualify Gateway WireGuard reachability and run a paired disposable Grafana credential-reset proof through both ordinary Gateway paths."
+        "Advertise the exact metrics.credentials_reset local plan on the private Rust worker socket before ordinary Gateway admission can bind it.",
+        "Complete the Rust leg against the disposable Grafana fixture and record paired parity. The stock PHP leg passed with protected generation promotion and zero leftovers."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:55:47Z",
@@ -21,7 +20,8 @@
       "implementation": {
         "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/families/core_ops/metrics_credentials_reset.rs"
+          "spikes/laravel-rust-queue/src/families/core_ops/metrics_credentials_reset.rs",
+          "spikes/laravel-rust-queue/src/families/core_ops/metrics_credentials_worker.rs"
         ],
         "status": "blocked",
         "uses_laravel_rust_012": true,
@@ -49,6 +49,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T17:36:36.067Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/metrics/credentials_reset/transport-proof.yaml"
+        },
+        {
+          "case_id": "rotate-grafana-admin-once-stock",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/metrics/credentials_reset/evidence/sabre-stock.json",
+          "notes": "The ordinary Gateway accepted the operation and the original native workflow rotated Grafana 12.1.1. Independent logins, protected generation promotion, keyed replay, lock release, and cleanup passed.",
+          "php_vs_rust_parity": false,
+          "run_id": "6bdafd12-5999-4276-8bfe-a24301412923",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T20:44:26Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/metrics/credentials_reset/paired.yaml"
         }
       ]
     },
@@ -205,5 +215,5 @@
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T18:23:57Z"
+  "updated_at": "2026-12-02T20:44:26Z"
 }
