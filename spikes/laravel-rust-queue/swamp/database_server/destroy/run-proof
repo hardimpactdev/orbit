@@ -3,21 +3,28 @@
 # MDBD_NATS_BIN (pinned nats-server), MDBD_EXECUTOR_BIN, and MDBD_NATS_PORT.
 set -euo pipefail
 
-scenario=${1:?supply record, container, close, read, write or update}
+scenario=${1:?supply record, container, close, read, write, update, managed or import}
 binary=${2:?supply the integrated Rust Gateway binary}
 stock_port=${3:?supply an unused nested Gateway port for stock PHP}
 candidate_port=${4:?supply a second unused port for PHP routing to Rust}
-case "$scenario" in record|container|close|read|write|update) ;; *) exit 2 ;; esac
+case "$scenario" in record|container|close|read|write|update|managed|import) ;; *) exit 2 ;; esac
 [[ -x "$binary" && "$stock_port" =~ ^[2-5][0-9]{4}$ && "$candidate_port" =~ ^[2-5][0-9]{4}$ && "$stock_port" != "$candidate_port" ]]
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 stage="/home/orbit/mdbd-$(openssl rand -hex 8)"
 stock="http://10.45.0.1:$stock_port"
 candidate="http://10.45.0.1:$candidate_port"
 workflow=migration-database-server-destroy-paired
+proof="$here"
 if [[ "$scenario" == close ]]; then
     workflow=migration-database-server-close-signed
 elif [[ "$scenario" =~ ^(read|write|update)$ ]]; then
     workflow=migration-database-connection-signed
+elif [[ "$scenario" == managed ]]; then
+    proof="$here/../../database/destroy"
+    workflow=migration-managed-database-destroy-paired
+elif [[ "$scenario" == import ]]; then
+    proof="$here/../../database/import"
+    workflow=migration-managed-database-import-paired
 fi
 gateway=(sudo -n incus exec nested-gateway --)
 orbit=(runuser -u orbit -- env HOME=/home/orbit)
@@ -60,7 +67,35 @@ finish() {
     exit "$status"
 }
 trap finish EXIT
-remote tee "$stage/fixture.py" < "$here/fixture.py" >/dev/null
+if [[ "$scenario" == managed || "$scenario" == import ]]; then
+    remote tee "$stage/fixture.py" < "$proof/../destroy/fixture.py" >/dev/null
+    remote tee "$stage/stock.py" < "$proof/../create/stock.py" >/dev/null
+    remote tee "$stage/encryption.php" < "$proof/../destroy/encryption.php" >/dev/null
+else
+    remote tee "$stage/fixture.py" < "$here/fixture.py" >/dev/null
+fi
+if [[ "$scenario" == import ]]; then
+    root=$(git -C "$here" rev-parse --show-toplevel)
+    remote tee "$stage/database.php" < "$root/apps/gateway/routes/api/database.php" >/dev/null
+    remote tee "$stage/orbit.php" < "$root/apps/gateway/config/orbit.php" >/dev/null
+    remote tee "$stage/RouteRustFamily.php" < "$root/apps/gateway/app/Http/Middleware/RouteRustFamily.php" >/dev/null
+    remote bash -ec '
+        stage=$1
+        source=$HOME/orbit/apps/gateway
+        mkdir -p "$stage/gateway/bootstrap/cache" "$stage/gateway/public" "$stage/gateway/routes"
+        for entry in "$source"/* "$source/.env"; do
+            case "${entry##*/}" in bootstrap|public|routes|config) continue ;; esac
+            ln -s "$entry" "$stage/gateway/"
+        done
+        cp "$source/bootstrap/app.php" "$source/bootstrap/providers.php" "$stage/gateway/bootstrap/"
+        cp "$source/public/index.php" "$stage/gateway/public/"
+        sed -i "/^\/\/ Bootstrap Laravel/i require __DIR__.\x27/../../RouteRustFamily.php\x27;" "$stage/gateway/public/index.php"
+        cp -R "$source/routes/." "$stage/gateway/routes/"
+        cp -R "$source/config" "$stage/gateway/config"
+        cp "$stage/orbit.php" "$stage/gateway/config/orbit.php"
+        cp "$stage/database.php" "$stage/gateway/routes/api/database.php"
+    ' bash "$stage"
+fi
 if [[ "$workflow" == migration-database-connection-signed ]]; then
     remote tee "$stage/stock.py" < "$here/../../database/read/stock.py" >/dev/null
     remote tee "$stage/connection.py" < "$here/../../database/read/signed.py" >/dev/null
@@ -109,7 +144,7 @@ print(db.execute(\"select id from nodes where name=?\", (\"app-dev\",)).fetchone
             trap "rm -f database.der" EXIT
             tail -c 32 database.der | base64 -w0 > database.key
             openssl pkey -inform DER -in database.der -pubout -outform DER | tail -c 32 | base64 -w0
-        ' bash "$target_stage" | remote bash -ec '
+        ' bash "$target_stage" | remote tee "$stage/recipient.pub" | remote bash -ec '
             cd "$1"
             key=$(cat)
             printf "SPIKE_DATABASE_RECIPIENT_%s=%s\n" "$(cat node)" "$key" >> machine.env
@@ -134,8 +169,16 @@ remote bash -ec '
     stock_port=$2
     candidate_port=$3
     cd "$HOME/orbit/apps/gateway"
+    if [[ -d "$stage/gateway" ]]; then cd "$stage/gateway"; fi
     umask 077
     export DB_DATABASE="$HOME/.orbit/gateway.sqlite"
+    if [[ "$4" == managed || "$4" == import ]]; then
+        php "$stage/encryption.php" >"$stage/encryption.env"
+        source "$stage/encryption.env"
+        rm "$stage/encryption.env"
+        export ORBIT_DATABASE_RECIPIENTS
+        export ORBIT_DATABASE_RECIPIENTS="$(python3 "$stage/fixture.py" "$stage" - - managed recipient)"
+    fi
     export SPIKE_NATIVE_DB="$stage/native.sqlite" SPIKE_FIREWALL_SOCKET="$stage/rust.sock"
     if [[ "$4" =~ ^(close|read|write|update)$ ]]; then
         APP_KEY=$(php -r '\''require "vendor/autoload.php"; $app = require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); echo config("app.key");'\'')
@@ -170,10 +213,10 @@ remote bash -ec '
         sleep 0.1
     done
     test -S "$SPIKE_FIREWALL_SOCKET"
-    export ORBIT_RUST_DATABASE_SOCKET="" ORBIT_RUST_DATABASE_SERVER_SOCKET=""
+    export ORBIT_RUST_DATABASE_SOCKET="" ORBIT_RUST_DATABASE_SERVER_SOCKET="" ORBIT_RUST_DATABASE_IMPORT_SOCKET=""
     nohup php -S "10.45.0.1:$stock_port" -t public public/index.php >"$stage/stock.log" 2>&1 </dev/null &
     echo "$!" > "$stage/stock.pid"
-    export ORBIT_RUST_DATABASE_SOCKET="$stage/rust.sock" ORBIT_RUST_DATABASE_SERVER_SOCKET="$stage/rust.sock"
+    export ORBIT_RUST_DATABASE_SOCKET="$stage/rust.sock" ORBIT_RUST_DATABASE_SERVER_SOCKET="$stage/rust.sock" ORBIT_RUST_DATABASE_IMPORT_SOCKET="$stage/rust.sock"
     if [[ "$4" == close ]]; then
         source_app=$PWD
         selected_app="$stage/selected-app"
@@ -222,7 +265,11 @@ swamp() {
 }
 swamp repo init "$stage/repo" --tool none --no-vault --no-telemetry --quiet >/dev/null
 remote mkdir -p "$stage/repo/workflows"
-proof="$here/paired.yaml"
+if [[ "$scenario" == managed || "$scenario" == import ]]; then
+    proof="$proof/paired.yaml"
+else
+    proof="$here/paired.yaml"
+fi
 if [[ "$scenario" == close ]]; then
     proof="$here/../close/signed.yaml"
 elif [[ "$workflow" == migration-database-connection-signed ]]; then

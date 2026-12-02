@@ -254,9 +254,14 @@ fn within_replay_window(first: i64, expiry: i64) -> bool {
     expiry < first - MAX_EXPIRY_AHEAD_MS as i64 + DONE_RETENTION_MS as i64
 }
 
+fn can_stop_before_send(run: &Run) -> bool {
+    // The database has already been removed when the role cleanup becomes ready.
+    run.spec.action != Action::PostgresRoleDrop
+}
+
 fn next(run: &Run, now: i64, deadline: bool) -> Next {
     let published = run.step.first_order_expires_ms;
-    if published.is_none() {
+    if published.is_none() && can_stop_before_send(run) {
         if run.op.cancel_requested_at.is_some() {
             return Next::Cancel;
         }
@@ -332,11 +337,17 @@ pub(super) async fn advance(def: &Definition, id: i64, deadline: bool) -> larave
     };
     bus::schedule_deadline(id, run.spec.name, sends, resend).await?;
     bus::ensure_node(run.op.node_id).await?;
-    let input = order_input(run.spec, &run.intent, run.previous.as_ref())?;
-    let secret = if run.spec.action == Action::ValkeyAclUserEnsure {
-        super::server_close::order_secret(run.spec.action, &run.intent).await?
-    } else {
-        super::read::order_secret(run.spec.action, &run.intent).await?
+    let credential = match run.spec.action {
+        Action::PostgresDatabaseGuard | Action::PostgresDatabaseDrop | Action::PostgresRoleDrop =>
+            Some(super::credentials::admin(run.op.node_id, &run.intent).await?),
+        Action::PostgresPlainLoad =>
+            Some(super::credentials::load(run.op.node_id, &run.intent).await?),
+        _ => None,
+    };
+    let secret = match run.spec.action {
+        Action::ValkeyAclUserEnsure => super::server_close::order_secret(run.spec.action, &run.intent).await?,
+        _ if credential.is_none() => super::read::order_secret(run.spec.action, &run.intent).await?,
+        _ => None,
     };
     let (wire, nonce, expires) = bus::sign_order_with(
         id,
@@ -344,18 +355,20 @@ pub(super) async fn advance(def: &Definition, id: i64, deadline: bool) -> larave
         run.op.node_id,
         run.spec.action.name(),
         &run.step.target,
-        |nonce| {
-            let Some((recipient, secret)) = secret else {
-                return Ok(input);
-            };
-            let mut input = input;
-            let envelope = json!({"binding":{
-                "action":run.spec.action.name(), "operation":format!("{id}:{}", run.spec.name),
-                "node":run.step.target, "nonce":nonce, "input":input,
-            },"secret":secret});
-            input["sealed"] = json!(orbit_executor_core::seal::seal(&recipient, envelope.to_string().as_bytes())
-                .map_err(|_| invalid("database.credentials_unavailable"))?);
-            Ok(input)
+        order_input(run.spec, &run.intent, run.previous.as_ref())?,
+        |payload| {
+            if let Some(credential) = credential {
+                return credential.seal(payload);
+            }
+            if let Some((recipient, secret)) = secret {
+                let envelope = json!({"binding":{
+                    "action":payload.action, "operation":payload.operation.as_str(),
+                    "node":payload.node.as_str(), "nonce":payload.nonce.to_string(), "input":payload.input,
+                },"secret":secret});
+                payload.input["sealed"] = json!(orbit_executor_core::seal::seal(&recipient, envelope.to_string().as_bytes())
+                    .map_err(|_| invalid("database.credentials_unavailable"))?);
+            }
+            Ok(())
         },
     )?;
     {
@@ -375,8 +388,9 @@ pub(super) async fn advance(def: &Definition, id: i64, deadline: bool) -> larave
             || expires <= now
             || current.step.first_order_expires_ms.map_or_else(
                 || {
-                    current.op.cancel_requested_at.is_some()
-                        || now >= current.ready_ms.saturating_add(current.spec.budget_ms)
+                    can_stop_before_send(&current)
+                        && (current.op.cancel_requested_at.is_some()
+                            || now >= current.ready_ms.saturating_add(current.spec.budget_ms))
                 },
                 |first| !within_replay_window(first, expires),
             )

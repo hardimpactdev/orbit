@@ -7,7 +7,7 @@ covers:
   - apps/gateway/database/migrations/{2027_03_10_000000_create_operation_engine_steps_table,2027_03_21_000000_add_fleet_readiness_to_instance_runtimes}.php
   - apps/gateway/database/migrations/2027_04_02_00000{0_create_rust_firewall_notices,1_create_rust_firewall_starts}.php
   - apps/gateway/app/Http/Middleware/RouteRustFamily.php
-  - spikes/laravel-rust-queue/{src/families/{core_ops/{process_control,schedule_enable}.rs,instance_fleet/{complete,power,run_steps,unregister}.rs,conn_tasks/project/settlement.rs,node_tool/worker_known_hosts_runtime.rs,receipt_plan.rs,tool/**,cluster/**},src/{engine,engine_worker,engine_receipt_bound}.rs,swamp/instance/run_steps/fixture.php}
+  - spikes/laravel-rust-queue/{src/families/{core_ops/{process_control,schedule_enable}.rs,instance_fleet/{complete,power,run_steps,unregister}.rs,conn_tasks/project/settlement.rs,node_tool/worker_known_hosts_runtime.rs,receipt_plan.rs,tool/**,cluster/**},src/{engine,engine_worker,engine_receipt_bound}.rs,swamp/{instance/run_steps/fixture.php,database/{destroy/{fixture.py,evidence/signed-managed-pair.json},import/evidence/signed-managed-pair.json}}}
   - apps/agent/contract/fixtures/ufw-ensure-rule-input.json
   - swamp/ansible/tasks/gateway-nats.yml
 ---
@@ -44,6 +44,16 @@ Set the database family socket on PHP to route the managed PostgreSQL table list
 The Node must report journaled Docker inspection and the operation's database action. Set `SPIKE_DATABASE_RECIPIENT_<node-id>` to the enrolled executor X25519 public key for the Node. PostgreSQL table listing also requires `SPIKE_DATABASE_CATALOG_PUBLIC` and `SPIKE_DATABASE_CATALOG_KEY_FILE` for the Gateway's own X25519 pair. The file holds the standard-base64 private key. Use separate pairs for these two directions and keep the private key files at mode `0600`. The Gateway uses its Laravel application key to read the stored credentials and seals each credential to the action, step, Node, nonce and public input of its signed order.
 
 The worker starts with a journaled Docker inspection and binds the remaining steps to the returned container ID and start time. Closing the Valkey default user additionally requires a fresh PING on that run's published endpoint to return NOAUTH before the Gateway records the server as closed. [Database executor contracts](/reference/executor#database-actions-bound-to-a-container-run)
+
+## Managed PostgreSQL removal in the development spike
+
+`ORBIT_RUST_DATABASE_SOCKET` selects the private database handler behind the PHP API. A standalone managed PostgreSQL removal holds the server and binds an ordered Docker inspection, PostgreSQL identity and blocker read, database drop, and role drop. The worker completes role cleanup after receiving the database drop receipt, even if cancellation arrives. The Gateway deletes the connection record and publishes its deletion after both absence receipts.
+
+Set `ORBIT_DATABASE_RECIPIENTS` to a JSON object mapping Node IDs to their enrolled base64 X25519 public keys. The worker reads the admin credential from the encrypted server record and binds its sealed order input to the signed nonce. See [the executor input contract](/reference/executor#database-actions-bound-to-a-container-run).
+
+## Managed PostgreSQL import in the development spike
+
+With `ORBIT_RUST_DATABASE_IMPORT_SOCKET` set, the PHP API validates the import request and forwards it to the private listener. The Rust worker holds the server and binds the inspection, PostgreSQL guard, and file load to one running container and database identity. It sends the encrypted server and owner credentials to the Node's enrolled recipient and only projects a successful result after receiving the byte and table counts. [Plain load scope](/reference/executor#database-actions-bound-to-a-container-run)
 
 ## Which kinds run on the engine
 

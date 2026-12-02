@@ -329,7 +329,38 @@ impl NodeSystem {
     ///
     /// The ID is malformed, the inspect failed, or Docker reports a different run.
     pub fn exact_running_pid(&self, id: &str, started_at: &str) -> Result<u32, Failure> {
-        self.exact_run(id, started_at, None)
+        Ok(self.exact_running(id, started_at)?.state.pid)
+    }
+
+    /// Returns the single IPv4 endpoint and init PID of the exact running container.
+    ///
+    /// # Errors
+    ///
+    /// The run changed or has no unambiguous IPv4 endpoint.
+    pub fn exact_running_ipv4(
+        &self,
+        id: &str,
+        started_at: &str,
+    ) -> Result<(u32, std::net::Ipv4Addr), Failure> {
+        let run = self.exact_running(id, started_at)?;
+        let mut endpoints = run
+            .network_settings
+            .into_iter()
+            .flat_map(|settings| settings.networks.into_iter().flatten())
+            .filter_map(|(_, network)| network.ip_address?.parse::<std::net::Ipv4Addr>().ok())
+            .filter(|ip| {
+                !ip.is_unspecified()
+                    && !ip.is_loopback()
+                    && !ip.is_multicast()
+                    && !ip.is_broadcast()
+            });
+        let Some(ip) = endpoints.next().filter(|_| endpoints.next().is_none()) else {
+            return Err(Failure::new(
+                "docker.endpoint_unavailable",
+                "the named container has no unique IPv4 endpoint",
+            ));
+        };
+        Ok((run.state.pid, ip))
     }
 
     /// Verifies a TCP endpoint is published by the named running container.
@@ -344,52 +375,26 @@ impl NodeSystem {
         port: u16,
         endpoint: std::net::SocketAddr,
     ) -> Result<u32, Failure> {
-        self.exact_run(id, started_at, Some((port, endpoint)))
+        let found = self.exact_running(id, started_at)?;
+        let stale = || Failure::new("docker.run_changed", "the named container run is unavailable");
+        let bindings = found
+            .network_settings
+            .and_then(|network| network.ports)
+            .and_then(|mut ports| ports.remove(&format!("{port}/tcp")).flatten())
+            .ok_or_else(stale)?;
+        if !bindings.iter().any(|binding| {
+            binding.port.parse::<u16>() == Ok(endpoint.port())
+                && (binding.ip == endpoint.ip()
+                    || (binding.ip.is_unspecified()
+                        && endpoint.ip().is_loopback()
+                        && binding.ip.is_ipv4() == endpoint.is_ipv4()))
+        }) {
+            return Err(stale());
+        }
+        Ok(found.state.pid)
     }
 
-    fn exact_run(
-        &self,
-        id: &str,
-        started_at: &str,
-        published: Option<(u16, std::net::SocketAddr)>,
-    ) -> Result<u32, Failure> {
-        #[derive(serde::Deserialize)]
-        #[serde(rename_all = "PascalCase")]
-        struct Container {
-            id: String,
-            state: State,
-            host_config: HostConfig,
-            network_settings: Option<NetworkSettings>,
-        }
-
-        #[derive(serde::Deserialize)]
-        #[serde(rename_all = "PascalCase")]
-        struct NetworkSettings {
-            ports: Option<std::collections::BTreeMap<String, Option<Vec<Binding>>>>,
-        }
-
-        #[derive(serde::Deserialize)]
-        struct Binding {
-            #[serde(rename = "HostIp")]
-            ip: std::net::IpAddr,
-            #[serde(rename = "HostPort")]
-            port: String,
-        }
-
-        #[derive(serde::Deserialize)]
-        #[serde(rename_all = "PascalCase")]
-        struct HostConfig {
-            network_mode: String,
-        }
-
-        #[derive(serde::Deserialize)]
-        #[serde(rename_all = "PascalCase")]
-        struct State {
-            status: String,
-            started_at: String,
-            pid: u32,
-        }
-
+    fn exact_running(&self, id: &str, started_at: &str) -> Result<ExactContainer, Failure> {
         let stale = || {
             Failure::new(
                 "docker.run_changed",
@@ -403,7 +408,7 @@ impl NodeSystem {
         {
             return Err(stale());
         }
-        let (_, found) = self.read_fields::<Container>(&format!("/containers/{id}/json"))?;
+        let (_, found) = self.read_fields::<ExactContainer>(&format!("/containers/{id}/json"))?;
         let found = found.ok_or_else(stale)?;
         if found.id != id
             || found.state.status != "running"
@@ -414,24 +419,52 @@ impl NodeSystem {
         {
             return Err(stale());
         }
-        if let Some((port, endpoint)) = published {
-            let bindings = found
-                .network_settings
-                .and_then(|network| network.ports)
-                .and_then(|mut ports| ports.remove(&format!("{port}/tcp")).flatten())
-                .ok_or_else(stale)?;
-            if !bindings.iter().any(|binding| {
-                binding.port.parse::<u16>() == Ok(endpoint.port())
-                    && (binding.ip == endpoint.ip()
-                        || (binding.ip.is_unspecified()
-                            && endpoint.ip().is_loopback()
-                            && binding.ip.is_ipv4() == endpoint.is_ipv4()))
-            }) {
-                return Err(stale());
-            }
-        }
-        Ok(found.state.pid)
+        Ok(found)
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ExactContainer {
+    id: String,
+    state: ExactState,
+    host_config: ExactHostConfig,
+    network_settings: Option<ExactNetworkSettings>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ExactState {
+    status: String,
+    started_at: String,
+    pid: u32,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ExactHostConfig {
+    network_mode: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ExactNetworkSettings {
+    ports: Option<std::collections::BTreeMap<String, Option<Vec<ExactBinding>>>>,
+    networks: Option<std::collections::BTreeMap<String, ExactNetwork>>,
+}
+
+#[derive(serde::Deserialize)]
+struct ExactBinding {
+    #[serde(rename = "HostIp")]
+    ip: std::net::IpAddr,
+    #[serde(rename = "HostPort")]
+    port: String,
+}
+
+#[derive(serde::Deserialize)]
+struct ExactNetwork {
+    #[serde(rename = "IPAddress")]
+    ip_address: Option<String>,
 }
 
 #[cfg(test)]
@@ -468,11 +501,37 @@ mod exact_run_tests {
                 "HostConfig": {"NetworkMode": mode},
                 "Config": {"Env": ["FIXTURE_SECRET=ignored"]},
             });
-            inspect(&id, &body, |api| {
+            with_inspect(&id, &body, |api| {
                 assert_eq!(
                     api.exact_running_pid(&id, started_at).ok(),
                     accepted.then_some(2345)
                 );
+            });
+        }
+    }
+    #[test]
+    fn exact_attachment_refuses_ambiguous_or_loopback_service_addresses() {
+        let id = "b".repeat(64);
+        let start = "2026-12-02T10:00:00Z";
+        for (networks, expected) in [
+            (
+                json!({"backend": {"IPAddress": "172.20.0.5"}}),
+                Some((3456, [172, 20, 0, 5].into())),
+            ),
+            (json!({"backend": {"IPAddress": "127.0.0.1"}}), None),
+            (
+                json!({"backend": {"IPAddress": "172.20.0.5"}, "other": {"IPAddress": "172.21.0.5"}}),
+                None,
+            ),
+        ] {
+            let body = json!({
+                "Id": id,
+                "State": {"Status": "running", "StartedAt": start, "Pid": 3456},
+                "HostConfig": {"NetworkMode": "backend"},
+                "NetworkSettings": {"Networks": networks},
+            });
+            with_inspect(&id, &body, |api| {
+                assert_eq!(api.exact_running_ipv4(&id, start).ok(), expected);
             });
         }
     }
@@ -504,7 +563,7 @@ mod exact_run_tests {
             (6380, "10.45.0.3:42731", false),
             (6381, "10.45.0.3:42731", false),
         ] {
-            inspect(&id, &body, |api| {
+            with_inspect(&id, &body, |api| {
                 assert_eq!(
                     api.exact_published_tcp(&id, started_at, port, endpoint.parse().unwrap())
                         .ok(),
@@ -514,7 +573,7 @@ mod exact_run_tests {
         }
     }
 
-    fn inspect(id: &str, body: &serde_json::Value, check: impl FnOnce(&NodeSystem)) {
+    fn with_inspect(id: &str, body: &serde_json::Value, check: impl FnOnce(NodeSystem)) {
         let directory = tempfile::tempdir().expect("socket directory");
         let socket = directory.path().join("docker.sock");
         let listener = UnixListener::bind(&socket).expect("mock Docker socket");
@@ -534,7 +593,7 @@ mod exact_run_tests {
                 }
                 write!(stream, "HTTP/1.0 200 OK\r\n\r\n{body}").expect("inspect response");
             });
-            check(&NodeSystem::new(
+            check(NodeSystem::new(
                 &socket,
                 Instant::now() + Duration::from_secs(2),
             ));

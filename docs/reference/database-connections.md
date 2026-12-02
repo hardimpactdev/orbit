@@ -131,6 +131,8 @@ Orbit prevents the client from interpreting caller SQL:
 
 Passwords always travel on the first line of standard input into the client's environment and never enter command arguments, files, or logs.
 
+The Rust-routed managed PostgreSQL removal holds the server through receipt settlement. PHP refuses a new attachment or connection identity change while that hold is active.
+
 ## Owned databases
 
 An Instance owns every database that Orbit created for it through `database:create --server --instance` or [`instance:create --database-server`](/domains/applications#database-on-a-server). The connection stores the owner in `owner_instance_id`.

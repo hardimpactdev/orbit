@@ -60,10 +60,24 @@ impl<'a> Run<'a> {
     }
 
     pub(crate) fn connect(&self) -> Result<TcpStream, Failure> {
+        self.connect_at(Ipv4Addr::LOCALHOST)
+    }
+
+    pub(crate) fn connect_service(&self) -> Result<TcpStream, Failure> {
+        let (pid, ip) = orbit_executor_docker::NodeSystem::new("/var/run/docker.sock", self.deadline)
+            .exact_running_ipv4(&self.target.id, &self.target.started_at)
+            .map_err(|_| stale())?;
+        if pid != self.pid {
+            return Err(stale());
+        }
+        self.connect_at(ip)
+    }
+
+    fn connect_at(&self, ip: Ipv4Addr) -> Result<TcpStream, Failure> {
         let refused = || {
             Failure::new(
                 "database.connect_failed",
-                "the exact-run loopback connection failed",
+                "the exact-run connection failed",
             )
         };
         std::thread::scope(|scope| {
@@ -75,7 +89,7 @@ impl<'a> Run<'a> {
                         Some(rustix::thread::LinkNameSpaceType::Network),
                     )
                     .map_err(|_| refused())?;
-                    let endpoint = SocketAddr::from((Ipv4Addr::LOCALHOST, self.target.port));
+                    let endpoint = SocketAddr::from((ip, self.target.port));
                     let left = self
                         .deadline
                         .checked_duration_since(Instant::now())

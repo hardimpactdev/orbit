@@ -5,6 +5,7 @@ declare(strict_types=1);
 use App\Actions\DatabaseConnections\DropServerDatabaseAction;
 use App\Domain\DatabaseServers\DatabaseStatements;
 use App\Domain\Nodes\RoleName;
+use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Swamp\SwampDispatch;
 use App\Models\DatabaseConnection;
 use App\Models\DatabaseExecutionIntent;
@@ -200,3 +201,19 @@ it('never drops the admin login that an old record names', function (string $dri
 
     expect($prepared[0]->input['users'])->toBe(['blog_owner', 'blog_move']);
 })->with([['mysql', 'root'], ['pgsql', 'postgres']]);
+
+it('keeps the Rust removal hold on the PHP path and protects the connection identity', function (): void {
+    $connection = DatabaseConnection::query()->where('slug', 'shop-pgsql')->sole();
+    $route = '/api/v1/database-connections/'.$connection->slug;
+    $operation = $this->deleteJson($route)->assertAccepted()->json('data.id');
+    Operation::query()->findOrFail($operation)->forceFill([
+        'lock_key' => 'database_server:'.$connection->database_server_id,
+        'state' => ['engine' => ['owner' => 'rust']],
+    ])->save();
+
+    $this->deleteJson($route)->assertStatus(409)->assertJsonPath('error.code', 'operation.target_busy');
+
+    expect(fn () => $connection->update(['database' => 'replacement']))
+        ->toThrow(ResourceOperationException::class, 'Another Operation owns this target.');
+    expect($connection->fresh()->database)->toBe('shop');
+});
