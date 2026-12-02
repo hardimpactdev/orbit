@@ -4,8 +4,8 @@ declare(strict_types=1);
 
 namespace App\Domain\Instances;
 
-use App\Domain\Instances\Environment\NativeInstanceEnvironmentImportProjection;
 use App\Domain\Executor\ExecutorOrderSigner;
+use App\Domain\Instances\Environment\NativeInstanceEnvironmentImportProjection;
 use App\Domain\Instances\Power\ExecutorFence;
 use App\Domain\Instances\Power\ExecutorWake;
 use App\Domain\Operations\OperationStatus;
@@ -26,7 +26,11 @@ final readonly class RustInstanceSettlement
     public function apply(int $id, string $kind): void
     {
         if ($kind === 'instance.env_import') {
-            app(NativeInstanceEnvironmentImportProjection::class)->applyEngine($id);
+            $projection = app(NativeInstanceEnvironmentImportProjection::class);
+            if (! method_exists($projection, 'applyEngine')) {
+                throw new RuntimeException('engine.instance_outcome_invalid');
+            }
+            $projection->applyEngine($id);
 
             return;
         }
@@ -43,7 +47,7 @@ final readonly class RustInstanceSettlement
             if ($operation->status->terminal()) {
                 return;
             }
-            $engine = $operation->state['engine'] ?? [];
+            $engine = ValidatedData::object($operation->state['engine'] ?? []);
             $started = $engine['started_ms'] ?? null;
             $finished = $engine['finished_ms'] ?? null;
             if ($finished === null) {
@@ -77,14 +81,16 @@ final readonly class RustInstanceSettlement
         DB::transaction(static function () use ($id): void {
             $operation = Operation::query()->lockForUpdate()->findOrFail($id);
             $state = $operation->state ?? [];
-            if (($state['engine']['wake_boot_pending'] ?? null) !== true) {
+            if (data_get($state, 'engine.wake_boot_pending') !== true) {
                 return;
             }
             if (! ExecutorFence::handsToBoot($operation->executor_result)
                 || ($state['swamp_run_id'] ?? null) !== 'engine-'.$operation->id || ! is_array($state['executor_native_swamp_start'] ?? null)) {
                 throw new RuntimeException('engine.instance_outcome_invalid');
             }
-            unset($state['swamp_run_id'], $state['engine']['wake_boot_pending']);
+            $engine = ValidatedData::object($state['engine']);
+            unset($state['swamp_run_id'], $engine['wake_boot_pending']);
+            $state['engine'] = $engine;
             $state = [...$state, ExecutorWake::State => true, ExecutorWake::Recovery => true, ExecutorWake::CompletionState => 'delivered',
                 'swamp_start' => $state['executor_native_swamp_start'], 'executor_recovery_queued_at' => now()->timestamp,
                 'executor_swamp_recovery_at_ms' => now()->getTimestampMs()];
@@ -100,12 +106,12 @@ final readonly class RustInstanceSettlement
         }
         $action = $kind === 'instance.sleep' ? 'sleep' : 'wake';
         $operation = Operation::query()->findOrFail($id);
-        $nonce = $operation->state['engine'][$action.'_nonce'] ?? null;
-        $signed = $operation->state[ExecutorFence::Signed][$action] ?? null;
+        $nonce = data_get($operation->state, 'engine.'.$action.'_nonce');
+        $signed = data_get($operation->state, ExecutorFence::Signed.'.'.$action);
         $step = OperationEngineStep::query()->where('operation_id', $id)->where('name', $action)->where('status', 'sent')->first();
         $due = $step?->resend_at_ms;
         if (! is_int($due) || now()->getTimestampMs() < $due || ! is_string($nonce)
-            || ! is_int($signed['signed_ms'] ?? null) || ! is_int($signed['expires_ms'] ?? null)) {
+            || ! is_array($signed) || ! is_int($signed['signed_ms'] ?? null) || ! is_int($signed['expires_ms'] ?? null)) {
             return;
         }
         try {
@@ -121,12 +127,13 @@ final readonly class RustInstanceSettlement
         DB::transaction(static function () use ($id, $action, $nonce, $due, $observed): void {
             $current = Operation::query()->lockForUpdate()->findOrFail($id);
             $state = $current->state ?? [];
-            if ($current->executor_result !== null || ($state['engine'][$action.'_nonce'] ?? null) !== $nonce
+            if ($current->executor_result !== null || data_get($state, 'engine.'.$action.'_nonce') !== $nonce
                 || ! OperationEngineStep::query()->where('operation_id', $id)->where('name', $action)
                     ->where('status', 'sent')->where('resend_at_ms', $due)->exists()) {
                 return;
             }
-            $state['engine'][$action.'_journal'] = ['nonce' => $nonce, 'due_ms' => $due, ...$observed];
+            $state['engine'] = [...ValidatedData::object($state['engine']),
+                $action.'_journal' => ['nonce' => $nonce, 'due_ms' => $due, ...$observed]];
             $current->forceFill(['state' => $state])->save();
         });
     }

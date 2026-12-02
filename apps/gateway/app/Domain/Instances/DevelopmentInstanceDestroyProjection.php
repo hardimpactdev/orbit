@@ -126,7 +126,7 @@ final readonly class DevelopmentInstanceDestroyProjection implements DirectOpera
 
     /** Projects the host-only unregister outcome while the subscriber holds the Operation row lock.
      *
-     * @param array<string, mixed> $data
+     * @param  array<string, mixed>  $data
      */
     public function applyRustUnregister(Operation $operation, array $data): Operation
     {

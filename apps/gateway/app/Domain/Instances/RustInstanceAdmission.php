@@ -49,7 +49,7 @@ final readonly class RustInstanceAdmission
     {
         if (! self::selected('instance:'.$action) || $runtime->incus_project !== 'orbit-instances'
             || $runtime->container_name !== 'instance-'.$instance->id || ! ($input['route'] ?? $instance->routes()->where('sites_published', true)->exists())
-            || ($action === 'wake' && (! is_array($input['container']['web_config'] ?? null)
+            || ($action === 'wake' && (! is_array(data_get($input, 'container.web_config'))
                 || ExecutorPowerIntent::frozenSleep($instance, $runtime) === null))) {
             return null;
         }
@@ -113,17 +113,19 @@ final readonly class RustInstanceAdmission
         if (! self::selected('instance:unregister')) {
             return null;
         }
-        $detail = $input['direct_destroy'];
-        $runtime = $input['native_destroy']['native_runtime'];
-        $database = $detail['database'];
-        $members = $input['members'];
-        if (count($members) !== 1 || ($members[0]['route_id'] ?? null) !== null || $members[0]['run_teardown'] !== false
-            || $input['additional_route_ids'] !== [] || ($input['after_operation_id'] ?? null) !== null
-            || $runtime['processes'] !== [] || $runtime['schedules'] !== []
-            || $detail['runtime']['processes'] !== [] || $detail['runtime']['schedules'] !== []
-            || $detail['routes'] !== [] || count($detail['teardown']) !== 1 || $detail['teardown'][0]['steps'] !== []
-            || $database['connection_ids'] !== [] || $database['servers'] !== [] || $database['sqlite'] !== []) {
+        $members = $input['members'] ?? null;
+        $teardown = data_get($input, 'direct_destroy.teardown');
+        if (! is_array($members) || count($members) !== 1 || data_get($members, '0.route_id') !== null || data_get($members, '0.run_teardown') !== false
+            || ($input['additional_route_ids'] ?? null) !== [] || ($input['after_operation_id'] ?? null) !== null
+            || ! is_array($teardown) || count($teardown) !== 1 || data_get($teardown, '0.steps') !== []) {
             return null;
+        }
+        foreach (['native_destroy.native_runtime.processes', 'native_destroy.native_runtime.schedules', 'direct_destroy.runtime.processes',
+            'direct_destroy.runtime.schedules', 'direct_destroy.routes', 'direct_destroy.database.connection_ids', 'direct_destroy.database.servers',
+            'direct_destroy.database.sqlite'] as $path) {
+            if (data_get($input, $path) !== []) {
+                return null;
+            }
         }
         $bus = app(EngineBus::class);
         $required = ['file.ensure', 'file.read'];
@@ -154,19 +156,15 @@ final readonly class RustInstanceAdmission
             throw self::unavailable();
         }
         $now = now()->getTimestampMs();
-        $state = [
-            ...($operation->state ?? []),
-            'swamp_run_id' => EngineRun::runIdOf($operation->id),
-            'engine' => ['owner' => 'rust', 'admitted_ms' => $now, 'start_pending' => true, ...$plan],
-        ];
+        $engine = ['owner' => 'rust', 'admitted_ms' => $now, 'start_pending' => true, ...$plan];
+        $state = [...($operation->state ?? []), 'swamp_run_id' => EngineRun::runIdOf($operation->id)];
         if ($wakeBoot) {
             $state['executor_native_swamp_start'] = $state['swamp_start'];
         }
         unset($state['swamp_start']);
         $operation->state = $state;
         $seconds = OperationRunBudgets::seconds($operation);
-        $state['engine']['budget_seconds'] = $seconds;
-        $state['engine']['deadline_ms'] = $now + 1000 * $seconds;
+        $state['engine'] = [...$engine, 'budget_seconds' => $seconds, 'deadline_ms' => $now + 1000 * $seconds];
         app(OperationStore::class)->change($operation, ['state' => $state]);
         DB::afterCommit(static function () use ($operation): void {
             try {

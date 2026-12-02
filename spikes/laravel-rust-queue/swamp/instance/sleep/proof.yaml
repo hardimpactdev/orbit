@@ -1,14 +1,15 @@
 id: 90d78edd-4e57-4a3a-9c8e-2c8c2c0a1259
 name: instance-sleep-php-signed-routed
 version: 1
-description: Exercise the stock PHP sleep case in an isolated nested fleet.
+description: Exercise the public sleep case in an isolated nested fleet.
 inputs:
   type: object
   properties:
+    owner: {type: string, enum: [php, rust], default: php}
     fixture: {type: string, pattern: '^ifp-sleep-[a-f0-9]{12}$'}
   required: [fixture]
 jobs:
-- name: php
+- name: power
   steps:
   - name: setup
     task:
@@ -22,7 +23,7 @@ jobs:
         run: |
           set -eu
           ulimit -c 0
-          test "$(df -P / | awk 'NR == 2 {sub(/%/, "", $5); print $5}')" -lt 80
+          test "$(df -P / | awk 'NR == 2 {sub(/%/, "", $5); print $5}')" -lt 75
           verdict="$(timeout --kill-after=10s 180s "/home/orbit/mig-power-${FIXTURE##*-}/invoke" sleep setup 2>/dev/null)"
           test "$verdict" = "incus_running marker_absent matcher_loaded"
           printf '%s\n' "incus_running marker_absent matcher_loaded"
@@ -42,19 +43,20 @@ jobs:
       methodName: execute
       inputs:
         env:
+          OWNER: '${{ inputs.owner }}'
           FIXTURE: '${{ inputs.fixture }}'
         run: |
           set -eu
           ulimit -c 0
-          test "$(df -P / | awk 'NR == 2 {sub(/%/, "", $5); print $5}')" -lt 80
+          test "$(df -P / | awk 'NR == 2 {sub(/%/, "", $5); print $5}')" -lt 75
           verdict="$(timeout --kill-after=10s 180s "/home/orbit/mig-power-${FIXTURE##*-}/invoke" sleep request-and-poll 2>/dev/null)"
-          test "$verdict" = "http_202 kind_sleep succeeded php_owner frozen_outcome runtime_stopped"
-          printf '%s\n' "http_202 kind_sleep succeeded php_owner frozen_outcome runtime_stopped"
+          test "$verdict" = "http_202 kind_sleep succeeded ${OWNER}_owner frozen_outcome runtime_stopped"
+          printf '%s\n' "http_202 kind_sleep succeeded ${OWNER}_owner frozen_outcome runtime_stopped"
   - name: assert-request-and-poll
     dependsOn: [{step: request-and-poll, condition: {type: succeeded}}]
     task:
       type: assert
-      expr: 'steps["request-and-poll"].outputs.stdout.trim() == "http_202 kind_sleep succeeded php_owner frozen_outcome runtime_stopped"'
+      expr: 'steps["request-and-poll"].outputs.stdout.trim() == "http_202 kind_sleep succeeded " + inputs.owner + "_owner frozen_outcome runtime_stopped"'
       message: Check the fixed sanitized request-and-poll verdict for this fixture.
       severity: high
   - name: observe
@@ -70,7 +72,7 @@ jobs:
         run: |
           set -eu
           ulimit -c 0
-          test "$(df -P / | awk 'NR == 2 {sub(/%/, "", $5); print $5}')" -lt 80
+          test "$(df -P / | awk 'NR == 2 {sub(/%/, "", $5); print $5}')" -lt 75
           verdict="$(timeout --kill-after=10s 180s "/home/orbit/mig-power-${FIXTURE##*-}/invoke" sleep observe 2>/dev/null)"
           test "$verdict" = "incus_frozen same_init marker_present receipt_bound fence_released"
           printf '%s\n' "incus_frozen same_init marker_present receipt_bound fence_released"
@@ -82,7 +84,7 @@ jobs:
       message: Check the fixed sanitized observe verdict for this fixture.
       severity: high
 - name: cleanup
-  dependsOn: [{job: php, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}]
+  dependsOn: [{job: power, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}]
   steps:
   - name: cleanup
     task:

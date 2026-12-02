@@ -4,8 +4,8 @@ declare(strict_types=1);
 
 namespace App\Infrastructure\Engine;
 
-use App\Domain\Instances\RustInstanceSettlement;
 use App\Domain\Engine\RustLocalOperation;
+use App\Domain\Instances\RustInstanceSettlement;
 use App\Models\Operation;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\PendingRequest;

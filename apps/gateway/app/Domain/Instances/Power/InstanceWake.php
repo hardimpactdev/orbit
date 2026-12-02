@@ -214,6 +214,7 @@ final readonly class InstanceWake extends InstancePower
             if (($rust = app(RustInstanceAdmission::class)->power('wake', $instance, $runtime, $input, $caller, $requestId)) !== null) {
                 return $rust;
             }
+
             return app(ExecutorWake::class)->admit($instance, [...$input, ExecutorPowerIntent::Managed => true], $caller, $requestId);
         }
         if (ExecutorWake::enabled() && ExecutorPowerIntent::frozenSleep($instance, $runtime) === null) {

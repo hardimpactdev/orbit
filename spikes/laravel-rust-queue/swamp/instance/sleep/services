@@ -5,6 +5,7 @@ cd "${1:?}"
 base=$PWD
 id=$2
 case_name=$3
+owner=$(cat "$base/owner")
 trap 'printf "Failed at line %s\n" "$LINENO" >&2' ERR
 mkdir -p {run,markers,orbit-data/executor,orbit-etc/executor,cache,home/ca,storage/framework/cache/data,storage/framework/{views,sessions},storage/logs}
 chmod 755 run
@@ -68,7 +69,29 @@ cp "$base/home/ca/root.pem" "$base/ca/root.pem"
     exec php "$base/reverb.php" "$base/websocket.json"
 ) </dev/null >"$base/reverb.log" 2>&1 &
 service_names[$!]=reverb
-launch executor /usr/local/bin/orbit-agent execute serve
+if [[ $owner == rust ]]; then
+    php "$base/seed.php" nats-seed "$base" "$id"
+    export ORBIT_NATS_SEED="$(cat "$base/nats-seed")" SPIKE_NATS_SEED_FILE="$base/nats-worker" SPIKE_NATS_URL=nats://127.0.0.1:4222
+    export ORBIT_RUST_ENGINE_SOCKET="$base/engine.sock" ORBIT_RUST_INSTANCE_SOCKET="$base/instance.sock"
+    php "$base/seed.php" nats-config "$base" "$id"
+    launch nats "$base/nats-server" -c "$base/nats.conf"
+    wait_for grep -F 'Server is ready' "$base/nats.log"
+    launch rust-worker "$base/rust-gateway" engine:worker
+    wait_for test -S "$ORBIT_RUST_ENGINE_SOCKET"
+    launch rust-family env SPIKE_INSTANCE_SOCKET="$ORBIT_RUST_INSTANCE_SOCKET" "$base/rust-gateway" serve
+    wait_for test -S "$ORBIT_RUST_INSTANCE_SOCKET"
+    launch bus-php php artisan orbit:engine-consume
+    wait_for grep -F 'consuming receipts and engine events' "$base/bus-php.log"
+    launch bus-tap "$base/rust-gateway" bus:tap
+    launch node-bus python3 "$base/node-bus.py"
+    printf '{"url":"nats://127.0.0.2:4222"}
+' >/etc/orbit/executor/nats.json
+fi
+if [[ -x $base/fixture-executor ]]; then
+    launch executor "$base/fixture-executor" serve
+else
+    launch executor /usr/local/bin/orbit-agent execute serve
+fi
 wait_for test -S /run/orbit-executor.sock
 setpriv --reuid=61890 --regid=61890 --clear-groups test -w /run/orbit-executor.sock
 cat >"$base/Caddyfile" <<CADDY
@@ -115,8 +138,15 @@ if [[ $case_name == wake ]]; then
     launch scheduler php artisan schedule:work
 fi
 launch subscriber php artisan orbit:agent-view
-launch peer php "$base/stock-peer.php" "$base" /usr/local/bin/orbit-agent
-wait_for test -f "$base/stock-peer.ready"
+if [[ $owner == php ]]; then
+    if [[ -x $base/fixture-executor ]]; then
+        install -m755 "$base/fixture-executor" /run/fixture-executor
+        launch peer php "$base/stock-peer.php" "$base" /run/fixture-executor
+    else
+        launch peer php "$base/stock-peer.php" "$base" /usr/local/bin/orbit-agent
+    fi
+    wait_for test -f "$base/stock-peer.ready"
+fi
 wait_for grep -qi 'connected to Reverb' "$base/subscriber.log"
 touch "$base/ready"
 wait -n -p ended || true

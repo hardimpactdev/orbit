@@ -147,21 +147,21 @@ pub(super) async fn preflight(
     if !binding.valid() {
         return StatusCode::UNPROCESSABLE_ENTITY;
     }
-    match tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        engine::node_report(binding.node_id),
-    )
+    match tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let report = engine::node_report(binding.node_id).await?;
+        if !serde_json::from_value::<NodeCapabilities>(report)
+            .is_ok_and(|report| report.actions.iter().any(|action| action == power.step()))
+        {
+            return Ok(false);
+        }
+        // The Node advertises its capabilities before it has an ORDERS consumer.
+        engine::ensure_node(binding.node_id).await?;
+        Ok::<bool, laravel::Error>(true)
+    })
     .await
     {
-        Ok(Ok(report)) => {
-            if serde_json::from_value::<NodeCapabilities>(report)
-                .is_ok_and(|report| report.actions.iter().any(|action| action == power.step()))
-            {
-                StatusCode::NO_CONTENT
-            } else {
-                StatusCode::PRECONDITION_FAILED
-            }
-        }
+        Ok(Ok(true)) => StatusCode::NO_CONTENT,
+        Ok(Ok(false)) => StatusCode::PRECONDITION_FAILED,
         _ => StatusCode::SERVICE_UNAVAILABLE,
     }
 }

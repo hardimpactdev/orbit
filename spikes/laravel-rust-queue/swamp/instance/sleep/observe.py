@@ -11,6 +11,7 @@ from pathlib import Path
 directory, instance_arg, case, step = sys.argv[1:]
 base = Path(directory)
 instance = int(instance_arg)
+owner = (base / "owner").read_text().strip()
 marker = Path(f"/data/caddy/orbit/hibernation/app-instance-{instance}.asleep")
 terminal = {"succeeded", "failed", "cancelled", "interrupted"}
 
@@ -127,20 +128,36 @@ def projection(action):
         power, = db.execute("select power_state from instance_runtimes where instance_id=?", (instance,)).fetchone()
     state, result, receipt = map(json.loads, (state, result, receipt))
     require(node == 2 and parent is None and lock is None and result == op["result"], "public result and fence")
-    require(state.get("wake_executor") is True and "engine" not in state, "PHP ownership")
     expected = "stopped" if action == "sleep" else "running"
     require(power == result["power_state"] == expected, "runtime projection")
     identity = str(op["id"])
-    orders = [line for line in json_lines(base / "stock-orders.jsonl") if line["operation"] == identity]
-    lines = [line for line in json_lines(base / "stock-results.jsonl")
-             if line["status"] != "accepted" and line.get("operation") == identity]
+    if owner == "rust":
+        require(state.get("engine", {}).get("owner") == "rust" and state.get("swamp_run_id") == "engine-" + identity,
+                "Rust ownership committed through public admission")
+        wire_identity = identity + ":sleep" if action == "sleep" else identity
+        tap = json_lines(base / "bus-tap.log")
+        orders = [event["body"]["payload"] for event in tap if event["subject"] == "orbit.node.2.orders"
+                  and event["body"].get("payload", {}).get("operation") == wire_identity]
+        receipt_events = [event for event in tap if event["subject"] == "orbit.receipts.2"
+                          and event["body"].get("line", {}).get("operation") == wire_identity]
+        require(len(orders) == len(receipt_events) == 1, "one durable order and receipt")
+        require(receipt_events[0]["msg_id"] == orders[0]["nonce"], "real NATS receipt header bound the issued attempt")
+        lines = [receipt_events[0]["body"]["line"]]
+        delivery = "nats"
+    else:
+        require(state.get("wake_executor") is True and "engine" not in state, "PHP ownership")
+        wire_identity = identity
+        orders = [line for line in json_lines(base / "stock-orders.jsonl") if line["operation"] == identity]
+        lines = [line for line in json_lines(base / "stock-results.jsonl")
+                 if line["status"] != "accepted" and line.get("operation") == identity]
+        delivery = "websocket"
     journal = [line for line in json_lines(base / "orbit-data/executor/journal")
-               if line["operation"] == identity and line["record"] == "done"]
+               if line["operation"] == wire_identity and line["record"] == "done"]
     require(len(orders) == len(lines) == len(journal) == 1, "one order and receipt")
     order, line, record = orders[0], lines[0], journal[0]
     require(order["action"] == line["action"] == action and order["target"] == line["target"] == str(instance)
             and order["node"] == str(node) and order["nonce"] == record["nonce"], "signed receipt binding")
-    require(receipt == result["executor"] == {**line, "delivery": "websocket"}, "durable executor result")
+    require(receipt == result["executor"] == {**line, "operation": identity, "delivery": delivery}, "durable executor result")
     outcome = record["outcome"]
     if action == "sleep":
         require(order["power_check"] == "route" and line["status"] == "done"
@@ -152,7 +169,7 @@ def projection(action):
                 and line["status"] == outcome["status"]
                 and line.get("code") == outcome.get("code"), "wake journal outcome")
     return {"operation_id": op["id"], "elapsed_ms": snapshot["elapsed_ms"], "status": op["status"],
-            "runtime_power": power, "php_owner": True, "receipt_bound": True, "fence_released": True,
+            "runtime_power": power, "worker_owner": owner, "receipt_delivery": delivery, "receipt_bound": True, "fence_released": True,
             "signed_orders": len(orders), "terminal_receipts": len(lines), "executor_status": line["status"],
             "follow_up_delivered":
             state.get("wake_executor_projected") is True and state.get("wake_executor_follow_up") == "delivered"}
@@ -175,8 +192,8 @@ if step == "setup":
 elif step == "request-and-poll":
     request(case)
     projection(case)
-    print("http_202 kind_sleep succeeded php_owner frozen_outcome runtime_stopped" if case == "sleep" else
-          "http_202 kind_wake succeeded php_owner original_operation")
+    print(f"http_202 kind_sleep succeeded {owner}_owner frozen_outcome runtime_stopped" if case == "sleep" else
+          f"http_202 kind_wake succeeded {owner}_owner original_operation")
 elif step == "observe":
     before, after = load("before"), node_state()
     actual = projection(case)

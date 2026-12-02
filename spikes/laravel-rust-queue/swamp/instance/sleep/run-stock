@@ -5,12 +5,17 @@ umask 077
 export CARGO_TARGET_DIR=/home/agent/cargo-target
 here=$(cd "$(dirname "$0")" && pwd)
 case_name=${1:?sleep or wake}
+owner=${2:-php}
+[[ $owner == php || $owner == rust ]]
+if [[ $owner == rust ]]; then
+    : "${MIG_POWER_GATEWAY_REVISION:?locked Gateway revision required}" "${MIG_POWER_RUST:?Rust Gateway binary required}"         "${MIG_POWER_NATS:?pinned nats-server binary required}" "${MIG_POWER_EXECUTOR:?executor binary required}"
+fi
 case "$case_name" in
     sleep) workflow=instance-sleep-php-signed-routed ;;
     wake) workflow=instance-wake-php-frozen-web ;;
     *) exit 2 ;;
 esac
-stock=$(git rev-parse f9f06d2cb1^{commit})
+stock=$(git rev-parse "${MIG_POWER_GATEWAY_REVISION:-f9f06d2cb1}^{commit}")
 hex=$(openssl rand -hex 6)
 fixture=ifp-$case_name-$hex
 unit=mig-power-$hex-ssh.service
@@ -58,7 +63,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 exec 9>/run/lock/mig-instance-fleet-proof.lock
 flock -w 420 9 || { printf "Could not acquire the power proof lock\n" >&2; exit 1; }
-under_limit() { awk 'NR == 2 { sub(/%/, "", $5); exit !($5 + 0 < 80) }'; }
+under_limit() { awk 'NR == 2 { sub(/%/, "", $5); exit !($5 + 0 < 75) }'; }
 df -P /home/agent | under_limit || { printf "Outer disk limit reached\n" >&2; exit 1; }
 gw df -P /home/orbit | under_limit || { printf "Gateway disk limit reached\n" >&2; exit 1; }
 node df -P /home/orbit | under_limit || { printf "Node disk limit reached\n" >&2; exit 1; }
@@ -74,9 +79,21 @@ gw tar -cf - -C /opt/orbit/websocket app artisan bootstrap/app.php bootstrap/pro
     node tar -xf - -C "$base/reverb"
 gw cat /usr/bin/valkey-server | node sh -ec 'cat >"$1/valkey-server"; chmod 700 "$1/valkey-server"' _ "$base"
 gw cat /usr/lib/x86_64-linux-gnu/libjemalloc.so.2 | node sh -ec 'cat >"$1/lib/libjemalloc.so.2"' _ "$base"
-tar -cf - -C "$here" driver services observe.py seed.php reverb.php stock-peer.php | node tar -xf - -C "$base"
+tar -cf - -C "$here" driver services observe.py seed.php reverb.php stock-peer.php node-bus.py | node tar -xf - -C "$base"
 node chmod 700 "$base/driver" "$base/services"
 driver_staged=yes
+printf '%s
+' "$owner" | node sh -ec 'cat >"$1/owner"' _ "$base"
+stage_binary() {
+    node sh -ec 'cat >"$1/$2"; chmod 755 "$1/$2"' _ "$base" "$2" <"$1"
+}
+if [[ -n ${MIG_POWER_EXECUTOR:-} ]]; then
+    stage_binary "$MIG_POWER_EXECUTOR" fixture-executor
+fi
+if [[ $owner == rust ]]; then
+    stage_binary "$MIG_POWER_RUST" rust-gateway
+    stage_binary "$MIG_POWER_NATS" nats-server
+fi
 agent_sha=$(node sha256sum /usr/local/bin/orbit-agent | cut -d' ' -f1)
 jq -n --arg sha "$agent_sha" --arg commit "$stock" \
     '{commit:$commit,version:"0.1.0",artifacts:{"linux-x86_64":{sha256:$sha,path:"orbit-agent"}}}' |
@@ -118,21 +135,21 @@ orbit sh -ec 'cat >"$1/repo/workflows/workflow-stock.yaml"' _ "$gw_base" <"$here
 swamp workflow validate "$workflow" --json >"$tmp/validate" 2>&1 ||
     { jq -rc 'select(type=="object") | {code, valid}' "$tmp/validate" >&2; exit 1; }
 status=0
-swamp workflow run "$workflow" --input "fixture=$fixture" --skip-reports --timeout 12m --json >"$tmp/run" 2>"$tmp/stderr" || status=$?
+swamp workflow run "$workflow" --input "fixture=$fixture" --input "owner=$owner" --skip-reports --timeout 12m --json >"$tmp/run" 2>"$tmp/stderr" || status=$?
 run_id=$(jq -er '(.id // .runId) | select(type=="string" and test("^[a-f0-9-]{36}$"))' "$tmp/run")
 swamp workflow history get "$run_id" --json >"$tmp/history" 2>"$tmp/stderr"
 jq '{status, jobs: [.jobs[] | {name,status,steps:[.steps[]|{name,status,exit_codes:[.dataArtifacts[]? | .attributes.exitCode | numbers]}]}]}' "$tmp/history" >&2
 if (( status != 0 )) || ! jq -e '.status == "succeeded"' "$tmp/history" >/dev/null; then
     printf 'Failed native run %s, fixture %s\n' "$run_id" "$fixture" >&2
     node sh -ec 'cd "$1"; for log in services.log observe.log driver.log driver.stderr; do if test -f "$log"; then sed -n -E "/^(Observer |RuntimeError:|Service readiness failed:|Fixture service exited:|Failed at line|Fixture service PID mismatch|nsenter:|RTNETLINK answers:)/p" "$log"; fi; done' _ "$base" >&2
-    node sh -ec 'cd "$1"; for log in http.log queue.log; do if test -f "$log"; then
-        grep -oE "(LogicException|RuntimeException|TypeError|ErrorException|QueryException|SQLSTATE\[[A-Z0-9]+\]|The file [a-z0-9.-]+ is missing)" "$log" | sort -u
+    node sh -ec 'cd "$1"; for log in http.log queue.log bus-php.log rust-worker.log rust-family.log executor.log nats.log; do if test -f "$log"; then
+        grep -oE "(LogicException|RuntimeException|TypeError|ErrorException|QueryException|engine\.[a-z_]+|nats bus joined|nats bus ended|capability report failed|SQLSTATE\[[A-Z0-9]+\]|The file [a-z0-9.-]+ is missing)" "$log" | sort -u
     fi; done' _ "$base" >&2
     exit 1
 fi
 node "$base/driver" "$case_name" evidence |
-    jq --arg run_id "$run_id" --arg case_id "$workflow" --arg fixture "$fixture" --arg stock "$stock" --arg executor_sha256 "$agent_sha" \
+    jq --arg run_id "$run_id" --arg case_id "$workflow" --arg fixture "$fixture" --arg stock "$stock" --arg owner "$owner" --arg executor_sha256 "$agent_sha"         --arg proof_executor_sha256 "$(node sh -ec 'if test -x "$1/fixture-executor"; then sha256sum "$1/fixture-executor"; else sha256sum /usr/local/bin/orbit-agent; fi' _ "$base" | cut -d' ' -f1)" \
         --slurpfile history "$tmp/history" \
-        '{run_id:$run_id,case_id:$case_id,fixture:$fixture,gateway_commit:$stock,executor_sha256:$executor_sha256,
+        '{run_id:$run_id,case_id:$case_id,fixture:$fixture,gateway_commit:$stock,owner:$owner,executor_sha256:$proof_executor_sha256,stock_agent_sha256:$executor_sha256,
           status:$history[0].status,jobs:[$history[0].jobs[] | {name,status,steps:[.steps[] | {name,status,duration_ms:.duration, artifacts:[.dataArtifacts[]? | {id:.dataId,name,version}]}]}],
           observed:.}' >"$tmp/evidence"
