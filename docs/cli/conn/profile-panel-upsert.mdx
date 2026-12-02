@@ -1,0 +1,18 @@
+---
+title: "orbit conn:profile:panel:upsert"
+sidebarTitle: "conn:profile:panel:upsert"
+description: "Save a panel in a shared Conn profile."
+covers:
+  - apps/cli/app/Commands/Conn/UpsertConnProfilePanelCommand.php
+  - packages/php-sdk/src/Requests/Conn/UpsertConnProfilePanelRequest.php
+---
+
+Save a panel in a shared Conn profile. The `profile` argument accepts its name or numeric ID. The PHP SDK accepts the ID as an integer or a string.
+
+```sh
+orbit conn:profile:panel:upsert Nick '{"id":"tasks","driver":"builtin","enabled":true}'
+```
+
+Pass one JSON object in `item`. Its ID selects the panel to replace in place. A new ID goes at the end of the list.
+
+The command shows panel IDs, drivers, names, and the section version. With `--json`, it returns `{"items": [...], "version": ...}`, including every item field. See [profile panels](/reference/conn#panels) for driver fields, limits, and route requirements.

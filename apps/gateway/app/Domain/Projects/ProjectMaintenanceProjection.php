@@ -290,8 +290,11 @@ final readonly class ProjectMaintenanceProjection implements DirectOperationProj
                 $group->update(['maintenance' => [...($group->maintenance ?? []), 'operation_id' => $provision->id, 'admission_pending' => false]]);
             });
         } catch (ResourceOperationException $exception) {
-            if ($exception->errorCode === 'tasks.capacity_unavailable') {
-                $group->update(['maintenance' => [...($group->maintenance ?? []), 'admission_pending' => true]]);
+            if (in_array($exception->errorCode, ['tasks.capacity_unavailable', 'tasks.node_full'], true)) {
+                $group->update([
+                    'maintenance' => [...($group->maintenance ?? []), 'admission_pending' => true],
+                    'capacity_wait_reason' => $exception->getMessage(),
+                ]);
             } else {
                 TaskAssistance::apply($group, AssistanceKind::Failure, reason: 'Maintenance provision admission refused: '.$exception->errorCode);
             }

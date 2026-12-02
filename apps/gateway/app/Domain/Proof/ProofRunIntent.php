@@ -17,6 +17,8 @@ use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskCapacityException;
 use App\Domain\Tasks\TaskGroupStatus;
+use App\Domain\Tasks\TaskMode;
+use App\Domain\Tasks\TaskNodeCapacity;
 use App\Domain\Tasks\TaskStart;
 use App\Domain\Tasks\TaskVmRemoved;
 use App\Domain\Tasks\TaskWait;
@@ -222,52 +224,84 @@ final readonly class ProofRunIntent
         $waitStep = ProofCopies::WaitStep;
         $copies = app(ProofCopies::class);
         $placeRead = $copies->read();
-        // A proof with no free place waits without reading the default and the Nodes; the transaction counts the places again.
-        if ($copies->places($project, $placeRead) === []) {
+        // A proof with no free place or no Node task capacity waits BEFORE fallible source reads; the transaction counts again under the Node lock.
+        $initialPlaces = $this->capPlacesByNodeCapacity($copies->places($project, $placeRead));
+        if ($initialPlaces === []) {
             throw new TaskCapacityException(TaskWait::Capacity, 'Waiting for a free CI place on a CI Node.');
         }
-        $read = app(TaskStart::class)->read($project, array_keys($copies->places($project, $placeRead)));
-        DB::transaction(function () use ($proof, $commit, $intent, $batches, $project, $read, $placeRead, $copies, &$waitStep): void {
-            $current = $this->openForAdmission($proof, $waitStep);
-            if ($current === null) {
-                return;
-            }
-            $waitStep = ProofCopies::WaitStep;
-            // Counted again under the lock, on the Nodes whose ID map was read.
-            $places = array_intersect_key($copies->places($project, $placeRead), $read['hosts']);
-            if ($places === []) {
-                throw new TaskCapacityException(TaskWait::Capacity, 'Waiting for a free CI place on a CI Node.');
-            }
-            $shards = ProofBatchPlan::split($batches, array_sum($places));
-            // A shard that cannot finish within the longest shard budget waits for more places while more can come.
-            if (array_sum($places) < $copies->mostPlaces($project, $placeRead) && array_any($shards, ProofBatchPlan::overBudget(...))) {
-                throw new TaskCapacityException(TaskWait::Capacity, 'Waiting for more free CI places: on '.count($shards).' place(s) a shard would run longer than '.ProofBatchPlan::MaxShardSeconds.' seconds.');
-            }
-            $nodes = Node::query()->findMany(array_keys($places))->keyBy('id');
-            $runs = [];
-            foreach (ProofCopies::spread($places, count($shards)) as $index => $nodeId) {
-                $assignments = $shards[$index];
-                $case = $assignments[0];
-                // A warm copy of the Node first: its create has ended. Else a new copy from the Node's seed.
-                $group = app(ProofWarmPool::class)->take($nodeId);
-                if ($group !== null) {
-                    // The work of a task with no subtask repeats the task's title and brief (TaskType::Work).
-                    $group->update($text = self::groupText($commit, $case['command']));
-                    $group->work()->first()?->update($text);
+        $candidateNodeIds = array_keys($initialPlaces);
+        $read = app(TaskStart::class)->read($project, $candidateNodeIds);
+        TaskNodeCapacity::lockAll($candidateNodeIds, function () use ($proof, $commit, $intent, $batches, $project, $read, $placeRead, $copies, &$waitStep): void {
+            DB::transaction(function () use ($proof, $commit, $intent, $batches, $project, $read, $placeRead, $copies, &$waitStep): void {
+                $current = $this->openForAdmission($proof, $waitStep);
+                if ($current === null) {
+                    return;
                 }
-                $copy = $group !== null ? Instance::query()->findOrFail($group->taskable_id)
-                    : Instance::query()->findOrFail(app(TaskStart::class)->admitRead($group = $this->group($commit, $case['command']), ProofGroup::Trigger, null, $read, $nodes->get($nodeId))->target_id);
-                $stored = ProofBatchPlan::stored($assignments);
-                $run = $this->groups->admit($group, 'proof.command', fn (): Operation => app(StartOperationAction::class)->execute('proof.command', 'task_group', $group->id, $copy->node_id, [
-                    'proof_operation_id' => $proof->id, 'commit' => $commit, 'command' => $case['command'], 'file' => $case['file'], 'copy' => true,
-                    'assignments' => $stored, 'run_budget_seconds' => ProofBatchPlan::budget($stored),
-                    'caller_node_id' => $proof->input['caller_node_id'] ?? null, 'ci_pool' => ($proof->input['ci_pool'] ?? false) === true,
-                    'group_id' => $group->id, 'instance_id' => $copy->id, 'node_id' => $copy->node_id,
-                ], ProofGroup::Trigger, null, parent: $current));
-                $runs[] = ['command' => $case['command'], 'file' => $case['file'], 'group_id' => $group->id, 'instance_id' => $copy->id, 'operation_id' => $run->id, 'assignments' => $assignments];
-            }
-            $this->recordRuns($proof, $current, $intent, $runs, $batches);
+                $waitStep = ProofCopies::WaitStep;
+                // Counted again under the lock, on the Nodes whose ID map was read, capped by each Node's tasks-in-motion limit.
+                $rawPlaces = array_intersect_key($copies->places($project, $placeRead), $read['hosts']);
+                $places = $this->capPlacesByNodeCapacity($rawPlaces);
+                if ($places === []) {
+                    throw new TaskCapacityException(TaskWait::Capacity, 'Waiting for a free CI place on a CI Node.');
+                }
+                $shards = ProofBatchPlan::split($batches, array_sum($places));
+                // A shard that cannot finish within the longest shard budget waits for more places while more can come.
+                if (array_sum($places) < $copies->mostPlaces($project, $placeRead) && array_any($shards, ProofBatchPlan::overBudget(...))) {
+                    throw new TaskCapacityException(TaskWait::Capacity, 'Waiting for more free CI places: on '.count($shards).' place(s) a shard would run longer than '.ProofBatchPlan::MaxShardSeconds.' seconds.');
+                }
+                $nodes = Node::query()->findMany(array_keys($places))->keyBy('id');
+                $runs = [];
+                foreach (ProofCopies::spread($places, count($shards)) as $index => $nodeId) {
+                    $assignments = $shards[$index];
+                    $case = $assignments[0];
+                    // A warm copy of the Node first: its create has ended. Else a new copy from the Node's seed.
+                    $group = app(ProofWarmPool::class)->take($nodeId);
+                    if ($group !== null) {
+                        // The work of a task with no subtask repeats the task's title and brief (TaskType::Work).
+                        $group->update($text = self::groupText($commit, $case['command']));
+                        $group->work()->first()?->update($text);
+                    }
+                    $copy = $group !== null ? Instance::query()->findOrFail($group->taskable_id)
+                        : Instance::query()->findOrFail(app(TaskStart::class)->admitRead($group = $this->group($commit, $case['command']), ProofGroup::Trigger, null, $read, $nodes->get($nodeId))->target_id);
+                    $stored = ProofBatchPlan::stored($assignments);
+                    $run = $this->groups->admit($group, 'proof.command', fn (): Operation => app(StartOperationAction::class)->execute('proof.command', 'task_group', $group->id, $copy->node_id, [
+                        'proof_operation_id' => $proof->id, 'commit' => $commit, 'command' => $case['command'], 'file' => $case['file'], 'copy' => true,
+                        'assignments' => $stored, 'run_budget_seconds' => ProofBatchPlan::budget($stored),
+                        'caller_node_id' => $proof->input['caller_node_id'] ?? null, 'ci_pool' => ($proof->input['ci_pool'] ?? false) === true,
+                        'group_id' => $group->id, 'instance_id' => $copy->id, 'node_id' => $copy->node_id,
+                    ], ProofGroup::Trigger, null, parent: $current));
+                    $runs[] = ['command' => $case['command'], 'file' => $case['file'], 'group_id' => $group->id, 'instance_id' => $copy->id, 'operation_id' => $run->id, 'assignments' => $assignments];
+                }
+                $this->recordRuns($proof, $current, $intent, $runs, $batches);
+            });
         });
+    }
+
+    /**
+     * @param  array<int, int>  $rawPlaces
+     * @return array<int, int>
+     */
+    private function capPlacesByNodeCapacity(array $rawPlaces): array
+    {
+        if ($rawPlaces === []) {
+            return [];
+        }
+        $warmTakeable = app(ProofWarmPool::class)->takeable();
+        $placeNodes = Node::query()->findMany(array_keys($rawPlaces))->keyBy('id');
+        $places = [];
+        foreach ($rawPlaces as $nodeId => $slots) {
+            $node = $placeNodes->get($nodeId);
+            if (! $node instanceof Node) {
+                continue;
+            }
+            $room = max(0, TaskNodeCapacity::limit($node) - TaskNodeCapacity::inMotion($nodeId)) + ($warmTakeable[$nodeId] ?? 0);
+            $usable = min($slots, $room);
+            if ($usable > 0) {
+                $places[$nodeId] = $usable;
+            }
+        }
+
+        return $places;
     }
 
     private function assertExecutionEnabled(): void
@@ -372,7 +406,7 @@ final readonly class ProofRunIntent
 
         // A task with no subtask: its own deliverable is the proof's verdict (docs/reference/tasks.md#a-task-with-no-subtask).
         return app(CreateTaskGroupAction::class)->execute(new CreateTaskGroupData($this->settings->projectId(), $text['title'], $text['brief'], TaskGroupStatus::Todo, [],
-            ProofWarmPool::Deliverables));
+            ProofWarmPool::Deliverables, mode: TaskMode::Manual));
     }
 
     /**

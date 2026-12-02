@@ -38,6 +38,9 @@ final readonly class AiRouterModelForwarder
 
     public const string Table = 'orbit_ai_router_forwarder';
 
+    /** The Node-part target scope that may sign {@see Table}. */
+    public const string TableScope = 'ai-router-forwarder';
+
     /** The oneshot unit that loads the table early at boot, before WireGuard, Docker and Incus; stopping it deletes the table. */
     public const string TableUnit = 'orbit-ai-router-forwarder-table.service';
 

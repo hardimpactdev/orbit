@@ -86,6 +86,7 @@ use App\Domain\Tasks\TaskTurn;
 use App\Domain\Tasks\TaskTurnProjection;
 use App\Domain\Tasks\TaskTurnPrompt;
 use App\Domain\Tasks\TaskVmRemoved;
+use App\Domain\Tasks\ThreadUsage;
 use App\Infrastructure\Processes\CommandResult;
 use App\Infrastructure\Ssh\KnownHostsStore;
 use App\Infrastructure\Ssh\RemoteCommand;
@@ -2054,7 +2055,7 @@ function copyTurn(Task $group, array $change = []): Operation
 }
 
 /** The copy turn's run ended with this shaped turn, as `@nckrtl/task-copy-turn` writes it. */
-function copyTurnEnded(Operation $turn, string $status, array $shaped): Operation
+function copyTurnEnded(Operation $turn, string $status, array|string $shaped): Operation
 {
     $turn = runningOperation($turn);
 
@@ -2146,7 +2147,8 @@ describe('a turn of a group that owns a copy', function (): void {
             ->and($turn->input['runtime'])->toBe(['project' => InstancePlacement::NestedProject, 'name' => $copy->runtime->container_name])
             ->and($turn->input['branch'])->toBe('task-'.$group->id)
             ->and(Arr::except(app(DirectOperation::class)->workflowInputs($turn)['intent']['turn'], ['prompt', 'message_id']))->toBe(['t3' => '/opt/orbit-agent/current/agent/bin/conn-server', 'node' => '/opt/orbit-runtime/current/bin/node',
-                'thread' => 'new', 'provider' => 'claudeMedium', 'model' => 'claude-opus-5-5', 'base_model' => 'claude-opus-5-5', 'options' => [], 'candidate' => null, 'settle' => [],
+                'thread' => 'new', 'provider' => 'claudeMedium', 'model' => 'claude-opus-5-5', 'base_model' => 'claude-opus-5-5', 'options' => [],
+                'expected_provider' => 'claudeMedium', 'expected_model' => 'claude-opus-5-5', 'expected_options' => [], 'candidate' => null, 'settle' => [],
                 // Capture sets the new thread's ID and marks it admitted: T3 does not hold it yet.
                 't3_thread_id' => $thread->external_id, 'admission' => 'admitted', 'answered' => [], 'answered_run' => null, 'seconds' => 3600,
                 'title' => 'Orbit task '.$group->id.' thread '.$thread->id])
@@ -2263,7 +2265,7 @@ describe('a turn of a group that owns a copy', function (): void {
         config(['orbit.tasks.copy_agents.implementer.model' => 'claude-sonnet-5-5', 'orbit.tasks.copy_agents.reviewer' => ['provider' => 'claude', 'model' => 'claude-haiku-5-5', 'effort' => 'max']]);
 
         $implementer = copyTurn($group);
-        copyTurnEnded($implementer, 'succeeded', copyTurnDone('mcp:1'));
+        copyTurnEnded($implementer, 'succeeded', [...copyTurnDone('mcp:1'), 'model' => 'claude-sonnet-5-5']);
         $reviewer = copyTurn($group, ['role' => 'reviewer', 'check' => copyCandidate($group)->id]);
 
         // The shipped implementer effort is medium.
@@ -2283,7 +2285,7 @@ describe('a turn of a group that owns a copy', function (): void {
         $group->update(['implementer_model' => TaskAgentDefaults::ImplementerModel, 'reviewer_model' => TaskAgentDefaults::ReviewerModel]);
 
         $implementer = copyTurn($group);
-        copyTurnEnded($implementer, 'succeeded', copyTurnDone('mcp:1'));
+        copyTurnEnded($implementer, 'succeeded', [...copyTurnDone('mcp:1'), 'model' => 'claude-sonnet-5-5']);
         $reviewer = copyTurn($group, ['role' => 'reviewer', 'check' => copyCandidate($group)->id]);
 
         expect($implementer->input['turn'])->toMatchArray(['provider' => 'claudeMedium', 'model' => 'claude-opus-5-5'])
@@ -2329,7 +2331,7 @@ describe('a turn of a group that owns a copy', function (): void {
         $group->update(['implementer_agent_effort' => 'max', 'reviewer_agent_model' => 'claude-fable-5-2']);
 
         $implementer = copyTurn($group);
-        copyTurnEnded($implementer, 'succeeded', copyTurnDone('mcp:1'));
+        copyTurnEnded($implementer, 'succeeded', [...copyTurnDone('mcp:1'), 'model' => 'claude-sonnet-5-5']);
         $reviewer = copyTurn($group, ['role' => 'reviewer', 'check' => copyCandidate($group)->id]);
 
         expect(TaskAgent::resolve($group->refresh(), TaskThreadRole::Implementer))->toBe([
@@ -2422,7 +2424,8 @@ describe('a turn of a group that owns a copy', function (): void {
         expect($ended->refresh()->only(['input', 'result']))->toBe($receipt);
 
         // A thread admitted before the tiered model: its first turn sent the bare model, which agy runs at its default thought level.
-        $first->update(['input' => [...$first->input, 'turn' => Arr::except([...$first->input['turn'], 'model' => 'gemini-3.8-flash'], ['base_model'])]]);
+        $first->update(['input' => [...$first->input, 'turn' => Arr::except([...$first->input['turn'], 'model' => 'gemini-3.8-flash'], ['base_model'])], 'result' => Arr::except($first->refresh()->result ?? [], ['observed_model'])]);
+        $continued->update(['result' => Arr::except($continued->refresh()->result ?? [], ['observed_model'])]);
         $thread = AgentThread::query()->findOrFail($first->input['thread_id']);
         $before = Operation::query()->count();
         try {
@@ -2455,20 +2458,13 @@ describe('a turn of a group that owns a copy', function (): void {
             ->and($thread->refresh()->only(['model', 'effort']))->toBe(['model' => 'gemini-4-neon-high', 'effort' => 'high']);
         copyTurnEnded($continued, 'succeeded', [...copyTurnDone('mcp:1'), 'provider_instance' => 'antigravity', 'model' => 'gemini-4-neon-high']);
 
-        // A tier that is not the recorded effort runs at another thought level than the thread records.
+        // An effort mismatch on the same Antigravity base model continues the thread and reconfigures its effort tier.
         $thread->update(['effort' => 'medium']);
-        $before = Operation::query()->count();
-        try {
-            copyTurn($group);
-            $refused = null;
-        } catch (ResourceOperationException $error) {
-            $refused = $error;
-        }
-
-        expect($refused?->errorCode)->toBe('tasks.copy_thread_untiered')->and($refused?->status)->toBe(422)
-            ->and($refused?->getMessage())->toBe("The implementer thread {$thread->id} runs on the Antigravity model gemini-4-neon-high with no medium effort tier, so agy does not run it at its medium effort. Start a new thread with --thread=new.")
-            ->and(Operation::query()->count())->toBe($before)
-            ->and($thread->refresh()->only(['model', 'effort']))->toBe(['model' => 'gemini-4-neon-high', 'effort' => 'medium']);
+        $switched = copyTurn($group);
+        expect($switched->input['thread_id'])->toBe($thread->id)
+            ->and($switched->input['turn'])->toMatchArray(['thread' => 'continue', 'provider' => 'antigravity', 'model' => 'gemini-4-neon', 'base_model' => 'gemini-4-neon', 'options' => ['thought_level' => 'high']]);
+        copyTurnEnded($switched, 'succeeded', [...copyTurnDone('mcp:1'), 'provider_instance' => 'antigravity', 'model' => 'gemini-4-neon-high']);
+        expect($thread->refresh()->only(['model', 'effort']))->toBe(['model' => 'gemini-4-neon', 'effort' => 'high']);
     });
 
     it('offers each Antigravity model at the efforts in its catalog', function (): void {
@@ -2558,7 +2554,8 @@ describe('a turn of a group that owns a copy', function (): void {
     })->with(['implementer', 'reviewer']);
 
     it('resolves Claude and Codex exactly by the group, Project and Gateway chain, whatever provider each level names', function (): void {
-        $group = copyGroup(copySource()->project);
+        $project = new Project;
+        $group = (new Task)->setRelation('project', $project);
         $values = ['provider' => [null, 'claude', 'codex'], 'model' => [null, 'claude-sonnet-5-5', 'gpt-6.2-astra'], 'effort' => [null, 'low', 'xhigh', 'ultra']];
         $gateways = [['provider' => 'claude', 'model' => 'claude-opus-5-5', 'effort' => 'medium'], ['provider' => 'codex', 'model' => 'gpt-6.1-sol', 'effort' => 'high']];
         $cases = 0;
@@ -2569,17 +2566,17 @@ describe('a turn of a group that owns a copy', function (): void {
                     foreach ($values['model'] as $groupModel) {
                         foreach ($values['model'] as $projectModel) {
                             foreach ([[null, 'low'], ['ultra', 'xhigh'], [null, null]] as [$groupEffort, $projectEffort]) {
-                                $group->project->forceFill(['task_implementer_provider' => $projectProvider, 'task_implementer_model' => $projectModel,
-                                    'task_implementer_effort' => $projectEffort])->save();
+                                $project->forceFill(['task_implementer_provider' => $projectProvider, 'task_implementer_model' => $projectModel,
+                                    'task_implementer_effort' => $projectEffort]);
                                 $group->forceFill(['implementer_agent_provider' => $groupProvider, 'implementer_agent_model' => $groupModel,
-                                    'implementer_agent_effort' => $groupEffort])->save();
+                                    'implementer_agent_effort' => $groupEffort]);
                                 // origin/main's rule: each value on its own, the group's, else the Project's, else the Gateway's.
                                 $main = static fn (?string $grouped, ?string $projected, string $gatewayValue): array => match (true) {
                                     $grouped !== null => ['value' => $grouped, 'source' => 'group'],
                                     $projected !== null => ['value' => $projected, 'source' => 'project'],
                                     default => ['value' => $gatewayValue, 'source' => 'gateway'],
                                 };
-                                expect(TaskAgent::resolve($group->refresh(), TaskThreadRole::Implementer))->toBe([
+                                expect(TaskAgent::resolve($group, TaskThreadRole::Implementer))->toBe([
                                     'provider' => $main($groupProvider, $projectProvider, $gateway['provider']),
                                     'model' => $main($groupModel, $projectModel, $gateway['model']),
                                     'effort' => $main($groupEffort, $projectEffort, $gateway['effort']),
@@ -2652,14 +2649,12 @@ describe('a turn of a group that owns a copy', function (): void {
             ->and($files['/home/agent/.t3/userdata/settings.json']['json']['linkedEnvironmentsEnabled'])->toBeTrue();
     });
 
-    it('continues the role\'s thread without a thread id: the same Orbit thread and T3 title, its own model and effort, and no new thread', function (): void {
+    it('continues the role\'s thread without a thread id when settings are unchanged: the same Orbit thread and T3 title, its own model and effort, and no new thread', function (): void {
         Storage::fake('local');
         $group = copyGroup(copySource()->project);
         finishedCopy($group, startCopy($group));
         $first = copyTurn($group);
         copyTurnEnded($first, 'succeeded', copyTurnDone('mcp:66105c2c'));
-        config(['orbit.tasks.copy_agents.implementer.model' => 'claude-sonnet-5-5', 'orbit.tasks.copy_agents.implementer.effort' => 'high']);
-        $group->project->update(['task_implementer_model' => 'claude-haiku-5-5']);
 
         $next = copyTurn($group, ['prompt' => 'Fix the failing test.']);
         copyTurnEnded($next, 'succeeded', copyTurnDone('mcp:66105c2c'));
@@ -2668,7 +2663,8 @@ describe('a turn of a group that owns a copy', function (): void {
 
         expect($next->input['thread_id'])->toBe($first->input['thread_id'])
             ->and(Arr::except($next->input['turn'], ['prompt', 'message_id']))->toBe(['t3' => '/opt/orbit-agent/current/agent/bin/conn-server', 'node' => '/opt/orbit-runtime/current/bin/node',
-                'thread' => 'continue', 'provider' => null, 'model' => 'claude-opus-5-5', 'base_model' => 'claude-opus-5-5', 'options' => [], 'candidate' => null, 'settle' => [],
+                'thread' => 'continue', 'provider' => null, 'model' => 'claude-opus-5-5', 'base_model' => 'claude-opus-5-5', 'options' => [],
+                'expected_provider' => 'claudeMedium', 'expected_model' => 'claude-opus-5-5', 'expected_options' => [], 'candidate' => null, 'settle' => [],
                 // The CLI driver reported its own thread ID over the admitted one: its provenance is not proven.
                 't3_thread_id' => 'mcp:66105c2c', 'admission' => 'overwritten', 'answered' => [], 'answered_run' => null, 'seconds' => 3600, 'title' => $first->input['turn']['title']])
             ->and($next->input['turn']['message_id'])->not->toBe($first->input['turn']['message_id'])
@@ -2677,6 +2673,258 @@ describe('a turn of a group that owns a copy', function (): void {
             ->and(AgentThread::query()->where('task_group_id', $group->id)->sole()->only(['model', 'effort', 'provider_instance']))
             ->toBe(['model' => 'claude-opus-5-5', 'effort' => 'medium', 'provider_instance' => 'claudeMedium'])
             ->and($group->tasks()->firstOrFail()->implementer_agent_thread_id)->toBe($first->input['thread_id']);
+    });
+
+    it('switches implementer and reviewer agent settings before a turn, after a successful turn, after a failed launch, and during a running turn, starting a new thread while keeping history', function (): void {
+        Storage::fake('local');
+        $group = copyGroup(copySource()->project);
+        finishedCopy($group, startCopy($group));
+        copyApiCaller($this);
+
+        // 1. Switch before any turn: first turn uses the switched settings.
+        $this->patchJson('/api/v1/tasks/'.$group->id, [
+            'implementer_provider' => 'antigravity', 'implementer_model' => 'gemini-4-neon', 'implementer_effort' => 'high',
+        ])->assertOk();
+        $failedLaunch = copyTurn($group);
+        expect($failedLaunch->input['turn'])->toMatchArray(['thread' => 'new', 'provider' => 'antigravity', 'model' => 'gemini-4-neon', 'base_model' => 'gemini-4-neon', 'options' => ['thought_level' => 'high']]);
+
+        // 2. Switch after a failed launch (nothing launched in T3): switch succeeds and next turn starts a new thread on the new settings.
+        copyTurnEnded($failedLaunch, 'failed', [
+            'state' => 'failed', 'error' => 'The copy does not offer the thread\'s model; nothing was launched.',
+            'error_code' => 'tasks.copy_turn_model_unoffered', 'ended' => true, 'sent' => false, 'launched' => false,
+            't3_thread_id' => null, 'run_id' => null, 'spent' => [], 'usage' => null, 'questions' => [], 'settled' => [], 'transcript' => [],
+        ]);
+        $this->patchJson('/api/v1/tasks/'.$group->id, [
+            'implementer_provider' => 'claude', 'implementer_model' => 'claude-opus-5-5', 'implementer_effort' => 'high',
+        ])->assertOk()
+            ->assertJsonPath('data.resolved_agents.implementer', [
+                'provider' => ['value' => 'claude', 'source' => 'group'],
+                'model' => ['value' => 'claude-opus-5-5', 'source' => 'group'],
+                'effort' => ['value' => 'high', 'source' => 'group'],
+            ]);
+        // Explicitly naming the old mismatched thread is refused.
+        expect(copyRefusal(fn () => copyTurn($group, ['thread' => (string) $failedLaunch->input['thread_id']])))->toBe('tasks.thread_role_mismatch 422');
+        $afterFailed = copyTurn($group);
+        expect($afterFailed->input['thread_id'])->not->toBe($failedLaunch->input['thread_id'])
+            ->and($afterFailed->input['turn'])->toMatchArray(['thread' => 'new', 'provider' => 'claudeHigh', 'model' => 'claude-opus-5-5', 'options' => []]);
+
+        // 3. Switch during an already-running turn: update succeeds immediately, running turn keeps its settings, next turn starts a new thread.
+        $afterFailed->update(['status' => OperationStatus::Running, 'started_at' => now()]);
+        $this->patchJson('/api/v1/tasks/'.$group->id, [
+            'implementer_provider' => 'codex', 'implementer_model' => 'gpt-6.1-sol', 'implementer_effort' => 'high',
+        ])->assertOk()
+            ->assertJsonPath('data.resolved_agents.implementer', [
+                'provider' => ['value' => 'codex', 'source' => 'group'],
+                'model' => ['value' => 'gpt-6.1-sol', 'source' => 'group'],
+                'effort' => ['value' => 'high', 'source' => 'group'],
+            ]);
+        $runningEnded = copyTurnEnded($afterFailed, 'succeeded', [...copyTurnDone('mcp:claude-1'), 'provider_instance' => 'claudeHigh', 'model' => 'claude-opus-5-5']);
+        expect($runningEnded->result)->toMatchArray(['provider_instance' => 'claudeHigh', 'model' => 'claude-opus-5-5', 'effort' => 'high']);
+
+        $afterRunning = copyTurn($group);
+        expect($afterRunning->input['thread_id'])->not->toBe($afterFailed->input['thread_id'])
+            ->and($afterRunning->input['turn'])->toMatchArray(['thread' => 'new', 'provider' => 'codexHigh', 'model' => 'gpt-6.1-sol',
+                'options' => [['id' => 'reasoningEffort', 'value' => 'high']]]);
+        copyTurnEnded($afterRunning, 'succeeded', [...copyTurnDone('mcp:codex-1'), 'provider_instance' => 'codexHigh', 'model' => 'gpt-6.1-sol']);
+
+        // 4. Effort-only switch after a successful turn continues the same thread at the new effort (reconfiguring modelSelection).
+        $this->patchJson('/api/v1/tasks/'.$group->id, ['implementer_effort' => 'xhigh'])->assertOk();
+        $afterEffort = copyTurn($group);
+        expect($afterEffort->input['thread_id'])->toBe($afterRunning->input['thread_id'])
+            ->and($afterEffort->input['turn'])->toMatchArray(['thread' => 'continue', 'provider' => 'codexXhigh', 'model' => 'gpt-6.1-sol',
+                'options' => [['id' => 'reasoningEffort', 'value' => 'xhigh']]]);
+        copyTurnEnded($afterEffort, 'succeeded', [...copyTurnDone('mcp:codex-1'), 'provider_instance' => 'codexXhigh', 'model' => 'gpt-6.1-sol']);
+
+        // 4b. Model-only switch (same provider & effort) starts a new thread and keeps the old thread in history.
+        $this->patchJson('/api/v1/tasks/'.$group->id, ['implementer_model' => 'gpt-6.2-sol'])->assertOk();
+        $afterModelOnly = copyTurn($group);
+        expect($afterModelOnly->input['thread_id'])->not->toBe($afterRunning->input['thread_id'])
+            ->and($afterModelOnly->input['turn'])->toMatchArray(['thread' => 'new', 'provider' => 'codexXhigh', 'model' => 'gpt-6.2-sol',
+                'options' => [['id' => 'reasoningEffort', 'value' => 'xhigh']]]);
+        copyTurnEnded($afterModelOnly, 'succeeded', [...copyTurnDone('mcp:codex-2'), 'provider_instance' => 'codexXhigh', 'model' => 'gpt-6.2-sol']);
+
+        // 5. Reviewer switch after a successful reviewer turn starts a new reviewer thread and keeps the old one as history.
+        $check = copyCandidate($group);
+        $firstReview = copyTurn($group, ['role' => 'reviewer', 'check' => $check->id]);
+        copyTurnEnded($firstReview, 'succeeded', [...copyTurnDone('mcp:rev-1'), 'provider_instance' => 'claudeHigh', 'model' => 'claude-opus-5-5']);
+        $this->patchJson('/api/v1/tasks/'.$group->id, [
+            'reviewer_provider' => 'codex', 'reviewer_model' => 'gpt-6.1-sol', 'reviewer_effort' => 'high',
+        ])->assertOk()
+            ->assertJsonPath('data.resolved_agents.reviewer', [
+                'provider' => ['value' => 'codex', 'source' => 'group'],
+                'model' => ['value' => 'gpt-6.1-sol', 'source' => 'group'],
+                'effort' => ['value' => 'high', 'source' => 'group'],
+            ]);
+        $secondReview = copyTurn($group, ['role' => 'reviewer', 'check' => $check->id]);
+        copyTurnEnded($secondReview, 'succeeded', [...copyTurnDone('mcp:rev-2'), 'provider_instance' => 'codexHigh', 'model' => 'gpt-6.1-sol']);
+
+        expect($secondReview->input['thread_id'])->not->toBe($firstReview->input['thread_id'])
+            ->and($secondReview->input['turn'])->toMatchArray(['thread' => 'new', 'provider' => 'codexHigh', 'model' => 'gpt-6.1-sol',
+                'options' => [['id' => 'reasoningEffort', 'value' => 'high']]])
+            ->and($group->refresh()->reviewer_agent_thread_id)->toBe($secondReview->input['thread_id']);
+
+        // Every prior implementer and reviewer thread stays in the agent list as history.
+        $listed = $this->getJson('/api/v1/tasks/'.$group->id.'/agents')->assertOk()->json('data');
+        expect(array_column($listed, 'id'))->toBe([
+            $failedLaunch->input['thread_id'],
+            $afterFailed->input['thread_id'],
+            $afterRunning->input['thread_id'],
+            $afterModelOnly->input['thread_id'],
+            $firstReview->input['thread_id'],
+            $secondReview->input['thread_id'],
+        ]);
+    });
+
+    it('detects a thread switched in place in the copy, records inherited default switches, and refuses copy-missing instances or copy-rejected models at update', function (): void {
+        Storage::fake('local');
+        $group = copyGroup(copySource()->project);
+        $copy = finishedCopy($group, startCopy($group));
+        copyApiCaller($this);
+
+        // 1. Thread created as Claude Medium, then copy readback reports it was switched in place to Neon High.
+        $first = copyTurn($group);
+        copyTurnEnded($first, 'succeeded', [...copyTurnDone('mcp:in-place'), 'provider_instance' => 'antigravity', 'model' => 'gemini-4-neon-high']);
+        $next = copyTurn($group);
+        expect($next->input['thread_id'])->not->toBe($first->input['thread_id'])
+            ->and($next->input['turn'])->toMatchArray(['thread' => 'new', 'provider' => 'claudeMedium', 'model' => 'claude-opus-5-5']);
+        copyTurnEnded($next, 'succeeded', [...copyTurnDone('mcp:claude-new'), 'provider_instance' => 'claudeMedium', 'model' => 'claude-opus-5-5']);
+
+        // 2. Inherited Project default switch (Opus -> Sonnet) starts a new thread and records switch activity.
+        $group->project->update(['task_implementer_model' => 'claude-sonnet-5-5']);
+        $inherited = copyTurn($group);
+        expect($inherited->input['thread_id'])->not->toBe($next->input['thread_id'])
+            ->and($inherited->input['turn'])->toMatchArray(['thread' => 'new', 'provider' => 'claudeMedium', 'model' => 'claude-sonnet-5-5']);
+        $switch = Activity::query()->where('log_name', 'tasks')->where('description', 'agent settings switched')
+            ->where('subject_id', $group->id)->latest('id')->first();
+        expect($switch?->properties?->toArray())->toMatchArray([
+            'role' => 'implementer',
+            'from' => ['provider' => 'claude', 'model' => 'claude-opus-5-5', 'effort' => 'medium',
+                'sources' => ['provider' => 'gateway', 'model' => 'gateway', 'effort' => 'gateway']],
+            'to' => ['provider' => 'claude', 'model' => 'claude-sonnet-5-5', 'effort' => 'medium',
+                'sources' => ['provider' => 'gateway', 'model' => 'project', 'effort' => 'gateway']],
+        ]);
+        copyTurnEnded($inherited, 'failed', [
+            'state' => 'failed', 'error' => 'The copy does not offer the thread\'s model; nothing was launched.',
+            'error_code' => 'tasks.copy_turn_model_unoffered', 'ended' => true, 'sent' => false, 'launched' => false,
+            't3_thread_id' => null, 'run_id' => null, 'spent' => [], 'usage' => null, 'questions' => [], 'settled' => [], 'transcript' => [],
+        ]);
+
+        // 3. After a failed first launch (sent: false, t3_thread_id: null), changing effort starts a fresh thread (not continue).
+        $this->patchJson('/api/v1/tasks/'.$group->id, ['implementer_provider' => 'claude', 'implementer_model' => 'claude-sonnet-5-5', 'implementer_effort' => 'high'])
+            ->assertOk();
+        $afterFailedLaunch = copyTurn($group);
+        expect($afterFailedLaunch->input['thread_id'])->not->toBe($inherited->input['thread_id'])
+            ->and($afterFailedLaunch->input['turn'])->toMatchArray(['thread' => 'new', 'provider' => 'claudeHigh', 'model' => 'claude-sonnet-5-5']);
+        copyTurnEnded($afterFailedLaunch, 'succeeded', [...copyTurnDone('mcp:sonnet-high'), 'provider_instance' => 'claudeHigh', 'model' => 'claude-sonnet-5-5']);
+
+        // 4. Disabling claudeHigh (`enabled: false`) in the copy's recorded settings refuses claudeHigh at task:update.
+        $clone = Operation::query()->where('kind', 'instance.create')->where('target_id', $copy->id)->sole();
+        $input = $clone->input;
+        foreach ($input['direct_provisioning']['container']['clone']['files'] as $index => $file) {
+            if ($file['path'] === InstanceContainer::T3Settings) {
+                $input['direct_provisioning']['container']['clone']['files'][$index]['json']['providerInstances']['claudeHigh']['enabled'] = false;
+            }
+        }
+        $clone->forceFill(['input' => $input])->save();
+        $this->patchJson('/api/v1/tasks/'.$group->id, ['implementer_provider' => 'claude', 'implementer_model' => 'claude-opus-5-5', 'implementer_effort' => 'high'])
+            ->assertUnprocessable()->assertJsonPath('error.code', 'tasks.copy_turn_unoffered');
+    });
+
+    it('continues an Antigravity thread after an effort switch, syncs readback effort, and retries an interrupted effort reconfiguration', function (): void {
+        Storage::fake('local');
+        $group = copyGroup(copySource()->project);
+        finishedCopy($group, startCopy($group));
+        $group->update(['implementer_agent_provider' => 'antigravity', 'implementer_agent_model' => 'gemini-4-neon', 'implementer_agent_effort' => 'medium']);
+
+        $first = copyTurn($group);
+        copyTurnEnded($first, 'succeeded', [...copyTurnDone('mcp:ag-1'), 'provider_instance' => 'antigravity', 'model' => 'gemini-4-neon-medium']);
+
+        // Effort-only switch on Antigravity (medium -> high): readback confirms gemini-4-neon-high and updates thread effort to high.
+        $group->update(['implementer_agent_effort' => 'high']);
+        $switched = copyTurn($group);
+        expect($switched->input['thread_id'])->toBe($first->input['thread_id'])
+            ->and($switched->input['turn'])->toMatchArray(['thread' => 'continue', 'provider' => 'antigravity', 'model' => 'gemini-4-neon', 'options' => ['thought_level' => 'high']]);
+        copyTurnEnded($switched, 'succeeded', [...copyTurnDone('mcp:ag-1'), 'provider_instance' => 'antigravity', 'model' => 'gemini-4-neon-high']);
+        expect(AgentThread::query()->findOrFail($first->input['thread_id'])->effort)->toBe('high');
+
+        // Next unchanged turn continues without tasks.copy_thread_untiered.
+        $continued = copyTurn($group);
+        expect($continued->input['thread_id'])->toBe($first->input['thread_id'])
+            ->and($continued->input['turn']['thread'])->toBe('continue')
+            ->and($continued->input['turn']['provider'])->toBeNull();
+        copyTurnEnded($continued, 'succeeded', [...copyTurnDone('mcp:ag-1'), 'provider_instance' => 'antigravity', 'model' => 'gemini-4-neon-high']);
+
+        // Interrupted reconfiguration (failed before launch) leaves thread effort at high so switching back to confirmed high continues without tasks.copy_thread_untiered.
+        $group->update(['implementer_agent_effort' => 'low']);
+        $interrupted = copyTurn($group);
+        expect($interrupted->input['turn'])->toMatchArray(['thread' => 'continue', 'provider' => 'antigravity', 'model' => 'gemini-4-neon', 'options' => ['thought_level' => 'low']]);
+        copyTurnEnded($interrupted, 'failed', [
+            'state' => 'failed', 'error' => 'Timed out.', 'error_code' => 'tasks.turn_timeout', 'ended' => true,
+            'sent' => false, 'launched' => false, 't3_thread_id' => 'mcp:ag-1', 'run_id' => null, 'spent' => [], 'usage' => null, 'questions' => [], 'settled' => [], 'transcript' => [],
+        ]);
+        expect(AgentThread::query()->findOrFail($first->input['thread_id'])->effort)->toBe('high');
+
+        // Switching back to confirmed high after failed low continues cleanly.
+        $group->update(['implementer_agent_effort' => 'high']);
+        $backToHigh = copyTurn($group);
+        expect($backToHigh->input['thread_id'])->toBe($first->input['thread_id'])
+            ->and($backToHigh->input['turn']['thread'])->toBe('continue');
+        copyTurnEnded($backToHigh, 'succeeded', [...copyTurnDone('mcp:ag-1'), 'provider_instance' => 'antigravity', 'model' => 'gemini-4-neon-high']);
+
+        // Retrying low still emits reconfiguration.
+        $group->update(['implementer_agent_effort' => 'low']);
+        $retried = copyTurn($group);
+        expect($retried->input['thread_id'])->toBe($first->input['thread_id'])
+            ->and($retried->input['turn'])->toMatchArray(['thread' => 'continue', 'provider' => 'antigravity', 'model' => 'gemini-4-neon', 'options' => ['thought_level' => 'low']]);
+    });
+
+    it('keeps Operation result and thread row consistent when reconfiguration launches without readback, and continues on uncertain send (sent: true)', function (): void {
+        Storage::fake('local');
+        $group = copyGroup(copySource()->project);
+        finishedCopy($group, startCopy($group));
+
+        // Uncertain first launch (sent: true, no t3_thread_id): effort change still emits `continue` so the worker locates the thread by title.
+        $uncertain = copyTurn($group);
+        copyTurnEnded($uncertain, 'failed', [
+            'state' => 'failed', 'error' => 'Timed out.', 'error_code' => 'tasks.turn_timeout', 'ended' => false,
+            'sent' => true, 'launched' => false, 't3_thread_id' => null, 'run_id' => null, 'spent' => [], 'usage' => null, 'questions' => [], 'settled' => [], 'transcript' => [],
+        ]);
+        $group->update(['implementer_agent_effort' => 'high']);
+        $reconfigured = copyTurn($group);
+        expect($reconfigured->input['thread_id'])->toBe($uncertain->input['thread_id'])
+            ->and($reconfigured->input['turn'])->toMatchArray(['thread' => 'continue', 'provider' => 'claudeHigh', 'model' => 'claude-opus-5-5']);
+
+        // Launched reconfiguration with no readback fields: both Operation result and AgentThread record claudeHigh / high.
+        $ended = copyTurnEnded($reconfigured, 'succeeded', [
+            'state' => 'done', 'error' => null, 'ended' => true, 't3_thread_id' => 'mcp:uncertain-1', 'run_id' => 'run:2',
+            'launched' => true, 'questions' => [], 'transcript' => [],
+        ]);
+        expect($ended->result)->toMatchArray(['provider_instance' => 'claudeHigh', 'model' => 'claude-opus-5-5', 'effort' => 'high'])
+            ->and(AgentThread::query()->findOrFail($uncertain->input['thread_id'])->only(['provider_instance', 'model', 'effort']))
+            ->toBe(['provider_instance' => 'claudeHigh', 'model' => 'claude-opus-5-5', 'effort' => 'high']);
+    });
+
+    it('refuses a provider/effort that the group\'s task copy does not offer at task:update time without changing the group', function (): void {
+        $group = copyGroup(copySource()->project);
+        $copy = finishedCopy($group, startCopy($group));
+        $clone = Operation::query()->where('kind', 'instance.create')->where('target_id', $copy->id)->sole();
+        $input = $clone->input;
+        foreach ($input['direct_provisioning']['container']['clone']['files'] as $index => $file) {
+            if ($file['path'] === InstanceContainer::T3Settings) {
+                unset($input['direct_provisioning']['container']['clone']['files'][$index]['json']['providerInstances']['antigravity']);
+            }
+        }
+        $clone->forceFill(['input' => $input])->save();
+        copyApiCaller($this);
+
+        $this->patchJson('/api/v1/tasks/'.$group->id, [
+            'implementer_provider' => 'antigravity', 'implementer_model' => 'gemini-4-neon', 'implementer_effort' => 'high',
+        ])->assertUnprocessable()
+            ->assertJsonPath('error.code', 'tasks.copy_turn_unoffered')
+            ->assertJsonPath('error.details.role', 'implementer')
+            ->assertJsonPath('error.details.offered', ['claude' => ['low', 'medium', 'high', 'xhigh', 'max'], 'codex' => ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']]);
+
+        expect($group->refresh()->only(['implementer_agent_provider', 'implementer_agent_model', 'implementer_agent_effort']))->each->toBeNull();
     });
 
     it('starts a new thread of the role on --thread=new, which later turns then continue', function (): void {
@@ -2732,7 +2980,7 @@ describe('a turn of a group that owns a copy', function (): void {
         $check = copyCandidate($group);
 
         $review = copyTurn($group, ['role' => 'reviewer', 'check' => $check->id, 'prompt' => 'Review the checked commit.']);
-        copyTurnEnded($review, 'succeeded', copyTurnDone('mcp:2'));
+        copyTurnEnded($review, 'succeeded', [...copyTurnDone('mcp:2'), 'provider_instance' => 'claudeHigh']);
         $again = copyTurn($group, ['role' => 'reviewer', 'check' => $check->id]);
 
         $thread = AgentThread::query()->findOrFail($review->input['thread_id']);
@@ -2990,6 +3238,110 @@ describe('a turn of a group that owns a copy', function (): void {
         foreach ([[], ['usage' => [...$usage, 'tokens' => -1]], ['usage' => [...$usage, 'tokens' => '5']], ['usage' => Arr::except($usage, 'model_calls')]] as $change) {
             copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), ...$change]);
             expect($metrics())->toBe($usage);
+        }
+    });
+
+    it('maps a copy turn\'s family snapshot through the shared mapper, skips a stale one, and still takes a legacy usage', function (): void {
+        $group = copyGroup(copySource()->project);
+        finishedCopy($group, startCopy($group));
+        $thread = static fn (): AgentThread => AgentThread::query()->where('task_group_id', $group->id)->sole();
+        $columns = ['tokens', 'input_tokens', 'cached_input_tokens', 'cache_creation_tokens', 'output_tokens', 'reasoning_tokens', 'model_calls',
+            'peak_context_tokens', 'tool_uses', 'duration_ms', 'cost_usd', 'usage_revision'];
+        $rich = ['revision' => 5, 'status' => 'completed', 'tokens' => 2300, 'input_tokens' => 2000, 'cached_input_tokens' => 1500,
+            'cache_creation_tokens' => 200, 'output_tokens' => 300, 'reasoning_tokens' => 40, 'peak_context_tokens' => 1800, 'model_calls' => 6,
+            'tool_uses' => 9, 'turn_count' => 2, 'duration_ms' => 61000, 'cost_usd' => 1.5,
+            'by_model' => ['claude-opus-5-5' => ['tokens' => 2300, 'input_tokens' => 2000, 'cached_input_tokens' => 1500, 'output_tokens' => 300]]];
+
+        // On a legacy (unversioned) thread, a rich payload missing revision changes nothing, while a 5-field payload sets those five counts.
+        copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), 'usage' => Arr::except($rich, ['revision'])]);
+        expect($thread()->tokens)->toBeNull();
+        copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'),
+            'usage' => ['tokens' => 2400, 'input_tokens' => 550, 'cached_input_tokens' => 1500, 'output_tokens' => 350, 'model_calls' => 7]]);
+        expect(Arr::only($thread()->toArray(), $columns))->toMatchArray(['tokens' => 2400, 'input_tokens' => 550, 'cached_input_tokens' => 1500,
+            'output_tokens' => 350, 'model_calls' => 7, 'usage_revision' => null]);
+
+        // A family snapshot counts input with its cache; the agent thread holds it without.
+        copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), 'usage' => $rich]);
+        $stored = ['tokens' => 2300, 'input_tokens' => 500, 'cached_input_tokens' => 1500, 'cache_creation_tokens' => 200, 'output_tokens' => 300,
+            'reasoning_tokens' => 40, 'model_calls' => 6, 'peak_context_tokens' => 1800, 'tool_uses' => 9, 'duration_ms' => 61000, 'cost_usd' => 1.5, 'usage_revision' => 5];
+        expect(Arr::only($thread()->toArray(), $columns))->toEqual($stored)
+            ->and($thread()->by_model['claude-opus-5-5'] ?? null)->toMatchArray(['input_tokens' => 500, 'cached_input_tokens' => 1500]);
+
+        // A lower family revision, a Conn push's total already newer, changes nothing; an equal one applies.
+        copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), 'usage' => [...$rich, 'revision' => 4, 'tokens' => 99, 'output_tokens' => 1]]);
+        expect(Arr::only($thread()->toArray(), $columns))->toEqual($stored);
+        copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), 'usage' => [...$rich, 'cost_usd' => null]]);
+        expect($thread()->cost_usd)->toBeNull();
+
+        // An unrevisioned 5-field payload cannot displace a versioned family.
+        copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'),
+            'usage' => ['tokens' => 2400, 'input_tokens' => 550, 'cached_input_tokens' => 1500, 'output_tokens' => 350, 'model_calls' => 7]]);
+        expect(Arr::only($thread()->toArray(), $columns))->toMatchArray(['tokens' => 2300, 'input_tokens' => 500, 'cached_input_tokens' => 1500,
+            'output_tokens' => 300, 'model_calls' => 6, 'reasoning_tokens' => 40, 'usage_revision' => 5]);
+
+        // A family snapshot whose cached input exceeds its input, or without a revision count, changes nothing.
+        foreach ([[...$rich, 'revision' => 9, 'cached_input_tokens' => 2001], [...$rich, 'revision' => '9']] as $usage) {
+            copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), 'usage' => $usage]);
+            expect($thread()->tokens)->toBe(2300);
+        }
+    });
+
+    it('preserves by_model object shape and rejects lists on copy turns', function (): void {
+        $group = copyGroup(copySource()->project);
+        finishedCopy($group, startCopy($group));
+        $thread = static fn (): AgentThread => AgentThread::query()->where('task_group_id', $group->id)->sole();
+        $rich = ['revision' => 5, 'status' => 'completed', 'tokens' => 2300, 'input_tokens' => 2000, 'cached_input_tokens' => 1500,
+            'output_tokens' => 300, 'model_calls' => 6, 'by_model' => ['claude-opus-5-5' => ['tokens' => 2300]]];
+        copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), 'usage' => $rich]);
+        expect($thread()->tokens)->toBe(2300)->and($thread()->usage_revision)->toBe(5);
+
+        // Invalid by_model lists (both JSON-string and already-decoded) leave stored revision and metrics intact.
+        foreach ([[], ['sonnet' => []]] as $badByModel) {
+            $badTurn = [...copyTurnDone('mcp:66105c2c'), 'usage' => [...$rich, 'revision' => 6, 'tokens' => 1200, 'by_model' => $badByModel]];
+            copyTurnEnded(copyTurn($group), 'succeeded', $badTurn);
+            expect($thread()->tokens)->toBe(2300)->and($thread()->usage_revision)->toBe(5);
+            copyTurnEnded(copyTurn($group), 'succeeded', json_encode($badTurn, JSON_THROW_ON_ERROR));
+            expect($thread()->tokens)->toBe(2300)->and($thread()->usage_revision)->toBe(5);
+        }
+
+        // Valid by_model objects ({}, {"0":...}, {"0":...,"1":...} in either key order) apply for both JSON-string and decoded results.
+        $jsonCases = [
+            [6, 1200, '{"0":{"tokens":10}}'],
+            [7, 1300, '{"0":{"tokens":10},"1":{"tokens":20}}'],
+            [8, 1400, '{"1":{"tokens":20},"0":{"tokens":10}}'],
+            [9, 1500, '{}'],
+        ];
+        foreach ($jsonCases as [$rev, $tokens, $byModelJson]) {
+            $turnJson = json_encode([...copyTurnDone('mcp:66105c2c'), 'usage' => [...$rich, 'revision' => $rev, 'tokens' => $tokens, 'by_model' => null]], JSON_THROW_ON_ERROR);
+            $turnJson = str_replace('"by_model":null', '"by_model":'.$byModelJson, $turnJson);
+            copyTurnEnded(copyTurn($group), 'succeeded', $turnJson);
+            expect($thread()->tokens)->toBe($tokens)->and($thread()->usage_revision)->toBe($rev);
+        }
+        $decodedObj = (object) ['0' => (object) ['tokens' => 10], '1' => (object) ['tokens' => 20]];
+        copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), 'usage' => [...$rich, 'revision' => 10, 'tokens' => 1600, 'by_model' => $decodedObj]]);
+        expect($thread()->tokens)->toBe(1600)->and($thread()->usage_revision)->toBe(10);
+        copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), 'usage' => [...$rich, 'revision' => 11, 'tokens' => 1700, 'by_model' => new stdClass]]);
+        expect($thread()->tokens)->toBe(1700)->and($thread()->usage_revision)->toBe(11);
+
+        // Native object turns decoded through Gateway's Swamp result reader (StreamWebSocketClient / SwampCommandStep) preserve by_model shape.
+        $readerDecode = static fn (string $json): array => ThreadUsage::preserveByModel(
+            json_decode($json, true, flags: JSON_THROW_ON_ERROR),
+            json_decode($json, false, flags: JSON_THROW_ON_ERROR),
+        );
+        foreach (['[]', '{"sonnet":[]}'] as $badByModelJson) {
+            $wire = str_replace('"by_model":null', '"by_model":'.$badByModelJson, json_encode([
+                'data' => ['jobs' => [['steps' => [['outputs' => ['turn' => [...copyTurnDone('mcp:66105c2c'), 'usage' => [...$rich, 'revision' => 12, 'tokens' => 999, 'by_model' => null]]]]]]]],
+            ], JSON_THROW_ON_ERROR));
+            $turn = $readerDecode($wire)['data']['jobs'][0]['steps'][0]['outputs']['turn'];
+            copyTurnEnded(copyTurn($group), 'succeeded', $turn);
+            expect($thread()->tokens)->toBe(1700)->and($thread()->usage_revision)->toBe(11);
+        }
+        foreach ([[12, 1800, '{}'], [13, 1900, '{"sonnet":{}}'], [14, 2000, '{"0":{"tokens":10}}'], [15, 2100, '{"0":{"tokens":10},"1":{"tokens":20}}']] as [$rev, $tokens, $goodByModelJson]) {
+            $wire = str_replace('"by_model":null', '"by_model":'.$goodByModelJson, json_encode([
+                'turn' => [...copyTurnDone('mcp:66105c2c'), 'usage' => [...$rich, 'revision' => $rev, 'tokens' => $tokens, 'by_model' => null]],
+            ], JSON_THROW_ON_ERROR));
+            copyTurnEnded(copyTurn($group), 'succeeded', $readerDecode($wire)['turn']);
+            expect($thread()->tokens)->toBe($tokens)->and($thread()->usage_revision)->toBe($rev);
         }
     });
 
@@ -3265,22 +3617,26 @@ describe('a turn of a group that owns a copy', function (): void {
         expect(app(TaskCheckIntent::class)->start($group->refresh(), new StartTaskCheckData($subtask->id, TaskCheckKind::Handoff), 'test', null)->kind)->toBe('tasks.check');
     })->with(['tasks.copy_question_unstopped', 'tasks.copy_question_unread']);
 
-    it('names the provider instance, the model and the effort the thread started with in the turn\'s result, as the group or Project resolved them', function (): void {
+    it('names the provider instance, the model and the effort the thread started with in the turn\'s result, and continues the thread at the new effort when only effort changes', function (): void {
         Storage::fake('local');
         $group = copyGroup(copySource()->project);
         finishedCopy($group, startCopy($group));
         $group->update(['implementer_agent_effort' => 'xhigh']);
         $group->project->update(['task_implementer_model' => 'claude-sonnet-5-5']);
 
-        // T3 shows what it ran; the result names what the thread started with.
-        $done = copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:1'), 'provider_instance' => 'claudeMedium', 'model' => 'claude-opus-5-5']);
-        // A continued thread keeps its recorded values, whatever the group says now.
+        $done = copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:1'), 'provider_instance' => 'claudeXhigh', 'model' => 'claude-sonnet-5-5']);
+        // Continuing with unchanged settings keeps the same thread and recorded values.
+        $continued = copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:1'), 'provider_instance' => 'claudeXhigh', 'model' => 'claude-sonnet-5-5']);
+        // Changing only effort continues the same thread at the new effort.
         $group->update(['implementer_agent_effort' => 'low']);
-        $continued = copyTurnEnded(copyTurn($group), 'succeeded', copyTurnDone('mcp:1'));
+        $switched = copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:1'), 'provider_instance' => 'claudeLow', 'model' => 'claude-sonnet-5-5']);
 
         expect($done->result)->toMatchArray(['provider_instance' => 'claudeXhigh', 'model' => 'claude-sonnet-5-5', 'effort' => 'xhigh'])
             ->and($continued->input['turn']['thread'])->toBe('continue')
-            ->and($continued->result)->toMatchArray(['provider_instance' => 'claudeXhigh', 'model' => 'claude-sonnet-5-5', 'effort' => 'xhigh']);
+            ->and($continued->result)->toMatchArray(['provider_instance' => 'claudeXhigh', 'model' => 'claude-sonnet-5-5', 'effort' => 'xhigh'])
+            ->and($switched->input['thread_id'])->toBe($done->input['thread_id'])
+            ->and($switched->input['turn'])->toMatchArray(['thread' => 'continue', 'provider' => 'claudeLow', 'model' => 'claude-sonnet-5-5'])
+            ->and($switched->result)->toMatchArray(['provider_instance' => 'claudeLow', 'model' => 'claude-sonnet-5-5', 'effort' => 'low']);
     });
 
     it('backfills the provider instance of each copy thread recorded before it was stored: the instance of its effort', function (): void {

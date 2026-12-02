@@ -25,7 +25,7 @@ use Orbit\Extensions\Conn\Models\ConnPairing;
 use Orbit\Extensions\Conn\Models\ConnProfileBinding;
 
 /**
- * The sessions the Gateway holds for Nodes on container T3 servers ([Held sessions](/reference/conn#held-sessions)). A held session is a
+ * The sessions the Gateway holds for Nodes on registered host and container T3 servers ([Held sessions](/reference/conn#held-sessions)). A held session is a
  * held pairing: the Gateway minted its link and redeemed it itself. A Node reads its current one; the Gateway renews it, withdraws it
  * when it must end, and owes its revoke on the server until a revoke by its pairing id has covered it.
  */
@@ -50,8 +50,12 @@ final readonly class ConnHeldSessions
      */
     public function withdraw(ConnPairing $pairing): void
     {
-        // The row as it is now, so a session stored after the caller read it is cleared too.
-        $pairing = ConnPairing::query()->lockForUpdate()->findOrFail($pairing->id);
+        // The row as it is now, so a session stored after the caller read it is cleared too. One removed meanwhile, with an
+        // unregistered server or a destroyed Instance, owes nothing here.
+        $pairing = ConnPairing::query()->lockForUpdate()->find($pairing->id);
+        if (! $pairing instanceof ConnPairing) {
+            return;
+        }
         $pairing->forceFill(['session' => null, 'withdrawn_at' => $pairing->withdrawn_at ?? Carbon::now()])->save();
         DB::afterCommit(static fn () => app(ConnOwedWork::class)->advance($pairing->conn_environment_id));
     }
@@ -67,12 +71,19 @@ final readonly class ConnHeldSessions
             ->where('session_expires_at', '<', $now->addDays(ConnRenewalSweep::MarginDays));
     }
 
-    /** Admits the revoke of one withdrawn pairing by its id; a refusal waits for the server's next owed work. */
+    /**
+     * Admits the revoke of one withdrawn pairing by its id; a refusal waits for the server's next owed work. A pairing, Node or server
+     * removed since the caller read it, as an unregister removes them, revokes nothing here: the unregister owes it.
+     */
     public function revoke(ConnPairing $pairing): ?Operation
     {
-        $environment = $pairing->environment;
+        $node = Node::query()->find($pairing->node_id);
+        $environment = ConnEnvironment::query()->find($pairing->conn_environment_id);
+        if (! $node instanceof Node || ! $environment instanceof ConnEnvironment) {
+            return null;
+        }
         try {
-            return app(RevokeConnPairingsAction::class)->execute($pairing->node, $environment, $pairing->node, $pairing->id);
+            return app(RevokeConnPairingsAction::class)->execute($node, $environment, $node, $pairing->id);
         } catch (ResourceOperationException $error) {
             Log::info('conn.held_revoke_deferred', ['environment_id' => $environment->environment_id, 'pairing_id' => $pairing->id, 'error_code' => $error->errorCode]);
 
@@ -128,19 +139,17 @@ final readonly class ConnHeldSessions
     public function renewDue(ConnEnvironment $environment, ?CarbonImmutable $now = null, bool $retryQueueFailure = false): void
     {
         $now ??= CarbonImmutable::now();
-        $due = self::due($now)->where('conn_environment_id', $environment->id)->with(['node', 'environment.node'])->get();
-        foreach ($due as $pairing) {
-            // A Node that lost its access gets no new session; the sweep withdraws its old one.
-            if ($this->access->allows($pairing->node, $pairing->environment)) {
-                $this->renew($pairing, $retryQueueFailure);
-            }
+        // The admission checks each again under the server's lock, the Node's access too: one that lost it gets no new session, and
+        // the sweep withdraws its old one.
+        foreach (self::due($now)->where('conn_environment_id', $environment->id)->orderBy('id')->get() as $pairing) {
+            $this->renew($pairing, $retryQueueFailure);
         }
     }
 
-    public function renew(ConnPairing $pairing, bool $retryQueueFailure = false): ?Operation
+    public function renew(ConnPairing $pairing, bool $retryQueueFailure = false, bool $forProvenanceUpgrade = false): ?Operation
     {
         try {
-            return app(AdmitConnSessionHoldAction::class)->renew($pairing);
+            return app(AdmitConnSessionHoldAction::class)->renew($pairing, $forProvenanceUpgrade);
         } catch (ResourceOperationException $error) {
             if ($retryQueueFailure && $error->errorCode === 'swamp.start_enqueue_failed') {
                 throw $error;
@@ -224,7 +233,7 @@ final readonly class ConnHeldSessions
     public function revokeNext(int $environment): ?Operation
     {
         $owed = ConnPairing::query()->where('conn_environment_id', $environment)->where('held', true)->whereNotNull('withdrawn_at')
-            ->where(static fn ($query) => $query->whereNull('session_expires_at')->orWhere('session_expires_at', '>', Carbon::now()))
+            ->where(static fn ($query) => $query->whereNull('session_expires_at')->orWhere('session_expires_at', '>', Carbon::now())->orWhereNotNull('extending_at'))
             ->whereNotIn('id', Operation::query()->where('kind', self::Kind)->where('target_type', 'conn_pairing')
                 ->whereNotIn('status', OperationStatus::terminalValues())->select('target_id'))->orderBy('id')->first();
 
@@ -233,11 +242,12 @@ final readonly class ConnHeldSessions
 
     /**
      * A withdrawn session past its end owes nothing: T3 refuses it already. One whose end is unknown, as a hold of unknown outcome
-     * leaves it, may never end, so it owes its revoke until a revoke by its pairing id covers it.
+     * leaves it, may never end, so it owes its revoke until a revoke by its pairing id covers it. So does one with an extension in
+     * flight or of unknown outcome: the server may have moved its end (/reference/conn#session-lifetimes).
      */
     public function settleEnded(CarbonImmutable $now): void
     {
-        ConnPairing::query()->where('held', true)->whereNotNull('withdrawn_at')->where('session_expires_at', '<=', $now)
+        ConnPairing::query()->where('held', true)->whereNotNull('withdrawn_at')->whereNull('extending_at')->where('session_expires_at', '<=', $now)
             ->update(['session' => null, 'withdrawn_at' => null, 'revoked_at' => $now]);
     }
 }

@@ -89,8 +89,8 @@ fn plain_name(name: &str) -> bool {
     !name.chars().any(|character| character == '/' || character.is_whitespace() || character.is_control())
 }
 
-/// Decodes the percent escapes of one URL path part; `None` for a broken escape or bytes that are not UTF-8.
-fn decode(encoded: &str) -> Option<String> {
+/// Decodes the percent escapes of one URL path or query string; `None` for a broken escape or bytes that are not UTF-8.
+pub(crate) fn decode(encoded: &str) -> Option<String> {
     let bytes = encoded.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;

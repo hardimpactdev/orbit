@@ -1,0 +1,12 @@
+{
+  "navigation": [
+    {
+      "tab": "Decisions",
+      "group": "Records",
+      "order": 276,
+      "pages": [
+        "decisions/0276-drive-every-task-from-todo-to-merged-by-itself"
+      ]
+    }
+  ]
+}

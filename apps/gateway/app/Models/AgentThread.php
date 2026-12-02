@@ -8,6 +8,7 @@ use App\Domain\Operations\OperationStatus;
 use App\Domain\Tasks\AgentThreadState;
 use App\Domain\Tasks\TaskBroadcastObserver;
 use App\Domain\Tasks\TaskInsightObserver;
+use App\Domain\Tasks\ThreadUsage;
 use Illuminate\Database\Eloquent\Attributes\ObservedBy;
 use Illuminate\Database\Eloquent\Attributes\Scope;
 use Illuminate\Database\Eloquent\Builder;
@@ -46,6 +47,13 @@ use Illuminate\Support\Carbon;
  * @property int|null $model_calls
  * @property int|null $peak_context_tokens
  * @property float|null $cost_usd
+ * @property int|null $usage_revision the revision of the usage snapshot the token metrics hold (App\Domain\Tasks\ThreadUsage); null for legacy metrics
+ * @property string|null $usage_root_thread_id the Conn root thread whose family total includes this child thread's usage
+ * @property int|null $cache_creation_tokens
+ * @property int|null $reasoning_tokens
+ * @property int|null $tool_uses
+ * @property int|null $duration_ms
+ * @property array<string, array<string, int|float|null>>|null $by_model
  * @property int|null $lines_added
  * @property int|null $lines_deleted
  * @property int|null $t3_input_tokens
@@ -73,7 +81,26 @@ final class AgentThread extends Model
 
     /** @var list<string> */
     #[\Override]
-    protected $fillable = ['task_group_id', 'task_id', 'node_id', 'driver', 'runtime_key', 'external_id', 'external_id_admission', 'role', 'model', 'effort', 'provider_instance', 'questions', 'state', 'observation_version', 'observed_at', 'archived_at', 'archive_command_id', 'archive_attempts', 'archive_retry_at', 'observation_error', 'error', 'tokens', 'input_tokens', 'cached_input_tokens', 'output_tokens', 'model_calls', 'peak_context_tokens', 'cost_usd', 'lines_added', 'lines_deleted', 't3_input_tokens', 't3_cached_input_tokens', 't3_output_tokens', 't3_model_calls', 't3_peak_context_tokens', 't3_counted_total_processed_tokens', 't3_observed_total_processed_tokens', 't3_event_sequence', 't3_metrics_partial', 't3_metrics_initialized', 't3_metrics_collected_at', 't3_metrics_final_at', 't3_metrics_retry_at', 't3_metrics_attempts', 't3_metrics_activity_version', 't3_metrics_observed_activity_version'];
+    protected $fillable = ['task_group_id', 'task_id', 'node_id', 'driver', 'runtime_key', 'external_id', 'external_id_admission', 'role', 'model', 'effort', 'provider_instance', 'questions', 'state', 'observation_version', 'observed_at', 'archived_at', 'archive_command_id', 'archive_attempts', 'archive_retry_at', 'observation_error', 'error', 'tokens', 'input_tokens', 'cached_input_tokens', 'output_tokens', 'model_calls', 'peak_context_tokens', 'cost_usd', 'usage_revision', 'usage_root_thread_id', 'cache_creation_tokens', 'reasoning_tokens', 'tool_uses', 'duration_ms', 'by_model', 'lines_added', 'lines_deleted', 't3_input_tokens', 't3_cached_input_tokens', 't3_output_tokens', 't3_model_calls', 't3_peak_context_tokens', 't3_counted_total_processed_tokens', 't3_observed_total_processed_tokens', 't3_event_sequence', 't3_metrics_partial', 't3_metrics_initialized', 't3_metrics_collected_at', 't3_metrics_final_at', 't3_metrics_retry_at', 't3_metrics_attempts', 't3_metrics_activity_version', 't3_metrics_observed_activity_version'];
+
+    #[\Override]
+    protected static function booted(): void
+    {
+        // Projected usage and its revision belong to one (node_id, external_id) identity: relinking clears stale metrics atomically in the same UPDATE.
+        self::updating(static function (self $thread): void {
+            if (! $thread->isDirty(['external_id', 'node_id'])) {
+                return;
+            }
+            foreach (ThreadUsage::emptyColumns() as $column => $value) {
+                if (! $thread->isDirty($column)) {
+                    if ($thread->getRawOriginal($column) === null) {
+                        $thread->original[$column] = '__relink_reset__';
+                    }
+                    $thread->setAttribute($column, $value);
+                }
+            }
+        });
+    }
 
     /** An admitted unfinished turn is active even while its last observation says done. */
     public function activityState(): ?AgentThreadState
@@ -148,6 +175,6 @@ final class AgentThread extends Model
     /** @return array<string, string> */
     protected function casts(): array
     {
-        return ['state' => AgentThreadState::class, 'questions' => 'array', 'observation_version' => 'integer', 'observed_at' => 'datetime', 'archived_at' => 'datetime', 'archive_retry_at' => 'datetime', 'archive_attempts' => 'integer', 'tokens' => 'integer', 'input_tokens' => 'integer', 'cached_input_tokens' => 'integer', 'output_tokens' => 'integer', 'model_calls' => 'integer', 'peak_context_tokens' => 'integer', 'cost_usd' => 'float', 'lines_added' => 'integer', 'lines_deleted' => 'integer', 't3_input_tokens' => 'integer', 't3_cached_input_tokens' => 'integer', 't3_output_tokens' => 'integer', 't3_model_calls' => 'integer', 't3_peak_context_tokens' => 'integer', 't3_counted_total_processed_tokens' => 'integer', 't3_observed_total_processed_tokens' => 'integer', 't3_event_sequence' => 'integer', 't3_metrics_partial' => 'boolean', 't3_metrics_initialized' => 'boolean', 't3_metrics_collected_at' => 'datetime', 't3_metrics_final_at' => 'datetime', 't3_metrics_retry_at' => 'datetime', 't3_metrics_attempts' => 'integer', 't3_metrics_activity_version' => 'integer', 't3_metrics_observed_activity_version' => 'integer'];
+        return ['state' => AgentThreadState::class, 'questions' => 'array', 'observation_version' => 'integer', 'observed_at' => 'datetime', 'archived_at' => 'datetime', 'archive_retry_at' => 'datetime', 'archive_attempts' => 'integer', 'tokens' => 'integer', 'input_tokens' => 'integer', 'cached_input_tokens' => 'integer', 'output_tokens' => 'integer', 'model_calls' => 'integer', 'peak_context_tokens' => 'integer', 'cost_usd' => 'float', 'usage_revision' => 'integer', 'cache_creation_tokens' => 'integer', 'reasoning_tokens' => 'integer', 'tool_uses' => 'integer', 'duration_ms' => 'integer', 'by_model' => 'array', 'lines_added' => 'integer', 'lines_deleted' => 'integer', 't3_input_tokens' => 'integer', 't3_cached_input_tokens' => 'integer', 't3_output_tokens' => 'integer', 't3_model_calls' => 'integer', 't3_peak_context_tokens' => 'integer', 't3_counted_total_processed_tokens' => 'integer', 't3_observed_total_processed_tokens' => 'integer', 't3_event_sequence' => 'integer', 't3_metrics_partial' => 'boolean', 't3_metrics_initialized' => 'boolean', 't3_metrics_collected_at' => 'datetime', 't3_metrics_final_at' => 'datetime', 't3_metrics_retry_at' => 'datetime', 't3_metrics_attempts' => 'integer', 't3_metrics_activity_version' => 'integer', 't3_metrics_observed_activity_version' => 'integer'];
     }
 }

@@ -135,6 +135,13 @@ class AptMissingTest(unittest.TestCase):
                          ('node-update-policy.yml', 'Install the update tools'), ('role-prerequisites.yml', 'Install prerequisites'),
                          ('operation-node-add.yml', 'Install the base packages')} <= set(seen), seen)
 
+    def test_role_prerequisites_allows_changing_held_php_packages(self):
+        tasks = yaml.safe_load((TASKS / 'role-prerequisites.yml').read_text())
+        php_task = next(item for item in tasks if isinstance(item, dict) and item.get('name') == 'Install missing PHP packages')
+        argv = str(php_task['ansible.builtin.command']['argv'])
+        self.assertIn('--allow-change-held-packages', argv)
+        self.assertIn('--allow-downgrades', argv)
+
 
 if __name__ == '__main__':
     unittest.main()

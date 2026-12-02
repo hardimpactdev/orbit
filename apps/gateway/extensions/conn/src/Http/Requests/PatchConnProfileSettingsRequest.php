@@ -6,6 +6,7 @@ namespace Orbit\Extensions\Conn\Http\Requests;
 
 use Closure;
 use Illuminate\Foundation\Http\FormRequest;
+use Illuminate\Validation\ValidationException;
 use Illuminate\Validation\Validator;
 use Orbit\Extensions\Conn\Data\PatchConnProfileSettingsData;
 use Orbit\Extensions\Conn\Domain\ConnProfileSections;
@@ -47,10 +48,6 @@ final class PatchConnProfileSettingsRequest extends FormRequest
                 $value["{$path}.value.threads"][] = self::refuseObject(...);
             }
 
-            if ($section === ConnProfileSections::Panels && $raw instanceof stdClass && ($raw->value ?? null) instanceof stdClass && ($raw->value->items ?? null) instanceof stdClass) {
-                $value["{$path}.value.items"][] = self::refuseObject(...);
-            }
-
             $rules += [
                 $path => ['array:version,value'],
                 "{$path}.version" => ['required', 'integer:strict', 'min:0'],
@@ -84,6 +81,9 @@ final class PatchConnProfileSettingsRequest extends FormRequest
 
             if ($type !== null) {
                 $nested['devices'][$type] = $change;
+            } elseif ($name === ConnProfileSections::Panels) {
+                // Validate the JSON body before input middleware trims panel strings.
+                $nested[$name] = data_get(json_decode($this->getContent(), true), 'sections.panels');
             } elseif (in_array($name, ConnProfileSections::Named, true)) {
                 $nested[$name] = $change;
             }
@@ -100,7 +100,8 @@ final class PatchConnProfileSettingsRequest extends FormRequest
             }
 
             foreach ($this->sections() as $section => $change) {
-                ConnProfileSettingsRules::checkSize($validator, $section, 'sections.'.$section.'.value', $change['value'] ?? null);
+                $value = $section === ConnProfileSections::Panels ? data_get($this->sentSections(), 'panels.value') : ($change['value'] ?? null);
+                ConnProfileSettingsRules::checkSize($validator, $section, 'sections.'.$section.'.value', $value);
             }
 
             $devices = array_filter(array_keys($this->sections()), static fn (string $section): bool => ConnProfileSections::deviceType($section) !== null);
@@ -119,6 +120,18 @@ final class PatchConnProfileSettingsRequest extends FormRequest
         foreach ($this->sections() as $section => $change) {
             $versions[$section] = is_int($change['version'] ?? null) ? $change['version'] : 0;
             $values[$section] = $change['value'] ?? null;
+        }
+
+        if (isset($values[ConnProfileSections::Panels])) {
+            $rawItems = data_get($this->sentSections(), 'panels.value.items');
+            if (! is_array($rawItems)) {
+                throw ValidationException::withMessages(['sections.panels.value.items' => 'Panel items must be a JSON list.']);
+            }
+            $items = [];
+            foreach ($rawItems as $index => $item) {
+                $items[] = ConnPanelRules::item($item, "sections.panels.value.items.{$index}");
+            }
+            $values[ConnProfileSections::Panels] = ['schema' => ConnProfileSections::PanelsSchema, 'items' => $items];
         }
 
         return new PatchConnProfileSettingsData(versions: $versions, values: $values);
