@@ -96,6 +96,28 @@ it('finds the Nodes that serve the sites at any path of the input, and none for 
         ->and(RoutePublicationHolds::nodes($deploy))->toBe([]);
 });
 
+it('holds every Analytics publication Node until its operation settles', function (): void {
+    $holds = app(RoutePublicationHolds::class);
+    $active = routeWrite([5]);
+    $analytics = routeWrite([], 'analytics.enable');
+
+    expect($holds->admit($active))->toBeTrue()
+        ->and($holds->holdRun($analytics, [5, 6]))->toBeFalse()
+        ->and(holder(6))->toBeNull();
+
+    finish($active);
+    expect($holds->holdRun($analytics, [5, 6]))->toBeTrue();
+
+    $competing = routeWrite([6]);
+    expect($holds->admit($competing))->toBeFalse()
+        ->and(holder(5))->toBe($analytics->id)
+        ->and(holder(6))->toBe($analytics->id);
+
+    finish($analytics);
+    expect(holder(5))->toBeNull()
+        ->and(holder(6))->toBeNull();
+});
+
 it('starts the first write on a Node, makes the second wait, and lets another Node pass', function (): void {
     $holds = app(RoutePublicationHolds::class);
     [$first, $second, $other] = [routeWrite([5]), routeWrite([5]), routeWrite([6])];

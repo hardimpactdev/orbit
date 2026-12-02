@@ -117,6 +117,9 @@ pub enum Read {
         /// The SHA-256 of a plain file's bytes, in lower-case hex; `None` for anything else.
         #[serde(skip_serializing_if = "Option::is_none")]
         sha256: Option<String>,
+        /// The SHA-256 of a final symlink's stored target, when requested.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        link_sha256: Option<String>,
         /// The owner's user id.
         uid: u32,
         /// The owner's group id.
@@ -180,6 +183,14 @@ pub enum Read {
 /// A guarded read that finds an unsuitable or changing file fails with `file.read_guard_unmet`.
 pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read, Failure> {
     let (input, at) = crate::at::take(input)?;
+    if let Some(revision) = input.get("link_revision") {
+        let path = input.get("path").and_then(serde_json::Value::as_str);
+        if revision != &true || at.is_some() || input.as_object().is_none_or(|fields| fields.len() != 2) {
+            return Err(invalid("link_revision: true needs a Node path alone"));
+        }
+        let path = path.filter(|path| absolute(path)).ok_or_else(|| invalid("path"))?;
+        return read_node(system, path, None, None, true);
+    }
     let (input, range, seal_to, filesystem, entries, guard) = match &input {
         serde_json::Value::Object(fields) if ["content", "seal_to", "filesystem", "entries", "guard"].iter().any(|field| fields.contains_key(*field)) => {
             let mut fields = fields.clone();
@@ -255,7 +266,7 @@ pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read
         return match (at, entries) {
             (Some(at), None) => read_in(system, &at, &input.path, range.as_ref()),
             (None, Some(entries)) => read_listed(system, &input.path, &entries),
-            (None, None) => read_node(system, &input.path, range.as_ref(), None),
+            (None, None) => read_node(system, &input.path, range.as_ref(), None, false),
             (Some(_), Some(_)) => Err(invalid("entries: alone, on the Node")),
         };
     };
@@ -263,7 +274,7 @@ pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read
     let sealed_failure = |step: &'static str| move |failure: Failure| Failure::new(failure.code, format!("the sealed read failed at {step}"));
     let read = match at {
         Some(at) => read_sealed_in(system, &at, &input.path, range.as_ref()).map_err(sealed_failure("the guest read"))?,
-        None => read_node(system, &input.path, range.as_ref(), guard.as_ref()).map_err(sealed_failure("the Node read"))?,
+        None => read_node(system, &input.path, range.as_ref(), guard.as_ref(), false).map_err(sealed_failure("the Node read"))?,
     };
     seal(read, &key).map_err(sealed_failure("the seal"))
 }
@@ -301,7 +312,7 @@ fn seal(mut read: Read, key: &str) -> Result<Read, Failure> {
 }
 
 /// The Node's own path, read without following a final link.
-fn read_node(system: &impl System, shown: &str, range: Option<&Range>, guard: Option<&Guard>) -> Result<Read, Failure> {
+fn read_node(system: &impl System, shown: &str, range: Option<&Range>, guard: Option<&Guard>, link_revision: bool) -> Result<Read, Failure> {
     let failed = |error: std::io::Error| Failure::new("file.read_failed", format!("{shown}: {error}"));
     let guard_unmet = || Failure::new("file.read_guard_unmet", "the file did not meet the read guard");
     let path = system.path(shown);
@@ -370,7 +381,13 @@ fn read_node(system: &impl System, shown: &str, range: Option<&Range>, guard: Op
     } else {
         (None, None, None)
     };
-    Ok(Read::Present { kind, sha256, uid: meta.uid(), gid: meta.gid(), mode: format!("{:04o}", meta.mode() & 0o7777), content, size, listing: None })
+    let link_sha256 = if kind == "symlink" && link_revision {
+        let target = rustix::fs::readlinkat(&held, "", Vec::new()).map_err(|error| failed(error.into()))?;
+        Some(crate::sha256(target.as_bytes()))
+    } else {
+        None
+    };
+    Ok(Read::Present { kind, sha256, link_sha256, uid: meta.uid(), gid: meta.gid(), mode: format!("{:04o}", meta.mode() & 0o7777), content, size, listing: None })
 }
 
 /// The Node path with `entries`: a symlink answers its stored target, a directory its own names up to `limit`, and any
@@ -436,6 +453,7 @@ fn read_listed(system: &impl System, shown: &str, entries: &Entries) -> Result<R
         let present = |names: Vec<String>, truncated: bool| Read::Present {
             kind: "directory",
             sha256: None,
+            link_sha256: None,
             uid: meta.uid(),
             gid: meta.gid(),
             mode: format!("{:04o}", meta.mode() & 0o7777),
@@ -458,7 +476,7 @@ fn read_listed(system: &impl System, shown: &str, entries: &Entries) -> Result<R
     } else {
         return Err(failed(std::io::Error::other("entries of a path that is not a file, directory or symlink")));
     };
-    Ok(Read::Present { kind, sha256: None, uid: meta.uid(), gid: meta.gid(), mode: format!("{:04o}", meta.mode() & 0o7777), content: None, size: None, listing: Some(listing) })
+    Ok(Read::Present { kind, sha256: None, link_sha256: None, uid: meta.uid(), gid: meta.gid(), mode: format!("{:04o}", meta.mode() & 0o7777), content: None, size: None, listing: Some(listing) })
 }
 
 /// One directory name: no slash, no NUL, and neither `.` nor `..`.
