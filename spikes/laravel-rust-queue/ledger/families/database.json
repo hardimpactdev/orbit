@@ -2,6 +2,132 @@
   "branch": "migration/database",
   "family": "database",
   "operations": {
+    "database.create": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:36:13Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "b9744c63cfa39c54f55a1cf0ce98978401b474f2",
+        "brief_path": "spikes/laravel-rust-queue/database-design-105c6b09/create-r2.md",
+        "path": "spikes/laravel-rust-queue/database-design-105c6b09/create-r2.mmd",
+        "revision": "R2",
+        "scope_notes": "Managed public creation of one fresh standalone PostgreSQL database and dedicated owner, with inherited locale, no test pool and exclusive writers on an isolated endpoint.",
+        "status": "approved"
+      },
+      "family": "database",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Exact Docker-run and PostgreSQL cluster binding",
+          "Sealed PostgreSQL credential custody",
+          "Typed PostgreSQL catalog and OID reads",
+          "Database and role creation provenance",
+          "SCRAM credential assignment",
+          "PUBLIC and schema ACL actions",
+          "Fresh owner login attestation"
+        ],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "database.create",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "mig-database-create-stock",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database/create/evidence/validation.json",
+          "notes": "Stock PHP baseline passed in the nested fleet and verified zero fixture leftovers.",
+          "php_vs_rust_parity": false,
+          "run_id": "31726eff-46d5-4f47-bb04-3ccdcbaa4b46",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:33:49.348Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database/create/proof.yaml"
+        }
+      ]
+    },
+    "database.destroy": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:36:13Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "410df76178d41ff801c373869bce6748e1a35216",
+        "brief_path": "spikes/laravel-rust-queue/database-design-105c6b09/destroy-r2.md",
+        "path": "spikes/laravel-rust-queue/database-design-105c6b09/destroy-r2.mmd",
+        "revision": "R2",
+        "scope_notes": "Managed public removal of one unattached standalone PostgreSQL database and its proven exclusive owner, with no test pool and exclusive writers on an isolated endpoint.",
+        "status": "approved"
+      },
+      "family": "database",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Exact Docker-run and PostgreSQL cluster binding",
+          "Sealed PostgreSQL credential custody",
+          "OID-guarded database and role drops",
+          "Blocker reads",
+          "Durable connection fencing and guarded restoration"
+        ],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "database.destroy",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "mig-database-destroy-stock",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database/destroy/evidence/validation.json",
+          "notes": "Stock PHP baseline passed in the nested fleet and verified zero fixture leftovers.",
+          "php_vs_rust_parity": false,
+          "run_id": "8eca2015-162e-4991-9932-f49fe9095e4e",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:35:16.602Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database/destroy/proof.yaml"
+        }
+      ]
+    },
+    "database.import": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:36:13Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "58a1cb8b75a2c104192633ce0c1021f68b7aa75d",
+        "brief_path": "spikes/laravel-rust-queue/database-design-105c6b09/import.md",
+        "path": "spikes/laravel-rust-queue/database-design-105c6b09/import.mmd",
+        "revision": "R1",
+        "scope_notes": "Managed public load of a plain same-Node PostgreSQL pg_dump into one empty standalone database, using its dedicated owner and exclusive access.",
+        "status": "approved"
+      },
+      "family": "database",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Exact Docker-run and PostgreSQL cluster binding",
+          "Sealed PostgreSQL credential custody",
+          "Guarded plain pg_dump loader with stock file, emptiness and result semantics"
+        ],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "database.import",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "mig-database-import-stock",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database/import/evidence/validation.json",
+          "notes": "Stock PHP baseline passed in the nested fleet and verified zero fixture leftovers.",
+          "php_vs_rust_parity": false,
+          "run_id": "b68548f7-8301-4df8-9d6d-f1e1af698d36",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:33:54.865Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database/import/proof.yaml"
+        }
+      ]
+    },
     "database.read": {
       "blockers": [],
       "chart": {
@@ -123,5 +249,5 @@
   },
   "owner_instance": "mig-database",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:35:11Z"
+  "updated_at": "2026-12-02T13:36:13Z"
 }
