@@ -759,6 +759,8 @@ mod tests {
             "file.ensure.path_guard",
             "file.sealed.ensure_numeric_owner",
             "file.private.match_numeric_owner",
+            "postgres.role.create_attempt",
+            "postgres.database.create_attempt",
             "systemd.unit.read_at",
             "systemd.unit.restart_at",
             "systemd.unit.restart_reset_failed",

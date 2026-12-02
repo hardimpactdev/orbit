@@ -118,7 +118,9 @@ Orbit derives the database name from the slug by replacing hyphens with undersco
 
 Each Instance shares one owner user per server (`<project>_<instance>`), scoped strictly to databases that Instance owns and their test databases. Databases created without `--instance` get their own user named after the database. Orbit refuses existing databases or users owned by someone else with `database.name_conflict` (409), and on MySQL also refuses any name starting with another database's test prefix.
 
-The optional Rust creation path covers a standalone PostgreSQL connection on the selected server and uses the server’s inherited locale. Creation verifies the fresh owner login and serializes conflicting changes on that server until the Operation settles. [Managed PostgreSQL creation](/reference/gateway-engine#managed-postgresql-creation-in-the-development-spike)
+The optional Rust creation path covers a standalone PostgreSQL connection on the selected server and uses the server’s inherited locale. Creation verifies the fresh owner login and serializes conflicting changes on that server. A definitive failure releases the server fence. A failed Rust create that identifies a foreign name prevents removal of that connection and leaves other connections on the server usable.
+
+An ambiguous write resumes under the same admitted creation attempt and keeps the fence until the executor confirms the exact effect. Attempts without a recorded creation identity and those that remain ambiguous after recovery retain the fence for inspection. [Managed PostgreSQL creation](/reference/gateway-engine#managed-postgresql-creation-in-the-development-spike)
 
 Passing `--instance` on MySQL or PostgreSQL also creates `<name>_test` and a parallel test pool `<name>_test_test_1..N` (`--test-processes=N`, default 8, range 1–32), attaches the connection under `DB`, and records the Instance as owner. The pool count is fixed at creation; see [Test databases](/reference/database-connections#test-databases). To have the database ready before Instance setup runs, pass `--database-server` to [`instance:create`](/domains/applications#database-on-a-server) instead.
 

@@ -255,8 +255,39 @@ it('preserves a database creation hold after an ambiguous terminal result', func
     ]);
     $safety = app(DatabaseDestroySafety::class);
     expect(fn () => $safety->assertNoRustMutation(72))->toThrow(ResourceOperationException::class, 'Another Operation owns this target.');
-    $operation->update(['lock_key' => null]);
+    $operation->update(['status' => 'running', 'state' => ['engine' => ['owner' => 'rust']]]);
+    expect(fn () => $safety->assertNoRustMutation(72))->toThrow(ResourceOperationException::class, 'Another Operation owns this target.');
+    $operation->update(['status' => 'failed', 'lock_key' => null]);
     $safety->assertNoRustMutation(72);
+});
+
+it('refuses PHP deletion of a Rust create reservation with a foreign name', function (): void {
+    $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
+    $server = DatabaseServer::query()->create([
+        'slug' => 'isolated', 'driver' => 'pgsql', 'node_id' => $this->target->id,
+        'tag' => '18', 'status' => 'active', 'port' => 5432, 'root_password' => 'test-credential',
+    ]);
+    $connection = DatabaseConnection::query()->create([
+        'slug' => 'foreign', 'driver' => 'pgsql', 'database_server_id' => $server->id,
+        'database' => 'foreign', 'username' => 'foreign_owner',
+    ]);
+    $sibling = DatabaseConnection::query()->create([
+        'slug' => 'other', 'driver' => 'pgsql', 'database_server_id' => $server->id,
+        'database' => 'other', 'username' => 'other_owner',
+    ]);
+    Operation::query()->create([
+        'kind' => 'database.create', 'target_type' => 'database_server', 'target_id' => $server->id,
+        'node_id' => $this->target->id, 'status' => 'failed', 'error_code' => 'database.name_conflict',
+        'triggered_by' => 'operator', 'input' => ['connection_id' => $connection->id],
+        'state' => ['engine' => ['owner' => 'rust']],
+    ]);
+    $this->deleteJson('/api/v1/database-connections/foreign')
+        ->assertConflict()->assertJsonPath('error.code', 'database.ownership_unproven');
+    $this->assertDatabaseHas('database_connections', ['id' => $connection->id]);
+    $this->assertDatabaseMissing('operations', ['kind' => 'database.destroy']);
+    $safety = app(DatabaseDestroySafety::class);
+    $safety->assertAcceptsRemoval($server);
+    $safety->assertOwnsConnection($sibling);
 });
 
 it('sends an enabled database import through the authenticated family ingress', function (): void {

@@ -234,7 +234,15 @@ async fn load(
         }
     }
     for (index, spec) in plan.iter().enumerate() {
-        let step = step(tx, id, spec.name).await?;
+        let original = step(tx, id, spec.name).await?;
+        let (spec, step) =
+            if original.status == "skipped" && def.kind == super::create::worker::KIND {
+                let recovery = super::create::worker::recovery(spec)
+                    .ok_or_else(|| invalid("engine.step_state_invalid"))?;
+                (recovery, step(tx, id, recovery.name).await?)
+            } else {
+                (*spec, original)
+            };
         if step.node_id != op.node_id
             || step.action != spec.action.name()
             || step.target != node.as_str()
@@ -248,7 +256,7 @@ async fn load(
                 state,
                 fence,
                 step,
-                spec: *spec,
+                spec,
                 final_step: index + 1 == plan.len()
                     && !(def.kind == super::user_create::KIND
                         && spec.name == super::user_create::INVENTORY),
@@ -284,14 +292,20 @@ fn within_replay_window(first: i64, expiry: i64) -> bool {
     expiry < first - MAX_EXPIRY_AHEAD_MS as i64 + DONE_RETENTION_MS as i64
 }
 
+fn is_create_recovery(run: &Run) -> bool {
+    run.op.kind == super::create::worker::KIND && run.spec.name.starts_with("resume-")
+}
+
 fn can_stop_before_send(run: &Run) -> bool {
-    // The database has already been removed when the role cleanup becomes ready.
-    run.spec.action != Action::PostgresRoleDrop
+    // Role cleanup and create recovery finish an effect already issued.
+    run.spec.action != Action::PostgresRoleDrop && !is_create_recovery(run)
 }
 
 fn next(run: &Run, now: i64, deadline: bool) -> Next {
     let published = run.step.first_order_expires_ms;
-    if published.is_none() && can_stop_before_send(run) {
+    let create_read = run.op.kind == super::create::worker::KIND
+        && !super::create::worker::mutates(run.spec.action);
+    if (published.is_none() || create_read) && can_stop_before_send(run) {
         if run.op.cancel_requested_at.is_some() {
             return Next::Cancel;
         }
@@ -323,7 +337,15 @@ pub(super) async fn advance(def: &Definition, id: i64, deadline: bool) -> larave
         };
         let now = bus::now_ms();
         match next(&run, now, deadline) {
-            Next::Wait | Next::Hold => return Ok(()),
+            Next::Wait => return Ok(()),
+            Next::Hold => {
+                if !begin_create_recovery(&mut tx, id, def, &run).await? {
+                    return Ok(());
+                }
+                tx.commit().await?;
+                drop(_writer);
+                return Box::pin(advance(def, id, false)).await;
+            }
             Next::Cancel | Next::Timeout => {
                 let cancelled = run.op.cancel_requested_at.is_some();
                 let (status, code) = if cancelled {
@@ -483,7 +505,7 @@ async fn fail_run(
         Some(project) => project(tx, &run.intent, status, run.spec.name, code).await?,
         None => run.spec.name,
     };
-    if matches!(def.kind, super::user_create::KIND | super::create::worker::KIND)
+    if def.kind == super::user_create::KIND
         && run
             .previous
             .as_ref()
@@ -517,6 +539,39 @@ async fn settle_step(
     Ok(())
 }
 
+async fn begin_create_recovery(
+    tx: &mut AnyTransaction<'_>,
+    id: i64,
+    def: &Definition,
+    run: &Run,
+) -> laravel::Result<bool> {
+    if def.kind != super::create::worker::KIND || !run.intent["create_attempt"].is_string() {
+        return Ok(false);
+    }
+    let Some(recovery) = super::create::worker::recovery(&run.spec) else {
+        return Ok(false);
+    };
+    tx.query(
+        "update operation_engine_steps set status='skipped',resend_at_ms=null,done_ms=?,
+         error_code='postgres.write_outcome_unknown',updated_at=? where id=?",
+    )
+    .bind(bus::now_ms())
+    .bind(bus::now())
+    .bind(run.step.id)
+    .statement()
+    .await?;
+    record_steps(
+        tx,
+        id,
+        run.op.node_id,
+        &run.step.target,
+        Some(run.spec.name),
+        &[recovery],
+    )
+    .await?;
+    Ok(true)
+}
+
 pub(super) async fn on_receipt(def: &Definition, node: i64, line: Value) -> laravel::Result<()> {
     let Some((id, name)) = bus::receipt_step(&line)? else {
         return Ok(());
@@ -542,10 +597,23 @@ pub(super) async fn on_receipt(def: &Definition, node: i64, line: Value) -> lara
         };
         let proof = match outcome {
             orbit_nats::machine::Outcome::Failed { code, .. } => {
-                if matches!(def.kind, super::user_create::KIND | super::create::worker::KIND)
-                    && code == "postgres.write_outcome_unknown"
-                    || def.kind == super::create::worker::KIND
-                        && run.spec.action == Action::PostgresRoleCreate
+                let ambiguous = code == "postgres.write_outcome_unknown"
+                    || code == orbit_executor_core::executor::RUN_INTERRUPTED;
+                if ambiguous && begin_create_recovery(&mut tx, id, def, &run).await? {
+                    tx.commit().await?;
+                    drop(_writer);
+                    return advance(def, id, false).await;
+                }
+                let unmarked_conflict = def.kind == super::create::worker::KIND
+                    && run.spec.action == Action::PostgresRoleCreate
+                    && run.intent["create_attempt"].is_null()
+                    && code == "postgres.name_conflict";
+                if (matches!(
+                    def.kind,
+                    super::user_create::KIND | super::create::worker::KIND
+                ) && ambiguous)
+                    || is_create_recovery(&run)
+                    || unmarked_conflict
                 {
                     run.state["engine"]["hold_resource"] = json!(true);
                 }
@@ -556,8 +624,21 @@ pub(super) async fn on_receipt(def: &Definition, node: i64, line: Value) -> lara
             outcome => (run.spec.evidence)(&run.intent, run.previous.as_ref(), outcome),
         };
         let Some(proof) = proof else {
-            if matches!(def.kind, super::user_create::KIND | super::create::worker::KIND)
-                && run.spec.action == Action::PostgresRoleCreate
+            if def.kind == super::create::worker::KIND
+                && super::create::worker::mutates(run.spec.action)
+            {
+                if begin_create_recovery(&mut tx, id, def, &run).await? {
+                    tx.commit().await?;
+                    drop(_writer);
+                    return advance(def, id, false).await;
+                }
+                // Retry the same journal identity when the attempt cannot establish fresh execution.
+                return Ok(());
+            }
+            if matches!(
+                def.kind,
+                super::user_create::KIND | super::create::worker::KIND
+            ) && run.spec.action == Action::PostgresRoleCreate
             {
                 run.state["engine"]["hold_resource"] = json!(true);
             }

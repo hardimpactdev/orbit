@@ -1,5 +1,5 @@
 //! Typed PostgreSQL ACL reads and mutations on authenticated, identified resources.
-use std::path::Path;
+use std::{cell::Cell, path::Path};
 
 use orbit_executor_core::order::VerifiedOrder;
 use serde::{Deserialize, Serialize};
@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use tokio_postgres::Client;
 
 use crate::database_run::{self, Login, Run, Target};
-use crate::postgres_create::{check_role, commit, lock_roles, stale, Cluster};
+use crate::postgres_create::{check_role, commit, lock_roles, stale, within_write, Cluster};
 use crate::postgres_managed::{check_login, login_service, query_failed, validate_names, within};
 use crate::postgres_removal::{database_oid, owner_oid, validate_role};
 use crate::{invalid, Failure};
@@ -124,7 +124,8 @@ pub fn postgres_acl_restrict(order: &VerifiedOrder, key: &Path) -> Result<Value,
     validate_names(&[&input.database])?;
     let login: Login = database_run::secret(order, key)?;
     let run = Run::attach(&input.run)?;
-    within(run.deadline, async {
+    let submitted = Cell::new(false);
+    within_write(&run, &submitted, async {
         let client = session(&run, &input.database, &login.password).await?;
         input.cluster.check(&client).await?;
         lock_roles(&client).await?;
@@ -172,6 +173,7 @@ pub fn postgres_acl_restrict(order: &VerifiedOrder, key: &Path) -> Result<Value,
         if !applied {
             return Err(stale());
         }
+        submitted.set(true);
         commit(&client, &run).await?;
         Ok(json!({"cluster": input.cluster,"database_oid":input.database_oid,
             "owner_oid":input.owner_oid,"schema_oid":schema_oid}))
