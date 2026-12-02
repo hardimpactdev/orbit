@@ -1,0 +1,28 @@
+{
+  "assert_step": "confirm-comparison",
+  "candidate_source_blob": "4bc62270f21a2f62769f864f63b90cbaa6e52ebe",
+  "case_id": "conn-revocation-component",
+  "cases": [
+    "current-admin exclusion and zero revocations",
+    "duplicate inventory refusal",
+    "MCP time boundary and held exclusion",
+    "delivered-pairing confirmation",
+    "partial link receipts"
+  ],
+  "duration_ms": 863,
+  "expected": {
+    "leftovers": 0,
+    "matched": 5
+  },
+  "job": "comparison",
+  "observed": {
+    "leftovers": 0,
+    "matched": 5
+  },
+  "php_vs_rust_parity": false,
+  "run_id": "c65a9500-6451-4997-a788-2cf3a4f2ad23",
+  "scope": "synthetic selection and receipt classification",
+  "stock_behavior_blob": "e68b73e5b23a38a7976fbd38a46234e9cd02775a",
+  "verdict": "passed",
+  "verified_at": "2026-12-02T13:58:11.168Z"
+}

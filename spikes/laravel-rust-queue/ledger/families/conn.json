@@ -4,7 +4,8 @@
   "operations": {
     "conn.environment_renew": {
       "blockers": [
-        "Live Conn 0.7.0 provider effects and PHP\u2013Rust parity remain unverified."
+        "Guest-local session issuer with private recipient-bound result and uncertain-issue recovery.",
+        "Live Conn 0.7.0 provider effects and PHP–Rust parity remain unverified."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:50Z",
@@ -23,12 +24,12 @@
           "Typed guest-scoped provider admin-session issuance with a recipient-bound private result and uncertain-issue recovery."
         ],
         "rust_modules": [],
-        "status": "not_started",
+        "status": "blocked",
         "uses_laravel_rust_012": false,
         "uses_orbit_nats": false
       },
       "kind": "conn.environment_renew",
-      "stage": "approved",
+      "stage": "blocked",
       "swamp_proofs": [
         {
           "case_id": "conn-environment-renew-php-baseline",
@@ -44,7 +45,8 @@
     },
     "conn.environment_restart": {
       "blockers": [
-        "Live Conn 0.7.0 provider effects and PHP\u2013Rust parity remain unverified."
+        "Guest member guard and journaled restart with coherent activity and configuration checks.",
+        "Live Conn 0.7.0 provider effects and PHP–Rust parity remain unverified."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:50Z",
@@ -63,12 +65,12 @@
           "Typed guest machine-info read and guest-scoped systemd restart guarded by the unit invocation and safe process membership, with a journaled attempt."
         ],
         "rust_modules": [],
-        "status": "not_started",
+        "status": "blocked",
         "uses_laravel_rust_012": false,
         "uses_orbit_nats": false
       },
       "kind": "conn.environment_restart",
-      "stage": "approved",
+      "stage": "blocked",
       "swamp_proofs": [
         {
           "case_id": "conn-environment-restart-php-baseline",
@@ -85,7 +87,7 @@
     "conn.gateway_sessions_revoke": {
       "blockers": [
         "Trusted bounded Conn session-list and revoke transport with exact cleanup revision settlement.",
-        "Live Conn 0.7.0 provider effects and PHP\u2013Rust parity remain unverified."
+        "Live Conn 0.7.0 provider effects and PHP–Rust parity remain unverified."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:50Z",
@@ -101,13 +103,15 @@
       "implementation": {
         "commit": null,
         "missing_primitives": [],
-        "rust_modules": [],
-        "status": "not_started",
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/conn_tasks/conn.rs"
+        ],
+        "status": "in_progress",
         "uses_laravel_rust_012": false,
         "uses_orbit_nats": false
       },
       "kind": "conn.gateway_sessions_revoke",
-      "stage": "approved",
+      "stage": "in_progress",
       "swamp_proofs": [
         {
           "case_id": "conn-gateway-sessions-revoke-php-baseline",
@@ -118,11 +122,23 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T13:38:06.195Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/gateway_sessions_revoke/proof.yaml"
+        },
+        {
+          "case_id": "conn-revocation-component",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/pairing_revoke/evidence/revocation-component.json",
+          "notes": "Nested Swamp compared the stock Swamp behavior and Rust component on synthetic selection and receipt cases. Live provider and Gateway settlement remain unverified.",
+          "php_vs_rust_parity": false,
+          "run_id": "c65a9500-6451-4997-a788-2cf3a4f2ad23",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:58:11.168Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/pairing_revoke/component-proof.yaml"
         }
       ]
     },
     "conn.launch": {
-      "blockers": [],
+      "blockers": [
+        "Bound inspect and dispatch children with guest-equivalent authority and exact-attempt settlement."
+      ],
       "chart": {
         "approved_at": "2026-12-02T13:37:58Z",
         "approved_by": "delegated-parent",
@@ -138,12 +154,12 @@
         "commit": null,
         "missing_primitives": [],
         "rust_modules": [],
-        "status": "not_started",
+        "status": "blocked",
         "uses_laravel_rust_012": false,
         "uses_orbit_nats": false
       },
       "kind": "conn.launch",
-      "stage": "approved",
+      "stage": "blocked",
       "swamp_proofs": [
         {
           "case_id": "stock-conn-launch",
@@ -178,12 +194,12 @@
           "Typed Conn send and authoritative readback with guest-equivalent authority"
         ],
         "rust_modules": [],
-        "status": "not_started",
+        "status": "blocked",
         "uses_laravel_rust_012": false,
         "uses_orbit_nats": false
       },
       "kind": "conn.launch_dispatch",
-      "stage": "approved",
+      "stage": "blocked",
       "swamp_proofs": [
         {
           "case_id": "stock-conn-launch-dispatch",
@@ -218,12 +234,12 @@
           "Typed Conn preparation with guest-equivalent authority"
         ],
         "rust_modules": [],
-        "status": "not_started",
+        "status": "blocked",
         "uses_laravel_rust_012": false,
         "uses_orbit_nats": false
       },
       "kind": "conn.launch_inspect",
-      "stage": "approved",
+      "stage": "blocked",
       "swamp_proofs": [
         {
           "case_id": "stock-conn-launch-inspect",
@@ -240,7 +256,7 @@
     "conn.pairing_create": {
       "blockers": [
         "Provider issuance correlation/replay after a lost response and private vault custody.",
-        "Live Conn 0.7.0 provider effects and PHP\u2013Rust parity remain unverified."
+        "Live Conn 0.7.0 provider effects and PHP–Rust parity remain unverified."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:50Z",
@@ -257,12 +273,12 @@
         "commit": null,
         "missing_primitives": [],
         "rust_modules": [],
-        "status": "not_started",
+        "status": "blocked",
         "uses_laravel_rust_012": false,
         "uses_orbit_nats": false
       },
       "kind": "conn.pairing_create",
-      "stage": "approved",
+      "stage": "blocked",
       "swamp_proofs": [
         {
           "case_id": "conn-pairing-create-php-baseline",
@@ -279,7 +295,7 @@
     "conn.pairing_revoke": {
       "blockers": [
         "Trusted bounded Conn session-list and revoke transport with PHP selection and result classification.",
-        "Live Conn 0.7.0 provider effects and PHP\u2013Rust parity remain unverified."
+        "Live Conn 0.7.0 provider effects and PHP–Rust parity remain unverified."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:50Z",
@@ -295,13 +311,15 @@
       "implementation": {
         "commit": null,
         "missing_primitives": [],
-        "rust_modules": [],
-        "status": "not_started",
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/conn_tasks/conn.rs"
+        ],
+        "status": "in_progress",
         "uses_laravel_rust_012": false,
         "uses_orbit_nats": false
       },
       "kind": "conn.pairing_revoke",
-      "stage": "approved",
+      "stage": "in_progress",
       "swamp_proofs": [
         {
           "case_id": "conn-pairing-revoke-php-baseline",
@@ -312,13 +330,23 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T13:35:13.591Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/pairing_revoke/proof.yaml"
+        },
+        {
+          "case_id": "conn-revocation-component",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/pairing_revoke/evidence/revocation-component.json",
+          "notes": "Nested Swamp compared the stock Swamp behavior and Rust component on synthetic selection and receipt cases. Live provider and Gateway settlement remain unverified.",
+          "php_vs_rust_parity": false,
+          "run_id": "c65a9500-6451-4997-a788-2cf3a4f2ad23",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:58:11.168Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/pairing_revoke/component-proof.yaml"
         }
       ]
     },
     "conn.session_hold": {
       "blockers": [
         "Provider correlation for lost issuance and redemption responses, plus private credential custody.",
-        "Live Conn 0.7.0 provider effects and PHP\u2013Rust parity remain unverified."
+        "Live Conn 0.7.0 provider effects and PHP–Rust parity remain unverified."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:50Z",
@@ -335,12 +363,12 @@
         "commit": null,
         "missing_primitives": [],
         "rust_modules": [],
-        "status": "not_started",
+        "status": "blocked",
         "uses_laravel_rust_012": false,
         "uses_orbit_nats": false
       },
       "kind": "conn.session_hold",
-      "stage": "approved",
+      "stage": "blocked",
       "swamp_proofs": [
         {
           "case_id": "conn-session-hold-php-baseline",
@@ -357,5 +385,5 @@
   },
   "owner_instance": "mig-conn-tasks",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:39:29Z"
+  "updated_at": "2026-12-02T13:58:11.168Z"
 }
