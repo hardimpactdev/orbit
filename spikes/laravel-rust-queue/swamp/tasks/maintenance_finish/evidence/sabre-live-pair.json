@@ -71,5 +71,19 @@
   },
   "source_sha": "7c7628022c0d1cb40cbf0c09c763bad5b0fe7491",
   "worker_sha256": "49689d9028e965aa55aa319e5a58e26cbd8900acdb1e8eaf358e434430f1af40",
-  "disposable_fixtures_removed": true
+  "disposable_fixtures_removed": true,
+  "project_regression": {
+    "stock_native_runs": {
+      "detect": "e40b9dd3-2771-46e5-b261-00907a6b85b9",
+      "observe": "1523d4eb-b959-42b5-86ae-6be9ecf504da",
+      "pr_merge": "5bcccb99-fa00-4f2f-b96c-b840f8062f92"
+    },
+    "rust_native_runs": {
+      "detect": "51edad4c-7864-4268-97df-ee78f5521b56",
+      "observe": "8c0ddc20-3050-4e02-bb28-f364ad19eda7",
+      "pr_merge": "b363623a-e7f0-4756-91a1-9155925f514f"
+    },
+    "routine_worker_pair_run_id": "d321d373-11c3-47d2-99b0-cb9ecdd2955d",
+    "disposable_fixtures_removed": true
+  }
 }
