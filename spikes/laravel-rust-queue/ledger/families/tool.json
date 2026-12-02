@@ -273,9 +273,7 @@
       ]
     },
     "tool.update": {
-      "blockers": [
-        "Full live PHP and Rust parity remains pending for the approved slice."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:23:05Z",
         "approved_by": "delegated-parent",
@@ -299,7 +297,7 @@
         "uses_orbit_nats": true
       },
       "kind": "tool.update",
-      "stage": "implemented",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "tool.update-paired-attempt",
@@ -310,11 +308,21 @@
           "verdict": "failed",
           "verified_at": "2026-12-02T20:40:48Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tool/update/proof.yaml"
+        },
+        {
+          "case_id": "tool.update-paired-live",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tool/update/evidence/nested-gateway-live-pair.json",
+          "notes": "Both owners matched the public receipt and keyed replay. Independent readback verified the higher pin, retained ownership, and preservation of the held neighbor and locally changed conffile. Both fixture namespaces and staging trees retired.",
+          "php_vs_rust_parity": true,
+          "run_id": "b5a3d7e6-0f39-4d77-a2cd-1d41dee6a50d",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T21:08:39Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tool/update/proof.yaml"
         }
       ]
     }
   },
   "owner_instance": "mig-node-tool",
   "schema_version": 1,
-  "updated_at": "2026-12-02T21:07:15Z"
+  "updated_at": "2026-12-02T21:10:14Z"
 }
