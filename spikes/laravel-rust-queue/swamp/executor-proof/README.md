@@ -8,12 +8,12 @@ The run requires two equivalent disposable fixture leases with live, pre-enrolle
 
 Place `fixture.py` in the owner-only job directory at `harness/fixture.py`. Each leg has a private `php/` or `rust/` directory in that job. In its mode-0600 `lease.json`, set both `fixture` and `project` to `executor-proof-4225-10ca914a-php` or `executor-proof-4225-10ca914a-rust`. Set `gateway` and `target` to the project name followed by `-gateway` and `-target` respectively, and include the numeric `node` ID. The `source` and `probe` fields name the release checkout and `probe.php` inside the Gateway guest. The Rust lease supplies the release commit in `candidate`, the active systemd unit in `worker_unit`, and the released digest in `binary_sha256`. Its Gateway configuration points at the private worker socket. Place the fixture owner's executable `retire` in each leg's directory. It takes the lease's fixture name and removes its dedicated guests, network, and project. [Private fixture provisioning](provisioning.md)
 
-Install the workflow in the private Swamp repository and validate it. Use the same owner identity as the job directory for both invocations.
+Stage the harness files in the job directory. The host launcher uses `incus exec` to validate and run the workflow under the managed Swamp identity in the shared Gateway. Each run has an owner-only directory with two mode-0600 FIFOs. The Swamp step sends one leg marker and receives redacted results. The host verifies the marker, runs its fixed local fixture action once and checks teardown. The workflow asserts the observations and cleanup. The launcher's `handshake` mode checks the transport without an executor order.
 
 ```bash
-swamp workflow validate fixture-noop-one-round-trip --json
-swamp workflow run fixture-noop-one-round-trip --input "job=$proof_job" --input leg=php --json
-swamp workflow run fixture-noop-one-round-trip --input "job=$proof_job" --input leg=rust --json
+python3 "$proof_job/harness/run-leg.py" "$proof_job" php handshake
+python3 "$proof_job/harness/run-leg.py" "$proof_job" php run
+python3 "$proof_job/harness/run-leg.py" "$proof_job" rust run
 ```
 
 Keep the two run IDs, assertions, source and binary pins, and redacted step observations. The Gateway observation counts successful signed order broadcasts, Valkey pushes and waiter pop attempts. The source binds one signer call to each broadcast and one waiter invocation to each round trip. The authenticated listener and matched journal establish relay participation. Compare host state from the target's service invocation IDs, network and firewall state, and the executor configuration file metadata.

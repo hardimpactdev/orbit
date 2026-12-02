@@ -14,6 +14,12 @@ import sys
 
 NAMESPACE = "executor-proof-4225-10ca914a"
 STOCK = "0517c52bf0120bfbaa7bc8259ae76aa00abf86a4"
+DELIVERY = {
+    "orbit-agent": ("observer_sha256", "/usr/local/bin/orbit-agent",
+                    "de04dee08a8243ddb9bddef596d7d7fb168effd24820a88a6715f4df7f2f2274"),
+    "orbit-executor": ("executor_sha256", "/usr/local/libexec/orbit-executor",
+                       "8bdf19e0a891298c4e025fab1c143e3079cfc3afa1b1029f6496111f6c67d6dd"),
+}
 HOST_STATE = """
 systemctl show orbit-agent.service orbit-executor.service -p ActiveState -p InvocationID
 ip -br address show
@@ -79,6 +85,19 @@ def host_state(lease):
     return hashlib.sha256(guest(lease, "target", "bash", "-eu", "-c", HOST_STATE)).hexdigest()
 
 
+def running_delivery(lease):
+    observed = {}
+    for service, (field, installed, expected) in DELIVERY.items():
+        pid = guest(lease, "target", "systemctl", "show", f"{service}.service", "-p", "MainPID", "--value").decode().strip()
+        if not re.fullmatch(r"[1-9][0-9]*", pid):
+            raise RuntimeError(f"The pinned {service} must be running.")
+        files = guest(lease, "target", "sha256sum", installed, f"/proc/{pid}/exe").decode().splitlines()
+        if [line.split()[0] for line in files] != [expected, expected]:
+            raise RuntimeError(f"The installed and running {service} must match the delivery.")
+        observed[field] = expected
+    return observed
+
+
 def qualify(lease, leg):
     pin = guest(lease, "gateway", "git", "-C", lease["source"], "rev-parse", "HEAD").decode().strip()
     if pin != (STOCK if leg == "php" else lease["candidate"]):
@@ -113,9 +132,7 @@ def qualify(lease, leg):
         "host_state": host_state(lease),
         "source": pin,
         "binary_sha256": binary,
-        "executor_sha256": guest(lease, "target", "sha256sum", "/usr/local/libexec/orbit-executor").decode().split()[0],
-        "observer_sha256": guest(lease, "target", "sha256sum", "/usr/local/bin/orbit-agent").decode().split()[0],
-    }
+    } | running_delivery(lease)
 
 
 def act(state, lease, leg):
@@ -158,11 +175,14 @@ def cleanup(state, lease):
                             "list fixture guests"))
     projects = json.loads(run(["sudo", "-n", "incus", "project", "list", "--format", "json"],
                               "list fixture projects"))
+    links = json.loads(run(["ip", "-j", "link", "show"], "list fixture bridge"))
     left = sum(guest["name"] in (lease["gateway"], lease["target"]) for guest in guests)
+    bridge = "ep10ca-p" if lease["fixture"].endswith("-php") else "ep10ca-r"
     return {
         "fixture": lease["fixture"],
         "fixture_guests_left": left,
         "fixture_project_left": any(project["name"] == lease["project"] for project in projects),
+        "fixture_bridge_left": any(link["ifname"] == bridge for link in links),
     }
 
 

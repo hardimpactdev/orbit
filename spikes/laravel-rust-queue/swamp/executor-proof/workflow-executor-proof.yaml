@@ -5,11 +5,8 @@ description: Prove one ordinary executor no-op on an already enrolled disposable
 inputs:
   type: object
   properties:
-    job:
-      type: string
-      pattern: '^/srv/inner-pool/orbit-4225-complete-build[.][a-zA-Z0-9]+/executor-proof-10ca914a[.][a-zA-Z0-9]+$'
     leg: {type: string, enum: [php, rust]}
-  required: [job, leg]
+  required: [leg]
 jobs:
   - name: executor-proof
     steps:
@@ -18,8 +15,8 @@ jobs:
           <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
           behaviorName: '${{ "executor-proof-qualify-" + inputs.leg }}'
           inputs:
-            env: &env {JOB: '${{ inputs.job }}', LEG: '${{ inputs.leg }}'}
-            run: 'python3 "$JOB/harness/fixture.py" "$JOB" "$LEG" qualify'
+            env: &env {LEG: '${{ inputs.leg }}'}
+            run: 'bash "/home/orbit/executor-proof-4225-10ca914a-$LEG/runner-step" "$LEG" ready'
       - name: eligible
         dependsOn: [{step: qualify, condition: &ok {type: succeeded}}]
         task:
@@ -34,7 +31,7 @@ jobs:
           behaviorName: '${{ "executor-proof-round-trip-" + inputs.leg }}'
           inputs:
             env: *env
-            run: 'python3 "$JOB/harness/fixture.py" "$JOB" "$LEG" act'
+            run: 'bash "/home/orbit/executor-proof-4225-10ca914a-$LEG/runner-step" "$LEG" exchange'
       - name: durable-receipt
         dependsOn: [{step: round-trip, condition: *ok}]
         task:
@@ -77,20 +74,10 @@ jobs:
             steps["round-trip"].outputs.stdout.contains('["operation.updated",3,"succeeded","orbit"]]')
           message: Both paths publish the normal redacted creation, running and terminal notices.
           severity: high
-  - name: cleanup
-    dependsOn: [{job: executor-proof, condition: {type: always}}]
-    steps:
-      - name: retire
-        task:
-          <<: *command
-          behaviorName: '${{ "executor-proof-retire-" + inputs.leg }}'
-          inputs:
-            env: *env
-            run: 'python3 "$JOB/harness/fixture.py" "$JOB" "$LEG" cleanup'
       - name: no-residue
-        dependsOn: [{step: retire, condition: *ok}]
+        dependsOn: [{step: round-trip, condition: *ok}]
         task:
           type: assert
-          expr: 'steps.retire.outputs.stdout.contains(''"fixture_guests_left":0'') && steps.retire.outputs.stdout.contains(''"fixture_project_left":false'')'
-          message: The disposable guests and their Incus project are gone after teardown.
+          expr: 'steps["round-trip"].outputs.stdout.contains(''"fixture_guests_left":0'') && steps["round-trip"].outputs.stdout.contains(''"fixture_project_left":false'') && steps["round-trip"].outputs.stdout.contains(''"fixture_bridge_left":false'')'
+          message: The disposable guests, project and bridge are gone after teardown.
           severity: high
