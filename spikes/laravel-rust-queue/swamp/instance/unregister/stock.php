@@ -132,8 +132,11 @@ if ($argv[1] === 'replay') {
 }
 if (getenv('PROOF_REGISTER_RUST') === '1') {
     $observed['rust_worker'] = $operation->state['engine']['owner'] === 'rust';
-    $observed['protect_step_applied'] = DB::table('operation_engine_steps')->where('operation_id', $id)
-        ->where('name', 'protect-environment')->where('action', 'file.ensure')->value('status') === 'done';
+    $step = DB::table('operation_engine_steps')->where('operation_id', $id)
+        ->where('name', 'protect-environment')->where('action', 'file.ensure')->first();
+    $observed['protect_step_applied'] = $step?->status === 'done';
+    $observed['protect_step_sends'] = $step?->sends;
+    $observed['worker_elapsed_ms'] = $operation->state['engine']['finished_ms'] - $operation->state['engine']['started_ms'];
 } else {
     $history = json_decode(file_get_contents($data.'/native-history.json'), true, 512, JSON_THROW_ON_ERROR);
     requireFact($history['id'] === $observed['stock_run_id'] && $history['status'] === 'succeeded', 'native history disagreed');
