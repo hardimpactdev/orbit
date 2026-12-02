@@ -134,10 +134,7 @@
       ]
     },
     "database_server.destroy": {
-      "blockers": [
-        "Durable worker fencing and database operation dispatch and receipt integration",
-        "Executor capabilities listed in implementation.missing_primitives"
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:35:11Z",
         "approved_by": "delegated-parent",
@@ -150,19 +147,18 @@
       },
       "family": "database_server",
       "implementation": {
-        "commit": "21db4b17ea",
-        "missing_primitives": [
-          "Expected Docker container ID fencing and authoritative absence by ID and name"
-        ],
+        "commit": "5c5e5317a2",
+        "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/families/database/server_destroy.rs"
+          "spikes/laravel-rust-queue/src/families/database/server_destroy.rs",
+          "spikes/laravel-rust-queue/src/families/database/engine.rs"
         ],
-        "status": "in_progress",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": true
       },
       "kind": "database_server.destroy",
-      "stage": "in_progress",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "migration-database-server-destroy-php",
@@ -193,11 +189,31 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:25:28.778Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database/read/public-ingress.yaml"
+        },
+        {
+          "case_id": "migration-database-server-destroy-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database_server/destroy/evidence/public-record-only.json",
+          "notes": "Public PHP and Rust result, keyed replay and conflict matched with zero fixture leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "a5434f9c-8dcc-49ee-9d38-dc6d19fbe364",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T16:04:04Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database_server/destroy/paired.yaml"
+        },
+        {
+          "case_id": "migration-database-server-destroy-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database_server/destroy/evidence/public-container.json",
+          "notes": "Public PHP and Rust result, keyed replay and conflict matched with zero fixture leftovers. Signed Docker read and guarded removal ran through the standalone Rust worker and disposable bus. The production PHP worker bridge remains unverified.",
+          "php_vs_rust_parity": true,
+          "run_id": "a392729b-d49e-43bd-af5e-512956fd3606",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T16:04:04Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database_server/destroy/paired.yaml"
         }
       ]
     }
   },
   "owner_instance": "mig-database",
   "schema_version": 1,
-  "updated_at": "2026-12-02T15:11:46Z"
+  "updated_at": "2026-12-02T16:04:04Z"
 }

@@ -74,7 +74,8 @@
     "database.destroy": {
       "blockers": [
         "Durable worker fencing and database operation dispatch and receipt integration",
-        "Executor capabilities listed in implementation.missing_primitives"
+        "Executor capabilities listed in implementation.missing_primitives",
+        "Unmanaged connection removal parity: stock deletes the record without an Operation; Rust refuses outside candidate scope"
       ],
       "chart": {
         "approved_at": "2026-12-02T13:36:13Z",
@@ -390,5 +391,5 @@
   },
   "owner_instance": "mig-database",
   "schema_version": 1,
-  "updated_at": "2026-12-02T15:11:46Z"
+  "updated_at": "2026-12-02T16:04:04Z"
 }
