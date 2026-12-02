@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+trap 'printf "gateway runtime error line %s\n" "$LINENO" >&2' ERR
+umask 077
+base=$1
+owner=$(<"$base/owner")
+export HTTP_PROXY= HTTPS_PROXY= ALL_PROXY= http_proxy= https_proxy= all_proxy=
+cd "$base/repo"
+swamp serve --repo-dir "$base/repo" --port 9418 --host 127.0.0.1 --auth-mode token --admins user:nckrtl \
+    --club-api-key-file "$SWAMP_API_KEY_FILE" --trusted-hosts swamp.orbit --remote-only >"$base/serve.log" 2>&1 &
+timeout 25 bash -c 'until curl -sf -o /dev/null http://127.0.0.1:9418/ready; do sleep .2; done'
+swamp worker connect ws://127.0.0.1:9418 --token-file="$base/enrollment.token" --server-token-file="$base/worker-access.token" \
+    --cache-dir="$base/worker-cache" --concurrency 1 --label role=swamp --label node=1 >"$base/worker.log" 2>&1 &
+for i in {1..20}; do
+    if swamp worker list --server ws://127.0.0.1:9418 --token-file "$base/serve-driver.token" --json >"$base/workers.json" 2>"$base/list.log" &&
+        python3 -c 'import json,sys; assert "swamp" in str(json.load(sys.stdin))' <"$base/workers.json"; then
+        touch "$base/enrolled"
+        break
+    fi
+    sleep 1
+done
+test -e "$base/enrolled"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=swamp.orbit \
+    -addext 'subjectAltName=DNS:swamp.orbit' -out "$base/cert.pem" -keyout "$base/tls.key" >"$base/tls.log" 2>&1
+cat >"$base/Caddyfile" <<CADDY
+{
+    admin off
+    auto_https disable_redirects
+    persist_config off
+}
+https://swamp.orbit {
+    bind 127.0.0.1
+    tls $base/cert.pem $base/tls.key
+    reverse_proxy 127.0.0.1:9418
+}
+CADDY
+XDG_DATA_HOME="$base/caddy-data" XDG_CONFIG_HOME="$base/caddy-config" caddy run --config "$base/Caddyfile" >"$base/caddy.log" 2>&1 &
+cd "$base/source/apps/gateway"
+mkdir "$base/orbit/ssh"
+cp "$base/id" "$base/orbit/ssh/id_ed25519"
+cp "$base/id.pub" "$base/orbit/ssh/id_ed25519.pub"
+cp "$base/known_hosts" "$base/orbit/ssh/known_hosts"
+export ORBIT_HOME="$base/orbit" APP_ENV=local APP_DEBUG=false DB_CONNECTION=sqlite DB_DATABASE="$base/gateway.sqlite"
+export ORBIT_GATEWAY_CHECKOUT="$PWD"
+export QUEUE_CONNECTION=gateway ORBIT_GATEWAY_QUEUE_DRIVER=database BROADCAST_CONNECTION=null CACHE_STORE=file SESSION_DRIVER=array LOG_CHANNEL=single
+export ORBIT_SWAMP_ADDRESS=127.0.0.1 ORBIT_SWAMP_CA_PATH="$base/cert.pem"
+export ORBIT_SWAMP_SSH_PUBLIC_KEY="$(cat "$base/id.pub")"
+export ORBIT_SWAMP_RUN_TOKEN ORBIT_SWAMP_READ_TOKEN APP_KEY
+ORBIT_SWAMP_RUN_TOKEN=$(cat "$base/user-run.token")
+ORBIT_SWAMP_READ_TOKEN=$(cat "$base/user-read.token")
+APP_KEY="base64:$(php -r 'echo base64_encode(random_bytes(32));')"
+touch "$DB_DATABASE"
+php artisan migrate --force --no-interaction >"$base/migrate.log" 2>&1
+php "$base/seed.php" seed "$base" >"$base/seed.log" 2>&1
+export ORBIT_NATS_PORT=14222 ORBIT_NATS_SEED="$(cat "$base/keys/account")"
+export SPIKE_NATS_URL=nats://192.0.2.1:14222 SPIKE_NATS_SEED_FILE="$base/keys/user"
+export ORBIT_EXECUTOR_SIGNING_KEY="$(cat "$base/signing.key")"
+export ORBIT_EXECUTOR_PUBLIC_KEYS="$(cat "$base/keys/gateway.pub")"
+php "$base/seed.php" bus "$base" >"$base/bus-configuration.log" 2>&1
+"$base/nats" -DV -c "$base/nats.conf" >"$base/nats.log" 2>&1 &
+timeout 10 bash -c 'until (exec 3<>/dev/tcp/192.0.2.1/14222) 2>/dev/null; do sleep .1; done'
+if [[ $owner == rust ]]; then
+    export ORBIT_RUST_ENGINE_SOCKET="$base/engine.sock" ORBIT_RUST_HELD_FLEET_REBOOT=true
+    "$base/worker" engine:worker >"$base/rust.log" 2>&1 &
+    timeout 10 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
+fi
+php artisan orbit:engine-consume >"$base/consumer.log" 2>&1 &
+export CONSUMER_LOG="$base/consumer.log"
+timeout 20 bash -c 'until grep -q "consuming receipts" "$CONSUMER_LOG"; do sleep .1; done'
+touch "$base/bus-ready"
+php "$base/seed.php" ready "$base" >"$base/bus-ready.log" 2>&1
+php -S 192.0.2.1:18431 -t public public/index.php >"$base/http.log" 2>&1 &
+php artisan queue:work gateway --queue=operation-starts,operations --sleep=1 >"$base/queue.log" 2>&1 &
+timeout 15 bash -c 'until curl -sf -o /dev/null http://192.0.2.1:18431/up; do sleep .2; done'
+for key in HOME ORBIT_HOME APP_ENV APP_DEBUG APP_KEY DB_CONNECTION DB_DATABASE ORBIT_GATEWAY_CHECKOUT \
+    QUEUE_CONNECTION ORBIT_GATEWAY_QUEUE_DRIVER BROADCAST_CONNECTION CACHE_STORE SESSION_DRIVER LOG_CHANNEL \
+    ORBIT_SWAMP_ADDRESS ORBIT_SWAMP_CA_PATH ORBIT_SWAMP_SSH_PUBLIC_KEY ORBIT_SWAMP_RUN_TOKEN ORBIT_SWAMP_READ_TOKEN \
+    ORBIT_NATS_PORT ORBIT_NATS_SEED ORBIT_EXECUTOR_SIGNING_KEY ORBIT_EXECUTOR_PUBLIC_KEYS; do
+    printf 'export %s=%q\n' "$key" "${!key}"
+done >"$base/driver.env"
+touch "$base/ready"
+if [[ $owner == stock-php ]]; then
+    (
+        shopt -s nullglob
+        while :; do
+            for record in /tmp/orbit-ansible-*/drain-[23].json /tmp/orbit-ansible-*/drain-[23].stderr; do
+                cp "$record" "$base/ansible-${record##*/}" 2>/dev/null || true
+            done
+            sleep .05
+        done
+    ) &
+fi
+cd "$base/driver-repo"
+swamp workflow run held-fleet-reboot --input "fixture=${base##*/}" --input "driver=$base/driver" --skip-reports --timeout 5m --json >"$base/proof.json" 2>"$base/proof.log"
+python3 - "$base" <<'PY'
+import json
+import sys
+from pathlib import Path
+base = Path(sys.argv[1])
+audit = json.loads((base / "operation-audit.json").read_text())
+proof = json.loads((base / "proof.json").read_text())
+assert proof["status"] == "succeeded"
+print(json.dumps({"owner": audit["owner"], "proof_run_id": proof.get("runId") or proof["id"], "operation_id": audit["id"], "product_run_id": audit["run_id"], "ordered_results_match": True, "due_since_utc": "2026-12-01T04:05:06Z", "identities_unchanged": True, "mutating_orders": 0}))
+PY

@@ -7,6 +7,7 @@ namespace App\Infrastructure\Engine;
 use App\Domain\Engine\Engine;
 use App\Domain\Engine\RustHostControl;
 use App\Domain\Engine\RustLocalOperation;
+use App\Domain\Fleet\RustFleetReboot;
 use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Instances\RustInstanceSettlement;
 use App\Domain\Nodes\RustNodeSshPlan;
@@ -102,6 +103,8 @@ final readonly class RustEngineWorker
         }
         if (RustNodeSshPlan::owns($operation)) {
             app(RustNodeSshPlan::class)->settle($operationId);
+        } elseif (RustFleetReboot::owns($operation)) {
+            app(RustFleetReboot::class)->settle($operationId);
         } elseif (RustWorkerKnownHosts::owns($operation)) {
             app(RustWorkerKnownHosts::class)->settle($operationId);
         } elseif ($operation->kind !== 'instance.complete') {

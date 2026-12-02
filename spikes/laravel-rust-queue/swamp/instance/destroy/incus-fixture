@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# Run on nested-app-dev under the shared proof launcher's outer lock.
+set -euo pipefail
+
+action=${1:?prepare, inventory or cleanup required}
+fixture=${2:?fixture ID required}
+[[ $EUID == 0 && $fixture =~ ^mig-[a-f0-9]{24}$ && $(hostname -s) == nested-app-dev ]]
+hex=${fixture#mig-}
+source_id=$((1000000000 + 16#${hex:0:7} * 3))
+clone_id=$((source_id + 1))
+sibling_id=$((source_id + 2))
+source=instance-$source_id
+clone=instance-$clone_id
+sibling=instance-$sibling_id
+project=orbit-instances
+pool=orbit-instances
+marker=user.orbit.destroy-proof
+image=0b121a91976b4101a5dabf56cf8198d19fa119e617f235fec562f84e56b55155
+
+inc() { incus --force-local --project "$project" "$@"; }
+
+owned() {
+    [[ $(inc config get "$1" "$marker") == "$fixture:$2" ]]
+}
+
+inventory() {
+    local guests volumes
+    guests=$(inc list -f csv -c ns) || return
+    volumes=$(inc storage volume list "$pool" -f csv -c tn) || return
+    python3 - "$guests" "$volumes" "$source_id" "$clone_id" "$sibling_id" <<'PYTHON'
+import csv
+import json
+import sys
+
+guests, volumes, *ids = sys.argv[1:]
+names = {f"instance-{value}" for value in ids}
+print(json.dumps({
+    **dict(zip(("source", "clone", "sibling"), map(int, ids))),
+    "guests": [row for row in csv.reader(guests.splitlines()) if row[0] in names],
+    "volumes": [
+        row for row in csv.reader(volumes.splitlines())
+        if row[0] in {"container", "container-snapshot"} and row[1].split("/")[0] in names
+    ],
+}))
+PYTHON
+}
+
+absent() {
+    inventory | python3 -c 'import json,sys; d=json.load(sys.stdin); assert not (d["guests"] or d["volumes"])'
+}
+
+case "$action" in
+    prepare)
+        absent
+        inc init "$image" "$source" --no-profiles --storage "$pool" \
+            -c security.idmap.isolated=true -c boot.autostart=false \
+            -c "$marker=$fixture:source" >&2
+        owned "$source" source
+        printf '%s\n' "$fixture" | inc file push --mode 0600 - "$source/root/destroy-proof-origin"
+        for role in clone sibling; do
+            name=${!role}
+            inc copy "$source" "$name" --instance-only --no-profiles --storage "$pool" \
+                -c "$marker=$fixture:$role" >&2
+            owned "$name" "$role"
+            # Check the effective device set before booting either copy.
+            incus --force-local query "/1.0/instances/$name?project=$project" |
+                python3 -c '
+                    import json,sys
+                    devices = json.load(sys.stdin)["expanded_devices"]
+                    assert len(devices) == 1
+                    root, = devices.values()
+                    assert (root["type"], root["path"], root["pool"]) == ("disk", "/", sys.argv[1])
+                ' "$pool"
+            inc start "$name" >&2
+            inc exec "$name" -- sh -ec 'test "$(cat /root/destroy-proof-origin)" = "$1"' _ "$fixture"
+        done
+        inc start "$source" >&2
+        inventory | python3 -c '
+            import json,sys
+            data = json.load(sys.stdin)
+            assert len(data["guests"]) == len(data["volumes"]) == 3
+            assert all(state == "RUNNING" for _, state in data["guests"])
+            print(json.dumps(data))
+        '
+        ;;
+    inventory) inventory ;;
+    cleanup)
+        failure=0
+        guests=$(inc list -f csv -c n)
+        for role in clone sibling source; do
+            name=${!role}
+            if grep -Fxq -- "$name" <<<"$guests"; then
+                if owned "$name" "$role"; then
+                    inc delete "$name" --force >&2 || failure=1
+                else
+                    failure=1
+                fi
+            fi
+        done
+        absent || failure=1
+        (( failure == 0 ))
+        printf '{"leftovers":0}\n'
+        ;;
+    *) exit 2 ;;
+esac
