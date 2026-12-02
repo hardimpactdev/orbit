@@ -11,6 +11,7 @@ use App\Domain\Extensions\ExtensionStore;
 use App\Http\Authorization\RequiresNodeAccess;
 use App\Http\Authorization\ServingNode;
 use App\Http\Controllers\Controller;
+use App\Infrastructure\Extensions\RustExtensionList;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
@@ -18,9 +19,11 @@ use Illuminate\Validation\Rule;
 #[RequiresNodeAccess(ServingNode::Gateway)]
 final class ExtensionsController extends Controller
 {
-    public function index(Request $request, ExtensionStore $extensions): JsonResponse
+    public function index(Request $request, ExtensionStore $extensions, RustExtensionList $rust): JsonResponse
     {
-        return response()->json(['data' => $extensions->all(), 'meta' => ['request_id' => $request->attributes->getString('orbit.request_id')]]);
+        $switches = $rust->read($request) ?? $extensions->all();
+
+        return response()->json(['data' => $switches, 'meta' => ['request_id' => $request->attributes->getString('orbit.request_id')]]);
     }
 
     public function enable(Request $request, string $extension, ExtensionRegistry $registry, EnableExtensionAction $enable): JsonResponse

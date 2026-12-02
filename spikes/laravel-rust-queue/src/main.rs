@@ -18,6 +18,7 @@ mod activity_http;
 mod activity_list;
 mod engine;
 mod engine_worker;
+mod extension_read;
 mod firewall;
 mod firewall_deny;
 mod firewall_desired;
@@ -427,12 +428,16 @@ fn main() -> ExitCode {
     let activity_socket = std::env::var_os("SPIKE_ACTIVITY_SOCKET");
     let firewall_socket = std::env::var_os("SPIKE_FIREWALL_SOCKET");
     let route_socket = std::env::var_os("SPIKE_ROUTE_SOCKET");
-    if serving && [&activity_socket, &firewall_socket, &route_socket].into_iter().filter(|s| s.is_some()).count() > 1 {
+    let extension_socket = std::env::var_os("SPIKE_EXTENSION_READ_SOCKET").map(std::path::PathBuf::from);
+    if serving && [activity_socket.is_some(), firewall_socket.is_some(), route_socket.is_some(), extension_socket.is_some()].into_iter().filter(|enabled| *enabled).count() > 1 {
         eprintln!("configure one family socket per serve process");
         return ExitCode::FAILURE;
     }
     let private_activity = serving && activity_socket.is_some();
     let private_route = serving && route_socket.is_some();
+    let extension_boot = extension_socket.clone().filter(|_| serving);
+    let private_extension = extension_boot.is_some();
+    let extension_store = std::path::PathBuf::from(&gateway_db);
     let app = Application::configure()
         // laravel-rust reads Laravel's variable names (LOG_CHANNEL, DB_*, REDIS_*, QUEUE_CONNECTION) with its own
         // allowed values, so the Gateway's environment (LOG_CHANNEL=single) stops it booting. Start from an empty
@@ -440,7 +445,13 @@ fn main() -> ExitCode {
         .replace_env(laravel::config::Env::default())
         .with_config(move |config, _| {
             config.redis.add_connection("default", ConnectionConfig::new(redis).database(database));
-            config.database.add_connection("gateway", DatabaseConnection::new(format!("sqlite://{gateway_db}")));
+            let gateway = if private_extension {
+                use laravel::db::sqlx::sqlite::SqliteConnectOptions;
+                DatabaseConnection::sqlite(SqliteConnectOptions::new().filename(&gateway_db).read_only(true))
+            } else {
+                DatabaseConnection::new(format!("sqlite://{gateway_db}"))
+            };
+            config.database.add_connection("gateway", gateway);
             config.database.add_connection("native", DatabaseConnection::new(format!("sqlite://{native_db}?mode=rwc")));
             config.database.default = "native".into();
             config.queue.default = "redis".into();
@@ -461,11 +472,24 @@ fn main() -> ExitCode {
             config.server.host = http_host;
             config.server.port = http_port;
         })
+        .booted(move |app| async move {
+            if let Some(socket) = extension_boot {
+                let reader = extension_read::Reader::open(&extension_store, &socket).await?;
+                app.insert(std::sync::Arc::new(reader));
+            }
+            Ok::<(), laravel::Error>(())
+        })
         .with_routing(move |routing, _| {
             if worker {
                 routing.routes(|route| {
                     route.post("/engine/event", engine_worker::event);
                     route.post("/engine/receipt", engine_worker::receipt);
+                });
+                return;
+            }
+            if private_extension {
+                routing.api(|route| {
+                    route.get("/v1/extensions", extension_read::from_gateway);
                 });
                 return;
             }
@@ -517,7 +541,7 @@ fn main() -> ExitCode {
         }
         return firewall_ingress::serve(app.try_create().map_err(std::io::Error::other), std::path::Path::new(&path), false);
     }
-    if serving && let Some(path) = activity_socket.or(firewall_socket).or(route_socket) {
+    if serving && let Some(path) = activity_socket.or(firewall_socket).or(route_socket).or(extension_socket.map(std::path::PathBuf::into_os_string)) {
         return firewall_ingress::serve(app.try_create().map_err(std::io::Error::other), std::path::Path::new(&path), true);
     }
     app.run()

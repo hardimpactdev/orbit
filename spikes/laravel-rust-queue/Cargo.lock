@@ -2829,6 +2829,7 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "laravel-rust",
+ "libsqlite3-sys",
  "orbit-executor-core",
  "pcre2",
  "serde",

@@ -53,6 +53,12 @@ To serve Firewall and Activity together, set both family sockets on PHP. Start t
 
 An unreachable socket returns HTTP 503 with `activity.gateway_unavailable`. Clear the PHP setting, rebuild the cache and reload the web workers to serve both reads in PHP. Neither read starts an Operation.
 
+## Extension List routing in the development spike
+
+The disposable Gateway can serve `GET /api/v1/extensions` through a dedicated Rust listener. Set `ORBIT_RUST_EXTENSION_READ_SOCKET` in PHP to the Unix socket opened by the Rust `serve` process with `SPIKE_EXTENSION_READ_SOCKET`. Both processes use the same release-qualified, stable regular SQLite file. Set `ORBIT_RUST_EXTENSION_READ_STORE` in PHP to that opened file's decimal device and inode in `device:inode` form. Start both processes against the qualified file and keep its path and identity stable until they stop. To replace it, drain and stop both processes and qualify the reopened file before selecting the Rust read again.
+
+PHP retains ordinary Gateway access and response metadata. Rust verifies the supplied identity against its retained named Gateway connection before reading the registered switches. It reads the five stock provider switches in one settings query. A non-null protected value uses the whole stock PHP reader so Laravel still decrypts it. Clearing the socket setting selects the PHP reader. [Exact Extension List R3 design](https://github.com/hardimpactdev/orbit/blob/1f7203ebe1cb97d8283bc66718bfe2f5b5fe0eb0/spikes/laravel-rust-queue/public-route-design/extension/list-r3.md)
+
 ## Required Swamp SSH identity
 
 Every deployment must set `ORBIT_SWAMP_SSH_PUBLIC_KEY` to the OpenSSH public key of the swamp role worker identity (`ssh-keygen -y -f /etc/orbit/node-proxy/id_ed25519` on the swamp Node). Without a valid key, SSH-backed operations refuse with HTTP 503 (`swamp.ssh_identity_unavailable`). Update this key whenever rotating that identity.
