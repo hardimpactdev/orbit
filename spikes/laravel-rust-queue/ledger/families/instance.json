@@ -365,8 +365,8 @@
     },
     "instance.fleet": {
       "blockers": [
-        "Register the Fleet worker, advertise its plan, and retain Nats-Msg-Id in the shared Rust receipt wrapper.",
-        "Build the disposable clone_fleet fixture with a ready nested default seed and managed tunnel. Run the paired public create and background Fleet proof."
+        "Build the disposable clone_fleet driver and run the paired public create and background Fleet proof.",
+        "The current app-dev proof Node has a Btrfs-only instance pool, no ZFS device, no nested-fleet Incus project or image, and no ready managed-tunnel default. The paired fixture needs a qualified hosting placement and its genuine nested seed."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:27:43Z",
@@ -380,7 +380,7 @@
       },
       "family": "instance",
       "implementation": {
-        "commit": "116f1f1364",
+        "commit": "9ab1a4e0b0",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/instance_fleet/instance_fleet_worker.rs",
