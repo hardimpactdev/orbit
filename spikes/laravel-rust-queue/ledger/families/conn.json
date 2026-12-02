@@ -307,7 +307,7 @@
       },
       "family": "conn",
       "implementation": {
-        "commit": "a89085731e80a4bfbca612f193a974ef9a211384",
+        "commit": "bb80e141fd5bbaa4f26867620a1fcaa7db73bedd",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/conn_tasks/conn/gateway.rs",
@@ -360,6 +360,26 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T22:49:09.053Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/launch/live-pair.yaml"
+        },
+        {
+          "case_id": "conn-launch-review-lost-reply",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/launch/evidence/shark-review-lost-reply.json",
+          "notes": "Both legs reported an unconfirmed first send and recovered without resending. Rust recovered the exact local user message through Conn’s bounded history window after the fixture omitted the messages from its WebSocket projection. Both fixtures cleaned up.",
+          "php_vs_rust_parity": true,
+          "run_id": "1d27b1e5-388d-4f8e-a451-edb6fd403f31",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:03:56.185Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/launch/live-pair.yaml"
+        },
+        {
+          "case_id": "conn-launch-review-missing-project",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/launch/evidence/shark-review-missing-project.json",
+          "notes": "Both inspected a Conn guest with no project at the admitted workspace and reported conn.launch_workspace_failed before admitting a dispatch. Both fixtures cleaned up.",
+          "php_vs_rust_parity": true,
+          "run_id": "f4f7010e-f4d2-4026-aa73-28e302cbb833",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:02:33.106Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/launch/live-pair.yaml"
         }
       ]
     },
@@ -377,7 +397,7 @@
       },
       "family": "conn",
       "implementation": {
-        "commit": "a89085731e80a4bfbca612f193a974ef9a211384",
+        "commit": "bb80e141fd5bbaa4f26867620a1fcaa7db73bedd",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/conn_tasks/conn_launch_receipts.rs"
@@ -418,6 +438,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T22:49:09.053Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/launch/live-pair.yaml"
+        },
+        {
+          "case_id": "conn-launch-review-lost-reply",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/launch/evidence/shark-review-lost-reply.json",
+          "notes": "Both legs reported an unconfirmed first send and recovered without resending. Rust recovered the exact local user message through Conn’s bounded history window after the fixture omitted the messages from its WebSocket projection. Both fixtures cleaned up.",
+          "php_vs_rust_parity": true,
+          "run_id": "1d27b1e5-388d-4f8e-a451-edb6fd403f31",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:03:56.185Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/launch/live-pair.yaml"
         }
       ]
     },
@@ -435,7 +465,7 @@
       },
       "family": "conn",
       "implementation": {
-        "commit": "a89085731e80a4bfbca612f193a974ef9a211384",
+        "commit": "bb80e141fd5bbaa4f26867620a1fcaa7db73bedd",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/conn_tasks/conn_launch_receipts.rs"
@@ -465,6 +495,26 @@
           "run_id": "0c82d978-3180-42e8-ab17-bfb077511632",
           "verdict": "passed",
           "verified_at": "2026-12-02T22:47:35.966Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/launch/live-pair.yaml"
+        },
+        {
+          "case_id": "conn-launch-review-lost-reply",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/launch/evidence/shark-review-lost-reply.json",
+          "notes": "Both legs reported an unconfirmed first send and recovered without resending. Rust recovered the exact local user message through Conn’s bounded history window after the fixture omitted the messages from its WebSocket projection. Both fixtures cleaned up.",
+          "php_vs_rust_parity": true,
+          "run_id": "1d27b1e5-388d-4f8e-a451-edb6fd403f31",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:03:56.185Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/launch/live-pair.yaml"
+        },
+        {
+          "case_id": "conn-launch-review-missing-project",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/launch/evidence/shark-review-missing-project.json",
+          "notes": "Both inspected a Conn guest with no project at the admitted workspace and reported conn.launch_workspace_failed before admitting a dispatch. Both fixtures cleaned up.",
+          "php_vs_rust_parity": true,
+          "run_id": "f4f7010e-f4d2-4026-aa73-28e302cbb833",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:02:33.106Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/launch/live-pair.yaml"
         }
       ]
@@ -822,5 +872,5 @@
   },
   "owner_instance": "mig-conn-shark",
   "schema_version": 1,
-  "updated_at": "2026-12-02T22:49:09.053Z"
+  "updated_at": "2026-12-02T23:03:56.185Z"
 }
