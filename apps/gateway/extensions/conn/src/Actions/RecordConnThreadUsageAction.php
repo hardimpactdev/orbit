@@ -40,7 +40,7 @@ final readonly class RecordConnThreadUsageAction
         if ($body['thread_id'] !== $threadId) {
             throw new ResourceOperationException('conn.thread_usage_thread_mismatch', 'The body names another thread than the path.', 422);
         }
-        $snapshot = ThreadUsage::snapshot($body['usage']);
+        $snapshot = ThreadUsage::snapshot(ThreadUsage::forJson($body['usage']));
         if ($snapshot === null) {
             throw new ResourceOperationException('conn.thread_usage_invalid', 'The usage is not a usage snapshot.', 422);
         }
@@ -72,7 +72,7 @@ final readonly class RecordConnThreadUsageAction
                 $previousRoot = $stored instanceof ConnThreadUsage && $stored->root_thread_id !== $root ? $stored->root_thread_id : null;
                 $usage = ConnThreadUsage::query()->updateOrCreate(
                     ['conn_environment_id' => $environment->id, 'thread_id' => $threadId],
-                    [...array_diff_key($body, ['thread_id' => true]), 'body_hash' => $hash],
+                    [...array_diff_key($body, ['thread_id' => true]), 'usage' => ThreadUsage::forJson($body['usage']), 'body_hash' => $hash],
                 );
                 $membershipChanged = $previousRoot !== null;
                 $this->rollUp($environment, $root, $membershipChanged);
@@ -104,7 +104,7 @@ final readonly class RecordConnThreadUsageAction
         // A thread's own stored row is authoritative for whether it is a child or a root.
         $ownRow = ConnThreadUsage::query()->whereIn('conn_environment_id', $envIds)->where('thread_id', $thread->external_id)->first();
         if ($ownRow instanceof ConnThreadUsage && $ownRow->root_thread_id !== $thread->external_id) {
-            $snapshot = ThreadUsage::snapshot($ownRow->usage);
+            $snapshot = ThreadUsage::snapshot($ownRow->decodedUsage());
             if ($snapshot !== null) {
                 ThreadUsage::record($thread->id, $snapshot, $ownRow->revision, $ownRow->root_thread_id);
             }
@@ -133,7 +133,7 @@ final readonly class RecordConnThreadUsageAction
         $revision = 0;
         foreach ($members as $member) {
             $revision += $member->revision;
-            $snapshot = ThreadUsage::snapshot($member->usage);
+            $snapshot = ThreadUsage::snapshot($member->decodedUsage());
             if ($snapshot !== null) {
                 $snapshots[] = $snapshot;
             }
@@ -156,9 +156,17 @@ final readonly class RecordConnThreadUsageAction
         $members = ConnThreadUsage::query()->where('conn_environment_id', $environment->id)->where('root_thread_id', $root)->get()->keyBy('thread_id');
         if ($members->isEmpty()) {
             if ($membershipChanged) {
+                $rootOwnRow = ConnThreadUsage::query()->where('conn_environment_id', $environment->id)->where('thread_id', $root)->first();
                 $emptiedAgents = AgentThread::query()->where('node_id', $environment->node_id)->where('external_id', $root)->orderBy('id')->get(['id']);
                 foreach ($emptiedAgents as $agent) {
-                    ThreadUsage::clear($agent->id);
+                    if ($rootOwnRow instanceof ConnThreadUsage && $rootOwnRow->root_thread_id !== $root) {
+                        $snapshot = ThreadUsage::snapshot($rootOwnRow->decodedUsage());
+                        if ($snapshot !== null) {
+                            ThreadUsage::record($agent->id, $snapshot, $rootOwnRow->revision, $rootOwnRow->root_thread_id, force: true);
+                        }
+                    } else {
+                        ThreadUsage::clear($agent->id);
+                    }
                 }
             }
 
@@ -182,7 +190,7 @@ final readonly class RecordConnThreadUsageAction
                 continue;
             }
             $member = $members->get($agent->external_id);
-            $snapshot = $member instanceof ConnThreadUsage ? ThreadUsage::snapshot($member->usage) : null;
+            $snapshot = $member instanceof ConnThreadUsage ? ThreadUsage::snapshot($member->decodedUsage()) : null;
             if ($member instanceof ConnThreadUsage && $snapshot !== null) {
                 ThreadUsage::record($agent->id, $snapshot, $member->revision, $root, force: $membershipChanged);
             }

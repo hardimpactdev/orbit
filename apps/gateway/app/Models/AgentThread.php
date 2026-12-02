@@ -86,15 +86,16 @@ final class AgentThread extends Model
     #[\Override]
     protected static function booted(): void
     {
-        // Projected usage and its revision belong to one (node_id, external_id) identity: relinking clears stale metrics.
+        // Projected usage and its revision belong to one (node_id, external_id) identity: relinking clears stale metrics atomically in the same UPDATE.
         self::updating(static function (self $thread): void {
             if (! $thread->isDirty(['external_id', 'node_id'])) {
                 return;
             }
-            $toClear = array_filter(ThreadUsage::emptyColumns(), static fn (mixed $v, string $col): bool => ! $thread->isDirty($col), ARRAY_FILTER_USE_BOTH);
-            if ($toClear !== []) {
-                self::withoutEvents(static fn () => self::query()->whereKey($thread->getKey())->update($toClear));
-                foreach ($toClear as $column => $value) {
+            foreach (ThreadUsage::emptyColumns() as $column => $value) {
+                if (! $thread->isDirty($column)) {
+                    if ($thread->getRawOriginal($column) === null) {
+                        $thread->original[$column] = '__relink_reset__';
+                    }
                     $thread->setAttribute($column, $value);
                 }
             }

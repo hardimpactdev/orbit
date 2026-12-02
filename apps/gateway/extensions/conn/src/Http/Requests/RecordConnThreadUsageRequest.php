@@ -59,10 +59,10 @@ final class RecordConnThreadUsageRequest extends FormRequest
             if (! $root && $this->input('parent_thread_id') === null) {
                 $validator->errors()->add('parent_thread_id', 'A child thread names its parent.');
             }
-            $byModel = $this->input('usage.by_model');
-            if ($byModel !== null) {
-                $raw = json_decode($this->getContent(), false);
-                $rawByModel = is_object($raw) && is_object($raw->usage ?? null) && property_exists($raw->usage, 'by_model') ? $raw->usage->by_model : null;
+            $raw = json_decode($this->getContent(), false);
+            $hasRawByModel = is_object($raw) && is_object($raw->usage ?? null) && property_exists($raw->usage, 'by_model');
+            $rawByModel = $hasRawByModel ? $raw->usage->by_model : null;
+            if (($hasRawByModel && $rawByModel !== null) || $this->input('usage.by_model') !== null) {
                 if (! $rawByModel instanceof \stdClass) {
                     $validator->errors()->add('usage.by_model', 'The by_model field must be a JSON object keyed by model name.');
 

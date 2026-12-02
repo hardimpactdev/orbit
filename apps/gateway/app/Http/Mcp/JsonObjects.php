@@ -41,7 +41,7 @@ final class JsonObjects
                 $object[$key] = self::preserve($item);
             }
 
-            return $object;
+            return array_is_list($object) ? (object) $object : $object;
         }
 
         if (is_array($value)) {

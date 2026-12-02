@@ -5,11 +5,13 @@ declare(strict_types=1);
 use App\Domain\Extensions\ExtensionStore;
 use App\Domain\Tasks\TaskGroupMetricsRefresher;
 use App\Domain\Tasks\ThreadUsage;
+use App\Http\Mcp\JsonObjects;
 use App\Models\Activity;
 use App\Models\AgentThread;
 use App\Models\Node;
 use App\Models\Project;
 use App\Models\Task;
+use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Http;
@@ -329,4 +331,36 @@ it('clears projected metrics on relink, respects the conn extension switch, keep
     usageCall($this->phone, 'POST', 'bad-list', usageBody('bad-list', 'bad-list', 1, ['by_model' => []]))->assertStatus(422);
     usageCall($this->phone, 'POST', 'bad-entry', usageBody('bad-entry', 'bad-entry', 1, ['by_model' => ['m' => [1, 2]]]))->assertStatus(422);
     usageCall($this->phone, 'POST', 'bad-field', usageBody('bad-field', 'bad-field', 1, ['by_model' => ['m' => ['extra' => 1]]]))->assertStatus(422);
+    usageCall($this->phone, 'POST', 'bad-empty-str', usageBody('bad-empty-str', 'bad-empty-str', 1, ['by_model' => '']))->assertStatus(422);
+    usageCall($this->phone, 'POST', 'bad-ws-str', usageBody('bad-ws-str', 'bad-ws-str', 1, ['by_model' => '   ']))->assertStatus(422);
+
+    // Stored raw JSON in conn_thread_usages and JsonObjects preserve {}, {"m":{}}, and {"0":{"tokens":10}}.
+    $zeroKey = usageCall($this->phone, 'POST', 'zero-key', usageBody('zero-key', 'zero-key', 1, ['by_model' => (object) ['0' => ['tokens' => 10]]]))->assertCreated();
+    expect($zeroKey->getContent())->toContain('"by_model":{"0":{"tokens":10}}')
+        ->and((string) ConnThreadUsage::query()->where('thread_id', 'empty-map')->first()?->getRawOriginal('usage'))->toContain('"by_model":{}')
+        ->and((string) ConnThreadUsage::query()->where('thread_id', 'empty-entry')->first()?->getRawOriginal('usage'))->toContain('"by_model":{"123":{}}')
+        ->and((string) ConnThreadUsage::query()->where('thread_id', 'zero-key')->first()?->getRawOriginal('usage'))->toContain('"by_model":{"0":{"tokens":10}}')
+        ->and(json_encode(JsonObjects::decode('{"by_model":{"0":{"tokens":10}}}'), JSON_THROW_ON_ERROR))->toBe('{"by_model":{"0":{"tokens":10}}}');
+
+    // Copy-turn path rejects unkeyed model lists, list-valued entries, and undeclared fields.
+    $baseTurn = ['revision' => 5, 'tokens' => 1200, 'input_tokens' => 1000, 'cached_input_tokens' => 0, 'output_tokens' => 200, 'model_calls' => 1];
+    expect(ThreadUsage::turn([...$baseTurn, 'by_model' => [['tokens' => 10]]], 2))->toBe([])
+        ->and(ThreadUsage::turn([...$baseTurn, 'by_model' => ['m' => [1, 2]]], 2))->toBe([])
+        ->and(ThreadUsage::turn([...$baseTurn, 'by_model' => ['m' => ['extra' => 1]]], 2))->toBe([]);
+});
+
+it('preserves child usage when a sole root moves under another root and keeps metrics intact when a direct relink fails', function (): void {
+    // Sole root moves under another root: its own 1100-token child projection survives empty-family cleanup.
+    $soleRoot = usageAgent($this->group, $this->beast, 'sole-root');
+    usageCall($this->phone, 'POST', 'sole-root', usageBody('sole-root', 'sole-root', 1))->assertCreated();
+    expect(usageMetrics($soleRoot))->toMatchArray(['tokens' => 1100, 'usage_revision' => 1, 'usage_root_thread_id' => null]);
+    usageCall($this->phone, 'POST', 'sole-root', usageBody('sole-root', 'parent-root', 2))->assertOk();
+    expect(usageMetrics($soleRoot))->toMatchArray(['tokens' => 1100, 'usage_revision' => 2, 'usage_root_thread_id' => 'parent-root']);
+
+    // Rejected direct relink (occupied external_id) leaves existing metrics untouched.
+    $occupied = usageAgent($this->group, $this->beast, 'occupied-id');
+    $keep = usageAgent($this->group, $this->beast, 'keep-id');
+    $keep->update(['tokens' => 1300, 'input_tokens' => 1000, 'cached_input_tokens' => 0, 'output_tokens' => 300, 'model_calls' => 2]);
+    expect(fn () => $keep->update(['external_id' => $occupied->external_id]))->toThrow(QueryException::class);
+    expect(usageMetrics($keep)['tokens'])->toBe(1300);
 });
