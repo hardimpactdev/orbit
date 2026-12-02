@@ -16,6 +16,10 @@ if [[ $phase == hold ]]; then
     sysctl -q -w net.ipv4.ip_unprivileged_port_start=443
     install -d -o orbit -g orbit -m 0700 private-tmp
     mount --bind "$base/private-tmp" /tmp
+    if [[ $case_name == sync_environment ]]; then
+        install -d -o orbit -g orbit -m 0700 private-ssh
+        mount --bind "$base/private-ssh" /home/orbit/.ssh
+    fi
     printf '127.0.0.1 localhost swamp.orbit\n' >hosts
     chmod 644 "$base/hosts"
     mount --bind "$base/hosts" /etc/hosts
@@ -28,6 +32,7 @@ fi
 [[ $(id -un) == orbit ]]
 export HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
 export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 SWAMP_HOME="$base/swamp-home" DENO_DIR="$base/deno"
+export SWAMP_CONFIG_DIR="$base/swamp-config"
 if [[ $phase == provision ]]; then
     if [[ $case_name == env_import && $owner == rust ]]; then
         touch "$base/executor.log"
@@ -96,6 +101,8 @@ services)
     php "$base/fixture.php" "$base" seed
     if [[ $case_name == run_steps ]]; then
         php "$base/setup-fixture.php" "$base" seed
+    elif [[ $case_name == sync_environment ]]; then
+        php "$base/sync-fixture.php" "$base" seed
     fi
     test -f "$base/seeded"
     cd "$product"
@@ -182,6 +189,10 @@ act)
     suffix=environment/import data='{"replace":false}'
     if [[ $case_name == run_steps ]]; then
         suffix=setup data='{}'
+    elif [[ $case_name == sync_environment ]]; then
+        suffix=environment/sync
+        data='{}'
+        php "$base/sync-fixture.php" "$base" presence
     fi
     status=$(api -o accepted.json -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
         -H "Idempotency-Key: ${base##*/}" --data "$data" "http://127.0.0.1:18431/api/v1/instances/1/$suffix")
@@ -210,6 +221,8 @@ observe)
     echo observations >stage
     if [[ $case_name == run_steps ]]; then
         php "$base/setup-fixture.php" "$base" observe
+    elif [[ $case_name == sync_environment ]]; then
+        php "$base/sync-fixture.php" "$base" observe
     else
         php "$base/fixture.php" "$base" observe
     fi

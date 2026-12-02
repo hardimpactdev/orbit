@@ -1,0 +1,48 @@
+{
+  "scenario_id": "development-host-sync-publishes-exact-env",
+  "run_id": "ae0f6d10-c9a0-4eec-871c-b8441d28b901",
+  "php_build": "2dec3384fea6e139b3d3b7465483f1c37fcaf6ce",
+  "owner": "php",
+  "status": "succeeded",
+  "steps": {
+    "stock": {
+      "setup": "succeeded",
+      "check-setup": "succeeded",
+      "act": "succeeded",
+      "check-act": "succeeded",
+      "observe": "succeeded",
+      "check-observe": "succeeded"
+    },
+    "cleanup": {
+      "cleanup": "succeeded",
+      "check-cleanup": "succeeded"
+    }
+  },
+  "operation_id": 1,
+  "product_run_id": "b187d746-bc82-42ff-9f0c-3546b3983e84",
+  "http_status": 202,
+  "result": {
+    "instance_id": 1,
+    "changed": true,
+    "keys": ["PROOF_IMPORTED"],
+    "key_count": 1,
+    "test_database": null,
+    "environment_changed": true,
+    "testing_status": null,
+    "runtime_refresh": "skipped_development",
+    "restarted_process_ids": []
+  },
+  "accepted_to_terminal_ms": 4918,
+  "checks": {
+    "public_identity_and_status": true,
+    "stock_owner": true,
+    "exact_render": true,
+    "owned_regular_file": true,
+    "fixture_vault_copy_removed": true,
+    "no_testing_file": true,
+    "changed_file": true,
+    "development_without_refresh": true,
+    "key_only_projection": true
+  },
+  "leftovers": 0
+}

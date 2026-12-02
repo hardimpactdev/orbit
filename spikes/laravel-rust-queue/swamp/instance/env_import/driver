@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
-[[ $# == 3 && ( $1 == env_import || $1 == run_steps ) && $3 =~ ^p1-[a-f0-9]{16}$ ]]
+[[ $# == 3 && ( $1 == env_import || $1 == run_steps || $1 == sync_environment ) && $3 =~ ^p1-[a-f0-9]{16}$ ]]
 phase=$2 fixture=$3
 base=/home/orbit/mig-env-$fixture
 unit=mig-env-$fixture.service
@@ -89,10 +89,12 @@ if sys.argv[1] == "diagnostic":
                 r"no such file or directory|invalid token|not ready|address already in use|"
                 r"cannot [a-z]+|traceback|typeerror|valueerror|keyerror|jsondecodeerror|runtimeexception|"
                 r"failed to (?:connect|enroll|register)|unrecognized|enrollment failed|authentication failed|"
-                r"worker_capability_missing|engine\.[a-z_]+|authorization violation|no responders",
+                r"worker_capability_missing|engine\.[a-z_]+|authorization violation|no responders|"
+                r"getent failed|unsupported algorithm|handshake|bad file descriptor|no authentication methods|"
+                r"cannot assign requested address|ssh key|host key|eacces|econnreset|disconnect",
                 read(name), re.IGNORECASE)))
             for name in ("services.err", "migrate.log", "sshd.log", "vault.log", "serve.log",
-                         "worker.log", "token.err", "queue.log", "act.err", "observe.err", "run.err", "ready.err", "engine.log", "executor.log", "nats.log", "holder.err", "consumer.log")
+                         "worker.log", "token.err", "queue.log", "act.err", "observe.err", "run.err", "ready.err", "engine.log", "executor.log", "nats.log", "holder.err", "consumer.log", "terminal.json")
         },
         "readiness_http_status": read("ready.status").strip(),
         "http_status": read("accepted.status").strip(),
@@ -106,14 +108,18 @@ else:
     run = runs[-1]
     assert run["status"] == "succeeded"
     case, owner, _ = read("case").splitlines()
-    job = "stock" if case == "env_import" else "empty-setup"
+    job = "empty-setup" if case == "run_steps" else "stock"
     for job, checks in {job: ["check-setup", "check-act", "check-observe"], "cleanup": ["check-cleanup"]}.items():
         assert all(facts(run)[job][step] == "succeeded" for step in checks)
     assert Path("cleaned").is_file()
     observed = json.loads(read("observe.out"))
     assert all(value is True for value in observed["checks"].values())
     print(json.dumps({
-        "scenario_id": "host-env-import-adopts-owned-file" if case == "env_import" else "empty-project-setup",
+        "scenario_id": {
+            "env_import": "host-env-import-adopts-owned-file",
+            "run_steps": "empty-project-setup",
+            "sync_environment": "development-host-sync-publishes-exact-env",
+        }[case],
         "run_id": run["id"],
         "php_build": read("source-revision").strip(),
         "owner": owner,
