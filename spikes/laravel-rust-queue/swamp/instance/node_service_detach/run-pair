@@ -220,10 +220,13 @@ with path.open("a+") as stream:
         orbit cat "$base/keys/executor.pub" | node tee "$node_base/etc/executor/gateway.pub" >/dev/null
         node sh -ec '
             printf "host\nincus\n" >"$1/etc/executor/enabled"
+            if test "$3" = connection_environment; then
+                printf "firewall\n" >>"$1/etc/executor/enabled"
+            fi
             printf "2\n" >"$1/etc/executor/node"
             printf "16\n" >"$1/etc/executor/restore-threads"
             printf "{\"url\":\"nats://10.45.0.1:%s\"}\n" "$2" >"$1/etc/executor/nats.json"
-        ' _ "$node_base" "$nats_port"
+        ' _ "$node_base" "$nats_port" "$case_name"
         node systemd-run --quiet --unit="$executor" --property=RuntimeMaxSec=15min \
             --property="StandardOutput=append:$node_base/executor.log" --property="StandardError=append:$node_base/executor.log" \
             unshare --mount sh -ec '

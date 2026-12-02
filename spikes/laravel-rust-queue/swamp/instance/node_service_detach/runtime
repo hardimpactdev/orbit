@@ -10,7 +10,7 @@ owner=$(cat owner)
 case_name=$(cat case)
 product="$base/source/swamp"
 php_fixture() { php "$base/fixture.php" "$base" "$1"; }
-stage() { printf '%s\n' "$1" >stage; }
+stage() { printf '%s\n' "$1" >"$base/stage"; }
 trap 'printf "phase %s failed at line %s\n" "$phase" "$LINENO" >&2' ERR
 
 if [[ $phase == namespace ]]; then
