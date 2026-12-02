@@ -153,8 +153,10 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `docker.container.read` | The run, status and image of one Docker container, read only; with `replay` (feature `docker.container.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#the-docker-family) | The container branch of `process.read_instance` |
 | `docker.container.restart` | One run of one Docker container, restarted at most once per order | Built; [its contract](#the-docker-family) | The container branches of the process family |
 | `docker.image.ensure` | One Docker image at a named digest: present, or absent | Built; [its contract](#the-docker-family) | The pinned image of a container create |
+| `docker.promtool.validate` | Validate one staged Prometheus configuration in a container from a pinned image | Built; [its contract](#the-docker-family) | Configuration validation for `metrics` |
 | `docker.volume.dedicated` | Create or attest one unused local volume with exact labels, default options and a mountpoint under Docker’s data root | Built | |
 | `docker.volume.ensure` | One named Docker volume: present with the order's labels, or absent when those labels match and it is unused | Built; [its contract](#the-docker-family) | The named volume a flow keeps or removes |
+| `docker.volume.read` | Observe one named Docker volume and verify its ownership labels | Built; [its contract](#the-docker-family) | Read-only volume verification |
 | `dotenv.ensure` | Keys of one dotenv file, on the Node or inside one Incus instance (`at`, feature `dotenv.ensure_at`) | Built | The `APP_URL` edit of `route.publish_site`; the `.env` merge of `instance.checkout` |
 | `file.create_if_absent` | Publish one file at a vacant name. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `file.delete_if_digest` | Delete one plain file matching a digest. | Built ([contract](#conditional-files-and-apt-observations)) |  The guarded peer-file deletion of `node.remove` |
@@ -211,10 +213,13 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `posix.acl.ensure` | One entry of the access or default list of one path, or of one folder tree with `scope: tree` (feature `posix.acl.tree`), its hard-linked files with `hard_links: change` (feature `posix.acl.tree_hard_links`) | Built | The `setfacl` calls of `route.publish_site` |
 | `postgres.acl.ensure` | Direct privilege of one identified PostgreSQL resource | Built | |
 | `postgres.acl.read` | Direct privilege read of one identified PostgreSQL resource | Built | |
+| `postgres.acl.restrict` | Converge one typed PUBLIC or owner privilege on an identified PostgreSQL resource | Built | |
 | `postgres.catalog.read` | The table names of one PostgreSQL database in one exact container run | Built | |
+| `postgres.database.create` | Create a fresh database for the identified PostgreSQL owner | Built | |
 | `postgres.database.drop` | One OID-bound PostgreSQL database in one exact container run | Built | |
 | `postgres.database.ensure` | One PostgreSQL database, present or absent | Built | The database of `database.create` and `database.destroy` |
 | `postgres.database.guard` | Identity and blockers of one PostgreSQL database and its login owner | Built | |
+| `postgres.database.read` | Read a named PostgreSQL database's OID or verify its absence | Built | |
 | `postgres.dump` | One snapshot file of one PostgreSQL database | Built | The database copy of `instance.clone` |
 | `postgres.grant.ensure` | One privilege set of one PostgreSQL role on one database, present or absent | Built | The grants of `database.create` and `database_user.create` |
 | `postgres.login.read` | Fresh SCRAM login on one identified PostgreSQL database | Built | |
@@ -234,6 +239,9 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `ssh.authorized_key.ensure` | One public key entry in an SSH authorized keys file | Built ([contract](#host-identity-and-network-checks)) | File update of `node.ssh_access_converge` |
 | `symlink.digest.read` | One symlink bound to the digest of its resolved file | Built ([contract](#host-identity-and-network-checks)) | CLI link check of `node.converge` |
 | `symlink.publish_if_absent` | Publish one symlink at a vacant name. | Built ([contract](#conditional-files-and-apt-observations)) | |
+| `systemd.guest_service.read` | Read the exit facts of one transient guest service | Built | Bounded guest check observation for `tasks.check` |
+| `systemd.guest_service.start` | Start one bounded transient guest service as a non-privileged user | Built | Bounded guest check start for `tasks.check` |
+| `systemd.guest_service.stop` | Stop the identified invocation of one transient guest service | Built | Bounded guest check cancellation for `tasks.check` |
 | `systemd.manager.ensure` | The systemd manager on the machine: its unit files are loaded, so no unit answers `NeedDaemonReload=yes` | Built; [its contract](#the-systemd-manager) | The explicit `daemon-reload` of schedule create, schedule destroy and an instance server switch |
 | `systemd.transient.exec.read` | One transient service's invocation and main process result from the systemd manager | Built. [Its contract](#transient-service-observation) | Observe an admitted transient invocation |
 | `systemd.transient.exec.start` | Submit one transient service with a local profile and protected standard input | Built. [Its contract](#transient-service-start-and-stop) | Submit one transient invocation |
