@@ -1,0 +1,41 @@
+sequenceDiagram
+  %% Design reference e41b21770bcdcebab1299b8476b61246484a48c5. See the paired brief for exact source blobs.
+  %% status: draft
+  %% command: POST conn environment cleanup
+  %% kind: conn.gateway_sessions_revoke
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=executes tone=purple
+  %% lane T3 icon=server pill=target tone=amber
+  participant CLI as Caller<br/>HTTP / MCP
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>Durable worker
+  participant T3 as T3 server<br/>Scoped API
+  CLI->>GW: Clean up environment<br/>or internal owed work
+  %%> Command:
+  %%> - POST /api/v1/conn/environments/{environment}/sessions/cleanup. Registrations and owed-work admissions use the same eligibility.
+  Note over GW: Check revision and fence
+  %%> Requirements:
+  %%> - Authorize the serving Node and existing Gateway. Return 204 when caught up. Reject active pairing creation or session hold before cleanup. Bind the environment revision, URL, caller and environment lock before a worker can act.
+  GW->>EN: Bind cleanup owner
+  %%> How:
+  %%> - Require the existing trusted T3 endpoint and approved typed auth transport before any candidate admission effects. On stock, the operation writes a scoped admin-session copy for operation-conn-direct, which calls the pairing-revoke child workflow. Candidate leases the encrypted admin credential at the bound revision.
+  GW-->>CLI: 202 · Operation
+  %%> Returns:
+  %%> - The Conn Operation read requires caller access and binding.
+  EN->>T3: List client sessions
+  %%> How:
+  %%> - Use the pinned credential with the same trusted transport and bounded, typed session listing. Validate the complete list and current session ID before selecting old Orbit Gateway label matches.
+  T3-->>EN: Valid session snapshot
+  %%> Returns:
+  %%> - Persist only selected opaque session IDs and a revision stamp in the private ledger.
+  EN->>T3: Revoke selected session
+  %%> How:
+  %%> - Persist claim per session ID before the POST. Already absent is success. Keep the current session and other client labels. Timeout after dispatch resolves by authenticated read and a same-ID repeat where needed.
+  T3-->>EN: Revocation verdict
+  %%> Returns:
+  %%> - The count comes from per-ID settled results. Unknown effects remain fenced.
+  Note over GW: Complete admitted revision
+  %%> Result:
+  %%> - Publish backend=revoked and revoked_sessions. Failure keeps the revision pending. Container owed-work can re-admit interrupted or aged failed work. The next revision never borrows the previous owner or credential.
