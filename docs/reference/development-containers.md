@@ -299,6 +299,8 @@ A Gateway migration changes Node 8's recorded LaunchAgent label from `com.nckrtl
 
 A Gateway migration makes Node 1842, the primary `agent` Node, the designated canary in place of Node 45. It clears every other record's `canary` flag and changes no service. It changes nothing when Node 1842 has no record.
 
+A Gateway migration enrolls Node 9 (`beast`), a Linux host, as a non-canary Conn Server: path `/opt/conn-server/current`, unit `conn-server`, port 3773, user `nckrtl`. It changes nothing when Node 9 is missing or already has a record.
+
 Scope `canary` reaches the canary alone. Scope `fleet` reaches the canary first on an ungated release and the eligible followers on a reviewed release. Scope `nodes` reaches one to four IDs in request order; on a reviewed release it can check but not update. An unknown or repeated ID fails validation. Fleet and canary runs require a configured, nonwithdrawn canary (`conn_server.canary_unset`).
 
 ##### Reviewed releases and promotion
