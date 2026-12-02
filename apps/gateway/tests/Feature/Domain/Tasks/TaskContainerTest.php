@@ -3309,14 +3309,31 @@ describe('a turn of a group that owns a copy', function (): void {
             ],
         ];
         copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), 'usage' => $estimatedUsage]);
-        expect($thread()->cost_usd)->toEqualWithDelta(0.014775, 1e-9)
+        expect($thread()->cost_usd)->toEqualWithDelta(0.003820, 1e-9)
             ->and($thread()->usage_revision)->toBe(6);
 
-        // With conn disabled, a higher revision without a provider cost stays null.
-        app(ExtensionStore::class)->set('conn', false);
-        copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), 'usage' => [...$estimatedUsage, 'revision' => 7]]);
+        // An unpriced reported model from an unrecognized provider instance yields null (never bills the stored Opus model).
+        copyTurnEnded(copyTurn($group), 'succeeded', [
+            ...copyTurnDone('mcp:66105c2c'),
+            'provider_instance' => 'unknown-provider',
+            'model' => 'unpriced-custom-model',
+            'usage' => [...$estimatedUsage, 'revision' => 7, 'by_model' => null],
+        ]);
         expect($thread()->cost_usd)->toBeNull()
             ->and($thread()->usage_revision)->toBe(7);
+
+        // With conn disabled, a higher revision without a provider cost stays null even if by_model carries a provider cost.
+        app(ExtensionStore::class)->set('conn', false);
+        copyTurnEnded(copyTurn($group), 'succeeded', [
+            ...copyTurnDone('mcp:66105c2c'),
+            'usage' => [
+                ...$estimatedUsage,
+                'revision' => 8,
+                'by_model' => ['claude-opus-5-5' => [...$estimatedUsage['by_model']['claude-opus-5-5'], 'cost_usd' => 2.0]],
+            ],
+        ]);
+        expect($thread()->cost_usd)->toBeNull()
+            ->and($thread()->usage_revision)->toBe(8);
     });
 
     it('preserves by_model object shape and rejects lists on copy turns', function (): void {

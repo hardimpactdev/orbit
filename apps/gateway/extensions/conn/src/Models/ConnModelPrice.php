@@ -5,15 +5,19 @@ declare(strict_types=1);
 namespace Orbit\Extensions\Conn\Models;
 
 use Carbon\CarbonImmutable;
+use DateTimeInterface;
 use Illuminate\Database\Eloquent\Model;
 
 /**
  * Append-only, effective-dated model list price (USD per 1M tokens) for API-equivalent cost estimation
  * (docs/reference/conn.md#model-prices).
  *
+ * `effective_from` is stored as canonical UTC microsecond ISO-8601 (`Y-m-d\TH:i:s.u\Z`) so SQLite
+ * lexicographical ordering, uniqueness checks, and lookups preserve full subsecond precision.
+ *
  * @property int $id
  * @property string $model
- * @property CarbonImmutable $effective_from
+ * @property string $effective_from
  * @property float $input
  * @property float $cached_input
  * @property float $cache_creation
@@ -37,13 +41,29 @@ final class ConnModelPrice extends Model
         'source_url',
     ];
 
+    /** Formats a timestamp to the canonical UTC microsecond storage key (`Y-m-d\TH:i:s.u\Z`). */
+    public static function storageKey(DateTimeInterface $at): string
+    {
+        return CarbonImmutable::instance($at)->utc()->format('Y-m-d\TH:i:s.u\Z');
+    }
+
+    /** Formats a timestamp for API readback, preserving subsecond precision when non-zero. */
+    public static function apiTimestamp(DateTimeInterface $at): string
+    {
+        $utc = CarbonImmutable::instance($at)->utc();
+
+        return $utc->microsecond === 0 ? $utc->toIso8601ZuluString() : $utc->format('Y-m-d\TH:i:s.u\Z');
+    }
+
     /** @return array<string, mixed> */
     public function toApiArray(): array
     {
+        $effective = CarbonImmutable::parse($this->effective_from)->utc();
+
         return [
             'id' => $this->id,
             'model' => $this->model,
-            'effective_from' => $this->effective_from->utc()->toIso8601ZuluString(),
+            'effective_from' => self::apiTimestamp($effective),
             'input' => $this->input,
             'cached_input' => $this->cached_input,
             'cache_creation' => $this->cache_creation,
@@ -57,7 +77,6 @@ final class ConnModelPrice extends Model
     protected function casts(): array
     {
         return [
-            'effective_from' => 'immutable_datetime',
             'input' => 'float',
             'cached_input' => 'float',
             'cache_creation' => 'float',

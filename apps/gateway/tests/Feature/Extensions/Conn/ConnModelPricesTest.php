@@ -78,6 +78,28 @@ it('appends effective-dated prices with explicit offset normalized to UTC and re
 
     $naive->assertUnprocessable()
         ->assertJsonPath('error.code', 'validation.failed');
+
+    // Invalid calendar date (Feb 31) is rejected with 422
+    $this->withServerVariables(['REMOTE_ADDR' => $this->operator->wireguard_ip])
+        ->postJson('/api/v1/conn/model-prices', [...$payload, 'effective_from' => '2026-02-31T00:00:00Z'])
+        ->assertUnprocessable()
+        ->assertJsonPath('error.code', 'validation.failed');
+
+    // Subsecond timestamps are preserved and remain distinct
+    $sub1 = $this->withServerVariables(['REMOTE_ADDR' => $this->operator->wireguard_ip])
+        ->postJson('/api/v1/conn/model-prices', [...$payload, 'effective_from' => '2026-06-01T10:00:00.900Z']);
+    $sub1->assertCreated()
+        ->assertJsonPath('data.effective_from', '2026-06-01T10:00:00.900000Z');
+
+    $sub2 = $this->withServerVariables(['REMOTE_ADDR' => $this->operator->wireguard_ip])
+        ->postJson('/api/v1/conn/model-prices', [...$payload, 'effective_from' => '2026-06-01T10:00:00.950Z']);
+    $sub2->assertCreated()
+        ->assertJsonPath('data.effective_from', '2026-06-01T10:00:00.950000Z');
+
+    $this->withServerVariables(['REMOTE_ADDR' => $this->operator->wireguard_ip])
+        ->postJson('/api/v1/conn/model-prices', [...$payload, 'effective_from' => '2026-06-01T10:00:00.900Z'])
+        ->assertStatus(409)
+        ->assertJsonPath('error.code', 'conn.model_price_exists');
 });
 
 it('enforces Gateway node access on model price routes', function (): void {

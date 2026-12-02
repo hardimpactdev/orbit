@@ -233,16 +233,16 @@ The body is the snapshot of one thread: `{thread_id, parent_thread_id, root_thre
 
 A root names itself as `root_thread_id` and has no parent. A child names both. A body whose `thread_id` differs from the path's fails with `conn.thread_usage_thread_mismatch` (422).
 
-The Gateway stores the snapshot as sent in `conn_thread_usages`, one row per environment and thread:
+The Gateway hashes the submitted body for replay and conflict detection, estimates any missing `cost_usd` at the accepted revision's single Gateway timestamp, and stores the resulting snapshot in `conn_thread_usages`, one row per environment and thread:
 
-- A higher `revision` replaces the row.
+- A higher `revision` replaces the row and freezes its stored cost (or `null`) at that revision's Gateway timestamp.
 - A lower revision changes nothing and answers `200` with the stored row.
-- The same body again changes nothing and answers `200`.
-- The same revision with another body fails with `conn.thread_usage_conflict` (409).
+- An identical submitted body again changes nothing and answers `200`, keeping the frozen stored cost (including `null`).
+- The same revision with another submitted body fails with `conn.thread_usage_conflict` (409).
 - A thread's first snapshot answers `201`.
 - `GET` answers `conn.thread_usage_missing` (404) for a thread with no snapshot.
 
-The answer holds the stored row and its `family`. The family has its root, its `revision`, its number of `threads`, and its `usage` total over every stored row with that root. The family revision is the sum of its members' revisions. The total's peak context is the largest member's. Its cost is null when a member with tokens sent no cost.
+The answer holds the stored row and its `family`. The family has its root, its `revision`, its number of `threads`, and its `usage` total over every stored row with that root. The family revision is the sum of its members' revisions. The total's peak context is the largest member's. Its cost sums each member's stored cost once, ignores zero-usage members, and is `null` when any member with usage has no stored cost.
 
 Every accepted push (higher revision) recomputes the family total from the stored rows, one recompute per root at a time; lower revisions and identical replays return early without recomputing. When a push changes a thread's `root_thread_id`, both affected families are locked and recomputed, clearing an emptied root's Conn-projected usage. Recompute updates the task agent threads on the environment's Node:
 

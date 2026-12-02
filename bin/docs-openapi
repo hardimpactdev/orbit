@@ -2576,6 +2576,9 @@ for route in sorted(routes, key=lambda r: (r['uri'], r['method'])):
     if route['name'] == 'conn:pairing:list':
         op['parameters'].append({'name': 'include_held', 'in': 'query', 'required': False, 'schema': {'type': 'boolean'}, 'description': 'Accepts 1, true, 0 or false. True adds the pairings the Gateway holds sessions for; each row then has held.'})
         query.append('include_held')
+    if route['name'] == 'conn:model-price:list':
+        op['parameters'].append({'name': 'model', 'in': 'query', 'required': False, 'schema': {'type': 'string'}, 'description': 'Optional exact model name filter.'})
+        query.append('model')
     if route['name'] == 'firewall:list':
         op['parameters'].append({'name': 'node', 'in': 'query', 'required': False, 'schema': {'type': 'integer', 'minimum': 1}, 'description': 'Numeric Node ID. List only that Node; omit it for every Node the caller may address.'})
         query.append('node')
@@ -2687,6 +2690,15 @@ for route in sorted(routes, key=lambda r: (r['uri'], r['method'])):
             'additionalProperties': model_usage,
             'description': 'Per-model usage keyed by model name.',
         }
+    if route['name'] == 'conn:model-price:create' and body_schema:
+        body_schema['properties']['effective_from']['format'] = 'date-time'
+        body_schema['properties']['effective_from']['example'] = '2026-06-01T00:00:00Z'
+        body_schema['properties']['model']['example'] = 'claude-opus-5-5'
+        body_schema['properties']['input']['example'] = 4.0
+        body_schema['properties']['cached_input']['example'] = 0.2
+        body_schema['properties']['cache_creation']['example'] = 5.0
+        body_schema['properties']['output']['example'] = 20.0
+        body_schema['properties']['source_url']['example'] = 'https://platform.claude.com/docs/en/about-claude/pricing'
     if route['name'] in ('process:create', 'process:update') and body_schema:
         props = body_schema['properties']
         props['environment'] = {'type': 'object', 'maxProperties': 100,
@@ -2964,6 +2976,47 @@ for route in sorted(routes, key=lambda r: (r['uri'], r['method'])):
                 'operation_id': {'type': ['integer', 'null'], 'description': 'The conn.environment_restart Operation of a restarting answer, or the failed one of a failed dispatch.'}}}
             responses['200'] = envelope({'type': 'object', 'required': ['restarts'], 'additionalProperties': False, 'properties': {'restarts': {'type': 'array', 'items': restart}}},
                 'One answer per Instance; a restarting answer names its Operation, whose result says restarted, skipped or failed.')
+        elif route['name'] == 'conn:model-price:list':
+            price_item = {
+                'type': 'object',
+                'additionalProperties': False,
+                'required': ['id', 'model', 'effective_from', 'input', 'cached_input', 'cache_creation', 'output', 'source_url', 'created_at'],
+                'properties': {
+                    'id': {'type': 'integer', 'minimum': 1},
+                    'model': {'type': 'string'},
+                    'effective_from': {'type': 'string', 'format': 'date-time'},
+                    'input': {'type': 'number', 'minimum': 0},
+                    'cached_input': {'type': 'number', 'minimum': 0},
+                    'cache_creation': {'type': 'number', 'minimum': 0},
+                    'output': {'type': 'number', 'minimum': 0},
+                    'source_url': {'type': ['string', 'null'], 'format': 'uri'},
+                    'created_at': {'type': ['string', 'null'], 'format': 'date-time'},
+                },
+            }
+            responses['200'] = envelope({'type': 'array', 'items': price_item}, 'Effective-dated model list prices, ordered by model ascending and effective_from descending.')
+            responses['403'] = error_response('node_access.required: Gateway access is required.')
+        elif route['name'] == 'conn:model-price:create':
+            price_item = {
+                'type': 'object',
+                'additionalProperties': False,
+                'required': ['id', 'model', 'effective_from', 'input', 'cached_input', 'cache_creation', 'output', 'source_url', 'created_at'],
+                'properties': {
+                    'id': {'type': 'integer', 'minimum': 1},
+                    'model': {'type': 'string'},
+                    'effective_from': {'type': 'string', 'format': 'date-time'},
+                    'input': {'type': 'number', 'minimum': 0},
+                    'cached_input': {'type': 'number', 'minimum': 0},
+                    'cache_creation': {'type': 'number', 'minimum': 0},
+                    'output': {'type': 'number', 'minimum': 0},
+                    'source_url': {'type': ['string', 'null'], 'format': 'uri'},
+                    'created_at': {'type': ['string', 'null'], 'format': 'date-time'},
+                },
+            }
+            responses.pop('200', None)
+            responses['201'] = envelope(price_item, 'Appended model list price.')
+            responses['403'] = error_response('node_access.required: Gateway access is required.')
+            responses['409'] = error_response('conn.model_price_exists: a price for this model at this effective_from timestamp already exists.')
+            responses['422'] = error_response('validation.failed: invalid model, calendar timestamp, explicit UTC offset, rate, or source_url.')
         elif route['name'] == 'conn:profile:panel:list':
             responses['200'] = envelope({'type': 'object', 'required': ['items', 'version'], 'properties': {
                 'items': {'type': 'array', 'items': {'type': 'object', 'required': ['id', 'driver'], 'properties': {'driver': conn_panel_driver()}, 'additionalProperties': True}},

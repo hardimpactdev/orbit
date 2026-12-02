@@ -89,10 +89,16 @@ final readonly class RecordConnThreadUsageAction
                     }
                 }
                 $previousRoot = $stored instanceof ConnThreadUsage && $stored->root_thread_id !== $root ? $stored->root_thread_id : null;
-                $usage = ConnThreadUsage::query()->updateOrCreate(
-                    ['conn_environment_id' => $environment->id, 'thread_id' => $threadId],
-                    [...array_diff_key($body, ['thread_id' => true]), 'usage' => $storedUsage, 'body_hash' => $hash],
-                );
+                $usage = $stored instanceof ConnThreadUsage
+                    ? $stored
+                    : new ConnThreadUsage(['conn_environment_id' => $environment->id, 'thread_id' => $threadId]);
+                $usage->fill([...array_diff_key($body, ['thread_id' => true]), 'usage' => $storedUsage, 'body_hash' => $hash]);
+                $usage->timestamps = false;
+                if (! $usage->exists) {
+                    $usage->created_at = $pricedAt;
+                }
+                $usage->updated_at = $pricedAt;
+                $usage->save();
                 $membershipChanged = $previousRoot !== null;
                 $this->rollUp($environment, $root, $membershipChanged);
                 if ($previousRoot !== null) {

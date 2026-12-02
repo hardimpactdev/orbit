@@ -36,7 +36,8 @@ const UsageRead = z.object({ usage_exit: z.number().int(), usage: z.string() }).
 const Count = z.number().int().nonnegative();
 // What `t3_copy_rpc.mjs usage` prints: the usage T3 keeps on each provider turn of the thread, null on a turn that has none.
 const ProviderUsage = z.object({ turns: z.array(z.object({ usageStatus: z.string().nullish(), inputTokens: Count.nullish(),
-    cachedInputTokens: Count.nullish(), outputTokens: Count.nullish() }).nullable()) });
+    cachedInputTokens: Count.nullish(), cacheCreationTokens: Count.nullish(), outputTokens: Count.nullish(),
+    reasoningTokens: Count.nullish(), costUsd: z.number().nonnegative().nullish() }).nullable()) });
 // One question as `t3_copy_rpc.mjs read` prints it from T3's `user_input_request` item: the agent's own words and options, with what T3
 // may leave out made explicit. The evidence file's bound is the only size bound, so a read the phase stopped on always parses.
 const Question = z.object({
@@ -158,8 +159,19 @@ export const Turn = z.object({
     // its validated fields, its part names redacted, or is `invalid`; null when the turn left none. The reviewer posts its review
     // receipt to the Gateway instead.
     receipts: z.object({ delivery: z.union([DeliveryReceipt, z.literal("invalid")]).nullable() }).strict().optional(),
-    // The thread's token use over all its provider turns, which replaces what the thread holds; null when unknown.
-    usage: z.object({ tokens: Count, input_tokens: Count, cached_input_tokens: Count, output_tokens: Count, model_calls: Count }).strict().nullable(),
+    // The thread's token use over all its provider turns as a revisioned usage snapshot (cache-inclusive input); null when unknown.
+    usage: z.object({
+        revision: Count,
+        tokens: Count,
+        input_tokens: Count,
+        cached_input_tokens: Count,
+        cache_creation_tokens: Count.nullable(),
+        output_tokens: Count,
+        reasoning_tokens: Count.nullable(),
+        model_calls: Count,
+        cost_usd: z.number().nonnegative().nullable(),
+        by_model: z.null(),
+    }).strict().nullable(),
 });
 export type Turn = z.infer<typeof Turn>;
 const Receipts = z.object({ delivery: z.string().optional() }).strict();
@@ -174,23 +186,40 @@ const parse = <T>(schema: z.ZodType<T>, text: string): T | null => {
 };
 
 /**
- * The thread's token use in Orbit's columns, summed over every provider turn T3 holds for it, so a continued thread's use is its
- * total. T3's `inputTokens` holds the cache reads, which Orbit's input excludes. No provider turn, a turn without complete usage (still
- * running, partial or unavailable), or a read that failed, is unknown: null, never zeros.
+ * The thread's token use as a revisioned usage snapshot summed over every provider turn T3 holds for it, so a continued thread's use is
+ * its total. `input_tokens` is cache-inclusive, matching Conn thread usage; unknown optional splits stay null. No provider turn, a turn
+ * without complete usage (still running, partial or unavailable), invalid cache bounds, or a read that failed, is unknown: null.
  */
 export function usage(read: z.infer<typeof UsageRead> | null | undefined): Turn["usage"] {
     const turns = read?.usage_exit === 0 ? parse(ProviderUsage, read.usage)?.turns ?? [] : [];
     let input = 0, cached = 0, output = 0;
+    let cacheCreation: number | null = 0;
+    let reasoning: number | null = 0;
+    let costUsd: number | null = 0;
     for (const turn of turns) {
         if (turn?.usageStatus !== "complete" || turn.inputTokens == null || turn.outputTokens == null) return null;
         const reads = turn.cachedInputTokens ?? 0;
-        if (reads > turn.inputTokens) return null;
-        input += turn.inputTokens - reads;
+        const writes = turn.cacheCreationTokens ?? null;
+        if (reads + (writes ?? 0) > turn.inputTokens) return null;
+        input += turn.inputTokens;
         cached += reads;
         output += turn.outputTokens;
+        cacheCreation = cacheCreation !== null && writes !== null ? cacheCreation + writes : null;
+        reasoning = reasoning !== null && turn.reasoningTokens != null ? reasoning + turn.reasoningTokens : null;
+        costUsd = costUsd !== null && turn.costUsd != null ? costUsd + turn.costUsd : null;
     }
-    return turns.length === 0 ? null
-        : { tokens: input + cached + output, input_tokens: input, cached_input_tokens: cached, output_tokens: output, model_calls: turns.length };
+    return turns.length === 0 ? null : {
+        revision: turns.length,
+        tokens: input + output,
+        input_tokens: input,
+        cached_input_tokens: cached,
+        cache_creation_tokens: cacheCreation,
+        output_tokens: output,
+        reasoning_tokens: reasoning,
+        model_calls: turns.length,
+        cost_usd: costUsd,
+        by_model: null,
+    };
 }
 
 /**

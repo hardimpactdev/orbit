@@ -95,12 +95,15 @@ final readonly class ThreadUsage
         $cost = 0.0;
         $anyKnownCost = false;
         foreach ($members as $member) {
+            if (! self::hasSnapshotActivity($member)) {
+                continue;
+            }
             if ($member['cost_usd'] !== null) {
                 $anyKnownCost = true;
                 if ($cost !== null) {
                     $cost += $member['cost_usd'];
                 }
-            } elseif (self::hasSnapshotUsage($member)) {
+            } else {
                 $cost = null;
             }
         }
@@ -148,8 +151,7 @@ final readonly class ThreadUsage
 
     /**
      * Fills missing `cost_usd` on a snapshot (and its `by_model` entries) using the contributed {@see ModelCostEstimator}s at `$at`.
-     * Keeps any provider-supplied cost, including 0. Returns null for `cost_usd` whenever any used model has no price in effect,
-     * required splits are missing, or cache counts exceed input.
+     * Keeps any provider-supplied cost, including 0, and leaves the snapshot untouched when no estimator is enabled.
      *
      * @param  Snapshot  $snapshot
      * @return Snapshot
@@ -159,56 +161,8 @@ final readonly class ThreadUsage
         if ($snapshot['cost_usd'] !== null) {
             return $snapshot;
         }
-        if ($snapshot['by_model'] !== null && $snapshot['by_model'] !== []) {
-            $byModel = $snapshot['by_model'];
-            $total = 0.0;
-            $anyKnown = false;
-            $missingCost = false;
-            foreach ($byModel as $modelName => $entry) {
-                if ($entry['cost_usd'] !== null) {
-                    $total += (float) $entry['cost_usd'];
-                    $anyKnown = true;
 
-                    continue;
-                }
-                if (! self::hasModelUsage($entry)) {
-                    continue;
-                }
-                $estimated = $estimators->estimate(
-                    (string) $modelName,
-                    is_int($entry['input_tokens']) ? $entry['input_tokens'] : null,
-                    is_int($entry['cached_input_tokens']) ? $entry['cached_input_tokens'] : null,
-                    is_int($entry['cache_creation_tokens']) ? $entry['cache_creation_tokens'] : null,
-                    is_int($entry['output_tokens']) ? $entry['output_tokens'] : null,
-                    $at,
-                );
-                if ($estimated === null) {
-                    $missingCost = true;
-                } else {
-                    $byModel[$modelName]['cost_usd'] = $estimated;
-                    $total += $estimated;
-                    $anyKnown = true;
-                }
-            }
-
-            return [
-                ...$snapshot,
-                'cost_usd' => (! $missingCost && $anyKnown) ? $total : null,
-                'by_model' => $byModel,
-            ];
-        }
-        if ($model !== null && $model !== '' && self::hasSnapshotUsage($snapshot)) {
-            $snapshot['cost_usd'] = $estimators->estimate(
-                $model,
-                $snapshot['input_tokens'],
-                $snapshot['cached_input_tokens'],
-                $snapshot['cache_creation_tokens'],
-                $snapshot['output_tokens'],
-                $at,
-            );
-        }
-
-        return $snapshot;
+        return $estimators->estimateSnapshot($snapshot, $model, $at);
     }
 
     /**
@@ -458,25 +412,45 @@ final readonly class ThreadUsage
     }
 
     /** @param  Snapshot  $snapshot */
-    private static function hasSnapshotUsage(array $snapshot): bool
+    public static function hasSnapshotActivity(array $snapshot): bool
     {
-        return $snapshot['tokens'] > 0
+        if ($snapshot['tokens'] > 0
             || $snapshot['input_tokens'] > 0
             || $snapshot['cached_input_tokens'] > 0
             || ($snapshot['cache_creation_tokens'] ?? 0) > 0
             || $snapshot['output_tokens'] > 0
-            || ($snapshot['reasoning_tokens'] ?? 0) > 0;
+            || ($snapshot['reasoning_tokens'] ?? 0) > 0
+            || $snapshot['model_calls'] > 0
+            || ($snapshot['tool_uses'] ?? 0) > 0
+            || ($snapshot['turn_count'] ?? 0) > 0) {
+            return true;
+        }
+        if ($snapshot['by_model'] !== null) {
+            foreach ($snapshot['by_model'] as $entry) {
+                if (self::hasModelActivity($entry)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     /** @param  ModelUsage  $entry */
-    private static function hasModelUsage(array $entry): bool
+    public static function hasModelActivity(array $entry): bool
     {
-        foreach (['tokens', 'input_tokens', 'cached_input_tokens', 'cache_creation_tokens', 'output_tokens', 'reasoning_tokens'] as $key) {
+        foreach (['tokens', 'input_tokens', 'cached_input_tokens', 'cache_creation_tokens', 'output_tokens', 'reasoning_tokens', 'model_calls', 'tool_uses', 'turn_count'] as $key) {
             if (($entry[$key] ?? 0) > 0) {
                 return true;
             }
         }
 
         return false;
+    }
+
+    /** @param  ModelUsage  $entry */
+    private static function hasModelUsage(array $entry): bool
+    {
+        return self::hasModelActivity($entry);
     }
 }

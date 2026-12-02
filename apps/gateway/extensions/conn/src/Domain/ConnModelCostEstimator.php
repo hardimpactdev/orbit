@@ -6,13 +6,15 @@ namespace Orbit\Extensions\Conn\Domain;
 
 use App\Domain\Extensions\ExtensionStore;
 use App\Domain\Tasks\ModelCostEstimator;
-use Carbon\CarbonImmutable;
+use App\Domain\Tasks\ThreadUsage;
 use DateTimeInterface;
 use Orbit\Extensions\Conn\Models\ConnModelPrice;
 
 /**
  * Estimates API-equivalent USD cost from `conn_model_prices` at a given Gateway timestamp
  * (docs/reference/conn.md#model-prices). Returns null when the `conn` extension is disabled.
+ *
+ * @phpstan-import-type Snapshot from ThreadUsage
  */
 final readonly class ConnModelCostEstimator implements ModelCostEstimator
 {
@@ -29,23 +31,21 @@ final readonly class ConnModelCostEstimator implements ModelCostEstimator
         if (! $this->extensions->enabled('conn')) {
             return null;
         }
-        if ($model === '' || $inputTokens === null || $cachedInputTokens === null || $outputTokens === null) {
+        if ($model === '' || $inputTokens === null || $cachedInputTokens === null || $cacheCreationTokens === null || $outputTokens === null) {
             return null;
         }
-        $cached = $cachedInputTokens;
-        $cacheCreation = $cacheCreationTokens ?? 0;
-        if ($inputTokens < 0 || $cached < 0 || $cacheCreation < 0 || $outputTokens < 0) {
+        if ($inputTokens < 0 || $cachedInputTokens < 0 || $cacheCreationTokens < 0 || $outputTokens < 0) {
             return null;
         }
-        $uncachedInput = $inputTokens - $cached - $cacheCreation;
+        $uncachedInput = $inputTokens - $cachedInputTokens - $cacheCreationTokens;
         if ($uncachedInput < 0) {
             return null;
         }
 
-        $atUtc = CarbonImmutable::instance($at)->utc()->format('Y-m-d H:i:s');
+        $atKey = ConnModelPrice::storageKey($at);
         $price = ConnModelPrice::query()
             ->where('model', $model)
-            ->where('effective_from', '<=', $atUtc)
+            ->where('effective_from', '<=', $atKey)
             ->orderByDesc('effective_from')
             ->first();
 
@@ -55,9 +55,109 @@ final readonly class ConnModelCostEstimator implements ModelCostEstimator
 
         return (
             $uncachedInput * $price->input
-            + $cached * $price->cached_input
-            + $cacheCreation * $price->cache_creation
+            + $cachedInputTokens * $price->cached_input
+            + $cacheCreationTokens * $price->cache_creation
             + $outputTokens * $price->output
         ) / 1_000_000;
+    }
+
+    /**
+     * @param  Snapshot  $snapshot
+     * @return Snapshot|null
+     */
+    public function estimateSnapshot(array $snapshot, ?string $model, DateTimeInterface $at): ?array
+    {
+        if (! $this->extensions->enabled('conn')) {
+            return null;
+        }
+        if ($snapshot['cost_usd'] !== null) {
+            return $snapshot;
+        }
+
+        // Aggregate cache bounds must hold even when a per-model breakdown is present.
+        if ($snapshot['cache_creation_tokens'] !== null
+            && ($snapshot['cached_input_tokens'] + $snapshot['cache_creation_tokens']) > $snapshot['input_tokens']) {
+            return $snapshot;
+        }
+
+        if ($snapshot['by_model'] !== null && $snapshot['by_model'] !== []) {
+            $byModel = $snapshot['by_model'];
+            $total = 0.0;
+            $anyKnown = false;
+            $missingCost = false;
+            $sumInput = 0;
+            $sumOutput = 0;
+            foreach ($byModel as $modelName => $entry) {
+                $entryInput = is_int($entry['input_tokens']) ? $entry['input_tokens'] : null;
+                $entryOutput = is_int($entry['output_tokens']) ? $entry['output_tokens'] : null;
+                if ($entryInput !== null) {
+                    $sumInput += $entryInput;
+                }
+                if ($entryOutput !== null) {
+                    $sumOutput += $entryOutput;
+                }
+                if ($entry['cost_usd'] !== null) {
+                    $total += (float) $entry['cost_usd'];
+                    $anyKnown = true;
+
+                    continue;
+                }
+                if (! ThreadUsage::hasModelActivity($entry)) {
+                    continue;
+                }
+                // Positive token total with all billable splits zero cannot be priced as $0.
+                $entryTokens = is_int($entry['tokens']) ? $entry['tokens'] : 0;
+                if ($entryTokens > 0 && ($entryInput ?? 0) === 0 && ($entryOutput ?? 0) === 0) {
+                    $missingCost = true;
+
+                    continue;
+                }
+                $estimated = $this->estimate(
+                    (string) $modelName,
+                    $entryInput,
+                    is_int($entry['cached_input_tokens']) ? $entry['cached_input_tokens'] : null,
+                    is_int($entry['cache_creation_tokens']) ? $entry['cache_creation_tokens'] : null,
+                    $entryOutput,
+                    $at,
+                );
+                if ($estimated === null) {
+                    $missingCost = true;
+                } else {
+                    $byModel[$modelName]['cost_usd'] = $estimated;
+                    $total += $estimated;
+                    $anyKnown = true;
+                }
+            }
+
+            // Breakdown must cover the top-level billable input and output counts.
+            if ($sumInput < $snapshot['input_tokens'] || $sumOutput < $snapshot['output_tokens']) {
+                $missingCost = true;
+            }
+            if ($snapshot['tokens'] > 0 && $snapshot['input_tokens'] === 0 && $snapshot['output_tokens'] === 0 && ! $anyKnown) {
+                $missingCost = true;
+            }
+
+            return [
+                ...$snapshot,
+                'cost_usd' => (! $missingCost && $anyKnown) ? $total : null,
+                'by_model' => $byModel,
+            ];
+        }
+
+        if ($model !== null && $model !== '' && ThreadUsage::hasSnapshotActivity($snapshot)) {
+            if ($snapshot['tokens'] > 0 && $snapshot['input_tokens'] === 0 && $snapshot['output_tokens'] === 0) {
+                return $snapshot;
+            }
+            $snapshot['cost_usd'] = $this->estimate(
+                $model,
+                $snapshot['input_tokens'],
+                $snapshot['cached_input_tokens'],
+                $snapshot['cache_creation_tokens'],
+                $snapshot['output_tokens'],
+                $at,
+            );
+        }
+
+        return $snapshot;
     }
 }

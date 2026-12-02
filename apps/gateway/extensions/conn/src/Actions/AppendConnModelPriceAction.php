@@ -21,10 +21,11 @@ final readonly class AppendConnModelPriceAction
      */
     public function execute(array $payload): ConnModelPrice
     {
-        $effectiveUtc = $payload['effective_from']->utc();
+        $effectiveKey = ConnModelPrice::storageKey($payload['effective_from']);
+        $effectiveApi = ConnModelPrice::apiTimestamp($payload['effective_from']);
         $exists = ConnModelPrice::query()
             ->where('model', $payload['model'])
-            ->where('effective_from', $effectiveUtc->format('Y-m-d H:i:s'))
+            ->where('effective_from', $effectiveKey)
             ->exists();
 
         if ($exists) {
@@ -34,7 +35,7 @@ final readonly class AppendConnModelPriceAction
                 409,
                 details: [
                     'model' => $payload['model'],
-                    'effective_from' => $effectiveUtc->toIso8601ZuluString(),
+                    'effective_from' => $effectiveApi,
                 ],
             );
         }
@@ -42,7 +43,7 @@ final readonly class AppendConnModelPriceAction
         try {
             return ConnModelPrice::query()->create([
                 'model' => $payload['model'],
-                'effective_from' => $effectiveUtc,
+                'effective_from' => $effectiveKey,
                 'input' => $payload['input'],
                 'cached_input' => $payload['cached_input'],
                 'cache_creation' => $payload['cache_creation'],
@@ -57,7 +58,7 @@ final readonly class AppendConnModelPriceAction
                     409,
                     details: [
                         'model' => $payload['model'],
-                        'effective_from' => $effectiveUtc->toIso8601ZuluString(),
+                        'effective_from' => $effectiveApi,
                     ],
                 );
             }
