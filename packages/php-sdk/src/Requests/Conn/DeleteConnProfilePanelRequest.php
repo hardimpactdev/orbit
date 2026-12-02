@@ -14,11 +14,11 @@ final class DeleteConnProfilePanelRequest extends GatewayRequest
     #[\Override]
     protected Method $method = Method::DELETE;
 
-    public function __construct(private readonly string $profile, private readonly string $panelId) {}
+    public function __construct(private readonly int|string $profile, private readonly string $panelId) {}
 
     public function resolveEndpoint(): string
     {
-        return '/api/v1/conn/profiles/'.rawurlencode($this->profile).'/panels/'.rawurlencode($this->panelId);
+        return '/api/v1/conn/profiles/'.rawurlencode((string) $this->profile).'/panels/'.rawurlencode($this->panelId);
     }
 
     public function createDtoFromResponse(#[\SensitiveParameter] Response $response): ConnProfilePanelsResponse

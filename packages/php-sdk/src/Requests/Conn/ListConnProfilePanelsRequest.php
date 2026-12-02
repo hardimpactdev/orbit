@@ -14,11 +14,11 @@ final class ListConnProfilePanelsRequest extends GatewayRequest
     #[\Override]
     protected Method $method = Method::GET;
 
-    public function __construct(private readonly string $profile) {}
+    public function __construct(private readonly int|string $profile) {}
 
     public function resolveEndpoint(): string
     {
-        return '/api/v1/conn/profiles/'.rawurlencode($this->profile).'/panels';
+        return '/api/v1/conn/profiles/'.rawurlencode((string) $this->profile).'/panels';
     }
 
     public function createDtoFromResponse(#[\SensitiveParameter] Response $response): ConnProfilePanelsResponse

@@ -51,7 +51,7 @@ Every profile URL accepts the profile name or numeric ID in `{profile}`. An exis
 
 ### Panels
 
-The `panels` section holds the profile's ordered panel list. It accepts up to 64 items and 128 KB. Each item has a unique `id` of 1 to 64 lowercase letters, digits or hyphens and a nonempty string `driver`. Stored descriptors without a driver read as `orbit` in schema 2.
+The `panels` section holds the profile's ordered panel list. It accepts up to 64 items and 128 KB. Each item has a unique `id` of 1 to 64 lowercase letters, digits or hyphens and a `driver` of `builtin` or `orbit`. Stored descriptors without a driver read as `orbit` in schema 2.
 
 ```json
 {"schema": 2, "items": [{"id": "radar", "driver": "orbit", "name": "Radar", "url": "https://radar.conn-radar.test", "orbitProject": "conn-radar"}]}
@@ -61,7 +61,8 @@ The `panels` section holds the profile's ordered panel list. It accepts up to 64
 | --- | --- |
 | `builtin` | Optional strings `name` and `icon`, booleans `enabled` and `needsProject`, integer `order`, and JSON object `settings`. Orbit refuses `url`, `previewUrl`, `orbitProject`, and `tools`, even when empty. |
 | `orbit` | Requires `name`, an existing Project slug in `orbitProject`, and `url`. Accepts `previewUrl`, `tools`, and the display and settings fields of `builtin`. |
-| Other drivers | Orbit stores the item as supplied. Every driver preserves unknown item fields, including empty strings, objects, and lists. |
+
+Both drivers preserve unknown item fields, including empty strings, objects, and lists. A panel upsert or settings patch with an unsupported driver returns `validation.failed` (422).
 
 Both Orbit URLs must use HTTPS and a Route domain of a default or feature Instance of the named Project. An Orbit panel can declare up to 32 tools. Each tool needs a unique `name` of 1 to 100 characters starting with a letter or digit and containing only letters, digits, underscores, dots, or hyphens. Optional `description` is a string up to 500 characters. Optional `inputSchema` is a JSON object, array, or null.
 
