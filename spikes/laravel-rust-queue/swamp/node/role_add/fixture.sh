@@ -23,9 +23,9 @@ case "$action" in
         printf '{"leftovers":0}\n'
         ;;
     pair)
-        "$0" run "$case_name" php > "$repo/php.json"
-        "$0" run "$case_name" rust > "$repo/rust.json"
-        python3 "$bundle/compare.py" "$repo/php.json" "$repo/rust.json"
+        "$0" run "$case_name" php >"$repo/php.json" 2>"$repo/php.err"
+        "$0" run "$case_name" rust >"$repo/rust.json" 2>"$repo/rust.err"
+        python3 "$bundle/compare.py" "$repo/php.json" "$repo/rust.json" 2>"$repo/compare.err"
         ;;
     run)
         mkdir -p -- "$fixture"

@@ -11,9 +11,16 @@ def step(job_name, step_name):
     item = next(item for item in job["steps"] if item["name"] == step_name)
     if job["status"] != "succeeded" or item["status"] != "succeeded":
         stderr = item.get("outputs", {}).get("stderr", "")
+        for leg in ("php", "rust", "compare"):
+            log = Path(f"{leg}.err")
+            if log.is_file():
+                stderr += "\n" + log.read_text(errors="replace")
         for line in stderr.splitlines():
-            if line.startswith(("RuntimeError:", "AssertionError:", "json.decoder.JSONDecodeError:")):
+            label = line.split(":", 1)[0]
+            if label in ("RuntimeError", "AssertionError"):
                 print(line, file=sys.stderr)
+            elif label.endswith(("Error", "Exception")) and label.replace(".", "").isidentifier():
+                print(label, file=sys.stderr)
         raise RuntimeError(f"Swamp {job_name}/{step_name}: {item['status']}")
     return item
 
