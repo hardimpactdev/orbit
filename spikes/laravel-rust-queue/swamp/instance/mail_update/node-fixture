@@ -103,7 +103,7 @@ print(json.dumps(row))
         ;;
     observe)
         "$base/app-fixture" observe-refresh >"$base/refresh.json"
-        printf 'HAND_WRITTEN="preserve exactly"\nMAIL_MAILER=smtp\n' | cmp -s <(inside cat /srv/workspace/.env)
+        inside cat /srv/workspace/.env | cmp -s - <(printf 'HAND_WRITTEN="preserve exactly"\nMAIL_MAILER=smtp\n')
         inside test ! -e /srv/workspace/.env.orbit-mail
         for port in 1025 2525; do
             inside systemctl is-active --quiet "orbit-mail-$port.socket"
