@@ -86,6 +86,7 @@ it('admits a valid default private tracking host with both Rust fences through H
     $this->withServerVariables(['REMOTE_ADDR' => $node->wireguard_ip])->postJson($url, [], $headers)
         ->assertConflict()->assertJsonPath('error.code', 'analytics.credentials_missing');
     expect(Operation::query()->count())->toBe(0)
+        ->and(DB::table('route_publication_holds')->count())->toBe(0)
         ->and(Route::query()->where('domain', 'analytics.shop.fixture.test')->exists())->toBeFalse();
     $settings = app(SettingRepository::class);
     $scope = new SettingScope(SettingScopeType::Gateway);
