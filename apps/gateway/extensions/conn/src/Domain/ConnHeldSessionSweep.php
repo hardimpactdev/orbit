@@ -16,8 +16,8 @@ use Orbit\Extensions\Conn\Models\ConnPairing;
 
 /**
  * The hourly care of held sessions ([Held sessions](/reference/conn#held-sessions)). No device takes part. It withdraws a session whose
- * Node lost its grant, renews each session within the margin of its end, also on Instances no device uses, and admits each owed revoke
- * while its server runs. A sleeping Instance is skipped; its wake renews its sessions.
+ * Node lost its grant, renews each session within the margin of its end, also on servers no device uses, and admits each owed revoke
+ * while its server runs. A host server always counts as running. A sleeping Instance is skipped; its wake renews its sessions.
  */
 final readonly class ConnHeldSessionSweep
 {
@@ -71,8 +71,10 @@ final readonly class ConnHeldSessionSweep
      */
     private function running(Builder $query): Builder
     {
-        return $query->whereHas('environment', static fn (Builder $environment) => $environment->whereNotNull('instance_id')
-            ->whereHas('instance', static fn (Builder $instance) => $instance->where('status', '!=', InstanceState::Removing->value))
-            ->whereDoesntHave('instance.runtime', static fn (Builder $runtime) => $runtime->where('power_state', InstanceRuntimePowerState::Stopped->value)));
+        return $query->whereHas('environment', static fn (Builder $environment) => $environment->where(static fn (Builder $server) => $server
+            ->whereNull('instance_id')
+            ->orWhere(static fn (Builder $container) => $container
+                ->whereHas('instance', static fn (Builder $instance) => $instance->where('status', '!=', InstanceState::Removing->value))
+                ->whereDoesntHave('instance.runtime', static fn (Builder $runtime) => $runtime->where('power_state', InstanceRuntimePowerState::Stopped->value)))));
     }
 }
