@@ -1,0 +1,117 @@
+id: f8654c66-dd24-49ac-aa75-210c4da3d8f8
+name: stock-fleet-cli-converge
+version: 1
+description: Stock PHP proof scaffold for cli-converge-versioned-profile.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^mf-[a-f0-9]{24}$'}
+  required: [fixture]
+  additionalProperties: false
+jobs:
+- name: setup
+  steps:
+  - name: create
+    task:
+      <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: '${{ "stock-fleet-cli-converge-create-" + inputs.fixture }}'
+      inputs:
+        env: &fixture {FIXTURE: '${{ inputs.fixture }}'}
+        timeout: 120000
+        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-cli-converge "$FIXTURE" create'
+- name: check
+  dependsOn: [{job: setup, condition: &ok {type: succeeded}}]
+  steps:
+  - name: before
+    task:
+      <<: *command
+      behaviorName: '${{ "stock-fleet-cli-converge-before-" + inputs.fixture }}'
+      inputs:
+        env: *fixture
+        timeout: 60000
+        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-cli-converge "$FIXTURE" before'
+  - name: assert-before
+    dependsOn: [{step: before, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        "eligible_and_pinned" in steps.before.outputs.stdout.trim().split("\n") &&
+        "current_then_stale" in steps.before.outputs.stdout.trim().split("\n")
+      message: cli-converge-versioned-profile before observations did not match.
+      severity: high
+  - name: request
+    dependsOn: [{step: assert-before, condition: *ok}]
+    task:
+      <<: *command
+      behaviorName: '${{ "stock-fleet-cli-converge-request-" + inputs.fixture }}'
+      inputs:
+        env: *fixture
+        timeout: 60000
+        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-cli-converge "$FIXTURE" request'
+  - name: assert-request
+    dependsOn: [{step: request, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        "http_202" in steps.request.outputs.stdout.trim().split("\n") &&
+        "one_cli_converge_operation" in steps.request.outputs.stdout.trim().split("\n")
+      message: cli-converge-versioned-profile request observations did not match.
+      severity: high
+  - name: terminal
+    dependsOn: [{step: assert-request, condition: *ok}]
+    task:
+      <<: *command
+      behaviorName: '${{ "stock-fleet-cli-converge-terminal-" + inputs.fixture }}'
+      inputs:
+        env: *fixture
+        timeout: 480000
+        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-cli-converge "$FIXTURE" terminal'
+  - name: assert-terminal
+    dependsOn: [{step: terminal, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        "succeeded" in steps.terminal.outputs.stdout.trim().split("\n") &&
+        "ordered_unchanged_then_converged" in steps.terminal.outputs.stdout.trim().split("\n")
+      message: cli-converge-versioned-profile terminal observations did not match.
+      severity: high
+  - name: observe
+    dependsOn: [{step: assert-terminal, condition: *ok}]
+    task:
+      <<: *command
+      behaviorName: '${{ "stock-fleet-cli-converge-observe-" + inputs.fixture }}'
+      inputs:
+        env: *fixture
+        timeout: 60000
+        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-cli-converge "$FIXTURE" observe'
+  - name: assert-observe
+    dependsOn: [{step: observe, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        "digest_mode_and_relative_link" in steps.observe.outputs.stdout.trim().split("\n") &&
+        "active_pinned_version" in steps.observe.outputs.stdout.trim().split("\n") &&
+        "exact_root_profile_and_modes" in steps.observe.outputs.stdout.trim().split("\n") &&
+        "observer_invocation_unchanged" in steps.observe.outputs.stdout.trim().split("\n")
+      message: cli-converge-versioned-profile observe observations did not match.
+      severity: high
+- name: cleanup
+  dependsOn:
+  - {job: setup, condition: &always {type: always}}
+  - {job: check, condition: *always}
+  steps:
+  - name: cleanup
+    task:
+      <<: *command
+      behaviorName: '${{ "stock-fleet-cli-converge-cleanup-" + inputs.fixture }}'
+      inputs:
+        env: *fixture
+        timeout: 120000
+        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-cli-converge "$FIXTURE" cleanup'
+  - name: assert-empty
+    dependsOn: [{step: cleanup, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.cleanup.outputs.stdout.trim() == "leftovers=0"'
+      message: Fixture cleanup did not establish zero leftovers.
+      severity: high

@@ -28,9 +28,9 @@ sequenceDiagram
     Note over EN: Gate the Node child<br/>prior observed outcomes
     %%> When:
     %%> - A recorded earlier failure stops dispatch. A decided deferral permits it.
-    EN->>N: Read the boot state<br/>kernel · due marker · failed units
+    EN->>N: Read the boot state<br/>boot ID · kernel · marker · units
     %%> Checks:
-    %%> - Bind the due marker and systemd reads to the same observed boot. Bound retries to reads.
+    %%> - Read boot ID with machine.boot.read. Bind the required kernel, marker mtime and failed-unit evidence to that boot.
     alt reboot marker absent
       Note over EN: Record not_due<br/>kernel and admitted hold
       %%> Result:
@@ -45,7 +45,7 @@ sequenceDiagram
     EN-->>GW: Commit successful pass<br/>ordered outcomes · overdue alerts
     %%> Result:
     %%> - Return ordered not_due or deferred rows with the existing alert inputs.
-  else a target fails or loses its evidence
+  else failure, cancel or timeout
     EN-->>GW: Commit failed pass<br/>known halt or unknown results
     %%> Result:
     %%> - a recorded failure blocks later target reads, and an unobserved earlier target remains unknown

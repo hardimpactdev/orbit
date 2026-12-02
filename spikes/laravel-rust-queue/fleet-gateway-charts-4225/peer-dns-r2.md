@@ -45,6 +45,14 @@ The R1 and R2 charts each have 12 rendered rows and 11 on the common path with o
 
 Each action call has a 10 s bound. An extended endpoint alone costs eight calls and one change when the flag still matches after the DNS setter. The next fresh execution then costs six calls and zero changes. An automatic flag change that leaves the desired flag needs no flag setter and adds nothing to the count. The merged source tests cover decorated endpoint replacement and fresh repeat. They are static references here.
 
+## Phase 1 audit
+
+Reviewed PHP, workflow and executor contracts at `f9f06d2cb1917ed750371897a5805e0af5b797fe`. ADR 0275 assigns signed orders, receipts, nonces and subject builders to `orbit-nats`. Stock PHP retains its wire-compatible engine bus and each selected root retains its bound owner through terminal settlement.
+
+Stock admits no broad Node hold and does not require the hook to exist. Its line step can insert one after `[Interface]`. The signed slice requires exactly one pre-existing canonical hook, an authoritative cross-writer fence, a typed live WireGuard link/public-key read and a section-aware digest-guarded hook replacement. None of those three contracts is established by #4455/#4465. The existing `file.line.ensure` first-field selector cannot distinguish multiple PostUp lines or scope them to Interface. Use a digest-only file read and keep private configuration bytes off the wire. The preflight must bind its hook observation to the digest used by the write.
+
+On timeout or cancellation, stop new dispatch and settle any outstanding write under its bound owner before releasing the fence. Success returns only server/domains; failure and interruption return error_code. The stock resolver shell compares text and runs all three setters after a mismatch. R2's narrower per-setting writes are an intentional implementation difference; independent split-resolution and persistent state must agree.
+
 ## Planned comparison · peer-dns-split-policy
 
 Use equivalent disposable private Linux peers with one older canonical hook, an enrolled signed Node, a private gateway.orbit answer and a separate public resolver for example.com. Read the preceding state and submit one fresh-key POST per leg through ordinary PHP. Poll the returned Operation, assert exact server/domains, independent hook and marker bytes and mode, unchanged unrelated hooks and public resolver, and the live policy and uncached answer/link for both names. Candidate evidence adds ordered receipts and durable owner. Replay the same key and verify the same ID without new writes. Always clean up and independently check absence. Fixture and capabilities remain unqualified. Planned and unrun.

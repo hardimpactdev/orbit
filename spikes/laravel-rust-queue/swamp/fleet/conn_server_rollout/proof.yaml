@@ -1,0 +1,116 @@
+id: ab17e046-b325-4197-a96c-ff11db5c90f9
+name: stock-fleet-conn-server-rollout
+version: 1
+description: Stock PHP proof scaffold for conn-linux-explicit-dry-run.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^mf-[a-f0-9]{24}$'}
+  required: [fixture]
+  additionalProperties: false
+jobs:
+- name: setup
+  steps:
+  - name: create
+    task:
+      <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: '${{ "stock-fleet-conn-server-rollout-create-" + inputs.fixture }}'
+      inputs:
+        env: &fixture {FIXTURE: '${{ inputs.fixture }}'}
+        timeout: 120000
+        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-conn-server-rollout "$FIXTURE" create'
+- name: check
+  dependsOn: [{job: setup, condition: &ok {type: succeeded}}]
+  steps:
+  - name: before
+    task:
+      <<: *command
+      behaviorName: '${{ "stock-fleet-conn-server-rollout-before-" + inputs.fixture }}'
+      inputs:
+        env: *fixture
+        timeout: 60000
+        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-conn-server-rollout "$FIXTURE" before'
+  - name: assert-before
+    dependsOn: [{step: before, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        "eligible_node_tool_and_pin" in steps.before.outputs.stdout.trim().split("\n") &&
+        "healthy_loaded_service" in steps.before.outputs.stdout.trim().split("\n")
+      message: conn-linux-explicit-dry-run before observations did not match.
+      severity: high
+  - name: request
+    dependsOn: [{step: assert-before, condition: *ok}]
+    task:
+      <<: *command
+      behaviorName: '${{ "stock-fleet-conn-server-rollout-request-" + inputs.fixture }}'
+      inputs:
+        env: *fixture
+        timeout: 60000
+        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-conn-server-rollout "$FIXTURE" request'
+  - name: assert-request
+    dependsOn: [{step: request, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        "http_202" in steps.request.outputs.stdout.trim().split("\n") &&
+        "explicit_nodes_dry_run" in steps.request.outputs.stdout.trim().split("\n")
+      message: conn-linux-explicit-dry-run request observations did not match.
+      severity: high
+  - name: terminal
+    dependsOn: [{step: assert-request, condition: *ok}]
+    task:
+      <<: *command
+      behaviorName: '${{ "stock-fleet-conn-server-rollout-terminal-" + inputs.fixture }}'
+      inputs:
+        env: *fixture
+        timeout: 480000
+        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-conn-server-rollout "$FIXTURE" terminal'
+  - name: assert-terminal
+    dependsOn: [{step: terminal, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        "succeeded" in steps.terminal.outputs.stdout.trim().split("\n") &&
+        "checked_and_observed_version_matches" in steps.terminal.outputs.stdout.trim().split("\n")
+      message: conn-linux-explicit-dry-run terminal observations did not match.
+      severity: high
+  - name: observe
+    dependsOn: [{step: assert-terminal, condition: *ok}]
+    task:
+      <<: *command
+      behaviorName: '${{ "stock-fleet-conn-server-rollout-observe-" + inputs.fixture }}'
+      inputs:
+        env: *fixture
+        timeout: 60000
+        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-conn-server-rollout "$FIXTURE" observe'
+  - name: assert-observe
+    dependsOn: [{step: observe, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        "tool_observation_matches" in steps.observe.outputs.stdout.trim().split("\n") &&
+        "current_and_invocation_unchanged" in steps.observe.outputs.stdout.trim().split("\n") &&
+        "staging_removed" in steps.observe.outputs.stdout.trim().split("\n")
+      message: conn-linux-explicit-dry-run observe observations did not match.
+      severity: high
+- name: cleanup
+  dependsOn:
+  - {job: setup, condition: &always {type: always}}
+  - {job: check, condition: *always}
+  steps:
+  - name: cleanup
+    task:
+      <<: *command
+      behaviorName: '${{ "stock-fleet-conn-server-rollout-cleanup-" + inputs.fixture }}'
+      inputs:
+        env: *fixture
+        timeout: 120000
+        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-conn-server-rollout "$FIXTURE" cleanup'
+  - name: assert-empty
+    dependsOn: [{step: cleanup, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.cleanup.outputs.stdout.trim() == "leftovers=0"'
+      message: Fixture cleanup did not establish zero leftovers.
+      severity: high
