@@ -9,6 +9,7 @@ use laravel::axum::{
 };
 use laravel::{db::AnyTransaction, routing::Routing};
 use orbit_executor_core::action::Action;
+use orbit_nats::machine::NodeCapabilities;
 use serde::Deserializer as _;
 use serde::de::{MapAccess, Visitor};
 use serde_json::{Map, Value, json};
@@ -319,8 +320,11 @@ pub(super) fn finish(kind: &str, request: &str, result: laravel::Result<Answer>)
 pub(super) async fn executor_unavailable(node: i64, actions: &[Action], operation: &str) -> Answer {
     let report =
         tokio::time::timeout(std::time::Duration::from_secs(2), engine::node_report(node)).await;
-    let report = report.ok().and_then(Result::ok).unwrap_or(Value::Null);
-    let reason = if reports_actions(&report, actions) {
+    let report = report
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|value| serde_json::from_value::<NodeCapabilities>(value).ok());
+    let reason = if reports_actions(report.as_ref(), actions) {
         "The guarded executor contract is unavailable."
     } else {
         "The required Node executor capabilities are unavailable."
@@ -332,11 +336,13 @@ pub(super) async fn executor_unavailable(node: i64, actions: &[Action], operatio
     )
 }
 
-fn reports_actions(report: &Value, required: &[Action]) -> bool {
-    report["node_targets"].as_array().is_some_and(|targets| {
-        required
-            .iter()
-            .all(|action| targets.iter().any(|target| target == action.name()))
+fn reports_actions(report: Option<&NodeCapabilities>, required: &[Action]) -> bool {
+    report.is_some_and(|report| {
+        required.iter().all(|action| {
+            let name = action.name();
+            report.actions.iter().any(|action| action == name)
+                && report.node_targets.iter().any(|target| target == name)
+        })
     })
 }
 
@@ -375,11 +381,20 @@ mod tests {
     #[test]
     fn requires_node_target_capability() {
         let required = [Action::DockerContainerRead, Action::PostgresRoleEnsure];
-        assert!(!reports_actions(&Value::Null, &required));
-        assert!(!reports_actions(&json!({"actions": required}), &required));
-        assert!(reports_actions(
-            &json!({"node_targets": required}),
-            &required
-        ));
+        let actions = required
+            .iter()
+            .map(|action| action.name().to_owned())
+            .collect();
+        let mut report = NodeCapabilities {
+            actions,
+            node_targets: vec![Action::DockerContainerRead.name().to_owned()],
+            features: vec![],
+            version: "fixture".into(),
+            clock_synchronized: None,
+        };
+        assert!(!reports_actions(None, &required));
+        assert!(!reports_actions(Some(&report), &required));
+        report.node_targets.clone_from(&report.actions);
+        assert!(reports_actions(Some(&report), &required));
     }
 }
