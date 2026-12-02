@@ -5,7 +5,7 @@
     "schedule.create": {
       "blockers": [
         "The durable cron owner, effective trigger storage, and fire admission are absent.",
-        "The candidate needs protected Schedule material, immutable per-fire custody and certified launch/settlement capability. The Node-bound private input and transient execution primitives are tracked under schedule.run."
+        "Candidate publication needs a protected definition material store and a shared fire admission fence. The transient Schedule Run is proven for the retained host timer, and native cron must bind its immutable fire input under the same claim transaction."
       ],
       "chart": {
         "blob_sha": "98002178a6ca4e7584ebcfd50385dcfd42730472",
@@ -160,9 +160,7 @@
       ]
     },
     "schedule.run": {
-      "blockers": [
-        "The host executor now supports protected stdin and signed transient start, read and stop. Schedule Run still needs trusted recipient and profile provisioning, admission and custody integration, a durable Rust worker and a live paired operation proof."
-      ],
+      "blockers": [],
       "chart": {
         "blob_sha": "ad182d72ef1b664b8fba7ac3693025a5295bfb80",
         "brief_path": "spikes/laravel-rust-queue/schedule-runtime-r2-4225/phase-1-brief.md",
@@ -174,14 +172,28 @@
       "family": "schedule",
       "implementation": {
         "missing_primitives": [],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/core_ops/schedule_run.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true,
+        "commit": "4e216256d25aa31aedbe0f505ffcdf560cd28ef9"
       },
       "kind": "schedule.run",
-      "stage": "blocked",
-      "swamp_proofs": []
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "run-from-retained-host-timer",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/schedule/run/evidence/nested-gateway-pair.json",
+          "notes": "Actual Gateway-calling systemd timer on a retained app-dev checkout. Both legs admitted HTTP 202 and replayed the same keyed Operation. One correct-account and working-directory execution produced one attributed journal marker and a matching successful latest-run projection. The Rust worker matched three signed receipt steps. Teardown verified zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "c19825d7-88c3-4f70-854e-c925400dc458",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T21:51:48Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/schedule/run/proof.yaml"
+        }
+      ]
     }
   },
   "owner_instance": "mig-process-schedule",

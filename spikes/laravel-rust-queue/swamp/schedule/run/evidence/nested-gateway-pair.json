@@ -1,0 +1,53 @@
+{
+  "case_id": "run-from-retained-host-timer",
+  "run_id": "c19825d7-88c3-4f70-854e-c925400dc458",
+  "workflow": "schedule-run-paired",
+  "verified_at": "2026-12-02T21:51:48Z",
+  "verdict": "passed",
+  "stock_gateway_revision": "d631afbc12ffdc350ac5b754526f5bf0bec4b73c",
+  "candidate_gateway_revision": "4e216256d25aa31aedbe0f505ffcdf560cd28ef9",
+  "proof_harness_revision": "1f124de6eca13adf1fdf48bdb5f8d5f6c25017d0",
+  "assertions": [
+    {
+      "job": "paired",
+      "step": "parity",
+      "observed": "passed",
+      "expected": "passed"
+    },
+    {
+      "job": "cleanup",
+      "step": "no-leg-state",
+      "observed": 0,
+      "expected": 0
+    }
+  ],
+  "legs": [
+    {
+      "owner": "php",
+      "parent_run_id": "67cbb552-2b8e-4053-8118-243f5d89ebcd",
+      "completed_receipt_steps": 0,
+      "elapsed_ms": 1000
+    },
+    {
+      "owner": "rust",
+      "parent_run_id": "engine-1",
+      "completed_receipt_steps": 3,
+      "elapsed_ms": 0
+    }
+  ],
+  "matched": {
+    "http_status": 202,
+    "result": {
+      "ready": true
+    },
+    "timer_activation": "regular_one_shot",
+    "key_reused_same_operation": true,
+    "executions": 1,
+    "non_root_account_shell_and_cwd_verified": true,
+    "journal_markers_with_schedule_identifier": 1,
+    "desired": "enabled",
+    "latest_run": "success",
+    "private_input_absent_from_history_and_transport": true
+  },
+  "leftovers": 0
+}
