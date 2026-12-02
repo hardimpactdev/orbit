@@ -85,5 +85,11 @@
     },
     "routine_worker_pair_run_id": "d321d373-11c3-47d2-99b0-cb9ecdd2955d",
     "disposable_fixtures_removed": true
+  },
+  "validated_bridge_replay": {
+    "source_sha": "f99e311a166dabc8861252c4017782361f492483",
+    "stock_proof_run_id": "e547fae3-2ee7-4753-8c40-6fd4fb355398",
+    "rust_proof_run_id": "a5f3aa45-5816-4bde-bc7e-2cd6267a1deb",
+    "disposable_fixtures_removed": true
   }
 }
