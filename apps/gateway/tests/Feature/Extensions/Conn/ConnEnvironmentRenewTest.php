@@ -275,7 +275,10 @@ it('projects only a verified signed renewal receipt for the admitted revision', 
 
     Http::fake([
         $environment->url.'/.well-known/t3/environment' => Http::response(['environmentId' => $environment->environment_id, 'label' => 'signed', 'serverVersion' => '0.1.10']),
-        $environment->url.'/api/auth/session' => Http::response(['authenticated' => true, 'expiresAt' => $expires, 'scopes' => IssueConnPairingAction::Scopes]),
+        // Conn 0.7.0 reports effective scopes, fewer than the scope list in its issuance receipt.
+        $environment->url.'/api/auth/session' => Http::response(['authenticated' => true, 'expiresAt' => $expires, 'scopes' => [
+            'orchestration:read', 'orchestration:operate', 'terminal:operate', 'relay:read', 'access:read', 'access:write', 'relay:write',
+        ]]),
     ]);
     $settlement = app(RustReceiptSettlement::class);
     $settlement->apply($operation->id);

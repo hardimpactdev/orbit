@@ -30,7 +30,7 @@ final readonly class RegisterConnEnvironmentAction
     public const string GATEWAY_CLIENT_LABEL = 'Orbit Gateway';
 
     /** The scopes the Gateway needs to mint and revoke device sessions. */
-    private const array REQUIRED_SCOPES = ['access:read', 'access:write'];
+    public const array REQUIRED_SCOPES = ['access:read', 'access:write'];
 
     public function __construct(private T3ServerClient $server, private NodeAccessAuthorizer $access) {}
 
