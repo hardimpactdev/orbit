@@ -146,10 +146,13 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `conn.session.issue` | One session of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
 | `discard` | The frozen state of one container; fenced (feature `discard.fenced`); with `legacy` (feature `discard.legacy`) the legacy power helper's state too | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | The power helper call and the state removal of `instance.destroy` |
 | `dns.private.query` | A or AAAA answer from an explicit private resolver | Built ([contract](#host-identity-and-network-checks)) | Private DNS checks of `node.role_relocate` and `node.remove` |
+| `docker.container.configured.create` | Create and start one container at a vacant name using a digest, dedicated volume, private TCP publications, command and health probe | Built | |
+| `docker.container.configured.health` | Wait for health of the exact configured container run and verify its specification | Built | |
 | `docker.container.ensure` | One Docker container: running, stopped or absent; with `create` (feature `docker.container.create`) a missing container is created from a pinned image | Built; [its contract](#the-docker-family) | The container branches of the process family |
 | `docker.container.read` | The run, status and image of one Docker container, read only; with `replay` (feature `docker.container.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#the-docker-family) | The container branch of `process.read_instance` |
 | `docker.container.restart` | One run of one Docker container, restarted at most once per order | Built; [its contract](#the-docker-family) | The container branches of the process family |
 | `docker.image.ensure` | One Docker image at a named digest: present, or absent | Built; [its contract](#the-docker-family) | The pinned image of a container create |
+| `docker.volume.dedicated` | Create or attest one unused local volume with exact labels, default options and a mountpoint under Docker’s data root | Built | |
 | `docker.volume.ensure` | One named Docker volume: present with the order's labels, or absent when those labels match and it is unused | Built; [its contract](#the-docker-family) | The named volume a flow keeps or removes |
 | `dotenv.ensure` | Keys of one dotenv file, on the Node or inside one Incus instance (`at`, feature `dotenv.ensure_at`) | Built | The `APP_URL` edit of `route.publish_site`; the `.env` merge of `instance.checkout` |
 | `file.create_if_absent` | Publish one file at a vacant name. | Built ([contract](#conditional-files-and-apt-observations)) | |
@@ -204,18 +207,24 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `package.read` | Read one Debian package coordinate and hold state. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `platform.read` | Host OS release and machine architecture | Built ([contract](#host-identity-and-network-checks)) | Platform check of `node.converge` |
 | `posix.acl.ensure` | One entry of the access or default list of one path, or of one folder tree with `scope: tree` (feature `posix.acl.tree`), its hard-linked files with `hard_links: change` (feature `posix.acl.tree_hard_links`) | Built | The `setfacl` calls of `route.publish_site` |
+| `postgres.acl.ensure` | Direct privilege of one identified PostgreSQL resource | Built | |
+| `postgres.acl.read` | Direct privilege read of one identified PostgreSQL resource | Built | |
 | `postgres.catalog.read` | The table names of one PostgreSQL database in one exact container run | Built | |
 | `postgres.database.drop` | One OID-bound PostgreSQL database in one exact container run | Built | |
 | `postgres.database.ensure` | One PostgreSQL database, present or absent | Built | The database of `database.create` and `database.destroy` |
 | `postgres.database.guard` | Identity and blockers of one PostgreSQL database and its login owner | Built | |
 | `postgres.dump` | One snapshot file of one PostgreSQL database | Built | The database copy of `instance.clone` |
 | `postgres.grant.ensure` | One privilege set of one PostgreSQL role on one database, present or absent | Built | The grants of `database.create` and `database_user.create` |
+| `postgres.login.read` | Fresh SCRAM login on one identified PostgreSQL database | Built | |
 | `postgres.plain.load` | One empty PostgreSQL database loaded from a bounded plain pg_dump | Built | |
 | `postgres.restore` | One PostgreSQL database replaced from a snapshot file | Built | The database install of `instance.clone` |
+| `postgres.role.create` | PostgreSQL fresh role and its issued OID | Built | |
+| `postgres.role.credential.ensure` | PostgreSQL SCRAM credential of one identified role | Built | |
 | `postgres.role.drop` | One OID-bound PostgreSQL login role in one exact container run | Built | |
 | `postgres.role.ensure` | One PostgreSQL role, present or absent | Built | The owner of `database.create` and `database_user.create` |
 | `postgres.role.read` | One PostgreSQL role in one exact container run | Built | |
 | `postgres.row.update` | One integer column of one PostgreSQL row in one exact container run | Built | |
+| `postgres.schema_acl.read` | One PostgreSQL schema and its bounded relation inventory | Built | |
 | `proof.noop` | Nothing: it proves the order path | Built | |
 | `resolved.link.ensure` | The DNS servers, routing domains and default-route flag of one link | Built; [its contract](#one-resolved-link) | The live resolver settings of `fleet.peer_dns` |
 | `resolved.query.read` | The link used by one uncached DNS lookup | Built ([contract](#host-identity-and-network-checks)) | Verify split resolution of `fleet.peer_dns` |
@@ -233,8 +242,10 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `ufw.ensure_rule` | One ufw rule, port or route; with the tuple fields its full tuple, owned by its exact comment (feature `ufw.ensure_rule_tuple`); receipt-fenced (feature `ufw.ensure_rule_fenced`); with a deny, a CIDR and a position (feature `ufw.ensure_rule_placed`) | Built; [its contract](#the-firewall-family) | The `ufw route allow` call inside `instance.clone`; the rule removals of `instance.destroy` |
 | `ufw.rule.list` | The ufw rules whose comment starts with one prefix, each a typed rule or unaddressable, read only | Built; [its contract](#the-firewall-family) | The rule list of `instance.destroy` |
 | `user.tty.read` | Whether one session or one tty is active, read only | Built | The session and tty a restart reads on a service's processes |
+| `valkey.acl_file.create` | Exclusively publish a sealed initial Valkey ACL in an empty dedicated volume | Built | |
 | `valkey.acl_user.ensure` | One Valkey default ACL user and its persisted entry | Built | |
 | `valkey.config.read` | The database count of one exact Valkey run | Built | |
+| `valkey.endpoint.authenticate` | Authenticate and require PONG at one exact run’s published Valkey TCP endpoint | Built | |
 | `valkey.endpoint.read` | Passwordless PING on one published Valkey TCP endpoint | Built | |
 | `wake` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
 | `wireguard.dns_hook.ensure` | One managed WireGuard hook under its peer writer lock | Built ([contract](#host-identity-and-network-checks)) | Persistent DNS hook of `fleet.peer_dns` |
@@ -892,15 +903,26 @@ The executor reads its X25519 secret from `/etc/orbit/executor/database.key`, a 
 
 | Action | Additional input | Box's `secret` | JSON receipt output |
 | --- | --- | --- | --- |
+| `postgres.acl.ensure` | `cluster`, `database`, `owner`, `schema`, `identity`, `role`, `role_oid`, and `resource` | `password` | `identity`, `role_oid`, and `present: true`. |
+| `postgres.acl.read` | Same as `postgres.acl.ensure` | `password` | `identity`, `role_oid`, and `present`. |
 | `postgres.catalog.read` | `database`, `selector: "tables_current_schema"`, `seal_to` | `password` | `id`, `started_at`, `database` and `sealed`. The box opens to ordered `tables` and a boolean `truncated`, with at most 500 names and a 44,000-byte plaintext limit. |
 | `postgres.database.drop` | `database`, `owner`, `identity` | `password` | `absent: true` and the admitted identity. |
 | `postgres.database.guard` | `database`, `owner` | `password` | PostgreSQL system ID, postmaster start in microseconds, database OID and role OID. |
+| `postgres.login.read` | `database`, `schema`, `role`, `database_oid`, `owner_oid`, `schema_oid`, `role_oid`, and `epoch` | The named role's `password` | `database_oid`, `role_oid`, `epoch`, and `authenticated: true`. |
 | `postgres.plain.load` | `database`, `owner`, `identity`, absolute `path`, Node login `file_account` | `password`, `owner_password` | `exit_code: 0`, `bytes_read`, `tables`. |
+| `postgres.role.create` | `cluster` and `role` | Administrative `password` | `cluster` and the OID assigned by this order as `role_oid`. |
+| `postgres.role.credential.ensure` | `cluster`, `role`, and `role_oid` | Administrative `password` and SCRAM `verifier` | `cluster`, `role_oid`, and `assigned: true`. |
 | `postgres.role.drop` | `database`, `owner`, `identity` | `password` | `absent: true` and the admitted identity. |
 | `postgres.role.read` | `role`. `run.user` is `postgres`. | `password` | `system_id`, postmaster `epoch` in microseconds, and `role_oid`. A null OID records absence at the time of the read. |
 | `postgres.row.update` | `database`, `schema`, `table`, `key_column`, `value_column` | `password`, signed 64-bit integer `key` and `value` | `committed: true`, `row_count` of 0 or 1. |
+| `postgres.schema_acl.read` | `cluster`, `database`, `owner`, and `schema` | `password` | `cluster`, `identity`, and at most 64 ordered `relations` with `oid`, `name`, and `kind`. |
 | `valkey.acl_user.ensure` | `acl_file`, the absolute configured ACL file inside the container. `run.user` is `default`. | `password`, `new_password` | `id`, `started_at`, `saved: true`. |
 | `valkey.config.read` | `key: "databases"` | `password` | `id`, `started_at`, positive integer `databases`. |
+
+PostgreSQL creation actions take a `cluster` with the PostgreSQL `system_id` as a decimal string and the postmaster start time as `epoch` in microseconds. The ACL `identity` contains `database_oid`, `owner_oid`, and `schema_oid`. The `resource.kind` selects `database` for CONNECT, `schema` for USAGE, `relation` with a `relation` object for SELECT, or `default` with `object` set to `table` or `sequence` for default SELECT. The schema inventory requires owner-controlled tables and sequences and refuses PUBLIC grants outside the supported scope. Run these actions with quiescent DDL and exclusive administrative writers.
+
+These actions use the exact container's service address inside its network namespace. Set `run.user` to `postgres`. The login action opens a fresh session as the named role and requires a SCRAM exchange. Role creation requires the name to be absent in its transaction. Credential assignment binds the issued role OID and takes its verifier only in the sealed order. The executor suppresses statement and parameter logging in that transaction and refuses configured preload libraries.
+
 
 The PostgreSQL guard, drops and plain load use the single IPv4 address of the inspected Docker container to reach PostgreSQL from its network namespace. The removal actions use the `postgres` login in the maintenance database. The guard checks the dedicated login role, live database ownership, active connections, replication slots, prepared transactions, subscriptions and the role's dependencies outside the database. The drop actions take the guard's `identity` fields `system_id`, `epoch`, `database_oid` and `role_oid`. Database drop uses PostgreSQL's native non-forced command, which refuses concurrent connections without changing the database's connection policy.
 
@@ -915,6 +937,10 @@ PostgreSQL requires an authenticated login to the named database. The update req
 Before COMMIT, the executor journals the transaction ID, database OID, postmaster start and affected count. Recovery of an open order with that evidence checks PostgreSQL transaction status on the pinned run. A committed transaction yields the original count. An aborted transaction fails `postgres.query_failed`. Missing authoritative status after a possible COMMIT fails `postgres.write_outcome_unknown`. Recovery never sends the UPDATE again.
 
 The Valkey ACL change requires an enabled passwordless default user in both live state and the ACL file. It checks that its own session is the only default session. A competing session fails `valkey.acl_in_use`. It records intent, replaces the default user's password list with the new credential's SHA-256 hash, saves the ACL and reads back the live and persisted default entry. It then kills other default sessions while keeping its own. Recovery verifies the saved state and absence of other default sessions using the new login. An unconfirmed effect fails `valkey.acl_outcome_unknown`.
+
+The fenced `valkey.acl_file.create` order takes a dedicated `volume` identity, an ACL `filename` and a sealed default-user password. It opens the local volume directory without following symlinks, requires it to be empty and publishes a mode-0600 file at a vacant name. The file contains the password hash. The receipt contains only `created: true`.
+
+The fenced `valkey.endpoint.authenticate` order takes the same endpoint fields as `valkey.endpoint.read` in an `endpoint` object, plus a sealed default-user password. It checks the published binding before and after authentication and requires PONG on the authenticated socket. The receipt returns the exact run and address with `authenticated: true`.
 
 The durable `valkey.endpoint.read` order takes the full Docker `id`, exact `started_at`, container TCP `port` and the published socket address as `endpoint`. It checks the TCP binding before and after sending PING on a fresh socket without AUTH. The result repeats `id`, `started_at` and `endpoint` and reports `requires_password: true` only for NOAUTH. PONG reports `false`. Other replies or a changed run fail the order. The probe has a five-second budget.
 
@@ -2851,6 +2877,14 @@ An executor reports `docker.container.ensure` and `docker.container.restart` in 
 The pull is one HTTP/1.0 request. Docker's stream of JSON objects is read up to the inspect limit. The primitive does not follow a chunked body. An `error` object fails `docker.pull_failed` with the detail `the pull failed`. The registry text stays out of the log and the receipt.
 
 It meets the [five conditions](#what-a-primitive-may-be). It acts on one image. It holds no Orbit name or path: the only fixed path is the Docker default socket. The order sends the repository and the digest. It reads the image, pulls or removes only a difference, reads it back, and answers 0 on a repeat. The input is typed and carries no command.
+
+#### Configured Docker containers and dedicated volumes
+
+The fenced `docker.volume.dedicated` order takes a `name` and exact ownership `labels`. It verifies that the volume is unused and that Docker reports the default local driver with no driver options. The mountpoint must match the volume's data directory under Docker's reported data root.
+
+The fenced `docker.container.configured.create` order takes the container `name`, digest-pinned `image`, `command`, `working_directory`, dedicated `volume` identity, `volume_target`, TCP `ports`, `labels` and `health_command`. The process starts at a vacant name with private IPv4 bindings and the `unless-stopped` restart policy. The receipt gives the immutable container ID and the exact start timestamp.
+
+The fenced `docker.container.configured.health` order takes that same `profile` plus `id` and `started_at`. It checks the image, command, working directory, volume, labels, bindings, restart policy and probe before accepting Docker's healthy report for the exact run. The health wait has a 60-second budget.
 
 #### docker.volume.ensure
 

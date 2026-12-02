@@ -1,0 +1,120 @@
+{
+  "case_id": "migration-database-user-create-signed",
+  "run_id": "57863a2f-6591-4ff5-aef0-cb8751fe5b34",
+  "fixture": "mdbd-2c1531ed3361a5ae",
+  "status": "succeeded",
+  "duration_ms": 462377,
+  "jobs": [
+    {
+      "name": "stock",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "candidate",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "parity",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "compare",
+          "status": "succeeded"
+        },
+        {
+          "name": "verify-parity",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove",
+          "status": "succeeded"
+        },
+        {
+          "name": "zero-leftovers",
+          "status": "succeeded"
+        }
+      ]
+    }
+  ],
+  "observations": {
+    "comparison": {
+      "matched": true,
+      "php": {
+        "elapsed_ms": 77645,
+        "observed": {
+          "default_table_and_sequence_select": true,
+          "http": 202,
+          "insert_refused": true,
+          "read": true,
+          "reader_projected": true,
+          "result": {
+            "backend": "active"
+          },
+          "sequence_select_only": true,
+          "sibling_unchanged": true
+        },
+        "operation": 837
+      },
+      "rust": {
+        "elapsed_ms": 19301,
+        "observed": {
+          "default_table_and_sequence_select": true,
+          "http": 202,
+          "insert_refused": true,
+          "read": true,
+          "reader_projected": true,
+          "result": {
+            "backend": "active"
+          },
+          "sequence_select_only": true,
+          "sibling_unchanged": true
+        },
+        "operation": 843
+      },
+      "rust_credential_redaction": true,
+      "signed_rust_actions": [
+        "docker.container.read",
+        "postgres.role.read",
+        "postgres.schema_acl.read",
+        "postgres.role.create",
+        "postgres.role.credential.ensure",
+        "postgres.acl.ensure",
+        "postgres.acl.ensure",
+        "postgres.acl.ensure",
+        "postgres.acl.ensure",
+        "postgres.acl.ensure",
+        "postgres.acl.ensure",
+        "postgres.schema_acl.read",
+        "postgres.login.read"
+      ]
+    },
+    "cleanup": {
+      "leftovers": 0,
+      "gateway_stage_and_listeners_absent": true,
+      "node_stage_executor_containers_and_volumes_absent": true,
+      "fixture_servers_connections_users_and_processes_absent": true
+    }
+  },
+  "tested_commits": {
+    "implementation": "50bcc6019f",
+    "workflow": "4c05182c5b"
+  }
+}

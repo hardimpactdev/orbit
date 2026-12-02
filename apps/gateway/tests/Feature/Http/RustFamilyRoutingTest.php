@@ -15,6 +15,7 @@ use App\Jobs\Operations\StartAdmittedSwampRun;
 use App\Models\Activity;
 use App\Models\Cluster;
 use App\Models\DatabaseConnection;
+use App\Models\DatabaseServer;
 use App\Models\FirewallRule;
 use App\Models\Node;
 use App\Models\Operation;
@@ -217,7 +218,7 @@ it('keeps the receipt fence for Rust-owned database mutations', function (string
 
     $removal->forceFill(['state' => []]);
     expect(Engine::requiresReceipt($removal))->toBeFalse();
-})->with(['database.destroy', 'database.import', 'database_server.destroy']);
+})->with(['database.destroy', 'database.import', 'database_server.destroy', 'database_server.create', 'database_user.create']);
 
 it('binds database mutations with PHP domain ownership directly to their controllers', function (string $name): void {
     $route = app('router')->getRoutes()->getByName($name);
@@ -230,8 +231,6 @@ it('binds database mutations with PHP domain ownership directly to their control
     expect(array_filter($middleware, fn (string $entry): bool => str_starts_with($entry, RouteRustFamily::class)))->toBe([]);
 })->with([
     'database:create',
-    'database:server:create',
-    'database:user:create',
 ]);
 
 it('sends an enabled database import through the authenticated family ingress', function (): void {
@@ -246,4 +245,35 @@ it('sends an enabled database import through the authenticated family ingress', 
     $this->postJson('/api/v1/database-connections/sample/import', ['file' => '/home/orbit/sample.sql'])
         ->assertAccepted()->assertJsonPath('data.kind', 'database.import');
     Http::assertSent(fn (Request $request): bool => $request->url() === 'http://127.0.0.1/api/v1/database-connections/sample/import');
+});
+
+it('routes only fresh Valkey on the approved Node to the server creation worker', function (): void {
+    config([
+        'orbit.rust_family_sockets.database_server_create' => '/test/valkey.sock',
+        'orbit.rust_database_server_create_node' => (string) $this->target->id,
+    ]);
+    $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
+    Http::fake(fn () => Http::response(['data' => ['id' => 138]], 202));
+    $route = '/api/v1/database-servers';
+    $body = ['slug' => 'cache-new', 'node_id' => $this->target->id, 'driver' => 'redis'];
+    $this->postJson($route, $body, ['Idempotency-Key' => 'fresh-valkey'])
+        ->assertAccepted()->assertJsonPath('data.id', 138);
+    Http::assertSent(fn (Request $request): bool => $request->url() === 'http://127.0.0.1'.$route
+        && $request->data() === $body
+        && $request->hasHeader('Idempotency-Key', 'fresh-valkey')
+        && $request->hasHeader('X-Orbit-Ingress-Peer', $this->caller->wireguard_ip));
+
+    $this->postJson($route, [...$body, 'tag' => null])->assertUnprocessable();
+    $this->postJson($route, [...$body, 'driver' => 'unknown'])->assertUnprocessable();
+    $this->postJson($route, [...$body, 'driver' => 'pgsql'])->assertServiceUnavailable()
+        ->assertJsonPath('error.code', 'swamp.ssh_target_unavailable');
+    $this->postJson($route, [...$body, 'tag' => '8.1.3'])->assertServiceUnavailable()
+        ->assertJsonPath('error.code', 'swamp.ssh_target_unavailable');
+
+    DatabaseServer::query()->create([
+        ...$body, 'tag' => '8.1', 'status' => 'active', 'port' => 6379, 'root_password' => 'test-credential',
+    ]);
+    $this->postJson($route, $body)->assertServiceUnavailable()
+        ->assertJsonPath('error.code', 'swamp.ssh_target_unavailable');
+    Http::assertSentCount(1);
 });

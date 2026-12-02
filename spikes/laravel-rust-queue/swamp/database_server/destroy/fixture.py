@@ -207,7 +207,94 @@ def close(base, slug):
     return evidence
 
 
+def create(base, slug):
+    node, address = db.execute("select id,wireguard_ip from nodes where name='app-dev'").fetchone()
+    port = 35000 + secrets.randbelow(23000)
+    volume = f"orbit-{slug}-data"
+    assert docker("volume", "ls", "-q", "--filter", f"name=^{volume}$").stdout == ""
+    assert db.execute("select id from database_servers where slug=?", (slug,)).fetchone() is None
+    payload = {"slug": slug, "node_id": node, "driver": "redis", "port": port}
+    started = time.monotonic()
+    status, admitted = api(base, "POST", "database-servers", payload, key=slug)
+    assert status == 202, ("create admission", status, admitted if isinstance(admitted, str) else None)
+    receipt = operation(admitted["id"])
+    elapsed = round((time.monotonic() - started) * 1000)
+    assert receipt["status"] == "succeeded", ("create receipt", receipt["status"], receipt["error_code"], receipt.get("failed_step"))
+    assert receipt["kind"] == "database_server.create" and receipt["result"] == {"backend": "active"}
+    assert admitted["kind"] == receipt["kind"] and admitted["target_type"] == "database_server"
+    replay, same = api(base, "POST", "database-servers", payload, key=slug)
+    assert replay == 202 and same["id"] == admitted["id"]
+    assert api(base, "POST", "database-servers", {**payload, "port": port + 1}, key=slug) == (409, "operation.idempotency_conflict")
+
+    record = db.execute(
+        "select s.id,p.id,s.status,p.status,s.default_open,s.private_endpoints_managed,p.runtime_config "
+        "from database_servers s join processes p on p.id=s.process_id where s.slug=?", (slug,),
+    ).fetchone()
+    identifier, process, server_status, process_status, default_open, managed, config = record
+    assert receipt["target_id"] == identifier and (server_status, process_status, default_open, managed) == ("active", "active", 0, 1)
+    target = f"orbit-process-{process}-{slug}"
+    inspection = docker("container", "inspect", target)
+    assert inspection.returncode == 0
+    run, = json.loads(inspection.stdout)
+    assert run["State"]["Health"]["Status"] == "healthy"
+    mount, = run["Mounts"]
+    assert (mount["Name"], mount["Destination"], mount["RW"]) == (volume, "/data", True)
+    assert run["HostConfig"]["RestartPolicy"]["Name"] == "unless-stopped"
+    config = json.loads(config)
+    assert config["environment"] == [] and run["Config"]["Cmd"] == config["command"]
+    assert run["Config"]["WorkingDir"] == "/data"
+    assert sorted(f"{b['HostIp']}:{b['HostPort']}:6379" for b in run["NetworkSettings"]["Ports"]["6379/tcp"]) == sorted(config["ports"])
+    assert address + f":{port}:6379" in config["ports"]
+    php = r'require "vendor/autoload.php"; $app = require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); $server = App\Models\DatabaseServer::where("slug", $argv[1])->firstOrFail(); $process = $server->process; $target = app(App\Domain\Processes\ProcessTargetResolver::class)->forNodeAdmission($server->node); echo json_encode([$server->root_password, (new App\Infrastructure\Processes\DockerProcessRenderer)->specHash($process, $target)]);'
+    password, spec = json.loads(subprocess.run(
+        ["php", "-r", php, slug], cwd=Path.home() / "orbit/apps/gateway",
+        capture_output=True, text=True, timeout=15, check=True,
+    ).stdout)
+    assert run["Config"]["Labels"]["orbit.process.spec"] == spec
+    assert password and all(password not in pair for pair in run["Config"]["Env"])
+    assert password not in json.dumps(admitted) and password not in json.dumps(receipt)
+    acl_mode = docker("exec", target, "stat", "-c", "%a", "/data/users.acl")
+    assert acl_mode.returncode == 0 and acl_mode.stdout.strip() == "600"
+
+    def ping(commands):
+        return subprocess.run(["valkey-cli", "--raw", "-h", address, "-p", str(port)],
+                              input=commands, capture_output=True, text=True, timeout=10,
+                              check=True).stdout.splitlines()
+    assert ping("PING\n")[0].startswith("NOAUTH ")
+    assert ping(f"AUTH default {password}\nPING\n") == ["OK", "PONG"]
+
+    owner = db.execute("select json_extract(state,'$.engine.owner') from operations where id=?",
+                       (admitted["id"],)).fetchone()[0]
+    common = {"http": status, "kind": receipt["kind"], "status": receipt["status"],
+              "result": receipt["result"], "server_active": True, "process_active": True,
+              "private_publication": True, "healthy": True, "dedicated_mount": True,
+              "php_spec_hash_matches": True, "private_acl": True, "credential_redacted": True,
+              "published_noauth": True, "authenticated_ping": True, "keyed_replay": True}
+    evidence = {"server": common, "operation_id": admitted["id"], "owner": owner or "php", "elapsed_ms": elapsed}
+    if base == candidate:
+        assert owner == "rust"
+        rows = db.execute(
+            "select action,status,first_order_expires_ms,output from operation_engine_steps where operation_id=? order by id",
+            (admitted["id"],),
+        ).fetchall()
+        assert [(action, status) for action, status, _, _ in rows] == [(action, "done") for action in [
+            "docker.image.ensure", "docker.volume.dedicated", "valkey.acl_file.create",
+            "docker.container.configured.create", "docker.container.configured.health",
+            "valkey.endpoint.read", "valkey.endpoint.authenticate",
+        ]]
+        assert all(expiry and output and password not in output for _, _, expiry, output in rows)
+        identity = {"id": run["Id"], "started_at": run["State"]["StartedAt"]}
+        assert all(json.loads(output) == identity for _, _, _, output in rows[3:])
+        evidence["receipted_actions"] = [action for action, _, _, _ in rows]
+    else:
+        assert owner is None
+    return evidence
+
+
 def exercise(runtime, listener):
+    if scenario == "create":
+        emit(create(listener, f"{stage.name}-{runtime}"), f"{runtime}.json")
+        return
     if scenario == "close":
         emit(close(listener, f"{stage.name}-{runtime}"), f"{runtime}.json")
         return
@@ -234,10 +321,12 @@ def compare():
     php, rust = (json.loads((stage / f"{runtime}.json").read_text()) for runtime in ("php", "rust"))
     assert php["server"] == rust["server"]
     data = {"scenario": scenario, "stock": php["server"], "candidate": rust["server"], "matched": True}
-    if scenario == "close":
+    if scenario in ("close", "create"):
         data["operation_ids"] = {"php": php["operation_id"], "rust": rust["operation_id"]}
         data["owners"] = {"stock": php["owner"], "candidate": rust["owner"]}
         data["receipted_actions"] = rust["receipted_actions"]
+        if scenario == "create":
+            data["elapsed_ms"] = {"stock": php["elapsed_ms"], "candidate": rust["elapsed_ms"]}
     elif scenario == "container":
         data["receipted_actions"] = rust["receipted_actions"]
     else:
@@ -267,6 +356,8 @@ def cleanup():
             assert docker("volume", "ls", "-q", "--filter", f"name=^{volume}$").stdout == ""
             listed = docker("container", "ls", "-aq", "--filter", f"name={slug}$")
             assert listed.returncode == 0 and not listed.stdout.strip()
+        if scenario == "create":
+            assert db.execute("select id from processes where name=?", (slug,)).fetchone() is None
         assert db.execute("select id from database_servers where slug=?", (slug,)).fetchone() is None
         assert db.execute("select id from database_connections where slug=?",
                           (f"{stage.name}-conn-{runtime}",)).fetchone() is None

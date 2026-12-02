@@ -333,9 +333,9 @@ async fn role_cleanup_runs_after_the_database_drop_even_with_cancellation() {
             let guard = &definition.steps[1];
             let cleanup = &definition.steps[3];
             run.op.cancel_requested_at = Some("requested".into());
-            run.spec = guard;
+            run.spec = *guard;
             assert_eq!(next(&run, run.ready_ms, false), Next::Cancel);
-            run.spec = cleanup;
+            run.spec = *cleanup;
             assert_eq!(next(&run, run.ready_ms + cleanup.budget_ms, false), Next::Send);
         })
         .await;

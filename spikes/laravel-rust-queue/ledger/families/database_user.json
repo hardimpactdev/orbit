@@ -3,11 +3,7 @@
   "family": "database_user",
   "operations": {
     "database_user.create": {
-      "blockers": [
-        "Durable worker fencing and database operation dispatch and receipt integration",
-        "Executor capabilities listed in implementation.missing_primitives",
-        "Public route uses the PHP domain action even with a Rust family socket configured"
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:35:11Z",
         "approved_by": "delegated-parent",
@@ -20,23 +16,18 @@
       },
       "family": "database_user",
       "implementation": {
-        "commit": "21db4b17ea",
-        "missing_primitives": [
-          "Exact-run and OID-bound PostgreSQL sessions and receipts",
-          "PostgreSQL ACL preflight reads",
-          "Sealed SCRAM assignment",
-          "PostgreSQL schema, relation and default ACL actions",
-          "Fresh PostgreSQL login attestation"
-        ],
+        "commit": "8a9c44c37f",
+        "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/families/database/user_create.rs"
+          "spikes/laravel-rust-queue/src/families/database/user_create.rs",
+          "spikes/laravel-rust-queue/src/families/database/engine.rs"
         ],
-        "status": "in_progress",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": true
       },
       "kind": "database_user.create",
-      "stage": "in_progress",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "migration-database-user-create-php",
@@ -77,11 +68,21 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T16:19:38.836Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database_user/create/public-pair.yaml"
+        },
+        {
+          "case_id": "migration-database-user-create-signed",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database_user/create/evidence/signed-reader-pair.json",
+          "notes": "Public PHP and Rust matched for a fresh read-only non-replication PostgreSQL user. Thirteen signed steps verified scoped ACLs, fresh SCRAM login and redaction. Cleanup verified zero leftovers. The fixture used quiescent DDL and exclusive administrative writers.",
+          "php_vs_rust_parity": true,
+          "run_id": "57863a2f-6591-4ff5-aef0-cb8751fe5b34",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T21:00:06Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database_user/create/signed.yaml"
         }
       ]
     }
   },
   "owner_instance": "mig-database",
   "schema_version": 1,
-  "updated_at": "2026-12-02T20:15:34Z"
+  "updated_at": "2026-12-02T21:00:06Z"
 }

@@ -8,6 +8,7 @@ use App\Data\DatabaseServers\CreateDatabaseServerData;
 use App\Domain\DatabaseConnections\DatabaseDriver;
 use App\Domain\DatabaseConnections\DockerPublishedPort;
 use App\Domain\DatabaseServers\DatabaseServerProcess;
+use App\Domain\Operations\OperationStatus;
 use App\Domain\Processes\DesiredProcessState;
 use App\Domain\Processes\ProcessRuntime;
 use App\Domain\Processes\ProcessSpecification;
@@ -121,6 +122,12 @@ final readonly class CreateDatabaseServerAction
                     if ($existing->node_id !== $node->id || $existing->driver !== $data->driver
                         || $existing->tag !== $data->tag || $existing->port !== $data->port) {
                         throw $this->slugConflict($data->slug);
+                    }
+
+                    if (Operation::query()->where('kind', 'database_server.create')->where('target_type', 'database_server')
+                        ->where('target_id', $existing->id)->where('state->engine->owner', 'rust')
+                        ->whereIn('status', OperationStatus::openValues())->exists()) {
+                        throw new ResourceOperationException('operation.target_busy', 'Another Operation owns this target.', 409);
                     }
 
                     return ['server' => $existing, 'created' => false];
