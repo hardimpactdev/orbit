@@ -33,12 +33,13 @@ final readonly class DevelopmentDnsConfigRenderer
     /**
      * @param  array<int, array{cluster_id?: ?int, lan_ip?: ?string, status?: LifecycleStatus, wireguard_ip?: ?string, wireguard_public_key?: ?string}>  $nodeOverrides
      * @param  array<int, array{state?: ClusterState, tld?: ?string, router_node_id?: ?int}>  $clusterOverrides
+     * @return list<string>
      */
-    public function render(
+    public function tldRecords(
         ?Node $pendingNode = null,
         array $nodeOverrides = [],
         array $clusterOverrides = [],
-    ): string {
+    ): array {
         $nodes = Node::query()
             ->where(static function (Builder $q) use ($pendingNode): void {
                 $q->where('status', LifecycleStatus::Active->value)
@@ -82,14 +83,26 @@ final readonly class DevelopmentDnsConfigRenderer
 
                 return $records;
             });
+
+        return [...$nodes->all(), ...$this->selection->clusterTldRecords($nodeOverrides, $clusterOverrides)];
+    }
+
+    /**
+     * @param  array<int, array{cluster_id?: ?int, lan_ip?: ?string, status?: LifecycleStatus, wireguard_ip?: ?string, wireguard_public_key?: ?string}>  $nodeOverrides
+     * @param  array<int, array{state?: ClusterState, tld?: ?string, router_node_id?: ?int}>  $clusterOverrides
+     */
+    public function render(
+        ?Node $pendingNode = null,
+        array $nodeOverrides = [],
+        array $clusterOverrides = [],
+    ): string {
         // A Router selection names the Router Node that answers: a selection being published or
         // restored, else a stored Router replacement that has published DNS.
         $selectedRouters = array_values(array_replace(
             $this->routerTransitions->dnsRouters(),
             $this->routerOverrides($clusterOverrides),
         ));
-        $records = $nodes
-            ->toBase()
+        $records = collect($this->tldRecords($pendingNode, $nodeOverrides, $clusterOverrides))
             ->merge($this->sites
                 ->all()
                 ->groupBy('domain')
@@ -144,10 +157,6 @@ final readonly class DevelopmentDnsConfigRenderer
                     $records->push("host-record={$hostname},{$address}");
                 }
             }
-        }
-
-        foreach ($this->selection->clusterTldRecords($nodeOverrides, $clusterOverrides) as $record) {
-            $records->push($record);
         }
 
         $lines = array_values($records->unique()->sort()->all());
