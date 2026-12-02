@@ -4,10 +4,18 @@ umask 077
 D=$1
 owner=$2
 base=/home/orbit/rd-ef6e
-bridge="$base/bridge-50e40d378b93f172dcbde2e973e5898fa862db93"
+executor_commit=78bce7ff12126d5fce1b2d4ff2fdbcbf836558c9
 case "$owner" in
     php) cd "$base/php/apps/gateway" ;;
-    rust) cd "$bridge/apps/gateway" ;;
+    rust)
+        manifest="$base/r3-release.json"
+        bridge=$(jq -er '.bridge' "$manifest")
+        executor_commit=$(jq -er '.executor_commit | select(test("^[a-f0-9]{40}$"))' "$manifest")
+        expected=$(jq -er '.gateway_sha256' "$manifest")
+        actual=$(sha256sum "$bridge/gateway")
+        [[ ${actual%% *} == "$expected" ]]
+        cd "$bridge/apps/gateway"
+        ;;
     *) exit 2 ;;
 esac
 source "$D/env.sh"
@@ -21,7 +29,7 @@ export HOME="$D" APP_ENV=testing APP_DEBUG=false DB_CONNECTION=sqlite DB_DATABAS
 export APP_KEY="base64:$(openssl rand -base64 32)" LARAVEL_STORAGE_PATH="$D/storage" APP_CONFIG_CACHE="$D/cache/config.php" APP_PACKAGES_CACHE="$D/cache/packages.php" APP_SERVICES_CACHE="$D/cache/services.php" APP_ROUTES_CACHE="$D/cache/routes.php" APP_EVENTS_CACHE="$D/cache/events.php"
 export LOG_CHANNEL=stderr CACHE_STORE=file ORBIT_GATEWAY_QUEUE_DRIVER=database ORBIT_DOCUMENT_CLEANUP_RUNTIME="$D/documents" APP_URL=http://10.231.0.1:18431
 export ORBIT_AGENT_DELIVERY="$D/agent-manifest.json"
-jq -n --arg hash "$(sha256sum "$SPIKE_AGENT_BIN" | cut -d' ' -f1)" --arg path "$SPIKE_AGENT_BIN" '{commit:"78bce7ff12126d5fce1b2d4ff2fdbcbf836558c9",version:"0.56.0",artifacts:{"linux-x86_64":{sha256:$hash,path:$path}}}' >"$ORBIT_AGENT_DELIVERY"
+jq -n --arg commit "$executor_commit" --arg hash "$(sha256sum "$SPIKE_AGENT_BIN" | cut -d' ' -f1)" --arg path "$SPIKE_AGENT_BIN" '{commit:$commit,version:"0.56.0",artifacts:{"linux-x86_64":{sha256:$hash,path:$path}}}' >"$ORBIT_AGENT_DELIVERY"
 php artisan migrate --force -q
 php "$base/seed.php"
 php -r 'require "vendor/autoload.php"; $app=require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); echo App\Infrastructure\Engine\GatewayBus::config();' | sed "s@/var/lib/nats@$D/nats@" >"$D/nats.conf"

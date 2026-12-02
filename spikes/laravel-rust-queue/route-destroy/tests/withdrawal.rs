@@ -23,7 +23,7 @@ fn order(plan: &Value, steps: &[Step], key: &str, o: &Outputs) -> Result<Option<
 fn captured_stock_plan_builds_the_independent_reads_and_only_one_site() {
     let p = stock();
     let steps = build(&p).unwrap();
-    assert_eq!(steps.len(), 16);
+    assert_eq!(steps.len(), 15);
     let at = |key: &str| steps.iter().find(|s| s.name == key).unwrap();
     for key in ["account-2", "dnsread-0-records", "dnsread-0-catalog"] {
         assert!(at(key).after.is_empty())
@@ -41,6 +41,26 @@ fn captured_stock_plan_builds_the_independent_reads_and_only_one_site() {
     assert_eq!(at("guard-2").after, ["caddyread-2", "identity-2"]);
     assert_eq!(at("sibling-2").after, ["leaf-2-0", "leafhome-2-0"]);
     assert_eq!(at("poll-2").action, "http.probe");
+    assert_eq!(at("poll-2").after, ["withdraw-2"]);
+    assert_eq!(at("leaf-2-0").after, ["poll-2"]);
+    assert_eq!(at("leafhome-2-0").after, ["poll-2"]);
+    assert_eq!(at("withdraw-2").after, ["guard-2"]);
+    assert!(publication_step(at("withdraw-2")));
+    assert!(!publication_step(at("dns-0")));
+    assert!(
+        !steps
+            .iter()
+            .any(|step| step.name.starts_with("caddyunlink-"))
+    );
+    let actions: Vec<_> = steps
+        .iter()
+        .filter(|s| s.node_id == 2)
+        .map(|s| &s.action)
+        .collect();
+    let mut report = json!({"actions":actions,"features":["file.read_content"]});
+    assert!(!supports(&report, 2, 2, &steps));
+    report["features"] = json!(["file.read_content", route_caddy::FEATURE]);
+    assert!(supports(&report, 2, 2, &steps));
 }
 #[test]
 fn unhandled_placement_and_mutation_shapes_are_refused_before_binding() {
@@ -149,6 +169,36 @@ fn site_guard_preserves_concurrent_sibling_edits_but_refuses_edits_to_the_withdr
         json!({"state":"present","type":"file","sha256":digest(before)}),
     );
     let live = before.replace("/srv/rd-proof/public", "/srv/changed-public");
+    assert!(guard(&p, &o, None).is_err());
+    assert!(
+        guard(&p, &o, Some(&live)).is_err(),
+        "entry and range digests differ"
+    );
+    for drift in [
+        before.replace("/srv/rd-proof/secondary", "/srv/new"),
+        format!("{live}\nsecondary.withdraw.test:444 {{\n}}\n"),
+    ] {
+        complete(
+            &mut o,
+            "caddyread-2",
+            json!({"state":"present","type":"file","sha256":digest(&drift)}),
+        );
+        assert!(guard(&p, &o, Some(&drift)).is_err());
+    }
+    for entry in [
+        json!({"state":"absent"}),
+        json!({"state":"present","type":"symlink","link_sha256":digest("old")}),
+    ] {
+        complete(&mut o, "caddyread-2", entry);
+        assert!(guard_needs_content(&p, &o).is_err());
+        assert!(guard(&p, &o, Some(&live)).is_err());
+    }
+    complete(
+        &mut o,
+        "caddyread-2",
+        json!({"state":"present","type":"file","sha256":digest(&live)}),
+    );
+    assert!(guard_needs_content(&p, &o).unwrap());
     let g: Value = serde_json::from_str(&guard(&p, &o, Some(&live)).unwrap()).unwrap();
     assert_eq!(g["sha256"], digest(&live));
     assert_eq!(
@@ -156,28 +206,25 @@ fn site_guard_preserves_concurrent_sibling_edits_but_refuses_edits_to_the_withdr
         w.caddy
             .replace("/srv/rd-proof/public", "/srv/changed-public")
     );
-    assert!(
-        guard(
-            &p,
-            &o,
-            Some(&before.replace("/srv/rd-proof/secondary", "/srv/new"))
-        )
-        .is_err()
-    );
-    assert!(
-        guard(
-            &p,
-            &o,
-            Some(&format!("{live}\nsecondary.withdraw.test:444 {{\n}}\n"))
-        )
-        .is_err()
-    );
     assert_eq!(compose(&w, w.caddy).unwrap(), w.caddy);
     complete(&mut o, "guard-2", g);
     let steps = build(&p).unwrap();
+    assert_eq!(
+        order(&p, &steps, "caddyread-2", &o).unwrap().unwrap()["link_revision"],
+        true
+    );
     let apply = order(&p, &steps, "withdraw-2", &o).unwrap().unwrap();
-    assert_eq!(apply["files"][0]["from_sha256"], digest(&live));
-    assert_eq!(apply["validators"][0]["user"], "caddy");
+    let publication = &apply["caddy_publication"];
+    assert_eq!(
+        publication["guard"],
+        json!({"state":"present","type":"file","sha256":digest(&live)})
+    );
+    assert_eq!(publication["validator_user"], "caddy");
+    assert_eq!(
+        publication["owner"],
+        json!({"user":"root","group":"caddy","mode":"0640"})
+    );
+    assert_eq!(publication["replace"], "if_different");
     let poll = order(&p, &steps, "poll-2", &o).unwrap().unwrap();
     assert_eq!(poll["lacks"], json!(["\"secondary.withdraw.test\""]));
 }
@@ -229,6 +276,8 @@ async fn terminal_rechecks_the_current_target_and_only_deletes_the_secondary() -
         "create table instances(id integer primary key,status text)",
         "create table route_targets(route_id integer references routes(id) on delete cascade,instance_id integer)",
         "create table websocket_app_targets(route_id integer)",
+        "create table node_roles(node_id integer, role text, status text)",
+        "insert into node_roles values (2,'app-dev','active'),(2,'vpn','pending')",
         "insert into routes values (1,'active',null,1),(2,'active',null,1)",
         "insert into instances values (1,'active')",
         "insert into route_targets values (1,1),(2,1)",
@@ -236,7 +285,16 @@ async fn terminal_rechecks_the_current_target_and_only_deletes_the_secondary() -
         tx.query(sql).statement().await?;
     }
     let p = stock();
-    assert!(project_success(&mut tx, &p).await.is_err());
+    assert!(!binding_allowed(&mut tx, &p, 2).await?);
+    tx.query("update node_roles set status='active' where role='vpn'")
+        .statement()
+        .await?;
+    assert!(binding_allowed(&mut tx, &p, 2).await?);
+    assert!(!binding_allowed(&mut tx, &p, 11).await?);
+    assert_eq!(
+        project_success(&mut tx, &p).await?,
+        Err("route.target_conflict")
+    );
     assert!(
         tx.query("select id from routes where id=2 and status='active' and sites_published=1")
             .select_one()
@@ -248,7 +306,7 @@ async fn terminal_rechecks_the_current_target_and_only_deletes_the_secondary() -
         .await?;
     assert_eq!(
         project_success(&mut tx, &p).await?,
-        json!({"ready":true,"route_id":2,"retained_on_nodes":[]})
+        Ok(json!({"ready":true,"route_id":2,"retained_on_nodes":[]}))
     );
     assert!(
         tx.query("select id from routes where id=2")

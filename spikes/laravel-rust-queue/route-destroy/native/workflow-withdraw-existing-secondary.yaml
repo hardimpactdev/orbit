@@ -31,7 +31,7 @@ jobs:
           set -eu
           D=$("$B/fx" path "$N")
           test ! -e "$D"
-          "$B/fx" up "$N"
+          "$B/fx" up "$N" "$OWNER"
           "$B/fx" in "$N" -- "$B/start" "$D" "$OWNER"
           "$B/fx" target "$N" -- "$B/publish-fixture" "$D"
 - name: before
@@ -64,6 +64,8 @@ jobs:
           echo "$query"
           live=$(target curl --noproxy '*' -fsS http://127.0.0.1:2019/config/)
           echo "live=$(echo "$live" | jq --arg h "$HOST" '[..|objects|.host? // empty|arrays|.[]|select(.==$h)]|length')"
+          target sh -ec 'test -f /etc/caddy/Caddyfile; test ! -L /etc/caddy/Caddyfile; wc -c </etc/caddy/Caddyfile' >"$D/caddy-before-bytes"
+          test "$(cat "$D/caddy-before-bytes")" -gt 0
           for dir in "/etc/caddy/orbit-certificates/route-$RID" "/home/orbit/.orbit/certificates/route-$RID"; do
             target sh -c 'if test -f "$1/current/cert.pem"; then echo "$1=present"; elif test ! -e "$1"; then echo "$1=absent"; else exit 1; fi' sh "$dir"
           done
@@ -113,6 +115,7 @@ jobs:
             case "$status" in succeeded|failed|cancelled|timed_out) break;; esac
             sleep 2
           done
+          date +%s%3N >"$D/terminal-poll-ms"
           jq -c '.data|{id,kind,status,target_id,result}' "$D/poll"
           python3 "$B/metrics.py" "$D" "$id" "$OWNER"
   - name: same-operation
@@ -157,6 +160,18 @@ jobs:
           echo "$query"
           live=$(target curl --noproxy '*' -fsS http://127.0.0.1:2019/config/)
           echo "live=$(echo "$live" | jq --arg h "$HOST" '[..|objects|.host? // empty|arrays|.[]|select(.==$h)]|length')"
+          # Independent of the Operation. Compare the installed bytes with the captured fixture render.
+          expected=$(python3 "$B/metrics.py" "$D" "$(cat "$D/operation-id")" "$OWNER" --expected-caddy-digest)
+          actual=$(target sha256sum /etc/caddy/Caddyfile)
+          test "${actual%% *}" = "$expected"
+          target sh -ec 'p=/etc/caddy/Caddyfile; test -f "$p"; test ! -L "$p";
+            root=$(getent passwd root | cut -d: -f3); group=$(getent group caddy | cut -d: -f3)
+            primary=$(getent passwd caddy | cut -d: -f4)
+            test -n "$root" && test -n "$group" && test -n "$primary"
+            actual=$(stat -c "%u:%g:%a" "$p")
+            test "$actual" = "$root:$group:640"
+            printf "installed_metadata=%s caddy_primary_gid=%s\n" "$actual" "$primary"'
+          echo "installed_caddy_verified=true sha256=$expected"
           for dir in "/etc/caddy/orbit-certificates/route-$RID" "/home/orbit/.orbit/certificates/route-$RID"; do
             target sh -c 'if test -f "$1/current/cert.pem"; then echo "$1=present"; elif test ! -e "$1"; then echo "$1=absent"; else exit 1; fi' sh "$dir"
           done
@@ -166,6 +181,7 @@ jobs:
       type: assert
       expr: >-
         steps.observe.outputs.stdout.contains("route_http=404") && steps.observe.outputs.stdout.contains("live=0") &&
+        steps.observe.outputs.stdout.contains("installed_caddy_verified=true") &&
         (steps.observe.outputs.stdout.contains("status: NXDOMAIN") || steps.observe.outputs.stdout.contains("status: NOERROR")) && steps.observe.outputs.stdout.contains("ANSWER: 0") &&
         steps.observe.outputs.stdout.contains(inputs.selected + "=|000||exit=35") && steps.observe.outputs.stdout.contains("alert internal error") &&
         steps.observe.outputs.stdout.contains(inputs.sibling + "=" + inputs.siblingBytes + "|200|" + inputs.address + "|exit=0") &&
