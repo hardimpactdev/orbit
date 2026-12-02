@@ -1,0 +1,68 @@
+id: 45eefa72-f77b-4600-a3cc-22b123f32a88
+name: migration-database-create-signed
+version: 1
+description: Compare fresh PostgreSQL databases through stock PHP and the Rust receipt worker.
+inputs:
+  type: object
+  properties:
+    stage: {type: string, pattern: '^/home/orbit/database-create\.[a-zA-Z0-9]{8}$'}
+    stock: {type: string}
+    candidate: {type: string}
+  required: [stage, stock, candidate]
+jobs:
+- name: stock
+  steps:
+  - name: exercise
+    task:
+      <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: database-create-signed-stock
+      inputs:
+        env: &env {STAGE: '${{ inputs.stage }}', STOCK: '${{ inputs.stock }}', CANDIDATE: '${{ inputs.candidate }}'}
+        run: 'python3 "$STAGE/signed.py" "$STAGE" "$STOCK" "$CANDIDATE" stock'
+- name: candidate
+  dependsOn: [{job: stock, condition: &ok {type: succeeded}}]
+  steps:
+  - name: exercise
+    task:
+      <<: *command
+      behaviorName: database-create-signed-candidate
+      inputs:
+        env: *env
+        run: 'python3 "$STAGE/signed.py" "$STAGE" "$STOCK" "$CANDIDATE" candidate'
+- name: parity
+  dependsOn: [{job: candidate, condition: *ok}]
+  steps:
+  - name: compare
+    task:
+      <<: *command
+      behaviorName: database-create-signed-compare
+      inputs:
+        env: *env
+        run: 'python3 "$STAGE/signed.py" "$STAGE" "$STOCK" "$CANDIDATE" compare'
+  - name: verify-parity
+    dependsOn: [{step: compare, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.compare.outputs.stdout.contains(''"matched": true'')'
+      message: Both runtimes must project equivalent databases with matching owner access and ACLs.
+      severity: high
+- name: cleanup
+  dependsOn:
+  - {job: stock, condition: &finished {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: candidate, condition: *finished}
+  - {job: parity, condition: *finished}
+  steps:
+  - name: remove
+    task:
+      <<: *command
+      behaviorName: database-create-signed-cleanup
+      inputs:
+        env: *env
+        run: 'python3 "$STAGE/signed.py" "$STAGE" "$STOCK" "$CANDIDATE" cleanup'
+  - name: zero-leftovers
+    dependsOn: [{step: remove, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.remove.outputs.stdout.contains(''"leftovers": 0'')'
+      message: Fixture database records, containers and volumes must be gone.
+      severity: high

@@ -1,0 +1,246 @@
+#!/usr/bin/env bash
+# Run from the outer development Instance.
+set -euo pipefail
+umask 077
+
+worker=$(realpath "${1:?supply the built Rust Gateway}")
+executor=$(realpath "${2:?supply the built orbit-executor}")
+nats=$(realpath "${3:?supply pinned nats-server}")
+stock_port=${4:?supply an unused nested Gateway port for PHP}
+rust_port=${5:?supply a second unused port for PHP routing to Rust}
+nats_port=${6:?supply an unused port for NATS}
+[[ -x $worker && -x $executor && $("$nats" --version) == "nats-server: v2.15.2" ]]
+for port in "$stock_port" "$rust_port" "$nats_port"; do
+    [[ $port =~ ^[2-5][0-9]{4}$ ]]
+done
+[[ $stock_port != "$rust_port" && $nats_port != "$stock_port" && $nats_port != "$rust_port" ]]
+for disk in / /srv/inner-pool; do
+    [[ $(df --output=pcent "$disk" | tail -1 | tr -dc 0-9) -lt 75 ]]
+done
+
+here=$(realpath "$(dirname "$0")")
+root=$(git -C "$here" rev-parse --show-toplevel)
+gateway=(sudo -n incus exec nested-gateway --cwd /home/orbit --)
+node=(sudo -n incus exec nested-app-dev --)
+remote() { "${gateway[@]}" runuser -u orbit -- env HOME=/home/orbit "$@"; }
+stage=$(remote mktemp -d /home/orbit/database-create.XXXXXXXX)
+fixture=${stage##*/}
+node_stage="/var/lib/$fixture"
+unit="$fixture-executor.service"
+stock="http://10.45.0.1:$stock_port"
+candidate="http://10.45.0.1:$rust_port"
+result=$(mktemp)
+
+finish() {
+    local status=$?
+    trap - EXIT
+    if (( status != 0 )); then
+        remote python3 - "$stage" <<'PYTHON'
+import re
+from pathlib import Path
+import sys
+for path in sorted(Path(sys.argv[1]).glob("*.log")):
+    log = path.read_text(errors="replace")
+    indicators = re.findall(
+        r"engine[.][a-z_]+|SQLite error|Connection refused|Authorization Violation|"
+        r"Invalid Configuration|No such file or directory|permission denied|"
+        r"address already in use|error parsing|Not a valid|Permission denied|GLIBC_[0-9.]+|"
+        r"no servers available|Failed to bind|cannot assign requested address|jetstream unavailable|unknown field|"
+        r"not found|unexpected command|Could not connect|connection refused|"
+        r"AppError|invalid configuration|open database|error returned from database|no such table|"
+        r"cannot execute|Exec format error|jetstream|JetStream|authorization|authentication|"
+        r"configuration|connect|server|stream|consumer|timed out|invalid|duplicate|failed|"
+        r"unsupported|response|process|library|required|missing|Error|ERROR|permission|"
+        r"config|parse|operator|system|permission|denied|Cannot|shared|transport|parameter",
+        log
+    )
+    print(path.name, ", ".join(sorted(set(indicators))) or "no known error marker", file=sys.stderr)
+PYTHON
+    fi
+    if remote test -f "$stage/exercised" && ! remote test -f "$stage/cleanup.json"; then
+        remote python3 "$stage/signed.py" "$stage" "$stock" "$candidate" cleanup >/dev/null || status=1
+    fi
+    if "${node[@]}" test -d "$node_stage"; then
+        "${node[@]}" systemctl stop "$unit" 2>/dev/null || true
+        if "${node[@]}" systemctl is-active --quiet "$unit"; then status=1; fi
+        "${node[@]}" systemctl reset-failed "$unit" 2>/dev/null || true
+        "${node[@]}" rm -rf -- "$node_stage" && "${node[@]}" test ! -e "$node_stage" || status=1
+    fi
+    remote bash -ec '
+        for name in stock candidate rust worker nats; do
+            if [[ -s "$1/$name.pid" ]]; then
+                read -r pid < "$1/$name.pid"
+                if [[ $(readlink "/proc/$pid/cwd") == "$1" || $(readlink "/proc/$pid/cwd") == "$1/gateway" ]]; then
+                    kill "$pid" 2>/dev/null || true
+                    for _ in {1..30}; do
+                        [[ -z $(readlink "/proc/$pid/cwd") ]] && break
+                        sleep .1
+                    done
+                    [[ -z $(readlink "/proc/$pid/cwd") ]]
+                fi
+            fi
+        done
+        if [[ -e "$1/exercised" && ! -f "$1/cleanup.json" ]]; then
+            printf "Fixture cleanup incomplete; retained %s\n" "$1" >&2
+            exit 1
+        fi
+        rm -rf -- "$1"
+        test ! -e "$1"
+    ' _ "$stage" || status=1
+    rm -f -- "$result"
+    if (( status == 0 )); then printf 'proof_staging_removed=yes\n' >&2; fi
+    exit "$status"
+}
+trap finish EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
+remote bash -ec '
+    for port in "$@"; do
+        [[ -z $(ss -H -ltn "sport = :$port") ]]
+    done
+' _ "$stock_port" "$rust_port" "$nats_port"
+
+stage_file() {
+    remote sh -ec 'umask 077; cat > "$1"; chmod "$2" "$1"' _ "$stage/$2" "$3" < "$1"
+}
+stage_file "$worker" rust-gateway 700
+stage_file "$nats" nats-server 700
+stage_file "$here/signed.py" signed.py 600
+stage_file "$here/stock.py" stock.py 600
+stage_file "$here/../destroy/encryption.php" encryption.php 600
+{
+    sha256sum "$worker" "$executor" "$nats" | cut -d' ' -f1
+} | remote sh -ec 'umask 077; cat > "$1"' _ "$stage/binary-hashes"
+remote mkdir "$stage/gateway"
+# Stage current PHP sources so the runner can verify an uncommitted implementation.
+tar -C "$root/apps/gateway" -cf - app bootstrap config database extensions public resources routes artisan composer.lock |
+    remote tar -xf - -C "$stage/gateway"
+remote bash -ec '
+    stage=$1
+    source=$HOME/orbit/apps/gateway
+    cd "$stage/gateway"
+    cmp composer.lock "$source/composer.lock"
+    rm -rf bootstrap/cache
+    mkdir -p bootstrap/cache storage/{app,logs,framework/{cache,sessions,views}}
+    cp -a --reflink=auto "$source/vendor" .
+    ln -s "$source/.env" .env
+    ln -s "$source/../../packages" "$stage/packages"
+    printf "%s" "$2" > nonce
+' _ "$stage" "$(openssl rand -hex 5)"
+remote bash -ec '
+    cd "$1"
+    umask 077
+    openssl genpkey -algorithm ED25519 -outform DER -out key.der
+    openssl pkey -inform DER -in key.der -pubout -outform DER | tail -c 32 | base64 -w0 > gateway.pub
+    signing=$( (tail -c 32 key.der; base64 -d gateway.pub) | base64 -w0)
+    rm key.der
+    printf "host: 10.45.0.1\nport: %s\njetstream { store_dir: %s/jetstream }\n" "$2" "$1" > nats.conf
+    printf "SPIKE_NATS_URL=nats://10.45.0.1:%s\nORBIT_EXECUTOR_SIGNING_KEY=%s\n" "$2" "$signing" > machine.env
+    printf "{\"url\":\"nats://10.45.0.1:%s\"}\n" "$2" > nats.json
+    python3 -c "
+import sqlite3
+from pathlib import Path
+db = sqlite3.connect(f\"file:{Path.home()}/.orbit/gateway.sqlite?mode=ro\", uri=True)
+print(db.execute(\"select id from nodes where name=?\", (\"app-dev\",)).fetchone()[0])
+" > node
+    nohup ./nats-server -c nats.conf >nats.log 2>&1 </dev/null &
+    echo "$!" > nats.pid
+' _ "$stage" "$nats_port"
+
+"${node[@]}" bash -ec '
+    mkdir -m 700 "$1" "$1/config" "$1/journal"
+    cd "$1/config"
+    umask 077
+    printf "docker\nhost\n" > enabled
+    printf "16\n" > restore-threads
+    openssl genpkey -algorithm X25519 -outform DER -out database.der
+    trap "rm -f database.der" EXIT
+    tail -c 32 database.der | base64 -w0 > database.key
+    openssl pkey -inform DER -in database.der -pubout -outform DER | tail -c 32 | base64 -w0
+' _ "$node_stage" | remote tee "$stage/recipient.pub" >/dev/null
+for file in node gateway.pub nats.json; do
+    remote cat "$stage/$file" | "${node[@]}" bash -ec 'umask 077; cat > "$1"' _ "$node_stage/config/$file"
+done
+"${node[@]}" tee "$node_stage/orbit-executor" <"$executor" >/dev/null
+"${node[@]}" chmod 700 "$node_stage/orbit-executor"
+"${node[@]}" systemd-run --quiet --unit="$unit" \
+    --property="BindReadOnlyPaths=$node_stage/config:/etc/orbit/executor" \
+    --property="TemporaryFileSystem=/run /etc/orbit /var/lib/orbit" \
+    --property="BindPaths=/run/docker.sock $node_stage/journal:/var/lib/orbit/executor" \
+    "$node_stage/orbit-executor" serve
+
+remote bash -ec '
+    stage=$1
+    cd "$stage/gateway"
+    umask 077
+    export DB_DATABASE="$HOME/.orbit/gateway.sqlite"
+    php "$stage/encryption.php" > "$stage/encryption.env"
+    source "$stage/encryption.env"
+    rm "$stage/encryption.env"
+    node=$(cat "$stage/node")
+    recipient=$(cat "$stage/recipient.pub")
+    export ORBIT_DATABASE_RECIPIENTS="{\"$node\":\"$recipient\"}"
+    set -a
+    source "$stage/machine.env"
+    set +a
+    export "SPIKE_DATABASE_RECIPIENT_$node=$recipient"
+    export SPIKE_NATIVE_DB="$stage/native.sqlite" SPIKE_FIREWALL_SOCKET="$stage/rust.sock"
+    nohup env RUST_LOG=info "$stage/rust-gateway" engine:consume >"$stage/worker.log" 2>&1 </dev/null &
+    echo "$!" > "$stage/worker.pid"
+    for _ in {1..100}; do
+        grep -q "engine:consume ready" "$stage/worker.log" && break
+        kill -0 "$(cat "$stage/worker.pid")" || exit 1
+        sleep .1
+    done
+    grep -q "engine:consume ready" "$stage/worker.log"
+    nohup "$stage/rust-gateway" serve >"$stage/rust.log" 2>&1 </dev/null &
+    echo "$!" > "$stage/rust.pid"
+    for _ in {1..100}; do
+        [[ -S "$SPIKE_FIREWALL_SOCKET" ]] && break
+        kill -0 "$(cat "$stage/rust.pid")" || exit 1
+        sleep .1
+    done
+    test -S "$SPIKE_FIREWALL_SOCKET"
+    export ORBIT_RUST_DATABASE_CREATE_SOCKET="" ORBIT_RUST_DATABASE_CREATE_SERVER=""
+    nohup php -S "10.45.0.1:$2" -t public public/index.php >"$stage/stock.log" 2>&1 </dev/null &
+    echo "$!" > "$stage/stock.pid"
+    export ORBIT_RUST_DATABASE_CREATE_SOCKET="$stage/rust.sock"
+    export ORBIT_RUST_DATABASE_CREATE_SERVER="mdb-$(cat nonce)02-pg"
+    nohup php -S "10.45.0.1:$3" -t public public/index.php >"$stage/candidate.log" 2>&1 </dev/null &
+    echo "$!" > "$stage/candidate.pid"
+    for port in "$2" "$3"; do
+        for _ in {1..50}; do
+            curl --noproxy "*" -fsS "http://10.45.0.1:$port/api/v1/nodes" >/dev/null 2>&1 && break
+            sleep .1
+        done
+        curl --noproxy "*" -fsS "http://10.45.0.1:$port/api/v1/nodes" >/dev/null
+    done
+' _ "$stage" "$stock_port" "$rust_port"
+
+"${node[@]}" bash -ec '
+    for _ in {1..100}; do
+        if journalctl -u "$1" --no-pager -o cat | grep -q "nats bus waits for consumer"; then exit 0; fi
+        systemctl is-active --quiet "$1" || exit 1
+        sleep .1
+    done
+    exit 1
+' _ "$unit"
+
+swamp() {
+    remote env SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_UPDATE_CHECK=1 \
+        swamp "$@" --no-telemetry
+}
+workflow=migration-database-create-signed
+swamp repo init "$stage/repo" --tool none --no-vault --quiet >/dev/null
+remote mkdir -p "$stage/repo/workflows"
+stage_file "$here/signed.yaml" "repo/workflows/workflow-$workflow.yaml" 600
+swamp workflow validate "$workflow" --repo-dir "$stage/repo" --quiet >/dev/null
+remote touch "$stage/exercised"
+status=0
+swamp workflow run "$workflow" --repo-dir "$stage/repo" --skip-reports --timeout 18m --json \
+    --input "{\"stage\":\"$stage\",\"stock\":\"$stock\",\"candidate\":\"$candidate\"}" >"$result" || status=$?
+if [[ -s $result ]]; then
+    remote python3 "$stage/signed.py" "$stage" "$stock" "$candidate" evidence <"$result" || status=1
+fi
+exit "$status"

@@ -35,3 +35,9 @@ Run the public pair from the outer Instance with the nested fleet running:
 The runner accepts `database/create`, `database/import`, `database_server/create`, `database_server/close`, and `database_user/create`. Give it one free nested Gateway listener port and two distinct reserved app-dev fixture ports. Run one case at a time.
 
 The first arm uses the installed HTTPS Gateway. The second uses a private staging directory with an isolated PHP listener serving the checkout's database routes. It configures all three Rust database family sockets to an absent path and requires a routed sibling to return 503 before starting Swamp. Each arm uses a separate fixture and verifies the accepted Operation, terminal result, and host effects. The selected Operation also checks that PHP owns execution. Both teardown jobs verify zero leftovers. The runner prints sanitized evidence JSON for this PHP ownership case.
+
+## Paired signed PostgreSQL create
+
+Run `run-signed-pair WORKER EXECUTOR NATS STOCK_PORT CANDIDATE_PORT NATS_PORT` from the outer Instance with the nested fleet running. Supply matching Rust Gateway and executor builds, the pinned NATS 2.15.2 binary, and three free nested Gateway ports. The stock setup requires the PostgreSQL 18 image on nested app-dev.
+
+The [Swamp workflow](signed.yaml) creates separate PostgreSQL servers for the two arms. The candidate listener selects Rust only for create requests targeting its fixture server. The workflow compares the public result, idempotency, SQL ownership and ACLs, owner login, and the unchanged sibling database. It checks the Rust worker's signed action receipts and verifies fixture cleanup. The runner removes its private Swamp repository, Gateway listeners, bus, and transient executor, and prints sanitized workflow evidence.
