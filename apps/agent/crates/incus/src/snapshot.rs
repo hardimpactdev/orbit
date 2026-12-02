@@ -1,10 +1,10 @@
 //! `incus.snapshot.ensure`: one snapshot of one instance, or its absence.
 
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::read::encode;
-use crate::{connect, input, not_converged, resource, Failure, State, NAME};
+use crate::{Failure, NAME, State, connect, input, not_converged, resource};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,6 +19,9 @@ struct Input {
     /// Present only. Whether the snapshot keeps the instance's running state.
     #[serde(default)]
     stateful: Option<bool>,
+    /// Absent only. The creation time observed for the snapshot that may be deleted.
+    #[serde(default)]
+    created_at: Option<String>,
 }
 
 /// Create one instance snapshot, or delete that snapshot.
@@ -26,7 +29,7 @@ struct Input {
 /// Present creates it when it is missing. An existing snapshot whose `stateful` flag differs fails before a write.
 /// A matching record is accepted only after an in-flight create of that snapshot has finished and the record remains.
 /// A resource URL names the snapshot in its path segment, percent-decoded once. A GET name is that decoded name.
-/// Absent deletes only this snapshot. A parent with an effective dependent disk is refused before either change.
+/// Absent deletes only this snapshot and can require its observed creation time. A parent with an effective dependent disk is refused before either change.
 /// A repeat answers 0.
 ///
 /// # Errors
@@ -35,10 +38,10 @@ struct Input {
 /// `incus.operation_timeout`, `incus.api_failed` or `incus.not_converged`.
 pub fn snapshot_ensure(raw: &Value) -> Result<u32, Failure> {
     let input: Input = input(raw)?;
-    if !resource(&input.name) || !stateful_ok(&input) {
+    if !resource(&input.name) || !options_ok(&input) {
         return Err(Failure::new(
             "incus.input_invalid",
-            "the snapshot name is not one path part, or stateful does not match the state",
+            "the snapshot name or state-specific options are invalid",
         ));
     }
     let client = connect(
@@ -82,8 +85,7 @@ pub fn snapshot_rename(raw: &Value) -> Result<u32, Failure> {
     if !resource(&order.from)
         || !resource(&order.to)
         || order.from == order.to
-        || order.created_at.is_empty()
-        || order.created_at.len() > 64
+        || !valid_creation_time(&order.created_at)
     {
         return Err(Failure::new(
             "incus.input_invalid",
@@ -109,7 +111,7 @@ pub fn snapshot_rename(raw: &Value) -> Result<u32, Failure> {
             return Err(Failure::new(
                 "incus.snapshot_conflict",
                 "snapshot identity or destination changed",
-            ))
+            ));
         }
     }
     refuse_dependent(&client, &order.project, &order.instance)?;
@@ -124,10 +126,16 @@ pub fn snapshot_rename(raw: &Value) -> Result<u32, Failure> {
     Err(not_converged(&order.to))
 }
 
-fn stateful_ok(input: &Input) -> bool {
+fn valid_creation_time(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 64
+}
+
+fn options_ok(input: &Input) -> bool {
     match input.state {
-        State::Present => input.stateful.is_some(),
-        State::Absent => input.stateful.is_none(),
+        State::Present => input.stateful.is_some() && input.created_at.is_none(),
+        State::Absent => {
+            input.stateful.is_none() && input.created_at.as_deref().is_none_or(valid_creation_time)
+        }
     }
 }
 
@@ -161,6 +169,18 @@ fn remove(
     owned(&snapshot, &input.name)?;
     // A delete of this snapshot also deletes the matching snapshot of each effective dependent disk.
     refuse_dependent(client, &input.project, &input.instance)?;
+    if let Some(expected) = &input.created_at {
+        let Some((current, _)) = client.get(path)? else {
+            return Ok(0);
+        };
+        owned(&current, &input.name)?;
+        if current["created_at"] != *expected {
+            return Err(Failure::new(
+                "incus.snapshot_conflict",
+                "the snapshot creation time changed",
+            ));
+        }
+    }
     client.change("DELETE", path, None, None)?;
     match client.get(path)? {
         None => Ok(1),
@@ -229,7 +249,7 @@ fn settle_create(client: &crate::NodeSystem, input: &Input) -> Result<(), Failur
             return Err(Failure::new(
                 "incus.api_failed",
                 "operations running is not a list",
-            ))
+            ));
         }
     };
     for operation in running {
@@ -441,6 +461,33 @@ mod tests {
         fake.insert(
             "/1.0/operations?project=default&recursion=1",
             json!({"running": []}),
+        );
+    }
+
+    #[test]
+    fn remove_refuses_a_replacement_and_allows_replay_after_matching_absence() {
+        let fake = Fake::new();
+        parent(&fake, &root_disk());
+        let mut body = order(&fake.socket(), "absent", None);
+        body["created_at"] = json!("2026-11-28T13:00:00Z");
+        fake.insert(&path(), json!({"name": NAME, "created_at": "later"}));
+        assert_eq!(
+            snapshot_ensure(&body).unwrap_err().code,
+            "incus.snapshot_conflict"
+        );
+
+        fake.insert(
+            &path(),
+            json!({"name": NAME, "created_at": body["created_at"]}),
+        );
+        assert_eq!(snapshot_ensure(&body).unwrap(), 1);
+        assert_eq!(snapshot_ensure(&body).unwrap(), 0);
+
+        body["state"] = json!("present");
+        body["stateful"] = json!(false);
+        assert_eq!(
+            snapshot_ensure(&body).unwrap_err().code,
+            "incus.input_invalid"
         );
     }
 
