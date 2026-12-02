@@ -34,9 +34,9 @@ replace("gateway", 'openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-25
 replace("gateway", "https://10.233.0.1:18443 {", """https://10.233.0.1:18443, https://gateway.orbit {
     bind 10.233.0.1""")
 replace("gateway", '--cacert "$D/front.pem"', '--cacert "$D/ca/root.pem"')
+replace("serve", 'cp -a --reflink=auto /home/orbit/.swamp/{deno,deno-cache} "$SWAMP_HOME/"',
+        'cp -a --reflink=auto /home/orbit/.swamp/deno "$B/deno-cache" "$SWAMP_HOME/"')
 replace("serve", 'cp "$B/stock/swamp/extensions/behaviors/operations/routes/caddy-input.ts" extensions/models/orbit/\n', "")
 replace("serve", 'cp "$B/stock/swamp/workflows/workflow-operation-route-caddy.yaml" workflows/', """cp "$B/stock/swamp/workflows/"workflow-{operation-route-target-set,route-create-csr,route-create-sign,route-create-site,route-target-stage,route-target-retire,route-create-dns,route-certificate-remove}.yaml workflows/
-cp -a "$B/stock/swamp/ansible" .
-cp -a "$B/stock/swamp/extensions/behaviors" extensions/
-find extensions/behaviors -name "*_test.ts" -delete
+swamp extension source add "$B/stock/swamp" --only behaviors --json >/dev/null
 swamp vault create local_encryption orbit-control-inputs --json >/dev/null""")

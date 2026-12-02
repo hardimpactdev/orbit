@@ -1,5 +1,7 @@
 # Manual Node Caddy build
 
+Wave 4 exercised both owners on one serving Node with a changed regular Caddyfile. The agent reports `config.caddy_staged_publication` and uses `replace: always` for the manual build. The fixture measured the same published version and trusted HTTPS response on both legs. [Paired evidence](../swamp/route/caddy_converge/evidence/wave4cc03.json)
+
 Draft for parent review on Beast, Orbit project 78, Instance `gateway-rust-spike` (4225). The [proposed raw chart](caddy-converge.mmd) follows one operator rebuilding a serving Node with a changed, regular Caddyfile. The design keeps the Gateway Artisan entry and the public Operation read. It moves admission and execution for a selected manual build to the Rust Gateway. The parent owns the whole-Node plan, revision guard, candidate publication and reload contract. All runtime checks, including the happy path below, await execution.
 
 ## Entry and stock worker

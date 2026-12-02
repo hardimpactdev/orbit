@@ -1,6 +1,6 @@
 sequenceDiagram
   %% Proposed Rust owner for an explicit, published private Route moving from checkout A to B on one serving Node.
-  %% PHP trace at 0517c52bf0. Shared create publisher at 679fced02f. The whole-file Caddy step is blocked at these pins.
+  %% PHP trace at 0517c52bf0. Shared create publisher at 679fced02f. The Rust site step requires the staged Caddy publication capability.
   %% status: draft
   %% command: route:target:set
   %% kind: route.target_set
@@ -23,7 +23,7 @@ sequenceDiagram
   %%> - Save A's ID, bind B at position zero, reconstruct A's site in the prior catalog and render B with the existing Route publication planner. Keep unrelated sites in the whole-Node file.
   Note over EN: Hold serving Node<br/>bind Operation and steps
   %%> - Commit the target, admitted plan, leaf scope and version, owner and step dependencies together. An overlapping whole-file writer waits, oldest conflicting waiter first. Start only with the exclusive serving-Node hold.
-  %%> - Use publish.site_nodes for this phase. The PHP reference hold collector misses this list. Rust needs every planned host action and feature, including the missing Caddy behavior described below, to enable this path.
+  %%> - Use publish.site_nodes for this phase. The PHP reference hold collector misses this list. Rust needs every planned host action and feature, including config.caddy_staged_publication, to enable this path.
   EN-->>GW: Return committed Operation<br/>route.target_set · Rust owner
   %%> - PHP can read the stored association immediately. The Node still serves A until publication changes it.
   GW-->>CLI: 202 Accepted<br/>Operation and request metadata
@@ -63,19 +63,19 @@ sequenceDiagram
   %%> - Use the admitted public root. The publisher waits for the certificate files, links and trust receipt before inspecting the live Caddyfile.
   EN->>N: Read live Caddyfile<br/>file.read · under serving hold
   %%> - Compare the observed file type and digest with the captured prior catalog. Preserve the live entry through candidate validation, including a symlink in its place.
-  Note over N: Caddy publication blocked<br/>validated inode required
+  Note over N: Publish Caddy<br/>validated inode required
   %%> - Stock stages a sibling root:caddy 0640 and validates it as caddy. If bytes or metadata differ, it renames that exact inode into place. It keeps a matching live inode and reloads in either case.
-  %%> - The registered config.apply writes live before validating and restores on failure. file.ensure can copy bytes but cannot promote the validated inode. The executor has no registered action or feature for this step.
+  %%> - Rust sends config.apply with caddy_publication and replace: if_different. The executor validates the sibling and rechecks the live revision before promotion.
   alt Compatible publish receipt required
-    Note over EN: Success projection blocked<br/>ready=true · original route_id
-    %%> - A matching applied receipt for the completed reload would finish the Operation and release its hold. B stays bound and the development Route retains its status. The independent HTTPS GET belongs to the proof.
+    Note over EN: Project success<br/>ready=true · original route_id
+    %%> - A matching applied receipt for the completed reload finishes the Operation and release its hold. B stays bound and the development Route retains its status. The independent HTTPS GET belongs to the proof.
   else A dispatched step fails
     Note over EN: Record error and step<br/>binding stays on B
-    %%> - Map CSR, sign and site failures to the stock step labels and codes. Persist the terminal failure and free the hold on settlement, respecting the timeout rule for an unconfirmed stop. An unsupported design step generates no runtime receipt.
+    %%> - Map CSR, sign and site failures to the stock step labels and codes. Persist the terminal failure and free the hold on settlement, respecting the timeout rule for an unconfirmed stop.
   end
   loop Poll until terminal
     CLI->>GW: operation:show OPERATION
     %%> - Read the original Operation through the public Gateway regardless of the current Route handler selection.
     GW-->>CLI: Return status and result<br/>same Operation ID
-    %%> - On a successful future run the Route read must still show its original ID, hostname and private publication, with B as its sole target.
+    %%> - On success the Route read must still show its original ID, hostname and private publication, with B as its sole target.
   end

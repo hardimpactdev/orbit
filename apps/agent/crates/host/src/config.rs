@@ -152,15 +152,17 @@ fn bound_detail(detail: &str) -> String {
     bounded
 }
 
-/// Applies the set and answers how many files changed: `0` on a repeat.
+/// Applies a configuration set and counts changed files. With `caddy_publication`, validates the
+/// staged Caddyfile, counts promotions and keeps the validated file installed if reload fails.
 ///
 /// # Errors
 ///
 /// `host.input_invalid` for an input outside the admitted shape, including a validator outside the fixed list;
 /// `host.content_missing` for a blob the executor did not read; `host.lock_busy`, `host.lock_invalid` or
 /// `host.lock_failed` for the lock; `owned_revision_conflict` when a live file holds neither its rendered-from digest nor
-/// the desired bytes; `config.write_failed`, `config.validate_failed` or `config.load_failed`, each after every file is put
-/// back.
+/// the desired bytes; `config.write_failed`, `config.validate_failed` or `config.load_failed`.
+/// The configuration-set form restores the prior state on failure. Staged Caddy publication can
+/// also return `config.verify_failed` if the promoted revision changes across reload.
 pub fn config_apply(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
     if let Some(publication) = input.get("caddy_publication") {
         if input.as_object().is_none_or(|fields| fields.len() != 1) {

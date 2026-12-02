@@ -5,13 +5,14 @@ source_name=${2:?staged Route bundle name}
 binary=$(realpath "${3:?current Rust Gateway executable}")
 [[ $name =~ ^[a-z0-9][a-z0-9-]{0,25}$ && $source_name =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]]
 operation=${4:-caddy_converge}
+agent=$(realpath "${5:?current disposable orbit-agent executable}")
 [[ $operation =~ ^(caddy_converge|target_set)$ ]]
 checkout=$(git rev-parse --show-toplevel)
 spike="$checkout/spikes/laravel-rust-queue"
 bundle="/home/orbit/$name"
 run() {
     incus exec nested-gateway -- runuser -u orbit -- env HOME=/home/orbit \
-        SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key "$@"
+        SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 "$@"
 }
 put() { run bash -ec 'umask 077; cat >"$1"' _ "$1" <"$2"; }
 run mkdir -m700 "$bundle"
@@ -23,17 +24,25 @@ run bash -ec '
     artifacts="/home/orbit/$2/artifacts"
     cmp stock/apps/gateway/composer.lock "$artifacts/php/apps/gateway/composer.lock"
     cp -a --reflink=auto "$artifacts/php/apps/gateway/vendor" stock/apps/gateway/
-    cp -a --reflink=auto "$artifacts"/{bin,lib,nats-server,orbit-agent} .
+    cp -a --reflink=auto "$artifacts"/{bin,lib,nats-server} .
 ' _ "$bundle" "$source_name"
 for helper in fx holder target gateway serve observe.php seed.sql; do
     put "$bundle/$helper" "$spike/swamp/route-caddy-converge/$helper"
 done
 put "$bundle/route-caddy-capture.php" "$spike/bin/route-caddy-capture.php"
 put "$bundle/rust-gateway" "$binary"
+put "$bundle/orbit-agent" "$agent"
 run python3 - "$bundle" <<'PY'
 from pathlib import Path
 import sys
 bundle = Path(sys.argv[1])
+holder = bundle / 'holder'
+marker = 'mount --bind "$E/identity" /etc/orbit/swamp-role-worker'
+holder.write_text(holder.read_text().replace(marker, marker + """
+# OpenSSH uses the account's home for known_hosts even when HOME points elsewhere.
+as_agent mkdir -m700 "$E/ssh"
+as_agent bash -ec 'umask 077; printf "10.233.0.2 %s\n" "$(cut -d" " -f1,2 "$1/keys/host.pub")" >"$1/ssh/known_hosts"' _ "$E"
+mount --bind "$E/ssh" /home/orbit/.ssh"""))
 for name in ('gateway', 'serve'):
     path = bundle / name
     script = path.read_text().replace('/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts', str(bundle))
@@ -61,10 +70,18 @@ for name in ('gateway', 'serve'):
 PY
 if [[ $operation == target_set ]]; then
     git -C "$checkout" archive HEAD swamp | run tar -xf - -C "$bundle/stock"
+    run bash -ec '
+        cd "$1/stock/swamp"
+        # Both /tmp mounts belong to this fixture. Worker commands can have a root HOME.
+        sed -i "/^\[defaults\]/a remote_tmp = /tmp/orbit-ansible-remote\nlocal_tmp = /tmp/orbit-ansible-local" ansible/ansible.cfg
+        cp -a --reflink=auto "$HOME/.swamp/deno-cache" "$1/deno-cache"
+        export DENO_DIR="$1/deno-cache"
+        "$HOME/.swamp/deno/deno" cache extensions/behaviors/operations/ansible-input/write.ts
+    ' _ "$bundle"
     put "$bundle/seed.sql" "$spike/swamp/route/target_set/seed.sql"
     put "$bundle/prepare-target" "$spike/swamp/route/target_set/prepare"
     run python3 "$bundle/prepare-target" "$bundle"
 fi
-run chmod 700 "$bundle"/{fx,gateway,serve,rust-gateway}
+run chmod 700 "$bundle"/{fx,gateway,serve,rust-gateway,orbit-agent}
 run bash -ec 'cd "$1"; swamp repo init "$1/repo" --no-vault --tool none --json; swamp repo init "$1/stock-template" --no-vault --tool none --json' _ "$bundle"
 put "$bundle/repo/workflows/workflow-core-route-${operation//_/-}-paired.yaml" "$spike/swamp/route/$operation/proof.yaml"
