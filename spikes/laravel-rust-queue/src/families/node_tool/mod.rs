@@ -16,6 +16,8 @@ use crate::route_engine::Step;
 mod add;
 #[allow(dead_code, reason = "private candidate transport pending Operation qualification")]
 mod base_inventory;
+#[allow(dead_code, reason = "first-Router bind and projection pending")]
+mod cluster_router_set;
 #[allow(dead_code, reason = "private candidate transport pending Operation qualification")]
 mod control_ssh;
 #[cfg(test)]
