@@ -19,16 +19,9 @@ chmod 0711 "$outer" "$outer/legs" "$base" "$outer/$owner" "$outer/$owner/apps" "
 chmod 0711 "$bundle"
 cd "$base"
 ln -s "$bundle/registry.py" "$bundle/analytics-images" "$bundle/analytics-clickhouse" .
-source "$bundle/stack.sh"
 as_orbit python3 -c \
     'import secrets; print("FIXTURE_EMAIL=proof@example.invalid"); print("FIXTURE_PASSWORD=" + secrets.token_urlsafe(34)); print("FIXTURE_STATS_KEY=" + secrets.token_urlsafe(48))' \
     | as_orbit /bin/sh -c 'umask 077; cat >"$1/provider.env"' _ "$base"
-docker run -d --name plausible --network host --log-driver none --env-file "$base/plausible.env" \
-    --env-file "$base/provider.env" --entrypoint /entrypoint.sh ghcr.io/plausible/community-edition:v3.2.1 run >/dev/null
-timeout 45 bash -c 'until curl --noproxy "*" -fs -o /dev/null http://127.0.0.1:8000/api/health; do sleep .3; done'
-timeout 30 docker exec plausible /app/bin/plausible rpc "$(cat "$bundle/provider.exs")" >"$base/provider-seed.log" 2>&1
-grep -qx 'provider seeded' "$base/provider-seed.log"
-kill -0 "$daemon"
 
 install -d -o orbit -g orbit -m 0711 "$base"
 install -d -o orbit -g orbit -m 0700 "$base/orbit" "$base/orbit/"{ca,ssh} "$base/web" "$base/keys" "$base/executor"
@@ -169,9 +162,25 @@ clear_env = no
 FPM
 /usr/sbin/php-fpm8.5 -y "$base/php-fpm.conf" -F >"$base/fpm-start.log" 2>&1 &
 as_orbit php artisan queue:work gateway --queue=operation-starts,operations-prompt,operations --sleep=1 >"$base/queue.log" 2>&1 &
-timeout 20 bash -c '
-    until curl --noproxy "*" --cacert "$ORBIT_HOME/ca/root.pem" -fs -o /dev/null https://gateway.orbit/up; do sleep .3; done
-'
+if ! timeout 20 bash -c '
+    until curl --noproxy "*" --cacert "$ORBIT_HOME/ca/root.pem" --max-time 3 -fs -o /dev/null https://gateway.orbit/up; do sleep .3; done
+'; then
+    status=$(curl --noproxy '*' --cacert "$ORBIT_HOME/ca/root.pem" --max-time 3 -sS -o /dev/null \
+        -w '%{http_code}' https://gateway.orbit/up 2>"$base/gateway-ready.log") || true
+    [[ $status =~ ^[0-9]{3}$ ]] || status=000
+    printf 'analytics fixture: gateway-readiness-http-%s\n' "$status"
+    journalctl -u caddy.service --no-pager -n 25 >"$base/caddy-ready.log" 2>&1 || true
+    exit 1
+fi
+
+cd "$base"
+source "$bundle/stack.sh"
+docker run -d --name plausible --network host --log-driver none --env-file "$base/plausible.env" \
+    --env-file "$base/provider.env" --entrypoint /entrypoint.sh ghcr.io/plausible/community-edition:v3.2.1 run >/dev/null
+timeout 45 bash -c 'until curl --noproxy "*" -fs -o /dev/null http://127.0.0.1:8000/api/health; do sleep .3; done'
+timeout 30 docker exec plausible /app/bin/plausible rpc "$(cat "$bundle/provider.exs")" >"$base/provider-seed.log" 2>&1
+grep -qx 'provider seeded' "$base/provider-seed.log"
+cd "$source"
 as_orbit php "$bundle/observe.php" enable "$base" "$owner" >"$base/result.pending.json"
 docker rm -fv pg clickhouse plausible >/dev/null
 test -z "$(docker ps -aq)"

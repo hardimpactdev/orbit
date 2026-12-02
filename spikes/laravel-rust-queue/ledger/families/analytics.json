@@ -40,7 +40,7 @@
     },
     "analytics.enable": {
       "blockers": [
-        "The stock fixture's private SSH readiness check closed its connection before Analytics admission. Correct the fixture startup and rerun both ordinary Gateway owners."
+        "The stock fixture passed pinned SSH and private Swamp readiness, then the Gateway /up check timed out before ordinary admission. Restore stock Gateway readiness and rerun both owners."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:55:47Z",
@@ -83,6 +83,16 @@
           "run_id": "f68306ef-03f9-4c3f-b712-f875be944c3d",
           "verdict": "failed",
           "verified_at": "2026-12-02T22:44:38Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/analytics/enable/fixture/paired.yaml"
+        },
+        {
+          "case_id": "analytics-enable-existing-site-private-tracking",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/analytics/enable/evidence/paired-gateway-readiness.json",
+          "notes": "Real Plausible and Gateway data seeded. Stock private SSH and Swamp worked after the PAM fix, then the Gateway readiness check timed out. The Rust leg did not start, and teardown verified zero leftovers.",
+          "php_vs_rust_parity": false,
+          "run_id": "949ec5dd-8e14-4ede-85b0-1db5f1c5d709",
+          "verdict": "failed",
+          "verified_at": "2026-12-02T23:01:53Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/analytics/enable/fixture/paired.yaml"
         }
       ]
@@ -137,5 +147,5 @@
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T22:44:38Z"
+  "updated_at": "2026-12-02T23:01:53Z"
 }
