@@ -35,7 +35,7 @@ final readonly class RustInstanceSettlement
 
             return;
         }
-        if (! in_array($kind, ['instance.complete', 'instance.unregister'], true)) {
+        if (! in_array($kind, ['instance.complete', 'instance.unregister', 'instance.register'], true)) {
             return;
         }
         DB::transaction(static function () use ($id, $kind): void {
@@ -66,6 +66,8 @@ final readonly class RustInstanceSettlement
                 'result' => ValidatedData::object($outcome['result'] ?? [])];
             if ($kind === 'instance.complete') {
                 app(InstanceCompleteProjection::class)->apply($operation, $data);
+            } elseif ($kind === 'instance.register') {
+                app(InstanceRegisterResult::class)->apply($operation, $data);
             } else {
                 app(InstanceUnregisterProjection::class)->applyRust($operation, $data);
             }

@@ -1,0 +1,102 @@
+{
+  "case_id": "instance-register-stock",
+  "source_commit": "a740ac547492d4ac1bfd60c830f22ecdac679b31",
+  "run_id": "ee6bcda5-3ebd-4c28-90b5-ac1bcbb4d3e9",
+  "status": "succeeded",
+  "duration_ms": 26616,
+  "jobs": [
+    {
+      "name": "stock",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "observe",
+          "status": "succeeded",
+          "duration": 24992
+        },
+        {
+          "name": "check",
+          "status": "succeeded",
+          "duration": 6
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove-fixture",
+          "status": "succeeded",
+          "duration": 1531
+        },
+        {
+          "name": "check-cleanup",
+          "status": "succeeded",
+          "duration": 2
+        }
+      ]
+    }
+  ],
+  "observed": {
+    "http_status": 202,
+    "succeeded": true,
+    "operation_id": 1,
+    "stock_run_id": "1d952f01-59fb-4c4b-b4f1-d025fec92f6b",
+    "native_workflow": {
+      "name": "operation-instance-register",
+      "status": "succeeded",
+      "duration_ms": 1080,
+      "jobs": [
+        {
+          "name": "register",
+          "status": "succeeded",
+          "steps": [
+            {
+              "name": "Protect the .env",
+              "status": "succeeded",
+              "duration_ms": 1043
+            },
+            {
+              "name": "Run Project setup steps",
+              "status": "skipped",
+              "duration_ms": null
+            },
+            {
+              "name": "Create, start Processes",
+              "status": "skipped",
+              "duration_ms": null
+            },
+            {
+              "name": "Hold the Route Nodes",
+              "status": "skipped",
+              "duration_ms": null
+            },
+            {
+              "name": "Create the Route",
+              "status": "skipped",
+              "duration_ms": null
+            },
+            {
+              "name": "Release the Route Nodes",
+              "status": "skipped",
+              "duration_ms": null
+            }
+          ]
+        }
+      ]
+    },
+    "same_reserved_instance": true,
+    "registered": true,
+    "commit_matches": true,
+    "instance_active": true,
+    "first_setup_cleared": true,
+    "env_inode_unchanged": true,
+    "env_owner_unchanged": true,
+    "env_hard_link_unchanged": true,
+    "env_bytes_unchanged": true,
+    "env_group_and_mode_correct": true,
+    "no_route_or_process_created": true
+  },
+  "leftovers": 0
+}

@@ -560,9 +560,7 @@
       ]
     },
     "instance.register": {
-      "blockers": [
-        "Production admission must bind the Rust owner and invoke the existing PHP projection after the checked worker outcome."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:27:43Z",
         "approved_by": "delegated-parent",
@@ -575,18 +573,18 @@
       },
       "family": "instance",
       "implementation": {
-        "commit": "33b813526c",
+        "commit": "a740ac5474",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/instance_fleet/register.rs",
           "spikes/laravel-rust-queue/src/families/instance_fleet/node_steps.rs"
         ],
-        "status": "in_progress",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": true
       },
       "kind": "instance.register",
-      "stage": "in_progress",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "instance-register-stock",
@@ -606,6 +604,16 @@
           "run_id": "9d92a5af-7b37-41e4-a4f5-c22cb60a9b5e",
           "verdict": "passed",
           "verified_at": "2026-12-02T16:33:09Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/register/proof-rust.yaml"
+        },
+        {
+          "case_id": "instance-register-public-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/register/evidence/rust-public-pair.json",
+          "notes": "Public admission and PHP settlement matched stock run ee6bcda5-3ebd-4c28-90b5-ac1bcbb4d3e9. Both legs preserved .env inode, UID, hard link and bytes, and left zero fixture resources.",
+          "php_vs_rust_parity": true,
+          "run_id": "e09e2f76-051a-42d5-9de6-2e3c5361d4af",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T18:24:48Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/register/proof-rust.yaml"
         }
       ]
@@ -1128,5 +1136,5 @@
   },
   "owner_instance": "mig-instance-fleet",
   "schema_version": 1,
-  "updated_at": "2026-12-02T17:01:35Z"
+  "updated_at": "2026-12-02T18:24:48Z"
 }

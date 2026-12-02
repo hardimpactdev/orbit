@@ -1,13 +1,11 @@
 # Registration environment protection proof
 
-Both workflows use the same reserved host checkout fixture inside nested-gateway. The stock leg submits the public registration and waits for the real Swamp job. The Rust leg submits the same public request, binds the captured Operation to the scoped Rust worker, and delivers its start through the PHP JetStream subscriber. The disposable executor advertises `file.ensure_metadata` and applies a signed order. The proof applies the existing PHP projection to the Rust outcome and checks the public Operation read.
-
-The worker binding and projection call are supplied by the Rust proof driver pending the family integration. The checkout uses a disposable mount and network namespace inside the nested Gateway. The public route admits the Operation on both legs.
+Both workflows use the same reserved host checkout fixture inside nested-gateway. The stock leg submits the public registration and waits for the real Swamp job. The Rust leg submits the same public request. Admission binds the scoped Rust worker, and the PHP JetStream subscriber projects the checked outcome before acknowledging delivery. The disposable executor advertises `file.ensure_metadata` and applies one signed order. The checkout uses a disposable mount and network namespace inside the nested Gateway.
 
 Build the current spike Gateway and the agent workspace's `orbit-executor` binary in `/home/agent/cargo-target`. Supply the pinned Gateway NATS release binary through `REGISTER_NATS_SERVER`.
 
 ```bash
-../unregister/run-stock register
+MIG_UNREGISTER_GATEWAY_REVISION=$(git rev-parse HEAD) ../unregister/run-stock register
 REGISTER_NATS_SERVER=/path/to/nats-server ../unregister/run-stock register-rust
 ```
 

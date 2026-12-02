@@ -1,0 +1,63 @@
+{
+  "case_id": "instance-register-rust",
+  "source_commit": "a740ac547492d4ac1bfd60c830f22ecdac679b31",
+  "run_id": "e09e2f76-051a-42d5-9de6-2e3c5361d4af",
+  "status": "succeeded",
+  "duration_ms": 12105,
+  "jobs": [
+    {
+      "name": "rust",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "observe",
+          "status": "succeeded",
+          "duration": 10916
+        },
+        {
+          "name": "check",
+          "status": "succeeded",
+          "duration": 7
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove-fixture",
+          "status": "succeeded",
+          "duration": 1145
+        },
+        {
+          "name": "check-cleanup",
+          "status": "succeeded",
+          "duration": 3
+        }
+      ]
+    }
+  ],
+  "observed": {
+    "http_status": 202,
+    "succeeded": true,
+    "operation_id": 1,
+    "stock_run_id": "engine-1",
+    "rust_worker": true,
+    "protect_step_applied": true,
+    "protect_step_sends": 1,
+    "worker_elapsed_ms": 4087,
+    "same_reserved_instance": true,
+    "registered": true,
+    "commit_matches": true,
+    "instance_active": true,
+    "first_setup_cleared": true,
+    "env_inode_unchanged": true,
+    "env_owner_unchanged": true,
+    "env_hard_link_unchanged": true,
+    "env_bytes_unchanged": true,
+    "env_group_and_mode_correct": true,
+    "no_route_or_process_created": true
+  },
+  "leftovers": 0
+}

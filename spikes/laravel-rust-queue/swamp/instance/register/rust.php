@@ -3,7 +3,6 @@
 declare(strict_types=1);
 
 use App\Domain\Engine\MachineBus;
-use App\Domain\Instances\InstanceRegisterResult;
 use App\Infrastructure\Engine\GatewayBus;
 use App\Infrastructure\Engine\NatsCredentials;
 use App\Models\Node;
@@ -41,32 +40,14 @@ if ($operation->kind !== 'instance.register') {
     exit(1);
 }
 switch ($argv[1]) {
-    case 'bind':
-        // The proof supplies the scoped binding pending the family admission switch.
-        $operation->update(['state' => [...$operation->state, 'swamp_run_id' => 'engine-'.$operation->id,
-            'engine' => ['owner' => 'rust', 'instance_plan' => 'instance.register.protect_environment']]]);
-        app(MachineBus::class)->publishStart($operation->id);
-        exit;
     case 'id':
         echo $operation->id;
         exit;
     case 'public':
         $public = json_decode(file_get_contents($data.'/public-operation.json'), true, flags: JSON_THROW_ON_ERROR)['data'];
         exit($public['id'] === $operation->id && $public['status'] === 'succeeded'
+            && ($operation->state['engine']['owner'] ?? null) === 'rust'
             && $public['result'] === $operation->result ? 0 : 1);
-    case 'project':
-        $deadline = hrtime(true) + 35_000_000_000;
-        do {
-            $outcome = $operation->refresh()->state['engine']['instance_outcome'] ?? null;
-            if (is_array($outcome)) {
-                $projected = app(InstanceRegisterResult::class)->apply($operation, [...$outcome,
-                    'run_id' => 'engine-'.$operation->id,
-                    'started_at' => $operation->started_at?->toISOString() ?? now()->toISOString(),
-                    'finished_at' => now()->toISOString()]);
-                exit($projected->status->value === 'succeeded' ? 0 : 1);
-            }
-            usleep(100_000);
-        } while (hrtime(true) < $deadline);
-        exit(1);
+
 }
 exit(2);
