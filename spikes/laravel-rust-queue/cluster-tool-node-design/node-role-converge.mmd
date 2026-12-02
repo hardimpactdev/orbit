@@ -1,0 +1,62 @@
+sequenceDiagram
+  %% Optimized R1. PHP and documentation source e41b21770bcdcebab1299b8476b61246484a48c5.
+  %% status: draft
+  %% command: node:role:add --converge
+  %% kind: node.role_converge
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant N as Target Node<br/>executor
+  CLI->>GW: node:role:add NODE<br/>ROLE · --converge
+  %%> Input:
+  %%> - The same POST carries converge_existing=true. The selected role=agent branch requires an explicitly provided clients list. Gateway Artisan can admit other supported role convergence through the same action. PHP provides active WireGuard and the correct directed grant on the public route.
+  Note over GW: Validate role transition
+  %%> Requirements:
+  %%> - Require an active Node and existing active agent assignment, explicit validated distinct client selection or empty list, and no open Node writer. The empty list removes the override.
+  Note over GW: Qualify before effects
+  %%> Requirements:
+  %%> - Use a mutation-free plan before writing an Operation, assignment, role settings or private copy. Require the existing Node hold and idempotency ownership. The scoped candidate has no host phase or child Operation.
+  alt Record-only role path
+    GW->>EN: Bind atomic local change
+    %%> How:
+    %%> - Persist the Node hold, exact request identity and selected owner together. The hold is released only with terminal commit.
+    Note over EN: Save agent client choice
+    %%> Result:
+    %%> - Record the chosen client list or clear the setting in the successful receipt transaction. Return node_id, role and clients. The external routed-client owner reads it on its next pass.
+    EN-->>GW: Return succeeded result
+    %%> Result:
+    %%> - Zero signed orders, zero result receipts and zero native workflow on both owners. A keyed replay returns the same saved receipt.
+    GW-->>CLI: 202 Accepted<br/>Succeeded Operation
+    %%> Result:
+    %%> - Preserve the public Operation and request metadata.
+  else Host work required
+    Note over GW: Select complete plan
+    %%> Requirements:
+    %%> - The host branch remains on its current owner until each frozen phase and external owner qualifies. The chart below gives its replacement boundaries. No new path after partial effects.
+    GW-->>CLI: 202 Accepted<br/>Queued Operation
+    %%> Result:
+    %%> - Admit with the ordinary Node role hold and immutable phase input.
+    EN->>N: Validate host and tools
+    %%> How:
+    %%> - Read the OS release and accounts independently, prove supported Ubuntu before writes, plan package and tool manager resources at their owning boundaries, and use the exact phase-digest guard for converge.
+    EN->>N: Apply owned role runtime
+    %%> On the Node:
+    %%> - Use independent typed account/files, packages, units, containers and service checks from the bound role manifest. Keep CI bridge, Ansible-on-control, Analytics storage/init, Swamp runtime and retired-resource ownership with their existing owners until individually qualified.
+    EN->>N: Publish role resources
+    %%> On the Node:
+    %%> - Use owner-proved firewall rules, Gateway-signed leaf inputs, the shared PHP/Caddy publisher, private DNS publisher and Metrics exporter/Prometheus owner. Enumerate and fence all participants before effects.
+    EN->>N: Check role readiness
+    %%> Why:
+    %%> - Require independent role-specific facts. Retire only Operation-owned temporary material. A partial failure keeps the phase-specific role result and known effects under the original owner.
+    Note over EN: Project and release
+    %%> Result:
+    %%> - The bound worker settles last evidence, clears the hold only after authoritative completion and applies the pinned stock projection once.
+  end
+  CLI->>GW: operation:show ID
+  %%> Input:
+  %%> - Read the authorized terminal receipt under the usual Operation rules.
