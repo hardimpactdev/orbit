@@ -44,7 +44,7 @@ enum Input {
     /// A folder, made with its parents when missing.
     Directory { path: String, owner: Owner },
     /// A link to `target`, replaced atomically when it differs; an empty folder in its place is removed, a full one fails.
-    Link { path: String, target: String, user: String, group: String },
+    Link { path: String, target: String, user: String, group: String, expected: Option<LinkRevision> },
     /// Nothing at the path. A folder goes with its content only when `recursive` is set.
     Absent {
         path: String,
@@ -52,6 +52,13 @@ enum Input {
         recursive: bool,
         from_revision: Option<FileRevision>,
     },
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+enum LinkRevision {
+    Absent,
+    Symlink { sha256: String },
 }
 
 #[derive(Debug, Deserialize)]
@@ -194,13 +201,20 @@ pub fn file_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
             }
             Ok(changes)
         }
-        Input::Link { path, target, user, group } => {
+        Input::Link { path, target, user, group, expected } => {
             if !absolute(&path) || target.is_empty() || target.contains(['\n', '\0']) || !crate::NAME.is_match(&user) || !crate::NAME.is_match(&group) {
                 return Err(invalid("link"));
             }
             let uid = system.user(&user).map_err(failed)?;
             let gid = system.group(&group).map_err(failed)?;
-            link(system, &system.path(&path), &target, uid, gid).map_err(failed)
+            let dest = system.path(&path);
+            if let Some(expected) = expected {
+                if matches!(&expected, LinkRevision::Symlink { sha256 } if !DIGEST.is_match(sha256)) {
+                    return Err(invalid("expected link digest"));
+                }
+                return guarded_link(system, &dest, &target, uid, gid, &expected);
+            }
+            link(system, &dest, &target, uid, gid).map_err(failed)
         }
         Input::Absent { path, recursive, from_revision } => {
             if let Some(revision) = from_revision {
@@ -397,4 +411,93 @@ fn link(system: &impl System, dest: &Path, target: &str, uid: u32, gid: u32) -> 
         changes += 1;
     }
     Ok(changes)
+}
+
+fn guarded_link(system: &impl System, dest: &Path, target: &str, uid: u32, gid: u32, expected: &LinkRevision) -> Result<u32, Failure> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let failed = |error: std::io::Error| Failure::new("file.ensure_failed", error.to_string());
+    let parent = dest.parent().ok_or_else(|| invalid("link path"))?;
+    let leaf = dest.file_name().ok_or_else(|| invalid("link path"))?;
+    let folder = stdfs::File::options().read(true).custom_flags(fs::NOFOLLOW | DIRECTORY).open(parent).map_err(failed)?;
+    let parent_metadata = folder.metadata().map_err(failed)?;
+    if parent_metadata.uid() != rustix::process::geteuid().as_raw() || parent_metadata.mode() & 0o022 != 0 {
+        return Err(invalid("guarded link directory must be owned by the executor and protected from other writers"));
+    }
+    let pinned = std::path::PathBuf::from(format!("/proc/self/fd/{}", folder.as_raw_fd())).join(leaf);
+    let dest = pinned.as_path();
+    let conflict = || Failure::new("owned_revision_conflict", "link revision changed");
+    let inspect = || match stdfs::symlink_metadata(dest) {
+        Ok(meta) if meta.is_symlink() => {
+            let current = stdfs::read_link(dest).map_err(failed)?;
+            Ok(Some((current, meta.uid(), meta.gid())))
+        }
+        Ok(_) => Err(conflict()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(failed(error)),
+    };
+    let wanted = Some((std::path::PathBuf::from(target), uid, gid));
+    let current = inspect()?;
+    if current == wanted {
+        return Ok(0);
+    }
+    let revision = current.as_ref().map_or(LinkRevision::Absent, |(path, _, _)| {
+        LinkRevision::Symlink { sha256: sha256(path.as_os_str().as_bytes()) }
+    });
+    if revision != *expected {
+        return Err(conflict());
+    }
+    let (temporary, ()) = fs::scratch(dest, "link", |path| std::os::unix::fs::symlink(target, path)).map_err(failed)?;
+    let result = (|| {
+        system.lchown(&temporary, uid, gid).map_err(|detail| Failure::new("file.ensure_failed", detail))?;
+        // The Gateway holds the shared publication lease across the comparison and rename.
+        if inspect()? != current {
+            return Err(conflict());
+        }
+        if current.is_none() {
+            rustix::fs::renameat_with(rustix::fs::CWD, &temporary, rustix::fs::CWD, dest, rustix::fs::RenameFlags::NOREPLACE)
+                .map_err(|error| {
+                    if error == rustix::io::Errno::EXIST { conflict() } else { failed(error.into()) }
+                })?;
+        } else {
+            stdfs::rename(&temporary, dest).map_err(failed)?;
+        }
+        if inspect()? != wanted {
+            return Err(conflict());
+        }
+        Ok(1)
+    })();
+    if result.is_err() {
+        let _ = stdfs::remove_file(temporary);
+    }
+    result
+}
+
+#[cfg(test)]
+mod guarded_link_tests {
+    use super::*;
+    use crate::NodeSystem;
+
+    #[test]
+    fn guarded_link_refuses_a_stale_revision_and_reports_zero_on_replay() {
+        let temp = tempfile::tempdir().unwrap();
+        stdfs::set_permissions(temp.path(), stdfs::Permissions::from_mode(0o700)).unwrap();
+        let system = NodeSystem::new(temp.path());
+        let dest = temp.path().join("live");
+        let uid = rustix::process::geteuid().as_raw();
+        let gid = rustix::process::getegid().as_raw();
+        let absent = LinkRevision::Absent;
+        assert_eq!(guarded_link(&system, &dest, "first", uid, gid, &absent).unwrap(), 1);
+        assert!(guarded_link(&system, &dest, "second", uid, gid, &absent).is_err());
+        assert_eq!(stdfs::read_link(&dest).unwrap(), Path::new("first"));
+        let previous = LinkRevision::Symlink { sha256: sha256(b"first") };
+        assert_eq!(guarded_link(&system, &dest, "second", uid, gid, &previous).unwrap(), 1);
+        assert_eq!(guarded_link(&system, &dest, "second", uid, gid, &previous).unwrap(), 0);
+        stdfs::remove_file(&dest).unwrap();
+        stdfs::write(&dest, "foreign entry").unwrap();
+        assert!(guarded_link(&system, &dest, "second", uid, gid, &previous).is_err());
+        assert_eq!(stdfs::read_to_string(&dest).unwrap(), "foreign entry");
+        assert_eq!(stdfs::read_dir(temp.path()).unwrap().count(), 1);
+    }
 }

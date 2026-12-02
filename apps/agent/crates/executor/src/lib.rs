@@ -103,6 +103,7 @@ impl Run for Families {
             Action::DockerVolumeRead => orbit_executor_docker::volume_read(order.input())
                 .map_or_else(|failure| docker_failed(order, &failure), json),
             Action::DotenvEnsure => host(order, orbit_executor_host::dotenv_ensure, applied),
+            Action::ExecutableInspect => host(order, orbit_executor_host::executable_inspect, json),
             Action::FileCreateIfAbsent => host(order, orbit_executor_host::file_create_if_absent, applied),
             Action::FileDeleteIfDigest => host(order, orbit_executor_host::file_delete_if_digest, applied),
             Action::FileDownloadEnsure => host(order, orbit_executor_host::download_ensure, json),

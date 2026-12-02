@@ -44,6 +44,7 @@ final readonly class ExecutorOrderSigner
         'docker.volume.ensure',
         'docker.volume.read',
         'dotenv.ensure',
+        'executable.inspect',
         'file.create_if_absent',
         'file.delete_if_digest',
         'file.download.ensure',

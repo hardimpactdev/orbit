@@ -3,6 +3,12 @@ set -Eeuo pipefail
 trap 'printf "outer failed at %s\n" "$LINENO" >&2' ERR
 umask 077
 here=$(cd -- "$(dirname -- "$0")" && pwd)
+scenario=${FLEET_PROOF_SCENARIO:-rollout}
+case "$scenario" in
+    rollout) workflow=observer-delivery-in-order ;;
+    cli_converge) workflow=cli-converge-versioned-profile ;;
+    *) exit 2 ;;
+esac
 repo=$(git -C "$here" rev-parse --show-toplevel)
 archive=$(realpath -- "${1:?NATS 2.15.2 release archive}")
 agent_binary=$(realpath -- "${2:-/home/agent/cargo-target/debug/orbit-agent}")
@@ -21,7 +27,8 @@ run_owner() (
     vpeer="${bridge}p"
     unit="$fixture.service"
     names=("$fixture-stale" "$fixture-current")
-    private=$(mktemp -d /home/agent/observer-stage.XXXXXXXX)
+    if [[ $scenario == cli_converge ]]; then names=("$fixture-current" "$fixture-stale"); fi
+    private=$(mktemp -d /home/agent/fleet-stage.XXXXXXXX)
     owned_nodes=()
     owns_base=0 owns_bridge=0 owns_veth=0 owns_unit=0
     nsid=
@@ -29,7 +36,7 @@ run_owner() (
     remote() { incus exec nested-gateway --cwd /home/orbit -- "$@"; }
     orbit() { remote runuser -u orbit -- env HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key "$@"; }
     disk() {
-        for volume in / /srv/inner-pool; do
+        for volume in / /home/agent/cargo-target /srv/inner-pool; do
             [[ $(df --output=pcent "$volume" | tail -1 | tr -dc 0-9) -lt 75 ]]
         done
         orbit df -P /home/orbit | awk 'NR == 2 { sub(/%/, "", $5); exit !($5 + 0 < 75) }'
@@ -39,9 +46,14 @@ run_owner() (
         set +e
         trap - ERR
         if (( original != 0 )); then
-            printf 'observer proof failed for %s (%s)\n' "$owner" "$fixture" >&2
+            printf 'fleet proof failed for %s (%s)\n' "$owner" "$fixture" >&2
         fi
         if (( original != 0 && owns_base )); then
+            orbit grep -Ex "create|before|request|terminal|observe|cleanup" "$base/phase" >&2 || true
+            orbit cat "$base/proof.json" 2>/dev/null | jq -ce 'select(type == "object") |
+                {proof_run_id:(.id // .runId),status,failed_steps:[.jobs[]?.steps[]? | select(.status=="failed") | .name]}' >&2 || true
+            orbit cat "$base/terminal.json" 2>/dev/null | jq -ce '.data | select(type == "object") |
+                {operation_status:.status,error_code:(.error.code // .error_code)}' >&2 || true
             orbit grep -E '^(gateway (launch|runtime) error line [0-9]+|artifact readiness: (Caddy|curl) exit [0-9]+)$' "$base/launch.err" >&2 || true
             orbit cat "$base/proof.json" 2>/dev/null | jq -ce 'select(type == "object") |
                 {proof_run_id:(.id // .runId),status,failed_steps:[.jobs[]?.steps[]? | select(.status=="failed") | .name]}' >&2 || true
@@ -105,6 +117,15 @@ C
     cc -DBUILD=1 -O2 -o "$private/stale" "$private/observer.c"
     cc -DBUILD=2 -O2 -o "$private/current" "$private/observer.c"
     truncate -s 2M "$private/current"
+    if [[ $scenario == cli_converge ]]; then
+        for flavor in current stale; do
+            version=9001
+            if [[ $flavor == stale ]]; then version=9000; fi
+            cc -DBUILD="$version" -O2 -o "$private/cli-$flavor" "$here/../../cli_converge/nested/cli.c"
+        done
+        truncate -s 2M "$private/cli-current"
+        php -r 'require "apps/gateway/vendor/autoload.php"; echo App\Infrastructure\Nodes\NodeCliFootprint::configuration("192.0.2.1");' >"$private/profile"
+    fi
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
         -subj /CN=artifact.orbit -addext subjectAltName=DNS:artifact.orbit \
         -keyout "$private/artifact.key" -out "$private/artifact.pem" >/dev/null 2>&1
@@ -121,6 +142,21 @@ C
         root="/srv/inner-pool/pool/containers/$name/rootfs"
         sudo -n bash -s "$root" "$source_root" "$name" <"$here/../../reboot/nested/rootfs"
         sudo -n install -D -m 0755 "$private/$suffix" "$root/usr/local/bin/orbit-agent"
+        if [[ $scenario == cli_converge ]]; then
+            version=9001
+            if [[ $suffix == stale ]]; then version=9000; fi
+            sudo -n install -m 0755 "$private/cli-$suffix" "$root/usr/local/bin/orbit-0.$version.0"
+            sudo -n ln -s "orbit-0.$version.0" "$root/usr/local/bin/orbit"
+            if [[ $suffix == current ]]; then
+                sudo -n install -d -m 0700 "$root/root/.orbit"
+                sudo -n install -m 0600 "$private/profile" "$root/root/.orbit/config.json"
+            fi
+            sudo -n tee "$root/etc/pam.d/runuser" >/dev/null <<'PAM'
+auth required pam_permit.so
+account required pam_permit.so
+session required pam_permit.so
+PAM
+        fi
         sudo -n install -d "$root/etc/ssl/certs"
         sudo -n install -m 0644 "$source_root/etc/ca-certificates.conf" "$root/etc/ca-certificates.conf"
         sudo -n install -D -m 0644 "$private/artifact.pem" "$root/usr/local/share/ca-certificates/proof-artifact.crt"
@@ -177,18 +213,37 @@ UNIT
     orbit tee "$base/artifact.key" >/dev/null <"$private/artifact.key"
     orbit chmod 600 "$base/artifact.key"
     digest=$(sha256sum <"$private/current" | cut -d' ' -f1)
-    if [[ $owner == stock-php ]]; then revision=$(git rev-parse 47078b4aa4); else revision=$(git rev-parse HEAD); fi
+    if [[ $owner == rust ]]; then
+        revision=$(git rev-parse HEAD)
+    elif [[ $scenario == cli_converge ]]; then
+        revision=$(git rev-parse dc08612b6e)
+    else
+        revision=$(git rev-parse 47078b4aa4)
+    fi
     orbit tee "$base/revision" >/dev/null <<<"$revision"
     orbit tee "$base/delivery.json" >/dev/null <<JSON
 {"commit":"$revision","version":"1.0.0","artifacts":{"linux-x86_64":{"url":"https://artifact.orbit/orbit-agent","sha256":"$digest"}}}
 JSON
-    orbit tee "$base/cli.json" >/dev/null <<<'{"number":9001}'
+    if [[ $scenario == cli_converge ]]; then
+        orbit tee "$base/assets/orbit-cli" >/dev/null <"$private/cli-current"
+        orbit tee "$base/profile" >/dev/null <"$private/profile"
+        cli_digest=$(sha256sum <"$private/cli-current" | cut -d' ' -f1)
+        orbit tee "$base/cli.json" >/dev/null <<JSON
+{"number":9001,"checksums_url":"https://artifact.orbit/checksums","assets":[{"platform":"linux-x86_64","url":"https://artifact.orbit/orbit-cli","sha256":"$cli_digest"}]}
+JSON
+        printf '%s  orbit-cli\n' "$cli_digest" | orbit tee "$base/assets/checksums" >/dev/null
+    else
+        orbit tee "$base/cli.json" >/dev/null <<<'{"number":9001}'
+    fi
 
     orbit mkdir "$base/source"
-    tar -C "$here" -cf - launch runtime driver seed.php | orbit tar -xf - -C "$base"
+    tar -C "$here" -cf - launch runtime seed.php | orbit tar -xf - -C "$base"
+    tar -C "$here/../../$scenario/nested" -cf - driver | orbit tar -xf - -C "$base"
     tar -C "$private" -cf - id id.pub gateway.pub stale-host.pub current-host.pub known_hosts grants | orbit tar -xf - -C "$base"
     orbit tee "$base/owner" >/dev/null <<<"$owner"
-    proof_dir=spikes/laravel-rust-queue/swamp/fleet/rollout
+    orbit tee "$base/scenario" >/dev/null <<<"$scenario"
+    orbit tee "$base/workflow" >/dev/null <<<"$workflow"
+    proof_dir="spikes/laravel-rust-queue/swamp/fleet/$scenario"
     orbit tee "$base/proof.yaml" >/dev/null <"$proof_dir/proof.yaml"
     orbit tee "$base/bus.php" >/dev/null <spikes/laravel-rust-queue/swamp/node/worker_known_hosts/nested/bus.php
     git archive "$revision" apps/gateway packages/php-sdk swamp | orbit tar -xf - -C "$base/source"
@@ -203,6 +258,7 @@ JSON
     done' _ "$base/source"
     tar -xOf "$archive" nats-server-v2.15.2-linux-amd64/nats-server | orbit tee "$base/nats" >/dev/null
     orbit chmod 700 "$base/nats"
+    disk
     [[ $(remote systemctl show -p LoadState --value "$unit") == not-found ]]
     owns_unit=1
     remote systemd-run --setenv=HTTP_PROXY --setenv=HTTPS_PROXY --setenv=NO_PROXY --setenv=http_proxy --setenv=https_proxy --setenv=no_proxy --quiet --unit="$unit" --property=RuntimeMaxSec=680 --property=WorkingDirectory=/home/orbit \
@@ -234,8 +290,11 @@ JSON
     orbit cat "$base/keys/gateway.pub" >"$private/gateway-signing.pub"
     for index in 0 1; do
         name=${names[$index]}
-        served=$(incus exec "$name" -- curl --noproxy '*' -fsS --max-time 10 https://artifact.orbit/orbit-agent | sha256sum)
-        [[ ${served%% *} == "$digest" ]]
+        asset=orbit-agent
+        expected=$digest
+        if [[ $scenario == cli_converge ]]; then asset=orbit-cli; expected=$cli_digest; fi
+        served=$(incus exec "$name" -- curl --noproxy '*' -fsS --max-time 10 "https://artifact.orbit/$asset" | sha256sum)
+        [[ ${served%% *} == "$expected" ]]
         incus exec "$name" -- install -d -m 0755 /etc/orbit/executor /var/lib/orbit/executor
         printf '%s\n' "$((index+2))" >"$private/node"
         printf 'host\n' >"$private/enabled"

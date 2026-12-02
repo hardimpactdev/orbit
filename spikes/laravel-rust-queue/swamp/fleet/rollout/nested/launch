@@ -11,12 +11,18 @@ mkdir "$SWAMP_HOME"
 cp -a --reflink=auto /home/orbit/.swamp/{deno,deno-cache} "$SWAMP_HOME/"
 cd "$base/driver-repo"
 swamp repo init . --tool none --no-vault --no-telemetry >"$base/driver-init.log" 2>&1
-cp "$base/proof.yaml" workflows/workflow-observer-delivery-in-order.yaml
-swamp workflow validate observer-delivery-in-order --json >"$base/validate.json" 2>&1
+workflow=$(<"$base/workflow")
+cp "$base/proof.yaml" "workflows/workflow-$workflow.yaml"
+swamp workflow validate "$workflow" --json >"$base/validate.json" 2>&1
 cd "$base/repo"
 swamp repo init . --tool none --no-vault --no-telemetry >"$base/init.log" 2>&1
 cp -a "$base/source/swamp/"{ansible,extensions,manifest.yaml,proof,scripts} .
-for workflow in operation-fleet-rollout fleet-release-node node-cli-install; do
+case "$(<"$base/scenario")" in
+    rollout) operation=operation-fleet-rollout ;;
+    cli_converge) operation=operation-fleet-cli-converge ;;
+    *) exit 2 ;;
+esac
+for workflow in "$operation" fleet-release-node node-cli-install; do
     cp "$base/source/swamp/workflows/workflow-$workflow.yaml" workflows/
 done
 cp -a /home/orbit/orbit/swamp/.swamp/pulled-extensions .swamp/

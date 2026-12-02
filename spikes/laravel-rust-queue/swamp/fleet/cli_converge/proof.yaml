@@ -1,7 +1,7 @@
 id: f8654c66-dd24-49ac-aa75-210c4da3d8f8
-name: stock-fleet-cli-converge
+name: cli-converge-versioned-profile
 version: 1
-description: Stock PHP proof scaffold for cli-converge-versioned-profile.
+description: Paired PHP and Rust proof for cli-converge-versioned-profile.
 inputs:
   type: object
   properties:
@@ -14,22 +14,22 @@ jobs:
   - name: create
     task:
       <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
-      behaviorName: '${{ "stock-fleet-cli-converge-create-" + inputs.fixture }}'
+      behaviorName: '${{ "fleet-cli-converge-create-" + inputs.fixture }}'
       inputs:
         env: &fixture {FIXTURE: '${{ inputs.fixture }}'}
         timeout: 120000
-        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-cli-converge "$FIXTURE" create'
+        run: '/home/orbit/$FIXTURE/driver "$FIXTURE" create'
 - name: check
   dependsOn: [{job: setup, condition: &ok {type: succeeded}}]
   steps:
   - name: before
     task:
       <<: *command
-      behaviorName: '${{ "stock-fleet-cli-converge-before-" + inputs.fixture }}'
+      behaviorName: '${{ "fleet-cli-converge-before-" + inputs.fixture }}'
       inputs:
         env: *fixture
         timeout: 60000
-        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-cli-converge "$FIXTURE" before'
+        run: '/home/orbit/$FIXTURE/driver "$FIXTURE" before'
   - name: assert-before
     dependsOn: [{step: before, condition: *ok}]
     task:
@@ -43,11 +43,11 @@ jobs:
     dependsOn: [{step: assert-before, condition: *ok}]
     task:
       <<: *command
-      behaviorName: '${{ "stock-fleet-cli-converge-request-" + inputs.fixture }}'
+      behaviorName: '${{ "fleet-cli-converge-request-" + inputs.fixture }}'
       inputs:
         env: *fixture
         timeout: 60000
-        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-cli-converge "$FIXTURE" request'
+        run: '/home/orbit/$FIXTURE/driver "$FIXTURE" request'
   - name: assert-request
     dependsOn: [{step: request, condition: *ok}]
     task:
@@ -61,11 +61,11 @@ jobs:
     dependsOn: [{step: assert-request, condition: *ok}]
     task:
       <<: *command
-      behaviorName: '${{ "stock-fleet-cli-converge-terminal-" + inputs.fixture }}'
+      behaviorName: '${{ "fleet-cli-converge-terminal-" + inputs.fixture }}'
       inputs:
         env: *fixture
         timeout: 480000
-        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-cli-converge "$FIXTURE" terminal'
+        run: '/home/orbit/$FIXTURE/driver "$FIXTURE" terminal'
   - name: assert-terminal
     dependsOn: [{step: terminal, condition: *ok}]
     task:
@@ -79,11 +79,11 @@ jobs:
     dependsOn: [{step: assert-terminal, condition: *ok}]
     task:
       <<: *command
-      behaviorName: '${{ "stock-fleet-cli-converge-observe-" + inputs.fixture }}'
+      behaviorName: '${{ "fleet-cli-converge-observe-" + inputs.fixture }}'
       inputs:
         env: *fixture
         timeout: 60000
-        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-cli-converge "$FIXTURE" observe'
+        run: '/home/orbit/$FIXTURE/driver "$FIXTURE" observe'
   - name: assert-observe
     dependsOn: [{step: observe, condition: *ok}]
     task:
@@ -103,11 +103,11 @@ jobs:
   - name: cleanup
     task:
       <<: *command
-      behaviorName: '${{ "stock-fleet-cli-converge-cleanup-" + inputs.fixture }}'
+      behaviorName: '${{ "fleet-cli-converge-cleanup-" + inputs.fixture }}'
       inputs:
         env: *fixture
         timeout: 120000
-        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-cli-converge "$FIXTURE" cleanup'
+        run: '/home/orbit/$FIXTURE/driver "$FIXTURE" cleanup'
   - name: assert-empty
     dependsOn: [{step: cleanup, condition: *ok}]
     task:

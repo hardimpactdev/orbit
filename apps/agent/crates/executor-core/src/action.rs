@@ -217,6 +217,8 @@ actions! {
     DockerVolumeRead = "docker.volume.read", Docker, Node, read_only;
     /// Converge keys of one dotenv file (ADR 0271 N3). Its target is the Node.
     DotenvEnsure = "dotenv.ensure", Host, Node, fenced;
+    /// Inspect a named executable using fixed version and self-update help probes.
+    ExecutableInspect = "executable.inspect", Host, Node, read_only;
     /// Publish one file at a vacant name. Its target is the Node.
     FileCreateIfAbsent = "file.create_if_absent", Host, Node, fenced;
     /// Delete one plain file matching a digest. Its target is the Node.

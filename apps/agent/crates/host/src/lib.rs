@@ -65,6 +65,7 @@ mod observe;
 mod private_file;
 mod wireguard;
 mod download;
+mod executable;
 mod file;
 mod file_stat;
 mod fs;
@@ -169,6 +170,7 @@ pub use json::json_ensure;
 pub use machine::{boot_read, kernel_read, machine_reboot, BootId, KernelRelease, Reboot};
 pub use line::line_ensure;
 pub use probe::{body_output, probe, Probed, MAX_BODY as PROBE_MAX_BODY};
+pub use executable::{executable_inspect, Inspection};
 pub use read::{file_read, Content, Read};
 pub use resolved::{link_ensure, query_read as resolved_query_read};
 pub use trust::trust_ensure;
@@ -818,6 +820,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "file.read", &["file.read_sealed_guard"]),
         // `file.read` takes `entries`: the stored symlink target or a directory's names, bounded, without following the path.
         (5, "file.read", &["file.read_entries"]),
+        (5, "file.ensure", &["file.ensure_expected_link"]),
         // A refresh can require a package index, and a package ensure can verify its pin without writing.
         (5, "apt.index_refresh", &["apt.index_refresh_require_packages"]),
         (5, "package.ensure", &["package.ensure_verify_only"]),

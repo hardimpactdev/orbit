@@ -2,7 +2,7 @@
 use serde_json::{Value, json};
 
 use super::conn_tasks::environment_restart as restart;
-use super::fleet::rollout;
+use super::fleet::{cli_converge, rollout};
 use super::gateway::release;
 
 use crate::{
@@ -34,7 +34,7 @@ fn evidence(spec: &Value, stdout: &str) -> bool {
     let Ok(value) = serde_json::from_str::<Value>(stdout) else {
         return false;
     };
-    let exact = spec["expect"].as_object().is_some_and(|fields| {
+    let exact = (spec["expect"] == true && value.is_object()) || spec["expect"].as_object().is_some_and(|fields| {
         fields.iter().all(|(key, expected)| {
             if key == "execute" {
                 return expected == true
@@ -151,6 +151,7 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             let conn_restart = row.kind == restart::KIND;
             let settled = conn_restart.then(|| restart::settled(&steps)).flatten();
             let fleet_rollout = row.kind == rollout::KIND;
+            let fleet_cli = row.kind == cli_converge::KIND;
             let spec = |step: &StepRow| &plan["steps"][&step.name];
             let cleanup = |step: &StepRow| {
                 spec(step)["cleanup_after"].as_str().is_some_and(|parent| {
@@ -186,7 +187,7 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                         }
                 }),
             };
-            if fleet_rollout {
+            if fleet_rollout || fleet_cli {
                 let ending = waiting.is_none() && stop;
                 let by = if ending && timed_out {
                     Some("operation.timed_out")
@@ -195,7 +196,11 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                 } else {
                     None
                 };
-                rollout::checkpoint(&mut tx, &row, &mut state, &steps, by).await?;
+                if fleet_rollout {
+                    rollout::checkpoint(&mut tx, &row, &mut state, &steps, by).await?;
+                } else {
+                    cli_converge::checkpoint(&mut tx, &row, &mut state, &steps, by).await?;
+                }
             }
             let work = if let Some(step) = next {
                 if fleet_rollout && !rollout::admit_node(&mut tx, &row, step).await? {
@@ -203,6 +208,10 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                     continue;
                 }
                 let spec = spec(step);
+                if fleet_cli && !cli_converge::admit_node(&mut tx, &row, step, spec).await? {
+                    tx.commit().await?;
+                    continue;
+                }
                 if spec["action"] != step.action
                     || spec["node"] != step.node_id
                     || step.target != step.node_id.to_string()
@@ -235,8 +244,13 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                     tx.commit().await?;
                     continue;
                 };
-                if fleet_rollout {
-                    match rollout::prepare(&mut spec, step, &steps) {
+                if fleet_rollout || fleet_cli {
+                    let prepared = if fleet_rollout {
+                        rollout::prepare(&mut spec, step, &steps)
+                    } else {
+                        cli_converge::prepare(&mut spec, step, &steps)
+                    };
+                    match prepared {
                         Some(true) => {}
                         Some(false) => {
                             engine::step_update(
@@ -505,6 +519,8 @@ fn mutation_result(
                 })
             } else {
                 evidence(&json!({"expect": spec["receipt_expect"]}), stdout)
+                    && (spec["download_changes"] != true || serde_json::from_str::<Value>(stdout)
+                        .is_ok_and(|data| matches!(data["changes"].as_u64(), Some(0 | 1))))
             }
         },
     )
