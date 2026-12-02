@@ -294,6 +294,8 @@ Rotate's warm release build passed in 59.44 seconds. The owner released the comp
 
 All nine revisions remain public-only drafts outside the driver's 132 durable calls. The author verified 86 annotated panels and 143 source pins. [Public route ownership map](/home/agent/.t3/userdata/worktrees/workspace/t3-cd0f3ba3-a6bfc348fed465a6/spikes/laravel-rust-queue/public-route-design/README.md)
 
+**Doctor Inspect R2 requires revision.** The parent review is `a4936d83c35a1b8e30f0e25df9e026144c63704d`, blob `ca2cb72c075a59098e73b4536bb7c8ace41a946d`. The two explicit admission lookups and the later report observation are three distinct Node SELECTs. Keep the final read and its freshness and missing-row behavior. Capture the ordered roles once in PHP so eligible active roles get their exact stock service catalogs and the private evaluator uses the same rows and stored Units observation. The explicit managed role-only path adds one private exchange in the design, with neither measured savings nor a Doctor approval. The existing author is still assigned to Extension List. [Pinned parent review](doctor-inspect-r2-parent-review.md)
+
 | Contract | Revision commit | Chart blob | Brief blob |
 |---|---|---|---|
 | Extension List | `3ea69a8808b4562ce52ac67578253e5a566f580e` | [3b255bb630ea75b26e2a6f014bf8a0de14d5041d](/home/agent/.t3/userdata/worktrees/workspace/t3-cd0f3ba3-a6bfc348fed465a6/spikes/laravel-rust-queue/public-route-design/extension/list.mmd) | [36bf66fdc289ea07adb17ee503cd225a72913f9d](/home/agent/.t3/userdata/worktrees/workspace/t3-cd0f3ba3-a6bfc348fed465a6/spikes/laravel-rust-queue/public-route-design/extension/list.md) |
