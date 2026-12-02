@@ -10,7 +10,7 @@ sequenceDiagram
   participant GW as Gateway<br/>Laravel API
   CLI->>GW: task:start GROUP
   %%> Command:
-  %%> - POST /api/v1/tasks/{task}/start with Idempotency-Key. The group is external and parent level.
+  %%> - POST /api/v1/tasks/{task}/start with the optional Idempotency-Key. The group is external and parent level.
   Note over GW: Resolve copy admission
   %%> How:
   %%> - Replay the request kind, check the group and copy intent, and hand the key to the ordinary instance.create admission if eligible.

@@ -1,6 +1,6 @@
 # tasks.provision
 
-Draft for owner review on Beast 4225. [Numbered chart](provision.mmd) · chart blob `537c090af7fd4461c3707ad6ab627f5f68f677b4`.
+Draft for owner review on Beast 4225. [Numbered chart](provision.mmd) · chart blob `09b4c74767da7924f99cff034200ed6373ce8c3a`.
 
 ## Scope and ownership
 
@@ -8,9 +8,11 @@ Keep the PHP admission owner. The durable kind appears in definitions and the di
 
 ## One ordinary PHP comparison
 
-Use one already recorded group that fails normal task-copy eligibility and submit the same ordinary POST to each owner selection. Compare the exact refusal at the HTTP boundary and read the Operation counts. Expect zero new tasks.provision, zero instance.create and zero runtime dispatches on both legs. This is a registration and refusal control. Successful creation and Instance cleanup are outside this chart scope.
+Use one already recorded group whose Project refuses task-copy placement before source reads and submit the same ordinary POST to each owner selection. Compare the exact refusal at the HTTP boundary and read the Operation counts. Expect zero new tasks.provision, zero instance.create and zero runtime dispatches on both legs. This is a registration and refusal control. Successful creation and Instance cleanup are outside this chart scope.
 
 Comparison proposed and unrun.
+
+TaskStart owns key transfer and replay in instance.create, pre-reads before its transaction, and rechecks the group and seeded default under lock. The selected early refusal comparator uses a Project whose default shape fails InstancePlacement::taskCopy, so the zero runtime dispatch expectation does not rely on a later group refusal avoiding pre-reads.
 
 ## Source pins
 
@@ -29,3 +31,5 @@ All blobs are from `e41b21770bcdcebab1299b8476b61246484a48c5`.
 - `9d32535286de9084b67c04cce33581f6d786d3fb` `apps/gateway/app/Jobs/Operations/ReconcileSwampOperations.php`
 - `fed982d1170bfa4b39663bcb2f366cb5b97f7022` `apps/gateway/app/Domain/Engine/Engine.php`
 - `7bfd251c789e61f37baa7a4a9f8b9ec67d790a9e` `docs/reference/executor.md`
+- `7f9942fc2f8066377a12e3759461f740ecb4efc0` `apps/gateway/app/Domain/Tasks/TaskStart.php`
+- `ce73f1d4a1c496b80da2ba2fd940b5b9796b28e2` `apps/gateway/app/Domain/Instances/InstancePlacement.php`
