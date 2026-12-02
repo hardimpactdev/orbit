@@ -13,6 +13,7 @@ use App\Domain\Operations\OperationKinds;
 use App\Domain\Operations\OperationRecordCoordinator;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\Instance;
 use App\Models\Operation;
 use App\Support\ValidatedData;
@@ -36,6 +37,7 @@ final readonly class ConnLaunchSettlement implements OperationRecordCoordinator
         private PublishConnLaunchAction $publish,
         private CancelOperationAction $cancel,
         private NativeRunCancellation $nativeCancellation,
+        private ConnLaunchRustSettlement $rustSettlement,
     ) {}
 
     public function sweep(): void
@@ -197,10 +199,28 @@ final readonly class ConnLaunchSettlement implements OperationRecordCoordinator
             return;
         }
         $at = $dispatch->result['accepted_at'] ?? null;
-        if ($dispatch->status === OperationStatus::Succeeded && is_string($at)) {
-            $this->state->accepted($launch->id, $dispatch->id, Carbon::parse($at));
+        if (! RustReceiptPlan::owns($dispatch)) {
+            if ($dispatch->status === OperationStatus::Succeeded && is_string($at)) {
+                $this->state->accepted($launch->id, $dispatch->id, Carbon::parse($at));
+            }
+            $this->native->clearDispatchCopy($launch->refresh(), $dispatch);
+        } elseif (! isset($launch->state['launch_thread'])) {
+            $next = $this->rustSettlement->next($launch, $dispatch, settled: true);
+            if ($next === 'retire_copy') {
+                $this->native->clearDispatchCopy($launch, $dispatch);
+                $launch->refresh();
+                if (($launch->state['launch_dispatch_operation_id'] ?? null) !== $dispatch->id) {
+                    return;
+                }
+                $next = $this->rustSettlement->next($launch, $dispatch, settled: true);
+            }
+            if ($next === 'wait' || $next === 'retire_copy') {
+                return;
+            }
+            if ($next === 'publish' && $dispatch->status === OperationStatus::Succeeded && is_string($at)) {
+                $this->state->accepted($launch->id, $dispatch->id, Carbon::parse($at));
+            }
         }
-        $this->native->clearDispatchCopy($launch->refresh(), $dispatch);
         $launch->refresh();
         if (isset($launch->state['launch_thread'])) {
             $this->publish->execute($launch->id);

@@ -60,6 +60,7 @@ use Orbit\Extensions\Conn\Domain\ConnLaunchChild;
 use Orbit\Extensions\Conn\Domain\ConnLaunchDispatchSource;
 use Orbit\Extensions\Conn\Domain\ConnLaunchInstances;
 use Orbit\Extensions\Conn\Domain\ConnLaunchNativeWork;
+use Orbit\Extensions\Conn\Domain\ConnLaunchRustSettlement;
 use Orbit\Extensions\Conn\Domain\ConnLaunchSettlement;
 use Orbit\Extensions\Conn\Domain\ConnLaunchStage;
 use Orbit\Extensions\Conn\Domain\ConnLaunchState;
@@ -707,6 +708,58 @@ describe('Conn launch scope', function (): void {
 });
 
 describe('launch control and progress', function (): void {
+    it('sends only exact child settlement facts to the admission-bound Rust worker', function (): void {
+        $endpoint = 'http://127.0.0.1/api/v1/private/conn/launch-settlement';
+        Http::fake([$endpoint => Http::response(['next' => 'publish'])]);
+        $launch = new Operation;
+        $launch->forceFill(['id' => 81, 'state' => ['launch_dispatch_operation_id' => 82,
+            'launch_dispatch_copy_removed' => 82, 'launch_settlement_socket' => '/tmp/pinned-conn.sock']]);
+        $dispatch = new Operation;
+        $dispatch->forceFill(['id' => 82, 'status' => OperationStatus::Succeeded,
+            'state' => ['swamp_run_id' => 'engine-82', 'conn_launch_owner' => 81],
+            'result' => ['accepted_at' => '2026-12-02T21:15:58.000Z']]);
+
+        config(['orbit.rust_conn_operations_socket' => '/tmp/replacement-conn.sock']);
+        expect(ConnLaunchRustSettlement::socketOf($launch))->toBe('/tmp/pinned-conn.sock')
+            ->and(app(ConnLaunchRustSettlement::class)->next($launch, $dispatch, settled: true))->toBe('publish');
+
+        Http::assertSent(static fn ($request): bool => $request->url() === $endpoint && $request->data() === [
+            'expected' => ['parent' => 81, 'child' => 82, 'run' => 'engine-82'],
+            'observed' => ['attempt' => ['parent' => 81, 'child' => 82, 'run' => 'engine-82'], 'accepted_at' => '2026-12-02T21:15:58.000Z'],
+            'child_settled' => true,
+            'copy_retired' => true,
+        ]);
+    });
+
+    it('retires only the copy belonging to the durable dispatch owner before it publishes', function (bool $rust): void {
+        $id = callLaunchApi($this->phone, 'POST', 'conn/launches', $this->body, $this->key)->assertAccepted()->json('data.id');
+        $dispatch = launchFixtureDispatch($id);
+        $launch = Operation::query()->findOrFail($id);
+        $launch->update(['state' => [...$launch->state, 'launch_settlement_socket' => '/tmp/pinned-conn.sock',
+            ...($rust ? [] : ['launch_dispatch_copy_removed' => $dispatch->id])]]);
+        $dispatch->update(['status' => OperationStatus::Succeeded, 'result' => ['accepted_at' => now()->toISOString()],
+            'finished_at' => now(), 'error_code' => null, 'lock_key' => null,
+            'state' => [...$dispatch->state, ...($rust ? ['swamp_run_id' => 'engine-'.$dispatch->id,
+                'engine' => ['owner' => 'rust', 'receipt_plan' => ['kind' => $dispatch->kind, 'steps' => null]]] : [])]]);
+
+        Http::preventStrayRequests();
+        if ($rust) {
+            Http::fake(['http://127.0.0.1/api/v1/private/conn/launch-settlement' => static fn ($request) => Http::response([
+                'next' => $request->data()['copy_retired'] ? 'publish' : 'retire_copy',
+            ])]);
+        }
+        $settlement = app(ConnLaunchSettlement::class);
+        $settlement->advance($launch);
+        if ($rust) {
+            expect($launch->refresh()->state['launch_dispatch_copy_removed'])->toBe($dispatch->id);
+            Http::assertSentCount(2);
+            expect(Http::recorded()->map(static fn (array $exchange): bool => $exchange[0]->data()['copy_retired'])->all())->toBe([false, true]);
+        } else {
+            Http::assertNothingSent();
+        }
+        expect($launch->refresh()->status)->toBe(OperationStatus::Succeeded)
+            ->and(ConnLaunchIntent::query()->whereKey($id)->exists())->toBeFalse();
+    })->with(['stock child selected before commit' => false, 'Rust child' => true]);
     it('rechecks current target and profile access for both controls', function (): void {
         $id = callLaunchApi($this->phone, 'POST', 'conn/launches', $this->body, $this->key)->assertAccepted()->json('data.id');
         $this->desktop->accessibleNodes()->detach($this->host->id);
