@@ -191,7 +191,7 @@ it('recovers the lost zero-step start and sends distinct cancel and due wakes', 
     $notices = Event::dispatched(RecordBroadcast::class, fn (RecordBroadcast $notice): bool => $notice->type->value === 'operation.updated')
         ->map(static fn (array $args): RecordBroadcast => $args[0]);
     expect($notices->pluck('channel')->all())->toBe(['operation.'.$id, 'orbit'])
-        ->and($notices->map(static fn (RecordBroadcast $notice): int => $notice->broadcastWith()['data']['sequence'])->all())->toBe([2, 2]);
+        ->and($notices->map(static fn (RecordBroadcast $notice): int => $notice->broadcastWith()['data']['sequence'])->values()->all())->toBe([2, 2]);
     $cancel()->assertOk()->assertJsonPath('data.sequence', 2);
 
     $this->travel(10)->minutes();
