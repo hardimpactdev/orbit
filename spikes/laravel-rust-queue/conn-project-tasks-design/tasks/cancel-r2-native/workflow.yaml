@@ -1,0 +1,22 @@
+id: e34c6e33-e4e7-49c3-890c-fde868d0ecba
+name: task-cancel-r2-pair
+version: 1
+description: Compare the matched stock and Rust owners for an ordinary durable Task cancellation.
+jobs:
+  - name: comparison
+    steps:
+      - name: ordinary-cancel-pair
+        task:
+          type: behavior
+          behaviorType: command/shell
+          behaviorName: task-cancel-r2-pair
+          methodName: execute
+          inputs:
+            run: /home/orbit/task-cancel-r2-05d1c0/tools/pair
+      - name: settlement-notices-and-cleanup
+        dependsOn: [{step: ordinary-cancel-pair, condition: {type: succeeded}}]
+        task:
+          type: assert
+          expr: 'steps["ordinary-cancel-pair"].outputs.stdout.contains("matched_cancel_replay_notices=yes fixture_disposed=yes")'
+          message: Matched keyed cancels settled, replayed and delivered the expected notices in the disposable fixtures.
+          severity: high

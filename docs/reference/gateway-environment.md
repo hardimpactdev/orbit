@@ -53,6 +53,12 @@ To serve Firewall and Activity together, set both family sockets on PHP. Start t
 
 An unreachable socket returns HTTP 503 with `activity.gateway_unavailable`. Clear the PHP setting, rebuild the cache and reload the web workers to serve both reads in PHP. Neither read starts an Operation.
 
+## Task cancel in the development spike
+
+For the scoped record-only comparison, set `ORBIT_RUST_TASK_CANCEL_SOCKET` to the same absolute Unix socket path in PHP and the Rust `serve` process. Both processes run under the same account and use the same local `DB_DATABASE` and `ORBIT_HOME`. Give the socket its own mode-0700 directory. Set `ORBIT_RUST_TASK_CANCEL_STORE` in PHP to the opened SQLite file's decimal `device:inode` pair. Apply the Task cancel effects migration and keep the matched PHP relay available with `ORBIT_RUST_ENGINE_SOCKET` configured.
+
+The keyed public POST selects Rust for a workspace-free `todo` group with no approval, unsettled work, or assistance and question changes. PHP holds its task execution lock and sends a reference to that same flock with the private request. Rust qualifies the descriptor and the writable SQLite handle before it records the cancellation. PHP serves the committed result and relays the notices. A lost reply can return `tasks.cancel_writer_unavailable` when settlement already committed. Repeat the same key to recover the original Operation. Drain the writer and pending notices before replacing its SQLite file or the matched relay.
+
 ## Required Swamp SSH identity
 
 Every deployment must set `ORBIT_SWAMP_SSH_PUBLIC_KEY` to the OpenSSH public key of the swamp role worker identity (`ssh-keygen -y -f /etc/orbit/node-proxy/id_ed25519` on the swamp Node). Without a valid key, SSH-backed operations refuse with HTTP 503 (`swamp.ssh_identity_unavailable`). Update this key whenever rotating that identity.
