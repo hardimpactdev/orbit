@@ -3,9 +3,7 @@
   "family": "fleet",
   "operations": {
     "fleet.cli_converge": {
-      "blockers": [
-        "Run the paired proof in the main workspace with the rebuilt executor and Rust worker on the disposable nested fleet."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:25:43Z",
         "approved_by": "delegated-parent",
@@ -18,7 +16,7 @@
       },
       "family": "fleet",
       "implementation": {
-        "commit": null,
+        "commit": "b05e601bf13cd9235538429aabd809fac5df8399",
         "missing_primitives": [],
         "rust_modules": [
           "src/families/fleet/cli_converge.rs"
@@ -28,16 +26,16 @@
         "uses_orbit_nats": true
       },
       "kind": "fleet.cli_converge",
-      "stage": "implemented",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "cli-converge-versioned-profile",
-          "evidence_path": "spikes/laravel-rust-queue/swamp/fleet/cli_converge/evidence/validation.json",
-          "notes": "Persistent paired proof and disposable CI Node driver are implemented. The cited validation predates this driver. Paired execution is pending.",
-          "php_vs_rust_parity": false,
-          "run_id": null,
-          "verdict": "planned",
-          "verified_at": null,
+          "evidence_path": "spikes/laravel-rust-queue/swamp/fleet/cli_converge/evidence/paired-versioned-profile.json",
+          "notes": "Both persistent Swamp legs used public admission on fresh disposable CI Nodes, verified ordered unchanged/converged outcomes and matching CLI/profile state, and left zero fixture resources.",
+          "php_vs_rust_parity": true,
+          "run_id": "e7e0e7e7-5f2d-4c73-90ca-b2e5b4b06b34",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:28:37Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/fleet/cli_converge/proof.yaml"
         }
       ]
