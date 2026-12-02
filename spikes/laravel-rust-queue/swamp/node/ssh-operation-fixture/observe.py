@@ -195,7 +195,7 @@ else:
     UUID(run_id)
     assert not graph
     native_job = "inventory" if inventory else "ssh_access"
-    native_steps = ["Publish the inventory"] if inventory else ["Write the Orbit keys", "Log in with Swamp identity"]
+    native_steps = ["Publish the inventory"] if inventory else ["Log in with Swamp identity"]
     history = json.loads(output(
         "swamp", "workflow", "history", "get", run_id, "--server", "ws://127.0.0.1:9418",
         "--token-file", str(base / "user-read.token"), "--json",

@@ -59,7 +59,7 @@ jobs:
                   assert type(leg["terminal_ms"]) is int and leg["terminal_ms"] >= 0
               assert php["observations"] == rust["observations"]
               UUID(php["native_run_id"])
-              assert php["native_steps"] == ['Write the Orbit keys', 'Log in with Swamp identity']
+              assert php["native_steps"] == ['Log in with Swamp identity']
               assert php["signed_orders"] == php["signed_receipts"] == 0
               assert rust["native_steps"] == [] and rust["native_run_id"] is None
               assert rust["signed_orders"] == rust["signed_receipts"] == 1
