@@ -1,15 +1,15 @@
 {
   "scenario_id": "observer-delivery-in-order",
   "stock_source": "47078b4aa4",
-  "rust_source": "eeb752ae3b",
-  "recorded_at": "2026-12-02T22:20:58Z",
+  "rust_source": "dc08612b6e",
+  "recorded_at": "2026-12-02T22:53:30Z",
   "outer_teardown_under_flock": true,
   "runs": [
     {
       "owner": "php",
-      "proof_run_id": "17e94b81-c00c-4acf-8040-2268a271a1e9",
+      "proof_run_id": "099828c3-f344-4135-b224-98db7efc1de7",
       "operation_id": 1,
-      "product_run_id": "7fa6b498-f60a-41e5-8eb2-a7091c94193e",
+      "product_run_id": "3cda795a-9106-429e-81ea-b25077c810d3",
       "ordered_outcomes": [
         "converged",
         "unchanged"
@@ -23,7 +23,7 @@
     },
     {
       "owner": "rust",
-      "proof_run_id": "938a20ee-edd3-4601-8dfc-e83d3457ca6f",
+      "proof_run_id": "538b7161-881b-4467-9ade-6feb0791a9a2",
       "operation_id": 1,
       "product_run_id": "engine-1",
       "ordered_outcomes": [

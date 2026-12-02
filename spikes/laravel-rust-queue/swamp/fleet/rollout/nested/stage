@@ -43,6 +43,10 @@ run_owner() (
         fi
         if (( original != 0 && owns_base )); then
             orbit grep -E '^(gateway (launch|runtime) error line [0-9]+|artifact readiness: (Caddy|curl) exit [0-9]+)$' "$base/launch.err" >&2 || true
+            orbit cat "$base/proof.json" 2>/dev/null | jq -ce 'select(type == "object") |
+                {proof_run_id:(.id // .runId),status,failed_steps:[.jobs[]?.steps[]? | select(.status=="failed") | .name]}' >&2 || true
+            orbit cat "$base/terminal.json" 2>/dev/null | jq -ce '.data | select(type == "object") |
+                {operation_status:.status,error_code:(.error.code // .error_code)}' >&2 || true
         fi
         if (( owns_unit )); then
             remote systemctl stop "$unit" 2>/dev/null || true
@@ -230,6 +234,8 @@ JSON
     orbit cat "$base/keys/gateway.pub" >"$private/gateway-signing.pub"
     for index in 0 1; do
         name=${names[$index]}
+        served=$(incus exec "$name" -- curl --noproxy '*' -fsS --max-time 10 https://artifact.orbit/orbit-agent | sha256sum)
+        [[ ${served%% *} == "$digest" ]]
         incus exec "$name" -- install -d -m 0755 /etc/orbit/executor /var/lib/orbit/executor
         printf '%s\n' "$((index+2))" >"$private/node"
         printf 'host\n' >"$private/enabled"

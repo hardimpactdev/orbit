@@ -201,11 +201,11 @@
         {
           "case_id": "observer-delivery-in-order",
           "evidence_path": "spikes/laravel-rust-queue/swamp/fleet/rollout/evidence/observer-delivery-in-order.json",
-          "notes": "Public Rust observer rollout matched PHP run 17e94b81-c00c-4acf-8040-2268a271a1e9. Both verified ordered results, one and zero restarts, unchanged CLI/profile/converge state and zero leftovers.",
+          "notes": "Rust source dc08612b6e matched stock proof 099828c3-f344-4135-b224-98db7efc1de7. Both verified ordered results, one and zero restarts, unchanged CLI/profile/converge state and zero leftovers.",
           "php_vs_rust_parity": true,
-          "run_id": "938a20ee-edd3-4601-8dfc-e83d3457ca6f",
+          "run_id": "538b7161-881b-4467-9ade-6feb0791a9a2",
           "verdict": "passed",
-          "verified_at": "2026-12-02T22:20:58Z",
+          "verified_at": "2026-12-02T22:53:30Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/fleet/rollout/proof.yaml"
         }
       ]
@@ -213,5 +213,5 @@
   },
   "owner_instance": "mig-instance-fleet",
   "schema_version": 1,
-  "updated_at": "2026-12-02T22:20:58Z"
+  "updated_at": "2026-12-02T22:53:30Z"
 }
