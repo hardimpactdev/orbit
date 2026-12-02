@@ -29,6 +29,104 @@
       "stage": "approved",
       "swamp_proofs": []
     },
+    "node.agent_rekey": {
+      "blockers": [
+        "Private handoff and independent recovery need proof before candidate selection."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:24:24Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "013dd35f876c6f3fc16927065ab8112c1421fce0",
+        "brief_path": "spikes/laravel-rust-queue/cluster-tool-node-design/node-agent-rekey-review.md",
+        "path": "spikes/laravel-rust-queue/cluster-tool-node-design/node-agent-rekey.mmd",
+        "revision": "R1",
+        "scope_notes": "One managed Linux observation-agent rekey attempt with independent executor access. Covers sealed write, restart, independent checks and Gateway verifier promotion.",
+        "status": "approved"
+      },
+      "family": "node",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Sealed operation-bound input for one private host file ensure.",
+          "Match-only read for one private host file against an admitted digest."
+        ],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "node.agent_rekey",
+      "stage": "approved",
+      "swamp_proofs": []
+    },
+    "node.base_inventory": {
+      "blockers": [
+        "Authenticated fixed-collector transport on the existing SSH identity holder is open. Disposable Swamp authorization and services fixture are outstanding."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:24:24Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "b1521365a416307de047fd33ca14adfd836de9a9",
+        "brief_path": "spikes/laravel-rust-queue/cluster-tool-node-design/node-base-inventory-review.md",
+        "path": "spikes/laravel-rust-queue/cluster-tool-node-design/node-base-inventory.mmd",
+        "revision": "R1",
+        "scope_notes": "Services profile on stock Node ID 17 only. Preserve fixed collector, bounded results and private verifier handling. Router and Swamp profiles are excluded.",
+        "status": "approved"
+      },
+      "family": "node",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "node.base_inventory",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "base-inventory-services-bounded-observation",
+          "evidence_path": null,
+          "notes": "Stock PHP baseline scaffold. Native execution awaits fixture adapter and disposable Swamp authorization.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/node/base_inventory/proof.yaml"
+        }
+      ]
+    },
+    "node.converge": {
+      "blockers": [
+        "Proof must pin current phase-digest inputs and independent end checks before selection."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:24:24Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "d92410d42ebc0f9c103d0d5bf4c03bd8a8f80fd7",
+        "brief_path": "spikes/laravel-rust-queue/cluster-tool-node-design/node-converge-review.md",
+        "path": "spikes/laravel-rust-queue/cluster-tool-node-design/node-converge.mmd",
+        "revision": "R1",
+        "scope_notes": "Already-converged manual Linux base scope with saved mutation digests. Covers platform, agent and CLI checks without writes. Changed phases, automatic, release and full scopes are excluded.",
+        "status": "approved"
+      },
+      "family": "node",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Typed host OS release and machine architecture evidence.",
+          "Bounded link resolution with a digest tied to the same resolved file, or equivalent proven resource fencing."
+        ],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "node.converge",
+      "stage": "approved",
+      "swamp_proofs": []
+    },
     "node.remove": {
       "blockers": [
         "Read WireGuard Hub key readiness without exporting private material.",
@@ -168,9 +266,114 @@
       "kind": "node.role_remove",
       "stage": "approved",
       "swamp_proofs": []
+    },
+    "node.ssh_access_converge": {
+      "blockers": [
+        "Authenticated fresh pinned login through the existing identity holder and common account-file writer hold are open. Disposable Swamp authorization is outstanding."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:24:24Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "7d7cf12bf2ed9d40ba760b8341b7e618100f55d3",
+        "brief_path": "spikes/laravel-rust-queue/cluster-tool-node-design/node-ssh-access-converge-review.md",
+        "path": "spikes/laravel-rust-queue/cluster-tool-node-design/node-ssh-access-converge.mmd",
+        "revision": "R1",
+        "scope_notes": "One recorded Swamp role key on a pinned Linux non-root account. Preserve unmanaged entries and stock digest reuse, then prove fresh login. macOS and additional keys are excluded.",
+        "status": "approved"
+      },
+      "family": "node",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "One host authorized_keys entry ensure by parsed public-key type and body, with append and metadata preservation."
+        ],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "node.ssh_access_converge",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "ssh-access-preserves-operator-line",
+          "evidence_path": null,
+          "notes": "Stock PHP baseline scaffold. Native execution awaits fixture adapter and disposable Swamp authorization.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/node/ssh_access_converge/proof.yaml"
+        }
+      ]
+    },
+    "node.update": {
+      "blockers": [
+        "Cross-owner Gateway hold for Node settings, lifecycle and the exact apps root is unresolved."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:24:24Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "c4c8f634eeb69837d5ecc5c2fac2a2fb7b0ed530",
+        "brief_path": "spikes/laravel-rust-queue/cluster-tool-node-design/node-update-review.md",
+        "path": "spikes/laravel-rust-queue/cluster-tool-node-design/node-update.mmd",
+        "revision": "R1",
+        "scope_notes": "Explicit apps-root-only change on an active enrolled Linux app-dev Node. Record-only response documented. Combined patches, resets and other placements remain stock-owned.",
+        "status": "approved"
+      },
+      "family": "node",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "node.update",
+      "stage": "approved",
+      "swamp_proofs": []
+    },
+    "node.worker_known_hosts": {
+      "blockers": [
+        "Disposable co-role workers and fixture-local product Swamp authorization are required for native comparison. Historical candidate exists; ADR 0275 migration and native parity are pending."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:24:24Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "6fa18811456c342f7d07ceff096ba2368b89c7f1",
+        "brief_path": "spikes/laravel-rust-queue/cluster-tool-node-design/node-worker-known-hosts-r2-review.md",
+        "path": "spikes/laravel-rust-queue/cluster-tool-node-design/node-worker-known-hosts-r2.mmd",
+        "revision": "R2",
+        "scope_notes": "First pin on a sole stable Linux Swamp worker. Existing plain file and parent, settled earlier writers, exclusive writer window and same account and namespace across slots. General mixed-owner admission is out of scope.",
+        "status": "approved"
+      },
+      "family": "node",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "node.worker_known_hosts",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "worker-known-hosts-first-pin-stable-worker",
+          "evidence_path": null,
+          "notes": "Stock PHP baseline scaffold. Native execution awaits fixture adapter and disposable Swamp authorization.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/node/worker_known_hosts/proof.yaml"
+        }
+      ]
     }
   },
   "owner_instance": "mig-node-tool",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:22:03Z"
+  "updated_at": "2026-12-02T13:27:11Z"
 }

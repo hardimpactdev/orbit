@@ -1,6 +1,6 @@
 sequenceDiagram
   %% Optimized R1. PHP and documentation source e41b21770bcdcebab1299b8476b61246484a48c5.
-  %% status: draft
+  %% status: approved
   %% command: node:ssh-access:converge
   %% kind: node.ssh_access_converge
   autonumber
@@ -19,7 +19,7 @@ sequenceDiagram
   %%> - The empty-body target POST and generated MCP invocation use active peer and directed target grant. The API has no dedicated Orbit CLI action in the pin.
   Note over GW: Reuse or qualify<br/>matching access digest
   %%> Requirements:
-  %%> - Replay the keyed request or matching queued, running or ready success. For fresh work require pinned active Linux, one exact recorded role key, non-root managed account, proven authorized_keys primitive and a pinned identity-holder login path.
+  %%> - Replay the keyed request or the latest matching queued, running or ready success. For fresh work require pinned active Linux, one exact recorded role key, non-root managed account, proven authorized_keys primitive and a pinned identity-holder login path.
   GW->>EN: Bind access publication
   %%> How:
   %%> - Freeze target, key digest and owner with the shared account-file hold before any append. Require replay and fencing on the exact file and account. A fresh request outside this gate stays on its stock owner.
@@ -38,9 +38,9 @@ sequenceDiagram
   W-->>EN: Return login evidence
   %%> Result:
   %%> - Use a bounded, authenticated read result. One signed mutation order and receipt and one separate pinned SSH probe on success. Probe transport capability remains open.
-  Note over EN: Project access readiness<br/>ssh_access_ready · digest
+  Note over EN: Project access readiness<br/>ssh_access_ready
   %%> Result:
-  %%> - Write the digest to NodeFootprint only after proven login and once per Operation. On failure keep accepted keys and the previous footprint. Reconcile ambiguous orders with the original hold and owner.
+  %%> - Write the digest to NodeFootprint only after proven login and once per Operation. On failure keep accepted keys and the previous footprint. Cancel before dispatch without writing. Reconcile ambiguous orders with the original hold and owner through timeout or cancellation. Use orbit_nats::machine and orbit_nats::subjects for the signed exchange.
   CLI->>GW: operation:show ID
   %%> Input:
   %%> - Observe status and the stock result through the authorized Operation read.

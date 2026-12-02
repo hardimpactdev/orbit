@@ -2,6 +2,12 @@
 
 Design only. Rotate the observation agent secret on an active managed Linux Node while keeping the executor's machine-bus identity independent. [Optimized chart](node-agent-rekey.mmd)
 
+## Phase 1 source review
+
+Stock reference is `origin/main` at `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`. The transport contract is ADR 0275 and #4490 at `f9f06d2cb1917ed750371897a5805e0af5b797fe` on the migration base. The earlier pins below identify the historical design and fixture.
+
+The private write and match-only read are separate gaps. file.ensure accepts a public blob or a same-host plain source. Shared sealed-box crypto alone does not provide sealed executor input for file.ensure. Reuse systemd.unit.restart with parity=false and systemd.unit.read. Keep any rekey policy and credential promotion in Gateway.
+
 ## Existing and source pins
 
 PHP and docs use source `e41b21770bcdcebab1299b8476b61246484a48c5`. The table records the exact blobs.
