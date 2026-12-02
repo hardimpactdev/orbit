@@ -1,6 +1,6 @@
 sequenceDiagram
-  %% Candidate design from pinned PHP. See server-close.md.
-  %% status: draft
+  %% Migration scope reviewed against origin/main. See server-close.md.
+  %% status: approved
   %% command: database:server:update
   %% kind: database_server.close
   autonumber
@@ -25,7 +25,7 @@ sequenceDiagram
   %%> - Return the committed Operation ID for ordinary polling.
   GW->>R: Wake bound worker
   %%> Inputs:
-  %%> - Load the persisted target, revision, capabilities and exact sequence. Sign one order per resource call.
+  %%> - Load the persisted worker owner, target, revision, capabilities and sequence. Use orbit-nats machine types and subject builders.
   R->>N: Read exact container<br/>docker.container.read
   %%> How:
   %%> - Pin the first signed container ID, running start instant and image.
@@ -34,7 +34,7 @@ sequenceDiagram
   %%> - Require the admitted endpoint and a saveable ACL file on this run.
   R->>N: Close default ACL<br/>valkey.acl_user.ensure
   %%> How:
-  %%> - Check default sessions, set the credential hash, save the ACL, and close other default sessions as stock does.
+  %%> - Check default sessions, set the credential hash, save and read back the ACL, and close other default sessions as stock does.
   N-->>R: Saved ACL receipt
   %%> Returns:
   %%> - Confirm live and persisted ACL state. Report a competing session as in-use.
@@ -52,6 +52,10 @@ sequenceDiagram
   Note over GW,R: Settle failure
   %%> Result:
   %%> - Retain the recorded value on refusal or uncertain persistence. Use exact evidence to settle, and never reopen access as rollback.
+  else Cancelled, interrupted or timed out
+  Note over GW,R: Stop issuing orders
+  %%> Result:
+  %%> - Preserve the stock terminal status and any confirmed effects. Hold uncertain resources until the journal settles and the effect is quiescent.
   end
   loop Until terminal
   CLI->>GW: operation:show OPERATION

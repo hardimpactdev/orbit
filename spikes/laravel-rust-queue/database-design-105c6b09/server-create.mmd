@@ -1,6 +1,6 @@
 sequenceDiagram
-  %% Candidate design from pinned PHP. See server-create.md.
-  %% status: draft
+  %% Migration scope reviewed against origin/main. See server-create.md.
+  %% status: approved
   %% command: database:server:create
   %% kind: database_server.create
   autonumber
@@ -25,19 +25,19 @@ sequenceDiagram
   %%> - Return the committed Operation ID for ordinary polling.
   GW->>R: Wake bound worker
   %%> Inputs:
-  %%> - Load the persisted target, revision, capabilities and exact sequence. Sign one order per resource call.
+  %%> - Load the persisted worker owner, target, revision, capabilities and sequence. Use orbit-nats machine types and subject builders.
   R->>N: Ensure image present<br/>docker.image.ensure
   %%> How:
   %%> - Resolve and verify the admitted image by digest. Record the image ID.
   R->>N: Ensure dedicated volume<br/>docker.volume.ensure
   %%> How:
-  %%> - Use a named local volume with a stock ACL path. Bind its identity, mount root and provenance.
+  %%> - Use a named local volume with a stock ACL path. Require new or same-attempt ownership labels and attest its mount root.
   R->>N: Install initial ACL file<br/>file.ensure sealed create
   %%> How:
   %%> - Use the exact volume file, private mode and sealed hash-only contents. Read back the digest before container start.
-  R->>N: Provision the container<br/>docker.container.provision
+  R->>N: Provision the container<br/>docker.container.ensure
   %%> How:
-  %%> - Bind the admitted typed Valkey profile, image, mount and private ports. Start and read back the exact run.
+  %%> - Use the extended create profile for Valkey, pinned image, mount, ownership and private ports. Start and read back the exact run.
   R->>N: Read container health<br/>exact run within 60 seconds
   %%> How:
   %%> - Require the stock healthy observation for this run with the pinned mount, spec and ports.
@@ -52,6 +52,10 @@ sequenceDiagram
   Note over GW,R: Settle failure
   %%> Result:
   %%> - Project the stock failed step, retaining reservations and exact resource identities for reconciliation.
+  else Cancelled, interrupted or timed out
+  Note over GW,R: Stop issuing orders
+  %%> Result:
+  %%> - Preserve the stock terminal status and any confirmed effects. Hold uncertain resources until the journal settles and the effect is quiescent.
   end
   loop Until terminal
   CLI->>GW: operation:show OPERATION

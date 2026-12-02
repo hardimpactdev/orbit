@@ -1,0 +1,116 @@
+{
+  "earlier_runs": [
+    {
+      "cleanup": "succeeded",
+      "finding": "Fixture setup used the container default OS account. The rerun uses the postgres OS account for stock peer authentication.",
+      "run_id": "9c7772de-4842-41ba-84d9-320fa7349ede",
+      "status": "failed"
+    }
+  ],
+  "expected": [
+    "HTTP 202 and succeeded with backend=active",
+    "Reader appears in the public user list",
+    "Password login selects an existing row and cannot insert",
+    "Password login selects a table created later by the owner",
+    "Cleanup verifies zero fixture records, containers and volumes"
+  ],
+  "fixture": "mddb-733734c08462b162",
+  "jobs": [
+    {
+      "name": "exercise",
+      "status": "succeeded",
+      "steps": [
+        {
+          "duration": 216213,
+          "name": "apply-and-observe",
+          "observed": [
+            {
+              "kind": "database_server.create",
+              "operation_id": 439,
+              "result": {
+                "backend": "active"
+              },
+              "status": "succeeded"
+            },
+            {
+              "kind": "database.create",
+              "operation_id": 457,
+              "result": {
+                "backend": "active"
+              },
+              "status": "succeeded"
+            },
+            {
+              "kind": "database_user.create",
+              "operation_id": 460,
+              "result": {
+                "backend": "active"
+              },
+              "status": "succeeded"
+            },
+            {
+              "case": "user-create",
+              "effect_verified": true
+            }
+          ],
+          "status": "succeeded"
+        },
+        {
+          "duration": 30,
+          "name": "verify-effect",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "duration": 81977,
+          "name": "remove-fixture",
+          "observed": [
+            {
+              "kind": "database.destroy",
+              "operation_id": 467,
+              "result": {
+                "backend": "absent"
+              },
+              "status": "succeeded"
+            },
+            {
+              "kind": "database_server.destroy",
+              "operation_id": 476,
+              "result": {
+                "backend": "absent"
+              },
+              "status": "succeeded"
+            },
+            {
+              "case": "user-create",
+              "leftovers": 0
+            }
+          ],
+          "status": "succeeded"
+        },
+        {
+          "duration": 4,
+          "name": "verify-zero-leftovers",
+          "status": "succeeded"
+        }
+      ]
+    }
+  ],
+  "php_source": "592bb9ef8beb92b355ddb25476ec3d51e93505bc",
+  "php_vs_rust_parity": false,
+  "reviewed_php_source": "3c2770a9d8422540e6dfd48c8af2491ee4e4cd96",
+  "run_id": "ab6837bb-1ba2-4f65-86ac-f1b72e68c310",
+  "scenario_id": "migration-database-user-create-php",
+  "swamp_version": "20261114.210101.0-sha.537e03d1",
+  "timing": {
+    "completedAt": "2026-12-02T13:33:04.389Z",
+    "duration": 298373,
+    "startedAt": "2026-12-02T13:28:06.016Z"
+  },
+  "verdict": "passed"
+}

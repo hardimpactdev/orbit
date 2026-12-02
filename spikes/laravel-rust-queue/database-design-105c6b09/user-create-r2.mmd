@@ -1,6 +1,6 @@
 sequenceDiagram
-  %% Candidate design from pinned PHP. See user-create-r2.md.
-  %% status: draft
+  %% Migration scope reviewed against origin/main. See user-create-r2.md.
+  %% status: approved
   %% command: database:user:create
   %% kind: database_user.create
   autonumber
@@ -25,7 +25,7 @@ sequenceDiagram
   %%> - Return the committed Operation ID for ordinary polling.
   GW->>R: Wake bound worker
   %%> Inputs:
-  %%> - Load the persisted target, revision, capabilities and exact sequence. Sign one order per resource call.
+  %%> - Load the persisted worker owner, target, revision, capabilities and sequence. Use orbit-nats machine types and subject builders.
   R->>N: Bind Docker run and TCP<br/>read plus session guard
   %%> How:
   %%> - Hold the exact run, private endpoint and sealed admin credential across each fixed host psql call.
@@ -47,11 +47,15 @@ sequenceDiagram
   alt Confirmed outcome
   Note over GW,R: Project terminal result
   %%> Result:
-  %%> - Upsert the admitted DatabaseUser and publish the stock terminal result only after every check and login attestation.
+  %%> - Upsert the admitted DatabaseUser and project backend=active only after every check and login attestation.
   else Refusal or uncertain effect
   Note over GW,R: Settle failure
   %%> Result:
   %%> - Retain stock failure, hold and partial evidence until pending writes are reconciled. A matching name or count cannot authorize adoption.
+  else Cancelled, interrupted or timed out
+  Note over GW,R: Stop issuing orders
+  %%> Result:
+  %%> - Preserve the stock terminal status and any confirmed effects. Hold uncertain resources until the journal settles and the effect is quiescent.
   end
   loop Until terminal
   CLI->>GW: operation:show OPERATION

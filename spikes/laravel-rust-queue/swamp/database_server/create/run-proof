@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+proofs=$(cd "$here/../.." && pwd)
+case "${1:-}" in
+    database_server/create|database_server/destroy|database_server/close|database_user/create)
+        workflow_file="$proofs/$1/proof.yaml"
+        ;;
+    *)
+        printf '%s\n' 'Usage: run-proof database_server/{create,destroy,close} or database_user/create' >&2
+        exit 2
+        ;;
+esac
+read -r _ workflow < <(sed -n '2p' "$workflow_file")
+uuid=$(openssl rand -hex 8)
+fixture="mddb-$uuid"
+directory="/home/orbit/mddb-phase1-$uuid"
+incus_bin=$(command -v incus || printf '%s\n' /opt/incus/bin/incus)
+
+remote() {
+    "$incus_bin" exec nested-gateway -- runuser -u orbit -- "$@"
+}
+
+remote mkdir -m700 "$directory"
+remote sh -ec '
+    cd "$1"
+    . ~/.config/swamp/env.sh
+    unset SWAMP_SERVE_URL SWAMP_SERVER_URL SWAMP_SERVER_TOKEN_FILE SWAMP_REPO_DIR
+    swamp repo init repo --tool none --no-vault --json >/dev/null
+' sh "$directory"
+remote sh -ec 'umask 077; cat > "$1/fixture.py"' sh "$directory" <"$here/fixture.py"
+remote sh -ec 'umask 077; cat > "$1/repo/workflows/workflow-$2.yaml"' sh "$directory" "$workflow" <"$workflow_file"
+remote sh -ec '
+    cd "$1/repo"
+    . ~/.config/swamp/env.sh
+    unset SWAMP_SERVE_URL SWAMP_SERVER_URL SWAMP_SERVER_TOKEN_FILE SWAMP_REPO_DIR
+    swamp workflow run "$2" --input "fixture=$3" --input "adapter=$1/fixture.py" --json
+' sh "$directory" "$workflow" "$fixture"

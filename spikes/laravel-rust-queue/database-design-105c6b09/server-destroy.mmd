@@ -1,6 +1,6 @@
 sequenceDiagram
-  %% Candidate design from pinned PHP. See server-destroy.md.
-  %% status: draft
+  %% Migration scope reviewed against origin/main. See server-destroy.md.
+  %% status: approved
   %% command: database:server:destroy
   %% kind: database_server.destroy
   autonumber
@@ -18,26 +18,35 @@ sequenceDiagram
   %%> - syntax: `orbit database:server:destroy SLUG [--force] [--json]`
   Note over GW: Select and bind plan
   %%> Requirements:
-  %%> - Require an empty Server, a recorded Docker Process and no competing Server, Process or database operation.
+  %%> - Require an empty Server and no competing Server, Process or database operation. Bind recorded ownership when a Process exists.
   %%> - Pin Node, Server and Process revisions, container name, immutable instance identity evidence and retained volume.
-  GW-->>CLI: 202 Accepted<br/>OPERATION
+  alt No Process
+  Note over GW: Remove the Server record
   %%> Result:
-  %%> - Return the committed Operation ID for ordinary polling.
+  %%> - In the admission transaction record a succeeded Operation with backend absent and delete the Server. Issue zero orders.
+  GW-->>CLI: 202 Accepted<br/>SUCCEEDED OPERATION
+  else Managed Docker Process
+  Note over GW: Record removal
+  %%> Result:
+  %%> - Commit the Operation and mark the Server removing in the admission transaction.
+  GW-->>CLI: 202 Accepted<br/>OPERATION
   GW->>R: Wake bound worker
   %%> Inputs:
-  %%> - Load the persisted target, revision, capabilities and exact sequence. Sign one order per resource call.
+  %%> - Load the persisted worker owner, target, revision, capabilities and sequence. Use orbit-nats machine types and subject builders.
   R->>N: Read exact container<br/>docker.container.read
   %%> How:
   %%> - Bind the first signed ID, start instant and image for this name.
   N-->>R: Bound container run
   %%> Returns:
-  %%> - Compare the exact observation with the recorded owner. A foreign or uncertain identity refuses.
+  %%> - Accept authoritative absence or compare the exact observation with the recorded owner. Refuse foreign or uncertain identity.
+  opt Owned container present
   R->>N: Remove bound container<br/>docker.container.ensure
   %%> How:
   %%> - Use proposed expected-ID fencing and force absence for this container only. Keep the data volume.
   N-->>R: Container absent receipt
   %%> Returns:
   %%> - Require authoritative exact-ID and exact-name absence after DELETE. A different container is a conflict.
+  end
   alt Confirmed outcome
   Note over GW,R: Project terminal result
   %%> Result:
@@ -46,6 +55,11 @@ sequenceDiagram
   Note over GW,R: Settle failure
   %%> Result:
   %%> - Project the stock removal failure and retain both records when removal or readback is uncertain. Reconcile the original order before releasing its fence.
+  else Cancelled, interrupted or timed out
+  Note over GW,R: Stop issuing orders
+  %%> Result:
+  %%> - Preserve the stock terminal status and any confirmed effects. Hold uncertain resources until the journal settles and the effect is quiescent.
+  end
   end
   loop Until terminal
   CLI->>GW: operation:show OPERATION
