@@ -40,9 +40,7 @@
     },
     "analytics.enable": {
       "blockers": [
-        "PHP admission takes the shared Route publication hold and receipt projection verifies it remains owned. Rust admission and the publication graph are still required.",
-        "The shared Rust Route dispatcher and terminal handoff need additive Analytics enable hooks before the graph can reuse the existing signing, Caddy publication and private TLS readback steps.",
-        "Qualify authenticated Plausible access and run the paired proof against the ordinary Gateway routes."
+        "Run the paired ordinary Gateway proof with a disposable Plausible site and one private Router, verifying staged Caddy publication and tracking JavaScript over the private TLS route."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:55:47Z",
@@ -56,10 +54,12 @@
       "family": "analytics",
       "implementation": {
         "missing_primitives": [],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/core_ops/analytics_enable.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "analytics.enable",
       "stage": "blocked",
