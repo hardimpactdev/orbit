@@ -426,6 +426,12 @@ actions! {
     SymlinkDigestRead = "symlink.digest.read", Host, Node, read_only;
     /// Publish one symlink at a vacant name. Its target is the Node.
     SymlinkPublishIfAbsent = "symlink.publish_if_absent", Host, Node, fenced;
+    /// Read the exit facts of one transient guest service.
+    SystemdGuestServiceRead = "systemd.guest_service.read", Incus, Node, fenced, once_per_order;
+    /// Start one bounded transient guest service as a non-privileged user.
+    SystemdGuestServiceStart = "systemd.guest_service.start", Incus, Node, fenced, at_most_once;
+    /// Stop the identified invocation of one transient guest service.
+    SystemdGuestServiceStop = "systemd.guest_service.stop", Incus, Node, fenced, once_per_order;
     /// Converge the systemd manager so it has loaded its unit files (ADR 0271 N3). Its target is the Node.
     SystemdManagerEnsure = "systemd.manager.ensure", Host, Node, fenced;
     /// Converge one systemd unit to enabled or disabled, running or stopped (ADR 0271 N3). Its target is the Node.
