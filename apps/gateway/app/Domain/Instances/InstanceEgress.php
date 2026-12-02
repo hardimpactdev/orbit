@@ -42,6 +42,9 @@ final readonly class InstanceEgress
 
     public const string Table = 'orbit_instance_egress';
 
+    /** The Node-part target scope that may sign {@see Table}. */
+    public const string TableScope = 'instance-egress';
+
     public const string Comment = 'orbit:instances-egress';
 
     /** The Node's WireGuard interface (`wg-quick@orbit`). */

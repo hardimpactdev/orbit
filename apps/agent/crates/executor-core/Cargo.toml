@@ -6,7 +6,7 @@ rust-version = "1.89"
 description = "Order format, caller and order checks, done records, journal and relay of the Orbit executor (ADR 0266, ADR 0267)"
 
 [dependencies]
-orbit-relay = { path = "../orbit-relay", default-features = false, features = ["crypto"] }
+orbit-nats = { path = "../orbit-nats", default-features = false, features = ["crypto"] }
 libc = "0.2"
 rustix = { version = "1", features = ["fs", "net", "process"] }
 serde = { version = "1", features = ["derive"] }

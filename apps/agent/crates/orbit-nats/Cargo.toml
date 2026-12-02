@@ -1,0 +1,31 @@
+[package]
+name = "orbit-nats"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT"
+
+[features]
+default = []
+crypto = ["dep:base64", "dep:ed25519-dalek", "dep:crypto_box", "dep:curve25519-dalek"]
+nats = ["dep:async-nats", "dep:tokio", "dep:futures-util"]
+ws = ["nats", "async-nats/websockets"]
+
+[dependencies]
+sha2 = { version = "0.10", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+base64 = { version = "0.22", optional = true }
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"], optional = true }
+crypto_box = { version = "0.9", default-features = false, features = ["seal", "salsa20", "getrandom", "std"], optional = true }
+curve25519-dalek = { version = "4", default-features = false, optional = true }
+# Pinned past 0.53.0 for upstream commit b8f5af176f (optional `native-certs` feature and
+# returning user-supplied `tls_client_config` without synchronous `rustls-native-certs` I/O).
+# Switch back to crates.io once 0.54.0 releases.
+async-nats = { git = "https://github.com/nats-io/nats.rs", rev = "5e7011dcf1afc1062b19fa4e0495506a00eb3eea", default-features = false, features = ["ring", "jetstream", "kv", "nuid", "server_2_14"], optional = true }
+tokio = { version = "1", default-features = false, features = ["sync", "time"], optional = true }
+futures-util = { version = "0.3", optional = true }
+
+[lints]
+workspace = true

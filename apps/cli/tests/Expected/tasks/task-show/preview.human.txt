@@ -17,6 +17,8 @@ Loading task group...
 │
 ├  Status              backlog
 │
+├  Task mode           automatic
+│
 ├  Preview             yes
 │
 ├  Preview URL         https://task-1.orbit.test

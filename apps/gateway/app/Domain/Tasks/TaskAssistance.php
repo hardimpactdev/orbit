@@ -110,8 +110,17 @@ final class TaskAssistance
 
                 return false;
             }
-            DB::table('tasks')->where('id', $record->id)->update([...$attributes, 'updated_at' => now()]);
-            $current->forceFill($attributes);
+            $extra = [];
+            if ($current->parent_id === null) {
+                if ($kind !== null) {
+                    $extra['capacity_wait_reason'] = null;
+                    $extra['auto_queued_at'] = null;
+                } elseif ($current->status === TaskGroupStatus::Todo && $current->mode === TaskMode::Automatic && $current->taskable_id === null) {
+                    $extra['auto_queued_at'] = now()->format('Y-m-d H:i:s.u');
+                }
+            }
+            DB::table('tasks')->where('id', $record->id)->update([...$attributes, ...$extra, 'updated_at' => now()]);
+            $current->forceFill([...$attributes, ...$extra]);
             self::sync($record, $current);
             if (! $requested && ! $record->assistance_requested) {
                 return true;

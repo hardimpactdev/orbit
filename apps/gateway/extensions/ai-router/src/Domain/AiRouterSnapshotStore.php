@@ -109,12 +109,17 @@ final readonly class AiRouterSnapshotStore
      */
     public function write(array $accounts, string $collectedAt, ?array $models = null): AiRouterSnapshot
     {
+        $offered = null;
         if ($models === null) {
             $stored = $this->snapshot();
             $models = $stored->models ?? [];
+            $offered = $stored?->offered;
         }
 
-        $snapshot = $this->compiler->compile($accounts, $collectedAt, $models);
+        $compiled = $this->compiler->compile($accounts, $collectedAt, $models);
+        $snapshot = $offered === null
+            ? $compiled
+            : new AiRouterSnapshot($compiled->accounts, $compiled->providers, $compiled->collectedAt, $compiled->models, $offered);
         $this->cache->put(AiRouterKeys::Raw, json_encode([
             'accounts' => array_map(static fn (AiRouterAccount $account): array => $account->toArray(), $accounts),
             'collected_at' => $collectedAt,
@@ -142,8 +147,35 @@ final readonly class AiRouterSnapshotStore
         }
 
         $collectedAt = is_string($data['collected_at'] ?? null) ? $data['collected_at'] : null;
+        $compiled = $this->compiler->compile($accounts, $collectedAt, $this->hydrateModels($data));
+        $offered = $this->hydrateOffered($data);
 
-        return $this->compiler->compile($accounts, $collectedAt, $this->hydrateModels($data));
+        return $offered === null
+            ? $compiled
+            : new AiRouterSnapshot($compiled->accounts, $compiled->providers, $compiled->collectedAt, $compiled->models, $offered);
+    }
+
+    /**
+     * @param  array<array-key, mixed>  $data
+     * @return array<string, list<string>>|null
+     */
+    private function hydrateOffered(array $data): ?array
+    {
+        if (! is_array($data['offered'] ?? null)) {
+            return null;
+        }
+        $offered = [];
+        foreach ($data['offered'] as $provider => $ids) {
+            if (! is_string($provider) || $provider === '' || ! is_array($ids)) {
+                continue;
+            }
+            $valid = array_values(array_unique(array_filter($ids, static fn (mixed $id): bool => is_string($id) && $id !== '')));
+            sort($valid);
+            $offered[$provider] = $valid;
+        }
+        ksort($offered);
+
+        return $offered;
     }
 
     /**

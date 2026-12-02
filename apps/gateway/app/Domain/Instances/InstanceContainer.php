@@ -18,6 +18,12 @@ use App\Domain\WireGuard\Ipv4Subnet;
 use App\Infrastructure\MachineSoftware\CurrentRecipe;
 use App\Infrastructure\MachineSoftware\InstanceFolders;
 use App\Infrastructure\MachineSoftware\StaticPhpBuild;
+use App\Infrastructure\Ssh\KnownHostsStore;
+use App\Infrastructure\Ssh\NativeSshExecutor;
+use App\Infrastructure\Ssh\RemoteCommand;
+use App\Infrastructure\Ssh\SshConnection;
+use App\Infrastructure\Ssh\SshExecutor;
+use App\Infrastructure\Ssh\SshKeyProvider;
 use App\Models\DatabaseConnection;
 use App\Models\DatabaseConnectionTarget;
 use App\Models\Instance;
@@ -31,6 +37,7 @@ use App\Models\WebSocketAppTarget;
 use App\Support\ValidatedData;
 use Illuminate\Support\Arr;
 use RuntimeException;
+use Throwable;
 
 /**
  * The container of a development Instance (docs/reference/development-containers.md#lifecycle): its name, its address on the Node's
@@ -749,9 +756,9 @@ final readonly class InstanceContainer
     }
 
     /**
-     * What the task copy's T3 offers: Claude and Codex, which every copy turn has always had, and Antigravity only when the settings
-     * Orbit wrote at the copy's create, kept in its `instance.create` input, hold self::AntigravityInstance. The Node converge rewrites
-     * no settings, so a copy made before Antigravity, or one on stock T3, never offers it.
+     * What the task copy's T3 offers, from the `settings.json` Orbit wrote at the copy's create (kept in its `instance.create` input).
+     * When `providerInstances` is recorded, each provider keeps only the efforts whose provider instance is present in it. A legacy
+     * copy whose create input holds no settings keeps Claude and Codex without Antigravity.
      *
      * @return array<string, list<string>>
      */
@@ -761,9 +768,149 @@ final readonly class InstanceContainer
             ->orderBy('id')->value('input');
         $files = is_array($input) ? Arr::get($input, 'direct_provisioning.container.clone.files') : null;
         $settings = collect(is_array($files) ? $files : [])->first(static fn (mixed $file): bool => is_array($file) && ($file['path'] ?? null) === self::T3Settings);
-        $antigravity = is_array($settings) && is_array(Arr::get($settings, 'json.providerInstances.'.self::AntigravityInstance));
+        $instances = is_array($settings) ? Arr::get($settings, 'json.providerInstances') : null;
+        if (! is_array($instances)) {
+            return array_diff_key(self::copyProviders(), ['antigravity' => true]);
+        }
+        $offered = [];
+        foreach (self::copyProviders() as $provider => $efforts) {
+            $present = array_values(array_filter($efforts, static function (string $effort) use ($instances, $provider): bool {
+                $instance = $instances[self::providerInstance($provider, $effort)] ?? null;
 
-        return array_diff_key(self::copyProviders(), $antigravity ? [] : ['antigravity' => true]);
+                return is_array($instance) && ($instance['enabled'] ?? true) !== false;
+            }));
+            if ($present !== []) {
+                $offered[$provider] = $present;
+            }
+        }
+
+        return $offered;
+    }
+
+    /**
+     * Reads the target copy's model manifest once and returns both its listed slugs/aliases and its alias-to-canonical-slug map.
+     *
+     * @return array{models: array<string, list<string>>|null, aliases: array<string, array<string, string>>}
+     */
+    public static function copyCatalog(InstanceRuntime $runtime): array
+    {
+        $providers = self::manifestProviders($runtime);
+        if (! is_array($providers)) {
+            return ['models' => null, 'aliases' => []];
+        }
+        $drivers = ['claude' => 'claudeAgent', 'codex' => 'codex', 'antigravity' => 'antigravity'];
+        $offered = [];
+        $aliases = [];
+        foreach ($drivers as $provider => $driver) {
+            $models = Arr::get($providers, $driver.'.models');
+            if (! is_array($models)) {
+                continue;
+            }
+            $slugs = [];
+            foreach ($models as $entry) {
+                if (! is_array($entry)) {
+                    continue;
+                }
+                $slug = is_string($entry['slug'] ?? null) && $entry['slug'] !== '' ? $entry['slug'] : null;
+                if ($slug !== null) {
+                    $slugs[] = $slug;
+                }
+                if (is_array($entry['aliases'] ?? null)) {
+                    foreach ($entry['aliases'] as $alias) {
+                        if (is_string($alias) && $alias !== '') {
+                            $slugs[] = $alias;
+                            if ($slug !== null) {
+                                $aliases[$provider][$alias] = $slug;
+                            }
+                        }
+                    }
+                }
+            }
+            $slugs = array_values(array_unique($slugs));
+            if ($slugs !== []) {
+                $offered[$provider] = $slugs;
+            }
+        }
+
+        return ['models' => $offered === [] ? null : $offered, 'aliases' => $aliases];
+    }
+
+    /**
+     * The model slugs the task copy's recorded `/home/agent/.t3/userdata/model-manifest.json` lists per provider, when present in
+     * its `instance.create` input; null when the copy has no recorded manifest.
+     *
+     * @return array<string, list<string>>|null
+     */
+    public static function offeredModels(InstanceRuntime $runtime): ?array
+    {
+        return self::copyCatalog($runtime)['models'];
+    }
+
+    /**
+     * Alias-to-canonical-slug map from the task copy's `/home/agent/.t3/userdata/model-manifest.json`, keyed by provider.
+     *
+     * @return array<string, array<string, string>>
+     */
+    public static function offeredModelAliases(InstanceRuntime $runtime): array
+    {
+        return self::copyCatalog($runtime)['aliases'];
+    }
+
+    /**
+     * @return array<array-key, mixed>|null
+     */
+    private static function manifestProviders(InstanceRuntime $runtime): ?array
+    {
+        $input = Operation::query()->where('kind', 'instance.create')->where('target_type', 'instance')->where('target_id', $runtime->instance_id)
+            ->orderBy('id')->value('input');
+        $files = is_array($input) ? Arr::get($input, 'direct_provisioning.container.clone.files') : null;
+        $manifest = collect(is_array($files) ? $files : [])->first(
+            static fn (mixed $file): bool => is_array($file) && ($file['path'] ?? null) === '/home/agent/.t3/userdata/model-manifest.json'
+        );
+        $providers = is_array($manifest) ? Arr::get($manifest, 'json.manifest.providers') : null;
+        if (is_array($providers)) {
+            return $providers;
+        }
+        $ssh = self::liveSshExecutor(app(SshExecutor::class));
+        if ($ssh === null) {
+            return null;
+        }
+        $node = $runtime->node;
+        if (! is_string($node->wireguard_ip) || $node->wireguard_ip === '' || $runtime->container_name === '') {
+            return null;
+        }
+        $project = $runtime->incus_project !== '' ? $runtime->incus_project : InstanceHostIntent::Project;
+        try {
+            $result = $ssh->execute(new SshConnection(
+                host: $node->wireguard_ip,
+                user: $node->user,
+                port: 22,
+                identityFile: app(SshKeyProvider::class)->privateKeyPath(),
+                knownHostsFile: app(KnownHostsStore::class)->path(),
+                connectTimeout: 2,
+                commandTimeout: 5,
+                shareConnection: false,
+            ), new RemoteCommand(
+                ['timeout', '4', 'sudo', '-n', 'incus', 'exec', '--project', $project, $runtime->container_name, '--', '/usr/bin/cat', '/home/agent/.t3/userdata/model-manifest.json'],
+                maxOutputBytes: 262144,
+                timeout: 5,
+            ));
+        } catch (Throwable) {
+            return null;
+        }
+        if (! $result->succeeded() || $result->truncated) {
+            return null;
+        }
+        $decoded = json_decode($result->stdout, true);
+        $live = is_array($decoded) ? Arr::get($decoded, 'manifest.providers') : null;
+
+        return is_array($live) ? $live : null;
+    }
+
+    /** Avoids spawning real SSH against unroutable test fixtures unless a test binds a fake SshExecutor. */
+    private static function liveSshExecutor(SshExecutor $ssh): ?SshExecutor
+    {
+        return app()->runningUnitTests() && $ssh instanceof NativeSshExecutor ? null : $ssh;
     }
 
     /**

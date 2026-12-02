@@ -5,9 +5,9 @@
 pub mod action;
 pub mod caller;
 pub mod executor;
-pub use orbit_relay::ids;
+pub use orbit_nats::ids;
 pub mod journal;
 pub mod order;
 pub mod relay;
-pub use orbit_relay::crypto::seal;
+pub use orbit_nats::crypto::seal;
 pub mod server;

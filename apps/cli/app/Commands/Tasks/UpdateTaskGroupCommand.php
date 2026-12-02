@@ -24,6 +24,7 @@ final class UpdateTaskGroupCommand extends TaskCommand
         {--title= : New title}
         {--brief= : New brief (for todo: **Problem:**, **Expected outcome:**, **Guardrails:** with list items; optional **Proof:**; subtask **Slice:**)}
         {--status= : Board status for the selected level (moving backlog -> todo enforces the brief and command-deliverable contract)}
+        {--mode= : automatic or manual; switchable at any time}
         {--preview : Keep the parent sandbox running during review}
         {--no-preview : Allow the parent sandbox to park during review}
         {--position= : Child position, starting at 1}
@@ -77,7 +78,8 @@ HELP;
         $reason = $this->optionalText($this->option('reason'), 'Reason', 'reason', self::REASON_MAX);
         $agents = $this->taskAgentsOption('', 'task', clearable: true);
         $prMode = $this->prModeOption('pr-mode');
-        if (in_array(false, [$taskId, $title, $brief, $position, $deliverables, $reason, $agents, $prMode], true)) {
+        $mode = $this->taskModeOption('mode');
+        if (in_array(false, [$taskId, $title, $brief, $position, $deliverables, $reason, $agents, $prMode, $mode], true)) {
             return self::FAILURE;
         }
         if ($status !== null && ! in_array($status, self::GROUP_STATUSES, true)) {
@@ -90,7 +92,7 @@ HELP;
             return $this->renderGatewayFailure('task.preview_conflict', 'Use either --preview or --no-preview.');
         }
         $preview = $this->option('preview') ? true : ($this->option('no-preview') ? false : null);
-        $changed = $title !== null || $brief !== null || $status !== null || $preview !== null || $position !== null || $deliverables !== null || $agents !== null || $prMode !== null || $workStatus !== null;
+        $changed = $title !== null || $brief !== null || $status !== null || $mode !== null || $preview !== null || $position !== null || $deliverables !== null || $agents !== null || $prMode !== null || $workStatus !== null;
         if (! $changed && ! $this->consoleMode()->mayPrompt) {
             return $this->renderGatewayFailure('task.update_required', 'Provide at least one task update.');
         }
@@ -104,7 +106,7 @@ HELP;
         }
         $task = $this->sendWithProgress($connector, new UpdateTaskRequest(
             $taskId, $title, $brief, is_string($status) ? $status : null, $preview, $position, $deliverables, $agents, $prMode, $reason,
-            is_string($workStatus) ? $workStatus : null,
+            is_string($workStatus) ? $workStatus : null, $mode,
         ), TaskRecordResponse::class, ['Update task', 'Updating task', 'Updated task']);
 
         return $task instanceof SubtaskResponse ? $this->renderSubtask($task) : ($task instanceof TaskGroupResponse ? $this->renderGroup($task) : self::FAILURE);
