@@ -26,6 +26,7 @@ mount --bind "$base/ssh" /home/orbit/.ssh
 ip link set lo up
 sysctl -qw net.ipv4.ip_unprivileged_port_start=0
 printf '127.0.0.1 localhost\n10.44.0.1 gateway.orbit analytics.orbit shop.fixture.test analytics.shop.fixture.test\n127.0.0.4 swamp.orbit\n' >"$base/hosts"
+chmod 0644 "$base/hosts"
 mount --bind "$base/hosts" /etc/hosts
 # PAM gives stock SSH commands the host proxy configuration. These private
 # addresses exist only inside this namespace and must reach its local listeners.
