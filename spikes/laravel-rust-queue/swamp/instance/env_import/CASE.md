@@ -1,12 +1,11 @@
 # host-env-import-adopts-owned-file
 
-Phase 1 scaffold for `instance.env_import`. Run with local Swamp in the disposable nested Gateway, using one unique `p1-<16 lowercase hex>` fixture, its own run directory and an isolated Gateway database. Hold the outer `/run/lock/mig-instance-fleet-proof.lock` across setup, the workflow, and final cleanup. Check disk on all participants before provisioning. Each must be below 80%.
+From the outer Orbit Instance, run `./run-stock`. The launcher holds `/run/lock/mig-instance-fleet-proof.lock` through teardown, checks disk usage on both hosts, and runs an authenticated Swamp workflow as `orbit` on `nested-gateway`. It archives the pinned PHP build and copies the installed dependencies after checking the Composer lock files.
 
-Provisioning and wiring the fixture driver to stock PHP and the Nodes are pending. Place it at `/run/orbit-instance-proof/<fixture>/driver`. It receives the Operation suffix, phase, and fixture ID as positional arguments.
+The fixture gives the stock PHP Gateway a fresh SQLite database, a new Laravel encryption key, and a private stock Swamp serve and worker. The SSH target, staging paths, ports, vault, and credentials are fixture-owned. The target is an SSH service in the fixture's private mount and network namespaces on the nested Gateway. It represents the host-checkout placement and uses a regular file owned by the SSH account. No existing app Node is needed for this case.
 
-- **setup** reserves the unique fixture, provisions its disposable resources and records baseline observations. Track each created resource so cleanup can settle partial setup.
-- **act** submits once through the stock caller and polls the exact Operation kind to its expected terminal result within the workflow deadline.
-- **observe** verifies effects independently of the Operation response. POST /api/v1/instances/<id>/environment/import in merge mode and require HTTP 202. Import one synthetic key from a regular Instance-owned .env. Verify unchanged file digest, encrypted storage, preservation of a previously stored key, value-free public results, and absence of staging and vault copies.
-- **cleanup** settles in-flight work, deletes only this fixture's resources and verifies zero leftovers, including staging, vault copies, credentials, workload and isolated database.
+The workflow submits one ordinary `POST /api/v1/instances/1/environment/import` in merge mode and requires HTTP 202. It runs the Gateway's standard Operation reconciler and polls the public Operation until it succeeds. It then verifies unchanged file bytes, encrypted storage, preservation of a previously stored key, the public result and the absence of the staging and vault copies.
 
-Run the idempotent cleanup again on interruption. Remove the driver directory after verifying cleanup. Use only disposable authentication inside the driver. Store no raw requests, environment values or logs. For an executed case, save only the scenario ID, run ID, Operation ID, stock owner/build, checks, timings and cleanup verdict.
+The final job stops the fixture's transient unit and checks that its cgroup is gone. The launcher's exit trap repeats the stop check and deletes the private repository, database and credentials, including on interruption and failed setup. The launcher emits the sanitized evidence only after both cleanup checks pass.
+
+The passing stock run is recorded in [php-stock.json](evidence/php-stock.json).
