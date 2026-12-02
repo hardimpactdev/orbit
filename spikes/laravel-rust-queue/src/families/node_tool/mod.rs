@@ -12,14 +12,22 @@ use sha2::{Digest, Sha256};
 
 use crate::route_engine::Step;
 
+mod roles;
 mod scope;
 mod update;
 mod worker_known_hosts;
 
 use scope::Scope;
 
-// The candidate handlers are dormant until their admission and host capabilities can be bound.
-pub(super) fn register(_routing: &mut Routing) {}
+pub(super) fn register(routing: &mut Routing) {
+    // Candidate ingress on a dedicated local listener. The stock Gateway still owns public dispatch.
+    if std::env::var("SPIKE_NODE_ROLES").as_deref() == Ok("1") {
+        routing.api(|route| {
+            route.post("/v1/nodes/{node}/roles", roles::add_or_converge);
+            route.delete("/v1/nodes/{node}/roles/{role}", roles::remove);
+        });
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum Admission {
