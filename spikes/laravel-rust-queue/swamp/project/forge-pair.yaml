@@ -1,7 +1,7 @@
 id: eade431e-da91-4488-a89e-c02438d32796
 name: project-forge-pair
 version: 1
-description: Compare the Project merge callback and squash projection against a disposable TLS forge.
+description: Compare Project Detect, Observe and PR merge against a disposable TLS forge.
 inputs:
   type: object
   properties:

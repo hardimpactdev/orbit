@@ -48,7 +48,7 @@ stage "$here/forge-pair.yaml" repo/workflows/workflow-forge.yaml 600
 stage "$here/routine/worker-pair.yaml" repo/workflows/workflow-routine.yaml 600
 stage "$worker" rust-gateway 700
 stage "$broker" nats-server 700
-if [[ ${4:-project-forge-pair} == project-forge-pair ]]; then
+if [[ ${4:-} == project-forge-pair ]]; then
     gh_binary=${PROJECT_PROOF_GH:-$(command -v gh)}
     stage "$gh_binary" gh 700
 fi
@@ -56,7 +56,9 @@ printf 'source_tree=%s\n' "$revision" >&2
 sha256sum "$worker" "$broker" >&2
 
 status=0
-for workflow in ${4:-project-native-provider-pair project-forge-pair project-routine-worker-pair}; do
+workflows=(project-native-provider-pair project-routine-worker-pair)
+if [[ -n ${4:-} ]]; then workflows=("$4"); fi
+for workflow in "${workflows[@]}"; do
     run=$(mktemp)
     if ! managed swamp workflow run "$workflow" --repo-dir "$fixture/repo" --timeout 190s --json --input "bundle=$fixture" > "$run"; then
         status=1

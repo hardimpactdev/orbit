@@ -18,7 +18,7 @@ guest() {
         return "$status"
     }
 }
-ph() { php "$here/guest-pair-wire.php" "$1" "$here" "${@:2}"; }
+ph() { php -d zend.exception_ignore_args=1 "$here/guest-pair-wire.php" "$1" "$here" "${@:2}"; }
 
 clear_guests() {
     local leg
@@ -72,6 +72,13 @@ for leg in stock signed; do
         -c security.idmap.isolated=true -c limits.memory=256MiB -c "user.orbit.conn-renew-proof=$tag" >"$here/$leg/incus.log" 2>&1
     inc config device add "$name" conn-release disk source="$here/release" path=/opt/orbit-agent/proof readonly=true shift=false >>"$here/$leg/incus.log" 2>&1
     inc start "$name" >>"$here/$leg/incus.log" 2>&1
+    ready=
+    for _ in {1..150}; do
+        ready=$(timeout 2 incus exec --project "$project" "$name" -- systemctl is-system-running 2>/dev/null || true)
+        if [[ $ready == running || $ready == degraded ]]; then break; fi
+        sleep .2
+    done
+    [[ $ready == running || $ready == degraded ]]
     guest groupadd -g 2750 agent
     guest useradd -m -d /home/agent -u 2750 -g 2750 agent
     guest systemd-run --quiet --collect --unit conn-renew-proof --uid 2750 --gid 2750 --working-directory /home/agent \
