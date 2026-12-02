@@ -64,7 +64,11 @@ progress "http_status=$status"
 id=$(as_orbit php "$base/rust.php" id)
 for _ in {1..75}; do
     [[ $(public -o "$state/data/public-operation.json" "http://127.0.0.1:8080/api/v1/operations/$id") == 200 ]]
-    status=$(jq -er '.data.status' "$state/data/public-operation.json")
+    status=$(php -r '
+        $status = json_decode(file_get_contents($argv[1]), true, flags: JSON_THROW_ON_ERROR)["data"]["status"] ?? null;
+        if (!is_string($status)) exit(1);
+        echo $status;
+    ' "$state/data/public-operation.json")
     [[ $status != succeeded ]] || break
     [[ $status == queued || $status == running ]]
     sleep 2

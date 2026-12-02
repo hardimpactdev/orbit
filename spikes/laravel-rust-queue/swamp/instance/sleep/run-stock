@@ -147,9 +147,12 @@ if (( status != 0 )) || ! jq -e '.status == "succeeded"' "$tmp/history" >/dev/nu
     fi; done' _ "$base" >&2
     exit 1
 fi
+proof_executor_sha=$agent_sha
+if [[ -n ${MIG_POWER_EXECUTOR:-} ]]; then
+    proof_executor_sha=$(sha256sum "$MIG_POWER_EXECUTOR" | cut -d' ' -f1)
+fi
 node "$base/driver" "$case_name" evidence |
-    jq --arg run_id "$run_id" --arg case_id "$workflow" --arg fixture "$fixture" --arg stock "$stock" --arg owner "$owner" --arg executor_sha256 "$agent_sha"         --arg proof_executor_sha256 "$(node sh -ec 'if test -x "$1/fixture-executor"; then sha256sum "$1/fixture-executor"; else sha256sum /usr/local/bin/orbit-agent; fi' _ "$base" | cut -d' ' -f1)" \
-        --slurpfile history "$tmp/history" \
-        '{run_id:$run_id,case_id:$case_id,fixture:$fixture,gateway_commit:$stock,owner:$owner,executor_sha256:$proof_executor_sha256,stock_agent_sha256:$executor_sha256,
+    jq -e --arg run_id "$run_id" --arg case_id "$workflow" --arg fixture "$fixture" --arg stock "$stock" --arg owner "$owner"         --arg proof_executor_sha256 "$proof_executor_sha" --arg stock_agent_sha256 "$agent_sha" --slurpfile history "$tmp/history"         '{run_id:$run_id,case_id:$case_id,fixture:$fixture,gateway_commit:$stock,owner:$owner,
+          executor_sha256:$proof_executor_sha256,stock_agent_sha256:$stock_agent_sha256,
           status:$history[0].status,jobs:[$history[0].jobs[] | {name,status,steps:[.steps[] | {name,status,duration_ms:.duration, artifacts:[.dataArtifacts[]? | {id:.dataId,name,version}]}]}],
           observed:.}' >"$tmp/evidence"
