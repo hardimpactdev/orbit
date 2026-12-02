@@ -8,8 +8,8 @@ seconds, each with the per-test time limit that CI's job passes to Pest. The res
 is left to CI and named as skipped. Expensive docs checks run when their inputs change, and the policy tests when a change touches a file they read; fixture budget
 and capacity checks remain unconditional. CI's "CI policy" job still runs its full suite on every PR.
 The fixtures part runs the units of CI's plan that the change touches directly first, then the other planned units
-that fit the time left; it names the rest as deferred to CI. Every part gets the time left as its limit; a part the
-budget stops or leaves out is named, and the final result explicitly marks incomplete coverage without failing it.
+that fit the time left; it names the rest as deferred to CI. Every part gets the time left as its limit; a core part
+stopped or skipped by the budget fails the check, while deferred fixture units still exit 0 with incomplete coverage.
 The output starts with CI's per-unit
 time caps and ends with a summary of at most SUMMARY_BYTES: one line per part with its outcome and seconds, then the
 last lines of each failed part, so the stored tail of the output always holds it. Every run also writes the delivery
@@ -23,6 +23,7 @@ tree, uncommitted and untracked files included, is what the handoff check compar
                   holds DIR, a path relative to the checkout, or `ci-time-limit: none`; the task check's command
                   deliverables that run Pest append it, so they run with CI's limit"""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
@@ -36,6 +37,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 import xml.etree.ElementTree as ET
@@ -58,8 +60,8 @@ contract = module('task_check_contract', ROOT / 'bin/cli-contract')
 
 # The executor's Rust, which bin/check-executor-actions reads: the enum of its actions and the literals of its crates.
 EXECUTOR_CRATES = 'apps/agent/crates/'
-PARTS = ('ci-plan', 'docs-impact', 'check-flows', 'docs-lint', 'pint', 'phpstan', 'swamp-shape', 'ci-policy',
-         'fixture-population', 'pest', 'fixtures')
+PARTS = ('ci-plan', 'docs-impact', 'check-flows', 'docs-lint', 'pint', 'phpstan', 'pest', 'web-check', 'swamp-shape',
+         'ci-policy', 'fixture-population', 'fixtures')
 PHP_PROJECTS = review['PHP_PROJECTS']
 # The CI jobs that run a project's Pest suite or its static analysis. CI runs no PHPStan on apps/docs.
 PEST_JOBS = {'gateway-tests': 'apps/gateway', 'cli-tests': 'apps/cli', 'sdk-tests': 'packages/php-sdk', 'docs': 'apps/docs'}
@@ -76,6 +78,50 @@ PIN_TESTS = {
                      'tests/Feature/Extensions/Conn/ConnThreadStartTest.php', 'tests/Feature/Domain/Proof/ProofRunCopiesTest.php',
                      'tests/Feature/InstanceNodeServiceTargetsTest.php', 'tests/Feature/Http/CollectionAccessContractTest.php'),
     'apps/cli': ('tests/Feature/CommandSurfaceTest.php',),
+}
+# Domain-to-test mapping for selected Pest suites: every matching rule adds its test files so no production
+# change drops coverage of tests that exercise it.
+GATEWAY_TASKS_BROAD_TESTS = (
+    'tests/Feature/Tasks/*Test.php', 'tests/Feature/Domain/Tasks/*Test.php',
+    'tests/Unit/Domain/Tasks/*Test.php', 'tests/Feature/Http/Task*Test.php',
+    'tests/Feature/Http/Mcp/TaskBriefContractMcpTest.php',
+    'tests/Feature/Database/RepairTaskCheckStartCommitsTest.php',
+)
+# Tests that read the generated API/MCP manifest written by bin/build-api.
+API_MANIFEST_TESTS = ('apps/gateway/tests/Feature/Http/Mcp/TaskBriefContractMcpTest.php',)
+DOMAIN_TESTS = {
+    'apps/gateway': (
+        (
+            ('routes/api/tasks.php', 'config/task_pull_requests.php',
+             'database/migrations/*repair_task_check_start_commits*.php',
+             'app/Actions/Tasks/**', 'app/Data/Tasks/**', 'app/Domain/Tasks/**',
+             'app/Http/Requests/Tasks/**', 'app/Infrastructure/Tasks/**', 'app/Jobs/Tasks/**',
+             'app/Models/Task*.php', 'app/Models/AgentThread*.php',
+             'app/Console/Commands/Task*.php', 'app/Http/Controllers/Api/Task*.php',
+             'app/Http/Controllers/Api/AgentThreadsController.php',
+             'app/Http/Controllers/Api/DependencyBatchMergeController.php',
+             'app/Http/Middleware/RequireTask*.php', 'app/Providers/TasksServiceProvider.php',
+             'app/Providers/Domains/TasksServiceProvider.php'),
+            GATEWAY_TASKS_BROAD_TESTS,
+        ),
+    ),
+    'apps/cli': (
+        (
+            ('app/Commands/Tasks/**', 'app/Commands/Concerns/ReadsTaskAgentOptions.php',
+             'app/Support/CommandVocabulary/task.php'),
+            ('tests/Feature/Tasks/*Test.php', 'tests/Feature/Extensions/TasksExtensionTest.php'),
+        ),
+        (
+            ('app/Commands/Projects/Concerns/ParsesTaskWorkspaceRouted.php',),
+            ('tests/Feature/Tasks/*Test.php', 'tests/Feature/Extensions/TasksExtensionTest.php',
+             'tests/Feature/Projects/ProjectCommandsTest.php'),
+        ),
+        (
+            ('app/Commands/AiRouter/TaskGuardAiRouterCommand.php',),
+            ('tests/Feature/Tasks/*Test.php', 'tests/Feature/Extensions/TasksExtensionTest.php',
+             'tests/Feature/AiRouter/AiRouterCommandsTest.php'),
+        ),
+    ),
 }
 # CI runs these on every PR; this local check runs them for a change to a file that one of them reads.
 CI_POLICY = [['python3', '-m', 'unittest', 'discover', '-s', 'tools', '-p', 'test_ci_*.py'],
@@ -95,7 +141,7 @@ OVER_BUDGET = 'over budget, not run to the end (warning)'
 # The most bytes of one output or summary line; a longer line keeps its start and names its size.
 LINE_BYTES = 300
 NOT_IN_CHECK = ('Not in this check: Rector, the full PHPStan analysis, the full Gateway, CLI and docs Pest suites, web app '
-                'checks, Rust formatting, generated contracts, Swamp workflow validation. CI runs them.')
+                'browser tests and Vite builds, Rust formatting, generated contracts, Swamp workflow validation. CI runs them.')
 DEFAULT_BUDGET = 270
 # The delivery receipt that every run leaves under the Git directory, never committed (docs/reference/tasks.md#handoffs).
 RECEIPT = 'orbit-handoff/delivery.json'
@@ -109,15 +155,28 @@ class Part:
         self.output = tail(output) if output.strip() else ''
 
 
-def run(argv, cwd=ROOT, env=None, timeout=None):
+def run(argv, cwd=ROOT, env=None, timeout=None, tracker=None):
     """Run one command; return its exit code and combined output. A missing program is exit 127 and says so.
     A command stopped at its timeout returns None."""
+    process = None
     try:
-        process = subprocess.Popen(argv, cwd=cwd, env={**os.environ, 'COMPOSER_PROCESS_TIMEOUT': '0', **(env or {})},
-                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                   text=True, start_new_session=True)
+        if tracker is not None:
+            lock, active, cancelled = tracker
+            with lock:
+                if cancelled.is_set():
+                    return None, ''
+                process = subprocess.Popen(argv, cwd=cwd, env={**os.environ, 'COMPOSER_PROCESS_TIMEOUT': '0', **(env or {})},
+                                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                           text=True, start_new_session=True)
+                active.add(process)
+        else:
+            process = subprocess.Popen(argv, cwd=cwd, env={**os.environ, 'COMPOSER_PROCESS_TIMEOUT': '0', **(env or {})},
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                       text=True, start_new_session=True)
     except FileNotFoundError as error:
         return 127, f'{error.filename or argv[0]}: required tool not found\n'
+    except OSError as error:
+        return 126, f'{error.filename or argv[0]}: cannot execute tool ({error.strerror or error})\n'
     try:
         output, _ = process.communicate(timeout=timeout)
         return process.returncode, output
@@ -127,14 +186,25 @@ def run(argv, cwd=ROOT, env=None, timeout=None):
         # A stop of the check itself, such as Orbit's outer timeout, stops the command too.
         stop(process)
         raise
+    finally:
+        if tracker is not None and process is not None:
+            lock, active, _cancelled = tracker
+            with lock:
+                active.discard(process)
 
 
 def stop(process):
-    os.killpg(process.pid, signal.SIGTERM)
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
     try:
         output, _ = process.communicate(timeout=15)
     except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGKILL)
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
         output, _ = process.communicate()
     return output
 
@@ -159,17 +229,18 @@ def size(lines):
 
 
 def timed(name, commands, deadline, cwd=ROOT, env=None):
-    """A part of commands that run in order and stop at the first failure. Each command gets the time left."""
+    """A part of commands that run in order and stop at the first failure. Each command gets the time left.
+    A budget stop or never-started core part fails the check."""
     started, output = time.monotonic(), ''
     for argv in commands:
         left = deadline - time.monotonic()
         if left <= 0:
-            return Part(name, 'skipped', time.monotonic() - started, 'budget: not started, no time left')
+            return Part(name, 'FAILED', time.monotonic() - started, 'budget: not started, no time left', output)
         code, text = run(argv, cwd, env, timeout=left)
         output += text
         if code is None:
             seconds = time.monotonic() - started
-            return Part(name, 'skipped', seconds, f'budget: stopped after {seconds:.0f}s')
+            return Part(name, 'FAILED', seconds, f'budget: stopped after {seconds:.0f}s', output)
         if code:
             return Part(name, 'FAILED', time.monotonic() - started, f'exit {code}: {" ".join(argv)}', output)
     return Part(name, 'passed', time.monotonic() - started)
@@ -246,6 +317,30 @@ def test_files(paths, project):
     return [path for path in paths if path.startswith(project + '/tests/') and path.endswith('Test.php') and (ROOT / path).is_file()]
 
 
+def domain_test_files(paths, project):
+    """Test files mapped from changed production files in PROJECT."""
+    rules = DOMAIN_TESTS.get(project, ())
+    if not rules:
+        return []
+    prefix = project + '/'
+    rel_paths = [path[len(prefix):] for path in paths if path.startswith(prefix)]
+    if not rel_paths:
+        return []
+    compiled = [(units.selection.input_rules(source_globs), test_globs) for source_globs, test_globs in rules]
+    matched_globs = set()
+    for rel in rel_paths:
+        for source_rules, test_globs in compiled:
+            if units.selection.matches(rel, source_rules):
+                matched_globs.update(test_globs)
+    mapped = set()
+    project_root = ROOT / project
+    for pattern in matched_globs:
+        for match in project_root.glob(pattern):
+            if match.is_file() and match.name.endswith('Test.php'):
+                mapped.add(str(match.relative_to(ROOT)))
+    return sorted(mapped)
+
+
 def pest_plan(jobs, paths, base):
     """One entry per Pest part: (name, project, files, status, detail). files None runs the whole suite."""
     entries = []
@@ -257,7 +352,7 @@ def pest_plan(jobs, paths, base):
         if project in FULL_SUITES:
             entries.append((name, project, None, 'run', 'the whole suite'))
             continue
-        changed = set(test_files(paths, project))
+        changed = set(test_files(paths, project)) | set(domain_test_files(paths, project))
         if project == 'apps/cli':
             changed |= {str(path.relative_to(ROOT)) for fixture in contract.changed_fixtures(base)
                         for path in contract.replay_tests(fixture)}
@@ -265,7 +360,7 @@ def pest_plan(jobs, paths, base):
         changed -= {f'{project}/{pin}' for pin in pins}
         files = changed | {f'{project}/{pin}' for pin in pins}
         if files:
-            detail = f'{len(changed)} changed or contract-mapped, {len(pins)} pin test files'
+            detail = f'{len(changed)} changed or mapped, {len(pins)} pin test files'
             entries.append((name, project, sorted(files), 'run',
                             detail + (': ' + ', '.join(Path(pin).stem for pin in pins) if pins else '')))
         entries.append((f'{name} suite', project, [], 'skipped', 'CI runs the full suite'))
@@ -313,15 +408,159 @@ def ci_caps():
             + (' (' + ', '.join(pest_limits) + ' in CI)' if pest_limits else '') + '. Keep each new or changed test unit within it.')
 
 
-def pest(name, project, files, detail, deadline):
-    job = next(job for job, owner in PEST_JOBS.items() if owner == project)
-    limit = ci_time_limit(job)
-    argv = [str(ROOT / 'bin/pest-plain'), 'vendor/bin/pest', '--compact', '--colors=never',
+def pest_workers():
+    """The Pest worker count: follows the check's process budget (ORBIT_CHECK_PROCESSES)."""
+    return review['check_processes'](ROOT)
+
+
+def pest_argv(project, files, limit, workers=1):
+    """Build one Pest invocation. ParaTest accepts at most one path, so --parallel is used only for whole-suite runs."""
+    parallel = ['--parallel', f'--processes={workers}'] if files is None and workers > 1 else []
+    return [str(ROOT / 'bin/pest-plain'), 'vendor/bin/pest', *parallel, '--compact', '--colors=never',
             *([f'--default-time-limit={limit}'] if limit is not None else []),
             *[str(Path(file).relative_to(project)) for file in files or ()]]
-    part = timed(name, [argv], deadline, cwd=ROOT / project)
-    if part.status != 'skipped':
-        part.detail = (part.detail + '; ' if part.detail else '') + detail
+
+
+def openapi_stat():
+    """Return (mtime_ns, size) for docs/openapi.json, or None when absent."""
+    try:
+        st = (ROOT / 'docs/openapi.json').stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def build_api_artifacts(name, deadline, openapi_built=False, mcp_built=False, need_mcp=True):
+    """Run bin/docs-openapi (when need_mcp is False) or bin/build-api (when need_mcp is True), tracking each step."""
+    if not need_mcp:
+        if openapi_built:
+            return None, 0.0, True, mcp_built
+        build = timed(name, [['bin/docs-openapi']], deadline, cwd=ROOT)
+        if build.status != 'passed':
+            return build, build.seconds, False, mcp_built
+        return None, build.seconds, True, mcp_built
+    if openapi_built and mcp_built:
+        return None, 0.0, True, True
+    before = None if openapi_built else openapi_stat()
+    env = {'ORBIT_REUSE_OPENAPI': '1' if openapi_built else '0'}
+    build = timed(name, [['bin/build-api']], deadline, cwd=ROOT, env=env)
+    if build.status != 'passed':
+        if not openapi_built:
+            after = openapi_stat()
+            if after is not None and after != before and openapi_is_valid():
+                openapi_built = True
+        return build, build.seconds, openapi_built, False
+    return None, build.seconds, True, True
+
+
+def pest(name, project, files, detail, deadline, api_built=False, openapi_built=None, mcp_built=None):
+    job = next(job for job, owner in PEST_JOBS.items() if owner == project)
+    limit = ci_time_limit(job)
+    workers = max(1, pest_workers())
+    if openapi_built is None:
+        openapi_built = api_built
+    if mcp_built is None:
+        mcp_built = api_built
+    build_seconds = 0.0
+    if any(file in API_MANIFEST_TESTS for file in (files or ())) and (not openapi_built or not mcp_built):
+        failed, build_seconds, openapi_built, mcp_built = build_api_artifacts(
+            name, deadline, openapi_built=openapi_built, mcp_built=mcp_built, need_mcp=True)
+        if failed is not None:
+            failed.openapi_built, failed.mcp_built = openapi_built, mcp_built
+            if detail:
+                failed.detail = (failed.detail + '; ' if failed.detail else '') + detail
+            return failed
+    if files is None or workers <= 1 or len(files) <= 1:
+        part = timed(name, [pest_argv(project, files, limit, workers)], deadline, cwd=ROOT / project)
+        part.seconds += build_seconds
+        part.openapi_built, part.mcp_built = openapi_built, mcp_built
+        if detail:
+            part.detail = (part.detail + '; ' if part.detail else '') + detail
+        return part
+    started = time.monotonic()
+    left = deadline - started
+    if left <= 0:
+        part = Part(name, 'FAILED', build_seconds, 'budget: not started, no time left' + (f'; {detail}' if detail else ''))
+        part.openapi_built, part.mcp_built = openapi_built, mcp_built
+        return part
+    bucket_count = min(workers, len(files))
+    buckets = [files[index::bucket_count] for index in range(bucket_count)]
+    commands = [pest_argv(project, bucket, limit, workers=1) for bucket in buckets]
+    lock, active, cancelled = threading.Lock(), set(), threading.Event()
+    tracker = (lock, active, cancelled)
+    pool = ThreadPoolExecutor(max_workers=bucket_count)
+    futures = []
+    try:
+        for argv in commands:
+            futures.append((argv, pool.submit(run, argv, ROOT / project, None,
+                                              max(deadline - time.monotonic(), 0.1), tracker=tracker)))
+        results = [(argv, *future.result()) for argv, future in futures]
+    except BaseException:
+        cancelled.set()
+        for _argv, future in futures:
+            future.cancel()
+        with lock:
+            running = list(active)
+        for process in running:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    else:
+        pool.shutdown(wait=True)
+    seconds = build_seconds + (time.monotonic() - started)
+    failed_outputs = [text for _argv, code, text in results if code != 0 and text.strip()]
+    passing_outputs = [text for _argv, code, text in results if code == 0 and text.strip()]
+    output = '\n'.join(failed_outputs) if failed_outputs else '\n'.join(passing_outputs)
+    if any(code is None for _argv, code, _text in results):
+        part = Part(name, 'FAILED', seconds, f'budget: stopped after {seconds:.0f}s' + (f'; {detail}' if detail else ''), output)
+        part.openapi_built, part.mcp_built = openapi_built, mcp_built
+        return part
+    for argv, code, _text in results:
+        if code:
+            part = Part(name, 'FAILED', seconds, f'exit {code}: {" ".join(argv)}' + (f'; {detail}' if detail else ''), output)
+            part.openapi_built, part.mcp_built = openapi_built, mcp_built
+            return part
+    part = Part(name, 'passed', seconds, detail)
+    part.openapi_built, part.mcp_built = openapi_built, mcp_built
+    return part
+
+
+def openapi_is_valid():
+    """Return True when docs/openapi.json exists and is a JSON object with non-empty 'openapi', 'info', and 'paths'."""
+    path = ROOT / 'docs/openapi.json'
+    if not path.is_file():
+        return False
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return False
+    info = data.get('info') if isinstance(data, dict) else None
+    return (isinstance(data, dict) and bool(data.get('openapi')) and bool(data.get('paths'))
+            and isinstance(info, dict) and bool(info.get('title')) and bool(info.get('version')))
+
+
+def web_check(deadline, openapi_built=False):
+    """Ensure docs/openapi.json is fresh, generate web API types, and run tsc --noEmit in apps/web."""
+    if shutil.which('bun') is None:
+        return Part('web-check', 'FAILED', 0,
+                    'missing prerequisite: bun not found on PATH; install bun (see bin/bootstrap)')
+    web_dir = ROOT / 'apps/web'
+    tsc = web_dir / 'node_modules/.bin/tsc'
+    if not (web_dir / 'node_modules').is_dir() or not tsc.is_file():
+        return Part('web-check', 'FAILED', 0,
+                    'missing prerequisite: apps/web/node_modules is missing; run `cd apps/web && bun install`')
+    build_seconds = 0.0
+    if not openapi_built or not openapi_is_valid():
+        build = timed('web-check', [['bin/docs-openapi']], deadline, cwd=ROOT)
+        if build.status != 'passed':
+            return build
+        build_seconds = build.seconds
+    part = timed('web-check', [['bun', 'run', 'types'], ['./node_modules/.bin/tsc', '--noEmit']],
+                 deadline, cwd=web_dir)
+    part.seconds += build_seconds
     return part
 
 
@@ -371,7 +610,9 @@ def fixture_population(plan, deadline, fixtures=None):
         detail += '; budget skipped: ' + ', '.join(skipped)
     if stale:
         return Part('fixture-population', 'FAILED', seconds, f'{len(stale)} stale; ' + detail, '\n'.join(stale))
-    return Part('fixture-population', 'skipped' if len(skipped) == len(files) else 'passed', seconds, detail)
+    if skipped:
+        return Part('fixture-population', 'FAILED', seconds, detail)
+    return Part('fixture-population', 'passed', seconds, detail)
 
 
 def fixture_workers():
@@ -464,8 +705,33 @@ def fixtures(plan, deadline, table, paths):
     return Part('fixtures', 'passed' if passed else 'skipped', seconds, detail)
 
 
-def ci_policy(deadline, selected_by):
-    part = timed('ci-policy', CI_POLICY, deadline)
+# Explicit allowlist for scoped ci-policy: only these Tasks production files run their audited reader modules
+# so Gateway Pest + ci-policy fits within the 270s 1-worker budget. Any other policy-read path runs full CI_POLICY.
+CI_POLICY_SCOPED_READERS = {
+    'apps/gateway/app/Domain/Tasks/TaskTurn.php': ('tools/test_ci_task_check.py',),
+    'apps/gateway/app/Domain/Tasks/direct-operations.php': (
+        'tools/test_ci_build_plan.py',
+        'tools/test_ci_table.py',
+        'tools/test_ci_task_check.py',
+    ),
+}
+
+
+def ci_policy_commands(paths):
+    """Full CI_POLICY unless every changed policy-read path is in CI_POLICY_SCOPED_READERS."""
+    if not paths or any(path.startswith(CI_POLICY_TREES) for path in paths):
+        return CI_POLICY
+    reads = units.selection.input_rules(CI_POLICY_READS)
+    matched_paths = [path for path in paths if units.selection.matches(path, reads)]
+    if not matched_paths or any(path not in CI_POLICY_SCOPED_READERS for path in matched_paths):
+        return CI_POLICY
+    selected = sorted({reader for path in matched_paths for reader in CI_POLICY_SCOPED_READERS[path]})
+    return [['python3', '-m', 'unittest', 'discover', '-s', str(Path(file).parent), '-p', Path(file).name]
+            for file in selected]
+
+
+def ci_policy(deadline, selected_by, paths=()):
+    part = timed('ci-policy', ci_policy_commands(paths), deadline)
     part.detail = '; '.join(filter(None, [selected_by, part.detail]))
     return part
 
@@ -611,14 +877,24 @@ def main(argv=None):
     # input rules for the expensive checks, including inputs outside docs/ such as apps/docs and charts.
     input_jobs = review['ci_select'](paths)['jobs']
     tooling = any(path.startswith(('bin/', 'tools/', '.github/')) for path in paths)
-    policy_input = ci_policy_input(policy_paths(base, committed, paths))
+    all_paths = policy_paths(base, committed, paths)
+    policy_input = ci_policy_input(all_paths)
     docs_inputs = tooling or input_jobs['docs'] or input_jobs['api-reference']
+    openapi_built = False
+    mcp_built = False
     if want('docs-impact'):
         common = Path(review['git'](ROOT, 'rev-parse', '--path-format=absolute', '--git-common-dir'))
         # As CI's Docs job runs bin/build-api first: the impact gate checks the ignored docs/openapi.json and MCP manifest
         # against the sources, so an API change must not meet the stale outputs of an earlier build.
-        build = [['bin/build-api']] if jobs['api-reference'] else []
-        record(timed('docs-impact', [*build, review['docs_impact_command'](ROOT, base, common)], deadline))
+        build_seconds = 0.0
+        docs_impact = None
+        if jobs['api-reference']:
+            docs_impact, build_seconds, openapi_built, mcp_built = build_api_artifacts(
+                'docs-impact', deadline, openapi_built=openapi_built, mcp_built=mcp_built, need_mcp=True)
+        if docs_impact is None:
+            docs_impact = timed('docs-impact', [review['docs_impact_command'](ROOT, base, common)], deadline)
+            docs_impact.seconds += build_seconds
+        record(docs_impact)
     if want('check-flows'):
         # Executor Rust is a docs input too: a new action's catalogue row and a crate's literals are what
         # bin/check-executor-actions looks for.
@@ -626,11 +902,24 @@ def main(argv=None):
                      env={'BASE': base}) if docs_inputs or any(path.startswith(EXECUTOR_CRATES) and path.endswith('.rs') for path in paths)
                else Part('check-flows', 'not selected', 0, 'no tooling, docs or API reference input changed'))
     if want('docs-lint'):
-        # Root composer check writes docs/openapi.json before the docs build, so the lint never reads a stale one.
-        commands = [['bin/docs-openapi']] if jobs['api-reference'] else []
-        commands += [['composer', 'docs-build'], ['composer', 'docs-lint']]
-        record(timed('docs-lint', commands, deadline) if docs_inputs
-               else Part('docs-lint', 'not selected', 0, 'no tooling, docs or API reference input changed'))
+        if docs_inputs:
+            # Root composer check writes docs/openapi.json before the docs build, so the lint never reads a stale or invalid one.
+            # Do not invoke bin/docs-openapi when docs/openapi.json is absent on docs-only or tooling-only diffs.
+            build_seconds = 0.0
+            docs_lint = None
+            openapi_exists = (ROOT / 'docs/openapi.json').is_file()
+            needs_openapi = (jobs['api-reference']
+                             or (want('web-check') and jobs.get('web') and not openapi_is_valid())
+                             or (openapi_exists and not openapi_is_valid()))
+            if needs_openapi and not openapi_built:
+                docs_lint, build_seconds, openapi_built, mcp_built = build_api_artifacts(
+                    'docs-lint', deadline, openapi_built=openapi_built, mcp_built=mcp_built, need_mcp=False)
+            if docs_lint is None:
+                docs_lint = timed('docs-lint', [['composer', 'docs-build'], ['composer', 'docs-lint']], deadline)
+                docs_lint.seconds += build_seconds
+            record(docs_lint)
+        else:
+            record(Part('docs-lint', 'not selected', 0, 'no tooling, docs or API reference input changed'))
     if want('pint'):
         projects = [project for project in PHP_PROJECTS if php_files(paths, project)]
         for project in projects:
@@ -647,6 +936,20 @@ def main(argv=None):
                    else Part(f'phpstan {project}', 'skipped', 0, 'no changed PHP file in its analysed paths; CI runs the full analysis'))
         if not projects:
             record(Part('phpstan', 'not selected', 0, 'no static analysis job is selected'))
+    if want('pest'):
+        for name, project, files, status, detail in pest_plan(jobs, all_paths, base):
+            if status == 'run':
+                part = pest(name, project, files, detail, deadline, openapi_built=openapi_built, mcp_built=mcp_built)
+                if getattr(part, 'openapi_built', False):
+                    openapi_built = True
+                if getattr(part, 'mcp_built', False):
+                    mcp_built = True
+                record(part)
+            else:
+                record(Part(name, status, 0, detail))
+    if want('web-check'):
+        record(web_check(deadline, openapi_built=openapi_built) if jobs.get('web')
+               else Part('web-check', 'not selected', 0, 'CI does not select the web job'))
     if want('swamp-shape'):
         if jobs['swamp']:
             with candidate_checkout(head, committed) as checkout:
@@ -655,13 +958,10 @@ def main(argv=None):
         else:
             record(Part('swamp-shape', 'not selected', 0, 'the Swamp checks are not selected'))
     if want('ci-policy'):
-        record(ci_policy(deadline, policy_input) if policy_input
+        record(ci_policy(deadline, policy_input, all_paths) if policy_input
                else Part('ci-policy', 'not selected', 0, 'no changed path is read by a policy test; CI runs the full policy suite'))
     if want('fixture-population'):
         record(fixture_population(plan, deadline, table))
-    if want('pest'):
-        for name, project, files, status, detail in pest_plan(jobs, paths, base):
-            record(pest(name, project, files, detail, deadline) if status == 'run' else Part(name, status, 0, detail))
     if want('fixtures'):
         record(fixtures(plan, deadline, table, paths))
 
