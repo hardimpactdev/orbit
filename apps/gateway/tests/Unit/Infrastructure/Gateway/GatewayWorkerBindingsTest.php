@@ -5,6 +5,7 @@ declare(strict_types=1);
 use App\Domain\Broadcasting\RealtimeConnection;
 use App\Domain\Broadcasting\RecordEventBroadcaster;
 use App\Domain\Operations\OperationRunBudgets;
+use App\Domain\Tasks\TaskNodeCapacity;
 use App\Infrastructure\Activity\ActivityShutdownFinalizer;
 use App\Infrastructure\Fleet\Footprint\SourceClosure;
 use App\Infrastructure\Fleet\Footprint\SourceDigest;
@@ -18,6 +19,7 @@ it('accounts for worker statics and scopes services that retain a Node', functio
         RealtimeConnection::class => ['handlers'], // Two endpoint- and CA-bound HTTP transports; no caller state.
         RecordEventBroadcaster::class => ['immediate'], // Nested calls unwind the depth in finally.
         OperationRunBudgets::class => ['history'], // Only set during a scheduler tick; restored in finally.
+        TaskNodeCapacity::class => ['held'], // Re-entrancy tracking for Node admission locks; unwound in finally.
         ActivityShutdownFinalizer::class => ['armed', 'shutdownRegistered'], // Drained per request, one process callback.
         SourceClosure::class => ['cache', 'roots'], // Derived only from the release's immutable source.
         SourceDigest::class => ['cache'], // Hashes the same immutable release.
