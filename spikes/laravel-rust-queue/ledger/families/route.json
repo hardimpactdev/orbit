@@ -75,9 +75,7 @@
       "swamp_proofs": []
     },
     "route.destroy": {
-      "blockers": [
-        "Persistent paired Swamp proof on the upgraded runtime is pending."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:51:38Z",
         "approved_by": "delegated-parent",
@@ -97,8 +95,19 @@
         "uses_orbit_nats": true
       },
       "kind": "route.destroy",
-      "stage": "implemented",
-      "swamp_proofs": []
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "private-development-destroy",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/route/destroy/evidence/paired.json",
+          "notes": "Withdrew the secondary Route while the sibling continued serving over trusted HTTPS. Both fixtures were removed.",
+          "php_vs_rust_parity": true,
+          "run_id": "511e86f6-d3d6-4cf3-8ef1-ae1a193dd1bd",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:57:30Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/route/destroy/proof.yaml"
+        }
+      ]
     },
     "route.target_set": {
       "blockers": [
@@ -147,9 +156,7 @@
       ]
     },
     "route.update": {
-      "blockers": [
-        "Persistent paired Swamp proof on the upgraded runtime is pending."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:51:38Z",
         "approved_by": "delegated-parent",
@@ -169,11 +176,22 @@
         "uses_orbit_nats": true
       },
       "kind": "route.update",
-      "stage": "implemented",
-      "swamp_proofs": []
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "private-development-update",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/route/update/evidence/paired.json",
+          "notes": "Published the new hostname and withdrew the old hostname over trusted HTTPS. Both fixtures were removed.",
+          "php_vs_rust_parity": true,
+          "run_id": "46f054fa-3e5f-4bce-bd87-60799e3fbab5",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:57:30Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/route/update/proof.yaml"
+        }
+      ]
     }
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:51:38Z"
+  "updated_at": "2026-12-02T14:57:30Z"
 }

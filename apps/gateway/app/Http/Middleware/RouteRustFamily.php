@@ -10,10 +10,16 @@ use App\Domain\Broadcasting\RecordEventType;
 use App\Domain\Operations\OperationVersions;
 use App\Http\Requests\Activities\ListActivitiesRequest;
 use App\Http\Requests\Operations\StartsOperation;
+use App\Http\Requests\Routes\RemoveRouteRequest;
+use App\Http\Requests\Routes\StoreRouteRequest;
+use App\Http\Requests\Routes\UpdateRouteRequest;
 use App\Http\Requests\Schedules\EmptyScheduleRequest;
 use App\Http\Responses\ApiErrorResponse;
 use App\Infrastructure\Engine\RustFirewallStarts;
 use App\Infrastructure\Processes\CommandDeadline;
+use App\Infrastructure\Routes\RustRouteCreatePlan;
+use App\Infrastructure\Routes\RustRouteUpdatePlan;
+use App\Infrastructure\Routes\RustRouteWithdrawalPlan;
 use App\Models\Node;
 use App\Models\Schedule;
 use Closure;
@@ -41,6 +47,10 @@ final readonly class RouteRustFamily
         if (! $route instanceof Route) {
             throw new LogicException('Family routing requires a matched API route.');
         }
+        if ($family === 'route' && ! $route->named('route:create', 'route:update', 'route:destroy')) {
+            return $next($request);
+        }
+
         if ($family === 'schedule') {
             $schedule = $route->parameter('schedule');
             if (! $route->named('schedule:disable') || ! $schedule instanceof Schedule || $schedule->target_type !== Node::class) {
@@ -75,6 +85,21 @@ final readonly class RouteRustFamily
                 ? http_build_query(app(ListActivitiesRequest::class)->validated(), '', '&', PHP_QUERY_RFC3986)
                 : '';
             $body = '';
+        } elseif ($family === 'route') {
+            $query = '';
+            $id = (int) $route->originalParameter('route');
+            $plan = match ($route->getName()) {
+                'route:create' => app(RustRouteCreatePlan::class)->capture(app(StoreRouteRequest::class)),
+                'route:update' => app(RustRouteUpdatePlan::class)->capture(app(UpdateRouteRequest::class), $id),
+                'route:destroy' => app(RustRouteWithdrawalPlan::class)->capture(app(RemoveRouteRequest::class), $id),
+                default => throw new LogicException('Unsupported Rust Route mutation.'),
+            };
+            if ($plan === null) {
+                $request->attributes->set('orbit.error_code', 'route.rust_scope_unsupported');
+
+                return ApiErrorResponse::make($request, 'route.rust_scope_unsupported', 'This Route is outside the configured Rust handler scope.', [], 422);
+            }
+            $body = json_encode($plan, JSON_THROW_ON_ERROR);
         } elseif ($family === 'firewall' && ! $request->isMethodSafe()) {
             $query = $request->server->getString('QUERY_STRING');
             // Firewall writes consume parsed FormRequest input. Retry identity uses the public request below.
