@@ -1,7 +1,7 @@
 id: 98d9e3f1-e6d6-4d40-b802-0c21d279469f
 name: schedule-container-controls
 version: 1
-description: Exercise the public Schedule controls against an isolated development container.
+description: Exercise public Schedule controls and managed freeze and thaw on an isolated development container.
 inputs:
   type: object
   properties:
@@ -34,7 +34,7 @@ jobs:
       type: assert
       expr: steps["verify-controls"].outputs.stdout.trim() == "container_controls_verified"
       severity: high
-      message: Each control must settle through signed receipts and match the guest units and journal.
+      message: Signed receipts, guest units and the journal must confirm the controls and freeze and thaw sequence.
 - name: cleanup
   dependsOn: [{job: schedule, condition: {type: always}}]
   steps:

@@ -8,8 +8,7 @@ covers:
   - apps/gateway/app/Http/{Controllers/Api/Schedule*,Requests/Schedules/*}.php
   - apps/gateway/{app/Models/Schedule.php,database/migrations/2026_12_03_000000_allow_cold_recipe_image_rebuilds.php,database/migrations/2027_01_10_120000_add_native_trigger_to_schedules.php,database/migrations/2027_04_03_000003_create_native_schedule_runtime.php}
   - apps/gateway/app/{Infrastructure/Swamp/SwampScheduleWorkflows.php,Jobs/Operations/ProjectSwampScheduleFire.php}
-  - packages/php-sdk/src/{Requests,Responses}/Schedules/**
-  - spikes/laravel-rust-queue/swamp/schedule/container-schedule/observe.py
+  - "{packages/php-sdk/src/{Requests,Responses}/Schedules/**,spikes/laravel-rust-queue/swamp/schedule/container-schedule/observe.py}"
   - swamp/workflows/workflow-task-command-run.yaml
 ---
 

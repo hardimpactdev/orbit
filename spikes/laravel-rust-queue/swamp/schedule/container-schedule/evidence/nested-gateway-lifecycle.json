@@ -1,0 +1,148 @@
+{
+  "run_id": "6a33f18e-3188-4bb7-ad15-61692d65abf3",
+  "case_id": "schedule-container-controls",
+  "fixture": "ifp-container-schedule-b340b5975529",
+  "gateway_commit": "72dc4e774dac913ff2c465ca9dce53311b950b16",
+  "owner": "rust",
+  "executor_sha256": "3912cd717ede3f77f656f945321b6515e1fef365c6ccf4a5911149d75e633b16",
+  "stock_agent_sha256": "de04dee08a8243ddb9bddef596d7d7fb168effd24820a88a6715f4df7f2f2274",
+  "status": "succeeded",
+  "jobs": [
+    {
+      "name": "schedule",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "stage-guest",
+          "status": "succeeded",
+          "duration_ms": 8516,
+          "artifacts": [
+            {
+              "id": "1b9b7d9e-988b-440a-950f-a9a1b14d65c4",
+              "name": "result",
+              "version": 1
+            },
+            {
+              "id": "22d31d86-7571-449f-9889-56ef4a7f51fd",
+              "name": "log",
+              "version": 1
+            }
+          ]
+        },
+        {
+          "name": "verify-controls",
+          "status": "succeeded",
+          "duration_ms": 77280,
+          "artifacts": [
+            {
+              "id": "3bed0e79-f5c7-4153-a410-62dbbcf9de73",
+              "name": "result",
+              "version": 1
+            },
+            {
+              "id": "843df5a6-3e96-4519-a99a-115eee6a48fb",
+              "name": "log",
+              "version": 1
+            }
+          ]
+        },
+        {
+          "name": "controls-passed",
+          "status": "succeeded",
+          "duration_ms": 3,
+          "artifacts": []
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove-guest",
+          "status": "succeeded",
+          "duration_ms": 997,
+          "artifacts": [
+            {
+              "id": "9b8d93be-0d7b-4947-b14a-14fc8c598b2a",
+              "name": "result",
+              "version": 1
+            },
+            {
+              "id": "ba71df3a-28fb-4561-a04b-7f49cdcbe7c6",
+              "name": "log",
+              "version": 1
+            }
+          ]
+        },
+        {
+          "name": "no-resources",
+          "status": "succeeded",
+          "duration_ms": 1,
+          "artifacts": []
+        }
+      ]
+    }
+  ],
+  "observed": {
+    "signed_controls": {
+      "create": [
+        "incus.instance.read",
+        "file.ensure",
+        "file.ensure",
+        "file.ensure",
+        "file.ensure",
+        "systemd.unit.ensure"
+      ],
+      "enable": [
+        "incus.instance.read",
+        "systemd.unit.ensure"
+      ],
+      "disable": [
+        "incus.instance.read",
+        "systemd.unit.ensure"
+      ],
+      "run": [
+        "incus.instance.read",
+        "file.ensure",
+        "systemd.unit.ensure",
+        "systemd.unit.ensure"
+      ],
+      "destroy": [
+        "incus.instance.read",
+        "systemd.unit.ensure",
+        "file.ensure",
+        "systemd.unit.ensure",
+        "file.ensure",
+        "file.ensure",
+        "file.ensure"
+      ]
+    },
+    "sleep_steps": [
+      "timer-0",
+      "manual-0",
+      "timer-1",
+      "manual-1",
+      "power-transition"
+    ],
+    "wake_steps": [
+      "power-transition",
+      "timer-1"
+    ],
+    "no_catchup": true,
+    "frozen_run_refused": true,
+    "disabled_stayed_inactive": true,
+    "workspace_environment": true,
+    "service_account": "www-data",
+    "persistent": false,
+    "defer_reactivation": true,
+    "handover_timer_discovered": true,
+    "units_removed": true
+  },
+  "cleanup": {
+    "leftovers": 0,
+    "gateway_repo_absent": true,
+    "node_staging_absent": true,
+    "ssh_unit_absent": true
+  }
+}
