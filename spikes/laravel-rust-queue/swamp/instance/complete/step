@@ -31,12 +31,12 @@ def main():
     case, phase = sys.argv[1:]
     admitted_kind, observed_kind = CASES[case]
     root = Path(__file__).resolve().parent
-    require(root.parent == Path("/var/tmp/mig-instance-fleet"))
-    require(re.fullmatch(r"mig-[a-f0-9]{24}", root.name))
+    require(root.parent == Path("/home/orbit"))
+    require(re.fullmatch(r"mig-complete-mig-[a-f0-9]{24}", root.name))
 
     def driver(action, *args, budget=20):
         output = subprocess.run(
-            [str(root / "fleet-driver"), case, action, root.name, *map(str, args)],
+            [str(root / "fleet-driver"), case, action, root.name.removeprefix("mig-complete-"), *map(str, args)],
             cwd=root, stdin=subprocess.DEVNULL, capture_output=True, timeout=budget, check=True,
         ).stdout
         return json.loads(output)
