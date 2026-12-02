@@ -65,13 +65,28 @@ final readonly class ConnHeldSessionSweep
             }
         }
         // A server upgraded to Conn Server 0.7.1 without registering again: its held sessions get their Orbit-held provenance, and a
-        // session held before is replaced, within what is left of this tick's renewals.
+        // session held before is replaced, within what is left of this tick's renewals. Across servers, a session whose last
+        // provenance renewal failed goes after the others, as above, so failing ones never take every slot from healthy ones.
         $unmarked = $this->running(ConnPairing::query()->where('held', true)->where('orbit_held', false)->whereNotNull('session')
             ->whereNull('withdrawn_at')->whereNull('revoked_at'))->orderBy('conn_environment_id')->pluck('conn_environment_id')->unique();
+        $candidates = [];
         foreach ($unmarked as $id) {
             $environment = ConnEnvironment::query()->find(ValidatedData::integer($id));
-            if (count($admitted) < self::PerTick && $environment instanceof ConnEnvironment) {
-                array_push($admitted, ...$this->lifetimes->migrate($environment, self::PerTick - count($admitted)));
+            if ($environment instanceof ConnEnvironment) {
+                array_push($candidates, ...$this->lifetimes->migrateCandidates($environment));
+            }
+        }
+        $candidates = collect($candidates);
+        $failedUpgrades = Operation::query()->where('kind', ConnHeldSessions::Kind)->whereIn('status', [OperationStatus::Failed->value, OperationStatus::Interrupted->value, OperationStatus::Cancelled->value])
+            ->where('input->provenance_upgrade', true)->whereIn('input->renews_pairing_id', $candidates->map(static fn (ConnPairing $pairing): int => $pairing->id)->all())->get()
+            ->map(static fn (Operation $operation): int => ValidatedData::integer($operation->input['renews_pairing_id']))->flip();
+        $candidates = $candidates->sortBy([static fn (ConnPairing $a, ConnPairing $b): int => [$failedUpgrades->has($a->id) ? 1 : 0, $a->id] <=> [$failedUpgrades->has($b->id) ? 1 : 0, $b->id]]);
+        foreach ($candidates as $pairing) {
+            if (count($admitted) >= self::PerTick) {
+                break;
+            }
+            if (($operation = $this->held->renew($pairing, forProvenanceUpgrade: true)) instanceof Operation) {
+                $admitted[] = $operation->id;
             }
         }
         // A session past its end needs no revoke; the server refuses it already. Each revoke's end starts the next one on its server.

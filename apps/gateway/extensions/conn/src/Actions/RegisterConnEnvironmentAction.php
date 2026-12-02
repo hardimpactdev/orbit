@@ -19,9 +19,11 @@ use Illuminate\Support\Facades\Log;
 use Orbit\Extensions\Conn\Data\RegisterConnEnvironmentData;
 use Orbit\Extensions\Conn\Domain\ConnSessionLifetime;
 use Orbit\Extensions\Conn\Domain\T3ServerClient;
+use Orbit\Extensions\Conn\Domain\T3ServerException;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
 use Orbit\Extensions\Conn\Models\ConnOwedGatewayRevoke;
 use SensitiveParameter;
+use Throwable;
 
 /**
  * Registers a T3 server. The Gateway checks that the URL serves the named environment and that T3 accepts
@@ -45,9 +47,13 @@ final readonly class RegisterConnEnvironmentAction
         $this->assertMayRegister($node, $prior);
         $revision = $prior?->cleanup_version;
         $marker = $this->cleanupMarker($prior?->id);
-        // The owed rows of this bearer before validation: a logout that finishes during validation deletes its row, and the
-        // transaction below then refuses the bearer it may have revoked.
-        $owedBefore = $this->owedRows($data, $data->adminSession)->modelKeys();
+        // The owed rows of this bearer before validation. A claimed logout refuses the bearer at once. A logout that finishes during
+        // validation deletes its row, and the validation's 401 or the transaction below then refuses the bearer it revoked.
+        $owedBefore = $this->owedRows($data, $data->adminSession);
+        if ($owedBefore->contains(static fn (ConnOwedGatewayRevoke $row): bool => $row->logout_started_at !== null)) {
+            throw self::revoking();
+        }
+        $owedBefore = $owedBefore->map(static fn (ConnOwedGatewayRevoke $row): int => $row->id)->values()->all();
         $descriptor = $this->server->describe($data->url);
 
         if ($descriptor->environmentId !== $data->environmentId) {
@@ -58,7 +64,15 @@ final readonly class RegisterConnEnvironmentAction
             );
         }
 
-        $session = $this->server->session($data->url, $data->adminSession);
+        try {
+            $session = $this->server->session($data->url, $data->adminSession);
+        } catch (T3ServerException $error) {
+            if ($error->errorCode === 'conn.session_rejected' && $this->revokedSince($data, $data->adminSession, $owedBefore)) {
+                throw self::revoking($error);
+            }
+
+            throw $error;
+        }
         $missing = array_values(array_diff(self::REQUIRED_SCOPES, $session->scopes));
         if ($missing !== []) {
             throw new ResourceOperationException('conn.admin_scope_missing', 'The session is not an admin session. It lacks '.implode(', ', $missing).'.',
@@ -85,11 +99,10 @@ final readonly class RegisterConnEnvironmentAction
             // The held sessions of the earlier registration stay owed: the reconcile revokes them and then, finding the bearer
             // registered, sends no logout. Once that logout was claimed, or a row of the bearer seen before validation is gone, the
             // bearer may be revoked already, so it is refused ([Unregister a host server](/reference/conn#unregister-a-host-server)).
-            $owed = $this->owedRows($data, $session->token);
-            if (array_diff($owedBefore, $owed->modelKeys()) !== [] || $owed->contains(static fn (ConnOwedGatewayRevoke $row): bool => $row->logout_started_at !== null)) {
-                throw new ResourceOperationException('conn.session_revoking', 'The Gateway is revoking this admin session on the server. Register with a new admin session.', 409);
+            if ($this->revokedSince($data, $session->token, $owedBefore)) {
+                throw self::revoking();
             }
-            foreach ($owed as $row) {
+            foreach ($this->owedRows($data, $session->token) as $row) {
                 if (($row->held_labels ?? []) === []) {
                     $row->delete();
                 } else {
@@ -129,6 +142,24 @@ final readonly class RegisterConnEnvironmentAction
         }
 
         throw new ResourceOperationException('conn.environment_owned', "Another Node registered environment {$prior->environment_id}.", 409);
+    }
+
+    /**
+     * Whether the Gateway logged `$bearer` out, or claimed that logout, since registration first read its owed rows: a row it saw
+     * then is gone, or a row now has its logout claimed.
+     *
+     * @param  array<int, int>  $before  the ids of the rows it read first
+     */
+    private function revokedSince(RegisterConnEnvironmentData $data, #[SensitiveParameter] string $bearer, array $before): bool
+    {
+        $owed = $this->owedRows($data, $bearer);
+
+        return array_diff($before, $owed->map(static fn (ConnOwedGatewayRevoke $row): int => $row->id)->all()) !== [] || $owed->contains(static fn (ConnOwedGatewayRevoke $row): bool => $row->logout_started_at !== null);
+    }
+
+    private static function revoking(?Throwable $previous = null): ResourceOperationException
+    {
+        return new ResourceOperationException('conn.session_revoking', 'The Gateway is revoking this admin session on the server. Register with a new admin session.', 409, previous: $previous);
     }
 
     /**

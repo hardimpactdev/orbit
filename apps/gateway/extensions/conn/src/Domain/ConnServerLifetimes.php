@@ -18,7 +18,7 @@ interface ConnServerLifetimes
     public function untilRevoked(string $baseUrl): bool;
 
     /**
-     * GET /health: the Conn Server's release, as `0.7.1`, or null when the server is no Conn Server, answers no release, or fails the
+     * GET /health: the Conn Server's release with any prerelease, as `0.7.1` or `0.7.1-rc.1` but never build metadata, or null when the server is no Conn Server, answers no release, or fails the
      * call. It never throws.
      */
     public function connServerVersion(string $baseUrl): ?string;

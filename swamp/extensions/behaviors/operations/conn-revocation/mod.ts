@@ -29,6 +29,23 @@ const Observed = z.array(z.object({
 })).max(4096).refine((rows) =>
     new Set(rows.map((row) => row.sessionId)).size === rows.length
 );
+/**
+ * A revoke that names a held pairing reads every row as a Conn Server from 0.5.0, and stock T3, answer it: a string `subject`, a
+ * boolean `current` and a `client` object. A row that omits one could hide the held session, so the read fails as
+ * `conn.revocation_failed` and the Gateway keeps the revoke owed, never `conn.revocation_unmatched`.
+ */
+const HeldObserved = z.array(z.object({
+    sessionId: Id,
+    current: z.boolean(),
+    subject: z.string(),
+    issuedAt: z.iso.datetime().optional(),
+    client: z.object({
+        label: z.string().nullable().optional(),
+        ipAddress: z.string().optional(),
+    }),
+})).max(4096).refine((rows) =>
+    new Set(rows.map((row) => row.sessionId)).size === rows.length
+);
 const Candidate = z.object({
     index: z.number().int().min(0),
     body: z.string(),
@@ -66,7 +83,10 @@ export function selectPairings(
     stdout: string,
     pairings: z.infer<typeof Pairing>[],
 ) {
-    const rows = Observed.parse(JSON.parse(stdout));
+    const inventory = JSON.parse(stdout);
+    const rows = pairings.some((pairing) => pairing.held === true)
+        ? HeldObserved.parse(inventory)
+        : Observed.parse(inventory);
     const selected = pairings.map((pairing) =>
         rows.filter((row) =>
             !row.current && (

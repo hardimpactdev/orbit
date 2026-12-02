@@ -61,20 +61,38 @@ final readonly class ConnSessionLifetime
     }
 
     /**
-     * At a server's start or wake, and from the hourly sweep while a held session there lacks Orbit-held provenance: extends each
-     * dated session Orbit keeps there, then, on a Conn Server from 0.7.1, gives each held session its provenance. A server that fails
+     * At a server's start or wake: extends each dated session Orbit keeps there, then, on a Conn Server from 0.7.1, gives each held
+     * session its Orbit-held provenance and admits a renewal, at most `$renewals`, for each session held before. A server that fails
      * the gate keeps them as they are.
      *
-     * @return list<int> the provenance renewals it admitted, at most `$renewals`
+     * @return list<int> the provenance renewals it admitted
      */
     public function migrate(ConnEnvironment $environment, int $renewals = PHP_INT_MAX): array
+    {
+        $admitted = [];
+        foreach ($this->migrateCandidates($environment) as $pairing) {
+            if (count($admitted) < $renewals && ($operation = $this->held->renew($pairing, forProvenanceUpgrade: true)) instanceof Operation) {
+                $admitted[] = $operation->id;
+            }
+        }
+
+        return $admitted;
+    }
+
+    /**
+     * Migrates the server as `migrate` does, but admits no renewal: it returns the served held sessions a provenance renewal would
+     * replace, by id, so the hourly sweep orders them across servers.
+     *
+     * @return list<ConnPairing>
+     */
+    public function migrateCandidates(ConnEnvironment $environment): array
     {
         $environment = $environment->fresh();
         if (! $environment instanceof ConnEnvironment || ! $environment->admin_session_expires_at->isFuture()) {
             return [];
         }
         $version = $this->server->connServerVersion($environment->url);
-        if ($version === null || version_compare($version, self::MinimumVersion, '<')) {
+        if ($version === null || ! self::atLeast($version, self::MinimumVersion)) {
             return [];
         }
         $longLived = self::longLived();
@@ -91,18 +109,32 @@ final readonly class ConnSessionLifetime
             $this->extendHeld($environment, $pairing);
         }
 
-        return version_compare($version, self::OrbitHeldVersion, '>=') ? $this->upgradeProvenance($environment, $renewals) : [];
+        return self::atLeast($version, self::OrbitHeldVersion) ? $this->provenanceCandidates($environment) : [];
+    }
+
+    /**
+     * Whether a Conn Server release is at least `$minimum`, a plain release, by SemVer: a prerelease comes before its release, so
+     * `0.7.1-rc.1` is below `0.7.1` and `0.7.2-rc.1` above it. Build metadata never reaches here.
+     */
+    public static function atLeast(string $version, string $minimum): bool
+    {
+        if (preg_match('/\A(\d+)\.(\d+)\.(\d+)(-.+)?\z/D', $version, $parts) !== 1 || preg_match('/\A(\d+)\.(\d+)\.(\d+)\z/D', $minimum, $floor) !== 1) {
+            return false;
+        }
+        $order = [(int) $parts[1], (int) $parts[2], (int) $parts[3]] <=> [(int) $floor[1], (int) $floor[2], (int) $floor[3]];
+
+        return $order > 0 || ($order === 0 && ($parts[4] ?? '') === '');
     }
 
     /**
      * Gives each served held session on a Conn Server from 0.7.1 its Orbit-held provenance. The server's client list says which it
      * has: an `orbit-held-session` is marked `orbit_held`, and a `one-time-token`, held before the server took `orbitHeld`, is
-     * replaced by a renewal however far its end is, which withdraws and revokes the old one. A session the list does not name is left
+     * returned for a renewal however far its end, which withdraws and revokes the old one. A session the list does not name is left
      * as it is. A list the Gateway cannot read changes nothing.
      *
-     * @return list<int>
+     * @return list<ConnPairing>
      */
-    private function upgradeProvenance(ConnEnvironment $environment, int $renewals): array
+    private function provenanceCandidates(ConnEnvironment $environment): array
     {
         $unmarked = ConnPairing::query()->where('conn_environment_id', $environment->id)->where('held', true)->where('orbit_held', false)
             ->whereNotNull('session')->whereNull('withdrawn_at')->whereNull('revoked_at')->where('session_expires_at', '>', Carbon::now())->orderBy('id')->get();
@@ -122,18 +154,17 @@ final readonly class ConnSessionLifetime
                 $subjects[$client['label']][] = $client['subject'];
             }
         }
-        $admitted = [];
+        $candidates = [];
         foreach ($unmarked as $pairing) {
             $found = $subjects[$pairing->client_label] ?? [];
             if (in_array(self::OrbitHeldSubject, $found, true)) {
                 ConnPairing::query()->whereKey($pairing->id)->where('orbit_held', false)->update(['orbit_held' => true]);
-            } elseif (in_array(self::PairedSubject, $found, true) && count($admitted) < $renewals
-                && ($operation = $this->held->renew($pairing, forProvenanceUpgrade: true)) instanceof Operation) {
-                $admitted[] = $operation->id;
+            } elseif (in_array(self::PairedSubject, $found, true)) {
+                $candidates[] = $pairing;
             }
         }
 
-        return $admitted;
+        return $candidates;
     }
 
     /**
@@ -196,10 +227,7 @@ final readonly class ConnSessionLifetime
         $url = $live->url ?? $owed->url;
         // The kept session ended and no registration of the server has one: nothing is left that could revoke the held sessions.
         if ($live === null && ! $owed->admin_session_expires_at->isFuture()) {
-            $this->lapse($owed);
-            $owed->delete();
-
-            return true;
+            return $this->lapseUnlessReplaced($owed->id);
         }
         if (! $this->server->untilRevoked($url)) {
             return false;
@@ -216,14 +244,7 @@ final readonly class ConnSessionLifetime
             // was registered again meanwhile, as a replacement whose cleanup revoked the kept session. Then the labels stay owed and
             // the next run revokes them with that registration's session.
             if ($error->errorCode === 'conn.session_rejected' && $live === null) {
-                $replacement = ConnEnvironment::query()->where('environment_id', $owed->environment_id)->first();
-                if ($replacement instanceof ConnEnvironment && $replacement->admin_session_expires_at->isFuture()) {
-                    return false;
-                }
-                $this->lapse($owed);
-                $owed->delete();
-
-                return true;
+                return $this->lapseUnlessReplaced($owed->id);
             }
             Log::warning('conn.gateway_revoke_failed', ['environment_id' => $owed->environment_id, 'error_code' => $error->errorCode]);
 
@@ -302,6 +323,29 @@ final readonly class ConnSessionLifetime
             $owed->forceFill(['logout_started_at' => $owed->logout_started_at ?? Carbon::now()])->save();
 
             return 'logout';
+        });
+    }
+
+    /**
+     * Drops an owed row whose kept session can revoke nothing more, in one transaction that locks the row and the server's
+     * registration: a registration that committed meanwhile keeps the row and its labels owed for the next run, which revokes them
+     * with that registration's session.
+     */
+    private function lapseUnlessReplaced(int $id): bool
+    {
+        return DB::transaction(function () use ($id): bool {
+            $owed = ConnOwedGatewayRevoke::query()->lockForUpdate()->find($id);
+            if (! $owed instanceof ConnOwedGatewayRevoke) {
+                return true;
+            }
+            $replacement = ConnEnvironment::query()->where('environment_id', $owed->environment_id)->lockForUpdate()->first();
+            if ($replacement instanceof ConnEnvironment && $replacement->admin_session_expires_at->isFuture()) {
+                return false;
+            }
+            $this->lapse($owed);
+            $owed->delete();
+
+            return true;
         });
     }
 

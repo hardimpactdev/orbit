@@ -59,6 +59,7 @@ use Orbit\Extensions\Conn\Domain\ConnSessionLifetime;
 use Orbit\Extensions\Conn\Domain\T3AdminSession;
 use Orbit\Extensions\Conn\Domain\T3EnvironmentDescriptor;
 use Orbit\Extensions\Conn\Domain\T3ServerClient;
+use Orbit\Extensions\Conn\Domain\T3ServerException;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
 use Orbit\Extensions\Conn\Models\ConnOwedGatewayRevoke;
 use Orbit\Extensions\Conn\Models\ConnPairing;
@@ -1950,11 +1951,11 @@ describe('extension attempts that overlap or lose their answer, with the hourly 
 });
 
 /** The T3 server at env-host, as registration reads it, which runs `$during` while it checks the admin session. */
-function hostT3ClientDuring(Closure $during): T3ServerClient
+function hostT3ClientDuring(Closure $during, bool $rejects = false): T3ServerClient
 {
-    return new class($during) implements T3ServerClient
+    return new class($during, $rejects) implements T3ServerClient
     {
-        public function __construct(private Closure $during) {}
+        public function __construct(private Closure $during, private bool $rejects) {}
 
         public function describe(string $baseUrl): T3EnvironmentDescriptor
         {
@@ -1969,6 +1970,9 @@ function hostT3ClientDuring(Closure $during): T3ServerClient
         public function session(string $baseUrl, string $adminSession): T3AdminSession
         {
             ($this->during)();
+            if ($this->rejects) {
+                throw T3ServerException::rejected($baseUrl, 'session');
+            }
 
             return new T3AdminSession($adminSession, CarbonImmutable::now()->addDays(30), ['access:read', 'access:write']);
         }
@@ -2172,4 +2176,109 @@ describe('an extension attempt that overlaps an earlier one, with the hourly tic
             // Neither refusal may clear the mark: the first lost its claim, and the second did not raise it.
             ->and($held->fresh()->extending_at)->not->toBeNull();
     });
+});
+
+describe('the final tightenings of the held-session review', function (): void {
+    beforeEach(function (): void {
+        $this->hostServer = heldHostServer($this->host);
+        $this->hostServer->forceFill(['admin_session_expires_at' => now()->addDays(3650)])->save();
+        $this->row = fn (string $label, string $subject = 'one-time-token'): array => ['sessionId' => 'session-'.$label, 'subject' => $subject, 'current' => false, 'client' => ['label' => $label]];
+        $this->register = fn (): ConnEnvironment => app(RegisterConnEnvironmentAction::class)
+            ->execute($this->host, new RegisterConnEnvironmentData('env-host', 'host', 'http://10.44.1.1:3773', 'private-admin-host'));
+    });
+
+    it('keeps a held revoke owed when Swamp could not read the inventory, as a row missing its subject leaves it', function (): void {
+        readHeld($this->phone, $this->environment)->assertStatus(202);
+        $unknown = endHold(holdOperation($this->phone, $this->environment), 'failed', 'conn.pairing_outcome_unknown');
+
+        expect(endRevokeReceipt(revokes()[0], [], 'conn.revocation_failed')->error_code)->toBe('conn.revocation_failed')
+            ->and(ConnPairing::query()->findOrFail($unknown->target_id))->withdrawn_at->not->toBeNull()->revoked_at->toBeNull();
+    });
+
+    it('refuses a registration with a bearer whose logout is claimed before it asks the server', function (): void {
+        app(UnregisterConnEnvironmentAction::class)->execute($this->phone, 'env-host');
+        ConnOwedGatewayRevoke::query()->sole()->forceFill(['logout_started_at' => now()])->save();
+        $asked = false;
+        app()->instance(T3ServerClient::class, hostT3ClientDuring(function () use (&$asked): void {
+            $asked = true;
+        }));
+
+        expect(fn () => ($this->register)())
+            ->toThrow(fn (ResourceOperationException $error) => expect($error->errorCode)->toBe('conn.session_revoking')->and($error->status)->toBe(409));
+        expect($asked)->toBeFalse();
+    });
+
+    it('answers conn.session_revoking, not conn.session_rejected, when the logout finished while the server checked the bearer', function (): void {
+        endHold(app(AdmitConnSessionHoldAction::class)->hold($this->phone, $this->hostServer));
+        $held = ConnPairing::query()->where('held', true)->sole();
+        app(UnregisterConnEnvironmentAction::class)->execute($this->phone, 'env-host');
+        $owed = ConnOwedGatewayRevoke::query()->sole();
+        app()->instance(T3ServerClient::class, hostT3ClientDuring(function () use ($owed, $held): void {
+            connServer('0.5.0', clients: [($this->row)($held->client_label)]);
+            app(ConnSessionLifetime::class)->revokeOwed($owed);
+        }, rejects: true));
+
+        expect(fn () => ($this->register)())
+            ->toThrow(fn (ResourceOperationException $error) => expect($error->errorCode)->toBe('conn.session_revoking')->and($error->status)->toBe(409));
+        expect(ConnOwedGatewayRevoke::query()->count())->toBe(0);
+
+        // A bearer the Gateway never logged out keeps its own answer.
+        app()->instance(T3ServerClient::class, hostT3ClientDuring(fn () => null, rejects: true));
+        expect(fn () => app(RegisterConnEnvironmentAction::class)->execute($this->host,
+            new RegisterConnEnvironmentData('env-host', 'host', 'http://10.44.1.1:3773', 'private-admin-other')))
+            ->toThrow(fn (ResourceOperationException $error) => expect($error->errorCode)->toBe('conn.session_rejected'));
+    });
+
+    it('renews a healthy session without provenance before twenty whose last provenance renewal failed', function (): void {
+        $clients = [];
+        $pairings = [];
+        foreach (range(1, 21) as $index) {
+            $node = heldNode('node-'.$index, '10.44.2.'.$index);
+            NodeAccess::query()->create(['consumer_node_id' => $node->id, 'serving_node_id' => $this->host->id]);
+            $pairing = ConnPairing::query()->create(['node_id' => $node->id, 'conn_environment_id' => $this->hostServer->id, 'held' => true,
+                'client_label' => 'node-'.$index.' via Orbit prov'.str_pad((string) $index, 4, '0', STR_PAD_LEFT), 'session' => 'held-'.$index,
+                'session_expires_at' => now()->addDays(3650), 'expires_at' => now()->addMinutes(5)]);
+            $pairings[] = $pairing;
+            $clients[] = ($this->row)($pairing->client_label);
+            // The first twenty failed their provenance renewal on an earlier tick.
+            if ($index <= 20) {
+                Operation::query()->create(['kind' => 'conn.session_hold', 'target_type' => 'conn_pairing', 'target_id' => $pairing->id + 1000,
+                    'node_id' => SwampNodeFixture::Id, 'status' => OperationStatus::Failed, 'finished_at' => now(),
+                    'input' => ['conn_environment_id' => $this->hostServer->id, 'caller_node_id' => $node->id, 'renews_pairing_id' => $pairing->id, 'provenance_upgrade' => true]]);
+            }
+        }
+        connServer('0.7.1', clients: $clients);
+
+        $admitted = app(ConnHeldSessionSweep::class)->run();
+
+        $renewed = Operation::query()->whereIn('id', $admitted)->get()->map(fn (Operation $operation): int => $operation->input['renews_pairing_id']);
+        expect($admitted)->toHaveCount(ConnHeldSessionSweep::PerTick)
+            ->and($renewed->contains($pairings[20]->id))->toBeTrue()
+            ->and($renewed->first())->toBe($pairings[20]->id);
+    });
+
+    it('leaves a held session alone on a 0.7.1 prerelease, burning no provenance renewal, then replaces it on the release', function (string $prerelease): void {
+        endHold(app(AdmitConnSessionHoldAction::class)->hold($this->phone, $this->hostServer));
+        $old = ConnPairing::query()->where('held', true)->sole();
+        $old->forceFill(['session_expires_at' => now()->addDays(3650)])->save();
+        $seen = connServer($prerelease, clients: [($this->row)($old->client_label)]);
+
+        expect(app(ConnSessionLifetime::class)->migrate($this->hostServer))->toBe([])
+            ->and(collect($seen->getArrayCopy())->pluck('path')->contains('/api/auth/clients'))->toBeFalse()
+            ->and(Operation::query()->where('input->provenance_upgrade', true)->exists())->toBeFalse();
+
+        foreach (['0.7.1', '0.7.1+build.7'] as $release) {
+            Http::swap(new HttpFactory);
+            connServer($release, clients: [($this->row)($old->client_label)]);
+            app(ConnSessionLifetime::class)->migrate($this->hostServer);
+        }
+        expect(Operation::query()->where('input->provenance_upgrade', true)->sole()->input['renews_pairing_id'])->toBe($old->id);
+    })->with(['a release candidate' => ['0.7.1-rc.1'], 'an alpha' => ['0.7.1-alpha'], 'a build of the prerelease' => ['0.7.1-rc.2+sha.5']]);
+
+    it('orders Conn Server releases by SemVer', function (string $version, bool $atLeast): void {
+        expect(ConnSessionLifetime::atLeast($version, '0.7.1'))->toBe($atLeast);
+    })->with([
+        ['0.7.1', true], ['0.7.2', true], ['0.8.0', true], ['1.0.0', true], ['0.7.2-rc.1', true],
+        ['0.7.1-rc.1', false], ['0.7.0', false], ['0.6.9', false], ['0.10.0', true], ['0.7.10', true],
+    ]);
 });

@@ -91,7 +91,7 @@ The reconcile holds no transaction or lock across a network call. After the `/he
 
 If an unregister added labels, the row stays owed for the next run. If a registered server or another owed row uses the bearer, the row goes without logout; the other row logs the bearer out after its own held revokes. Otherwise the transaction records `logout_started_at`, and the reconcile then logs out and deletes the row. From then on a registration with that bearer is refused with `conn.session_revoking` (409), also while a failed logout is retried.
 
-A registration notes the owed rows of its bearer before it validates the bearer, and is refused the same way when one of them is gone by its write: that logout may have finished during the validation.
+A registration notes the owed rows of its bearer before it validates the bearer. It is refused at once when one of them has its logout claimed. It is refused the same way when one of them is gone by its write, or when the server rejects the bearer and one of them is gone or claimed: that logout may have finished during the validation.
 
 ### Session lifetimes
 
@@ -103,7 +103,9 @@ Each pairing-token request sends `sessionTtl: "until-revoked"`. That covers held
 
 A held session's pairing-token request also sends `orbitHeld: true`. A Conn Server from 0.7.1 records the session it issues as Orbit-held, with the subject `orbit-held-session`. Its opt-out from linked environments and its sender attribution trust only that recorded mark. An older server ignores the field.
 
-A session held before the server took the field keeps the subject `one-time-token`. On a Conn Server from 0.7.1, `migrate` reads the client list: it marks a held session listed as `orbit-held-session` with `orbit_held`, and admits a renewal for one listed as `one-time-token`, however far its end. That renewal withdraws and revokes the old session. Registration, a wake, and the hourly sweep run it while a served held session lacks the mark, within the sweep's renewals per tick. A session that such a renewal made is never renewed for provenance again, and an older server is left alone.
+A session held before the server took the field keeps the subject `one-time-token`. On a Conn Server from 0.7.1, `migrate` reads the client list: it marks a held session listed as `orbit-held-session` with `orbit_held`, and admits a renewal for one listed as `one-time-token`, however far its end. That renewal withdraws and revokes the old session.
+
+Registration, a wake, and the hourly sweep run it while a served held session lacks the mark. The sweep orders these renewals across servers, putting a session whose last provenance renewal failed after the others, within its renewals per tick. A session that such a renewal made is never renewed for provenance again, and an older server is left alone. Versions compare by SemVer: a prerelease such as `0.7.1-rc.1` comes before `0.7.1`, and build metadata such as `+sha.5` is ignored.
 
 At a host server's registration and at an Instance's wake, the Gateway reads `GET /health`. On a `conn-server` of 0.5.0 or later, it calls `POST /api/auth/clients/extend` for the Gateway session and each held session that ends within a year, each with its own bearer.
 

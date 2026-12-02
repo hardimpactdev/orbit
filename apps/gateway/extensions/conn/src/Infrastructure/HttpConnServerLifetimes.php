@@ -28,7 +28,7 @@ final readonly class HttpConnServerLifetimes implements ConnServerLifetimes
     {
         $version = $this->connServerVersion($baseUrl);
 
-        return $version !== null && version_compare($version, ConnSessionLifetime::MinimumVersion, '>=');
+        return $version !== null && ConnSessionLifetime::atLeast($version, ConnSessionLifetime::MinimumVersion);
     }
 
     public function connServerVersion(string $baseUrl): ?string
@@ -42,7 +42,8 @@ final readonly class HttpConnServerLifetimes implements ConnServerLifetimes
         $server = $response->successful() ? $response->json('server') : null;
         $version = $response->successful() ? $response->json('version') : null;
 
-        return $server === 'conn-server' && is_string($version) && preg_match('/\A\d+\.\d+\.\d+/', $version, $match) === 1 ? $match[0] : null;
+        // The release with its prerelease, which orders before the release itself; build metadata (`+…`) does not order and goes.
+        return $server === 'conn-server' && is_string($version) && preg_match('/\A\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/', $version, $match) === 1 ? $match[0] : null;
     }
 
     public function extend(string $baseUrl, #[SensitiveParameter] string $bearer, ?string $sessionId = null): CarbonImmutable
