@@ -30,16 +30,15 @@ final readonly class RustInstanceAdmission
 {
     private const string Selected = 'orbit.instance_rust_admission';
 
-    public static function keepsPhpAdmission(Request $request, Route $route): bool
+    public static function select(Request $request, Route $route): void
     {
         if (! $route->named('instance:setup', 'instance:sleep', 'instance:wake', 'instance:complete', 'instance:unregister')) {
-            return false;
+            return;
         }
         if (! $route->named('instance:complete') || app(RustEngineWorker::class)->supportsLocalPlan('instance.complete.r5')) {
             $request->attributes->set(self::Selected, $route->getName());
         }
 
-        return true;
     }
 
     public static function selected(string $route): bool

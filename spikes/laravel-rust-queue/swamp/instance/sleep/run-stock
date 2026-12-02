@@ -142,8 +142,8 @@ jq '{status, jobs: [.jobs[] | {name,status,steps:[.steps[]|{name,status,exit_cod
 if (( status != 0 )) || ! jq -e '.status == "succeeded"' "$tmp/history" >/dev/null; then
     printf 'Failed native run %s, fixture %s\n' "$run_id" "$fixture" >&2
     node sh -ec 'cd "$1"; for log in services.log observe.log driver.log driver.stderr; do if test -f "$log"; then sed -n -E "/^(Observer |RuntimeError:|Service readiness failed:|Fixture service exited:|Failed at line|Fixture service PID mismatch|nsenter:|RTNETLINK answers:)/p" "$log"; fi; done' _ "$base" >&2
-    node sh -ec 'cd "$1"; for log in http.log queue.log bus-php.log rust-worker.log rust-family.log executor.log nats.log; do if test -f "$log"; then
-        grep -oE "(LogicException|RuntimeException|TypeError|ErrorException|QueryException|engine\.[a-z_]+|nats bus joined|nats bus ended|capability report failed|SQLSTATE\[[A-Z0-9]+\]|The file [a-z0-9.-]+ is missing)" "$log" | sort -u
+    node sh -ec 'cd "$1"; for log in http.log queue.log bus-php.log rust-worker.log rust-family.log executor.log nats.log peer.log; do if test -f "$log"; then
+        grep -oE "(LogicException|RuntimeException|TypeError|ErrorException|QueryException|engine\.[a-z_]+|nats bus joined|nats bus ended|capability report failed|could not relay the signed order|Permission denied|Connection refused|No such file or directory|Broken pipe|SQLSTATE\[[A-Z0-9]+\]|The file [a-z0-9.-]+ is missing)" "$log" | sort -u
     fi; done' _ "$base" >&2
     exit 1
 fi

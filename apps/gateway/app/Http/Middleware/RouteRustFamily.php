@@ -51,7 +51,9 @@ final readonly class RouteRustFamily
         if (! $route instanceof Route) {
             throw new LogicException('Family routing requires a matched API route.');
         }
-        if ($family === 'instance' && RustInstanceAdmission::keepsPhpAdmission($request, $route)) {
+        if ($family === 'instance') {
+            RustInstanceAdmission::select($request, $route);
+
             return $next($request);
         }
 
