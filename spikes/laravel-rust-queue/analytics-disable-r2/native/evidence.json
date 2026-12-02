@@ -1,0 +1,237 @@
+{
+  "approved_brief_blob": "f4b4cc6403ea64eb618c17a1d2f4dc1acf46e0fe",
+  "approved_chart_blob": "d1a4748530a1897ee4ceee22d819adad3414555b",
+  "build": {
+    "cargo_lock_sha256": "8c970f1f83a2ee505fee8d416a9a44cc4a2a079cb74f9a23c46923cca55d1ccf",
+    "command": "CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo build --offline --locked --jobs 1 --manifest-path spikes/laravel-rust-queue/Cargo.toml",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "sha256": "30be413afa5e293f1dc46360d81db59898e967846cb6ab4dd49a81594cb91480",
+    "source": "bcf8f16d95948bfd4d561b69230d746fba528047"
+  },
+  "case": "analytics-detach-existing-binding-without-hosts",
+  "cleanup": "stock_scope_absent=yes rust_scope_absent=yes namespace_holders_absent=yes runtime_keys_absent=yes private_repo_and_releases_removed=yes",
+  "comparison_sha256": "d5d33e2896925b78599ac4e77cd5349864c0265900273b773c5deeaf6bf44a7a",
+  "direct_evidence": {
+    "candidate": "bcf8f16d95948bfd4d561b69230d746fba528047",
+    "path": "/home/agent/analytics-disable-r2/ar2-pair1.json",
+    "sha256": "dbfe3bbfa591355454e8035747b8a7175628d5bfa7764e326d691b3e68e4856c"
+  },
+  "evidence_directories": [
+    "/home/agent/analytics-disable-r2/native-pair",
+    "/home/agent/analytics-disable-r2/native-parity"
+  ],
+  "fixture_source_archive_sha256": "784dbb2670dde1e4e8f6bffffd71add2c868cb5be6a2634d2701712ecde4fefe",
+  "fixture_tools_manifest_sha256": "542ceef0713f1ffd51ec23def1b11f62bef19027ab8c90215e5e8d53b3c27851",
+  "instance": 4225,
+  "legs": {
+    "rust": {
+      "actual_front": {
+        "path": "/home/orbit/ar2-fb8506af-native/releases/rust/apps/gateway/public/index.php",
+        "sha256": "bcda9ec38b78c7f23eed674f019467e330193cafa9b7c64d48036a8b8b04496d"
+      },
+      "executables": {
+        "php": {
+          "file": "/usr/bin/php8.5",
+          "pid_in_namespace": 14,
+          "sha256": "bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee"
+        },
+        "rust": {
+          "file": "/home/orbit/ar2-fb8506af-native/artifact/rust-gateway",
+          "pid_in_namespace": 9,
+          "sha256": "30be413afa5e293f1dc46360d81db59898e967846cb6ab4dd49a81594cb91480"
+        }
+      },
+      "native_job_window": {
+        "completedAt": "2026-12-02T01:37:37.281Z",
+        "startedAt": "2026-12-02T01:37:33.016Z"
+      },
+      "observation_sha256": "1be108f712738647451566e3c0eed70240927792d43b446b0cc99e9e9659e31a",
+      "outbound_ip_calls": 0,
+      "private_admissions": 1,
+      "source": {
+        "commit": "bcf8f16d95948bfd4d561b69230d746fba528047",
+        "gateway_tree": "a0e5cdc5a5e3d8dfc7008279daf909ba993bee72",
+        "sdk_tree": "91eb4cf5199ceab2c16861020f374b44fdc13827",
+        "source_archive_sha256": "81679e66f713dc7e6681a2a6440596903dc7beb9f408f1c103d01913659c088d"
+      },
+      "source_manifest_sha256": "4c5dfba6d68aec0450c149abbcb079c5e963159607d70c928da53dc191964561"
+    },
+    "stock": {
+      "actual_front": {
+        "path": "/home/orbit/ar2-fb8506af-native/releases/stock/apps/gateway/public/index.php",
+        "sha256": "bcda9ec38b78c7f23eed674f019467e330193cafa9b7c64d48036a8b8b04496d"
+      },
+      "executables": {
+        "php": {
+          "file": "/usr/bin/php8.5",
+          "pid_in_namespace": 9,
+          "sha256": "bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee"
+        }
+      },
+      "native_job_window": {
+        "completedAt": "2026-12-02T01:37:33.015Z",
+        "startedAt": "2026-12-02T01:37:28.772Z"
+      },
+      "observation_sha256": "e276d25571212df0babdb7d2bf675763cdbd92cbf46c7ae8a5c778c4519091d2",
+      "outbound_ip_calls": 0,
+      "private_admissions": 0,
+      "source": {
+        "commit": "0517c52bf0120bfbaa7bc8259ae76aa00abf86a4",
+        "gateway_tree": "aaf574d9e0e32e9f820fed0fcf29ac2ea6e135a7",
+        "sdk_tree": "91eb4cf5199ceab2c16861020f374b44fdc13827",
+        "source_archive_sha256": "a17d21bab8cae476e363609dc28893ff26e6d97850a84a0282f34f5d6aceb8e4"
+      },
+      "source_manifest_sha256": "efb480c37b0b58df606c608bbe1c35bfee17f64a535ddb4f10fe2fb4a45534b8"
+    }
+  },
+  "native_pair": {
+    "history_sha256": "18db7d2f7faf8232e42247e9c807516dfaf844b3e66016bd805e3d2f252a5611",
+    "id": "704c71f7-b532-4e8d-b697-17926079cb14",
+    "jobs": [
+      {
+        "name": "setup",
+        "status": "succeeded",
+        "steps": [
+          {
+            "artifact": {
+              "data_id": "a21dd5af-ec99-4deb-97fa-3dcbef6167fe",
+              "model_id": "e9e98d5a-b8ea-4696-965f-4b7ee104f3bc",
+              "sha256": "cebe8f08cea5640e12a098020ecfa9222518b76a4471ba3ebca5309d7c1ae3fe",
+              "version": 1
+            },
+            "name": "verify",
+            "status": "succeeded"
+          },
+          {
+            "assertion_passed": true,
+            "name": "fixture-pins",
+            "status": "succeeded"
+          }
+        ]
+      },
+      {
+        "name": "stock",
+        "status": "succeeded",
+        "steps": [
+          {
+            "artifact": {
+              "data_id": "32c48cc6-538a-48dc-a7bd-8306dcbe9060",
+              "model_id": "08e73ded-0bd7-4ade-95c7-c5fb322d8b88",
+              "sha256": "f05f9f715f713bef67fa8390f4f140d44be925a2c1a1a0620b752997a3eeafc3",
+              "version": 1
+            },
+            "name": "admit",
+            "status": "succeeded"
+          },
+          {
+            "assertion_passed": true,
+            "name": "stock-receipt-and-effects",
+            "status": "succeeded"
+          }
+        ]
+      },
+      {
+        "name": "rust",
+        "status": "succeeded",
+        "steps": [
+          {
+            "artifact": {
+              "data_id": "ca9e4ac7-47f4-49ea-8546-98ada7e20a18",
+              "model_id": "a77856e2-8425-48b9-a107-dc7fc5ae63cc",
+              "sha256": "cbd3c79dd1f9593ff9b5ef2fdb7d4be70bba8a39f64d105b6c1bd86e1bd21e83",
+              "version": 1
+            },
+            "name": "admit",
+            "status": "succeeded"
+          },
+          {
+            "assertion_passed": true,
+            "name": "rust-receipt-and-effects",
+            "status": "succeeded"
+          }
+        ]
+      },
+      {
+        "name": "parity",
+        "status": "failed",
+        "steps": [
+          {
+            "artifact": {
+              "data_id": "9d79068b-1aa7-4766-973a-31a186e23ddc",
+              "model_id": "3c9307a7-4f9d-4d0c-bf2f-28c6cbf55ace",
+              "sha256": "e40dd663aefabc48e6b21f86d9c045675f4b87a08111881925b86f2704b610ef",
+              "version": 1
+            },
+            "name": "compare",
+            "status": "failed"
+          },
+          {
+            "name": "parity-and-owner",
+            "status": "skipped"
+          }
+        ]
+      },
+      {
+        "name": "cleanup",
+        "status": "succeeded",
+        "steps": [
+          {
+            "artifact": {
+              "data_id": "22945b39-2fa5-4377-82ed-8520a61f1b65",
+              "model_id": "c78b6546-8169-4f32-bf0a-a068d3edc332",
+              "sha256": "bd1046e5b15dee3e16ddab23d137fbcdddda133f1bfb4a012229167974cc4d0c",
+              "version": 1
+            },
+            "name": "dispose",
+            "status": "succeeded"
+          },
+          {
+            "assertion_passed": true,
+            "name": "disposed",
+            "status": "succeeded"
+          }
+        ]
+      }
+    ],
+    "name": "analytics-disable-native",
+    "raw_history_sha256": "7460186cbf1dd1aaa1aa58c88a3c90b392ea5e772f6b5ba29652f2a2e896600a",
+    "status": "failed",
+    "workflow_id": "c1c21741-8285-49a4-87bf-86df245c9415"
+  },
+  "native_parity_only": {
+    "history_sha256": "13073680d09873054018c3dbcbfa7e23339e4ae0df220cf1e48b4e6eb4978a12",
+    "id": "983943be-38f3-4ba6-8eaa-80d8aa3ba693",
+    "jobs": [
+      {
+        "name": "parity",
+        "status": "succeeded",
+        "steps": [
+          {
+            "artifact": {
+              "data_id": "a57e7ddc-5a65-4583-a7aa-f63499fa33fb",
+              "model_id": "d08927eb-4539-43d3-a522-b1898469c176",
+              "sha256": "309c4681eeea85def91a9fa7b168da16b4e6eaa4b3c54d62600a3dae6a521bb6",
+              "version": 1
+            },
+            "name": "compare",
+            "status": "succeeded"
+          },
+          {
+            "assertion_passed": true,
+            "name": "frozen-parity-and-owner",
+            "status": "succeeded"
+          }
+        ]
+      }
+    ],
+    "name": "analytics-disable-native-parity",
+    "raw_history_sha256": "53f85c1d386df80a21cb24b24338ad7ca2bd28c8406bfb3320370d873660daed",
+    "status": "succeeded",
+    "workflow_id": "5f95297a-e0d1-4fdc-93e6-a22addbfec4e"
+  },
+  "node": "beast",
+  "parity_check_recovery": "The original stock and Rust admission jobs succeeded. Linux recycled the network namespace inode after the stock job ended. The parity-only workflow used the original observations and disjoint job lifetimes. It issued zero HTTP requests.",
+  "parity_inputs_archive_sha256": "c9ad1bb10bed5669ec88f4d846e1c0120805f7969ea39e4ceb3171c1dbaf2e8c",
+  "runner": "nested-gateway/orbit",
+  "worktree": "t3/fb8506af"
+}

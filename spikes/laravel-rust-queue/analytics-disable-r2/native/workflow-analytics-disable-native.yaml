@@ -1,0 +1,98 @@
+id: c1c21741-8285-49a4-87bf-86df245c9415
+name: analytics-disable-native
+version: 1
+description: Compare the pinned PHP and Rust Analytics Disable R2 owners in separate disposable Gateway namespaces.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^ar2-[a-z0-9]{1,14}$'}
+  required: [fixture]
+jobs:
+- name: setup
+  steps:
+  - name: verify
+    task:
+      <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: '${{ "ar2-verify-" + inputs.fixture }}'
+      inputs:
+        env: &env {FIXTURE: '${{ inputs.fixture }}'}
+        run: '/home/orbit/ar2-fb8506af-native/native/run-step "$FIXTURE" verify'
+  - name: fixture-pins
+    dependsOn: [{step: verify, condition: &ok {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.verify.outputs.stdout.contains("fixture_pins_verified=yes separate_fixtures=yes")'
+      message: Both release archives and the pinned artifacts verify before the native pair.
+      severity: high
+- name: stock
+  dependsOn: [{job: setup, condition: *ok}]
+  steps:
+  - name: admit
+    task:
+      <<: *command
+      behaviorName: '${{ "ar2-stock-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: '/home/orbit/ar2-fb8506af-native/native/run-step "$FIXTURE" stock'
+  - name: stock-receipt-and-effects
+    dependsOn: [{step: admit, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.admit.outputs.stdout.contains("owner=stock full_202=yes auth_compact=yes keyed_replay=yes sequence_1_2_redacted=yes") && steps.admit.outputs.stdout.contains("exact_binding_delete=yes settings_routes_unchanged=yes outbound_ip_calls=0 product_execs=0 host_order_rows=0 private_admissions=0")'
+      message: The stock Gateway settles and replays the ordinary DELETE, removes only the binding and sends the expected redacted notices.
+      severity: high
+- name: rust
+  dependsOn: [{job: stock, condition: *ok}]
+  steps:
+  - name: admit
+    task:
+      <<: *command
+      behaviorName: '${{ "ar2-rust-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: '/home/orbit/ar2-fb8506af-native/native/run-step "$FIXTURE" rust'
+  - name: rust-receipt-and-effects
+    dependsOn: [{step: admit, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.admit.outputs.stdout.contains("owner=rust full_202=yes auth_compact=yes keyed_replay=yes sequence_1_2_redacted=yes") && steps.admit.outputs.stdout.contains("exact_binding_delete=yes settings_routes_unchanged=yes outbound_ip_calls=0 product_execs=0 host_order_rows=0 private_admissions=1")'
+      message: The pinned Rust owner admits once under the same PHP boundary, settles locally and commits the ordered relay notices.
+      severity: high
+- name: parity
+  dependsOn: [{job: rust, condition: *ok}]
+  steps:
+  - name: compare
+    task:
+      <<: *command
+      behaviorName: '${{ "ar2-parity-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: '/home/orbit/ar2-fb8506af-native/native/run-step "$FIXTURE" compare'
+  - name: parity-and-owner
+    dependsOn: [{step: compare, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.compare.outputs.stdout.contains("full_202_parity=yes authorized_compact_parity=yes notices_parity=yes independent_sqlite_parity=yes exact_execution_owners=yes separate_fixture_lifetimes=yes")'
+      message: The two public projections, redacted notices and independent SQLite snapshots match with verified owners.
+      severity: high
+- name: cleanup
+  dependsOn:
+  - {job: setup, condition: &finished {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: stock, condition: *finished}
+  - {job: rust, condition: *finished}
+  - {job: parity, condition: *finished}
+  steps:
+  - name: dispose
+    task:
+      <<: *command
+      behaviorName: '${{ "ar2-cleanup-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: '/home/orbit/ar2-fb8506af-native/native/run-step "$FIXTURE" cleanup'
+  - name: disposed
+    dependsOn: [{step: dispose, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.dispose.outputs.stdout.contains("runtime_absent=yes scopes_absent=yes namespaces_absent=yes")'
+      message: Both disposable Gateways, their scopes and their network namespaces are gone.
+      severity: high

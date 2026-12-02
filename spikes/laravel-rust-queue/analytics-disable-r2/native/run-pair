@@ -1,0 +1,71 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+here=$(cd "$(dirname "$0")" && pwd)
+base=/home/orbit/ar2-fb8506af-native
+fixture=$1
+out=$(realpath -m "$2")
+[[ $fixture =~ ^ar2-[a-z0-9]{1,14}$ && $out == /home/agent/analytics-disable-r2/* ]]
+
+mkdir -m700 "$out"
+remote() { sudo -n incus exec nested-gateway -- "$@"; }
+remote bash -euc '
+    base=$1
+    fixture=$2
+    printf "exact_runner=%s\nfixture=%s\n" "$base" "$fixture"
+    test -z "$(find "$base/attempts" -mindepth 1 -maxdepth 1 -print -quit)"
+    printf "active_scopes\n"
+    systemctl list-units --type=scope --state=running --no-legend --no-pager
+    for owner in stock rust; do
+        unit=orbit-ar2-fb8506af-$fixture-$owner.scope
+        ! systemctl is-active --quiet "$unit"
+        test ! -d "/sys/fs/cgroup/system.slice/$unit"
+    done
+    printf "other_proof_run_directories\n"
+    for dir in /home/orbit/*/runs /home/orbit/fw-proof/*/runs; do
+        if [[ -d $dir ]]; then find "$dir" -mindepth 1 -maxdepth 1 -type d -print; fi
+    done
+    printf "swamp_workdirs\n"
+    for pid in $(pgrep -x swamp); do readlink "/proc/$pid/cwd" || true; done
+    printf "named_network_namespaces\n"
+    ip netns list
+    printf "disk\n"
+    df -h "$base"
+    printf "exact_fixture_absent=yes exact_scopes_absent=yes\n"
+' _ "$base" "$fixture" > "$out/active-before.txt"
+"$here/swamp" workflow validate analytics-disable-native --json > "$out/validation.json"
+"$here/swamp" workflow history list --json > "$out/history-before.json"
+jq -e '.results | type == "array" and length == 0' "$out/history-before.json" >/dev/null
+
+remote runuser -u orbit -- tar -C "$base" -cf - native/workflow-analytics-disable-native.yaml tools.sha256 \
+    artifact/build.json releases/stock/source.json releases/stock/source.sha256 releases/rust/source.json releases/rust/source.sha256 \
+    | tar -xf - -C "$out"
+
+status=0
+"$here/swamp" workflow run analytics-disable-native --input fixture="$fixture" --timeout 7m --json \
+    > "$out/run.json" 2> "$out/run.stderr" || status=$?
+printf '%s\n' "$status" > "$out/exit-code"
+id=$(jq -er .id "$out/run.json")
+"$here/swamp" workflow history get "$id" --json > "$out/history.json"
+mkdir "$out/artifacts" "$out/observations"
+while IFS=$'\t' read -r job step behavior artifact version; do
+    "$here/swamp" data query "behavior(\"$behavior\") && name == \"result\"" --json </dev/null |
+        jq --arg id "$artifact" --argjson version "$version" -e \
+            '.results[] | select(.id == $id and .version == $version)' > "$out/artifacts/$job-$step.json"
+done < <(jq -r '.jobs[] | .name as $job | .steps[] | .name as $step |
+    .dataArtifacts[]? | select(.name=="result") |
+    [$job,$step,.tags.modelName,.dataId,.version] | @tsv' "$out/history.json")
+
+remote runuser -u orbit -- bash -euc '
+    cd "$1"
+    find . -type f \( -name cleanup -o -name namespace -o -name "*.trace" -o -name observation.json -o -name comparison.json \) -print0 |
+        tar --null -cf - -T -
+' _ "$base/attempts/$fixture" | tar -xf - -C "$out/observations"
+remote runuser -u orbit -- bash -euc '
+    cd "$1"
+    find . -type f \( -name "*$2*" -o -name "evaluated-workflow.yaml" -o -name "run.yaml" \) -print0 |
+        tar --null -cf - -T -
+' _ "$base/repo" "$id" > "$out/raw-native-history.tar"
+tar -tf "$out/raw-native-history.tar" > "$out/raw-history-files"
+"$here/swamp" workflow history list --json > "$out/history-after.json"
+exit "$status"
