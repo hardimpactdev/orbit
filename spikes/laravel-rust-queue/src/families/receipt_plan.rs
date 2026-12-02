@@ -2,7 +2,7 @@
 use serde_json::{Value, json};
 
 use super::conn_tasks::environment_restart as restart;
-use super::fleet::{cli_converge, rollout};
+use super::fleet::{cli_converge, conn_server_rollout, rollout};
 use super::gateway::release;
 
 use crate::{
@@ -155,9 +155,13 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             let spec = |step: &StepRow| &plan["steps"][&step.name];
             let cleanup = |step: &StepRow| {
                 spec(step)["cleanup_after"].as_str().is_some_and(|parent| {
-                    steps
-                        .iter()
-                        .any(|other| other.name == parent && other.status == "done")
+                    steps.iter().any(|other| {
+                        other.name == parent
+                            && (other.status == "done"
+                                || (spec(step)["cleanup_after_failed_write"] == true
+                                    && other.status == "failed"
+                                    && other.first_order_expires_ms.is_some()))
+                    })
                 }) && spec(step)["only_before"].as_str().is_none_or(|guard| {
                     steps
                         .iter()
@@ -244,6 +248,9 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                     tx.commit().await?;
                     continue;
                 };
+                if row.kind == conn_server_rollout::KIND && step.action == "http.probe" {
+                    spec["conn_server_health"] = json!(true);
+                }
                 if fleet_rollout || fleet_cli {
                     let prepared = if fleet_rollout {
                         rollout::prepare(&mut spec, step, &steps)
@@ -405,6 +412,13 @@ async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool, retaine
         )
         .await;
         match result {
+            Ok(Some(line)) if spec["conn_server_health"] == true && line["status"] == "output" => {
+                let version = line["stdout"].as_str().and_then(conn_server_rollout::observed_version);
+                Some(match version {
+                    Some(version) => receipt_bound::Receipt::Done(version),
+                    None => receipt_bound::Receipt::Failed { code: "conn_server.health_unreachable".into() },
+                })
+            }
             Ok(Some(line))
                 if line["status"] == "output"
                     && line["stdout"].as_str().is_some_and(|s| {
@@ -422,8 +436,12 @@ async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool, retaine
                 };
                 Some(receipt_bound::Receipt::Done(output))
             }
-            Ok(Some(_)) => Some(receipt_bound::Receipt::Failed {
-                code: "engine.evidence_mismatch".into(),
+            Ok(Some(line)) => Some(receipt_bound::Receipt::Failed {
+                code: if step.action == "archive.member.read" && line["code"] == "archive.hash_mismatch" {
+                    "conn_server.hash_mismatch"
+                } else {
+                    "engine.evidence_mismatch"
+                }.into(),
             }),
             _ => None,
         }

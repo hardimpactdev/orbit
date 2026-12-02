@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+fixture=${1:?}
+phase=${2:?}
+[[ $fixture =~ ^mf-[a-f0-9]{24}$ ]]
+base="/home/orbit/$fixture"
+[[ $(cd -- "$(dirname -- "$0")" && pwd) == "$base" ]]
+unit="conn-$fixture.service"
+root="/opt/conn-$fixture"
+port=3773
+exec 3>&1
+exec >>"$base/$phase.log" 2>&1
+source "$base/driver.env"
+[[ $DB_DATABASE == "$base/gateway.sqlite" && $ORBIT_HOME == "$base/orbit" ]]
+node=$(<"$base/node-id")
+peer=$(<"$base/ssh-peer")
+owner=$(<"$base/owner")
+version=$(<"$base/version")
+[[ $node =~ ^[1-9][0-9]*$ && $peer =~ ^orbit@192\.0\.2\.[2-6]$ && $owner =~ ^(php|rust)$ && $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+host() {
+    ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$base/known_hosts" \
+        -o ConnectTimeout=3 -i "$base/id" "$peer" sudo -n bash -s -- "$root" "$unit" "$port" "$version"
+}
+audit() {
+    (cd "$base/source/apps/gateway" && php "$base/enroll.php" "$1" "$base" "$node" "$root" "$unit" "$port")
+}
+api() {
+    curl --noproxy '*' -fsS --max-time 10 -H 'Accept: application/json' "http://192.0.2.1:18431$1" "${@:2}"
+}
+observe() {
+    host <<'HOST'
+set -eu
+root=$1 unit=$2 port=$3 version=$4
+systemctl is-active --quiet "$unit"
+readlink "$root/current"
+systemctl show -p InvocationID --value "$unit" | grep -Ex '[0-9a-f]{32}'
+sha256sum "$root/current/conn-server"
+test "$(find "$root/releases" -mindepth 1 -maxdepth 1 -printf '%f\n')" = initial
+test -z "$(find "$root" -mindepth 1 -maxdepth 1 -name '.stage-*' -print)"
+curl -q --noproxy '*' -fsS --max-time 3 "http://127.0.0.1:$port/health" |
+  python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["server"]=="conn-server" and d["version"]==sys.argv[1]' "$version"
+HOST
+}
+case "$phase" in
+create)
+    test ! -e "$base/owns-service"
+    host <<'HOST'
+set -eu
+test ! -e "$1" && test ! -L "$1"
+test "$(systemctl show -p LoadState --value "$2")" = not-found
+HOST
+    touch "$base/owns-service"
+    audit enroll
+    member="conn-server-$version-linux-x64/conn-server"
+    tar -xOzf "$base/conn-server.tar.gz" "$member" >"$base/conn-executable"
+    {
+        cat <<'HOST'
+set -eu
+root=$1 unit=$2 port=$3
+install -d -m 0755 "$root/releases/initial"
+base64 -d >"$root/releases/initial/conn-server" <<'EXECUTABLE'
+HOST
+        base64 "$base/conn-executable"
+        cat <<'HOST'
+EXECUTABLE
+chmod 0755 "$root/releases/initial/conn-server"
+ln -s releases/initial "$root/current"
+cat >"/etc/systemd/system/$unit" <<UNIT
+[Service]
+StateDirectory=${unit%.service}
+WorkingDirectory=/var/lib/${unit%.service}
+Environment=HOME=/var/lib/${unit%.service}
+ExecStart=$root/current/conn-server serve --host=127.0.0.1 --port=$port --no-browser
+UNIT
+systemctl daemon-reload
+systemctl start "$unit"
+HOST
+    } | host
+    rm "$base/conn-executable"
+    ;;
+before)
+    for attempt in {1..20}; do
+        if observe >"$base/before"; then break; fi
+        (( attempt < 20 )) || exit 1
+        sleep 1
+    done
+    printf '%s\n' eligible_node_tool_and_pin healthy_loaded_service >&3
+    ;;
+request)
+    status=$(api /api/v1/fleet/conn-server/rollout -X POST -H 'Content-Type: application/json' \
+        -H "Idempotency-Key: $fixture" --data "{\"scope\":\"nodes\",\"node_ids\":[$node],\"dry_run\":true,\"version\":\"$version\"}" \
+        -o "$base/response.json" -w '%{http_code}')
+    [[ $status == 202 ]]
+    python3 -c 'import json,sys; row=json.load(open(sys.argv[1]))["data"]; assert row["kind"]=="fleet.conn_server_rollout" and type(row["id"]) is int; print(row["id"])' "$base/response.json" >"$base/operation"
+    printf '%s\n' http_202 explicit_nodes_dry_run >&3
+    ;;
+terminal)
+    id=$(<"$base/operation")
+    [[ $id =~ ^[1-9][0-9]*$ ]]
+    deadline=$((SECONDS + 400))
+    while (( SECONDS < deadline )); do
+        api "/api/v1/operations/$id" >"$base/terminal.json"
+        status=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["data"]["status"])' "$base/terminal.json")
+        [[ $status != succeeded ]] || break
+        [[ $status == queued || $status == running || $status == waiting ]]
+        sleep 2
+    done
+    [[ ${status:-} == succeeded ]]
+    audit result
+    printf '%s\n' succeeded checked_and_observed_version_matches >&3
+    ;;
+observe)
+    audit result
+    observe >"$base/after"
+    cmp -s "$base/before" "$base/after"
+    printf '%s\n' tool_observation_matches current_and_invocation_unchanged staging_removed >&3
+    ;;
+cleanup)
+    if [[ -e "$base/owns-service" ]]; then
+        host <<'HOST'
+set -eu
+root=$1 unit=$2
+systemctl stop "$unit" 2>/dev/null || test "$(systemctl show -p MainPID --value "$unit")" = 0
+rm -f -- "/etc/systemd/system/$unit"
+systemctl daemon-reload
+systemctl reset-failed "$unit" 2>/dev/null || true
+rm -rf -- "$root" "/var/lib/${unit%.service}"
+test "$(systemctl show -p LoadState --value "$unit")" = not-found
+for path in "$root" "/var/lib/${unit%.service}"; do
+    test ! -e "$path" && test ! -L "$path"
+done
+HOST
+        rm "$base/owns-service"
+    fi
+    printf '%s\n' service_leftovers=0 >&3
+    ;;
+*) exit 2 ;;
+esac

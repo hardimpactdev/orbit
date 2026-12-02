@@ -189,7 +189,7 @@ pub fn transient_exec_start(
     }).map(|job| json!({"state":"submitted", "job":job, "boot_id":input.boot_id, "launch_id":input.launch_id}))
 }
 
-fn manager(
+pub(super) fn manager(
     budget: Duration,
     invoke: impl AsyncFnOnce(zbus::Connection) -> Result<String, zbus::Error>,
 ) -> Result<String, Failure> {
@@ -211,7 +211,7 @@ fn manager(
     })
 }
 
-async fn manager_proxy(connection: &zbus::Connection) -> Result<zbus::Proxy<'_>, zbus::Error> {
+pub(super) async fn manager_proxy(connection: &zbus::Connection) -> Result<zbus::Proxy<'_>, zbus::Error> {
     zbus::Proxy::new(
         connection,
         "org.freedesktop.systemd1",

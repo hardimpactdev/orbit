@@ -136,6 +136,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `apt.index_refresh` | Refresh one system APT source list. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `apt.manager_version` | Read the host APT version. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `apt.plan` | Read the APT candidate and simulated transaction for one Debian package. | Built ([contract](#conditional-files-and-apt-observations)) | |
+| `archive.member.read` | One exact regular member of a digest-pinned gzip tar archive | Built | Conn Server rollout dry run |
 | `archive.pack` | One archive file packed from one directory | Built | The archive a transfer writes on the source Node |
 | `archive.unpack` | One directory unpacked from one local archive whose bytes hash to the order's digest | Built | The unpack of a release archive before its activation link, and of a transferred directory |
 | `ca.trust.ensure` | One certificate in a trust store | Built | The trust steps of `route.publish_site` and `instance.prepare` |
@@ -233,6 +234,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `systemd.transient.exec.start` | Submit one transient service with a local profile and protected standard input | Built. [Its contract](#transient-service-start-and-stop) | Submit one transient invocation |
 | `systemd.transient.exec.stop` | Stop one exact transient service invocation and verify it stopped | Built. [Its contract](#transient-service-start-and-stop) | Cancel or retire an admitted transient invocation |
 | `systemd.unit.ensure` | One unit: enabled, running or stopped. `reset_failed` clears a failed unit. `try_restart` restarts only the invocation read just before the command, and a stopped unit stays stopped | Built; [its contract](#the-systemd-manager) | `process.ensure_state` for units, `schedule.ensure_timer`, the pool units of `route.publish_site`, the unit starts of `instance.t3` and `instance.fleet_ready` |
+| `systemd.unit.exec_start.read` | One loaded service command and a caller-named numeric address option | Built | Conn Server rollout dry run |
 | `systemd.unit.executable.read` | SHA-256 of one active service MainPID executable, bound to its systemd invocation and process | Built; [its contract](#systemdunitread-and-restart-parity) | Observer delivery verification |
 | `systemd.unit.failed_list` | The local system manager’s failed units | Built; [its contract](#bounded-host-reads) | Fleet reboot assessment |
 | `systemd.unit.read` | The load, active and boot state of one unit and its run's `InvocationID`, read only; with `replay` (feature `systemd.unit.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#systemdunitread-and-restart-parity) | `process.read_instance` for units |
@@ -497,6 +499,7 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | --- | --- | --- |
 | `file.ensure` | `state` `file`, `metadata`, `directory`, `link` or `absent`, with path, owner and mode; a file takes exactly one of `content` (a blob) and `source_path` (an absolute path on the Node), and may carry `from_sha256`; with `source_path` it may carry `source_sha256` | Writes a changed file beside its final name and moves it in place, repairs owner and mode, and reads it back |
 | `archive.pack` | `source`, `archive`, `format` of `tar` or `tar.gz`, and `mode` | Packs the directory into the archive file and answers its digest, entry count and changes. See [An archive](#an-archive). |
+| `archive.member.read` | `archive`, `sha256`, and exact relative `member` | Returns `{"member", "sha256"}` for one regular gzip tar member. Checks the digest before scanning, with limits of 128 MiB compressed, 256 MiB expanded and 4096 entries. Refuses duplicate matches and extended tar metadata. |
 | `archive.unpack` | `archive`, `sha256`, `destination`, and `format` of `tar` or `tar.gz` | Checks the digest, then unpacks into the destination, or answers 0 when that tree is already there. See [An archive](#an-archive). |
 | `file.line.ensure` | Path, `state` `present` or `absent`, exactly one of `line` (with an optional `key`, `existing` or `first_key`), `key` alone when absent, and `block`; optional `from_sha256` and `at` (feature `file.line.ensure_at`) | See [One line of a file](#one-line-of-a-file). |
 | `dotenv.ensure` | Path, the user who must own the file, and key/value pairs; optionally `at` (feature `dotenv.ensure_at`) | Replaces each named key and copies a value as text. See below. |
@@ -1554,6 +1557,8 @@ The `stdin` object names the `recipient` public-key digest, `command_sha256`, an
 `systemd.transient.exec.stop` takes the same identity as the read, with a required invocation ID and a budget of 3,000 to 300,000 ms. It refuses to stop a pending or mismatched invocation. It verifies quiescence after the manager completes the stop. Each launch must have its own service name and keep that name under the same fence through retirement.
 
 #### systemd.unit.read and restart parity
+
+`systemd.unit.exec_start.read` takes `unit`, `address_option` such as `--host`, and `budget_ms` up to 20,000. It reads the loaded systemd service's typed `ExecStart` property and requires one command with exactly one numeric IP argument matching that option. It returns `{"program", "address"}` and keeps other arguments private.
 
 `systemd.unit.executable.read` reads an active service on the Node. It hashes the executable through a held procfs process directory, then checks the unit invocation, MainPID and executable identity again. The optional expected invocation must be 32 lowercase hexadecimal characters with at least one nonzero digit. The reply contains the digest and identity fields. Invalid input fails with `host.input_invalid`. An inactive, unreadable, changing or oversized executable, or an expired read, fails with `unit.executable_unreadable`.
 

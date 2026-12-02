@@ -225,7 +225,7 @@ final readonly class ConnServerRollout
             throw new ResourceOperationException('conn_server.pin_changed', 'The serving pin has no managed canary receipt.', 409);
         }
         if (! $pin->releaseCanary || ($dryRun && $scope === 'nodes')) {
-            return $this->run($pin, $selected, $dryRun, false, $triggeredBy, $requestId);
+            return $this->run($pin, $selected, $dryRun, false, $triggeredBy, $requestId, explicitNodes: $scope === 'nodes');
         }
         if ($this->serving->supersedes() || $this->serving->read()['state'] === FleetServingRelease::Unreadable) {
             throw new ResourceOperationException('conn_server.pin_changed', 'The serving Gateway release changed. Read its current canary receipt.', 409);
@@ -528,7 +528,7 @@ final readonly class ConnServerRollout
      * @param  Collection<int, ConnServerNode>  $servers
      * @param  array<string, int|string>  $release
      */
-    private function run(?ConnServerRelease $pin, Collection $servers, bool $dryRun, bool $probe, ?string $by, ?string $requestId, array $release = []): Operation
+    private function run(?ConnServerRelease $pin, Collection $servers, bool $dryRun, bool $probe, ?string $by, ?string $requestId, array $release = [], bool $explicitNodes = false): Operation
     {
         $this->assertNoActiveRollout();
         foreach ($servers as $server) {
@@ -536,7 +536,7 @@ final readonly class ConnServerRollout
         }
         $notice = Config::array('orbit.conn.server_rollout_notice');
 
-        return $this->start->execute(self::Kind, 'fleet', SwampNode::id(), SwampNode::id(), [...$release, 'intent' => [
+        $intent = [
             'probe_thread' => $probe,
             'stop_on_hold' => ($release['release_stage'] ?? null) === 'promotion',
             'dry_run' => $dryRun,
@@ -547,7 +547,20 @@ final readonly class ConnServerRollout
             ]),
             'notice' => ['url' => $notice['url'] ?? null, 'command' => $notice['command'] ?? null],
             'nodes' => $servers->map($this->nodeIntent(...))->values()->all(),
-        ]], $by, $requestId, lockKey: self::Lock);
+        ];
+        $worker = app(RustConnServerRollout::class);
+        $qualified = $explicitNodes && $dryRun && $pin !== null && $servers->every(
+            static fn (ConnServerNode $server): bool => ! $server->tool_withdrawn
+                && $server->node->platform === 'linux' && $server->node->architecture === 'x86_64',
+        );
+        $steps = $qualified ? $worker->plan($intent) : null;
+        $operation = $this->start->execute(self::Kind, 'fleet', SwampNode::id(), SwampNode::id(), [...$release, 'intent' => $intent],
+            $by, $requestId, lockKey: self::Lock, start: $steps === null, workerPublication: $steps !== null);
+        if ($steps !== null) {
+            $worker->bind($operation, $steps);
+        }
+
+        return $operation;
     }
 
     private function assertNoActiveRollout(): void

@@ -4,24 +4,85 @@ declare(strict_types=1);
 
 namespace App\Domain\ConnServer;
 
+use App\Domain\Engine\EngineRun;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
+use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
 use App\Models\Tool;
 use App\Support\ValidatedData;
 use Illuminate\Support\Facades\DB;
+use RuntimeException;
 
 /**
  * Records the rollout's one report: the version, whether it was a dry run, and each Node's outcome (`updated`, `checked`, `held`,
  * `failed` or `not_reached`). A failed run keeps its `conn_server.*` code. Nothing is retried.
  */
-final readonly class ConnServerRolloutProjection implements DirectOperationProjection
+final readonly class ConnServerRolloutProjection implements DirectOperationProjection, DirectOperationReceiptProjection
 {
     public function __construct(private DirectOperation $direct) {}
 
     public function input(Operation $operation): array
     {
         return ['intent' => ValidatedData::object($operation->input['intent']), 'execution_secrets' => []];
+    }
+
+    public function applyReceipt(Operation $operation): void
+    {
+        $engine = ValidatedData::object($operation->state['engine'] ?? []);
+        $outcome = ValidatedData::object($engine['receipt_outcome'] ?? []);
+        $intent = ValidatedData::object($operation->input['intent'] ?? []);
+        $status = $outcome['status'] ?? null;
+        if ($operation->kind !== ConnServerRollout::Kind || ($intent['dry_run'] ?? null) !== true
+            || ! in_array($status, ['succeeded', 'failed', 'cancelled'], true)
+            || ! is_int($engine['started_ms'] ?? null) || ! is_int($engine['finished_ms'] ?? null)) {
+            throw new RuntimeException('engine.conn_rollout_outcome_invalid');
+        }
+
+        $steps = OperationEngineStep::query()->where('operation_id', $operation->id)->orderBy('id')->get()->groupBy('node_id');
+        $nodes = [];
+        foreach ($intent['nodes'] as $member) {
+            $id = $member['node_id'];
+            $local = $steps->get($id, collect())->keyBy('name');
+            $failed = $local->firstWhere('status', 'failed');
+            $health = $local->get($id.'-health');
+            if ($failed === null && $local->get($id.'-verify-absence')?->status === 'done'
+                && $health?->status === 'done' && is_string($health->output)) {
+                $nodes[] = ['node_id' => $id, 'outcome' => 'checked', 'observed_version' => $health->output];
+
+                continue;
+            }
+
+            if ($local->get($id.'-current')?->sends === 0) {
+                $nodes[] = ['node_id' => $id, 'outcome' => 'not_reached'];
+
+                continue;
+            }
+
+            $reason = $failed?->error_code === 'conn_server.hash_mismatch' ? 'conn_server.hash_mismatch' : match ($failed?->name) {
+                $id.'-current' => 'conn_server.not_installed',
+                $id.'-unit', $id.'-archive' => 'conn_server.layout_mismatch',
+                $id.'-health' => 'conn_server.health_unreachable',
+                default => 'conn_server.step_failed',
+            };
+            $nodes[] = ['node_id' => $id, 'outcome' => 'failed', 'reason' => $reason, 'rolled_back' => false];
+        }
+
+        if ($status === 'succeeded' && array_column($nodes, 'outcome') !== array_fill(0, count($nodes), 'checked')) {
+            throw new RuntimeException('engine.conn_rollout_outcome_invalid');
+        }
+
+        $code = match ($status) {
+            'succeeded' => null,
+            'failed' => ($outcome['timed_out'] ?? false) ? 'conn_server.rollout_failed' : 'conn_server.node_failed',
+            default => 'conn_server.rollout_failed',
+        };
+        $this->apply($operation, [
+            ...(new EngineRun($operation->id, [], $engine['started_ms'], $engine['finished_ms']))->times(),
+            'status' => $status,
+            'result' => ['version' => $intent['version'], 'dry_run' => true, 'nodes' => $nodes, 'error_code' => $code],
+        ]);
     }
 
     public function apply(Operation $operation, array $data): Operation
