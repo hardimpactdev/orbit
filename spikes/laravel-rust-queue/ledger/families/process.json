@@ -257,7 +257,7 @@
     },
     "process.upgrade": {
       "blockers": [
-        "Paired operation proof requires an eligible Rust candidate."
+        "Live paired Gateway proof pending."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:52:38Z",
@@ -270,19 +270,17 @@
       },
       "family": "process",
       "implementation": {
-        "missing_primitives": [
-          "Verified Node-local download of the admitted archive.",
-          "Version argv under the release owner and no-clobber publication of a validated release tree.",
-          "Two active-state and NRestarts observations ten seconds apart during verification and rollback.",
-          "Resolve the full set of release references across symlink components before pruning."
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/core_ops/process_lifecycle.rs",
+          "spikes/laravel-rust-queue/src/families/receipt_plan.rs"
         ],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "process.upgrade",
-      "stage": "blocked",
+      "stage": "implemented",
       "swamp_proofs": []
     }
   },

@@ -71,9 +71,11 @@ pub(crate) async fn publish_step_before(
                 and json_extract(state,'$.engine.finished_ms') is null
                 and (json_extract(state,'$.engine.receipt_plan') is null
                     or json_type(state, '$.engine.receipt_plan.steps.' || operation_engine_steps.name || '.cleanup_after') = 'text'
+                    or (operations.kind='process.upgrade' and json_type(state, '$.engine.receipt_plan.steps.' || operation_engine_steps.name || '.rollback_from') = 'text')
                     or (cancel_requested_at is null and json_extract(state,'$.engine.deadline_ms') > ?))
                 and (operation_engine_steps.first_order_expires_ms is not null or operation_engine_steps.on_failure=1
                     or json_type(state, '$.engine.receipt_plan.steps.' || operation_engine_steps.name || '.cleanup_after') = 'text'
+                    or (operations.kind='process.upgrade' and json_type(state, '$.engine.receipt_plan.steps.' || operation_engine_steps.name || '.rollback_from') = 'text')
                     or (cancel_requested_at is null and not exists (select 1 from operation_engine_steps failed
                         where failed.operation_id=operations.id and failed.status='failed'
                         and failed.on_failure=0 and failed.optional=0))))")

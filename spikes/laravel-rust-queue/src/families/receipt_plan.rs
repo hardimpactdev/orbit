@@ -34,12 +34,13 @@ fn evidence(spec: &Value, stdout: &str) -> bool {
     };
     let exact = spec["expect"].as_object().is_some_and(|fields| {
         fields.iter().all(|(key, expected)| {
-            if key == "execute" {
+            if matches!(key.as_str(), "execute" | "execute_owner") {
+                let mask = if key == "execute_owner" { 0o100 } else { 0o111 };
                 return expected == true
                     && value["mode"]
                         .as_str()
                         .and_then(|mode| u32::from_str_radix(mode, 8).ok())
-                        .is_some_and(|mode| mode & 0o111 != 0);
+                        .is_some_and(|mode| mode & mask != 0);
             }
             value.get(key) == Some(expected)
         })
@@ -65,6 +66,11 @@ fn previous<'a>(steps: &'a [StepRow], step: &StepRow, name: &Value) -> laravel::
 }
 
 fn prepare(spec: &Value, step: &StepRow, steps: &[StepRow]) -> laravel::Result<Option<Value>> {
+    if spec["require_done"].as_array().is_some_and(|names| {
+        names.iter().any(|name| !steps.iter().any(|prior| prior.id < step.id && name == &prior.name && prior.status == "done"))
+    }) {
+        return Ok(None);
+    }
     let mut spec = spec.clone();
     let when = &spec["when"];
     if !when.is_null() {
@@ -98,7 +104,24 @@ fn prepare(spec: &Value, step: &StepRow, steps: &[StepRow]) -> laravel::Result<O
             .ok_or_else(|| engine::fail("engine.evidence_invalid"))?;
         spec["input"][target] = json!(value);
     }
+    let source = &spec["expect_from"];
+    if !source.is_null() {
+        let output = previous(steps, step, &source["step"])?;
+        let data = serde_json::from_str::<Value>(output).map_err(|_| engine::fail("engine.evidence_invalid"))?;
+        let key = source["field"].as_str().ok_or_else(|| engine::fail("engine.order_invalid"))?.to_owned();
+        let expected = data.get(&key).filter(|value| !value.is_null()).ok_or_else(|| engine::fail("engine.evidence_invalid"))?;
+        spec["expect"][key] = expected.clone();
+    }
     Ok(Some(spec))
+}
+
+fn delay_due(spec: &Value, step: &StepRow, steps: &[StepRow]) -> laravel::Result<Option<i64>> {
+    let Some(prior) = spec["delay_after"].as_str() else { return Ok(None) };
+    let done = steps.iter().find(|other| other.id < step.id && other.name == prior && other.status == "done")
+        .and_then(|other| other.done_ms).ok_or_else(|| engine::fail("engine.evidence_missing"))?;
+    let delay = spec["delay_ms"].as_i64().filter(|ms| (1..=300_000).contains(ms))
+        .ok_or_else(|| engine::fail("engine.order_invalid"))?;
+    Ok(Some(done.saturating_add(delay)))
 }
 
 pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
@@ -150,10 +173,17 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             let settled = conn_restart.then(|| restart::settled(&steps)).flatten();
             let spec = |step: &StepRow| &plan["steps"][&step.name];
             let cleanup = |step: &StepRow| {
+                if let Some(switch) = spec(step)["rollback_from"].as_str() {
+                    return steps.iter().any(|other| other.name == switch && other.first_order_expires_ms.is_some())
+                        && spec(step)["rollback_until"].as_str().is_some_and(|verified| {
+                            steps.iter().any(|other| other.name == verified && other.status != "done")
+                        });
+                }
                 spec(step)["cleanup_after"].as_str().is_some_and(|parent| {
                     steps
                         .iter()
-                        .any(|other| other.name == parent && other.status == "done")
+                        .any(|other| other.name == parent && (other.status == "done"
+                            || (spec(step)["cleanup_published"] == true && other.first_order_expires_ms.is_some())))
                 }) && spec(step)["only_before"].as_str().is_none_or(|guard| {
                     steps
                         .iter()
@@ -179,7 +209,7 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                         && if stop {
                             cleanup(step)
                         } else {
-                            spec(step)["only_before"].is_null()
+                            spec(step)["only_before"].is_null() && spec(step)["rollback_from"].is_null()
                         }
                 }),
             };
@@ -206,6 +236,21 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                     tx.commit().await?;
                     continue;
                 };
+                if let Some(due) = delay_due(&spec, step, &steps)?.filter(|due| now < *due) {
+                    tx.commit().await?;
+                    drop(_writer);
+                    return engine::schedule_deadline(id, &step.name, 0, due).await;
+                }
+                if spec["rollback_from"].is_string() {
+                    // A normal read can still answer after cancellation. Once restoration starts, that
+                    // old attempt cannot prove the switched link or the new run.
+                    for abandoned in steps.iter().filter(|candidate| {
+                        candidate.status == "sent" && candidate.first_order_expires_ms.is_none()
+                            && plan["steps"][&candidate.name]["rollback_from"].is_null()
+                    }) {
+                        engine::step_update(&mut tx, abandoned.id, "status='skipped', done_ms=?", vec![json!(now)]).await?;
+                    }
+                }
                 if conn_restart && step.name == "restart" {
                     let guard = restart::guard(&steps)
                         .map_err(|_| engine::fail("conn.restart_guard_missing"))?;
@@ -247,9 +292,10 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                 let completed = steps.iter().all(|step| {
                     matches!(step.status.as_str(), "done" | "failed" | "skipped")
                         || spec(step)["only_before"].is_string()
+                        || spec(step)["rollback_from"].is_string()
                 });
                 if waiting.is_none() && (stop || completed || settled.is_some()) {
-                    let failed = steps.iter().find(|step| step.status == "failed");
+                    let failed = steps.iter().find(|step| step.status == "failed" && spec(step)["ignore_failure"] != true);
                     state["engine"]["receipt_plan"]["steps"] = Value::Null;
                     state["engine"]["receipt_publication"] = Value::Null;
                     state["engine"]["receipt_journal"] = Value::Null;
@@ -513,6 +559,23 @@ mod tests {
             on_failure: 0,
             success: None,
         }
+    }
+
+    #[test]
+    fn stability_observation_waits_and_pins_the_previous_restart_count() {
+        let next = step(3, "verify-stability", None);
+        let mut first = step(2, "verify-active", Some(r#"{"n_restarts":2}"#));
+        first.done_ms = Some(1500);
+        let spec = json!({
+            "delay_after": "verify-active", "delay_ms": 10000,
+            "expect": {"active_state": "active"},
+            "expect_from": {"step": "verify-active", "field": "n_restarts"}
+        });
+        assert_eq!(delay_due(&spec, &next, &[first.clone()]).unwrap(), Some(11500));
+        assert!(delay_due(&spec, &next, &[]).is_err());
+        let prepared = prepare(&spec, &next, &[first]).unwrap().unwrap();
+        assert!(evidence(&prepared, r#"{"active_state":"active","n_restarts":2}"#));
+        assert!(!evidence(&prepared, r#"{"active_state":"active","n_restarts":3}"#));
     }
 
     #[test]

@@ -47,6 +47,7 @@ final readonly class ExecutorOrderSigner
         'file.delete_if_digest',
         'file.download.ensure',
         'file.ensure',
+        'file.executable.version',
         'file.line.ensure',
         'file.private.match',
         'file.read',
