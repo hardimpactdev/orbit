@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+proofs=$(cd "$(dirname "$0")/../.." && pwd)
+case "${1:-}" in
+    database/create|database/import) case_name=${1##*/}; prefix=mdb; length=6 ;;
+    database_server/create|database_server/close) case_name=server-${1##*/}; prefix=mddb; length=8 ;;
+    database_user/create) case_name=user-create; prefix=mddb; length=8 ;;
+    *) echo 'Supply database/{create,import}, database_server/{create,close} or database_user/create.' >&2; exit 2 ;;
+esac
+listener=${2:?supply an unused nested Gateway TCP port}
+port_stock=${3:?supply a reserved app-dev fixture port}
+port_selected=${4:?supply a second reserved app-dev fixture port}
+[[ $listener =~ ^[2-5][0-9]{4}$ && $port_stock =~ ^[2-5][0-9]{4}$ && $port_selected =~ ^[2-5][0-9]{4}$ && $port_stock != "$port_selected" ]]
+root=$(git -C "$proofs" rev-parse --show-toplevel)
+stage="/home/orbit/mdb-public-$(openssl rand -hex 8)"
+stock="$prefix-$(openssl rand -hex "$length")"
+selected="$prefix-$(openssl rand -hex "$length")"
+endpoint="http://10.45.0.1:$listener"
+remote() {
+    sudo -n incus exec nested-gateway -- runuser -u orbit -- env HOME=/home/orbit "$@"
+}
+stage_file() {
+    remote sh -ec 'umask 077; cat > "$1"' sh "$stage/$2" < "$1"
+}
+
+remote mkdir -m700 "$stage"
+started=false
+cleaned=false
+finish() {
+    local status=$?
+    if [[ $started == true && $cleaned == false ]]; then
+        local failed=false
+        remote python3 "$stage/public-pair.py" "$case_name" stock "$stock" "$port_stock" "$endpoint" cleanup >&2 || failed=true
+        remote python3 "$stage/public-pair.py" "$case_name" selected "$selected" "$port_selected" "$endpoint" cleanup >&2 || failed=true
+        if [[ $failed == true ]]; then
+            echo "Cleanup incomplete. Retained $stage for fixture reconciliation." >&2
+            status=1
+        else
+            cleaned=true
+        fi
+    fi
+    remote sh -ec '
+        if [ -s "$1/php.pid" ]; then
+            read -r pid < "$1/php.pid"
+            if [ "$(readlink "/proc/$pid/cwd")" = "$1/gateway" ]; then kill "$pid"; fi
+        fi
+    ' sh "$stage" || status=1
+    if [[ $started == false || $cleaned == true ]]; then
+        remote rm -rf -- "$stage" || status=1
+    fi
+    [[ -z ${result:-} ]] || rm -f -- "$result"
+    exit "$status"
+}
+trap finish EXIT
+remote sh -ec '
+    set -eu
+    stage=$1
+    source=$HOME/orbit/apps/gateway
+    mkdir -p "$stage/gateway/bootstrap/cache" "$stage/gateway/public" "$stage/gateway/routes/api" "$stage/$2/create" "$stage/$3/create"
+    for entry in "$source"/* "$source/.env"; do
+        case "${entry##*/}" in bootstrap|public|routes) continue ;; esac
+        ln -s "$entry" "$stage/gateway/"
+    done
+    cp "$source/bootstrap/app.php" "$source/bootstrap/providers.php" "$stage/gateway/bootstrap/"
+    cp "$source/public/index.php" "$stage/gateway/public/"
+    cp -R "$source/routes/." "$stage/gateway/routes/"
+' sh "$stage" "$stock" "$selected"
+stage_file "$root/apps/gateway/routes/api/database.php" gateway/routes/api/database.php
+stage_file "$proofs/database/create/public-pair.py" public-pair.py
+stage_file "$proofs/database/create/stock.py" "$stock/create/stock.py"
+stage_file "$proofs/database/create/stock.py" "$selected/create/stock.py"
+stage_file "$proofs/database_server/create/fixture.py" fixture.py
+remote sh -ec '
+    umask 077
+    stage=$1
+    cd "$stage/gateway"
+    export ORBIT_RUST_DATABASE_SOCKET="$stage/absent.sock"
+    export ORBIT_RUST_DATABASE_SERVER_SOCKET="$ORBIT_RUST_DATABASE_SOCKET"
+    export ORBIT_RUST_DATABASE_USER_SOCKET="$ORBIT_RUST_DATABASE_SOCKET"
+    nohup php -S "10.45.0.1:$2" public/index.php >"$stage/php.log" 2>&1 </dev/null &
+    echo "$!" > "$stage/php.pid"
+    for i in $(seq 1 50); do
+        if ! kill -0 "$!" 2>/dev/null; then break; fi
+        code=$(curl --noproxy "*" -s -o /dev/null -w "%{http_code}" "$3/api/v1/database-servers" || :)
+        # A family-wired sibling must reach the configured absent socket.
+        [ "$code" != 503 ] || exit 0
+        sleep 0.1
+    done
+    echo "Selected listener did not return 503 on the routed sibling." >&2
+    exit 1
+' sh "$stage" "$listener" "$endpoint"
+
+swamp() {
+    remote sh -ec '
+        cd "$1"; shift
+        . ~/.config/swamp/env.sh
+        export SWAMP_API_KEY_FILE="$HOME/.config/swamp/api-key"
+        unset SWAMP_SERVE_URL SWAMP_SERVER_URL SWAMP_SERVER_TOKEN_FILE SWAMP_REPO_DIR
+        exec swamp "$@"
+    ' sh "$stage" "$@"
+}
+workflow="database-public-pair-$case_name"
+swamp repo init "$stage/repo" --tool none --no-vault --no-telemetry --quiet >/dev/null
+remote mkdir -p "$stage/repo/workflows"
+stage_file "$proofs/$1/public-pair.yaml" "repo/workflows/workflow-$workflow.yaml"
+swamp workflow validate "$workflow" --repo-dir "$stage/repo" --no-telemetry --quiet >/dev/null
+started=true
+result=$(mktemp)
+status=0
+swamp workflow run "$workflow" --repo-dir "$stage/repo" --no-telemetry --skip-reports --timeout 25m --json \
+    --input "{\"stock\":\"$stock\",\"selected\":\"$selected\",\"helper\":\"$stage/public-pair.py\",\"endpoint\":\"$endpoint\",\"port_stock\":\"$port_stock\",\"port_selected\":\"$port_selected\"}" > "$result" || status=$?
+if [[ -s $result ]]; then
+    python3 - "$result" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1]) as file:
+    run = json.load(file)
+
+def step_evidence(step):
+    stdout = (step.get("outputs") or {}).get("stdout") or ""
+    observations = []
+    for line in stdout.splitlines():
+        try:
+            observation = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(observation, dict):
+            observations.append(observation)
+    evidence = {key: step[key] for key in ("name", "status", "duration")}
+    if observations:
+        evidence["observations"] = observations
+    return evidence
+
+print(json.dumps({
+    "case_id": run["workflowName"], "run_id": run["id"],
+    "status": run["status"], "started_at": run["startedAt"], "duration_ms": run["duration"],
+    "operation_owner": "php", "php_vs_rust_parity": False, "socket_control_http": 503,
+    "jobs": [
+        {"name": job["name"], "status": job["status"], "steps": [step_evidence(step) for step in job["steps"]]}
+        for job in run["jobs"]
+    ],
+}, indent=2))
+PY
+fi
+if [[ $status == 0 ]]; then
+    cleaned=true
+fi
+exit "$status"

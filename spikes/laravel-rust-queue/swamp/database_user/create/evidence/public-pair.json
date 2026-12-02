@@ -1,0 +1,233 @@
+{
+  "case_id": "database-public-pair-user-create",
+  "run_id": "dae64c66-37bd-43e9-a643-07db06dd7aec",
+  "status": "succeeded",
+  "started_at": "2026-12-02T16:17:53.786Z",
+  "duration_ms": 105050,
+  "operation_owner": "php",
+  "php_vs_rust_parity": false,
+  "socket_control_http": 503,
+  "jobs": [
+    {
+      "name": "stock",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded",
+          "duration": 47602,
+          "observations": [
+            {
+              "admission_http": 202,
+              "elapsed_ms": 39390,
+              "kind": "database_server.create",
+              "operation_id": 667,
+              "result": {
+                "backend": "active"
+              },
+              "status": "succeeded"
+            },
+            {
+              "admission_http": 202,
+              "elapsed_ms": 4203,
+              "kind": "database.create",
+              "operation_id": 668,
+              "result": {
+                "backend": "active"
+              },
+              "status": "succeeded"
+            },
+            {
+              "admission_http": 202,
+              "elapsed_ms": 2162,
+              "kind": "database_user.create",
+              "operation_id": 669,
+              "result": {
+                "backend": "active"
+              },
+              "status": "succeeded"
+            },
+            {
+              "reader_login": true,
+              "existing_table_read": true,
+              "future_table_read": true,
+              "write_denied": true
+            },
+            {
+              "case": "user-create",
+              "effect_verified": true
+            },
+            {
+              "arm": "stock",
+              "phase": "exercise",
+              "verified": true
+            }
+          ]
+        },
+        {
+          "name": "verify-effect",
+          "status": "succeeded",
+          "duration": 2
+        }
+      ]
+    },
+    {
+      "name": "selected",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded",
+          "duration": 39281,
+          "observations": [
+            {
+              "admission_http": 202,
+              "elapsed_ms": 31117,
+              "kind": "database_server.create",
+              "operation_id": 670,
+              "result": {
+                "backend": "active"
+              },
+              "status": "succeeded"
+            },
+            {
+              "admission_http": 202,
+              "elapsed_ms": 4205,
+              "kind": "database.create",
+              "operation_id": 671,
+              "result": {
+                "backend": "active"
+              },
+              "status": "succeeded"
+            },
+            {
+              "admission_http": 202,
+              "elapsed_ms": 2293,
+              "kind": "database_user.create",
+              "operation_id": 672,
+              "owner": "php",
+              "result": {
+                "backend": "active"
+              },
+              "status": "succeeded"
+            },
+            {
+              "reader_login": true,
+              "existing_table_read": true,
+              "future_table_read": true,
+              "write_denied": true
+            },
+            {
+              "case": "user-create",
+              "effect_verified": true
+            },
+            {
+              "arm": "selected",
+              "phase": "exercise",
+              "verified": true
+            }
+          ]
+        },
+        {
+          "name": "verify-effect",
+          "status": "succeeded",
+          "duration": 3
+        }
+      ]
+    },
+    {
+      "name": "cleanup-stock",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove",
+          "status": "succeeded",
+          "duration": 18132,
+          "observations": [
+            {
+              "admission_http": 202,
+              "elapsed_ms": 8458,
+              "kind": "database.destroy",
+              "operation_id": 674,
+              "result": {
+                "backend": "absent"
+              },
+              "status": "succeeded"
+            },
+            {
+              "admission_http": 202,
+              "elapsed_ms": 8268,
+              "kind": "database_server.destroy",
+              "operation_id": 676,
+              "result": {
+                "backend": "absent"
+              },
+              "status": "succeeded"
+            },
+            {
+              "case": "user-create",
+              "leftovers": 0
+            },
+            {
+              "arm": "stock",
+              "phase": "cleanup",
+              "verified": true
+            }
+          ]
+        },
+        {
+          "name": "verify-zero-leftovers",
+          "status": "succeeded",
+          "duration": 4
+        }
+      ]
+    },
+    {
+      "name": "cleanup-selected",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove",
+          "status": "succeeded",
+          "duration": 18019,
+          "observations": [
+            {
+              "admission_http": 202,
+              "elapsed_ms": 8413,
+              "kind": "database.destroy",
+              "operation_id": 673,
+              "result": {
+                "backend": "absent"
+              },
+              "status": "succeeded"
+            },
+            {
+              "admission_http": 202,
+              "elapsed_ms": 8301,
+              "kind": "database_server.destroy",
+              "operation_id": 675,
+              "result": {
+                "backend": "absent"
+              },
+              "status": "succeeded"
+            },
+            {
+              "case": "user-create",
+              "leftovers": 0
+            },
+            {
+              "arm": "selected",
+              "phase": "cleanup",
+              "verified": true
+            }
+          ]
+        },
+        {
+          "name": "verify-zero-leftovers",
+          "status": "succeeded",
+          "duration": 3
+        }
+      ]
+    }
+  ]
+}

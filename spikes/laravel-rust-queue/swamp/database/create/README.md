@@ -23,3 +23,15 @@ Build the integrated spike with Rust 1.99 and `CARGO_TARGET_DIR=/home/agent/carg
 ```
 
 The runner starts an isolated Unix listener as `orbit` on nested-gateway. It uses the nested Gateway SQLite file in place, stages no credentials, and leaves public routing on PHP. The proof sends a valid request through the Rust listener, checks authorization, validation and refusal without SQLite or PostgreSQL effects, then runs the stock case. It also checks replay and conflict against the actual stock Operation. The paired run records an executor-unavailable admission result alongside the stock execution result.
+
+## Paired public PHP admission
+
+Run the public pair from the outer Instance with the nested fleet running:
+
+```bash
+./spikes/laravel-rust-queue/swamp/database/create/run-public-pair database/create 29131 47591 47592
+```
+
+The runner accepts `database/create`, `database/import`, `database_server/create`, `database_server/close`, and `database_user/create`. Give it one free nested Gateway listener port and two distinct reserved app-dev fixture ports. Run one case at a time.
+
+The first arm uses the installed HTTPS Gateway. The second uses a private staging directory with an isolated PHP listener serving the checkout's database routes. It configures all three Rust database family sockets to an absent path and requires a routed sibling to return 503 before starting Swamp. Each arm uses a separate fixture and verifies the accepted Operation, terminal result, and host effects. The selected Operation also checks that PHP owns execution. Both teardown jobs verify zero leftovers. The runner prints sanitized evidence JSON for this PHP ownership case.

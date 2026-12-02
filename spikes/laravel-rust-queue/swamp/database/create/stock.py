@@ -2,6 +2,7 @@
 import hashlib
 import http.client
 import json
+import os
 from pathlib import Path
 import re
 import socket
@@ -55,13 +56,13 @@ def require(condition, label):
         raise RuntimeError(label)
 
 
-def request(method, path, body=None, *, key=None):
+def request(method, path, body=None, *, key=None, endpoint=None):
     data = None if body is None else json.dumps(body).encode()
     headers = {"Accept": "application/json", "Content-Type": "application/json"}
     if key is not None:
         headers["Idempotency-Key"] = key
     req = urllib.request.Request(
-        f"https://10.45.0.1/api/v1/{path}", data=data, method=method,
+        f"{endpoint or 'https://10.45.0.1'}/api/v1/{path}", data=data, method=method,
         headers=headers,
     )
     try:
@@ -71,9 +72,9 @@ def request(method, path, body=None, *, key=None):
         return error.code, None
 
 
-def operation(method, path, kind, body=None, expected="succeeded", code=None, *, key=None):
+def operation(method, path, kind, body=None, expected="succeeded", code=None, *, key=None, endpoint=None):
     start = time.monotonic()
-    status, accepted = request(method, path, body, key=key)
+    status, accepted = request(method, path, body, key=key, endpoint=endpoint)
     if status != 202 or accepted["kind"] != kind:
         emit(kind=kind, http=status)
         raise RuntimeError("operation admission")
@@ -84,6 +85,11 @@ def operation(method, path, kind, body=None, expected="succeeded", code=None, *,
         stream.write(f"{operation_id}\n")
     record = wait(operation_id, limit=360 if kind == "database_server.create" else 180)
     result = record.get("result") or {}
+    if endpoint:
+        with sqlite3.connect(f"file:{home}/.orbit/gateway.sqlite?mode=ro", uri=True) as db:
+            owner, = db.execute("select json_extract(state, '$.engine.owner') from operations where id=?", (operation_id,)).fetchone()
+        require(owner != "rust", "PHP-owned operation")
+        emit(owner="php", kind=kind, id=operation_id)
     emit(kind=kind, id=operation_id, status=record["status"],
          error_code=result.get("error_code") or record.get("error_code"),
          elapsed_ms=round((time.monotonic() - start) * 1000))
@@ -122,8 +128,8 @@ def sql(query, database="postgres"):
                   data=query.encode()).decode().strip()
 
 
-def create(connection, *, key=None):
-    result = operation("POST", connections, "database.create", {"slug": connection, "server": server}, key=key)
+def create(connection, *, key=None, endpoint=None):
+    result = operation("POST", connections, "database.create", {"slug": connection, "server": server}, key=key, endpoint=endpoint)
     require(result.get("backend") == "active", "created backend active")
 
 
@@ -269,9 +275,10 @@ def prove_replay(key):
 
 
 def exercise():
+    endpoint = os.environ.get("MDB_PUBLIC_ENDPOINT")
     key = f"{name}-stock" if (directory / "rust.sock").is_socket() else None
     if case == "create":
-        create(slug, key=key)
+        create(slug, key=key, endpoint=endpoint)
         require(sql(f"""SELECT pg_get_userbyid(datdba) = '{target_db}'
           AND NOT EXISTS (SELECT FROM aclexplode(datacl) WHERE grantee = 0)
           FROM pg_database WHERE datname = '{target_db}';""") == "t", "database owner and PUBLIC ACL")
@@ -317,7 +324,7 @@ def exercise():
             content = remote(f"cat {dump}")
         else:
             content = prepare_dump()
-        result = operation("POST", f"{connections}/{slug}/import", "database.import", {"file": dump}, key=key)
+        result = operation("POST", f"{connections}/{slug}/import", "database.import", {"file": dump}, key=key, endpoint=endpoint)
         require(result.get("tables") == 1 and result.get("bytes_read") == len(content)
                 and result.get("exit_code") == 0 and "database_state" not in result, "import result")
         require(sql("SELECT id FROM public.sample ORDER BY id;", target_db) == "7\n11", "restored rows")
