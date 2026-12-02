@@ -709,3 +709,30 @@ fn parity_refuses_fields_outside_their_shape_before_any_call() {
         );
     }
 }
+
+#[test]
+fn executable_read_hashes_the_main_process_and_rechecks_its_invocation() {
+    let properties = &[
+        "show",
+        "--property=ActiveState",
+        "--property=InvocationID",
+        "--property=MainPID",
+    ][..];
+    let pid = std::process::id();
+    let observation = |id| Answer::Out(format!("ActiveState=active\nInvocationID={id}\nMainPID={pid}\n"));
+    let input = json!({
+        "unit": UNIT, "budget_ms": 10_000, "max_bytes": 268_435_456, "expect_invocation": A
+    });
+    let stable = Script::new(vec![(properties, observation(A)), (properties, observation(A))]);
+    let output: Value = serde_json::from_str(
+        &crate::unit_executable_read(&stable, &input).expect("stable executable"),
+    ).unwrap();
+    let expected = crate::sha256(&std::fs::read("/proc/self/exe").unwrap());
+    assert_eq!(output, json!({"active_state":"active","invocation_id":A,"main_pid":pid,"sha256":expected}));
+
+    let replaced = Script::new(vec![(properties, observation(A)), (properties, observation(B))]);
+    assert_eq!(crate::unit_executable_read(&replaced, &input).unwrap_err().code, "unit.executable_unreadable");
+
+    let stale = Script::new(vec![(properties, observation(B))]);
+    assert_eq!(crate::unit_executable_read(&stale, &input).unwrap_err().code, "unit.executable_unreadable");
+}

@@ -83,6 +83,7 @@ mod trust;
 mod unit;
 mod unit_failed;
 mod unit_once;
+mod unit_executable;
 mod unit_parity;
 mod unit_transient;
 mod unit_transient_launch;
@@ -174,6 +175,7 @@ pub use trust::trust_ensure;
 pub use unit::{manager_ensure, unit_ensure, unit_ensure_answer, Ensured};
 pub use unit_failed::{unit_failed_list, FailedUnits};
 pub use unit_once::{unit_restart, unit_signal};
+pub use unit_executable::unit_executable_read;
 pub use unit_parity::{unit_read, Attempt};
 pub use unit_transient::{transient_exec_read, transient_exec_stop};
 pub use unit_transient_launch::{transient_exec_available, transient_exec_start};
@@ -767,6 +769,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `systemd.unit.read` takes `replay: "first"`: the journal answers its first answer to every later delivery of its order.
         (5, "systemd.unit.read", &["systemd.unit.read_replay"]),
         (5, "systemd.unit.read", &["systemd.unit.read_runtime", "systemd.unit.read_guest_processes"]),
+        (5, "file.download.ensure", &["file.download.ensure_expected_digest"]),
         // `file.read` takes `content: {offset, length}`: one range of a plain file's bytes, beside the whole file's digest.
         (5, "file.read", &["file.read_content"]),
         (5, "file.read", &["file.read_root"]),
