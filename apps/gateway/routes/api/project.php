@@ -12,9 +12,10 @@ use App\Http\Controllers\Api\ProjectsController;
 use App\Http\Middleware\RecordCommandActivity;
 use App\Http\Middleware\RequireActiveWireGuardPeer;
 use App\Http\Middleware\RequireNodeAccess;
+use App\Http\Middleware\RouteRustFamily;
 use Illuminate\Support\Facades\Route;
 
-Route::middleware([RequireActiveWireGuardPeer::class, RequireNodeAccess::class])
+Route::middleware([RequireActiveWireGuardPeer::class, RequireNodeAccess::class, RouteRustFamily::class.':project'])
     ->withoutMiddleware(RecordCommandActivity::class)
     ->post('projects/{project}/dependency-read-token', [ProjectDependencyReadTokenController::class, 'store'])
     ->whereNumber('project')->name('project:dependency-read-token');
@@ -22,6 +23,7 @@ Route::middleware([RequireActiveWireGuardPeer::class, RequireNodeAccess::class])
 Route::middleware([
     RequireActiveWireGuardPeer::class,
     RequireNodeAccess::class,
+    RouteRustFamily::class.':project',
 ])->group(function (): void {
     Route::post('projects/{project}/maintenance/enable', [ProjectMaintenanceController::class, 'enable'])->whereNumber('project')->name('project:maintenance:enable');
     Route::post('projects/{project}/maintenance/disable', [ProjectMaintenanceController::class, 'disable'])->whereNumber('project')->name('project:maintenance:disable');

@@ -27,11 +27,13 @@ use App\Http\Controllers\Api\WebSocketAppAttachmentsController;
 use App\Http\Middleware\RecordCommandActivity;
 use App\Http\Middleware\RequireActiveWireGuardPeer;
 use App\Http\Middleware\RequireNodeAccess;
+use App\Http\Middleware\RouteRustFamily;
 use Illuminate\Support\Facades\Route;
 
 Route::middleware([
     RequireActiveWireGuardPeer::class,
     RequireNodeAccess::class,
+    RouteRustFamily::class.':instance',
 ])->group(function (): void {
     Route::get('projects/{project}/setup-steps', [ProjectLifecycleStepsController::class, 'setupIndex'])->name('instance:setup-step:list');
     Route::post('projects/{project}/setup-steps', [ProjectLifecycleStepsController::class, 'setupStore'])->name('instance:setup-step:create');

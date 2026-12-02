@@ -10,6 +10,7 @@ use App\Http\Controllers\Api\OpenApiDocumentController;
 use App\Http\Controllers\Api\RootCaCertificatesController;
 use App\Http\Middleware\RequireActiveWireGuardPeer;
 use App\Http\Middleware\RequireNodeAccess;
+use App\Http\Middleware\RouteRustFamily;
 use Illuminate\Support\Facades\Route;
 
 Route::get('gateway/status', [GatewayStatusesController::class, 'show'])
@@ -26,7 +27,7 @@ Route::middleware([RequireActiveWireGuardPeer::class])
     ->name('gateway:openapi');
 
 // Gateway releases run in their own systemd unit; deploy and rollback answer 202 with the queued record.
-Route::middleware([RequireActiveWireGuardPeer::class, RequireNodeAccess::class])
+Route::middleware([RequireActiveWireGuardPeer::class, RequireNodeAccess::class, RouteRustFamily::class.':gateway'])
     ->prefix('gateway')->group(function (): void {
         Route::get('releases', [GatewayReleasesController::class, 'index'])->name('gateway:release:list');
         Route::post('releases', [GatewayReleasesController::class, 'store'])->name('gateway:release:deploy');
