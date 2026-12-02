@@ -7,6 +7,7 @@ namespace App\Domain\Operations;
 use App\Actions\Operations\ExpireOperationAction;
 use App\Domain\Engine\Engine;
 use App\Domain\Engine\RustLocalOperation;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Swamp\CancelSwampRun;
 use App\Jobs\Operations\ReconcileSwampOperations;
 use App\Models\Operation;
@@ -48,6 +49,11 @@ final readonly class NativeRunCancellation
      */
     public function request(Operation $operation, bool $again = false, bool $reconcile = true): bool
     {
+        if (RustReceiptPlan::nativeMemberPending($operation)) {
+            app(Engine::class)->cancel($operation);
+
+            return false;
+        }
         if (RustLocalOperation::owns($operation)) {
             return false;
         }

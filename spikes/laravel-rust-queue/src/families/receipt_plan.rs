@@ -8,8 +8,15 @@ use crate::{
 
 fn plan(row: &OpRow, state: &Value) -> laravel::Result<Value> {
     let plan = state["engine"]["receipt_plan"].clone();
+    let run_matches = if let Some(run) = plan["native_run"].as_str() {
+        row.kind == "instance.register"
+            && uuid::Uuid::parse_str(run).is_ok()
+            && state["swamp_run_id"] == run
+    } else {
+        state["swamp_run_id"] == format!("engine-{}", row.id)
+    };
     if state["engine"]["owner"] != "rust"
-        || state["swamp_run_id"] != format!("engine-{}", row.id)
+        || !run_matches
         || plan["kind"] != row.kind
         || plan["fence"].as_str().is_none()
         || row.lock_key.as_deref() != plan["fence"].as_str()
@@ -120,6 +127,9 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                     vec![json!(engine::now()), json!(engine::now()), state.clone()],
                 )
                 .await?;
+            } else if plan["native_run"].is_string() && state["engine"]["start_pending"] == true {
+                state["engine"]["start_pending"] = json!(false);
+                engine::change(&mut tx, id, false, "state=?", vec![state.clone()]).await?;
             }
             let mut steps = engine::steps(&mut tx, id).await?;
             apply_journal(&mut tx, id, &state, &plan, &mut steps).await?;
@@ -558,6 +568,31 @@ mod tests {
         assert!(plan(&row, &state).is_err());
         state["engine"]["receipt_plan"]["fence"] = json!("node_tools:1:apt");
         state["swamp_run_id"] = json!("engine-2");
+        assert!(plan(&row, &state).is_err());
+    }
+
+    #[test]
+    fn a_native_member_plan_requires_the_registered_parent_and_swamp_run() {
+        let mut row = OpRow {
+            id: 1,
+            kind: "instance.register".into(),
+            input: "{}".into(),
+            state: None,
+            status: "running".into(),
+            current_step: None,
+            cancel_requested_at: None,
+            lock_key: Some("process:7".into()),
+        };
+        let run = "39cbd56b-92ee-456d-a63a-98172afeee90";
+        let mut state = json!({"swamp_run_id": run, "engine": {"owner": "rust", "receipt_plan": {
+            "kind": row.kind, "fence": "process:7", "native_run": run,
+        }}});
+        assert!(plan(&row, &state).is_ok());
+        state["swamp_run_id"] = json!("engine-1");
+        assert!(plan(&row, &state).is_err());
+        state["swamp_run_id"] = json!(run);
+        row.kind = "instance.clone".into();
+        state["engine"]["receipt_plan"]["kind"] = json!(row.kind);
         assert!(plan(&row, &state).is_err());
     }
 }

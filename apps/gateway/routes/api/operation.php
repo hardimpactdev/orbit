@@ -9,6 +9,7 @@ use App\Http\Controllers\Api\DirectOperationsController;
 use App\Http\Controllers\Api\DirectRouteHoldController;
 use App\Http\Controllers\Api\DirectSeedHoldController;
 use App\Http\Controllers\Api\OperationsController;
+use App\Http\Controllers\Api\ProcessInstallMemberController;
 use App\Http\Middleware\RequireActiveWireGuardPeer;
 use App\Http\Middleware\RequireNodeAccess;
 use Illuminate\Support\Facades\Route;
@@ -21,6 +22,7 @@ Route::middleware([RequireActiveWireGuardPeer::class])->group(function (): void 
     Route::post('direct-operations/{operation}/seed-hold', [DirectSeedHoldController::class, 'hold'])->whereNumber('operation')->name('operation:direct:seed-hold');
     Route::post('direct-operations/{operation}/certificates/sign', [DirectCertificatesController::class, 'sign'])->whereNumber('operation')->name('operation:direct:certificate-sign');
     Route::post('direct-operations/{operation}/executor/sign', [DirectExecutorOrderController::class, 'sign'])->whereNumber('operation')->name('operation:direct:executor-sign');
+    Route::post('direct-operations/{operation}/process-install-member', [ProcessInstallMemberController::class, 'advance'])->whereNumber('operation')->name('operation:direct:process-install-member');
     Route::get('direct-operations/{operation}', [DirectOperationsController::class, 'show'])->whereNumber('operation')->name('operation:direct:show');
     Route::post('direct-operations/{operation}/result', [DirectOperationsController::class, 'result'])->whereNumber('operation')->name('operation:direct:result');
     Route::post('direct-operations/{operation}/primitive', [DirectOperationsController::class, 'primitive'])->whereNumber('operation')->name('operation:direct:primitive');

@@ -1,0 +1,62 @@
+id: 39cbd56b-92ee-456d-a63a-98172afeee90
+name: operation-instance-register-rust-member
+autoContinue: false
+description: Install the single signed Process member of a host checkout registration.
+queueTimeout: 30
+inputs:
+  type: object
+  properties:
+    operation_id: {type: integer, minimum: 1}
+    node_id: {type: integer, minimum: 1}
+    kind: {type: string, const: instance.register}
+    intent:
+      type: object
+      properties:
+        processes:
+          type: array
+          minItems: 1
+          maxItems: 1
+          items:
+            type: object
+            properties:
+              id: {type: integer, minimum: 1}
+            required: [id]
+            additionalProperties: false
+      required: [processes]
+      additionalProperties: false
+    execution_secrets: {type: object, maxProperties: 0}
+  required: [operation_id, node_id, kind, intent, execution_secrets]
+  additionalProperties: false
+jobs:
+- name: register
+  labels: {role: swamp}
+  steps:
+  - name: Create, start Processes
+    labels: {role: swamp}
+    forEach: {item: member, in: '${{ inputs.intent.processes }}'}
+    writes: true
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "reg-signed-process-" + string(inputs.operation_id) }}'
+      methodName: execute
+      inputs:
+        env:
+          ORBIT_MEMBER_URL: '${{ "https://gateway.orbit/api/v1/direct-operations/" + string(inputs.operation_id) + "/process-install-member" }}'
+          ORBIT_MEMBER_INPUT: '${{ "{\"run_id\":\"" + run.id + "\",\"process_id\":" + string(self.member.id) + "}" }}'
+        run: |
+          set -eu
+          for attempt in $(seq 1 60); do
+            response=$(curl --fail --silent --proto =https --noproxy gateway.orbit --max-time 8 \
+              --cacert /usr/local/share/ca-certificates/orbit-managed-root-ca.crt \
+              --header 'Content-Type: application/json' --header 'Accept: application/json' \
+              --data "$ORBIT_MEMBER_INPUT" "$ORBIT_MEMBER_URL") || response=''
+            status=$(printf '%s' "$response" | /usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["status"])' 2>/dev/null) || status=''
+            case "$status" in
+              succeeded) printf '%s\n' '{"ready":true}'; exit 0 ;;
+              failed|cancelled) exit 1 ;;
+            esac
+            sleep 2
+          done
+          exit 1
+        timeout: 240000

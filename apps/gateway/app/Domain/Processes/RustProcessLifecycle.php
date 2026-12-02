@@ -67,39 +67,47 @@ final readonly class RustProcessLifecycle
             return [];
         }
 
-        return self::install($unit, $process->id, ValidatedData::string($material['content']), $kind === 'process.update');
+        return self::install($kind, $unit, $process->id, ValidatedData::string($material['content']));
     }
 
     /** @return array<string,array<string,mixed>> */
-    private static function install(string $unit, int $id, string $unitBytes, bool $updating): array
+    public static function install(string $kind, string $unit, int $id, string $unitBytes): array
     {
+        $create = $kind === 'process.create';
+        $updating = $kind === 'process.update';
+        $member = $kind === RustProcessInstallMember::Kind;
+        if (! $create && ! $updating && ! $member) {
+            throw new LogicException('A signed Process installation kind is required.');
+        }
         $path = '/etc/systemd/system/'.$unit;
         $marker = self::marker($id);
-        $plan = $updating
+        $plan = ! $create
             ? ['check-mount' => self::readFile('/', ['state' => 'present', 'type' => 'directory'])]
             : [];
         $plan['publish-unit'] = ['action' => 'file.ensure', 'input' => [
             'path' => $path, 'state' => 'file', 'content' => ['blob' => ['base64' => base64_encode($unitBytes)]],
             'owner' => ['user' => 'root', 'group' => 'root', 'mode' => '0644'],
-            ...($updating ? [] : ['expect_absent' => true]),
+            ...($create ? ['expect_absent' => true] : []),
         ]];
         $plan['load-unit-file'] = [...self::manager($unit, $marker), 'when' => ['step' => 'publish-unit', 'changed' => true]];
         $read = ['action' => 'systemd.unit.read', 'input' => ['unit' => $unit, 'budget_ms' => self::Budget]];
         if ($updating) {
             $plan['pin-invocation'] = [...$read, 'expect' => ['load_state' => 'loaded'], 'capture' => true];
         }
-        $policy = ['unit' => $unit, 'enabled' => $updating, 'state' => $updating ? 'running' : 'stopped', 'budget_ms' => self::Budget, 'strict' => true];
+        $policy = ['unit' => $unit, 'enabled' => $updating, 'state' => $create ? 'stopped' : 'running', 'budget_ms' => self::Budget, 'strict' => true];
         $plan['apply-unit'] = ['action' => 'systemd.unit.ensure', 'input' => $policy];
-        $plan['activate-unit-file'] = ['action' => 'systemd.manager.ensure', 'input' => ['reloaded' => true, 'force' => true, 'budget_ms' => self::Budget]];
+        if (! $member) {
+            $plan['activate-unit-file'] = ['action' => 'systemd.manager.ensure', 'input' => ['reloaded' => true, 'force' => true, 'budget_ms' => self::Budget]];
+        }
         if ($updating) {
             $plan['restart-pinned-run'] = ['action' => 'systemd.unit.ensure', 'input' => [
                 'unit' => $unit, 'enabled' => true, 'budget_ms' => self::Budget, 'try_restart' => true,
             ], 'input_from' => ['step' => 'pin-invocation', 'field' => 'invocation_id', 'target' => 'from_invocation']];
-        } else {
+        } elseif ($create) {
             $plan['final-stop'] = ['action' => 'systemd.unit.ensure', 'input' => [...$policy, 'final_stop' => true]];
         }
         $plan['verify-unit'] = [...$read, 'expect' => [
-            'load_state' => 'loaded', 'active_state' => $updating ? 'active' : 'inactive', 'unit_file_state' => $updating ? 'enabled' : 'disabled',
+            'load_state' => 'loaded', 'active_state' => $create ? 'inactive' : 'active', 'unit_file_state' => $updating ? 'enabled' : 'disabled',
         ]];
         $plan['clear-reload-marker'] = self::absent($marker);
 

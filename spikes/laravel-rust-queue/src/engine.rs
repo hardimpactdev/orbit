@@ -464,8 +464,12 @@ async fn rust_kind(id: i64, allow_php: bool) -> laravel::Result<Option<String>> 
     let row = gateway_db()?.query(LOAD_OPERATION)
         .bind(id).select_one_as::<OpRow>().await?;
     let Some(row) = row else { return Ok(None) };
-    if state_of(&row)["engine"]["owner"] != "rust" {
+    let state = state_of(&row);
+    if state["engine"]["owner"] != "rust" {
         return if allow_php { Ok(None) } else { Err(fail("engine.owner_mismatch")) };
+    }
+    if row.kind == "instance.register" && state["engine"]["receipt_plan"]["native_run"].is_string() {
+        return Ok(Some("process.install_instance_definitions".into()));
     }
     Ok(Some(row.kind))
 }

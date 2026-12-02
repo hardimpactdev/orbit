@@ -1,0 +1,46 @@
+id: 6bfef870-1292-469e-962e-bbebddab4567
+name: process-install-member-paired
+version: 1
+description: Compare PHP and Rust Process members inside their native host checkout registrations.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^process-pair-[a-zA-Z0-9]{8}$'}
+  required: [fixture]
+jobs:
+- name: paired
+  steps:
+  - name: compare-gateways
+    task:
+      <<: &cmd {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: process-install-member-comparison
+      inputs:
+        env: &env {FIXTURE: '${{ inputs.fixture }}'}
+        run: 'bash /home/orbit/"$FIXTURE"/run-pair /home/orbit/"$FIXTURE"'
+        timeout: 420000
+  - name: parity
+    dependsOn: [{step: compare-gateways, condition: &ok {type: succeeded}}]
+    task:
+      type: assert
+      expr: steps["compare-gateways"].outputs.stdout.contains("parity=passed")
+      severity: high
+      message: Both workers must settle the ordinary API requests and the independent systemd observations must agree.
+- name: cleanup
+  dependsOn:
+  - job: paired
+    condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}
+  steps:
+  - name: remove-legs
+    task:
+      <<: *cmd
+      behaviorName: process-install-member-cleanup
+      inputs:
+        env: *env
+        run: 'bash /home/orbit/"$FIXTURE"/run-pair /home/orbit/"$FIXTURE" cleanup'
+  - name: no-leg-state
+    dependsOn: [{step: remove-legs, condition: *ok}]
+    task:
+      type: assert
+      expr: steps["remove-legs"].outputs.stdout.trim() == "leftovers=0"
+      severity: high
+      message: Both disposable namespaces and their private data must be removed.

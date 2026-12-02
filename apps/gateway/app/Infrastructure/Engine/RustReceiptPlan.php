@@ -8,6 +8,7 @@ use App\Domain\Engine\EngineRun;
 use App\Domain\Engine\MachineBus;
 use App\Domain\Executor\ExecutorOrderSigner;
 use App\Domain\Operations\OperationRunBudgets;
+use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Models\Operation;
 use App\Models\OperationEngineStep;
@@ -65,6 +66,25 @@ final readonly class RustReceiptPlan
         if (! $operation->wasRecentlyCreated) {
             return;
         }
+        $this->bindSteps($operation, $steps, null);
+    }
+
+    /** A native parent remains bound to its Swamp run when its member takes signed steps.
+     * @param  array<string, array<string, mixed>>  $steps
+     */
+    public function bindNativeMember(Operation $operation, array $steps, string $run): void
+    {
+        if (($operation->state['swamp_run_id'] ?? null) !== $run
+            || $operation->status !== OperationStatus::Running
+            || $operation->cancel_requested_at !== null || isset($operation->state['engine'])) {
+            throw new RuntimeException('engine.native_member_invalid');
+        }
+        $this->bindSteps($operation, $steps, $run);
+    }
+
+    /** @param array<string, array<string, mixed>> $steps */
+    private function bindSteps(Operation $operation, array $steps, ?string $nativeRun): void
+    {
         if ($operation->lock_key === null || $steps === []) {
             throw new RuntimeException('engine.fence_missing');
         }
@@ -80,15 +100,20 @@ final readonly class RustReceiptPlan
             $after = [$name];
         }
         $state = $operation->state ?? [];
-        unset($state['swamp_start']);
         $now = now()->getTimestampMs();
-        $state['swamp_run_id'] = EngineRun::runIdOf($operation->id);
+        if ($nativeRun === null) {
+            unset($state['swamp_start']);
+            $state['swamp_run_id'] = EngineRun::runIdOf($operation->id);
+        }
         $operation->state = $state;
         $seconds = OperationRunBudgets::seconds($operation);
+        $deadline = $nativeRun === null ? $now + 1000 * $seconds : (OperationRunBudgets::deadline($operation)?->getTimestampMs() ?? $now);
         $state['engine'] = [
             'owner' => 'rust', 'start_pending' => true, 'admitted_ms' => $now, 'budget_seconds' => $seconds,
-            'deadline_ms' => $now + 1000 * $seconds,
-            'receipt_plan' => ['kind' => $operation->kind, 'fence' => $operation->lock_key, 'steps' => $steps],
+            'deadline_ms' => $deadline,
+            ...($nativeRun === null ? [] : ['started_ms' => $now]),
+            'receipt_plan' => ['kind' => $operation->kind, 'fence' => $operation->lock_key, 'steps' => $steps,
+                ...($nativeRun === null ? [] : ['native_run' => $nativeRun])],
         ];
         $this->store->change($operation, ['state' => $state]);
         DB::afterCommit(static function () use ($operation): void {
@@ -103,6 +128,19 @@ final readonly class RustReceiptPlan
     public static function owns(Operation $operation): bool
     {
         return RustEngineWorker::owns($operation) && data_get($operation->state, 'engine.receipt_plan.kind') === $operation->kind;
+    }
+
+    public static function nativeMember(Operation $operation): bool
+    {
+        $run = data_get($operation->state, 'engine.receipt_plan.native_run');
+
+        return $operation->kind === 'instance.register'
+            && is_string($run) && $run === ($operation->state['swamp_run_id'] ?? null) && self::owns($operation);
+    }
+
+    public static function nativeMemberPending(Operation $operation): bool
+    {
+        return self::nativeMember($operation) && data_get($operation->state, 'engine.finished_ms') === null;
     }
 
     /** @return array{action: string, input: array<string, mixed>} */
