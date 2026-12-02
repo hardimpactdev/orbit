@@ -1,0 +1,35 @@
+"""Check the signed exchanges observed on the fixture bus and their durable receipts."""
+import json
+import re
+import sys
+from pathlib import Path
+
+case, owner, identifier, wire = sys.argv[1:]
+records = [json.loads(line) for line in Path(wire).read_text().splitlines() if line.startswith("{")]
+reads = [entry for entry in records if entry["sid"] == 4]
+orders = [entry for entry in records if entry["sid"] == 3]
+receipts = [entry for entry in records if entry["sid"] == 2]
+if owner == "php":
+    assert not (reads or orders or receipts), "Stock operation used the fixture executor"
+else:
+    expected_reads, expected_orders = {
+        "cluster.router_set": (6, 4),
+        "tool.apt_repository_add": (7, 4),
+        "tool.apt_repository_remove": (7, 3),
+        "tool.release": (6, 6),  # Three admission reads precede the nine Operation exchanges.
+    }[case]
+    assert (len(reads), len(orders), len(receipts)) == (
+        expected_reads, expected_orders, expected_orders
+    ), "Signed exchange counts differed from the chart"
+    assert all(entry["signature_verified"] for entry in reads + orders)
+    for order, receipt in zip(orders, receipts, strict=True):
+        expected = order["body"]
+        returned = receipt["body"]
+        line = returned["line"]
+        assert order["subject"] == "orbit.node.1.orders" and receipt["subject"] == "orbit.receipts.1"
+        assert order["at_ms"] <= receipt["at_ms"]
+        assert expected["operation"].startswith(f"{identifier}:")
+        assert expected["action"] == line["action"] and expected["operation"] == line["operation"]
+        assert re.search(r"(?im)^Nats-Msg-Id:.*" + re.escape(expected["nonce"]), receipt["headers"])
+print(json.dumps({"signed_reads": len(reads), "signed_orders": len(orders),
+                  "durable_receipts": len(receipts)}))

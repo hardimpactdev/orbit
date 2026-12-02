@@ -17,6 +17,7 @@ jobs:
           <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
           behaviorName: tool-release-paired-exchange
           inputs:
+            timeout: 1160000
             env: &env
               PROOF_ROOT: '${{ inputs.proof_root }}'
               PHP_FIXTURE: '${{ inputs.php_fixture }}'

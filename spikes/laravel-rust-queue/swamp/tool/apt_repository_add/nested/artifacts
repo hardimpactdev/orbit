@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Build the public artifacts in a private staging tree. Never export the signing key.
+set -euo pipefail
+umask 077
+cd "${1:?staging directory}"
+work=$(mktemp -d "$PWD/artifact-build.XXXXXXXX")
+trap 'gpgconf --homedir "$work/gpg" --kill all 2>/dev/null || true; rm -rf -- "$work"' EXIT
+mkdir -p "$work/gpg" "$work/deb/DEBIAN" "$work/archive" public/apt/pool/main/o/orbit-proof-fixture public/apt/dists/resolute/main/binary-amd64
+chmod 0755 "$work/deb" "$work/deb/DEBIAN"
+export GNUPGHOME="$work/gpg"
+gpg --batch --pinentry-mode loopback --passphrase '' --quick-generate-key 'Orbit disposable APT proof' rsa2048 sign 1d
+gpg --batch --with-colons --list-keys | awk -F: '$1=="fpr" && !found++ { print $10 }' >apt-fingerprint
+gpg --batch --export >public/repository.gpg
+
+cat >"$work/deb/DEBIAN/control" <<'CONTROL'
+Package: orbit-proof-fixture
+Version: 1.0.0
+Architecture: amd64
+Maintainer: Orbit Proof <fixture@example.invalid>
+Description: Disposable repository package for the Orbit proof
+CONTROL
+deb=pool/main/o/orbit-proof-fixture/orbit-proof-fixture_1.0.0_amd64.deb
+dpkg-deb --root-owner-group --build "$work/deb" "public/apt/$deb"
+(
+    cd public/apt
+    index=main/binary-amd64/Packages
+    suite=dists/resolute
+    dpkg-scanpackages pool /dev/null >"$suite/$index"
+    gzip -n -k "$suite/$index"
+    cd "$suite"
+    {
+        printf 'Suite: resolute\nCodename: resolute\nArchitectures: amd64\nComponents: main\n'
+        printf 'Date: %s\nSHA256:\n' "$(date -Ru)"
+        for file in "$index" "$index.gz"; do
+            printf ' %s %s %s\n' "$(sha256sum <"$file" | cut -d' ' -f1)" "$(stat -c %s "$file")" "$file"
+        done
+    } >Release
+    gpg --batch --yes --clearsign --output InRelease Release
+)
+
+printf '#!/bin/sh\nprintf "Orbit disposable release fixture\\n"\n' >"$work/archive/proof-client"
+chmod 0755 "$work/archive/proof-client"
+tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$work/archive" -cf - proof-client | gzip -n >public/proof-client-1.0.0.tar.gz
+sha256sum <"$work/archive/proof-client" | cut -d' ' -f1 >release-binary-sha256
+
+recipe=${2:?source recipe}
+read -r url sha512 < <(python3 - "$recipe" <<'PY'
+import json
+import sys
+with open(sys.argv[1]) as recipe:
+    caddy = json.load(recipe)["tools"]["caddy"]["artifacts"]["amd64"]
+print(caddy["url"], caddy["sha512"])
+PY
+)
+deb_name=${url##*/}
+[[ $deb_name =~ ^caddy_[0-9.]+_linux_amd64[.]deb$ ]]
+curl -fsSL --max-time 90 "$url" -o "public/$deb_name"
+printf '%s  %s\n' "$sha512" "public/$deb_name" | sha512sum -c
+test "$(dpkg-deb -f "public/$deb_name" Package)" = caddy
+chmod -R a+rX public

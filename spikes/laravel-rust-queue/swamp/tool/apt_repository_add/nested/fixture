@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+here=$(cd -- "$(dirname -- "$0")" && pwd -P)
+[[ $here =~ ^/home/orbit/slice-a-stage[.][a-zA-Z0-9]{8}/fixtures/slice-a-(php|rust)$ ]]
+owner=${BASH_REMATCH[1]}
+cd "$here"
+case ${1:-} in
+    proof)
+        if ! ./launch.sh "$here" "$owner" >verdict.json 2>launch.log; then
+            # Keep raw output inside the owner-only disposable fixture.
+            python3 "$here/diagnostics.py" "$here" >"../../diagnostics-$owner.json"
+            exit 1
+        fi
+        cat verdict.json
+        ;;
+    request|observe|reconcile)
+        [[ -d /run/router-tool && $(readlink /proc/self/ns/pid) == "$(cat namespace)" ]]
+        case $1 in
+            request) SSL_CERT_FILE="$here/cert.pem" exec python3 "$here/baseline.py" request ;;
+            observe) exec sudo -n python3 "$here/observe.py" "$here/config.json" / "$here/gateway.sqlite" ;;
+            reconcile)
+                (cd source/apps/gateway; php "$here/seed.php" reconcile "$here") >>reconcile.log 2>&1
+                printf '{}\n'
+                ;;
+        esac
+        ;;
+    cleanup)
+        if [[ -f namespace ]]; then
+            namespace=$(<namespace)
+            [[ $namespace =~ ^pid:\[([0-9]+)\]$ ]]
+            live=$(sudo -n lsns -t pid -n -o NS)
+            ! grep -Fxq "${BASH_REMATCH[1]}" <<<"$live"
+        fi
+        cd /
+        sudo -n rm -rf -- "$here"
+        [[ ! -e $here && ! -L $here ]]
+        printf '%s\n' '{"leftovers":0}'
+        ;;
+    *) exit 2 ;;
+esac

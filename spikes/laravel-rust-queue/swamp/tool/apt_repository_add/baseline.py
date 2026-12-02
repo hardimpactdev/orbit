@@ -23,7 +23,7 @@ def require(condition, message):
 def adapter(fixture, action, payload=None):
     result = subprocess.run(
         [str(fixture / "fixture"), action],
-        cwd=fixture, capture_output=True, timeout=90, check=True,
+        cwd=fixture, capture_output=True, timeout=555 if action == "proof" else 90, check=True,
         input=None if payload is None else json.dumps(payload).encode(),
     )
     return json.loads(result.stdout)
@@ -86,9 +86,11 @@ def run(fixture, case, owner):
     require(admitted["kind"] == case, "Unexpected Operation kind")
     deadline = started + 300
     while time.monotonic() < deadline:
+        if owner == "php":
+            adapter(fixture, "reconcile")
         operation = api(f"operations/{identifier}", 200)
         require(operation["status"] not in {"failed", "cancelled", "interrupted"},
-                "Operation reached a failing terminal state")
+                f"Operation reached {operation['status']}: {operation.get('error_code')}")
         if operation["status"] == "succeeded":
             break
         time.sleep(2)
@@ -127,7 +129,11 @@ def run(fixture, case, owner):
                     "Repository withdrawal is incomplete or refreshed indexes")
         require(result["repository"] == config["name"] and result["error_code"] is None,
                 "Unexpected repository projection")
-    return {"case": case, "owner": owner, "http": 202, "terminal": "succeeded",
+    wire = json.loads(subprocess.check_output(
+        [sys.executable, str(fixture / "check-wire.py"), case, owner, str(identifier), str(fixture / "wire.log")],
+        timeout=5,
+    ))
+    return {"case": case, "owner": owner, "http": 202, "terminal": "succeeded", "wire": wire,
             "replay": True, "effects_verified": True, "result": result,
             "elapsed_seconds": round(time.monotonic() - started, 3)}
 
@@ -147,6 +153,10 @@ def main():
         except urllib.error.HTTPError as error:
             print(json.dumps({"http_error": error.code}))
         return
+    if len(sys.argv) == 5 and sys.argv[1] == "leg":
+        _, case, fixture, owner = sys.argv[1:]
+        print(json.dumps(run(Path(fixture), case, owner)))
+        return
     action, case, first, second = sys.argv[1:]
     require(first != second, "PHP and Rust require independent fixtures")
     if action == "cleanup":
@@ -161,8 +171,16 @@ def main():
         print('{"leftovers":0}')
     else:
         require(action == "run", "Invalid action")
-        php = run(fixture_path(first), case, "php")
-        rust = run(fixture_path(second), case, "rust")
+        legs = {}
+        for owner, name in (("php", first), ("rust", second)):
+            try:
+                leg = adapter(fixture_path(name), "proof")
+                require(leg["owner"] == owner and leg["case"] == case, "Wrong proof leg")
+                legs[owner] = leg
+            except subprocess.CalledProcessError:
+                print(f"{owner} fixture did not pass", file=sys.stderr)
+        require(len(legs) == 2, "Both Gateway legs must pass")
+        php, rust = legs["php"], legs["rust"]
         require(php.pop("result") == rust.pop("result"), "The public results differed")
         print(json.dumps({"case": case, "paired": True, "php": php, "rust": rust}, separators=(",", ":")))
 
@@ -174,5 +192,7 @@ if __name__ == "__main__":
         sys.exit(f"Baseline HTTP request failed with status {error.code}")
     except BaselineError as error:
         sys.exit(str(error))
+    except subprocess.CalledProcessError as error:
+        sys.exit(f"Fixture command {error.cmd[-1]} exited with status {error.returncode}")
     except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
         sys.exit("Baseline transport, observation or fixture cleanup failed")
