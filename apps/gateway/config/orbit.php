@@ -134,6 +134,8 @@ return [
         'checkout_protocols' => ['https'],
     ],
     'tasks' => [
+        'rust_cancel_socket' => env('ORBIT_RUST_TASK_CANCEL_SOCKET', ''),
+        'rust_cancel_store' => env('ORBIT_RUST_TASK_CANCEL_STORE', ''),
         // Operator-owned repair trust: github.com owner/repository and positive integer account IDs, as
         // `owner/repo:id,id;owner/repo:id`. Empty disables review feedback. No logins, wildcards, roles, or
         // branch-provided settings. TaskReviewTrust reads it.
