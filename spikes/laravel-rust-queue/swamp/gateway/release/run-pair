@@ -142,7 +142,7 @@ JQ
         orbit sh -ec 'umask 077; cat >"$1/$2"' _ "$guest" "$file" <"$base/$file"
     done
     orbit tee "$guest/gateway.pem" >/dev/null <"$base/caddy/root-ca.pem"
-    orbit tee "$guest/.orbit/gateway-containers.json" >/dev/null <"$home/.orbit/gateway-containers.json"
+    sudo -n cat "$home/.orbit/gateway-containers.json" | orbit tee "$guest/.orbit/gateway-containers.json" >/dev/null
     orbit tee "$guest/owner" >/dev/null <<<"$owner"
     orbit tee "$guest/revision" >/dev/null <<<"$revision"
     orbit tee "$guest/old" >/dev/null <<<"$old"
