@@ -5,15 +5,20 @@ declare(strict_types=1);
 namespace App\Actions\Instances;
 
 use App\Actions\Operations\StartOperationAction;
+use App\Domain\Engine\RustLocalOperation;
 use App\Domain\Instances\ContainerProcesses;
+use App\Domain\Instances\InstanceCompleteLocalPlan;
 use App\Domain\Instances\InstanceCompleteProjection;
 use App\Domain\Instances\InstanceLifecycleContributions;
 use App\Domain\Instances\InstanceState;
+use App\Domain\Operations\OperationBudgetTable;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
+use App\Domain\Operations\OperationVersions;
 use App\Domain\Routes\NativeRouteAdmission;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Engine\RustEngineWorker;
 use App\Models\Instance;
 use App\Models\Operation;
 use App\Models\Route;
@@ -36,12 +41,15 @@ final readonly class StartInstanceCompleteAction
             return $replay;
         }
 
-        return DB::transaction(function () use ($instance, $caller, $requestId): Operation {
+        $localReady = DB::transactionLevel() === 0 && $this->localScope($instance, $caller)
+            && app(RustEngineWorker::class)->supportsLocalPlan(InstanceCompleteLocalPlan::Name);
+
+        return DB::transaction(function () use ($instance, $caller, $requestId, $localReady): Operation {
             // A retry installs the Processes from the Project's development definitions as they are now, as a create retry does; the
             // first completion, which the create's projection admits, keeps the ones its create admitted.
             app(InstantiateProjectRuntimeDefinitionsAction::class)->captureForDevelopment(Instance::query()->lockForUpdate()->findOrFail($instance->id));
 
-            return $this->admit($instance, $caller, $requestId);
+            return $this->admitIntent($instance, $caller, $requestId, $localReady);
         });
     }
 
@@ -50,6 +58,11 @@ final readonly class StartInstanceCompleteAction
      * in one commit. A clone that is not `source_resolved` with its starting commit and a registered T3 server is refused.
      */
     public function admit(Instance $instance, ?string $caller, ?string $requestId): Operation
+    {
+        return $this->admitIntent($instance, $caller, $requestId, false);
+    }
+
+    private function admitIntent(Instance $instance, ?string $caller, ?string $requestId, bool $localReady): Operation
     {
         $instance = Instance::query()->with(['node', 'project'])->lockForUpdate()->findOrFail($instance->id);
         $runtime = $instance->runtime()->first();
@@ -75,6 +88,14 @@ final readonly class StartInstanceCompleteAction
             'direct_provisioning' => ['instance_id' => $instance->id, 'database' => $admitted['database'] ?? null,
                 'server_database' => $admitted['server_database'] ?? null, 'server_valkey' => $admitted['server_valkey'] ?? null,
                 'container' => [...ValidatedData::object($admitted['container']), 'processes' => app(ContainerProcesses::class)->units($instance)]]];
+        if ($localReady && $caller !== null && $this->localScope($instance, $caller)) {
+            $draft = new Operation(['kind' => self::Kind, 'target_type' => 'instance', 'target_id' => $instance->id, 'node_id' => $instance->node_id, 'input' => $input]);
+            if (InstanceCompleteLocalPlan::eligible($instance, $runtime, $create, $draft)) {
+                return app(RustLocalOperation::class)->admit(self::Kind, 'instance', $instance->id, $instance->node_id, $draft->input, $requestId,
+                    InstanceCompleteLocalPlan::Name, ['create_operation_id' => $create->id, 'run_budget_seconds' => OperationBudgetTable::SecondsByKind[self::Kind]],
+                    $caller, OperationStore::lockKey('instance', $instance->id));
+            }
+        }
         $route = $input['route_id'] === null ? null : Route::query()->findOrFail(ValidatedData::integer($input['route_id']));
         if ($route !== null && ! $route->sites_published) {
             // A Route the create did not publish: its Nodes were held at the create's admission, its publication failed there, or an
@@ -87,6 +108,15 @@ final readonly class StartInstanceCompleteAction
 
         return $this->operations->execute(self::Kind, 'instance', $instance->id, $instance->node_id, $input, $caller, $requestId,
             lockKey: OperationStore::lockKey('instance', $instance->id));
+    }
+
+    private function localScope(Instance $instance, ?string $caller): bool
+    {
+        return config()->boolean('orbit.rust_instance_complete_prepared') && request()->routeIs('instance:complete')
+            && $caller === 'node:'.$instance->node_id && $this->idempotency->parent(self::Kind) === null
+            && $instance->status === InstanceState::SourceResolved && $instance->starting_commit !== null && $instance->task_workspace_owner_id === null
+            && in_array('instance.create', config()->array('orbit.engine.kinds'), true)
+            && OperationVersions::admit(self::Kind) === 1;
     }
 
     /**

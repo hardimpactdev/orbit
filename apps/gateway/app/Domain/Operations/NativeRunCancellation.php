@@ -198,6 +198,6 @@ final readonly class NativeRunCancellation
     /** True for a failed Operation that the Gateway timed out and whose native run has no recorded end. */
     public function outlivesTimeout(Operation $operation): bool
     {
-        return ExpireOperationAction::expiredUnsettled($operation) && isset($operation->state['swamp_run_id']);
+        return ! RustLocalOperation::owns($operation) && ExpireOperationAction::expiredUnsettled($operation) && isset($operation->state['swamp_run_id']);
     }
 }

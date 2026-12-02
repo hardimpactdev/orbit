@@ -6,6 +6,7 @@ namespace App\Actions\Operations;
 
 use App\Domain\Engine\Engine;
 use App\Domain\Engine\RustLocalOperation;
+use App\Domain\Instances\InstanceCompleteLocalPlan;
 use App\Domain\Instances\Power\ExecutorFence;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationLateResult;
@@ -23,7 +24,7 @@ final readonly class ExpireOperationAction
 {
     public function execute(Operation $operation): Operation
     {
-        if (RustLocalOperation::owns($operation)) {
+        if ((RustLocalOperation::binding($operation)['plan'] ?? null) === RustLocalOperation::MetricsExporter) {
             return $operation;
         }
         $deadline = OperationRunBudgets::deadline($operation);
@@ -33,15 +34,18 @@ final readonly class ExpireOperationAction
 
         return DB::transaction(function () use ($operation): Operation {
             $current = Operation::query()->lockForUpdate()->findOrFail($operation->id);
-            if (RustLocalOperation::owns($current)) {
+            $localPlan = RustLocalOperation::binding($current)['plan'] ?? null;
+            if ($localPlan === RustLocalOperation::MetricsExporter) {
                 return $current;
             }
             $deadline = OperationRunBudgets::deadline($current);
             if ($current->status->terminal() || $deadline === null || $deadline->isFuture() || Engine::requiresReceipt($current)) {
                 return $current;
             }
-            $state = $current->state ?? [];
-            $overdue = isset($state['swamp_run_id']) && ! isset($state['overdue_since']);
+            $localComplete = $localPlan === InstanceCompleteLocalPlan::Name;
+            $unclaimed = $localComplete && InstanceCompleteLocalPlan::unclaimed($current);
+            $state = $localComplete && ! $unclaimed ? RustLocalOperation::endedState($current) : ($current->state ?? []);
+            $overdue = ! $unclaimed && isset($state['swamp_run_id']) && ! isset($state['overdue_since']);
             $overdueSince = $deadline->toIso8601ZuluString('microsecond');
             if ($overdue) {
                 $state['overdue_since'] = $overdueSince;
@@ -69,12 +73,34 @@ final readonly class ExpireOperationAction
                 $projection->timedOut($current);
             }
             // A run that outlives its Operation holds its behavior locks and its SSH session; a dead VM would hold them forever.
-            app(NativeRunCancellation::class)->request($current);
+            if (! $localComplete) {
+                app(NativeRunCancellation::class)->request($current);
+            } elseif (! $unclaimed) {
+                DB::afterCommit(static fn () => app(RustLocalOperation::class)->wake($current));
+            }
             if ($overdue) {
                 app(OperationOverdueAlerts::class)->raise($current, $seconds, $overdueSince);
             }
 
             return $current;
+        });
+    }
+
+    /** A terminal, exclusively bound Complete with no claim has no run that could still use the hold. */
+    public function verifyLocalNonStart(Operation $operation): void
+    {
+        if (! self::awaitsSettlement($operation) || ! InstanceCompleteLocalPlan::unclaimed($operation)) {
+            return;
+        }
+        DB::transaction(static function () use ($operation): void {
+            $current = Operation::query()->whereKey($operation->id)->lockForUpdate()->firstOrFail();
+            $timeout = $current->state['native_timeout'] ?? null;
+            if (! self::awaitsSettlement($current) || ! InstanceCompleteLocalPlan::unclaimed($current) || ! is_array($timeout)
+                || ($timeout['budget_seconds'] ?? null) !== OperationRunBudgets::seconds($current)) {
+                return;
+            }
+            app(OperationStore::class)->change($current, ['lock_key' => null,
+                'state' => [...RustLocalOperation::endedState($current), 'native_timeout' => [...$timeout, 'no_run_verified_at' => now()->toISOString()]]]);
         });
     }
 
@@ -95,7 +121,8 @@ final readonly class ExpireOperationAction
         foreach ($stale as $id) {
             DB::transaction(function () use ($id, &$freed): void {
                 $current = Operation::query()->lockForUpdate()->whereKey($id)->firstOrFail();
-                if (! self::awaitsSettlement($current) || isset($current->state['conn_launch_owner'])) {
+                if (! self::awaitsSettlement($current) || isset($current->state['conn_launch_owner'])
+                    || $current->finished_at === null || ! $current->finished_at->lt(now()->subMinutes(self::HoldMinutes))) {
                     return;
                 }
                 $timeout = $current->state['native_timeout'] ?? [];
@@ -124,6 +151,9 @@ final readonly class ExpireOperationAction
     /** A timed-out native run may still finish after its target hold was released, or while its fence holds the target. */
     public static function needsTerminalReceipt(Operation $operation): bool
     {
+        if (RustLocalOperation::owns($operation)) {
+            return false;
+        }
         $timeout = $operation->state['native_timeout'] ?? null;
 
         return self::awaitsSettlement($operation) || ExecutorFence::awaitsRunEnd($operation) || ($operation->status === OperationStatus::Failed
@@ -145,7 +175,7 @@ final readonly class ExpireOperationAction
     {
         return DB::transaction(function () use ($operation, $runId): Operation {
             $current = Operation::query()->lockForUpdate()->findOrFail($operation->id);
-            if (! self::expiredUnsettled($current)) {
+            if (RustLocalOperation::owns($current) || ! self::expiredUnsettled($current)) {
                 return $current;
             }
             app(DirectOperation::class)->assertRun($current, $runId);

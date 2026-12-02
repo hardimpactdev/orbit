@@ -4,10 +4,12 @@ declare(strict_types=1);
 
 namespace App\Domain\Engine;
 
+use App\Domain\Instances\InstanceCompleteLocalPlan;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\OperationRunBudgets;
 use App\Domain\Operations\OperationStore;
 use App\Models\Operation;
+use App\Support\ValidatedData;
 use Illuminate\Support\Facades\DB;
 use LogicException;
 use Throwable;
@@ -27,13 +29,13 @@ final readonly class RustLocalOperation
      * @param  array<string, mixed>  $input
      * @param  array<string, mixed>  $plan
      */
-    public function admit(string $kind, string $targetType, int $targetId, int $nodeId, array $input, string $requestId, string $name, array $plan): Operation
+    public function admit(string $kind, string $targetType, int $targetId, int $nodeId, array $input, ?string $requestId, string $name, array $plan, string $triggeredBy = 'operator', ?string $lockKey = null): Operation
     {
         if (DB::transactionLevel() === 0) {
             throw new LogicException('A local Operation requires an admission transaction.');
         }
         app(DirectOperation::class)->writer($kind);
-        $operation = $this->store->create($kind, $targetType, $targetId, $nodeId, $input, 'operator', $requestId, prepareNativeStart: false);
+        $operation = $this->store->create($kind, $targetType, $targetId, $nodeId, $input, $triggeredBy, $requestId, $lockKey, prepareNativeStart: false);
         if (! $operation->wasRecentlyCreated) {
             return $operation;
         }
@@ -61,7 +63,7 @@ final readonly class RustLocalOperation
         return self::binding($operation) !== null;
     }
 
-    /** @return array{deadline_ms: int, budget_seconds: int, start_pending: bool}|null */
+    /** @return array{plan: string, deadline_ms: int, budget_seconds: int, start_pending: bool}|null */
     public static function binding(Operation $operation): ?array
     {
         $engine = $operation->state['engine'] ?? null;
@@ -72,12 +74,21 @@ final readonly class RustLocalOperation
             return null;
         }
 
-        $valid = match ($engine['local_plan'] ?? null) {
+        $plan = $engine['local_plan'] ?? null;
+        $valid = match ($plan) {
             self::MetricsExporter => self::ownsMetricsExporter($operation, $engine['observed_preference'] ?? null),
+            InstanceCompleteLocalPlan::Name => InstanceCompleteLocalPlan::matches($operation, $engine),
             default => false,
         };
 
-        return $valid ? ['deadline_ms' => $engine['deadline_ms'], 'budget_seconds' => $engine['budget_seconds'], 'start_pending' => $engine['start_pending']] : null;
+        return $valid ? ['plan' => $plan, 'deadline_ms' => $engine['deadline_ms'],
+            'budget_seconds' => $engine['budget_seconds'], 'start_pending' => $engine['start_pending']] : null;
+    }
+
+    /** @return array<string, mixed> */
+    public static function endedState(Operation $operation): array
+    {
+        return [...($operation->state ?? []), 'engine' => [...ValidatedData::object($operation->state['engine'] ?? []), 'start_pending' => false]];
     }
 
     private static function ownsMetricsExporter(Operation $operation, mixed $observed): bool
@@ -102,14 +113,20 @@ final readonly class RustLocalOperation
             return;
         }
         $now = Engine::nowMs();
-        if ($operation->cancel_requested_at !== null || $now >= $binding['deadline_ms']) {
-            try {
-                $this->bus->nudge($operation->id, 'nudge-'.intdiv($now, 60_000));
-            } catch (Throwable $exception) {
-                report($exception);
-            }
+        if ($operation->cancel_requested_at !== null || $now >= $binding['deadline_ms']
+            || ($binding['plan'] === InstanceCompleteLocalPlan::Name && $operation->started_at !== null)) {
+            $this->wake($operation);
         } elseif ($operation->created_at !== null && $now - $operation->created_at->getTimestampMs() >= self::NudgeGraceMs) {
             $this->publish($operation->id);
+        }
+    }
+
+    public function wake(Operation $operation): void
+    {
+        try {
+            $this->bus->nudge($operation->id, 'nudge-'.intdiv(Engine::nowMs(), 60_000));
+        } catch (Throwable $exception) {
+            report($exception);
         }
     }
 

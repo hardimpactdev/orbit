@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace App\Domain\Engine;
 
 use App\Domain\Executor\ExecutorOrderSigner;
+use App\Domain\Instances\InstanceCompleteEngineFlow;
+use App\Domain\Instances\InstanceCompleteLocalPlan;
 use App\Domain\Operations\OperationBroadcaster;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
@@ -88,10 +90,21 @@ final readonly class Engine
     {
         $operation = $event['operation'] ?? null;
         if (is_int($operation) && $operation > 0) {
-            if ($this->rustWorker->deliverIfOwned($operation, 'event', ['subject' => $subject, 'operation' => $operation])) {
+            if ($this->rustWorker->deliverIfOwned($operation, 'event', ['subject' => $subject, 'operation' => $operation], $this->finishLocal(...))) {
                 return;
             }
             $this->advance($operation, $subject === 'orbit.engine.deadline');
+        }
+    }
+
+    private function finishLocal(Operation $operation): void
+    {
+        if ((RustLocalOperation::binding($operation)['plan'] ?? null) !== InstanceCompleteLocalPlan::Name || $operation->status->terminal()) {
+            return;
+        }
+        $operation->refresh();
+        if (! $operation->status->terminal() && $operation->started_at !== null) {
+            $this->finish($operation, app(InstanceCompleteEngineFlow::class), checkedLocal: true);
         }
     }
 
@@ -545,17 +558,30 @@ final readonly class Engine
      * deadline rather than the message's redelivery, and after FinishAttempts the Operation fails with
      * `engine.projection_failed`: its lock goes, nothing is redelivered and nothing more is logged.
      */
-    private function finish(Operation $operation, EngineDefinition $definition): void
+    private function finish(Operation $operation, EngineDefinition $definition, bool $checkedLocal = false): void
     {
         $engine = ValidatedData::object($operation->refresh()->state['engine'] ?? []);
+        if ($checkedLocal && $operation->status->terminal()) {
+            return;
+        }
         $attempts = ValidatedData::integer($engine['finish_attempts'] ?? 0);
-        if (self::nowMs() < ValidatedData::integer($engine['finish_retry_ms'] ?? 0)) {
+        $retry = ValidatedData::integer($engine['finish_retry_ms'] ?? 0);
+        if (self::nowMs() < $retry) {
+            if ($checkedLocal) {
+                // An earlier attempt could have committed this reservation before reaching JetStream.
+                $this->scheduleProjection($operation, $attempts, $retry);
+            }
+
             return; // A backed-off retry waits for its own deadline.
         }
         try {
             // No transaction here: a projection reads the network (a Node, the vault, the bus) before it takes the writer, and
             // commits its terminal result with the writes that depend on it in its own transaction.
-            $definition->finish($operation, $this->run($operation->id));
+            if ($checkedLocal && $definition instanceof InstanceCompleteEngineFlow) {
+                InstanceCompleteLocalPlan::project($operation->id, $definition);
+            } else {
+                $definition->finish($operation, $this->run($operation->id));
+            }
 
             return;
         } catch (Throwable $exception) {
@@ -563,7 +589,13 @@ final readonly class Engine
         }
         $attempts++;
         $state = $operation->refresh()->state ?? [];
+        if ($checkedLocal && $operation->status->terminal()) {
+            return;
+        }
         if ($attempts >= self::FinishAttempts) {
+            if ($checkedLocal) {
+                $state = RustLocalOperation::endedState($operation);
+            }
             $state['engine'] = [...ValidatedData::object($state['engine'] ?? []), 'finish_attempts' => $attempts, 'finish_retry_ms' => null];
             $this->failExhausted($operation, $state);
 
@@ -572,11 +604,20 @@ final readonly class Engine
         $at = self::nowMs() + self::FinishBackoffMs * 2 ** ($attempts - 1);
         $state['engine'] = [...ValidatedData::object($state['engine'] ?? []), 'finish_attempts' => $attempts, 'finish_retry_ms' => $at];
         $this->operations->change($operation, ['state' => $state], onlyWhileOpen: true);
+        $this->scheduleProjection($operation, $attempts, $at);
+    }
+
+    private function scheduleProjection(Operation $operation, int $attempts, int $at): void
+    {
+        if ($operation->status->terminal()) {
+            return;
+        }
         try {
             $this->bus->scheduleDeadline($operation->id, self::ProjectionStep, $attempts, $at);
         } catch (Throwable $exception) {
             // Without its deadline the retry runs at the message's redelivery instead; the attempt still counts.
-            $state['engine']['finish_retry_ms'] = null;
+            $state = $operation->state ?? [];
+            $state['engine'] = [...ValidatedData::object($state['engine'] ?? []), 'finish_retry_ms' => null];
             $this->operations->change($operation, ['state' => $state], onlyWhileOpen: true);
 
             throw $exception;

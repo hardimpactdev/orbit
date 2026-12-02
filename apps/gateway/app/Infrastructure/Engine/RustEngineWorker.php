@@ -6,6 +6,7 @@ namespace App\Infrastructure\Engine;
 
 use App\Domain\Engine\RustLocalOperation;
 use App\Models\Operation;
+use Closure;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Support\Facades\DB;
@@ -49,8 +50,11 @@ final readonly class RustEngineWorker
             && is_array($plans = $reply->json('plans')) && in_array($plan, $plans, true);
     }
 
-    /** @param array<string, mixed> $payload */
-    public function deliverIfOwned(int $operationId, string $endpoint, array $payload): bool
+    /**
+     * @param  array<string, mixed>  $payload
+     * @param  (Closure(Operation): void)|null  $afterDelivery
+     */
+    public function deliverIfOwned(int $operationId, string $endpoint, array $payload, ?Closure $afterDelivery = null): bool
     {
         $operation = Operation::query()->whereKey($operationId)->where('state->engine->owner', self::Owner)->first();
         if ($operation === null) {
@@ -77,6 +81,7 @@ final readonly class RustEngineWorker
         if ($reply->status() !== 204) {
             throw new RuntimeException('engine.rust_delivery_unconfirmed');
         }
+        $afterDelivery?->__invoke($operation);
 
         return true;
     }

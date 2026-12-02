@@ -7,6 +7,7 @@ namespace App\Actions\Operations;
 use App\Domain\Engine\Engine;
 use App\Domain\Engine\RustLocalOperation;
 use App\Domain\Instances\DevelopmentInstanceCreateProjection;
+use App\Domain\Instances\InstanceCompleteLocalPlan;
 use App\Domain\Instances\InstanceCompleteProjection;
 use App\Domain\Instances\Power\ExecutorFence;
 use App\Domain\Instances\Power\ExecutorWake;
@@ -51,7 +52,8 @@ final readonly class CancelOperationAction
                     details: ['operation_id' => $operation->result['destroy_operation_id'] ?? null]);
             }
             if (in_array($operation->status, [OperationStatus::Queued, OperationStatus::Running, OperationStatus::Waiting], true)
-                && ! isset($operation->state['swamp_run_id']) && ($operation->attempts === 0 || (ExecutorWake::owns($operation) && ! isset($operation->state[ExecutorWake::PublishedAt])))
+                && (! isset($operation->state['swamp_run_id']) || InstanceCompleteLocalPlan::unclaimed($operation))
+                && ($operation->attempts === 0 || (ExecutorWake::owns($operation) && ! isset($operation->state[ExecutorWake::PublishedAt])))
                 && ! ($operation->status === OperationStatus::Running && isset($operation->state['swamp_start']))) {
                 $provisioning = $operation->kind === 'instance.create'
                     ? ValidatedData::object($operation->input['direct_provisioning'] ?? []) : [];
@@ -67,6 +69,7 @@ final readonly class CancelOperationAction
                 $this->store->change($operation, ['cancel_requested_at' => $operation->cancel_requested_at ?? now(),
                     'status' => OperationStatus::Cancelled, 'finished_at' => now(), 'error_code' => null,
                     'current_step' => null, 'failed_step' => null, 'lock_key' => null,
+                    ...(InstanceCompleteLocalPlan::unclaimed($operation) ? ['state' => RustLocalOperation::endedState($operation)] : []),
                     ...($recovery === null ? [] : ['result' => [...($operation->result ?? []), 'recovery' => $recovery]])]);
             } elseif ($operation->cancel_requested_at === null) {
                 $this->store->change($operation, ['cancel_requested_at' => now()]);

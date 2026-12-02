@@ -9,6 +9,7 @@ use App\Domain\Engine\Engine;
 use App\Domain\Engine\RustLocalOperation;
 use App\Domain\Gateway\GatewayQueue;
 use App\Domain\InstanceMigration\InstanceMigrateProjection;
+use App\Domain\Instances\InstanceCompleteLocalPlan;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\NativeRunCancellation;
 use App\Domain\Operations\OperationReconcileHealth;
@@ -79,7 +80,12 @@ final class ReconcileSwampOperations implements ShouldBeUnique, ShouldQueue
             $forward = [];
             foreach (self::open($kinds)->lazyById() as $operation) {
                 $operations++;
-                if (RustLocalOperation::owns($operation)) {
+                $local = RustLocalOperation::binding($operation);
+                if ($local !== null) {
+                    if ($local['plan'] === InstanceCompleteLocalPlan::Name) {
+                        $operation = $expire->execute($operation);
+                        $expire->verifyLocalNonStart($operation);
+                    }
                     app(RustLocalOperation::class)->recover($operation);
 
                     continue;

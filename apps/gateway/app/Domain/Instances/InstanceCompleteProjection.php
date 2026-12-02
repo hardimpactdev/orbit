@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Domain\Instances;
 
+use App\Domain\Engine\RustLocalOperation;
 use App\Domain\Logs\LogRedactor;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
@@ -45,6 +46,9 @@ final readonly class InstanceCompleteProjection implements DirectOperationProjec
             }
             unset($result['detail']);
             $instance = Instance::query()->lockForUpdate()->findOrFail($operation->target_id);
+            if ((RustLocalOperation::binding($operation)['plan'] ?? null) === InstanceCompleteLocalPlan::Name && $instance->node_id !== $operation->node_id) {
+                throw new ResourceOperationException('instance.result_invalid', 'The completion did not prove its complete terminal result.');
+            }
             // A removal admitted to start after this completion owns the clone: the run's end changes no record of it.
             if ($operation->status->terminal() || $instance->status === InstanceState::Removing) {
                 return $this->direct->project($operation, $data, $result);
