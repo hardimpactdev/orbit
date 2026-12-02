@@ -1,0 +1,29 @@
+sequenceDiagram
+  %% Design reference e41b21770bcdcebab1299b8476b61246484a48c5. See the paired brief for exact source blobs.
+  %% status: draft
+  %% command: internal · Conn launch inspect
+  %% kind: conn.launch_inspect
+  autonumber
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=executes tone=purple
+  %% lane N icon=server pill=target tone=amber
+  %% lane T3 icon=server pill=target tone=amber
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>Durable worker
+  participant N as Target Node<br/>Signed executor
+  participant T3 as T3 server<br/>Scoped API
+  Note over GW: Qualify owned launch stage
+  %%> Requirements:
+  %%> - Use the parent’s stored Instance and environment under its lock, after owned create/wake settles. Completion may proceed independently.
+  GW->>EN: Bind the inspect child
+  %%> How:
+  %%> - Pin the parent, Node and exact stage key. Reject cancel, terminal parent or a stale attempt before adding this child under conn_launch.
+  EN->>T3: Read the workspace scope
+  %%> How:
+  %%> - Read only project, server incarnation and configured model/provider availability. Direct transport requires equivalent guest authority and incarnation checks.
+  T3-->>EN: Return preparation receipt
+  %%> Returns:
+  %%> - Validate bounded exact identifiers and the admitted model selector. A missing provider yields the existing configured-default decision.
+  Note over GW: Project owned preparation
+  %%> Result:
+  %%> - Keep a failed or stale inspection from admitting dispatch. Only the settled current attempt unlocks the parent’s dispatch claim.
