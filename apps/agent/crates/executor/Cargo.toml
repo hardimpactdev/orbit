@@ -13,6 +13,9 @@ path = "src/lib.rs"
 name = "orbit-executor"
 path = "src/main.rs"
 
+[features]
+caddy-staged-publication = ["orbit-executor-host/caddy-staged-publication"]
+
 [dependencies]
 libc = "0.2"
 orbit-agent-contract = { path = "../contract" }

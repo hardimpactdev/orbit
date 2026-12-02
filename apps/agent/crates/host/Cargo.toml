@@ -5,6 +5,9 @@ edition = "2021"
 rust-version = "1.89"
 description = "Host-resource primitives of the Orbit executor: files, dotenv and JSON keys, access lists, trust, units, configuration sets, HTTP probes, the host name and Conn Server sessions, projects and pairing links (ADR 0271 N3)"
 
+[features]
+caddy-staged-publication = []
+
 [dependencies]
 base64 = "0.22"
 orbit-executor-core = { path = "../executor-core" }

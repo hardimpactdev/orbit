@@ -11,6 +11,7 @@ use App\Infrastructure\Caddy\Build\CaddyfileSiteDiff;
 use App\Infrastructure\Caddy\Build\NodeCaddyBuildException;
 use App\Infrastructure\Caddy\Build\NodeCaddyfileRenderer;
 use App\Infrastructure\Caddy\Build\NodeCaddyLiveReader;
+use App\Infrastructure\Routes\RustCaddyBuild;
 use App\Models\Node;
 use Illuminate\Console\Command;
 use Symfony\Component\Console\Output\OutputInterface;
@@ -80,15 +81,17 @@ final class CaddyBuildCommand extends Command
     {
         try {
             app(NativeCaddyPublicationInput::class)->forNode($node);
-            $operation = $operations->execute('route.caddy_converge', 'node_route_projection', $node->id, $node->id,
-                ['reason' => 'Manual Caddy build'], 'console', null);
+            $operationId = config()->boolean('orbit.rust_caddy_converge')
+                ? app(RustCaddyBuild::class)->admit($node)
+                : $operations->execute('route.caddy_converge', 'node_route_projection', $node->id, $node->id,
+                    ['reason' => 'Manual Caddy build'], 'console', null)->id;
         } catch (ResourceOperationException $exception) {
             $this->error($exception->getMessage());
 
             return self::FAILURE;
         }
 
-        $this->line("Caddy publication submitted for Node [{$node->name}]. Operation [{$operation->id}].");
+        $this->line("Caddy publication submitted for Node [{$node->name}]. Operation [{$operationId}].");
 
         return self::SUCCESS;
     }
