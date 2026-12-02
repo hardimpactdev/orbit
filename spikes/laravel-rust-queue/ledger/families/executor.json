@@ -4,8 +4,8 @@
   "operations": {
     "executor.power_proof": {
       "blockers": [
-        "No qualified disposable swap-backed T3/Vite sleep clone was available.",
-        "Shared Rust registration and the PHP owner-bound caller bridge are pending."
+        "Native parity still needs qualified disposable swap-backed clones with observed sleep and teardown.",
+        "The managed helper must capture the Rust owner at admission and call the private transition adapter."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:29:07Z",
@@ -19,11 +19,11 @@
       },
       "family": "executor",
       "implementation": {
-        "commit": "8ee26b252e",
+        "commit": "9e475a63fe915f7282c1560295a29a244563d036",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/conn_tasks/executor.rs",
-          "spikes/laravel-rust-queue/src/executor_proof.rs"
+          "spikes/laravel-rust-queue/src/families/conn_tasks/executor_proof.rs"
         ],
         "status": "in_progress",
         "uses_laravel_rust_012": true,
@@ -41,14 +41,23 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T13:33:10Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/executor/power_proof/proof.yaml"
+        },
+        {
+          "case_id": "executor-gateway-transition-parity",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/executor/gateway-parity/evidence/component.json",
+          "notes": "Exact Gateway terminal transitions with simulated receipts in isolated SQLite.",
+          "php_vs_rust_parity": false,
+          "run_id": "f8a3a06c-e21b-4ee7-860d-8b1a4085bbf0",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:24:58.187Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/executor/gateway-parity/proof.yaml"
         }
       ]
     },
     "executor.proof": {
       "blockers": [
-        "The archive includes the paired harness and historical pins. Its final paired receipts and cleanup artifacts are unavailable in this checkout.",
-        "Shared Rust registration and the PHP owner-bound caller bridge are pending.",
-        "No dedicated enrolled disposable executor pair in the fresh nested inventory."
+        "Native parity still needs two enrolled disposable executors on the stock Reverb delivery path.",
+        "The managed helper must capture the Rust owner at admission and call the private transition adapter."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:29:07Z",
@@ -62,11 +71,11 @@
       },
       "family": "executor",
       "implementation": {
-        "commit": "8ee26b252e",
+        "commit": "9e475a63fe915f7282c1560295a29a244563d036",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/conn_tasks/executor.rs",
-          "spikes/laravel-rust-queue/src/executor_proof.rs"
+          "spikes/laravel-rust-queue/src/families/conn_tasks/executor_proof.rs"
         ],
         "status": "in_progress",
         "uses_laravel_rust_012": true,
@@ -84,11 +93,21 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T13:33:10Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/executor/proof/proof.yaml"
+        },
+        {
+          "case_id": "executor-gateway-transition-parity",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/executor/gateway-parity/evidence/component.json",
+          "notes": "Exact Gateway terminal transitions with simulated receipts in isolated SQLite.",
+          "php_vs_rust_parity": false,
+          "run_id": "f8a3a06c-e21b-4ee7-860d-8b1a4085bbf0",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:24:58.187Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/executor/gateway-parity/proof.yaml"
         }
       ]
     }
   },
   "owner_instance": "mig-conn-tasks",
   "schema_version": 1,
-  "updated_at": "2026-12-02T14:03:09Z"
+  "updated_at": "2026-12-02T14:24:58.187Z"
 }

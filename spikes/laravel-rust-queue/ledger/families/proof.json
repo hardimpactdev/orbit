@@ -4,8 +4,8 @@
   "operations": {
     "proof.command": {
       "blockers": [
-        "No eligible warm CI proof copy in the fresh nested inventory.",
-        "Shared Rust registration and the PHP owner-bound caller bridge are pending."
+        "Native parity still needs an eligible warm CI proof copy per leg and observed group teardown.",
+        "The shared caller must capture the evaluator at admission."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:29:07Z",
@@ -19,11 +19,11 @@
       },
       "family": "proof",
       "implementation": {
-        "commit": "8ee26b252e",
+        "commit": "9e475a63fe915f7282c1560295a29a244563d036",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/conn_tasks/proof.rs",
-          "spikes/laravel-rust-queue/src/proof_command_report.rs"
+          "spikes/laravel-rust-queue/src/families/conn_tasks/proof_command_report.rs"
         ],
         "status": "in_progress",
         "uses_laravel_rust_012": false,
@@ -45,20 +45,17 @@
         {
           "case_id": "proof-report-reducer-parity",
           "evidence_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/evidence/component.json",
-          "notes": "Component parity on synthetic report bytes. The paired native Operation and teardown proof is pending.",
+          "notes": "Exact report reduction on identical synthetic report bytes.",
           "php_vs_rust_parity": false,
-          "run_id": "43dd4c29-957d-441a-bbe8-6cb97823edc4",
+          "run_id": "edbb2d6f-142b-454d-8d5a-56a6c4297bc1",
           "verdict": "passed",
-          "verified_at": "2026-12-02T14:03:09.080Z",
+          "verified_at": "2026-12-02T14:29:11.163Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/proof.yaml"
         }
       ]
     },
     "proof.run": {
-      "blockers": [
-        "Native CLI and queue comparison needs a controlled trusted GitHub source.",
-        "Shared Rust registration and the PHP owner-bound caller bridge are pending."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:29:07Z",
         "approved_by": "delegated-parent",
@@ -71,18 +68,18 @@
       },
       "family": "proof",
       "implementation": {
-        "commit": "8ee26b252e",
+        "commit": "9e475a63fe915f7282c1560295a29a244563d036",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/conn_tasks/proof.rs",
-          "spikes/laravel-rust-queue/src/proof_equal_base.rs"
+          "spikes/laravel-rust-queue/src/families/conn_tasks/proof_equal_base.rs"
         ],
-        "status": "in_progress",
+        "status": "implemented",
         "uses_laravel_rust_012": false,
         "uses_orbit_nats": false
       },
       "kind": "proof.run",
-      "stage": "in_progress",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "proof-run-stock-php",
@@ -93,13 +90,43 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T13:34:49Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/proof/run/proof.yaml"
+        },
+        {
+          "case_id": "trusted-equal-base-no-work",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/proof/run/evidence/paired-equal-base.json",
+          "notes": "Paired stock and Rust ordinary CLI/queue path with a scripted GitHub HTTP boundary. Both run IDs are in the evidence.",
+          "php_vs_rust_parity": true,
+          "run_id": "4d35fa85-7f11-4d01-a29b-3b52b024a327",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:19:36.253Z",
+          "workflow_path": "spikes/laravel-rust-queue/proof-executor-orchestration-44f2d6bd/proof-run-native/workflow.yaml"
+        },
+        {
+          "case_id": "trusted-equal-base-no-work",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/proof/run/evidence/paired-equal-base.json",
+          "notes": "Paired stock and Rust ordinary CLI/queue path with a scripted GitHub HTTP boundary. Both run IDs are in the evidence.",
+          "php_vs_rust_parity": true,
+          "run_id": "4d35fa85-7f11-4d01-a29b-3b52b024a327",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:19:36.253Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/proof/run/pair.yaml"
+        },
+        {
+          "case_id": "trusted-equal-base-no-work",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/proof/run/evidence/paired-equal-base.json",
+          "notes": "Paired stock and Rust ordinary CLI/queue path with a scripted GitHub HTTP boundary. Both run IDs are in the evidence.",
+          "php_vs_rust_parity": true,
+          "run_id": "617225cc-ed59-41d1-a4f5-43728c64d00c",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:29:28.217Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/proof/run/pair.yaml"
         }
       ]
     },
     "proof.verify": {
       "blockers": [
-        "No ready task-owned copy in the fresh nested inventory.",
-        "Shared Rust registration and the PHP owner-bound caller bridge are pending."
+        "Native parity still needs paired task-owned copies and observation of the last-batch state.",
+        "The shared caller must capture the evaluator at admission."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:29:07Z",
@@ -113,11 +140,11 @@
       },
       "family": "proof",
       "implementation": {
-        "commit": "8ee26b252e",
+        "commit": "9e475a63fe915f7282c1560295a29a244563d036",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/conn_tasks/proof.rs",
-          "spikes/laravel-rust-queue/src/proof_verify_report.rs"
+          "spikes/laravel-rust-queue/src/families/conn_tasks/proof_verify_report.rs"
         ],
         "status": "in_progress",
         "uses_laravel_rust_012": false,
@@ -139,11 +166,11 @@
         {
           "case_id": "proof-report-reducer-parity",
           "evidence_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/evidence/component.json",
-          "notes": "Component parity on synthetic report bytes. The paired native Operation and teardown proof is pending.",
+          "notes": "Exact report reduction on identical synthetic report bytes.",
           "php_vs_rust_parity": false,
-          "run_id": "43dd4c29-957d-441a-bbe8-6cb97823edc4",
+          "run_id": "edbb2d6f-142b-454d-8d5a-56a6c4297bc1",
           "verdict": "passed",
-          "verified_at": "2026-12-02T14:03:09.080Z",
+          "verified_at": "2026-12-02T14:29:11.163Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/proof.yaml"
         }
       ]
@@ -151,5 +178,5 @@
   },
   "owner_instance": "mig-conn-tasks",
   "schema_version": 1,
-  "updated_at": "2026-12-02T14:03:09Z"
+  "updated_at": "2026-12-02T14:29:28.217Z"
 }

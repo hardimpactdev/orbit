@@ -1,24 +1,8 @@
 {
-  "candidate_binary_scope": "Isolated stdio launcher using the committed dispatch and the three original Rust evaluators.",
-  "candidate_binary_sha256": "bd7b2f16eef753a87bc5af1eb954ba73287d6bbe2aee9e6408d809d7a2a0aa8a",
-  "candidate_source": "8ee26b252e",
+  "candidate_binary_sha256": "9ced72210ccc8a980e2b6012a50ce81bcc1098276132f515ba90245e8f5cae0c",
+  "candidate_php_base": "fdd9c1e3f5b621a8f2f1ea1670d19194f0ac96e5",
   "case_id": "proof-report-reducer-parity",
-  "expected": "Exact JSON parity for each pinned PHP report reduction.",
   "fixture_directory_removed": true,
-  "job_steps": {
-    "case/compare": {
-      "duration_ms": 729,
-      "status": "succeeded"
-    },
-    "case/verify": {
-      "duration_ms": 4,
-      "status": "succeeded"
-    },
-    "cleanup/remove-runtime": {
-      "duration_ms": 196,
-      "status": "succeeded"
-    }
-  },
   "observed": [
     {
       "case_count": 1,
@@ -58,6 +42,12 @@
     },
     {
       "case_count": 1,
+      "command": "proof:verify-report",
+      "matched": true,
+      "report_sha256": "d8ae8de92bd690768ec60182adabbd4526f4c4bd6f03436b44b792102a6f1701"
+    },
+    {
+      "case_count": 1,
       "command": "proof:command-report",
       "matched": true,
       "report_sha256": "747509e3a7d775254cb9d84668d4eda4e5b227a18512f459bce40d8c126ea5e8"
@@ -87,13 +77,27 @@
       "report_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     }
   ],
-  "operation_parity": false,
-  "php_vs_rust_parity": true,
-  "run_id": "43dd4c29-957d-441a-bbe8-6cb97823edc4",
-  "status": "succeeded",
-  "stock_source": "3c2770a9d8422540e6dfd48c8af2491ee4e4cd96",
-  "swamp_identity": "nested-gateway/orbit",
-  "swamp_version": "20261114.210101.0-sha.537e03d1",
-  "verified_at": "2026-12-02T14:03:09.080Z",
-  "workflow_id": "f036a048-68c8-49b0-bde2-f643c09f8b5a"
+  "run": {
+    "completedAt": "2026-12-02T14:29:11.163Z",
+    "duration": 6148,
+    "id": "edbb2d6f-142b-454d-8d5a-56a6c4297bc1",
+    "status": "succeeded",
+    "steps": {
+      "case/compare": {
+        "duration_ms": 5000,
+        "status": "succeeded"
+      },
+      "case/verify": {
+        "duration_ms": 31,
+        "status": "succeeded"
+      },
+      "cleanup/remove-runtime": {
+        "duration_ms": 901,
+        "status": "succeeded"
+      }
+    },
+    "workflowId": "f036a048-68c8-49b0-bde2-f643c09f8b5a"
+  },
+  "scope": "Verify and Command component parity on synthetic report bytes",
+  "stock_php": "3c2770a9d8422540e6dfd48c8af2491ee4e4cd96"
 }
