@@ -7,6 +7,7 @@ namespace App\Actions\Metrics;
 use App\Actions\Nodes\AssignRoleAction;
 use App\Actions\Operations\StartOperationAction;
 use App\Domain\Metrics\MetricsCredentialManager;
+use App\Domain\Metrics\MetricsMutationFence;
 use App\Domain\Metrics\MetricsRoleInput;
 use App\Domain\Nodes\ManagedNodeEligibility;
 use App\Domain\Nodes\RoleAssignmentException;
@@ -35,6 +36,7 @@ final readonly class AdmitMetricsRoleAction
             if (($existing = app(OperationIdempotency::class)->replay($kind)) !== null) {
                 return $existing;
             }
+            MetricsMutationFence::assertAvailable();
             $assignments = NodeRole::query()->where('role', RoleName::Metrics)->with('node')->get();
             if (($enabled && $assignments->isNotEmpty()) || (! $enabled && $assignments->count() !== 1)) {
                 throw new RoleAssignmentException($enabled ? 'The metrics role is already assigned; remove it before enabling it on another node.' : 'Metrics removal requires one assignment.');
@@ -62,7 +64,7 @@ final readonly class AdmitMetricsRoleAction
             }
             $intent = app(MetricsRoleInput::class)->capture($assignment, $enabled, $purge, $before);
 
-            return app(StartOperationAction::class)->execute($kind, 'metrics', $node->id, $node->id, $intent, 'operator', request()->attributes->getString('orbit.request_id'));
+            return app(StartOperationAction::class)->execute($kind, 'metrics', $node->id, $node->id, $intent, 'operator', request()->attributes->getString('orbit.request_id'), lockKey: MetricsMutationFence::LockKey);
         });
     }
 }
