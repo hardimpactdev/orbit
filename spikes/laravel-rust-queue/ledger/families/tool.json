@@ -4,9 +4,10 @@
   "operations": {
     "tool.apt_repository_add": {
       "blockers": [
-        "Absence-guarded file creation",
-        "Scoped APT index refresh",
-        "Run the stock PHP baseline with a qualified disposable fleet adapter"
+        "The pinned base does not wire the Rust receipt-bound worker into the active engine. Scope-specific admission requires that worker to preserve committed owner, partial failure, cancellation and timeout settlement.",
+        "Preserve the stock Tool admission and APT hold while qualifying the opted-in operation. The existing Tool socket forwards the whole family before controller admission.",
+        "Verify and normalize the pinned repository key before publication. apt.index_refresh reports command success; qualify a usable index for the admitted source.",
+        "Run a paired PHP/Rust Swamp proof on independently qualified disposable targets. The existing nested Swamp check validated the stock workflow schema only."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:26:57Z",
@@ -21,10 +22,7 @@
       "family": "tool",
       "implementation": {
         "commit": null,
-        "missing_primitives": [
-          "Absence-guarded file creation",
-          "Scoped APT index refresh"
-        ],
+        "missing_primitives": [],
         "rust_modules": [],
         "status": "blocked",
         "uses_laravel_rust_012": false,
@@ -36,7 +34,7 @@
         {
           "case_id": "apt-repository-add-one-signed-source",
           "evidence_path": null,
-          "notes": "Swamp schema and harness smoke passed on the nested Gateway. Stock PHP fleet qualification and execution remain pending.",
+          "notes": "Existing evidence is an HTTP test-double smoke. Revalidated the stock workflow in a private Swamp repository on nested-gateway as orbit with the managed key file, then verified repository removal. No live fixture or paired run was executed.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -47,8 +45,9 @@
     },
     "tool.apt_repository_remove": {
       "blockers": [
-        "Digest-guarded nonrecursive file deletion",
-        "Run the stock PHP baseline with a qualified disposable fleet adapter"
+        "The pinned base does not wire the Rust receipt-bound worker into the active engine. Scope-specific admission requires that worker to preserve committed owner, partial failure, cancellation and timeout settlement.",
+        "Preserve the stock Tool admission and APT hold while qualifying the opted-in operation. Bind each expected owned file digest before sending a conditional delete, and settle the remaining items after an individual deletion failure.",
+        "Run a paired PHP/Rust Swamp proof on independently qualified disposable targets. The existing nested Swamp check validated the stock workflow schema only."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:26:57Z",
@@ -63,9 +62,7 @@
       "family": "tool",
       "implementation": {
         "commit": null,
-        "missing_primitives": [
-          "Digest-guarded nonrecursive file deletion"
-        ],
+        "missing_primitives": [],
         "rust_modules": [],
         "status": "blocked",
         "uses_laravel_rust_012": false,
@@ -77,7 +74,7 @@
         {
           "case_id": "apt-repository-remove-one-signed-source",
           "evidence_path": null,
-          "notes": "Swamp schema and harness smoke passed on the nested Gateway. Stock PHP fleet qualification and execution remain pending.",
+          "notes": "Existing evidence is an HTTP test-double smoke. Revalidated the stock workflow in a private Swamp repository on nested-gateway as orbit with the managed key file, then verified repository removal. No live fixture or paired run was executed.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -149,7 +146,10 @@
     },
     "tool.release": {
       "blockers": [
-        "Required host executor contracts are absent. See implementation.missing_primitives."
+        "The pinned base does not wire the Rust receipt-bound worker into the active engine. Scope-specific admission requires that worker to preserve committed owner, partial failure, cancellation and timeout settlement.",
+        "Route the internal first-install dispatch with the stock Tool request alias, hold and projection. The Tool socket alone cannot select the internal release operation.",
+        "Qualify a small pinned recipe archive, and bind release failure cleanup to settled receipts and an independent live-link observation.",
+        "Prepare and run a persistent paired PHP/Rust Swamp proof on independently qualified disposable targets."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:23:05Z",
@@ -164,9 +164,7 @@
       "family": "tool",
       "implementation": {
         "commit": null,
-        "missing_primitives": [
-          "Atomic publish-if-absent symlink write with idempotent retry only for the exact desired target."
-        ],
+        "missing_primitives": [],
         "rust_modules": [],
         "status": "blocked",
         "uses_laravel_rust_012": false,
