@@ -64,6 +64,7 @@ final readonly class ExecutorOrderSigner
         'git.fetch',
         'git.history.read',
         'git.ref.ensure',
+        'git.ref.push',
         'git.worktree.read',
         'hostname.ensure',
         'http.probe',

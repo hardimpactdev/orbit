@@ -168,13 +168,14 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `file.sealed.ensure` | One private file written from a signed sealed box | Built ([contract](#host-identity-and-network-checks)) | Private write of `node.agent_rekey` |
 | `file.stat` | The modification time or absence of one regular file | Built; [its contract](#bounded-host-reads) | Fleet reboot assessment |
 | `git.blob.read` | A UTF-8 byte range from one regular blob at a full commit ID | Built ([contract](#read-a-blob-at-a-pinned-commit)) | Retained Gateway release compatibility reads |
-| `git.bundle.ensure` | One bundle file of one ref, written from one repository on the Node | Built ([the git family](#the-git-family)) | The bundle export of `instance.sync_base` |
+| `git.bundle.ensure` | One bundle file of one ref, written on the Node from a local or guest repository | Built ([the git family](#the-git-family)) | The bundle export of `instance.sync_base` |
 | `git.checkout` | The branch of one work tree: checked out, renamed, reset or cleaned | Built | `instance.checkout`, the branch rename of `instance.names` |
 | `git.config.ensure` | One key of a user's global Git configuration, present with its values or absent | Built ([the git family](#the-git-family)) | The global `safe.directory` and the missing `user.name` and `user.email` of `instance.create`'s checkout |
 | `git.export.scan` | Whether one repository's outgoing objects hold a named source value or a private key, read only | Built ([the git family](#the-git-family)) | The outgoing-object check that runs before a publish token is minted |
 | `git.fetch` | One ref fetched into one repository, from an https remote or a bundle file | Built ([the git family](#the-git-family)) | `instance.fetch_branch`; the bundle transfer of `instance.checkout` and `instance.sync_base` |
 | `git.history.read` | Answers about one repository's commit graph, read only | Built ([the git family](#the-git-family)) | The graph reads of `instance.sync_base` and `instance.work_read` |
 | `git.ref.ensure` | One ref, set only from an expected old value, or absent | Built | The ref moves of `instance.sync_base` and `instance.clear_base` |
+| `git.ref.push` | Fast-forward one HTTPS remote branch under an expected-head lease | Built ([contract](#push-one-remote-git-branch)) | |
 | `git.worktree.read` | The state of one work tree, read only | Built | `instance.work_read`, the evidence reads of `instance.sync_base` |
 | `hostname.ensure` | The host name of the machine the executor runs on: the kernel's and `/etc/hostname` | Built; [its contract](#the-host-name) | The host name steps of `instance.start` and `instance.names` |
 | `http.probe` | One HTTP answer, read with a bounded wait and a typed expectation, on the Node or in one Incus instance's network namespace (feature `http.probe.at`) | Built | The Caddy read-back of `route.withdraw_site`; the readiness waits of `instance.t3` and `instance.fleet_ready` |
@@ -1989,9 +1990,11 @@ On the Node, Git refuses a repository that the executor's user does not own (`sa
 
 #### Writing a bundle
 
-`git.bundle.ensure` runs on the Node only and takes no `at`. It writes the bundle of `ref`, a full ref, minus every commit that `exclude` reaches. `exclude` names at most 16 full object ids, and one the repository lacks is dropped first, so the receiver's last known commits can be passed as they are. `mode` is four octal digits up to `0777`.
+`git.bundle.ensure` writes the bundle of `ref`, a full ref, minus every commit that `exclude` reaches. `exclude` names at most 16 full object ids, and one the repository lacks is dropped first, so the receiver's last known commits can be passed as they are. `mode` is four octal digits up to `0777`.
 
-Git writes the bundle into a new private folder (mode 0700) in the target's own folder, so its bytes are never readable through that folder from the first write on. It is checked with `git bundle verify` against the repository, given exactly `mode`, and renamed over `path`.
+With `guest` (feature `git.bundle.from_guest`), send `at`, `expected_head`, `max_bytes` (1 to 16777216), and `budget_ms` (1 to 10000). Use Node file mode `0600`. Git runs in the named guest as the declared user and streams a bounded bundle to the executor. The executor verifies the exact ref and head before publishing the Node file and returns its SHA-256 digest.
+
+The executor stages the new bundle in a private folder (mode 0700), sets its final `mode`, and renames it over `path`. A Node-local export also runs `git bundle verify` before the rename.
 
 When `path` already holds the same bytes, the new file is removed, `path` takes exactly `mode` (any setuid, setgid or sticky bit is cleared), and the answer has `changes: 0`: `changes` counts bytes only. The header is read as bytes, and only its object ids and ref names are decoded, so a prerequisite whose subject is not UTF-8 is read. The answer names the file's `sha256` and `bytes`, the `heads` it carries (each `{"ref", "commit"}`) and the `prerequisites` a receiver must hold. A missing repository fails `git.repository_missing`, a symbolic `ref` `git.ref_symbolic`, a missing one `git.ref_missing`, and any other failure, such as an empty bundle, `git.bundle_failed`. `git.fetch` with a bundle source reads it back.
 
@@ -2142,6 +2145,12 @@ More than 100,000 objects, an object over 8 MiB, or a listing over 16 MiB fails 
 
 A head or start that is not a commit fails `git.export_unavailable` before a verdict. A missing repository fails `git.repository_missing`. A refused repository fails `git.repository_refused`. Every failure detail is one fixed sentence: the log does not include Git's own text or a key the repository set. The commands are fixed in the crate. The order names the paths, the account and the digest, not a script and not an argument list.
 
+#### Push one remote Git branch
+
+`git.ref.push` takes a Node-local `repository`, a plain HTTPS `url`, a branch `ref`, the desired `head`, `expected_remote`, a host-scoped store credential as a `credential` blob, and `budget_ms` (1 to 10000). The executor checks that the desired commit descends from the expected remote commit. It submits a push with an explicit lease on that branch, then reads the ref back independently.
+
+A read that already observes the desired head succeeds with `submitted: false`. A successful push attempt returns `ref`, `head`, and `submitted: true` only after readback matches. An unexpected starting head answers `git.push_lease_changed`; an outcome whose final ref cannot be confirmed answers `git.push_unconfirmed`.
+
 #### Git inside an instance
 
 `at` is `{"instance": {"project", "name"}, "user"}`. Without it, nothing changes. With it, the primitive runs Git inside that Incus instance on this Node, as that user. Driver decision (a), 2026-11-28, holds that this is targeting ("the Node, or one Incus instance on it") and not a generic command: the argument list is fixed and the user is checked.
@@ -2205,6 +2214,7 @@ An executor with the `git` family reports these features (`orbit_executor_git::f
 | `git.worktree.renames` | `git.worktree.read` | `renames` |
 | `git.worktree.counts_only` | `git.worktree.read` | `counts_only` |
 | `git.worktree.head_tree` | `git.worktree.read` | `head_tree` with `counts_only` |
+| `git.bundle.from_guest` | `git.bundle.ensure` | Bounded `guest` stream with the exact admitted head |
 | `git.worktree.lossy_names` | `git.worktree.read` | `lossy_names` |
 | `git.worktree.untracked_except` | `git.worktree.read` | `untracked_except` |
 | `git.worktree.heads_bound` | `git.worktree.read` | `heads_bound` |

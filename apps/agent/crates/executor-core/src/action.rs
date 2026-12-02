@@ -262,6 +262,8 @@ actions! {
     GitHistoryRead = "git.history.read", Git, Node, read_only;
     /// Set one ref only from its expected old value, or delete it (ADR 0271 N3). Its target is the Node.
     GitRefEnsure = "git.ref.ensure", Git, Node, fenced;
+    /// Fast-forward one remote Git branch under an expected-head lease.
+    GitRefPush = "git.ref.push", Git, Node, fenced;
     /// Read the HEAD, branch and change counts of one work tree (ADR 0271 N3). Read-only. Its target is the Node.
     GitWorktreeRead = "git.worktree.read", Git, Node, read_only;
     /// Converge the host name of the machine the executor runs on: the kernel's and `/etc/hostname` (ADR 0271 N3). Its target is

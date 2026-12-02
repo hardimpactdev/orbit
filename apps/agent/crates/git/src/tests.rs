@@ -6588,6 +6588,27 @@ fn blob_of(s: &Scratch, value: &serde_json::Value) -> serde_json::Value {
 }
 
 #[test]
+fn guarded_push_refuses_a_non_fast_forward_before_transport() {
+    use sha2::Digest as _;
+
+    let s = scratch();
+    let (tree, first, second) = work(&s);
+    let credential = b"https://fixture:synthetic@push.example.invalid\n";
+    let sha256 = format!("{:x}", sha2::Sha256::digest(credential));
+    std::fs::write(s.at("blobs").join(&sha256), credential).expect("fixture credential");
+    let mut input = json!({
+        "repository":tree, "url":"https://push.example.invalid/fixture.git", "ref":"refs/heads/task-1",
+        "head":first, "expected_remote":second, "credential":{"blob":{"sha256":sha256}}, "budget_ms":2000,
+    });
+    assert_eq!(
+        code(crate::ref_push(&s.system, &input)),
+        "git.push_not_fast_forward"
+    );
+    input["ref"] = json!("refs/tags/task-1");
+    assert_eq!(code(crate::ref_push(&s.system, &input)), "git.input_invalid");
+}
+
+#[test]
 fn untracked_except_counts_three_thousand_untracked_minus_the_baseline_as_main_work_read() {
     let s = scratch();
     let (tree, _, _) = work(&s);

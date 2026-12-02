@@ -124,6 +124,7 @@ impl Run for Families {
             Action::GitFetch => git(order, orbit_executor_git::fetch),
             Action::GitHistoryRead => git(order, orbit_executor_git::history_read),
             Action::GitRefEnsure => git(order, orbit_executor_git::ref_ensure),
+            Action::GitRefPush => git(order, orbit_executor_git::ref_push),
             Action::GitWorktreeRead => git(order, orbit_executor_git::worktree_read),
             Action::HostnameEnsure => host(order, orbit_executor_host::hostname_ensure, applied),
             Action::HttpProbe => host(order, orbit_executor_host::probe, probed),

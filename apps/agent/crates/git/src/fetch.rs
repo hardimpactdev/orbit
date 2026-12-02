@@ -60,7 +60,7 @@ enum Layout {
 #[derive(Debug)]
 pub(crate) struct Credential {
     /// The environment entries askpass reads: `GIT_ASKPASS` and one answer per prompt Git asks for the host.
-    env: Vec<(String, String)>,
+    pub(crate) env: Vec<(String, String)>,
     /// Every form of the secret, decoded and as the line encodes it, to mask in any detail.
     masks: Vec<String>,
 }
@@ -425,7 +425,7 @@ fn transport<'a>(source: &'a Checked<'_>) -> (Vec<String>, &'a [(String, String)
 /// The settings of a source's calls: no bundle URI, then the source's one transport. Git 2.53 downloads a configured
 /// `fetch.bundleURI` before it asks the remote, whatever `protocol.allow` and `transfer.bundleURI` say, so the empty value
 /// is what turns it off; `transfer.bundleURI=false` keeps a server from advertising one.
-fn fetching(transport: &str) -> Vec<String> {
+pub(crate) fn fetching(transport: &str) -> Vec<String> {
     ["transfer.bundleURI=false", "fetch.bundleURI=", transport]
         .iter()
         .map(|setting| (*setting).to_owned())
@@ -511,7 +511,7 @@ fn fetched(
 
 /// An https URL with a host and nothing that can carry a secret or another meaning: no user information, query, fragment,
 /// percent sign, space or control byte.
-fn https(url: &str) -> Result<&str, Failure> {
+pub(crate) fn https(url: &str) -> Result<&str, Failure> {
     let host = url
         .strip_prefix("https://")
         .and_then(|rest| rest.split('/').next())
