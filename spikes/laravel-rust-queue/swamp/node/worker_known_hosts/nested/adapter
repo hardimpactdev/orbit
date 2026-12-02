@@ -34,6 +34,7 @@ for path in sorted([*base.glob("*.log"), base / "verdict.json"]):
         continue
     indicators = sorted(set(re.findall(
         r"AssertionError|RuntimeException|TypeError|KeyError|ValueError|Permission denied|Connection refused|"
+        r"Host key verification failed|extension_not_found|Failed to download|no matching worker|no ready worker|"
         r"Document cleanup state is unavailable|engine[.][a-z_]+|Authorization Violation|"
         r"(?:runtime|launch) error at line [0-9]+|observe[.]py\", line [0-9]+|no-engine-capability-report|guard-failed|private-serve-exited|timed out|curl: \(22\) The requested URL returned error: [0-9]+", log
     )))

@@ -12,6 +12,13 @@ cd "$base/repo"
 swamp repo init . --tool none --no-vault --no-telemetry >"$base/init.log" 2>&1
 proof=$(<"$base/proof")
 cp "$base/workflow.yaml" "workflows/workflow-operation-node-${proof//_/-}.yaml"
+if [[ $proof == update && $owner == stock-php ]]; then
+    cp -a --reflink=auto /home/orbit/.swamp/{deno,deno-cache} "$SWAMP_HOME/"
+    export DENO_DIR="$SWAMP_HOME/deno-cache"
+    printf 'trustedCollectives: [swamp]\n' >>.swamp.yaml
+    swamp extension pull @swamp/ssh@2026.10.23.1 --yes --json >"$base/ssh-pull.log" 2>&1
+    swamp extension pull @swamp/cfgmgmt@2026.11.01.1 --yes --json >"$base/cfgmgmt-pull.log" 2>&1
+fi
 mkdir -p grants
 cp "$base/grants/"*.yaml grants/
 for name in serve-driver user-run user-read worker-access; do
@@ -30,6 +37,7 @@ timeout --kill-after=5 185 sudo -n unshare --net --mount --pid --fork --mount-pr
 set -eu
 base=$1
 owner=$2
+export PATH=/opt/orbit/ansible/venv/bin:$PATH
 readlink /proc/self/ns/pid | runuser -u orbit -- tee "$base/namespace" >/dev/null
 mount --make-rprivate /
 mount -t tmpfs -o mode=1777 firstpin-tmp /tmp
@@ -75,5 +83,5 @@ ip link set lo up
 /usr/sbin/sshd -f "$base/sshd.conf" -E "$base/sshd.log"
 exec runuser -u orbit -- env HOME=/home/orbit SWAMP_HOME="$base/swamp" SWAMP_CONFIG_DIR="$base/config" \
     SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 \
-    SWAMP_SERVER_TOKEN_FILE="$base/serve-driver.token" bash "$base/runtime.sh" "$base" "$owner"
+    SWAMP_SERVER_TOKEN_FILE="$base/serve-driver.token" DENO_DIR="$base/swamp/deno-cache" PATH="$PATH" bash "$base/runtime.sh" "$base" "$owner"
 INNER
