@@ -1,0 +1,62 @@
+sequenceDiagram
+  %% Optimized R1. PHP and documentation source e41b21770bcdcebab1299b8476b61246484a48c5.
+  %% status: draft
+  %% command: node:role:remove
+  %% kind: node.role_remove
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant N as Target Node<br/>executor
+  CLI->>GW: node:role:remove NODE<br/>ROLE
+  %%> Input:
+  %%> - DELETE /api/v1/nodes/{node}/roles/{role} with destructive consent. Apply ServingNode::RoleMutation, including its Gateway boundary for protected role changes. PHP provides active WireGuard and the correct directed grant on the public route.
+  Note over GW: Validate role transition
+  %%> Requirements:
+  %%> - Require consent, exact current assignment, eligible stable claim and no domain dependency. Require the active record-only agent role and no offline flag. The router-removal exception uses the Cluster lock and its current stale-assignment owner.
+  Note over GW: Qualify before effects
+  %%> Requirements:
+  %%> - Use a mutation-free plan before writing an Operation, assignment, role settings or private copy. Require the existing Node hold and idempotency ownership. The scoped candidate has no host phase or child Operation.
+  alt Record-only role path
+    GW->>EN: Bind atomic local change
+    %%> How:
+    %%> - Persist the Node hold, exact request identity and selected owner together. The hold is released only with terminal commit.
+    Note over EN: Delete role and settings
+    %%> Result:
+    %%> - Delete the exact agent assignment and its agent.clients setting, clear primary_agent where set and broadcast NodeUpdated. Return role_removed=true and offline=false.
+    EN-->>GW: Return succeeded result
+    %%> Result:
+    %%> - Zero signed orders, zero result receipts and zero native workflow on both owners. A keyed replay returns the same saved receipt.
+    GW-->>CLI: 202 Accepted<br/>Succeeded Operation
+    %%> Result:
+    %%> - Preserve the public Operation and request metadata.
+  else Host work required
+    Note over GW: Select complete plan
+    %%> Requirements:
+    %%> - The host branch remains on its current owner until each frozen phase and external owner qualifies. The chart below gives its replacement boundaries. No new path after partial effects.
+    GW-->>CLI: 202 Accepted<br/>Queued Operation
+    %%> Result:
+    %%> - Admit with the ordinary Node role hold and immutable phase input.
+    EN->>N: Check removal guards
+    %%> Why:
+    %%> - Read the CI guest inventory where needed, require drained hosts and restore independently verified public SSH before disabling the last host role.
+    EN->>N: Withdraw published role
+    %%> On the Node:
+    %%> - Use each existing PHP pool, Caddy and DNS publication owner. Apply guarded before digests, then stop the seed listener and fence downstream consumers.
+    EN->>N: Remove owned resources
+    %%> On the Node:
+    %%> - Disable services and activation hooks per unit, remove files and owned containers per resource, reload catalogue, withdraw exact managed firewall rules and remove scoped certificates. Data removal is separately guarded by explicit purge.
+    EN->>N: Verify scoped absence
+    %%> Why:
+    %%> - Independently read files, directories and containers and require all admitted checks. Keep remaining settings and failed assignment at remove:STEP when a real phase fails.
+    Note over EN: Project and release
+    %%> Result:
+    %%> - The bound worker settles last evidence, clears the hold only after authoritative completion and applies the pinned stock projection once.
+  end
+  CLI->>GW: operation:show ID
+  %%> Input:
+  %%> - Read the authorized terminal receipt under the usual Operation rules.
