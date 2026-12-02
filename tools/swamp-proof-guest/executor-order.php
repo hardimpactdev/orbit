@@ -1,16 +1,18 @@
 <?php
 
 declare(strict_types=1);
+
+use App\Domain\Engine\NodeBusAccess;
 use App\Domain\Executor\ExecutorOrderPublisher;
 use App\Domain\Executor\ExecutorOrderSigner;
 use App\Domain\Executor\ExecutorProofOperation;
 use App\Domain\Executor\SignedExecutorOrder;
+use App\Domain\Nodes\NodeExecutorInput;
+use App\Infrastructure\AgentCommands\AgentDelivery;
+use App\Infrastructure\Engine\RustEngineWorker;
 use App\Infrastructure\Executor\ExecutorResults;
 use App\Infrastructure\Executor\ExecutorResultWait;
 use App\Infrastructure\Executor\ExecutorWaitResult;
-use App\Domain\Engine\NodeBusAccess;
-use App\Domain\Nodes\NodeExecutorInput;
-use App\Infrastructure\AgentCommands\AgentDelivery;
 use App\Models\Instance;
 use App\Models\Node;
 use App\Models\NodeRole;
@@ -193,6 +195,10 @@ function proofRoundTrip(array $input): array
 {
     $node = Node::query()->findOrFail((int) $input['node']);
     $proof = app(ExecutorProofOperation::class);
+    if (getenv('ORBIT_FIXTURE_EXECUTOR_PROOF_OWNER') === 'rust' && ($input['count'] ?? null) === 1
+        && array_diff(array_keys($input), ['mode', 'node', 'count']) === []) {
+        return rustProofRoundTrip($node, $proof);
+    }
     $count = max(1, min(50, (int) ($input['count'] ?? 1)));
 
     return $proof->run($node, function (Closure $start) use ($proof, $count): array {
@@ -209,6 +215,45 @@ function proofRoundTrip(array $input): array
 
         return ['wait_ms' => (int) round(ExecutorResultWait::boundSeconds() * 1000), 'round_trips' => $trips];
     });
+}
+
+/** @return array{wait_ms: int, round_trips: list<array<string, mixed>>} */
+function rustProofRoundTrip(Node $node, ExecutorProofOperation $proof): array
+{
+    $worker = app(RustEngineWorker::class);
+    if (! $worker->supportsLocalPlan(ExecutorProofOperation::RustPlan)) {
+        throw new RuntimeException('The matched Rust executor proof worker is unavailable.');
+    }
+
+    $operation = $proof->admitRustFixtureNoop($node);
+    try {
+        $worker->executorProofTransition($operation, start: true);
+        $operation->refresh();
+        $started = hrtime(true);
+        $order = $proof->send($operation, ExecutorOrderSigner::fromConfig());
+        $result = app(ExecutorResultWait::class)->wait($operation->id);
+        $latency = elapsedMs($started);
+        $reply = $worker->executorProofTransition($operation, start: false, wait: [
+            'status' => $result->status->value,
+            'accepted_ms' => $result->acceptedMs,
+            'line_json' => $result->line === null ? null : json_encode($result->line, JSON_THROW_ON_ERROR),
+        ]);
+        $line = $reply->json('line_json');
+        $trip = [
+            'operation' => (string) $operation->id,
+            'nonce' => $order->nonce,
+            'latency_ms' => $latency,
+            'status' => $reply->json('status'),
+            'line' => $line === null ? null : json_decode($line, true, flags: JSON_THROW_ON_ERROR),
+            'recorded' => $operation->refresh()->executor_result,
+        ] + waited($result);
+    } catch (Throwable $exception) {
+        $worker->executorProofTransition($operation, start: false);
+
+        throw $exception;
+    }
+
+    return ['wait_ms' => (int) round(ExecutorResultWait::boundSeconds() * 1000), 'round_trips' => [$trip]];
 }
 
 /**

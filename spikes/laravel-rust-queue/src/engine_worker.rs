@@ -14,7 +14,7 @@ pub async fn local_plans() -> Result<Json<Value>, StatusCode> {
     let store = std::fs::metadata(super::var("DB_DATABASE", "gateway.sqlite"))
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     Ok(Json(json!({
-        "plans": [crate::local_operation::METRICS_EXPORTER],
+        "plans": [crate::local_operation::METRICS_EXPORTER, crate::executor_proof::KIND],
         "store": {"device": store.dev(), "inode": store.ino()},
     })))
 }

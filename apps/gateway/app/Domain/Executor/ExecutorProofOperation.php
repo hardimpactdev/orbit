@@ -37,6 +37,8 @@ final readonly class ExecutorProofOperation
     /** The error code of a proof Operation whose run threw before it could close it with its result. */
     public const string Aborted = 'executor.proof_aborted';
 
+    public const string RustPlan = 'executor.proof';
+
     public function __construct(
         private OperationStore $operations,
         private ExecutorOrderPublisher $publisher,
@@ -97,11 +99,23 @@ final readonly class ExecutorProofOperation
     /** Records a proof Operation on its Node or Instance target. */
     private function start(Node $node, ?Instance $instance, string $action, string $requestId): Operation
     {
-        $operation = $this->operations->create($instance === null ? OperationKinds::ExecutorProof : OperationKinds::ExecutorPowerProof, $instance === null ? 'node' : 'instance', $instance === null ? $node->id : $instance->id, $node->id,
-            ['action' => $instance === null ? self::Action : $action], self::TriggeredBy, $requestId);
+        $operation = $this->admit($node, $instance, $action, $requestId);
         $this->operations->change($operation, ['status' => OperationStatus::Running, 'started_at' => now()], onlyWhileOpen: true);
 
         return $operation;
+    }
+
+    /** The isolated managed fixture has selected a Rust worker on this Gateway store. */
+    public function admitRustFixtureNoop(Node $node): Operation
+    {
+        return $this->admit($node, null, self::Action, (string) Str::uuid(), rustOwner: true);
+    }
+
+    private function admit(Node $node, ?Instance $instance, string $action, string $requestId, bool $rustOwner = false): Operation
+    {
+        return $this->operations->create($instance === null ? OperationKinds::ExecutorProof : OperationKinds::ExecutorPowerProof,
+            $instance === null ? 'node' : 'instance', $instance?->id ?? $node->id, $node->id,
+            ['action' => $instance === null ? self::Action : $action], self::TriggeredBy, $requestId, rustExecutorProof: $rustOwner);
     }
 
     /**

@@ -18,6 +18,7 @@ mod activity_http;
 mod activity_list;
 mod engine;
 mod engine_worker;
+mod executor_proof;
 mod firewall;
 mod firewall_deny;
 mod firewall_desired;
@@ -468,6 +469,8 @@ fn main() -> ExitCode {
                     route.post("/engine/event", engine_worker::event);
                     route.post("/engine/receipt", engine_worker::receipt);
                     route.get("/engine/local-plans", engine_worker::local_plans);
+                    route.post("/engine/executor-proof/start", executor_proof::start);
+                    route.post("/engine/executor-proof/finish", executor_proof::finish);
                 });
                 return;
             }

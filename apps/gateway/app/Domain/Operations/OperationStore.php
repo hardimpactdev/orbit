@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Domain\Operations;
 
+use App\Domain\Executor\ExecutorProofOperation;
 use App\Domain\InstanceMigration\InstanceMigrateProjection;
 use App\Domain\InstanceMigration\InstanceMigration;
 use App\Domain\Instances\Deployment\InstanceDeployExecutionCopies;
@@ -22,6 +23,7 @@ use Illuminate\Support\Arr;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
 use LogicException;
 use Throwable;
 
@@ -36,9 +38,15 @@ final readonly class OperationStore
     }
 
     /** @param array<string,mixed> $input */
-    public function create(string $kind, string $targetType, int $targetId, ?int $nodeId, array $input, ?string $triggeredBy, ?string $requestId, ?string $lockKey = null, ?Operation $parent = null, bool $prepareNativeStart = true): Operation
+    public function create(string $kind, string $targetType, int $targetId, ?int $nodeId, array $input, ?string $triggeredBy, ?string $requestId, ?string $lockKey = null, ?Operation $parent = null, bool $prepareNativeStart = true, bool $rustExecutorProof = false): Operation
     {
         $parent ??= $this->idempotency->parent($kind);
+        if ($rustExecutorProof && ($kind !== OperationKinds::ExecutorProof || $targetType !== 'node' || $targetId <= 0
+            || $targetId !== $nodeId || $input !== ['action' => ExecutorProofOperation::Action]
+            || $triggeredBy !== ExecutorProofOperation::TriggeredBy || ! Str::isUuid($requestId)
+            || $lockKey !== null || $parent !== null || $this->idempotency->key !== null)) {
+            throw new LogicException('A Rust executor proof requires one fresh Node no-op.');
+        }
         if ($this->idempotency->key !== null && $this->idempotency->kind !== $kind) {
             throw new LogicException('The Operation kind must match the request idempotency key.');
         }
@@ -51,10 +59,13 @@ final readonly class OperationStore
             throw new ResourceOperationException('operation.node_required', 'A direct Operation requires its admitted root Node.', 422);
         }
         try {
-            $operation = DB::transaction(function () use ($kind, $targetType, $targetId, $nodeId, $input, $triggeredBy, $requestId, $gatewayJob, $lockKey, $parent, $prepareNativeStart): Operation {
+            $operation = DB::transaction(function () use ($kind, $targetType, $targetId, $nodeId, $input, $triggeredBy, $requestId, $gatewayJob, $lockKey, $parent, $prepareNativeStart, $rustExecutorProof): Operation {
                 $beside = app(NodeWorkAdmission::class)->check($kind, $nodeId, $input, $parent?->id);
                 $direct = app(DirectOperation::class);
                 $version = $parent === null ? OperationVersions::admit($kind) : $this->childVersion($parent, $kind, $input);
+                if ($rustExecutorProof && $version !== 1) {
+                    throw new LogicException('A Rust executor proof requires operation version 1.');
+                }
                 $definition = $gatewayJob ? [] : ($direct->definition($kind, $version) ?? throw new ResourceOperationException('operation.version_unavailable', 'This Gateway does not have the pinned Operation handler.', 503));
                 $fields = array_values(array_unique([...array_keys($definition['private_material'] ?? []), ...array_keys($definition['secret_outputs'] ?? [])]));
                 app(DirectOperationPrivateBindings::class)->assertAdmission($input, $fields, $nodeId);
@@ -66,7 +77,10 @@ final readonly class OperationStore
                     'operation_version' => $version, 'child_versions' => $children, 'parent_operation_id' => $parent?->id,
                     'kind' => $kind, 'idempotency_key' => $this->idempotency->key, 'idempotency_fingerprint' => $this->idempotency->fingerprint,
                     'target_type' => $targetType, 'target_id' => $targetId, 'node_id' => $nodeId, 'lock_key' => $lockKey,
-                    'input' => $input, 'state' => $beside === [] ? [] : ['admitted_beside' => $beside], 'status' => OperationStatus::Queued, 'sequence' => 1, 'attempts' => 0,
+                    'input' => $input, 'state' => [
+                        ...($beside === [] ? [] : ['admitted_beside' => $beside]),
+                        ...($rustExecutorProof ? ['executor_proof_owner' => 'rust'] : []),
+                    ], 'status' => OperationStatus::Queued, 'sequence' => 1, 'attempts' => 0,
                     'triggered_by' => $triggeredBy, 'request_id' => $requestId,
                 ]);
                 // Every Operation under the Node's admission lock may change what a converge phase applied, so the next converge runs every

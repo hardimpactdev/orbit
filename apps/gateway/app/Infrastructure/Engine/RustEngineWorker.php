@@ -8,6 +8,7 @@ use App\Domain\Engine\RustLocalOperation;
 use App\Models\Operation;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\PendingRequest;
+use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Schema;
@@ -79,6 +80,30 @@ final readonly class RustEngineWorker
         }
 
         return true;
+    }
+
+    /** @param array<string, mixed>|null $wait */
+    public function executorProofTransition(Operation $operation, bool $start, ?array $wait = null): Response
+    {
+        $socket = config()->string('orbit.rust_engine_socket');
+        if ($socket === '') {
+            throw new RuntimeException('engine.rust_worker_unavailable');
+        }
+        try {
+            $reply = $this->client($socket)->timeout(10)
+                ->post('http://127.0.0.1/engine/executor-proof/'.($start ? 'start' : 'finish'), [
+                    'operation' => $operation->id,
+                    'request_id' => $operation->request_id,
+                    'wait' => $wait,
+                ]);
+        } catch (ConnectionException) {
+            throw new RuntimeException('engine.rust_worker_unavailable');
+        }
+        if ($reply->status() !== ($wait === null ? 204 : 200)) {
+            throw new RuntimeException('executor.proof_transition_unconfirmed');
+        }
+
+        return $reply;
     }
 
     private function client(string $socket): PendingRequest
