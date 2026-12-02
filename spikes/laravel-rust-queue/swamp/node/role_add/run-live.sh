@@ -4,6 +4,13 @@ set -euo pipefail
 pin=f9f06d2cb1917ed750371897a5805e0af5b797fe
 here=$(cd -- "$(dirname -- "$0")" && pwd -P)
 op=${1:-role_add}
+mode=${2:-baseline}
+case "$mode" in
+    baseline) workflow_file=proof.yaml; suffix=php-baseline ;;
+    pair) workflow_file=pair.yaml; suffix=pair ;;
+    *) exit 2 ;;
+esac
+export PATH="/home/agent/.cargo/bin:$PATH"
 case "$op" in
     role_add|role_converge|role_remove) ;;
     *) exit 2 ;;
@@ -22,13 +29,24 @@ retire_repo() {
     nested "rm -rf -- '$repo' && test ! -e '$repo'"
 }
 trap retire_repo EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 nested "umask 077; mkdir '$repo/source' '$repo/bundle'"
 git archive "$pin" apps/gateway packages/php-sdk swamp |
     nested "umask 077; tar -xf - -C '$repo/source'"
-tar -cf - -C "$here" fixture.sh fixture.php observe.py evidence.py |
+tar -cf - -C "$here" fixture.sh fixture.php observe.py evidence.py compare.py |
     nested "umask 077; tar -xf - -C '$repo/bundle'"
-nested "umask 077; cat > '$repo/proof.yaml'" < "$here/../$op/proof.yaml"
+nested "umask 077; cat > '$repo/proof.yaml'" < "$here/../$op/$workflow_file"
+candidate_commit=
+if [[ "$mode" == pair ]]; then
+    spike=$(cd -- "$here/../../.." && pwd -P)
+    [[ -z $(git -C "$spike" status --porcelain -- src/families/node_tool) ]]
+    candidate_commit=$(git -C "$spike" rev-parse HEAD)
+    (cd -- "$spike" && cargo build --locked) >&2
+    nested "umask 077; cat > '$repo/bundle/candidate'; chmod 700 '$repo/bundle/candidate'" \
+        < "$CARGO_TARGET_DIR/debug/orbit-gateway-laravel-rust-queue"
+fi
 evidence=$(nested "set -eu
     staged='$repo/source/apps/gateway'
     installed=/home/orbit/orbit/apps/gateway
@@ -40,14 +58,14 @@ evidence=$(nested "set -eu
     export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
     export DENO_DIR="$repo/deno-cache" XDG_CACHE_HOME="$repo/cache"
     swamp repo init --tool none --no-vault --json > init.json 2>&1 || { echo 'Swamp init failed' >&2; exit 1; }
-    name=node-${op//_/-}-php-baseline
+    name=node-${op//_/-}-$suffix
     swamp workflow create \"\$name\" --json > create.json 2>&1 || { echo 'Swamp workflow creation failed' >&2; exit 1; }
     workflow=\$(find . -path ./source -prune -o -type f -path './*workflows/*.yaml' -print -quit)
     test -n \"\$workflow\" || { echo 'Generated workflow file not found' >&2; exit 1; }
     mv proof.yaml \"\$workflow\"
     swamp workflow validate \"\$name\" --json > validation.json 2>&1 || { echo 'Swamp validation failed' >&2; exit 1; }
-    timeout --kill-after=5 130 swamp workflow run \"\$name\" --input runner='$repo/bundle/fixture.sh' --json > run.json 2> run.err || true
-    python3 bundle/evidence.py '$op' '$pin'")
+    timeout --kill-after=5 220 swamp workflow run \"\$name\" --input runner='$repo/bundle/fixture.sh' --json > run.json 2> run.err || true
+    python3 bundle/evidence.py '$op' '$pin' $candidate_commit")
 retire_repo
 trap - EXIT
 printf '%s\n' "$evidence"

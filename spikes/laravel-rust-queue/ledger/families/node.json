@@ -4,7 +4,8 @@
   "operations": {
     "node.add": {
       "blockers": [
-        "Qualify a bounded control-side SSH host-key and pinned uname/ifconfig read adapter before target executor enrollment."
+        "Qualify a bounded control-side SSH host-key and pinned uname/ifconfig read adapter before target executor enrollment.",
+        "A disposable, already-authorized macOS WireGuard peer with the same bootstrap and managed account, approved public host pin, and existing tunnel keys is required for the live pair."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:22:03Z",
@@ -21,12 +22,12 @@
         "commit": null,
         "missing_primitives": [],
         "rust_modules": [],
-        "status": "not_started",
+        "status": "blocked",
         "uses_laravel_rust_012": false,
         "uses_orbit_nats": false
       },
       "kind": "node.add",
-      "stage": "approved",
+      "stage": "blocked",
       "swamp_proofs": []
     },
     "node.agent_rekey": {
@@ -208,7 +209,9 @@
       ]
     },
     "node.role_add": {
-      "blockers": [],
+      "blockers": [
+        "The local pair proves receipt and persisted effects. The chart’s post-commit NodeUpdated projection and Reverb/NATS delivery remain open."
+      ],
       "chart": {
         "approved_at": "2026-12-02T13:22:03Z",
         "approved_by": "delegated-parent",
@@ -221,15 +224,18 @@
       },
       "family": "node",
       "implementation": {
-        "commit": null,
+        "commit": "d0879ef60e3fa6d3da63f3a9d0454fc963fc88ab",
         "missing_primitives": [],
-        "rust_modules": [],
-        "status": "not_started",
-        "uses_laravel_rust_012": false,
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/node_tool/mod.rs",
+          "spikes/laravel-rust-queue/src/families/node_tool/roles.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
         "uses_orbit_nats": false
       },
       "kind": "node.role_add",
-      "stage": "approved",
+      "stage": "implemented",
       "swamp_proofs": [
         {
           "case_id": "node-role-add-stock-php",
@@ -240,6 +246,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T13:46:17.260Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/node/role_add/proof.yaml"
+        },
+        {
+          "case_id": "node-role-add-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/node/role_add/evidence/php-vs-rust.json",
+          "notes": "Live loopback PHP/Rust pair for the record-only agent role. Swamp compared the HTTP receipts, fingerprints, keyed replay, persisted effects and fixture cleanup.",
+          "php_vs_rust_parity": true,
+          "run_id": "7834061d-f75c-4c26-9389-14f683e8c916",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:14:42.737Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/node/role_add/pair.yaml"
         }
       ]
     },
@@ -257,15 +273,18 @@
       },
       "family": "node",
       "implementation": {
-        "commit": null,
+        "commit": "d0879ef60e3fa6d3da63f3a9d0454fc963fc88ab",
         "missing_primitives": [],
-        "rust_modules": [],
-        "status": "not_started",
-        "uses_laravel_rust_012": false,
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/node_tool/mod.rs",
+          "spikes/laravel-rust-queue/src/families/node_tool/roles.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
         "uses_orbit_nats": false
       },
       "kind": "node.role_converge",
-      "stage": "approved",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "node-role-converge-stock-php",
@@ -276,6 +295,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T13:46:29.744Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/node/role_converge/proof.yaml"
+        },
+        {
+          "case_id": "node-role-converge-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/node/role_converge/evidence/php-vs-rust.json",
+          "notes": "Live loopback PHP/Rust pair for the record-only agent role. Swamp compared the HTTP receipts, fingerprints, keyed replay, persisted effects and fixture cleanup.",
+          "php_vs_rust_parity": true,
+          "run_id": "ebcc6f56-5cfd-45c8-a737-6772d7f2f63c",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:14:56.400Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/node/role_converge/pair.yaml"
         }
       ]
     },
@@ -325,7 +354,9 @@
       ]
     },
     "node.role_remove": {
-      "blockers": [],
+      "blockers": [
+        "The local pair proves receipt and persisted effects. The chart’s post-commit NodeUpdated projection and Reverb/NATS delivery remain open."
+      ],
       "chart": {
         "approved_at": "2026-12-02T13:22:03Z",
         "approved_by": "delegated-parent",
@@ -338,15 +369,18 @@
       },
       "family": "node",
       "implementation": {
-        "commit": null,
+        "commit": "d0879ef60e3fa6d3da63f3a9d0454fc963fc88ab",
         "missing_primitives": [],
-        "rust_modules": [],
-        "status": "not_started",
-        "uses_laravel_rust_012": false,
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/node_tool/mod.rs",
+          "spikes/laravel-rust-queue/src/families/node_tool/roles.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
         "uses_orbit_nats": false
       },
       "kind": "node.role_remove",
-      "stage": "approved",
+      "stage": "implemented",
       "swamp_proofs": [
         {
           "case_id": "node-role-remove-stock-php",
@@ -357,6 +391,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T13:46:43.009Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/node/role_remove/proof.yaml"
+        },
+        {
+          "case_id": "node-role-remove-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/node/role_remove/evidence/php-vs-rust.json",
+          "notes": "Live loopback PHP/Rust pair for the record-only agent role. Swamp compared the HTTP receipts, fingerprints, keyed replay, persisted effects and fixture cleanup.",
+          "php_vs_rust_parity": true,
+          "run_id": "ae999484-3ecb-4369-931b-1ef4c092b0e2",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:14:54.659Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/node/role_remove/pair.yaml"
         }
       ]
     },
@@ -499,5 +543,5 @@
   },
   "owner_instance": "mig-node-tool",
   "schema_version": 1,
-  "updated_at": "2026-12-02T14:08:15Z"
+  "updated_at": "2026-12-02T14:14:56.400Z"
 }

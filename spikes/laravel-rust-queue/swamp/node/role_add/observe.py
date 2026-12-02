@@ -38,6 +38,14 @@ def request(method, path, body=None, key=None):
         return response.status, payload
 
 
+def refusal(method, path, body, status, code, key=None):
+    before = observe()
+    observed_status, response = request(method, path, body, key)
+    require((observed_status, response.get("error", {}).get("code")) == (status, code),
+            f"expected {status} {code}, received {observed_status} {response.get('error', {}).get('code')}")
+    require(observe() == before, "refusal preserved persisted state")
+
+
 def exercise(method, path, body, expected_target, expected_result):
     before = observe()
     key = f"php-baseline-{len(before['operations'])}"
@@ -53,6 +61,8 @@ def exercise(method, path, body, expected_target, expected_result):
     require(operation["status"] == receipt["status"] == "succeeded", "immediate terminal success")
     require(operation["id"] == receipt["id"], "stored receipt ID")
     require(operation["result"] == receipt["result"], "stored receipt result")
+    require(operation["lock_key"] is None and operation["operation_version"] == 1, "released hold and pinned version")
+    require(receipt["sequence"] == 2, "record-only sequence")
     require(after["neighbor"] == before["neighbor"], "unrelated assignment and setting")
     require(not operation["native_run"], "no product Swamp run")
     require(after["jobs"] == after["engine_steps"] == 0, "no queued or engine work")
@@ -65,9 +75,13 @@ def exercise(method, path, body, expected_target, expected_result):
     replay_status, replay = request(method, path, body, key)
     require(replay_status == 202 and replay["data"] == receipt, "keyed replay")
     require(observe() == after, "replay preserved persisted state")
+    changed = ({**body, "purge_data": True} if method == "DELETE"
+               else {**body, "clients": ["grok"]})
+    refusal(method, path, changed, 409, "operation.idempotency_conflict", key)
     return {
         "http": status, "terminal": operation["status"], "operation_id": operation["id"],
-        "elapsed_ms": elapsed_ms, "replay": True, "before": before["target"],
+        "elapsed_ms": elapsed_ms, "fingerprint": operation["fingerprint"], "key_conflict": True,
+        "receipt": {key: value for key, value in receipt.items() if key not in {"created_at", "started_at", "finished_at"}}, "replay": True, "before": before["target"],
         "expected": expected, "observed": after["target"], "result": result,
         "neighbor_unchanged": True, "product_swamp_run": False,
         "queued_jobs": after["jobs"],
@@ -93,12 +107,14 @@ if case == "role_add":
         lambda actual: {**result, "role_added": True, "assignment_id": actual["assignment"]["id"]},
     )]
 elif case == "role_converge":
+    refusal("POST", path, {"role": "agent", "converge_existing": True}, 422, "validation.failed")
     effects = [exercise(
         "POST", path, {"role": "agent", "converge_existing": True, "clients": clients},
         lambda actual: {**initial, "clients": clients or None},
         lambda actual: {**result, "clients": clients},
     ) for clients in (["codex"], [])]
 elif case == "role_remove":
+    refusal("DELETE", path + "/agent", {"force": False}, 422, "validation.failed")
     require(initial["primary_agent"] and initial["clients"] == ["claude"], "removal fixture")
     effects = [exercise(
         "DELETE", path + "/agent", {"force": True, "offline": False},

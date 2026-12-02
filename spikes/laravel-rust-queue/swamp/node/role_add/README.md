@@ -5,3 +5,17 @@ From the Orbit checkout on `mig-node-tool`, run `./run-live.sh role_add`, `./run
 Each run exports the chart's pinned Gateway source and copies dependencies from the nested Gateway after comparing Composer locks. Swamp runs as `orbit` using the provisioned API key file. The stock PHP server runs inside private user, network and PID namespaces with fresh SQLite, application storage and credentials. Only loopback is available. PHP's ordinary HTTP routes, peer identity middleware, directed grants and idempotency run against fixture records. The loopback caller stands in for transport from a WireGuard peer. This exercises the record-only agent branch with real persisted changes and covers neither WireGuard transport nor host-bearing role branches.
 
 Swamp checks the HTTP receipt against an independent database observation, repeats the keyed request and checks that no additional state changed. The fixture checks the neighboring agent assignment and setting and reports the observed job, engine-step and product Swamp run counts. A private PID namespace shuts down its processes when its init exits. The final Swamp job verifies deletion of the fixture, and the launcher removes the private repository on exit.
+
+## PHP/Rust pairs
+
+On the same Instance, append `pair` to any of the three commands above. The launcher
+builds the committed Rust candidate, stages it alongside the pinned PHP source,
+and runs the operation's `pair.yaml`. Each leg starts with a fresh migrated
+database and a fresh private namespace. The candidate HTTP listener is enabled
+locally with `SPIKE_NODE_ROLES=1`.
+
+The pair compares public receipt fields apart from wall-clock timestamps,
+stored fingerprints, replay and conflicting-key behavior, assignment and client
+settings, and the absence of queued or engine work. Both runtimes are queried
+over loopback. The proof covers record-only admission and persistence. Public
+Gateway routing and event delivery require separate verification.

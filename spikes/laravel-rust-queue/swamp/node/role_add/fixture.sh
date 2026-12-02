@@ -11,20 +11,28 @@ case "$case_name" in
 esac
 repo=$(dirname -- "$bundle")
 [[ "$repo" == /home/orbit/node-php-proof.* && -f "$repo/.swamp.yaml" ]]
-fixture="$repo/fixture-$case_name"
+fixture_root="$repo/fixture-$case_name"
+owner=${3:-php}
+case "$owner" in php|rust) ;; *) exit 2 ;; esac
+fixture="$fixture_root/$owner"
 
 case "$action" in
     cleanup)
-        rm -rf -- "$fixture"
-        [[ ! -e "$fixture" ]]
+        rm -rf -- "$fixture_root"
+        [[ ! -e "$fixture_root" ]]
         printf '{"leftovers":0}\n'
         ;;
+    pair)
+        "$0" run "$case_name" php > "$repo/php.json"
+        "$0" run "$case_name" rust > "$repo/rust.json"
+        python3 "$bundle/compare.py" "$repo/php.json" "$repo/rust.json"
+        ;;
     run)
-        mkdir -- "$fixture"
-        mv -- "$repo/source" "$fixture/source"
+        mkdir -p -- "$fixture"
+        cp -a --reflink=auto "$repo/source" "$fixture/source"
         timeout --kill-after=5 90 unshare -Urnpf --kill-child --mount-proc \
             env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$fixture" TMPDIR="$fixture" \
-            bash "$0" isolated "$case_name"
+            bash "$0" isolated "$case_name" "$owner"
         ;;
     isolated)
         # The host network and all product credentials are absent from this process.
@@ -46,7 +54,12 @@ case "$action" in
             printf 'Fixture seed failed\n' >&2
             exit 1
         }
-        php -S 127.0.0.1:18431 -t public public/index.php >"$fixture/http.log" 2>&1 &
+        if [[ "$owner" == php ]]; then
+            php -S 127.0.0.1:18431 -t public public/index.php >"$fixture/http.log" 2>&1 &
+        else
+            SPIKE_NODE_ROLES=1 SPIKE_HTTP_PORT=18431 SPIKE_NATIVE_DB="$fixture/native.sqlite" \
+                "$bundle/candidate" serve >"$fixture/http.log" 2>&1 &
+        fi
         server=$!
         stop_server() {
             kill "$server" 2>/dev/null || true
