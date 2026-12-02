@@ -59,6 +59,16 @@ struct SessionInput {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct SessionTerms {
+    label: String,
+    subject: String,
+    scopes: Vec<String>,
+    ttl: String,
+    seal_to: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ProjectInput {
     server: Server,
     workspace: String,
@@ -112,12 +122,62 @@ pub struct IssuedPairing {
 pub fn session_issue(system: &impl System, input: &Value) -> Result<IssuedSession, Failure> {
     let input: SessionInput = typed(input)?;
     checked_server(&input.server)?;
+    let SessionInput { server, label, subject, scopes, ttl, seal_to } = input;
+    let terms = SessionTerms { label, subject, scopes, ttl, seal_to };
+    check_session(&terms)?;
+    let server = Run::open(system, &server, "conn.session_failed")?;
+    let answer = issue_session(&terms, |op, args| server.json(op, args))?;
+    let code = "conn.session_failed";
+    let (Some(session_id), Some(token)) = (text(&answer, "sessionId"), text(&answer, "token")) else {
+        return Err(Failure::new(code, "conn.session.issue answered no session"));
+    };
+    let granted = answer.get("scopes").and_then(Value::as_array).map(|list| list.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
+    let sealed = seal(&terms.seal_to, &serde_json::json!({"token": token}), code)?;
+    Ok(IssuedSession { session_id, scopes: granted, sealed })
+}
+
+fn check_session(input: &SessionTerms) -> Result<(), Failure> {
     if !label(&input.label) || !value(&input.subject) || !scopes(&input.scopes) || !ttl(&input.ttl) || !recipient(&input.seal_to) {
         return Err(invalid("label, subject, scopes, ttl or seal_to"));
     }
+    Ok(())
+}
+
+/// Issues one local Conn Server or T3 session inside a verified guest.
+/// The guest session receipt seals the token and its expiry together to the order's recipient.
+///
+/// # Errors
+///
+/// Refuses invalid input, an unverified guest, an existing subject or a failed session call. An uncertain issue is reported
+/// without replaying it.
+pub fn guest_session_issue(system: &impl System, input: &Value) -> Result<IssuedSession, Failure> {
+    if !crate::at::objects(input, &[&["session"]]) {
+        return Err(invalid("session must be an object"));
+    }
+    let (input, at) = crate::at::take(input).map_err(|_| invalid("guest target"))?;
+    let at = at.ok_or_else(|| invalid("at is required"))?;
+    let request: crate::guest_conn::SessionRequest = typed(&input)?;
+    check_session(&request.session)?;
+    let server = crate::guest_conn::Server::open(system, &at, &request)?;
+    let answer = issue_session(&request.session, |op, args| server.json(op, args))?;
+    let unknown = || Failure::new("conn.issue_outcome_unknown", "the issuer gave no verified private result");
+    let session_id = text(&answer, "sessionId").filter(|id| crate::guest_conn::uuid(id)).ok_or_else(unknown)?;
+    let token = text(&answer, "token").filter(|value| value.len() <= 4096 && !value.chars().any(char::is_control)).ok_or_else(unknown)?;
+    let expires_at = text(&answer, "expiresAt").filter(|time| time.len() <= 40 && !time.chars().any(char::is_control)).ok_or_else(unknown)?;
+    let mut granted: Vec<String> = serde_json::from_value(answer.get("scopes").cloned().ok_or_else(unknown)?).map_err(|_| unknown())?;
+    let mut expected = request.session.scopes.clone();
+    granted.sort_unstable();
+    expected.sort_unstable();
+    if granted != expected || answer.get("subject").and_then(Value::as_str) != Some(request.session.subject.as_str()) {
+        return Err(unknown());
+    }
+    let sealed = seal(&request.session.seal_to, &serde_json::json!({"token": token, "expires_at": expires_at}), "conn.issue_outcome_unknown")?;
+    Ok(IssuedSession { session_id, scopes: request.session.scopes, sealed })
+}
+
+fn issue_session(input: &SessionTerms, call: impl Fn(&'static str, &[&str]) -> Result<Value, Failure>) -> Result<Value, Failure> {
     let code = "conn.session_failed";
-    let server = Run::open(system, &input.server, code)?;
-    let list = server.json("conn.session.list", &["auth", "session", "list", "--json"])?;
+    let list = call("conn.session.list", &["auth", "session", "list", "--json"])?;
     if entries(&list, code)?.iter().any(|session| session.get("subject").and_then(Value::as_str) == Some(input.subject.as_str())) {
         return Err(Failure::new("conn.session_issued", "a session with this subject exists"));
     }
@@ -126,13 +186,7 @@ pub fn session_issue(system: &impl System, input: &Value) -> Result<IssuedSessio
         args.extend(["--scope", scope.as_str()]);
     }
     args.push("--json");
-    let answer = server.json("conn.session.issue", &args)?;
-    let (Some(session_id), Some(token)) = (text(&answer, "sessionId"), text(&answer, "token")) else {
-        return Err(Failure::new(code, "conn.session.issue answered no session"));
-    };
-    let granted = answer.get("scopes").and_then(Value::as_array).map(|list| list.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
-    let sealed = seal(&input.seal_to, &serde_json::json!({"token": token}), code)?;
-    Ok(IssuedSession { session_id, scopes: granted, sealed })
+    call("conn.session.issue", &args)
 }
 
 /// Makes one folder a project of the server: reads the server's project list, runs `project add` only when no project with

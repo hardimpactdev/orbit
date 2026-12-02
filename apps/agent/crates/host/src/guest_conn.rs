@@ -1,0 +1,191 @@
+//! Fixed local Conn Server and T3 session calls under the admitted numeric guest account.
+
+use std::path::Path;
+use std::time::Duration;
+
+use rustix::fs::{fstat, FileType};
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::at::At;
+use crate::guest::{read_plain, Found, Guest};
+use crate::{bounded, invalid, strings, Failure, System};
+
+const SECONDS: u32 = 15;
+const CODE: &str = "conn.guest_session_failed";
+const MAX_ANSWER: usize = 1024 * 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SessionRequest {
+    pub(crate) binary: String,
+    pub(crate) home: String,
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    pub(crate) environment_id: String,
+    pub(crate) session: crate::conn::SessionTerms,
+}
+
+pub(crate) struct Server<'a, S> {
+    system: &'a S,
+    at: &'a At,
+    guest: Guest,
+    binary: &'a str,
+    home: &'a str,
+    environment_id: &'a str,
+    uid: u32,
+    gid: u32,
+}
+
+impl<'a, S: System> Server<'a, S> {
+    pub(crate) fn open(system: &'a S, at: &'a At, request: &'a SessionRequest) -> Result<Self, Failure> {
+        let SessionRequest {
+            binary,
+            home,
+            uid,
+            gid,
+            environment_id,
+            ..
+        } = request;
+        let known_binary = matches!(
+            Path::new(binary).file_name().and_then(|name| name.to_str()),
+            Some("conn-server" | "t3")
+        );
+        let environment_valid = (1..=255).contains(&environment_id.len())
+            && environment_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte));
+        if !bounded(binary)
+            || !bounded(home)
+            || !known_binary
+            || *uid == 0
+            || *gid == 0
+            || !environment_valid
+        {
+            return Err(invalid("guest binary, home, uid, gid or environment_id"));
+        }
+        let guest = at
+            .guest_with(system, |argv| {
+                At::query_local(system, Duration::from_secs(u64::from(SECONDS)), argv)
+            })
+            .map_err(|_| Failure::new(CODE, "the local guest could not be verified"))?;
+        Ok(Self {
+            system,
+            at,
+            guest,
+            binary,
+            home,
+            environment_id,
+            uid: *uid,
+            gid: *gid,
+        })
+    }
+
+    fn check_binary(&self) -> Result<(), Failure> {
+        let untrusted = || {
+            Failure::new(
+                "conn.binary_untrusted",
+                "the guest binary path is not a trusted regular file",
+            )
+        };
+        for (index, path) in Path::new(self.binary).ancestors().enumerate() {
+            if path == Path::new("/") {
+                break;
+            }
+            let fd = self
+                .guest
+                .entry_across_mounts(path.to_str().ok_or_else(untrusted)?)
+                .map_err(|_| untrusted())?
+                .ok_or_else(untrusted)?;
+            let info = fstat(&fd).map_err(|_| untrusted())?;
+            let (uid, _) = self
+                .guest
+                .guest_ids(info.st_uid, info.st_gid)
+                .map_err(|_| untrusted())?;
+            let kind = if index == 0 {
+                FileType::RegularFile
+            } else {
+                FileType::Directory
+            };
+            if uid != 0
+                || info.st_mode & 0o022 != 0
+                || FileType::from_raw_mode(info.st_mode) != kind
+            {
+                return Err(untrusted());
+            }
+        }
+        Ok(())
+    }
+
+    fn check_environment(&self) -> Result<(), Failure> {
+        let changed = || {
+            Failure::new(
+                "conn.environment_changed",
+                "the guest home did not hold the expected environment",
+            )
+        };
+        let path = format!("{}/userdata", self.home);
+        let folder = self
+            .guest
+            .entry_across_mounts(&path)
+            .map_err(|_| changed())?
+            .ok_or_else(changed)?;
+        let Found::Plain(file) =
+            read_plain(&folder, "environment-id", 256).map_err(|_| changed())?
+        else {
+            return Err(changed());
+        };
+        if std::str::from_utf8(&file.bytes).ok().map(str::trim) != Some(self.environment_id) {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn json(&self, operation: &'static str, words: &[&str]) -> Result<Value, Failure> {
+        let still = || {
+            self.at
+                .still_with(&self.guest, |argv| {
+                    At::query_local(self.system, Duration::from_secs(u64::from(SECONDS)), argv)
+                })
+                .map_err(|_| Failure::new(CODE, "the guest changed during the session call"))
+        };
+        self.check_binary()?;
+        self.check_environment()?;
+        still()?;
+        let mut argv = vec![self.binary.to_owned()];
+        argv.extend(strings(words));
+        argv.extend(strings(&["--base-dir", self.home]));
+        let call = self.at.exec_account(
+            Duration::from_secs(u64::from(SECONDS)),
+            self.uid,
+            self.gid,
+            &argv,
+        );
+        let failed = || {
+            let code = if operation == "conn.session.issue" {
+                "conn.issue_outcome_unknown"
+            } else {
+                CODE
+            };
+            Failure::new(code, format!("{operation} gave no verified answer"))
+        };
+        let answer = self
+            .system
+            .exec_bounded(SECONDS, &call, MAX_ANSWER)
+            .map_err(|_| failed())?;
+        still().map_err(|_| failed())?;
+        self.check_environment().map_err(|_| failed())?;
+        if answer.code != Some(0) {
+            return Err(failed());
+        }
+        serde_json::from_slice(&answer.stdout).map_err(|_| failed())
+    }
+}
+
+pub(crate) fn uuid(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte),
+        })
+}

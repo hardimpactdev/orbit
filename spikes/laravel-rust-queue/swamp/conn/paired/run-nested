@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+here=$(realpath "$(dirname "$0")")
+binary=$(realpath "${1:?Pass the locked Gateway test binary}")
+
+managed() {
+    sudo -n incus exec nested-gateway --cwd /home/orbit -- runuser -u orbit -- env \
+        HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key \
+        SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 "$@"
+}
+bundle=$(managed mktemp -d /home/orbit/conn-paired.XXXXXXXX)
+cleanup() {
+    managed rm -rf --one-file-system -- "$bundle"
+    managed test ! -e "$bundle"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
+managed swamp repo init "$bundle/repo" --tool none --no-vault --json >&2
+managed sh -c 'umask 077; cat > "$1"' _ "$bundle/repo/workflows/workflow-conn-php-rust-paired.yaml" < "$here/proof.yaml"
+managed sh -c 'umask 077; cat > "$1"' _ "$bundle/run.sh" < "$here/run.sh"
+managed sh -c 'umask 077; cat > "$1"; chmod 700 "$1"' _ "$bundle/conn-tests" < "$binary"
+managed swamp workflow validate conn-php-rust-paired --repo-dir "$bundle/repo" --json >&2
+managed swamp workflow run conn-php-rust-paired --repo-dir "$bundle/repo" --input "bundle=$bundle" --timeout 900s --json

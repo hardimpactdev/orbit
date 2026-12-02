@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace App\Domain\Tasks;
 
 use App\Domain\Instances\InstancePlacement;
-use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Shared\ResourceOperationException;
 use App\Models\Instance;
 use App\Models\Operation;
@@ -22,18 +21,22 @@ final readonly class TaskProvisionIntent
     /** A task starts only as a copy of its Project's default Instance. */
     public function start(Task $group, string $caller, ?string $request): Operation
     {
+        return app(TaskStart::class)->start($group, $caller, $request);
+    }
+
+    /** Check placement after resolving the transferred instance.create key. */
+    public function assertPlacement(Task $group, ?string $key): void
+    {
         $wasClaimed = $group->status === TaskGroupStatus::Running && $group->taskable_id === null;
         try {
             InstancePlacement::taskCopy($group->project()->firstOrFail());
         } catch (ResourceOperationException $exception) {
             if ($wasClaimed) {
-                app(TaskStart::class)->releaseClaimedGroup($group->id, app(OperationIdempotency::class)->key);
+                app(TaskStart::class)->releaseClaimedGroup($group->id, $key);
             }
 
             throw $exception;
         }
-
-        return app(TaskStart::class)->start($group, $caller, $request);
     }
 
     public function assertProvisionable(Task $group, ?string $idempotencyKey = null): void

@@ -1,0 +1,70 @@
+{
+  "assert_step": "verify",
+  "candidate_binary_sha256": "0ba97c01e318d8914b8cb496691ff8a59e24ea92457c26c260fd3afb14bebefb",
+  "candidate_gateway_commit": "65385ba925e3a7492685eeddcf02bcbe84d8f9d1",
+  "case_id": "conn-0.7.0-wireguard",
+  "cleanup": {
+    "fixture_removed": true,
+    "leftovers": 0,
+    "step": "remove-runtime"
+  },
+  "conn_server_version": "0.7.0",
+  "custody": {
+    "held_session_read": true,
+    "one_time_pairing_reveal": true,
+    "second_reveal_conflict": true,
+    "secret_response_no_store": true
+  },
+  "duration_ms": 63353,
+  "ingress": {
+    "authorized_peer_admitted": true,
+    "transport": "WireGuard",
+    "unregistered_address_denied": true
+  },
+  "job": "case",
+  "observed": {
+    "live_sessions_verified": true,
+    "operations": {
+      "conn.gateway_sessions_revoke": {
+        "result": {
+          "backend": "revoked",
+          "revoked_sessions": 1
+        },
+        "status": "succeeded"
+      },
+      "conn.pairing_create": {
+        "result": {
+          "backend": "issued",
+          "pairing_id": 1,
+          "pairing_link_id": "observed"
+        },
+        "status": "succeeded"
+      },
+      "conn.pairing_revoke": {
+        "result": {
+          "backend": "revoked",
+          "revoked_sessions": 1
+        },
+        "status": "succeeded"
+      },
+      "conn.session_hold": {
+        "result": {
+          "backend": "held",
+          "pairing_id": 2,
+          "pairing_link_id": "observed"
+        },
+        "status": "succeeded"
+      }
+    }
+  },
+  "run_id": "70110901-ffaa-47d5-b717-cca0b459e500",
+  "runner": {
+    "instance": "nested-gateway",
+    "user": "orbit"
+  },
+  "scope": "Success cases through public HTTP, distinct real provider stores, and the stock and candidate durable writers. Expiries and generated link identities are normalized after validating the outcomes.",
+  "stock_gateway_commit": "7fa88fd8b2f9a85d4b614b9bb5cf59859a454c95",
+  "verdict": "passed",
+  "verified_at": "2026-12-02T16:50:17.994Z",
+  "workflow_id": "a28032b3-aad7-45dc-853d-eacd4914e00e"
+}

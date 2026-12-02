@@ -33,6 +33,7 @@ use Illuminate\Http\Client\Factory as HttpFactory;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Bus;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
@@ -53,6 +54,7 @@ use Orbit\Extensions\Conn\Domain\ConnOwedWork;
 use Orbit\Extensions\Conn\Domain\ConnRevocationProjection;
 use Orbit\Extensions\Conn\Domain\ConnSessionHoldProjection;
 use Orbit\Extensions\Conn\Domain\ConnSessionLifetime;
+use Orbit\Extensions\Conn\Domain\RustConnOperations;
 use Orbit\Extensions\Conn\Domain\T3AdminSession;
 use Orbit\Extensions\Conn\Domain\T3EnvironmentDescriptor;
 use Orbit\Extensions\Conn\Domain\T3ServerClient;
@@ -1219,4 +1221,44 @@ describe('until-revoked lifetimes, with the hourly tick disabled', function (): 
 
         expect(ConnOwedGatewayRevoke::query()->count())->toBe(0);
     });
+});
+
+it('projects an admitted Rust hold through the stock held-session writer', function (): void {
+    config(['orbit.rust_conn_operations_socket' => '/fixture/conn.sock']);
+    $operation = app(AdmitConnSessionHoldAction::class)->hold($this->host, $this->environment);
+    expect($operation)->toBeInstanceOf(Operation::class);
+    $owner = ['operation_id' => $operation->id, 'environment_id' => $this->environment->id,
+        'pairing_id' => $operation->target_id, 'caller_node_id' => $this->host->id];
+    $receipt = Arr::except(heldReceipt($operation), ['session_ref', 'link_ref']);
+    $receipt['private_result'] = Crypt::encryptString(json_encode([
+        'owner' => $owner, 'purpose' => 'held_session', 'registered_url' => $this->environment->url,
+        'link_id' => $receipt['pairing_link_id'], 'link_expires_at' => $receipt['link_expires_at'], 'credential' => 'fixture-held-session',
+    ], JSON_THROW_ON_ERROR));
+    Http::preventStrayRequests();
+    Http::fake([
+        '*/terminal-attempt' => Http::sequence()->pushStatus(409)->push([
+            'operation_id' => $operation->id, 'run_id' => $operation->state['swamp_run_id'], 'status' => 'succeeded',
+            'started_at' => now()->toISOString(), 'private_receipt' => $receipt,
+        ]),
+        '*/session-hold/link' => function (Request $request) use ($owner) {
+            expect($request['owner'])->toBe($owner)
+                ->and($request['server']['admin_session'])->toBe('private-admin-fix-login');
+
+            return Http::response(['private_result' => 'encrypted-fixture-link']);
+        },
+        '*/session-hold/redeem' => function (Request $request) {
+            expect($request['private_link'])->toBe('encrypted-fixture-link');
+
+            return Http::response([]);
+        },
+        '*/retire-attempts' => Http::response(status: 204),
+    ]);
+
+    app(RustConnOperations::class)->run($operation->id);
+
+    expect($operation->refresh()->status)->toBe(OperationStatus::Succeeded)
+        ->and(ConnPairing::query()->findOrFail($operation->target_id)->session)->toBe('fixture-held-session')
+        ->and($operation->result)->not->toHaveKey('private_result')
+        ->and($this->vault->sent)->toBe([]);
+    Http::assertSentCount(5);
 });

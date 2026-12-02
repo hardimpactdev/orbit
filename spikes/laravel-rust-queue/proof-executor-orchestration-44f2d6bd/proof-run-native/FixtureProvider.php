@@ -23,6 +23,8 @@ final class FixtureProvider extends ServiceProvider
     {
         $this->app->booted(function (): void {
             Http::preventStrayRequests();
+            $evaluator = dirname(DB::connection()->getDatabaseName()).'/evaluator';
+            config(['orbit.proof.equal_base_evaluator' => is_executable($evaluator) ? $evaluator : null]);
             Http::fake($this->reply(...));
             Queue::before(static fn (JobProcessing $event) => self::job('processing', $event->job->payload()));
             Queue::after(static fn (JobProcessed $event) => self::job('processed', $event->job->payload()));

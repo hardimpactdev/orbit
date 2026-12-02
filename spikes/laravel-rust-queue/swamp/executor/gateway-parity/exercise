@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+fixture=$1
+trap 'printf "exercise failed at line %s\n" "$LINENO" >> "$fixture/diagnostic"' ERR
+export HOME="$fixture/runtime" ORBIT_HOME="$fixture/runtime" APP_ENV=testing APP_DEBUG=false
+export DB_DATABASE="$HOME/gateway.sqlite" SPIKE_NATIVE_DB="$HOME/native.sqlite"
+export SPIKE_ROUTE_SOCKET="$HOME/rust.sock" CACHE_STORE=array SESSION_DRIVER=array
+export APP_KEY="base64:$(openssl rand -base64 32)"
+unset ORBIT_RUST_ENGINE_SOCKET
+umask 077
+cd "$fixture/source/apps/gateway"
+touch "$DB_DATABASE"
+php artisan migrate --force --no-interaction >"$HOME/migrate.log" 2>&1
+"$fixture/rust-gateway" serve >"$HOME/worker.log" 2>&1 &
+worker=$!
+trap 'kill "$worker" 2>/dev/null || true; wait "$worker" 2>/dev/null || true' EXIT
+for ((attempt=0; attempt<100; attempt++)); do
+    [[ -S "$SPIKE_ROUTE_SOCKET" ]] && break
+    kill -0 "$worker"
+    sleep 0.05
+done
+test -S "$SPIKE_ROUTE_SOCKET"
+php -d display_errors=0 -d log_errors=0 "$fixture/compare.php" "$SPIKE_ROUTE_SOCKET" 2>>"$fixture/diagnostic"

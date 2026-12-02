@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+here=$(realpath "$(dirname "$0")")
+repo=$(git -C "$here" rev-parse --show-toplevel)
+revision=$(git -C "$repo" rev-parse "${1:-HEAD}^{tree}")
+worker=$(realpath "${2:?Pass the locked Rust Gateway binary}")
+broker=$(realpath "${3:?Pass the NATS server binary}")
+
+managed() {
+    incus exec nested-gateway --cwd /home/orbit -- runuser -u orbit -- env \
+        HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key \
+        SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 "$@"
+}
+for mount in / /srv/inner-pool; do
+    usage=$(df --output=pcent "$mount" | tail -1 | tr -dc '0-9')
+    (( usage < 75 )) || { echo "Disk usage reached 75% on $mount" >&2; exit 1; }
+done
+fixture=$(managed mktemp -d /home/orbit/project-pair.XXXXXXXX)
+run=
+cleanup() {
+    local status=$?
+    trap - EXIT
+    if [[ -n "$run" ]]; then rm -f -- "$run" || status=1; fi
+    managed rm -rf -- "$fixture" && managed test ! -e "$fixture" || status=1
+    if managed test ! -e "$fixture"; then printf 'staging_bundle_removed=yes\n' >&2; fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
+managed swamp repo init "$fixture/repo" --tool none --no-vault --json >&2
+stage() {
+    managed sh -c 'umask 077; cat > "$1"; chmod "$2" "$1"' _ "$fixture/$2" "$3" < "$1"
+}
+
+git -C "$repo" archive "$revision" apps/gateway packages swamp | \
+    managed sh -c 'umask 077; cat > "$1/source.tar"' _ "$fixture"
+stage "$here/routine/run-worker-pair" run-worker-pair 700
+stage "$here/routine/start-broker.php" start-broker.php 600
+stage "$here/routine/fulfilled-slot.json" fulfilled-slot.json 600
+stage "$here/stock-captures.ts" stock-captures.ts 600
+stage "$here/provider-pair.yaml" repo/workflows/workflow-provider.yaml 600
+stage "$here/routine/worker-pair.yaml" repo/workflows/workflow-routine.yaml 600
+stage "$worker" rust-gateway 700
+stage "$broker" nats-server 700
+printf 'source_tree=%s\n' "$revision" >&2
+sha256sum "$worker" "$broker" >&2
+
+status=0
+for workflow in project-native-provider-pair project-routine-worker-pair; do
+    run=$(mktemp)
+    if ! managed swamp workflow run "$workflow" --repo-dir "$fixture/repo" --timeout 190s --json --input "bundle=$fixture" > "$run"; then
+        status=1
+        run_id=$(jq -r '.id // empty' "$run")
+        if [[ -n "$run_id" ]]; then
+            managed swamp data query "workflowRunId == \"$run_id\" && name == \"result\"" \
+                --repo-dir "$fixture/repo" --select content --json >&2 || true
+        fi
+    fi
+    cat "$run"
+    rm -f -- "$run"
+    run=
+done
+exit "$status"

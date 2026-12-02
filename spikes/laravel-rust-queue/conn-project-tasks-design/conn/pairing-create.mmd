@@ -1,32 +1,35 @@
 sequenceDiagram
-  %% Design reference e41b21770bcdcebab1299b8476b61246484a48c5. See the paired brief for exact source blobs.
-  %% status: draft
+  %% PHP: 3c2770a9d8422540e6dfd48c8af2491ee4e4cd96; Conn 0.7.0 / orbit-nats: f9f06d2cb1. See brief.
+  %% status: approved
   %% command: POST conn pairing
   %% kind: conn.pairing_create
   autonumber
   %% lane CLI icon=terminal pill=caller tone=gray
   %% lane GW icon=gateway pill=intent tone=blue
-  %% lane EN icon=workflow pill=executes tone=purple
+  %% lane SW icon=workflow pill=executes tone=purple
   %% lane T3 icon=server pill=target tone=amber
   participant CLI as Caller<br/>HTTP / MCP
   participant GW as Gateway<br/>Laravel API
-  participant EN as Rust Gateway<br/>Durable worker
-  participant T3 as T3 server<br/>Scoped API
+  participant SW as Swamp<br/>Stock worker
+  participant T3 as Conn target<br/>Server
   CLI->>GW: Request a pairing
-  %%> Command:
-  %%> - POST /api/v1/conn/environments/{environment}/pairings with the normal caller Node identity.
-  Note over GW: Fence the environment
-  %%> Requirements:
-  %%> - Require Conn, authorized Node access and an unexpired admin session. Pin environment, request policy, node and pairing row under the current environment fence. Decide before creating the row or copying a secret.
+  %%> Stock PHP:
+  %%> - POST /api/v1/conn/environments/{environment}/pairings with optional renew. Require active peer, Conn, serving Node access and an active Gateway.
+  Note over GW: Admit under the row lock
+  %%> Stock PHP:
+  %%> - Reject removal, expired admin session or renew when the caller’s latest non-held pairing is revoked. Create a caller-owned pairing. Start the pairing-targeted Operation and copy the current admin session to its vault reference.
   GW-->>CLI: 202 · Operation
-  %%> Returns:
-  %%> - Follow the Conn Operation and then the one-time pairing reveal route.
-  EN->>T3: Issue one pairing link
-  %%> How:
-  %%> - Bound authenticated POST /api/auth/pairing-token uses only this lease. Encrypt the reply directly, retaining public issue metadata and expiry.
-  Note over GW: Confirm issue and reveal
-  %%> Result:
-  %%> - Project only from a bound receipt. GET pairing consumes the reveal under the existing caller check. Never expose the link via Operation poll, receipt or log.
-  Note over EN: Settle a lost issue reply
-  %%> Retry:
-  %%> - Without an authoritative per-request lookup or replay contract, an uncertain issue stays with its original owner. Candidate issuance requires that provider capability before admission.
+  %%> Stock PHP:
+  %%> - Poll the caller-bound Operation.
+  SW->>T3: Issue the link
+  %%> Stock PHP:
+  %%> - Use the fixed scopes, generated label and sessionTtl=until-revoked. Keep the link credential in the private vault and return bound public metadata.
+  SW-->>GW: Project the issue
+  %%> Stock PHP:
+  %%> - Verify pairing and vault owner, store the encrypted credential and project metadata. Preserve answered failures and report unknown outcomes when no reply was read.
+  CLI->>GW: Reveal the pairing once
+  %%> Stock PHP:
+  %%> - GET the pairing as the owning caller. Consume an unexpired credential after successful issue, return 200 no-store, then 409 on another read. Other callers cannot reveal it.
+  Note over GW,SW: Cancel or reconcile
+  %%> Lifecycle:
+  %%> - Cancel an unstarted Operation when eligible. For a known run request cancellation and reconcile its terminal result. Start ambiguity, unreadable terminal status and timeout do not authorize a fresh provider effect.

@@ -1,0 +1,16 @@
+{
+  "assert_status": "succeeded",
+  "assert_step": "confirm-stock-and-cleanup",
+  "assertions": 431,
+  "case_id": "conn-session-hold-php-baseline",
+  "duration_ms": 96362,
+  "execution": "Swamp CLI in nested-gateway",
+  "fixture": "orbit-conn-session_hold.gozMGigz",
+  "fixture_leftovers": 0,
+  "job": "php-baseline",
+  "native_swamp_run_id": "d5261db4-8c97-4d3e-86df-30c4f869c761",
+  "provider_boundary": "fake",
+  "stock_commit": "f9f06d2cb1917ed750371897a5805e0af5b797fe",
+  "tests": 65,
+  "verdict": "passed"
+}

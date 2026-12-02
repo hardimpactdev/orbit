@@ -29,6 +29,21 @@ final readonly class ConnCleanupProjection implements DirectOperationProjection,
 
     public function apply(Operation $operation, array $data): Operation
     {
+        return $this->project($operation, $data, false);
+    }
+
+    /** @param array<string,mixed> $data */
+    public function applyRust(Operation $operation, array $data): Operation
+    {
+        return $this->project($operation, $data, true);
+    }
+
+    /** @param array<string,mixed> $data */
+    private function project(Operation $operation, array $data, bool $rust): Operation
+    {
+        if (RustConnOperations::owns($operation) !== $rust) {
+            throw new ResourceOperationException('operation.execution_forbidden', 'The revocation receipt has another writer.', 422);
+        }
         $status = OperationStatus::from(ValidatedData::string($data['status']));
         if ($status === OperationStatus::Succeeded) {
             $raw = ValidatedData::object($data['result'] ?? []);

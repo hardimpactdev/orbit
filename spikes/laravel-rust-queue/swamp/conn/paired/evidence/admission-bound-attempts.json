@@ -1,0 +1,38 @@
+{
+  "case_id": "conn-admission-bound-attempts-paired",
+  "run_id": "55594948-2788-499c-a8cb-f5d36d13cb9c",
+  "workflow_id": "391d23f6-d887-45bb-9228-01f5764ae207",
+  "job": "compare",
+  "assert_step": "confirm-paired-contracts",
+  "verdict": "passed",
+  "verified_at": "2026-12-02T14:48:36.149Z",
+  "duration_ms": 42839,
+  "runner": {
+    "instance": "nested-gateway",
+    "user": "orbit"
+  },
+  "stock_php": {
+    "commit": "f9f06d2cb1917ed750371897a5805e0af5b797fe",
+    "suites": 5,
+    "tests": 123,
+    "assertions": 722
+  },
+  "candidate": {
+    "parent": "e456184dbb",
+    "public_routing_parent": "a7b1c4cf1e",
+    "contracts": [
+      "provider loopback",
+      "launch publication receipt fence",
+      "durable attempt and terminal receipt fence"
+    ],
+    "test_binary_sha256": "5617c91dc0aab973a93aa2b5162a3f17daa734d6b7337bd4eb6d248685f36c49",
+    "workflow_sha256": "b8891b0013978a5b9d8c395f9e60196b2db2245e5de15f88ebd61acebf03f26c",
+    "runner_sha256": "5c46e4c8f374f8a0a96dc0987aff139e218b1aec57be2d569b2ad5ee426071ac"
+  },
+  "cleanup": {
+    "runner_leftovers": 0,
+    "disposable_bundle_removed": true
+  },
+  "public_route_rust_family_parity": false,
+  "scope": "Stock PHP feature fixtures and Rust contracts in the same Swamp run. The candidate effect journal uses fixture Operations. Public mutation routing, live provider parity and stock projection of the candidate receipt remain open."
+}

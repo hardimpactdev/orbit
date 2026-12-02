@@ -1,0 +1,37 @@
+{
+  "scenario_id": "project-selector-pair",
+  "runner": "nested-gateway Swamp as orbit",
+  "run_id": "c5ce075a-c1d9-42cf-b3d7-3039d5303ee0",
+  "job": "captures",
+  "assert_step": "captures-and-cleanup",
+  "assert_step_status": "succeeded",
+  "verified_at": "2026-12-02T14:47:29.348Z",
+  "duration_ms": 1283,
+  "gateway_source_commit": "f9f06d2cb1917ed750371897a5805e0af5b797fe",
+  "rust_source_commit": "35349aa6fd1f6b5aa271fe5d33030a106b4847ce",
+  "rust_test_binary_sha256": "df70f3f2f5b251426d5ab98536d44a4c5718bc9606c03e7ab7f483e6ed3e9d64",
+  "expected": {
+    "detect_capture_matches": "yes",
+    "routine_capture_matches": "yes",
+    "fixture_disposed": "yes",
+    "rust_settlement": "passed"
+  },
+  "observed": {
+    "detect_capture_matches": "yes",
+    "routine_capture_matches": "yes",
+    "fixture_disposed": "yes",
+    "rust_settlement": "passed",
+    "workflow_status": "succeeded"
+  },
+  "rust_sqlite_scope": [
+    "project.detect",
+    "project.observe",
+    "project.pr_merge",
+    "project.routine"
+  ],
+  "stock_capture_scope": [
+    "project.detect",
+    "project.routine"
+  ],
+  "php_vs_rust_parity": false
+}

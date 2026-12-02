@@ -1,0 +1,40 @@
+id: 3166432f-de16-4793-b6c1-401b7a56dd53
+name: conn-revocation-component
+version: 1
+description: Compare stock and candidate revocation selection and receipts on synthetic provider replies.
+inputs:
+  type: object
+  additionalProperties: false
+  properties:
+    fixture: {type: string, pattern: '^/home/orbit/conn-component[.][A-Za-z0-9]+$'}
+    stock: {type: string, pattern: '^/[A-Za-z0-9._/-]+$'}
+  required: [fixture, stock]
+jobs:
+- name: comparison
+  steps:
+  - name: compare-stock-and-rust
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: conn-revocation-component
+      methodName: execute
+      inputs:
+        timeout: 60000
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+          STOCK: '${{ inputs.stock }}'
+        run: |
+          set -eu
+          behavior="$STOCK/swamp/extensions/behaviors/operations/conn-revocation/mod.ts"
+          test "$(git hash-object "$behavior")" = e68b73e5b23a38a7976fbd38a46234e9cd02775a
+          deno run --allow-read="$STOCK,$FIXTURE,/tmp" --allow-write=/tmp --allow-run="$FIXTURE/conn-unit" \
+            "$FIXTURE/compare.ts" "$STOCK" "$FIXTURE/conn-unit"
+  - name: confirm-comparison
+    dependsOn: [{step: compare-stock-and-rust, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["compare-stock-and-rust"].outputs.stdout.contains('"matched":5') &&
+        steps["compare-stock-and-rust"].outputs.stdout.contains('"leftovers":0')
+      message: Each revocation component case must match its stock expectation.
+      severity: high

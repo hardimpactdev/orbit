@@ -1,0 +1,151 @@
+{
+  "branch": "migration/conn-tasks",
+  "family": "executor",
+  "operations": {
+    "executor.power_proof": {
+      "blockers": [
+        "A qualified swap-backed disposable sleep pair is required. The existing inner Instance is outside the proof scope."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:29:07Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "c84fea6a9ee50b5fe0b84aee50b53387da1c7cea",
+        "brief_path": "spikes/laravel-rust-queue/proof-executor-orchestration-44f2d6bd/executor-power-proof-review.md",
+        "path": "spikes/laravel-rust-queue/proof-executor-orchestration-44f2d6bd/executor-power-proof.mmd",
+        "revision": "R2",
+        "scope_notes": "One managed sleep on an owned swap-backed clone. Retain stock Reverb delivery, result listener, waiter and fixture-owned cleanup. Wake, discard and product power stay outside this seam.",
+        "status": "approved"
+      },
+      "family": "executor",
+      "implementation": {
+        "commit": "86902b82e9",
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/conn_tasks/executor.rs",
+          "spikes/laravel-rust-queue/src/families/conn_tasks/executor_proof.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": false
+      },
+      "kind": "executor.power_proof",
+      "stage": "in_progress",
+      "swamp_proofs": [
+        {
+          "case_id": "executor-power-proof-stock-php",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/executor/power_proof/evidence/stock-php.json",
+          "notes": "PHP contract baseline, separate from native parity case fixture-sleep-one-order.",
+          "php_vs_rust_parity": false,
+          "run_id": "bd1552fb-3164-4d46-9bd7-1f062fd4f448",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:33:10Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/executor/power_proof/proof.yaml"
+        },
+        {
+          "case_id": "executor-gateway-transition-parity",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/executor/gateway-parity/evidence/component.json",
+          "notes": "Exact Gateway terminal transitions with simulated receipts in isolated SQLite.",
+          "php_vs_rust_parity": false,
+          "run_id": "f8a3a06c-e21b-4ee7-860d-8b1a4085bbf0",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:24:58.187Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/executor/gateway-parity/proof.yaml"
+        },
+        {
+          "case_id": "executor-gateway-transition-parity",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/executor/gateway-parity/evidence/component-e456184dbb.json",
+          "notes": "Exact Gateway terminal transitions with simulated receipts in isolated SQLite.",
+          "php_vs_rust_parity": false,
+          "run_id": "561fc5f4-e2e4-4aa5-b95c-c26458cecad5",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:47:29.648Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/executor/gateway-parity/proof.yaml"
+        },
+        {
+          "case_id": "executor-gateway-transition-parity",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/executor/gateway-parity/evidence/wave-4.json",
+          "notes": "Five PHP and Rust SQLite settlements matched through the managed PHP entry point with synthetic waiter results. No executor order was sent.",
+          "php_vs_rust_parity": false,
+          "run_id": "aafa01bf-dbf3-4704-9462-626794e5fe04",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:11:18.313Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/executor/gateway-parity/proof.yaml"
+        }
+      ]
+    },
+    "executor.proof": {
+      "blockers": [
+        "An enrolled disposable executor pair is required. The Wave 4 preflight found no executor unit in the existing app guest."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:29:07Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "0ab52ffb72c8ab9502c3a121da33be8a248e41da",
+        "brief_path": "spikes/laravel-rust-queue/proof-executor-orchestration-44f2d6bd/executor-proof-review.md",
+        "path": "spikes/laravel-rust-queue/proof-executor-orchestration-44f2d6bd/executor-proof.mmd",
+        "revision": "R2",
+        "scope_notes": "One managed count=1 proof.noop coordinator on the existing Reverb, listener and waiter. Public diagnostics, burst, tamper, replay and lost-result callers stay with PHP.",
+        "status": "approved"
+      },
+      "family": "executor",
+      "implementation": {
+        "commit": "86902b82e9",
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/conn_tasks/executor.rs",
+          "spikes/laravel-rust-queue/src/families/conn_tasks/executor_proof.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": false
+      },
+      "kind": "executor.proof",
+      "stage": "in_progress",
+      "swamp_proofs": [
+        {
+          "case_id": "executor-proof-stock-php",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/executor/proof/evidence/stock-php.json",
+          "notes": "PHP contract baseline, separate from native parity case fixture-noop-one-round-trip.",
+          "php_vs_rust_parity": false,
+          "run_id": "99b13369-d5ed-4bee-979b-6e83c174dbea",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:33:10Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/executor/proof/proof.yaml"
+        },
+        {
+          "case_id": "executor-gateway-transition-parity",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/executor/gateway-parity/evidence/component.json",
+          "notes": "Exact Gateway terminal transitions with simulated receipts in isolated SQLite.",
+          "php_vs_rust_parity": false,
+          "run_id": "f8a3a06c-e21b-4ee7-860d-8b1a4085bbf0",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:24:58.187Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/executor/gateway-parity/proof.yaml"
+        },
+        {
+          "case_id": "executor-gateway-transition-parity",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/executor/gateway-parity/evidence/component-e456184dbb.json",
+          "notes": "Exact Gateway terminal transitions with simulated receipts in isolated SQLite.",
+          "php_vs_rust_parity": false,
+          "run_id": "561fc5f4-e2e4-4aa5-b95c-c26458cecad5",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:47:29.648Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/executor/gateway-parity/proof.yaml"
+        },
+        {
+          "case_id": "executor-gateway-transition-parity",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/executor/gateway-parity/evidence/wave-4.json",
+          "notes": "Five PHP and Rust SQLite settlements matched through the managed PHP entry point with synthetic waiter results. No executor order was sent.",
+          "php_vs_rust_parity": false,
+          "run_id": "aafa01bf-dbf3-4704-9462-626794e5fe04",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:11:18.313Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/executor/gateway-parity/proof.yaml"
+        }
+      ]
+    }
+  },
+  "owner_instance": "mig-conn-tasks",
+  "schema_version": 1,
+  "updated_at": "2026-12-02T15:11:18.313Z"
+}

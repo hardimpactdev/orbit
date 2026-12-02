@@ -1,0 +1,19 @@
+{
+  "assert_step": "stock-and-cleanup",
+  "case_id": "tasks-dependency-merge-registry-base-stock",
+  "completed_at": "2026-12-02T14:15:29.642Z",
+  "environment": "nested-gateway",
+  "expected": {
+    "fixture_disposed": true,
+    "stock_contract": "passed"
+  },
+  "job": "baseline",
+  "observed": {
+    "fixture_disposed": true,
+    "stock_contract": "passed"
+  },
+  "php_vs_rust_parity": false,
+  "run_id": "fba430ff-5f99-40f2-8998-077b7e52b90d",
+  "started_at": "2026-12-02T14:15:21.576Z",
+  "stock_commit": "fdd9c1e3f5b621a8f2f1ea1670d19194f0ac96e5"
+}

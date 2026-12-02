@@ -1,0 +1,67 @@
+{
+  "assert_step": "verify",
+  "base_commit": "60793c2f3661caad11ae047d9b92273fc6885bf8",
+  "candidate_binary_sha256": "004ae3845da9855aa9e61a8de9203249ffc5a9c8fda79de707956e526ea8f5b7",
+  "candidate_gateway_commit": "67517632535a3a9d2d1f505f209936b15d1d72de",
+  "case_id": "conn-public-provider-pair",
+  "cleanup": {
+    "fixture_removed": true,
+    "leftovers": 0,
+    "step": "remove-runtime"
+  },
+  "duration_ms": 34427,
+  "full_native_parity": false,
+  "job": "case",
+  "observed": {
+    "operations": {
+      "conn.gateway_sessions_revoke": {
+        "result": {
+          "backend": "revoked",
+          "revoked_sessions": 1
+        },
+        "status": "succeeded"
+      },
+      "conn.pairing_create": {
+        "result": {
+          "backend": "issued",
+          "pairing_id": 1,
+          "pairing_link_id": "fixture-link-1"
+        },
+        "status": "succeeded"
+      },
+      "conn.pairing_revoke": {
+        "result": {
+          "backend": "revoked",
+          "revoked_sessions": 1
+        },
+        "status": "succeeded"
+      },
+      "conn.session_hold": {
+        "result": {
+          "backend": "held",
+          "pairing_id": 2,
+          "pairing_link_id": "fixture-link-2"
+        },
+        "status": "succeeded"
+      }
+    },
+    "provider_calls": {
+      "inventory": 2,
+      "issue": 2,
+      "link": 1,
+      "redeem": 1,
+      "session": 2
+    }
+  },
+  "remaining": "Real Conn Server 0.7.0, network WireGuard ingress, additional error and uncertain-reply cases, and MCP/CLI coverage.",
+  "run_id": "10fc9694-2a39-4512-9d8e-ad3b8488b4e9",
+  "runner": {
+    "instance": "nested-gateway",
+    "user": "orbit"
+  },
+  "scope": "Both owners went through loopback HTTP and the Gateway front controller, with the caller bound to its seeded peer address. The PHP leg ran the stock native workflows on disposable Swamp serve and its own labeled worker. The Rust leg used the private Unix socket. Both called independent loopback providers implementing the Conn wire contract. The pair compared normalized successful public polls, keyed replays, protected credential custody, revocation and cleanup projection, and request counts.",
+  "stock_gateway_commit": "7fa88fd8b2f9a85d4b614b9bb5cf59859a454c95",
+  "verdict": "passed",
+  "verified_at": "2026-12-02T16:26:22.449Z",
+  "workflow_id": "a28032b3-aad7-45dc-853d-eacd4914e00e"
+}

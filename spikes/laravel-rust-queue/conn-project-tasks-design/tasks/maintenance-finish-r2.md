@@ -1,6 +1,12 @@
 # tasks.maintenance_finish R2
 
-Draft for owner review on Beast 4225, `t3/f189966d`. [R2 numbered chart](maintenance-finish-r2.mmd) · chart blob `c6821140addc5e760e368ab0a0c5074106b4bfc3`. [R1 chart](maintenance-finish.mmd) · [R1 brief](maintenance-finish.md) · pair commit `a791f05be0eadcf8487fbf136647fcab44e8fc46` · chart blob `7b56648dba64731d5cdc7d2559d1cd792fbe0b14` · brief blob `861dd2ac7042df40d1f1b1b281300b978497adfa`.
+Draft for owner review on Beast 4225, `t3/f189966d`. [R2 numbered chart](maintenance-finish-r2.mmd) · chart blob `52e469fbaf5d7795118dbd91a1cc035a65f238b4`. [R1 chart](maintenance-finish.mmd) · [R1 brief](maintenance-finish.md) · pair commit `a791f05be0eadcf8487fbf136647fcab44e8fc46` · chart blob `7b56648dba64731d5cdc7d2559d1cd792fbe0b14` · brief blob `861dd2ac7042df40d1f1b1b281300b978497adfa`.
+
+## Phase 1 stock review
+
+Stock baseline `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`. Landed executor and NATS review through `f9f06d2cb1917ed750371897a5805e0af5b797fe`.
+
+Keep the stock record and completion in the outer observe transaction. The later #4488 provision-capacity handling does not change this finish path. A separate eligibility RPC adds an exchange under the flock and removes zero reads, writes or phases. Defer a Rust writer until it can own the containing observe transaction and all its effects on one connection.
 
 ## Transaction and refusal order
 
@@ -14,24 +20,7 @@ Under the flock and nested PHP transaction, `TaskCancelIntent::capture` locks th
 
 On success PHP uses `StartOperationAction::record` with the usual version and Node checks, idempotency and unique lock-key handling. The terminal result is `{group_id, instance_id: null, released: true}`. PHP calls `TaskGroupEnding::settle` only for a newly created row, completing the group, clearing the workspace association and reservation/capacity wait, and keeping the completed subtasks. Normal Task and Operation event hooks still run. The nested transaction stays under the enclosing PHP transaction. Keep the flock's existing extent through nested admission and settlement.
 
-When the keyed finish attempt throws `ResourceOperationException`, its nested transaction rolls back any finish writes and the outer projection applies `TaskAssistance::apply(RemovalFailure)` with `Maintenance cleanup admission refused: <error_code>`. The outer writes already reached, including watch and settling/completion stamps, can still commit with the Assistance and observe result. A typed reducer verdict follows the same refusal path and precedence. An uncaught failure still unwinds the outer transaction and its nested writes. A later delivery follows the existing observe terminal guard and keyed replay. It adds no pending finish worker or cancellation protocol.
-
-## Proposed reducer boundary
-
-PHP retains all admission, database reads and writes, flock, idempotency, domain exception construction, observation and Assistance. Within the locked nested capture, PHP derives six booleans from trusted same-connection reads for the selected ended-PR branch. The reducer evaluates only their conjunction and refusal order. It returns `not_settling` if any of the first five are false, then `workspace_ownership_refused` if workspace absence is false, otherwise `eligible`.
-
-| Copied fact | Derived in PHP from the locked snapshot |
-| --- | --- |
-| `maintenance_present` | Maintenance data exists |
-| `settling` | Current group status is settling |
-| `subtasks_completed` | The stock incomplete-subtask query has no row |
-| `exact_ended_published_pr` | The linked publish Operation satisfies the kind, group, success and result URL filters, the group PR matches its watch, and that watch is merged or closed |
-| `linked_check_passed` | The linked check Operation satisfies the kind, group, success and passed-result filters |
-| `workspace_absent` | The locked group's `taskable_id` is null |
-
-Select the boundary only for the known ended-PR invocation with a configured trusted local endpoint and compatible protocol. Use a single private Unix request and reply with a fixed version, correlation ID and the six booleans. A proposed initial cap is 1 KiB per frame and 25 ms total for connect, write and response under the flock. These are design limits, with no measured latency claim. The contract carries no secrets, raw provider data, database path, SQL or descriptors. Use a Gateway-private socket accessible only to the authenticated local service and Gateway caller. The reducer can neither query SQLite nor apply an effect. PHP maps a valid reply to the existing eligibility outcome. An absent, invalid or late reply uses the identical local predicate over the same captured facts before the finish record and ignores any later response. Out-of-scope callers take the stock PHP predicate. This preserves the outcome across transport failure and avoids a new Assistance or Operation result solely because the reducer is unavailable.
-
-The diagram expands R1's three main-path rows into eight stock rows. The selected candidate adds a request and reply for ten main-path rows. It removes zero database reads or writes and zero runtime workflows compared with stock. Credit covers only the eligibility arithmetic. PHP remains the sole writer and owner of the durable kind.
+When the keyed finish attempt throws `ResourceOperationException`, its nested transaction rolls back any finish writes and the outer projection applies `TaskAssistance::apply(RemovalFailure)` with `Maintenance cleanup admission refused: <error_code>`. The outer writes already reached, including watch and settling/completion stamps, can still commit with the Assistance and observe result. An uncaught failure still unwinds the outer transaction and its nested writes. A later delivery follows the existing observe terminal guard and keyed replay. It adds no pending finish worker or cancellation protocol.
 
 ## Exact writer gap
 
@@ -41,9 +30,9 @@ The loaded direct declaration `operation-task-cancel` and `TaskCancelProjection`
 
 ## One planned ordinary PHP comparison
 
-Use equivalent existing disposable fixtures. Deliver one ordinary controlled successful observe result through the current PHP projection on each leg. The bound Project and initial watch must match, with a completed-subtask group able to enter settling, no workspace or held work, the exact linked passed check and a successful matching publication for the PR observed merged or closed. The stock leg takes the local predicate. The candidate leg uses the private reducer, and traces must show that PHP consumed its valid reply. Keep the containing observe result equivalent and free of other group admissions.
+Use equivalent existing disposable fixtures. Deliver one ordinary controlled successful observe result through the current PHP projection on each leg. The bound Project and initial watch must match, with a completed-subtask group able to enter settling, no workspace or held work, the exact linked passed check and a successful matching publication for the PR observed merged or closed. Keep the containing observe result equivalent and free of other group admissions.
 
-Independently read the observe Operation, group, subtasks, linked check and publication and the finish Operation after the outer commit. Assert the exact watch number and ended state, completion stamp and completed status, retained completed subtasks, matching derived key and fingerprint, and one succeeded finish with `released=true`, `instance_id=null`, no run ID and no retained lock. Match the finish input and target to the group and Project. Re-deliver the same observe result and check independently that the finish ID and content, completed group and retained links persist, and that the row count does not rise. The stock leg expects zero reducer exchanges. The candidate expects exactly one bounded request/reply on first delivery and zero on re-delivery. Both expect one outer commit for the initial projection, zero finish Swamp submissions, zero provider calls from the finish and zero signed Node orders. Count the native runner or pre-existing observe lifecycle separately. The comparison remains unrun.
+Independently read the observe Operation, group, subtasks, linked check and publication and the finish Operation after the outer commit. Assert the exact watch number and ended state, completion stamp and completed status, retained completed subtasks, matching derived key and fingerprint, and one succeeded finish with `released=true`, `instance_id=null`, no run ID and no retained lock. Match the finish input and target to the group and Project. Re-deliver the same observe result and check independently that the finish ID and content, completed group and retained links persist, and that the row count does not rise. Expect one outer commit for the initial projection, zero finish Swamp submissions, zero provider calls from the finish and zero signed Node orders. Count the native runner or pre-existing observe lifecycle separately. The comparison remains unrun.
 
 ## Source pins
 

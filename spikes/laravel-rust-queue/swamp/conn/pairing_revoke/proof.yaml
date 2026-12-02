@@ -1,0 +1,38 @@
+id: 261cfadc-a982-456c-8abe-e1ee86927115
+name: conn-pairing-revoke-php-baseline
+version: 1
+description: Run the stock PHP feature baseline for conn.pairing_revoke with fake external boundaries.
+inputs:
+  type: object
+  additionalProperties: false
+  properties:
+    repo: {type: string, pattern: '^/[A-Za-z0-9._/-]+$'}
+    vendor: {type: string, pattern: '^/[A-Za-z0-9._/-]+$'}
+  required: [repo, vendor]
+jobs:
+- name: php-baseline
+  steps:
+  - name: run-stock-tests
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: conn-pairing-revoke-php-baseline
+      methodName: execute
+      inputs:
+        timeout: 360000
+        env:
+          REPO: '${{ inputs.repo }}'
+          VENDOR: '${{ inputs.vendor }}'
+        run: >-
+          bash "$REPO/spikes/laravel-rust-queue/swamp/conn/php-baseline.sh"
+          pairing_revoke "$REPO" "$VENDOR"
+  - name: confirm-stock-and-cleanup
+    dependsOn: [{step: run-stock-tests, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["run-stock-tests"].outputs.stdout.contains('"scenario":"pairing_revoke"') &&
+        steps["run-stock-tests"].outputs.stdout.contains('"provider":"fake"') &&
+        steps["run-stock-tests"].outputs.stdout.contains('"leftovers":0')
+      message: The isolated stock PHP suite must pass and remove its fixture.
+      severity: high

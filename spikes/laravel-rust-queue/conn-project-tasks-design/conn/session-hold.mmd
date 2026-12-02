@@ -1,32 +1,32 @@
 sequenceDiagram
-  %% Design reference e41b21770bcdcebab1299b8476b61246484a48c5. See the paired brief for exact source blobs.
-  %% status: draft
+  %% PHP: 3c2770a9d8422540e6dfd48c8af2491ee4e4cd96; Conn 0.7.0 / orbit-nats: f9f06d2cb1. See brief.
+  %% status: approved
   %% command: GET conn environment session
   %% kind: conn.session_hold
   autonumber
   %% lane CLI icon=terminal pill=caller tone=gray
   %% lane GW icon=gateway pill=intent tone=blue
-  %% lane EN icon=workflow pill=executes tone=purple
+  %% lane SW icon=workflow pill=executes tone=purple
   %% lane T3 icon=server pill=target tone=amber
   participant CLI as Caller<br/>HTTP / MCP
   participant GW as Gateway<br/>Laravel API
-  participant EN as Rust Gateway<br/>Durable worker
-  participant T3 as T3 server<br/>Scoped API
-  CLI->>GW: Read held session
-  %%> Command:
-  %%> - GET /api/v1/conn/environments/{environment}/session. First miss admits once. A current held session returns 200 with Cache-Control no-store.
-  Note over GW: Bind one hold or renewal
-  %%> Requirements:
-  %%> - Require caller access, container, running power state and unexpired admin session. Preserve the environment fence, deduped first read and separate renewal ownership.
-  GW-->>CLI: 202 · Operation
-  %%> Returns:
-  %%> - Read the secret through the same authorized session route only after settlement.
-  EN->>T3: Mint then redeem the link
-  %%> How:
-  %%> - Use one scoped admin lease and encrypt the intermediate link. Persist each distinct effect claim and correlate issue and exchange before proceeding.
-  Note over GW: Store the held session
-  %%> Result:
-  %%> - Seal the new bearer, project only identity and expiry, retain a usable old session until confirmed renewal, and retire execution copies.
-  Note over EN: Resolve ambiguous effects
-  %%> Retry:
-  %%> - Lost responses require provider-supported issuance and redemption recovery. Do not start the candidate until both are available.
+  participant SW as Swamp<br/>Stock worker
+  participant T3 as Conn target<br/>Server
+  CLI->>GW: Read a held session
+  %%> Stock PHP:
+  %%> - GET /api/v1/conn/environments/{environment}/session as a peer with serving Node access. Under the environment row lock, return the caller’s open Operation or current hold. Otherwise admit one.
+  Note over GW: Check hold eligibility
+  %%> Stock PHP:
+  %%> - Require a container, reject removal, stopped power and expired admin session for new holds. The sweeper can admit a renewal tied to the previous pairing.
+  GW-->>CLI: 202 or 200 no-store
+  %%> Stock PHP:
+  %%> - Poll the Operation on 202, then repeat the same authorized GET for the held bearer.
+  SW->>T3: Issue and redeem the link
+  %%> Stock PHP:
+  %%> - At preparation copy the current admin session, then issue and redeem a scoped, private pairing. Keep the intermediate link and held bearer out of public results.
+  SW-->>GW: Project or withdraw
+  %%> Stock PHP:
+  %%> - Store an owner-bound encrypted session. Withdraw a replaced session only after success. An already withdrawn hold owes revoke. Answered failures and uncertain effects have different withdrawal paths. Delete execution copies.
+  Note over GW,SW: Cancel or reconcile
+  %%> Lifecycle:
+  %%> - Cancel an unstarted Operation when eligible. For a known run request cancellation and reconcile its terminal result. Start ambiguity, unreadable terminal status and timeout do not authorize a fresh provider effect.

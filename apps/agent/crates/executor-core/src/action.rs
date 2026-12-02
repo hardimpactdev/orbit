@@ -61,11 +61,11 @@ macro_rules! actions {
             }
 
             /// How the journal keeps one order of this action from acting twice: the table's flag, except that a
-            /// `systemd.unit.restart` with `parity: true` journals its note before it restarts, so it is once per order and
-            /// its recovery reads the note (docs/reference/executor.md#the-host-family), and that a `systemd.unit.read` or a
+            /// parity or invocation-guarded `systemd.unit.restart` journals its note before it restarts, so it is once per
+            /// order and recovery reads the note (docs/reference/executor.md#the-host-family). A `systemd.unit.read` or a
             /// `docker.container.read` with `replay: "first"` journals its first answer (docs/reference/executor.md#journaled-reads).
             pub fn replay(self, input: &serde_json::Value) -> Replay {
-                if self == Self::SystemdUnitRestart && input.get("parity") == Some(&serde_json::Value::Bool(true)) {
+                if self == Self::SystemdUnitRestart && (input.get("parity") == Some(&serde_json::Value::Bool(true)) || input.get("expect_invocation").is_some()) {
                     Replay::OncePerOrder
                 } else if matches!(self, Self::SystemdUnitRead | Self::DockerContainerRead) && input.get("replay").and_then(serde_json::Value::as_str) == Some("first") {
                     Replay::First
@@ -184,6 +184,8 @@ actions! {
     /// Apply one set of configuration files that share a lock: guard, write, validate, load, and roll back on failure
     /// (ADR 0271 N3). Its target is the Node, so the Node's sets apply one at a time.
     ConfigApply = "config.apply", Host, Node, fenced;
+    /// Issue one session in a local guest, with the credential sealed to the order's recipient. Its target is the Node.
+    ConnGuestSessionIssue = "conn.guest_session.issue", Host, Node, issues_once;
     /// Issue one pairing link of a Conn Server, its code sealed to the Gateway (ADR 0271 N3). Its target is the Node.
     ConnPairingIssue = "conn.pairing.issue", Host, Node, issues_once;
     /// Make one folder a project of a Conn Server (ADR 0271 N3). Its target is the Node.
@@ -584,6 +586,8 @@ mod tests {
         assert!(Action::SystemdUnitRestart.at_most_once() && !Action::SystemdUnitEnsure.at_most_once());
         let parity = serde_json::json!({"unit": "web.service", "parity": true});
         assert_eq!(Action::SystemdUnitRestart.replay(&parity), Replay::OncePerOrder);
+        let guarded = serde_json::json!({"unit": "web.service", "expect_invocation": "9d77ff10660644f4b5c3927934dc8301"});
+        assert_eq!(Action::SystemdUnitRestart.replay(&guarded), Replay::OncePerOrder);
         assert_eq!(Action::SystemdUnitRestart.replay(&serde_json::json!({"unit": "web.service", "parity": false})), Replay::AtMostOnce);
         assert_eq!(Action::SystemdUnitSignal.replay(&parity), Replay::AtMostOnce);
         assert_eq!(Action::DockerContainerRestart.replay(&serde_json::json!({})), Replay::OncePerOrder);

@@ -15,7 +15,8 @@ final readonly class TaskPullRequestReadyProjection extends TaskPullRequestProje
     {
         $this->requireHead($operation, $receipt, 'head');
         $reviewers = $receipt['reviewers'] ?? null;
-        if (($receipt['draft'] ?? null) !== false || ! is_array($reviewers) || ! array_is_list($reviewers) || array_any($reviewers, static fn (mixed $login): bool => ! is_string($login))
+        if (($receipt['pull_request'] ?? null) !== $operation->input['pr_number']
+            || ($receipt['draft'] ?? null) !== false || ! is_array($reviewers) || ! array_is_list($reviewers) || array_any($reviewers, static fn (mixed $login): bool => ! is_string($login))
             || ($operation->input['mode'] === 'manual' && ! array_any($reviewers, static fn (string $login): bool => strcasecmp($login, ValidatedData::string($operation->input['reviewer'])) === 0))) {
             throw new ResourceOperationException('operation.invalid_result', 'The native receipt does not show a ready PR with its requested review.', 422);
         }

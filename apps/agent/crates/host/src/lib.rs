@@ -51,6 +51,8 @@ mod acl;
 mod archive;
 mod at;
 mod guest;
+mod guest_conn;
+mod guest_task;
 mod busy;
 mod conn;
 mod config;
@@ -139,7 +141,7 @@ pub use nft::{nft_counter_read, nft_table_ensure, Counter, Counters};
 pub use account_ensure::account_ensure;
 pub use acl::{acl_ensure, Acl, Reason, Skipped};
 pub use archive::{archive_pack, archive_unpack, Packed};
-pub use conn::{pairing_issue, project_ensure, session_issue, IssuedPairing, IssuedSession};
+pub use conn::{guest_session_issue, pairing_issue, project_ensure, session_issue, IssuedPairing, IssuedSession};
 pub use busy::{cgroup_busy_read, tcp_listen_read, user_tty_read};
 pub use config::config_apply;
 pub use mysql::{mysql_database_ensure, mysql_dump, mysql_grant_ensure, mysql_restore, mysql_role_ensure};
@@ -299,6 +301,20 @@ pub trait System {
         }
         let output = child.wait_with_output().map_err(|error| error.to_string())?;
         Ok(Exit { code: output.status.code(), stdout: output.stdout, stderr: output.stderr })
+    }
+
+    /// Runs a fixed command with bounded stdout and discards stderr.
+    ///
+    /// # Errors
+    ///
+    /// The command could not be captured within the output limit.
+    fn exec_bounded(&self, seconds: u32, argv: &[String], limit: usize) -> Result<Exit, String> {
+        let mut answer = self.exec(seconds, argv, None)?;
+        if answer.stdout.len() > limit {
+            return Err("stdout limit exceeded".to_owned());
+        }
+        answer.stderr.clear();
+        Ok(answer)
     }
 
     /// The owner a Conn Server binary and every folder above it must have: root on a Node.
@@ -540,6 +556,31 @@ impl System for NodeSystem {
         }
     }
 
+    fn exec_bounded(&self, seconds: u32, argv: &[String], limit: usize) -> Result<Exit, String> {
+        use std::io::Read as _;
+        use std::process::Stdio;
+
+        let mut child = Command::new(TIMEOUT)
+            .args(["--kill-after=1", &seconds.to_string()])
+            .args(argv)
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| error.to_string())?;
+        let mut bytes = Vec::new();
+        let captured = child.stdout.take().ok_or_else(|| "stdout unavailable".to_owned()).and_then(|pipe| {
+            pipe.take(u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1)).read_to_end(&mut bytes).map_err(|error| error.to_string())
+        });
+        let status = child.wait().map_err(|error| error.to_string())?;
+        captured?;
+        if bytes.len() > limit {
+            return Err("stdout limit exceeded".to_owned());
+        }
+        Ok(Exit { code: status.code(), stdout: bytes, stderr: Vec::new() })
+    }
+
     fn blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
         std::fs::read(self.blobs.join(sha256)).map_err(|error| error.to_string())
     }
@@ -708,7 +749,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "systemd.unit.ensure", &["systemd.unit.strict", "systemd.unit.strict_parity"]),
         // `systemd.unit.restart` takes `parity` and its fields `enabled`, `expect_invocation`, `call_ms`, `polls` and `poll_ms`: the
         // unit branch of `process.restart`, once per order with its journaled note.
-        (5, "systemd.unit.restart", &["systemd.unit.restart_parity"]),
+        (5, "systemd.unit.restart", &["systemd.unit.restart_parity", "systemd.unit.restart_guest_guard", "systemd.unit.restart_guest_members"]),
         // `systemd.unit.read` takes `replay: "first"`: the journal answers its first answer to every later delivery of its order.
         (5, "systemd.unit.read", &["systemd.unit.read_replay"]),
         // `file.read` takes `content: {offset, length}`: one range of a plain file's bytes, beside the whole file's digest.

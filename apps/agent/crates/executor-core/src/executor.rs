@@ -615,7 +615,7 @@ mod tests {
         fields["target"] = match action {
             "instance.fetch_branch" => "7:fetch-12",
             // A Route or DNS action targets its Node.
-            "tls.ensure_csr" | "config.apply" | "file.ensure" | "conn.session.issue" | "conn.pairing.issue" | "ufw.ensure_rule" => "7",
+            "tls.ensure_csr" | "config.apply" | "file.ensure" | "conn.guest_session.issue" | "conn.session.issue" | "conn.pairing.issue" | "ufw.ensure_rule" => "7",
             _ => "12",
         }
         .into();
@@ -1241,7 +1241,7 @@ mod tests {
 
     #[test]
     fn an_interrupted_conn_issue_is_never_run_again_and_its_repeat_answers_the_refusal() {
-        for action in ["conn.session.issue", "conn.pairing.issue"] {
+        for action in ["conn.guest_session.issue", "conn.session.issue", "conn.pairing.issue"] {
             let directory = tempfile::tempdir().expect("scratch");
             let path = directory.path().join("journal");
             let first = sync_order(action, "t3", N1, NOW + 5000);

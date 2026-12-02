@@ -4,12 +4,15 @@ declare(strict_types=1);
 
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Proof\ProofVerifyProjection;
+use App\Domain\Proof\RustProofEvaluator;
+use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Swamp\NativeRunResult;
 use App\Models\Node;
 use App\Models\Operation;
 use App\Models\Project;
 use App\Models\Task;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
+use Illuminate\Support\Facades\Process;
 
 uses(LazilyRefreshDatabase::class);
 
@@ -175,4 +178,25 @@ describe('a report longer than the native step summary', function (): void {
             ->and($projected->result['executor_error'])->toBe('unknown')
             ->and($projected->result['cases'])->toHaveCount(81);
     });
+});
+
+it('uses the pinned Verify evaluator only after validating the native run', function (): void {
+    $operation = verifyOperation();
+    $operation->update(['state' => [...$operation->state, RustProofEvaluator::StateKey => '/fixture/evaluator']]);
+    $evaluator = Process::class;
+    $evaluator::fake(['*proof:verify-report*' => $evaluator::result(json_encode([
+        'operation' => $operation->id, 'run' => VERIFY_RUN_ID,
+        'verdict' => ['status' => 'failed', 'error_code' => 'proof.executor_unknown', 'cases' => [], 'batches' => [], 'executor' => null, 'executor_error' => 'unknown'],
+    ], JSON_THROW_ON_ERROR))]);
+    $projection = app(ProofVerifyProjection::class);
+    $terminal = verifyEnded('succeeded', VERIFY_PASSED);
+    expect(fn () => $projection->apply($operation, [...$terminal, 'run_id' => 'wrong-run']))
+        ->toThrow(ResourceOperationException::class);
+    $evaluator::assertNothingRan();
+
+    $result = $projection->apply($operation, $terminal);
+    expect($result->status)->toBe(OperationStatus::Failed)
+        ->and($result->error_code)->toBe('proof.executor_unknown')
+        ->and($result->result['executor_error'])->toBe('unknown');
+    $evaluator::assertRan(static fn ($process): bool => $process->command === ['/fixture/evaluator', 'proof:verify-report']);
 });

@@ -1,15 +1,14 @@
 sequenceDiagram
   %% R2 for the keyed ended-published-PR observation. R1 is a791f05be0eadcf8487fbf136647fcab44e8fc46. The paired brief pins the PHP path and Cancel writer gap.
+  %% Phase 1 stock review at 3c2770a9d8422540e6dfd48c8af2491ee4e4cd96.
   %% status: draft
   %% command: internal · maintenance finish
   %% kind: tasks.maintenance_finish
   autonumber
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane DB icon=server pill=target tone=amber
-  %% lane RU icon=workflow pill=observer tone=purple
   participant GW as Gateway<br/>PHP transaction
   participant DB as Gateway store<br/>Same connection
-  participant RU as Rust reducer<br/>Private local IPC
   Note over GW: Apply observe result
   %%> Requirements:
   %%> - A successful project.observe result enters ProjectMaintenanceProjection::apply. Lock the Operation in its outer transaction. A terminal Operation returns immediately.
@@ -27,20 +26,7 @@ sequenceDiagram
   %%> - PHP checks the Tasks extension and replays the derived key before acquiring the group flock without waiting. Check replay again under the flock. Preserve the existing key-conflict and lock-contention paths.
   GW->>DB: Check owners and facts
   %%> Requirements:
-  %%> - Refuse a held task_group lock key even for a terminal row, an open ending owner, or a nonterminal root under exceptCancelWait. In the nested finish transaction relock the group and copy exact eligibility facts from the same write connection. Stock refusals before the fact read take no reducer call.
-  opt Reducer selected
-    GW->>RU: Send copied facts<br/>one bounded local request
-    %%> Inputs:
-    %%> - Pass booleans derived from the locked reads for maintenance and settling, completed subtasks, exact ended published PR, bound passed check and workspace absence. Include version and a response correlation ID. PHP keeps its flock and database connection.
-    RU-->>GW: Return eligibility verdict
-    %%> Returns:
-    %%> - Return eligible, not_settling or workspace_ownership_refused in the same order as PHP. The reducer owns only this decision. Its reply contains no database input or mutation plan.
-    opt Reply unavailable
-      Note over GW: Use the PHP predicate
-      %%> Retry:
-      %%> - On a bad or late reply, use the same local predicate on the same captured facts before the finish record. Ignore the reply after the deadline. The bounded call holds no external work after rollback or crash.
-    end
-  end
+  %%> - Refuse a held task_group lock key even for a terminal row, an open ending owner, or a nonterminal root under exceptCancelWait. In the nested finish transaction relock the group and evaluate eligibility on the same connection that wrote the watch and completion stamps.
   alt Finish admitted
     GW->>DB: Record and settle together
     %%> Result:
@@ -52,4 +38,4 @@ sequenceDiagram
   end
   GW->>DB: Project observe and commit
   %%> Result:
-  %%> - Complete the remaining PHP observe projection and commit the outer transaction. An uncaught failure rolls back the observe and finish writes together. Re-delivery of the same terminal observation skips the exchange and adds zero finish rows.
+  %%> - Complete the remaining PHP observe projection and commit the outer transaction. An uncaught failure rolls back the observe and finish writes together. Re-delivery of the same terminal observation adds zero finish rows.

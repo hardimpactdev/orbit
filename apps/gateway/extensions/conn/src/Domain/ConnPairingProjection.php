@@ -15,6 +15,7 @@ use Illuminate\Support\Arr;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Orbit\Extensions\Conn\Models\ConnPairing;
+use SensitiveParameter;
 
 /** Shared terminal delivery imports the native protected output into the existing owner record. */
 final readonly class ConnPairingProjection implements DirectOperationProjection
@@ -31,8 +32,23 @@ final readonly class ConnPairingProjection implements DirectOperationProjection
 
     public function apply(Operation $operation, array $data): Operation
     {
-        return DB::transaction(function () use ($operation, $data): Operation {
+        return $this->project($operation, $data, null, false);
+    }
+
+    /** @param array<string,mixed> $data */
+    public function applyRust(Operation $operation, array $data, #[SensitiveParameter] ?string $credential): Operation
+    {
+        return $this->project($operation, $data, $credential, true);
+    }
+
+    /** @param array<string,mixed> $data */
+    private function project(Operation $operation, array $data, #[SensitiveParameter] ?string $credential, bool $rust): Operation
+    {
+        return DB::transaction(function () use ($operation, $data, $credential, $rust): Operation {
             $operation->setRawAttributes(Operation::query()->whereKey($operation->id)->lockForUpdate()->firstOrFail()->getAttributes(), true);
+            if (RustConnOperations::owns($operation) !== $rust) {
+                throw new ResourceOperationException('operation.execution_forbidden', 'The pairing receipt has another writer.', 422);
+            }
             $this->direct->assertRun($operation, ValidatedData::string($data['run_id']));
             $native = ValidatedData::object($data['result'] ?? []);
             $raw = ValidatedData::object(json_decode(ValidatedData::string($native['issued_receipt'] ?? '{}'), true, flags: JSON_THROW_ON_ERROR));
@@ -49,17 +65,23 @@ final readonly class ConnPairingProjection implements DirectOperationProjection
                     || ($raw['pairing_id'] ?? null) !== $operation->target_id) {
                     throw new ResourceOperationException('operation.execution_forbidden', 'The pairing output has another owner.', 422);
                 }
-                $reference = ValidatedData::object($raw['credential_ref'] ?? []);
-                if (($reference['vault'] ?? null) !== 'orbit-control-inputs' || ! is_string($reference['key'] ?? null)
-                    || preg_match('/\Anckrtl-conn-pairing-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}-issue-issued-pairing-'.preg_quote((string) $operation->target_id, '/').'-credential\z/D', $reference['key']) !== 1) {
-                    throw new ResourceOperationException('conn.pairing_credential_invalid', 'The pairing output needs its native vault reference.', 422);
+                $reference = null;
+                if (! $rust) {
+                    $reference = ValidatedData::object($raw['credential_ref'] ?? []);
+                    if (($reference['vault'] ?? null) !== 'orbit-control-inputs' || ! is_string($reference['key'] ?? null)
+                        || preg_match('/\Anckrtl-conn-pairing-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}-issue-issued-pairing-'.preg_quote((string) $operation->target_id, '/').'-credential\z/D', $reference['key']) !== 1) {
+                        throw new ResourceOperationException('conn.pairing_credential_invalid', 'The pairing output needs its native vault reference.', 422);
+                    }
+                    $credential = $this->vault->readSecret($reference['vault'], $reference['key']);
                 }
                 $pairing = ConnPairing::query()->lockForUpdate()->findOrFail($operation->target_id);
                 $pairing->forceFill(['pairing_link_id' => ValidatedData::string($raw['pairing_link_id']),
                     'expires_at' => Carbon::parse(ValidatedData::string($raw['expires_at'])),
                     'issue_started_at' => $pairing->issue_started_at ?? Carbon::parse(ValidatedData::string($data['started_at']))])->save();
-                $this->store->store($operation, $pairing->id, $this->vault->readSecret($reference['vault'], $reference['key']));
-                $this->mutations->deleteSecret($reference['vault'], $reference['key']);
+                $this->store->store($operation, $pairing->id, ValidatedData::string($credential));
+                if ($reference !== null) {
+                    $this->mutations->deleteSecret($reference['vault'], $reference['key']);
+                }
             }
 
             $data['result'] = $result;

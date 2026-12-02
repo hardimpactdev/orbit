@@ -1,6 +1,6 @@
 sequenceDiagram
-  %% Proposed R1 scope. Stock PHP reference 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4.
-  %% status: draft
+  %% R2 scope. Stock PHP reference 3c2770a9d8422540e6dfd48c8af2491ee4e4cd96.
+  %% status: approved
   %% command: executor diagnostic / executor_round_trip
   %% kind: executor.proof
   autonumber
@@ -28,6 +28,10 @@ sequenceDiagram
   %%> Require one accepted and one matching terminal wire line, and one journalled execution. The no-op changes no Node resource.
   OB->>GW: Return both reply events
   %%> The subscriber authenticates the Node member and checks the envelope. ExecutorResults matches the binding and retains the first receipt before queuing the two lines in arrival order. Reject foreign or mismatched results. The reply transport authenticates the sender and correlates payload fields.
+  opt Send fails
+    Note over GW: Abort the open proof
+    %%> Failure to sign or publish aborts any still-open row and preserves a terminal cancellation.
+  end
   Note over GW: Wait and close once<br/>bound from wait entry
   %%> Stock waits on Valkey using ORBIT_EXECUTOR_WAIT_MS, default 500 ms. Success needs accepted and matching done. A refusal, timeout or mismatch closes failed. A caught sign, send or wait exception aborts; terminal cancellation wins. An empty wait can coexist with a later receipt; it does not reopen the row. The list expires after 60 s.
   GW-->>CL: Return verdict and timing

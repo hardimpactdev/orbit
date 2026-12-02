@@ -96,6 +96,27 @@ it('signs an Incus volume list for the Node, its project, pool and name prefix f
         ->and($payload)->toMatchArray(['action' => 'incus.volume.list', 'node' => '7', 'target' => '7', 'operation' => 'read:7']);
 });
 
+it('signs the guest session terms and exact Incus target for the serving Node', function (): void {
+    [$secret, $public] = executor_test_keypair();
+    $signer = new ExecutorOrderSigner($secret);
+    $input = [
+        'at' => ['instance' => ['project' => 'copies', 'name' => 'copy-1']],
+        'binary' => '/opt/conn-server',
+        'home' => '/home/agent',
+        'uid' => 1000,
+        'gid' => 1000,
+        'environment_id' => 'env-1',
+        'session' => ['label' => 'Gateway', 'subject' => 'renew-42', 'scopes' => ['access:read'], 'ttl' => '30d',
+            'seal_to' => $signer->sealRecipient()],
+    ];
+    $order = $signer->signStep(executor_operation(), 7, 'issue', 'conn.guest_session.issue', '7', $input);
+    [$payload, $bytes, $signature] = executor_split($order->wire);
+
+    expect(sodium_crypto_sign_verify_detached($signature, $bytes, $public))->toBeTrue()
+        ->and($payload)->toMatchArray(['action' => 'conn.guest_session.issue', 'node' => '7', 'target' => '7', 'operation' => '42:issue'])
+        ->and($payload['input'])->toBe($input);
+});
+
 it('gives every order a new nonce', function (): void {
     [$secret] = executor_test_keypair();
     $signer = new ExecutorOrderSigner($secret);

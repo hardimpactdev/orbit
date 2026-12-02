@@ -1,6 +1,12 @@
 # tasks.provision
 
-Draft for owner review on Beast 4225. [Numbered chart](provision.mmd) · chart blob `09b4c74767da7924f99cff034200ed6373ce8c3a`.
+Phase 1 scope reviewed. [Numbered chart](provision.mmd) · chart blob `3b7b5f03b7762190ad0565ed5ea5c2825f062556`.
+
+## Phase 1 stock review
+
+Stock baseline `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`. Landed executor and NATS review through `f9f06d2cb1917ed750371897a5805e0af5b797fe`.
+
+The pinned origin/main baseline transfers the key into instance.create before source reads and rechecks eligibility under its admission transaction. The later #4488 tree adds early lifecycle and Node-capacity checks, keyed drive-claim validation and a locked capacity recheck. Its placement refusal can release a previously claimed workspace-free group. The selected stock case uses an unclaimed group and covers only the early placement refusal.
 
 ## Scope and ownership
 
@@ -16,20 +22,20 @@ TaskStart owns key transfer and replay in instance.create, pre-reads before its 
 
 ## Source pins
 
-All blobs are from `e41b21770bcdcebab1299b8476b61246484a48c5`.
+Stock files at `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`.
 
 - `aba46d7eb000fe875240d3ef1cf1bbe3b39c6451` `docs/cli/task/start.mmd`
 - `d334aae5a8fbaf6fc2da8ae5e8693973a44ce601` `apps/gateway/routes/api/tasks.php`
-- `dc5bcd198e5d84d491d46db60162e4a82a9f5b37` `apps/gateway/app/Http/Controllers/Api/TaskGroupsController.php`
+- `4b686556db55f1e26180a9e91cd2e3d0c9808c3c` `apps/gateway/app/Http/Controllers/Api/TaskGroupsController.php`
 - `c6b6c5811ee7a508950202bae46f9269d29385d5` `apps/gateway/app/Actions/Tasks/StartTaskProvisionAction.php`
 - `4e869dc960026994c0615153611d51c7158fe270` `apps/gateway/app/Domain/Tasks/TaskProvisionIntent.php`
 - `edee30832981dbc7fa222b0d0c1e9edb955693da` `apps/gateway/app/Domain/Tasks/TaskProvisionProjection.php`
 - `593b825573e041ad512b96de5a03c83d58297600` `apps/gateway/app/Domain/Tasks/direct-operations.php`
 - `8a373e342e272c7895f205362898e1df7d48ac7d` `apps/gateway/app/Domain/Operations/OperationKinds.php`
-- `9fbc68c5c955a55b9c5aea57b334f8657096f29b` `apps/gateway/app/Infrastructure/Swamp/StartSwampRun.php`
+- `2a6de7d441da131aa61c496b570336f4f55b2aad` `apps/gateway/app/Infrastructure/Swamp/StartSwampRun.php`
 - `cdaa47f4e042cbf7e80b8454fba796fa8ddc1ae7` `apps/gateway/app/Actions/Operations/CancelOperationAction.php`
 - `9d32535286de9084b67c04cce33581f6d786d3fb` `apps/gateway/app/Jobs/Operations/ReconcileSwampOperations.php`
-- `fed982d1170bfa4b39663bcb2f366cb5b97f7022` `apps/gateway/app/Domain/Engine/Engine.php`
-- `7bfd251c789e61f37baa7a4a9f8b9ec67d790a9e` `docs/reference/executor.md`
-- `7f9942fc2f8066377a12e3759461f740ecb4efc0` `apps/gateway/app/Domain/Tasks/TaskStart.php`
+- `af554e903c087322d879ee1b62a1e46bc67bcb11` `apps/gateway/app/Domain/Engine/Engine.php`
+- `985bed64ebbdf4af97f268264dcf3c0bfed5c40a` `docs/reference/executor.md`
+- `ab10f5ab0aa2e6522b777ce2e73a5f3daffdc7df` `apps/gateway/app/Domain/Tasks/TaskStart.php`
 - `ce73f1d4a1c496b80da2ba2fd940b5b9796b28e2` `apps/gateway/app/Domain/Instances/InstancePlacement.php`

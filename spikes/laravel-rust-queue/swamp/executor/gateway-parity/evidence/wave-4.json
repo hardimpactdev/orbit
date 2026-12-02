@@ -1,0 +1,59 @@
+{
+  "assert_step": "verify",
+  "base_commit": "4e1bc6e394",
+  "candidate_binary_sha256": "97fd8e59ca8dea7683b2839de7c730c647aa8515c046bf9aa0966d122a21d91e",
+  "case_id": "executor-gateway-transition-parity",
+  "cleanup": {
+    "fixture_removed": true,
+    "leftovers": 0
+  },
+  "duration_ms": 5682,
+  "full_native_parity": false,
+  "job": "case",
+  "observed": [
+    {
+      "accepted": true,
+      "settlement_error": null,
+      "kind": "executor.proof",
+      "status": "succeeded",
+      "wait": "done"
+    },
+    {
+      "accepted": false,
+      "settlement_error": "executor.proof_not_accepted",
+      "kind": "executor.proof",
+      "status": "failed",
+      "wait": "done"
+    },
+    {
+      "accepted": true,
+      "settlement_error": "executor.proof_timeout",
+      "kind": "executor.proof",
+      "status": "failed",
+      "wait": "timeout"
+    },
+    {
+      "accepted": true,
+      "settlement_error": null,
+      "kind": "executor.power_proof",
+      "status": "succeeded",
+      "wait": "partial"
+    },
+    {
+      "accepted": true,
+      "settlement_error": "executor.proof_timeout",
+      "kind": "executor.power_proof",
+      "status": "failed",
+      "wait": "timeout"
+    }
+  ],
+  "run_id": "aafa01bf-dbf3-4704-9462-626794e5fe04",
+  "runner": {
+    "instance": "nested-gateway",
+    "user": "orbit"
+  },
+  "scope": "Five PHP and Rust SQLite settlements matched through the managed PHP entry point with synthetic waiter results. No executor order was sent.",
+  "verdict": "passed",
+  "verified_at": "2026-12-02T15:11:18.313Z",
+  "workflow_id": "98a5ca50-8561-46cf-a419-0c763cedad33"
+}

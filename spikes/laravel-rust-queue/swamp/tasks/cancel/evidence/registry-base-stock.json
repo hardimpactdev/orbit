@@ -1,0 +1,19 @@
+{
+  "assert_step": "stock-and-cleanup",
+  "case_id": "tasks-cancel-registry-base-stock",
+  "completed_at": "2026-12-02T14:14:20.272Z",
+  "environment": "nested-gateway",
+  "expected": {
+    "fixture_disposed": true,
+    "stock_contract": "passed"
+  },
+  "job": "baseline",
+  "observed": {
+    "fixture_disposed": true,
+    "stock_contract": "passed"
+  },
+  "php_vs_rust_parity": false,
+  "run_id": "382b32df-96fd-4b0a-bc4b-1148c67d24de",
+  "started_at": "2026-12-02T14:14:07.473Z",
+  "stock_commit": "fdd9c1e3f5b621a8f2f1ea1670d19194f0ac96e5"
+}

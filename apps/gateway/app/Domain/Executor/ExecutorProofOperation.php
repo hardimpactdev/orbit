@@ -13,6 +13,7 @@ use App\Infrastructure\Executor\ExecutorWaitStatus;
 use App\Models\Instance;
 use App\Models\Node;
 use App\Models\Operation;
+use App\Support\ValidatedData;
 use Closure;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Str;
@@ -94,11 +95,48 @@ final readonly class ExecutorProofOperation
         }
     }
 
-    /** Records a proof Operation on its Node or Instance target. */
-    private function start(Node $node, ?Instance $instance, string $action, string $requestId): Operation
+    /**
+     * Admit one managed order after the fixture caller has qualified and leased its disposable target.
+     * With an Instance the scope is one sleep on that Instance's Node.
+     */
+    public function startManaged(Node $node, string $socket, ?Instance $instance = null): Operation
+    {
+        if (! str_starts_with($socket, '/') || ($instance !== null && $instance->node_id !== $node->id)) {
+            throw new InvalidArgumentException('A managed executor proof needs a private socket and a target on its Node.');
+        }
+
+        return $this->start($node, $instance, $instance === null ? self::Action : 'sleep', (string) Str::uuid(), [
+            'executor_proof_owner' => 'rust',
+            'executor_proof_socket' => $socket,
+            ...($instance === null ? [] : ['executor_power_fixture' => [
+                'scope' => 'fixture-sleep-one-order', 'node_id' => $node->id, 'instance_id' => $instance->id,
+            ]]),
+        ]);
+    }
+
+    private function rust(Operation $operation): ?RustExecutorProof
+    {
+        if (($operation->state['executor_proof_owner'] ?? null) !== 'rust') {
+            return null;
+        }
+
+        return new RustExecutorProof(ValidatedData::string($operation->state['executor_proof_socket'] ?? null));
+    }
+
+    /**
+     * Records a proof Operation on its Node or Instance target.
+     *
+     * @param  array<string,mixed>  $state
+     */
+    private function start(Node $node, ?Instance $instance, string $action, string $requestId, array $state = []): Operation
     {
         $operation = $this->operations->create($instance === null ? OperationKinds::ExecutorProof : OperationKinds::ExecutorPowerProof, $instance === null ? 'node' : 'instance', $instance === null ? $node->id : $instance->id, $node->id,
-            ['action' => $instance === null ? self::Action : $action], self::TriggeredBy, $requestId);
+            ['action' => $instance === null ? self::Action : $action], self::TriggeredBy, $requestId, initialState: $state);
+        if (($rust = $this->rust($operation)) !== null) {
+            $rust->start($operation);
+
+            return $operation;
+        }
         $this->operations->change($operation, ['status' => OperationStatus::Running, 'started_at' => now()], onlyWhileOpen: true);
 
         return $operation;
@@ -112,6 +150,12 @@ final readonly class ExecutorProofOperation
      */
     public function send(Operation $operation, ExecutorOrderSigner $signer): SignedExecutorOrder
     {
+        if ($this->rust($operation) !== null) {
+            $operation->refresh();
+            if ($operation->status !== OperationStatus::Running) {
+                throw new InvalidArgumentException('The managed executor proof must be running to send its order.');
+            }
+        }
         if (! in_array($operation->kind, [OperationKinds::ExecutorProof, OperationKinds::ExecutorPowerProof], true) || $operation->status->terminal()) {
             throw new InvalidArgumentException('Only an open executor proof Operation sends a proof order.');
         }
@@ -145,14 +189,24 @@ final readonly class ExecutorProofOperation
 
     public function finish(Operation $operation, ExecutorWaitResult $result): void
     {
+        if (($rust = $this->rust($operation)) !== null) {
+            $rust->finish($operation, $result);
+
+            return;
+        }
         $error = $this->proofError($operation, $result);
         $this->operations->change($operation, $error === null
             ? ['status' => OperationStatus::Succeeded, 'finished_at' => now(), 'result' => $result->line]
             : ['status' => OperationStatus::Failed, 'finished_at' => now(), 'error_code' => $error], onlyWhileOpen: true);
     }
 
-    private function abort(Operation $operation): void
+    public function abort(Operation $operation): void
     {
+        if (($rust = $this->rust($operation)) !== null) {
+            $rust->abort($operation);
+
+            return;
+        }
         $this->operations->change($operation, ['status' => OperationStatus::Failed, 'finished_at' => now(), 'error_code' => self::Aborted], onlyWhileOpen: true);
     }
 

@@ -1,5 +1,6 @@
 sequenceDiagram
   %% Design reference e41b21770bcdcebab1299b8476b61246484a48c5. See the paired brief for exact source blobs.
+  %% Phase 1 stock review at 3c2770a9d8422540e6dfd48c8af2491ee4e4cd96.
   %% status: draft
   %% command: task:pr-merge
   %% kind: tasks.pr_merge
@@ -17,7 +18,7 @@ sequenceDiagram
   %%> - POST /api/v1/tasks/{task}/pr-merge. Send the expected head and ordinary Idempotency-Key.
   GW->>GH: Read the merge gate
   %%> Requirements:
-  %%> - Require an open external group and reject published Task-copy PRs, even for the matching group or branch. Pin a non-draft exact head with current or carried approval and green CI.
+  %%> - Require an open external group and reject published Task-copy PRs, even for the matching group or branch. Pin a non-draft exact head with its configured merge check passed and current or carried approval.
   Note over GW: Pin the repository and SHA
   %%> How:
   %%> - Replay before external reads. Hold the group fence and bind a typed provider effect before any write token or merge.

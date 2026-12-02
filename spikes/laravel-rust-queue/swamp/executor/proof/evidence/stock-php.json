@@ -1,0 +1,42 @@
+{
+  "broader_attempt": {
+    "cleanup_step_status": "succeeded",
+    "notes": "Broader diagnostic and proof-order suite exited with a failure. The passing baseline covers the managed no-op lifecycle.",
+    "run_id": "600c3eb2-23fc-4c13-9f22-46511e72f376",
+    "workflow_status": "failed"
+  },
+  "case_id": "executor-proof-stock-php",
+  "fixture_directory_removed": true,
+  "instance": "mig-conn-tasks",
+  "instance_id": 4256,
+  "job_steps": {
+    "case/exercise": {
+      "duration_ms": 33045,
+      "status": "succeeded"
+    },
+    "case/verify": {
+      "duration_ms": 36,
+      "status": "succeeded"
+    },
+    "cleanup/verify-cleanup": {
+      "duration_ms": 1754,
+      "status": "succeeded"
+    }
+  },
+  "kind": "executor.proof",
+  "node": "beast",
+  "pest": {
+    "error": 0,
+    "failure": 0,
+    "pest_exit": 0,
+    "skipped": 0,
+    "tests": 6
+  },
+  "php_vs_rust_parity": false,
+  "run_id": "99b13369-d5ed-4bee-979b-6e83c174dbea",
+  "scope": "stock_php_gateway_contract",
+  "source": "3c2770a9d8422540e6dfd48c8af2491ee4e4cd96",
+  "swamp_identity": "nested-gateway/orbit",
+  "swamp_version": "20261114.210101.0-sha.537e03d1",
+  "workflow_status": "succeeded"
+}

@@ -1,6 +1,13 @@
 # Project Detect R2
 
-Draft for parent review on Beast 4225, `t3/f189966d`. [R2 numbered chart](detect-r2.mmd) · chart blob `12ef20e352ed8e958e288fbfd8ebb31c28da2d65`. [R1 chart](detect.mmd) · [R1 brief](detect.md) · pair commit `1574afd677cfe026dd91facb4b5053211d0171bd` · chart blob `568f265bd31b83d83d7582f13530bdaa36644734` · brief blob `b633cce1080c9bc191cf29d05dc72d2c48f2ead4`.
+Phase 1 chart approval applies to the scope below. [Numbered chart](detect-r2.mmd) · chart blob `888a9c386f7736a378111b29de19847b7edac325`.
+
+
+## Phase 1 review
+
+Manual open=false with a fresh worker-time registry snapshot and unchanged policy sources. PHP owns the two-read prefix and projection. Candidate activation requires authenticated native continuation for changed sources and a bound non-native result and failure adapter.
+
+PHP checked at `origin/main` (`3c2770a9d8`) and migration base `f9f06d2cb1`. The latter includes Conn Server 0.7.0 and the `orbit-nats` rename. ADR 0275 owns shared machine and realtime transport contracts. None of the reviewed host primitives implements this operation’s application protocol. The stock proof workflow covers the PHP contract in a disposable Pest fixture with synthetic external boundaries. The full ordinary comparison below remains planned.
 
 ## Stock request and worker timing
 

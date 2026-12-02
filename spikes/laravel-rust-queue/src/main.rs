@@ -437,6 +437,8 @@ fn main() -> ExitCode {
     let firewall_socket = std::env::var_os("SPIKE_FIREWALL_SOCKET");
     let analytics_disable_socket = std::env::var_os("SPIKE_ANALYTICS_DISABLE_SOCKET");
     let vault_socket = std::env::var_os("SPIKE_VAULT_SOCKET");
+    let conn_socket = std::env::var_os("ORBIT_RUST_CONN_OPERATIONS_SOCKET").filter(|path| !path.is_empty());
+    let private_conn = serving && conn_socket.is_some();
     let route_socket = std::env::var_os("SPIKE_ROUTE_SOCKET");
     let websocket_socket = std::env::var_os("SPIKE_WEBSOCKET_SYNC_SOCKET");
     let node_roles_socket = std::env::var_os("SPIKE_NODE_ROLES_SOCKET");
@@ -444,7 +446,7 @@ fn main() -> ExitCode {
     let ci_socket = std::env::var_os("SPIKE_CI_RUNNERS_SOCKET");
     let extension_socket = std::env::var_os("SPIKE_EXTENSION_READ_SOCKET").map(std::path::PathBuf::from);
     let write_socket = std::env::var_os("SPIKE_EXTENSION_WRITE_SOCKET").map(std::path::PathBuf::from);
-    if serving && [analytics_disable_socket.is_some(), vault_socket.is_some(), activity_socket.is_some(), firewall_socket.is_some(), instance_socket.is_some(), route_socket.is_some(), websocket_socket.is_some(), node_roles_socket.is_some(), extension_socket.is_some(), doctor_socket.is_some(), ci_socket.is_some(), write_socket.is_some()].into_iter().filter(|enabled| *enabled).count() > 1 {
+    if serving && [analytics_disable_socket.is_some(), vault_socket.is_some(), activity_socket.is_some(), firewall_socket.is_some(), instance_socket.is_some(), route_socket.is_some(), conn_socket.is_some(), websocket_socket.is_some(), node_roles_socket.is_some(), extension_socket.is_some(), doctor_socket.is_some(), ci_socket.is_some(), write_socket.is_some()].into_iter().filter(|enabled| *enabled).count() > 1 {
         eprintln!("configure one family socket per serve process");
         return ExitCode::FAILURE;
     }
@@ -481,7 +483,7 @@ fn main() -> ExitCode {
             let gateway = if private_extension {
                 use laravel::db::sqlx::sqlite::SqliteConnectOptions;
                 DatabaseConnection::sqlite(SqliteConnectOptions::new().filename(&gateway_db).read_only(true))
-            } else if private_write || worker {
+            } else if private_write || private_conn || worker {
                 use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous};
                 DatabaseConnection::sqlite(SqliteConnectOptions::new().filename(&gateway_db)
                     .read_only(false).create_if_missing(false).journal_mode(SqliteJournalMode::Wal)
@@ -595,6 +597,10 @@ fn main() -> ExitCode {
                 families::core_ops::register_websocket_routes(routing);
                 return;
             }
+            if private_conn {
+                families::register_conn_provider(routing);
+                return;
+            }
             if private_route {
                 families::core_ops::register_private_routes(routing);
                 return;
@@ -636,7 +642,7 @@ fn main() -> ExitCode {
         }
         return firewall_ingress::serve(app.try_create().map_err(std::io::Error::other), std::path::Path::new(&path), false);
     }
-    if serving && let Some(path) = analytics_disable_socket.or(vault_socket).or(activity_socket).or(firewall_socket).or(instance_socket).or(route_socket).or(websocket_socket).or(node_roles_socket).or(doctor_socket).or(ci_socket).or(extension_socket.map(std::path::PathBuf::into_os_string)).or(write_socket.map(std::path::PathBuf::into_os_string)) {
+    if serving && let Some(path) = analytics_disable_socket.or(vault_socket).or(activity_socket).or(firewall_socket).or(instance_socket).or(route_socket).or(conn_socket).or(websocket_socket).or(node_roles_socket).or(doctor_socket).or(ci_socket).or(extension_socket.map(std::path::PathBuf::into_os_string)).or(write_socket.map(std::path::PathBuf::into_os_string)) {
         return firewall_ingress::serve(app.try_create().map_err(std::io::Error::other), std::path::Path::new(&path), true);
     }
     app.run()

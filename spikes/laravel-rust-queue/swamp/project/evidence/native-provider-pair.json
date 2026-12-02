@@ -1,0 +1,33 @@
+{
+  "scenario_id": "project-native-provider-pair",
+  "runner": "nested-gateway Swamp as orbit",
+  "run_id": "e03706c0-6f1d-4b8d-a32d-adfe0fbd65ed",
+  "job": "compare",
+  "assert_step": "verify-parity-and-cleanup",
+  "assert_step_status": "succeeded",
+  "verified_at": "2026-12-02T16:04:22.824Z",
+  "duration_ms": 4291,
+  "rust_settlement_blob": "c10a797ea400a526ba0f1731fcdbe649bd6c4db3",
+  "rust_worker_sha256": "61b6de20d7eaf81cf18d8790782237da9b794c98bcd7dde7e1b67a3b8db4473b",
+  "expected": {
+    "cases": [
+      "unchanged_detect",
+      "observe_without_findings_index",
+      "squash_receipt",
+      "squash_timeout_confirmed_by_readback"
+    ],
+    "worker_and_fixture_leftovers": 0
+  },
+  "observed": {
+    "passed_cases": [
+      "unchanged_detect",
+      "observe_without_findings_index",
+      "squash_receipt",
+      "squash_timeout_confirmed_by_readback"
+    ],
+    "worker_and_fixture_leftovers": 0,
+    "staging_bundle_removed": true
+  },
+  "php_vs_rust_parity": true,
+  "scope": "Paired permanent SQLite records from authenticated PHP admission and projection and the private Rust worker, with fixture native terminal receipts and a fixture GitHub readback. The fixture supplies the native run binding and the engine event. The public Project family socket is unset."
+}

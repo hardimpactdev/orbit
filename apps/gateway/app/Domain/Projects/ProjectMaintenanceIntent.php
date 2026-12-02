@@ -20,7 +20,7 @@ final readonly class ProjectMaintenanceIntent
     public function __construct(private StartOperationAction $start, private OperationIdempotency $idempotency) {}
 
     /** `open` asks an inspection to admit its update group; the Schedule always asks. */
-    public function start(Project $project, string $mode, ?string $requestId = null, bool $open = false): Operation
+    public function start(Project $project, string $mode, ?string $requestId = null, bool $open = false, bool $manual = false): Operation
     {
         if (! in_array($mode, ['detect', 'routine', 'observe'], true)) {
             throw new ResourceOperationException('project.maintenance_invalid', 'Unknown Project maintenance request.', 422);
@@ -30,7 +30,7 @@ final readonly class ProjectMaintenanceIntent
             return $existing;
         }
 
-        return DB::transaction(function () use ($project, $kind, $requestId, $open): Operation {
+        return DB::transaction(function () use ($project, $kind, $requestId, $open, $manual): Operation {
             $project = Project::query()->lockForUpdate()->findOrFail($project->id);
             if (ProjectMaintenanceRequirements::missing($project) !== []) {
                 throw new ResourceOperationException('project.maintenance_unavailable', 'Project maintenance requires its GitHub App repository and configured check.', 422);
@@ -61,13 +61,30 @@ final readonly class ProjectMaintenanceIntent
                 }
             }
 
-            return $this->start->execute($kind, 'project', $project->id, SwampNode::id(), [
+            $input = [
                 'project' => ['id' => $project->id, 'repository' => $project->repositoryUrl(),
                     'default_branch' => $project->default_branch, 'check' => $project->task_check],
                 // An inspection reads no group; the Gateway checks open work from its own records when it admits one.
                 ...($kind === 'project.detect' ? ['open' => $open] : ['groups' => $groups->toArray()]),
                 ...($kind === 'project.observe' ? ['pr_urls' => $urls] : []), 'admitted_at' => now()->toIso8601ZuluString(),
-            ], 'project-maintenance', $requestId);
+            ];
+            $node = SwampNode::id();
+            if ($kind === ProjectRustRoutine::Kind && $manual && $requestId !== null && $this->idempotency->key !== null) {
+                $routine = app(ProjectRustRoutine::class)->admit($project->id, $node, $input, $requestId);
+                if ($routine !== null) {
+                    return $routine;
+                }
+            }
+
+            $rustProvider = ($kind === 'project.detect' && ! $open
+                || $kind === 'project.observe' && $groups->every(static fn (Task $group): bool => $group->maintenance === null))
+                && ProjectRustSettlement::enabled($kind);
+            $operation = $this->start->execute($kind, 'project', $project->id, $node, $input, 'project-maintenance', $requestId, start: ! $rustProvider);
+            if ($rustProvider) {
+                app(ProjectRustSettlement::class)->startProvider($operation);
+            }
+
+            return $operation;
         });
     }
 }

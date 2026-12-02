@@ -1,6 +1,6 @@
 sequenceDiagram
-  %% Design reference e41b21770bcdcebab1299b8476b61246484a48c5. See the paired brief for exact source blobs.
-  %% status: draft
+  %% Phase 1 PHP reference f9f06d2cb1. See the paired brief for exact source blobs.
+  %% status: approved
   %% command: internal · maintenance observe
   %% kind: project.observe
   autonumber
@@ -14,16 +14,16 @@ sequenceDiagram
   participant DB as Gateway store<br/>Durable records
   Note over GW: Accept maintenance tick
   %%> Requirements:
-  %%> - Use normal ScheduledProjectMaintenance replay and validate exact tick, timing and Project identity. Choose observe only after routine priority and when a group waits.
+  %%> - Use normal ScheduledProjectMaintenance replay and validate exact tick, timing and Project identity. After weekly routine priority, prefer observe for a non-ended group holding a PR or waiting for capacity. Skip previously admitted tick keys.
   GW->>EN: Bind the observed groups
   %%> How:
-  %%> - Hold the Project fence and pin the watched PR set, group states and repository. Group and child eligibility stay checked by the projection.
+  %%> - Capture the ordered groups under the Project row lock. Validate and deduplicate normalized-repository PR URLs from non-ended groups and cap the set at 128. Group and child eligibility stay checked by the projection.
   EN->>GH: Read the watched PRs
   %%> How:
-  %%> - Use the dedicated scoped read lease. Parse exact repository, URL and provider state. Bounded provider data matches the existing evidence contract.
+  %%> - Mint the worker-time contents and pull requests read grant only when watched URLs exist. Parse exact repository, URL and provider state. Bounded provider data matches the existing evidence contract.
   EN->>DB: Refresh findings snapshot
   %%> How:
   %%> - Use the shared findings refresh owner with the same bounded rows. Select the initial candidate only for a controlled non-maintenance watched group with no pending admission or finish effect.
   Note over GW: Project matched evidence
   %%> Result:
-  %%> - Match the still-current watch, admitted Project and observed state. Delayed evidence cannot overwrite a replaced watch. Suppress stale child admissions after cancel.
+  %%> - Match the still-current watch, admitted Project and observed state. Delayed evidence cannot overwrite a replaced watch. Failure leaves group state alone. Cancel or timeout follows the bound run through settlement. An eligible capacity wait can provision, including a retry after tasks.node_full, and a closed or merged maintenance PR can admit finish outside the selected scope.

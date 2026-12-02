@@ -2,8 +2,8 @@
 set -euo pipefail
 umask 077
 
-base=/home/orbit/task-cancel-r2-05d1c0
-[[ $(cd "$(dirname "$0")/.." && pwd) == "$base" && $(id -un) == orbit ]]
+base=$(cd "$(dirname "$0")/.." && pwd)
+[[ $(id -un) == orbit ]]
 port=18468
 url="https://10.45.0.1:$port"
 [[ -z $(ss -H -ltn "sport = :$port") ]]
@@ -12,7 +12,7 @@ sha256sum --quiet -c sources.sha256
 sha256sum --quiet -c executable.sha256
 for tool in php php-fpm8.5 caddy python3 openssl ssh curl ss; do command -v "$tool" >/dev/null; done
 case_dir=$(mktemp -d "$base/run.XXXXXXXX")
-evidence=$(mktemp -d "$base/evidence.XXXXXXXX")
+evidence="$case_dir/evidence"
 pids=()
 
 stop_leg() {
@@ -27,19 +27,30 @@ cleanup() {
     trap - EXIT
     stop_leg
     if [[ -n $(ss -H -ltn "sport = :$port") ]]; then result=1; fi
+    local summary
+    if [[ $result == 0 ]]; then
+        summary=$(python3 -c '
+import json, sys
+with open(sys.argv[1]) as file:
+    pair = json.load(file)
+print(json.dumps({
+    "result": pair["result"],
+    **{owner: {key: pair[owner][key] for key in ("elapsed_seconds", "counts")}
+       for owner in ("stock", "rust")},
+}, sort_keys=True))
+' "$evidence/comparison.json") || result=1
+    fi
     if ! rm -rf --one-file-system -- "$case_dir" || [[ -e $case_dir ]]; then result=1; fi
     if [[ $result == 0 ]]; then
-        printf 'matched_cancel_replay_notices=yes fixture_disposed=yes\n' | tee "$evidence/cleanup"
-        cat "$evidence/comparison.json"
+        printf '%s\n' "$summary" > "$base/summary.json" || exit 1
+        printf 'matched_cancel_replay_notices=yes fixture_disposed=yes\n'
     fi
-    printf 'evidence_dir=%s\n' "$evidence"
     exit "$result"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-printf 'evidence_dir=%s\n' "$evidence"
-cp sources.json sources.sha256 executable.sha256 "$evidence/"
+mkdir -m 700 "$evidence"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
     -subj /CN=task-cancel-r2 -addext subjectAltName=IP:10.45.0.1 \
     -keyout "$case_dir/key" -out "$case_dir/cert" 2>"$evidence/tls.log"

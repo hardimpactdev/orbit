@@ -1,0 +1,29 @@
+{
+  "assert_step": "confirm-paired-contracts",
+  "base_commit": "4e1bc6e394",
+  "candidate_binary_sha256": "63e120612376feaba3ebcf42d5e2a7c023aa5cadbb101937b0e3c59b0981dd92",
+  "case_id": "conn-php-rust-paired",
+  "cleanup": {
+    "fixture_removed": true,
+    "leftovers": 0
+  },
+  "duration_ms": 45327,
+  "full_native_parity": false,
+  "job": "compare",
+  "observed": {
+    "leftovers": 0,
+    "rust_contracts": 3,
+    "stock_assertions": 722,
+    "stock_suites": 5,
+    "stock_tests": 123
+  },
+  "run_id": "17207f52-d131-4d57-a20d-c553c06c7445",
+  "runner": {
+    "instance": "nested-gateway",
+    "user": "orbit"
+  },
+  "scope": "Compared the stock PHP feature fixtures and Rust provider and attempt contract tests using disposable fixtures.",
+  "verdict": "passed",
+  "verified_at": "2026-12-02T15:13:26.466Z",
+  "workflow_id": "391d23f6-d887-45bb-9228-01f5764ae207"
+}

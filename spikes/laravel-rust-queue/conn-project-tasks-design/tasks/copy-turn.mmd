@@ -1,5 +1,6 @@
 sequenceDiagram
   %% Design reference e41b21770bcdcebab1299b8476b61246484a48c5. See the paired brief for exact source blobs.
+  %% Phase 1 stock review at 3c2770a9d8422540e6dfd48c8af2491ee4e4cd96.
   %% status: draft
   %% command: task:turn
   %% kind: tasks.copy_turn
@@ -19,7 +20,7 @@ sequenceDiagram
   %%> - POST /api/v1/tasks/{task}/turn with admitted role and thread inputs.
   Note over GW: Pin the turn scope
   %%> Requirements:
-  %%> - Require current subtask and owned ready copy, serialize group work, pin role, model, provider instance and effort. Retain the protected review checkout rules.
+  %%> - Require current subtask and owned ready copy, serialize group work, pin role, model, provider instance and effort. Retain the protected review checkout rules. Provider or base-model changes select a new thread. Effort-only changes can reconfigure the same thread. #4488 takes the resolved Node capacity lock.
   GW-->>CLI: 202 · Operation
   %%> Returns:
   %%> - The request admits a turn Operation. It can later report an unsettled provider run that still holds the group.

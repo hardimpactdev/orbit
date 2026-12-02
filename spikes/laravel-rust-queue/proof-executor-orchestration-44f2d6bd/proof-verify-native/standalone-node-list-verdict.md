@@ -1,6 +1,6 @@
 # Standalone Node List verdict comparison
 
-Compare the sole public standalone `orbit proof node:list --group=ID --idempotency-key=KEY --json --no-interaction` case once per owner. Use stock PHP `0517c52bf0120bfbaa7bc8259ae76aa00abf86a4` and the matched PHP base `12e31ef8ce39ace868fe9f44cd52f7fceba54c3a` with the candidate projection. Use the same CLI and guest proof assets in both legs. The PHP candidate keeps the native `proof-fleet-verify` and its normal child workflows. Configure the private evaluator only on the candidate. Keep the approved Proof Run build, case and evidence in their own fixture.
+Compare the sole public standalone `orbit proof node:list --group=ID --idempotency-key=KEY --json --no-interaction` case once per owner. Use stock PHP `0517c52bf0120bfbaa7bc8259ae76aa00abf86a4` and the matched PHP base `12e31ef8ce39ace868fe9f44cd52f7fceba54c3a` with the candidate projection. Use the same CLI and guest proof assets in both legs. The PHP candidate keeps the native `proof-fleet-verify` and its normal child workflows. Configure the private evaluator only on the candidate using the [staged report wiring](../phase-2.md#php-caller). Keep the approved Proof Run build, case and evidence in their own fixture.
 
 ## Readiness gate
 

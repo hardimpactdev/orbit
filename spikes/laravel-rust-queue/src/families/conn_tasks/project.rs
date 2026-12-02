@@ -1,0 +1,268 @@
+//! Gateway-local Project operation decisions and SQLite projection.
+
+mod forge;
+mod observation;
+mod settlement;
+
+use laravel::time::{Timestamp, ToSpan, tz::TimeZone};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+pub(crate) const LOCAL_PLANS: &[&str] = &[
+    "project.detect",
+    "project.observe",
+    "project.pr_merge",
+    "project.routine",
+];
+
+pub(super) const ENGINE_HANDLER: super::super::EngineHandler = super::super::EngineHandler {
+    supports: |kind| LOCAL_PLANS.contains(&kind),
+    advance: |id, deadline| Box::pin(settlement::advance(id, deadline)),
+    // These plans have no machine steps.
+    on_receipt: |_, _| Box::pin(async { Ok(()) }),
+};
+
+const POLICY: &str = include_str!(
+    "../../../../../swamp/extensions/behaviors/operations/project-maintenance/projects.json"
+);
+
+#[derive(Clone, Deserialize, PartialEq)]
+struct Snapshot {
+    id: i64,
+    repository: String,
+    default_branch: String,
+    check: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PolicyEntry {
+    project_id: i64,
+    repository: String,
+    default_branch: String,
+    check: String,
+}
+
+fn repository_identity(repository: &str) -> Option<String> {
+    let path = repository
+        .strip_prefix("https://github.com/")
+        .or_else(|| repository.strip_prefix("git@github.com:"))?;
+    let path = path.strip_suffix(".git").unwrap_or(path).to_lowercase();
+    let (owner, repo) = path.split_once('/')?;
+    let valid = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+    };
+    (path.len() <= 501 && valid(owner) && valid(repo)).then_some(path)
+}
+
+#[derive(Deserialize)]
+struct Group {
+    project_id: i64,
+    brief: Option<String>,
+    status: String,
+    taskable_id: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoutineIntent {
+    project: Snapshot,
+    groups: Vec<Group>,
+    admitted_at: String,
+}
+
+fn configured(project: &Snapshot) -> Option<()> {
+    let policy = serde_json::from_str::<Vec<PolicyEntry>>(POLICY)
+        .expect("checked-in Project policy")
+        .into_iter()
+        .find(|entry| entry.project_id == project.id)?;
+    (policy.default_branch == project.default_branch
+        && policy.check == project.check
+        && repository_identity(&policy.repository)? == repository_identity(&project.repository)?)
+    .then_some(())
+}
+
+fn routine_capture(intent: RoutineIntent) -> Option<Value> {
+    let project = intent.project;
+    configured(&project)?;
+
+    // PHP captures admitted_at with toIso8601ZuluString. Compute the Monday in UTC.
+    if !intent.admitted_at.ends_with('Z') {
+        return None;
+    }
+    let admitted: Timestamp = intent.admitted_at.parse().ok()?;
+    let date = TimeZone::UTC.to_datetime(admitted).date();
+    let monday = date
+        .checked_sub(i64::from(date.weekday().to_monday_zero_offset()).days())
+        .ok()?;
+    let key = format!("{}-routine-{monday}", project.id);
+    let marker = format!("Swamp schedule: {key}");
+    let mut completed = false;
+    let mut blocked = false;
+    for group in intent
+        .groups
+        .iter()
+        .filter(|group| group.project_id == project.id)
+    {
+        // Both the current canonical brief and the legacy brief contain this exact line.
+        if group
+            .brief
+            .as_deref()
+            .is_some_and(|brief| brief.lines().any(|line| line == marker))
+        {
+            completed |= group.status == "completed";
+        } else {
+            blocked |= !matches!(group.status.as_str(), "completed" | "cancelled" | "failed")
+                || group.taskable_id.is_some();
+        }
+    }
+    (completed || blocked).then(|| {
+        json!({"maintenance": {
+            "project_id": project.id,
+            "key": key,
+            "requests": [],
+            "blocked": if blocked { vec!["project_has_unfinished_work"] } else { vec![] }
+        }})
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DetectPrefix {
+    open: bool,
+    check_due: bool,
+    commit: String,
+    manifests: Map<String, Value>,
+    changed: Vec<String>,
+    fetch: String,
+}
+
+fn object_sha(sha: &str) -> bool {
+    sha.len() == 40 && lowercase_hex(sha)
+}
+
+fn blob_sha(sha: &str) -> bool {
+    (40..=64).contains(&sha.len()) && lowercase_hex(sha)
+}
+
+fn lowercase_hex(sha: &str) -> bool {
+    sha.bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn detect_capture(prefix: DetectPrefix) -> Option<Value> {
+    // The Gateway adapter must supply the actual selector output from its authenticated attempt.
+    // Keep the selector's map order for the next stock inspection's JSON comparison.
+    // Extra captures would make the PHP projector replace retained inspection fields.
+    (!prefix.open
+        && !prefix.check_due
+        && prefix.changed.is_empty()
+        && prefix.fetch.is_empty()
+        && object_sha(&prefix.commit)
+        && prefix.manifests.values().all(|files| {
+            files
+                .as_object()
+                .is_some_and(|files| files.values().all(|sha| sha.as_str().is_some_and(blob_sha)))
+        }))
+    .then(|| {
+        json!({"manifests": {
+            "commit": prefix.commit, "manifests": prefix.manifests, "changed": [], "fetch": ""
+        }})
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn routine_fixture() -> Value {
+        serde_json::from_str(include_str!(
+            "../../../swamp/project/routine/fulfilled-slot.json"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn fulfilled_slot_matches_stock_selector() {
+        let capture = routine_capture(serde_json::from_value(routine_fixture()).unwrap());
+        let expected = json!({"maintenance": {
+            "project_id": 32, "key": "32-routine-2026-11-16", "requests": [], "blocked": []
+        }});
+        assert_eq!(capture, Some(expected.clone()));
+        if let Some(path) = std::env::var_os("ORBIT_PROJECT_ROUTINE_STOCK_CAPTURE") {
+            let stock: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(stock, expected);
+        }
+    }
+
+    #[test]
+    fn same_group_must_be_completed_for_the_captured_week() {
+        let mut fixture = routine_fixture();
+        fixture["admitted_at"] = json!("2026-11-23T00:00:00Z");
+        assert!(routine_capture(serde_json::from_value(fixture).unwrap()).is_none());
+
+        let mut fixture = routine_fixture();
+        fixture["groups"][0]["status"] = json!("cancelled");
+        assert!(routine_capture(serde_json::from_value(fixture).unwrap()).is_none());
+    }
+
+    #[test]
+    fn unchanged_detect_matches_stock_selector() {
+        let commit = "b".repeat(40);
+        let manifests = json!({
+            "[\"apps/gateway\",\"composer\",\"composer\"]": {
+                "apps/gateway/composer.json": "a".repeat(40),
+                "apps/gateway/composer.lock": "c".repeat(40)
+            }
+        });
+        let mut selection = json!({
+            "commit": commit, "manifests": manifests, "changed": [], "fetch": ""
+        });
+        let expected = json!({"manifests": selection});
+        if let Some(path) = std::env::var_os("ORBIT_PROJECT_DETECT_STOCK_CAPTURE") {
+            let stock: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(stock, expected);
+            selection = stock["manifests"].clone();
+        }
+        selection["open"] = json!(false);
+        selection["check_due"] = json!(false);
+        assert_eq!(
+            detect_capture(serde_json::from_value(selection).unwrap()),
+            Some(expected)
+        );
+    }
+
+    #[test]
+    fn detect_keeps_selector_path_order() {
+        let sha = "a".repeat(40);
+        let prefix: DetectPrefix = serde_json::from_str(&format!(
+            r#"{{"open":false,"check_due":false,"commit":"{sha}","manifests":{{"npm":{{"z/package.json":"{sha}","a/package.json":"{sha}"}}}},"changed":[],"fetch":""}}"#
+        ))
+        .unwrap();
+        let capture = detect_capture(prefix).unwrap().to_string();
+        assert!(capture.find("z/package.json").unwrap() < capture.find("a/package.json").unwrap());
+    }
+
+    #[test]
+    fn unchanged_detect_omits_fields_owned_by_php_projection() {
+        let sha = "a".repeat(40);
+        let mut prefix = json!({
+            "open": false, "check_due": false, "commit": sha,
+            "manifests": {".": {"composer.json": sha}}, "changed": [], "fetch": ""
+        });
+        assert_eq!(
+            detect_capture(serde_json::from_value(prefix.clone()).unwrap()),
+            Some(json!({"manifests": {
+                "commit": sha, "manifests": {".": {"composer.json": sha}}, "changed": [], "fetch": ""
+            }}))
+        );
+        prefix["changed"] = json!(["."]);
+        assert!(detect_capture(serde_json::from_value(prefix.clone()).unwrap()).is_none());
+        prefix["changed"] = json!([]);
+        prefix["check_due"] = json!(true);
+        assert!(detect_capture(serde_json::from_value(prefix).unwrap()).is_none());
+    }
+}

@@ -17,6 +17,7 @@ use App\Domain\Operations\OperationRunBudgets;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\RetiredOperationSettlement;
 use App\Domain\Operations\RoutePublicationHolds;
+use App\Domain\Projects\ProjectRustSettlement;
 use App\Domain\Proof\ProofRunWatch;
 use App\Domain\Proof\ProofWarmPool;
 use App\Domain\Tasks\TaskEnd;
@@ -259,7 +260,7 @@ final class ReconcileSwampOperations implements ShouldBeUnique, ShouldQueue
             $deadline = OperationRunBudgets::deadline($operation);
             $expired = $deadline !== null && ! $deadline->isFuture();
             $this->expireAtDeadline($operation, $expired, $expire);
-            if (! $expired || Engine::requiresReceipt($operation)) {
+            if (! $expired || Engine::requiresReceipt($operation) || ProjectRustSettlement::hasCompletedProvider($operation)) {
                 app(Engine::class)->nudgeIfStalled($operation);
             }
 

@@ -94,6 +94,8 @@ The observer listens on no network port. To build and test the agent workspace, 
 
 Check a Node's report for the action or feature you need. Look for `file.download.ensure` to download a file and verify its digest, or `git.blob.read` to read part of a file at a specific commit. The `file.line.ensure_existing` feature lets you replace a line in a named section after checking the file's digest. [Executor action contracts](/reference/executor#primitives)
 
+The executor can issue a local guest server session with a recipient-bound receipt and restart a local guest unit guarded by its active invocation. A signed restart can require the cgroup membership the Gateway observed. The host family reports these through its [action and feature lists](/reference/executor#the-host-family).
+
 ## Where it runs
 
 The Gateway installs the observer on every active managed Linux Node with a WireGuard address and pinned SSH host key. Only those Nodes hold an agent secret.

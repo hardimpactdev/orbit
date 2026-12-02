@@ -1,5 +1,6 @@
 sequenceDiagram
   %% Design reference e41b21770bcdcebab1299b8476b61246484a48c5. See the paired brief for exact source blobs.
+  %% Phase 1 stock review at 3c2770a9d8422540e6dfd48c8af2491ee4e4cd96.
   %% status: draft
   %% command: task:sync
   %% kind: tasks.sync
@@ -55,6 +56,10 @@ sequenceDiagram
   Note over EN: Clear owned scratch
   %%> How:
   %%> - Clear scratch, inspect mirror HEAD, read and conditionally release the pin, remove seed staging and remove the guest bundle folder. On failure or cancellation run the bound cleanup chain after outstanding effects settle.
+  opt Cancellation or timeout
+    Note over EN: Settle sent orders
+    %%> - Stop new normal work. Hold the Instance fence for a sent order until its terminal receipt, then run owned cleanup. A request to cancel is not a receipt.
+  end
   Note over GW: Project the sync result
   %%> Result:
   %%> - Use the same TaskSyncProjection response and error mapping. Hold the Instance fence for a possibly published effect until authoritative settlement. Recover via bound deadlines, receipts and journal lookup. A lost credential cache uses its digest once the first order may have been published.

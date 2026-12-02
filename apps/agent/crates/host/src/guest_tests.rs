@@ -14,6 +14,8 @@ const PID: u32 = 4242;
 
 /// What a test runs on one state query.
 type Hook = fn(&Box);
+type CommandAnswer = fn(&Box, &[String]) -> Result<Exit, String>;
+
 
 struct Box {
     root: tempfile::TempDir,
@@ -33,6 +35,8 @@ struct Box {
     /// The state queries so far, and what runs on the `n`th, before it answers.
     states: std::cell::Cell<usize>,
     hook: std::cell::Cell<Option<(usize, Hook)>>,
+    command: Option<CommandAnswer>,
+    invocation: std::cell::Cell<u8>,
 }
 
 impl Box {
@@ -50,7 +54,10 @@ impl Box {
             joined: RefCell::default(),
             states: std::cell::Cell::new(0),
             hook: std::cell::Cell::new(None),
+            command: None,
+            invocation: std::cell::Cell::new(1),
         };
+        made.write("/proc/sys/kernel/random/boot_id", b"9d77ff10-6606-44f4-b5c3-927934dc8301\n");
         for process in ["self", "4242", "5151"] {
             for kind in ["mnt", "uts"] {
                 made.write(&format!("/proc/{process}/ns/{kind}"), process.as_bytes());
@@ -58,6 +65,8 @@ impl Box {
         }
         for process in ["4242", "5151"] {
             made.write(&format!("/proc/{process}/cgroup"), b"0::/lxc.payload.copies_copy-1/init.scope\n");
+            let stat = format!("{process} (init ) guest) S{} 98765\n", " 0".repeat(18));
+            made.write(&format!("/proc/{process}/stat"), stat.as_bytes());
         }
         for folder in ["etc", "run/key", "srv"] {
             std::fs::create_dir_all(made.guest(&format!("/{folder}"))).expect("a folder");
@@ -127,11 +136,24 @@ impl System for Box {
     }
 
     fn run_clean(&self, _limit: Duration, argv: &[String]) -> Result<String, String> {
-        Err(format!("unexpected {argv:?}"))
+        if let [program, query, path] = argv {
+            if let Some(path) = path.strip_prefix("local:") {
+                return self.run(0, &[program.clone(), query.clone(), path.to_owned()]);
+            }
+        }
+        self.exec(0, argv, None).and_then(|answer| {
+            if answer.code == Some(0) {
+                String::from_utf8(answer.stdout).map_err(|error| error.to_string())
+            } else {
+                Err("guest command failed".to_owned())
+            }
+        })
     }
 
     fn exec(&self, _seconds: u32, argv: &[String], _stdin: Option<&[u8]>) -> Result<Exit, String> {
-        Err(format!("no incus file call may run: {argv:?}"))
+        let command = self.command.ok_or_else(|| format!("no incus exec call may run: {argv:?}"))?;
+        self.calls.borrow_mut().push(argv.to_vec());
+        command(self, argv)
     }
 
     fn blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
@@ -428,4 +450,129 @@ fn leaf_mounts_in_a_namespace() {
     for point in ["/srv/.env", "/etc/hostname"] {
         assert!(std::process::Command::new("umount").arg(made.guest(point)).status().expect("umount").success(), "{point}");
     }
+}
+
+#[test]
+fn guarded_guest_restart_requires_the_active_invocation_and_recovers_without_restarting_twice() {
+    fn systemctl(guest: &Box, argv: &[String]) -> Result<Exit, String> {
+        let stdout = if argv.iter().any(|arg| arg == "--property=ControlGroup") {
+            "/system.slice/test.service\n".to_owned()
+        } else if argv.ends_with(&strings(&["/usr/bin/cat", "--",
+            "/sys/fs/cgroup/system.slice/test.service/cgroup.stat",
+            "/sys/fs/cgroup/system.slice/test.service/cgroup.procs"])) {
+            "nr_descendants 0\nnr_dying_descendants 0\n4\n5\n".to_owned()
+        } else if argv.iter().any(|arg| arg == "show") {
+            format!("LoadState=loaded\nActiveState=active\nInvocationID={:032x}\nActiveEnterTimestampMonotonic=50\nMainPID=4\n", guest.invocation.get())
+        } else if argv.ends_with(&strings(&["/usr/bin/systemctl", "try-restart", "--no-block", "--", "test.service"])) {
+            guest.invocation.set(guest.invocation.get() + 1);
+            String::new()
+        } else {
+            return Err("unexpected guest command".to_owned());
+        };
+        Ok(Exit { code: Some(0), stdout: stdout.into_bytes(), stderr: Vec::new() })
+    }
+
+    let mut guest = Box::new();
+    guest.command = Some(systemctl);
+    let note = RefCell::new(None);
+    let store = |value: &Value| {
+        note.replace(Some(value.clone()));
+        Ok(())
+    };
+    let mut input = json!({"at": at(), "unit": "test.service", "expect_invocation": format!("{:032x}", 2), "budget_ms": 5000});
+    assert_eq!(crate::unit_restart(&guest, &input, crate::Attempt::Fresh, &store).err().map(|error| error.code), Some("unit.invocation_changed"));
+    assert!(note.borrow().is_none());
+
+    input["expect_invocation"] = json!(format!("{:032x}", 1));
+    let before_commit = |_record: &Value| {
+        guest.invocation.set(2);
+        Ok(())
+    };
+    assert_eq!(crate::unit_restart(&guest, &input, crate::Attempt::Fresh, &before_commit).err().map(|error| error.code), Some("unit.invocation_changed"));
+
+    guest.invocation.set(1);
+    input["expect_members"] = json!([4]);
+    let busy = crate::unit_restart(&guest, &input, crate::Attempt::Fresh, &store);
+    assert_eq!(busy.err().map(|error| error.code), Some("unit.members_changed"));
+    assert_eq!(guest.invocation.get(), 1);
+    input["expect_members"] = json!([4, 5]);
+    let result = crate::unit_restart(&guest, &input, crate::Attempt::Fresh, &store).expect("restart");
+    assert_eq!(serde_json::from_str::<Value>(&result).expect("JSON")["state"], "restarted");
+    let result = crate::unit_restart(&guest, &input, crate::Attempt::Recovered(note.borrow().as_ref()), &|_| Err("no new note".to_owned())).expect("recover");
+    assert_eq!(serde_json::from_str::<Value>(&result).expect("JSON")["state"], "recovered");
+    assert_eq!(guest.invocation.get(), 2);
+
+    let replaced = format!("4242 (init) S{} 98766\n", " 0".repeat(18));
+    guest.write("/proc/4242/stat", replaced.as_bytes());
+    let reused_pid = crate::unit_restart(&guest, &input, crate::Attempt::Recovered(note.borrow().as_ref()), &store);
+    assert_eq!(reused_pid.err().map(|error| error.code), Some("unit.restart_unresolved"));
+
+    std::fs::create_dir(guest.path("/proc/5151/root")).expect("replacement guest root");
+    *guest.pids.borrow_mut() = vec![5151];
+    let outcome = crate::unit_restart(&guest, &input, crate::Attempt::Recovered(note.borrow().as_ref()), &store);
+    assert_eq!(outcome.err().map(|error| error.code), Some("unit.restart_unresolved"));
+}
+
+#[test]
+fn guest_session_uses_the_admitted_account_and_returns_only_a_sealed_token() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use crypto_box::SecretKey;
+
+    const TOKEN: &str = "disposable-session-token";
+    fn conn(guest: &Box, argv: &[String]) -> Result<Exit, String> {
+        if argv.get(4..10) != Some(strings(&["--user", "1000", "--group", "1001", "--cwd", "/"]).as_slice()) ||
+            argv.get(11).map(String::as_str) != Some("local:copy-1") ||
+            !argv.ends_with(&strings(&["--base-dir", "/home/test"])) {
+            return Err("wrong execution account or state home".to_owned());
+        }
+        let stdout = if argv.iter().any(|arg| arg == "list") {
+            if guest.invocation.get() == 2 { json!([{"subject": "request-1"}]) } else { json!([]) }
+        } else if argv.iter().any(|arg| arg == "issue") {
+            let subject = if guest.invocation.get() == 3 { "different-request" } else { "request-1" };
+            guest.invocation.set(2);
+            json!({"sessionId": "9d77ff10-6606-44f4-b5c3-927934dc8301", "token": TOKEN, "scopes": ["access:read"], "expiresAt": "2026-12-02T15:12:05.038Z", "subject": subject})
+        } else {
+            return Err("unexpected guest command".to_owned());
+        };
+        Ok(Exit { code: Some(0), stdout: stdout.to_string().into_bytes(), stderr: Vec::new() })
+    }
+
+    let mut guest = Box::new();
+    guest.command = Some(conn);
+    let binary = guest.guest("/opt/conn-server");
+    std::fs::create_dir_all(binary.parent().expect("binary parent")).expect("binary directory");
+    std::fs::write(&binary, b"fixture").expect("binary");
+    for path in [&binary, binary.parent().expect("binary parent")] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("trusted permissions");
+    }
+    let meta = binary.metadata().expect("metadata");
+    guest.write("/proc/4242/uid_map", format!("0 {} 1\n", meta.uid()).as_bytes());
+    guest.write("/proc/4242/gid_map", format!("0 {} 1\n", meta.gid()).as_bytes());
+    guest.write("/proc/4242/root/home/test/userdata/environment-id", b"fixture-env\n");
+    let key = SecretKey::from([9; 32]);
+    let input = json!({"at": at(), "binary": "/opt/conn-server", "home": "/home/test", "uid": 1000, "gid": 1001, "environment_id": "fixture-env",
+        "session": {"label": "test", "subject": "request-1", "scopes": ["access:read"], "ttl": "30d",
+            "seal_to": STANDARD.encode(key.public_key().as_bytes())}});
+    let session = crate::guest_session_issue(&guest, &input).expect("issue");
+    assert_eq!(session.session_id, "9d77ff10-6606-44f4-b5c3-927934dc8301");
+    assert!(!serde_json::to_string(&session).expect("receipt").contains(TOKEN));
+    let opening = key.unseal(&STANDARD.decode(session.sealed).expect("base64")).expect("decrypt");
+    assert_eq!(serde_json::from_slice::<Value>(&opening).expect("JSON"), json!({"token": TOKEN, "expires_at": "2026-12-02T15:12:05.038Z"}));
+    let second = crate::guest_session_issue(&guest, &input);
+    assert_eq!(second.err().map(|error| error.code), Some("conn.session_issued"));
+
+    let wrong = { let mut input = input.clone(); input["environment_id"] = json!("another-env"); input };
+    let failed = crate::guest_session_issue(&guest, &wrong);
+    assert_eq!(failed.err().map(|error| error.code), Some("conn.environment_changed"));
+
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o666)).expect("make untrusted");
+    let bad = crate::guest_session_issue(&guest, &input);
+    assert_eq!(bad.err().map(|error| error.code), Some("conn.binary_untrusted"));
+    assert_eq!(guest.calls.borrow().iter().filter(|argv| argv.iter().any(|arg| arg == "issue")).count(), 1);
+
+    std::fs::set_permissions(binary, std::fs::Permissions::from_mode(0o755)).expect("restore trusted permissions");
+    guest.invocation.set(3);
+    let wrong_subject = crate::guest_session_issue(&guest, &input).expect_err("wrong subject was issued");
+    assert_eq!(wrong_subject.code, "conn.issue_outcome_unknown");
+    assert!(!wrong_subject.detail.contains(TOKEN));
 }

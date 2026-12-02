@@ -12,8 +12,11 @@ use App\Models\Node;
 use App\Models\Operation;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
+use Orbit\Extensions\Conn\Actions\RevokeConnPairingsAction;
 use Orbit\Extensions\Conn\Domain\ConnRevocationProjection;
+use Orbit\Extensions\Conn\Domain\RustConnOperations;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
 use Orbit\Extensions\Conn\Models\ConnPairing;
 
@@ -183,4 +186,28 @@ it('fails an empty admitted pairing selection instead of reporting zero-session 
         ->and($projected->error_code)->toBe('conn.revocation_unmatched')
         ->and($projected->result)->toBe(['error_code' => 'conn.revocation_unmatched']);
     expect($pairing->fresh()->revoked_at)->toBeNull();
+});
+
+it('commits Rust session and link receipts through the ordinary revocation projection', function (): void {
+    Queue::fake();
+    [$pairing, $gateway, $node] = f35Pairing();
+    config(['orbit.rust_conn_operations_socket' => '/fixture/conn.sock']);
+    $operation = app(RevokeConnPairingsAction::class)->execute($node, $pairing->environment, $gateway, $pairing->id);
+    $http = Http::class;
+    $http::preventStrayRequests();
+    $http::fake([
+        '*/terminal-attempt' => $http::response(['operation_id' => $operation->id, 'run_id' => $operation->state['swamp_run_id'],
+            'status' => 'succeeded', 'started_at' => now()->toISOString(), 'private_receipt' => [
+                'session_receipt' => ['valid' => true, 'completed' => [0], 'revoked' => 1],
+                'link_receipt' => ['valid' => true, 'completed' => [0], 'revoked' => 1],
+            ]]),
+        '*/retire-attempts' => $http::response(status: 204),
+    ]);
+
+    app(RustConnOperations::class)->run($operation->id);
+
+    expect($operation->refresh()->status)->toBe(OperationStatus::Succeeded)
+        ->and($operation->result)->toBe(['backend' => 'revoked', 'revoked_sessions' => 1])
+        ->and($pairing->refresh()->revoked_at)->not->toBeNull();
+    Queue::assertNotPushed(StartAdmittedSwampRun::class);
 });

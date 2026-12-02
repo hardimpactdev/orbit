@@ -721,6 +721,8 @@ mod tests {
             "systemd.unit.strict",
             "systemd.unit.strict_parity",
             "systemd.unit.restart_parity",
+            "systemd.unit.restart_guest_guard",
+            "systemd.unit.restart_guest_members",
             "systemd.unit.read_replay",
             "file.read_content",
             "http.probe.at",

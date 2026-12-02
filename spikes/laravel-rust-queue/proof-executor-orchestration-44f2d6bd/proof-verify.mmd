@@ -1,6 +1,6 @@
 sequenceDiagram
-  %% Proposed R1 scope. Stock PHP reference 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4.
-  %% status: draft
+  %% R2 scope. Stock PHP reference 3c2770a9d8422540e6dfd48c8af2491ee4e4cd96.
+  %% status: approved
   %% command: proof
   %% kind: proof.verify
   autonumber
@@ -20,6 +20,10 @@ sequenceDiagram
   %%> CLI follows the Operation to its terminal state and requests cancel on interrupt. Keyed replay returns the same Operation. No new group or copy is allocated.
   GW->>SW: Start the native proof<br/>proof-fleet-verify
   %%> This standalone proof operation uses Swamp for its intended work. A separate stock caller is the proof.command native workflow, which directly starts a version-pinned proof.verify workflow child with a batch assignment under the parent's Operation ID. It creates no proof.verify Operation row.
+  opt Start refused or expires
+    Note over GW: Settle the attempt
+    %%> The admission bound is 600 s. Recover an ambiguous start by its native identity before deciding the outcome. A cancellation can settle the row before publication or request native cancellation after binding.
+  end
   SW->>CP: Plan and prepare<br/>plan · build · budgets
   %%> Use stock pinned SSH and runuser inside the copy. Read runner plan, prepare the delivery, then read the per-batch runner budgets. An older runner without budgets follows the stock compatibility behavior. The caller's checkout is used as-is.
   loop Each selected batch

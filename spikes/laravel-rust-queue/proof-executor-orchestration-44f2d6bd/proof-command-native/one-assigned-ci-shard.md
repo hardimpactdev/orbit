@@ -1,6 +1,6 @@
 # One assigned CI shard
 
-Compare only the terminal assigned-report reducer on one ordinary `proof:run` per leg. Stock PHP is `0517c52bf0120bfbaa7bc8259ae76aa00abf86a4`. Candidate PHP starts from `12e31ef8ce39ace868fe9f44cd52f7fceba54c3a` with the separately pinned evaluator source and ELF. Configure `ORBIT_PROOF_COMMAND_EVALUATOR` only for the candidate. Use equivalent existing disposable warm copies on approved fixture infrastructure. PHP remains the durable and native workflow owner in both legs.
+Compare only the terminal assigned-report reducer on one ordinary `proof:run` per leg. Stock PHP is `0517c52bf0120bfbaa7bc8259ae76aa00abf86a4`. Candidate PHP starts from `12e31ef8ce39ace868fe9f44cd52f7fceba54c3a` with the separately pinned evaluator source and ELF. Configure the private evaluator only on the candidate using the [staged report wiring](../phase-2.md#php-caller). Use equivalent existing disposable warm copies on approved fixture infrastructure. PHP remains the durable and native workflow owner in both legs.
 
 ## Pre-admission evidence
 

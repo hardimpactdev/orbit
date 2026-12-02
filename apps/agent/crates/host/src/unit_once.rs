@@ -34,11 +34,11 @@ const MAX_BUDGET_MS: u64 = 300_000;
 /// The shortest: each `systemctl` call is bounded in whole seconds.
 const MIN_BUDGET_MS: u64 = 1_000;
 /// The fields a restart takes only with `parity: true`.
-const PARITY_FIELDS: [&str; 6] = ["parity", "enabled", "expect_invocation", "call_ms", "polls", "poll_ms"];
+const PARITY_FIELDS: [&str; 5] = ["parity", "enabled", "call_ms", "polls", "poll_ms"];
 /// The fields the positional form of a restart takes: `unit`, `template` and `budget_ms`.
 const POSITIONAL: usize = 3;
 /// How often a restarting unit is read again.
-const INTERVAL: Duration = Duration::from_millis(250);
+pub(crate) const INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,6 +57,9 @@ struct RestartInput {
     enabled: Option<bool>,
     #[serde(default)]
     expect_invocation: Option<String>,
+    /// Exact process IDs from the caller's guest cgroup observation.
+    #[serde(default)]
+    expect_members: Option<Vec<u32>>,
     #[serde(default)]
     call_ms: Option<u64>,
     #[serde(default)]
@@ -72,7 +75,7 @@ impl RestartInput {
     /// The parity fields: all of them with `parity`, none without.
     fn parity(&self) -> Result<Option<Parity>, Failure> {
         match (self.parity, self.enabled, &self.expect_invocation, self.call_ms, self.polls, self.poll_ms) {
-            (false, None, None, None, None, None) => Ok(None),
+            (false, None, _, None, None, None) => Ok(None),
             (true, Some(enabled), Some(expect_invocation), Some(call_ms), Some(polls), Some(poll_ms)) => {
                 let parity = Parity { enabled, expect_invocation: expect_invocation.clone(), call_ms, polls, poll_ms };
                 if unit_parity::admitted(&parity) {
@@ -131,11 +134,11 @@ impl Signal {
 
 /// The run a unit is in, as `systemctl show` reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Run {
+pub(crate) struct Run {
     load: String,
-    active: String,
-    invocation: String,
-    entered_us: u64,
+    pub(crate) active: String,
+    pub(crate) invocation: String,
+    pub(crate) entered_us: u64,
     main_pid: u64,
 }
 
@@ -165,6 +168,8 @@ pub(crate) struct Unit<'a, S: System> {
     pub(crate) deadline: Instant,
     /// The instance whose unit it is; `None` for the Node's own.
     pub(crate) at: Option<&'a At>,
+    /// A locally verified guest reads and executes through the same local Incus remote.
+    local_guest: bool,
     /// The instance of an inner Incus whose unit it is, reached through that Incus's exec API.
     pub(crate) nested: Option<(&'a Nested, &'a dyn crate::InnerIncus)>,
 }
@@ -185,7 +190,11 @@ impl<S: System> Unit<'_, S> {
         let call = [strings(&[SYSTEMCTL]), strings(args), strings(&["--", self.name])].concat();
         let answer = match self.nested {
             Some((nested, inner)) => nested.run(inner, left, &call),
-            None => self.system.run_clean(left, &self.at.map_or_else(|| call.clone(), |at| at.exec(left, &call))),
+            None => match self.at {
+                Some(at) if self.local_guest => self.system.run_clean(left, &at.exec_local(left, &call)),
+                Some(at) => self.system.run_clean(left, &at.exec(left, &call)),
+                None => self.system.run_clean(left, &call),
+            },
         };
         // `timeout` ends a call at the deadline; an answer at or past it came too late to count.
         if self.system.now() >= self.deadline {
@@ -241,7 +250,7 @@ impl<S: System> Unit<'_, S> {
     }
 
     /// The unit's run, refused with `unit.not_loaded` unless systemd has loaded it.
-    fn loaded(&self, failed: &'static str, late: &'static str) -> Result<Run, Failure> {
+    pub(crate) fn loaded(&self, failed: &'static str, late: &'static str) -> Result<Run, Failure> {
         let run = self.read().map_err(|call| call.into_failure(failed, late, self.name))?;
         if run.load != "loaded" {
             return Err(Failure::new("unit.not_loaded", format!("{} load state {}", self.name, run.load)));
@@ -270,13 +279,13 @@ fn unit<'a, S: System>(system: &'a S, name: &'a str, names: Names, budget_ms: u6
     if !shaped || name.len() > MAX_UNIT || name.starts_with(['-', '.']) || !(MIN_BUDGET_MS..=MAX_BUDGET_MS).contains(&budget_ms) {
         return Err(invalid("unit"));
     }
-    Ok(Unit { system, name, deadline, at, nested: None })
+    Ok(Unit { system, name, deadline, at, local_guest: false, nested: None })
 }
 
 /// Restarts the unit once and reads back a new run: `active`, with an `InvocationID` other than the one before, or a later
 /// `ActiveEnterTimestampMonotonic` when either run has none. Answers `{"state": "restarted", "invocation_id",
 /// "active_enter_timestamp_monotonic"}`. With `parity`, [`unit_parity::restart`] instead, which journals its `note` before it
-/// restarts and reads an earlier execution's note from `attempt`; without it neither is used. With `at`, the unit inside that
+/// restarts and reads an earlier execution's note from `attempt`. A local guest restart with `expect_invocation` also journals its attempt. With `at`, the unit inside that
 /// instance, read running first; with `reset_failed`, a unit the first read finds `failed` is reset before the restart.
 ///
 /// # Errors
@@ -297,10 +306,26 @@ pub fn unit_restart(system: &impl System, input: &serde_json::Value, attempt: At
     if parity && (input.get("at").is_some() || input.get("reset_failed").is_some()) {
         return Err(invalid("at and reset_failed take no parity"));
     }
+    if !parity && input.get("expect_invocation").is_some_and(|id| !id.as_str().is_some_and(crate::guest_task::invocation_id)) {
+        return Err(invalid("expect_invocation"));
+    }
     let (input, nested) = crate::at::take_nested(input)?;
     let (input, at) = crate::at::take(&input)?;
     let input: RestartInput = parse(&input)?;
+    if input.expect_members.as_ref().is_some_and(|members| {
+        parity || input.expect_invocation.is_none() || members.is_empty() || members.len() > 256
+            || members.contains(&0) || members.windows(2).any(|pair| pair[0] >= pair[1])
+    }) {
+        return Err(invalid("expect_members"));
+    }
     let mut unit = unit(system, &input.unit, if input.template { Names::Templates } else { Names::Plain }, input.budget_ms, at.as_ref())?;
+    if !parity {
+        if let Some(expected) = &input.expect_invocation {
+            let at = at.as_ref().filter(|_| nested.is_none() && !input.reset_failed).ok_or_else(|| invalid("a guarded restart requires a local guest"))?;
+            unit.local_guest = true;
+            return crate::guest_task::restart(&unit, at, expected, input.expect_members.as_deref(), attempt, note);
+        }
+    }
     // The inner Incus's root is opened once and kept for the status, the restart and every read-back.
     let inner = match &nested {
         Some(nested) => Some(nested.open(system).map_err(|detail| Failure::new("unit.restart_failed", detail))?),

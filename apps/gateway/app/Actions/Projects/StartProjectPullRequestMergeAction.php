@@ -9,6 +9,7 @@ use App\Domain\Nodes\SwampNode;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationKinds;
 use App\Domain\Operations\OperationStore;
+use App\Domain\Projects\ProjectRustSettlement;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskGroupStatus;
 use App\Domain\Tasks\TaskPullRequest;
@@ -16,6 +17,7 @@ use App\Domain\Tasks\TaskPullRequestEvidence;
 use App\Models\Operation;
 use App\Models\Project;
 use App\Models\Task;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 
 /**
@@ -50,9 +52,18 @@ final readonly class StartProjectPullRequestMergeAction
         // Only the vault key name is admitted. The step mints its token when it runs ({@see TaskGitHubTokens}).
         $secrets = ['write_token' => ['vault' => 'orbit-control-inputs', 'key' => 'pr-merge-write-'.Str::uuid()]];
 
-        return $this->operations->execute(OperationKinds::ProjectPrMerge, 'project', $project->id, SwampNode::id(), [
-            'project_id' => $project->id, 'repository' => $target->repository->owner.'/'.$target->repository->name, 'pr_number' => $number, 'head_sha' => $head,
-            'node_id' => SwampNode::id(), 'execution_secrets' => $secrets,
-        ], $caller, $request, lockKey: OperationStore::lockKey('project', $project->id));
+        return DB::transaction(function () use ($project, $target, $number, $head, $secrets, $caller, $request): Operation {
+            $provider = ProjectRustSettlement::enabled(OperationKinds::ProjectPrMerge);
+            $node = SwampNode::id();
+            $operation = $this->operations->execute(OperationKinds::ProjectPrMerge, 'project', $project->id, $node, [
+                'project_id' => $project->id, 'repository' => $target->repository->owner.'/'.$target->repository->name,
+                'pr_number' => $number, 'head_sha' => $head, 'node_id' => $node, 'execution_secrets' => $secrets,
+            ], $caller, $request, lockKey: OperationStore::lockKey('project', $project->id), start: ! $provider);
+            if ($provider) {
+                app(ProjectRustSettlement::class)->startProvider($operation, $target->pull->baseRef);
+            }
+
+            return $operation;
+        });
     }
 }

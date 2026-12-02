@@ -29,6 +29,7 @@ final readonly class ExecutorOrderSigner
         'ca.trust.ensure',
         'cgroup.busy.read',
         'config.apply',
+        'conn.guest_session.issue',
         'conn.pairing.issue',
         'conn.project.ensure',
         'conn.session.issue',

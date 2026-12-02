@@ -11,6 +11,7 @@ use App\Domain\Instances\InstanceFleetOperation;
 use App\Domain\Instances\Power\ExecutorFence;
 use App\Domain\Nodes\NodeConvergePhaseDigest;
 use App\Domain\Proof\ProofSeeds;
+use App\Domain\Proof\RustProofEvaluator;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskEnd;
 use App\Domain\Tasks\TaskLifecycle;
@@ -35,8 +36,11 @@ final readonly class OperationStore
         return "{$targetType}:{$targetId}";
     }
 
-    /** @param array<string,mixed> $input */
-    public function create(string $kind, string $targetType, int $targetId, ?int $nodeId, array $input, ?string $triggeredBy, ?string $requestId, ?string $lockKey = null, ?Operation $parent = null, bool $prepareNativeStart = true): Operation
+    /**
+     * @param  array<string,mixed>  $input
+     * @param  array<string,mixed>  $initialState  Trusted caller-owned admission state.
+     */
+    public function create(string $kind, string $targetType, int $targetId, ?int $nodeId, array $input, ?string $triggeredBy, ?string $requestId, ?string $lockKey = null, ?Operation $parent = null, bool $prepareNativeStart = true, array $initialState = []): Operation
     {
         $parent ??= $this->idempotency->parent($kind);
         if ($this->idempotency->key !== null && $this->idempotency->kind !== $kind) {
@@ -51,7 +55,7 @@ final readonly class OperationStore
             throw new ResourceOperationException('operation.node_required', 'A direct Operation requires its admitted root Node.', 422);
         }
         try {
-            $operation = DB::transaction(function () use ($kind, $targetType, $targetId, $nodeId, $input, $triggeredBy, $requestId, $gatewayJob, $lockKey, $parent, $prepareNativeStart): Operation {
+            $operation = DB::transaction(function () use ($kind, $targetType, $targetId, $nodeId, $input, $triggeredBy, $requestId, $gatewayJob, $lockKey, $parent, $prepareNativeStart, $initialState): Operation {
                 $beside = app(NodeWorkAdmission::class)->check($kind, $nodeId, $input, $parent?->id);
                 $direct = app(DirectOperation::class);
                 $version = $parent === null ? OperationVersions::admit($kind) : $this->childVersion($parent, $kind, $input);
@@ -66,7 +70,7 @@ final readonly class OperationStore
                     'operation_version' => $version, 'child_versions' => $children, 'parent_operation_id' => $parent?->id,
                     'kind' => $kind, 'idempotency_key' => $this->idempotency->key, 'idempotency_fingerprint' => $this->idempotency->fingerprint,
                     'target_type' => $targetType, 'target_id' => $targetId, 'node_id' => $nodeId, 'lock_key' => $lockKey,
-                    'input' => $input, 'state' => $beside === [] ? [] : ['admitted_beside' => $beside], 'status' => OperationStatus::Queued, 'sequence' => 1, 'attempts' => 0,
+                    'input' => $input, 'state' => [...$initialState, ...($beside === [] ? [] : ['admitted_beside' => $beside]), ...RustProofEvaluator::reportBinding($kind, $version, $parent)], 'status' => OperationStatus::Queued, 'sequence' => 1, 'attempts' => 0,
                     'triggered_by' => $triggeredBy, 'request_id' => $requestId,
                 ]);
                 // Every Operation under the Node's admission lock may change what a converge phase applied, so the next converge runs every

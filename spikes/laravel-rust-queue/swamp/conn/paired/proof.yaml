@@ -1,0 +1,37 @@
+id: 391d23f6-d887-45bb-9228-01f5764ae207
+name: conn-php-rust-paired
+version: 1
+description: Run stock PHP admission and projection fixtures alongside live loopback Rust provider contract tests.
+inputs:
+  type: object
+  properties:
+    bundle: {type: string, pattern: '^/home/orbit/conn-paired[.][A-Za-z0-9]+$'}
+    source: {type: string, default: /home/orbit/orbit}
+  required: [bundle]
+  additionalProperties: false
+jobs:
+  - name: compare
+    steps:
+      - name: run-paired-contracts
+        task:
+          type: behavior
+          behaviorType: command/shell
+          behaviorName: conn-php-rust-paired
+          methodName: execute
+          inputs:
+            timeout: 900000
+            env:
+              PROOF_BUNDLE: '${{ inputs.bundle }}'
+              SOURCE_REPO: '${{ inputs.source }}'
+            run: |
+              bash "$PROOF_BUNDLE/run.sh" "$SOURCE_REPO" "$PROOF_BUNDLE"
+      - name: confirm-paired-contracts
+        dependsOn: [{step: run-paired-contracts, condition: {type: succeeded}}]
+        task:
+          type: assert
+          expr: >-
+            steps["run-paired-contracts"].outputs.stdout.contains("stock_suites=5") &&
+            steps["run-paired-contracts"].outputs.stdout.contains("rust_contracts=3") &&
+            steps["run-paired-contracts"].outputs.stdout.contains("leftovers=0")
+          message: The five stock fixtures and the three Rust contract tests passed and the run fixture was removed.
+          severity: high

@@ -1,5 +1,6 @@
 sequenceDiagram
   %% Design reference e41b21770bcdcebab1299b8476b61246484a48c5. See the paired brief for exact source blobs.
+  %% Phase 1 stock review at 3c2770a9d8422540e6dfd48c8af2491ee4e4cd96.
   %% status: draft
   %% command: task:publish
   %% kind: tasks.publish
@@ -23,15 +24,19 @@ sequenceDiagram
   GW-->>CLI: 202 · Operation
   %%> Returns:
   %%> - Preserve the publication envelope and poll result.
-  EN->>N: Read and export the copy
+  EN->>N: Scan and export the copy
   %%> How:
-  %%> - Guest reads must use its real UID. Bind the exact checked tree and head, scan export and intended content, validate parity and transfer only a digest-pinned bundle.
+  %%> - Guest reads must use its real UID. Bind the exact checked tree and head, use git.export.scan as the admitted copy user against the exact object set and opened directory (#4478), and verify the digest of the transferred bundle.
   Note over EN: Qualify base and content
   %%> How:
   %%> - Enforce workflow-change, approved work, environment and secret refusals. Keep one Gateway-owned plan and compile any Git operations as thin resource primitives.
   EN->>GH: Push and settle the PR
   %%> How:
   %%> - Use exact expected refs and typed read/write calls. Claim push and PR change independently. Read back remote branch after a lost reply and reuse only matching open PR.
+  opt Failure or ambiguous write
+    Note over EN: Reconcile and retire
+    %%> - Stop further writes, resolve a possibly published effect by readback, and retire the scoped grant and owned scratch.
+  end
   Note over GW: Project the publication
   %%> Result:
   %%> - Validate exact head, base, check identity and PR result. Revoke the write token and clean only owned temporary material. Preserve an outstanding fence on uncertain provider state.

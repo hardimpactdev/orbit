@@ -7,7 +7,7 @@ use serde_json::Value;
 pub(crate) mod core_ops;
 mod database;
 pub(crate) mod node_tool;
-mod conn_tasks;
+pub(crate) mod conn_tasks;
 pub(crate) mod instance_fleet;
 
 pub(crate) fn register(routing: &mut Routing) {
@@ -15,6 +15,10 @@ pub(crate) fn register(routing: &mut Routing) {
     database::register(routing);
     conn_tasks::register(routing);
     instance_fleet::register(routing);
+}
+
+pub(crate) fn register_conn_provider(routing: &mut Routing) {
+    conn_tasks::register_conn_provider(routing);
 }
 
 type Transition = Pin<Box<dyn Future<Output = laravel::Result<()>> + Send>>;

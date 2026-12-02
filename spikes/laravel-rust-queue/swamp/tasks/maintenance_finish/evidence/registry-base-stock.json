@@ -1,0 +1,19 @@
+{
+  "assert_step": "stock-and-cleanup",
+  "case_id": "tasks-maintenance-finish-registry-base-stock",
+  "completed_at": "2026-12-02T14:15:42.894Z",
+  "environment": "nested-gateway",
+  "expected": {
+    "fixture_disposed": true,
+    "stock_contract": "passed"
+  },
+  "job": "baseline",
+  "observed": {
+    "fixture_disposed": true,
+    "stock_contract": "passed"
+  },
+  "php_vs_rust_parity": false,
+  "run_id": "f64e61bf-6e6c-41c6-b3e7-f34b696d7825",
+  "started_at": "2026-12-02T14:15:32.638Z",
+  "stock_commit": "fdd9c1e3f5b621a8f2f1ea1670d19194f0ac96e5"
+}

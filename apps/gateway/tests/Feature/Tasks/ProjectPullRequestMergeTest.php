@@ -15,10 +15,10 @@ use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationKinds;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
+use App\Domain\Projects\ProjectPullRequestMergeProjection;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskGroupStatus;
 use App\Domain\Tasks\TaskOrchestration;
-use App\Domain\Tasks\TaskPullRequestMergeProjection;
 use App\Domain\Tasks\TaskPullRequestTarget;
 use App\Http\Requests\Projects\ProjectPullRequestMergeRequest;
 use App\Infrastructure\GitHub\HttpGitHubApi;
@@ -162,8 +162,9 @@ it('registers the kind with the workflow of the task merge, its projection and i
 
     expect($kinds)->toHaveKey(OperationKinds::ProjectPrMerge)
         ->and($kinds[OperationKinds::ProjectPrMerge]['workflow'])->toBe('operation-task-pr-merge')
-        ->and($kinds[OperationKinds::ProjectPrMerge]['projection'])->toBe(TaskPullRequestMergeProjection::class)
+        ->and($kinds[OperationKinds::ProjectPrMerge]['projection'])->toBe(ProjectPullRequestMergeProjection::class)
         ->and($kinds[OperationKinds::ProjectPrMerge]['execution_copies'])->toBe([['vault' => 'orbit-control-inputs', 'key_pattern' => '^pr-merge-write-[a-f0-9-]{36}$']])
+        ->and($kinds[OperationKinds::ProjectPrMerge]['terminal_result']['native'])->toBeTrue()
         ->and($route?->uri())->toBe('api/v1/projects/{project}/pr-merge')
         ->and($route?->methods())->toContain('POST');
 });

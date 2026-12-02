@@ -21,6 +21,7 @@ use App\Models\NodeAccess;
 use App\Models\Operation;
 use App\Models\Project;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Orbit\Extensions\Conn\Actions\AdmitConnCleanupAction;
 use Orbit\Extensions\Conn\Actions\AdmitConnRenewalAction;
@@ -28,6 +29,7 @@ use Orbit\Extensions\Conn\Actions\IssueConnPairingAction;
 use Orbit\Extensions\Conn\Data\ConnEnvironmentData;
 use Orbit\Extensions\Conn\Domain\ConnRenewalProjection;
 use Orbit\Extensions\Conn\Domain\ConnRenewalSweep;
+use Orbit\Extensions\Conn\Domain\RustConnOperations;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
 use Orbit\Extensions\Conn\Models\ConnPairing;
 use Tests\Support\SwampNodeFixture;
@@ -432,4 +434,33 @@ it('renews nothing at a wake whose session is not due, nor while Conn is off', f
     renewWake($due, 'succeeded');
 
     expect(Operation::query()->where('kind', AdmitConnRenewalAction::Kind)->count())->toBe(0);
+});
+
+it('projects a Rust cleanup receipt only for the admitted revision', function (): void {
+    $host = renewNode(19);
+    $environment = renewServer($this->project, $host, 'rust-cleanup', 15);
+    $environment->forceFill(['cleanup_version' => 2])->save();
+    config(['orbit.rust_conn_operations_socket' => '/fixture/conn.sock']);
+    $operation = app(AdmitConnCleanupAction::class)->execute($environment, $host);
+    expect($operation)->toBeInstanceOf(Operation::class);
+    $receipt = ['operation_id' => $operation->id, 'run_id' => $operation->state['swamp_run_id'],
+        'status' => 'succeeded', 'started_at' => now()->toISOString(), 'private_receipt' => [
+            'backend' => 'revoked', 'revision' => 2, 'revoked_sessions' => 0,
+        ]];
+    $http = Http::class;
+    $http::preventStrayRequests();
+    $http::fake([
+        '*/terminal-attempt' => $http::sequence()
+            ->push([...$receipt, 'private_receipt' => [...$receipt['private_receipt'], 'revision' => 1]])
+            ->push($receipt),
+        '*/retire-attempts' => $http::response(status: 204),
+    ]);
+    $worker = app(RustConnOperations::class);
+    expect(fn () => $worker->run($operation->id))->toThrow(RuntimeException::class, 'Invalid Conn Rust cleanup revision.')
+        ->and($environment->refresh()->cleanup_completed_version)->toBe(0);
+    $worker->run($operation->id);
+
+    expect($operation->refresh()->status)->toBe(OperationStatus::Succeeded)
+        ->and($environment->refresh()->cleanup_completed_version)->toBe(2)
+        ->and($operation->result)->toBe(['backend' => 'revoked', 'revoked_sessions' => 0]);
 });

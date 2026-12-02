@@ -1,0 +1,39 @@
+{
+  "scenario_id": "conn-php-rust-paired",
+  "run_id": "22ad4f92-677e-4988-9ce6-144a52a63214",
+  "runner": "nested-gateway",
+  "started_at": "2026-12-02T14:28:18.846Z",
+  "verified_at": "2026-12-02T14:29:10.810Z",
+  "duration_ms": 51964,
+  "job": "compare",
+  "assert_step": "confirm-paired-contracts",
+  "verdict": "passed",
+  "operations": [
+    "conn.pairing_create",
+    "conn.pairing_revoke",
+    "conn.session_hold",
+    "conn.gateway_sessions_revoke",
+    "conn.launch"
+  ],
+  "expected": {
+    "stock_suites": 5,
+    "rust_contracts": 2,
+    "leftovers": 0
+  },
+  "observed": {
+    "stock_suites": 5,
+    "stock_tests": 123,
+    "stock_assertions": 722,
+    "rust_contracts": 2,
+    "leftovers": 0
+  },
+  "stock_boundary": "Pinned PHP Pest fixtures with fake provider or Swamp boundaries",
+  "rust_boundary": "Disposable loopback provider plus typed launch settlement test",
+  "php_vs_rust_parity": false,
+  "bundle_removed": true,
+  "full_stock_launch_attempt": {
+    "run_id": "11776478-ffea-4f4d-ad3a-af05dfcb4f92",
+    "failed_cases": 6,
+    "reason": "Stock fixture guest address rejected by its Instance bridge"
+  }
+}

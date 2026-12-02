@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationStatus;
+use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskCancelIntent;
+use App\Domain\Tasks\TaskCancelProjection;
 use App\Domain\Tasks\TaskExtensionState;
 use App\Domain\Tasks\TaskGroupStatus;
 use App\Domain\Tasks\TaskStatus;
@@ -104,4 +106,22 @@ it('accepts the empty JSON object the SDK sends for a cancel without discard', f
         'HTTP_IDEMPOTENCY_KEY' => 'cancel-empty-object'], content: '{}')
         ->assertStatus(202)->assertJsonPath('data.status', 'succeeded');
     expect($this->group->refresh()->status)->toBe(TaskGroupStatus::Cancelled);
+});
+
+it('correlates a historical terminal cancellation with its own native run', function (): void {
+    $operation = Operation::query()->create([
+        'kind' => 'tasks.cancel', 'target_type' => 'task_group', 'target_id' => $this->group->id,
+        'input' => ['group_id' => $this->group->id, 'project_id' => $this->group->project_id, 'instance_id' => null],
+        'status' => OperationStatus::Succeeded,
+        'state' => ['swamp_run_id' => 'historical-cancel'],
+        'result' => ['group_id' => $this->group->id, 'instance_id' => null, 'released' => true],
+    ]);
+    $operation->refresh();
+    $projection = app(TaskCancelProjection::class);
+    $receipt = ['status' => 'succeeded', 'run_id' => 'historical-cancel'];
+
+    expect($projection->apply($operation, $receipt)->sequence)->toBe($operation->sequence)
+        ->and(fn () => $projection->apply($operation, [...$receipt, 'run_id' => 'another-run']))
+        ->toThrow(ResourceOperationException::class, 'This status belongs to another Swamp run.')
+        ->and($this->group->refresh()->status)->toBe(TaskGroupStatus::Todo);
 });

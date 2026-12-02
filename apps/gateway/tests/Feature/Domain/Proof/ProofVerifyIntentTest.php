@@ -9,6 +9,7 @@ use App\Domain\Instances\NestedFleetIntent;
 use App\Domain\Instances\NestedFleetLayout;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Proof\ProofVerifyIntent;
+use App\Domain\Proof\RustProofEvaluator;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskGroupStatus;
 use App\Domain\Tasks\TaskInstanceWorkspace;
@@ -80,6 +81,18 @@ function verifyGroup(Node $caller, Task $group): void
 
 describe('orbit proof admission', function (): void {
     // Task VMs are removed: no calling Node stands for a group, so the group is named or the request is refused before it reads anything.
+    it('pins the private evaluator at admission', function (): void {
+        config(['proof.rust_report_evaluators.proof_verify' => '/fixture/first-evaluator']);
+        [$mini, $group] = verifyCopy();
+
+        verifyGroup($mini, $group);
+        config(['proof.rust_report_evaluators.proof_verify' => '/fixture/second-evaluator']);
+
+        $operation = Operation::query()->where('kind', 'proof.verify')->sole();
+        expect($operation->state[RustProofEvaluator::StateKey])->toBe('/fixture/first-evaluator')
+            ->and($operation->input)->not->toHaveKey(RustProofEvaluator::StateKey);
+    });
+
     it('refuses a request without a group, and records nothing', function (): void {
         [$mini] = verifyCopy();
 

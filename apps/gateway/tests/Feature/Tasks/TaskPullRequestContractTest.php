@@ -5,6 +5,7 @@ declare(strict_types=1);
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\OperationKinds;
 use App\Domain\Shared\ResourceOperationException;
+use App\Domain\Tasks\DependencyMergeProjection;
 use App\Domain\Tasks\TaskPullRequestMergeProjection;
 use App\Domain\Tasks\TaskPullRequestReadyProjection;
 use App\Http\Requests\Tasks\TaskPullRequestMergeRequest;
@@ -69,13 +70,16 @@ it('records the ready receipt only for the admitted head and the requested revie
 
     expect($projection->succeeded($operation, ['pull_request' => 57, 'head' => PR_HEAD, 'draft' => false, 'reviewers' => ['NckRtl']]))
         ->toBe(['pull_request_number' => 57, 'head_sha' => PR_HEAD, 'draft' => false, 'reviewers' => ['NckRtl']])
-        ->and(fn () => $projection->succeeded($operation, ['head' => PR_HEAD, 'draft' => true, 'reviewers' => ['nckrtl']]))->toThrow(ResourceOperationException::class)
-        ->and(fn () => $projection->succeeded($operation, ['head' => PR_HEAD, 'draft' => false, 'reviewers' => []]))->toThrow(ResourceOperationException::class)
-        ->and(fn () => $projection->succeeded($operation, ['head' => str_repeat('0', 40), 'draft' => false, 'reviewers' => ['nckrtl']]))->toThrow(ResourceOperationException::class);
+        ->and(fn () => $projection->succeeded($operation, ['pull_request' => 57, 'head' => PR_HEAD, 'draft' => true, 'reviewers' => ['nckrtl']]))->toThrow(ResourceOperationException::class)
+        ->and(fn () => $projection->succeeded($operation, ['pull_request' => 57, 'head' => PR_HEAD, 'draft' => false, 'reviewers' => []]))->toThrow(ResourceOperationException::class)
+        ->and(fn () => $projection->succeeded($operation, ['pull_request' => 57, 'head' => str_repeat('0', 40), 'draft' => false, 'reviewers' => ['nckrtl']]))->toThrow(ResourceOperationException::class);
+
+    expect(fn () => $projection->succeeded($operation, ['pull_request' => 58, 'head' => PR_HEAD, 'draft' => false, 'reviewers' => ['nckrtl']]))
+        ->toThrow(ResourceOperationException::class);
 
     $automatic = pr_operation(['pr_number' => 57, 'head_sha' => PR_HEAD, 'mode' => 'automatic', 'reviewer' => 'nckrtl']);
 
-    expect($projection->succeeded($automatic, ['head' => PR_HEAD, 'draft' => false, 'reviewers' => []])['reviewers'])->toBe([]);
+    expect($projection->succeeded($automatic, ['pull_request' => 57, 'head' => PR_HEAD, 'draft' => false, 'reviewers' => []])['reviewers'])->toBe([]);
 });
 
 it('records the merge receipt only with a merge commit', function (): void {
@@ -108,3 +112,16 @@ it('keeps the token key names out of the intent that the Gateway records for dis
     expect($input['intent'])->not->toHaveKey('execution_secrets')
         ->and($input['execution_secrets'])->toBe(['write_token' => ['vault' => 'orbit-control-inputs', 'key' => 'pr-merge-write-x']]);
 });
+
+it('refuses dependency merge evidence for a different head or an invalid merge commit', function (string $head, string $merge): void {
+    $operation = pr_operation(['head_sha' => PR_HEAD]);
+    $receipt = ['merged' => true, 'head_sha' => $head, 'merge_sha' => $merge];
+
+    expect(fn () => app(DependencyMergeProjection::class)->apply($operation, [
+        'status' => 'succeeded',
+        'result' => ['merge_receipt' => json_encode($receipt, JSON_THROW_ON_ERROR)],
+    ]))->toThrow(ResourceOperationException::class, 'The dependency merge receipt does not show a merge of the admitted head.');
+})->with([
+    'different head' => [str_repeat('a', 40), str_repeat('c', 40)],
+    'invalid merge commit' => [PR_HEAD, 'main'],
+]);

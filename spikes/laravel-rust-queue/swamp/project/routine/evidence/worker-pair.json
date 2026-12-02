@@ -1,0 +1,36 @@
+{
+  "scenario_id": "project-routine-fulfilled-worker-pair",
+  "runner": "nested-gateway Swamp as orbit",
+  "run_id": "5ea1deaf-179f-497d-8584-53dafbedf686",
+  "job": "compare",
+  "assert_step": "verify-parity-and-cleanup",
+  "assert_step_status": "succeeded",
+  "verified_at": "2026-12-02T15:53:52.032Z",
+  "duration_ms": 6984,
+  "rust_source_commit": "4e1bc6e394",
+  "rust_worker_sha256": "b0e3b4040cb6b86d9e405a0ee7a68f6f283ede1e45b2853c4826f7b09147b982",
+  "expected": {
+    "terminal_status": "succeeded",
+    "result": {
+      "project_id": 32,
+      "key": "32-routine-2026-11-30",
+      "blocked": [],
+      "requests": [],
+      "admitted_group_ids": []
+    },
+    "task_groups": 1,
+    "operations": 2,
+    "worker_and_fixture_leftovers": 0
+  },
+  "observed": {
+    "terminal_status": "succeeded",
+    "same_durable_result": true,
+    "operation_replay_preserved_sequence": true,
+    "task_groups": 1,
+    "operations": 2,
+    "worker_and_fixture_leftovers": 0,
+    "staging_bundle_removed": true
+  },
+  "php_vs_rust_parity": true,
+  "scope": "Fulfilled keyed routine on the normal PHP API route. The stock selector supplies the PHP capture. The fixture binds the stock run and injects the engine event through the PHP consumer into the Rust socket. The public Project family socket is unset."
+}

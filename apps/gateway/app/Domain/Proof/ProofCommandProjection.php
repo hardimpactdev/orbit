@@ -80,7 +80,14 @@ final readonly class ProofCommandProjection implements DirectOperationProjection
             if ($status === 'interrupted') {
                 $report = self::recordedReport($operation, $report);
             }
-            $verdicts = ProofShardVerdicts::rows(ProofBatchPlan::stored($input['assignments'] ?? [['command' => $input['command'], 'file' => $input['file'], 'batch' => '']]), $report);
+            $assignments = ProofBatchPlan::stored($input['assignments'] ?? [['command' => $input['command'], 'file' => $input['file'], 'batch' => '']]);
+            if (isset($operation->state[RustProofEvaluator::StateKey])) {
+                $run = ValidatedData::string($data['run_id']);
+                app(DirectOperation::class)->assertRun($operation, $run);
+                $verdicts = RustProofEvaluator::command($operation, $run, $assignments, $report);
+            } else {
+                $verdicts = ProofShardVerdicts::rows($assignments, $report);
+            }
             if (in_array($status, ['succeeded', 'failed'], true)) {
                 $passed = $status === 'succeeded' && ProofVerdicts::passed($verdicts['cases']);
                 $data['status'] = $passed ? 'succeeded' : 'failed';

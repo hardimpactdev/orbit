@@ -1,6 +1,6 @@
 sequenceDiagram
-  %% Design reference e41b21770bcdcebab1299b8476b61246484a48c5. See the paired brief for exact source blobs.
-  %% status: draft
+  %% Phase 1 PHP reference f9f06d2cb1. See the paired brief for exact source blobs.
+  %% status: approved
   %% command: internal · Conn launch dispatch
   %% kind: conn.launch_dispatch
   autonumber
@@ -9,7 +9,7 @@ sequenceDiagram
   %% lane T3 icon=server pill=target tone=amber
   participant GW as Gateway<br/>Laravel API
   participant EN as Rust Gateway<br/>Durable worker
-  participant T3 as T3 server<br/>Scoped API
+  participant T3 as Workspace<br/>Local Conn / T3
   Note over GW: Commit dispatch once
   %%> Requirements:
   %%> - Under the parent lock, either cancellation or the immutable first-message handoff wins. Freeze exact server incarnation, project, thread, message and model under the attempt key.
@@ -18,10 +18,12 @@ sequenceDiagram
   %%> - Use the persisted owner and parent relationship. Lease only the frozen scoped/private envelope to the typed worker.
   EN->>T3: Send the frozen message
   %%> How:
-  %%> - Provider-side correlation must pin message ID, thread and incarnation. Record the claim before dispatch. Bound candidate support requires accepted or authoritative unaccepted semantics.
-  EN->>T3: Read exact message on loss
-  %%> Retry:
-  %%> - Settlement queries the same server and thread. Incomplete or wrong incarnation stays unconfirmed. Neither cancellation nor a route switch may start another send.
+  %%> - Pin command and message IDs, thread, project and incarnation. Acceptance checks exact user message text and identity plus a timestamp under the same incarnation. Stock claims the send once, removes the staged request before calling the guest program on stdin, and bounds the call to 60 seconds. Bound candidate support requires accepted or authoritative unaccepted semantics.
+  opt Send unconfirmed after settlement
+    EN->>T3: Read exact message on loss
+    %%> Retry:
+    %%> - Query the pinned projection and use bounded history if the message is absent. Incomplete evidence or a changed incarnation stays unconfirmed. Retire the exact settled child copy before recovery admits another private child. Neither cancel nor route rollback can authorize another send.
+  end
   Note over GW: Record acceptance
   %%> Result:
-  %%> - Validate the bound receipt, erase the private copy and publish once from the accepted state. Late provider completion cannot replace a different attempt.
+  %%> - Check the exact child binding and accepted_at receipt, retire the execution copy, and publish once from the accepted state. Late provider completion cannot replace a different attempt.

@@ -1,0 +1,610 @@
+{
+  "branch": "migration/conn-tasks",
+  "family": "tasks",
+  "operations": {
+    "tasks.cancel": {
+      "blockers": [
+        "The PHP execution lock supports descriptor custody. Public cancellation still needs qualification, the private exchange, listener boot, and the grouped effect relay.",
+        "The current shared runtime lacks the notice snapshot helper and private socket binding visibility expected by the archived writer."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:38:17Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "6aa6388f075f6255dd0635240fb42f097bffc9c4",
+        "brief_path": "spikes/laravel-rust-queue/conn-project-tasks-design/tasks/cancel-r2.md",
+        "path": "spikes/laravel-rust-queue/conn-project-tasks-design/tasks/cancel-r2.mmd",
+        "revision": "R2",
+        "scope_notes": "Workspace-free todo group, keyed replay, terminal group and child settlement under the existing lock.",
+        "status": "approved"
+      },
+      "family": "tasks",
+      "implementation": {
+        "commit": "95cb4c59cf11650b564a2f5da32775e2d35ea2a9",
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/task_cancel.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "tasks.cancel",
+      "stage": "implemented",
+      "swamp_proofs": [
+        {
+          "case_id": "tasks-cancel-stock-contract",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/cancel/evidence/stock-contract.json",
+          "notes": "Authenticated in-process HTTP admission, immediate independent group read and keyed replay.",
+          "php_vs_rust_parity": false,
+          "run_id": "c682c30b-982c-4a03-9fe3-544e77ed0b1c",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:37:28.429Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/cancel/proof.yaml"
+        },
+        {
+          "case_id": "archived-ordinary-cancel-pair",
+          "evidence_path": "spikes/laravel-rust-queue/conn-project-tasks-design/tasks/cancel-r2-native/evidence/native-parity.json",
+          "notes": "Historical paired native run only. Matches the checked-in comparison summary and cleanup marker.",
+          "php_vs_rust_parity": true,
+          "run_id": "607ae455-a607-425d-b6f9-872476053ab2",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T10:00:11Z",
+          "workflow_path": "spikes/laravel-rust-queue/conn-project-tasks-design/tasks/cancel-r2-native/workflow.yaml"
+        },
+        {
+          "case_id": "tasks-cancel-current-native-pair",
+          "evidence_path": null,
+          "notes": "Fresh stock and candidate trees with explicit source and executable pins. Paired execution awaits restoration of the cancel writer integration.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/cancel/pair.yaml"
+        },
+        {
+          "case_id": "tasks-cancel-phase2-stock-rerun",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/cancel/evidence/phase2-stock-contract.json",
+          "notes": "Fresh stock execution on nested-gateway. The stock contract and fixture cleanup assertion passed.",
+          "php_vs_rust_parity": false,
+          "run_id": "4116efdd-9941-416d-a023-70c9e5ff488f",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:52:37.489Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/cancel/proof.yaml"
+        },
+        {
+          "case_id": "tasks-cancel-registry-base-stock",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/cancel/evidence/registry-base-stock.json",
+          "notes": "PHP stock contract passed and disposable fixture cleanup was asserted on the merged registry base.",
+          "php_vs_rust_parity": false,
+          "run_id": "382b32df-96fd-4b0a-bc4b-1148c67d24de",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:14:20.272Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/cancel/proof.yaml"
+        },
+        {
+          "case_id": "tasks-cancel-public-unavailable-control",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/provision/evidence/routing-control.json",
+          "notes": "The public RouteRustFamily path returned HTTP 503 with the Tasks socket configured to an absent endpoint. The group stayed in Todo, no operation or queued job was written, and all fixtures were disposed.",
+          "php_vs_rust_parity": false,
+          "run_id": "e56e2434-da9a-4af7-bea4-a0f01fa117b1",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:50:52.748Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/provision/routing-control.yaml"
+        },
+        {
+          "case_id": "tasks-wave4-public-routing-control",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/provision/evidence/wave4-routing-control.json",
+          "notes": "Provision placement refused on both public legs. Cancel through RouteRustFamily returned 503 with the private endpoint absent. Runtime fixtures and staging were removed.",
+          "php_vs_rust_parity": false,
+          "run_id": "a4355c83-75ef-4394-887e-3864f9373f7d",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:08:19.872Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/provision/routing-control.yaml"
+        }
+      ]
+    },
+    "tasks.check": {
+      "blockers": [
+        "Qualify signed snapshot evidence and keep hosted CI settlement on its stock owner."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:38:17Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "d53670a6551f77120b9083588349e9c0968576cb",
+        "brief_path": "spikes/laravel-rust-queue/conn-project-tasks-design/tasks/check.md",
+        "path": "spikes/laravel-rust-queue/conn-project-tasks-design/tasks/check.mmd",
+        "revision": "R1",
+        "scope_notes": "A fixed local baseline check and exact Git snapshot on a ready copy.",
+        "status": "approved"
+      },
+      "family": "tasks",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Declared bounded guest-process start, observation and stop with invocation-bound output receipt."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "tasks.check",
+      "stage": "blocked",
+      "swamp_proofs": [
+        {
+          "case_id": "tasks-check-stock-contract",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/check/evidence/stock-contract.json",
+          "notes": "Stock deliverables intent and check result parts.",
+          "php_vs_rust_parity": false,
+          "run_id": "d110ccff-c6d4-47ef-87c3-197235cebbe8",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:37:59.778Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/check/proof.yaml"
+        }
+      ]
+    },
+    "tasks.copy_turn": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:38:17Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "b1ce9a5e20dba4fa14b5a969b288a16258e7599d",
+        "brief_path": "spikes/laravel-rust-queue/conn-project-tasks-design/tasks/copy-turn.md",
+        "path": "spikes/laravel-rust-queue/conn-project-tasks-design/tasks/copy-turn.mmd",
+        "revision": "R1",
+        "scope_notes": "Continuation of one current implementer thread with resolved settings and no outstanding run.",
+        "status": "approved"
+      },
+      "family": "tasks",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Typed guest-local T3 transport for an exact thread, message and run as the admitted agent, including observation and stop."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "tasks.copy_turn",
+      "stage": "blocked",
+      "swamp_proofs": [
+        {
+          "case_id": "tasks-copy-turn-stock-contract",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/copy_turn/evidence/stock-contract.json",
+          "notes": "Stock VM removal refusal and native turn contract.",
+          "php_vs_rust_parity": false,
+          "run_id": "01376743-1192-4a12-92bd-f23ba0b87e68",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:35:38.291Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/copy_turn/proof.yaml"
+        }
+      ]
+    },
+    "tasks.dependency_merge": {
+      "blockers": [
+        "Typed repository, registry and provenance adapters and ambiguous write reconciliation."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:38:17Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "c404a0f08f3ac68a5a22dab0d6eef6618b568a22",
+        "brief_path": "spikes/laravel-rust-queue/conn-project-tasks-design/tasks/dependency-merge.md",
+        "path": "spikes/laravel-rust-queue/conn-project-tasks-design/tasks/dependency-merge.mmd",
+        "revision": "R1",
+        "scope_notes": "One eligible non-copy batch with exact package version, publication and SHA-guarded squash.",
+        "status": "approved"
+      },
+      "family": "tasks",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "tasks.dependency_merge",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "tasks-dependency-merge-stock-contract",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/dependency_merge/evidence/stock-contract.json",
+          "notes": "Stock Task-copy dependency merge refusals.",
+          "php_vs_rust_parity": false,
+          "run_id": "880ec4e2-6978-48ba-abb5-353c0ee20763",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:36:24.542Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/dependency_merge/proof.yaml"
+        },
+        {
+          "case_id": "tasks-dependency-merge-registry-base-stock",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/dependency_merge/evidence/registry-base-stock.json",
+          "notes": "PHP stock contract passed and disposable fixture cleanup was asserted on the merged registry base.",
+          "php_vs_rust_parity": false,
+          "run_id": "fba430ff-5f99-40f2-8998-077b7e52b90d",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:15:29.642Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/dependency_merge/proof.yaml"
+        }
+      ]
+    },
+    "tasks.maintenance_finish": {
+      "blockers": [
+        "A Rust writer requires ownership of the enclosing observe transaction."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:38:17Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "52e469fbaf5d7795118dbd91a1cc035a65f238b4",
+        "brief_path": "spikes/laravel-rust-queue/conn-project-tasks-design/tasks/maintenance-finish-r2.md",
+        "path": "spikes/laravel-rust-queue/conn-project-tasks-design/tasks/maintenance-finish-r2.mmd",
+        "revision": "R2",
+        "scope_notes": "Keep the keyed ended-PR finish in the stock observe transaction, including refusal and Assistance.",
+        "status": "approved"
+      },
+      "family": "tasks",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "tasks.maintenance_finish",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "tasks-maintenance-finish-stock-contract",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/maintenance_finish/evidence/stock-contract.json",
+          "notes": "Injected merged and closed observe results, keyed finish settlement and duplicate delivery.",
+          "php_vs_rust_parity": false,
+          "run_id": "018318ab-6175-4d7d-80b6-9f19d0614268",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:38:10.096Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/maintenance_finish/proof.yaml"
+        },
+        {
+          "case_id": "tasks-maintenance-finish-phase2-stock-rerun",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/maintenance_finish/evidence/phase2-stock-contract.json",
+          "notes": "Fresh stock execution on nested-gateway. The stock contract and fixture cleanup assertion passed.",
+          "php_vs_rust_parity": false,
+          "run_id": "31f750f5-2d77-4b92-827b-f5be4dca2a55",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:52:56.189Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/maintenance_finish/proof.yaml"
+        },
+        {
+          "case_id": "tasks-maintenance-finish-registry-base-stock",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/maintenance_finish/evidence/registry-base-stock.json",
+          "notes": "PHP stock contract passed and disposable fixture cleanup was asserted on the merged registry base.",
+          "php_vs_rust_parity": false,
+          "run_id": "f64e61bf-6e6c-41c6-b3e7-f34b696d7825",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:15:42.894Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/maintenance_finish/proof.yaml"
+        },
+        {
+          "case_id": "tasks-maintenance-finish-observe-rollback",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/maintenance_finish/evidence/maintenance-finish-observe-rollback.json",
+          "notes": "Stock PHP fixture checked merged and closed observe results, an enclosing rollback, and replay after successful projection.",
+          "php_vs_rust_parity": false,
+          "run_id": "2b1f52f1-bc62-4eaa-a2b4-8d7bd44ac159",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:51:15.368Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/maintenance_finish/proof.yaml"
+        }
+      ]
+    },
+    "tasks.pr_merge": {
+      "blockers": [
+        "Typed GitHub adapter and authoritative readback after an uncertain SHA-guarded merge."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:38:17Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "c3154abdba8d8d334d67bd3b4a116d91ff3be4da",
+        "brief_path": "spikes/laravel-rust-queue/conn-project-tasks-design/tasks/pr-merge.md",
+        "path": "spikes/laravel-rust-queue/conn-project-tasks-design/tasks/pr-merge.mmd",
+        "revision": "R1",
+        "scope_notes": "Exact-head, checked and approved squash for an eligible non-copy PR.",
+        "status": "approved"
+      },
+      "family": "tasks",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "tasks.pr_merge",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "tasks-pr-merge-stock-contract",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/pr_merge/evidence/stock-contract.json",
+          "notes": "Stock merge request and receipt, including Task-copy refusal.",
+          "php_vs_rust_parity": false,
+          "run_id": "912f280e-412c-44df-8ebe-6c1dfff7abe3",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:36:48.043Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/pr_merge/proof.yaml"
+        },
+        {
+          "case_id": "tasks-pr-merge-registry-base-stock",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/pr_merge/evidence/registry-base-stock.json",
+          "notes": "PHP stock contract passed and disposable fixture cleanup was asserted on the merged registry base.",
+          "php_vs_rust_parity": false,
+          "run_id": "f8f4ee43-fba8-4e57-8031-db4111930c20",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:15:19.932Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/pr_merge/proof.yaml"
+        }
+      ]
+    },
+    "tasks.pr_ready": {
+      "blockers": [
+        "Typed GitHub adapter. PR-ID ready mutation lacks expected-head CAS."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:38:17Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "4ee4612e6b791042807fbb7177fab59711163d02",
+        "brief_path": "spikes/laravel-rust-queue/conn-project-tasks-design/tasks/pr-ready.md",
+        "path": "spikes/laravel-rust-queue/conn-project-tasks-design/tasks/pr-ready.mmd",
+        "revision": "R1",
+        "scope_notes": "Automatic ready of a same-repo draft with exact admitted head and controlled writers.",
+        "status": "approved"
+      },
+      "family": "tasks",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "tasks.pr_ready",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "tasks-pr-ready-stock-contract",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/pr_ready/evidence/stock-contract.json",
+          "notes": "Stock ready request validation, dispatch declaration and projected receipt.",
+          "php_vs_rust_parity": false,
+          "run_id": "d4447dfb-2cdf-4b33-bf62-aa83f18a94b9",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:36:11.240Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/pr_ready/proof.yaml"
+        },
+        {
+          "case_id": "tasks-pr-ready-registry-base-stock",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/pr_ready/evidence/registry-base-stock.json",
+          "notes": "PHP stock contract passed and disposable fixture cleanup was asserted on the merged registry base.",
+          "php_vs_rust_parity": false,
+          "run_id": "ea13bb1e-9c13-4853-8866-a164e5c77436",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:15:12.180Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/pr_ready/proof.yaml"
+        }
+      ]
+    },
+    "tasks.provision": {
+      "blockers": [
+        "Approved scope retains PHP request admission and delegates successful creation to instance.create. There is no independent Tasks writer to register."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:38:17Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "3b7b5f03b7762190ad0565ed5ea5c2825f062556",
+        "brief_path": "spikes/laravel-rust-queue/conn-project-tasks-design/tasks/provision.md",
+        "path": "spikes/laravel-rust-queue/conn-project-tasks-design/tasks/provision.mmd",
+        "revision": "R1",
+        "scope_notes": "Keep PHP request scope and legacy projection; transfer the key to instance.create on successful admission.",
+        "status": "approved"
+      },
+      "family": "tasks",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "tasks.provision",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "tasks-provision-stock-contract",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/provision/evidence/stock-contract.json",
+          "notes": "Stock early placement refusal and zero new Operation rows.",
+          "php_vs_rust_parity": false,
+          "run_id": "536167ac-a4c5-4ed7-a595-3306825682ad",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:35:04.162Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/provision/proof.yaml"
+        },
+        {
+          "case_id": "tasks-provision-phase2-stock-rerun",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/provision/evidence/phase2-stock-contract.json",
+          "notes": "Fresh stock execution on nested-gateway. The stock contract and fixture cleanup assertion passed.",
+          "php_vs_rust_parity": false,
+          "run_id": "555b1749-70b9-4e21-9549-2dea2979f72a",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:52:47.914Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/provision/proof.yaml"
+        },
+        {
+          "case_id": "tasks-provision-registry-base-stock",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/provision/evidence/registry-base-stock.json",
+          "notes": "PHP stock contract passed and disposable fixture cleanup was asserted on the merged registry base.",
+          "php_vs_rust_parity": false,
+          "run_id": "9531cfbe-0a3a-4742-9009-ac9dddb74adf",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:15:52.949Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/provision/proof.yaml"
+        },
+        {
+          "case_id": "tasks-provision-public-routing-control",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/provision/evidence/routing-control.json",
+          "notes": "Authenticated public placement refusal matched with the Tasks socket unset and configured to an absent endpoint. PHP owned both legs. Zero Operations, zero queued jobs, and all fixtures disposed.",
+          "php_vs_rust_parity": false,
+          "run_id": "e56e2434-da9a-4af7-bea4-a0f01fa117b1",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:50:52.748Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/provision/routing-control.yaml"
+        },
+        {
+          "case_id": "tasks-wave4-public-routing-control",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/provision/evidence/wave4-routing-control.json",
+          "notes": "Provision placement refused on both public legs. Cancel through RouteRustFamily returned 503 with the private endpoint absent. Runtime fixtures and staging were removed.",
+          "php_vs_rust_parity": false,
+          "run_id": "a4355c83-75ef-4394-887e-3864f9373f7d",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:08:19.872Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/provision/routing-control.yaml"
+        }
+      ]
+    },
+    "tasks.publish": {
+      "blockers": [
+        "Qualify the landed git.export.scan with the admitted user. Typed forge adapters and ambiguous write reconciliation remain open."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:38:17Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "80e185f2116ed75d9c6b2f83299fb76d2ccc825f",
+        "brief_path": "spikes/laravel-rust-queue/conn-project-tasks-design/tasks/publish.md",
+        "path": "spikes/laravel-rust-queue/conn-project-tasks-design/tasks/publish.mmd",
+        "revision": "R1",
+        "scope_notes": "Checked clean export and reuse of a matching open draft PR at a stable base.",
+        "status": "approved"
+      },
+      "family": "tasks",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Guest bundle export or equivalent digest-bound artifact handoff and signed scoped Git push."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "tasks.publish",
+      "stage": "blocked",
+      "swamp_proofs": [
+        {
+          "case_id": "tasks-publish-stock-contract",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/publish/evidence/stock-contract.json",
+          "notes": "Stock publish admission, draft request and projection contracts.",
+          "php_vs_rust_parity": false,
+          "run_id": "6f479e81-0be0-4325-913a-b81fe715ed42",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:36:39.401Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/publish/proof.yaml"
+        }
+      ]
+    },
+    "tasks.sync": {
+      "blockers": [
+        "A live paired Swamp run needs a reserved disposable app-dev copy, authenticated NATS and executor, and a trusted HTTPS fixture origin.",
+        "Qualify cancellation and retry against delivered Node receipts. Rust retains the bounded error code and omits the stock diagnostic detail."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:38:17Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "f71d5541e358985d8cb2f12e82571350ff5a2d1b",
+        "brief_path": "spikes/laravel-rust-queue/conn-project-tasks-design/tasks/sync.md",
+        "path": "spikes/laravel-rust-queue/conn-project-tasks-design/tasks/sync.mmd",
+        "revision": "R1",
+        "scope_notes": "Already admitted external app-dev copy using the existing signed object-present DAG.",
+        "status": "approved"
+      },
+      "family": "tasks",
+      "implementation": {
+        "commit": "3e4b45d43d3823731f2fa2e19be846467066d687",
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/conn_tasks/tasks_sync.rs",
+          "spikes/laravel-rust-queue/src/families/conn_tasks/tasks_sync_plan.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "tasks.sync",
+      "stage": "implemented",
+      "swamp_proofs": [
+        {
+          "case_id": "tasks-sync-stock-contract",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/sync/evidence/stock-contract.json",
+          "notes": "Stock admission, signed DAG with fixture receipts, fallback, cancellation and settlement.",
+          "php_vs_rust_parity": false,
+          "run_id": "5d02b5f4-6c26-4cac-8f9e-e48a32fe0fc4",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:36:48.252Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/sync/proof.yaml"
+        },
+        {
+          "case_id": "tasks-sync-phase2-stock-rerun",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/sync/evidence/phase2-stock-contract.json",
+          "notes": "Fresh stock execution on nested-gateway. The stock contract and fixture cleanup assertion passed.",
+          "php_vs_rust_parity": false,
+          "run_id": "b5368309-ee0c-4836-9d5c-f7d5f1b6adb4",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:55:39.774Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/sync/proof.yaml"
+        },
+        {
+          "case_id": "tasks-sync-registry-base-stock",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/sync/evidence/registry-base-stock.json",
+          "notes": "PHP stock contract passed and disposable fixture cleanup was asserted on the merged registry base.",
+          "php_vs_rust_parity": false,
+          "run_id": "304a372a-98c0-4880-951f-bb5fbb1120ca",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:14:56.063Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/sync/proof.yaml"
+        },
+        {
+          "case_id": "tasks-sync-registry-contract-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/sync/evidence/registry-contract-pair.json",
+          "notes": "Both fixture suites passed. Live signed execution and PHP terminal projection were outside this run.",
+          "php_vs_rust_parity": false,
+          "run_id": "82b35cf6-cc2f-42ec-8797-860864c91b23",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:23:31.946Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/sync/contract-pair.yaml"
+        },
+        {
+          "case_id": "tasks-sync-projection-contract-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/sync/evidence/sync-projection-contract-pair.json",
+          "notes": "Stock PHP and five Rust contract tests passed, including validation of the terminal projection shape. The Rust worker was compiled with temporary registry and receipt interfaces.",
+          "php_vs_rust_parity": false,
+          "run_id": "413ca581-c36a-45e6-a48b-8d996ab4ac69",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:51:26.120Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/sync/contract-pair.yaml"
+        },
+        {
+          "case_id": "tasks-sync-merged-worker-contract-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/sync/evidence/merged-worker-contract-pair.json",
+          "notes": "Stock PHP and five Rust contract tests passed using the committed registry and receipt-bound worker. Live execution remains open.",
+          "php_vs_rust_parity": false,
+          "run_id": "9149dbdb-af5f-4cd4-8246-f7f0af97624f",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T16:24:21.199Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/sync/contract-pair.yaml"
+        }
+      ]
+    }
+  },
+  "owner_instance": "mig-conn-tasks",
+  "schema_version": 1,
+  "updated_at": "2026-12-02T16:24:21.199Z"
+}

@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+here=$(realpath "$(dirname "$0")")
+repo=$(git -C "$here" rev-parse --show-toplevel)
+stock=$(git -C "$repo" rev-parse "${1:?Pass the stock Gateway commit}^{commit}")
+candidate=$(git -C "$repo" rev-parse "${2:?Pass the candidate Gateway commit}^{commit}")
+binary=$(realpath "${3:?Pass the candidate Gateway binary}")
+
+managed() {
+    sudo -n incus exec nested-gateway --cwd /home/orbit -- runuser -u orbit -- env \
+        HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key \
+        SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 "$@"
+}
+live_binary=${4:-}
+fixture=$(managed mktemp -d /home/orbit/migration-conn-gateway.XXXXXXXX)
+cleanup() {
+    local status=$?
+    trap - EXIT
+    managed rm -rf --one-file-system -- "$fixture" && managed test ! -e "$fixture" || status=1
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
+for owner in stock rust; do
+    source=$stock
+    [[ $owner != rust ]] || source=$candidate
+    managed mkdir -m700 "$fixture/$owner"
+    git -C "$repo" archive "$source" apps/gateway packages/php-sdk | managed tar -xf - -C "$fixture/$owner"
+    gw="$fixture/$owner/apps/gateway"
+    managed cmp "$gw/composer.lock" /home/orbit/orbit/apps/gateway/composer.lock
+    managed cp -a --reflink=auto /home/orbit/orbit/apps/gateway/vendor "$gw/"
+done
+managed swamp repo init "$fixture/repo" --tool none --no-vault --json >&2
+managed swamp repo init "$fixture/serve" --tool none --no-vault --json >&2
+managed swamp vault create local_encryption orbit-control-inputs --repo-dir "$fixture/serve" --config '{"auto_generate":true}' --json >&2
+git -C "$repo" archive "$stock" swamp/workflows/workflow-operation-conn-{direct,pairing-create,pairing-revoke,session-hold}.yaml \
+    swamp/extensions/behaviors/operations/conn-{pairing,revocation,session} |
+    managed tar -xf - --strip-components=1 -C "$fixture/serve"
+
+managed mkdir -m700 -p "$fixture/runtime/stock"
+managed swamp access token mint fixture --repo-dir "$fixture/serve" --principal user:fixture --duration 10m >/dev/null
+managed bash -euc '
+    umask 077
+    set -o pipefail
+    swamp access token reveal fixture --repo-dir "$1/serve" --json | python3 -c "import json,sys; print(json.load(sys.stdin)[\"token\"])" >"$1/runtime/stock/token"
+    swamp worker token create fixture-worker --duration 10m --repo-dir "$1/serve" --json | python3 -c "import json,sys; print(json.load(sys.stdin)[\"token\"])" >"$1/runtime/stock/enrollment"
+' bash "$fixture"
+
+for file in public-pair public-pair.php provider.ts wireguard drop-pairing-reply.py; do
+    managed sh -c 'umask 077; cat > "$1"' _ "$fixture/$file" < "$here/$file"
+done
+managed sh -c 'umask 077; cat > "$1"' _ "$fixture/repo/workflows/workflow-conn-public-provider-pair.yaml" < "$here/public-pair.yaml"
+managed sh -c 'umask 077; cat > "$1"; chmod 700 "$1"' _ "$fixture/rust-gateway" < "$binary"
+if [[ -n $live_binary ]]; then
+    [[ $("$live_binary" --version) == "conn-server 0.7.0 ("* ]]
+    managed sh -c 'umask 077; cat > "$1"; chmod 700 "$1"' _ "$fixture/conn-server" < "$live_binary"
+fi
+printf 'stock=%s candidate=%s binary_sha256=%s\n' "$stock" "$candidate" "$(sha256sum "$binary" | cut -d' ' -f1)" >&2
+managed swamp workflow validate conn-public-provider-pair --repo-dir "$fixture/repo" --json >&2
+namespace=(-m)
+[[ -z $live_binary ]] || namespace+=(-n)
+sudo -n incus exec nested-gateway --cwd /home/orbit -- unshare "${namespace[@]}" sh -euc '
+    mount --make-rprivate /
+    mount -t tmpfs -o mode=1777,size=256m tmpfs /tmp
+    if test -x "$1/conn-server"; then
+        bash "$1/wireguard" "$1/wireguard-state" >"$1/caller" &
+        wg_pid=$!
+        trap "kill $wg_pid 2>/dev/null || true; wait $wg_pid 2>/dev/null || true" EXIT
+        for i in $(seq 100); do
+            test ! -s "$1/caller" || break
+            kill -0 "$wg_pid"
+            sleep .05
+        done
+        export CONN_PROOF_CALLER_PID
+        read -r CONN_PROOF_CALLER_PID < "$1/caller"
+    fi
+    setpriv --reuid=orbit --regid=orbit --init-groups --inh-caps=+net_bind_service --ambient-caps=+net_bind_service \
+        env HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key \
+        SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 \
+        swamp workflow run conn-public-provider-pair --repo-dir "$1/repo" --input "fixture=$1" --timeout 360s --json
+' sh "$fixture" || {
+    managed test ! -s "$fixture/diagnostic" || managed cat "$fixture/diagnostic" >&2
+    exit 1
+}
+managed test ! -e "$fixture/runtime"

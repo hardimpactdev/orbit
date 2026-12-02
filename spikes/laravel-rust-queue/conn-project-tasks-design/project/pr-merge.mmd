@@ -1,7 +1,7 @@
 sequenceDiagram
-  %% Design reference e41b21770bcdcebab1299b8476b61246484a48c5. See the paired brief for exact source blobs.
-  %% status: draft
-  %% command: project:pr-merge
+  %% Phase 1 PHP reference f9f06d2cb1. See the paired brief for exact source blobs.
+  %% status: approved
+  %% command: API / MCP · project-pr-merge
   %% kind: project.pr_merge
   autonumber
   %% lane CLI icon=terminal pill=caller tone=gray
@@ -14,22 +14,22 @@ sequenceDiagram
   participant GH as GitHub<br/>App installation
   CLI->>GW: Merge the admitted PR
   %%> Command:
-  %%> - POST /api/v1/projects/{project}/pr-merge. Send the expected head and ordinary Idempotency-Key.
+  %%> - POST /api/v1/projects/{project}/pr-merge. Send pull_request, full head_sha and the ordinary Idempotency-Key. Resolve replay before provider reads.
   GW->>GH: Read the merge gate
   %%> Requirements:
-  %%> - Require review/merge enabled, exclude published/task-copy PRs, active watch and other-Project identity, then pin exact head and green checks.
+  %%> - Check review/merge enablement, copy publish and active watch before external reads. Require a same-repo open non-draft PR targeting the default branch and a green configured check on the exact head. Check the source branch for a copy publish or another Project’s task after readback.
   Note over GW: Pin the repository and SHA
   %%> How:
-  %%> - Replay before external reads. Hold the Project fence and bind a typed provider effect before any write token or merge.
+  %%> - Hold the Project fence at admission. Stock records a vault key name and mints the bound write token at run time. Candidate must bind the effect before a write token or merge.
   GW-->>CLI: 202 · Operation
   %%> Returns:
   %%> - Read the Operation through the same public projection.
   EN->>GH: Squash on expected head
   %%> How:
   %%> - Lease the scoped App write credential for this repo. Persist the effect claim before a SHA-guarded squash PUT. Store a bounded merge verdict.
-  EN->>GH: Read back and revoke
+  EN->>GH: Resolve effect and revoke
   %%> Retry:
-  %%> - Read the PR to resolve an uncertain dispatch before reissuing. Match the repository, PR, head and proven merge commit. Revoke the write lease on settlement.
+  %%> - Resolve uncertain dispatch by matching repository, PR, head and merge commit. Require authoritative unmerged evidence before considering a repeat. Revoke the write token best effort on success or failure, and remove run-private GitHub CLI configuration on the stock path.
   Note over GW: Project the merge verdict
   %%> Result:
-  %%> - Bind any group update to its admitted watch. Head drift is a refusal. Retain a possibly outstanding effect across cancel, timeout, rollback and restart.
+  %%> - Project the merge SHA on the Operation without a Task group update. Head drift or merge conflict refuses the write. Retain a possibly outstanding effect across cancel, timeout, rollback and restart.

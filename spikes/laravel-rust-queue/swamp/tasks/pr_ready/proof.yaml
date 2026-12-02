@@ -1,0 +1,34 @@
+id: f31e11cd-b9c6-433a-948b-1fcdc3ffb566
+name: tasks-pr-ready-stock-contract
+version: 1
+description: Run the stock PHP tasks.pr_ready contract assertions in a fresh disposable Gateway checkout.
+inputs:
+  type: object
+  properties:
+    proof_root: {type: string, pattern: '^/[a-zA-Z0-9_./-]+$'}
+    stock_root: {type: string, pattern: '^/[a-zA-Z0-9_./-]+$'}
+    stock_commit: {type: string, pattern: '^[a-f0-9]{40}$'}
+  required: [proof_root, stock_root, stock_commit]
+jobs:
+- name: baseline
+  steps:
+  - name: pest
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: tasks-pr-ready-stock-pest
+      methodName: execute
+      inputs:
+        env:
+          PROOF_ROOT: '${{ inputs.proof_root }}'
+          STOCK_ROOT: '${{ inputs.stock_root }}'
+          STOCK_COMMIT: '${{ inputs.stock_commit }}'
+        timeout: 175000
+        run: '"$PROOF_ROOT/run-stock-contract" pr_ready "$STOCK_ROOT" "$STOCK_COMMIT"'
+  - name: stock-and-cleanup
+    dependsOn: [{step: pest, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.pest.outputs.stdout.contains("stock_contract=passed operation=pr_ready source=" + inputs.stock_commit) && steps.pest.outputs.stdout.contains("fixture_disposed=yes")'
+      message: The pinned stock PHP contract and disposable checkout cleanup must both pass.
+      severity: high

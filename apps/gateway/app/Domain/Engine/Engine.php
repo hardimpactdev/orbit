@@ -56,7 +56,14 @@ final readonly class Engine
     {
         $definition = $this->kinds->definition($operation->kind);
         $specs = $definition->steps($operation);
-        DB::transaction(function () use ($operation, $specs, $bind): void {
+        $rustSync = $definition instanceof TaskSyncEngineFlow
+            && $bind !== null
+            && config()->boolean('orbit.rust_tasks_sync')
+            && config()->string('orbit.rust_engine_socket') !== '';
+        if ($rustSync) {
+            $definition->publishRustCredential($operation, $this->bus);
+        }
+        DB::transaction(function () use ($operation, $specs, $bind, $rustSync): void {
             $bind?->__invoke();
             foreach ($specs as $spec) {
                 OperationEngineStep::query()->firstOrCreate(['operation_id' => $operation->id, 'name' => $spec->name], [
@@ -66,7 +73,8 @@ final readonly class Engine
                 ]);
             }
             $state = $operation->refresh()->state ?? [];
-            $state['engine'] = ['started_ms' => self::nowMs(), 'finished_ms' => null];
+            $state['engine'] = ['started_ms' => self::nowMs(), 'finished_ms' => null,
+                ...($rustSync ? ['owner' => 'rust', 'plan' => TaskSyncEngineFlow::RustPlan] : [])];
             $this->operations->change($operation, ['state' => $state]);
         });
         try {
@@ -88,7 +96,12 @@ final readonly class Engine
     {
         $operation = $event['operation'] ?? null;
         if (is_int($operation) && $operation > 0) {
+            if ($this->finishRustSync($operation)) {
+                return;
+            }
             if ($this->rustWorker->deliverIfOwned($operation, 'event', ['subject' => $subject, 'operation' => $operation])) {
+                $this->finishRustSync($operation);
+
                 return;
             }
             $this->advance($operation, $subject === 'orbit.engine.deadline');
@@ -121,6 +134,8 @@ final readonly class Engine
         }
         $operationId = (int) $match[1];
         if ($this->rustWorker->deliverIfOwned($operationId, 'receipt', $delivery)) {
+            $this->finishRustSync($operationId);
+
             return;
         }
         $repeat = null;
@@ -241,7 +256,9 @@ final readonly class Engine
      */
     public function nudgeIfStalled(Operation $operation): void
     {
-        if (RustEngineWorker::owns($operation) && (ValidatedData::object($operation->state['engine'] ?? [])['start_pending'] ?? null) === true) {
+        $engine = ValidatedData::object($operation->state['engine'] ?? null);
+        if (RustEngineWorker::owns($operation) && ($engine['start_pending'] ?? null) === true
+            && in_array($operation->status, [OperationStatus::Queued, OperationStatus::Running], true)) {
             try {
                 $this->bus->publishStart($operation->id);
             } catch (Throwable $exception) {
@@ -563,6 +580,22 @@ final readonly class Engine
         if ($end !== null) {
             $this->finish($operation, $definition);
         }
+    }
+
+    /** A committed sync finish can be projected even while the Rust worker is offline. */
+    private function finishRustSync(int $id): bool
+    {
+        $operation = Operation::query()->whereKey($id)->where('kind', TaskSyncEngineFlow::Kind)
+            ->where('state->engine->owner', 'rust')->where('state->engine->plan', TaskSyncEngineFlow::RustPlan)
+            ->whereNotNull('state->engine->finished_ms')->first();
+        if ($operation === null || ! self::requiresReceipt($operation)) {
+            return false;
+        }
+        if (! $operation->status->terminal()) {
+            $this->finish($operation, $this->kinds->definition($operation->kind));
+        }
+
+        return true;
     }
 
     /**

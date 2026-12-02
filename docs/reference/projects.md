@@ -137,6 +137,8 @@ API responses, the SDK, MCP tools, and CLI JSON expose these fields:
 
 `project:show`, `project:create`, and `project:update` return no summary.
 
+Project maintenance and PR merge requests use the same public routes on a development Gateway with the Project worker enabled. The API returns an Operation ID to poll for the recorded result. A keyed retry of a Routine or PR merge reuses the admitted Operation. [Project socket settings](/reference/gateway-environment#rust-development-sockets)
+
 ### Project codes
 
 Each Project gets a unique three-letter uppercase `code`, derived from its slug unless sent on `POST /api/v1/projects`. The code stays fixed when the slug changes.
@@ -236,7 +238,7 @@ Dependency maintenance is opt-in per Project and off by default. Enable it with 
 
 An hourly schedule inspects the default branch's lockfiles via the GitHub App (skipping unchanged blob SHAs and caching registry lookups daily), selects weekly routine update tasks, and observes open maintenance PRs to refresh the [dependency findings index](/reference/instance-dependency-contracts). You can also trigger runs directly with [`project:maintenance:inspect`](/cli/project/maintenance-inspect) or the `project-maintenance-inspect` and `project-maintenance-routine` MCP tools.
 
-Each weekly routine admits at most one maintenance task per Project. Scheduled maintenance tasks write structured briefs matching the [Todo brief contract](/reference/tasks#todo-brief-contract), and the maintenance projection checks that contract when computing whether a `backlog` task is `ready`. If a maintenance task cannot leave `backlog`, Orbit records an assistance request explaining why; fix the task and rerun `project-maintenance-routine` in the same week to resume it.
+Each weekly routine admits at most one maintenance task per Project. Orbit uses the Monday UTC date to identify the weekly slot. A completed group carrying that schedule key fulfills the slot, including groups with an older brief format. Manual routine requests require an idempotency key. Scheduled maintenance tasks write structured briefs matching the [Todo brief contract](/reference/tasks#todo-brief-contract), and the maintenance projection checks that contract when computing whether a `backlog` task is `ready`. If a maintenance task cannot leave `backlog`, Orbit records an assistance request explaining why; fix the task and rerun `project-maintenance-routine` in the same week to resume it.
 
 ## Nested fleet setting
 

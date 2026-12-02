@@ -1,4 +1,10 @@
-# Executor power proof R1 review
+# Executor power proof R2 review
+
+## Phase 1
+
+One sleep of an owned disposable swap-backed clone. The sleep primitive exists. The managed runner must independently observe the journal, frozen state, saved limits and asleep marker, then verify removal or restoration. The stock helper retains Reverb delivery after #4490. ADR 0275 applies to Rust calls using the signed NATS bus.
+
+Stock PHP pin `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`. Forward migration reference `f9f06d2cb1917ed750371897a5805e0af5b797fe` (ADR 0275 and #4490). Historical links and original fixture scope follow.
 
 The candidate scope is one Gateway coordinator call for a signed sleep on an already-owned disposable clone. Keep the existing executor, Reverb, listener and waiter. The managed runner selects the coordinator before the Operation is created and retains ownership of setup, verdict and cleanup. Public and visit-triggered Instance power, boot handoff, managed power fences and recovery, extra sends, wake and discard stay outside the replacement scope. [R1 chart](executor-power-proof.mmd) · [Stock chart](https://github.com/hardimpactdev/orbit/blob/0517c52bf0120bfbaa7bc8259ae76aa00abf86a4/docs/cli/proof/executor-power-proof.mmd)
 

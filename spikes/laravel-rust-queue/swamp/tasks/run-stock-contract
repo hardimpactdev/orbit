@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+operation=${1:?operation required}
+source_root=${2:?stock source repository required}
+source_commit=${3:?stock source commit required}
+[[ $source_commit =~ ^[0-9a-f]{40}$ ]]
+
+case "$operation" in
+  cancel) tests=(Feature/Http/TaskCancelAtAdmissionTest.php) ;;
+  sync) tests=(Feature/Tasks/TaskSyncTest.php) ;;
+  check) tests=(Feature/Tasks/TaskCheckDeliverablesIntentTest.php Feature/Tasks/TaskCheckPartsTest.php) ;;
+  publish) tests=(Feature/Tasks/TaskPublishTest.php Feature/Tasks/TaskPublishDraftRequestTest.php) ;;
+  provision) tests=(Feature/Http/TaskFamilyTest.php); filter='refuses to start a group' ;;
+  copy_turn) tests=(Feature/Tasks/TaskTurnAdmissionTest.php Feature/Tasks/TaskTurnContractTest.php) ;;
+  pr_ready) tests=(Feature/Tasks/TaskPullRequestContractTest.php); filter='ready|two steps' ;;
+  pr_merge) tests=(Feature/Tasks/TaskPullRequestContractTest.php Feature/Tasks/TaskNoMergeTest.php); filter='task:pr-merge|merge step|merge receipt' ;;
+  dependency_merge) tests=(Feature/Tasks/TaskNoMergeTest.php); filter='dependency merge' ;;
+  maintenance_finish) tests=(Feature/StockMaintenanceFinishTest.php) ;;
+  *) exit 2 ;;
+esac
+
+fixture=$(mktemp -d)
+cleanup() {
+  local status=$?
+  trap - EXIT
+  cd /
+  rm -rf -- "$fixture"
+  [[ ! -e $fixture ]] || exit 1
+  printf 'fixture_disposed=yes\n'
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
+# Stage only committed stock files. Reuse installed packages for that same lockfile.
+git -C "$source_root" archive "$source_commit" apps/gateway packages swamp | tar -xf - -C "$fixture"
+gateway=$fixture/apps/gateway
+cmp -s "$gateway/composer.lock" "$source_root/apps/gateway/composer.lock"
+cp -a --reflink=auto "$source_root/apps/gateway/vendor" "$gateway/vendor"
+mkdir -p "$gateway/bootstrap/cache" "$gateway/storage/framework/"{cache,sessions,views} "$fixture/home" "$fixture/tmp"
+
+if [[ $operation == maintenance_finish ]]; then
+  cp -- "$(dirname -- "$0")/maintenance_finish/StockMaintenanceFinishTest.php" "$gateway/tests/Feature/"
+fi
+
+cd "$gateway"
+args=(--colors=never --default-time-limit 60 --log-junit "$fixture/results.xml")
+if [[ -n ${filter:-} ]]; then
+  args+=(--filter "$filter")
+fi
+for test in "${tests[@]}"; do
+  args+=("tests/$test")
+done
+
+# Keep raw test output private and discard it with the fixture.
+status=0
+env -i "PATH=$PATH" "HOME=$fixture/home" "TMPDIR=$fixture/tmp" \
+  timeout --kill-after=5s 160s php vendor/bin/pest "${args[@]}" > "$fixture/test.log" 2>&1 || status=$?
+printf 'pest_exit=%s\n' "$status"
+if [[ -f $fixture/results.xml ]]; then
+  php -r '
+    $xml = simplexml_load_file($argv[1]);
+    $counts = array_fill_keys(["tests", "assertions", "failures", "errors", "skipped"], 0);
+    foreach ($xml->testsuite as $suite) {
+        foreach ($counts as $key => $count) {
+            $counts[$key] += (int) $suite[$key];
+        }
+    }
+    printf("tests=%d assertions=%d failures=%d errors=%d skipped=%d\n", ...array_values($counts));
+    exit($counts["tests"] > $counts["skipped"] ? 0 : 1);
+  ' "$fixture/results.xml"
+else
+  exit 1
+fi
+[[ $status == 0 ]]
+printf 'stock_contract=passed operation=%s source=%s\n' "$operation" "$source_commit"

@@ -8,6 +8,7 @@ covers:
   - apps/gateway/database/migrations/2027_04_02_00000{0_create_rust_firewall_notices,1_create_rust_firewall_starts}.php
   - apps/gateway/app/Http/Middleware/RouteRustFamily.php
   - spikes/laravel-rust-queue/{src/families/instance_fleet/{complete,power,run_steps,unregister}.rs,src/{engine,engine_worker}.rs,swamp/instance/run_steps/fixture.php}
+  - spikes/laravel-rust-queue/src/families/conn_tasks/project/settlement.rs
   - apps/agent/contract/fixtures/ufw-ensure-rule-input.json
   - swamp/ansible/tasks/gateway-nats.yml
 ---
@@ -441,6 +442,8 @@ The copy's Node must report these actions: `instance.fetch_branch`, `git.history
 
 An executor without one of the git features, such as the 0.44.0 pin, runs the whole sync on Swamp. The intent must name the group's own running copy on that Node, with its runtime, branch, mirrors and published commits in the flow's shape. Any other intent, a Project that reads with the Gateway's GitHub CLI login, or a Node without one of them runs the whole `operation-task-sync-copy` workflow.
 
+For development with the Rust worker enabled for sync, PHP stages the admitted credential under the target Node's content key. It commits the owner, plan, run ID, receipt-bound steps and Instance fence together before publishing the start event. The Rust worker keeps the fence through the last signed receipt. PHP projects the committed finish and retires the credential. Disabling the setting affects new admissions, so keep the worker available until its open syncs drain. [Gateway settings](/reference/gateway-environment#rust-development-sockets)
+
 | Step | After | What it does |
 | --- | --- | --- |
 | `fetch` | | `instance.fetch_branch` with the default branch into the copy's mirror, with the read token minted at routing. |
@@ -742,6 +745,10 @@ Set `ORBIT_RUST_ENGINE_SOCKET` to the worker's socket for Operations admitted wi
 With `ORBIT_RUST_INSTANCE_SOCKET` set, the public Instance routes keep their normal admission checks. Eligible requests bind the Rust worker in the same commit as the Operation. Start the private Instance listener with `SPIKE_INSTANCE_SOCKET` set to the same path. Routed signed Sleep and Wake also check the executor's advertised power action. Host-checkout unregister uses the Rust worker when only the three hibernation files need removal. Empty Project setup runs locally on the worker. To retry completion for a prepared clone without a Route, the worker must advertise the R5 plan and open the Gateway's SQLite file.
 
 The subscriber forwards the delivering Node, the receipt line and the JetStream message ID separately. For signed power, the worker verifies that the message ID matches the issued attempt. The subscriber projects committed Instance results before acknowledging the delivery. If a signed Wake finds the container stopped, the original Operation keeps its hold and continues on its native boot workflow.
+
+Project admission checks the worker's plan list and the device and inode of its SQLite store before selecting Rust. Detect, Observe and PR merge persist terminal provider evidence before publishing an engine start. A fulfilled Routine can bind to the worker at admission. Clearing the Project socket stops new selection. The engine consumer continues routing starts for stored Rust owners. [Project socket settings](/reference/gateway-environment#rust-development-sockets)
+
+The Project Detect and Routine settlement handlers record `operation.timed_out` and release the Operation lock when the bound attempt reaches its deadline. A cancellation recorded before the deadline takes precedence.
 
 When Rust removes a Database Server, it keeps the resource fence until the Rust worker settles it, including after a deadline if the Docker order may already have reached the executor.
 

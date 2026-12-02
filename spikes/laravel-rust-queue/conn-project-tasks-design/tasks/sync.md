@@ -1,6 +1,12 @@
 # tasks.sync
 
-Draft for owner review on Beast 4225. [Numbered chart](sync.mmd) · chart blob `3c78aabb482d98d880cbfac3641bcdf54908aeae`.
+Phase 1 scope reviewed. [Numbered chart](sync.mmd) · chart blob `f71d5541e358985d8cb2f12e82571350ff5a2d1b`.
+
+## Phase 1 stock review
+
+Stock baseline `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`. Landed executor and NATS review through `f9f06d2cb1917ed750371897a5805e0af5b797fe`.
+
+The signed PHP DAG and its whole-operation Swamp selection are distinct owners at admission. The first native case must exercise the signed DAG through the public POST and real receipts. Stock feature tests exercise the Gateway DAG with fixture receipts. The currently landed host catalogue covers the selected path. ADR 0275 keeps PHP wire-compatible and assigns typed orders, receipts and subjects to orbit-nats for the Rust leg.
 
 ## Selected scope
 
@@ -18,7 +24,7 @@ The 12-order path exercises the signed contract that already exists in PHP. Miss
 
 ## Source pins
 
-All blobs are from `e41b21770bcdcebab1299b8476b61246484a48c5`.
+Stock files at `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`.
 
 - `d3751039fc8cc6c8f38214d39d35a380f69cdab0` `docs/cli/task/sync.mmd`
 - `905aab5d798f1e899516e58a8b9b24a59d3b27b7` `docs/cli/task/engine/sync.mmd`
@@ -33,8 +39,8 @@ All blobs are from `e41b21770bcdcebab1299b8476b61246484a48c5`.
 - `66ec4fe578e08923ca2ebdcf2627d7c1df6feada` `apps/gateway/app/Infrastructure/Executor/ExecutorJournalLookup.php`
 - `af1bb5af8116363176359e53f15ae588d1b362e3` `swamp/workflows/workflow-operation-task-sync-copy.yaml`
 - `8a373e342e272c7895f205362898e1df7d48ac7d` `apps/gateway/app/Domain/Operations/OperationKinds.php`
-- `9fbc68c5c955a55b9c5aea57b334f8657096f29b` `apps/gateway/app/Infrastructure/Swamp/StartSwampRun.php`
+- `2a6de7d441da131aa61c496b570336f4f55b2aad` `apps/gateway/app/Infrastructure/Swamp/StartSwampRun.php`
 - `cdaa47f4e042cbf7e80b8454fba796fa8ddc1ae7` `apps/gateway/app/Actions/Operations/CancelOperationAction.php`
 - `9d32535286de9084b67c04cce33581f6d786d3fb` `apps/gateway/app/Jobs/Operations/ReconcileSwampOperations.php`
-- `fed982d1170bfa4b39663bcb2f366cb5b97f7022` `apps/gateway/app/Domain/Engine/Engine.php`
-- `7bfd251c789e61f37baa7a4a9f8b9ec67d790a9e` `docs/reference/executor.md`
+- `af554e903c087322d879ee1b62a1e46bc67bcb11` `apps/gateway/app/Domain/Engine/Engine.php`
+- `985bed64ebbdf4af97f268264dcf3c0bfed5c40a` `docs/reference/executor.md`
