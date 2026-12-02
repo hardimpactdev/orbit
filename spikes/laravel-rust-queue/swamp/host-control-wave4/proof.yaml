@@ -1,0 +1,46 @@
+id: 5fb234a0-c5e7-48eb-9fc7-cff83c1e49da
+name: wave4-host-control
+version: 1
+description: Compare PHP and Rust signed host controls on independent disposable Gateway and systemd fixtures.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^wave4-[a-zA-Z0-9]{8}$'}
+  required: [fixture]
+jobs:
+- name: paired
+  steps:
+  - name: compare-gateways
+    task:
+      <<: &cmd {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: wave4-host-pair
+      inputs:
+        env: &env {FIXTURE: '${{ inputs.fixture }}'}
+        run: 'bash /home/orbit/"$FIXTURE"/run-pair /home/orbit/"$FIXTURE"'
+        timeout: 270000
+  - name: parity
+    dependsOn: [{step: compare-gateways, condition: &ok {type: succeeded}}]
+    task:
+      type: assert
+      expr: steps["compare-gateways"].outputs.stdout.contains("parity=passed")
+      severity: high
+      message: Both workers must settle the ordinary API requests and the independent systemd observations must agree.
+- name: cleanup
+  dependsOn:
+  - job: paired
+    condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}
+  steps:
+  - name: remove-legs
+    task:
+      <<: *cmd
+      behaviorName: wave4-host-cleanup
+      inputs:
+        env: *env
+        run: 'bash /home/orbit/"$FIXTURE"/run-pair /home/orbit/"$FIXTURE" cleanup'
+  - name: no-leg-state
+    dependsOn: [{step: remove-legs, condition: *ok}]
+    task:
+      type: assert
+      expr: steps["remove-legs"].outputs.stdout.trim() == "leftovers=0"
+      severity: high
+      message: Both disposable namespaces and their private data must be removed.

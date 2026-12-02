@@ -28,7 +28,7 @@ Set `ORBIT_RUST_TASKS_SYNC=true` with `ORBIT_RUST_ENGINE_SOCKET` to select the R
 
 ### Project worker
 
-Set `ORBIT_RUST_HOST_CONTROL=true` with `ORBIT_RUST_ENGINE_SOCKET` to opt in to eligible app-dev systemd Process controls and first activation of a retained Schedule timer. Include the relevant kinds in `ORBIT_ENGINE_KINDS`. The flag defaults to false. Keep the worker and PHP engine subscriber running until their admitted work settles after clearing the flag. [Rust development worker](/reference/gateway-engine#rust-development-worker)
+Set `ORBIT_RUST_HOST_CONTROL=true` with `ORBIT_RUST_ENGINE_SOCKET` to opt in to eligible app-dev systemd Process controls and first activation of a retained Schedule timer. Add `process.start`, `process.stop`, `process.restart` or `schedule.enable` to `ORBIT_ENGINE_KINDS` for the controls you want to enable. The flag defaults to false. Keep the worker and PHP engine subscriber running until their admitted work settles after clearing the flag. [Rust development worker](/reference/gateway-engine#rust-development-worker)
 
 Set `ORBIT_RUST_PROJECT_SOCKET` to the private listener used by `ORBIT_RUST_ENGINE_SOCKET` and include the desired Project kinds in `ORBIT_ENGINE_KINDS`. PHP admits requests and keeps the existing provider workflows. The worker settles eligible unchanged-source Detect runs, Observe runs without a findings index, Project PR merges with a verified receipt, and manual keyed Routine runs with a fulfilled weekly slot. A selected admission returns `project.gateway_unavailable` if the listener cannot confirm the plan and the same SQLite store. Clear the Project setting to restore PHP admission for new work. Keep the engine listener and subscriber available until outstanding Rust-owned work settles.
 

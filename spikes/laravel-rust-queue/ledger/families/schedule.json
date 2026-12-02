@@ -89,31 +89,39 @@
       ]
     },
     "schedule.enable": {
-      "blockers": [
-        "Archive handler is not wired into the upgraded binary.",
-        "Persistent paired Swamp proof on the upgraded runtime is pending."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:51:38Z",
         "approved_by": "delegated-parent",
         "blob_sha": "a855c9a551e3b7696992067d1e9b8080e658e5cf",
         "path": "spikes/laravel-rust-queue/schedule-enable/enable.mmd",
-        "scope_notes": "Approval recorded for the reviewed chart at this blob. Runtime and proof status are recorded separately.",
+        "scope_notes": "First enable of an active, disabled Instance-owned retained app-dev systemd timer on its recorded host, with a future one-shot UTC calendar.",
         "status": "approved"
       },
       "family": "schedule",
       "implementation": {
         "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/schedule_enable.rs"
+          "spikes/laravel-rust-queue/src/families/core_ops/schedule_enable.rs"
         ],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "schedule.enable",
-      "stage": "blocked",
-      "swamp_proofs": []
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "wave4-host-control",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/host-control-wave4/evidence/wave4-pair.json",
+          "notes": "First enable of an active, disabled Instance-owned retained app-dev systemd timer on its recorded host, with a future one-shot UTC calendar. Both owners passed public replay, signed receipt, independent systemd and teardown assertions.",
+          "php_vs_rust_parity": true,
+          "run_id": "de8d62f3-a933-411e-9569-99b438cbadd0",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T17:33:23.427Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/host-control-wave4/proof.yaml"
+        }
+      ]
     },
     "schedule.install_instance_definitions": {
       "blockers": [
@@ -175,5 +183,5 @@
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T17:27:29Z"
+  "updated_at": "2026-12-02T17:33:23.427Z"
 }

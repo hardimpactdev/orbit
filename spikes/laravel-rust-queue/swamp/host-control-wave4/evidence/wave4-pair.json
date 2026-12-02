@@ -1,0 +1,264 @@
+{
+  "scenario": "wave4-host-control",
+  "run_id": "de8d62f3-a933-411e-9569-99b438cbadd0",
+  "completed_at": "2026-12-02T17:33:23.427Z",
+  "wall_ms": 36018,
+  "runner": "nested-gateway Swamp as orbit",
+  "fixtures": "wave4-H3pWluJe",
+  "revisions": {
+    "php": "119f90783d896ef3258d2466ae3b712474617e55",
+    "rust": "7e2e79f514988837014b4b2ac2064c38ee19fa60"
+  },
+  "binary_sha256": {
+    "rust_worker": "bca6d2337be1aad9e7090e507b55bb4089da44c894e548e43ee54904bd14b9cf",
+    "executor": "574b85e45459c33ac1a580f70f8d6a8c7a9608ebe2c05a43169aafa29026824c",
+    "nats": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66"
+  },
+  "expected": {
+    "parity": "passed",
+    "leftovers": 0
+  },
+  "assertions": {
+    "paired": {
+      "compare-gateways": "succeeded",
+      "parity": "succeeded"
+    },
+    "cleanup": {
+      "remove-legs": "succeeded",
+      "no-leg-state": "succeeded"
+    }
+  },
+  "observations": [
+    {
+      "owner": "php",
+      "sequence": 1,
+      "elapsed_ms": 1654,
+      "parity": {
+        "kind": "process.start",
+        "http": 202,
+        "replay": 202,
+        "result": {
+          "ready": true,
+          "state": "active"
+        },
+        "before": [
+          "inactive",
+          "disabled"
+        ],
+        "after": [
+          "active",
+          "enabled"
+        ],
+        "actions": [
+          "systemd.unit.ensure"
+        ]
+      }
+    },
+    {
+      "owner": "php",
+      "sequence": 2,
+      "elapsed_ms": 1526,
+      "parity": {
+        "kind": "process.restart",
+        "http": 202,
+        "replay": 202,
+        "result": {
+          "ready": true,
+          "state": "active"
+        },
+        "before": [
+          "active",
+          "enabled"
+        ],
+        "after": [
+          "active",
+          "enabled"
+        ],
+        "actions": [
+          "systemd.unit.read",
+          "systemd.unit.restart"
+        ]
+      }
+    },
+    {
+      "owner": "php",
+      "sequence": 3,
+      "elapsed_ms": 919,
+      "parity": {
+        "kind": "process.stop",
+        "http": 202,
+        "replay": 202,
+        "result": {
+          "ready": true,
+          "state": "inactive"
+        },
+        "before": [
+          "active",
+          "enabled"
+        ],
+        "after": [
+          "inactive",
+          "disabled"
+        ],
+        "actions": [
+          "systemd.unit.ensure"
+        ]
+      }
+    },
+    {
+      "owner": "php",
+      "sequence": 4,
+      "elapsed_ms": 3629,
+      "parity": {
+        "kind": "schedule.enable",
+        "http": 202,
+        "replay": 202,
+        "result": {
+          "ready": true
+        },
+        "before": [
+          "inactive",
+          "disabled"
+        ],
+        "after": [
+          "active",
+          "enabled"
+        ],
+        "actions": [
+          "systemd.unit.ensure"
+        ]
+      }
+    },
+    {
+      "owner": "rust",
+      "sequence": 1,
+      "elapsed_ms": 1283,
+      "parity": {
+        "kind": "process.start",
+        "http": 202,
+        "replay": 202,
+        "result": {
+          "ready": true,
+          "state": "active"
+        },
+        "before": [
+          "inactive",
+          "disabled"
+        ],
+        "after": [
+          "active",
+          "enabled"
+        ],
+        "actions": [
+          "systemd.unit.ensure"
+        ]
+      }
+    },
+    {
+      "owner": "rust",
+      "sequence": 2,
+      "elapsed_ms": 1002,
+      "parity": {
+        "kind": "process.restart",
+        "http": 202,
+        "replay": 202,
+        "result": {
+          "ready": true,
+          "state": "active"
+        },
+        "before": [
+          "active",
+          "enabled"
+        ],
+        "after": [
+          "active",
+          "enabled"
+        ],
+        "actions": [
+          "systemd.unit.read",
+          "systemd.unit.restart"
+        ]
+      }
+    },
+    {
+      "owner": "rust",
+      "sequence": 3,
+      "elapsed_ms": 985,
+      "parity": {
+        "kind": "process.stop",
+        "http": 202,
+        "replay": 202,
+        "result": {
+          "ready": true,
+          "state": "inactive"
+        },
+        "before": [
+          "active",
+          "enabled"
+        ],
+        "after": [
+          "inactive",
+          "disabled"
+        ],
+        "actions": [
+          "systemd.unit.ensure"
+        ]
+      }
+    },
+    {
+      "owner": "rust",
+      "sequence": 4,
+      "elapsed_ms": 1538,
+      "parity": {
+        "kind": "schedule.enable",
+        "http": 202,
+        "replay": 202,
+        "result": {
+          "ready": true
+        },
+        "before": [
+          "inactive",
+          "disabled"
+        ],
+        "after": [
+          "active",
+          "enabled"
+        ],
+        "actions": [
+          "systemd.unit.ensure"
+        ]
+      }
+    }
+  ],
+  "acceptance_checks": [
+    "durable worker owner",
+    "202 same-key replay",
+    "released target fence",
+    "matched signed order and receipt",
+    "terminal executor journal record",
+    "independent active and enabled state",
+    "process PID and invocation replacement",
+    "untouched sibling timer"
+  ],
+  "cleanup": {
+    "namespace_scopes": 0,
+    "fixture_tree_present": false
+  },
+  "earlier_attempts": [
+    {
+      "run_id": "66db7eb5-cb83-4146-bf3a-bf859592de56",
+      "failure": "Fixture jq was absent from PATH.",
+      "cleanup": "passed"
+    },
+    {
+      "run_id": "a65b1305-44bf-4b5d-9f84-11ce424d8428",
+      "failure": "Collector tried to decode an empty journal line.",
+      "cleanup": "passed"
+    },
+    {
+      "run_id": "b50491fe-5af2-4fad-b9ab-c35ab5f417ee",
+      "failure": "Stock Schedule admission required the isolated account-liveness cache to be populated.",
+      "cleanup": "passed"
+    }
+  ]
+}

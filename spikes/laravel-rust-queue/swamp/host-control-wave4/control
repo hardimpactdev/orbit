@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+D=$1 base=$2 owner=$3
+source "$D/env.sh"
+cd "$base/releases/$owner/apps/gateway"
+mkdir -p "$D"/{cache,storage/logs,storage/framework/views,storage/framework/cache/data,storage/framework/sessions,private}
+export APP_ENV=testing APP_DEBUG=false APP_URL=http://10.231.0.1:18431
+export APP_KEY="base64:$(openssl rand -base64 32)" DB_CONNECTION=sqlite DB_DATABASE="$D/gateway.sqlite"
+export LARAVEL_STORAGE_PATH="$D/storage" APP_CONFIG_CACHE="$D/cache/config.php" APP_PACKAGES_CACHE="$D/cache/packages.php" APP_SERVICES_CACHE="$D/cache/services.php"
+export LOG_CHANNEL=stderr CACHE_STORE=file ORBIT_GATEWAY_QUEUE_DRIVER=database ORBIT_DOCUMENT_CLEANUP_RUNTIME="$D/documents"
+export ORBIT_ENGINE_KINDS=process.start,process.stop,process.restart,schedule.enable ORBIT_NATS_PORT=14222
+export ORBIT_SWAMP_SSH_PUBLIC_KEY="$(cat "$D/keys/fixture-ssh.pub")"
+unset ORBIT_RUST_ENGINE_SOCKET ORBIT_RUST_HOST_CONTROL
+php -r 'require "vendor/autoload.php"; use App\Infrastructure\Engine\NatsCredentials as N; $seed=N::newSeed(); file_put_contents($argv[1],$seed); file_put_contents($argv[2],N::userSeed($seed,"gateway"));' "$D/keys/account" "$D/keys/user"
+export ORBIT_NATS_SEED="$(cat "$D/keys/account")" SPIKE_NATS_SEED_FILE="$D/keys/user"
+rm "$DB_DATABASE"
+touch "$DB_DATABASE"
+php artisan migrate --force --no-interaction >"$D/migrate.log" 2>&1
+php "$base/schedule-enable/seed.php" "$D" rows
+read -r key_type host_key _ <"$D/target/host.pub"
+sqlite3 "$DB_DATABASE" "
+    UPDATE nodes SET ssh_host_key_type='$key_type', ssh_host_key='$host_key' WHERE id=2;
+    INSERT INTO processes (id, owner_type, owner_id, name, runtime, runtime_config, desired_state, status, created_at, updated_at)
+    VALUES (1,'App\Models\Node',2,'chart-worker','systemd','{\"command\":[\"/bin/sleep\",\"infinity\"]}','stopped','active',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+"
+php -r 'require "vendor/autoload.php"; $app=require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); echo App\Infrastructure\Engine\GatewayBus::config();' | sed "s@/var/lib/nats@$D/nats@" >"$D/nats.conf"
+printf 'http: 127.0.0.1:18222\n' >>"$D/nats.conf"
+launch() { local name=$1; shift; setsid "$@" </dev/null >"$D/$name.log" 2>&1 & }
+launch nats "$SPIKE_NATS_BIN" -c "$D/nats.conf"
+timeout 10 bash -c 'until curl --noproxy "*" -fsS http://127.0.0.1:18222/varz >/dev/null 2>&1; do sleep .1; done'
+if [[ $owner == rust ]]; then
+    export ORBIT_RUST_ENGINE_SOCKET="$D/private/engine.sock" ORBIT_RUST_HOST_CONTROL=true
+    launch rust-worker "$base/worker" engine:worker
+    timeout 10 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
+fi
+launch consumer php artisan orbit:engine-consume
+launch queue php artisan queue:work gateway --queue=operation-starts --sleep=1 --tries=1 --timeout=120
+launch delivery php "$base/delivery.php" "$D"
+launch serve php -S 10.231.0.1:18431 -t public public/index.php
+export CONSUMER_LOG="$D/consumer.log" DELIVERY_LOG="$D/delivery.log"
+timeout 20 bash -c 'until grep -q "consuming receipts" "$CONSUMER_LOG" && grep -q "^ready" "$DELIVERY_LOG" && curl --noproxy "*" -fsS http://10.231.0.1:18431/up >/dev/null 2>&1; do sleep .1; done'
+php -r '
+    require "vendor/autoload.php";
+    $app = require "bootstrap/app.php";
+    $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+    $bus = app(App\Infrastructure\Engine\EngineBus::class);
+    $bus->ensureNode(2);
+    $deadline = hrtime(true) + 15_000_000_000;
+    do {
+        $actions = $bus->nodeActions(2);
+        $features = $bus->nodeFeatures(2);
+        if (!array_diff(["systemd.unit.ensure", "systemd.unit.read", "systemd.unit.restart"], $actions)
+            && !array_diff(["systemd.unit.strict", "systemd.unit.strict_parity", "systemd.unit.read_replay", "systemd.unit.restart_parity"], $features)) {
+            exit(0);
+        }
+        usleep(200_000);
+    } while (hrtime(true) < $deadline);
+    exit(1);
+'
+# The independently joined executor supplies capabilities. Replay the known account's
+# liveness into this isolated cache, as the normal observation subscriber would.
+php "$base/schedule-enable/seed.php" "$D" presence
