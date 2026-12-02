@@ -1,0 +1,67 @@
+id: 047eb86e-cbd3-429b-8033-5423c5a75f02
+name: project-selector-pair
+version: 1
+description: Compare stock Swamp behavior captures with the locked Rust Project test binary using synthetic input.
+inputs:
+  type: object
+  properties:
+    source: {type: string, default: /home/orbit/orbit}
+    bundle: {type: string}
+  required: [bundle]
+  additionalProperties: false
+jobs:
+  - name: captures
+    steps:
+      - name: compare-stock-and-rust
+        task:
+          type: behavior
+          behaviorType: command/shell
+          behaviorName: project-selector-pair
+          methodName: execute
+          inputs:
+            env:
+              ORBIT_PROOF_SOURCE: '${{ inputs.source }}'
+              ORBIT_PROOF_BUNDLE: '${{ inputs.bundle }}'
+            run: |-
+              set -eu
+              umask 077
+              fixture=$(mktemp -d)
+              root=
+              cleanup() {
+                if [ -n "$root" ]; then
+                  rm -rf -- "$root" && test ! -e "$root" || return 1
+                fi
+                rm -rf -- "$fixture" && test ! -e "$fixture" || return 1
+                printf 'fixture_disposed=yes\n'
+              }
+              trap 'status=$?; cleanup || exit 1; exit "$status"' EXIT
+              trap 'exit 130' INT
+              trap 'exit 143' TERM
+              mkdir -p "$fixture/stock" "$HOME/.cache/orbit-inspect"
+              root="$HOME/.cache/orbit-inspect/$(cat /proc/sys/kernel/random/uuid)"
+              mkdir "$root"
+              git -C "$ORBIT_PROOF_SOURCE" archive -o "$fixture/stock.tar" f9f06d2cb1:swamp extensions
+              tar -xf "$fixture/stock.tar" -C "$fixture/stock"
+              cp "$ORBIT_PROOF_BUNDLE/stock-captures.ts" "$fixture/"
+              if ! timeout -k 5s 90s deno run --no-config --allow-read="$fixture,$ORBIT_PROOF_BUNDLE,$root" --allow-write="$fixture,$root" \
+                "$fixture/stock-captures.ts" "$ORBIT_PROOF_BUNDLE/fulfilled-slot.json" "$fixture" "$root" > "$fixture/stock.log" 2>&1; then
+                printf 'stock_capture=failed\n'
+                exit 1
+              fi
+              test ! -e "$root"
+              export ORBIT_PROJECT_ROUTINE_STOCK_CAPTURE="$fixture/routine.json"
+              export ORBIT_PROJECT_DETECT_STOCK_CAPTURE="$fixture/detect.json"
+              if ! timeout -k 5s 30s "$ORBIT_PROOF_BUNDLE/project-tests" --list > "$fixture/tests.list" ||
+                [ "$(grep -c 'stock_selector: test$' "$fixture/tests.list")" -ne 2 ] ||
+                ! timeout -k 5s 30s "$ORBIT_PROOF_BUNDLE/project-tests" stock_selector > "$fixture/rust.log" 2>&1; then
+                printf 'rust_capture=failed\n'
+                exit 1
+              fi
+              printf 'detect_capture_matches=yes\nroutine_capture_matches=yes\n'
+      - name: captures-and-cleanup
+        dependsOn: [{step: compare-stock-and-rust, condition: {type: succeeded}}]
+        task:
+          type: assert
+          expr: 'steps["compare-stock-and-rust"].outputs.stdout.contains("detect_capture_matches=yes") && steps["compare-stock-and-rust"].outputs.stdout.contains("routine_capture_matches=yes") && steps["compare-stock-and-rust"].outputs.stdout.contains("fixture_disposed=yes")'
+          message: Detect and Routine captures matched stock and the temporary fixture was removed.
+          severity: high
