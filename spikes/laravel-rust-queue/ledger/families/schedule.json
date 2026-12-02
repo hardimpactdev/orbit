@@ -31,11 +31,11 @@
         {
           "case_id": "create-enabled-native-node-schedule",
           "evidence_path": "spikes/laravel-rust-queue/swamp/schedule/native/evidence/nested-gateway-pair.json",
-          "notes": "Fresh enabled and disabled Node-native Schedules matched terminal 202, keyed replay, exact repeat, conflict, private definition and effective trigger. The enabled definition fired once and produced a terminal Operation and attributed journal marker.",
+          "notes": "Fresh enabled and disabled Node-native Schedules matched terminal 202, keyed replay, exact repeat, conflict, private definition and effective trigger. The enabled definition fired once and produced a terminal Operation and attributed journal marker. The expanded pair also verified disable and re-enable with a new epoch, and a distinct successful manual Run.",
           "php_vs_rust_parity": true,
-          "run_id": "6deda5da-90ed-4ddf-9294-02eca05d5b61",
+          "run_id": "9e8f03fa-9b8f-49c5-9c39-2a63f02d9f92",
           "verdict": "passed",
-          "verified_at": "2026-12-02T22:11:54Z",
+          "verified_at": "2026-12-02T22:39:17Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/schedule/native/proof.yaml"
         }
       ]
@@ -71,9 +71,9 @@
           "evidence_path": "spikes/laravel-rust-queue/swamp/schedule/native/evidence/nested-gateway-pair.json",
           "notes": "Destroy of disabled and enabled Node-native Schedules matched terminal 202, keyed replay, exact material and trigger retirement, retained Operation history and zero fixture leftovers.",
           "php_vs_rust_parity": true,
-          "run_id": "6deda5da-90ed-4ddf-9294-02eca05d5b61",
+          "run_id": "9e8f03fa-9b8f-49c5-9c39-2a63f02d9f92",
           "verdict": "passed",
-          "verified_at": "2026-12-02T22:11:54Z",
+          "verified_at": "2026-12-02T22:39:17Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/schedule/native/proof.yaml"
         }
       ]

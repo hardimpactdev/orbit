@@ -3,13 +3,13 @@
     "create-enabled-native-node-schedule",
     "destroy-disabled-native-node-schedule"
   ],
-  "run_id": "6deda5da-90ed-4ddf-9294-02eca05d5b61",
+  "run_id": "9e8f03fa-9b8f-49c5-9c39-2a63f02d9f92",
   "workflow": "schedule-native-paired",
-  "verified_at": "2026-12-02T22:11:54Z",
+  "verified_at": "2026-12-02T22:39:17Z",
   "verdict": "passed",
   "stock_gateway_revision": "d631afbc12ffdc350ac5b754526f5bf0bec4b73c",
-  "candidate_gateway_revision": "99ad9c4577d18d425cd036e02b1f83a2e1cc5999",
-  "proof_harness_revision": "f65345425878f441df7c12e87844644152011ef3",
+  "candidate_gateway_revision": "808eb0266c74e99fc9792ff3deb09bdf94aeef52",
+  "proof_harness_revision": "72bab009029430518110b3a4226fcd1305c19037",
   "assertions": [
     {
       "job": "paired",
@@ -27,15 +27,15 @@
   "legs": [
     {
       "owner": "php",
-      "fire_id": "2e025037-8f10-4bb0-b779-05a2e2ed15b7",
+      "fire_id": "3d7cad7f-487b-435e-a92c-64941e205335",
       "receipt_steps": 0,
-      "elapsed_ms": 21835
+      "elapsed_ms": 23751
     },
     {
       "owner": "rust",
-      "fire_id": "engine-6",
+      "fire_id": "engine-8",
       "receipt_steps": 3,
-      "elapsed_ms": 19321
+      "elapsed_ms": 21264
     }
   ],
   "matched": {
@@ -46,6 +46,8 @@
     "stable_repeat": true,
     "changed_spec_conflict": 409,
     "automatic_fire_operations": 1,
+    "manual_run_operations": 1,
+    "trigger_rearmed": true,
     "fire_history_private": true,
     "effective_trigger_verified": true,
     "material_retired": true,
@@ -53,6 +55,6 @@
     "destroy_replay": true,
     "history_retained": true,
     "account_verified": true,
-    "journal_markers": 1
+    "journal_markers": 2
   }
 }
