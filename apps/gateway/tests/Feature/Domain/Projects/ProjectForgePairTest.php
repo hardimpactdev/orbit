@@ -105,8 +105,11 @@ it('compares Project squash projection across a TLS forge', function (string $mo
                     ['name' => 'cleanup', 'steps' => [['name' => 'Clean up the token', 'status' => 'succeeded'],
                         ['name' => 'Confirm the merge', 'status' => $status]]],
                 ]];
-            $serve->answer = static fn (array $frame): ?array => $frame['type'] === 'workflow.history.get'
-                ? ['type' => $frame['type'], 'id' => $frame['id'], 'payload' => ['data' => $history]] : null;
+            $serve->answer = static fn (array $frame): array => ['type' => $frame['type'], 'id' => $frame['id'], 'payload' => ['data' => match ($frame['type']) {
+                'workflow.history.get' => $history,
+                'workflow.run.search' => ['results' => []],
+                default => throw new RuntimeException('Unexpected fixture history request.'),
+            }]];
             $selector = app(DirectOperation::class)->definition($operation)['terminal_result'];
             app(SwampCommandStep::class)->projectTerminal($operation, ['id' => $run, 'status' => $status], $selector);
             if ($proof !== null) {
@@ -118,7 +121,7 @@ it('compares Project squash projection across a TLS forge', function (string $mo
             }
 
             $public = $this->getJson('/api/v1/operations/'.$operation->id)->assertOk();
-            $comparison[$owner] = [$public->json('data.status'), $public->json('data.result'), $public->json('data.error_code')];
+            $comparison[$owner] = [$public->json('data.status'), $public->json('data.result'), $operation->fresh()->error_code];
             $events = array_map(static fn (string $line): string => json_decode($line, true, flags: JSON_THROW_ON_ERROR)['event'],
                 explode("\n", trim($server->getOutput())));
             expect(array_values(array_intersect($events, ['write_issue', 'scope_read', 'expected_head_put', 'write_revoke'])))
