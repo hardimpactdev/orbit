@@ -1,0 +1,127 @@
+{
+  "branch": "migration/database",
+  "family": "database",
+  "operations": {
+    "database.read": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:35:11Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "e29b55b3409d18fb8dc8d01fc491f16e577ea0a8",
+        "brief_path": "spikes/laravel-rust-queue/database-design-105c6b09/read.md",
+        "path": "spikes/laravel-rust-queue/database-design-105c6b09/read.mmd",
+        "revision": "R1",
+        "scope_notes": "Fixed table-list GET for one standalone, active Docker-managed PostgreSQL connection. Free-form SQL and other drivers stay on PHP.",
+        "status": "approved"
+      },
+      "family": "database",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "postgres.catalog.read",
+          "Bounded sealed result transport",
+          "Inbound sealed credentials bound to the pinned Node decryption identity"
+        ],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "database.read",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "database-read-stock",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database/read/evidence/stock.json",
+          "notes": "Stock PHP baseline passed in the nested fleet and verified zero fixture leftovers.",
+          "php_vs_rust_parity": false,
+          "run_id": "ee970405-618d-4fbc-a952-77a667157816",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:33:15.716Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database/read/proof.yaml"
+        }
+      ]
+    },
+    "database.update": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:35:11Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "5c076570b074f37210e48b04e57b66d24c757358",
+        "brief_path": "spikes/laravel-rust-queue/database-design-105c6b09/update.md",
+        "path": "spikes/laravel-rust-queue/database-design-105c6b09/update.mmd",
+        "revision": "R1",
+        "scope_notes": "Index-only PATCH to a different non-null index on one active Docker-managed Valkey connection.",
+        "status": "approved"
+      },
+      "family": "database",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "valkey.config.read",
+          "Inbound sealed credentials bound to the pinned Node decryption identity"
+        ],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "database.update",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "database-update-stock",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database/update/evidence/stock.json",
+          "notes": "Stock PHP baseline passed in the nested fleet and verified zero fixture leftovers.",
+          "php_vs_rust_parity": false,
+          "run_id": "5de740d3-9afb-4632-aee8-f0e8132304fa",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:30:57.988Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database/update/proof.yaml"
+        }
+      ]
+    },
+    "database.write": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:35:11Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "0710360abf9553c4e28eece8b207afdb52366fb5",
+        "brief_path": "spikes/laravel-rust-queue/database-design-105c6b09/write.md",
+        "path": "spikes/laravel-rust-queue/database-design-105c6b09/write.mmd",
+        "revision": "R1",
+        "scope_notes": "One standalone, active Docker-managed PostgreSQL connection and a schema-qualified UPDATE assigning one integer literal by equality on a distinct single-column integer primary key. Exclude automatic effects on other rows or columns.",
+        "status": "approved"
+      },
+      "family": "database",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "postgres.row.update with recoverable commit evidence",
+          "Inbound sealed credentials bound to the pinned Node decryption identity"
+        ],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "database.write",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "database-write-stock",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database/write/evidence/stock.json",
+          "notes": "Stock PHP baseline passed in the nested fleet and verified zero fixture leftovers.",
+          "php_vs_rust_parity": false,
+          "run_id": "7ae1d401-020c-4599-87cf-5e5ed7ed317f",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:33:29.824Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database/write/proof.yaml"
+        }
+      ]
+    }
+  },
+  "owner_instance": "mig-database",
+  "schema_version": 1,
+  "updated_at": "2026-12-02T13:35:11Z"
+}

@@ -1,0 +1,51 @@
+{
+  "branch": "migration/database",
+  "family": "database_user",
+  "operations": {
+    "database_user.create": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:35:11Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "b55d60ae460851b0f2f3418fd5395d48c9f2344a",
+        "brief_path": "spikes/laravel-rust-queue/database-design-105c6b09/user-create-r2.md",
+        "path": "spikes/laravel-rust-queue/database-design-105c6b09/user-create-r2.mmd",
+        "revision": "R2",
+        "scope_notes": "One fresh non-replication PostgreSQL reader on a standalone database with quiescent DDL. Writes, existing-login updates, replication, MySQL and Valkey stay on stock paths.",
+        "status": "approved"
+      },
+      "family": "database_user",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Exact-run and OID-bound PostgreSQL sessions and receipts",
+          "PostgreSQL role and ACL preflight reads",
+          "Sealed SCRAM assignment",
+          "PostgreSQL schema, relation and default ACL actions",
+          "Fresh PostgreSQL login attestation"
+        ],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "database_user.create",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "migration-database-user-create-php",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database_user/create/evidence/stock-php.json",
+          "notes": "Stock PHP baseline passed in the nested fleet and verified zero fixture leftovers.",
+          "php_vs_rust_parity": false,
+          "run_id": "ab6837bb-1ba2-4f65-86ac-f1b72e68c310",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:33:04.389Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database_user/create/proof.yaml"
+        }
+      ]
+    }
+  },
+  "owner_instance": "mig-database",
+  "schema_version": 1,
+  "updated_at": "2026-12-02T13:35:11Z"
+}
