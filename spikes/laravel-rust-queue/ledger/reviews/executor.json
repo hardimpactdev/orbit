@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "family": "executor",
+  "status": "approved",
+  "reviewer": "claude-opus-5-5",
+  "reviewed_at": "2026-12-02T23:21:28Z",
+  "commit": "04e2c7ac7df4d5087fd548b0f35439698a4a4fc9",
+  "blocking_findings": [],
+  "notes": [
+    "executor.proof: the live pair run 822ccafe (source c4710d8, an ancestor) is current. Drift since then is only signer action-list entries for other families and an instance.register mapping in engine.rs. It ran the real orbit-executor, the real Rust worker on its private proof socket, Reverb and Valkey, and both owners settled succeeded/done.",
+    "executor.power_proof: the component proofs are accepted under Nick's KVM exception. The Rust settlement code is unchanged since 9c59588604 (14:30), before the wave-6b run. The PHP managed-sleep wiring (bd84ca99a9, 18:38) postdates those runs and is covered by the Pest test and the shared startManaged no-op live pair.",
+    "Ledger implementation.commit and wave-6b candidate_source 8d059f82617d do not exist in the repository; point them at a reachable commit.",
+    "RustExecutorProof start failure leaves the new queued proof row unaborted because it never enters run()'s started list. It holds no lock and affects only the fixture.",
+    "spikes/laravel-rust-queue/src/executor_proof.rs is a dead duplicate that nothing compiles; remove it.",
+    "Rust settlement writes operation update notices only when ORBIT_RUST_ENGINE_SOCKET is set, which the standalone proof listener does not set. This is acceptable for fixture rows.",
+    "Proof rows have no lock key and no executor_order_issued flag, so the fence cannot hold them; the Rust end matches PHP ExecutorFence::settle.",
+    "No secrets in the Rust code, responses or committed evidence."
+  ]
+}
