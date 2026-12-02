@@ -13,3 +13,5 @@ The adapter's `observe` action reads the Gateway store and target independently 
 The adapter's `cleanup` action retires the fixture even after a failed qualification or request. It must independently prove zero owned resources remain, remove its fixture directory and emit `{"leftovers":0}`. Never include response bodies, credentials or private keys in output or committed evidence.
 
 The workflow and request harness are scaffolded. The current smoke evidence covers the Swamp lifecycle with an HTTP test double in the nested Gateway. A fixture provisioner and real stock PHP runs are pending.
+
+The authenticated nested Gateway runner also validated all three Slice A workflows in a private Swamp repository and removed the repository afterward.
