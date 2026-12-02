@@ -64,6 +64,7 @@ final readonly class ExecutorOrderSigner
         'http.probe',
         'incus.acl.ensure',
         'incus.acl.read',
+        'incus.bridge_endpoint.ensure',
         'incus.config.ensure',
         'incus.device.ensure',
         'incus.instance.ensure',

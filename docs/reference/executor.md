@@ -174,6 +174,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `http.probe` | One HTTP answer, read with a bounded wait and a typed expectation, on the Node or in one Incus instance's network namespace (feature `http.probe.at`) | Built | The Caddy read-back of `route.withdraw_site`; the readiness waits of `instance.t3` and `instance.fleet_ready` |
 | `incus.acl.ensure` | One network ACL | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.acl.read` | One network ACL: its owner, description, configuration, rules, users and ETag, or its absence, read only | Built; [its contract](#incusaclread) | The read a flow takes before it writes that ACL |
+| `incus.bridge_endpoint.ensure` | One network ACL endpoint and its confirmed generation record | Built | Shared bridge endpoint admission |
 | `incus.config.ensure` | Sets the given keys on one existing instance and does not clear omitted keys | Built; [its contract](#incusconfigensure) | The `environment.NO_PROXY` and `environment.no_proxy` keys `instance.node_service_detach` sets on a running instance |
 | `incus.device.ensure` | One device of one Incus instance | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.instance.ensure` | One Incus instance: copied from a snapshot, running, stopped or absent. Features: a forced stop from `Frozen` (`incus.instance.stop_frozen`), a socket inside a root (`incus.socket_root`), `config` (`incus.instance.ensure_config`), [the id-map shift](#the-id-map-shift) (`incus.instance.unshift`) | Built; [its contract](#the-incus-family) | The copy in `instance.clone`, `instance.start`, `instance.stop`, the removal in `instance.destroy`, the guest starts of `instance.fleet_ready` |
@@ -1683,6 +1684,8 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `systemd.manager.ensure_environment_at` | `systemd.manager.ensure` | `environment: {name, value}`, `at` and `budget_ms` converge one guest manager environment variable and verify it after a change. |
 | `hostname.ensure_at` | `hostname.ensure` | `at`: one running Incus instance's `/etc/hostname` and its kernel name in its init's UTS namespace |
 | `dotenv.ensure_at` | `dotenv.ensure` | `at`: one file of at most 1 MiB; owner from the open file; the original stays linked until verified |
+| `dotenv.ensure_guest_report` | `dotenv.ensure` | `content`: a private blob of rendered lines, with a receipt of key names and status |
+| `dotenv.ensure_guest_literal` | `dotenv.ensure` | `literal_exchange`: exact alternatives for one dotenv key after a safe assignment prefix |
 | `systemd.unit.read_guest_processes` | `systemd.unit.read` | `processes: true` with local `at` returns facts for one active invocation |
 | `systemd.unit.read_guest_runtime` | `systemd.unit.read` | `runtime: true` with `at` returns the unit runtime properties from one bounded guest call, including `active_state` and `job`. |
 | `systemd.unit.restart_guest_guard` | `systemd.unit.restart` | `expect_invocation` with local `at`: journaled restart of the expected active invocation |

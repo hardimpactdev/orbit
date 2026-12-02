@@ -56,6 +56,7 @@ mod guest_conn;
 mod guest_file_move;
 mod guest_task;
 mod busy;
+mod bridge_endpoint;
 mod conn;
 mod caddy_publish;
 mod config;
@@ -153,9 +154,10 @@ pub use acl::{acl_ensure, Acl, Reason, Skipped};
 pub use archive::{archive_pack, archive_unpack, Packed};
 pub use conn::{guest_session_issue, pairing_issue, project_ensure, session_issue, IssuedPairing, IssuedSession};
 pub use busy::{cgroup_busy_read, tcp_listen_read, user_tty_read};
+pub use bridge_endpoint::bridge_endpoint_ensure;
 pub use config::config_apply;
 pub use mysql::{mysql_database_ensure, mysql_dump, mysql_grant_ensure, mysql_restore, mysql_role_ensure};
-pub use dotenv::dotenv_ensure;
+pub use dotenv::{dotenv_ensure, dotenv_ensure_report};
 pub use download::download_ensure;
 pub use file::file_ensure;
 pub use file_stat::{file_stat, FileStat};
@@ -875,6 +877,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "hostname.ensure", &["hostname.ensure_at"]),
         // `dotenv.ensure` takes `at`: one regular file inside one local container. The user's id is that instance's own.
         (5, "dotenv.ensure", &["dotenv.ensure_at"]),
+        (5, "dotenv.ensure", &["dotenv.ensure_guest_report", "dotenv.ensure_guest_literal"]),
         // `systemd.unit.restart` takes `at: {instance, socket_root, socket}`: the unit inside an instance of an inner Incus,
         // restarted through that Incus's exec API.
         (5, "systemd.unit.restart", &["systemd.unit.restart_at_nested"]),

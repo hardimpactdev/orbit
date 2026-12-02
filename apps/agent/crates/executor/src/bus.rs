@@ -315,7 +315,7 @@ impl Job {
             Err(refused) => (with_unverified_identity(refused, &wire), format!("refused-{}", short_digest(&wire))),
             Ok(verified) => {
                 let dedup = verified.nonce().to_string();
-                let blob = if private_account_file(verified.action(), verified.input()) {
+                let blob = if needs_private_blob(verified.action(), verified.input()) {
                     let left = verified.expires_ms().saturating_sub(server::now_ms());
                     tokio::time::timeout(Duration::from_millis(left), self.fetch_private_blob(verified.input())).await
                         .unwrap_or(Err(orbit_executor_core::executor::ORDER_EXPIRED))
@@ -506,8 +506,10 @@ fn prefetched(action: orbit_executor_core::action::Action, input: &serde_json::V
     action != Action::FileRead && (action != Action::GitHistoryRead || !orbit_executor_git::history_shape_refused(input))
 }
 
-fn private_account_file(action: orbit_executor_core::action::Action, input: &serde_json::Value) -> bool {
-    action == orbit_executor_core::action::Action::FileEnsure && input["state"] == "account_file"
+fn needs_private_blob(action: orbit_executor_core::action::Action, input: &serde_json::Value) -> bool {
+    use orbit_executor_core::action::Action;
+    (action == Action::FileEnsure && input["state"] == "account_file")
+        || (action == Action::DotenvEnsure && input.get("content").is_some())
 }
 
 fn collect_blobs(value: &serde_json::Value, digests: &mut Vec<String>) {
@@ -807,6 +809,8 @@ mod tests {
             "package.ensure_verify_only",
             "hostname.ensure_at",
             "dotenv.ensure_at",
+            "dotenv.ensure_guest_report",
+            "dotenv.ensure_guest_literal",
             "systemd.unit.restart_at_nested",
             "systemd.manager.ensure_files",
             "systemd.manager.ensure_force",

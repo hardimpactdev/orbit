@@ -264,6 +264,8 @@ actions! {
     /// Read one network ACL's description, configuration, rules and users through the Incus API (ADR 0271 N3). Read-only.
     /// Its target is the Node, because the ACL may not exist.
     IncusAclRead = "incus.acl.read", Incus, Node, read_only;
+    /// Converge one translated endpoint of a network ACL under its writer lock.
+    IncusBridgeEndpointEnsure = "incus.bridge_endpoint.ensure", Host, Node, fenced;
     /// Selected configuration keys of one existing Incus instance, through the Incus API (ADR 0271 N3). Its target is the Node.
     IncusConfigEnsure = "incus.config.ensure", Incus, Node, fenced;
     /// One device key of one Incus instance, or absent, through the Incus API (ADR 0271 N3). Its target is the Node.

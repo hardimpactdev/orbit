@@ -7,6 +7,7 @@ namespace App\Infrastructure\Engine;
 use App\Domain\Engine\Engine;
 use App\Domain\Engine\RustHostControl;
 use App\Domain\Engine\RustLocalOperation;
+use App\Domain\Instances\Environment\ContainerConnectionEnvironment;
 use App\Domain\Instances\Environment\RustInstanceEnvironmentSync;
 use App\Domain\Instances\Power\InstanceStart;
 use App\Domain\Instances\Power\RustInstanceStart;
@@ -80,6 +81,10 @@ final readonly class RustEngineWorker
         }
         if ($endpoint === 'event' && $operation->kind === RustInstanceEnvironmentSync::Kind
             && ! app(RustInstanceEnvironmentSync::class)->publish($operation)) {
+            return true;
+        }
+        if ($endpoint === 'event' && $operation->kind === ContainerConnectionEnvironment::Kind
+            && ! app(ContainerConnectionEnvironment::class)->publish($operation)) {
             return true;
         }
         if ($endpoint === 'event' && $operation->kind === InstanceStart::Kind && RustReceiptPlan::owns($operation)

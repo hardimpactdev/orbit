@@ -1,3 +1,5 @@
+mod connection_environment;
+mod mail_update;
 mod node_service_detach;
 mod server_switch;
 mod start;
@@ -5,42 +7,39 @@ mod start;
 use super::{EngineHandler, receipt_plan};
 use receipt_plan::Next;
 
-pub(crate) const LOCAL_PLANS: &[&str] = &["instance.node_service_detach.r1", "instance.server_switch.r1"];
+pub(crate) const LOCAL_PLANS: &[&str] = &[
+    "instance.connection_environment.r1",
+    "instance.mail_update.r1",
+    "instance.node_service_detach.r1",
+    "instance.server_switch.r1",
+];
+
+macro_rules! handler {
+    ($kind:literal, $operation:ident) => {
+        EngineHandler {
+            supports: |kind| kind == $kind,
+            advance: |id, deadline| {
+                Box::pin(receipt_plan::advance_plan(
+                    id,
+                    deadline,
+                    Some($operation::next),
+                ))
+            },
+            on_receipt: |node, line| {
+                Box::pin(receipt_plan::on_receipt_plan(
+                    node,
+                    line,
+                    Some($operation::next),
+                ))
+            },
+        }
+    };
+}
 
 pub(super) const ENGINE_HANDLERS: &[EngineHandler] = &[
-    EngineHandler {
-        supports: |kind| kind == "instance.node_service_detach",
-        advance: |id, deadline| {
-            Box::pin(receipt_plan::advance_plan(
-                id,
-                deadline,
-                Some(node_service_detach::next),
-            ))
-        },
-        on_receipt: |node, line| {
-            Box::pin(receipt_plan::on_receipt_plan(
-                node,
-                line,
-                Some(node_service_detach::next),
-            ))
-        },
-    },
-    EngineHandler {
-        supports: |kind| kind == "instance.server_switch",
-        advance: |id, deadline| {
-            Box::pin(receipt_plan::advance_plan(id, deadline, Some(server_switch::next)))
-        },
-        on_receipt: |node, line| {
-            Box::pin(receipt_plan::on_receipt_plan(node, line, Some(server_switch::next)))
-        },
-    },
-    EngineHandler {
-        supports: |kind| kind == "instance.start",
-        advance: |id, deadline| {
-            Box::pin(receipt_plan::advance_plan(id, deadline, Some(start::next)))
-        },
-        on_receipt: |node, line| {
-            Box::pin(receipt_plan::on_receipt_plan(node, line, Some(start::next)))
-        },
-    },
+    handler!("instance.connection_environment", connection_environment),
+    handler!("instance.mail_update", mail_update),
+    handler!("instance.node_service_detach", node_service_detach),
+    handler!("instance.server_switch", server_switch),
+    handler!("instance.start", start),
 ];
