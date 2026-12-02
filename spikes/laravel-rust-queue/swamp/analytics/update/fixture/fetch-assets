@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+assets=${1:?asset directory}
+skopeo=${SKOPEO:-/opt/incus/bin/skopeo}
+for volume in / /srv/inner-pool; do
+    [[ $(df --output=pcent "$volume" | tail -1 | tr -dc 0-9) -lt 75 ]]
+done
+mkdir -p "$assets"
+scratch=$(mktemp -d "$assets/analytics-download-XXXXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+policy="$scratch/policy.json"
+printf '%s\n' '{"default":[{"type":"reject"}],"transports":{"docker":{"ghcr.io/plausible/community-edition":[{"type":"insecureAcceptAnything"}],"docker.io/library/postgres":[{"type":"insecureAcceptAnything"}],"docker.io/clickhouse/clickhouse-server":[{"type":"insecureAcceptAnything"}]}}}' >"$policy"
+while read -r repo fixture tag digest; do
+    dir="$scratch/analytics-images/fixture/$fixture"
+    mkdir -p "$dir"
+    "$skopeo" inspect --raw "docker://$repo@$digest" >"$dir/index.json"
+    [[ sha256:$(sha256sum <"$dir/index.json" | cut -d' ' -f1) == "$digest" ]]
+    platform=$(jq -er --arg digest "$digest" 'if .manifests then first(.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest) else $digest end' "$dir/index.json")
+    printf '%s\n' "$digest" >"$dir/index.digest"
+    printf '%s\n' "$platform" >"$dir/platform.digest"
+    printf '%s\n' "$tag" >"$dir/tag"
+    "$skopeo" --policy "$policy" copy --preserve-digests "docker://$repo@$platform" "dir:$dir/platform"
+    [[ sha256:$(sha256sum <"$dir/platform/manifest.json" | cut -d' ' -f1) == "$platform" ]]
+done <<'IMAGES'
+ghcr.io/plausible/community-edition plausible v3.2.1 sha256:33e60bfb40f2df5da00f8753b76fad04f67dba3abe6d73eb516e440e3fb62985
+docker.io/library/postgres postgres 16-alpine sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+docker.io/clickhouse/clickhouse-server clickhouse 24.12-alpine sha256:cd450891db46cc6ffe313ca2b0fb7dbfb897a6873ca74a724cbe050a2cf62621
+IMAGES
+mkdir -p "$scratch/analytics-clickhouse"
+for config in logs ipv4-only low-resources default-profile-low-resources-overrides; do
+    curl -fsSL "https://raw.githubusercontent.com/plausible/community-edition/v3.2.1/clickhouse/$config.xml" \
+        -o "$scratch/analytics-clickhouse/$config.xml"
+    chmod 644 "$scratch/analytics-clickhouse/$config.xml"
+done
+if [[ ! -f $assets/docker-29.1.3.tgz ]]; then
+    curl -fsSL --retry 3 https://download.docker.com/linux/static/stable/x86_64/docker-29.1.3.tgz -o "$scratch/docker-29.1.3.tgz"
+    [[ $(sha256sum <"$scratch/docker-29.1.3.tgz" | cut -d' ' -f1) == c019c608ba2bb009dd673f3230e4d743f36a78d36166c6c2444c05d0aa9ff0d9 ]]
+    mv "$scratch/docker-29.1.3.tgz" "$assets/"
+fi
+for name in analytics-images analytics-clickhouse; do
+    mkdir -p "$assets/$name"
+    cp -R "$scratch/$name/." "$assets/$name/"
+done
