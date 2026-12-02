@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Hold the outer proof lock through the independent cleanup check.
+set -euo pipefail
+umask 077
+export CARGO_TARGET_DIR=/home/agent/cargo-target CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+driver=${1:?Supply --validate or the isolated fixture driver}
+[[ $driver == --validate || -f $driver ]]
+fixture=mf-$(openssl rand -hex 12)
+base=/home/orbit/mig-gateway-release-$fixture
+exec 9>/run/lock/mig-instance-fleet-proof.lock
+flock -w 420 9
+
+nested() { sudo -n incus exec nested-gateway -- "$@"; }
+orbit() { nested runuser -u orbit -- "$@"; }
+under_limit() { awk 'NR == 2 { sub(/%/, "", $5); exit !($5 + 0 < 75) }'; }
+df -P "$CARGO_TARGET_DIR" | under_limit
+df -P /srv/inner-pool | under_limit
+nested df -P /home/orbit | under_limit
+
+orbit mkdir -m 700 -- "$base"
+cleanup() {
+    local status=$? result
+    trap - EXIT
+    if [[ ${staged:-} == yes ]]; then
+        if ! result=$(orbit "$base/driver" "$fixture" cleanup 2>/dev/null) || [[ $result != leftovers=0 ]]; then
+            printf 'Cleanup could not verify zero leftovers for %s\n' "$fixture" >&2
+            exit 1
+        fi
+    fi
+    orbit rm -rf -- "$base"
+    orbit test ! -e "$base"
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+swamp() {
+    orbit env HOME=/home/orbit SWAMP_HOME="$base/swamp" SWAMP_CONFIG_DIR="$base/config" \
+        SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 \
+        sh -ec 'cd "$1"; shift; exec /usr/local/bin/swamp "$@"' _ "$base" "$@"
+}
+orbit mkdir -m 700 "$base/swamp" "$base/config"
+swamp repo init "$base/repo" --tool none --no-vault --json >/dev/null 2>&1
+orbit sh -ec 'cat >"$1/repo/workflows/workflow-stock.yaml"' _ "$base" <"$here/proof.yaml"
+swamp workflow validate stock-gateway-release --repo-dir "$base/repo" --json >/dev/null 2>&1
+if [[ $driver == --validate ]]; then
+    printf '%s\n' 'Validated stock-gateway-release'
+    exit
+fi
+orbit sh -ec 'umask 077; cat >"$1/driver"; chmod 700 "$1/driver"' _ "$base" <"$driver"
+staged=yes
+status=0
+run=$(
+    swamp workflow run stock-gateway-release --repo-dir "$base/repo" \
+        --input "fixture=$fixture" --skip-reports --timeout 15m --json 2>/dev/null |
+        jq -er '(.id // .runId) | strings | select(test("^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$"))'
+) || status=$?
+if [[ -z $run ]]; then
+    printf 'Native run returned no usable ID for %s\n' "$fixture" >&2
+    exit 1
+fi
+history=$(
+    swamp workflow history get "$run" --repo-dir "$base/repo" --json 2>/dev/null |
+        jq -ce --arg run "$run" --arg fixture "$fixture" '
+            select(.id == $run) |
+            {run_id:$run, fixture:$fixture, scenario_id:"retained-recovery-protocol-refusal", status,
+             jobs:[.jobs[] | {name,status,steps:[.steps[] | {name,status,duration_ms:.duration}]}]}'
+)
+if (( status != 0 )) || ! jq -e '.status == "succeeded"' <<<"$history" >/dev/null; then
+    printf '%s\n' "$history" >&2
+    exit 1
+fi
+[[ $(orbit "$base/driver" "$fixture" cleanup 2>/dev/null) == leftovers=0 ]]
+staged=no
+orbit rm -rf -- "$base"
+orbit test ! -e "$base"
+jq -c '. + {leftovers:0}' <<<"$history"
