@@ -154,6 +154,11 @@ pub(crate) fn delete_file(
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
         Err(_) => return Err(failed()),
     };
+    delete_entry(&dest, sha256, owned)
+}
+
+pub(crate) fn delete_entry(dest: &Entry, sha256: &str, owned: Option<Ids>) -> Result<u32, Failure> {
+    let failed = || Failure::new("file.delete_failed", "conditional file deletion failed");
     // Serialize conditional deletes in this directory. The descriptor also pins the parent across the check and unlink.
     dest.folder.try_lock().map_err(|_| failed())?;
     let Some((file, before)) =
@@ -248,13 +253,17 @@ impl Entry {
             Mode::empty(),
             ResolveFlags::NO_SYMLINKS,
         )?);
+        Ok(Self::at(folder, leaf))
+    }
+
+    pub(crate) fn at(folder: File, leaf: &std::ffi::OsStr) -> Self {
         let folder_path = PathBuf::from(format!("/proc/self/fd/{}", folder.as_raw_fd()));
         let path = folder_path.join(leaf);
-        Ok(Self {
+        Self {
             folder,
             folder_path,
             path,
-        })
+        }
     }
 
     pub(crate) fn publish(&self, temporary: &Path) -> io::Result<bool> {

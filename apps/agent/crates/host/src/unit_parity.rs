@@ -191,7 +191,7 @@ fn describe(unit: &str, shown: &Shown, invocation: &str) -> String {
 /// Reads one plain unit and changes nothing: the read `process.read_instance` pins. Answers `{"load_state",
 /// "active_state", "unit_file_state", "invocation_id"}`, the invocation empty while the unit runs none. With `at`, the unit
 /// inside that instance: `incus query` reads its state first, within the budget, and never starts it.
-/// With `runtime: true` on the host, one `show` returns the load, active, sub and boot states, both PIDs, cgroup and job
+/// With `runtime: true`, one `show` returns the load, active, sub and boot states, both PIDs, cgroup and job
 /// even for an unloaded unit. Every property must be present.
 ///
 /// # Errors
@@ -206,8 +206,13 @@ pub fn unit_read(system: &impl System, input: &Value) -> Result<String, Failure>
     let (mut input, at) = crate::at::take(&without_replay(input)?)?;
     let runtime = match input.as_object_mut().and_then(|fields| fields.remove("runtime")) {
         None => false,
-        Some(Value::Bool(true)) if at.is_none() => true,
-        Some(_) => return Err(invalid("runtime: true, on the host")),
+        Some(Value::Bool(true)) => true,
+        Some(_) => return Err(invalid("runtime: true")),
+    };
+    let effective = match input.as_object_mut().and_then(|fields| fields.remove("effective")) {
+        None => false,
+        Some(Value::Bool(true)) => true,
+        Some(_) => return Err(invalid("effective: true")),
     };
     let input: ReadInput = parse(&input)?;
     if !crate::unit_once::plain(&input.unit)
@@ -218,8 +223,14 @@ pub fn unit_read(system: &impl System, input: &Value) -> Result<String, Failure>
     if runtime && input.processes {
         return Err(invalid("runtime and processes cannot combine"));
     }
+    if effective {
+        if runtime || input.processes || !input.unit.ends_with(".service") && !input.unit.ends_with(".socket") {
+            return Err(invalid("effective service or socket read"));
+        }
+        return effective_snapshot(system, at.as_ref(), &input);
+    }
     if runtime {
-        return runtime_snapshot(system, &input);
+        return runtime_snapshot(system, at.as_ref(), &input);
     }
     if input.processes {
         let at = at.as_ref().ok_or_else(|| invalid("processes requires a local guest"))?;
@@ -254,13 +265,56 @@ pub fn unit_read(system: &impl System, input: &Value) -> Result<String, Failure>
     Ok(serde_json::json!({"load_state": shown.load, "active_state": shown.active, "unit_file_state": shown.file, "invocation_id": id}).to_string())
 }
 
+fn effective_snapshot(system: &impl System, at: Option<&At>, input: &ReadInput) -> Result<String, Failure> {
+    let code = "unit.read_failed";
+    let limit = Duration::from_millis(input.budget_ms);
+    let failed = || Failure::new(code, "cannot read the named unit's effective properties");
+    let args = strings(&[
+        SYSTEMCTL, "show",
+        "--property=LoadState,ActiveState,SubState,UnitFileState,InvocationID,Job,Result,FragmentPath,DropInPaths,Listen",
+        "--", &input.unit,
+    ]);
+    let argv = if let Some(at) = at {
+        at.running(&At::query_local(system, limit, &at.state()).map_err(|_| failed())?).map_err(|_| failed())?;
+        at.exec_local(limit, &args)
+    } else {
+        args
+    };
+    let seconds = u32::try_from(input.budget_ms.div_ceil(1000)).map_err(|_| failed())?;
+    let output = system.exec_bounded(seconds, &argv, 8192).map_err(|_| failed())?;
+    if output.code != Some(0) {
+        return Err(failed());
+    }
+    let output = std::str::from_utf8(&output.stdout).map_err(|_| failed())?;
+    let properties = [
+        ("LoadState", "load_state"), ("ActiveState", "active_state"), ("SubState", "sub_state"),
+        ("UnitFileState", "unit_file_state"), ("InvocationID", "invocation_id"),
+        ("Job", "job"), ("Result", "result"), ("FragmentPath", "fragment_path"),
+        ("DropInPaths", "drop_in_paths"), ("Listen", "listen"),
+    ];
+    let mut answer = serde_json::Map::new();
+    for (property, key) in properties {
+        let mut values = output.lines().filter_map(|line| {
+            let (field, value) = line.split_once('=')?;
+            (field == property).then_some(value)
+        });
+        let value = match (values.next(), values.next()) {
+            (Some(value), None) => value,
+            (None, None) if matches!(property, "Listen" | "Result") => "",
+            _ => return Err(failed()),
+        };
+        answer.insert(key.to_owned(), value.into());
+    }
+    Ok(Value::Object(answer).to_string())
+}
+
 /// One fresh read of a unit's runtime properties, including those of a unit systemd no longer loads.
 /// The caller binds independent observations to separate steps.
-fn runtime_snapshot(system: &impl System, input: &ReadInput) -> Result<String, Failure> {
+fn runtime_snapshot(system: &impl System, at: Option<&At>, input: &ReadInput) -> Result<String, Failure> {
     let code = "unit.read_failed";
     let shown = systemctl(
         system,
-        None,
+        at,
         &input.unit,
         input.budget_ms,
         &[

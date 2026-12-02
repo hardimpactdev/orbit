@@ -25,6 +25,10 @@ const READ_SHOW: &[&str] = &[
     "--property=UnitFileState",
     "--property=NextElapseUSecRealtime",
 ];
+const RUNTIME_SHOW: &[&str] = &[
+    "show",
+    "--property=LoadState,ActiveState,SubState,UnitFileState,MainPID,ControlPID,ControlGroup,Job",
+];
 const ID: &[&str] = &["show", "--property=InvocationID", "--value"];
 
 /// One Incus instance with one unit, and the Node's own systemd with the same unit.
@@ -153,6 +157,10 @@ impl Guest {
                 self.entered.borrow()
             )),
             shown if shown == READ_SHOW => done(format!("LoadState=loaded\nActiveState={}\nSubState=running\nUnitFileState=enabled\nNextElapseUSecRealtime=\n", self.active.borrow())),
+            shown if shown == RUNTIME_SHOW => done(format!(
+                "LoadState=loaded\nActiveState={}\nSubState=running\nUnitFileState=enabled\nMainPID=42\nControlPID=0\nControlGroup=/system.slice/{UNIT}\nJob=87\n",
+                self.active.borrow(),
+            )),
             shown if shown == ID => done(format!("{invocation}\n")),
             ["reset-failed"] if self.reset_fails => error(1, "Failed to reset failed state"),
             ["reset-failed"] => {
@@ -793,4 +801,18 @@ fn signal_orders_outside_the_shape_are_refused_before_any_call() {
         assert_eq!(signal(&guest, &input), Err("host.input_invalid"), "{input}");
     }
     assert_eq!(guest.argvs(), Vec::<Vec<String>>::new());
+}
+
+#[test]
+fn guest_runtime_read_observes_activity_and_pending_job_in_one_bounded_call() {
+    let guest = Guest::new();
+    let input = json!({"unit": UNIT, "budget_ms": 5000, "runtime": true, "at": at()});
+    let observed: Value = serde_json::from_str(&unit_read(&guest, &input).unwrap()).unwrap();
+    assert_eq!(observed["active_state"], "active");
+    assert_eq!(observed["job"], "87");
+    assert_eq!(*guest.calls.borrow(), [(Duration::from_secs(5), inside("5.000", RUNTIME_SHOW))]);
+
+    *guest.status.borrow_mut() = Some("Stopped");
+    assert_eq!(unit_read(&guest, &input).unwrap_err().code, "unit.read_failed");
+    assert_eq!(guest.calls.borrow().len(), 2);
 }

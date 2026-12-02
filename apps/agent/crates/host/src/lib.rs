@@ -73,11 +73,13 @@ mod fs;
 mod package;
 mod hostname;
 mod json;
+mod laravel_cache;
 mod machine;
 mod line;
 mod lock;
 mod nft;
 mod probe;
+mod program_version;
 mod read;
 mod resolved;
 mod statfs;
@@ -165,10 +167,12 @@ pub use wireguard::{wireguard_dns_hook_ensure, wireguard_key_read, wireguard_lin
 pub use package::{package_ensure, package_read, PackageRead};
 pub use hostname::hostname_ensure;
 pub use json::json_ensure;
+pub use laravel_cache::laravel_config_clear;
 pub use machine::{boot_read, kernel_read, machine_reboot, BootId, KernelRelease, Reboot};
 pub use line::line_ensure;
 pub use probe::{body_output, probe, Probed, MAX_BODY as PROBE_MAX_BODY};
 pub use read::{file_read, Content, Read};
+pub use program_version::program_version_read;
 pub use resolved::{link_ensure, query_read as resolved_query_read};
 pub use trust::trust_ensure;
 pub use unit::{manager_ensure, unit_ensure, unit_ensure_answer, Ensured};
@@ -807,7 +811,9 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "systemd.unit.restart", &["systemd.unit.restart_parity", "systemd.unit.restart_guest_guard", "systemd.unit.restart_guest_members"]),
         // `systemd.unit.read` takes `replay: "first"`: the journal answers its first answer to every later delivery of its order.
         (5, "systemd.unit.read", &["systemd.unit.read_replay"]),
-        (5, "systemd.unit.read", &["systemd.unit.read_runtime", "systemd.unit.read_guest_processes"]),
+        (5, "systemd.unit.read", &["systemd.unit.read_effective"]),
+        (5, "tcp.listen.read", &["tcp.listen.read_at"]),
+        (5, "systemd.unit.read", &["systemd.unit.read_runtime", "systemd.unit.read_guest_runtime", "systemd.unit.read_guest_processes"]),
         // `file.read` takes `content: {offset, length}`: one range of a plain file's bytes, beside the whole file's digest.
         (5, "file.read", &["file.read_content"]),
         (5, "file.read", &["file.read_root"]),
@@ -823,10 +829,12 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "http.probe", &["http.probe.expect"]),
         // `file.read` takes `at`: the path inside one Incus instance on the Node, read through `incus file` alone.
         (5, "file.read", &["file.read_at"]),
+        (5, "file.read", &["file.read_guest_prefix"]),
         (5, "file.ensure", &["file.ensure_metadata"]),
         // `file.ensure` takes `expect_absent` for publication and `from_revision` for removal.
         (5, "file.ensure", &["file.ensure.path_guard"]),
-        (5, "file.ensure", &["file.ensure.guest_move"]),
+        (5, "file.ensure", &["file.ensure.guest_path_guard"]),
+        (5, "file.ensure", &["file.ensure.guest_move", "file.ensure.guest_stopped", "file.ensure.guest_link"]),
         (5, "file.ensure", &["file.ensure.account"]),
         // `systemd.unit.read` takes `at`: the unit inside one running Incus instance, read as root through `incus exec`.
         (5, "systemd.unit.read", &["systemd.unit.read_at"]),
@@ -843,6 +851,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `systemd.unit.ensure` takes `at` with `strict`: the unit inside one running Incus instance, through `incus exec`, with
         // `daemon-reload` there when systemd reports `NeedDaemonReload=yes` for it.
         (5, "systemd.unit.ensure", &["systemd.unit.ensure_at"]),
+        (5, "systemd.unit.ensure", &["systemd.unit.ensure_preserve_enabled"]),
         // `systemd.unit.ensure` takes `reset_failed`: a failed unit is cleared and not started, including one systemd has not loaded.
         (5, "systemd.unit.ensure", &["systemd.unit.ensure_reset_failed"]),
         // `systemd.unit.ensure` takes `try_restart` and `from_invocation`: the read immediately before `try-restart` must still be
@@ -855,7 +864,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "file.read", &["file.read_sealed"]),
         (5, "file.read", &["file.read_sealed_guard"]),
         // `file.read` takes `entries`: the stored symlink target or a directory's names, bounded, without following the path.
-        (5, "file.read", &["file.read_entries"]),
+        (5, "file.read", &["file.read_entries", "file.read_guest_entries"]),
         (5, "file.stat", &["file.stat.guest_revision"]),
         // A refresh can require a package index, and a package ensure can verify its pin without writing.
         (5, "apt.index_refresh", &["apt.index_refresh_require_packages"]),
@@ -870,6 +879,6 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "systemd.unit.restart", &["systemd.unit.restart_at_nested"]),
         // `systemd.manager.ensure` takes `files`: one nonce for unit files `show '*'` omits, reloaded once and recorded.
         (5, "systemd.manager.ensure", &["systemd.manager.ensure_files"]),
-        (5, "systemd.manager.ensure", &["systemd.manager.ensure_force"]),
+        (5, "systemd.manager.ensure", &["systemd.manager.ensure_force", "systemd.manager.ensure_force_at", "systemd.manager.ensure_environment_at"]),
     ]
 }

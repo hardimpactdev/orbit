@@ -30,6 +30,8 @@ struct Input {
     timeout_ms: u64,
     #[serde(default)]
     config: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    grow_only: bool,
 }
 
 /// Ensures one device of one instance.
@@ -65,6 +67,16 @@ pub fn device_ensure(raw: &Value) -> Result<u32, Failure> {
             return Err(Failure::new("incus.input_invalid", "a dependent disk changes its volume too"));
         }
     }
+    if input.grow_only
+        && !desired.as_ref().is_some_and(|device| {
+            device["type"] == "disk" && device["path"] == "/" && size(device).is_some()
+        })
+    {
+        return Err(Failure::new(
+            "incus.input_invalid",
+            "grow_only requires a root disk with a positive whole GiB size",
+        ));
+    }
     let client = connect(
         input.socket.as_deref(),
         input.timeout_ms,
@@ -83,7 +95,28 @@ pub fn device_ensure(raw: &Value) -> Result<u32, Failure> {
         })
     };
     let (instance, etag) = read()?;
-    if instance["devices"].get(&input.device) == desired.as_ref() {
+    let current = instance["devices"].get(&input.device);
+    let at_least = |current: Option<&Value>, desired: &Value| {
+        let current = current.ok_or_else(|| not_converged(&input.device))?;
+        let (Some(own), Some(want)) = (size(current), size(desired)) else {
+            return Err(not_converged(&input.device));
+        };
+        let mut comparable = current.clone();
+        comparable["size"] = desired["size"].clone();
+        if &comparable != desired {
+            return Err(not_converged(&input.device));
+        }
+        Ok(own >= want)
+    };
+    if input.grow_only {
+        let desired = desired.as_ref().expect("validated root disk");
+        if at_least(current, desired)? {
+            return Ok(0);
+        }
+        if etag.is_none() {
+            return Err(Failure::new("incus.api_failed", "root growth requires an instance revision"));
+        }
+    } else if current == desired.as_ref() {
         return Ok(0);
     }
     // Incus removes a dependent disk's volume with the device, so its change cannot stay within this device key.
@@ -111,7 +144,13 @@ pub fn device_ensure(raw: &Value) -> Result<u32, Failure> {
     };
     client.change("PUT", &path, Some(&Value::Object(body)), etag.as_deref())?;
     let (instance, _) = read()?;
-    if instance["devices"].get(&input.device) == desired.as_ref() {
+    let current = instance["devices"].get(&input.device);
+    let converged = if input.grow_only {
+        at_least(current, desired.as_ref().expect("validated root disk"))?
+    } else {
+        current == desired.as_ref()
+    };
+    if converged {
         Ok(1)
     } else {
         Err(not_converged(&input.device))
@@ -121,4 +160,12 @@ pub fn device_ensure(raw: &Value) -> Result<u32, Failure> {
 /// Whether Incus reads a value as true.
 fn truthy(value: &str) -> bool {
     ["true", "1", "yes", "on"].contains(&value.to_ascii_lowercase().as_str())
+}
+
+fn size(device: &Value) -> Option<u64> {
+    let digits = device["size"].as_str()?.strip_suffix("GiB")?;
+    if digits.starts_with('0') || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }

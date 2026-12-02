@@ -209,7 +209,11 @@ pub fn tcp_listen_read(
     if !input.is_object() {
         return Err(invalid("input"));
     }
-    let asked = asked(input)?;
+    let (input, at) = crate::at::take(input)?;
+    let asked = asked(&input)?;
+    if let Some(at) = at {
+        return guest_listeners(system, &at, &asked);
+    }
     let root = open_root(system, TCP_FAILED)?;
     let Some(proc) = open_proc(&root, TCP_FAILED)? else {
         return Ok(TcpListen::Absent);
@@ -237,6 +241,49 @@ pub fn tcp_listen_read(
         .map(|(address, port)| Listener { address, port })
         .collect();
     Ok(TcpListen::Listening { listeners })
+}
+
+fn guest_listeners(system: &impl System, at: &crate::at::At, asked: &Asked) -> Result<TcpListen, Failure> {
+    let limit = std::time::Duration::from_secs(3);
+    let failed = || Failure::new(TCP_FAILED, "cannot read the named guest port's listeners");
+    at.running(&crate::at::At::query_local(system, limit, &at.state()).map_err(|_| failed())?).map_err(|_| failed())?;
+    let port = match asked { Asked::Port(port) | Asked::Address(_, port) => port };
+    let argv = crate::strings(&["/usr/bin/ss", "-H", "-ltn", &format!("sport = :{port}")]);
+    let output = system.exec_bounded(3, &at.exec_local(limit, &argv), 8192).map_err(|_| failed())?;
+    if output.code != Some(0) {
+        return Err(failed());
+    }
+    let output = std::str::from_utf8(&output.stdout).map_err(|_| failed())?;
+    let mut listeners = BTreeSet::new();
+    for (index, line) in output.lines().enumerate() {
+        if index >= MAX_LISTENERS {
+            return Err(failed());
+        }
+        let mut fields = line.split_ascii_whitespace();
+        if fields.next() != Some("LISTEN") {
+            return Err(failed());
+        }
+        let local = fields.nth(2).ok_or_else(failed)?;
+        let address = if local == format!("*:{port}") {
+            None
+        } else {
+            let (address, actual) = parse_address(local).ok_or_else(failed)?;
+            if actual != *port {
+                return Err(failed());
+            }
+            Some(address)
+        };
+        if matches!(asked, Asked::Address(expected, _) if Some(*expected) != address) {
+            continue;
+        }
+        listeners.insert(address.map_or_else(|| "*".to_owned(), |address| address.to_string()));
+    }
+    if listeners.is_empty() {
+        return Ok(TcpListen::Idle);
+    }
+    Ok(TcpListen::Listening {
+        listeners: listeners.into_iter().map(|address| Listener { address, port: *port }).collect(),
+    })
 }
 
 /// Reads whether one session or one tty is active. Active only when a process still has it on a second read of `stat`.

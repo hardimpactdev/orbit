@@ -183,8 +183,12 @@ impl At {
 
     /// Runs a fixed primitive as a numeric guest account with no inherited working directory or environment.
     pub(crate) fn exec_account(&self, limit: std::time::Duration, uid: u32, gid: u32, argv: &[String]) -> Vec<String> {
+        self.exec_account_in(limit, uid, gid, "/", argv)
+    }
+
+    pub(crate) fn exec_account_in(&self, limit: std::time::Duration, uid: u32, gid: u32, cwd: &str, argv: &[String]) -> Vec<String> {
         let mut call = self.exec_local(limit, argv);
-        call.splice(4..4, strings(&["--user", &uid.to_string(), "--group", &gid.to_string(), "--cwd", "/"]));
+        call.splice(4..4, strings(&["--user", &uid.to_string(), "--group", &gid.to_string(), "--cwd", cwd]));
         call
     }
 

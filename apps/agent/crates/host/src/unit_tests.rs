@@ -736,7 +736,6 @@ fn runtime_read_requires_every_property_and_a_successful_call() {
     for input in [
         json!({"unit": "web.service", "budget_ms": 5000, "runtime": false}),
         json!({"unit": "web.service", "budget_ms": 5000, "runtime": null}),
-        json!({"unit": "web.service", "budget_ms": 5000, "runtime": true, "at": {"instance": {"project": "test", "name": "guest"}}}),
         json!(["web.service", 5000, true]),
     ] {
         assert_eq!(unit_read(&units, &input).unwrap_err().code, "host.input_invalid", "{input}");

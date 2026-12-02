@@ -191,6 +191,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `incus.volume.read` | The state, description, configuration, users and snapshots of one Incus storage volume, read only | Built; [its contract](#incusvolumeread) | The seed take of `instance.copy_volume`, the take of `instance.spare_volume`, the volume keys of `instance.start` |
 | `incus.volume.snapshot.ensure` | One snapshot of one custom storage volume, or its absence | Built; [its contract](#incusvolumesnapshotensure) | Creating and deleting one custom volume snapshot. Rename and restore are separate operations |
 | `json.ensure` | Keys of one JSON file, each present with a value or absent | Built | The JSON merges of `instance.prepare` |
+| `laravel.config.clear` | One Laravel application's configuration cache in a running local guest | Built | The best-effort configuration clear before refreshing a guest web unit |
 | `machine.boot.read` | The kernel boot id of the machine the executor runs on | Built; [its contract](#the-machine-boot-id) | The boot-id read of `fleet.reboot` |
 | `machine.kernel.read` | The running kernel release of the machine | Built; [its contract](#the-machine-boot-id) | Fleet reboot assessment |
 | `machine.reboot` | One reboot of that machine, once for the step reference its order carries | Built; [its contract](#the-machine-boot-id) | The reboot of `fleet.reboot` |
@@ -217,6 +218,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `postgres.role.ensure` | One PostgreSQL role, present or absent | Built | The owner of `database.create` and `database_user.create` |
 | `postgres.role.read` | One PostgreSQL role in one exact container run | Built | |
 | `postgres.row.update` | One integer column of one PostgreSQL row in one exact container run | Built | |
+| `program.version.read` | One shipped executable version as a numeric account in a verified local guest. The caller names the read-only mount, executable path, home and IDs. A fixed `--version` invocation has a 1 to 30 s bound and returns one line of at most 512 bytes. | Built | The pinned server version read of `instance.server_switch` |
 | `proof.noop` | Nothing: it proves the order path | Built | |
 | `resolved.link.ensure` | The DNS servers, routing domains and default-route flag of one link | Built; [its contract](#one-resolved-link) | The live resolver settings of `fleet.peer_dns` |
 | `resolved.query.read` | The link used by one uncached DNS lookup | Built ([contract](#host-identity-and-network-checks)) | Verify split resolution of `fleet.peer_dns` |
@@ -493,6 +495,7 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | `file.line.ensure` | Path, `state` `present` or `absent`, exactly one of `line` (with an optional `key`, `existing` or `first_key`), `key` alone when absent, and `block`; optional `from_sha256` and `at` (feature `file.line.ensure_at`) | See [One line of a file](#one-line-of-a-file). |
 | `dotenv.ensure` | Path, the user who must own the file, and key/value pairs; optionally `at` (feature `dotenv.ensure_at`) | Replaces each named key and copies a value as text. See below. |
 | `json.ensure` | Path, owner and mode, and `keys`: each a `pointer` with `state` `present` and a `value`, or `absent`; optionally `at` (feature `json.ensure_at`) | Sets or removes each key, writes a changed file as `file.ensure` does, and reads it back. See below. |
+| `laravel.config.clear` | Guest `at`, absolute `application` and `php` paths, non-root `user`, and `timeout_seconds` from 1 to 30 | Runs the fixed `artisan config:clear` command as the named account with its supplementary groups. A missing executable or artisan file skips the command. The reply reports zero changes and carries no application output. |
 | `machine.boot.read` | No fields | Reads `/proc/sys/kernel/random/boot_id` and answers `{"boot_id"}`. Changes nothing. See [The machine boot id](#the-machine-boot-id). |
 | `machine.kernel.read` | No fields | Reads `/proc/sys/kernel/osrelease` and answers `{"release"}`. Changes nothing. |
 | `machine.reboot` | `marker`, one absolute path | Writes the order's `operation` value and the current boot id, syncs that file, then runs `/usr/bin/systemctl reboot` once for that step. See [The machine boot id](#the-machine-boot-id). |
@@ -1199,6 +1202,8 @@ Real check after the round-4 review, 2026-11-30, on the same guest: a regular fi
 
 The read is `systemctl show --property=Id --property=NeedDaemonReload -- '*'`. It lists units the manager already holds. Every unit's `NeedDaemonReload` is `yes` or `no`. `yes` means that unit's file changed since the manager loaded it, or that an enable or disable left the manager's unit-file state outdated, which systemd then reports on every unit. Any other line, or a show with no such line, fails `manager.ensure_failed`.
 
+With `force: true` and `at` naming a local Incus guest (feature `systemd.manager.ensure_force_at`), the action verifies that the guest is running, runs a bounded `systemctl daemon-reload` inside it, and requires a successful exit. The `files` marker mode is available on the host.
+
 | Answer | When |
 | --- | --- |
 | `0` | Every returned unit answers `no`, and any `files` nonce is absent, already recorded, or names only units the show holds. `daemon-reload` does not run |
@@ -1648,7 +1653,11 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `http.probe.body` | `http.probe` | `answer: "body"` |
 | `http.probe.expect` | `http.probe` | `method: "HEAD"`, `status`, `ca` and `resolve` |
 | `file.read_at` | `file.read` | `at`: the path inside one Incus instance, read through `incus file` alone |
+| `file.read_guest_prefix` | `file.read` | `at` with `prefix` returns the prefix match and metadata of the exact entry, without file content |
+| `file.ensure.guest_path_guard` | `file.ensure` | `at` with `expect_absent` or `from_revision` guards plain-file mutations by the digest and numeric guest owner and mode |
 | `systemd.unit.read_at` | `systemd.unit.read` | `at`: the unit inside one running Incus instance, read as root through `incus exec` |
+| `systemd.unit.read_effective` | `systemd.unit.read` | `effective: true` reads one service or socket's loaded paths, listener, running state and invocation |
+| `tcp.listen.read_at` | `tcp.listen.read` | `at` reads matching TCP listeners inside one running local guest |
 | `systemd.unit.restart_at` | `systemd.unit.restart` | `at`: the unit inside one running Incus instance, restarted as root through `incus exec` |
 | `systemd.unit.restart_reset_failed` | `systemd.unit.restart` | `reset_failed: true`: a `failed` unit is reset before its restart |
 | `systemd.unit.signal_at` | `systemd.unit.signal` | `at`: the unit inside one running Incus instance, signalled as root through `incus exec` |
@@ -1657,6 +1666,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `file.line.ensure_at` | `file.line.ensure` | `at`: one regular file in a local container, bounded, staged, then renamed |
 | `json.ensure_at` | `json.ensure` | `at`: one JSON file in a local container; numeric guest owner |
 | `systemd.unit.ensure_at` | `systemd.unit.ensure` | `at` with `strict`: the unit inside one running Incus instance, with `daemon-reload` there on `NeedDaemonReload=yes` |
+| `systemd.unit.ensure_preserve_enabled` | `systemd.unit.ensure` | `preserve_enabled: true` with `strict: true` and `enabled: false` keeps the observed boot policy during an activity change or a failed-state reset |
 | `systemd.unit.ensure_reset_failed` | `systemd.unit.ensure` | `reset_failed: true`: a `failed` unit is cleared, and a missing or inactive unit is not started |
 | `systemd.unit.ensure_try_restart` | `systemd.unit.ensure` | `try_restart` with `from_invocation`: the read just before `try-restart` must still be that invocation, and a stopped unit stays stopped |
 | `systemd.unit.ensure_try_restart_at` | `systemd.unit.ensure` | `try_restart` with `from_invocation` for one unit inside a running Incus instance |
@@ -1664,13 +1674,20 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `file.read_sealed` | `file.read` | `seal_to` with `content`: the range sealed to an X25519 key, never in clear |
 | `file.read_sealed_guard` | `file.read` | Guard the opened Node file by numeric UID and whole-file size before reading a sealed range |
 | `file.read_entries` | `file.read` | `entries: {limit, after}`: a symlink target or directory names, continued with `after` |
+| `file.read_guest_entries` | `file.read` | `guest_entries: {pattern}` and `at` return sorted immediate names matching one name glob. A guest exec has a 10 s bound and its captured names a 32 KiB bound. Exceeding either bound or failing the directory read fails the action. |
+| `file.ensure.guest_stopped` | `file.ensure` | `require_stopped: true` on a guest file or directory checks its local Incus state before changing it. Revision guards and expected-absent file writes require a running guest and cannot combine with this option. |
+| `file.ensure.guest_link` | `file.ensure` | Guest `state: "link"` takes `target`, `uid`, and `gid`. A null target removes a link. An existing entry of another kind is kept. |
+| `incus.device.grow_only` | `incus.device.ensure` | `grow_only: true` raises the size of an existing local root disk to an admitted whole GiB minimum. The other fields must match. A smaller disk requires a current Incus revision before the write, and a larger disk already meets the minimum. |
+| `systemd.manager.ensure_environment_at` | `systemd.manager.ensure` | `environment: {name, value}`, `at` and `budget_ms` converge one guest manager environment variable and verify it after a change. |
 | `hostname.ensure_at` | `hostname.ensure` | `at`: one running Incus instance's `/etc/hostname` and its kernel name in its init's UTS namespace |
 | `dotenv.ensure_at` | `dotenv.ensure` | `at`: one file of at most 1 MiB; owner from the open file; the original stays linked until verified |
 | `systemd.unit.read_guest_processes` | `systemd.unit.read` | `processes: true` with local `at` returns facts for one active invocation |
+| `systemd.unit.read_guest_runtime` | `systemd.unit.read` | `runtime: true` with `at` returns the unit runtime properties from one bounded guest call, including `active_state` and `job`. |
 | `systemd.unit.restart_guest_guard` | `systemd.unit.restart` | `expect_invocation` with local `at`: journaled restart of the expected active invocation |
 | `systemd.unit.restart_guest_members` | `systemd.unit.restart` | `expect_members` on a guarded guest restart |
 | `systemd.unit.restart_at_nested` | `systemd.unit.restart` | `at: {instance, socket_root, socket}`: a unit of an instance of an inner Incus, through its exec API |
 | `systemd.manager.ensure_files` | `systemd.manager.ensure` | `files`: one nonce for unit files `show '*'` omits, reloaded once and recorded on the marker the Gateway names |
+| `systemd.manager.ensure_force_at` | `systemd.manager.ensure` | `force: true` with `at` reloads the systemd manager inside a running local guest |
 
 ### The git family
 

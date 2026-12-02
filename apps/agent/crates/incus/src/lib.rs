@@ -195,7 +195,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // The incus writes are receipt-fenced: an expiry before the target lock settles nothing, and the answer goes back only
         // after its `done` record.
         (9, "incus.acl.ensure", &["incus.acl.ensure_fenced"]),
-        (9, "incus.device.ensure", &["incus.device.ensure_fenced"]),
+        (9, "incus.device.ensure", &["incus.device.ensure_fenced", "incus.device.grow_only"]),
         (9, "incus.volume.ensure", &["incus.volume.ensure_fenced"]),
         // `incus.instance.read` takes `expanded: true`: the type, `ephemeral` and the expanded disk devices.
         (9, "incus.instance.read", &["incus.instance.read_expanded"]),
