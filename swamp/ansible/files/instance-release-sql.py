@@ -19,10 +19,13 @@ try {
             fwrite($s, '*'.count($words)."\r\n".implode('', array_map(fn ($w) => '$'.strlen($w)."\r\n".$w."\r\n", $words)));
             return rtrim((string) fgets($s), "\r\n");
         };
+        // AUTH proves the login; SELECT runs only for an index the application itself must select.
         $auth = $c['password'] === null ? [] : [$c['username'] === null ? ['AUTH', $c['password']] : ['AUTH', $c['username'], $c['password']]];
-        $select = in_array($c['database'], [null, ''], true) ? [] : [['SELECT', $c['database']]];
+        $select = (int) $c['database'] === 0 ? [] : [['SELECT', (string) (int) $c['database']]];
         foreach ([...$auth, ...$select] as $words) if ($call(...$words) !== '+OK') exit(1);
-        exit($call('PING') === '+PONG' ? 0 : 1);
+        // A user whose ACL omits PING still answers NOPERM; only an unauthenticated or closed session fails.
+        $reply = $call('PING');
+        exit($reply === '+PONG' || str_starts_with($reply, '-NOPERM') ? 0 : 1);
     }
     $dsn = $c['driver'].':host='.$c['listen'].';port='.$c['port'].';dbname='.$c['database'];
     if ($c['driver'] === 'pgsql') $dsn .= ';connect_timeout=4';
@@ -45,10 +48,10 @@ def incus(*args, data=None, timeout=30):
 
 
 def login(row):
-    """SQL needs a named database and a full login; a Valkey user may omit its index and credentials."""
+    """SQL needs a named database and a full login; a Valkey user may omit its decimal index and credentials."""
     database, username, password = row["database"], row["username"], row["password"]
     if row["driver"] == "redis":
-        return ((database is None or isinstance(database, str) and re.fullmatch(r"|0|[1-9][0-9]{0,2}", database) is not None)
+        return ((database is None or isinstance(database, str) and re.fullmatch(r"[0-9]{0,3}", database) is not None)
                 and all(value is None or isinstance(value, str) and value for value in (username, password)))
     return (row["driver"] in ("pgsql", "mysql") and isinstance(database, str)
             and re.fullmatch(r"[A-Za-z0-9_.$-]{1,128}", database) is not None

@@ -101,7 +101,8 @@ final readonly class ProductionContainerRelease
         if ($rollback && ($instance->production_release['old'] ?? null) !== $sha) {
             throw new ResourceOperationException('rollback.release_not_retained', 'This Instance does not retain the selected rollback container.', 422);
         }
-        $environment = app(NativeInstanceEnvironmentSync::class)->plan(app(InstanceEnvironmentContextResolver::class)->resolve($instance, requireActiveNode: true, lockRoute: true, productionContainer: true), includeRuntime: false);
+        $environment = app(NativeInstanceEnvironmentSync::class)->plan(app(InstanceEnvironmentContextResolver::class)->resolve($instance, requireActiveNode: true, lockRoute: true, productionContainer: true),
+            includeRuntime: false, releaseTargets: $rollback ? $this->servedTargets($instance, $sha) : null);
 
         $steps = $material['steps'];
         if (! is_array($steps) || ! array_is_list($steps)) {
@@ -133,6 +134,20 @@ final readonly class ProductionContainerRelease
             'build_timeout_seconds' => $before, 'after_timeout_seconds' => $after, 'optional_steps' => $optional,
             'material_digest' => hash('sha256', json_encode($material, JSON_THROW_ON_ERROR)),
         ]];
+    }
+
+    /** The attachments routed by the last succeeded deploy, rollback or environment sync that served this release; none before any was recorded.
+     * @return list<int>
+     */
+    private function servedTargets(Instance $instance, string $sha): array
+    {
+        $served = Operation::query()->where('target_type', 'instance')->where('target_id', $instance->id)->where('status', 'succeeded')
+            ->whereIn('kind', ['instance.deploy', 'instance.rollback', 'instance.sync_environment'])->orderByDesc('id')->get()
+            ->first(static fn (Operation $operation): bool => $sha === (ValidatedData::object($operation->input[
+                $operation->kind === 'instance.sync_environment' ? 'production_control' : 'production_release'] ?? [])[
+                $operation->kind === 'instance.sync_environment' ? 'release' : 'sha'] ?? null));
+
+        return ValidatedData::integerList(ValidatedData::object($served?->input['direct_environment'] ?? [])['sql_targets'] ?? []);
     }
 
     private function owner(Instance $instance): void

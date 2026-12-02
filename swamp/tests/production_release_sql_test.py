@@ -80,7 +80,9 @@ class ProductionSql(unittest.TestCase):
 
     def test_valkey_login_may_omit_index_and_credentials_but_sql_may_not(self):
         SQL["reconcile"](7, MACHINE, "8.5", [{**VALKEY, "database": "", "username": None, "password": None}], run=self.run_incus)
-        for row in [{**VALKEY, "database": "app"}, {**VALKEY, "database": 2}, {**VALKEY, "password": ""},
+        for index in ("0", "01", "999"):
+            self.assertIn("orbit-sql-3", SQL["grants"]([{**VALKEY, "database": index}]))
+        for row in [{**VALKEY, "database": "app"}, {**VALKEY, "database": "0001"}, {**VALKEY, "database": 2}, {**VALKEY, "password": ""},
                     {**VALKEY, "host": "8.8.8.8"}, {**ROW, "database": None}, {**ROW, "database": ""}, {**ROW, "driver": "sqlite"}]:
             with self.subTest(row=row), self.assertRaises(ValueError):
                 SQL["grants"]([row])

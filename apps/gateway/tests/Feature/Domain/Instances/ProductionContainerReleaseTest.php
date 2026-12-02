@@ -104,6 +104,17 @@ function appProdReleaseDatabase(Node $node, Instance $instance, string $driver, 
     return ['values' => $values, 'process' => $process, 'server' => $server, 'connection' => $connection, 'target' => $target];
 }
 
+/** The call refuses with the production database endpoint error and nothing else. */
+function appProdReleaseEndpointRefused(Closure $call): void
+{
+    try {
+        $call();
+        test()->fail('The database endpoint was admitted.');
+    } catch (ResourceOperationException $error) {
+        expect($error->errorCode)->toBe('deployment.database_endpoint_unconfirmed')->and($error->status)->toBe(409);
+    }
+}
+
 function appProdReleaseReceipt(Operation $operation, array $overrides = [], string $status = 'succeeded', array $failure = []): Operation
 {
     $run = 'native-release-'.$operation->id;
@@ -422,6 +433,69 @@ describe('production container deployments', function (): void {
             ->and(array_column($both['sql'], 'target_id'))->toBe([$sql['target']->id, $valkey['target']->id, $second->id])
             ->and(count(array_unique(array_column($both['sql'], 'listen'))))->toBe(3)
             ->and($both['sql'][1]['host'].':'.$both['sql'][1]['port'])->toBe($both['sql'][2]['host'].':'.$both['sql'][2]['port']);
+    });
+
+    it('rolls back to a release without a later Valkey attachment with neither its listener nor its keys', function (): void {
+        $instance = appProdReleasePlacement($this->prod, 'valkey-rollback');
+        $deploy = app(StartInstanceDeployAction::class);
+        [$a, $b] = [str_repeat('a', 40), str_repeat('b', 40)];
+        appProdReleaseReceipt($deploy->execute($instance, 'operator', null, $a));
+        $valkey = appProdReleaseDatabase($this->prod, $instance, 'redis', 'REDIS', 56379, ['10.44.0.7:56379:6379']);
+        $withValkey = $deploy->execute($instance->refresh(), 'operator', null, $b);
+        expect($withValkey->input['direct_environment']['sql_targets'])->toBe([$valkey['target']->id]);
+        appProdReleaseReceipt($withValkey);
+        $back = app(StartInstanceRollbackAction::class)->execute($instance->refresh(), substr($a, 0, 12), 'operator', null);
+        $files = app(NativeInstanceEnvironmentSync::class)->admittedFiles($back);
+        expect($back->input['direct_environment']['release_targets'])->toBe([])
+            ->and($files['sql'])->toBe([])->and($files['content'])->not->toContain('REDIS_', '127.64.');
+        appProdReleaseReceipt($back);
+        $forward = app(StartInstanceRollbackAction::class)->execute($instance->refresh(), substr($b, 0, 12), 'operator', null);
+        expect(array_column(app(NativeInstanceEnvironmentSync::class)->admittedFiles($forward)['sql'], 'target_id'))->toBe([$valkey['target']->id]);
+    });
+
+    it('refuses Valkey URL and socket overrides in Process and Instance environments before mapping host paths', function (): void {
+        $instance = appProdReleasePlacement($this->prod, 'valkey-process-override');
+        appProdReleaseDatabase($this->prod, $instance, 'redis', 'REDIS', 56379, ['10.44.0.7:56379:6379']);
+        $deploy = fn () => app(StartInstanceDeployAction::class)->execute($instance->refresh(), 'operator', null, str_repeat('e', 40));
+        foreach (['REDIS_URL' => 'redis://10.44.0.9:6379', 'REDIS_SOCKET' => '/opt/orbit/valkey.sock'] as $key => $value) {
+            $process = Process::query()->create(['owner_type' => Instance::MorphAlias, 'owner_id' => $instance->id, 'name' => 'worker',
+                'runtime' => 'systemd', 'working_directory' => $instance->checkout_path, 'desired_state' => 'running', 'restart_policy' => 'always', 'status' => 'active',
+                'runtime_config' => ['command' => ['php', 'artisan', 'queue:work'], 'environment' => [$key => $value]]]);
+            appProdReleaseEndpointRefused($deploy);
+            $process->delete();
+            $stored = InstanceEnvironmentValue::query()->create(['instance_id' => $instance->id, 'env_key' => $key, 'env_value' => $value]);
+            appProdReleaseEndpointRefused($deploy);
+            $stored->delete();
+        }
+        expect($deploy()->input['direct_environment']['sql_targets'])->toHaveCount(1);
+    });
+
+    it('refuses a stopped Valkey server and a LAN attachment whose Node lost its LAN address', function (): void {
+        $instance = appProdReleasePlacement($this->prod, 'valkey-stopped');
+        $valkey = appProdReleaseDatabase($this->prod, $instance, 'redis', 'REDIS', 56379, ['10.44.0.7:56379:6379', '192.168.40.7:56379:6379']);
+        $endpoints = app(ProductionDatabaseEndpoints::class);
+        $valkey['process']->update(['desired_state' => 'stopped']);
+        appProdReleaseEndpointRefused(fn () => $endpoints->project($instance->id, $valkey['values']));
+        $valkey['process']->update(['desired_state' => 'running', 'status' => 'failed']);
+        appProdReleaseEndpointRefused(fn () => $endpoints->project($instance->id, $valkey['values']));
+        $valkey['process']->update(['status' => 'active']);
+        $this->prod->update(['lan_ip' => '192.168.40.7']);
+        $valkey['target']->update(['network' => 'lan']);
+        $lan = app(DatabaseConnectionEnvProjection::class)->project($valkey['connection'], 'REDIS', 'lan', $this->prod->refresh())['values'];
+        expect($endpoints->project($instance->id, $lan)['sql'][0]['host'])->toBe('192.168.40.7');
+        $this->prod->update(['lan_ip' => null]);
+        appProdReleaseEndpointRefused(fn () => $endpoints->project($instance->id, $lan));
+    });
+
+    it('admits a sole Valkey attachment under a DB_ prefix and keeps a zero-padded index as recorded', function (): void {
+        $instance = appProdReleasePlacement($this->prod, 'valkey-db-prefix');
+        $valkey = appProdReleaseDatabase($this->prod, $instance, 'redis', 'DB_CACHE', 56379, ['10.44.0.7:56379:6379'], ['database' => '01']);
+        $projected = app(ProductionDatabaseEndpoints::class)->project($instance->id, $valkey['values']);
+        expect($projected['values']['DB_CACHE_DATABASE'])->toBe('01')->and($projected['sql'][0]['database'])->toBe('01')
+            ->and($projected['values']['DB_CACHE_HOST'])->toBe($projected['sql'][0]['listen']);
+        appProdReleaseEndpointRefused(fn () => app(ProductionDatabaseEndpoints::class)->project($instance->id, [...$valkey['values'], 'DB_HOST' => '10.44.0.9']));
+        $valkey['connection']->forceFill(['database' => '1000'])->save();
+        appProdReleaseEndpointRefused(fn () => app(ProductionDatabaseEndpoints::class)->project($instance->id, $valkey['values']));
     });
 
     it('refuses an unmanaged database before it admits the first switch', function (): void {

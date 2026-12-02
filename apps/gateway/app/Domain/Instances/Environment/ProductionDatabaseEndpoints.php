@@ -7,6 +7,7 @@ namespace App\Domain\Instances\Environment;
 use App\Domain\DatabaseConnections\DatabaseConnectionEnvProjection;
 use App\Domain\DatabaseConnections\DatabaseDriver;
 use App\Domain\DatabaseConnections\DockerPublishedPort;
+use App\Domain\Processes\DesiredProcessState;
 use App\Domain\Processes\ProcessRuntime;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
@@ -17,10 +18,12 @@ use App\Models\Node;
 /** Each attached SQL login or managed Valkey user reaches its recorded private listener through this guest's loopback only. */
 final class ProductionDatabaseEndpoints
 {
-    /** @param array<string,string> $values
+    /** With `$release`, a rollback keeps only the Valkey attachments that the selected release served with.
+     * @param  array<string,string>  $values
+     * @param  list<int>|null  $release
      * @return array{values:array<string,string>,sql:list<array<string,int|string|null>>}
      */
-    public function project(int $instanceId, array $values): array
+    public function project(int $instanceId, array $values, ?array $release = null): array
     {
         $instance = Instance::query()->with('node')->findOrFail($instanceId);
         $targets = DatabaseConnectionTarget::query()->where('instance_id', $instanceId)
@@ -34,15 +37,27 @@ final class ProductionDatabaseEndpoints
             if (! in_array($connection->driver, [DatabaseDriver::Mysql, DatabaseDriver::Pgsql, DatabaseDriver::Redis], true)) {
                 $this->unavailable();
             }
+            if ($connection->driver === DatabaseDriver::Redis && $release !== null && ! in_array($target->id, $release, true)) {
+                foreach (app(DatabaseConnectionEnvProjection::class)->managedKeys($target->prefix) as $key) {
+                    unset($values[$key]);
+                }
+
+                continue;
+            }
             $server = $connection->server;
             $port = $connection->port;
             if ($server === null || $server->driver !== $connection->driver || $server->status !== LifecycleStatus::Active
                 || $server->node->status !== LifecycleStatus::Active || $port === null || $server->port !== $port
                 || $server->process?->runtime !== ProcessRuntime::Docker || $server->process->owner_type !== Node::class
+                || $server->process->status !== LifecycleStatus::Active || $server->process->desired_state !== DesiredProcessState::Running
                 || $server->process->owner_id !== $server->node_id) {
                 $this->unavailable();
             }
-            $projected = app(DatabaseConnectionEnvProjection::class)->project($connection, $target->prefix, $target->network, $instance->node)['values'];
+            try {
+                $projected = app(DatabaseConnectionEnvProjection::class)->project($connection, $target->prefix, $target->network, $instance->node)['values'];
+            } catch (ResourceOperationException) {
+                $this->unavailable(); // A LAN attachment whose Node lost its private address.
+            }
             $address = $target->network === 'lan' ? $server->node->lan_ip : $server->node->wireguard_ip;
             $native = $connection->driver->defaultPort();
             $ports = $server->process->runtime_config['ports'] ?? [];
@@ -88,15 +103,42 @@ final class ProductionDatabaseEndpoints
             if ($value === '') {
                 continue;
             }
-            if (in_array($key, ['DATABASE_URL', 'DB_URL', 'DB_SOCKET'], true)
-                || preg_match('/^(.+)_(?:URL|SOCKET)$/D', $key, $m) && isset($prefixes[$m[1]])
+            if (self::overrides($key, $prefixes)
                 || preg_match('/^(.+)_CONNECTION$/D', $key, $m) && in_array($value, ['pgsql', 'mysql', 'mariadb', 'sqlsrv'], true) && ! isset($prefixes[$m[1]])
-                || str_starts_with($key, 'DB_') && ! isset($prefixes['DB']) && ($values['DB_CONNECTION'] ?? null) !== 'sqlite') {
+                || str_starts_with($key, 'DB_') && ! array_any(array_keys($prefixes), static fn (string $prefix): bool => str_starts_with($key, $prefix.'_'))
+                    && ($values['DB_CONNECTION'] ?? null) !== 'sqlite') {
                 $this->unavailable();
             }
         }
 
         return ['values' => $values, 'sql' => $rows];
+    }
+
+    /** Refuses a URL or socket in any environment of the Instance, before a value is mapped, that could bypass an attached listener.
+     * @param  array<array-key,mixed>  ...$environments
+     */
+    public function refuseOverrides(int $instanceId, array ...$environments): void
+    {
+        $prefixes = [];
+        foreach (DatabaseConnectionTarget::query()->where('instance_id', $instanceId)->with('databaseConnection')->get() as $target) {
+            if ($target->databaseConnection->driver !== DatabaseDriver::Sqlite) {
+                $prefixes[$target->prefix] = true;
+            }
+        }
+        foreach ($environments as $environment) {
+            foreach ($environment as $key => $value) {
+                if (is_string($key) && is_string($value) && $value !== '' && self::overrides($key, $prefixes)) {
+                    $this->unavailable();
+                }
+            }
+        }
+    }
+
+    /** @param  array<string,true>  $prefixes */
+    private static function overrides(string $key, array $prefixes): bool
+    {
+        return in_array($key, ['DATABASE_URL', 'DB_URL', 'DB_SOCKET'], true)
+            || preg_match('/^(.+)_(?:URL|SOCKET)$/D', $key, $m) === 1 && isset($prefixes[$m[1]]);
     }
 
     /** Credentials are already bound by the rendered environment digest. Keep the route digest independent of them.
@@ -111,11 +153,11 @@ final class ProductionDatabaseEndpoints
         return hash('sha256', json_encode($routes, JSON_THROW_ON_ERROR));
     }
 
-    /** SQL needs a named database and a full login; a Valkey user may omit its index and credentials. */
+    /** SQL needs a named database and a full login; a Valkey user may omit its index (decimal, as the registry stores it) and credentials. */
     private function login(DatabaseDriver $driver, ?string $database, ?string $username, ?string $password): bool
     {
         if ($driver === DatabaseDriver::Redis) {
-            return ($database === null || preg_match('/\A(?:|0|[1-9][0-9]{0,2})\z/D', $database) === 1)
+            return ($database === null || preg_match('/\A[0-9]{0,3}\z/D', $database) === 1)
                 && $username !== '' && $password !== '';
         }
 

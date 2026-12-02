@@ -31,14 +31,16 @@ final readonly class NativeInstanceEnvironmentSync
     ) {}
 
     /** Placement, key names and the sha256 of each rendered file; no values. With `$testingSkip`, as when Git tracks
-     * `.env.testing` on the Node, the plan writes no `.env.testing` and records that status for the one it skipped.
+     * `.env.testing` on the Node, the plan writes no `.env.testing` and records that status for the one it skipped. A production
+     * container plan records the attachments it routes; a rollback passes those its release served with as `$releaseTargets`.
      *
+     * @param  list<int>|null  $releaseTargets
      * @return array<string,mixed>
      */
-    public function plan(InstanceEnvironmentContext $context, bool $includeRuntime = true, ?string $testingSkip = null): array
+    public function plan(InstanceEnvironmentContext $context, bool $includeRuntime = true, ?string $testingSkip = null, ?array $releaseTargets = null): array
     {
         $instance = Instance::query()->findOrFail($context->instanceId);
-        $files = $this->render($context, true);
+        $files = $this->render($context, true, $releaseTargets);
         $skipped = $testingSkip !== null && $files['testing'] !== null ? $testingSkip : null;
         if ($skipped !== null) {
             $files['testing'] = null;
@@ -48,7 +50,9 @@ final readonly class NativeInstanceEnvironmentSync
             'environment' => $context->environment, 'base' => $context->path, 'user' => $context->executionUser,
             'keys' => $files['keys'], 'owned_keys' => $instance->environment_owned_keys ?? [],
             'sha256' => hash('sha256', $files['content']),
-            ...($context->productionContainer ? ['sql_sha256' => ProductionDatabaseEndpoints::routeDigest($files['sql'])] : []),
+            ...($context->productionContainer ? ['sql_sha256' => ProductionDatabaseEndpoints::routeDigest($files['sql']),
+                'sql_targets' => array_column($files['sql'], 'target_id')] : []),
+            ...($releaseTargets === null ? [] : ['release_targets' => $releaseTargets]),
             'testing' => $files['testing'] === null ? null : ['sha256' => hash('sha256', $files['testing']['content']),
                 'test_database' => $files['testing']['test_database']], 'testing_skipped' => $skipped,
             'runtime' => $context->environment === 'production' && $includeRuntime ? $this->runtime($instance) : null];
@@ -89,7 +93,7 @@ final readonly class NativeInstanceEnvironmentSync
             'execution_secrets' => $secrets];
     }
 
-    /** @return array{content:string,keys:list<string>,sql:list<array<string,int|string>>,testing:array{content:string,test_database:string}|null} */
+    /** @return array{content:string,keys:list<string>,sql:list<array<string,int|string|null>>,testing:array{content:string,test_database:string}|null} */
     public function admittedFiles(Operation $operation): array
     {
         $plan = ValidatedData::object($operation->input['direct_environment']);
@@ -99,7 +103,8 @@ final readonly class NativeInstanceEnvironmentSync
             || $plan['user'] !== $context->executionUser || $plan['environment'] !== $context->environment) {
             throw new ResourceOperationException('operation.execution_forbidden', 'The Instance environment placement changed after admission.', 422);
         }
-        $files = $this->render($context, ($plan['testing_skipped'] ?? null) === null);
+        $release = isset($plan['release_targets']) ? ValidatedData::integerList($plan['release_targets']) : null;
+        $files = $this->render($context, ($plan['testing_skipped'] ?? null) === null, $release);
         $testing = $files['testing'] === null ? null : hash('sha256', $files['testing']['content']);
         $planned = $plan['testing'] === null ? null : ValidatedData::object($plan['testing'])['sha256'];
         if (hash('sha256', $files['content']) !== $plan['sha256'] || $testing !== $planned
@@ -110,8 +115,10 @@ final readonly class NativeInstanceEnvironmentSync
         return $files;
     }
 
-    /** @return array{content:string,keys:list<string>,sql:list<array<string,int|string>>,testing:array{content:string,test_database:string}|null} */
-    private function render(InstanceEnvironmentContext $context, bool $writeTesting): array
+    /** @param  list<int>|null  $releaseTargets
+     * @return array{content:string,keys:list<string>,sql:list<array<string,int|string|null>>,testing:array{content:string,test_database:string}|null}
+     */
+    private function render(InstanceEnvironmentContext $context, bool $writeTesting, ?array $releaseTargets = null): array
     {
         $values = $this->store->synchronizationSnapshot($context)->values();
         $testing = $writeTesting ? $this->testing->plan($context->instanceId, $values) : null;
@@ -128,10 +135,11 @@ final readonly class NativeInstanceEnvironmentSync
         if ($context->productionContainer) {
             $instance = Instance::query()->with('project')->findOrFail($context->instanceId);
             $php = $instance->selected_php_version ?? $instance->project->php_version ?? '8.5';
+            app(ProductionDatabaseEndpoints::class)->refuseOverrides($context->instanceId, $values);
             foreach ($values as $key => $value) {
                 $values[$key] = app(ContainerHostPaths::class)->map($value, $instance, $php, 'Environment key ['.$key.']');
             }
-            $projected = app(ProductionDatabaseEndpoints::class)->project($context->instanceId, $values);
+            $projected = app(ProductionDatabaseEndpoints::class)->project($context->instanceId, $values, $releaseTargets);
             $values = $projected['values'];
             $sql = $projected['sql'];
             foreach ($sql as $endpoint) {

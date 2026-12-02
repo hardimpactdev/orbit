@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Domain\Instances\Deployment;
 
 use App\Domain\Instances\ContainerProcessCommands;
+use App\Domain\Instances\Environment\ProductionDatabaseEndpoints;
 use App\Domain\Instances\InstanceContainer;
 use App\Domain\Processes\ProcessRuntime;
 use App\Domain\Processes\ProcessTarget;
@@ -43,6 +44,7 @@ final readonly class ProductionContainerUnits
         $config['command'] = array_map(fn (string $arg): string => $hostPaths->map(strtr($arg, $paths), $instance, $php, $label.' argument ['.$arg.']'),
             ValidatedData::stringList($config['command']));
         if (is_array($config['environment'] ?? null)) {
+            app(ProductionDatabaseEndpoints::class)->refuseOverrides($instance->id, $config['environment']);
             foreach ($config['environment'] as $key => $value) {
                 if (is_string($value)) {
                     $config['environment'][$key] = $hostPaths->map($value, $instance, $php, $label.' environment key ['.$key.']');
