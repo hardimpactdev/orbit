@@ -88,7 +88,7 @@
     },
     "node.base_inventory": {
       "blockers": [
-        "The strict receipt and pinned collector passed in the transport fixture. Live services Operation parity remains pending."
+        "Live parity covers services Node 17. Router and Swamp inventory profiles are outside this slice. Cancellation and expiry were not exercised in this pair."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:24:24Z",
@@ -115,7 +115,7 @@
         "uses_orbit_nats": true
       },
       "kind": "node.base_inventory",
-      "stage": "implemented",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "base-inventory-services-bounded-observation",
@@ -146,6 +146,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T20:55:01Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/node/base_inventory/transport-proof.yaml"
+        },
+        {
+          "case_id": "base-inventory-services-bounded-observation",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/node/base_inventory/evidence/nested-gateway-live-pair.json",
+          "notes": "Both Gateways admitted and settled real services inventory Operations. Their normalized reports matched, with one pinned collector login per leg, independent Doctor facts and zero signed executor exchanges. Rust retired the verifier at terminal. The stock vault retained its copy until the fixture teardown, which verified zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "d36f9027-5b9d-40a1-a5c3-4108b909bc63",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T20:59:46Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/node/base_inventory/paired.yaml"
         }
       ]
     },
@@ -655,5 +665,5 @@
   },
   "owner_instance": "mig-node-tool",
   "schema_version": 1,
-  "updated_at": "2026-12-02T20:55:01Z"
+  "updated_at": "2026-12-02T20:59:46Z"
 }

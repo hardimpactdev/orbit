@@ -1,0 +1,69 @@
+{
+  "assert_step": "parity",
+  "case_id": "base-inventory-services-bounded-observation",
+  "cleanup_assert_step": "zero leftovers",
+  "expected": {
+    "collector_logins_per_leg": 1,
+    "http_status": 202,
+    "independent_doctor": true,
+    "normalized_reports_equal": true,
+    "replay_same_operation": true,
+    "rust_retires_verifier_at_terminal": true,
+    "signed_orders": 0,
+    "signed_receipts": 0,
+    "stock_vault_removed_during_teardown": true,
+    "target_secret_unchanged": true
+  },
+  "fixture_leftovers": 0,
+  "job": "compare",
+  "observed": [
+    {
+      "http_status": 202,
+      "native_job": "inventory",
+      "native_run_id": "769dfe8b-2cd2-4144-b3ed-b41dcf8b58b9",
+      "native_steps": [
+        "Publish the inventory"
+      ],
+      "observations": {
+        "collector_logins": 1,
+        "independent_doctor": true,
+        "report_digest": "0936b3eb6972abe4ba22799c447d157b077d24a5d1593df6cdf4703942f80e43",
+        "secret_match_only": true,
+        "target_secret_unchanged": true
+      },
+      "owner": "stock-php",
+      "replay_same_operation": true,
+      "signed_orders": 0,
+      "signed_receipts": 0,
+      "status": "succeeded",
+      "terminal_ms": 18782,
+      "verifier_retired_at_terminal": false
+    },
+    {
+      "http_status": 202,
+      "native_job": null,
+      "native_run_id": null,
+      "native_steps": [],
+      "observations": {
+        "collector_logins": 1,
+        "independent_doctor": true,
+        "report_digest": "0936b3eb6972abe4ba22799c447d157b077d24a5d1593df6cdf4703942f80e43",
+        "secret_match_only": true,
+        "target_secret_unchanged": true
+      },
+      "owner": "rust",
+      "replay_same_operation": true,
+      "signed_orders": 0,
+      "signed_receipts": 0,
+      "status": "succeeded",
+      "terminal_ms": 2104,
+      "verifier_retired_at_terminal": true
+    }
+  ],
+  "php_vs_rust_parity": true,
+  "source_commit": "748d1eb74a8bf19d4d68987aff9cbd9df4d560bd",
+  "swamp_run_id": "d36f9027-5b9d-40a1-a5c3-4108b909bc63",
+  "verdict": "passed",
+  "verified_at": "2026-12-02T20:59:46Z",
+  "worker_source_commit": "5a27857987b25e26a51fa7d16c6f7a6760e2aa0f"
+}
