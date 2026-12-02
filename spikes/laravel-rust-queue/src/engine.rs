@@ -220,8 +220,10 @@ struct StepRow {
 
 const TERMINAL: &[&str] = &["succeeded", "failed", "cancelled", "interrupted"];
 
+const LOAD_OPERATION: &str = "select id, kind, input, state, status, current_step, cancel_requested_at from operations where id = ?";
+
 async fn operation(tx: &mut laravel::db::AnyTransaction<'_>, id: i64) -> laravel::Result<Option<OpRow>> {
-    tx.query("select id, kind, input, state, status, current_step, cancel_requested_at from operations where id = ?").bind(id).select_one_as::<OpRow>().await
+    tx.query(LOAD_OPERATION).bind(id).select_one_as::<OpRow>().await
 }
 
 async fn steps(tx: &mut laravel::db::AnyTransaction<'_>, id: i64) -> laravel::Result<Vec<StepRow>> {
@@ -421,8 +423,41 @@ async fn reserve_ready_steps(tx: &mut laravel::db::AnyTransaction<'_>, row: &OpR
     Ok(sends)
 }
 
-/// Engine::advance: persist ready steps together before performing any external work.
+async fn rust_kind(id: i64) -> laravel::Result<Option<String>> {
+    let row = gateway_db()?.query(LOAD_OPERATION)
+        .bind(id).select_one_as::<OpRow>().await?;
+    let Some(row) = row else { return Ok(None) };
+    if state_of(&row)["engine"]["owner"] != "rust" {
+        return Err(fail("engine.owner_mismatch"));
+    }
+    Ok(Some(row.kind))
+}
+
 pub async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
+    if let Some(kind) = rust_kind(id).await? {
+        crate::families::advance(&kind, id, deadline).await?;
+    }
+    Ok(())
+}
+
+fn receipt_step(line: &Value) -> laravel::Result<Option<(i64, String)>> {
+    let Some(operation_step) = line["operation"].as_str() else { return Ok(None) };
+    let Some(captures) = STEP_LINE.captures(operation_step.as_bytes()).map_err(fail)? else { return Ok(None) };
+    let id = std::str::from_utf8(&captures[1]).map_err(fail)?.parse().map_err(fail)?;
+    let name = std::str::from_utf8(&captures[2]).map_err(fail)?.to_owned();
+    Ok(Some((id, name)))
+}
+
+pub async fn on_receipt(node: i64, line: Value) -> laravel::Result<()> {
+    let Some((id, _)) = receipt_step(&line)? else { return Ok(()) };
+    if let Some(kind) = rust_kind(id).await? {
+        crate::families::on_receipt(&kind, node, line).await?;
+    }
+    Ok(())
+}
+
+/// Engine::advance: persist ready steps together before performing any external work.
+pub(crate) async fn advance_core(id: i64, deadline: bool) -> laravel::Result<()> {
     let mut sends = Vec::new();
     let end;
     {
@@ -680,11 +715,8 @@ pub(crate) async fn request_file(operation: i64, node: i64, input: Value) -> lar
 }
 
 /// Engine::onReceipt: the receipt's Node comes from its subject; its line names `<id>:<step>`.
-pub async fn on_receipt(node: i64, line: Value) -> laravel::Result<()> {
-    let Some(operation_step) = line["operation"].as_str() else { return Ok(()) };
-    let Some(captures) = STEP_LINE.captures(operation_step.as_bytes()).map_err(fail)? else { return Ok(()) };
-    let id: i64 = std::str::from_utf8(&captures[1]).map_err(fail)?.parse().map_err(fail)?;
-    let name = std::str::from_utf8(&captures[2]).map_err(fail)?.to_owned();
+pub(crate) async fn on_receipt_core(node: i64, line: Value) -> laravel::Result<()> {
+    let Some((id, name)) = receipt_step(&line)? else { return Ok(()) };
     {
         let _writer = WRITER.lock().await;
         let db = gateway_db()?;
@@ -715,7 +747,7 @@ pub async fn on_receipt(node: i64, line: Value) -> laravel::Result<()> {
         tx.commit().await?;
     }
     crash("crash-after-receipt-commit");
-    advance(id, false).await
+    advance_core(id, false).await
 }
 
 /// Engine::record for a run that is not receipt-bound, on the executor's own result line.

@@ -1,5 +1,6 @@
 sequenceDiagram
   %% Schedule R2 candidate from stock PHP 0517c52bf0 and isolated R1 f8e054bf0c. See destroy-review.md.
+  %% Phase 1 review against origin/main f9f06d2cb1. See schedule-runtime-r2-4225/phase-1-brief.md for selection gates.
   %% status: draft
   %% command: orbit schedule:destroy
   %% kind: schedule.destroy
@@ -17,7 +18,7 @@ sequenceDiagram
   %%> - Authorize the peer and owning Node and use ordinary replay. The public route is noncascade.
   GW->>R: Bind retirement intent<br/>exact definition and material
   %%> How:
-  %%> - Select candidate runtime ownership before effects. Freeze UUID, definition revision, material revision and the last claim sequence.
+  %%> - Select candidate runtime ownership before effects. Freeze UUID, definition revision, material revision and the last claim sequence. Stock native definitions remain with PHP, which withdraws the trigger and deletes the workflow and command copy before deleting the row.
   R->>D: Withdraw trigger and fence<br/>close direct and due admission
   %%> How:
   %%> - Mark removing under the same lock as a fire claim. Check the live claim selector sees no effective trigger and rejects cached epochs.

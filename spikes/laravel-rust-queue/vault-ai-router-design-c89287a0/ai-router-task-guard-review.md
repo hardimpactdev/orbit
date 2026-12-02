@@ -37,3 +37,10 @@ For installed active-unit properties only, `systemd.unit.read` with a plain fixe
 ## Planned ordinary comparison
 
 `apply-task-guard-without-forwarders` uses equivalent already-provisioned disposable routers and an outside source per leg. Require configured router, no succeeded guard, no listener, no guard UFW slice, and a synthetic local upstream that can prove whether it received the anchor without emitting it. Send one ordinary authorized POST through stock PHP and then the candidate. Verify 202 and success, matching normalized origin, root-only credential modes, active unit, exact UFW ordering, local 403, outside port refusal with reachability and a permitted synthetic task request with correct header substitution. Record the owner, source/Operation IDs, backend order counts, response-to-terminal time and safe result assertions. Execution status is planned.
+
+## Phase 1 chart review
+
+Reviewed against upstream main `f9f06d2cb1917ed750371897a5805e0af5b797fe`. Public and console apply and removal for one configured router with an outside observer. Host execution remains pending.
+
+- Durable multi-node stages and matching receipt settlement are required.
+- Guard key custody and local credential-backed HTTP readback require executor contracts.

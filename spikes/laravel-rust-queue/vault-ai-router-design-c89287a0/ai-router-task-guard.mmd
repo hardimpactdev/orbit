@@ -1,6 +1,6 @@
 sequenceDiagram
   %% Optimized R1. PHP and Existing reference e41b21770bcdcebab1299b8476b61246484a48c5. Ordinary operator apply with no forwarders.
-  %% status: draft
+  %% status: approved
   %% command: ai-router:task-guard
   %% kind: ai_router.task_guard
   autonumber
@@ -51,7 +51,7 @@ sequenceDiagram
     SW-->>GW: Record guard outcome<br/>origin · admitted digest
     %%> Result:
     %%> - Record the succeeded origin and state under the lock. Applied state changes only with a succeeded Operation.
-  else Failure or cancellation
+  else Failure, cancellation or deadline
     SW--xGW: Record safe outcome<br/>stage · refusal code
     %%> Result:
     %%> - Preserve the last succeeded state. Resolve published stages through matching journal evidence before releasing the fence.
