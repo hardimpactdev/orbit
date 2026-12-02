@@ -10,6 +10,7 @@ use App\Domain\Engine\EngineTargetFence;
 use App\Domain\Instances\ContainerInstanceDestroy;
 use App\Domain\Instances\DirectInstanceDestroyIntent;
 use App\Domain\Instances\InstanceCreationRecovery;
+use App\Domain\Instances\InstanceDestroyEngineFlow;
 use App\Domain\Instances\InstanceDestroyKind;
 use App\Domain\Instances\InstanceDestroyReplicationSlots;
 use App\Domain\Instances\InstanceDestroyWorktrees;
@@ -19,6 +20,7 @@ use App\Domain\Instances\InstanceRemovalStatus;
 use App\Domain\Instances\InstanceSourceLayout;
 use App\Domain\Instances\InstanceState;
 use App\Domain\Instances\RustInstanceAdmission;
+use App\Domain\Instances\RustInstanceDestroy;
 use App\Domain\Nodes\Storage\CheckoutRemovalBoundary;
 use App\Domain\Nodes\Storage\ManagedCheckoutOverlap;
 use App\Domain\Nodes\Storage\ProtectedPathCatalog;
@@ -156,6 +158,10 @@ final readonly class StartInstanceDestroyAction
         if ($kind === StartInstanceUnregisterAction::Kind
             && ($rust = app(RustInstanceAdmission::class)->unregister($instance, $input, $caller, $requestId)) !== null) {
             return $rust;
+        }
+
+        if ($kind === InstanceDestroyEngineFlow::Kind && app(RustInstanceDestroy::class)->requested($input)) {
+            $input['rust_destroy'] = RustInstanceDestroy::Plan;
         }
 
         return $this->operations->execute($kind, 'instance', $instance->id, $instance->node_id, $input, $caller, $requestId);

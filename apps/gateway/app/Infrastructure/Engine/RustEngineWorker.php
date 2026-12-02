@@ -9,6 +9,7 @@ use App\Domain\Engine\RustHostControl;
 use App\Domain\Engine\RustLocalOperation;
 use App\Domain\Instances\Environment\RustInstanceEnvironmentSync;
 use App\Domain\Instances\RustInstanceAdmission;
+use App\Domain\Instances\RustInstanceDestroy;
 use App\Domain\Instances\RustInstanceSettlement;
 use App\Domain\Nodes\RustWorkerKnownHosts;
 use App\Infrastructure\Executor\ExecutorJournalLookup;
@@ -88,17 +89,11 @@ final readonly class RustEngineWorker
                 app(RustReceiptSettlement::class)->observeJournal($operation);
             }
         }
-        try {
-            $reply = $this->client($socket)->timeout(10)
-                ->post('http://127.0.0.1/engine/'.$endpoint, $payload);
-        } catch (ConnectionException) {
-            throw new RuntimeException('engine.rust_worker_unavailable');
-        }
-        if ($endpoint === 'receipt' && $reply->status() === 422 && $reply->json('error.code') === 'engine.receipt_invalid') {
-            throw new MalformedMessage('engine.receipt_invalid');
-        }
-        if ($reply->status() !== 204) {
-            throw new RuntimeException('engine.rust_delivery_unconfirmed');
+        $this->deliver($socket, $endpoint, $payload);
+        if (RustInstanceDestroy::owns($operation)) {
+            while (app(RustInstanceDestroy::class)->resolveWithdrawal($operationId)) {
+                $this->deliver($socket, 'event', ['subject' => 'orbit.engine.start', 'operation' => $operationId]);
+            }
         }
 
         if (RustWorkerKnownHosts::owns($operation)) {
@@ -111,6 +106,23 @@ final readonly class RustEngineWorker
         }
 
         return true;
+    }
+
+    /** @param array<string, mixed> $payload */
+    private function deliver(string $socket, string $endpoint, array $payload): void
+    {
+        try {
+            $reply = $this->client($socket)->timeout(10)
+                ->post('http://127.0.0.1/engine/'.$endpoint, $payload);
+        } catch (ConnectionException) {
+            throw new RuntimeException('engine.rust_worker_unavailable');
+        }
+        if ($endpoint === 'receipt' && $reply->status() === 422 && $reply->json('error.code') === 'engine.receipt_invalid') {
+            throw new MalformedMessage('engine.receipt_invalid');
+        }
+        if ($reply->status() !== 204) {
+            throw new RuntimeException('engine.rust_delivery_unconfirmed');
+        }
     }
 
     private function observeHostJournal(Operation $operation, string $socket): void
