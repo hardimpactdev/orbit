@@ -131,6 +131,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | --- | --- | --- | --- |
 | `account.ensure` | One local user account and its primary group, or one standalone group: present with a home and shell, a uid and gid or a system-assigned id, or absent | Built; [its contract](#the-host-family) | The app-account step of `instance.start` |
 | `account.read` | The uid, primary group and home of one account on the Node or in one Incus instance (`at`), read only; never a password or shadow data | Built | The account home and group that `route.publish_site` resolves on the Node (`NodeConvergeInput::GroupToken`, `HomeToken`); a Route flow records them and renders from them; the copy's agent gid in `instance.sync_base` |
+| `apt.apply` | Apply an exact conditional Debian package change under the frontend lock. | Built ([contract](#conditional-apt-change)) | |
 | `apt.index_refresh` | Refresh one system APT source list. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `apt.manager_version` | Read the host APT version. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `apt.plan` | Read the APT candidate and simulated transaction for one Debian package. | Built ([contract](#conditional-files-and-apt-observations)) | |
@@ -618,6 +619,16 @@ Pass `{"package":"curl","state":"present"}` to `apt.plan` to select the default 
 Refresh accepts `/etc/apt/sources.list` or a direct `.list` or `.sources` file in `/etc/apt/sources.list.d`. APT uses the host's configured trust and fails the refresh on any source error. With `require_package_index: true`, the source must also list at least one regular, nonempty Packages index in APT's lists directory. The executor advertises this input as `apt.index_refresh_require_packages`.
 
 Conditional file and symlink actions require canonical absolute paths and refuse symlink parents. Publication claims a vacant name atomically. A conflicting entry returns `owned_revision_conflict`. Deletion checks the inode and revision again before unlinking. Writers outside the executor must coordinate changes to that name because Linux performs the last check and unlink as separate operations.
+
+#### Conditional APT change
+
+`apt.apply` takes `package`, an `expected` object with `coordinate` (an exact installed version or null) and `held` (a boolean), and a `desired` object with `state` (`present` or `absent`). Supply an exact `version` for `present`.
+
+The executor takes the dpkg frontend and database locks before reading the installed coordinate and hold. It keeps the frontend lock through the final read. A changed prior state returns `apt.prior_changed`. A matching desired state returns zero changes, including for a held package. A held package that needs a change returns `package.held`.
+
+The live APT simulation must select one unqualified package at the requested version for installation, or just that package for removal. A wider transaction returns `apt.plan_changed`. For installation the executor downloads the exact archive through APT, checks its package and version, and gives that archive alone to dpkg with `--force-confold`. For removal it uses `dpkg --remove`, which retains conffiles. Both use the sources already on the host.
+
+A successful change returns one. An unavailable lock returns `apt.lock_unavailable`. The executor journals the receipt and settles an interrupted open order using the at-most-once rule.
 
 #### One Debian package
 

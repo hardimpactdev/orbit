@@ -10,7 +10,16 @@ export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
 mkdir "$base/repo" "$SWAMP_CONFIG_DIR" "$base/ssh" "$base/executor"
 cd "$base/repo"
 swamp repo init . --tool none --no-vault --no-telemetry >"$base/init.log" 2>&1
-cp "$base/workflow.yaml" workflows/workflow-operation-node-worker-known-hosts.yaml
+proof=$(<"$base/proof")
+cp "$base/workflow.yaml" "workflows/workflow-operation-node-${proof//_/-}.yaml"
+if [[ $proof == update && $owner == stock-php ]]; then
+    mkdir -p "$SWAMP_HOME"
+    cp -a --reflink=auto /home/orbit/.swamp/{deno,deno-cache} "$SWAMP_HOME/"
+    export DENO_DIR="$SWAMP_HOME/deno-cache"
+    printf 'trustedCollectives: [swamp]\n' >>.swamp.yaml
+    swamp extension pull @swamp/ssh@2026.10.23.1 --yes --json >"$base/ssh-pull.log" 2>&1
+    swamp extension pull @swamp/cfgmgmt@2026.11.01.1 --yes --json >"$base/cfgmgmt-pull.log" 2>&1
+fi
 mkdir -p grants
 cp "$base/grants/"*.yaml grants/
 for name in serve-driver user-run user-read worker-access; do
@@ -29,6 +38,7 @@ timeout --kill-after=5 185 sudo -n unshare --net --mount --pid --fork --mount-pr
 set -eu
 base=$1
 owner=$2
+export PATH=/opt/orbit/ansible/venv/bin:$PATH
 readlink /proc/self/ns/pid | runuser -u orbit -- tee "$base/namespace" >/dev/null
 mount --make-rprivate /
 mount -t tmpfs -o mode=1777 firstpin-tmp /tmp
@@ -50,20 +60,42 @@ chown orbit:orbit "$base/host.pub"
 runuser -u orbit -- ssh-keygen -q -t ed25519 -N '' -f "$base/worker-host"
 runuser -u orbit -- bash -c 'umask 077; read -r type key _ <"$1/worker-host.pub"; printf "127.0.0.1 %s %s\n" "$type" "$key" >"$1/ssh/known_hosts"' _ "$base"
 runuser -u orbit -- ssh-keygen -q -t ed25519 -N '' -f "$base/id"
+ssh_host=127.0.0.3
+if [[ $(<"$base/proof") == update ]]; then
+    ssh_host=127.0.0.1
+    mount -t tmpfs -o mode=0755 node-update-fixture /mnt
+    mkdir -m 0755 /mnt/fixture /mnt/previous-apps
+    printf 'previous apps root\n' >/mnt/previous-apps/fixture.txt
+    chmod 0644 /mnt/previous-apps/fixture.txt
+    chmod o+x /etc/orbit
+    mkdir -p /etc/orbit/swamp-role-worker
+    mount -t tmpfs -o mode=0755 node-update-ssh /etc/orbit/swamp-role-worker
+    runuser -u orbit -- bash -c 'read -r type key _ <"$1/host.pub"; printf "127.0.0.1 %s %s\n" "$type" "$key" >"$1/ssh/known_hosts"' _ "$base"
+    install -o orbit -g orbit -m 0600 "$base/id" /etc/orbit/swamp-role-worker/ssh-identity
+fi
 cat >"$base/sshd.conf" <<SSHD
-ListenAddress 127.0.0.3
+ListenAddress $ssh_host
 Port 22
 HostKey $base/host
 PidFile $base/sshd.pid
 AuthorizedKeysFile $base/id.pub
 UsePAM yes
 PasswordAuthentication no
+KbdInteractiveAuthentication no
+Subsystem sftp internal-sftp
+LogLevel VERBOSE
 PermitRootLogin no
 AllowUsers orbit
 SSHD
 ip link set lo up
 /usr/sbin/sshd -f "$base/sshd.conf" -E "$base/sshd.log"
+if [[ $(<"$base/proof") == update ]]; then
+    runuser -u orbit -- touch "$base/ssh-preflight.log"
+    runuser -u orbit -- timeout 5 ssh -n -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
+        -o ConnectTimeout=2 -i /etc/orbit/swamp-role-worker/ssh-identity orbit@127.0.0.1 \
+        /usr/bin/sudo -n /usr/bin/true >"$base/ssh-preflight.log" 2>&1
+fi
 exec runuser -u orbit -- env HOME=/home/orbit SWAMP_HOME="$base/swamp" SWAMP_CONFIG_DIR="$base/config" \
     SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 \
-    SWAMP_SERVER_TOKEN_FILE="$base/serve-driver.token" bash "$base/runtime.sh" "$base" "$owner"
+    SWAMP_SERVER_TOKEN_FILE="$base/serve-driver.token" DENO_DIR="$base/swamp/deno-cache" PATH="$PATH" bash "$base/runtime.sh" "$base" "$owner"
 INNER

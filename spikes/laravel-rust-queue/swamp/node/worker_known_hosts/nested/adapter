@@ -3,22 +3,24 @@ set -euo pipefail
 umask 077
 bundle=$(cd -- "$(dirname -- "$0")" && pwd -P)
 [[ $bundle =~ ^/home/orbit/firstpin-[a-zA-Z0-9]+/bundle$ && "$(id -un)" == orbit ]]
-[[ $# == 4 && $2 == worker-known-hosts-first-pin-stable-worker && $3 =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]]
+[[ $# == 4 && $2 == "$(<"$bundle/scenario")" && $3 =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]]
 action=$1 fixture=$3 owner=$4
 [[ $owner == stock-php || $owner == rust ]]
+printf '%s\n' "$action" >>"$bundle/$owner-phases"
 base="$bundle/runs/$fixture-$owner"
 case "$action" in
     prepare)
         mkdir -p "$bundle/runs" && mkdir "$base"
         for item in source grants; do cp -a --reflink=auto "$bundle/$item" "$base/"; done
-        for item in launch.sh runtime.sh seed.php bus.php scope.py observe.py delivery.php tls-front.php workflow.yaml agent-manifest.json agent nats worker; do
+        for item in launch.sh runtime.sh seed.php bus.php scope.py observe.py delivery.php tls-front.php workflow.yaml agent-manifest.json agent nats worker proof; do
             ln -s "$bundle/$item" "$base/$item"
         done
         (cd "$base/source/apps/gateway"; cmp composer.lock /home/orbit/orbit/apps/gateway/composer.lock)
+        printf 'prepared\n' >>"$bundle/$owner-phases"
         printf 'ready %s %s disposable\n' "$fixture" "$owner"
         ;;
     observe)
-        if ! bash "$base/launch.sh" "$base" "$owner" >"$base/verdict.json" 2>"$base/observe.log"; then
+        if ! bash "$base/launch.sh" "$base" "$owner" >"$base/verdict.json" 2>"$base/observe.log" || [[ ! -s $base/verdict.json ]]; then
             python3 - "$base" "$bundle/$owner-failure.json" <<'PYTHON'
 import json
 import re
@@ -33,7 +35,8 @@ for path in sorted([*base.glob("*.log"), base / "verdict.json"]):
     except PermissionError:
         continue
     indicators = sorted(set(re.findall(
-        r"AssertionError|RuntimeException|TypeError|KeyError|ValueError|Permission denied|Connection refused|"
+        r"AssertionError|RuntimeException|TypeError|KeyError|ValueError|Permission denied(?: \(publickey\))?|Connection refused|"
+        r"Host key verification failed|Authentication refused|Bad owner or permissions|sudo: a password is required|Accepted publickey|extension_not_found|Failed to download|no matching worker|no ready worker|"
         r"Document cleanup state is unavailable|engine[.][a-z_]+|Authorization Violation|"
         r"(?:runtime|launch) error at line [0-9]+|observe[.]py\", line [0-9]+|no-engine-capability-report|guard-failed|private-serve-exited|timed out|curl: \(22\) The requested URL returned error: [0-9]+", log
     )))
@@ -48,8 +51,15 @@ import json
 import sys
 from pathlib import Path
 
-verdict = json.loads(Path(sys.argv[1]).read_text())
-fields = ("owner", "status", "http_status", "native_run_id", "native_steps", "native_job", "native_steps_succeeded",
+verdict_path = Path(sys.argv[1])
+base = verdict_path.parent
+verdict = json.loads(verdict_path.read_text())
+if (base / "proof").read_text().strip() == "update":
+    fields = ("owner", "status", "http_status", "result", "native_run_id", "native_steps",
+              "replay_same_operation", "settings_match", "mode", "uid", "gid", "signed_orders",
+              "signed_receipts", "signed_reads", "terminal_ms")
+else:
+    fields = ("owner", "status", "http_status", "native_run_id", "native_steps", "native_job", "native_steps_succeeded",
           "replay_same_operation", "snapshot_matches", "worker_file_matches", "fresh_pinned_login",
           "signed_orders", "signed_receipts", "terminal_ms")
 Path(sys.argv[2]).write_text(json.dumps({field: verdict[field] for field in fields}))
@@ -60,8 +70,13 @@ PYTHON
         if [[ -f $base/namespace ]]; then
             namespace=$(<"$base/namespace")
             [[ $namespace =~ ^pid:\[([0-9]+)\]$ ]]
-            live_namespaces=$(sudo -n lsns -t pid -n -o NS)
-            if grep -Fxq "${BASH_REMATCH[1]}" <<<"$live_namespaces"; then exit 1; fi
+            namespace_id=${BASH_REMATCH[1]}
+            for _ in {1..15}; do
+                live_namespaces=$(sudo -n lsns -t pid -n -o NS)
+                if ! grep -Fxq "$namespace_id" <<<"$live_namespaces"; then break; fi
+                sleep 1
+            done
+            if grep -Fxq "$namespace_id" <<<"$live_namespaces"; then exit 1; fi
         fi
         rm -rf -- "$base"
         [[ ! -e $base ]]

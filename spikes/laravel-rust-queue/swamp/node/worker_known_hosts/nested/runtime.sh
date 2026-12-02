@@ -68,13 +68,18 @@ export ORBIT_AGENT_DELIVERY="$base/agent-manifest.json"
 php "$base/bus.php" configuration "$base" >"$base/bus-configuration.log" 2>&1
 "$base/nats" -c "$base/nats.conf" >"$base/nats.log" 2>&1 &
 timeout 10 bash -c 'until (exec 3<>/dev/tcp/127.0.0.1/14222) 2>/dev/null; do sleep .1; done'
+proof=$(<"$base/proof")
 if [[ $owner == rust ]]; then
     export ORBIT_RUST_ENGINE_SOCKET="$base/private/engine.sock"
     "$base/worker" engine:worker >"$base/rust.log" 2>&1 &
     timeout 10 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
     curl --noproxy '*' -fsS -H 'Accept: application/json' --unix-socket "$ORBIT_RUST_ENGINE_SOCKET" http://127.0.0.1/engine/local-plans >"$base/plans.json"
-    export ORBIT_RUST_WORKER_KNOWN_HOSTS_PIN_NODE=2 ORBIT_RUST_WORKER_KNOWN_HOSTS_CALLER_NODE=1
-    export ORBIT_RUST_WORKER_KNOWN_HOSTS_SCOPE_FILE="$base/scope.json"
+    if [[ $proof == update ]]; then
+        export ORBIT_RUST_RECEIPT_PLANS=node.update
+    else
+        export ORBIT_RUST_WORKER_KNOWN_HOSTS_PIN_NODE=2 ORBIT_RUST_WORKER_KNOWN_HOSTS_CALLER_NODE=1
+        export ORBIT_RUST_WORKER_KNOWN_HOSTS_SCOPE_FILE="$base/scope.json"
+    fi
 fi
 php artisan orbit:engine-consume >"$base/consumer.log" 2>&1 &
 export CONSUMER_LOG="$base/consumer.log"
@@ -85,7 +90,7 @@ php "$base/bus.php" ready "$base" >"$base/bus-ready.log" 2>&1 || { echo no-engin
 php "$base/delivery.php" "$base" >"$base/wire.log" 2>&1 &
 export WIRE="$base/wire.log"
 timeout 10 bash -c 'until grep -q "^ready" "$WIRE"; do sleep .1; done'
-if [[ $owner == rust ]]; then python3 "$base/scope.py" "$base"; fi
+if [[ $owner == rust && $proof == worker_known_hosts ]]; then python3 "$base/scope.py" "$base"; fi
 php -S 127.0.0.2:18431 -t public public/index.php >"$base/http.log" 2>&1 &
 php artisan queue:work gateway --queue=operation-starts,operations --sleep=1 >"$base/queue.log" 2>&1 &
 for i in {1..15}; do

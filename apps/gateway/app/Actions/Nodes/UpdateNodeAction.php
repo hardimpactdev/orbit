@@ -15,6 +15,7 @@ use App\Domain\Nodes\NodeLanAddress;
 use App\Domain\Nodes\NodeProvisioningLock;
 use App\Domain\Nodes\NodeProvisioningLockException;
 use App\Domain\Nodes\RoleName;
+use App\Domain\Nodes\RustNodeSettingsAdmission;
 use App\Domain\Nodes\Storage\ConfiguredStoragePathValidator;
 use App\Domain\Nodes\Storage\NodeCiPatch;
 use App\Domain\Nodes\Storage\NodeSettingsNormalizer;
@@ -22,8 +23,12 @@ use App\Domain\Nodes\Storage\NodeSettingsPatch;
 use App\Domain\Nodes\Storage\NodeStorageRootPreparer;
 use App\Domain\Nodes\Storage\StoragePath;
 use App\Domain\Nodes\UpdateNodeResult;
+use App\Domain\Operations\OperationIdempotency;
+use App\Domain\Operations\OperationStatus;
+use App\Domain\Operations\OperationStore;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Swamp\SwampSshExecutionInput;
 use App\Models\Node;
 use App\Models\Operation;
@@ -90,12 +95,34 @@ final readonly class UpdateNodeAction
             $account = new ManagedUserAccount($node->user, $node->user, $node->user === 'root' ? '/root' : '/home/'.$node->user);
             $root = $this->validator->validateEffective($normalized, $node, $account);
 
-            return $this->operations->execute('node.update', 'node', $node->id, $node->id, [
-                'ssh' => app(SwampSshExecutionInput::class)->forNode($node),
+            if (($replay = app(OperationIdempotency::class)->replay('node.update')) !== null) {
+                return $replay;
+            }
+            if (RustNodeSettingsAdmission::held($node->id)) {
+                throw new ResourceOperationException('operation.target_busy', 'Another Operation owns this target.', 409);
+            }
+            $plan = $create && $settings->apps !== null && $normalized?->appsPath() !== null
+                && ! $settings->hasCi && ! $settings->hasNestedFleet && ! $settings->hasInstanceHost
+                && $name === null && $platform === null && ! $hasLanIp && $rebootHold === null && $primaryAgent === null
+                ? app(RustNodeSettingsAdmission::class)->plan($node, $root->value, $account) : null;
+            if ($plan !== null && Operation::query()->where('node_id', $node->id)
+                ->whereIn('kind', ['node.update', 'node.remove'])
+                ->whereIn('status', OperationStatus::openValues())->exists()) {
+                throw new ResourceOperationException('operation.target_busy', 'Another Operation owns this target.', 409);
+            }
+
+            $operation = $this->operations->execute('node.update', 'node', $node->id, $node->id, [
+                ...($plan === null ? ['ssh' => app(SwampSshExecutionInput::class)->forNode($node)] : []),
                 'node_id' => $node->id, 'caller_node_id' => $caller?->id,
                 'root' => $root->value, 'user' => $account->user, 'group' => $account->group, 'settings' => $this->normalizer->stored($normalized),
                 'settings_patch' => ['apps' => $settings->hasApps, 'nested_fleet' => $settings->hasNestedFleet, 'instance_host' => $settings->hasInstanceHost],
-            ], 'operator', $requestId, expectedWriter: 'direct');
+            ], 'operator', $requestId, expectedWriter: 'direct',
+                lockKey: $plan === null ? null : OperationStore::lockKey('node', $node->id), start: $plan === null);
+            if ($plan !== null) {
+                app(RustReceiptPlan::class)->bind($operation, $plan);
+            }
+
+            return $operation;
         });
 
         $broadcaster = $this->broadcaster ?? app(RecordEventBroadcaster::class);

@@ -9,6 +9,7 @@ use App\Domain\Engine\EngineTargetFence;
 use App\Domain\Nodes\NodeRemovalInput;
 use App\Domain\Nodes\NodeRemovalPlan;
 use App\Domain\Nodes\NodeRemovalPolicy;
+use App\Domain\Nodes\RustNodeSettingsAdmission;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
@@ -38,6 +39,9 @@ final readonly class AdmitNodeRemovalOperationAction
             $node = Node::query()->lockForUpdate()->findOrFail($node->id);
             if ($node->status === LifecycleStatus::Removing) {
                 throw new ResourceOperationException('node.removal_busy', 'This Node already has an admitted removal.', 409);
+            }
+            if (RustNodeSettingsAdmission::held($node->id)) {
+                throw new ResourceOperationException('operation.target_busy', 'Another Operation owns this target.', 409);
             }
             $this->consent($node, $offline, $force);
             $this->policy->protected($node, $caller);

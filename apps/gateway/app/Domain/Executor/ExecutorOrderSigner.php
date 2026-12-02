@@ -21,6 +21,7 @@ final readonly class ExecutorOrderSigner
     public const array Actions = [
         'account.ensure',
         'account.read',
+        'apt.apply',
         'apt.index_refresh',
         'apt.manager_version',
         'apt.plan',

@@ -6,10 +6,13 @@ use App\Domain\Nodes\NodeSettingsOperationCompletion;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Nodes\Storage\NodeSettingsParser;
 use App\Domain\Operations\OperationOutcome;
+use App\Domain\Operations\OperationStatus;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Http\Middleware\RequireActiveWireGuardPeer;
 use App\Http\Middleware\RequireNodeAccess;
+use App\Infrastructure\Engine\RustReceiptPlan;
+use App\Infrastructure\Engine\RustReceiptSettlement;
 use App\Models\Node;
 use App\Models\Operation;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
@@ -158,3 +161,44 @@ it('takes no CI places at node:add', function (): void {
     expect(fn () => new NodeSettingsParser()->parseComplete((object) ['ci' => (object) ['places' => 2]]))
         ->toThrow(fn (ResourceOperationException $exception) => expect($exception->errorCode)->toBe('node.settings_invalid'));
 });
+
+it('settles an apps-root receipt under its Node hold and commits just the admitted setting', function (string $status, bool $timedOut, ?string $code): void {
+    SwampNodeFixture::ensure();
+    $node = ciPlacesNode([RoleName::AppDev->value => LifecycleStatus::Active], ['apps' => ['path' => '/srv/old-apps']]);
+    $root = '/srv/new-apps';
+    $id = ciPlacesPatch($node, ['apps' => ['path' => $root]])->assertAccepted()->json('data.id');
+    $operation = Operation::query()->findOrFail($id);
+    $operation->update(['lock_key' => 'node:'.$node->id]);
+    $operation->wasRecentlyCreated = true;
+    app(RustReceiptPlan::class)->bind($operation, [
+        'prepare-apps-root' => ['action' => 'file.ensure', 'input' => ['state' => 'directory', 'path' => $root]],
+        'verify-apps-root' => ['action' => 'file.read', 'input' => ['path' => $root], 'expect' => ['type' => 'directory']],
+    ]);
+    ciPlacesPatch($node, ['apps' => ['path' => '/srv/later-apps']])
+        ->assertConflict()->assertJsonPath('error.code', 'operation.target_busy');
+
+    $state = $operation->state;
+    $now = now()->getTimestampMs();
+    $state['engine'] = [...$state['engine'], 'started_ms' => $now, 'finished_ms' => $now,
+        'receipt_outcome' => ['status' => $status, 'timed_out' => $timedOut, 'published' => true,
+            'failed_step' => $code === 'node.settings_root_failed' ? 'verify-apps-root' : null]];
+    $operation->update(['status' => OperationStatus::Running, 'state' => $state]);
+    $settlement = app(RustReceiptSettlement::class);
+    $settlement->apply($id);
+    $operation->refresh();
+    expect($operation->status->value)->toBe($status)
+        ->and($operation->error_code)->toBe($code)
+        ->and($operation->lock_key)->toBeNull()
+        ->and($node->refresh()->settings['apps']['path'])->toBe($status === 'succeeded' ? $root : '/srv/old-apps');
+    if ($status === 'succeeded') {
+        expect($operation->result)->toBe(['prepared' => true]);
+    }
+    $sequence = $operation->sequence;
+    $settlement->apply($id);
+    expect($operation->refresh()->sequence)->toBe($sequence);
+})->with([
+    ['succeeded', false, null],
+    ['failed', false, 'node.settings_root_failed'],
+    ['failed', true, 'operation.timed_out'],
+    ['cancelled', false, null],
+]);

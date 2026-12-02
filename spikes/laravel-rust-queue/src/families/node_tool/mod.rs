@@ -7,7 +7,6 @@ use orbit_nats::{
     subjects,
 };
 use orbit_executor_core::action::Action;
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::route_engine::Step;
@@ -24,12 +23,12 @@ mod control_ssh;
 mod ssh_fixture_tests;
 mod roles;
 mod scope;
-mod update;
+pub(crate) mod update;
 pub(crate) mod worker_known_hosts;
 mod worker_known_hosts_runtime;
 
 use scope::Scope;
-pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[worker_known_hosts_runtime::HANDLER];
+pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[worker_known_hosts_runtime::HANDLER, update::HANDLER];
 
 pub(crate) fn register(routing: &mut Routing) {
     routing.api(|route| {
@@ -218,12 +217,6 @@ fn matches_step(actual: &Step, expected: &Step) -> bool {
         && actual.target == expected.target
         && actual.action == expected.action
         && actual.after == expected.after
-}
-
-fn verified(write: &Outcome, read: &Outcome, expected: Value) -> bool {
-    matches!(write, Outcome::Applied { .. })
-        && matches!(read, Outcome::Output { stdout }
-            if serde_json::from_str::<Value>(stdout).is_ok_and(|value| value == expected))
 }
 
 #[cfg(test)]
