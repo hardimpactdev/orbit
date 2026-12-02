@@ -140,6 +140,9 @@ for owner in ("stock-php", "rust"):
     verdict = base / "bundle" / f"{owner}.json"
     if verdict.is_file():
         print(json.dumps(json.loads(verdict.read_text())))
+    phases = base / "bundle" / f"{owner}-phases"
+    if phases.is_file() and pair.is_file() and data.get("status") != "succeeded":
+        print(json.dumps({"owner": owner, "phases": phases.read_text().splitlines()}))
     failure = base / "bundle" / f"{owner}-failure.json"
     if failure.is_file():
         print(json.dumps({"owner": owner, "diagnostics": json.loads(failure.read_text())}))

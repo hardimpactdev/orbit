@@ -20,7 +20,7 @@ jobs:
           behaviorName: '${{ "node-update-paired-" + inputs.fixture }}'
           methodName: execute
           inputs:
-            timeout: 640000
+            timeout: 600000
             env: &env
               ADAPTER: '${{ inputs.adapter }}'
               FIXTURE: '${{ inputs.fixture }}'

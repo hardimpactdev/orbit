@@ -66,6 +66,7 @@ if [[ $(<"$base/proof") == update ]]; then
     mount -t tmpfs -o mode=0755 node-update-fixture /mnt
     mkdir -m 0755 /mnt/fixture /mnt/previous-apps
     printf 'previous apps root\n' >/mnt/previous-apps/fixture.txt
+    chmod 0644 /mnt/previous-apps/fixture.txt
     chmod o+x /etc/orbit
     mkdir -p /etc/orbit/swamp-role-worker
     mount -t tmpfs -o mode=0755 node-update-ssh /etc/orbit/swamp-role-worker

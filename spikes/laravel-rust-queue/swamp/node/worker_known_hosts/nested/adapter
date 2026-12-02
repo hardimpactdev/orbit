@@ -5,6 +5,7 @@ bundle=$(cd -- "$(dirname -- "$0")" && pwd -P)
 [[ $bundle =~ ^/home/orbit/firstpin-[a-zA-Z0-9]+/bundle$ && "$(id -un)" == orbit ]]
 [[ $# == 4 && $2 == "$(<"$bundle/scenario")" && $3 =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]]
 action=$1 fixture=$3 owner=$4
+printf '%s\n' "$action" >>"$bundle/$owner-phases"
 [[ $owner == stock-php || $owner == rust ]]
 base="$bundle/runs/$fixture-$owner"
 case "$action" in
@@ -15,6 +16,7 @@ case "$action" in
             ln -s "$bundle/$item" "$base/$item"
         done
         (cd "$base/source/apps/gateway"; cmp composer.lock /home/orbit/orbit/apps/gateway/composer.lock)
+        printf 'prepared\n' >>"$bundle/$owner-phases"
         printf 'ready %s %s disposable\n' "$fixture" "$owner"
         ;;
     observe)
