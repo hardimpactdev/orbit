@@ -12,6 +12,9 @@ failure() {
         if [[ $phase == gateway-tls ]]; then
             grep -Eo 'command not found|permission denied|address already in use|unknown directive|unrecognized directive|wrong argument count|invalid Caddyfile|no such file or directory' "$D/gateway-tls.log" | sort -u || true
         fi
+        if [[ $phase == native-lifecycle ]]; then
+            cat "$D/scenario-failure" 2>/dev/null || true
+        fi
         if [[ $phase == wrapper || $phase == operation-result ]]; then
             grep -E '^qualification failed [a-z_]+$' "$D/admit.log" 2>/dev/null || true
             grep -E '^fixture failure [A-Za-z\\]+ [A-Za-z]+\.php:[0-9]+ ([a-z_.]+)?$' "$D/admit.log" 2>/dev/null || true
@@ -70,7 +73,7 @@ phase=migrate
 php artisan migrate --force --no-interaction >"$D/migrate.log" 2>&1
 phase=seed
 placement=app-prod
-if [[ $FIXTURE_KIND == schedule.run ]]; then placement=app-dev; fi
+if [[ $FIXTURE_KIND == schedule.run || $FIXTURE_KIND == schedule.create ]]; then placement=app-dev; fi
 read -r key_type host_key _ <"$D/target/host.pub"
 fingerprint=$(ssh-keygen -lf "$D/target/host.pub" -E sha256 | awk '{print $2}')
 sqlite3 "$DB_DATABASE" "
@@ -92,7 +95,12 @@ if [[ $owner == rust ]]; then
     phase=rust-worker
     export ORBIT_RUST_ENGINE_SOCKET="$D/private/engine.sock"
     export ORBIT_RUST_RECEIPT_PLANS="$FIXTURE_KIND"
-    if [[ $FIXTURE_KIND == schedule.run ]]; then
+    if [[ $FIXTURE_KIND == schedule.create ]]; then
+        export ORBIT_RUST_SCHEDULE_DUE=1 ORBIT_RUST_RECEIPT_PLANS=schedule.create,schedule.run
+        export ORBIT_SCHEDULE_MATERIAL_KEY_FILE="$D/keys/schedule-material"
+        openssl rand -base64 32 >"$ORBIT_SCHEDULE_MATERIAL_KEY_FILE"
+    fi
+    if [[ $FIXTURE_KIND == schedule.run || $FIXTURE_KIND == schedule.create ]]; then
         export ORBIT_SCHEDULE_TRANSIENT_RECIPIENTS
         ORBIT_SCHEDULE_TRANSIENT_RECIPIENTS=$(php -r 'echo json_encode([2 => trim(file_get_contents($argv[1]))], JSON_THROW_ON_ERROR);' "$D/target/transient.pub")
     fi
@@ -101,7 +109,7 @@ if [[ $owner == rust ]]; then
 fi
 if [[ $owner == php ]]; then
     phase=swamp-tls
-    if [[ $FIXTURE_KIND == schedule.run ]]; then
+    if [[ $FIXTURE_KIND == schedule.run || $FIXTURE_KIND == schedule.create ]]; then
         install -d -m 0700 /tmp/swamp-ssh/schedule-run-10-231-0-2
     fi
     export SWAMP_HOME="$D/swamp-home" SWAMP_CONFIG_DIR=/home/orbit/.config/swamp DENO_DIR="$D/swamp-home/deno-cache"
@@ -122,8 +130,10 @@ https://swamp.orbit {
     reverse_proxy 127.0.0.1:9418
 }
 CADDY
+    schedule_args=(--no-schedule)
+    if [[ $FIXTURE_KIND == schedule.create ]]; then schedule_args=(); fi
     launch swamp swamp serve --repo-dir "$D/swamp" --host 127.0.0.1 --port 9418 --auth-mode token \
-        --admins user:stock-proof --trusted-hosts swamp.orbit --no-schedule --remote-only --enable-internal-api \
+        --admins user:stock-proof --trusted-hosts swamp.orbit "${schedule_args[@]}" --remote-only --enable-internal-api \
         --club-api-key-file "$SWAMP_API_KEY_FILE"
     launch caddy caddy run --config "$D/Caddyfile"
     phase=swamp-ready
@@ -191,6 +201,13 @@ php -r '
     exit(1);
 ' "$D/capability-status"
 phase=wrapper
+if [[ $FIXTURE_KIND == schedule.create ]]; then
+    php "$base/seed-native.php" 2>"$D/admit.log"
+    phase=native-lifecycle
+    if [[ $owner == php ]]; then launch poll-fires php "$base/poll-fires.php"; fi
+    python3 "$base/scenario.py" "$base" "$D" "$owner"
+    exit
+fi
 if [[ $FIXTURE_KIND == schedule.run ]]; then
     source "$base/run-gateway"
     exit

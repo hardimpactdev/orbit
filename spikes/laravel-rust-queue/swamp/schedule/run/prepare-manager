@@ -1,0 +1,13 @@
+# Sourced inside the disposable proof by the outer runner.
+target() { fx target "$name" -- "$@"; }
+target install -m 0644 /usr/lib/systemd/system/dbus.socket /usr/lib/systemd/system/dbus.service /etc/systemd/system/
+target systemctl daemon-reload
+target systemctl start dbus.service
+target kill -USR1 1
+for _ in {1..20}; do
+    if acquired=$(target busctl --system --no-pager --acquired list) && grep -q '^org\.freedesktop\.systemd1 ' <<<"$acquired"; then break; fi
+    sleep .25
+done
+grep -q '^org\.freedesktop\.systemd1 ' <<<"$acquired"
+fx target "$name" -- systemd-run --quiet --unit=proof-journal -- /lib/systemd/systemd-journald
+fx target "$name" -- timeout 5 sh -c 'until test -S /run/systemd/journal/stdout; do sleep .1; done'
