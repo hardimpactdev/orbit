@@ -143,7 +143,8 @@ final readonly class RustAptToolAdmission
             $steps['apply'] = ['action' => 'apt.apply', 'input' => [...$query, 'expected' => ['coordinate' => $before, 'held' => $held], 'desired' => $desired],
                 'optional' => true];
         }
-        $steps['verify'] = ['action' => 'package.read', 'input' => $query, 'expect' => (object) [], 'capture' => true];
+        $steps['verify'] = ['action' => 'package.read', 'input' => $query, 'expect' => (object) [], 'capture' => true,
+            ...($mutate && $verb !== 'remove' ? ['requires' => 'apply'] : [])];
 
         return $steps;
     }

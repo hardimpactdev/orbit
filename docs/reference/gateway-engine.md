@@ -43,6 +43,7 @@ Set `ORBIT_RUST_RECEIPT_PLANS=fleet.peer_dns` to opt in to signed peer DNS recon
 | Step code | Meaning |
 | --- | --- |
 | `engine.evidence_mismatch` | A signed read returned state that differed from the admitted expectation. |
+| `engine.prerequisite_failed` | The Tool step was skipped after an earlier step for the same package failed. |
 | `engine.order_not_run` | The executor journal proved the published order expired without running. |
 
 ## Receipt-bound database operations in the development spike
