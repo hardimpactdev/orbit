@@ -534,7 +534,7 @@ class CloneTest(unittest.TestCase):
                             return subprocess.CompletedProcess(argv, 1, "", "Error: Permission denied")
                         output = json.dumps(["orbit-schedule-default.timer", "project.timer"])
                     elif argv[2].endswith("/etc/systemd/system"):
-                        output = json.dumps(["orbit-schedule-default.timer", "orbit-schedule-default.service"])
+                        output = json.dumps(["orbit-schedule-default.timer", "orbit-schedule-default-manual.timer", "orbit-schedule-default.service"])
                     elif argv[2].endswith("/etc/orbit/schedules"):
                         output = json.dumps(["default.sh", "default.complete"])
                     elif "files?" in argv[2]:
@@ -847,7 +847,8 @@ class CloneTest(unittest.TestCase):
         self.assertNotIn('instance-7/etc/systemd/system/sockets.target.wants/orbit-mail-2525.socket', deleted)
         self.assertNotIn('instance-7/etc/systemd/system/sockets.target.wants/project.socket', deleted)
         for path in ["systemd/system/timers.target.wants/orbit-schedule-default.timer",
-                     "systemd/system/orbit-schedule-default.timer", "systemd/system/orbit-schedule-default.service",
+                     "systemd/system/orbit-schedule-default.timer", "systemd/system/orbit-schedule-default-manual.timer",
+                     "systemd/system/orbit-schedule-default.service",
                      "orbit/schedules/default.sh", "orbit/schedules/default.complete"]:
             self.assertIn("instance-7/etc/" + path, deleted)
         self.assertNotIn("instance-7/etc/systemd/system/timers.target.wants/project.timer", deleted)
