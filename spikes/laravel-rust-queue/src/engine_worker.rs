@@ -63,6 +63,10 @@ pub async fn local_plans() -> Result<Json<serde_json::Value>, StatusCode> {
         crate::families::core_ops::metrics_exporter::METRICS_EXPORTER,
         crate::families::instance_fleet::complete::PLAN,
         crate::families::node_tool::worker_known_hosts::PLAN,
+        "tool.apt_repository_add.r1",
+        "tool.apt_repository_remove.r1",
+        "tool.release.r1",
+        "cluster.router_set.r1",
     ]
     .into_iter()
     .chain(crate::families::conn_tasks::project::LOCAL_PLANS.iter().copied())

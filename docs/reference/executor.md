@@ -599,20 +599,20 @@ These actions take object inputs on the Node. Signed reads run outside the journ
 | `package.read` | `package` | `present`, the exact installed `coordinate` (or null), and `held`. Installed architectures must agree on the coordinate. |
 | `apt.manager_version` | Empty object | `version` is the first line of the APT version banner. |
 | `apt.plan` | `package`, `state` (`present` or `absent`), and optional exact `version` for `present` | `candidate` is the exact Debian version or null. `install` lists package names and exact versions. `remove` lists package names. |
-| `apt.index_refresh` | `source_list`, a plain system source file | Refreshes the named source and returns 1 on success. APT skips other source files and retains their cached lists. |
+| `apt.index_refresh` | `source_list`, a plain system source file, and optional `require_package_index` | Refreshes the named source and returns 1 on success. APT skips other source files and retains their cached lists. |
 | `file.create_if_absent` | `path`, blob `content`, and `owner` as for `file.ensure` | Publishes the complete file with its owner and mode. An existing regular file with those bytes, owner and mode answers 0. |
 | `file.delete_if_digest` | `path` and lower-case SHA-256 `sha256` | Unlinks a regular file with that digest. Absence answers 0. |
 | `symlink.publish_if_absent` | `path`, absolute `target`, `user` and `group` | Publishes a symlink with the requested owner. An existing symlink holding the exact target text answers 0. |
 
 Pass `{"package":"curl","state":"present"}` to `apt.plan` to select the default candidate and simulate installation of that exact version. Adding `version` checks for the exact archive pin. An unavailable candidate produces empty action lists. The install list includes upgrades and downgrades. APT can qualify plan names with an architecture. The plan reflects the current package state, so it can change before a later order applies it. A plan that exceeds the executor reply limit fails with `apt.plan_too_large`.
 
-Refresh accepts `/etc/apt/sources.list` or a direct `.list` or `.sources` file in `/etc/apt/sources.list.d`. APT uses the host's configured trust and fails the refresh on any source error.
+Refresh accepts `/etc/apt/sources.list` or a direct `.list` or `.sources` file in `/etc/apt/sources.list.d`. APT uses the host's configured trust and fails the refresh on any source error. With `require_package_index: true`, the source must also list at least one regular, nonempty Packages index in APT's lists directory. The executor advertises this input as `apt.index_refresh_require_packages`.
 
 Conditional file and symlink actions require canonical absolute paths and refuse symlink parents. Publication claims a vacant name atomically. A conflicting entry returns `owned_revision_conflict`. Deletion checks the inode and revision again before unlinking. Writers outside the executor must coordinate changes to that name because Linux performs the last check and unlink as separate operations.
 
 #### One Debian package
 
-`package.ensure` converges one Debian package on the Node: present at one exact version, or absent. It answers the number of changes, `0` on a repeat. The input is `{"package", "state": "present", "version"}` or `{"package", "state": "absent"}`. Any other field, a command, an argument list, or a positional array refuses `host.input_invalid` and runs nothing.
+`package.ensure` converges one Debian package on the Node: present at one exact version, or absent. It answers the number of changes, `0` on a repeat. The input is `{"package", "state": "present", "version"}` or `{"package", "state": "absent"}`. For `present`, pass `verify_only: true` to return 0 at the exact installed version or `package.version_mismatch` on drift. This mode issues only the package database read and requires `package.ensure_verify_only` in the executor report. Unknown fields, commands, argument lists and positional arrays return `host.input_invalid`.
 
 `package` is a Debian package name of 2 to 255 characters: a lower-case letter or digit, then lower-case letters, digits, `+`, `-` and `.`. `version` is one Debian version of at most 255 characters, compared as text. An optional epoch is `0` or a number without a leading zero, then `:`, then an upstream version that starts with a digit and holds letters, digits, `.`, `+`, `~` and `-`. `1.0` and `1.0-1` are different pins.
 

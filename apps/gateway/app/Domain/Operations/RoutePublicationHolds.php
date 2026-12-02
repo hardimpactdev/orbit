@@ -54,7 +54,7 @@ final class RoutePublicationHolds
      *
      * @var list<string>
      */
-    private const array RunKinds = ['node.role_relocate'];
+    private const array RunKinds = ['node.role_relocate', 'cluster.router_set'];
 
     /** A timed-out write that Swamp never confirmed stopped gives its Nodes back after this long. */
     private const int UnconfirmedMinutes = 15;
@@ -152,7 +152,7 @@ final class RoutePublicationHolds
      */
     public static function trackedKinds(): array
     {
-        return [...self::Kinds, ...self::StepKinds, ...self::RunKinds];
+        return array_values(array_unique([...self::Kinds, ...self::StepKinds, ...self::RunKinds]));
     }
 
     /**
@@ -196,6 +196,9 @@ final class RoutePublicationHolds
      */
     public static function keepsNodes(Operation $operation): bool
     {
+        if (isset($operation->state['engine']['receipt_outcome'])) {
+            return false;
+        }
         if (ExpireOperationAction::awaitsSettlement($operation)) {
             return true;
         }

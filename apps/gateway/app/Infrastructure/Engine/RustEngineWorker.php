@@ -70,6 +70,9 @@ final readonly class RustEngineWorker
         }
         if ($endpoint === 'event' && ($payload['subject'] ?? null) === 'orbit.engine.deadline') {
             app(RustInstanceSettlement::class)->observePowerJournal($operationId, $operation->kind);
+            if (RustReceiptPlan::owns($operation)) {
+                app(RustReceiptSettlement::class)->observeJournal($operation);
+            }
         }
         try {
             $reply = $this->client($socket)->timeout(10)
@@ -88,6 +91,9 @@ final readonly class RustEngineWorker
             app(RustWorkerKnownHosts::class)->settle($operationId);
         } else {
             app(RustInstanceSettlement::class)->apply($operationId, $operation->kind);
+        }
+        if (RustReceiptPlan::owns($operation)) {
+            app(RustReceiptSettlement::class)->apply($operationId);
         }
 
         return true;

@@ -4,9 +4,12 @@ declare(strict_types=1);
 
 use App\Actions\Tools\ManageToolPolicyAction;
 use App\Domain\Nodes\RoleName;
+use App\Domain\Operations\OperationStatus;
 use App\Domain\Tools\AptRepositoryProjection;
 use App\Domain\Tools\ToolConvergeProjection;
 use App\Domain\Tools\ToolIntentProjection;
+use App\Infrastructure\Engine\RustReceiptPlan;
+use App\Infrastructure\Engine\RustReceiptSettlement;
 use App\Models\AptRepository;
 use App\Models\Node;
 use App\Models\Operation;
@@ -382,3 +385,30 @@ it('refuses a catalog export that drops or renames a membership\'s repository, a
         path: TestOrbitHome::scratch('copy/tools.yaml'))])->assertStatus(409)->assertJsonPath('error.code', 'tool.repository_conflict');
     expect($tree->refresh()->aptRepository?->name)->toBe('vendor');
 })->with(['drop', 'rename']);
+
+it('projects a committed Rust repository receipt exactly once and restores a never-published generation', function (bool $published): void {
+    $id = repositoryAdd('vendor', $this->definition)->assertAccepted()->json('data.id');
+    $operation = Operation::query()->findOrFail($id);
+    $operation->wasRecentlyCreated = true; // Exercise the same binding as the admission transaction.
+    app(RustReceiptPlan::class)->bind($operation, [
+        'refresh-index' => ['action' => 'apt.index_refresh', 'input' => ['source_list' => '/etc/apt/sources.list.d/orbit-vendor.sources']],
+    ]);
+
+    $state = $operation->state;
+    $now = now()->getTimestampMs();
+    $state['engine'] = [...$state['engine'], 'started_ms' => $now, 'finished_ms' => $now,
+        'receipt_outcome' => ['status' => 'failed', 'timed_out' => true, 'published' => $published, 'failed_step' => null]];
+    $operation->update(['status' => OperationStatus::Running, 'state' => $state]);
+    $settlement = app(RustReceiptSettlement::class);
+    $settlement->apply($id);
+    $ended = $operation->refresh();
+    expect($ended->error_code)->toBe('operation.timed_out')->and($ended->lock_key)->toBeNull();
+
+    $repository = AptRepository::query()->find($operation->input['repository_id']);
+    expect($repository?->status->value)->toBe($published ? 'failed' : null);
+    expect($repository?->error_code)->toBe($published ? 'operation.timed_out' : null);
+
+    $sequence = $ended->sequence;
+    $settlement->apply($id);
+    expect($ended->refresh()->sequence)->toBe($sequence);
+})->with([true, false]);

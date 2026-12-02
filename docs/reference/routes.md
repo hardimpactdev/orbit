@@ -320,6 +320,8 @@ Node/Cluster TLD changes, Cluster activation/deactivation, and Node attach/detac
 
 ### Replace a Cluster Router
 
+The [receipt-bound Router plan](/reference/gateway-engine#receipt-bound-tool-and-router-plans) can prepare the first Router for a Cluster with no TLD, Routes or eligible LAN rule. It verifies the installed Caddy and OpenSSL versions and holds the candidate Node against Route publication until settlement.
+
 Replacing a Router prepares certificates, Caddy sites, firewall rules, and private DNS on the new Router while both Routers serve simultaneously, then waits the [withdrawal grace period](#withdrawal-grace-period) before retiring the old Router. Clearing a Router while the Cluster owns Routes returns `route.reconciliation_required` or `cluster.routes_require_router`.
 
 ### Change an explicit domain

@@ -303,6 +303,27 @@ fn kept() -> Record {
 }
 
 #[test]
+fn verify_only_refuses_package_drift_without_invoking_a_mutation() {
+    let manager = Manager::new();
+    manager
+        .packages
+        .borrow_mut()
+        .insert("hello".into(), at_version("1.0"));
+    let input = |version| json!({"package": "hello", "state": "present", "version": version, "verify_only": true});
+    assert_eq!(
+        package_ensure(&manager, &input("1.0")).expect("same coordinate"),
+        0
+    );
+    assert_eq!(
+        package_ensure(&manager, &input("2.0"))
+            .expect_err("changed coordinate")
+            .code,
+        "package.version_mismatch"
+    );
+    assert_eq!(manager.programs(), ["/usr/bin/dpkg-query"; 2]);
+}
+
+#[test]
 fn first_install_sets_the_pin_and_a_repeat_changes_nothing() {
     let manager = Manager::new();
     manager.offer("hello", &["2:1.2.3-1"]);
@@ -1005,8 +1026,11 @@ fn apt_primitives_use_the_real_resolver_in_a_disposable_root() {
     )
     .expect("write excluded source");
     assert_eq!(
-        apt_index_refresh(&archive, &json!({"source_list": "/etc/apt/sources.list"}))
-            .expect("scoped refresh"),
+        apt_index_refresh(
+            &archive,
+            &json!({"source_list": "/etc/apt/sources.list", "require_package_index": true})
+        )
+        .expect("scoped refresh"),
         1
     );
     std::fs::remove_file(archive.path("/etc/apt/sources.list.d/broken.list"))

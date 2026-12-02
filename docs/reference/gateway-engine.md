@@ -26,6 +26,12 @@ PHP writes and reads back the preference and admits a queued Operation in one tr
 
 The worker settles the stored readback. A cancel recorded before the deadline wins. At or after the deadline, an unsettled start times out. An early deadline wake leaves the start pending. Rust records the terminal state, next sequence and both private-channel notices in one transaction. The PHP subscriber acknowledges the delivery after the worker confirms it.
 
+## Receipt-bound Tool and Router plans
+
+`ORBIT_RUST_RECEIPT_PLANS` selects individual Operation kinds for the private Rust worker. Public routes still authorize and admit requests in PHP. Selection requires the worker to share the Gateway SQLite store and the Node to advertise every required action and feature. The Operation retains its recorded worker owner and lock through cancellation, expiry and receipt reconciliation.
+
+The opt-in kinds cover first publication and unused removal of an APT repository, a first install of a bounded pinned release archive, and first-Router preparation for an empty Cluster. APT key retrieval requires an approved HTTPS host in `ORBIT_RUST_TOOL_KEY_HOSTS`. First-Router preparation uses the admitted APT source in `ORBIT_RUST_ROUTER_APT_SOURCE`.
+
 ## Which kinds run on the engine
 
 For Operations started through `StartSwampRun`, `EngineKinds::routes()` chooses the engine when all of these hold:

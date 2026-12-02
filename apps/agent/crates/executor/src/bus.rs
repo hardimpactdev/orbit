@@ -746,6 +746,8 @@ mod tests {
             "file.read_sealed",
             "file.read_sealed_guard",
             "file.read_entries",
+            "apt.index_refresh_require_packages",
+            "package.ensure_verify_only",
             "hostname.ensure_at",
             "dotenv.ensure_at",
             "systemd.unit.restart_at_nested",

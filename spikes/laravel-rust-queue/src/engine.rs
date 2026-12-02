@@ -686,11 +686,19 @@ async fn settle_route_step(step: &StepRow, result: laravel::Result<Option<String
 }
 
 pub(crate) async fn put_content(node: i64, input: &mut Value) -> laravel::Result<()> {
+    use base64::Engine as _;
     let mut pending = vec![input];
     while let Some(value) = pending.pop() {
-        if let Some(content) = value["blob"]["content"].as_str() {
-            let digest = hex::encode(Sha256::digest(content.as_bytes()));
-            publish(format!("$KV.{}.{}", subjects::CONTENT, subjects::node_content_key(&node_id(node)?, &digest)), Default::default(), content.as_bytes().to_vec()).await?;
+        let bytes = if let Some(content) = value["blob"]["content"].as_str() {
+            Some(content.as_bytes().to_vec())
+        } else if let Some(content) = value["blob"]["base64"].as_str() {
+            Some(base64::engine::general_purpose::STANDARD.decode(content).map_err(fail)?)
+        } else {
+            None
+        };
+        if let Some(bytes) = bytes {
+            let digest = hex::encode(Sha256::digest(&bytes));
+            publish(format!("$KV.{}.{}", subjects::CONTENT, subjects::node_content_key(&node_id(node)?, &digest)), Default::default(), bytes).await?;
             value["blob"] = json!({"sha256":digest});
         } else {
             match value {

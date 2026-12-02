@@ -58,14 +58,15 @@ final readonly class ExecutorJournalLookup
      *
      * @throws RuntimeException when the Node cannot be read.
      */
-    public function find(Operation $operation, string $action, int $publishedAtMs, ?int $signedSinceMs = null, ?string $identity = null): array|string
+    public function find(Operation $operation, string $action, int $publishedAtMs, ?int $signedSinceMs = null, ?string $identity = null, ?string $target = null): array|string
     {
         $node = $operation->node_id === null ? null : Node::query()->find($operation->node_id);
         if ($node === null || ! is_string($node->wireguard_ip) || $node->wireguard_ip === '') {
             throw new RuntimeException('The Operation has no reachable Node.');
         }
         $identity ??= (string) $operation->id;
-        $key = sprintf('"operation":"%s","action":"%s","target":"%s"', $identity, $action, $operation->target_id);
+        $target ??= (string) $operation->target_id;
+        $key = sprintf('"operation":"%s","action":"%s","target":"%s"', $identity, $action, $target);
         $result = $this->ssh->execute(new SshConnection($node->wireguard_ip, $node->user, 22, $this->keys->privateKeyPath(), $this->knownHosts->path(),
             connectTimeout: self::ConnectTimeoutSeconds),
             new RemoteCommand(['sudo', '-n', 'sh', '-c', 'date +%s%3N && { test -e "$3" && echo accepts || echo legacy; }'
@@ -93,7 +94,7 @@ final readonly class ExecutorJournalLookup
                 continue;
             }
             if (! is_array($record) || ($record['operation'] ?? null) !== $identity || ($record['action'] ?? null) !== $action
-                || ($record['target'] ?? null) !== (string) $operation->target_id) {
+                || ($record['target'] ?? null) !== $target) {
                 continue;
             }
             if (($record['record'] ?? null) === 'done' && is_array($outcome = $record['outcome'] ?? null)) {

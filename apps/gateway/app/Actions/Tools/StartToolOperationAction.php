@@ -14,6 +14,7 @@ use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tools\AdmittedToolPackage;
 use App\Domain\Tools\AptRepositories;
 use App\Domain\Tools\ReservesRolePackages;
+use App\Domain\Tools\RustReleaseAdmission;
 use App\Domain\Tools\ToolAdoption;
 use App\Domain\Tools\ToolAdoptionBlocked;
 use App\Domain\Tools\ToolConvergeIntent;
@@ -66,6 +67,7 @@ final readonly class StartToolOperationAction
                 return app(ConnServerToolMembership::class)->record($verb, $nodeId, $tool, $definition, request()->attributes->getString('orbit.request_id'));
             }
             $input = $this->input($verb, $package, $admitted);
+            $firstInstall = $verb === 'install' && $tool === null;
             $requestId = request()->attributes->getString('orbit.request_id');
             if ($verb === 'install' && $tool === null) {
                 // The reviewed install chart records the Tool as installing; a failed manager setup drops it again.
@@ -85,10 +87,20 @@ final readonly class StartToolOperationAction
                 return $operation;
             }
             // A release Tool runs its own phase, which checks and unpacks the pinned tarball (ReleaseToolManager).
-            $operation = $manager instanceof ReleaseToolManager
-                ? app(OperationIdempotency::class)->as(ReleaseToolManager::Kind, fn (): Operation => $this->operations->execute(ReleaseToolManager::Kind, 'node_tools', $nodeId, $nodeId,
-                    [...$input, 'verb' => $verb, 'release' => $manager->artifact($package)], 'operator', $requestId, lockKey: $manager->name()->scope()->operationLockKey($nodeId)))
-                : $this->operations->execute('tool.'.$verb, 'node_tools', $nodeId, $nodeId, $input, 'operator', $requestId, lockKey: $manager->name()->scope()->operationLockKey($nodeId));
+            if ($manager instanceof ReleaseToolManager) {
+                $input = [...$input, 'verb' => $verb, 'release' => $manager->artifact($package)];
+                $rust = app(RustReleaseAdmission::class);
+                $archive = $firstInstall ? $rust->qualify($nodeId, $input) : null;
+                $operation = app(OperationIdempotency::class)->as(ReleaseToolManager::Kind,
+                    fn (): Operation => $this->operations->execute(ReleaseToolManager::Kind, 'node_tools', $nodeId, $nodeId,
+                        $input, 'operator', $requestId, lockKey: $manager->name()->scope()->operationLockKey($nodeId), start: $archive === null));
+                if ($archive !== null) {
+                    $rust->bind($operation, $archive);
+                }
+            } else {
+                $operation = $this->operations->execute('tool.'.$verb, 'node_tools', $nodeId, $nodeId, $input,
+                    'operator', $requestId, lockKey: $manager->name()->scope()->operationLockKey($nodeId));
+            }
             if ($verb !== 'remove' && $operation->wasRecentlyCreated) {
                 $tool?->update(['desired_version' => $definition->version, 'version_constraint' => $definition->constraint, 'apt_repository_id' => $repositoryRecord?->id]);
             }

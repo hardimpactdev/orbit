@@ -65,15 +65,23 @@ pub(crate) async fn publish_step_before(
                 and json_extract(state,'$.engine.owner')='rust'
                 and json_extract(state,'$.swamp_run_id')='engine-' || operations.id
                 and json_extract(state,'$.engine.finished_ms') is null
+                and (json_extract(state,'$.engine.receipt_plan') is null
+                    or json_type(state, '$.engine.receipt_plan.steps.' || operation_engine_steps.name || '.cleanup_after') = 'text'
+                    or (cancel_requested_at is null and json_extract(state,'$.engine.deadline_ms') > ?))
                 and (operation_engine_steps.first_order_expires_ms is not null or operation_engine_steps.on_failure=1
+                    or json_type(state, '$.engine.receipt_plan.steps.' || operation_engine_steps.name || '.cleanup_after') = 'text'
                     or (cancel_requested_at is null and not exists (select 1 from operation_engine_steps failed
                         where failed.operation_id=operations.id and failed.status='failed'
                         and failed.on_failure=0 and failed.optional=0))))")
-            .bind(expiry).bind(now()).bind(step.id).bind(step.sends).bind(id).bind(fence)
+            .bind(expiry).bind(now()).bind(step.id).bind(step.sends).bind(id).bind(fence).bind(now_ms())
             .statement().await?.rows_affected();
         if changed != 1 {
             return Ok(false);
         }
+        tx.query("update operations set state=json_set(state, '$.engine.receipt_publication',
+            json_object('step', ?, 'expires_ms', ?, 'sends', ?)) where id=?
+            and json_type(state, '$.engine.receipt_plan')='object'")
+            .bind(&step.name).bind(expiry).bind(step.sends).bind(id).statement().await?;
         tx.commit().await?;
     }
     publish(
