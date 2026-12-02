@@ -1,0 +1,42 @@
+{
+  "case_id": "metrics-role-stock-certificate-publication",
+  "run_id": "7e24d4eb-3986-4d6b-97eb-3204a6d7630f",
+  "workflow": "metrics-role-paired",
+  "mode": "paired",
+  "verified_at": "2026-12-02T23:15:03Z",
+  "verdict": "failed",
+  "php_vs_rust_parity": false,
+  "stock_gateway": "e39758c985",
+  "observed": {
+    "metrics.enable": {
+      "http_status": 202,
+      "native_run_bound": true,
+      "completed_steps": [
+        "Install Docker",
+        "Write the configuration",
+        "Start the containers",
+        "Add the fleet exporters",
+        "Allow the fleet scrapes"
+      ],
+      "stock_prometheus_readiness": "succeeded",
+      "stock_grafana_login_probe": "succeeded",
+      "failed_step": "Sign metrics.orbit cert",
+      "terminal_status": "failed",
+      "error_code": "operation.native_failed"
+    },
+    "metrics.disable": {
+      "reached": false
+    },
+    "rust_leg_reached": false
+  },
+  "isolated_signing_prerequisites": {
+    "stock_openssl_arguments_produced_valid_csr": true,
+    "deno_fixture_ca_fetch_http_status": 200,
+    "deno_fixture_ca_fetch_with_explicit_proxy_bypass_http_status": 200
+  },
+  "cleanup": {
+    "product_fixtures_left": 0,
+    "outer_fixtures_left": 0,
+    "matching_cgroups_left": 0
+  }
+}

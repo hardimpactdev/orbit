@@ -109,7 +109,7 @@
     },
     "metrics.enable": {
       "blockers": [
-        "Verify the isolated fixture's proxy bypass for the stock native Grafana login probe and complete the native workflow. Run the paired Rust Gateway leg with the pinned packages and enrolled executor recipient, then record authenticated login, scrapes, HTTPS and cleanup."
+        "Resolve the stock native metrics.orbit certificate publication failure. Run the paired Rust Gateway leg with the pinned packages and enrolled executor recipient, then record authenticated login, scrapes, HTTPS and cleanup."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:55:47Z",
@@ -191,6 +191,16 @@
           "run_id": "cc694b53-9851-43be-b2c8-7a2ffdbaad36",
           "verdict": "failed",
           "verified_at": "2026-12-02T23:06:49Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/metrics/role/paired.yaml"
+        },
+        {
+          "case_id": "metrics-role-stock-certificate-publication",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/metrics/role/evidence/sabre-stock-certificate-publication.json",
+          "notes": "The private proxy bypass let stock Metrics pass its native Grafana login and finish the exporter setup and firewall steps. The subsequent metrics.orbit certificate workflow failed. Cleanup passed.",
+          "php_vs_rust_parity": false,
+          "run_id": "7e24d4eb-3986-4d6b-97eb-3204a6d7630f",
+          "verdict": "failed",
+          "verified_at": "2026-12-02T23:15:03Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/metrics/role/paired.yaml"
         }
       ]
