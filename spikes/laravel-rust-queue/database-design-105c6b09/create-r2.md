@@ -1,6 +1,6 @@
 # database.create
 
-R1 remains at `ecf318df97bc324afe66632b5bdb8d20d462e696`, chart blob `ec63188bca889453a8e8081dd70faac3db3a4413`, brief blob `ecbe8515556f875903e5b05f63833ba59c6db1b4`. Stock behavior stays pinned at `e41b21770bcdcebab1299b8476b61246484a48c5`. Public POST with `--server` emits the 202 Operation through `CreateServerDatabaseAction`. Plain registration returns a Connection in PHP. Instance create and complete have their own parent-bound execution. [R1 chart](create.mmd) · [R1 brief](create.md) · [Stock action](../../../apps/gateway/app/Actions/DatabaseConnections/CreateServerDatabaseAction.php) · [Stock SQL](../../../apps/gateway/app/Domain/DatabaseServers/DatabaseStatements.php) · [Stock docs](../../../docs/cli/database/create.mdx)
+R1 remains at `ecf318df97bc324afe66632b5bdb8d20d462e696`, chart blob `ec63188bca889453a8e8081dd70faac3db3a4413`, brief blob `ecbe8515556f875903e5b05f63833ba59c6db1b4`. Stock behavior reviewed at `origin/main` `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`. Public POST with `--server` emits the 202 Operation through `CreateServerDatabaseAction`. Plain registration returns a Connection in PHP. Instance create and complete have their own parent-bound execution. [R1 chart](create.mmd) · [R1 brief](create.md) · [Stock action](../../../apps/gateway/app/Actions/DatabaseConnections/CreateServerDatabaseAction.php) · [Stock SQL](../../../apps/gateway/app/Domain/DatabaseServers/DatabaseStatements.php) · [Stock docs](../../../docs/cli/database/create.mdx)
 
 ## Landed contract
 
@@ -14,6 +14,14 @@ Keep the fresh standalone, no-pool and inherited-locale scope. Before mutation p
 
 Under that fence sign separate database and role preflight reads, requiring absence before the first effect. Use the landed present actions through the guarded session for one role and one database, with a separate typed order to install the issued SCRAM verifier on the role proven by OID. Carry protected material separately from public inputs and receipt history. Confirm the role before using it as owner and confirm database and owner OIDs independently after nontransactional CREATE DATABASE. The Gateway coordinates separate typed orders and readbacks for database-level PUBLIC revoke and the public-schema ACL. Ownership supplies the owner rights at database level, so the named-role grant primitive is unnecessary in this case. A fresh password-authenticated owner login proves exact database and role identity on the bound run. Retain the hold and original receipts through ambiguity, and resume only from same-attempt evidence. Settle the stock result and broadcast only after all guards, ACLs and login pass. Guarded session and credential delivery, typed reads and credential assignment, PUBLIC/schema ACLs and login attestation remain gaps. [R1 credential boundary](read.md) · [Stock projection](../../../apps/gateway/app/Domain/DatabaseServers/DatabaseCreateProjection.php)
 
-## Proposed PHP comparison
+## Phase 1 approval scope
 
-Use ordinary `orbit database:create SLUG --server=SERVER --json` on equivalent disposable PostgreSQL servers with fresh names. Compare 202 and terminal result, one owner and database, owner login and database/public schema grants. Confirm a sibling database is untouched and credentials are absent from public history. Swamp may drive the future pair.
+The managed public create design covers a fresh standalone PostgreSQL database and dedicated owner, with inherited locale and no test pool, on an isolated endpoint under exclusive writers. Plain registration, MySQL, Valkey, explicit locale, Instance-owned create and repair, and parent-bound flows stay on PHP. A failed PostgreSQL apply retains its Connection reservation and intent, including on live name conflict. The projection’s reservation deletion path applies to an invalid Valkey index.
+
+#4432 adds host snapshot dump and restore for database contents. Create still requires guarded identity reads, credential assignment and login attestation, PUBLIC and schema ACLs, and creation provenance.
+
+For a future candidate, use ADR 0275's `orbit_nats::machine` wire types and `orbit_nats::subjects` builders. Keep PHP on its wire-compatible Swamp path until admission can prove all candidate prerequisites. Bind backend and exact orders before effects. Cancellation or deadline after dispatch requires quiescence and receipt reconciliation before compensation or releasing mutation holds. Require correlated domain observations before projecting an effect. [ADR 0275](../../../docs/decisions/0275-share-nats-types-and-events-in-orbit-nats.md)
+
+## Stock PHP proof
+
+See the [persistent stock proof](../swamp/database/create/proof.yaml).

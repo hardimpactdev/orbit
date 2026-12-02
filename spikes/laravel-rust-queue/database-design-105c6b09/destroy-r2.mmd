@@ -1,5 +1,5 @@
 sequenceDiagram
-  %% Candidate design from pinned PHP. See destroy-r2.md.
+  %% Phase 1 design reviewed against origin/main PHP. See destroy-r2.md.
   %% status: draft
   %% command: database:destroy
   %% kind: database.destroy
@@ -8,24 +8,38 @@ sequenceDiagram
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane R icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
+  %% lane SW icon=workflow pill=executes tone=purple
   participant CLI as CLI / MCP<br/>orbit · API
   participant GW as Gateway<br/>PHP admission
   participant R as Rust Gateway<br/>operation worker
   participant N as Database Node<br/>signed executor
+  participant SW as Stock Swamp<br/>PHP workflow
   CLI->>GW: database:destroy SLUG
   %%> Command:
   %%> - `orbit database:destroy SLUG [--force] [--json]`
   %%> - syntax: `orbit database:destroy SLUG [--force] [--json]`
   Note over GW: Select and bind plan
   %%> Requirements:
+  %%> - Apply attachment and domain removal guards before acceptance. Serverless removal is immediate on PHP. The managed plan snapshots names, ownership and unshared users.
   %%> - Select one unattached standalone PostgreSQL database and its proven exclusive owner. Require the exact-run host session and safe drop capability before binding candidate.
   %%> - Reserve Connection, Server and names under the same fence as competing admissions. The landed name-only drop cannot pass this gate on its own.
+  alt Candidate capabilities absent
+  GW->>SW: Start stock workflow<br/>operation-database-destroy
+  %%> How:
+  %%> - Bind the ordinary PHP owner before effects; use the existing Swamp workflow with its stock projection.
+  else Candidate eligible
+  Note over GW: Bind worker and intent
+  %%> How:
+  %%> - Persist the candidate owner, holds and target identity with the admitted Operation.
+  end
   GW-->>CLI: 202 Accepted<br/>OPERATION
   %%> Result:
   %%> - Return the committed Operation ID for ordinary polling.
+  opt Candidate owner bound
   GW->>R: Wake bound worker
   %%> Inputs:
-  %%> - Load the persisted target, revision, capabilities and exact sequence. Sign one order per resource call.
+  %%> - Load the persisted target, revision, capabilities and exact sequence. Use ADR 0275 machine types and subject builders.
+  %%> - Stop issuing effects on cancellation or deadline. Reconcile outstanding receipts and quiescence before releasing holds or compensating.
   R->>N: Bind Docker run and TCP<br/>read plus session guard
   %%> How:
   %%> - Hold the exact run, private endpoint and admin credential for each host psql call.
@@ -54,6 +68,7 @@ sequenceDiagram
   Note over GW,R: Settle failure
   %%> Result:
   %%> - Preserve the Connection, stock failure and any exact partial evidence. Retain the fence while restore or a prior drop remains unresolved.
+  end
   end
   loop Until terminal
   CLI->>GW: operation:show OPERATION

@@ -1,0 +1,58 @@
+id: 28a6fd72-549d-43ca-abc9-1b9824540942
+name: mig-database-create-stock
+version: 1
+description: Prove database.create on the nested stock PHP Gateway.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^mdb-[a-f0-9]{12}$'}
+    port: {type: string, pattern: '^[2-5][0-9]{4}$'}
+  required: [fixture, port]
+jobs:
+- name: setup
+  steps:
+  - name: provision
+    task:
+      <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: 'mdb-create-setup'
+      inputs:
+        env: &env {FIXTURE: '${{ inputs.fixture }}', PORT: '${{ inputs.port }}'}
+        run: 'python3 "$HOME/$FIXTURE/create/stock.py" create "$FIXTURE" "$PORT" setup'
+- name: exercise
+  dependsOn: [{job: setup, condition: &ok {type: succeeded}}]
+  steps:
+  - name: probe
+    task:
+      <<: *command
+      behaviorName: 'mdb-create-exercise'
+      inputs:
+        env: *env
+        run: 'python3 "$HOME/$FIXTURE/create/stock.py" create "$FIXTURE" "$PORT" exercise'
+  - name: stock-result
+    dependsOn: [{step: probe, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps.probe.outputs.stdout.contains("\"owner_login\": true") && steps.probe.outputs.stdout.contains("\"owner_and_acls\": true") &&
+        steps.probe.outputs.stdout.contains("\"sibling_unchanged\": true")
+      message: The stock Gateway result and PostgreSQL state must match the case.
+      severity: high
+- name: cleanup
+  dependsOn:
+  - {job: setup, condition: &finished {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: exercise, condition: *finished}
+  steps:
+  - name: remove
+    task:
+      <<: *command
+      behaviorName: 'mdb-create-cleanup'
+      inputs:
+        env: *env
+        run: 'python3 "$HOME/$FIXTURE/create/stock.py" create "$FIXTURE" "$PORT" cleanup'
+  - name: zero-leftovers
+    dependsOn: [{step: remove, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.remove.outputs.stdout.contains("\"left\": 0")'
+      message: The fixture database server, container, volume, connections and dump must be gone.
+      severity: high

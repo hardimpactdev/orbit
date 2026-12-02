@@ -1,6 +1,6 @@
 # database.destroy
 
-R1 remains at `99f4d1ec7274b731a4cd8e2cfab9aad17d7772e4`, chart blob `844c5b0e42e44fc9b11a3d19605b870d23a2a259`, brief blob `c980dc2bb7916c793cfcab70f582762d71356a7e`. Stock behavior is pinned at `e41b21770bcdcebab1299b8476b61246484a48c5`. DELETE through `DestroyDatabaseConnectionAction` removes a serverless record in PHP or accepts managed removal through `DropServerDatabaseAction`. Instance removal has its own owned-database snapshots and grouped workflow children. [R1 chart](destroy.mmd) · [R1 brief](destroy.md) · [Stock action](../../../apps/gateway/app/Actions/DatabaseConnections/DestroyDatabaseConnectionAction.php) · [Stock SQL and blockers](../../../apps/gateway/app/Domain/DatabaseServers/DatabaseStatements.php) · [Parent child](../../../apps/gateway/app/Domain/DatabaseServers/DatabaseOwnedRemoval.php)
+R1 remains at `99f4d1ec7274b731a4cd8e2cfab9aad17d7772e4`, chart blob `844c5b0e42e44fc9b11a3d19605b870d23a2a259`, brief blob `c980dc2bb7916c793cfcab70f582762d71356a7e`. Stock behavior reviewed at `origin/main` `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`. DELETE through `DestroyDatabaseConnectionAction` removes a serverless record in PHP or accepts managed removal through `DropServerDatabaseAction`. Instance removal has its own owned-database snapshots and grouped workflow children. [R1 chart](destroy.mmd) · [R1 brief](destroy.md) · [Stock action](../../../apps/gateway/app/Actions/DatabaseConnections/DestroyDatabaseConnectionAction.php) · [Stock SQL and blockers](../../../apps/gateway/app/Domain/DatabaseServers/DatabaseStatements.php) · [Parent child](../../../apps/gateway/app/Domain/DatabaseServers/DatabaseOwnedRemoval.php)
 
 ## Landed contract
 
@@ -16,6 +16,14 @@ Journal the original ALLOW_CONNECTIONS value and set false in one transactional 
 
 If an earlier order might still act, keep the fence and resolve that order before compensation. Restore the original value only on the surviving original OID, while the same fence remains owned and the installed value is unchanged. Read it back. A dropped database is never recreated and a replacement stays untouched. Retain the Gateway record and stock code on failure. Commit `backend=absent` and the deletion notice only after verified absence. Exact session and password custody, OID reads/guards, durable connection fencing, blocker reads and guarded drops/restore remain gaps. [Stock workflow](../../../swamp/workflows/workflow-operation-database-destroy.yaml) · [Stock projection](../../../apps/gateway/app/Domain/DatabaseServers/DatabaseDestroyProjection.php)
 
-## Proposed PHP comparison
+## Phase 1 approval scope
 
-Use ordinary `orbit database:destroy SLUG --force --json` on equivalent disposable databases with one blocking session. Compare `database.in_use`, retained Gateway record and restored connection policy. Close the blocking session and repeat through the same public path. Compare final absence of the database and owner and preservation of a sibling. Swamp may drive the future paired scenario.
+The managed public destroy design covers one unattached standalone PostgreSQL database and its proven exclusive owner, with no test pool, on an isolated endpoint under exclusive writers. Serverless removal, MySQL, Valkey, shared roles, attached or Instance-owned databases, and grouped parent removal stay on PHP. Stock snapshots recorded owners, fences new connections by name, checks blockers, and runs its restore step when the absence check fails or is skipped. The stock drop addresses planned names. Stock restore joins the journal to the surviving database by OID. Candidate OID checks add an effect guard to the approved isolated scope.
+
+#4432 adds host snapshot dump and restore for database contents. Destroy still requires OID-scoped connection fencing, blocker reads, guarded drops, and connection-policy recovery.
+
+For a future candidate, use ADR 0275's `orbit_nats::machine` wire types and `orbit_nats::subjects` builders. Keep PHP on its wire-compatible Swamp path until admission can prove all candidate prerequisites. Bind backend and exact orders before effects. Cancellation or deadline after dispatch requires quiescence and receipt reconciliation before compensation or releasing mutation holds. Require correlated domain observations before projecting an effect. [ADR 0275](../../../docs/decisions/0275-share-nats-types-and-events-in-orbit-nats.md)
+
+## Stock PHP proof
+
+See the [persistent stock proof](../swamp/database/destroy/proof.yaml).

@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Run on the outer Instance with the disposable nested fleet already running.
+set -euo pipefail
+export CARGO_TARGET_DIR=/home/agent/cargo-target
+case_name=${1:?supply create, destroy, or import}
+port=${2:?supply a reserved app-dev fixture port between 20000 and 59999}
+case "$case_name" in create|destroy|import) ;; *) exit 2 ;; esac
+[[ "$port" =~ ^[2-5][0-9]{4}$ ]] || exit 2
+base=$(cd -- "$(dirname -- "$0")/.." && pwd)
+fixture=mdb-$(python3 -c 'import secrets; print(secrets.token_hex(6))')
+stage=/home/orbit/$fixture
+gateway=(sudo -n incus exec nested-gateway --)
+as_orbit=(runuser -u orbit --)
+"${gateway[@]}" "${as_orbit[@]}" mkdir -m 700 "$stage"
+remove_stage() {
+    # Preserve the claim and known Operation IDs if the workflow could not clean up.
+    "${gateway[@]}" "${as_orbit[@]}" bash -c 'if [[ ! -e "$1/claimed" ]]; then rm -rf -- "$1"; else exit 1; fi' bash "$stage"
+}
+finish() {
+    local status=$?
+    if "${gateway[@]}" "${as_orbit[@]}" test -e "$stage/claimed"; then
+        # A hard interruption can prevent the final job from running. Reconcile this fixture only.
+        if ! "${gateway[@]}" "${as_orbit[@]}" python3 "$stage/create/stock.py" "$case_name" "$fixture" "$port" cleanup >&2; then
+            echo "Cleanup incomplete for $fixture; retained $stage for retry." >&2
+            exit 1
+        fi
+    fi
+    remove_stage
+    exit "$status"
+}
+trap finish EXIT
+run_swamp() {
+    "${gateway[@]}" "${as_orbit[@]}" bash -c '
+        cd "$1"; shift
+        export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_UPDATE_CHECK=1
+        exec swamp "$@"
+    ' bash "$stage" "$@"
+}
+"${gateway[@]}" "${as_orbit[@]}" mkdir -m 700 "$stage/create"
+"${gateway[@]}" "${as_orbit[@]}" tee "$stage/create/stock.py" < "$base/create/stock.py" >/dev/null
+run_swamp repo init "$stage/repo" --tool none --no-vault --no-telemetry --quiet >/dev/null
+"${gateway[@]}" "${as_orbit[@]}" mkdir -p "$stage/repo/workflows"
+"${gateway[@]}" "${as_orbit[@]}" tee "$stage/repo/workflows/workflow-mig-database-$case_name-stock.yaml" < "$base/$case_name/proof.yaml" >/dev/null
+run_swamp workflow validate "mig-database-$case_name-stock" --repo-dir "$stage/repo" --no-telemetry --quiet >/dev/null
+result=$(mktemp)
+status=0
+run_swamp workflow run "mig-database-$case_name-stock" --repo-dir "$stage/repo" --no-telemetry --skip-reports --timeout 20m --json --input "{\"fixture\":\"$fixture\",\"port\":\"$port\"}" > "$result" || status=$?
+if [[ -s "$result" ]]; then
+    "${gateway[@]}" "${as_orbit[@]}" python3 -c '
+import json, pathlib, sys
+run = json.load(sys.stdin)
+root = pathlib.Path(sys.argv[1])
+print(json.dumps({
+    "case_id": run["workflowName"],
+    "run_id": run["id"],
+    "fixture": run["inputs"]["fixture"],
+    "port": run["inputs"]["port"],
+    "status": run["status"],
+    "started_at": run["startedAt"],
+    "duration_ms": run["duration"],
+    "jobs": [
+        {"name": job["name"], "status": job["status"], "steps": [
+            {"name": step["name"], "status": step["status"]}
+            for step in job["steps"]
+        ]}
+        for job in run["jobs"]
+    ],
+    "observations": {
+        phase: [json.loads(line) for line in (root / f"{phase}.jsonl").read_text().splitlines()]
+        for phase in ("setup", "exercise", "cleanup")
+        if (root / f"{phase}.jsonl").exists()
+    },
+}, indent=2))
+' "$stage" < "$result"
+fi
+rm -f -- "$result"
+exit "$status"
