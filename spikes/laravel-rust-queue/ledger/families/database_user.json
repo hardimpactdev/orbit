@@ -3,7 +3,10 @@
   "family": "database_user",
   "operations": {
     "database_user.create": {
-      "blockers": [],
+      "blockers": [
+        "Durable worker fencing and database operation dispatch and receipt integration",
+        "Executor capabilities listed in implementation.missing_primitives"
+      ],
       "chart": {
         "approved_at": "2026-12-02T13:35:11Z",
         "approved_by": "delegated-parent",
@@ -16,7 +19,7 @@
       },
       "family": "database_user",
       "implementation": {
-        "commit": null,
+        "commit": "21db4b17ea",
         "missing_primitives": [
           "Exact-run and OID-bound PostgreSQL sessions and receipts",
           "PostgreSQL role and ACL preflight reads",
@@ -24,13 +27,15 @@
           "PostgreSQL schema, relation and default ACL actions",
           "Fresh PostgreSQL login attestation"
         ],
-        "rust_modules": [],
-        "status": "not_started",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/database/user_create.rs"
+        ],
+        "status": "in_progress",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "database_user.create",
-      "stage": "approved",
+      "stage": "in_progress",
       "swamp_proofs": [
         {
           "case_id": "migration-database-user-create-php",
@@ -41,11 +46,21 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T13:33:04.389Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database_user/create/proof.yaml"
+        },
+        {
+          "case_id": "database_user-create-paired-admission",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database_user/create/evidence/candidate-admission.json",
+          "notes": "Private Rust admission proof passed with stock PHP effect and zero fixture leftovers. Fresh host mutations were refused before dispatch.",
+          "php_vs_rust_parity": false,
+          "run_id": "782b64f7-835e-448a-b02f-1fb78860d6fe",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:15:46.809Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database_user/create/paired-proof.yaml"
         }
       ]
     }
   },
   "owner_instance": "mig-database",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:35:11Z"
+  "updated_at": "2026-12-02T14:17:26Z"
 }

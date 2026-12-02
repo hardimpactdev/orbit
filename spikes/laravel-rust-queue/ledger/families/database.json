@@ -3,7 +3,11 @@
   "family": "database",
   "operations": {
     "database.create": {
-      "blockers": [],
+      "blockers": [
+        "Durable worker fencing and database operation dispatch and receipt integration",
+        "Executor capabilities listed in implementation.missing_primitives",
+        "Admission collision checks for hashed owner names on long slugs"
+      ],
       "chart": {
         "approved_at": "2026-12-02T13:36:13Z",
         "approved_by": "delegated-parent",
@@ -16,7 +20,7 @@
       },
       "family": "database",
       "implementation": {
-        "commit": null,
+        "commit": "494ba27409",
         "missing_primitives": [
           "Exact Docker-run and PostgreSQL cluster binding",
           "Sealed PostgreSQL credential custody",
@@ -26,13 +30,15 @@
           "PUBLIC and schema ACL actions",
           "Fresh owner login attestation"
         ],
-        "rust_modules": [],
-        "status": "not_started",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/database/create.rs"
+        ],
+        "status": "in_progress",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "database.create",
-      "stage": "approved",
+      "stage": "in_progress",
       "swamp_proofs": [
         {
           "case_id": "mig-database-create-stock",
@@ -43,11 +49,24 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T13:33:49.348Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database/create/proof.yaml"
+        },
+        {
+          "case_id": "database-create-paired-admission",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database/create/evidence/candidate-admission.json",
+          "notes": "Private Rust admission proof passed with stock PHP effect and zero fixture leftovers. Fresh host mutations were refused before dispatch.",
+          "php_vs_rust_parity": false,
+          "run_id": "f7dbaffb-c2f9-46d8-8321-debfaa1400b0",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:10:26.350Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database/create/proof.yaml"
         }
       ]
     },
     "database.destroy": {
-      "blockers": [],
+      "blockers": [
+        "Durable worker fencing and database operation dispatch and receipt integration",
+        "Executor capabilities listed in implementation.missing_primitives"
+      ],
       "chart": {
         "approved_at": "2026-12-02T13:36:13Z",
         "approved_by": "delegated-parent",
@@ -60,7 +79,7 @@
       },
       "family": "database",
       "implementation": {
-        "commit": null,
+        "commit": "494ba27409",
         "missing_primitives": [
           "Exact Docker-run and PostgreSQL cluster binding",
           "Sealed PostgreSQL credential custody",
@@ -68,13 +87,15 @@
           "Blocker reads",
           "Durable connection fencing and guarded restoration"
         ],
-        "rust_modules": [],
-        "status": "not_started",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/database/destroy.rs"
+        ],
+        "status": "in_progress",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "database.destroy",
-      "stage": "approved",
+      "stage": "in_progress",
       "swamp_proofs": [
         {
           "case_id": "mig-database-destroy-stock",
@@ -85,11 +106,25 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T13:35:16.602Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database/destroy/proof.yaml"
+        },
+        {
+          "case_id": "database-destroy-paired-admission",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database/destroy/evidence/candidate-admission.json",
+          "notes": "Private Rust admission proof passed with stock PHP effect and zero fixture leftovers. Fresh host mutations were refused before dispatch.",
+          "php_vs_rust_parity": false,
+          "run_id": "5334eca0-d504-4c3d-ab20-0608caf3a9ed",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:12:56.171Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database/destroy/proof.yaml"
         }
       ]
     },
     "database.import": {
-      "blockers": [],
+      "blockers": [
+        "Durable worker fencing and database operation dispatch and receipt integration",
+        "Executor capabilities listed in implementation.missing_primitives",
+        "Decryption of stored import credentials"
+      ],
       "chart": {
         "approved_at": "2026-12-02T13:36:13Z",
         "approved_by": "delegated-parent",
@@ -102,19 +137,21 @@
       },
       "family": "database",
       "implementation": {
-        "commit": null,
+        "commit": "494ba27409",
         "missing_primitives": [
           "Exact Docker-run and PostgreSQL cluster binding",
           "Sealed PostgreSQL credential custody",
           "Guarded plain pg_dump loader with stock file, emptiness and result semantics"
         ],
-        "rust_modules": [],
-        "status": "not_started",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/database/import.rs"
+        ],
+        "status": "in_progress",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "database.import",
-      "stage": "approved",
+      "stage": "in_progress",
       "swamp_proofs": [
         {
           "case_id": "mig-database-import-stock",
@@ -124,6 +161,16 @@
           "run_id": "b68548f7-8301-4df8-9d6d-f1e1af698d36",
           "verdict": "passed",
           "verified_at": "2026-12-02T13:33:54.865Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database/import/proof.yaml"
+        },
+        {
+          "case_id": "database-import-paired-admission",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database/import/evidence/candidate-admission.json",
+          "notes": "Private Rust admission proof passed with stock PHP effect and zero fixture leftovers. Fresh host mutations were refused before dispatch.",
+          "php_vs_rust_parity": false,
+          "run_id": "cdf1daf9-0997-4f3f-ac7e-3773ade195b7",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:15:11.991Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database/import/proof.yaml"
         }
       ]
@@ -294,5 +341,5 @@
   },
   "owner_instance": "mig-database",
   "schema_version": 1,
-  "updated_at": "2026-12-02T14:13:21Z"
+  "updated_at": "2026-12-02T14:17:09Z"
 }

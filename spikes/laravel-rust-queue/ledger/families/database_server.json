@@ -3,7 +3,10 @@
   "family": "database_server",
   "operations": {
     "database_server.close": {
-      "blockers": [],
+      "blockers": [
+        "Durable worker fencing and database operation dispatch and receipt integration",
+        "Executor capabilities listed in implementation.missing_primitives"
+      ],
       "chart": {
         "approved_at": "2026-12-02T13:35:11Z",
         "approved_by": "delegated-parent",
@@ -16,19 +19,21 @@
       },
       "family": "database_server",
       "implementation": {
-        "commit": null,
+        "commit": "21db4b17ea",
         "missing_primitives": [
           "Exact-run Valkey ACL update and persistence readback",
           "Sealed credential input",
           "Fresh unauthenticated Valkey endpoint probe"
         ],
-        "rust_modules": [],
-        "status": "not_started",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/database/server_close.rs"
+        ],
+        "status": "in_progress",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "database_server.close",
-      "stage": "approved",
+      "stage": "in_progress",
       "swamp_proofs": [
         {
           "case_id": "migration-database-server-close-php",
@@ -39,11 +44,24 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T13:26:56.649Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database_server/close/proof.yaml"
+        },
+        {
+          "case_id": "database_server-close-paired-admission",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database_server/close/evidence/candidate-admission.json",
+          "notes": "Private Rust admission proof passed with stock PHP effect and zero fixture leftovers. Fresh host mutations were refused before dispatch.",
+          "php_vs_rust_parity": false,
+          "run_id": "e1497bef-7e6d-4ad4-8c25-4282e5e8f676",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:11:17.342Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database_server/close/paired-proof.yaml"
         }
       ]
     },
     "database_server.create": {
-      "blockers": [],
+      "blockers": [
+        "Durable worker fencing and database operation dispatch and receipt integration",
+        "Executor capabilities listed in implementation.missing_primitives"
+      ],
       "chart": {
         "approved_at": "2026-12-02T13:35:11Z",
         "approved_by": "delegated-parent",
@@ -56,7 +74,7 @@
       },
       "family": "database_server",
       "implementation": {
-        "commit": null,
+        "commit": "21db4b17ea",
         "missing_primitives": [
           "Volume mount-root and provenance attestation",
           "Sealed exclusive ACL-file creation",
@@ -64,13 +82,15 @@
           "Exact-run spec and health readback",
           "Authenticated and unauthenticated Valkey endpoint probes"
         ],
-        "rust_modules": [],
-        "status": "not_started",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/database/server_create.rs"
+        ],
+        "status": "in_progress",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "database_server.create",
-      "stage": "approved",
+      "stage": "in_progress",
       "swamp_proofs": [
         {
           "case_id": "migration-database-server-create-php",
@@ -81,11 +101,24 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T13:33:20.145Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database_server/create/proof.yaml"
+        },
+        {
+          "case_id": "database_server-create-paired-admission",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database_server/create/evidence/candidate-admission.json",
+          "notes": "Private Rust admission proof passed with stock PHP effect and zero fixture leftovers. Fresh host mutations were refused before dispatch.",
+          "php_vs_rust_parity": false,
+          "run_id": "16f2acab-0323-48af-9e1e-b993511f0dcf",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:03:30.463Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database_server/create/paired-proof.yaml"
         }
       ]
     },
     "database_server.destroy": {
-      "blockers": [],
+      "blockers": [
+        "Durable worker fencing and database operation dispatch and receipt integration",
+        "Executor capabilities listed in implementation.missing_primitives"
+      ],
       "chart": {
         "approved_at": "2026-12-02T13:35:11Z",
         "approved_by": "delegated-parent",
@@ -98,17 +131,19 @@
       },
       "family": "database_server",
       "implementation": {
-        "commit": null,
+        "commit": "21db4b17ea",
         "missing_primitives": [
           "Expected Docker container ID fencing and authoritative absence by ID and name"
         ],
-        "rust_modules": [],
-        "status": "not_started",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/database/server_destroy.rs"
+        ],
+        "status": "in_progress",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "database_server.destroy",
-      "stage": "approved",
+      "stage": "in_progress",
       "swamp_proofs": [
         {
           "case_id": "migration-database-server-destroy-php",
@@ -119,11 +154,21 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T13:25:45.333Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database_server/destroy/proof.yaml"
+        },
+        {
+          "case_id": "database_server-destroy-paired-admission",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database_server/destroy/evidence/candidate-admission.json",
+          "notes": "Private Rust admission proof passed with stock PHP effect and zero fixture leftovers. Fresh host mutations were refused before dispatch. Record-only removal also passed through SQLite, PHP polling, replay and fingerprint conflict.",
+          "php_vs_rust_parity": false,
+          "run_id": "c3db77b9-c9ab-4409-a2d2-31f5fd4fefa8",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:08:18.543Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database_server/destroy/paired-proof.yaml"
         }
       ]
     }
   },
   "owner_instance": "mig-database",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:35:11Z"
+  "updated_at": "2026-12-02T14:17:26Z"
 }
