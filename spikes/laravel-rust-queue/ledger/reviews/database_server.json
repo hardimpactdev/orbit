@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "family": "database_server",
+  "status": "approved",
+  "reviewer": "claude-opus-5-5",
+  "reviewed_at": "2026-12-02T23:17:50Z",
+  "commit": "ec57f3e0191ba53e436003747147d732421711b9",
+  "blocking_findings": [],
+  "notes": "Read-only approval on the pinned candidate. Existing signed evidence was inspected without replay. Nonblocking routing and receipt-bound close issues remain before enabling routing."
+}
