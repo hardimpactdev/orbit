@@ -66,6 +66,12 @@ run_owner() (
                 {proof_run_id:(.id // .runId),status,failed_steps:[.jobs[]?.steps[]? | select(.status=="failed") | .name]}' >&2 || true
             orbit cat "$base/terminal.json" 2>/dev/null | jq -ce '.data | select(type == "object") |
                 {operation_status:.status,error_code:(.error.code // .error_code)}' >&2 || true
+            for workflow in product fleet-release-node node-cli-install; do
+                orbit cat "$base/$workflow-history.json" 2>/dev/null | jq -ce --arg workflow "$workflow" '
+                    {workflow:$workflow,product_run_id:.id,status,steps:[.. | objects |
+                        select((.status == "failed" or .status == "skipped") and (.name | type == "string")) |
+                        {name,status}]}' >&2 || true
+            done
             orbit grep -E '^(gateway (launch|runtime) error line [0-9]+|artifact readiness: (Caddy|curl) exit [0-9]+)$' "$base/launch.err" >&2 || true
         fi
         if (( owns_unit )); then

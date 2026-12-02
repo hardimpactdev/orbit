@@ -122,7 +122,22 @@ touch "$base/ready"
 cd "$base/driver-repo"
 args=(--input "fixture=${base##*/}")
 if [[ $scenario == rollout ]]; then args+=(--input "driver=$base/driver"); fi
-swamp workflow run "$workflow" "${args[@]}" --skip-reports --timeout 7m --json >"$base/proof.json" 2>"$base/proof.log"
+if ! swamp workflow run "$workflow" "${args[@]}" --skip-reports --timeout 7m --json >"$base/proof.json" 2>"$base/proof.log"; then
+    if [[ $owner == stock-php && -s $base/operation-audit.json ]]; then
+        product=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("run_id") or "")' "$base/operation-audit.json")
+        if [[ $product =~ ^[0-9a-f-]{36}$ ]]; then
+            swamp workflow history get "$product" --server ws://127.0.0.1:9418 \
+                --token-file "$base/serve-driver.token" --json >"$base/product-history.json" 2>/dev/null || true
+            if [[ $scenario == cli_converge ]]; then
+                for child in fleet-release-node node-cli-install; do
+                    swamp workflow history get "$child" --server ws://127.0.0.1:9418 \
+                        --token-file "$base/serve-driver.token" --json >"$base/$child-history.json" 2>/dev/null || true
+                done
+            fi
+        fi
+    fi
+    exit 1
+fi
 python3 - "$base" <<'PYTHON'
 import json
 import sys

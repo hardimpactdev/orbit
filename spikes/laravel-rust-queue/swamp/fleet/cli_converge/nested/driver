@@ -100,7 +100,10 @@ terminal)
         api "/api/v1/operations/$id" >"$base/terminal.json"
         status=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["data"]["status"])' "$base/terminal.json")
         [[ $status == succeeded ]] && break
-        [[ $status == queued || $status == running || $status == waiting ]] || exit 1
+        if [[ $status != queued && $status != running && $status != waiting ]]; then
+            php "$base/seed.php" inspect "$base" >"$base/operation-audit.json"
+            exit 1
+        fi
         sleep 2
     done
     [[ ${status:-} == succeeded ]]
