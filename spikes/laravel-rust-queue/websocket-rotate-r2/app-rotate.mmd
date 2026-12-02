@@ -1,0 +1,81 @@
+sequenceDiagram
+  %% Optimized R2 for keyed unattached App Rotate through shared WebSocket admission, with PHP preparing the replacement ciphertext.
+  %% R1 620aa1d9281aac9e12e07f5ba4d1ebbda35a8bf3, chart 6fbec850d05de6147ee314042481917339ac3011, brief 472ad05931f3590ea0863b1bd5b014a2b3b2458a.
+  %% Stock 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4. Shared Create deb2d59d13ed58e5ff43fb27667823e021324609. Retain app-rotate-revokes-old-secret.
+  %% Existing docs/cli/websocket/app-rotate.mmd 308628093694178b6b859e29c115b16af61fd797. Historical attached/offline proposal stays pinned in the brief.
+  %% status: draft
+  %% command: websocket:app:rotate
+  %% kind: websocket.app_rotate
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane PHP icon=gateway pill=intent tone=blue
+  %% lane RS icon=gateway pill=admission tone=purple
+  %% lane RV icon=server pill=target tone=amber
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant PHP as PHP Gateway<br/>ingress and closer
+  participant RS as Rust Gateway<br/>scoped admission
+  participant RV as Reverb<br/>serving runtime
+  CLI->>PHP: websocket:app:rotate<br/>NAME
+  %%> Command:
+  %%> - `orbit websocket:app:rotate NAME`
+  %%> - syntax: `<name> [--force] [--operation-key=KEY] [--json]`
+  %%> - The CLI confirms the action. Send ordinary POST /api/v1/websocket-apps/{name}/rotate through authenticated ingress.
+  Note over PHP: Authorize and select<br/>keyed replay · presence sample
+  %%> Requirements:
+  %%> - Enforce active WireGuard identity and Gateway access. Check the original request fingerprint against the generic kind/key and aliases before selection. Exact replay returns the original Operation. Reusing the key with a different fingerprint refuses.
+  %%> - Select Rotate v1 only for ordinary keyed nonreserved unattached disposable apps. One by-name selector query with embedded attachment EXISTS samples presence without reading the secret. A known attachment selects the stock PHP path before forwarding. An absent app samples empty so under-writer replay and missing precedence still apply.
+  %%> - Disabled scope, other versions, unkeyed or reserved names remain on stock PHP. Attached rotation keeps stored environment projection and the historical offline proposal. Any later env:sync and reload are separate calls.
+  PHP->>RS: Forward selected Rotate<br/>one private exchange
+  %%> How:
+  %%> - Add the scoped POST to the shared private listener. Pass authenticated actor, matched name, key/fingerprint, request ID, exact version policy and the empty selection shape. PHP uses Str::random(40) and the unsaved WebSocketApp encrypted cast for only the new raw ciphertext. No prior secret read, plaintext/key transfer, new app identity or external preparation call.
+  %%> - A local preparation failure sends only absent replacement material. Keep the existing protected transport and PHP-only key environment. Scrub payload, ciphertext and error detail as Create does. A selected refusal or uncertain response never switches owner.
+  Note over RS: Guard the registry write<br/>actor key · name · targets
+  %%> Requirements:
+  %%> - Acquire the stock SQLite writer. Check actor/key and exact rotate/name before a fresh app lookup. Use an existing UUID receipt for a matching replay. Once the app is found and accepted as nonreserved, one guarded target observation confirms emptiness and supplies both empty output lists.
+  %%> - If a target is present after the empty sample, fail 409 websocket.attachments_changed. No second owner. A fresh path handles preparation or write failure after these stock guards and before Gateway root, late generic replay or version.
+  alt Admission commits or replays
+    Note over RS: Rotate and record receipt<br/>one atomic SQLite commit
+    %%> Result:
+    %%> - Stage replacement ciphertext and increment credential_generation for the resolved app ID and return the new value. Preserve app ID/key. Advance once and save the UUID receipt with returned generation, epoch/revision and secret-free app plus instance_rollout. The fresh lists are empty and both rollout flags stay true.
+    %%> - Resolve the active Gateway, late generic replay and exact version/fence in stock order after those staged writes. Late replay or refusal rolls back. Insert the stock queued sequence-1 numeric record and reuse the redacted shared notice snapshot before commit.
+    RS-->>PHP: Return durable receipt<br/>commit before private 202
+    %%> Returns:
+    %%> - Validate the original numeric/UUID pair, app and rollout shape and private stored generation using shared receipt code extended for Rotate. A replay uses the saved generation/rollout without comparing it to a later app. Keep generation out of public result bodies.
+    PHP-->>CLI: 202 Accepted<br/>numeric ID · request ID
+    %%> What it does:
+    %%> - One existing PHP consumer claims the committed redacted sequence-1 notice for orbit. Public receipt contains the original data shape. The notice starts no runtime refresh or execution event.
+  else Refused or unavailable
+    PHP--xCLI: Public refusal<br/>stock API error
+    %%> Result:
+    %%> - Preserve actor/key conflict, missing and reserved refusal before drift, and the stock Gateway/key/version errors after staging. Selected dependency or transport unavailability gives websocket.gateway_unavailable (503). Keep the selected owner. No refusal commits secret, generation, revision, receipt or notice changes.
+  end
+  opt Reverb process boots independently
+    RV->>PHP: Register runtime boot<br/>WireGuard + bearer · 204
+    %%> Requirements:
+    %%> - Stock PHP authenticates the required runtime token against the active peer and runtime ID. A new boot resets report evidence and waits for its first snapshot. The case uses an already established serving boot.
+  end
+  loop Reconcile every 30 s
+    RV->>PHP: Pull and apply registry<br/>epoch:revision ETag · 200/304
+    %%> Result:
+    %%> - Stock PHP decrypts only for the authorized runtime snapshot. Reverb replaces the application provider and key map first, then marks and revokes only matching app sockets with 4201. The original unrelated socket stays open. Reconnect on the same public key.
+    %%> - Signatures for the current app use the replacement secret. A fresh otherwise-valid old-secret signature gives HTTP 401 and delivers no event. A replacement-secret signature delivers on the reconnected target socket.
+  end
+  loop After apply and on 5 s heartbeat
+    RV->>PHP: Report applied revision<br/>current boot + sequence · 204
+    %%> Requirements:
+    %%> - RefreshCoordinator waits for manager readiness, so no new report is sent while any revoked connection is closing. Require a later accepted report at the exact new revision and same runtime and boot for the comparison.
+    %%> - Stock PHP rejects wrong boot/epoch, future revisions and higher-sequence regressions. Repeated or older sequence does not renew freshness. Fetch failure can retain the latest applied state. An epoch change, regression or changed same-version contents requires a fresh process.
+  end
+  Note over PHP: Settle from reports<br/>or the minute queue job
+  %%> Result:
+  %%> - The one stock closer uses committed reports or the existing Redis Operations job. Require all required runtimes, no uncovered serving Node, fresh serving same-epoch reports at the requested revision or later, and exact app_id and saved credential_generation.
+  %%> - Close applied as succeeded. Removal or later rotation can supersede an open Rotate. Pending at age 300 s fails on the next closer invocation. Cancellation stops tracking and keeps the committed secret. Status reads do not settle it.
+  %%> - No machine order, engine delivery or runtime Swamp/Vault/control call. Count Reverb exchanges, notices and closer jobs separately.
+  loop Follow the admitted Operation
+    CLI->>PHP: operation:show ID<br/>recorded status read
+    %%> How:
+    %%> - Numeric status persists. The authorized UUID read returns saved redacted app and rollout data plus live required-runtime coverage.
+    PHP-->>CLI: Status and result<br/>durable Operation record
+    %%> Requirements:
+    %%> - Plan app-rotate-revokes-old-secret with the stock comparator on the same pinned fixture topology. Require close 4201, same key, old-signature 401 with no event, new-signature delivery, original control socket survival and accepted matching report. Verify cleanup independently.
+  end
