@@ -1,0 +1,276 @@
+{
+  "case": "orbit doctor --node=3 --family=role --json",
+  "scope": "one authorized ordinary CLI POST per backend on Beast 4225 WireGuard, explicit managed Linux non-Gateway Node with a non-null agent marker and role family only",
+  "public_only_outside_durable_calls": 132,
+  "approval": {
+    "decision_commit": "688b6541e5c919219941c386d8e820c70f1258d1",
+    "chart_commit": "727ee2b0f77bbb71f1c0c9c1f048cf0c9138220b",
+    "chart_blob": "19da5c2185c5d6dcb5e3f387501696209503d853",
+    "brief_blob": "364409dd286fddbf7dc5992cffa6bfa9a21def5b",
+    "parent_r2_review_commit": "a4936d83c35a1b8e30f0e25df9e026144c63704d",
+    "parent_r2_review_blob": "ca2cb72c075a59098e73b4536bb7c8ace41a946d"
+  },
+  "source": {
+    "approval": "688b6541e5c919219941c386d8e820c70f1258d1",
+    "chart_commit": "727ee2b0f77bbb71f1c0c9c1f048cf0c9138220b",
+    "stock_php_and_cli": "12e31ef8ce39ace868fe9f44cd52f7fceba54c3a",
+    "rust_precedent": "14c3cb29ca0b9101d8733bc1a7384fc4470b145e",
+    "implementation": "d533945141943ed7b6b4305f56361bd957ecebec",
+    "matched_tree": "0dc2b409e27b2dede2cc03b301c12032b973091e",
+    "fixture_commit": "36fcf011e85d681df141cbe1937eab9cbe832429",
+    "rust_sha256": "5b8e72d60d26fc79ab625982eb6e1a83f360b4b7353afaa0461a1d90cf001f7e"
+  },
+  "cli_source_sha256": {
+    "apps/cli/orbit": "cb8c4c14b55201ef19a0c5db61aa1a1035c746c22ebeb318443b3fd326220b3c",
+    "apps/cli/composer.lock": "9395cad916b363018d71f891c39ec4cda3352550da87b9107d668205b6bbc41a",
+    "apps/cli/app/Commands/Doctor/DoctorCommand.php": "f42b037b7c1cf3f0ab507155a3917ad6561b82154935b769bf7db41e00301c84",
+    "packages/php-sdk/src/Requests/Doctor/RunDoctorRequest.php": "615e452d5c34c9d288c3b941f1c67b8e96e8846a4cf2ae5952a4916d084065bf",
+    "packages/php-sdk/src/Responses/Doctor/DoctorReportResponse.php": "2121e5719e3055cc7e52834e15a6b9fc48460762d929766d0fe5f07bc98f02fc"
+  },
+  "build": {
+    "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+    "command": "cargo build --release --locked --offline --jobs 1",
+    "cargo_incremental": 0,
+    "cargo_profile_release_debug": 0,
+    "elapsed_seconds": 59.79,
+    "elf": {
+      "path": "/home/agent/orbit-doctor-r3-local/release-d533945141/orbit-gateway-laravel-rust-queue",
+      "sha256": "5b8e72d60d26fc79ab625982eb6e1a83f360b4b7353afaa0461a1d90cf001f7e"
+    },
+    "elf_size_bytes": 55689560,
+    "elf_build_id": "8b8419deca3a9f56559008714978f7e48cdfcf86",
+    "log": {
+      "path": "/home/agent/orbit-doctor-r3-local/cargo-release-d533945141.log",
+      "sha256": "e45d4e871526a699b894531fecab0ecd83da934f1a0834e3aadc60069c4b74a3"
+    },
+    "compiler_release_utc": "2026-12-02T04:30:57Z"
+  },
+  "swamp": {
+    "workflow": "doctor-inspect-r3-pair",
+    "workflow_id": "913cbb83-5db9-4add-ac15-56f88d6eb8ca",
+    "run_id": "36349461-5b41-4a31-bf5a-e8f287d51766",
+    "started_at": "2026-12-02T04:38:22.594Z",
+    "completed_at": "2026-12-02T04:38:27.736Z",
+    "job": "comparison",
+    "job_started_at": "2026-12-02T04:38:22.606Z",
+    "job_completed_at": "2026-12-02T04:38:27.733Z",
+    "command_shell_model_id": "e5ba6c20-0843-41ac-bd17-4ce501918c40",
+    "steps": [
+      {
+        "name": "ordinary-cli-pair",
+        "status": "succeeded",
+        "artifacts": [
+          {
+            "name": "result",
+            "dataId": "22b67932-6701-4710-87a5-7f3b95e277fa",
+            "version": 1
+          },
+          {
+            "name": "log",
+            "dataId": "ac6495a4-f756-49ec-b22d-416e40e824b1",
+            "version": 1
+          },
+          {
+            "name": "report-swamp-method-summary",
+            "dataId": "3749c887-5dd8-44ba-8fe1-fe306cb61c03",
+            "version": 1
+          },
+          {
+            "name": "report-swamp-method-summary-json",
+            "dataId": "1740061f-d4cb-49eb-a5fc-0e217c686db9",
+            "version": 1
+          }
+        ]
+      },
+      {
+        "name": "verified-and-disposed",
+        "status": "succeeded",
+        "artifacts": []
+      }
+    ],
+    "run_artifacts": [
+      {
+        "name": "report-swamp-workflow-summary",
+        "dataId": "4b75634b-4cbe-4ec1-824c-4bea94800630",
+        "version": 1
+      },
+      {
+        "name": "report-swamp-workflow-summary-json",
+        "dataId": "24851cb0-b0e2-4483-bf67-8b3bbce28a7f",
+        "version": 1
+      }
+    ],
+    "verdict": "succeeded"
+  },
+  "fixture_database": {
+    "device": 12583033,
+    "inode": 6026884
+  },
+  "expected_and_observed_report": {
+    "healthy": false,
+    "nodes": [
+      {
+        "node_id": 3,
+        "node_name": "fixture-observed",
+        "healthy": false,
+        "families": [
+          {
+            "family": "role",
+            "status": "unverifiable",
+            "checked": 4,
+            "issues": [
+              {
+                "code": "role.lifecycle_not_active",
+                "kind": "drift",
+                "resource_type": "role",
+                "resource_id": 11,
+                "resource_name": "app-dev",
+                "summary": "Role lifecycle is not active.",
+                "expected": "active",
+                "observed": "failed"
+              },
+              {
+                "code": "role.inspection_failed",
+                "kind": "unverifiable",
+                "resource_type": "role",
+                "resource_id": "node:3",
+                "resource_name": "fixture-observed",
+                "summary": "One or more checks have no usable fact from the Node agent.",
+                "expected": "verifiable",
+                "observed": "unverifiable"
+              },
+              {
+                "code": "role.services_inactive",
+                "kind": "drift",
+                "resource_type": "role",
+                "resource_id": 13,
+                "resource_name": "app-prod",
+                "summary": "A role service is not active.",
+                "expected": "active",
+                "observed": "caddy.service: not-found/not-found"
+              }
+            ]
+          }
+        ],
+        "agent": {
+          "state": "offline",
+          "since": "2026-01-01T00:00:00Z"
+        }
+      }
+    ],
+    "summary": {
+      "nodes": 1,
+      "families": 1,
+      "checks": 4,
+      "drift": 2,
+      "unverifiable": 1,
+      "informational": 0
+    }
+  },
+  "measurements": {
+    "stock": {
+      "public_http_status": 200,
+      "request_id": "d5977029-f42a-476a-83e1-97ea5229c604",
+      "cli_exit": 1,
+      "scoped_selects": 5,
+      "scoped_select_sequence": [
+        "controller_node",
+        "action_node",
+        "report_node",
+        "facts",
+        "ordered_roles"
+      ],
+      "activity_caller_selects": 1,
+      "activity_target_selects": 1,
+      "other_sql_statements": 23,
+      "activity_writes": [
+        "insert",
+        "update"
+      ],
+      "activity_id": 1,
+      "activity_notice_events": 2,
+      "reverb_configured": false,
+      "private_exchanges": 0,
+      "operations": 0,
+      "jobs": 0,
+      "node_clock_reads": 0,
+      "signed_orders": 0,
+      "product_swamp_calls": 0,
+      "facts_and_problems_unchanged": true,
+      "public_server_duration_ms": 121.979
+    },
+    "rust": {
+      "public_http_status": 200,
+      "request_id": "d93fa47d-b92b-48df-9cbe-7b1fcfb77b65",
+      "cli_exit": 1,
+      "scoped_selects": 5,
+      "scoped_select_sequence": [
+        "controller_node",
+        "action_node",
+        "report_node",
+        "facts",
+        "ordered_roles"
+      ],
+      "activity_caller_selects": 1,
+      "activity_target_selects": 1,
+      "other_sql_statements": 23,
+      "activity_writes": [
+        "insert",
+        "update"
+      ],
+      "activity_id": 2,
+      "activity_notice_events": 2,
+      "reverb_configured": false,
+      "private_exchanges": 1,
+      "operations": 0,
+      "jobs": 0,
+      "node_clock_reads": 0,
+      "signed_orders": 0,
+      "product_swamp_calls": 0,
+      "facts_and_problems_unchanged": true,
+      "public_server_duration_ms": 251.019
+    }
+  },
+  "measurement_notes": [
+    "The five Doctor SELECTs are the controller target, action target, final report Node, Host/Units/Ufw facts, and ID-ordered roles SELECTs.",
+    "Each leg also recorded 22 peer/access-authority SELECTs, two Activity SELECTs, two Activity writes and one realtime discovery SELECT. The Activity notice events were observed after the response. The fixture had no configured Reverb destination.",
+    "The public request-ID header, body and CLI JSON agreed within each leg. The observed one-request durations include PHP and fixture instrumentation and are not estimates of a general speed difference.",
+    "The selected Rust process held zero SQLite descriptors at the observation and the evaluator uses no database, cache or filesystem observer."
+  ],
+  "prior_extension": {
+    "evidence_commit": "818c87c8a6f906049ca791921170b580f9ed2c1d",
+    "elf_sha256": "a6d37233e7925ff768419f34cbfb8339d98b5e72d52d6821743102555d4cf642",
+    "failed_build_log_sha256": "193cd6bdaeaba52ea5616763b9c1c7c624caeb4712071692122669fbd5cca412"
+  },
+  "cleanup": "runtime_dir_gone=yes listener_gone=yes caller_profile_removed=yes gateway_stage_removed=yes caller_stage_removed=yes staged_elf_removed=yes retained_history_and_artifacts=yes immutable_elf_retained=yes",
+  "retained_evidence": {
+    "comparison": {
+      "path": "/home/agent/orbit-doctor-r3-local/native-36349461-5b41-4a31-bf5a-e8f287d51766/comparison.json",
+      "sha256": "349302dc3391ed1d0a799baa046c89ee9f471a012516fb8d0e322a9cf4f32c8e"
+    },
+    "history": {
+      "path": "/home/agent/orbit-doctor-r3-local/native-36349461-5b41-4a31-bf5a-e8f287d51766/history.yaml",
+      "sha256": "a604a688b259b25f7370a1142b94a2b6ea616b94c50190e6a2745545fd1afe25"
+    },
+    "artifact_and_observation_manifest": {
+      "path": "/home/agent/orbit-doctor-r3-local/native-36349461-5b41-4a31-bf5a-e8f287d51766/observations.sha256",
+      "sha256": "7791bca181073f4024f84ade89fc798923b3e531dd226001fafab80f851dc19c"
+    },
+    "cleanup": {
+      "path": "/home/agent/orbit-doctor-r3-local/native-36349461-5b41-4a31-bf5a-e8f287d51766/verified-cleanup",
+      "sha256": "e8d81a87f40b187ed202765041d6657334b77412d9d70e4b29e7fba49821630f"
+    },
+    "focused_php": {
+      "path": "/home/agent/orbit-doctor-r3-local/local-php-check.log",
+      "sha256": "38934a0b0fc37a5ad7f21db63145a63e9cb71247d991f795a97dbc541c5836d7"
+    },
+    "focused_real_socket": {
+      "path": "/home/agent/orbit-doctor-r3-local/local-reader-check.log",
+      "sha256": "dc3ade5203b1d1bb97547a0d01c74431af83090bfca5b894b8ee1acdf5e3aa86"
+    },
+    "task_ci_plan_only": {
+      "path": "/home/agent/orbit-doctor-r3-local/task-check-ci-plan.log",
+      "sha256": "61537e963c7a3a0b6934238321c1667b7dd991147cd2e234927018f1a3a8bad4"
+    }
+  }
+}
