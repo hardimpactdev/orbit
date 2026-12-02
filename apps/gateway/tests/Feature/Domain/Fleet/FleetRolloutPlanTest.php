@@ -1186,3 +1186,32 @@ it('holds the same publication lease across native rollout, CLI convergence and 
     $converge = $startConverge();
     expect(DB::table('fleet_publication_leases')->where('node_id', $node)->value('operation_id'))->toBe($converge->id);
 });
+
+it('projects an ordered CLI receipt result and settles its publication lease', function (): void {
+    $store = app(OperationStore::class);
+    $first = $this->nodes['dev'];
+    $second = $this->nodes['prod'];
+    $operation = $store->create('fleet.cli_converge', 'fleet', $first, $first, ['nodes' => [
+        ['node_id' => $first, 'release' => ['version' => '0.9001.0']],
+        ['node_id' => $second, 'release' => ['version' => '0.9001.0']],
+    ]], null, null, lockKey: 'cli-receipt-proof', prepareNativeStart: false, workerPublication: true);
+    DB::table('fleet_publication_leases')->insert(['node_id' => $first, 'operation_id' => $operation->id]);
+    $rows = [
+        ['node_id' => $first, 'outcome' => 'failed', 'ok' => false, 'step' => 'cli',
+            'cli_version' => null, 'agent_version' => null, 'error_code' => 'cli.install_failed'],
+        ['node_id' => $second, 'outcome' => 'pending', 'ok' => false, 'step' => 'admission',
+            'cli_version' => null, 'agent_version' => null, 'error_code' => null],
+    ];
+    $now = now()->getTimestampMs();
+    $store->change($operation, ['status' => OperationStatus::Running, 'state' => ['engine' => [
+        'owner' => 'rust', 'started_ms' => $now - 1000, 'finished_ms' => $now, 'cli_nodes' => $rows,
+        'receipt_plan' => ['kind' => 'fleet.cli_converge'],
+        'receipt_outcome' => ['status' => 'failed', 'timed_out' => false, 'failed_step' => $first.'-profile'],
+    ]]]);
+    app(\App\Infrastructure\Engine\RustReceiptSettlement::class)->apply($operation->id);
+
+    $operation->refresh();
+    expect($operation->status)->toBe(OperationStatus::Failed)
+        ->and($operation->result)->toBe(['nodes' => $rows, 'error_code' => 'cli.install_failed'])
+        ->and(DB::table('fleet_publication_leases')->where('operation_id', $operation->id)->exists())->toBeFalse();
+});

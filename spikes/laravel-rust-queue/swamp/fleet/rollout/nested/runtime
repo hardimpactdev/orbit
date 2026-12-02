@@ -4,6 +4,8 @@ trap 'printf "gateway runtime error line %s\n" "$LINENO" >&2' ERR
 umask 077
 base=$1
 owner=$(<"$base/owner")
+scenario=$(<"$base/scenario")
+workflow=$(<"$base/workflow")
 export HTTP_PROXY= HTTPS_PROXY= ALL_PROXY= http_proxy= https_proxy= all_proxy=
 cd "$base/repo"
 swamp serve --repo-dir "$base/repo" --port 9418 --host 127.0.0.1 --auth-mode token --admins user:nckrtl \
@@ -92,7 +94,12 @@ php "$base/seed.php" bus "$base" >"$base/bus-configuration.log" 2>&1
 "$base/nats" -DV -c "$base/nats.conf" >"$base/nats.log" 2>&1 &
 timeout 10 bash -c 'until (exec 3<>/dev/tcp/192.0.2.1/14222) 2>/dev/null; do sleep .1; done'
 if [[ $owner == rust ]]; then
-    export ORBIT_RUST_ENGINE_SOCKET="$base/engine.sock" ORBIT_RUST_RECEIPT_PLANS=fleet.rollout ORBIT_RUST_OBSERVER_ROLLOUT_NODES=2,3
+    export ORBIT_RUST_ENGINE_SOCKET="$base/engine.sock"
+    case "$scenario" in
+        rollout) export ORBIT_RUST_RECEIPT_PLANS=fleet.rollout ORBIT_RUST_OBSERVER_ROLLOUT_NODES=2,3 ;;
+        cli_converge) export ORBIT_RUST_RECEIPT_PLANS=fleet.cli_converge ORBIT_RUST_FLEET_CLI_NODES=2,3 ;;
+        *) exit 2 ;;
+    esac
     "$base/worker" engine:worker >"$base/rust.log" 2>&1 &
     timeout 10 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
 fi
@@ -113,7 +120,9 @@ for key in HOME ORBIT_HOME APP_ENV APP_DEBUG APP_KEY DB_CONNECTION DB_DATABASE O
 done >"$base/driver.env"
 touch "$base/ready"
 cd "$base/driver-repo"
-swamp workflow run observer-delivery-in-order --input "fixture=${base##*/}" --input "driver=$base/driver" --skip-reports --timeout 7m --json >"$base/proof.json" 2>"$base/proof.log"
+args=(--input "fixture=${base##*/}")
+if [[ $scenario == rollout ]]; then args+=(--input "driver=$base/driver"); fi
+swamp workflow run "$workflow" "${args[@]}" --skip-reports --timeout 7m --json >"$base/proof.json" 2>"$base/proof.log"
 python3 - "$base" <<'PYTHON'
 import json
 import sys
@@ -122,8 +131,13 @@ base = Path(sys.argv[1])
 audit = json.loads((base / "operation-audit.json").read_text())
 proof = json.loads((base / "proof.json").read_text())
 assert proof["status"] == "succeeded"
-print(json.dumps({"owner": audit["owner"], "proof_run_id": proof.get("runId") or proof["id"],
-                  "operation_id": audit["id"], "product_run_id": audit["run_id"],
-                  "ordered_outcomes": ["converged", "unchanged"], "restart_counts": [1, 0],
-                  "cli_profile_converge_unchanged": True, "leftovers": 0}))
+summary = {"owner": audit["owner"], "proof_run_id": proof.get("runId") or proof["id"],
+           "operation_id": audit["id"], "product_run_id": audit["run_id"], "leftovers": 0}
+if (base / "scenario").read_text().strip() == "cli_converge":
+    summary.update(scenario="cli-converge-versioned-profile", ordered_outcomes=["unchanged", "converged"],
+                   versioned_binary_and_profile_verified=True, observer_invocations_unchanged=True)
+else:
+    summary.update(ordered_outcomes=["converged", "unchanged"], restart_counts=[1, 0],
+                   cli_profile_converge_unchanged=True)
+print(json.dumps(summary))
 PYTHON

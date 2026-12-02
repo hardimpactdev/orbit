@@ -15,9 +15,12 @@ require 'vendor/autoload.php';
 $app = require 'bootstrap/app.php';
 $app->make(Kernel::class)->bootstrap();
 [$script, $action, $base] = $argv;
+$cli = trim(file_get_contents("$base/scenario")) === 'cli_converge';
+$kind = $cli ? 'fleet.cli_converge' : 'fleet.rollout';
 switch ($action) {
 case 'seed':
-    foreach (['gateway', 'stale-host', 'current-host'] as $index => $name) {
+    $names = $cli ? ['gateway', 'current-host', 'stale-host'] : ['gateway', 'stale-host', 'current-host'];
+    foreach ($names as $index => $name) {
         $pin = explode(' ', trim(file_get_contents("$base/$name.pub")));
         $ip = '192.0.2.'.($index + 1);
         $node = Node::withoutEvents(static fn () => Node::query()->create([
@@ -31,6 +34,9 @@ case 'seed':
             app(GatewayServingHost::class)->remember($node);
         } else {
             $node->roles()->create(['role' => 'app-dev', 'status' => 'active']);
+            if ($cli) {
+                $node->roles()->create(['role' => 'ci-runner', 'status' => 'active']);
+            }
         }
     }
     $revision = trim(file_get_contents("$base/revision"));
@@ -38,14 +44,22 @@ case 'seed':
         'phases' => ['verify' => ['version' => $revision]], 'duration_ms' => 0]);
     break;
 case 'plan':
-    echo json_encode(app(App\Actions\Fleet\FleetRolloutPlanAction::class)->execute(), JSON_THROW_ON_ERROR);
+    if ($cli) {
+        $membership = app(App\Domain\Fleet\FleetRolloutMembership::class);
+        $planner = app(App\Domain\Fleet\CliConvergePlan::class);
+        echo json_encode(array_map(static fn (Node $node): array => [
+            'id' => $node->id, 'eligible' => $planner::required($node), ...$planner->fleetInput($node),
+        ], $membership->members()), JSON_THROW_ON_ERROR);
+    } else {
+        echo json_encode(app(App\Actions\Fleet\FleetRolloutPlanAction::class)->execute(), JSON_THROW_ON_ERROR);
+    }
     break;
 case 'bus':
     file_put_contents("$base/nats.conf", str_replace('/var/lib/nats', "$base/jetstream", GatewayBus::config()));
     break;
 case 'ready':
     $bus = app(EngineBus::class);
-    $reads = ['file.read', 'file.download.ensure', 'systemd.unit.read', 'systemd.unit.executable.read', 'systemd.unit.restart'];
+    $reads = $cli ? ['executable.inspect', 'file.read', 'file.download.ensure', 'file.ensure'] : ['file.read', 'file.download.ensure', 'systemd.unit.read', 'systemd.unit.executable.read', 'systemd.unit.restart'];
     foreach ([2,3] as $node) {
         $bus->ensureNode($node);
         $deadline = hrtime(true) + 10_000_000_000;
@@ -63,17 +77,17 @@ case 'reconcile':
     break;
 case 'inspect':
     $operation = Operation::query()->sole();
-    if ($operation->kind !== 'fleet.rollout' || DB::getSchemaBuilder()->hasTable('fleet_publication_leases')
+    if ($operation->kind !== $kind || DB::getSchemaBuilder()->hasTable('fleet_publication_leases')
         && DB::table('fleet_publication_leases')->exists()) {
         throw new RuntimeException('Unexpected Operation or remaining publication lease.');
     }
     $steps = OperationEngineStep::query()->where('operation_id', $operation->id)->orderBy('id')
-        ->get(['name', 'node_id', 'action', 'status', 'done_ms', 'first_sent_ms', 'first_order_expires_ms']);
+        ->get(['name', 'node_id', 'action', 'status', 'done_ms', 'first_sent_ms', 'first_order_expires_ms', 'output']);
     echo json_encode(['id' => $operation->id, 'owner' => $operation->state['engine']['owner'] ?? 'php',
         'run_id' => $operation->state['swamp_run_id'] ?? null, 'steps' => $steps,
         'intent' => array_map(static fn (array $node): array => [
             'id' => $node['node_id'], 'skip_reason' => $node['skip_reason'], 'cli_release' => $node['release'],
-            'profile' => $node['profile'], 'agent_version' => $node['agent']['version'],
+            'profile' => $node['profile'], 'agent_version' => $node['agent']['version'] ?? null,
         ], $operation->input['nodes']),
     ], JSON_THROW_ON_ERROR);
     break;

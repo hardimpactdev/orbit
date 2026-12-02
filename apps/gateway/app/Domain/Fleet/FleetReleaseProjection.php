@@ -26,9 +26,13 @@ final readonly class FleetReleaseProjection implements DirectOperationProjection
     {
         $engine = ValidatedData::object($operation->state['engine'] ?? []);
         $outcome = ValidatedData::object($engine['receipt_outcome'] ?? []);
-        $nodes = $engine['rollout_nodes'] ?? null;
+        $nodes = match ($operation->kind) {
+            'fleet.rollout' => $engine['rollout_nodes'] ?? null,
+            'fleet.cli_converge' => $engine['cli_nodes'] ?? null,
+            default => null,
+        };
         $status = $outcome['status'] ?? null;
-        if ($operation->kind !== 'fleet.rollout' || ! is_array($nodes)
+        if (! is_array($nodes)
             || array_column($nodes, 'node_id') !== array_column((array) ($operation->input['nodes'] ?? []), 'node_id')
             || ! in_array($status, ['succeeded', 'failed', 'cancelled'], true)
             || ! is_int($engine['started_ms'] ?? null) || ! is_int($engine['finished_ms'] ?? null)) {

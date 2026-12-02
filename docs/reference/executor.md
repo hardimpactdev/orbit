@@ -155,6 +155,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `docker.volume.ensure` | One named Docker volume: present with the order's labels, or absent when those labels match and it is unused | Built; [its contract](#the-docker-family) | The named volume a flow keeps or removes |
 | `docker.volume.read` | Read one named Docker volume and compare its ownership labels | Built | Check an admitted volume |
 | `dotenv.ensure` | Keys of one dotenv file, on the Node or inside one Incus instance (`at`, feature `dotenv.ensure_at`) | Built | The `APP_URL` edit of `route.publish_site`; the `.env` merge of `instance.checkout` |
+| `executable.inspect` | Read a sanitized version token and self-update help capability from one named executable as a non-root account. | Built | Fleet CLI convergence |
 | `file.create_if_absent` | Publish one file at a vacant name. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `file.delete_if_digest` | Delete one plain file matching a digest. | Built ([contract](#conditional-files-and-apt-observations)) |  The guarded peer-file deletion of `node.remove` |
 | `file.download.ensure` | One absent or digest-pinned file from a digest-pinned HTTPS URL, with byte and time limits and explicit owner, mode and redirect hosts. An identical file reports zero changes. | Built | Versioned release assets |
@@ -1256,6 +1257,10 @@ These meet the [five conditions](#what-a-primitive-may-be). `systemd.manager.ens
 A failed unit is cleared only while it is `failed`, and the final read must be off `failed`. `try-restart` runs only when the read immediately before it is still `from_invocation`. It is not conditional on that invocation. Each reads the resource back, and a repeat answers 0. `systemctl` and its verbs are fixed in Rust.
 
 #### Download an immutable file
+
+`executable.inspect` takes an absolute `path`, a non-root `user` and an alphanumeric `banner` label. It runs only `--version` and `self-update --help` without privilege elevation. Each probe has a one-second timeout and a 16 KiB output limit. The receipt contains a bounded version token or null, whether the version line was the entire trimmed version output, and whether help succeeded.
+
+For `file.ensure` with `state: link`, the optional `expected` guard accepts `{"state":"absent"}` or `{"state":"symlink","sha256":"…"}` (feature `file.ensure_expected_link`). Read the stored target digest with `file.read` and `link_revision: true`. The caller holds its publication lease across these orders. The executor verifies the revision, atomically renames a sibling link with the requested ownership, and checks the published link. An already matching link reports zero changes.
 
 `file.download.ensure` takes `path`, an HTTPS `url`, `sha256`, `max_bytes` (1–268435456), `budget_ms` (1–90000), `owner` and `expected`. Use `"absent"` to require an absent destination or `{"sha256":"…"}` to replace an existing revision (feature `file.download.ensure_expected_digest`). For replacement, the caller holds its publication lease across the signed orders. The executor checks the old digest before the transfer and again before the atomic rename.
 

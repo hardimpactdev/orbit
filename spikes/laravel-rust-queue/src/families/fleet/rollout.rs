@@ -14,11 +14,11 @@ pub(super) const HANDLER: EngineHandler = EngineHandler {
     on_receipt: |node, line| Box::pin(receipt_plan::on_receipt(node, line)),
 };
 
-fn phase(step: &StepRow) -> &str {
+pub(super) fn phase(step: &StepRow) -> &str {
     step.name.split_once('-').map_or("", |(_, phase)| phase)
 }
 
-fn output(steps: &[StepRow], node: i64, phase_name: &str) -> Option<Value> {
+pub(super) fn output(steps: &[StepRow], node: i64, phase_name: &str) -> Option<Value> {
     let source = steps
         .iter()
         .find(|step| step.node_id == node && phase(step) == phase_name && step.status == "done")?;
@@ -34,7 +34,11 @@ fn invocation(value: &Value) -> Option<&str> {
 }
 
 fn digest(value: &Value) -> Option<&str> {
-    value["sha256"].as_str().filter(|digest| {
+    sha256(&value["sha256"])
+}
+
+pub(super) fn sha256(value: &Value) -> Option<&str> {
+    value.as_str().filter(|digest| {
         digest.len() == 64
             && digest
                 .bytes()
@@ -111,6 +115,14 @@ pub(in crate::families) async fn admit_node(
     if phase(step) != "disk-before" || step.status != "pending" {
         return Ok(true);
     }
+    acquire_publication(tx, row, step).await
+}
+
+pub(super) async fn acquire_publication(
+    tx: &mut AnyTransaction<'_>,
+    row: &OpRow,
+    step: &StepRow,
+) -> laravel::Result<bool> {
     let inserted = tx
         .query("insert into fleet_publication_leases (node_id, operation_id) values (?, ?) on conflict(node_id) do nothing")
         .bind(step.node_id)
@@ -206,6 +218,16 @@ pub(in crate::families) async fn checkpoint(
     if state["engine"]["rollout_nodes"] == rows {
         return Ok(());
     }
+    release_completed(tx, row, &rows).await?;
+    state["engine"]["rollout_nodes"] = rows;
+    engine::change(tx, row.id, false, "state=?", vec![state.clone()]).await
+}
+
+pub(super) async fn release_completed(
+    tx: &mut AnyTransaction<'_>,
+    row: &OpRow,
+    rows: &Value,
+) -> laravel::Result<()> {
     for result in rows
         .as_array()
         .into_iter()
@@ -218,8 +240,7 @@ pub(in crate::families) async fn checkpoint(
             .statement()
             .await?;
     }
-    state["engine"]["rollout_nodes"] = rows;
-    engine::change(tx, row.id, false, "state=?", vec![state.clone()]).await
+    Ok(())
 }
 
 #[cfg(test)]
