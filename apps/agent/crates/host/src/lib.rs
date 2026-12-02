@@ -845,6 +845,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `systemd.unit.ensure` takes `at` with `strict`: the unit inside one running Incus instance, through `incus exec`, with
         // `daemon-reload` there when systemd reports `NeedDaemonReload=yes` for it.
         (5, "systemd.unit.ensure", &["systemd.unit.ensure_at"]),
+        (5, "systemd.unit.ensure", &["systemd.unit.ensure_activity_at"]),
         // `systemd.unit.ensure` takes `reset_failed`: a failed unit is cleared and not started, including one systemd has not loaded.
         (5, "systemd.unit.ensure", &["systemd.unit.ensure_reset_failed"]),
         // `systemd.unit.ensure` takes `try_restart` and `from_invocation`: the read immediately before `try-restart` must still be
