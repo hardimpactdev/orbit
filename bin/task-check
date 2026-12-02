@@ -421,24 +421,46 @@ def pest_argv(project, files, limit, workers=1):
             *[str(Path(file).relative_to(project)) for file in files or ()]]
 
 
-def pest(name, project, files, detail, deadline, api_built=False):
+def build_api_artifacts(name, deadline, openapi_built=False, mcp_built=False, need_mcp=True):
+    """Run bin/docs-openapi and/or bin/mcp-tools as needed, tracking each step independently."""
+    seconds = 0.0
+    if not openapi_built:
+        build = timed(name, [['bin/docs-openapi']], deadline, cwd=ROOT)
+        seconds += build.seconds
+        if build.status != 'passed':
+            return build, seconds, False, mcp_built
+        openapi_built = True
+    if need_mcp and not mcp_built:
+        build = timed(name, [['bin/mcp-tools']], deadline, cwd=ROOT)
+        seconds += build.seconds
+        if build.status != 'passed':
+            build.seconds = seconds
+            return build, seconds, openapi_built, False
+        mcp_built = True
+    return None, seconds, openapi_built, mcp_built
+
+
+def pest(name, project, files, detail, deadline, api_built=False, openapi_built=None, mcp_built=None):
     job = next(job for job, owner in PEST_JOBS.items() if owner == project)
     limit = ci_time_limit(job)
     workers = max(1, pest_workers())
+    if openapi_built is None:
+        openapi_built = api_built
+    if mcp_built is None:
+        mcp_built = api_built
     build_seconds = 0.0
-    built_here = False
-    if not api_built and any(file in API_MANIFEST_TESTS for file in (files or ())):
-        build = timed(name, [['bin/build-api']], deadline, cwd=ROOT)
-        if build.status != 'passed':
+    if any(file in API_MANIFEST_TESTS for file in (files or ())) and (not openapi_built or not mcp_built):
+        failed, build_seconds, openapi_built, mcp_built = build_api_artifacts(
+            name, deadline, openapi_built=openapi_built, mcp_built=mcp_built, need_mcp=True)
+        if failed is not None:
+            failed.openapi_built, failed.mcp_built = openapi_built, mcp_built
             if detail:
-                build.detail = (build.detail + '; ' if build.detail else '') + detail
-            return build
-        build_seconds = build.seconds
-        built_here = True
+                failed.detail = (failed.detail + '; ' if failed.detail else '') + detail
+            return failed
     if files is None or workers <= 1 or len(files) <= 1:
         part = timed(name, [pest_argv(project, files, limit, workers)], deadline, cwd=ROOT / project)
         part.seconds += build_seconds
-        part.api_built = built_here
+        part.openapi_built, part.mcp_built = openapi_built, mcp_built
         if detail:
             part.detail = (part.detail + '; ' if part.detail else '') + detail
         return part
@@ -446,7 +468,7 @@ def pest(name, project, files, detail, deadline, api_built=False):
     left = deadline - started
     if left <= 0:
         part = Part(name, 'FAILED', build_seconds, 'budget: not started, no time left' + (f'; {detail}' if detail else ''))
-        part.api_built = built_here
+        part.openapi_built, part.mcp_built = openapi_built, mcp_built
         return part
     bucket_count = min(workers, len(files))
     buckets = [files[index::bucket_count] for index in range(bucket_count)]
@@ -481,28 +503,28 @@ def pest(name, project, files, detail, deadline, api_built=False):
     output = '\n'.join(failed_outputs) if failed_outputs else '\n'.join(passing_outputs)
     if any(code is None for _argv, code, _text in results):
         part = Part(name, 'FAILED', seconds, f'budget: stopped after {seconds:.0f}s' + (f'; {detail}' if detail else ''), output)
-        part.api_built = built_here
+        part.openapi_built, part.mcp_built = openapi_built, mcp_built
         return part
     for argv, code, _text in results:
         if code:
             part = Part(name, 'FAILED', seconds, f'exit {code}: {" ".join(argv)}' + (f'; {detail}' if detail else ''), output)
-            part.api_built = built_here
+            part.openapi_built, part.mcp_built = openapi_built, mcp_built
             return part
     part = Part(name, 'passed', seconds, detail)
-    part.api_built = built_here
+    part.openapi_built, part.mcp_built = openapi_built, mcp_built
     return part
 
 
 def openapi_is_valid():
-    """Return True when docs/openapi.json exists and parses as JSON."""
+    """Return True when docs/openapi.json exists and is a JSON object with non-empty 'openapi' and 'paths'."""
     path = ROOT / 'docs/openapi.json'
     if not path.is_file():
         return False
     try:
-        json.loads(path.read_text())
+        data = json.loads(path.read_text())
     except (OSError, ValueError):
         return False
-    return True
+    return isinstance(data, dict) and bool(data.get('openapi')) and bool(data.get('paths'))
 
 
 def web_check(deadline, openapi_built=False):
@@ -843,8 +865,8 @@ def main(argv=None):
     all_paths = policy_paths(base, committed, paths)
     policy_input = ci_policy_input(all_paths)
     docs_inputs = tooling or input_jobs['docs'] or input_jobs['api-reference']
-    api_built = False
     openapi_built = False
+    mcp_built = False
     if want('docs-impact'):
         common = Path(review['git'](ROOT, 'rev-parse', '--path-format=absolute', '--git-common-dir'))
         # As CI's Docs job runs bin/build-api first: the impact gate checks the ignored docs/openapi.json and MCP manifest
@@ -852,13 +874,8 @@ def main(argv=None):
         build_seconds = 0.0
         docs_impact = None
         if jobs['api-reference']:
-            build = timed('docs-impact', [['bin/build-api']], deadline)
-            if build.status != 'passed':
-                docs_impact = build
-            else:
-                api_built = True
-                openapi_built = True
-                build_seconds = build.seconds
+            docs_impact, build_seconds, openapi_built, mcp_built = build_api_artifacts(
+                'docs-impact', deadline, openapi_built=openapi_built, mcp_built=mcp_built, need_mcp=True)
         if docs_impact is None:
             docs_impact = timed('docs-impact', [review['docs_impact_command'](ROOT, base, common)], deadline)
             docs_impact.seconds += build_seconds
@@ -872,15 +889,16 @@ def main(argv=None):
     if want('docs-lint'):
         if docs_inputs:
             # Root composer check writes docs/openapi.json before the docs build, so the lint never reads a stale or invalid one.
+            # Do not invoke bin/docs-openapi when docs/openapi.json is absent on docs-only or tooling-only diffs.
             build_seconds = 0.0
             docs_lint = None
-            if (jobs['api-reference'] or not openapi_is_valid()) and not openapi_built:
-                build = timed('docs-lint', [['bin/docs-openapi']], deadline)
-                if build.status != 'passed':
-                    docs_lint = build
-                else:
-                    openapi_built = True
-                    build_seconds = build.seconds
+            openapi_exists = (ROOT / 'docs/openapi.json').is_file()
+            needs_openapi = (jobs['api-reference']
+                             or (jobs.get('web') and not openapi_is_valid())
+                             or (openapi_exists and not openapi_is_valid()))
+            if needs_openapi and not openapi_built:
+                docs_lint, build_seconds, openapi_built, mcp_built = build_api_artifacts(
+                    'docs-lint', deadline, openapi_built=openapi_built, mcp_built=mcp_built, need_mcp=False)
             if docs_lint is None:
                 docs_lint = timed('docs-lint', [['composer', 'docs-build'], ['composer', 'docs-lint']], deadline)
                 docs_lint.seconds += build_seconds
@@ -906,10 +924,11 @@ def main(argv=None):
     if want('pest'):
         for name, project, files, status, detail in pest_plan(jobs, all_paths, base):
             if status == 'run':
-                part = pest(name, project, files, detail, deadline, api_built=api_built)
-                if getattr(part, 'api_built', False):
-                    api_built = True
+                part = pest(name, project, files, detail, deadline, openapi_built=openapi_built, mcp_built=mcp_built)
+                if getattr(part, 'openapi_built', False):
                     openapi_built = True
+                if getattr(part, 'mcp_built', False):
+                    mcp_built = True
                 record(part)
             else:
                 record(Part(name, status, 0, detail))

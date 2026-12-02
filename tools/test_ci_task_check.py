@@ -150,9 +150,9 @@ class PestSelectionTest(unittest.TestCase):
                                                     'timed': lambda name, commands, *_args, **_kwargs: calls.extend(commands) or Part(name, 'passed', 1.5)}):
             part = check['pest']('pest apps/gateway', 'apps/gateway', [mcp_test], 'detail', time.monotonic() + 30, api_built=False)
         self.assertEqual(part.status, 'passed')
-        self.assertEqual(part.seconds, 3.0)
-        self.assertEqual(calls[0], ['bin/build-api'])
-        self.assertIn('vendor/bin/pest', calls[1])
+        self.assertEqual(part.seconds, 4.5)
+        self.assertEqual(calls[:2], [['bin/docs-openapi'], ['bin/mcp-tools']])
+        self.assertIn('vendor/bin/pest', calls[2])
         calls.clear()
         with patch.dict(check['pest'].__globals__, {'pest_workers': lambda: 1,
                                                     'timed': lambda name, commands, *_args, **_kwargs: calls.extend(commands) or Part(name, 'passed', 1.5)}):
@@ -172,7 +172,7 @@ class PestSelectionTest(unittest.TestCase):
         }):
             part = check['pest']('pest apps/gateway', 'apps/gateway', files, 'detail', time.monotonic() - 1, api_built=False)
         self.assertEqual(part.status, 'FAILED')
-        self.assertEqual(part.seconds, 5.0)
+        self.assertEqual(part.seconds, 10.0)
         self.assertIn('budget: not started, no time left', part.detail)
 
     def test_renaming_a_tasks_file_out_of_tasks_still_selects_tasks_tests(self):
@@ -1078,6 +1078,9 @@ class CiLimitTest(unittest.TestCase):
         self.assertIn('apps/gateway 5s', caps)
 
 
+VALID_OPENAPI = '{"openapi": "3.1.0", "paths": {"/api/v1/health": {}}}\n'
+
+
 class WebCheckTest(unittest.TestCase):
     def _stubs(self, paths, jobs, run_fn, root=None):
         plan = {'shards': [], 'self_hosted_shards': [], 'unmapped': []}
@@ -1108,7 +1111,7 @@ class WebCheckTest(unittest.TestCase):
             tsc.write_text('#!/bin/sh\nexit 0\n')
             openapi = root / 'docs/openapi.json'
             openapi.parent.mkdir(parents=True)
-            openapi.write_text('{}\n')
+            openapi.write_text(VALID_OPENAPI)
 
             # Web-only diff: api-reference is False, web is True -> runs bin/docs-openapi, bun run types, tsc --noEmit
             calls = []
@@ -1130,7 +1133,7 @@ class WebCheckTest(unittest.TestCase):
                 (['./node_modules/.bin/tsc', '--noEmit'], root / 'apps/web'),
             ])
 
-            # API diff with docs-impact + web-check: docs-impact runs bin/build-api, web-check reuses docs/openapi.json
+            # API diff with docs-impact + web-check: docs-impact runs bin/docs-openapi + bin/mcp-tools, web-check reuses docs/openapi.json
             calls.clear()
             jobs = {**JOBS, 'api-reference': True, 'web': True}
             stubs = self._stubs(['apps/gateway/routes/api/tasks.php'], jobs, fake_run, root=root)
@@ -1140,9 +1143,11 @@ class WebCheckTest(unittest.TestCase):
                 code = check['main'](['--only', 'docs-impact,web-check'])
             self.assertEqual(code, 0)
             self.assertIn('==> web-check: passed', output.getvalue())
-            self.assertNotIn((['bin/docs-openapi'], root), calls)
-            self.assertIn((['bun', 'run', 'types'], root / 'apps/web'), calls)
-            self.assertIn((['./node_modules/.bin/tsc', '--noEmit'], root / 'apps/web'), calls)
+            argvs = [argv for argv, _cwd in calls]
+            self.assertEqual(argvs.count(['bin/docs-openapi']), 1)
+            self.assertIn(['bin/mcp-tools'], argvs)
+            self.assertIn(['bun', 'run', 'types'], argvs)
+            self.assertIn(['./node_modules/.bin/tsc', '--noEmit'], argvs)
 
     def test_web_check_is_not_selected_when_ci_does_not_select_web_job(self):
         calls = []
@@ -1178,7 +1183,7 @@ class WebCheckTest(unittest.TestCase):
             tsc.write_text('#!/bin/sh\nexit 0\n')
             openapi = root / 'docs/openapi.json'
             openapi.parent.mkdir(parents=True)
-            openapi.write_text('{}\n')
+            openapi.write_text(VALID_OPENAPI)
 
             def fake_run(argv, cwd=root, env=None, timeout=None, tracker=None):
                 if argv == ['./node_modules/.bin/tsc', '--noEmit']:
@@ -1239,7 +1244,7 @@ class WebCheckTest(unittest.TestCase):
             tsc.chmod(0o644)
             openapi = root / 'docs/openapi.json'
             openapi.parent.mkdir(parents=True)
-            openapi.write_text('{}\n')
+            openapi.write_text(VALID_OPENAPI)
             fake_bin = root / 'fake-bin'
             fake_bin.mkdir()
             fake_bun = fake_bin / 'bun'
@@ -1281,17 +1286,9 @@ class WebCheckTest(unittest.TestCase):
             tsc.write_text('#!/bin/sh\nexit 0\n')
             openapi = root / 'docs/openapi.json'
             openapi.parent.mkdir(parents=True)
-            openapi.write_text('{}\n')
+            openapi.write_text(VALID_OPENAPI)
 
-            # 1. --only=pest,web-check where pest runs bin/build-api for TaskBriefContractMcpTest.php
-            calls = []
-            def fake_run(argv, cwd=root, env=None, timeout=None, tracker=None):
-                calls.append((argv, Path(cwd)))
-                return 0, ''
-
-            jobs = {**JOBS, 'gateway-tests': True, 'api-reference': True, 'web': True}
-            stubs = {
-                **self._stubs(['apps/gateway/app/Models/Task.php'], jobs, fake_run, root=root),
+            pest_stub = {
                 'pest_plan': lambda *_a, **_kw: [(
                     'pest apps/gateway', 'apps/gateway',
                     ['apps/gateway/tests/Feature/Http/Mcp/TaskBriefContractMcpTest.php'], 'run', '1 mapped',
@@ -1299,77 +1296,101 @@ class WebCheckTest(unittest.TestCase):
                 'ci_time_limit': lambda _job: 5,
                 'pest_workers': lambda: 1,
             }
+
+            # 1. --only=docs-lint,pest,web-check: docs-lint runs bin/docs-openapi once, pest runs ONLY bin/mcp-tools, web-check reuses it
+            calls = []
+            def fake_run(argv, cwd=root, env=None, timeout=None, tracker=None):
+                calls.append((argv, Path(cwd)))
+                return 0, ''
+
+            jobs = {**JOBS, 'gateway-tests': True, 'api-reference': True, 'web': True}
+            stubs = {**self._stubs(['apps/gateway/app/Models/Task.php'], jobs, fake_run, root=root), **pest_stub}
             with patch.dict(check['main'].__globals__, stubs), patch('shutil.which', return_value='/usr/bin/bun'), \
                     redirect_stdout(io.StringIO()):
-                code = check['main'](['--only', 'pest,web-check'])
+                code = check['main'](['--only', 'docs-lint,pest,web-check'])
             self.assertEqual(code, 0)
-            self.assertIn((['bin/build-api'], root), calls)
-            self.assertNotIn((['bin/docs-openapi'], root), calls)
-            self.assertIn((['bun', 'run', 'types'], root / 'apps/web'), calls)
+            argvs = [argv for argv, _cwd in calls]
+            self.assertEqual(argvs.count(['bin/docs-openapi']), 1)
+            self.assertEqual(argvs.count(['bin/mcp-tools']), 1)
+            self.assertIn(['bun', 'run', 'types'], argvs)
 
-            # 2. docs-impact fails AFTER bin/build-api succeeds -> web-check still reuses docs/openapi.json
+            # 2. --only=docs-impact,web-check when bin/mcp-tools fails after bin/docs-openapi succeeds
             calls.clear()
-            def fail_after_build_api(argv, cwd=root, env=None, timeout=None, tracker=None):
+            def fail_mcp(argv, cwd=root, env=None, timeout=None, tracker=None):
                 calls.append((argv, Path(cwd)))
-                if argv == ['bin/docs-impact']:
-                    return 1, 'docs impact failed\n'
+                if argv == ['bin/mcp-tools']:
+                    return 1, 'mcp tools failed\n'
                 return 0, ''
 
             jobs = {**JOBS, 'api-reference': True, 'web': True}
-            stubs = self._stubs(['apps/gateway/routes/api/tasks.php'], jobs, fail_after_build_api, root=root)
+            stubs = self._stubs(['apps/gateway/routes/api/tasks.php'], jobs, fail_mcp, root=root)
             with patch.dict(check['main'].__globals__, stubs), patch('shutil.which', return_value='/usr/bin/bun'), \
                     redirect_stdout(io.StringIO()):
                 code = check['main'](['--only', 'docs-impact,web-check'])
             self.assertEqual(code, 1)
             argvs = [argv for argv, _cwd in calls]
-            self.assertIn(['bin/build-api'], argvs)
-            self.assertNotIn(['bin/docs-openapi'], argvs)
+            self.assertEqual(argvs.count(['bin/docs-openapi']), 1)
+            self.assertEqual(argvs.count(['bin/mcp-tools']), 1)
             self.assertIn(['bun', 'run', 'types'], argvs)
 
-            # 3. docs-lint fails AFTER bin/docs-openapi succeeds -> web-check still reuses docs/openapi.json
+            # 3. --only=pest,web-check when bin/mcp-tools fails after bin/docs-openapi succeeds
             calls.clear()
-            def fail_after_docs_openapi(argv, cwd=root, env=None, timeout=None, tracker=None):
-                calls.append((argv, Path(cwd)))
-                if argv == ['composer', 'docs-lint']:
-                    return 1, 'docs lint failed\n'
-                return 0, ''
-
-            stubs = self._stubs(['apps/gateway/routes/api/tasks.php'], jobs, fail_after_docs_openapi, root=root)
+            jobs = {**JOBS, 'gateway-tests': True, 'api-reference': True, 'web': True}
+            stubs = {**self._stubs(['apps/gateway/app/Models/Task.php'], jobs, fail_mcp, root=root), **pest_stub}
             with patch.dict(check['main'].__globals__, stubs), patch('shutil.which', return_value='/usr/bin/bun'), \
                     redirect_stdout(io.StringIO()):
-                code = check['main'](['--only', 'docs-lint,web-check'])
+                code = check['main'](['--only', 'pest,web-check'])
             self.assertEqual(code, 1)
             argvs = [argv for argv, _cwd in calls]
             self.assertEqual(argvs.count(['bin/docs-openapi']), 1)
+            self.assertEqual(argvs.count(['bin/mcp-tools']), 1)
             self.assertIn(['bun', 'run', 'types'], argvs)
 
-    def test_truncated_openapi_is_regenerated_before_docs_build_and_reused_by_web_check(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            root = Path(scratch)
-            tsc = root / 'apps/web/node_modules/.bin/tsc'
-            tsc.parent.mkdir(parents=True)
-            tsc.write_text('#!/bin/sh\nexit 0\n')
-            openapi = root / 'docs/openapi.json'
-            openapi.parent.mkdir(parents=True)
-            openapi.write_text('{')  # truncated invalid JSON
+    def test_docs_lint_skips_openapi_generation_when_missing_on_docs_or_tooling_only_diffs(self):
+        for changed in (['docs/reference/tasks.md'], ['bin/task-check']):
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as scratch:
+                root = Path(scratch)
+                calls = []
+                def fake_run(argv, cwd=root, env=None, timeout=None, tracker=None):
+                    calls.append(argv)
+                    return 0, ''
 
-            calls = []
-            def fake_run(argv, cwd=root, env=None, timeout=None, tracker=None):
-                calls.append((argv, Path(cwd)))
-                if argv == ['bin/docs-openapi']:
-                    openapi.write_text('{}\n')
-                return 0, ''
+                jobs = {**JOBS, 'api-reference': False, 'web': False}
+                stubs = self._stubs(changed, jobs, fake_run, root=root)
+                with patch.dict(check['main'].__globals__, stubs), redirect_stdout(io.StringIO()):
+                    code = check['main'](['--only', 'docs-lint'])
+                self.assertEqual(code, 0)
+                self.assertNotIn(['bin/docs-openapi'], calls)
+                self.assertEqual(calls, [['composer', 'docs-build'], ['composer', 'docs-lint']])
 
-            jobs = {**JOBS, 'api-reference': False, 'web': True}
-            stubs = self._stubs(['docs/reference/tasks.md', 'apps/web/src/App.tsx'], jobs, fake_run, root=root)
-            with patch.dict(check['main'].__globals__, stubs), patch('shutil.which', return_value='/usr/bin/bun'), \
-                    redirect_stdout(io.StringIO()):
-                code = check['main'](['--only', 'docs-lint,web-check'])
-            self.assertEqual(code, 0)
-            argvs = [argv for argv, _cwd in calls]
-            self.assertEqual(argvs.count(['bin/docs-openapi']), 1)
-            self.assertLess(argvs.index(['bin/docs-openapi']), argvs.index(['composer', 'docs-build']))
-            self.assertIn(['bun', 'run', 'types'], argvs)
+    def test_truncated_or_empty_openapi_is_regenerated_before_docs_build_and_reused_by_web_check(self):
+        for bad_content in ('{', '{}\n'):
+            with self.subTest(bad_content=bad_content), tempfile.TemporaryDirectory() as scratch:
+                root = Path(scratch)
+                tsc = root / 'apps/web/node_modules/.bin/tsc'
+                tsc.parent.mkdir(parents=True)
+                tsc.write_text('#!/bin/sh\nexit 0\n')
+                openapi = root / 'docs/openapi.json'
+                openapi.parent.mkdir(parents=True)
+                openapi.write_text(bad_content)
+
+                calls = []
+                def fake_run(argv, cwd=root, env=None, timeout=None, tracker=None):
+                    calls.append((argv, Path(cwd)))
+                    if argv == ['bin/docs-openapi']:
+                        openapi.write_text(VALID_OPENAPI)
+                    return 0, ''
+
+                jobs = {**JOBS, 'api-reference': False, 'web': True}
+                stubs = self._stubs(['docs/reference/tasks.md', 'apps/web/src/App.tsx'], jobs, fake_run, root=root)
+                with patch.dict(check['main'].__globals__, stubs), patch('shutil.which', return_value='/usr/bin/bun'), \
+                        redirect_stdout(io.StringIO()):
+                    code = check['main'](['--only', 'docs-lint,web-check'])
+                self.assertEqual(code, 0)
+                argvs = [argv for argv, _cwd in calls]
+                self.assertEqual(argvs.count(['bin/docs-openapi']), 1)
+                self.assertLess(argvs.index(['bin/docs-openapi']), argvs.index(['composer', 'docs-build']))
+                self.assertIn(['bun', 'run', 'types'], argvs)
 
 
 if __name__ == '__main__':
