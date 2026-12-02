@@ -1145,3 +1145,51 @@ function processBoundBeforeRelease(Operation $operation, array $rows = []): void
             'after' => $after, 'budget_ms' => $budget, 'resend_ms' => $resend, 'on_failure' => false, 'optional' => false, ...($rows[$name] ?? [])]);
     }
 }
+
+it('projects an admitted Rust update outcome once and clears the activation fence', function (): void {
+    $process = ($this->process)(['/usr/bin/sleep', '60']);
+    $hash = hash('sha256', 'new unit bytes');
+    $process->forceFill(['status' => LifecycleStatus::Provisioning, 'desired_state' => 'running',
+        'systemd_activation_pending' => true])->save();
+    $operation = ($this->operation)($process, 'process.update', ['desired' => 'running', 'content_hash' => $hash]);
+    $operation->forceFill(['status' => OperationStatus::Running, 'lock_key' => 'process:'.$process->id,
+        'state' => ['swamp_run_id' => EngineRun::runIdOf($operation->id), 'engine' => [
+            'owner' => 'rust', 'receipt_plan' => ['kind' => 'process.update'],
+            'started_ms' => 1_000, 'finished_ms' => 2_000, 'receipt_outcome' => ['status' => 'succeeded'],
+        ]],
+    ])->save();
+
+    $projection = app(ProcessControlProjection::class);
+    $projection->applyReceipt($operation);
+    $sequence = $operation->fresh()->sequence;
+    $projection->applyReceipt($operation);
+
+    $operation->refresh();
+    $process->refresh();
+    expect($operation->status)->toBe(OperationStatus::Succeeded)
+        ->and($operation->result)->toBe(['ready' => true, 'state' => 'active'])
+        ->and($operation->lock_key)->toBeNull()
+        ->and($operation->sequence)->toBe($sequence)
+        ->and($process->status)->toBe(LifecycleStatus::Active)
+        ->and($process->systemd_activation_hash)->toBe($hash)
+        ->and($process->systemd_activation_pending)->toBeFalse();
+});
+
+it('keeps the Process row when Rust cannot verify removal', function (): void {
+    $process = ($this->process)(['/usr/bin/sleep', '60']);
+    $process->update(['status' => LifecycleStatus::Removing]);
+    $operation = ($this->operation)($process, 'process.destroy');
+    $operation->forceFill(['status' => OperationStatus::Running, 'lock_key' => 'process:'.$process->id,
+        'state' => ['swamp_run_id' => EngineRun::runIdOf($operation->id), 'engine' => [
+            'owner' => 'rust', 'receipt_plan' => ['kind' => 'process.destroy'],
+            'started_ms' => 1_000, 'finished_ms' => 2_000,
+            'receipt_outcome' => ['status' => 'failed', 'failed_step' => 'verify-unloaded-unit'],
+        ]],
+    ])->save();
+
+    app(ProcessControlProjection::class)->applyReceipt($operation);
+
+    expect($operation->fresh())->status->toBe(OperationStatus::Failed)->error_code->toBe('operation.native_failed')
+        ->failed_step->toBe('Check the unit')->lock_key->toBeNull()
+        ->and($process->fresh())->status->toBe(LifecycleStatus::Removing)->error_code->toBe('operation.native_failed');
+});
