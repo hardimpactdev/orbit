@@ -224,37 +224,48 @@ pub fn unit_exec_start_read(_system: &impl System, input: &Value) -> Result<Stri
             "loaded command could not be verified",
         )
     };
-    crate::unit_transient_launch::manager(
-        Duration::from_millis(input.budget_ms),
-        async |connection| {
-            use zbus::{
-                proxy::{Builder, CacheProperties},
-                zvariant::OwnedObjectPath,
-                Error, Proxy,
-            };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| failure())?;
+    runtime
+        .block_on(async {
+            tokio::time::timeout(Duration::from_millis(input.budget_ms), async {
+                use zbus::{
+                    proxy::{Builder, CacheProperties},
+                    zvariant::OwnedObjectPath,
+                    Error, Proxy,
+                };
 
-            let manager = crate::unit_transient_launch::manager_proxy(&connection).await?;
-            let path: OwnedObjectPath = manager.call("GetUnit", &(input.unit.as_str(),)).await?;
-            let service: Proxy<'_> = Builder::new(&connection)
-                .destination("org.freedesktop.systemd1")?
-                .path(path.as_str())?
-                .interface("org.freedesktop.systemd1.Service")?
-                .cache_properties(CacheProperties::No)
-                .build()
-                .await?;
+                let connection =
+                    zbus::connection::Builder::address("unix:path=/run/dbus/system_bus_socket")?
+                        .build()
+                        .await?;
+                let manager = crate::unit_transient_launch::manager_proxy(&connection).await?;
+                let path: OwnedObjectPath =
+                    manager.call("GetUnit", &(input.unit.as_str(),)).await?;
+                let service: Proxy<'_> = Builder::new(&connection)
+                    .destination("org.freedesktop.systemd1")?
+                    .path(path.as_str())?
+                    .interface("org.freedesktop.systemd1.Service")?
+                    .cache_properties(CacheProperties::No)
+                    .build()
+                    .await?;
 
-            // systemd's ExecStart property has signature a(sasbttttuii).
-            type Command = (String, Vec<String>, bool, u64, u64, u64, u64, u32, i32, i32);
-            let commands: Vec<Command> = service.get_property("ExecStart").await?;
-            let [(program, args, ..)] = commands.as_slice() else {
-                return Err(Error::Failure("expected one loaded command".into()));
-            };
-            let address = exec_start_address(program, args, &input.address_option)
-                .ok_or_else(|| Error::Failure("expected one numeric address".into()))?;
-            Ok(json!({"program": program, "address": address}).to_string())
-        },
-    )
-    .map_err(|_| failure())
+                // systemd's ExecStart property has signature a(sasbttttuii).
+                type Command = (String, Vec<String>, bool, u64, u64, u64, u64, u32, i32, i32);
+                let commands: Vec<Command> = service.get_property("ExecStart").await?;
+                let [(program, args, ..)] = commands.as_slice() else {
+                    return Err(Error::Failure("expected one loaded command".into()));
+                };
+                let address = exec_start_address(program, args, &input.address_option)
+                    .ok_or_else(|| Error::Failure("expected one numeric address".into()))?;
+                Ok(json!({"program": program, "address": address}).to_string())
+            })
+            .await
+        })
+        .map_err(|_| failure())?
+        .map_err(|_| failure())
 }
 
 fn exec_start_address(program: &str, args: &[String], option: &str) -> Option<std::net::IpAddr> {

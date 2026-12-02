@@ -1558,7 +1558,7 @@ The `stdin` object names the `recipient` public-key digest, `command_sha256`, an
 
 #### systemd.unit.read and restart parity
 
-`systemd.unit.exec_start.read` takes `unit`, `address_option` such as `--host`, and `budget_ms` up to 20,000. It reads the loaded systemd service's typed `ExecStart` property and requires one command with exactly one numeric IP argument matching that option. It returns `{"program", "address"}` and keeps other arguments private.
+`systemd.unit.exec_start.read` takes `unit`, `address_option` such as `--host`, and `budget_ms` up to 20,000. It reads the loaded systemd service's typed `ExecStart` property over the system bus and requires one command with exactly one numeric IP argument matching that option. It returns `{"program", "address"}` and keeps other arguments private.
 
 `systemd.unit.executable.read` reads an active service on the Node. It hashes the executable through a held procfs process directory, then checks the unit invocation, MainPID and executable identity again. The optional expected invocation must be 32 lowercase hexadecimal characters with at least one nonzero digit. The reply contains the digest and identity fields. Invalid input fails with `host.input_invalid`. An inactive, unreadable, changing or oversized executable, or an expired read, fails with `unit.executable_unreadable`.
 
