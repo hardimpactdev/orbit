@@ -56,6 +56,8 @@ run_owner() (
                     printf "fixture observation %s lines=%s bytes=%s\n" "$name" "$(wc -l <"$path")" "$(wc -c <"$path")"
                 fi
             done' _ "$base" >&2 || true
+            orbit grep -Eio 'permission denied|authentication failure|cannot open session|no such file or directory|command not found|not permitted|connection refused|connection closed|connection timed out|host key verification failed|error while loading shared libraries|exec format error|invalid option|runuser|assertionerror' \
+                "$base/before.log" "$base/before" >&2 2>/dev/null || true
             for phase in before request terminal observe; do
                 orbit grep -E '^CLI fixture (before|request|terminal|observe) failed at line [0-9]+$|^  File "<stdin>", line [0-9]+, in <module>$' \
                     "$base/$phase.log" >&2 2>/dev/null || true

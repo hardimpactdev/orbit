@@ -52,7 +52,10 @@ cd "$base/source/apps/gateway"
 case "$phase" in
 create) test -e "$base/ready" ;;
 before)
-    observe >"$base/before"
+    if ! observe >"$base/before"; then
+        printf 'CLI fixture before failed at line %s\n' "$LINENO" >&2
+        exit 1
+    fi
     php "$base/seed.php" plan "$base" >"$base/plan.json"
     python3 - "$base" <<'PYTHON'
 import hashlib
