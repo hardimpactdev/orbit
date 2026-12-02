@@ -13,6 +13,7 @@ use App\Domain\Nodes\ManagedNodeEligibility;
 use App\Domain\Nodes\RoleAssignmentException;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationIdempotency;
+use App\Domain\Operations\RoutePublicationHolds;
 use App\Domain\Routes\NativeRoutePublicationInput;
 use App\Domain\Routes\PrivateDnsPublicationNodes;
 use App\Domain\Shared\LifecycleStatus;
@@ -64,7 +65,12 @@ final readonly class AdmitMetricsRoleAction
             }
             $intent = app(MetricsRoleInput::class)->capture($assignment, $enabled, $purge, $before);
 
-            return app(StartOperationAction::class)->execute($kind, 'metrics', $node->id, $node->id, $intent, 'operator', request()->attributes->getString('orbit.request_id'), lockKey: MetricsMutationFence::LockKey);
+            $operation = app(StartOperationAction::class)->execute($kind, 'metrics', $node->id, $node->id, $intent, 'operator', request()->attributes->getString('orbit.request_id'), lockKey: MetricsMutationFence::LockKey);
+            if ($operation->wasRecentlyCreated && ! app(RoutePublicationHolds::class)->holdRun($operation, RoutePublicationHolds::nodes($operation))) {
+                throw new ResourceOperationException('route.publication_held', 'A Route write holds a Node that serves Metrics. Retry when it ends.', 409);
+            }
+
+            return $operation;
         });
     }
 }

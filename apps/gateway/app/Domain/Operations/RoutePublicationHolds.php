@@ -8,6 +8,7 @@ use App\Actions\Instances\StartInstanceRestoreAction;
 use App\Actions\Operations\ExpireOperationAction;
 use App\Domain\Instances\ClonePublication;
 use App\Domain\Instances\InstanceDestroyKind;
+use App\Domain\Metrics\MetricsRoleInput;
 use App\Domain\Routes\NativeRouteCreatePlan;
 use App\Domain\Routes\RouteUpdateEngineFlow;
 use App\Domain\Shared\ResourceOperationException;
@@ -54,7 +55,7 @@ final class RoutePublicationHolds
      *
      * @var list<string>
      */
-    private const array RunKinds = ['analytics.enable', 'node.role_relocate', 'cluster.router_set'];
+    private const array RunKinds = ['analytics.enable', 'node.role_relocate', 'cluster.router_set', 'metrics.enable', 'metrics.disable'];
 
     /** A timed-out write that Swamp never confirmed stopped gives its Nodes back after this long. */
     private const int UnconfirmedMinutes = 15;
@@ -229,7 +230,10 @@ final class RoutePublicationHolds
         if ($owner !== null) {
             return self::nodes($owner);
         }
-        $nodes = [];
+        $nodes = match ($operation->kind) {
+            'metrics.enable', 'metrics.disable' => MetricsRoleInput::publicationNodes($operation->input),
+            default => [],
+        };
         self::collect($operation->input, $nodes);
         // route.create's engine flow reads and writes on every Node of its plan, a VPN Node with DNS work alone included: all of them are held.
         if ($operation->kind === 'route.create' && is_array($operation->input['route_create'] ?? null)) {

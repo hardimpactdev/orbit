@@ -118,6 +118,34 @@ it('holds every Analytics publication Node until its operation settles', functio
         ->and(holder(6))->toBeNull();
 });
 
+it('holds the Metrics Gateway and every publishing exporter until settlement', function (string $kind): void {
+    $holds = app(RoutePublicationHolds::class);
+    $operation = routeWrite([], $kind);
+    $operation->update(['input' => [
+        'caddy' => ['node_id' => 3],
+        'fleet' => [
+            ['exporter_node_id' => 2, 'service' => ['caddy' => ['node_id' => 2]]],
+            ['exporter_node_id' => 4, 'service' => ['caddy' => null]],
+        ],
+        'dns' => [['node_id' => 5]],
+    ]]);
+    $nodes = RoutePublicationHolds::nodes($operation);
+    expect($nodes)->toBe([2, 3]);
+
+    $writer = routeWrite([3]);
+    expect($holds->admit($writer))->toBeTrue()
+        ->and($holds->holdRun($operation, $nodes))->toBeFalse()
+        ->and(holder(2))->toBeNull();
+
+    finish($writer);
+    expect($holds->holdRun($operation, $nodes))->toBeTrue()
+        ->and(holder(2))->toBe($operation->id)
+        ->and(holder(3))->toBe($operation->id);
+
+    finish($operation);
+    expect(holder(2))->toBeNull()->and(holder(3))->toBeNull();
+})->with(['metrics.enable', 'metrics.disable']);
+
 it('starts the first write on a Node, makes the second wait, and lets another Node pass', function (): void {
     $holds = app(RoutePublicationHolds::class);
     [$first, $second, $other] = [routeWrite([5]), routeWrite([5]), routeWrite([6])];
