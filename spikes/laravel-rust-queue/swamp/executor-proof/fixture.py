@@ -98,6 +98,11 @@ def running_delivery(lease):
     return observed
 
 
+def journal_rows(raw):
+    # The executor writes both a leading and a trailing newline around each record.
+    return [json.loads(line) for line in raw.splitlines() if line.strip()]
+
+
 def qualify(lease, leg):
     pin = guest(lease, "gateway", "runuser", "-u", "orbit", "--",
                 "git", "-C", lease["source"], "rev-parse", "HEAD").decode().strip()
@@ -146,9 +151,14 @@ def act(state, lease, leg):
     op = facts["operation"]
     if not isinstance(op, int) or op <= 0:
         raise RuntimeError("The helper did not return an Operation ID.")
+    with (state / "gateway-observation.json").open("x") as output:
+        json.dump(facts, output)
     # Keep journal rows and nonce bytes in memory. Swamp sees only counts and the boolean match.
     raw = guest(lease, "target", "cat", "/var/lib/orbit/executor/journal")
-    rows = [json.loads(line) for line in raw.splitlines()]
+    try:
+        rows = journal_rows(raw)
+    except (ValueError, UnicodeError) as error:
+        raise RuntimeError("The executor journal contained an unreadable nonblank record.") from error
     matching = [row for row in rows if row.get("operation") == str(op)]
     completions = [row for row in matching if row["record"] == "done"]
     opens = [row for row in matching if row["record"] == "open"]
