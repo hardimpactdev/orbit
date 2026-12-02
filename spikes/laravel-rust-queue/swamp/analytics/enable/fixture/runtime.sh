@@ -144,7 +144,8 @@ else
     printf '16\n' >/etc/orbit/executor/restore-threads
     install -m 0644 "$base/keys/public" /etc/orbit/executor/gateway.pub
     printf '{"url":"nats://%s:14222"}\n' "$GATEWAY_ADDRESS" >/etc/orbit/executor/nats.json
-    export ORBIT_RUST_ENGINE_SOCKET="$base/engine.sock" ORBIT_RUST_RECEIPT_PLANS=analytics.enable
+    install -d -o orbit -g orbit -m 0700 "$base/engine"
+    export ORBIT_RUST_ENGINE_SOCKET="$base/engine/worker.sock" ORBIT_RUST_RECEIPT_PLANS=analytics.enable
     export SPIKE_NATS_URL="nats://$GATEWAY_ADDRESS:14222" SPIKE_NATS_SEED_FILE="$base/keys/gateway"
     as_orbit "$bundle/worker" engine:worker >"$base/rust.log" 2>&1 &
     timeout 15 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .2; done'
