@@ -19,11 +19,11 @@ fi
 
 if [[ -f $base/oversized-plan ]]; then
     # Populate only the private dpkg status file. These synthetic dependents have
-    # no files or maintainer scripts. Their names exceed the signed reply limit.
+    # no files or maintainer scripts. The resolver JSON exceeds the 64 KiB reply limit.
     python3 - <<'PYTHON'
 with open("/var/lib/dpkg/status", "a") as status:
-    for index in range(32):
-        name = f"orbit-proof-dependent-{index:02d}-" + "x" * 140
+    for index in range(320):
+        name = f"orbit-proof-dependent-{index:02d}-" + "x" * 190
         status.write(f"Package: {name}\nStatus: install ok installed\n"
                      "Architecture: amd64\nVersion: 1.0.0\n"
                      "Maintainer: Orbit Proof <fixture@example.invalid>\n"
