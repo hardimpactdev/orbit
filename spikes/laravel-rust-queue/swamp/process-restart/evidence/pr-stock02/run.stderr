@@ -1,0 +1,2 @@
+time="2026-12-02T00:17:38Z" level=warning msg="Failed to write close message" err="write unix @->/var/lib/incus/unix.socket: i/o timeout"
+Error: Lost connection to the event listener: websocket: close 1006 (abnormal closure): unexpected EOF

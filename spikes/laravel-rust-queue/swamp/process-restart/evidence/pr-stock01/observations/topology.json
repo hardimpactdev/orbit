@@ -1,0 +1,6 @@
+{
+  "php_consumer_count": 1,
+  "executor_connection_count": 1,
+  "executor_ip": "10.231.0.2",
+  "executor_name": null
+}

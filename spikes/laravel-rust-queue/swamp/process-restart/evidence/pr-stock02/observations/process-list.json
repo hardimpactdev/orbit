@@ -1,0 +1,32 @@
+{
+  "http": 200,
+  "selected": [
+    {
+      "id": 1,
+      "target_type": "node",
+      "target_id": 2,
+      "name": "chart-worker",
+      "runtime": "systemd",
+      "working_directory": null,
+      "runtime_config": {
+        "command": [
+          "/bin/sleep",
+          "infinity"
+        ]
+      },
+      "restart_policy": "unless-stopped",
+      "keep_alive": false,
+      "desired_state": "running",
+      "status": "active",
+      "runtime_status": "active",
+      "failed_step": null,
+      "error_code": null,
+      "cpu": null,
+      "memory_bytes": null,
+      "user": null,
+      "restart_on_deploy": true,
+      "observed_at": null,
+      "runtime_error_code": null
+    }
+  ]
+}
