@@ -284,6 +284,8 @@ The local in-memory stock check measured five uncached settings SELECTs and veri
 
 The existing public-route owner resumed implementation of the exact R3 and the single planned comparison in isolated `t3/cd0f3ba3`. Conn run 4 uses receipt suffix `beast4225-extension-list-r3-implement-and-prove`. Source staging and focused PHP checks can proceed, with its single compiler slot after Complete and Rotate. Native results remain pending. [Map and chart uncovered public-only migration lanes on Beast 4225](conn://thread/1a08d47b-b513-4403-bcdc-0a5c6067086c/thread:delegated-task:command:mcp:b577dcb7-b4bc-4c1f-89c3-ae797033f3f0:delegate-task:ee428131-faa2-4f60-a789-fa177e410eff)
 
+Rotate's warm release build passed in 59.44 seconds. The owner released the compiler at 03:53:32 UTC and the candidate proof uses the read-only ELF at SHA-256 `2853b3ff7f211b84bf7495752a1e4ac0dedb946da227d1ace3780abc44e0bf54`. The parent verified that pin and the unchanged Create, Destroy and Complete ELF hashes, confirmed the compiler was idle and measured 5,056,671,744 bytes available on btrfs. Extension List received the same warm compiler target and its own temporary directory under receipt suffix `beast4225-extension-list-r3-slot-after-rotate`, within its existing Conn run 4. [Rotate compiler release](/home/agent/websocket-rotate-r2/rotate-compiler-release.log)
+
 All nine revisions remain public-only drafts outside the driver's 132 durable calls. The author verified 86 annotated panels and 143 source pins. [Public route ownership map](/home/agent/.t3/userdata/worktrees/workspace/t3-cd0f3ba3-a6bfc348fed465a6/spikes/laravel-rust-queue/public-route-design/README.md)
 
 | Contract | Revision commit | Chart blob | Brief blob |
