@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace App\Infrastructure\WireGuard;
 
 use App\Domain\Nodes\NodeProvisioningException;
+use App\Domain\Nodes\PeerConfigurationFence;
+use App\Domain\Shared\ResourceOperationException;
 use App\Domain\WireGuard\WireGuardPeerDnsRepairer;
 use App\Infrastructure\AgentCommands\AgentCommandRefused;
 use App\Infrastructure\AgentCommands\AgentCommandRunner;
@@ -22,6 +24,15 @@ final readonly class NativeWireGuardPeerDnsRepairer implements WireGuardPeerDnsR
     ) {}
 
     public function repair(Node $node): void
+    {
+        try {
+            app(PeerConfigurationFence::class)->hold([$node->id], fn () => $this->repairHeld($node->refresh()));
+        } catch (ResourceOperationException $busy) {
+            throw new NodeProvisioningException('wireguard-peer-lock', 'vpn.peer_dns_busy', $busy->getMessage(), $busy, status: 409);
+        }
+    }
+
+    private function repairHeld(Node $node): void
     {
         $policy = app(PeerDnsPolicy::class);
         if (! $policy->manages($node)) {

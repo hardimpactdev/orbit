@@ -9,7 +9,9 @@ use App\Domain\Engine\EngineTargetFence;
 use App\Domain\Nodes\NodeRemovalInput;
 use App\Domain\Nodes\NodeRemovalPlan;
 use App\Domain\Nodes\NodeRemovalPolicy;
+use App\Domain\Nodes\PeerConfigurationFence;
 use App\Domain\Operations\OperationIdempotency;
+use App\Domain\Operations\OperationStore;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Models\Node;
@@ -47,10 +49,11 @@ final readonly class AdmitNodeRemovalOperationAction
             $snapshot = $this->plan->build($node, $offline);
             $execution = app(NodeRemovalInput::class)->capture($snapshot);
 
-            return $this->operations->execute('node.remove', 'node', $node->id, $node->id,
+            return app(PeerConfigurationFence::class)->hold($execution['peer_configuration_nodes'], fn (): Operation => $this->operations->execute('node.remove', 'node', $node->id, $node->id,
                 ['offline' => $offline, 'force' => $force, '_node_removal' => $snapshot,
                     'intent' => $execution['intent'], 'execution_secrets' => [],
-                    'participant_node_ids' => $execution['participant_node_ids']], 'operator', $requestId);
+                    'participant_node_ids' => $execution['participant_node_ids'], 'peer_configuration_nodes' => $execution['peer_configuration_nodes']],
+                'operator', $requestId, lockKey: OperationStore::lockKey('node', $node->id)), kind: 'node.remove');
         });
     }
 

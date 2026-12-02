@@ -1,11 +1,11 @@
 sequenceDiagram
-  %% Target design: Peer DNS reconciliation R2 · resolver contract at 53d6fd842d2e537f0af76f9f638ec8721aef54dd
+  %% Peer DNS reconciliation R2 · Wave 5
   %% status: draft
   %% command: POST /api/v1/fleet/nodes/<node>/peer-dns · orbit:peer-dns-reconcile
   %% kind: fleet.peer_dns
   autonumber
   %% lane TR icon=terminal pill=caller tone=gray
-  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane GW icon=server pill=intent tone=blue
   %% lane EN icon=workflow pill=executes tone=purple
   %% lane N icon=server pill=target tone=amber
   participant TR as Caller<br/>operator · API
@@ -13,53 +13,30 @@ sequenceDiagram
   participant EN as Gateway engine<br/>Rust worker
   participant N as Target Node<br/>signed executor
   TR->>GW: Reconcile peer DNS<br/>bodyless POST or explicit sweep
+  Note over GW: Replay the same key<br/>refuse an overlapping peer writer
   %%> Requirements:
-  %%> - active WireGuard caller with access to the Node, or local Gateway maintenance
-  Note over GW: Render and admit<br/>one managed peer per Operation
-  %%> Result:
-  %%> - bind Node ID, public key, policy digest, Operation version and peer writer fence
-  %%> - select the signed path only for the matched Gateway and executor release and the pinned capability set
-  %%> - select stock before admission for any other peer or release
+  %%> - Active WireGuard caller with access to the Node, or local Gateway maintenance.
+  %%> - The fence covers stock DNS, network converge, removal and Gateway-initiated native repair.
+  GW->>N: Verify eligible signed target<br/>live link · file digest · public resolution
+  %%> Requirements:
+  %%> - The selected worker shares the Gateway SQLite file and the Node reports all required actions.
+  %%> - Match the admitted public key and require a public answer outside orbit.
+  Note over GW: Bind intent and owner<br/>use stock outside the signed scope
   GW-->>TR: 202 Accepted<br/>Operation ID · sweep prints IDs
-  %%> Result:
-  %%> - HTTP exposes one Operation ID. The explicit local sweep can admit multiple independent peers.
-  GW->>EN: Publish committed start<br/>resume the same owner
-  %%> Retry:
-  %%> - redelivery uses the original binding and cannot change worker ownership
-  %%> - one root, two signed reads, three fenced orders and two pinned SSH reads on an uninterrupted pass
-  EN->>N: Check peer identity<br/>signed reads · pinned SSH
+  GW->>EN: Publish committed start<br/>resume the recorded owner on retries
+  EN->>N: Keep the boot hook<br/>wireguard.dns_hook.ensure
   %%> Requirements:
-  %%> - match the live link and public key with the required typed WireGuard read and obtain the file digest without reading content
-  %%> - use one pinned SSH preflight for the managed hook, recovery state and independent uplink
-  EN->>N: Keep the boot hook<br/>one guarded configuration line
-  %%> What it does:
-  %%> - require the missing typed selector for exactly one managed PostUp in Interface and the from_sha256 guard
-  %%> - replace that line while preserving the other bytes and metadata
+  %%> - Hold the peer writer lock, refuse pending recovery and check the live key.
+  %%> - Replace exactly one managed PostUp in Interface under the admitted digest.
   EN->>N: Keep the DNS marker<br/>file.ensure · root:root 0600
-  %%> Checks:
-  %%> - Read digest, root ownership and 0600 mode after applying exact marker bytes.
   EN->>N: Ensure the resolver link<br/>resolved.link.ensure
-  %%> Inputs:
-  %%> - the orbit link, one plain VPN DNS server, ordered route-only domains and default_route=false
-  %%> What it does:
-  %%> - replace a server with a port, TLS name or interface index even when its plain IP matches
-  %%> - after changing servers or domains, reread the flag before deciding whether to set it
-  %%> Result:
-  %%> - verify all three settings on orbit and return applied with a count from zero to three
-  EN->>N: Verify split resolution<br/>one pinned SSH read
+  EN->>N: Verify split resolution<br/>two uncached resolved.query.read calls
   %%> Checks:
-  %%> - run the two stock uncached name lookups on the same peer under one 20 s probe budget
-  %%> - gateway.orbit answers through orbit and example.com answers outside orbit
-  %%> - require this check even when the live policy order returns zero
-  alt live checks pass
+  %%> - gateway.orbit answers through orbit and example.com answers outside orbit.
+  alt All steps settle successfully
     EN-->>GW: Commit succeeded<br/>server and domains
-    %%> Result:
-    %%> - Only a successful probe allows the policy digest to count for a future sweep.
-  else a step fails or remains unconfirmed
-    EN-->>GW: Record the bound outcome<br/>stop dependent steps
-    %%> Result:
-    %%> - stop new dispatch on cancel or timeout and retain known changes and the observed terminal outcome
-    %%> - settle an unconfirmed write under the same owner and fence before another step can act
+  else Failed, cancelled or past deadline
+    EN-->>GW: Record the bound outcome<br/>settle any uncertain write under the fence
   end
   loop until terminal
     TR->>GW: Read the Operation<br/>operation:show

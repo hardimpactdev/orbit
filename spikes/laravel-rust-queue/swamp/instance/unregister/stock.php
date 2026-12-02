@@ -104,6 +104,16 @@ if ($argv[1] === 'poll') {
     requireFact($operation->refresh()->status->value === 'succeeded', 'stock Operation did not succeed');
     exit;
 }
+if ($argv[1] === 'verify-queued-fence') {
+    $replay = json_decode(file_get_contents($data.'/queued-replay.json'), true, flags: JSON_THROW_ON_ERROR);
+    $conflict = json_decode(file_get_contents($data.'/conflict.json'), true, flags: JSON_THROW_ON_ERROR);
+    requireFact($operation->kind === 'fleet.peer_dns' && $operation->status->value === 'queued'
+        && $operation->input['peer_configuration_nodes'] === [$operation->node_id]
+        && is_string($operation->lock_key) && $operation->lock_key !== '', 'missing queued peer fence');
+    requireFact($replay['data']['status'] === 'queued' && $replay['data']['id'] === $operation->id, 'queued replay differs');
+    requireFact($conflict['error']['code'] === 'vpn.peer_dns_busy' && Operation::query()->count() === 1, 'overlapping write was not fenced');
+    exit;
+}
 if ($argv[1] === 'run-id') {
     $runId = $operation->state['swamp_run_id'] ?? '';
     requireFact(preg_match('/^[a-f0-9-]{36}$/D', $runId) === 1, 'invalid Swamp run ID');
@@ -137,6 +147,19 @@ if (getenv('PROOF_REGISTER_RUST') === '1') {
     $observed['protect_step_applied'] = $step?->status === 'done';
     $observed['protect_step_sends'] = $step?->sends;
     $observed['worker_elapsed_ms'] = $operation->state['engine']['finished_ms'] - $operation->state['engine']['started_ms'];
+} elseif ($argv[1] === 'observe-rust' && $scenario === 'peer_dns') {
+    $engine = $operation->state['engine'] ?? [];
+    requireFact(($engine['owner'] ?? null) === 'rust' && ($engine['receipt_plan']['kind'] ?? null) === $kind
+        && $observed['stock_run_id'] === 'engine-'.$operation->id, 'public admission did not bind Rust');
+    $steps = DB::table('operation_engine_steps')->where('operation_id', $id)->orderBy('id')->get();
+    requireFact($steps->pluck('action')->all() === ['wireguard.dns_hook.ensure', 'file.ensure', 'resolved.link.ensure', 'resolved.query.read', 'resolved.query.read']
+        && $steps->every(static fn (object $step): bool => $step->status === 'done' && $step->sends === 1), 'each Rust step must settle once');
+    $public = json_decode(file_get_contents($data.'/public-operation.json'), true, flags: JSON_THROW_ON_ERROR);
+    requireFact($public['data']['status'] === 'succeeded' && $public['data']['result'] === $operation->result, 'public terminal result differed');
+    $observed['rust_worker'] = true;
+    $observed['steps'] = $steps->map(static fn (object $step): array => ['name' => $step->name, 'action' => $step->action,
+        'status' => $step->status, 'sends' => $step->sends])->all();
+    $observed['native_run_count'] = 0;
 } elseif ($argv[1] === 'observe-rust') {
     $engine = $operation->state['engine'] ?? [];
     requireFact(($engine['owner'] ?? null) === 'rust' && ($engine['instance_plan'] ?? null) === 'instance.unregister.host'
@@ -164,11 +187,17 @@ if (getenv('PROOF_REGISTER_RUST') === '1') {
     ];
 }
 if ($scenario === 'peer_dns') {
-    $runs = json_decode(file_get_contents($data.'/native-search.json'), true, 512, JSON_THROW_ON_ERROR)['results'];
-    requireFact(count($runs) === 1 && $runs[0]['runId'] === $observed['stock_run_id'], 'expected one native run');
-    $observed['native_run_count'] = count($runs);
+    if ($argv[1] !== 'observe-rust') {
+        $runs = json_decode(file_get_contents($data.'/native-search.json'), true, 512, JSON_THROW_ON_ERROR)['results'];
+        requireFact(count($runs) === 1 && $runs[0]['runId'] === $observed['stock_run_id'], 'expected one native run');
+        $observed['native_run_count'] = count($runs);
+        $observed['queued_duplicate_refused'] = true;
+        $observed['queued_same_key_same_operation'] = true;
+    }
+    requireFact($operation->lock_key === null, 'terminal peer fence still held');
     requireFact($operation->result === ['server' => '10.44.0.1', 'domains' => ['orbit', 'private.test']], 'wrong terminal policy');
     $observed += [
+        'terminal_fence_released' => true,
         'exact_server_and_domains' => true,
         'terminal_policy' => $operation->result,
         'stale_hook_and_live_policy' => true,

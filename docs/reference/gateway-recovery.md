@@ -532,6 +532,8 @@ A failed or unreachable Node (`fleet.node_unreachable`, `fleet.reboot_old_kernel
 
 Every 5 minutes, the Gateway confirms `scheduled` Swamp Node reboots via agent `metrics` uptime and raises `reboot_unconfirmed` after 30 minutes without a new boot. Doctor reports `node.reboot_due` and raises `reboot_overdue` when a Node stays reboot-due for more than 3 days (even with a reboot hold).
 
+When a peer configuration write times out, its fence stays in place until the bound run settles. Reconcile the existing Operation before admitting another writer on the peer. See [Operation timeouts](/reference/operations).
+
 ### CI jobs lost at the freeze
 
 After a CI host reboots cleanly, two non-fatal steps (`mint` and `rerun`) mint scoped `actions: write` GitHub App tokens for Project repositories. They inspect failed runs whose jobs started within a minute of a runner freeze and were active at the freeze, call GitHub's `rerun-failed-jobs` endpoint once per affected attempt, and revoke the tokens. Results appear under `reran`, `rerun_pending`, `rerun_refused`, `rerun_truncated`, and `rerun_error`.
