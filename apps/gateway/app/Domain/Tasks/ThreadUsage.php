@@ -286,7 +286,7 @@ final readonly class ThreadUsage
         }
         if ($models instanceof \stdClass) {
             $models = get_object_vars($models);
-        } elseif (! is_array($models) || ($models !== [] && array_is_list($models))) {
+        } elseif (! is_array($models) || array_is_list($models)) {
             return false;
         }
         $allowed = array_flip([...self::ModelCounts, 'cost_usd']);
@@ -294,7 +294,7 @@ final readonly class ThreadUsage
         foreach ($models as $model => $entry) {
             if ($entry instanceof \stdClass) {
                 $entry = get_object_vars($entry);
-            } elseif (! is_array($entry) || ($entry !== [] && array_is_list($entry))) {
+            } elseif (! is_array($entry) || array_is_list($entry)) {
                 return false;
             }
             if ((string) $model === '' || array_diff_key($entry, $allowed) !== []) {

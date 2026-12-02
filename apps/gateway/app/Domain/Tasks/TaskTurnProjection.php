@@ -61,8 +61,13 @@ final readonly class TaskTurnProjection implements DirectOperationProjection, Di
             $operation = Operation::query()->lockForUpdate()->findOrFail($operation->id);
             $terminal = $operation->status->terminal();
             $captured = ValidatedData::object($data['result'] ?? [])['turn'] ?? null;
+            $rawTurn = is_string($captured) ? json_decode($captured, false, flags: JSON_THROW_ON_ERROR) : null;
             $result = is_string($captured) ? json_decode($captured, true, flags: JSON_THROW_ON_ERROR) : $captured;
             $result = is_array($result) ? ValidatedData::object($result) : [];
+            if ($rawTurn instanceof \stdClass && isset($rawTurn->usage) && $rawTurn->usage instanceof \stdClass
+                && property_exists($rawTurn->usage, 'by_model') && is_array($result['usage'] ?? null)) {
+                $result['usage']['by_model'] = $rawTurn->usage->by_model;
+            }
             $effective = null;
             if ($result !== []) {
                 $rawObservedModel = is_string($result['model'] ?? null) && $result['model'] !== '' ? $result['model'] : null;

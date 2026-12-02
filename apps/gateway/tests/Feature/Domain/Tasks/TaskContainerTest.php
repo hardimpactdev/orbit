@@ -2054,7 +2054,7 @@ function copyTurn(Task $group, array $change = []): Operation
 }
 
 /** The copy turn's run ended with this shaped turn, as `@nckrtl/task-copy-turn` writes it. */
-function copyTurnEnded(Operation $turn, string $status, array $shaped): Operation
+function copyTurnEnded(Operation $turn, string $status, array|string $shaped): Operation
 {
     $turn = runningOperation($turn);
 
@@ -3282,6 +3282,44 @@ describe('a turn of a group that owns a copy', function (): void {
             copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), 'usage' => $usage]);
             expect($thread()->tokens)->toBe(2300);
         }
+    });
+
+    it('preserves by_model object shape and rejects lists on copy turns', function (): void {
+        $group = copyGroup(copySource()->project);
+        finishedCopy($group, startCopy($group));
+        $thread = static fn (): AgentThread => AgentThread::query()->where('task_group_id', $group->id)->sole();
+        $rich = ['revision' => 5, 'status' => 'completed', 'tokens' => 2300, 'input_tokens' => 2000, 'cached_input_tokens' => 1500,
+            'output_tokens' => 300, 'model_calls' => 6, 'by_model' => ['claude-opus-5-5' => ['tokens' => 2300]]];
+        copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), 'usage' => $rich]);
+        expect($thread()->tokens)->toBe(2300)->and($thread()->usage_revision)->toBe(5);
+
+        // Invalid by_model lists (both JSON-string and already-decoded) leave stored revision and metrics intact.
+        foreach ([[], ['sonnet' => []]] as $badByModel) {
+            $badTurn = [...copyTurnDone('mcp:66105c2c'), 'usage' => [...$rich, 'revision' => 6, 'tokens' => 1200, 'by_model' => $badByModel]];
+            copyTurnEnded(copyTurn($group), 'succeeded', $badTurn);
+            expect($thread()->tokens)->toBe(2300)->and($thread()->usage_revision)->toBe(5);
+            copyTurnEnded(copyTurn($group), 'succeeded', json_encode($badTurn, JSON_THROW_ON_ERROR));
+            expect($thread()->tokens)->toBe(2300)->and($thread()->usage_revision)->toBe(5);
+        }
+
+        // Valid by_model objects ({}, {"0":...}, {"0":...,"1":...} in either key order) apply for both JSON-string and decoded results.
+        $jsonCases = [
+            [6, 1200, '{"0":{"tokens":10}}'],
+            [7, 1300, '{"0":{"tokens":10},"1":{"tokens":20}}'],
+            [8, 1400, '{"1":{"tokens":20},"0":{"tokens":10}}'],
+            [9, 1500, '{}'],
+        ];
+        foreach ($jsonCases as [$rev, $tokens, $byModelJson]) {
+            $turnJson = json_encode([...copyTurnDone('mcp:66105c2c'), 'usage' => [...$rich, 'revision' => $rev, 'tokens' => $tokens, 'by_model' => null]], JSON_THROW_ON_ERROR);
+            $turnJson = str_replace('"by_model":null', '"by_model":'.$byModelJson, $turnJson);
+            copyTurnEnded(copyTurn($group), 'succeeded', $turnJson);
+            expect($thread()->tokens)->toBe($tokens)->and($thread()->usage_revision)->toBe($rev);
+        }
+        $decodedObj = (object) ['0' => (object) ['tokens' => 10], '1' => (object) ['tokens' => 20]];
+        copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), 'usage' => [...$rich, 'revision' => 10, 'tokens' => 1600, 'by_model' => $decodedObj]]);
+        expect($thread()->tokens)->toBe(1600)->and($thread()->usage_revision)->toBe(10);
+        copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), 'usage' => [...$rich, 'revision' => 11, 'tokens' => 1700, 'by_model' => new stdClass]]);
+        expect($thread()->tokens)->toBe(1700)->and($thread()->usage_revision)->toBe(11);
     });
 
     it('names the agent thread and the agent\'s last reply in the result, so a driver reads the turn in one call', function (): void {
