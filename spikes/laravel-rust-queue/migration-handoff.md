@@ -53,6 +53,10 @@ Use the owner-only btrfs sibling `/srv/inner-pool/orbit-4225-complete-build.qkrH
 
 The next reviewed refill is the exact Proof Run equal-base slice below. Schedule Disable still needs an owned persisted and live removal contract. Schedule Create, Destroy and Run depend on the shared command-material, effective trigger and durable fire design on their selected paths. Schedule Install R3 has the landed manager contract pinned, with its matching advertised executor and ordinary wrapper caller still unresolved. The retained Enable proof neither exercises nor advances any of those sibling paths. [Schedule source review](schedule-review.md)
 
+- **Schedule Enable source staged.** `13bb0e99490ba54230d4a3485c973a8683d00c65`, matched release candidate `ecec5e807e725565112c460da6162c40764404b5`, tree `52a5b90e10b8d4f4cf44207a758a13743f0440ed`. The parent verified both merge parents, including stock `12e31ef8ce39ace868fe9f44cd52f7fceba54c3a`. The owner reported passing PHP syntax and diff checks and the locked btrfs build in progress while preparing the ordinary proof. Native results remain pending.
+- **Tasks Cancel implementation continuation.** The original R2 author received the approved implementation and ordinary comparison on the same `t3/b76a55bd` checkout, run 2, receipt suffix `beast4225-tasks-cancel-r2-implement-approved`. Source and harness work can overlap with Schedule and Executor. Cargo and native work use the parent-coordinated slots. [Exact decision](#tasks-cancel-r2-delegated-decision) · [Tasks Cancel R2 atomic writer chart](conn://thread/1a08d47b-b513-4403-bcdc-0a5c6067086c/thread:delegated-task:command:mcp:6395100f-3262-4e5a-8e85-615e0cbdca24:delegate-task:beast4225-durable-tasks-cancel-r2-atomic-chart)
+- **Executor Proof source correction.** `ab63d40d0e` corrects a transcription error in the original decision and launch. The indexed commit `765903388a81f7881e2ce1b8f03a6dd7bc8adc1d` resolves to the same approved chart and brief. The parent answered the existing owner's pending question with the verified indexed pin.
+
 ### Earlier released revisions
 
 | Slice | Exact approval and coverage | Execution and proof |
