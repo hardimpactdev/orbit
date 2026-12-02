@@ -1,0 +1,36 @@
+{
+  "scenario_id": "project-configured-routine-pair",
+  "run_id": "94b21b03-edb8-4cb5-998f-72c5851bc931",
+  "verified_at": "2026-12-02T17:01:38.523Z",
+  "duration_ms": 15249,
+  "runner": "nested-gateway Swamp as orbit",
+  "source_commit": "ca3955c0bb1cc252c5d7a288950f2bc38930ec85",
+  "source_tree": "e9b13b284755a913d571427dc71d8b3266ca23d0",
+  "rust_worker_sha256": "0ba97c01e318d8914b8cb496691ff8a59e24ea92457c26c260fd3afb14bebefb",
+  "nats_server_version": "2.12.3",
+  "nats_server_sha256": "b5037b7a616ed444f1cf29615694c3957aa477d1b8acb2df5d565cd8bbd0c1d4",
+  "job": "compare",
+  "assert_step": "verify-parity-and-cleanup",
+  "assert_step_status": "succeeded",
+  "topology": "Authenticated Laravel HTTP kernel or scheduled projection, shared disposable SQLite, private Unix worker socket, file-backed loopback JetStream with a per-run nkey.",
+  "delivery": "The fixture reads the persisted start from JetStream and passes it to the ordinary PHP Engine event handler. It does not start the production JetStream consumer or acknowledge via its durable subscription.",
+  "cleanup": {
+    "worker_processes": 0,
+    "broker_processes": 0,
+    "fixture_directories": 0,
+    "staging_bundle_removed": true
+  },
+  "paired_cases": {
+    "project.routine": "Keyed public admission, pinned stock Swamp selector capture and PHP projection, identical persisted Rust result for a fulfilled manual slot, one unchanged group and no child admissions. Public polling and keyed replay retain the operation ID, and the repeated JetStream start preserves sequence."
+  },
+  "rollback": "Clearing the Project socket after Rust admission still lets the persisted owner settle and preserves keyed replay.",
+  "provider_limits": "The stock selector is executed directly and its capture applied to the bound fixture operation. No new weekly slot or live provider action is in this case.",
+  "php_vs_rust_parity": true,
+  "matching_durable_outputs": {
+    "project.routine": {
+      "status": "succeeded",
+      "admitted_group_ids": [],
+      "completed_groups": 1
+    }
+  }
+}

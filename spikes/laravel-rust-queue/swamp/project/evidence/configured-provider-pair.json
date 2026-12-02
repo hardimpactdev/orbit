@@ -1,0 +1,57 @@
+{
+  "scenario_id": "project-configured-provider-pair",
+  "run_id": "149f5b59-8c27-47dc-928d-7ef034ea2be6",
+  "verified_at": "2026-12-02T17:01:21.244Z",
+  "duration_ms": 10126,
+  "runner": "nested-gateway Swamp as orbit",
+  "source_commit": "ca3955c0bb1cc252c5d7a288950f2bc38930ec85",
+  "source_tree": "e9b13b284755a913d571427dc71d8b3266ca23d0",
+  "rust_worker_sha256": "0ba97c01e318d8914b8cb496691ff8a59e24ea92457c26c260fd3afb14bebefb",
+  "nats_server_version": "2.12.3",
+  "nats_server_sha256": "b5037b7a616ed444f1cf29615694c3957aa477d1b8acb2df5d565cd8bbd0c1d4",
+  "job": "compare",
+  "assert_step": "verify-parity-and-cleanup",
+  "assert_step_status": "succeeded",
+  "topology": "Authenticated Laravel HTTP kernel or scheduled projection, shared disposable SQLite, private Unix worker socket, file-backed loopback JetStream with a per-run nkey.",
+  "delivery": "The fixture reads the persisted start from JetStream and passes it to the ordinary PHP Engine event handler. It does not start the production JetStream consumer or acknowledge via its durable subscription.",
+  "cleanup": {
+    "worker_processes": 0,
+    "broker_processes": 0,
+    "fixture_directories": 0,
+    "staging_bundle_removed": true
+  },
+  "paired_cases": {
+    "project.detect": "Public inspect admission and polling, identical terminal result and persisted source SHA for an unchanged-source receipt, repeated engine start preserves sequence.",
+    "project.observe": "Admission through a projected scheduled tick, identical terminal result and persisted closed watched PR, same-tick replay and repeated engine start preserve the operation.",
+    "project.pr_merge": "Keyed public merge admission and polling, identical successful result and lock release for a squash receipt, and identical refusal result with no Rust ownership or JetStream start. Public and engine replays preserve the operation."
+  },
+  "rollback": "Clear the family socket before delivery, keep the engine socket, then settle the stored Rust owner and replay the recorded JetStream start.",
+  "additional_candidate_case": "After a fixture squash timeout and successful cleanup, matching GitHub readback settles succeeded. Stock records failure on that same timeout fixture, so this case is not paired parity.",
+  "provider_limits": "The fixture binds native runs and supplies terminal captures. GitHub admission and timeout readback use a mock API. Live Detect head/tree, Observe PR/index effects, and scoped merge token issue, PUT and revoke are outside this run.",
+  "php_vs_rust_parity": true,
+  "matching_durable_outputs": {
+    "project.detect": {
+      "status": "succeeded",
+      "source_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "project.observe": {
+      "status": "succeeded",
+      "watched_pr_state": "closed",
+      "watched_pr_number": 42
+    },
+    "project.pr_merge": {
+      "status": "succeeded",
+      "pull_request_number": 42,
+      "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "merged": true,
+      "merge_sha": "cccccccccccccccccccccccccccccccccccccccc",
+      "lock_key": null
+    },
+    "project.pr_merge_refusal": {
+      "status": "failed",
+      "error_code_matches_stock": true,
+      "lock_key": null,
+      "engine_starts": 0
+    }
+  }
+}
