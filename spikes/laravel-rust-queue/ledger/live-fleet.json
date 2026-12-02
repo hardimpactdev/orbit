@@ -1,24 +1,24 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-02T14:03:34Z",
+  "updated_at": "2026-12-02T14:10:08Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
     "approved_operations": 124,
     "implemented_operations": 8,
     "proven_operations": 0,
-    "passed_swamp_baselines": 43,
-    "active_instances": 4,
-    "running_subagents": 11,
-    "in_progress_families_count": 9,
-    "in_progress_operations_count": 41
+    "passed_swamp_baselines": 44,
+    "active_instances": 3,
+    "running_subagents": 7,
+    "in_progress_families_count": 7,
+    "in_progress_operations_count": 36
   },
   "instances": [
     {
       "name": "mig-core-ops",
       "instance_id": 4253,
       "branch": "migration/core-ops",
-      "head_sha": "317ffc0835",
+      "head_sha": "c77157f0d8",
       "env_id": "e38c602e-c499-4f2a-a802-37093db39ef2",
       "thread_id": "orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
@@ -41,7 +41,7 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 5,
-      "summary": "The Process review passed `bin/task-check --base 60521dce4d` for all 11 changed paths. The default check failed in the delegate\u2019s worktree because `vendor/bin/pest` was missing. The review is already integrated as `12c952cac4`."
+      "summary": " passed, along with scoped Pint and PHPStan.  **`SHARED_PLUMBING_READY` is still pending.** Public route middleware coverage and archived handler integration are incomplete. Priority 2 worktrees have not started, and no new ledger entries were marked `proven`."
     },
     {
       "name": "mig-database",
@@ -127,14 +127,14 @@
       "name": "mig-node-tool",
       "instance_id": 4255,
       "branch": "migration/node-tool",
-      "head_sha": "80cf3908b7",
+      "head_sha": "1065987933",
       "env_id": "01643a52-b386-49b0-a4bb-34353be4f5fc",
       "thread_id": "orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "status": "running",
-      "coordinator_run_status": "completed",
-      "root_disk_pct": "15%",
-      "inner_pool_pct": "55%",
+      "coordinator_run_status": "running",
+      "root_disk_pct": "21%",
+      "inner_pool_pct": "64%",
       "owned_families": [
         "cluster",
         "tool",
@@ -147,8 +147,6 @@
       "active_operations": [
         "cluster.router_unset",
         "node.base_inventory",
-        "node.update",
-        "node.worker_known_hosts",
         "node.add",
         "node.role_add",
         "node.role_converge",
@@ -169,18 +167,6 @@
           ]
         },
         {
-          "id": "node:delegated-task:command:mcp:7d30714e-056b-4984-9589-6a9a40436716:delegate-task:d27a9a90-6f2d-4d14-808b-2f7c29246c57",
-          "title": "Phase 2 B \u2014 Worker Known Hosts and Node Update",
-          "status": "running",
-          "families": [
-            "node"
-          ],
-          "operations": [
-            "node.update",
-            "node.worker_known_hosts"
-          ]
-        },
-        {
           "id": "node:delegated-task:command:mcp:7d30714e-056b-4984-9589-6a9a40436716:delegate-task:8a1ad8cc-df19-48f7-a7c2-7b6f0dac0100",
           "title": "Phase 2 C \u2014 Node Add and Roles",
           "status": "running",
@@ -193,27 +179,20 @@
             "node.role_converge",
             "node.role_remove"
           ]
-        },
-        {
-          "id": "node:delegated-task:command:mcp:7d30714e-056b-4984-9589-6a9a40436716:delegate-task:2944d174-cc03-4294-87ec-30504c4c3e2e",
-          "title": "Phase 2 D \u2014 Gateway-side handlers and primitive gaps",
-          "status": "running",
-          "families": [],
-          "operations": []
         }
       ],
-      "completed_subagents_count": 7,
-      "summary": "till needs the disposable macOS WireGuard peer required by its approved enrollment path. [Cluster ledger](/srv/workspace/spikes/laravel-rust-queue/ledger/families/cluster.json) \u00b7 [Node ledger](/srv/workspace/spikes/laravel-rust-queue/ledger/families/node.json)"
+      "completed_subagents_count": 9,
+      "summary": "eeds the shared settings and lifecycle write hold. Swamp qualification found no isolated fixture pairs, and teardown verified zero leftovers. Neither operation was marked proven. [Node ledger](/srv/workspace/spikes/laravel-rust-queue/ledger/families/node.json)"
     },
     {
       "name": "mig-conn-tasks",
       "instance_id": 4256,
       "branch": "migration/conn-tasks",
-      "head_sha": "62a62c8795",
+      "head_sha": "285a2e98f8",
       "env_id": "01029dfc-7403-41a9-a0bd-b9fcb851a92a",
       "thread_id": "orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
-      "status": "running",
+      "status": "idle",
       "coordinator_run_status": "completed",
       "root_disk_pct": "15%",
       "inner_pool_pct": "56%",
@@ -224,42 +203,24 @@
         "proof",
         "executor"
       ],
-      "active_families": [
-        "executor",
-        "proof"
-      ],
-      "active_operations": [
-        "executor.proof"
-      ],
-      "running_subagents": [
-        {
-          "id": "node:delegated-task:command:mcp:a392557f-2dae-4e63-89da-027de3c7a7b3:delegate-task:6ecd6ce1-debe-4002-87f3-fd7ef351c34b",
-          "title": "Phase 2 D \u00b7 Proof and Executor handlers",
-          "status": "running",
-          "families": [
-            "executor",
-            "proof"
-          ],
-          "operations": [
-            "executor.proof"
-          ]
-        }
-      ],
-      "completed_subagents_count": 7,
-      "summary": "ir-evidence.json) \u00b7 [Project ledger](/srv/workspace/spikes/laravel-rust-queue/ledger/families/project.json)  The slice passed 85 locked Rust tests and `bin/task-check` in its worktree. The integrated locked test run is waiting for the shared Cargo target lock."
+      "active_families": [],
+      "active_operations": [],
+      "running_subagents": [],
+      "completed_subagents_count": 8,
+      "summary": "component.json)  The integrated branch passed **90 locked Rust tests**, `bin/check-flows`, `git diff --check`, and `bin/task-check` scoped to the Phase 2 merge base. The Proof and Executor slice passed **92 tests** separately with temporary integration wiring."
     },
     {
       "name": "mig-instance-fleet",
       "instance_id": 4257,
       "branch": "migration/instance-fleet",
-      "head_sha": "2f786a040f",
+      "head_sha": "86290c27dc",
       "env_id": "2393c89f-51ab-4173-b8d3-e6cee1a2a047",
       "thread_id": "orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "status": "running",
       "coordinator_run_status": "completed",
       "root_disk_pct": "9%",
-      "inner_pool_pct": "57%",
+      "inner_pool_pct": "56%",
       "owned_families": [
         "instance",
         "fleet",
@@ -276,13 +237,6 @@
         "instance.deploy",
         "instance.rollback",
         "instance.server_switch",
-        "instance.connection_environment",
-        "instance.env_import",
-        "instance.mail_update",
-        "instance.node_service_detach",
-        "instance.php_index",
-        "instance.run_steps",
-        "instance.sync_environment",
         "fleet.peer_dns",
         "instance.register",
         "instance.unregister"
@@ -305,23 +259,6 @@
           ]
         },
         {
-          "id": "node:delegated-task:command:mcp:b1dd9a57-2614-4e49-9763-b2f65ba52d15:delegate-task:eb8d98f4-cdde-4eb4-856d-387407d43ad9",
-          "title": "Live PHP baseline \u2014 Instance environment",
-          "status": "running",
-          "families": [
-            "instance"
-          ],
-          "operations": [
-            "instance.connection_environment",
-            "instance.env_import",
-            "instance.mail_update",
-            "instance.node_service_detach",
-            "instance.php_index",
-            "instance.run_steps",
-            "instance.sync_environment"
-          ]
-        },
-        {
           "id": "node:delegated-task:command:mcp:b1dd9a57-2614-4e49-9763-b2f65ba52d15:delegate-task:b736beae-8881-4b0c-9bcd-6365ef621ddb",
           "title": "Live PHP baseline \u2014 Peer DNS and registration",
           "status": "running",
@@ -336,8 +273,8 @@
           ]
         }
       ],
-      "completed_subagents_count": 5,
-      "summary": "andlers. Disk usage is 9% on `/` and 57% on `/srv/inner-pool`.  The three PHP baseline slices remain undisturbed. Their completions will resume coordination for integration, the runtime merge, and `cargo test --locked` before the four Phase 2 worktrees launch."
+      "completed_subagents_count": 6,
+      "summary": "json)  `php_index`, `mail_update`, and `connection_environment` remain pending. The local Incus image store was empty, and the configured image remote failed DNS resolution. The power and peer DNS/registration slices are still pending before the Phase 2 merge."
     }
   ],
   "in_progress_families": {
@@ -347,7 +284,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Phase 2 A \u2014 Router Unset and Base Inventory",
       "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
+      "updated_at": "2026-12-02T14:10:08Z"
     },
     "database": {
       "instance": "mig-database",
@@ -355,7 +292,7 @@
       "thread_url": "conn://thread/d7130e52-434e-4969-9afa-db2788c66ac6/orch-d51eedf9-c261-4748-8f14-95ddfb6ffd4e",
       "activity": "Phase 2 database create, destroy and import",
       "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
+      "updated_at": "2026-12-02T14:10:08Z"
     },
     "database_server": {
       "instance": "mig-database",
@@ -363,7 +300,7 @@
       "thread_url": "conn://thread/d7130e52-434e-4969-9afa-db2788c66ac6/orch-d51eedf9-c261-4748-8f14-95ddfb6ffd4e",
       "activity": "Phase 2 database server and user",
       "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
+      "updated_at": "2026-12-02T14:10:08Z"
     },
     "database_user": {
       "instance": "mig-database",
@@ -371,15 +308,7 @@
       "thread_url": "conn://thread/d7130e52-434e-4969-9afa-db2788c66ac6/orch-d51eedf9-c261-4748-8f14-95ddfb6ffd4e",
       "activity": "Phase 2 database server and user",
       "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
-    },
-    "executor": {
-      "instance": "mig-conn-tasks",
-      "branch": "migration/conn-tasks",
-      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
-      "activity": "Phase 2 D \u00b7 Proof and Executor handlers",
-      "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
+      "updated_at": "2026-12-02T14:10:08Z"
     },
     "fleet": {
       "instance": "mig-instance-fleet",
@@ -387,7 +316,7 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Live PHP baseline \u2014 Peer DNS and registration",
       "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
+      "updated_at": "2026-12-02T14:10:08Z"
     },
     "instance": {
       "instance": "mig-instance-fleet",
@@ -395,7 +324,7 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Live PHP baseline \u2014 Peer DNS and registration",
       "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
+      "updated_at": "2026-12-02T14:10:08Z"
     },
     "node": {
       "instance": "mig-node-tool",
@@ -403,15 +332,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Phase 2 C \u2014 Node Add and Roles",
       "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
-    },
-    "proof": {
-      "instance": "mig-conn-tasks",
-      "branch": "migration/conn-tasks",
-      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
-      "activity": "Phase 2 D \u00b7 Proof and Executor handlers",
-      "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
+      "updated_at": "2026-12-02T14:10:08Z"
     }
   },
   "in_progress_operations": {
@@ -436,7 +357,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Phase 2 A \u2014 Router Unset and Base Inventory",
       "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
+      "updated_at": "2026-12-02T14:10:08Z"
     },
     "conn.gateway_sessions_revoke": {
       "instance": "mig-conn-tasks",
@@ -459,7 +380,7 @@
       "thread_url": "conn://thread/d7130e52-434e-4969-9afa-db2788c66ac6/orch-d51eedf9-c261-4748-8f14-95ddfb6ffd4e",
       "activity": "Phase 2 database create, destroy and import",
       "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
+      "updated_at": "2026-12-02T14:10:08Z"
     },
     "database.destroy": {
       "instance": "mig-database",
@@ -468,7 +389,7 @@
       "thread_url": "conn://thread/d7130e52-434e-4969-9afa-db2788c66ac6/orch-d51eedf9-c261-4748-8f14-95ddfb6ffd4e",
       "activity": "Phase 2 database create, destroy and import",
       "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
+      "updated_at": "2026-12-02T14:10:08Z"
     },
     "database.import": {
       "instance": "mig-database",
@@ -477,7 +398,7 @@
       "thread_url": "conn://thread/d7130e52-434e-4969-9afa-db2788c66ac6/orch-d51eedf9-c261-4748-8f14-95ddfb6ffd4e",
       "activity": "Phase 2 database create, destroy and import",
       "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
+      "updated_at": "2026-12-02T14:10:08Z"
     },
     "database.read": {
       "instance": "mig-database",
@@ -486,7 +407,7 @@
       "thread_url": "conn://thread/d7130e52-434e-4969-9afa-db2788c66ac6/orch-d51eedf9-c261-4748-8f14-95ddfb6ffd4e",
       "activity": "Phase 2 database read, write and update",
       "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
+      "updated_at": "2026-12-02T14:10:08Z"
     },
     "database.update": {
       "instance": "mig-database",
@@ -495,7 +416,7 @@
       "thread_url": "conn://thread/d7130e52-434e-4969-9afa-db2788c66ac6/orch-d51eedf9-c261-4748-8f14-95ddfb6ffd4e",
       "activity": "Phase 2 database read, write and update",
       "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
+      "updated_at": "2026-12-02T14:10:08Z"
     },
     "database.write": {
       "instance": "mig-database",
@@ -504,7 +425,7 @@
       "thread_url": "conn://thread/d7130e52-434e-4969-9afa-db2788c66ac6/orch-d51eedf9-c261-4748-8f14-95ddfb6ffd4e",
       "activity": "Phase 2 database read, write and update",
       "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
+      "updated_at": "2026-12-02T14:10:08Z"
     },
     "database_server.close": {
       "instance": "mig-database",
@@ -513,7 +434,7 @@
       "thread_url": "conn://thread/d7130e52-434e-4969-9afa-db2788c66ac6/orch-d51eedf9-c261-4748-8f14-95ddfb6ffd4e",
       "activity": "Phase 2 database server and user",
       "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
+      "updated_at": "2026-12-02T14:10:08Z"
     },
     "database_server.create": {
       "instance": "mig-database",
@@ -522,7 +443,7 @@
       "thread_url": "conn://thread/d7130e52-434e-4969-9afa-db2788c66ac6/orch-d51eedf9-c261-4748-8f14-95ddfb6ffd4e",
       "activity": "Phase 2 database server and user",
       "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
+      "updated_at": "2026-12-02T14:10:08Z"
     },
     "database_server.destroy": {
       "instance": "mig-database",
@@ -531,7 +452,7 @@
       "thread_url": "conn://thread/d7130e52-434e-4969-9afa-db2788c66ac6/orch-d51eedf9-c261-4748-8f14-95ddfb6ffd4e",
       "activity": "Phase 2 database server and user",
       "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
+      "updated_at": "2026-12-02T14:10:08Z"
     },
     "database_user.create": {
       "instance": "mig-database",
@@ -540,16 +461,21 @@
       "thread_url": "conn://thread/d7130e52-434e-4969-9afa-db2788c66ac6/orch-d51eedf9-c261-4748-8f14-95ddfb6ffd4e",
       "activity": "Phase 2 database server and user",
       "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
+      "updated_at": "2026-12-02T14:10:08Z"
+    },
+    "executor.power_proof": {
+      "instance": "mig-conn-tasks",
+      "family": "executor",
+      "branch": "migration/conn-tasks",
+      "activity": "Active in ledger",
+      "status": "in_progress"
     },
     "executor.proof": {
       "instance": "mig-conn-tasks",
       "family": "executor",
       "branch": "migration/conn-tasks",
-      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
-      "activity": "Phase 2 D \u00b7 Proof and Executor handlers",
-      "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
+      "activity": "Active in ledger",
+      "status": "in_progress"
     },
     "fleet.peer_dns": {
       "instance": "mig-instance-fleet",
@@ -558,16 +484,7 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Live PHP baseline \u2014 Peer DNS and registration",
       "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
-    },
-    "instance.connection_environment": {
-      "instance": "mig-instance-fleet",
-      "family": "instance",
-      "branch": "migration/instance-fleet",
-      "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
-      "activity": "Live PHP baseline \u2014 Instance environment",
-      "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
+      "updated_at": "2026-12-02T14:10:08Z"
     },
     "instance.deploy": {
       "instance": "mig-instance-fleet",
@@ -576,43 +493,7 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Live PHP baseline \u2014 Instance power",
       "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
-    },
-    "instance.env_import": {
-      "instance": "mig-instance-fleet",
-      "family": "instance",
-      "branch": "migration/instance-fleet",
-      "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
-      "activity": "Live PHP baseline \u2014 Instance environment",
-      "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
-    },
-    "instance.mail_update": {
-      "instance": "mig-instance-fleet",
-      "family": "instance",
-      "branch": "migration/instance-fleet",
-      "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
-      "activity": "Live PHP baseline \u2014 Instance environment",
-      "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
-    },
-    "instance.node_service_detach": {
-      "instance": "mig-instance-fleet",
-      "family": "instance",
-      "branch": "migration/instance-fleet",
-      "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
-      "activity": "Live PHP baseline \u2014 Instance environment",
-      "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
-    },
-    "instance.php_index": {
-      "instance": "mig-instance-fleet",
-      "family": "instance",
-      "branch": "migration/instance-fleet",
-      "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
-      "activity": "Live PHP baseline \u2014 Instance environment",
-      "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
+      "updated_at": "2026-12-02T14:10:08Z"
     },
     "instance.register": {
       "instance": "mig-instance-fleet",
@@ -621,7 +502,7 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Live PHP baseline \u2014 Peer DNS and registration",
       "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
+      "updated_at": "2026-12-02T14:10:08Z"
     },
     "instance.rollback": {
       "instance": "mig-instance-fleet",
@@ -630,16 +511,7 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Live PHP baseline \u2014 Instance power",
       "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
-    },
-    "instance.run_steps": {
-      "instance": "mig-instance-fleet",
-      "family": "instance",
-      "branch": "migration/instance-fleet",
-      "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
-      "activity": "Live PHP baseline \u2014 Instance environment",
-      "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
+      "updated_at": "2026-12-02T14:10:08Z"
     },
     "instance.server_switch": {
       "instance": "mig-instance-fleet",
@@ -648,7 +520,7 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Live PHP baseline \u2014 Instance power",
       "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
+      "updated_at": "2026-12-02T14:10:08Z"
     },
     "instance.sleep": {
       "instance": "mig-instance-fleet",
@@ -657,7 +529,7 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Live PHP baseline \u2014 Instance power",
       "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
+      "updated_at": "2026-12-02T14:10:08Z"
     },
     "instance.start": {
       "instance": "mig-instance-fleet",
@@ -666,16 +538,7 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Live PHP baseline \u2014 Instance power",
       "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
-    },
-    "instance.sync_environment": {
-      "instance": "mig-instance-fleet",
-      "family": "instance",
-      "branch": "migration/instance-fleet",
-      "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
-      "activity": "Live PHP baseline \u2014 Instance environment",
-      "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
+      "updated_at": "2026-12-02T14:10:08Z"
     },
     "instance.unregister": {
       "instance": "mig-instance-fleet",
@@ -684,7 +547,7 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Live PHP baseline \u2014 Peer DNS and registration",
       "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
+      "updated_at": "2026-12-02T14:10:08Z"
     },
     "instance.wake": {
       "instance": "mig-instance-fleet",
@@ -693,7 +556,7 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Live PHP baseline \u2014 Instance power",
       "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
+      "updated_at": "2026-12-02T14:10:08Z"
     },
     "node.add": {
       "instance": "mig-node-tool",
@@ -702,7 +565,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Phase 2 C \u2014 Node Add and Roles",
       "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
+      "updated_at": "2026-12-02T14:10:08Z"
     },
     "node.base_inventory": {
       "instance": "mig-node-tool",
@@ -711,7 +574,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Phase 2 A \u2014 Router Unset and Base Inventory",
       "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
+      "updated_at": "2026-12-02T14:10:08Z"
     },
     "node.role_add": {
       "instance": "mig-node-tool",
@@ -720,7 +583,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Phase 2 C \u2014 Node Add and Roles",
       "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
+      "updated_at": "2026-12-02T14:10:08Z"
     },
     "node.role_converge": {
       "instance": "mig-node-tool",
@@ -729,7 +592,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Phase 2 C \u2014 Node Add and Roles",
       "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
+      "updated_at": "2026-12-02T14:10:08Z"
     },
     "node.role_remove": {
       "instance": "mig-node-tool",
@@ -738,25 +601,28 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Phase 2 C \u2014 Node Add and Roles",
       "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
+      "updated_at": "2026-12-02T14:10:08Z"
     },
-    "node.update": {
-      "instance": "mig-node-tool",
-      "family": "node",
-      "branch": "migration/node-tool",
-      "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
-      "activity": "Phase 2 B \u2014 Worker Known Hosts and Node Update",
-      "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
+    "proof.command": {
+      "instance": "mig-conn-tasks",
+      "family": "proof",
+      "branch": "migration/conn-tasks",
+      "activity": "Active in ledger",
+      "status": "in_progress"
     },
-    "node.worker_known_hosts": {
-      "instance": "mig-node-tool",
-      "family": "node",
-      "branch": "migration/node-tool",
-      "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
-      "activity": "Phase 2 B \u2014 Worker Known Hosts and Node Update",
-      "status": "running",
-      "updated_at": "2026-12-02T14:03:34Z"
+    "proof.run": {
+      "instance": "mig-conn-tasks",
+      "family": "proof",
+      "branch": "migration/conn-tasks",
+      "activity": "Active in ledger",
+      "status": "in_progress"
+    },
+    "proof.verify": {
+      "instance": "mig-conn-tasks",
+      "family": "proof",
+      "branch": "migration/conn-tasks",
+      "activity": "Active in ledger",
+      "status": "in_progress"
     },
     "vault.setup": {
       "instance": "mig-core-ops",
