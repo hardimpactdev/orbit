@@ -1,0 +1,223 @@
+id: 83866ddd-7a8a-41f3-935e-fc78e38b781d
+name: withdraw-existing-secondary
+version: 1
+description: Withdraw one already-published private secondary web-root Route through the ordinary Gateway.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^rd-[a-z0-9-]{1,24}$'}
+    owner: {type: string, enum: [php, rust]}
+    route: {type: integer, minimum: 1}
+    instance: {type: integer, minimum: 1}
+    selected: {type: string, pattern: '^[a-z0-9.-]+$'}
+    sibling: {type: string, pattern: '^[a-z0-9.-]+$'}
+    address: {type: string, enum: ['10.231.0.2']}
+    marker: {type: string, pattern: '^/[a-zA-Z0-9.-]+$'}
+    selectedBytes: {type: string}
+    siblingBytes: {type: string}
+  required: [fixture, owner, route, instance, selected, sibling, address, marker, selectedBytes, siblingBytes]
+jobs:
+- name: setup
+  steps:
+  - name: provision
+    task:
+      type: behavior
+      behaviorType: command/shell
+      methodName: execute
+      behaviorName: '${{ "rd-provision-" + inputs.fixture }}'
+      inputs:
+        env: &env {B: /home/orbit/rd-ef6e, N: '${{ "rd-" + run.id }}', OWNER: '${{ inputs.owner }}', RID: '${{ string(inputs.route) }}', HOST: '${{ inputs.selected }}', SIB: '${{ inputs.sibling }}', IP: '${{ inputs.address }}', MARKER: '${{ inputs.marker }}'}
+        run: |-
+          set -eu
+          D=$("$B/fx" path "$N")
+          test ! -e "$D"
+          "$B/fx" up "$N" "$OWNER"
+          "$B/fx" in "$N" -- "$B/start" "$D" "$OWNER"
+          "$B/fx" target "$N" -- "$B/publish-fixture" "$D"
+- name: before
+  dependsOn: [{job: setup, condition: {type: succeeded}}]
+  steps:
+  - name: observe
+    task:
+      type: behavior
+      behaviorType: command/shell
+      methodName: execute
+      behaviorName: '${{ "rd-observe-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: |-
+          set -eu
+          D=$("$B/fx" path "$N")
+          inside() { "$B/fx" in "$N" -- "$@"; }
+          target() { "$B/fx" target "$N" -- "$@"; }
+          artifacts=/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts
+          export PATH="$artifacts/bin:$PATH" LD_LIBRARY_PATH="$artifacts/lib"
+          api=http://10.231.0.1:18431/api/v1
+          inside curl --noproxy '*' -fsS -H 'Accept: application/json' "$api/routes/$RID" | jq -r '.data| "route=\(.id)|\(.domain)|\(.node_id)|\(.target.instance_id)|\(.publication)|\(.status)"'
+          for site in "$HOST" "$SIB"; do
+            code=0
+            response=$(inside curl --noproxy '*' -vsS --max-time 5 --resolve "$site:443:$IP" --cacert "$D/ca/root.pem" -w '|%{http_code}|%{remote_ip}' "https://$site$MARKER" 2>"$D/tls-$site") || code=$?
+            if test "$code" -ne 0; then cat "$D/tls-$site"; fi
+            echo "$site=$response|exit=$code"
+          done
+          query=$(inside dig @"$IP" "$HOST" A +tries=1 +time=2 +noall +comments +answer)
+          echo "$query"
+          live=$(target curl --noproxy '*' -fsS http://127.0.0.1:2019/config/)
+          echo "live=$(echo "$live" | jq --arg h "$HOST" '[..|objects|.host? // empty|arrays|.[]|select(.==$h)]|length')"
+          target sh -ec 'test -f /etc/caddy/Caddyfile; test ! -L /etc/caddy/Caddyfile; wc -c </etc/caddy/Caddyfile' >"$D/caddy-before-bytes"
+          test "$(cat "$D/caddy-before-bytes")" -gt 0
+          for dir in "/etc/caddy/orbit-certificates/route-$RID" "/home/orbit/.orbit/certificates/route-$RID"; do
+            target sh -c 'if test -f "$1/current/cert.pem"; then echo "$1=present"; elif test ! -e "$1"; then echo "$1=absent"; else exit 1; fi' sh "$dir"
+          done
+  - name: selected-site-serves
+    dependsOn: [{step: observe, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps.observe.outputs.stdout.contains("route=" + string(inputs.route) + "|" + inputs.selected + "|2|" + string(inputs.instance) + "|private|active") &&
+        steps.observe.outputs.stdout.contains(inputs.selected + "=" + inputs.selectedBytes + "|200|" + inputs.address + "|exit=0") &&
+        steps.observe.outputs.stdout.contains(inputs.sibling + "=" + inputs.siblingBytes + "|200|" + inputs.address + "|exit=0") &&
+        steps.observe.outputs.stdout.contains("status: NOERROR") && steps.observe.outputs.stdout.contains(inputs.selected + ".") &&
+        steps.observe.outputs.stdout.contains("A\t" + inputs.address) && steps.observe.outputs.stdout.contains("live=1") &&
+        steps.observe.outputs.stdout.contains("/etc/caddy/orbit-certificates/route-" + string(inputs.route) + "=present") &&
+        steps.observe.outputs.stdout.contains("/home/orbit/.orbit/certificates/route-" + string(inputs.route) + "=present")
+      message: selected-site-serves did not match the reserved withdrawal case.
+      severity: high
+- name: destroy
+  dependsOn: [{job: before, condition: {type: succeeded}}]
+  steps:
+  - name: request
+    task:
+      type: behavior
+      behaviorType: command/shell
+      methodName: execute
+      behaviorName: '${{ "rd-request-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: |-
+          set -eu
+          D=$("$B/fx" path "$N")
+          inside() { "$B/fx" in "$N" -- "$@"; }
+          target() { "$B/fx" target "$N" -- "$@"; }
+          artifacts=/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts
+          export PATH="$artifacts/bin:$PATH" LD_LIBRARY_PATH="$artifacts/lib"
+          api=http://10.231.0.1:18431/api/v1
+          code=$(inside curl --noproxy '*' -sS --max-time 30 -X DELETE -H 'Accept: application/json' -H "Idempotency-Key: $N-destroy" -o "$D/admission" -w '%{http_code}' "$api/routes/$RID")
+          date +%s%3N >"$D/accepted-ms"
+          id=$(jq -er '.data.id|numbers' "$D/admission")
+          echo "$id" >"$D/operation-id"
+          jq -c --arg code "$code" '.data|{http:$code,id,kind,target_type,target_id}' "$D/admission"
+          test "$code" = 202
+          until_ms=$(($(date +%s)+240))
+          while test "$(date +%s)" -lt "$until_ms"; do
+            inside curl --noproxy '*' -fsS --max-time 8 -H 'Accept: application/json' "$api/operations/$id" >"$D/poll"
+            status=$(jq -r '.data.status' "$D/poll")
+            case "$status" in succeeded|failed|cancelled|timed_out) break;; esac
+            sleep 2
+          done
+          date +%s%3N >"$D/terminal-poll-ms"
+          jq -c '.data|{id,kind,status,target_id,result}' "$D/poll"
+          python3 "$B/metrics.py" "$D" "$id" "$OWNER"
+  - name: same-operation
+    dependsOn: [{step: request, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps.request.outputs.stdout.contains('"http":"202"') && steps.request.outputs.stdout.contains('"kind":"route.destroy"') &&
+        steps.request.outputs.stdout.contains('"target_type":"route","target_id":' + string(inputs.route) + '}') &&
+        steps.request.outputs.stdout.contains('"status":"succeeded"') && steps.request.outputs.stdout.contains('"ready":true') &&
+        steps.request.outputs.stdout.contains('"route_id":' + string(inputs.route) + ',"retained_on_nodes":[]') &&
+        steps.request.outputs.stdout.contains('measurement_verified=true')
+      message: same-operation did not match the reserved withdrawal case.
+      severity: high
+- name: after
+  dependsOn: [{job: destroy, condition: {type: succeeded}}]
+  steps:
+  - name: observe
+    task:
+      type: behavior
+      behaviorType: command/shell
+      methodName: execute
+      behaviorName: '${{ "rd-observe-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: |-
+          set -eu
+          D=$("$B/fx" path "$N")
+          inside() { "$B/fx" in "$N" -- "$@"; }
+          target() { "$B/fx" target "$N" -- "$@"; }
+          artifacts=/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts
+          export PATH="$artifacts/bin:$PATH" LD_LIBRARY_PATH="$artifacts/lib"
+          api=http://10.231.0.1:18431/api/v1
+          echo "route_http=$(inside curl --noproxy '*' -sS -H 'Accept: application/json' -o /dev/null -w '%{http_code}' "$api/routes/$RID")"
+          for site in "$HOST" "$SIB"; do
+            code=0
+            response=$(inside curl --noproxy '*' -vsS --max-time 5 --resolve "$site:443:$IP" --cacert "$D/ca/root.pem" -w '|%{http_code}|%{remote_ip}' "https://$site$MARKER" 2>"$D/tls-$site") || code=$?
+            if test "$code" -ne 0; then cat "$D/tls-$site"; fi
+            echo "$site=$response|exit=$code"
+          done
+          query=$(inside dig @"$IP" "$HOST" A +tries=1 +time=2 +noall +comments +answer)
+          echo "$query"
+          live=$(target curl --noproxy '*' -fsS http://127.0.0.1:2019/config/)
+          echo "live=$(echo "$live" | jq --arg h "$HOST" '[..|objects|.host? // empty|arrays|.[]|select(.==$h)]|length')"
+          # Independent of the Operation. Compare the installed bytes with the captured fixture render.
+          expected=$(python3 "$B/metrics.py" "$D" "$(cat "$D/operation-id")" "$OWNER" --expected-caddy-digest)
+          actual=$(target sha256sum /etc/caddy/Caddyfile)
+          test "${actual%% *}" = "$expected"
+          target sh -ec 'p=/etc/caddy/Caddyfile; test -f "$p"; test ! -L "$p";
+            root=$(getent passwd root | cut -d: -f3); group=$(getent group caddy | cut -d: -f3)
+            primary=$(getent passwd caddy | cut -d: -f4)
+            test -n "$root" && test -n "$group" && test -n "$primary"
+            actual=$(stat -c "%u:%g:%a" "$p")
+            test "$actual" = "$root:$group:640"
+            printf "installed_metadata=%s caddy_primary_gid=%s\n" "$actual" "$primary"'
+          echo "installed_caddy_verified=true sha256=$expected"
+          for dir in "/etc/caddy/orbit-certificates/route-$RID" "/home/orbit/.orbit/certificates/route-$RID"; do
+            target sh -c 'if test -f "$1/current/cert.pem"; then echo "$1=present"; elif test ! -e "$1"; then echo "$1=absent"; else exit 1; fi' sh "$dir"
+          done
+  - name: selected-site-withdrawn
+    dependsOn: [{step: observe, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps.observe.outputs.stdout.contains("route_http=404") && steps.observe.outputs.stdout.contains("live=0") &&
+        steps.observe.outputs.stdout.contains("installed_caddy_verified=true") &&
+        (steps.observe.outputs.stdout.contains("status: NXDOMAIN") || steps.observe.outputs.stdout.contains("status: NOERROR")) && steps.observe.outputs.stdout.contains("ANSWER: 0") &&
+        steps.observe.outputs.stdout.contains(inputs.selected + "=|000||exit=35") && steps.observe.outputs.stdout.contains("alert internal error") &&
+        steps.observe.outputs.stdout.contains(inputs.sibling + "=" + inputs.siblingBytes + "|200|" + inputs.address + "|exit=0") &&
+        steps.observe.outputs.stdout.contains("/etc/caddy/orbit-certificates/route-" + string(inputs.route) + "=absent") &&
+        steps.observe.outputs.stdout.contains("/home/orbit/.orbit/certificates/route-" + string(inputs.route) + "=absent")
+      message: selected-site-withdrawn did not match the reserved withdrawal case.
+      severity: high
+- name: cleanup
+  dependsOn:
+  - {job: setup, condition: &finished {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: before, condition: *finished}
+  - {job: destroy, condition: *finished}
+  - {job: after, condition: *finished}
+  steps:
+  - name: release
+    task:
+      type: behavior
+      behaviorType: command/shell
+      methodName: execute
+      behaviorName: '${{ "rd-release-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: |-
+          set -eu
+          D=$("$B/fx" path "$N")
+          test "$D" = "$B/runs/$N"
+          "$B/fx" down "$N"
+          sudo -n rm -rf --one-file-system -- "$D"
+          test ! -e "$D"
+          test ! -d "/sys/fs/cgroup/system.slice/orbit-$N.scope"
+  - name: fixture-released
+    dependsOn: [{step: release, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps.release.outputs.stdout.trim() == "down rd-" + run.id + " left=0"
+      message: fixture-released did not match the reserved withdrawal case.
+      severity: high
+

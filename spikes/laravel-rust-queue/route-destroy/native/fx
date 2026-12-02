@@ -1,0 +1,22 @@
+#!/bin/bash
+set -eu
+base=/home/orbit/rd-ef6e
+[[ $2 =~ ^rd-[a-z0-9-]{1,36}$ ]]
+export FX_ROOT="$base/runs" FX_ARTIFACTS=/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts
+if [[ $1 == up ]]; then
+    case "${3:-}" in
+        php) ;;
+        rust)
+            manifest="$base/r3-release.json"
+            jq="$FX_ARTIFACTS/bin/jq"
+            FX_ARTIFACTS=$("$jq" -er '.artifacts' "$manifest")
+            expected=$("$jq" -er '.executor_sha256' "$manifest")
+            actual=$(sha256sum "$FX_ARTIFACTS/orbit-agent")
+            [[ ${actual%% *} == "$expected" ]]
+            ;;
+        *) exit 2 ;;
+    esac
+    set -- "$1" "$2"
+fi
+exec "$base/fixture/fx" "$@"
+

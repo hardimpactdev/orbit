@@ -1,5 +1,8 @@
 //! Signed engine withdrawal of one private secondary web-root Route.
-use crate::route_engine::{Outputs, Step};
+use crate::{
+    engine, route_caddy,
+    route_engine::{Outputs, Step},
+};
 use laravel::{Result, db::AnyTransaction};
 use orbit_executor_core::action::Action;
 use serde_json::{Value, json};
@@ -288,7 +291,6 @@ pub(crate) fn build(plan: &Value) -> Result<Vec<Step>> {
     };
     let read = format!("caddyread-{n}");
     let guard = format!("guard-{n}");
-    let unlink = format!("caddyunlink-{n}");
     let withdraw = format!("withdraw-{n}");
     let poll = format!("poll-{n}");
     steps.push(step(
@@ -310,18 +312,10 @@ pub(crate) fn build(plan: &Value) -> Result<Vec<Step>> {
         5_000,
     ));
     steps.push(step(
-        unlink.clone(),
-        n,
-        Action::FileEnsure.name(),
-        vec![guard],
-        60_000,
-        10_000,
-    ));
-    steps.push(step(
         withdraw.clone(),
         n,
         Action::ConfigApply.name(),
-        vec![unlink],
+        vec![guard],
         600_000,
         30_000,
     ));
@@ -360,6 +354,79 @@ pub(crate) fn build(plan: &Value) -> Result<Vec<Step>> {
         5_000,
     ));
     Ok(steps)
+}
+
+/// The dispatcher calls this before binding an Operation or acquiring its holds.
+pub(crate) async fn capable(plan: &Value, steps: &[Step]) -> Result<bool> {
+    let w = Withdrawal::from(plan)?;
+    let sibling = &plan["rust_sibling"];
+    let sibling_domain = string(sibling, "domain")?;
+    if w.dns.len() != 1
+        || w.leaves.len() != 1
+        || sibling_domain == w.domain
+        || !valid_domain(sibling_domain)
+        || string(sibling, "address")?
+            .parse::<std::net::IpAddr>()
+            .is_err()
+        || string(plan, "rust_root_certificate")?.is_empty()
+        || !serves(w.caddy, sibling_domain)
+    {
+        return Ok(false);
+    }
+    for node in steps
+        .iter()
+        .map(|step| step.node_id)
+        .filter(|n| *n > 0)
+        .collect::<BTreeSet<_>>()
+    {
+        let report = engine::node_report(node).await?;
+        if !supports(&report, node, w.node, steps) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Recheck placements in the same writer transaction that acquires the holds.
+pub(crate) async fn binding_allowed(
+    tx: &mut AnyTransaction<'_>,
+    plan: &Value,
+    serving: i64,
+) -> Result<bool> {
+    let w = Withdrawal::from(plan)?;
+    let [dns] = w.dns else {
+        return Ok(false);
+    };
+    if serving != w.node {
+        return Ok(false);
+    }
+    let count = tx
+        .query("select count(distinct role) from node_roles
+                where status='active' and ((node_id=? and role='app-dev') or (node_id=? and role='vpn'))")
+        .bind(w.node)
+        .bind(id(&dns["node_id"])?)
+        .scalar::<i64>()
+        .await?;
+    Ok(count == Some(2))
+}
+
+fn supports(report: &Value, node: i64, serving: i64, steps: &[Step]) -> bool {
+    let has = |group: &str, item: &str| {
+        report[group]
+            .as_array()
+            .is_some_and(|entries| entries.iter().any(|entry| entry == item))
+    };
+    (node != serving
+        || (has("features", route_caddy::FEATURE) && has("features", "file.read_content")))
+        && steps
+            .iter()
+            .filter(|step| step.node_id == node)
+            .all(|step| has("actions", &step.action))
+}
+
+/// A sent withdrawal keeps its hold until the same owner settles the publication.
+pub(crate) fn publication_step(step: &Step) -> bool {
+    step.action == Action::ConfigApply.name() && step.name == format!("withdraw-{}", step.node_id)
 }
 
 fn output<'a>(outputs: &'a Outputs, name: &str) -> Result<&'a str> {
@@ -487,20 +554,20 @@ pub(crate) fn input(plan: &Value, step: &Step, outputs: &Outputs) -> Result<Opti
             index.parse().map_err(|_| invalid())?,
             id(&plan["operation_id"])?,
         )?,
-        ["caddyread", _] => json!({"path":CADDY}),
-        ["caddyunlink", _] => return unlink(read(outputs, &format!("caddyread-{n}"))?, CADDY),
+        ["caddyread", _] => route_caddy::read_input(),
         ["withdraw", _] => {
-            let op = id(&plan["operation_id"])?;
             let guard = receipt(outputs, &format!("guard-{n}"))?;
-            let content = string(&guard, "content")?;
-            let from = if guard["sha256"].is_null() {
-                None
-            } else {
-                Some(hash(&guard, "sha256")?)
-            };
-            json!({"lock":"/etc/caddy/.orbit-publish.lock","recovery_dir":format!("/var/lib/orbit/executor/recovery/operation-{op}/withdraw-{n}"),
-                "files":[file(CADDY,content,from,"caddy","0640")],"validators":[{"kind":"caddy","config":CADDY,"user":"caddy"}],
-                "units":[{"unit":"caddy.service","load":"reload"}]})
+            let observed = receipt(outputs, &format!("caddyread-{n}"))?;
+            if !matches!(read(outputs, &format!("caddyread-{n}"))?, FileRead::File(ref digest)
+                if Some(digest.as_str()) == guard["sha256"].as_str())
+            {
+                return Err(error(CONFLICT));
+            }
+            route_caddy::publish_input(
+                string(&guard, "content")?,
+                &observed,
+                route_caddy::Replace::IfDifferent,
+            )?
         }
         ["poll", _] => {
             json!({"url":"http://127.0.0.1:2019/config/","budget_ms":5000,"lacks":[format!("\"{}\"",w.domain)]})
@@ -608,7 +675,7 @@ fn compose(w: &Withdrawal, live: &str) -> Result<String> {
     let before = pieces(string(w.guard, "caddy_content")?)?;
     let desired = pieces(w.caddy)?;
     let same = |a: &str, b: &str| a.trim_end_matches('\n') == b.trim_end_matches('\n');
-    if !same(before[0], desired[0]) || serves(w.caddy, w.domain) {
+    if desired.len() < 2 || !same(before[0], desired[0]) || serves(w.caddy, w.domain) {
         return Err(invalid());
     }
     let mut kept = desired[1..].to_vec();
@@ -644,22 +711,26 @@ fn compose(w: &Withdrawal, live: &str) -> Result<String> {
     Ok(composed)
 }
 
-/// For a plain file, the caller must supply a fresh feature observation: Some(bytes) after a
-/// verified complete signed read, None only if the report explicitly lacks file.read_content.
+/// Refuse unsupported entry types before asking for the full file on core NATS.
+pub(crate) fn guard_needs_content(plan: &Value, outputs: &Outputs) -> Result<bool> {
+    let w = Withdrawal::from(plan)?;
+    match read(outputs, &format!("caddyread-{}", w.node))? {
+        FileRead::File(_) => Ok(true),
+        _ => Err(error(CONFLICT)),
+    }
+}
+
+/// Bind the complete verified bytes to the earlier no-follow entry observation.
 pub(crate) fn guard(plan: &Value, outputs: &Outputs, live: Option<&str>) -> Result<String> {
     let w = Withdrawal::from(plan)?;
-    let (from, content) = match read(outputs, &format!("caddyread-{}", w.node))? {
-        FileRead::Link => (None, w.caddy.to_owned()),
-        FileRead::File(d) => match live {
-            Some(bytes) => (Some(digest(bytes)), compose(&w, bytes)?),
-            None if d == hash(w.guard, "caddy")? || d == digest(w.caddy) => {
-                (Some(d), w.caddy.to_owned())
-            }
-            None => return Err(error(CONFLICT)),
-        },
-        _ => return Err(error(CONFLICT)),
+    let bytes = live.ok_or_else(|| error(CONFLICT))?;
+    let FileRead::File(from) = read(outputs, &format!("caddyread-{}", w.node))? else {
+        return Err(error(CONFLICT));
     };
-    Ok(json!({"sha256":from,"content":content}).to_string())
+    if digest(bytes) != from {
+        return Err(error(CONFLICT));
+    }
+    Ok(json!({"sha256":from,"content":compose(&w, bytes)?}).to_string())
 }
 
 /// Fetch Caddy's complete file on the core signed-read subject. The transport signs each call's
@@ -776,7 +847,10 @@ pub(crate) async fn probe_sibling(
 
 /// Called in the same write transaction as the terminal operation update. Admission checked this
 /// was a secondary. Refuse if it has since become an authoritative Route needed by an active Instance.
-pub(crate) async fn project_success(tx: &mut AnyTransaction<'_>, plan: &Value) -> Result<Value> {
+pub(crate) async fn project_success(
+    tx: &mut AnyTransaction<'_>,
+    plan: &Value,
+) -> Result<std::result::Result<Value, &'static str>> {
     let rid = id(&plan["route_id"])?;
     #[derive(laravel::db::FromRow)]
     struct Refusal {
@@ -786,8 +860,8 @@ pub(crate) async fn project_success(tx: &mut AnyTransaction<'_>, plan: &Value) -
             from routes r where r.id=? and r.status in ('active','activating') and r.web_root is null and exists(select 1 from route_targets t where t.route_id=r.id)")
         .bind(rid).select_one_as::<Refusal>().await?;
     match row.map(|r| r.blocked) {
-        Some(2) => return Err(error("websocket.route_in_use")),
-        Some(1) => return Err(error("route.target_conflict")),
+        Some(2) => return Ok(Err("websocket.route_in_use")),
+        Some(1) => return Ok(Err("route.target_conflict")),
         _ => (),
     }
     tx.query("update routes set status='retiring', sites_published=0 where id=?")
@@ -798,7 +872,9 @@ pub(crate) async fn project_success(tx: &mut AnyTransaction<'_>, plan: &Value) -
         .bind(rid)
         .statement()
         .await?;
-    Ok(json!({"ready":true,"route_id":rid,"retained_on_nodes":[]}))
+    Ok(Ok(
+        json!({"ready":true,"route_id":rid,"retained_on_nodes":[]}),
+    ))
 }
 pub(crate) fn failure(step: &Step) -> (&'static str, &'static str) {
     match step.name.split('-').next() {
