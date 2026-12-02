@@ -14,6 +14,8 @@ failure() {
         fi
         if [[ $phase == native-lifecycle ]]; then
             cat "$D/scenario-failure" 2>/dev/null || true
+            sqlite3 "$DB_DATABASE" "select kind,status,error_code from operations; select disposition from schedule_native_fires;" 2>/dev/null || true
+            grep -Eo 'Schedule cron lease could not be renewed|no active application|database is locked|no such table' "$D/rust-worker.log" | sort -u || true
         fi
         if [[ $phase == wrapper || $phase == operation-result ]]; then
             grep -E '^qualification failed [a-z_]+$' "$D/admit.log" 2>/dev/null || true

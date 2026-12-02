@@ -50,6 +50,11 @@ def definition(name):
     require(row is not None and row[3] == "active", "active definition missing")
     return row
 
+def stock_trigger(repo, schedule):
+    config = repo / ".swamp/serve.yaml"
+    return config.is_file() and f"schedule-{schedule}:" in config.read_text()
+
+
 def create(name, enabled, calendar):
     path = "/schedules"
     payload = {"target_type": "node", "target_id": 2, "name": name, "calendar": calendar,
@@ -74,8 +79,7 @@ def create(name, enabled, calendar):
         require(workflow.is_file() and capsule.is_file(), "stock workflow or vault copy missing")
         content = workflow.read_text()
         require(sentinel not in content and f"schedule-command-{schedule}" in content, "stock workflow material differs")
-        overrides = (repo / ".swamp/serve.yaml").read_text()
-        require((f"schedule-{schedule}:" in overrides) == enabled, "stock effective trigger differs")
+        require(stock_trigger(repo, schedule) == enabled, "stock effective trigger differs")
     require(operation("POST", path, "schedule.create", payload, key) == first, "create replay changed operation")
     repeat = operation("POST", path, "schedule.create", payload)
     require(repeat != first and definition(name)[:2] == (schedule, stock_workflow), "repeat changed definition")
@@ -97,7 +101,7 @@ def destroy(schedule, first):
         repo = directory / "swamp"
         require(not (repo / f"workflows/workflow-schedule-{schedule}.yaml").exists(), "stock workflow remains")
         require(not (repo / f".swamp/secrets/local_encryption/orbit-control-inputs/schedule-command-{schedule}.enc").exists(), "stock vault copy remains")
-        require(f"schedule-{schedule}:" not in (repo / ".swamp/serve.yaml").read_text(), "stock trigger remains")
+        require(not stock_trigger(repo, schedule), "stock trigger remains")
 
 
 def main():
@@ -123,17 +127,33 @@ def main():
             break
         require(row != ("error",) and time.monotonic() < stop, "automatic fire did not succeed")
         time.sleep(.35)
-    history = db.execute("SELECT id,status,input,state FROM operations WHERE kind='schedule.run'").fetchall()
+    history = db.execute("SELECT id,status,input,state,triggered_by FROM operations WHERE kind='schedule.run'").fetchall()
     require(len(history) == 1 and history[0][1] == "succeeded", "expected one terminal fire operation")
     require(sentinel not in history[0][2] + history[0][3], "command bytes in durable fire history")
+    fire_id, _, _, raw_state, trigger = history[0]
+    state = json.loads(raw_state)
+    require(trigger == "schedule", "operation lacks automatic-fire attribution")
+    steps = 0
     if owner == "rust":
-        count = db.execute("SELECT count(*) FROM schedule_native_fires WHERE schedule_id=?", [enabled]).fetchone()[0]
-        require(count == 1, "expected one durable slot claim")
+        claim = db.execute("SELECT disposition,operation_id FROM schedule_native_fires WHERE schedule_id=?", [enabled]).fetchall()
+        require(claim == [("admitted", fire_id)], "expected one exact durable slot claim")
+        require(state.get("engine", {}).get("owner") == "rust", "automatic fire escaped Rust ownership")
+        records = db.execute("SELECT action,status FROM operation_engine_steps WHERE operation_id=? ORDER BY id", [fire_id]).fetchall()
+        require(records == [(f"systemd.transient.exec.{verb}", "done") for verb in ("start", "read", "stop")],
+                "expected three signed transient receipts")
+        steps = len(records)
+        parent = state.get("swamp_run_id")
+    else:
+        stock_fire = state.get("swamp_fire", {})
+        require(stock_fire.get("workflow_id") == definition("native-enabled")[1], "projected stock fire belongs to another workflow")
+        parent = stock_fire.get("run_id")
+    require(isinstance(parent, str) and parent, "fire identity is missing")
     phase = "enabled-destroy"
     destroy(enabled, first)
     require(request("GET", f"/operations/{history[0][0]}", 200)["status"] == "succeeded", "fire history removed")
     (directory / "scenario.json").write_text(json.dumps({
         "owner": owner, "enabled": enabled, "disabled": disabled,
+        "fire_id": parent, "receipt_steps": steps,
         "elapsed_ms": round(1000 * (time.monotonic() - started)),
         "parity": {"create_status": 202, "active_enabled": True, "active_disabled": True,
                    "create_replay": True, "stable_repeat": True, "changed_spec_conflict": 409,
