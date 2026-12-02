@@ -437,8 +437,9 @@ fn main() -> ExitCode {
     let private_route = serving && route_socket.is_some();
     let private_websocket = serving && websocket_sync_socket.is_some();
     let private_websocket_create = private_websocket && std::env::var_os("SPIKE_WEBSOCKET_CREATE").is_some_and(|value| value == "1");
-    if private_websocket_create && ["APP_KEY", "APP_PREVIOUS_KEYS"].iter().any(|key| std::env::var_os(key).is_some()) {
-        eprintln!("WebSocket Create requires a process environment without Gateway encryption keys");
+    let private_websocket_rotate = private_websocket && std::env::var_os("SPIKE_WEBSOCKET_ROTATE").is_some_and(|value| value == "1");
+    if (private_websocket_create || private_websocket_rotate) && ["APP_KEY", "APP_PREVIOUS_KEYS"].iter().any(|key| std::env::var_os(key).is_some()) {
+        eprintln!("WebSocket credential admission requires a process environment without Gateway encryption keys");
         return ExitCode::FAILURE;
     }
     if private_websocket && std::env::var_os("ORBIT_RUST_ENGINE_SOCKET").is_none_or(|path| path.is_empty()) {
@@ -477,6 +478,9 @@ fn main() -> ExitCode {
             if private_websocket && std::env::var_os("SPIKE_TRACE_WEBSOCKET_ATTACHMENTS").is_some() {
                 websocket_admission::trace_attachment_queries();
             }
+            if private_websocket_rotate && std::env::var_os("SPIKE_TRACE_WEBSOCKET_ROTATE_SQL").is_some() {
+                websocket_admission::trace_rotate_queries();
+            }
         })
         .with_routing(move |routing, _| {
             if worker {
@@ -500,6 +504,9 @@ fn main() -> ExitCode {
                     route.delete("/v1/websocket-apps/{name}", websocket_admission::destroy);
                     if private_websocket_create {
                         route.post("/v1/websocket-apps", websocket_admission::create);
+                    }
+                    if private_websocket_rotate {
+                        route.post("/v1/websocket-apps/{name}/rotate", websocket_admission::rotate);
                     }
                 });
                 return;

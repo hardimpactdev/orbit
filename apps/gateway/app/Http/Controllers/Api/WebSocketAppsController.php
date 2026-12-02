@@ -70,8 +70,13 @@ final class WebSocketAppsController extends Controller
     }
 
     #[StartsOperation('websocket.app_rotate', bindCaller: true)]
-    public function rotate(WebSocketChangeRequest $request, string $websocketApp, ChangeWebSocketRegistryAction $action, StartWebSocketOperationAction $operations): JsonResponse
+    public function rotate(WebSocketChangeRequest $request, string $websocketApp, ChangeWebSocketRegistryAction $action, StartWebSocketOperationAction $operations, StartRustWebSocketOperationAction $rust): JsonResponse
     {
+        $data = $rust->rotate($request, $this->actor($request)->id, $websocketApp);
+        if ($data !== null) {
+            return $this->accepted($request, $data);
+        }
+
         return $this->change($request, $action, $operations, 'rotate', $websocketApp);
     }
 

@@ -32,6 +32,8 @@ final readonly class StartRustWebSocketOperationAction
 
     private const string Create = 'websocket.app_create';
 
+    private const string Rotate = 'websocket.app_rotate';
+
     public function __construct(private OperationIdempotency $idempotency, private CommandDeadline $deadline, private WebSocketAppIssuer $issuer) {}
 
     /** @return array<string, mixed> */
@@ -78,6 +80,34 @@ final readonly class StartRustWebSocketOperationAction
         return $data;
     }
 
+    /** @return array<string, mixed>|null */
+    public function rotate(WebSocketChangeRequest $request, int $actorId, string $name): ?array
+    {
+        $socket = config()->string('orbit.rust_websocket_rotate_socket');
+        if ($socket === '' || $name === WebSocketApp::GatewayName
+            || $this->idempotency->kind !== self::Rotate || $this->idempotency->key === null) {
+            return null;
+        }
+        $policy = OperationVersions::policies()[self::Rotate] ?? null;
+        if (($policy['current'] ?? 1) !== 1) {
+            return null;
+        }
+        if (DB::connection()->getDriverName() !== 'sqlite') {
+            throw $this->unavailable(self::Rotate);
+        }
+
+        $attached = DB::scalar('SELECT EXISTS (SELECT 1 FROM websocket_app_targets t WHERE t.websocket_app_id = a.id)
+            FROM websocket_apps a WHERE a.name = ?', [$name]);
+        if ((bool) $attached) {
+            return null;
+        }
+
+        $data = $this->admit($request, $actorId, $socket, self::Rotate, 'POST', 'websocket-apps/'.rawurlencode($name).'/rotate', $policy);
+        $this->validateAppReceipt($data, $actorId, $name, self::Rotate);
+
+        return $data;
+    }
+
     /**
      * @param  array{current: int, deprecated: list<int>}|null  $policy
      * @return array<string, mixed>
@@ -85,7 +115,7 @@ final readonly class StartRustWebSocketOperationAction
     private function admit(WebSocketChangeRequest $request, int $actorId, string $socket, string $kind, string $method, string $path, ?array $policy, ?string $createName = null): array
     {
         if (($kind !== self::Sync && DB::connection()->getDriverName() !== 'sqlite')
-            || ($kind === self::Create && DB::scalar('PRAGMA foreign_keys') !== 1)
+            || (in_array($kind, [self::Create, self::Rotate], true) && DB::scalar('PRAGMA foreign_keys') !== 1)
             || config()->string('orbit.rust_engine_socket') === '' || ! Schema::hasTable('rust_firewall_notices')) {
             throw $this->unavailable($kind);
         }
@@ -108,6 +138,8 @@ final readonly class StartRustWebSocketOperationAction
         if ($createName !== null) {
             $payload['name'] = $createName;
             $payload['prepared_app'] = $this->prepare($createName);
+        } elseif ($kind === self::Rotate) {
+            $payload['secret_ciphertext'] = $this->prepareReplacement();
         }
 
         try {
@@ -115,8 +147,8 @@ final readonly class StartRustWebSocketOperationAction
         } catch (ConnectionException) {
             throw $this->unavailable($kind);
         } catch (Throwable $exception) {
-            if ($kind === self::Create) {
-                throw new RuntimeException('Rust WebSocket Create transport failed.');
+            if (in_array($kind, [self::Create, self::Rotate], true)) {
+                throw new RuntimeException("Rust {$kind} transport failed.");
             }
 
             throw $exception;
@@ -130,6 +162,7 @@ final readonly class StartRustWebSocketOperationAction
                 'websocket.gateway_missing' => new ResourceOperationException('websocket.gateway_missing', 'A registry change requires an active Gateway Node.', 409),
                 'websocket.app_reserved' => new ResourceOperationException('websocket.app_reserved', 'The gateway app is reserved.', 409),
                 'websocket.app_in_use' => new ResourceOperationException('websocket.app_in_use', 'Remove the app from each Instance first.', 409),
+                'websocket.attachments_changed' => new ResourceOperationException('websocket.attachments_changed', 'App attachments changed. Retry rotation.', 409),
                 'websocket.app_limit' => new ResourceOperationException('websocket.app_limit', 'The registry supports at most 10000 apps.', 409),
                 'websocket.gateway_unavailable' => $this->unavailable($kind),
                 'validation.failed' => ValidationException::withMessages(['name' => ['The app name is reserved or taken.']]),
@@ -164,6 +197,18 @@ final readonly class StartRustWebSocketOperationAction
         return null;
     }
 
+    private function prepareReplacement(): ?string
+    {
+        try {
+            $app = new WebSocketApp(['secret' => Str::random(40)]);
+            $ciphertext = $app->getAttributes()['secret'] ?? null;
+
+            return is_string($ciphertext) && $ciphertext !== '' ? $ciphertext : null;
+        } catch (Throwable) {
+            return null;
+        }
+    }
+
     /**
      * @param  array<string, string|null>  $headers
      * @param  array<string, mixed>  $payload
@@ -189,13 +234,24 @@ final readonly class StartRustWebSocketOperationAction
             || ! is_string($input['registry_operation_id'] ?? null) || ! Str::isUuid($input['registry_operation_id'])
             || ! is_string($input['epoch'] ?? null) || ! Str::isUuid($input['epoch'])
             || ! is_int($input['revision'] ?? null) || $input['revision'] <= 0 || $input['revision'] !== ($data['target_id'] ?? null)
-            || ! is_array($app) || count($app) !== 5 || ($app['name'] ?? null) !== $name
+            || ! is_array($app) || count($app) !== ($kind === self::Rotate ? 6 : 5) || ($app['name'] ?? null) !== $name
             || ! is_array($ids) || ! array_is_list($ids)
             || ($kind === self::Destroy ? $ids !== [] : array_any($ids, static fn (mixed $id): bool => ! is_int($id) || $id <= 0))
             || ! is_int($app['id'] ?? null) || $app['id'] <= 0
-            || ! is_string($app['app_id'] ?? null) || $app['app_id'] === '' || ! is_string($app['key'] ?? null) || $app['key'] === '') {
+            || ! is_string($app['app_id'] ?? null) || $app['app_id'] === '' || ! is_string($app['key'] ?? null) || $app['key'] === ''
+            || ($kind === self::Rotate && ! $this->validRollout($app['instance_rollout'] ?? null, $ids))) {
             throw new RuntimeException("Rust {$kind} returned an inconsistent receipt.");
         }
+    }
+
+    /** @param list<mixed> $ids */
+    private function validRollout(mixed $rollout, array $ids): bool
+    {
+        return is_array($rollout) && count($rollout) === 4
+            && ($rollout['state'] ?? null) === 'configuration_stored'
+            && ($rollout['instance_ids'] ?? null) === $ids
+            && ($rollout['requires_env_sync'] ?? null) === true
+            && ($rollout['requires_reload'] ?? null) === true;
     }
 
     private function unavailable(string $kind): ResourceOperationException
@@ -203,6 +259,7 @@ final readonly class StartRustWebSocketOperationAction
         $operation = match ($kind) {
             self::Sync => 'Sync',
             self::Destroy => 'Destroy',
+            self::Rotate => 'Rotate',
             default => 'Create',
         };
 

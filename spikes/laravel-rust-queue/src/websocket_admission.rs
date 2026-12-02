@@ -18,6 +18,7 @@ enum Change<'a> {
     Sync,
     Destroy(&'a str),
     Create(&'a str, Option<&'a PreparedApp>),
+    Rotate(&'a str, Option<&'a str>),
 }
 
 impl<'a> Change<'a> {
@@ -26,6 +27,7 @@ impl<'a> Change<'a> {
             Self::Sync => "websocket.sync",
             Self::Destroy(_) => "websocket.app_destroy",
             Self::Create(..) => "websocket.app_create",
+            Self::Rotate(..) => "websocket.app_rotate",
         }
     }
 
@@ -34,25 +36,30 @@ impl<'a> Change<'a> {
             Self::Sync => "sync",
             Self::Destroy(_) => "destroy",
             Self::Create(..) => "create",
+            Self::Rotate(..) => "rotate",
         }
     }
 
     fn name(self) -> Option<&'a str> {
         match self {
             Self::Sync => None,
-            Self::Destroy(name) | Self::Create(name, _) => Some(name),
+            Self::Destroy(name) | Self::Create(name, _) | Self::Rotate(name, _) => Some(name),
         }
     }
 
     fn target_type(self) -> &'static str {
         match self {
             Self::Sync => "websocket_sync",
-            Self::Destroy(_) | Self::Create(..) => "websocket_revision",
+            Self::Destroy(_) | Self::Create(..) | Self::Rotate(..) => "websocket_revision",
         }
     }
 
     fn matches(self, receipt: &RegistryReceipt) -> bool {
         receipt.kind == self.registry_kind() && receipt.app_name.as_deref() == self.name()
+    }
+
+    fn carries_ciphertext(self) -> bool {
+        matches!(self, Self::Create(..) | Self::Rotate(..))
     }
 }
 
@@ -70,6 +77,13 @@ pub(crate) struct CreateRequest {
     admission: Request,
     name: String,
     prepared_app: Option<PreparedApp>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct RotateRequest {
+    #[serde(flatten)]
+    admission: Request,
+    secret_ciphertext: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -93,6 +107,7 @@ struct RegistryReceipt {
     app_name: Option<String>,
     epoch: String,
     revision: i64,
+    credential_generation: Option<i64>,
     result: String,
 }
 
@@ -106,8 +121,10 @@ impl RegistryReceipt {
 
     fn app_result(&self, name: &str, change: Change<'_>) -> laravel::Result<Value> {
         let result: Value = serde_json::from_str(&self.result).map_err(|_| inconsistent())?;
+        let rotating = matches!(change, Change::Rotate(..));
+        let fields = if rotating { 6 } else { 5 };
         let valid = result.as_object().is_some_and(|app| {
-            app.len() == 5
+            app.len() == fields
                 && app
                     .get("id")
                     .and_then(Value::as_i64)
@@ -128,8 +145,16 @@ impl RegistryReceipt {
                             ids.iter().all(|id| id.as_i64().is_some_and(|id| id > 0))
                         }
                     })
+                && (!rotating || valid_rollout(&result))
         });
+        let valid_generation = if rotating {
+            self.credential_generation
+                .is_some_and(|generation| generation >= 2)
+        } else {
+            self.credential_generation.is_none()
+        };
         if !valid
+            || !valid_generation
             || self.revision < 1
             || uuid::Uuid::parse_str(&self.id).is_err()
             || uuid::Uuid::parse_str(&self.epoch).is_err()
@@ -138,6 +163,16 @@ impl RegistryReceipt {
         }
         Ok(result)
     }
+}
+
+fn valid_rollout(result: &Value) -> bool {
+    result["instance_rollout"]
+        .as_object()
+        .is_some_and(|rollout| rollout.len() == 4)
+        && result["instance_rollout"]["state"] == "configuration_stored"
+        && result["instance_rollout"]["instance_ids"] == result["instance_ids"]
+        && result["instance_rollout"]["requires_env_sync"] == true
+        && result["instance_rollout"]["requires_reload"] == true
 }
 
 #[derive(laravel::db::FromRow)]
@@ -165,6 +200,7 @@ type Refusal = (StatusCode, &'static str);
 const NOT_FOUND: Refusal = (StatusCode::NOT_FOUND, "http.404");
 const RESERVED: Refusal = (StatusCode::CONFLICT, "websocket.app_reserved");
 const IN_USE: Refusal = (StatusCode::CONFLICT, "websocket.app_in_use");
+const ATTACHMENTS_CHANGED: Refusal = (StatusCode::CONFLICT, "websocket.attachments_changed");
 const KEY_CONFLICT: Refusal = (StatusCode::CONFLICT, "operation.idempotency_conflict");
 const REGISTRY_KEY_CONFLICT: Refusal = (StatusCode::CONFLICT, "websocket.idempotency_conflict");
 const NAME_INVALID: Refusal = (StatusCode::UNPROCESSABLE_ENTITY, "validation.failed");
@@ -185,6 +221,28 @@ pub(crate) async fn create(
     };
     respond_to_admission(
         Change::Create(&request.name, request.prepared_app.as_ref()),
+        &request.admission,
+        &headers,
+        ingress.fingerprint.as_deref(),
+    )
+    .await
+}
+
+pub(crate) async fn rotate(
+    Extension(ingress): Extension<PhpIngress>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    body: Result<laravel::axum::Json<RotateRequest>, JsonRejection>,
+) -> Response {
+    let Ok(laravel::axum::Json(request)) = body else {
+        return respond(
+            StatusCode::BAD_REQUEST,
+            &request_id(&headers),
+            json!({"error": {"code": "gateway.unhandled"}}),
+        );
+    };
+    respond_to_admission(
+        Change::Rotate(&name, request.secret_ciphertext.as_deref()),
         &request.admission,
         &headers,
         ingress.fingerprint.as_deref(),
@@ -232,6 +290,50 @@ pub(crate) fn trace_attachment_queries() {
     });
 }
 
+/// Scoped fixture instrumentation. Record categories without SQL or bindings.
+pub(crate) fn trace_rotate_queries() {
+    laravel::db::listen(|query| {
+        if query.connection != "gateway" {
+            return;
+        }
+        let sql = query.sql.trim_start();
+        let category = if sql.starts_with("select") {
+            if sql.contains("from websocket_app_targets") {
+                "target"
+            } else if sql.contains("from websocket_apps") {
+                "app"
+            } else if sql.contains("from websocket_registry_operations") {
+                "registry-receipt-read"
+            } else if sql.contains("idempotency") {
+                "generic-replay-read"
+            } else if sql.contains("from operations o") {
+                "operation-serialization"
+            } else if sql.contains("from nodes n") {
+                "gateway-read"
+            } else {
+                return;
+            }
+        } else if sql.starts_with("pragma foreign_keys") {
+            "foreign-key-readiness"
+        } else if sql.starts_with("update websocket_apps") {
+            "replacement-write"
+        } else if sql.starts_with("update websocket_registry set revision = revision + 1") {
+            "revision-write-returning"
+        } else if sql.starts_with("update websocket_registry set revision = revision where") {
+            "registry-writer"
+        } else if sql.starts_with("insert into websocket_registry_operations") {
+            "registry-receipt-write"
+        } else if sql.starts_with("insert into operations") {
+            "operation-write"
+        } else if sql.starts_with("insert into rust_firewall_notices") {
+            "notice-write"
+        } else {
+            return;
+        };
+        eprintln!("websocket-rotate-sql {category}");
+    });
+}
+
 async fn respond_to_admission(
     change: Change<'_>,
     request: &Request,
@@ -261,8 +363,8 @@ async fn respond_to_admission(
             json!({"error": {"code": VERSION_DEPRECATED}}),
         ),
         Err(error) => {
-            if matches!(change, Change::Create(..)) {
-                tracing::error!(%request_id, kind = change.kind(), "WebSocket Create transaction failed");
+            if change.carries_ciphertext() {
+                tracing::error!(%request_id, kind = change.kind(), "WebSocket credential transaction failed");
             } else {
                 tracing::error!(%error, %request_id, kind = change.kind(), "WebSocket admission failed");
             }
@@ -285,7 +387,7 @@ async fn admit(
     tx.query("update websocket_registry set revision = revision where id = 1")
         .statement()
         .await?;
-    if matches!(change, Change::Create(..))
+    if change.carries_ciphertext()
         && tx.query("pragma foreign_keys").scalar::<i64>().await? != Some(1)
     {
         tx.rollback().await?;
@@ -343,7 +445,7 @@ async fn intent(
 ) -> laravel::Result<Result<RegistryIntent, Refusal>> {
     let previous = tx
         .query(
-            "select id, kind, app_name, epoch, revision, result from websocket_registry_operations
+            "select id, kind, app_name, epoch, revision, credential_generation, result from websocket_registry_operations
                             where actor_node_id = ? and idempotency_key = ?",
         )
         .bind(request.actor_node_id)
@@ -366,7 +468,7 @@ async fn intent(
                 .await?;
             Ok(version.map(RegistryIntent::Observe).ok_or(NOT_FOUND))
         }
-        Change::Destroy(name) => {
+        Change::Destroy(name) | Change::Rotate(name, _) => {
             let app = tx
                 .query("select id, name, app_id, key from websocket_apps where name = ?")
                 .bind(name)
@@ -384,11 +486,35 @@ async fn intent(
                 .bind(app.id)
                 .scalar::<i64>()
                 .await?;
-            Ok(if attached.is_some() {
-                Err(IN_USE)
-            } else {
-                Ok(RegistryIntent::Remove(app))
-            })
+            if attached.is_some() {
+                return Ok(Err(if matches!(change, Change::Destroy(_)) {
+                    IN_USE
+                } else {
+                    ATTACHMENTS_CHANGED
+                }));
+            }
+            if let Change::Rotate(_, ciphertext) = change {
+                let ciphertext = ciphertext
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        laravel::abort_with(500, "WebSocket replacement material unavailable")
+                    })?;
+                let generation = tx.query("update websocket_apps set secret = ?, credential_generation = credential_generation + 1,
+                                            updated_at = datetime('now') where id = ? returning credential_generation")
+                    .bind(ciphertext).bind(app.id).scalar::<i64>().await?.ok_or_else(inconsistent)?;
+                let version = advance_registry(tx).await?;
+                let result = json!({
+                    "id": app.id, "name": app.name, "app_id": app.app_id, "key": app.key, "instance_ids": [],
+                    "instance_rollout": {
+                        "state": "configuration_stored", "instance_ids": [],
+                        "requires_env_sync": true, "requires_reload": true,
+                    },
+                });
+                let receipt =
+                    store_registry(tx, change, request, version, result, Some(generation)).await?;
+                return Ok(Ok(RegistryIntent::Issued(receipt)));
+            }
+            Ok(Ok(RegistryIntent::Remove(app)))
         }
         Change::Create(name, prepared) => {
             if name == "gateway"
@@ -441,7 +567,7 @@ async fn intent(
                 .ok_or_else(inconsistent)?;
             let version = advance_registry(tx).await?;
             let result = json!({"id": id, "name": name, "app_id": prepared.app_id, "key": prepared.key, "instance_ids": []});
-            let receipt = store_registry(tx, change, request, version, result).await?;
+            let receipt = store_registry(tx, change, request, version, result, None).await?;
             Ok(Ok(RegistryIntent::Issued(receipt)))
         }
     }
@@ -492,7 +618,7 @@ async fn record(
                     .pointer("/input/registry_operation_id")
                     .and_then(Value::as_str)
                     .ok_or_else(inconsistent)?;
-                tx.query("select id, kind, app_name, epoch, revision, result from websocket_registry_operations
+                tx.query("select id, kind, app_name, epoch, revision, credential_generation, result from websocket_registry_operations
                           where id = ? and actor_node_id = ?")
                     .bind(registry_id).bind(request.actor_node_id).select_one_as::<RegistryReceipt>().await?
                     .ok_or_else(inconsistent)?
@@ -508,7 +634,9 @@ async fn record(
     let receipt = write_registry(tx, change, request, pending).await?;
     let app = match change {
         Change::Sync => json!([]),
-        Change::Destroy(name) | Change::Create(name, _) => receipt.app_result(name, change)?,
+        Change::Destroy(name) | Change::Create(name, _) | Change::Rotate(name, _) => {
+            receipt.app_result(name, change)?
+        }
     };
     let input = receipt.input(request.actor_node_id, app);
     // Stock leaves operations.request_id unset. The public envelope and Activity retain it.
@@ -553,7 +681,7 @@ async fn write_registry(
             )
         }
     };
-    store_registry(tx, change, request, version, result).await
+    store_registry(tx, change, request, version, result, None).await
 }
 
 async fn advance_registry(tx: &mut AnyTransaction<'_>) -> laravel::Result<RegistryVersion> {
@@ -567,21 +695,19 @@ async fn store_registry(
     request: &Request,
     version: RegistryVersion,
     result: Value,
+    generation: Option<i64>,
 ) -> laravel::Result<RegistryReceipt> {
-    let receipt = RegistryReceipt {
-        id: uuid::Uuid::new_v4().to_string(),
-        kind: change.registry_kind().to_owned(),
-        app_name: change.name().map(str::to_owned),
-        epoch: version.epoch,
-        revision: version.revision,
-        result: result.to_string(),
-    };
-    tx.query("insert into websocket_registry_operations
-              (id, actor_node_id, idempotency_key, kind, app_name, epoch, revision, result, created_at, updated_at)
-              values (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))")
-        .bind(receipt.id.as_str()).bind(request.actor_node_id).bind(request.registry_key.as_str())
-        .bind(receipt.kind.as_str()).bind(receipt.app_name.as_deref()).bind(receipt.epoch.as_str())
-        .bind(receipt.revision).bind(receipt.result.as_str()).statement().await?;
+    let receipt = tx.query("insert into websocket_registry_operations
+              (id, actor_node_id, idempotency_key, kind, app_name, epoch, revision, credential_generation, result, created_at, updated_at)
+              values (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+              returning id, kind, app_name, epoch, revision, credential_generation, result")
+        .bind(uuid::Uuid::new_v4().to_string()).bind(request.actor_node_id).bind(request.registry_key.as_str())
+        .bind(change.registry_kind()).bind(change.name()).bind(version.epoch.as_str())
+        .bind(version.revision).bind(generation).bind(result.to_string())
+        .select_one_as::<RegistryReceipt>().await?.ok_or_else(inconsistent)?;
+    if receipt.credential_generation != generation {
+        return Err(inconsistent());
+    }
     Ok(receipt)
 }
 

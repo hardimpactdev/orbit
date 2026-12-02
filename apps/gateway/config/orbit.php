@@ -35,6 +35,7 @@ return [
     'rust_websocket_sync_socket' => env('ORBIT_RUST_WEBSOCKET_SYNC_SOCKET', ''),
     'rust_websocket_destroy_socket' => env('ORBIT_RUST_WEBSOCKET_DESTROY_SOCKET', ''),
     'rust_websocket_create_socket' => env('ORBIT_RUST_WEBSOCKET_CREATE_SOCKET', ''),
+    'rust_websocket_rotate_socket' => env('ORBIT_RUST_WEBSOCKET_ROTATE_SOCKET', ''),
     'recipe_snapshot_cache' => env('ORBIT_RECIPE_SNAPSHOT_CACHE'),
     'ssh_mux_directory' => env('ORBIT_GATEWAY_SSH_MUX'),
     // Set by the Gateway release container runtime. A container Gateway decides serving from the host inventory.
