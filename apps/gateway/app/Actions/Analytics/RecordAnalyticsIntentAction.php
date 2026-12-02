@@ -60,7 +60,7 @@ final readonly class RecordAnalyticsIntentAction
                 throw new ResourceOperationException('analytics.host_taken', 'A tracking hostname belongs to another Route.', 409);
             }
             $binding = $this->settings->get(new SettingScope(SettingScopeType::Gateway), "analytics.site.{$instance->id}");
-            $nodeId = $analytics?->id ?? $instance->node_id;
+            $nodeId = $analytics instanceof Node ? $analytics->id : $instance->node_id;
             $kind = $enabled ? 'analytics.enable' : 'analytics.disable';
             $input = $this->capture($instance, $analytics, $owner, $binding, $existing, $enabled, $desired, $timezone, $goals);
 
@@ -107,7 +107,7 @@ final readonly class RecordAnalyticsIntentAction
         $owner = $instance->unsetRelation('routes')->authoritativeRoute();
 
         return [
-            'node_id' => $analytics?->id ?? $instance->node_id,
+            'node_id' => $analytics instanceof Node ? $analytics->id : $instance->node_id,
             'input' => $this->capture($instance, $analytics, $owner, $binding, $existing, false, [], '', []),
         ];
     }
@@ -121,7 +121,7 @@ final readonly class RecordAnalyticsIntentAction
     private function capture(Instance $instance, ?Node $analytics, ?Route $owner, ?string $binding, array $existing, bool $enabled, array $desired, string $timezone, array $goals): array
     {
         $previous = $binding === null ? null : json_decode($binding, true, flags: JSON_THROW_ON_ERROR);
-        $nodeId = $analytics?->id ?? $instance->node_id;
+        $nodeId = $analytics instanceof Node ? $analytics->id : $instance->node_id;
         $assignment = $analytics?->roles()->where('role', 'analytics')->where('status', 'active')->first();
 
         $input = [
