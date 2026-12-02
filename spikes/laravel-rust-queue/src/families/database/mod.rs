@@ -30,6 +30,7 @@ pub(super) fn register(routing: &mut Routing) {
 const ENGINE_DEFINITIONS: &[&engine::Definition] = &[
     &server_destroy::ENGINE,
     &server_close::ENGINE,
+    &server_create::ENGINE,
     &destroy::ENGINE,
     &import::ENGINE,
     &read::ENGINE,
@@ -88,12 +89,12 @@ mod tests {
         let handler = &super::ENGINE_HANDLERS[0];
         assert!((handler.supports)("database_server.destroy"));
         assert!((handler.supports)("database_server.close"));
+        assert!((handler.supports)("database_server.create"));
         for kind in ["database.read", "database.update", "database.write", "database.destroy", "database.import"] {
             assert!((handler.supports)(kind), "{kind}");
         }
         for kind in [
             "database.create",
-            "database_server.create",
             "database_user.create",
         ] {
             assert!(!(handler.supports)(kind), "{kind}");

@@ -345,6 +345,7 @@ pub(super) async fn advance(def: &Definition, id: i64, deadline: bool) -> larave
         _ => None,
     };
     let secret = match run.spec.action {
+        Action::ValkeyAclFileCreate | Action::ValkeyEndpointAuthenticate => super::server_create::order_secret(&run.intent).await?,
         Action::ValkeyAclUserEnsure => super::server_close::order_secret(run.spec.action, &run.intent).await?,
         _ if credential.is_none() => super::read::order_secret(run.spec.action, &run.intent).await?,
         _ => None,

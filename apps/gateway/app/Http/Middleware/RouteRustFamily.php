@@ -7,10 +7,15 @@ namespace App\Http\Middleware;
 use App\Data\Schedules\ScheduleData;
 use App\Domain\Broadcasting\RecordEventBroadcaster;
 use App\Domain\Broadcasting\RecordEventType;
+use App\Domain\DatabaseConnections\DatabaseDriver;
+use App\Domain\DatabaseServers\DatabaseServerProcess;
 use App\Domain\Instances\RustInstanceAdmission;
+use App\Domain\Processes\ProcessSpecification;
+use App\Domain\Processes\ProcessTargetResolver;
 use App\Domain\Operations\OperationVersions;
 use App\Http\Requests\Activities\ListActivitiesRequest;
 use App\Http\Requests\DatabaseConnections\ImportDatabaseConnectionRequest;
+use App\Http\Requests\DatabaseServers\StoreDatabaseServerRequest;
 use App\Http\Requests\Operations\StartsOperation;
 use App\Http\Requests\Routes\RemoveRouteRequest;
 use App\Http\Requests\Routes\SetRouteTargetRequest;
@@ -25,6 +30,7 @@ use App\Infrastructure\Routes\RustRouteTargetPlan;
 use App\Infrastructure\Routes\RustRouteUpdatePlan;
 use App\Infrastructure\Routes\RustRouteWithdrawalPlan;
 use App\Models\DatabaseConnection;
+use App\Models\DatabaseServer;
 use App\Models\Node;
 use App\Models\Schedule;
 use Closure;
@@ -58,6 +64,10 @@ final readonly class RouteRustFamily
             return $next($request);
         }
 
+        if ($family === 'database_server_create' && ! $this->freshValkey($request)) {
+            return $next($request);
+        }
+
         if ($family === 'database_import') {
             return $this->forward($request, 'database', $socket, ['file' => app(ImportDatabaseConnectionRequest::class)->dumpFile()]);
         }
@@ -86,6 +96,32 @@ final readonly class RouteRustFamily
         }
 
         return $this->forward($request, $family, $socket);
+    }
+
+    private function freshValkey(Request $request): bool
+    {
+        $nodeId = (int) config()->string('orbit.rust_database_server_create_node');
+        if ($nodeId < 1 || $request->input('driver') !== 'redis'
+            || $request->input('tag', StoreDatabaseServerRequest::DEFAULT_VALKEY_TAG) !== StoreDatabaseServerRequest::DEFAULT_VALKEY_TAG
+            || $request->input('node_id') !== $nodeId) {
+            return false;
+        }
+
+        $data = app(StoreDatabaseServerRequest::class)->payload();
+        if (DatabaseServer::query()->where('slug', $data->slug)->exists()) {
+            return false;
+        }
+
+        $node = Node::query()->findOrFail($data->nodeId);
+        $target = app(ProcessTargetResolver::class)->forNodeAdmission($node);
+        DatabaseServerProcess::validatePrivateAddresses($node);
+        $server = new DatabaseServer(['slug' => $data->slug, 'tag' => $data->tag, 'port' => $data->port, 'driver' => DatabaseDriver::Redis]);
+        app(ProcessSpecification::class)->attributes(
+            DatabaseServerProcess::valkeyData($server, $node, $data->slug, DatabaseServerProcess::volume($data->slug)),
+            $target,
+        );
+
+        return true;
     }
 
     /** @param array<string, mixed>|null $privateInput */

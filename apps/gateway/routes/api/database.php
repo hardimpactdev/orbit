@@ -13,8 +13,6 @@ Route::middleware([
     RequireActiveWireGuardPeer::class,
     RequireNodeAccess::class,
 ])->group(function (): void {
-    // Direct PHP admission for database creation, user creation and server creation.
-    // These routes call their domain actions even when a Rust family socket is configured.
     Route::get('database-connections', [DatabaseConnectionsController::class, 'index'])
         ->middleware(RouteRustFamily::class.':database')->name('database:list');
     Route::post('database-connections', [DatabaseConnectionsController::class, 'store'])
@@ -53,7 +51,7 @@ Route::middleware([
     Route::get('database-servers', [DatabaseServersController::class, 'index'])
         ->middleware(RouteRustFamily::class.':database_server')->name('database:server:list');
     Route::post('database-servers', [DatabaseServersController::class, 'store'])
-        ->name('database:server:create');
+        ->middleware(RouteRustFamily::class.':database_server_create')->name('database:server:create');
     Route::get('database-servers/{database_server}', [DatabaseServersController::class, 'show'])
         ->where('database_server', '[a-z0-9]+(?:-[a-z0-9]+)*')
         ->middleware(RouteRustFamily::class.':database_server')->name('database:server:show');
