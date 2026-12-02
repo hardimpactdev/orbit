@@ -62,7 +62,7 @@
       },
       "family": "schedule",
       "implementation": {
-        "commit": "8e553be14b9be1b37a48695e9ac76d357d3d54f3",
+        "commit": "e3e9752247b453c39cb79a478ced7be0a335e3fa",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/core_ops/schedule_disable.rs"
@@ -171,5 +171,5 @@
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:56:43Z"
+  "updated_at": "2026-12-02T14:41:17Z"
 }
