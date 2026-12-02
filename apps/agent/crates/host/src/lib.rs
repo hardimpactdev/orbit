@@ -153,7 +153,7 @@ pub use account_ensure::account_ensure;
 pub use acl::{acl_ensure, Acl, Reason, Skipped};
 pub use archive::{archive_pack, archive_unpack, Packed};
 pub use conn::{guest_session_issue, pairing_issue, project_ensure, session_issue, IssuedPairing, IssuedSession};
-pub use busy::{cgroup_busy_read, tcp_listen_read, user_tty_read};
+pub use busy::{cgroup_busy_read, tcp_listen_read, tcp_send_queue_read, user_tty_read};
 pub use bridge_endpoint::bridge_endpoint_ensure;
 pub use config::config_apply;
 pub use mysql::{mysql_database_ensure, mysql_dump, mysql_grant_ensure, mysql_restore, mysql_role_ensure};

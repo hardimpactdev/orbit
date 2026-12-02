@@ -16,7 +16,10 @@ node() { sudo -n incus exec nested-app-dev -- "$@"; }
 gateway() { sudo -n incus exec nested-gateway -- "$@"; }
 orbit() { gateway runuser -u orbit -- "$@"; }
 exec 9>/run/lock/mig-instance-fleet-proof.lock
-flock -w 60 9
+if ! flock -w 60 9; then
+    printf '%s\n' 'The shared fleet proof lock stayed busy for 60 seconds.' >&2
+    exit 1
+fi
 within_disk_limit() { awk 'NR > 1 { sub(/%/, "", $5); if ($5 + 0 >= 75) exit 1 }'; }
 proxy=${HTTPS_PROXY:-${https_proxy:-}}
 [[ $proxy =~ ^http://([[:alnum:].-]+:[0-9]+)/?$ ]]
@@ -36,14 +39,23 @@ run() (
         if [[ $status != 0 && $gateway_made == true ]]; then
             orbit sh -c '
                 cd "$1"; cat stage 2>/dev/null || true
+                if test -s runtime-before; then cat runtime-before; fi
                 if test -s terminal.json; then
                     python3 -c "import json; row=json.load(open(\"terminal.json\"))[\"data\"]; print({k:row.get(k) for k in (\"status\",\"error_code\",\"failed_step\")})"
                 elif test -s accepted.json; then
                     python3 -c "import json; print(json.load(open(\"accepted.json\")).get(\"error\",{}).get(\"code\"))"
                 fi
-                for file in runtime.log provision.log; do
-                    if test -f "$file"; then grep -E "phase [a-z-]+ failed at line [0-9]+|RuntimeException: [a-z_]+" "$file" | head -8 || true; fi
-                done
+                python3 -c "
+from pathlib import Path
+import re
+known = re.compile(r"engine[.][a-z_]+|authorization violation|thread pool|permission denied|address already in use|connection refused|not found|database is locked|database schema|private Gateway listener|version .{0,6}GLIBC_[0-9.]+|unhandled|error while loading shared libraries", re.I)
+for name in ("runtime.log", "provision.log", "rust.log", "nats.log", "consumer.log", "swamp.log", "swamp-worker.log", "queue.log"):
+    file = Path(name)
+    if file.exists():
+        observed = sorted({match.group(0) for match in known.finditer(file.read_text(errors="replace"))})
+        if observed:
+            print(name, observed)
+"
             ' _ "$base" >&2 || :
         fi
         if [[ $node_made == true ]]; then
@@ -127,23 +139,33 @@ with path.open("a+") as stream:
     node install -m 700 /dev/null "$node_base/node-fixture"
     node tee "$node_base/node-fixture" <"$here/node-fixture" >/dev/null
     node tee "$node_base/t3_copy_rpc.mjs" <"$repo/swamp/ansible/t3_copy_rpc.mjs" >/dev/null
+    printf "%s\n" "Preparing the $owner switch guest." >&2
     if ! node sh -ec 'timeout -k 10 150 "$1/node-fixture" prepare 2>"$1/prepare.log"' _ "$node_base" |
         orbit tee "$base/guest.json" >/dev/null; then
-        node sh -ec 'cat "$1/node-stage" 2>/dev/null || true
-            grep -xE "Node fixture prepare failed at line [0-9]+|Error: [A-Za-z0-9 .:_-]+" "$1/prepare.log" || true' _ "$node_base" >&2
+        node python3 -c '
+import pathlib, re, sys
+failed = pathlib.Path(sys.argv[1]) / "prepare.log"
+if failed.exists():
+    for line in failed.read_text(errors="replace").splitlines():
+        if re.match(r"^(fixture stage |Node fixture |Error: )", line) and not re.search(r"token|password|credential|bearer|private key", line, re.I):
+            print(line[:260])
+' "$node_base" >&2
         exit 1
     fi
+    printf "%s\n" "Staging the $owner Gateway." >&2
     git -C "$repo" archive "$revision" apps/gateway packages/php-sdk swamp |
         orbit tar -xf - -C "$base/source"
     orbit sh -ec '
         base=$1; cd /home/orbit/orbit
+        cp apps/agent/delivery/manifest.json "$base/delivery.json"
         for package in apps/gateway packages/php-sdk; do
             cmp "$base/source/$package/composer.lock" "$package/composer.lock"
             cp -a --reflink=auto "$package/vendor" "$base/source/$package/"
         done
         mkdir -p "$base/deno"
-        cp -a --reflink=auto /home/orbit/.swamp/deno-cache/n{pm,ever} "$base/deno/" 2>/dev/null ||
-            cp -a --reflink=auto /home/orbit/.swamp/deno-cache/{npm,remote} "$base/deno/"
+        for cache in npm remote; do
+            cp -a --reflink=auto "/home/orbit/.swamp/deno-cache/$cache" "$base/deno/"
+        done
         for ext in ssh cfgmgmt; do
             src=swamp/.swamp/pulled-extensions/@swamp/$ext/models
             if test -d "$src"; then
@@ -152,7 +174,10 @@ with path.open("a+") as stream:
             fi
         done
     ' _ "$base"
-    orbit sh -ec '"$1/runtime" provision >"$1/provision.log" 2>&1' _ "$base"
+    if ! orbit sh -ec '"$1/runtime" provision >"$1/provision.log" 2>&1' _ "$base"; then
+        printf '%s\n' 'Gateway fixture provisioning did not finish.' >&2
+        exit 1
+    fi
     if [[ $owner == rust ]]; then
         orbit sh -ec 'umask 077; cat >"$1"; chmod 700 "$1"' _ "$base/rust-gateway" <"$MIG_SWITCH_WORKER"
         orbit sh -ec 'umask 077; cat >"$1"; chmod 700 "$1"' _ "$base/nats-server" <"$MIG_SWITCH_NATS"
@@ -162,7 +187,7 @@ with path.open("a+") as stream:
         node sh -ec '
             printf "host\nincus\n" >"$1/etc/executor/enabled"
             printf "2\n" >"$1/etc/executor/node"
-            printf "2\n" >"$1/etc/executor/restore-threads"
+            printf "16\n" >"$1/etc/executor/restore-threads"
             printf "{\"url\":\"nats://10.45.0.1:%s\"}\n" "$2" >"$1/etc/executor/nats.json"
         ' _ "$node_base" "$nats_port"
         node systemd-run --quiet --unit="$executor" --property=RuntimeMaxSec=15min \
@@ -204,6 +229,13 @@ assert jobs[\"stock\"][\"check-observe\"] == jobs[\"cleanup\"][\"check-cleanup\"
     summary=$(jq -ce --arg owner "$owner" --arg revision "$revision" --arg run_id "$run_id" \
         '. + {owner:$owner,gateway_build:$revision,run_id:$run_id,job:"stock",assert_step:"check-observe",cleanup_assert_step:"check-cleanup"}' \
         <<<"$observations")
+    if [[ $owner == rust ]]; then
+        local agent_digest worker_digest
+        read -r agent_digest _ < <(sha256sum -- "$MIG_SWITCH_AGENT")
+        read -r worker_digest _ < <(sha256sum -- "$MIG_SWITCH_WORKER")
+        summary=$(jq -ce --arg agent "$agent_digest" --arg worker "$worker_digest" \
+            '. + {executor_sha256:$agent,rust_worker_sha256:$worker}' <<<"$summary")
+    fi
 )
 
 if [[ $mode == php ]]; then run php; exit; fi

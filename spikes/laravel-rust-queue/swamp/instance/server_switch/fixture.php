@@ -2,6 +2,8 @@
 
 declare(strict_types=1);
 
+use App\Domain\Instances\ContainerServer;
+use App\Domain\Instances\InstanceContainer;
 use App\Domain\Instances\InstanceServerSwitch;
 use App\Infrastructure\Engine\GatewayBus;
 use App\Infrastructure\Engine\NatsCredentials;
@@ -20,6 +22,12 @@ chdir($base.'/source/apps/gateway');
 require 'vendor/autoload.php';
 $app = require 'bootstrap/app.php';
 $app->make(Kernel::class)->bootstrap();
+set_exception_handler(static function (Throwable $failure) use ($phase): never {
+    $message = $failure->getMessage();
+    $check = preg_match('/\A[a-z_]+\z/', $message) === 1 ? $message : 'fixture_exception';
+    fwrite(STDERR, "switch fixture {$phase}: {$check}\n");
+    exit(1);
+});
 
 function fact(bool $ok, string $check): void
 {
@@ -59,8 +67,18 @@ if ($phase === 'seed') {
     InstanceRuntime::query()->create([
         'instance_id' => $instance->id, 'node_id' => $node->id,
         'incus_project' => $guest['project'], 'container_name' => $guest['guest'],
-        'bridge_address' => $guest['address'], 't3_port' => 3773, 'container_server' => 't3', 'runtime_version' => 'proof', 'agent_version' => 'proof', 'power_state' => 'running',
+        'bridge_address' => $guest['address'], 't3_port' => 3800, 'container_server' => 't3', 'runtime_version' => 'proof', 'agent_version' => 'proof', 'power_state' => 'running',
     ]);
+
+    return;
+}
+
+if ($phase === 'check-fixture') {
+    $instance = Instance::query()->findOrFail($guest['id']);
+    $runtime = $instance->runtime()->first();
+    fact($runtime instanceof InstanceRuntime && $runtime->container_server?->value === 't3', 'fixture_has_running_t3');
+    fact($runtime->container_name === $guest['guest'] && $runtime->t3_port === 3800, 'fixture_runtime_identity');
+    ContainerServer::Conn->assertPinned(app(InstanceContainer::class)->folders());
 
     return;
 }

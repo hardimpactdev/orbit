@@ -18,6 +18,10 @@ if [[ $phase == namespace ]]; then
     mount --bind "$base/hosts" /etc/hosts
     mount --bind "$base/private-tmp" /tmp
     mount --bind "$base/keys/client" /etc/orbit/swamp-role-worker/ssh-identity
+    if [[ $owner == php ]]; then
+        install -o root -g orbit -m 0750 "$(command -v swamp)" "$base/proof-swamp"
+        setcap cap_net_bind_service=ep "$base/proof-swamp"
+    fi
     exec runuser -u orbit -- "$base/runtime" services
 fi
 
@@ -29,6 +33,7 @@ export APP_ENV=local APP_DEBUG=false APP_URL=http://10.45.0.1:18431 BROADCAST_CO
 export APP_CONFIG_CACHE="$base/cache/config.php" APP_PACKAGES_CACHE="$base/cache/packages.php" APP_SERVICES_CACHE="$base/cache/services.php"
 export DB_CONNECTION=sqlite DB_DATABASE="$base/gateway.sqlite" LARAVEL_STORAGE_PATH="$base/storage"
 export ORBIT_GATEWAY_CHECKOUT="$base/source/apps/gateway" ORBIT_HOME="$base/home" ORBIT_GATEWAY_QUEUE_DRIVER=database LOG_CHANNEL=stderr
+export ORBIT_AGENT_DELIVERY="$base/delivery.json"
 export ORBIT_SWAMP_ADDRESS=127.0.0.1 ORBIT_SWAMP_CA_PATH="$base/keys/ca.pem"
 export ORBIT_SWAMP_SSH_PUBLIC_KEY="$(cat keys/client.pub)"
 export APP_KEY="$(cat keys/laravel)"
@@ -97,7 +102,7 @@ case "$phase" in
         if [[ $owner == php ]]; then
             stage swamp
             cd "$product"
-            swamp serve --host 127.0.0.1 --port 443 --auth-mode token --admins "user:$fixture" --cert-file "$base/keys/tls.pem" \
+            "$base/proof-swamp" serve --host 127.0.0.1 --port 443 --auth-mode token --admins "user:$fixture" --cert-file "$base/keys/tls.pem" \
                 --key-file "$base/keys/tls.key" --no-schedule --enable-internal-api --trusted-hosts swamp.orbit >"$base/swamp.log" 2>&1 &
             wait_for api --cacert "$base/keys/ca.pem" https://swamp.orbit/ready
             swamp worker connect wss://swamp.orbit --label role=swamp --concurrency 1 --ca-cert "$base/keys/ca.pem" \
@@ -114,6 +119,7 @@ case "$phase" in
             stage rust
             "$base/rust-gateway" engine:worker >"$base/rust.log" 2>&1 &
             wait_for test -S "$ORBIT_RUST_ENGINE_SOCKET"
+            stage consumer
             cd "$base/source/apps/gateway"
             php artisan orbit:engine-consume >"$base/consumer.log" 2>&1 &
             wait_for grep -Fq 'consuming receipts and engine events' "$base/consumer.log"
@@ -129,10 +135,17 @@ case "$phase" in
         exit 1
         ;;
     setup)
-        wait_for test -f "$base/ready"
+        timeout 65 bash -ec 'until test -f "$1/ready"; do sleep .25; done' _ "$base"
         test -s "$base/guest.json"
         ;;
     act)
+        stage fixture-runtime
+        php_fixture check-fixture
+        python3 -c '
+import sqlite3
+db = sqlite3.connect("file:gateway.sqlite?mode=ro", uri=True)
+print(db.execute("select instance_id, t3_port, container_server from instance_runtimes").fetchall())
+' >"$base/runtime-before"
         stage admission
         id=$(python3 -c 'import json; print(json.load(open("guest.json"))["id"])')
         status=$(api -X POST -H "Idempotency-Key: $fixture" -o accepted.json -w '%{http_code}' \

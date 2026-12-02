@@ -139,6 +139,7 @@ final readonly class ExecutorOrderSigner
         'systemd.unit.restart',
         'systemd.unit.signal',
         'tcp.listen.read',
+        'tcp.send_queue.read',
         'tls.ensure_csr',
         'ufw.ensure_rule',
         'ufw.rule.list',

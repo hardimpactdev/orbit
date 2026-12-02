@@ -431,6 +431,8 @@ actions! {
     SystemdUnitSignal = "systemd.unit.signal", Host, Node, fenced, at_most_once;
     /// Read the listeners on one address or one port (ADR 0271 N3). Read-only. Its target is the Node.
     TcpListenRead = "tcp.listen.read", Host, Node, read_only;
+    /// Whether a local guest TCP port has queued send bytes on connected or closing sockets.
+    TcpSendQueueRead = "tcp.send_queue.read", Host, Node, read_only;
     /// Make a Route leaf's key once and answer a certificate request for it (ADR 0271). Its target is the Node.
     TlsEnsureCsr = "tls.ensure_csr", Route, Node, fenced;
     /// Converge one ufw rule to its desired state (ADR 0271). Its target is the Node itself, so the Node's firewall

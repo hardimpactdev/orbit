@@ -18,21 +18,36 @@ inside() { inc exec "$guest" -- "$@"; }
 as_agent() { inc exec --user 2750 --group 2750 --cwd /home/agent --env HOME=/home/agent "$guest" -- "$@"; }
 query() { incus --force-local query "$1"; }
 path="/1.0/instances/$guest?project=$project"
-state() { query "$path" | jq -r '.status'; }
+json_field() {
+    python3 -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"
+}
+state() { query "$path" | json_field status; }
 descriptor() { inside curl --noproxy '*' -fsS --connect-timeout 2 --max-time 4 "http://127.0.0.1:$port/.well-known/t3/environment"; }
 
 case "${1:?}" in
     prepare)
+        printf "%s\n" "fixture stage image" >&2
         ! query "$path" >/dev/null 2>&1
         test -x "$bin/t3"
         test -x "$bin/conn-server"
-        image=0b121a91976b4101a5dabf56cf8198d19fa119e617f235fec562f84e16b55155
+        image=0b121a91976b4101a5dabf56cf8198d19fa119e617f235fec562f84e56b55155
         inc image info "$image" >/dev/null
         inc init "$image" "$guest" --no-profiles --storage orbit-instances \
-            -c "user.migration-fixture=$owner" -c boot.autostart=false >/dev/null
-        inc config device add "$guest" shipped-agent disk path=/opt/orbit-agent source=/opt/orbit-agent readonly=true
-        inc config device add "$guest" shipped-runtime disk path=/opt/orbit-runtime source=/opt/orbit-runtime readonly=true
+            -c "user.migration-fixture=$owner" -c boot.autostart=false -c security.idmap.isolated=true >/dev/null
+        inc config device add "$guest" shipped-agent disk path=/opt/orbit-agent source=/opt/orbit-agent readonly=true >/dev/null
+        inc config device add "$guest" shipped-runtime disk path=/opt/orbit-runtime source=/opt/orbit-runtime readonly=true >/dev/null
         inc start "$guest"
+        ready=false
+        for attempt in {1..120}; do
+            status=$(inside systemctl is-system-running 2>/dev/null || true)
+            if [[ $status == running || $status == degraded ]]; then
+                ready=true
+                break
+            fi
+            sleep .25
+        done
+        [[ $ready == true ]]
+        printf "%s\n" "fixture stage account" >&2
         inside sh -ec '
             getent group agent >/dev/null || groupadd --gid 2750 agent
             getent passwd agent >/dev/null || useradd --uid 2750 --gid 2750 --create-home --shell /bin/bash agent
@@ -57,25 +72,29 @@ ExecStart=$bin/t3 serve --host=0.0.0.0 --port=$port --no-browser
 [Install]
 WantedBy=multi-user.target
 UNIT
+        printf "%s\n" "fixture stage server" >&2
         inside systemctl daemon-reload
         inside systemctl enable --now t3.service
         for attempt in {1..80}; do
             if descriptor >"$base/descriptor.before" 2>/dev/null; then break; fi
             sleep .25
         done
-        t3_version=$(jq -er '.serverVersion' "$base/descriptor.before")
+        t3_version=$(json_field serverVersion <"$base/descriptor.before")
         conn_banner=$(as_agent "$bin/conn-server" --version)
         [[ $conn_banner =~ \(T3\ server\ ([0-9]+\.[0-9]+\.[0-9]+)\ contract ]]
         conn_version=${BASH_REMATCH[1]}
         [[ $conn_version != "$t3_version" ]]
         printf '%s\n' "$conn_version" >"$base/expected-version"
+        printf "%s\n" "fixture stage thread" >&2
         as_agent "$bin/t3" project add /srv/workspace --title Switch-proof >/dev/null
         as_agent "$node" /home/agent/t3_copy_rpc.mjs "$bin/t3" create 'Switch proof idle thread' codex gpt-5.3-codex '{}' |
-            jq -er '.thread_id' >"$base/thread"
+            json_field thread_id >"$base/thread"
         [[ $(state) == Running ]]
-        jq -cn --argjson id "$id" --arg guest "$guest" --arg project "$project" \
-            --arg version "$conn_version" --arg image "$image" \
-            '{id:$id,guest:$guest,project:$project,bridge:"10.251.99.0/24",address:"10.251.99.2",version:$version,image:$image}'
+        python3 -c '
+import json, sys
+id, guest, project, version, image = sys.argv[1:]
+print(json.dumps(dict(id=int(id), guest=guest, project=project, bridge="10.251.99.0/24", address="10.251.99.2", version=version, image=image)))
+' "$id" "$guest" "$project" "$conn_version" "$image"
         ;;
     observe)
         [[ $(state) == Running ]]
@@ -83,19 +102,25 @@ UNIT
         [[ $(inside stat -c '%u:%g:%a' "$file") == 0:0:644 ]]
         inside grep -Fxq "ExecStart=$bin/conn-server serve --host=0.0.0.0 --port=$port --no-browser" "$file"
         inside systemctl is-active --quiet t3.service
-        [[ $(descriptor | jq -er '.serverVersion') == "$(cat "$base/expected-version")" ]]
+        [[ $(descriptor | json_field serverVersion) == "$(cat "$base/expected-version")" ]]
         thread=$(cat "$base/thread")
-        as_agent "$bin/conn-server" thread show "$thread" --json |
-            jq -e --arg thread "$thread" '.. | objects | select(.id? == $thread or .threadId? == $thread)' >/dev/null
-        jq -cn '{guest_running:true,drop_in:true,unit_active:true,descriptor_matches:true,thread_imported:true}'
+        as_agent "$bin/conn-server" thread show "$thread" --json | python3 -c '
+import json, sys
+def contains(row, thread):
+    if isinstance(row, dict):
+        return row.get("id") == thread or row.get("threadId") == thread or any(contains(value, thread) for value in row.values())
+    return isinstance(row, list) and any(contains(value, thread) for value in row)
+assert contains(json.load(sys.stdin), sys.argv[1])
+' "$thread"
+        printf '%s\n' '{"guest_running":true,"drop_in":true,"unit_active":true,"descriptor_matches":true,"thread_imported":true}'
         ;;
     cleanup)
         if query "$path" >"$base/check.json" 2>/dev/null; then
-            [[ $(jq -er '.config["user.migration-fixture"]' "$base/check.json") == "$owner" ]]
+            [[ $(python3 -c 'import json,sys; print(json.load(sys.stdin)["config"]["user.migration-fixture"])' <"$base/check.json") == "$owner" ]]
             inc delete --force "$guest"
         fi
         ! query "$path" >/dev/null 2>&1
-        jq -cn '{leftovers:0}'
+        printf '%s\n' '{"leftovers":0}'
         ;;
     *) exit 2 ;;
 esac

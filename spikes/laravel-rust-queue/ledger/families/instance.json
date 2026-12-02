@@ -694,14 +694,15 @@
         "commit": null,
         "missing_primitives": [
           "Coordinated guarded release publication and reversal across selector, Caddy configuration and worker ownership",
-          "TCP Send-Q drain and independent ownership readback"
+          "Compose the former live drain deadline and retirement, with independent ownership readback"
         ],
         "rust_modules": [],
         "status": "in_progress",
         "uses_laravel_rust_012": false,
         "uses_orbit_nats": false,
         "verification": [
-          "The guarded selector replacement test passed under the shared publication lock (d937b5362a). Guest manager reload and a bounded pinned PHP CLI extension read are available as separate actions."
+          "The guarded selector replacement test passed under the shared publication lock (d937b5362a). Guest manager reload and a bounded pinned PHP CLI extension read are available as separate actions.",
+          "The bounded former-live TCP Send-Q read passed focused tests for closing sockets, skipped states and refusal of unreadable rows."
         ]
       },
       "kind": "instance.rollback",
@@ -825,7 +826,7 @@
     },
     "instance.server_switch": {
       "blockers": [
-        "Run the paired live workflow and verify teardown with the rebuilt Node agent and Rust worker."
+        "The first Rust attempt timed out before the private worker socket was available. Rust product admission and parity remain unverified."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:23:06Z",
@@ -839,24 +840,29 @@
       },
       "family": "instance",
       "implementation": {
-        "commit": null,
+        "commit": "4bebbc4e67",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/instance/server_switch.rs"
         ],
         "status": "in_progress",
         "uses_laravel_rust_012": true,
-        "uses_orbit_nats": true
+        "uses_orbit_nats": true,
+        "verification": [
+          "Focused process-tree classification and pinned contract-version parser tests passed.",
+          "Serial Gateway switch and signing tests passed (56).",
+          "Stock PHP Swamp proof passed with the original idle T3 thread verified after import, all terminal observations correct, and zero leftovers."
+        ]
       },
       "kind": "instance.server_switch",
       "stage": "in_progress",
       "swamp_proofs": [
         {
           "case_id": "running-switch-imports-idle-thread",
-          "evidence_path": null,
-          "notes": "The running-case driver stages a real T3 guest, creates one idle thread, compares the public switch result and verifies the imported thread independently. Live pair pending.",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/server_switch/evidence/stock-running.json",
+          "notes": "Stock PHP leg passed. Rust worker startup must be verified before running the candidate leg with the same PHP source revision.",
           "php_vs_rust_parity": false,
-          "run_id": null,
+          "run_id": "aca71e5e-53b2-4e6f-a402-abcb807fc930",
           "verdict": "planned",
           "verified_at": null,
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/server_switch/proof.yaml"

@@ -236,6 +236,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `systemd.unit.restart` | One run of one unit, restarted at most once per order; with `parity` (feature `systemd.unit.restart_parity`) once per order, as `process.restart` restarts a unit | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
 | `systemd.unit.signal` | One run of one unit, signalled at most once per order | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
 | `tcp.listen.read` | The listeners on one address or one port, read only, at most 32 | Built | The listening socket a caller reads before it binds |
+| `tcp.send_queue.read` | Queued send bytes on one local guest TCP port | Built ([contract](#reading-a-guest-tcp-send-queue)) | The former live response drain of `instance.rollback` |
 | `tls.ensure_csr` | One private key and its signing request | Built; its folder, owner, modes and certificate subject arrive in the input (feature `tls.csr_input`) | |
 | `ufw.ensure_rule` | One ufw rule, port or route; with the tuple fields its full tuple, owned by its exact comment (feature `ufw.ensure_rule_tuple`); receipt-fenced (feature `ufw.ensure_rule_fenced`); with a deny, a CIDR and a position (feature `ufw.ensure_rule_placed`) | Built; [its contract](#the-firewall-family) | The `ufw route allow` call inside `instance.clone`; the rule removals of `instance.destroy` |
 | `ufw.rule.list` | The ufw rules whose comment starts with one prefix, each a typed rule or unaddressable, read only | Built; [its contract](#the-firewall-family) | The rule list of `instance.destroy` |
@@ -1517,6 +1518,10 @@ They meet the [five conditions](#what-a-primitive-may-be). Each acts on one run 
 With local `at` and `processes: true`, `systemd.unit.read` returns the active unit's `invocation_id`, `main_pid` and sorted `processes` rows with `pid`, `ppid`, `sid`, `tty` and `comm`. It verifies the local guest and requires the same invocation, main PID and membership across the read. A missing process row, child cgroup or changed invocation fails `unit.members_unreadable`. The Gateway classifies these facts and can pass their invocation and member IDs to the guarded restart. The feature is `systemd.unit.read_guest_processes`.
 
 A guarded guest restart can also take `expect_members`, a sorted list of 1 to 256 distinct nonzero guest PIDs. The executor re-reads the active unit’s cgroup before the restart and requires the exact members with zero child cgroups. A changed membership or any child cgroup fails `unit.members_changed`. An unreadable cgroup fails `unit.members_unreadable`. The Gateway decides which members can be interrupted. The feature is `systemd.unit.restart_guest_members`.
+
+#### Reading a guest TCP send queue
+
+`tcp.send_queue.read` takes `at`, `port` and `budget_seconds` from 1 to 10 seconds. It answers `pending` when a connected or closing socket holds queued send bytes and `drained` when the complete read finds none. The read excludes listening and time-wait sockets. An unreadable table fails with `tcp.send_queue.read_failed`.
 
 #### Reading a guest executable
 

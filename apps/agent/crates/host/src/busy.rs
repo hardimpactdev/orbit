@@ -243,6 +243,61 @@ pub fn tcp_listen_read(
     Ok(TcpListen::Listening { listeners })
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SendQueueInput {
+    port: u16,
+    budget_seconds: u32,
+}
+
+/// Read whether one guest TCP port has queued send bytes on a connected or closing socket.
+///
+/// # Errors
+///
+/// `host.input_invalid` for a guest, port or budget outside the admitted shape, and
+/// `tcp.send_queue.read_failed` when the table cannot be read to its end.
+pub fn tcp_send_queue_read(system: &impl System, raw: &serde_json::Value) -> Result<serde_json::Value, Failure> {
+    let (input, at) = crate::at::take(raw)?;
+    let at = at.ok_or_else(|| invalid("a guest is required"))?;
+    if !input.is_object() {
+        return Err(invalid("send queue input"));
+    }
+    let input: SendQueueInput = parse(&input)?;
+    if input.port == 0 || !(1..=10).contains(&input.budget_seconds) {
+        return Err(invalid("send queue port or budget"));
+    }
+    let failed = || Failure::new("tcp.send_queue.read_failed", "the guest TCP send queue could not be verified");
+    let limit = std::time::Duration::from_secs(u64::from(input.budget_seconds));
+    let argv = at.exec_local(limit, &crate::strings(&[
+        "/usr/bin/ss", "-tanH", &format!("sport = :{}", input.port),
+    ]));
+    let result = system.exec_bounded(input.budget_seconds, &argv, TCP_BYTES).map_err(|_| failed())?;
+    if result.code != Some(0) {
+        return Err(failed());
+    }
+    let output = std::str::from_utf8(&result.stdout).map_err(|_| failed())?;
+    let pending = queued_response(output, input.port).ok_or_else(failed)?;
+    Ok(serde_json::json!({"state": if pending { "pending" } else { "drained" }}))
+}
+
+fn queued_response(rows: &str, port: u16) -> Option<bool> {
+    let mut pending = false;
+    for line in rows.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let state = fields.next()?;
+        if matches!(state, "LISTEN" | "TIME-WAIT") {
+            continue;
+        }
+        let bytes = fields.nth(1)?.parse::<u64>().ok()?;
+        let (_, socket_port) = fields.next()?.rsplit_once(':')?;
+        if socket_port.parse::<u16>().ok()? != port {
+            return None;
+        }
+        pending |= bytes != 0;
+    }
+    Some(pending)
+}
+
 fn guest_listeners(system: &impl System, at: &crate::at::At, asked: &Asked) -> Result<TcpListen, Failure> {
     let limit = std::time::Duration::from_secs(3);
     let failed = || Failure::new(TCP_FAILED, "cannot read the named guest port's listeners");
@@ -975,3 +1030,17 @@ fn failed(code: &'static str, error: &impl ToString) -> Failure {
 #[cfg(test)]
 #[path = "busy_tests.rs"]
 mod busy_tests;
+
+
+#[cfg(test)]
+mod send_queue_tests {
+    use super::queued_response;
+
+    #[test]
+    fn closing_sockets_still_count_and_an_unreadable_row_cannot_drain() {
+        assert_eq!(queued_response("LISTEN 0 128 0.0.0.0:8080 0.0.0.0:*\nTIME-WAIT 0 100 [::1]:8080 [::1]:45412\n", 8080), Some(false));
+        assert_eq!(queued_response("ESTAB 4 0 127.0.0.1:8080 127.0.0.1:23020\nFIN-WAIT-1 0 17 127.0.0.1:8080 127.0.0.1:23021\n", 8080), Some(true));
+        assert_eq!(queued_response("ESTAB 0 ? 127.0.0.1:8080 127.0.0.1:23020\n", 8080), None);
+        assert_eq!(queued_response("ESTAB 0 0 127.0.0.1:8081 127.0.0.1:23020\n", 8080), None);
+    }
+}
