@@ -5,7 +5,8 @@
     "database_user.create": {
       "blockers": [
         "Durable worker fencing and database operation dispatch and receipt integration",
-        "Executor capabilities listed in implementation.missing_primitives"
+        "Executor capabilities listed in implementation.missing_primitives",
+        "Public route uses the PHP domain action even with a Rust family socket configured"
       ],
       "chart": {
         "approved_at": "2026-12-02T13:35:11Z",
@@ -66,11 +67,21 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:25:28.778Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database/read/public-ingress.yaml"
+        },
+        {
+          "case_id": "database-public-pair-user-create",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database_user/create/evidence/public-pair.json",
+          "notes": "Both public listeners used PHP for admission and execution orchestration. Accepted requests, host effects, and zero fixture leftovers matched.",
+          "php_vs_rust_parity": false,
+          "run_id": "dae64c66-37bd-43e9-a643-07db06dd7aec",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T16:19:38.836Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database_user/create/public-pair.yaml"
         }
       ]
     }
   },
   "owner_instance": "mig-database",
   "schema_version": 1,
-  "updated_at": "2026-12-02T14:26:18Z"
+  "updated_at": "2026-12-02T16:20:40Z"
 }
