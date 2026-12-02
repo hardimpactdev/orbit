@@ -127,7 +127,7 @@ pub use account::{account_read, Account};
 pub use nft::{nft_counter_read, nft_table_ensure, Counter, Counters};
 pub use account_ensure::account_ensure;
 pub use acl::{acl_ensure, Acl, Reason, Skipped};
-pub use archive::archive_unpack;
+pub use archive::{archive_pack, archive_unpack, Packed};
 pub use conn::{pairing_issue, project_ensure, session_issue, IssuedPairing, IssuedSession};
 pub use busy::{cgroup_busy_read, tcp_listen_read, user_tty_read};
 pub use config::config_apply;

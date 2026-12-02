@@ -6,7 +6,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use super::{archive_unpack, Interrupt, SwapArchive};
+use super::{
+    archive_pack, archive_unpack, Interrupt, ReplaceBeforePublish, RewriteDuringRead, SwapAcquire,
+    SwapAncestor, SwapArchive,
+};
 use crate::{sha256, Failure, System};
 
 /// A scratch root. Archive unpack runs no command and reads no blob.
@@ -1051,6 +1054,350 @@ fn a_descendant_bind_in_a_namespace() {
         .success());
 }
 
+#[test]
+fn a_pack_digest_is_stable_and_a_mismatched_unpack_is_refused() {
+    let root = root();
+    fs::create_dir_all(root.path("/work/tree/sub")).expect("tree");
+    write_file(&root, "/work/tree/file", b"one\n");
+    write_file(&root, "/work/tree/sub/nested", b"two\n");
+    fs::set_permissions(
+        root.path("/work/tree/sub"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .expect("mode");
+    fs::set_permissions(
+        root.path("/work/tree/sub/nested"),
+        fs::Permissions::from_mode(0o640),
+    )
+    .expect("mode");
+    std::os::unix::fs::symlink("../file", root.path("/work/tree/sub/up")).expect("symlink");
+    fs::hard_link(root.path("/work/tree/file"), root.path("/work/tree/alias")).expect("hard link");
+
+    let input = json!({"source": "/work/tree", "archive": "/work/out.tar", "format": "tar", "mode": "0600"});
+    let packed = archive_pack(&root, &input).expect("pack");
+    assert_eq!(packed.changes, 1);
+    assert_eq!(packed.entries, 5);
+    assert_eq!(mode(&root, "/work/out.tar"), 0o600);
+    let archive_inode = inode(&root, "/work/out.tar");
+    let again = archive_pack(&root, &input).expect("repeat");
+    assert_eq!(again.changes, 0);
+    assert_eq!(again.sha256, packed.sha256);
+    assert_eq!(again.entries, 5);
+    assert_eq!(inode(&root, "/work/out.tar"), archive_inode);
+
+    let gz_input = json!({"source": "/work/tree", "archive": "/work/out.tar.gz", "format": "tar.gz", "mode": "0600"});
+    let gz = archive_pack(&root, &gz_input).expect("gzip");
+    assert_eq!(gz.changes, 1);
+    assert_eq!(gz.entries, 5);
+    assert_ne!(gz.sha256, packed.sha256);
+    let gz_again = archive_pack(&root, &gz_input).expect("gzip repeat");
+    assert_eq!(gz_again.changes, 0);
+    assert_eq!(gz_again.sha256, gz.sha256);
+
+    let unpack = order("/work/out.tar", &packed.sha256, "/work/dest", "tar");
+    assert_eq!(archive_unpack(&root, &unpack).expect("unpack"), 1);
+    assert_eq!(text(&root, "/work/dest/file"), "one\n");
+    assert_eq!(text(&root, "/work/dest/sub/nested"), "two\n");
+    assert_eq!(mode(&root, "/work/dest/sub"), 0o700);
+    assert_eq!(mode(&root, "/work/dest/sub/nested"), 0o640);
+    assert_eq!(
+        fs::read_link(root.path("/work/dest/sub/up")).expect("link"),
+        Path::new("../file")
+    );
+    assert_eq!(
+        inode(&root, "/work/dest/alias"),
+        inode(&root, "/work/dest/file")
+    );
+    let kept = inode(&root, "/work/dest/file");
+    let refused = order(
+        "/work/out.tar",
+        &flipped(&packed.sha256),
+        "/work/dest",
+        "tar",
+    );
+    assert_eq!(
+        code(archive_unpack(&root, &refused)),
+        "archive.digest_mismatch"
+    );
+    assert_eq!(inode(&root, "/work/dest/file"), kept);
+    assert_eq!(text(&root, "/work/dest/file"), "one\n");
+}
+
+#[test]
+fn a_pack_does_not_follow_a_link_out_of_the_directory() {
+    let root = root();
+    fs::create_dir_all(root.path("/work/tree")).expect("tree");
+    fs::create_dir_all(root.path("/work/other")).expect("other");
+    write_file(&root, "/work/tree/keep", b"yes");
+    write_file(&root, "/work/other/secret", b"SECRET");
+    std::os::unix::fs::symlink("../other", root.path("/work/tree/out")).expect("symlink");
+    let input = json!({"source": "/work/tree", "archive": "/work/out.tar", "format": "tar", "mode": "0644"});
+    let packed = archive_pack(&root, &input).expect("pack");
+    assert_eq!(packed.entries, 2);
+    assert_eq!(packed.changes, 1);
+    let bytes = fs::read(root.path("/work/out.tar")).expect("archive");
+    assert!(!bytes.windows(6).any(|window| window == b"SECRET"));
+    let again = archive_pack(&root, &input).expect("repeat");
+    assert_eq!(again.changes, 0);
+    assert_eq!(again.sha256, packed.sha256);
+}
+
+#[test]
+fn the_published_archive_is_the_directory_that_was_checked() {
+    let root = root();
+    fs::create_dir_all(root.path("/work/live/tree")).expect("tree");
+    write_file(&root, "/work/live/tree/keep", b"yes");
+    fs::create_dir_all(root.path("/decoy/live/tree")).expect("decoy");
+    write_file(&root, "/decoy/live/tree/keep", b"NO");
+    let checked = inode(&root, "/work/live");
+    let _guard = SwapAncestor::after_open(
+        &root.path("/work"),
+        &root.path("/parked"),
+        &root.path("/decoy"),
+    );
+    let input = json!({
+        "source": "/work/live/tree",
+        "archive": "/work/live/out.tar",
+        "format": "tar",
+        "mode": "0644"
+    });
+    let packed = archive_pack(&root, &input).expect("pack");
+    assert_eq!(packed.changes, 1);
+    assert_eq!(packed.entries, 1);
+    let published = root.path("/parked/live/out.tar");
+    assert!(
+        published.is_file(),
+        "the archive is in the checked directory"
+    );
+    assert_eq!(inode(&root, "/parked/live"), checked);
+    assert!(!root.path("/decoy/live/out.tar").exists());
+    assert!(!root.path("/work/live/out.tar").exists());
+    let bytes = fs::read(&published).expect("archive");
+    assert_eq!(sha256(&bytes), packed.sha256);
+    assert!(bytes.windows(3).any(|window| window == b"yes"));
+    assert!(!bytes.windows(2).any(|window| window == b"NO"));
+    assert_eq!(mode(&root, "/parked/live/out.tar"), 0o644);
+}
+
+#[test]
+fn an_archive_inside_the_source_is_refused() {
+    let root = root();
+    fs::create_dir_all(root.path("/work/tree/sub")).expect("sub");
+    write_file(&root, "/work/tree/keep", b"yes");
+    std::os::unix::fs::symlink("tree", root.path("/work/alias")).expect("alias");
+    fs::create_dir_all(root.path("/work/alias/sub")).expect("alias sub");
+    for archive in [
+        "/work/tree/sub/out.tar",
+        "/work/tree/out.tar",
+        "/work/tree",
+        "/work/alias/sub/out.tar",
+    ] {
+        let input = json!({
+            "source": "/work/tree",
+            "archive": archive,
+            "format": "tar",
+            "mode": "0644"
+        });
+        let failure = archive_pack(&root, &input).expect_err(archive);
+        assert_eq!(
+            failure.code, "host.input_invalid",
+            "{archive} {}",
+            failure.detail
+        );
+        assert!(
+            failure.detail.contains("sits inside"),
+            "{archive} {}",
+            failure.detail
+        );
+    }
+    assert_eq!(text(&root, "/work/tree/keep"), "yes");
+    assert_eq!(hidden(&root, "/work/tree"), Vec::<String>::new());
+    assert!(!root.path("/work/tree/out.tar").exists());
+    assert!(!root.path("/work/tree/sub/out.tar").exists());
+    assert!(!root.path("/work/alias/sub/out.tar").exists());
+}
+
+/// The archive parent is replaced after the source handle is open. The decoy is not the opened
+/// parent, so the pack writes nothing there.
+#[test]
+fn a_directory_changed_during_acquisition_is_not_packed() {
+    let root = root();
+    fs::create_dir_all(root.path("/work/src")).expect("src");
+    write_file(&root, "/work/src/keep", b"yes");
+    fs::create_dir_all(root.path("/work/out")).expect("out");
+    fs::create_dir_all(root.path("/parked")).expect("parked");
+    fs::create_dir_all(root.path("/decoy/out")).expect("decoy");
+    write_file(&root, "/decoy/out/marker", b"NO");
+    let _guard = SwapAcquire::during(
+        &root.path("/work/out"),
+        &root.path("/parked/out"),
+        &root.path("/decoy/out"),
+    );
+    let input = json!({
+        "source": "/work/src",
+        "archive": "/work/out/pkg.tar",
+        "format": "tar",
+        "mode": "0644"
+    });
+    let failure = archive_pack(&root, &input).expect_err("changed");
+    assert_eq!(failure.code, "archive.pack_failed");
+    assert!(failure.detail.contains("changed"), "{}", failure.detail);
+    assert_eq!(text(&root, "/work/src/keep"), "yes");
+    assert_eq!(text(&root, "/work/out/marker"), "NO");
+    assert!(!root.path("/work/out/pkg.tar").exists());
+    assert!(!root.path("/parked/out/pkg.tar").exists());
+    assert_eq!(hidden(&root, "/work/out"), Vec::<String>::new());
+    assert_eq!(hidden(&root, "/parked/out"), Vec::<String>::new());
+    assert!(!root.path("/decoy/out").exists());
+}
+
+/// The file is rewritten after the first bytes are read. The old bytes are armed to return before
+/// publication, so a check that waits until then would hide the rewrite. The pack refuses at the
+/// read, the rewrite is what remains, and nothing is published.
+#[test]
+fn a_file_changed_during_the_read_is_not_packed() {
+    let root = root();
+    fs::create_dir_all(root.path("/work/tree")).expect("tree");
+    let path = root.path("/work/tree/file");
+    let old = vec![b'A'; 32 * 1024];
+    let new = vec![b'B'; old.len()];
+    write_file(&root, "/work/tree/file", &old);
+    let _rewrite = RewriteDuringRead::at(&path, &new);
+    let _restore = ReplaceBeforePublish::at(&path, &old);
+    let input = json!({
+        "source": "/work/tree",
+        "archive": "/work/out.tar",
+        "format": "tar",
+        "mode": "0644"
+    });
+    let failure = archive_pack(&root, &input).expect_err("changed");
+    assert_eq!(failure.code, "archive.pack_failed");
+    assert!(failure.detail.contains("changed"), "{}", failure.detail);
+    assert_eq!(fs::read(&path).expect("file"), new);
+    assert!(!root.path("/work/out.tar").exists());
+    assert_eq!(hidden(&root, "/work"), Vec::<String>::new());
+}
+
+/// A later hard-link name is part of the snapshot. Replacing it after the archive is filled
+/// discards the scratch file.
+#[test]
+fn a_hard_link_replaced_before_publish_is_not_packed() {
+    let root = root();
+    fs::create_dir_all(root.path("/work/tree")).expect("tree");
+    write_file(&root, "/work/tree/file", b"alpha");
+    fs::hard_link(root.path("/work/tree/file"), root.path("/work/tree/link")).expect("link");
+    let _guard = ReplaceBeforePublish::at(&root.path("/work/tree/link"), b"beta");
+    let input = json!({
+        "source": "/work/tree",
+        "archive": "/work/out.tar",
+        "format": "tar",
+        "mode": "0644"
+    });
+    let failure = archive_pack(&root, &input).expect_err("drift");
+    assert_eq!(failure.code, "archive.pack_failed");
+    assert!(failure.detail.contains("changed"), "{}", failure.detail);
+    assert_eq!(
+        fs::read(root.path("/work/tree/file")).expect("file"),
+        b"alpha"
+    );
+    assert_eq!(
+        fs::read(root.path("/work/tree/link")).expect("link"),
+        b"beta"
+    );
+    assert_ne!(
+        inode(&root, "/work/tree/link"),
+        inode(&root, "/work/tree/file")
+    );
+    assert!(!root.path("/work/out.tar").exists());
+    assert_eq!(hidden(&root, "/work"), Vec::<String>::new());
+}
+
+#[test]
+fn a_bound_archive_parent_is_inside_the_source() {
+    use std::fmt::Write as _;
+    let test = std::env::current_exe().expect("the test binary");
+    let inner = [
+        "--exact",
+        "archive::archive_tests::a_bound_archive_parent_in_a_namespace",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1",
+    ];
+    let mut tried = String::new();
+    for launcher in [
+        &["unshare", "--user", "--map-root-user", "--mount", "--"][..],
+        &[
+            "sudo",
+            "-n",
+            "unshare",
+            "--mount",
+            "--propagation",
+            "private",
+            "--",
+        ][..],
+    ] {
+        let held = std::process::Command::new(launcher[0])
+            .args(&launcher[1..])
+            .arg(&test)
+            .args(inner)
+            .output()
+            .expect("a launcher");
+        let (out, err) = (
+            String::from_utf8_lossy(&held.stdout),
+            String::from_utf8_lossy(&held.stderr),
+        );
+        if out.contains("bind mounts made") {
+            assert!(
+                held.status.success() && out.contains("1 passed"),
+                "{launcher:?}: {out}{err}"
+            );
+            return;
+        }
+        let _ = writeln!(tried, "{launcher:?}: {out}{err}");
+    }
+    panic!("no launcher could make the bind mounts:\n{tried}");
+}
+
+/// The archive parent is a bind of a directory inside the source. The opened handles overlap, and
+/// the pack is refused before it writes.
+#[test]
+#[ignore = "runs inside the namespace that a_bound_archive_parent_is_inside_the_source makes"]
+fn a_bound_archive_parent_in_a_namespace() {
+    let root = root();
+    fs::create_dir_all(root.path("/work/tree/nested")).expect("nested");
+    write_file(&root, "/work/tree/keep", b"yes");
+    fs::create_dir_all(root.path("/work/alias")).expect("alias");
+    let mounted = std::process::Command::new("mount")
+        .arg("--bind")
+        .arg(root.path("/work/tree/nested"))
+        .arg(root.path("/work/alias"))
+        .status()
+        .expect("mount");
+    assert!(mounted.success(), "bind mount");
+    println!("bind mounts made");
+    let input = json!({
+        "source": "/work/tree",
+        "archive": "/work/alias/out.tar",
+        "format": "tar",
+        "mode": "0644"
+    });
+    let failure = archive_pack(&root, &input).expect_err("overlap");
+    assert_eq!(failure.code, "host.input_invalid");
+    assert!(failure.detail.contains("sits inside"), "{}", failure.detail);
+    assert_eq!(
+        fs::read(root.path("/work/tree/keep")).expect("keep"),
+        b"yes"
+    );
+    assert!(!root.path("/work/tree/nested/out.tar").exists());
+    assert!(!root.path("/work/alias/out.tar").exists());
+    assert_eq!(hidden(&root, "/work/tree/nested"), Vec::<String>::new());
+    assert!(std::process::Command::new("umount")
+        .arg(root.path("/work/alias"))
+        .status()
+        .expect("umount")
+        .success());
+}
+
 /// The archive path is a bind mount of a file inside the destination. The mount on that file is
 /// part of the check, and the source entry stays.
 #[test]
@@ -1211,4 +1558,89 @@ fn path_ancestors(path: &Path) -> Vec<(u64, u64)> {
         current = dir.parent().map(Path::to_path_buf);
     }
     ids
+}
+
+#[test]
+fn an_over_limit_directory_is_refused_before_its_names_are_collected() {
+    let root = root();
+    fs::create_dir_all(root.path("/work/tree/a")).expect("tree");
+    for index in 0..10 {
+        write_file(&root, &format!("/work/tree/a/f{index}"), b"x");
+    }
+    write_file(&root, "/work/tree/m", b"m");
+    write_file(&root, "/work/tree/z", b"z");
+    let _budget = super::EntryBudget::limit(4);
+    let input = json!({
+        "source": "/work/tree",
+        "archive": "/work/out.tar",
+        "format": "tar",
+        "mode": "0644"
+    });
+    let failure = archive_pack(&root, &input).expect_err("budget");
+    assert_eq!(failure.code, "archive.entry_refused");
+    assert_eq!(super::names_read(), 5);
+    assert!(!root.path("/work/out.tar").exists());
+}
+
+#[test]
+fn a_mode_only_change_replaces_the_archive_inode() {
+    let root = root();
+    fs::create_dir_all(root.path("/work/tree")).expect("tree");
+    write_file(&root, "/work/tree/file", b"one\n");
+    let first = json!({
+        "source": "/work/tree",
+        "archive": "/work/out.tar",
+        "format": "tar",
+        "mode": "0600"
+    });
+    let packed = archive_pack(&root, &first).expect("pack");
+    assert_eq!(packed.changes, 1);
+    let before = inode(&root, "/work/out.tar");
+    let next = json!({
+        "source": "/work/tree",
+        "archive": "/work/out.tar",
+        "format": "tar",
+        "mode": "0644"
+    });
+    let changed = archive_pack(&root, &next).expect("mode");
+    assert_eq!(changed.changes, 1);
+    assert_eq!(changed.sha256, packed.sha256);
+    assert_eq!(mode(&root, "/work/out.tar"), 0o644);
+    let replaced = inode(&root, "/work/out.tar");
+    assert_ne!(replaced, before);
+    let repeat = archive_pack(&root, &next).expect("repeat");
+    assert_eq!(repeat.changes, 0);
+    assert_eq!(inode(&root, "/work/out.tar"), replaced);
+}
+
+#[test]
+fn a_hard_link_keeps_its_mode_when_the_archive_mode_differs() {
+    let root = root();
+    fs::create_dir_all(root.path("/work/tree")).expect("tree");
+    write_file(&root, "/work/tree/file", b"one\n");
+    let input = json!({
+        "source": "/work/tree",
+        "archive": "/work/out.tar",
+        "format": "tar",
+        "mode": "0644"
+    });
+    archive_pack(&root, &input).expect("pack");
+    fs::set_permissions(
+        root.path("/work/out.tar"),
+        fs::Permissions::from_mode(0o4644),
+    )
+    .expect("setuid");
+    fs::hard_link(root.path("/work/out.tar"), root.path("/work/also.tar")).expect("link");
+    let linked = inode(&root, "/work/also.tar");
+    assert_eq!(full_mode(&root, "/work/also.tar"), 0o4644);
+    let again = archive_pack(&root, &input).expect("replace");
+    assert_eq!(again.changes, 1);
+    assert_eq!(full_mode(&root, "/work/out.tar"), 0o644);
+    assert_ne!(inode(&root, "/work/out.tar"), linked);
+    assert_eq!(inode(&root, "/work/also.tar"), linked);
+    assert_eq!(full_mode(&root, "/work/also.tar"), 0o4644);
+    let repeat = archive_pack(&root, &input).expect("repeat");
+    assert_eq!(repeat.changes, 0);
+    assert_eq!(inode(&root, "/work/also.tar"), linked);
+    assert_eq!(full_mode(&root, "/work/also.tar"), 0o4644);
 }
