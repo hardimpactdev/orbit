@@ -4,11 +4,9 @@
   "operations": {
     "cluster.router_set": {
       "blockers": [
-        "Typed independent installed package and hold read",
-        "Scoped APT index refresh",
-        "Approved pinned Caddy DEB acquisition and blob staging",
-        "Run the stock PHP baseline with a qualified disposable fleet adapter",
-        "Rust admission is dormant. Durable worker binding, terminal projection and disposable PHP/Rust parity remain pending."
+        "Gateway acquisition and digest-verified staging of the approved Caddy DEB are pending.",
+        "The five-exchange APT and package fragment uses apt.index_refresh and package.read from 0b4f3ca10f. The Gateway still needs to bind the full first-Router graph, establish qualification that preserves the Caddy floor, and coordinate the Cluster and Route publication holds.",
+        "Account, release and UFW observations, terminal projection and qualified stock PHP versus Rust Swamp parity are pending."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:26:57Z",
@@ -22,15 +20,12 @@
       },
       "family": "cluster",
       "implementation": {
-        "commit": "90e841dd84f0e8de8e51ac658d3e0b52a49f5165",
-        "missing_primitives": [
-          "Typed independent installed package and hold read",
-          "Scoped APT index refresh",
-          "Approved pinned Caddy DEB acquisition and blob staging"
-        ],
+        "commit": "89a77ee538",
+        "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/node_tool/mod.rs",
-          "spikes/laravel-rust-queue/src/families/node_tool/scope.rs"
+          "spikes/laravel-rust-queue/src/families/node_tool/scope.rs",
+          "spikes/laravel-rust-queue/src/families/node_tool/cluster_router_set.rs"
         ],
         "status": "blocked",
         "uses_laravel_rust_012": true,

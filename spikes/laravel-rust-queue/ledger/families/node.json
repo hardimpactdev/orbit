@@ -479,8 +479,8 @@
     },
     "node.update": {
       "blockers": [
-        "The merged base has no receipt-bound dispatcher registration for this family plan. PHP admission and terminal integration are pending.",
-        "The shared nested fleet has an active app-dev agent. No equivalent isolated app-dev pair or PHP/Rust cross-owner settings, lifecycle and exact-root hold was qualified."
+        "The shared Rust worker has no active receipt-bound dispatcher. Its core path can expire sent steps and release the Operation on cancellation before publication is settled; the bound plans cannot use that path.",
+        "PHP must bind the Rust plan and retain a cross-owner Node and exact-root writer hold until the write settles, then use stock patch completion. The qualifying isolated app-dev pair is still missing."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:24:24Z",
@@ -520,8 +520,8 @@
     },
     "node.worker_known_hosts": {
       "blockers": [
-        "The merged base has no receipt-bound dispatcher registration for this family plan. PHP admission and terminal integration are pending.",
-        "The shared nested Gateway has active Swamp workers under orbit. No equivalent isolated co-role worker pair with fixture-local product Swamp authorization was qualified."
+        "The shared Rust worker has no active receipt-bound dispatcher. Its core path can expire sent steps and release the Operation on cancellation before publication is settled; the bound plans cannot use that path.",
+        "PHP must atomically bind the first pin, frozen digest and bytes, worker file hold, and durable start. Rust needs verified blob staging, durable publication and receipt settlement through the bound owner. The qualified isolated co-role worker pair is still missing."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:24:24Z",

@@ -22,3 +22,14 @@ PHP relay. It compares the complete NodeUpdated payload on the private orbit
 channel and checks that keyed replay adds no notice. The fixture uses Laravel's
 log broadcaster. Reverb and JetStream network delivery and public Gateway
 routing remain outside this pair.
+
+## Live notices
+
+Run the record-only add and remove pairs with the Gateway's pinned NATS server. The launcher stages the broker and the installed Reverb distribution into each private Swamp repository on `nested-gateway`.
+
+```bash
+SPIKE_NATS_BIN=/absolute/path/to/nats-server ./run-live.sh role_add live
+SPIKE_NATS_BIN=/absolute/path/to/nats-server ./run-live.sh role_remove live
+```
+
+Each leg starts a private JetStream store and Reverb server. A separate fixture Gateway identity authorizes the `private-orbit` subscription, and the role caller uses its directed grant to the target. The pair compares the complete envelope delivered to the WebSocket subscriber with the stored JetStream envelope. It checks the payload against PHP and checks that keyed replay adds no notice. The Swamp cleanup job retires the leg directories, and the launcher verifies removal of the repository.
