@@ -2554,7 +2554,8 @@ describe('a turn of a group that owns a copy', function (): void {
     })->with(['implementer', 'reviewer']);
 
     it('resolves Claude and Codex exactly by the group, Project and Gateway chain, whatever provider each level names', function (): void {
-        $group = copyGroup(copySource()->project);
+        $project = new Project;
+        $group = (new Task)->setRelation('project', $project);
         $values = ['provider' => [null, 'claude', 'codex'], 'model' => [null, 'claude-sonnet-5-5', 'gpt-6.2-astra'], 'effort' => [null, 'low', 'xhigh', 'ultra']];
         $gateways = [['provider' => 'claude', 'model' => 'claude-opus-5-5', 'effort' => 'medium'], ['provider' => 'codex', 'model' => 'gpt-6.1-sol', 'effort' => 'high']];
         $cases = 0;
@@ -2565,17 +2566,17 @@ describe('a turn of a group that owns a copy', function (): void {
                     foreach ($values['model'] as $groupModel) {
                         foreach ($values['model'] as $projectModel) {
                             foreach ([[null, 'low'], ['ultra', 'xhigh'], [null, null]] as [$groupEffort, $projectEffort]) {
-                                $group->project->forceFill(['task_implementer_provider' => $projectProvider, 'task_implementer_model' => $projectModel,
-                                    'task_implementer_effort' => $projectEffort])->save();
+                                $project->forceFill(['task_implementer_provider' => $projectProvider, 'task_implementer_model' => $projectModel,
+                                    'task_implementer_effort' => $projectEffort]);
                                 $group->forceFill(['implementer_agent_provider' => $groupProvider, 'implementer_agent_model' => $groupModel,
-                                    'implementer_agent_effort' => $groupEffort])->save();
+                                    'implementer_agent_effort' => $groupEffort]);
                                 // origin/main's rule: each value on its own, the group's, else the Project's, else the Gateway's.
                                 $main = static fn (?string $grouped, ?string $projected, string $gatewayValue): array => match (true) {
                                     $grouped !== null => ['value' => $grouped, 'source' => 'group'],
                                     $projected !== null => ['value' => $projected, 'source' => 'project'],
                                     default => ['value' => $gatewayValue, 'source' => 'gateway'],
                                 };
-                                expect(TaskAgent::resolve($group->refresh(), TaskThreadRole::Implementer))->toBe([
+                                expect(TaskAgent::resolve($group, TaskThreadRole::Implementer))->toBe([
                                     'provider' => $main($groupProvider, $projectProvider, $gateway['provider']),
                                     'model' => $main($groupModel, $projectModel, $gateway['model']),
                                     'effort' => $main($groupEffort, $projectEffort, $gateway['effort']),

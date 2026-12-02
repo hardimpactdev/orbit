@@ -1860,17 +1860,28 @@ def conn_panel_item():
     }
     url = {'type': 'string', 'format': 'uri', 'pattern': '^[Hh][Tt][Tt][Pp][Ss]://',
            'description': 'HTTPS URL without credentials on a route domain of an Instance of orbitProject.'}
+    def loopback_url(require_port):
+        authority = r'^[Hh][Tt][Tt][Pp]://(?:127\.0\.0\.1|[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]|\[::1\])'
+        port = r':[0-9]{1,5}' if require_port else r'(?::[0-9]{1,5})?'
+        return {'type': 'string', 'format': 'uri', 'pattern': authority + port + r'(?:[/?#][^\s\\]*)?$(?![\s\S])',
+                'description': 'HTTP loopback URL without credentials. Port (1–65535) ' + ('required.' if require_port else 'optional.')}
+
     orbit = {
         'driver': {'const': 'orbit'}, **common, 'name': {'type': 'string', 'minLength': 1},
         'orbitProject': {'type': 'string', 'description': 'Existing Project slug.'},
-        'url': url, 'previewUrl': url,
+        'url': url, 'previewUrl': {'oneOf': [url, loopback_url(require_port=False)]},
+        'dev': {'type': 'object', 'required': ['node', 'path', 'url'], 'properties': {
+            'node': {'type': 'string', 'minLength': 1, 'description': 'Name of an existing Node.'},
+            'path': {'type': 'string', 'pattern': r'^/[^\u0000]*$(?![\s\S])', 'description': 'Absolute path on the development Node.'},
+            'url': loopback_url(require_port=True),
+        }},
         'tools': {'type': 'array', 'maxItems': 32, 'items': {'type': 'object', 'additionalProperties': False, 'required': ['name'], 'properties': {
             'name': {'type': 'string', 'minLength': 1, 'maxLength': 100, 'pattern': '^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}$(?![\\s\\S])'},
             'description': {'type': 'string', 'maxLength': 500},
             'inputSchema': {'type': ['object', 'array', 'null']},
         }}},
     }
-    builtin = {'driver': {'const': 'builtin'}, **common, **dict.fromkeys(('url', 'previewUrl', 'orbitProject', 'tools'), False)}
+    builtin = {'driver': {'const': 'builtin'}, **common, **dict.fromkeys(('url', 'previewUrl', 'orbitProject', 'tools', 'dev'), False)}
     return {'type': 'object', 'required': ['id', 'driver'], 'additionalProperties': True,
             'description': 'Unknown fields round-trip for every driver. IDs are unique in the panel list.',
             'properties': {'id': {'type': 'string', 'pattern': r'^[a-z0-9-]{1,64}$(?![\s\S])'}, 'driver': conn_panel_driver()},

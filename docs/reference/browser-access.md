@@ -21,9 +21,14 @@ The middleware protects `/api/*`, `/mcp`, and `/mcp/*`. The [queue dashboard](/r
 | CLI, SDK, MCP clients, or scripts sending no `Origin` and no cross-site `Sec-Fetch-Site` | Allowed |
 | Page on the Gateway's own origin (such as the [web app](/reference/web-app)) | Allowed |
 | Page on `https://<gateway-node>.<private-domain>` (optional `:443`) | Allowed with exact-origin CORS response (`exposed_headers: X-Orbit-Request-Id`) |
+| Page on the exact HTTPS domain of a private Instance Route in an eligible DNS zone (optional `:443`) | Allowed with the same exact-origin CORS response, including on preflight |
 | Any other page (including `Origin: null` and preflights) | Refused with HTTP 403 (`api.origin_refused`) |
 
-Requests without `Origin` pass only when `Sec-Fetch-Site` is absent, `same-origin`, or `none`, blocking cross-site navigations and form posts. The Gateway never sends `Access-Control-Allow-Origin: *` and never enables credentials (`supports_credentials: false`). Public, custom proxy, app, and analytics tracking Routes grant no browser API access.
+An eligible zone is a Node or Cluster development zone that Orbit serves in `.test`, `.internal`, or `.home.arpa`. For example, with the development zone `test`, a Conn panel at `https://panel-dev.orbit-panel.test` can call `https://gateway.orbit/api/v1/` directly from the viewing device. The same rule applies to default and feature Instances.
+
+The Gateway checks the Route on each cross-origin request. Removing the Route or making it public revokes access on the next request. Withdrawing its DNS zone revokes access within 60 seconds. Public Routes and Routes without an Instance target, including custom proxy and analytics tracking Routes, grant no browser API access.
+
+Requests without `Origin` pass only when `Sec-Fetch-Site` is absent, `same-origin`, or `none`, blocking cross-site navigations and form posts. The Gateway never sends `Access-Control-Allow-Origin: *` and never enables credentials (`supports_credentials: false`).
 
 ## Web app development server
 
@@ -41,4 +46,4 @@ Refused browser requests receive HTTP 403 with this JSON error envelope:
 
 ## Why it works this way
 
-CORS alone cannot stop cross-site form `POST` requests without preflights, and adding a browser login would split Orbit's WireGuard identity model. Restricting browser access to the Gateway's own origins closes cross-site exposure without changing client authentication.
+CORS alone cannot stop cross-site form `POST` requests without preflights. An explicit private Route such as `panel.example.com` can still resolve to a public site on a device awaiting split-DNS reconciliation. Requiring both an exact Route and a development zone reserved for private use prevents that public site from calling the Gateway. The Gateway still identifies the viewing device by its WireGuard source IP and enforces that device's Node access on API and MCP calls.

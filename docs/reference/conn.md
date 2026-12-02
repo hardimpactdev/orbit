@@ -54,17 +54,36 @@ Every profile URL accepts the profile name or numeric ID in `{profile}`. An exis
 The `panels` section holds the profile's ordered panel list. It accepts up to 64 items and 128 KB. Each item has a unique `id` of 1 to 64 lowercase letters, digits or hyphens and a `driver` of `builtin` or `orbit`. Stored descriptors without a driver read as `orbit` in schema 2.
 
 ```json
-{"schema": 2, "items": [{"id": "radar", "driver": "orbit", "name": "Radar", "url": "https://radar.conn-radar.test", "orbitProject": "conn-radar"}]}
+{
+  "schema": 2,
+  "items": [{
+    "id": "radar",
+    "driver": "orbit",
+    "name": "Radar",
+    "orbitProject": "conn-radar",
+    "url": "https://radar.conn-radar.test",
+    "previewUrl": "http://localhost:5173/preview",
+    "dev": {
+      "node": "macbook",
+      "path": "/Users/dev/Projects/conn-radar",
+      "url": "http://localhost:5173"
+    }
+  }]
+}
 ```
 
 | Driver | Fields |
 | --- | --- |
-| `builtin` | Optional strings `name` and `icon`, booleans `enabled` and `needsProject`, integer `order`, and JSON object `settings`. Orbit refuses `url`, `previewUrl`, `orbitProject`, and `tools`, even when empty. |
-| `orbit` | Requires `name`, an existing Project slug in `orbitProject`, and `url`. Accepts `previewUrl`, `tools`, and the display and settings fields of `builtin`. |
+| `builtin` | Optional strings `name` and `icon`, booleans `enabled` and `needsProject`, integer `order`, and JSON object `settings`. Orbit refuses `url`, `previewUrl`, `orbitProject`, `tools`, and `dev`, even when empty. |
+| `orbit` | Requires `name`, an existing Project slug in `orbitProject`, and `url`. Accepts `previewUrl`, `dev`, `tools`, and the display and settings fields of `builtin`. |
 
 Both drivers preserve unknown item fields, including empty strings, objects, and lists. A panel upsert or settings patch with an unsupported driver returns `validation.failed` (422).
 
-Both Orbit URLs must use HTTPS and a Route domain of a default or feature Instance of the named Project. An Orbit panel can declare up to 32 tools. Each tool needs a unique `name` of 1 to 100 characters starting with a letter or digit and containing only letters, digits, underscores, dots, or hyphens. Optional `description` is a string up to 500 characters. Optional `inputSchema` is a JSON object, array, or null.
+The finished panel’s `url` must use HTTPS and a Route domain of a default or feature Instance of `orbitProject`. For `previewUrl`, use an HTTPS URL on one of those Routes or an HTTP URL on `127.0.0.1`, `localhost`, or `[::1]`. A loopback preview URL may omit the port.
+
+To record where you develop the panel, set all three fields in `dev`. Use an existing Node name in `node`, an absolute path on that Node in `path`, and an HTTP URL on one of the three loopback hosts in `url`. The development URL requires an explicit port. Loopback ports range from 1 to 65535. All panel URLs must omit credentials.
+
+An Orbit panel can declare up to 32 tools. Each tool needs a unique `name` of 1 to 100 characters starting with a letter or digit and containing only letters, digits, underscores, dots, or hyphens. Optional `description` is a string up to 500 characters. Optional `inputSchema` is a JSON object, array, or null.
 
 | MCP tool | HTTP operation under `/api/v1/conn/profiles/{profile}` | Result |
 | --- | --- | --- |
