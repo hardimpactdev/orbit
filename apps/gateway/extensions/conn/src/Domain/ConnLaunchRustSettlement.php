@@ -38,6 +38,10 @@ final readonly class ConnLaunchRustSettlement
     public function next(Operation $launch, Operation $dispatch, bool $settled): string
     {
         $socket = self::socketOf($launch) ?? throw new LogicException('The launch has no private Rust settlement binding.');
+        $child = $launch->state['launch_dispatch_operation_id'] ?? null;
+        if (! is_int($child)) {
+            throw new LogicException('The launch has no bound dispatch operation.');
+        }
         $run = $dispatch->state['swamp_run_id'] ?? null;
         $parent = $dispatch->state['conn_launch_owner'] ?? null;
         $at = $dispatch->result['accepted_at'] ?? null;
@@ -46,7 +50,7 @@ final readonly class ConnLaunchRustSettlement
             ->withOptions(['proxy' => '', 'curl' => [CURLOPT_UNIX_SOCKET_PATH => $socket]])
             ->withHeader('X-Orbit-Ingress-Peer', '127.0.0.1')
             ->post('http://127.0.0.1/api/v1/private/conn/launch-settlement', [
-                'expected' => ['parent' => $launch->id, 'child' => $launch->state['launch_dispatch_operation_id'], 'run' => EngineRun::runIdOf($dispatch->id)],
+                'expected' => ['parent' => $launch->id, 'child' => $child, 'run' => EngineRun::runIdOf($dispatch->id)],
                 'observed' => $accepted ? ['attempt' => ['parent' => $parent, 'child' => $dispatch->id, 'run' => $run], 'accepted_at' => $at] : null,
                 'child_settled' => $settled,
                 'copy_retired' => ($launch->state['launch_dispatch_copy_removed'] ?? null) === $dispatch->id,
