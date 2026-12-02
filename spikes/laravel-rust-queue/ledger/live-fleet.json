@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-02T17:20:16Z",
+  "updated_at": "2026-12-02T17:21:18Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -9,9 +9,9 @@
     "proven_operations": 31,
     "passed_swamp_baselines": 66,
     "active_instances": 2,
-    "running_subagents": 2,
+    "running_subagents": 4,
     "in_progress_families_count": 8,
-    "in_progress_operations_count": 41
+    "in_progress_operations_count": 56
   },
   "instances": [
     {
@@ -23,7 +23,7 @@
       "thread_id": "orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "status": "running",
-      "coordinator_run_status": "running",
+      "coordinator_run_status": "completed",
       "root_disk_pct": "28%",
       "inner_pool_pct": "59%",
       "owned_families": [
@@ -112,7 +112,7 @@
         }
       ],
       "completed_subagents_count": 11,
-      "summary": "The branch fast-forwarded to `119f90783d` without conflicts. Capped Rust tests passed with 166 passing and one ignored, and all 62 targeted serial Gateway tests passed. I\u2019ll launch the two worktrees from that head."
+      "summary": "and Metrics migration proofs](conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/thread:delegated-task:command:mcp:f76ba853-1bed-4003-a9c0-d896df3be59e:delegate-task:5d17f4f9-b222-491f-8417-e5311195ac8b)  I\u2019ll integrate completed slices locally as they return."
     },
     {
       "name": "mig-database",
@@ -146,8 +146,8 @@
       "thread_id": "orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "status": "running",
-      "coordinator_run_status": "running",
-      "root_disk_pct": "49%",
+      "coordinator_run_status": "completed",
+      "root_disk_pct": "50%",
       "inner_pool_pct": "57%",
       "owned_families": [
         "cluster",
@@ -159,10 +159,67 @@
         "tool",
         "node"
       ],
-      "active_operations": [],
-      "running_subagents": [],
+      "active_operations": [
+        "cluster.router_set",
+        "tool.apt_repository_add",
+        "tool.apt_repository_remove",
+        "tool.converge",
+        "tool.install",
+        "tool.release",
+        "tool.remove",
+        "tool.update",
+        "node.add",
+        "node.agent_rekey",
+        "node.base_inventory",
+        "node.converge",
+        "node.remove",
+        "node.role_relocate",
+        "node.ssh_access_converge",
+        "node.update",
+        "node.worker_known_hosts"
+      ],
+      "running_subagents": [
+        {
+          "id": "node:delegated-task:command:mcp:3ae2b27e-08c6-4004-8c22-b999fe969915:delegate-task:946f5147-eec2-4044-964e-875f2ce95ab6",
+          "title": "Throttled Wave 5 \u2014 Tool and Router Set",
+          "status": "running",
+          "families": [
+            "cluster",
+            "tool"
+          ],
+          "operations": [
+            "cluster.router_set",
+            "tool.apt_repository_add",
+            "tool.apt_repository_remove",
+            "tool.converge",
+            "tool.install",
+            "tool.release",
+            "tool.remove",
+            "tool.update"
+          ]
+        },
+        {
+          "id": "node:delegated-task:command:mcp:3ae2b27e-08c6-4004-8c22-b999fe969915:delegate-task:cb0f2f7d-5248-4c66-acc2-5b12359a1db2",
+          "title": "Throttled Wave 5 \u2014 Node receipt-bound operations",
+          "status": "running",
+          "families": [
+            "node"
+          ],
+          "operations": [
+            "node.add",
+            "node.agent_rekey",
+            "node.base_inventory",
+            "node.converge",
+            "node.remove",
+            "node.role_relocate",
+            "node.ssh_access_converge",
+            "node.update",
+            "node.worker_known_hosts"
+          ]
+        }
+      ],
       "completed_subagents_count": 20,
-      "summary": "I\u2019ll check the delivered ref and resource caps, then merge and test the shared runtime before launching the two worktrees. I\u2019ll use the migration skill for the paired proofs."
+      "summary": "gate-task:cb0f2f7d-5248-4c66-acc2-5b12359a1db2)  Cargo is capped at two build jobs and two test threads. Disk usage is 49% on `/` and 57% on `/srv/inner-pool`. Paired Swamp results are pending. I\u2019ll integrate each completed slice locally for orchestrator sync."
     },
     {
       "name": "mig-conn-tasks",
@@ -220,15 +277,15 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Complete Route and Analytics migration proofs",
       "status": "running",
-      "updated_at": "2026-12-02T17:20:16Z"
+      "updated_at": "2026-12-02T17:21:18Z"
     },
     "cluster": {
       "instance": "mig-node-tool",
       "branch": "migration/node-tool",
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
-      "activity": "Coordinator active on migration/node-tool",
+      "activity": "Throttled Wave 5 \u2014 Tool and Router Set",
       "status": "running",
-      "updated_at": "2026-12-02T17:20:16Z"
+      "updated_at": "2026-12-02T17:21:18Z"
     },
     "metrics": {
       "instance": "mig-core-ops",
@@ -236,15 +293,15 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Complete Process, Schedule, and Metrics migration proofs",
       "status": "running",
-      "updated_at": "2026-12-02T17:20:16Z"
+      "updated_at": "2026-12-02T17:21:18Z"
     },
     "node": {
       "instance": "mig-node-tool",
       "branch": "migration/node-tool",
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
-      "activity": "Coordinator active on migration/node-tool",
+      "activity": "Throttled Wave 5 \u2014 Node receipt-bound operations",
       "status": "running",
-      "updated_at": "2026-12-02T17:20:16Z"
+      "updated_at": "2026-12-02T17:21:18Z"
     },
     "process": {
       "instance": "mig-core-ops",
@@ -252,7 +309,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Complete Process, Schedule, and Metrics migration proofs",
       "status": "running",
-      "updated_at": "2026-12-02T17:20:16Z"
+      "updated_at": "2026-12-02T17:21:18Z"
     },
     "route": {
       "instance": "mig-core-ops",
@@ -260,7 +317,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Complete Route and Analytics migration proofs",
       "status": "running",
-      "updated_at": "2026-12-02T17:20:16Z"
+      "updated_at": "2026-12-02T17:21:18Z"
     },
     "schedule": {
       "instance": "mig-core-ops",
@@ -268,15 +325,15 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Complete Process, Schedule, and Metrics migration proofs",
       "status": "running",
-      "updated_at": "2026-12-02T17:20:16Z"
+      "updated_at": "2026-12-02T17:21:18Z"
     },
     "tool": {
       "instance": "mig-node-tool",
       "branch": "migration/node-tool",
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
-      "activity": "Coordinator active on migration/node-tool",
+      "activity": "Throttled Wave 5 \u2014 Tool and Router Set",
       "status": "running",
-      "updated_at": "2026-12-02T17:20:16Z"
+      "updated_at": "2026-12-02T17:21:18Z"
     }
   },
   "in_progress_operations": {
@@ -301,7 +358,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Complete Route and Analytics migration proofs",
       "status": "running",
-      "updated_at": "2026-12-02T17:20:16Z"
+      "updated_at": "2026-12-02T17:21:18Z"
     },
     "analytics.update": {
       "instance": "mig-core-ops",
@@ -310,7 +367,16 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Complete Route and Analytics migration proofs",
       "status": "running",
-      "updated_at": "2026-12-02T17:20:16Z"
+      "updated_at": "2026-12-02T17:21:18Z"
+    },
+    "cluster.router_set": {
+      "instance": "mig-node-tool",
+      "family": "cluster",
+      "branch": "migration/node-tool",
+      "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
+      "activity": "Throttled Wave 5 \u2014 Tool and Router Set",
+      "status": "running",
+      "updated_at": "2026-12-02T17:21:18Z"
     },
     "database.create": {
       "instance": "mig-database",
@@ -410,7 +476,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Complete Process, Schedule, and Metrics migration proofs",
       "status": "running",
-      "updated_at": "2026-12-02T17:20:16Z"
+      "updated_at": "2026-12-02T17:21:18Z"
     },
     "metrics.disable": {
       "instance": "mig-core-ops",
@@ -419,7 +485,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Complete Process, Schedule, and Metrics migration proofs",
       "status": "running",
-      "updated_at": "2026-12-02T17:20:16Z"
+      "updated_at": "2026-12-02T17:21:18Z"
     },
     "metrics.enable": {
       "instance": "mig-core-ops",
@@ -428,21 +494,88 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Complete Process, Schedule, and Metrics migration proofs",
       "status": "running",
-      "updated_at": "2026-12-02T17:20:16Z"
+      "updated_at": "2026-12-02T17:21:18Z"
     },
     "node.add": {
       "instance": "mig-node-tool",
       "family": "node",
       "branch": "migration/node-tool",
-      "activity": "Active in ledger",
-      "status": "in_progress"
+      "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
+      "activity": "Throttled Wave 5 \u2014 Node receipt-bound operations",
+      "status": "running",
+      "updated_at": "2026-12-02T17:21:18Z"
+    },
+    "node.agent_rekey": {
+      "instance": "mig-node-tool",
+      "family": "node",
+      "branch": "migration/node-tool",
+      "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
+      "activity": "Throttled Wave 5 \u2014 Node receipt-bound operations",
+      "status": "running",
+      "updated_at": "2026-12-02T17:21:18Z"
     },
     "node.base_inventory": {
       "instance": "mig-node-tool",
       "family": "node",
       "branch": "migration/node-tool",
-      "activity": "Active in ledger",
-      "status": "in_progress"
+      "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
+      "activity": "Throttled Wave 5 \u2014 Node receipt-bound operations",
+      "status": "running",
+      "updated_at": "2026-12-02T17:21:18Z"
+    },
+    "node.converge": {
+      "instance": "mig-node-tool",
+      "family": "node",
+      "branch": "migration/node-tool",
+      "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
+      "activity": "Throttled Wave 5 \u2014 Node receipt-bound operations",
+      "status": "running",
+      "updated_at": "2026-12-02T17:21:18Z"
+    },
+    "node.remove": {
+      "instance": "mig-node-tool",
+      "family": "node",
+      "branch": "migration/node-tool",
+      "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
+      "activity": "Throttled Wave 5 \u2014 Node receipt-bound operations",
+      "status": "running",
+      "updated_at": "2026-12-02T17:21:18Z"
+    },
+    "node.role_relocate": {
+      "instance": "mig-node-tool",
+      "family": "node",
+      "branch": "migration/node-tool",
+      "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
+      "activity": "Throttled Wave 5 \u2014 Node receipt-bound operations",
+      "status": "running",
+      "updated_at": "2026-12-02T17:21:18Z"
+    },
+    "node.ssh_access_converge": {
+      "instance": "mig-node-tool",
+      "family": "node",
+      "branch": "migration/node-tool",
+      "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
+      "activity": "Throttled Wave 5 \u2014 Node receipt-bound operations",
+      "status": "running",
+      "updated_at": "2026-12-02T17:21:18Z"
+    },
+    "node.update": {
+      "instance": "mig-node-tool",
+      "family": "node",
+      "branch": "migration/node-tool",
+      "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
+      "activity": "Throttled Wave 5 \u2014 Node receipt-bound operations",
+      "status": "running",
+      "updated_at": "2026-12-02T17:21:18Z"
+    },
+    "node.worker_known_hosts": {
+      "instance": "mig-node-tool",
+      "family": "node",
+      "branch": "migration/node-tool",
+      "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
+      "activity": "Throttled Wave 5 \u2014 Node receipt-bound operations",
+      "status": "running",
+      "updated_at": "2026-12-02T17:21:18Z"
     },
     "process.create": {
       "instance": "mig-core-ops",
@@ -451,7 +584,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Complete Process, Schedule, and Metrics migration proofs",
       "status": "running",
-      "updated_at": "2026-12-02T17:20:16Z"
+      "updated_at": "2026-12-02T17:21:18Z"
     },
     "process.destroy": {
       "instance": "mig-core-ops",
@@ -460,7 +593,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Complete Process, Schedule, and Metrics migration proofs",
       "status": "running",
-      "updated_at": "2026-12-02T17:20:16Z"
+      "updated_at": "2026-12-02T17:21:18Z"
     },
     "process.install_instance_definitions": {
       "instance": "mig-core-ops",
@@ -469,7 +602,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Complete Process, Schedule, and Metrics migration proofs",
       "status": "running",
-      "updated_at": "2026-12-02T17:20:16Z"
+      "updated_at": "2026-12-02T17:21:18Z"
     },
     "process.restart": {
       "instance": "mig-core-ops",
@@ -478,7 +611,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Complete Process, Schedule, and Metrics migration proofs",
       "status": "running",
-      "updated_at": "2026-12-02T17:20:16Z"
+      "updated_at": "2026-12-02T17:21:18Z"
     },
     "process.start": {
       "instance": "mig-core-ops",
@@ -487,7 +620,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Complete Process, Schedule, and Metrics migration proofs",
       "status": "running",
-      "updated_at": "2026-12-02T17:20:16Z"
+      "updated_at": "2026-12-02T17:21:18Z"
     },
     "process.stop": {
       "instance": "mig-core-ops",
@@ -496,7 +629,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Complete Process, Schedule, and Metrics migration proofs",
       "status": "running",
-      "updated_at": "2026-12-02T17:20:16Z"
+      "updated_at": "2026-12-02T17:21:18Z"
     },
     "process.update": {
       "instance": "mig-core-ops",
@@ -505,7 +638,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Complete Process, Schedule, and Metrics migration proofs",
       "status": "running",
-      "updated_at": "2026-12-02T17:20:16Z"
+      "updated_at": "2026-12-02T17:21:18Z"
     },
     "process.upgrade": {
       "instance": "mig-core-ops",
@@ -514,7 +647,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Complete Process, Schedule, and Metrics migration proofs",
       "status": "running",
-      "updated_at": "2026-12-02T17:20:16Z"
+      "updated_at": "2026-12-02T17:21:18Z"
     },
     "proof.command": {
       "instance": "mig-conn-tasks",
@@ -537,7 +670,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Complete Route and Analytics migration proofs",
       "status": "running",
-      "updated_at": "2026-12-02T17:20:16Z"
+      "updated_at": "2026-12-02T17:21:18Z"
     },
     "route.target_set": {
       "instance": "mig-core-ops",
@@ -546,7 +679,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Complete Route and Analytics migration proofs",
       "status": "running",
-      "updated_at": "2026-12-02T17:20:16Z"
+      "updated_at": "2026-12-02T17:21:18Z"
     },
     "schedule.create": {
       "instance": "mig-core-ops",
@@ -555,7 +688,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Complete Process, Schedule, and Metrics migration proofs",
       "status": "running",
-      "updated_at": "2026-12-02T17:20:16Z"
+      "updated_at": "2026-12-02T17:21:18Z"
     },
     "schedule.destroy": {
       "instance": "mig-core-ops",
@@ -564,7 +697,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Complete Process, Schedule, and Metrics migration proofs",
       "status": "running",
-      "updated_at": "2026-12-02T17:20:16Z"
+      "updated_at": "2026-12-02T17:21:18Z"
     },
     "schedule.enable": {
       "instance": "mig-core-ops",
@@ -573,7 +706,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Complete Process, Schedule, and Metrics migration proofs",
       "status": "running",
-      "updated_at": "2026-12-02T17:20:16Z"
+      "updated_at": "2026-12-02T17:21:18Z"
     },
     "schedule.install_instance_definitions": {
       "instance": "mig-core-ops",
@@ -582,7 +715,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Complete Process, Schedule, and Metrics migration proofs",
       "status": "running",
-      "updated_at": "2026-12-02T17:20:16Z"
+      "updated_at": "2026-12-02T17:21:18Z"
     },
     "schedule.run": {
       "instance": "mig-core-ops",
@@ -591,7 +724,70 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Complete Process, Schedule, and Metrics migration proofs",
       "status": "running",
-      "updated_at": "2026-12-02T17:20:16Z"
+      "updated_at": "2026-12-02T17:21:18Z"
+    },
+    "tool.apt_repository_add": {
+      "instance": "mig-node-tool",
+      "family": "tool",
+      "branch": "migration/node-tool",
+      "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
+      "activity": "Throttled Wave 5 \u2014 Tool and Router Set",
+      "status": "running",
+      "updated_at": "2026-12-02T17:21:18Z"
+    },
+    "tool.apt_repository_remove": {
+      "instance": "mig-node-tool",
+      "family": "tool",
+      "branch": "migration/node-tool",
+      "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
+      "activity": "Throttled Wave 5 \u2014 Tool and Router Set",
+      "status": "running",
+      "updated_at": "2026-12-02T17:21:18Z"
+    },
+    "tool.converge": {
+      "instance": "mig-node-tool",
+      "family": "tool",
+      "branch": "migration/node-tool",
+      "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
+      "activity": "Throttled Wave 5 \u2014 Tool and Router Set",
+      "status": "running",
+      "updated_at": "2026-12-02T17:21:18Z"
+    },
+    "tool.install": {
+      "instance": "mig-node-tool",
+      "family": "tool",
+      "branch": "migration/node-tool",
+      "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
+      "activity": "Throttled Wave 5 \u2014 Tool and Router Set",
+      "status": "running",
+      "updated_at": "2026-12-02T17:21:18Z"
+    },
+    "tool.release": {
+      "instance": "mig-node-tool",
+      "family": "tool",
+      "branch": "migration/node-tool",
+      "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
+      "activity": "Throttled Wave 5 \u2014 Tool and Router Set",
+      "status": "running",
+      "updated_at": "2026-12-02T17:21:18Z"
+    },
+    "tool.remove": {
+      "instance": "mig-node-tool",
+      "family": "tool",
+      "branch": "migration/node-tool",
+      "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
+      "activity": "Throttled Wave 5 \u2014 Tool and Router Set",
+      "status": "running",
+      "updated_at": "2026-12-02T17:21:18Z"
+    },
+    "tool.update": {
+      "instance": "mig-node-tool",
+      "family": "tool",
+      "branch": "migration/node-tool",
+      "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
+      "activity": "Throttled Wave 5 \u2014 Tool and Router Set",
+      "status": "running",
+      "updated_at": "2026-12-02T17:21:18Z"
     },
     "vault.setup": {
       "instance": "mig-core-ops",
