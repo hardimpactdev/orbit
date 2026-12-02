@@ -51,8 +51,6 @@ return [
         'vault' => env('ORBIT_RUST_VAULT_SOCKET', ''),
         'ai_router' => env('ORBIT_RUST_AI_ROUTER_SOCKET', ''),
     ],
-    'rust_task_cancel_socket' => env('ORBIT_RUST_TASK_CANCEL_SOCKET', ''),
-    'rust_task_cancel_store' => env('ORBIT_RUST_TASK_CANCEL_STORE', ''),
     'rust_engine_socket' => env('ORBIT_RUST_ENGINE_SOCKET', ''),
     'rust_host_control' => (bool) env('ORBIT_RUST_HOST_CONTROL', false),
     'rust_receipt_plans' => array_values(array_filter(explode(',', (string) env('ORBIT_RUST_RECEIPT_PLANS', '')))),

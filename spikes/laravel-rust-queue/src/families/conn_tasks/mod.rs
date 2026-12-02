@@ -1,5 +1,7 @@
 use laravel::routing::Routing;
 mod conn;
+pub(crate) mod executor;
+pub(crate) mod proof;
 pub(crate) mod project;
 mod tasks_sync;
 mod tasks_sync_plan;

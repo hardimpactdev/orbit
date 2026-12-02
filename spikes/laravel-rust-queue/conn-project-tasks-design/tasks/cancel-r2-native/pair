@@ -1,6 +1,9 @@
 #!/bin/bash
-set -euo pipefail
+set -Eeuo pipefail
 umask 077
+
+stage=preflight
+trap 'printf "cancel pair failed at %s (line %s)\n" "$stage" "$LINENO" > "$base/failure"' ERR
 
 base=$(cd "$(dirname "$0")/.." && pwd)
 [[ $(id -un) == orbit ]]
@@ -74,6 +77,7 @@ wg_request() {
 }
 
 for owner in stock rust; do
+    stage="$owner setup"
     directory="$case_dir/$owner"
     export CANCEL_GATEWAY="$base/$owner/apps/gateway" CANCEL_EVIDENCE="$evidence/$owner"
     export ORBIT_HOME="$directory/home" DB_DATABASE="$directory/gateway.sqlite" LARAVEL_STORAGE_PATH="$directory/storage"
@@ -149,6 +153,7 @@ CADDY
     done
     [[ $ready == true ]]
 
+    stage="$owner request"
     wg_request POST "/api/v1/tasks/$group/cancel" "$(cat /proc/sys/kernel/random/uuid)" cancel
     wg_request GET "/api/v1/tasks/$group" "$(cat /proc/sys/kernel/random/uuid)" show
     observe >"$CANCEL_EVIDENCE/after.json"
@@ -157,6 +162,8 @@ CADDY
     curl --noproxy '*' --cacert "$case_dir/cert" -fsS --max-time 5 "$url/up" >/dev/null
     observe >"$CANCEL_EVIDENCE/after-replay.json"
     stop_leg
+    stage="$owner durable assertions"
     python3 "$base/tools/compare.py" "$evidence" "$owner" >"$CANCEL_EVIDENCE/assertions.json"
 done
+stage="paired comparison"
 python3 "$base/tools/compare.py" "$evidence" >"$evidence/comparison.json"

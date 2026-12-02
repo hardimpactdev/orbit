@@ -433,6 +433,11 @@ fn main() -> ExitCode {
     let http_host = var("SPIKE_HTTP_HOST", "127.0.0.1");
     let http_port: u16 = var("SPIKE_HTTP_PORT", "18400").parse().unwrap_or(18400);
     let command = std::env::args().nth(1);
+    if let Some(exit) = command.as_deref().and_then(families::conn_tasks::proof::dispatch) {
+        return exit;
+    }
+    let executor_proof_socket = std::env::var_os("SPIKE_EXECUTOR_PROOF_SOCKET").filter(|p| !p.is_empty());
+    let private_executor_proof = command.as_deref() == Some("serve") && executor_proof_socket.is_some();
     let worker = command.as_deref() == Some("engine:worker");
     let serving = command.as_deref() == Some("serve");
     let activity_socket = std::env::var_os("SPIKE_ACTIVITY_SOCKET");
@@ -452,7 +457,7 @@ fn main() -> ExitCode {
     let ci_socket = std::env::var_os("SPIKE_CI_RUNNERS_SOCKET");
     let extension_socket = std::env::var_os("SPIKE_EXTENSION_READ_SOCKET").map(std::path::PathBuf::from);
     let write_socket = std::env::var_os("SPIKE_EXTENSION_WRITE_SOCKET").map(std::path::PathBuf::from);
-    if serving && [private_task_cancel, analytics_disable_socket.is_some(), vault_socket.is_some(), activity_socket.is_some(), firewall_socket.is_some(), instance_socket.is_some(), route_socket.is_some(), conn_socket.is_some(), websocket_socket.is_some(), node_roles_socket.is_some(), extension_socket.is_some(), doctor_socket.is_some(), ci_socket.is_some(), write_socket.is_some()].into_iter().filter(|enabled| *enabled).count() > 1 {
+    if serving && [private_task_cancel, private_executor_proof, analytics_disable_socket.is_some(), vault_socket.is_some(), activity_socket.is_some(), firewall_socket.is_some(), instance_socket.is_some(), route_socket.is_some(), conn_socket.is_some(), websocket_socket.is_some(), node_roles_socket.is_some(), extension_socket.is_some(), doctor_socket.is_some(), ci_socket.is_some(), write_socket.is_some()].into_iter().filter(|enabled| *enabled).count() > 1 {
         eprintln!("configure one family socket per serve process");
         return ExitCode::FAILURE;
     }
@@ -489,7 +494,7 @@ fn main() -> ExitCode {
             let gateway = if private_extension {
                 use laravel::db::sqlx::sqlite::SqliteConnectOptions;
                 DatabaseConnection::sqlite(SqliteConnectOptions::new().filename(&gateway_db).read_only(true))
-            } else if private_write || private_conn || private_task_cancel || worker {
+            } else if private_write || private_conn || private_task_cancel || private_executor_proof || worker {
                 use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous};
                 DatabaseConnection::sqlite(SqliteConnectOptions::new().filename(&gateway_db)
                     .read_only(false).create_if_missing(false).journal_mode(SqliteJournalMode::Wal)
@@ -556,6 +561,11 @@ fn main() -> ExitCode {
                     route.post("/engine/receipt", engine_worker::receipt);
                     route.get("/engine/local-plans", engine_worker::local_plans);
                 });
+                families::conn_tasks::executor::register_private_routes(routing);
+                return;
+            }
+            if private_executor_proof {
+                families::conn_tasks::executor::register_private_routes(routing);
                 return;
             }
             if private_node_roles {
@@ -657,7 +667,7 @@ fn main() -> ExitCode {
         }
         return firewall_ingress::serve(app.try_create().map_err(std::io::Error::other), std::path::Path::new(&path), false);
     }
-    if serving && let Some(path) = analytics_disable_socket.or(vault_socket).or(activity_socket).or(firewall_socket).or(instance_socket).or(route_socket).or(conn_socket).or(websocket_socket).or(node_roles_socket).or(doctor_socket).or(ci_socket).or(extension_socket.map(std::path::PathBuf::into_os_string)).or(write_socket.map(std::path::PathBuf::into_os_string)) {
+    if serving && let Some(path) = executor_proof_socket.or(analytics_disable_socket).or(vault_socket).or(activity_socket).or(firewall_socket).or(instance_socket).or(route_socket).or(conn_socket).or(websocket_socket).or(node_roles_socket).or(doctor_socket).or(ci_socket).or(extension_socket.map(std::path::PathBuf::into_os_string)).or(write_socket.map(std::path::PathBuf::into_os_string)) {
         return firewall_ingress::serve(app.try_create().map_err(std::io::Error::other), std::path::Path::new(&path), true);
     }
     app.run()

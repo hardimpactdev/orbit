@@ -10,6 +10,7 @@ use App\Infrastructure\Engine\EngineBus;
 use App\Infrastructure\Engine\GatewayBus;
 use App\Infrastructure\Engine\RustFirewallNotices;
 use App\Infrastructure\Engine\RustFirewallStarts;
+use App\Infrastructure\Tasks\RustTaskCancelEffects;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\Process;
 use Symfony\Component\Process\Exception\ProcessStartFailedException;
@@ -48,7 +49,7 @@ final class EngineConsumeCommand extends Command
         };
         $maintainClientConsumers();
         $rustEngine = config()->string('orbit.rust_engine_socket') !== '';
-        $relayTasks = config()->string('orbit.rust_task_cancel_socket') !== '';
+        $relayTasks = config()->string('task_cancel.rust_socket') !== '';
         $relayNotices = $relayTasks || $rustEngine
             || config()->string('orbit.rust_family_sockets.vault') !== ''
             || config()->string('orbit.rust_family_sockets.node_roles') !== ''
@@ -74,7 +75,7 @@ final class EngineConsumeCommand extends Command
                 try {
                     $notices->relay();
                     if ($relayTasks) {
-                        app(\App\Infrastructure\Tasks\RustTaskCancelEffects::class)->relay();
+                        app(RustTaskCancelEffects::class)->relay();
                     }
                     if ($rustEngine) {
                         $starts->dispatch();

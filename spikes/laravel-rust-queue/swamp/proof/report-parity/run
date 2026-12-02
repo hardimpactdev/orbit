@@ -3,7 +3,7 @@ set -euo pipefail
 
 here=$(realpath "$(dirname "$0")")
 binary=$(realpath "${1:?Pass the candidate Gateway binary}")
-stock=3c2770a9d8422540e6dfd48c8af2491ee4e4cd96
+stock=${2:-583e98713036fd58d8d999f0d699a3a32fc8e690}
 repo=$(git -C "$here" rev-parse --show-toplevel)
 
 managed() {

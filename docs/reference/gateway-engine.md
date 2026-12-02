@@ -768,6 +768,8 @@ When Rust removes a Database Server, it keeps the resource fence until the Rust 
 
 With `ORBIT_RUST_DATABASE_SOCKET` set, deleting a registered database connection without a Database Server still uses PHP. PHP checks the removal guards, deletes the connection record and returns it with HTTP 200.
 
+The consumer also relays notices for the private Task cancel writer. It takes the group's execution lock before claiming the committed batch. Each batch holds the creation and completion snapshots and schedules one Task board update. [Gateway settings](/reference/gateway-environment#task-cancel-writer)
+
 ### Where the consumer runs
 
 With the machine bus configured, exactly one consumer runs per Gateway: two releases must never apply the same events. Without the bus, no release starts one.

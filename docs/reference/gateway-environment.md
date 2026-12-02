@@ -2,7 +2,7 @@
 title: "Gateway environment"
 description: "Where the Gateway reads its own .env settings, how to apply a change, and what each key in the example file does."
 covers:
-  - apps/gateway/.env.example
+  - apps/gateway/{.env.example,config/task_cancel.php}
   - apps/gateway/app/Domain/Nodes/GatewayRuntimeFiles.php
   - apps/gateway/app/Actions/*/*Swamp*Credential*Action.php
   - apps/gateway/app/Console/Commands/*Swamp*Credential*Command.php
@@ -19,6 +19,10 @@ The Gateway is a Laravel application that reads its settings from a `.env` file.
 ## Rust development sockets
 
 `ORBIT_RUST_FIREWALL_SOCKET` and `ORBIT_RUST_ACTIVITY_SOCKET` select private listeners for those public API families. `ORBIT_RUST_ENGINE_SOCKET` identifies the worker for persisted Rust-owned Operations. Set `ORBIT_RUST_NODE_ROLES_SOCKET` to select the private listener that records changes to the agent role after PHP authorizes and validates the request. These settings default to empty. [Rust development worker](/reference/gateway-engine#rust-development-worker)
+
+### Task cancel writer
+
+Set `ORBIT_RUST_TASK_CANCEL_SOCKET` on PHP and the Rust writer to enable the private exchange. Set `ORBIT_RUST_TASK_CANCEL_STORE` on PHP to the writable SQLite file's `device:inode` from `stat -Lc '%d:%i'`. Both processes need the same account, canonical database path and `ORBIT_HOME`. Both settings default to empty.
 
 ### Operation switches
 

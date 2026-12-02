@@ -49,7 +49,7 @@ final readonly class RustTaskCancelEffects
         app(TaskInsightObserver::class)->record($group);
         $this->broadcaster->afterCommit(function () use ($notices): void {
             foreach ($notices as $notice) {
-                app(RustFirewallNotices::class)->deliver($notice);
+                app(RustFirewallNotices::class)->deliver((string) $notice->type, (string) $notice->notice, (string) $notice->created_at, (bool) $notice->fleet);
             }
         });
         $tasks = app(TaskBroadcasts::class);

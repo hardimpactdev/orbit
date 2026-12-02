@@ -25,14 +25,16 @@ final readonly class RustTaskCancel
 
     public function admit(Task $group, string $caller, ?string $requestId, ?string $peer): ?Operation
     {
-        $socket = config()->string('orbit.rust_task_cancel_socket');
+        $socket = config()->string('task_cancel.rust_socket');
         if ($socket === '' || $peer === null || $requestId === null || $this->keys->kind !== 'tasks.cancel'
             || $this->keys->key === null || $this->keys->fingerprint === null || $this->keys->parent('tasks.cancel') !== null
             || ! $this->execution instanceof NativeTaskExecutionLock || ! extension_loaded('sockets')) {
             return null;
         }
         $store = $this->store();
-        if ($store === null || (int) DB::scalar(file_get_contents(resource_path('tasks/cancel-qualification.sql')), [$group->id, $group->project_id], false) !== 1) {
+        $qualification = file_get_contents(resource_path('tasks/cancel-qualification.sql'));
+        if ($store === null || $qualification === false
+            || ! in_array(DB::scalar($qualification, [$group->id, $group->project_id], false), [1, '1'], true)) {
             return null;
         }
         $direct = app(DirectOperation::class);
@@ -45,7 +47,7 @@ final readonly class RustTaskCancel
             return null;
         }
 
-        $answer = $this->exchange($socket, $group->id, [
+        $answer = $this->exchange($socket, $this->execution, $group->id, [
             'group_id' => $group->id, 'project_id' => $group->project_id, 'node_id' => SwampNode::id(), 'version' => $version,
             'caller' => $caller, 'request_id' => $requestId, 'peer' => $peer,
             'key' => $this->keys->key, 'fingerprint' => $this->keys->fingerprint, 'store' => $store,
@@ -76,9 +78,9 @@ final readonly class RustTaskCancel
     }
 
     /** @param array<string,mixed> $input
-     *  @return array<string,mixed>
+     * @return array<string,mixed>
      */
-    private function exchange(string $path, int $group, array $input): array
+    private function exchange(string $path, NativeTaskExecutionLock $execution, int $group, array $input): array
     {
         $socket = socket_create(AF_UNIX, SOCK_STREAM, 0);
         if ($socket === false) {
@@ -90,7 +92,7 @@ final readonly class RustTaskCancel
                 || ! socket_set_option($socket, SOL_SOCKET, SO_RCVTIMEO, ['sec' => 8, 'usec' => 0])
                 || ! @socket_connect($socket, $path)
                 || @socket_sendmsg($socket, ['iov' => ['L'], 'control' => [
-                    ['level' => SOL_SOCKET, 'type' => SCM_RIGHTS, 'data' => [$this->execution->share($group)]],
+                    ['level' => SOL_SOCKET, 'type' => SCM_RIGHTS, 'data' => [$execution->share($group)]],
                 ]]) !== 1 || @socket_write($socket, $frame) !== strlen($frame)) {
                 throw $this->unavailable();
             }
@@ -104,7 +106,11 @@ final readonly class RustTaskCancel
             }
             $answer = json_decode($reply, true);
 
-            return str_ends_with($reply, "\n") && is_array($answer) ? $answer : throw $this->unavailable();
+            if (! str_ends_with($reply, "\n") || ! is_array($answer)) {
+                throw $this->unavailable();
+            }
+
+            return ['outcome' => $answer['outcome'] ?? null, 'id' => $answer['id'] ?? null];
         } finally {
             socket_close($socket);
         }
@@ -113,7 +119,7 @@ final readonly class RustTaskCancel
     /** @return array{device:string,inode:string}|null */
     private function store(): ?array
     {
-        $pin = explode(':', config()->string('orbit.rust_task_cancel_store'));
+        $pin = explode(':', config()->string('task_cancel.rust_store'));
         $db = DB::connection();
         if (count($pin) !== 2 || $db->getDriverName() !== 'sqlite' || $db->transactionLevel() !== 0) {
             return null;
@@ -123,7 +129,8 @@ final readonly class RustTaskCancel
         if ($pdo->inTransaction() || ! str_starts_with($path, '/') || realpath($path) !== $path || ! is_file($path)) {
             return null;
         }
-        $main = $pdo->query('PRAGMA database_list')->fetch(PDO::FETCH_ASSOC);
+        $statement = $pdo->query('PRAGMA database_list');
+        $main = $statement === false ? false : $statement->fetch(PDO::FETCH_ASSOC);
         if (($main['name'] ?? null) !== 'main' || ($main['file'] ?? null) !== $path) {
             return null;
         }

@@ -4,7 +4,7 @@ set -euo pipefail
 here=$(realpath "$(dirname "$0")")
 spike=$(realpath "$here/../../..")
 binary=$(realpath "${1:?Pass the candidate Gateway binary}")
-stock=3c2770a9d8422540e6dfd48c8af2491ee4e4cd96
+stock=${2:-583e98713036fd58d8d999f0d699a3a32fc8e690}
 repo=$(git -C "$spike" rev-parse --show-toplevel)
 
 managed() {
@@ -29,9 +29,6 @@ managed swamp repo init "$fixture/repo" --tool none --no-vault --json >&2
 managed sh -c 'umask 077; cat > "$1"' _ "$fixture/repo/workflows/workflow-executor-gateway-transition-parity.yaml" < "$here/proof.yaml"
 for file in compare.php exercise; do
     managed sh -c 'umask 077; cat > "$1"' _ "$fixture/$file" < "$here/$file"
-done
-for file in Domain/Executor/RustExecutorProof.php Domain/Executor/ExecutorProofOperation.php Domain/Operations/OperationStore.php Domain/Proof/RustProofEvaluator.php; do
-    managed sh -c 'umask 077; cat > "$1"' _ "$fixture/source/apps/gateway/app/$file" < "$repo/apps/gateway/app/$file"
 done
 managed sh -c 'umask 077; cat > "$1"; chmod 700 "$1"' _ "$fixture/rust-gateway" < "$binary"
 managed chmod 700 "$fixture/exercise"
