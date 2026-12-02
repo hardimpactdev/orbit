@@ -1,0 +1,62 @@
+{
+  "scenario_id": "tool-apt-contract-preflight",
+  "evidence_type": "source_contract_review",
+  "base": "5f385d9106c2e664ac5844ac3115c832034debd8",
+  "primitive_source": "0b4f3ca10f7faed8e753c4270388a0a38c65f00b",
+  "verdict": "blocked_before_pair",
+  "php_vs_rust_parity": false,
+  "operations": [
+    "tool.install",
+    "tool.remove",
+    "tool.update",
+    "tool.converge"
+  ],
+  "observations": [
+    {
+      "contract": "package.read, apt.manager_version, apt.plan",
+      "source": "apps/agent/crates/executor-core/src/action.rs",
+      "expected": "Signed Node observations on the read path",
+      "observed": "All three actions are registered as Node reads."
+    },
+    {
+      "contract": "APT plan reply limit",
+      "source": "apps/agent/crates/executor/src/lib.rs",
+      "expected": "A complete plan or an explicit refusal when it exceeds the reply limit",
+      "observed": "The executor returns apt.plan_too_large. Stock operation projection for this refusal is unverified."
+    },
+    {
+      "contract": "APT mutation guard",
+      "source": "apps/agent/crates/host/src/package.rs",
+      "expected": "Bind the admitted prior coordinate and hold state and enforce the approved package scope through the live write",
+      "observed": "package.ensure accepts package, state and an exact version for presence. Install checks a separate simulation before the live apt-get call. Removal reads state before a separate dpkg --remove call."
+    },
+    {
+      "contract": "Converge index refresh",
+      "source": "apps/agent/crates/host/src/apt.rs",
+      "expected": "One bounded refresh of the configured default sources per repaired member",
+      "observed": "apt.index_refresh refreshes one file with sourceparts disabled. The stock no-repository path leaves the configured default sources in scope."
+    }
+  ],
+  "nested_gateway_preflight": {
+    "user": "orbit",
+    "swamp_available": true,
+    "managed_key_readable": true,
+    "proof_repositories_created": 0,
+    "disposable_targets_created": 0
+  },
+  "agent_build": {
+    "profile": "dev",
+    "locked": true,
+    "binary_sha256": "70189eb5ab325d6424e0d78e574121a6e2843e9188d873db6aa4a0c0da2b91db",
+    "cargo_lock_sha256": "37a94b92810ef21f2cbcbd8cadebb4fc51f034b9d2198cd1bfeb8bf1b236f36c",
+    "local_contract_check": "passed",
+    "deployed": false
+  },
+  "host_tests": {
+    "suite": "orbit-executor-host::package_tests",
+    "fixture_umask": "022",
+    "passed": 18,
+    "failed": 0,
+    "includes_disposable_apt_resolver": true
+  }
+}

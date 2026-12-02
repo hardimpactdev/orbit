@@ -88,7 +88,9 @@
     },
     "tool.converge": {
       "blockers": [
-        "Required host executor contracts are absent. See implementation.missing_primitives."
+        "Receipt-fenced APT install that checks the expected prior coordinate and hold state and limits the live transaction to the approved package and pin under APT serialization.",
+        "Stock-equivalent bounded refresh of the configured default APT sources, or proof that the qualified fixture has exactly one applicable source file.",
+        "Define parity for apt.plan_too_large before selecting the Rust owner for an oversized plan."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:23:05Z",
@@ -104,11 +106,7 @@
       "implementation": {
         "commit": null,
         "missing_primitives": [
-          "Signed package.read for one Debian package: present/absent, exact coordinate and hold, with bounded probe failures.",
-          "Signed bounded APT manager-version read matching stock manager_version.",
-          "Signed bounded exact APT candidate and install-plan read for the admitted package and pin.",
-          "Guarded package.ensure that binds the expected installed state and rejects neighboring changes through the live APT transaction.",
-          "Bounded signed APT index refresh for the qualified default sources."
+          "Receipt-fenced APT install that checks the expected prior coordinate and hold state and limits the live transaction to the approved package and pin under APT serialization."
         ],
         "rust_modules": [],
         "status": "blocked",
@@ -121,9 +119,8 @@
     },
     "tool.install": {
       "blockers": [
-        "Typed installed package and hold read",
-        "Typed APT manager version read",
-        "Typed APT exact candidate and transaction plan read"
+        "Receipt-fenced APT install that checks the expected prior coordinate and hold state and limits the live transaction to the approved package and pin under APT serialization.",
+        "Define parity for apt.plan_too_large before selecting the Rust owner for an oversized plan."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:26:57Z",
@@ -139,9 +136,7 @@
       "implementation": {
         "commit": null,
         "missing_primitives": [
-          "Typed installed package and hold read",
-          "Typed APT manager version read",
-          "Typed APT exact candidate and transaction plan read"
+          "Receipt-fenced APT install that checks the expected prior coordinate and hold state and limits the live transaction to the approved package and pin under APT serialization."
         ],
         "rust_modules": [],
         "status": "blocked",
@@ -183,9 +178,8 @@
     },
     "tool.remove": {
       "blockers": [
-        "Typed installed package and hold read",
-        "Typed APT manager version read",
-        "Typed APT removal dependency plan read"
+        "Receipt-fenced removal that checks the expected prior coordinate and hold state under the package database lock and retains conffiles.",
+        "Define parity for apt.plan_too_large before selecting the Rust owner for an oversized plan."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:26:57Z",
@@ -201,9 +195,7 @@
       "implementation": {
         "commit": null,
         "missing_primitives": [
-          "Typed installed package and hold read",
-          "Typed APT manager version read",
-          "Typed APT removal dependency plan read"
+          "Receipt-fenced removal that checks the expected prior coordinate and hold state under the package database lock and retains conffiles."
         ],
         "rust_modules": [],
         "status": "blocked",
@@ -216,7 +208,8 @@
     },
     "tool.update": {
       "blockers": [
-        "Required host executor contracts are absent. See implementation.missing_primitives."
+        "Receipt-fenced APT install that checks the expected prior coordinate and hold state and limits the live transaction to the approved package and pin under APT serialization.",
+        "Define parity for apt.plan_too_large before selecting the Rust owner for an oversized plan."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:23:05Z",
@@ -232,10 +225,7 @@
       "implementation": {
         "commit": null,
         "missing_primitives": [
-          "Signed package.read for one Debian package: present/absent, exact coordinate and hold, with bounded probe failures.",
-          "Signed bounded APT manager-version read matching stock manager_version.",
-          "Signed bounded exact APT candidate and install-plan read for the admitted package and pin.",
-          "Guarded package.ensure that binds the expected installed state and rejects neighboring changes through the live APT transaction."
+          "Receipt-fenced APT install that checks the expected prior coordinate and hold state and limits the live transaction to the approved package and pin under APT serialization."
         ],
         "rust_modules": [],
         "status": "blocked",
