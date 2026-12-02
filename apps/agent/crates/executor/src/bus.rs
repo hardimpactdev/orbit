@@ -729,6 +729,7 @@ mod tests {
             "http.probe.body",
             "http.probe.expect",
             "file.read_at",
+            "file.ensure_metadata",
             "systemd.unit.read_at",
             "systemd.unit.restart_at",
             "systemd.unit.restart_reset_failed",

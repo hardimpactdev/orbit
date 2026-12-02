@@ -129,6 +129,10 @@ mkdir -p "$guest/dev/shm/orbit/hibernation" "$guest/data/caddy/orbit/hibernation
 for path in dev/shm/orbit/hibernation/app-instance-1.awake data/caddy/orbit/hibernation/app-instance-1.{cold,log}; do
     printf 'fixture\n' >"$guest/$path"
 done
+if [[ $case_name == register-rust ]]; then
+    source "$base/rust-runtime"
+    exit
+fi
 progress stock-repo
 export SWAMP_HOME=$state/swamp-home DENO_DIR=$state/swamp-home/deno-cache
 as_orbit cp -a --reflink=auto /home/orbit/.swamp/{deno,deno-cache} "$SWAMP_HOME/"

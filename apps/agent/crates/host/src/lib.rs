@@ -708,6 +708,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "http.probe", &["http.probe.expect"]),
         // `file.read` takes `at`: the path inside one Incus instance on the Node, read through `incus file` alone.
         (5, "file.read", &["file.read_at"]),
+        (5, "file.ensure", &["file.ensure_metadata"]),
         // `systemd.unit.read` takes `at`: the unit inside one running Incus instance, read as root through `incus exec`.
         (5, "systemd.unit.read", &["systemd.unit.read_at"]),
         // `systemd.unit.restart` takes `at`: the unit inside one running Incus instance, restarted as root through `incus exec`.

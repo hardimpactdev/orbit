@@ -36,6 +36,8 @@ enum Input {
         owner: Owner,
         from_sha256: Option<String>,
     },
+    /// Change the group and mode of an existing plain file owned by the named user.
+    Metadata { path: String, owner: Owner },
     /// A folder, made with its parents when missing.
     Directory { path: String, owner: Owner },
     /// A link to `target`, replaced atomically when it differs; an empty folder in its place is removed, a full one fails.
@@ -132,6 +134,13 @@ pub fn file_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
             }
             Ok(u32::from(changed))
         }
+        Input::Metadata { path, owner } => {
+            if !absolute(&path) || !owner.valid() {
+                return Err(invalid("metadata"));
+            }
+            let ids = owner.ids(system, "file.ensure_failed")?;
+            ensure_metadata(&system.path(&path), ids).map_err(|error| failed(error.to_string()))
+        }
         Input::Directory { path, owner } => {
             if !absolute(&path) || !owner.valid() {
                 return Err(invalid("directory"));
@@ -193,6 +202,32 @@ pub fn file_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
             Ok(1)
         }
     }
+}
+
+fn ensure_metadata(path: &Path, ids: crate::Ids) -> std::io::Result<u32> {
+    use rustix::fs::{openat2, Mode, OFlags, ResolveFlags, CWD};
+
+    let open = |flags| openat2(CWD, path, flags | OFlags::CLOEXEC, Mode::empty(), ResolveFlags::NO_SYMLINKS)
+        .map(stdfs::File::from);
+    let entry = open(OFlags::PATH)?;
+    let before = entry.metadata()?;
+    let identity = |meta: &stdfs::Metadata| (meta.dev(), meta.ino(), meta.uid());
+    if !before.is_file() || before.uid() != ids.uid {
+        return Err(std::io::Error::other("expected an existing regular file owned by the requested user"));
+    }
+    let file = stdfs::File::options().read(true).open(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&entry)))?;
+    let changed = before.gid() != ids.gid || before.mode() & 0o7777 != ids.mode;
+    if changed {
+        if before.gid() != ids.gid {
+            fchown(&file, None, Some(ids.gid))?;
+        }
+        file.set_permissions(stdfs::Permissions::from_mode(ids.mode))?;
+    }
+    let after = open(OFlags::PATH)?.metadata()?;
+    if identity(&before) != identity(&after) || (after.gid(), after.mode() & 0o7777) != (ids.gid, ids.mode) {
+        return Err(std::io::Error::other("file metadata read-back differs"));
+    }
+    Ok(u32::from(changed))
 }
 
 /// Converges the path inside the instance through `incus file`, and answers 1 for a write or a removal and 0 when the path
