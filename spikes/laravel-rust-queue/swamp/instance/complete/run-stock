@@ -16,31 +16,48 @@ esac
 exec 9>/run/lock/mig-instance-fleet-proof.lock
 flock -w 60 9
 for volume in / /srv/inner-pool; do
-  df -P "$volume" | awk 'NR == 2 { sub(/%/, "", $5); exit !($5 < 75) }'
+  df -P "$volume" | awk 'NR == 2 { sub(/%/, "", $5); exit !($5 + 0 < 75) }'
 done
 remote() { incus exec nested-gateway -- "$@"; }
-remote sh -ec 'df -P / | awk '\''NR == 2 { sub(/%/, "", $5); exit !($5 < 75) }'\'''
+remote sh -ec 'df -P / | awk '\''NR == 2 { sub(/%/, "", $5); exit !($5 + 0 < 75) }'\'''
 as_orbit() { remote runuser -u orbit -- "$@"; }
 fixture=mig-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')
 base=/home/orbit/mig-complete-$fixture
 as_orbit mkdir -m 0700 "$base"
+relay=
 cleanup() {
   local status=$?
   trap - EXIT
   if [[ $driver != --validate && ${staged:-} == yes ]]; then
     if ! as_orbit "$base/step" "$scenario" cleanup >/dev/null 2>&1; then
       printf '%s\n' "Fixture teardown needs intervention: $fixture" >&2
-      exit 1
+      status=1
+      preserve_fixture=yes
     fi
   fi
-  as_orbit rm -rf -- "$base" && as_orbit test ! -e "$base" || exit 1
+  if [[ ${preserve_fixture:-} != yes ]]; then
+    as_orbit rm -rf -- "$base" && as_orbit test ! -e "$base" || status=1
+  fi
+  if [[ -n $relay ]]; then
+    sudo -n incus config device remove nested-gateway "$relay" >/dev/null || status=1
+  fi
   exit "$status"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+proxy=${HTTPS_PROXY:-${https_proxy:-}}
+if [[ ! $proxy =~ ^http://([[:alnum:].-]+:[0-9]+)/?$ ]]; then
+  printf '%s\n' "The Orbit egress proxy must be a plain HTTP host and port." >&2
+  exit 1
+fi
+sudo -n incus config device add nested-gateway "$fixture-egress" proxy bind=instance \
+  listen=tcp:127.0.0.1:38081 "connect=tcp:${BASH_REMATCH[1]}" >/dev/null
+relay=$fixture-egress
+swamp_proxy=http://127.0.0.1:38081
 swamp() {
   as_orbit env HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key \
+    HTTPS_PROXY="$swamp_proxy" https_proxy="$swamp_proxy" \
     SWAMP_HOME="$base/swamp" SWAMP_CONFIG_DIR="$base/config" \
     SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 \
     sh -ec 'cd "$1"; shift; exec /usr/local/bin/swamp "$@"' _ "$base" "$@"
@@ -89,6 +106,8 @@ as_orbit "$base/step" "$scenario" cleanup >/dev/null 2>&1
 staged=no
 as_orbit rm -rf -- "$base"
 as_orbit test ! -e "$base"
+sudo -n incus config device remove nested-gateway "$relay" >/dev/null
+relay=
 trap - EXIT
 
 jq -ce --arg case_id "instance-$scenario-stock" --arg run_id "$run_id" \
