@@ -57,6 +57,7 @@ workflows = {
     "e845a696-f34b-55d0-b8c1-e1fc26f83820": "route-target-retire",
     "eeaaf23d-8fd2-5f7e-92c5-5619f1752423": "route-create-site",
 }
+workflow_outputs = []
 for workflow_id, label in workflows.items():
     directory = base / "repo/.swamp/workflow-runs" / workflow_id
     for path in directory.glob("workflow-run-*.yaml"):
@@ -73,6 +74,40 @@ for workflow_id, label in workflows.items():
             "statuses": statuses,
             "allowed_errors": sorted(set(errors)),
         })
+        if label == "route-create-site":
+            workflow_outputs.append(path.with_suffix(".log"))
+
+command_data = base / "repo/.swamp/data/command/shell"
+for resource in ("result", "log"):
+    workflow_outputs.extend(command_data.glob(f"*/{resource}/*/raw"))
+tasks = (
+    "Create the site child scratch folder when reusing admitted input",
+    "Address the Node", "Read the account", "Grant Caddy access to the served roots",
+    "Link the shared environment files", "Write the PHP-FPM pool files",
+    "Test the PHP-FPM configuration", "Reload PHP-FPM",
+    "Converge certificate links trust and Caddy files", "Mark the publication deferred",
+    "Leave the address to the completion", "Remove the run folder",
+)
+ansible_errors = (
+    r"route-create-site\.yml|ansible-playbook|/tmp/orbit-ansible-[0-9a-f-]+|"
+    r"Failed to connect to the host via ssh|UNREACHABLE!|MODULE FAILURE|Missing sudo password|"
+    r"couldn't resolve module/action|AnsibleUndefinedVariable|is undefined|"
+    r"Error while loading|No such file or directory|permission denied|"
+    r"file or folder does not exist|validation failed|reload failed|"
+    r"non-zero return code|exit code [0-9]+|exitCode[^0-9]{0,5}[0-9]+|"
+    r"ERROR!|FAILED!|Caddyfile|certificate\.(?:request_invalid|intent_mismatch|sign_failed)"
+)
+seen_tasks, seen_errors = set(), set()
+for path in workflow_outputs:
+    if not path.is_file() or path.stat().st_size > 2_000_000:
+        continue
+    contents = path.read_text(errors="replace")
+    named_tasks = {task for task in tasks if f"TASK [{task}]" in contents}
+    if named_tasks or "route-create-site.yml" in contents or path.suffix == ".log":
+        seen_tasks.update(named_tasks)
+        seen_errors.update(re.findall(ansible_errors, contents, re.IGNORECASE))
+if seen_tasks or seen_errors:
+    diagnostics["route_site_output"] = {"tasks": sorted(seen_tasks), "allowed_errors": sorted(seen_errors)}
 output.write_text(json.dumps(diagnostics))
 PYTHON
             exit 1
