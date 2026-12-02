@@ -5,7 +5,10 @@ declare(strict_types=1);
 use App\Actions\GatewayReleases\WaitForGatewayReleaseIdleAction;
 use App\Actions\Instances\StartInstanceCompleteAction;
 use App\Actions\Operations\CancelOperationAction;
+use App\Actions\Operations\ExpireOperationAction;
 use App\Domain\Certificates\LeafCertificateSigner;
+use App\Domain\Engine\Engine;
+use App\Domain\Engine\MachineBus;
 use App\Domain\Extensions\ExtensionStore;
 use App\Domain\Instances\CloneStage;
 use App\Domain\Instances\ContainerDestroyExecutionCopies;
@@ -15,8 +18,10 @@ use App\Domain\Instances\InstanceCompleteProjection;
 use App\Domain\Instances\InstanceLifecycleContributions;
 use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Instances\InstanceState;
+use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationBudgetTable;
+use App\Domain\Operations\OperationRunBudgets;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Operations\RoutePublicationHolds;
@@ -440,6 +445,101 @@ it('keeps the clone for a retry when the completion is cancelled before its run 
         ->and($instance->status)->toBe(InstanceState::SourceResolved)
         ->and([$instance->failed_step, $instance->error_code])->toBe(['complete', 'operation.cancelled'])
         ->and(completionRefusal($instance))->toBe('admitted');
+});
+
+/** Bind the same synthetic identity as R5 admission for focused lifecycle tests. */
+function bindR5(Instance $instance): Operation
+{
+    $operation = app(StartInstanceCompleteAction::class)->execute($instance, 'node:'.$instance->node_id);
+    $operation->forceFill(['state' => [...($operation->state ?? []), 'swamp_run_id' => 'engine-'.$operation->id,
+        'engine' => ['owner' => 'rust', 'instance_plan' => RustInstanceAdmission::CompletePlan, 'start_pending' => true]]])->save();
+
+    return $operation;
+}
+
+it('uses stock pre-run cancellation for an unclaimed R5 operation', function (): void {
+    [$instance] = clonePendingCompletion();
+    $operation = bindR5($instance);
+    $this->mock(MachineBus::class)->shouldNotReceive('nudge');
+
+    $cancelled = app(CancelOperationAction::class)->execute($operation);
+
+    expect($cancelled->status)->toBe(OperationStatus::Cancelled)
+        ->and($cancelled->lock_key)->toBeNull()
+        ->and($cancelled->error_code)->toBeNull()
+        ->and($cancelled->result['recovery']['retry']['instance_id'])->toBe($instance->id)
+        ->and($instance->refresh()->status)->toBe(InstanceState::SourceResolved);
+});
+
+it('expires an unclaimed R5 admission and releases its hold on verified non-start', function (): void {
+    [$instance] = clonePendingCompletion();
+    $operation = bindR5($instance);
+    $operation->forceFill(['created_at' => now()->subSeconds(601)])->save();
+    $this->mock(MachineBus::class)->shouldNotReceive('nudge');
+
+    $expiry = app(ExpireOperationAction::class);
+    expect(OperationRunBudgets::seconds($operation))->toBe(600);
+    $expiry->execute($operation);
+    $expiry->releaseUnclaimedComplete($operation->id);
+
+    $operation->refresh();
+    expect($operation->error_code)->toBe('operation.timed_out')
+        ->and($operation->state['native_timeout']['budget_seconds'])->toBe(600)
+        ->and($operation->state['native_timeout']['no_run_verified_at'])->toBeString()
+        ->and($operation->state)->not->toHaveKey('overdue_since')
+        ->and($operation->lock_key)->toBeNull()
+        ->and($instance->refresh()->status)->toBe(InstanceState::SourceResolved);
+});
+
+it('recovers a recorded R5 outcome without step rows and projects a late cancel', function (): void {
+    [$instance] = clonePendingCompletion();
+    $operation = bindR5($instance);
+    $state = $operation->state;
+    $at = Engine::nowMs();
+    $state['engine'] = [...$state['engine'], 'start_pending' => false, 'started_ms' => $at, 'finished_ms' => $at,
+        'instance_outcome' => ['status' => 'succeeded', 'result' => ['instance_id' => $instance->id, 'ready' => true]]];
+    $operation->forceFill(['status' => OperationStatus::Running, 'started_at' => now(), 'cancel_requested_at' => now(),
+        'state' => $state])->save();
+    $this->mock(MachineBus::class)->shouldReceive('nudge')->once()->with($operation->id, Mockery::pattern('/^nudge-/'));
+
+    $engine = app(Engine::class);
+    $engine->nudgeIfStalled($operation);
+    $engine->onEvent('orbit.engine.deadline', ['operation' => $operation->id]);
+
+    $operation->refresh();
+    expect($operation->status)->toBe(OperationStatus::Cancelled)
+        ->and($operation->result['ready'])->toBeFalse()
+        ->and($operation->result['recovery']['retry']['instance_id'])->toBe($instance->id)
+        ->and($operation->lock_key)->toBeNull();
+});
+
+it('schedules a PHP projection retry before acknowledging a recorded R5 outcome that fails validation', function (): void {
+    [$instance] = clonePendingCompletion();
+    $operation = bindR5($instance);
+    $this->freezeTime();
+    $at = Engine::nowMs();
+    $state = $operation->state;
+    $state['engine'] = [...$state['engine'], 'start_pending' => false, 'started_ms' => $at, 'finished_ms' => $at,
+        'instance_outcome' => ['status' => 'succeeded', 'result' => ['instance_id' => $instance->id, 'ready' => false]]];
+    $operation->forceFill(['status' => OperationStatus::Running, 'started_at' => now(), 'state' => $state])->save();
+    $bus = $this->mock(MachineBus::class);
+    $bus->shouldReceive('scheduleDeadline')->once()->with($operation->id, 'projection', 1, $at + 2000);
+    $bus->shouldReceive('scheduleDeadline')->once()->with($operation->id, 'projection', 2, $at + 6000);
+
+    $event = fn () => app(Engine::class)->onEvent('orbit.engine.deadline', ['operation' => $operation->id]);
+    $event();
+    $event();
+    expect($operation->refresh()->state['engine']['finish_attempts'])->toBe(1)
+        ->and($operation->lock_key)->toBe('instance:'.$instance->id);
+    $this->travel(2)->seconds();
+    $event();
+    $this->travel(4)->seconds();
+    $event();
+
+    expect($operation->refresh()->status)->toBe(OperationStatus::Failed)
+        ->and($operation->error_code)->toBe('engine.projection_failed')
+        ->and($operation->lock_key)->toBeNull()
+        ->and($instance->refresh()->status)->toBe(InstanceState::SourceResolved);
 });
 
 it('deletes the completion\'s own vault copy and every copy its input names when the clone is destroyed', function (): void {

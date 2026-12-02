@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace App\Domain\Engine;
 
 use App\Domain\Executor\ExecutorOrderSigner;
+use App\Domain\Instances\RustInstanceAdmission;
+use App\Domain\Instances\RustInstanceSettlement;
 use App\Domain\Nodes\RustWorkerKnownHosts;
 use App\Domain\Operations\OperationBroadcaster;
 use App\Domain\Operations\OperationStatus;
@@ -272,11 +274,13 @@ final readonly class Engine
             return;
         }
         $now = self::nowMs();
-        $stalled = OperationEngineStep::query()->where('operation_id', $operation->id)
-            ->where(static fn ($query) => $query->where('status', 'pending')
-                ->when(self::requiresReceipt($operation) || RustEngineWorker::owns($operation), static fn ($query) => $query->orWhereIn('status', ['done', 'failed']))
-                ->orWhere(static fn ($sent) => $sent->where('status', 'sent')->where('resend_at_ms', '<', $now - self::NudgeGraceMs)))
-            ->exists();
+        $stalled = (RustInstanceAdmission::ownsComplete($operation) && ! $operation->status->terminal()
+                && is_int($engine['finished_ms'] ?? null) && $now >= ($engine['finish_retry_ms'] ?? 0))
+            || OperationEngineStep::query()->where('operation_id', $operation->id)
+                ->where(static fn ($query) => $query->where('status', 'pending')
+                    ->when(self::requiresReceipt($operation) || RustEngineWorker::owns($operation), static fn ($query) => $query->orWhereIn('status', ['done', 'failed']))
+                    ->orWhere(static fn ($sent) => $sent->where('status', 'sent')->where('resend_at_ms', '<', $now - self::NudgeGraceMs)))
+                ->exists();
         if (! $stalled) {
             return;
         }
@@ -591,9 +595,12 @@ final readonly class Engine
     {
         $operation = Operation::query()->whereKey($id)->where('state->engine->owner', 'rust')
             ->whereNotNull('state->engine->finished_ms')->first();
-        if ($operation === null || ! self::requiresReceipt($operation)
-            || (! RustHostControl::owns($operation) && ($operation->kind !== TaskSyncEngineFlow::Kind
-                || (ValidatedData::object($operation->state['engine'] ?? null)['plan'] ?? null) !== TaskSyncEngineFlow::RustPlan))) {
+        if ($operation === null) {
+            return false;
+        }
+        $receiptProjection = self::requiresReceipt($operation) && (RustHostControl::owns($operation)
+            || ($operation->kind === TaskSyncEngineFlow::Kind && data_get($operation->state, 'engine.plan') === TaskSyncEngineFlow::RustPlan));
+        if (! $receiptProjection && ! RustInstanceAdmission::ownsComplete($operation)) {
             return false;
         }
         if (! $operation->status->terminal()) {
@@ -618,7 +625,11 @@ final readonly class Engine
         try {
             // No transaction here: a projection reads the network (a Node, the vault, the bus) before it takes the writer, and
             // commits its terminal result with the writes that depend on it in its own transaction.
-            $definition->finish($operation, $this->run($operation->id));
+            if (RustInstanceAdmission::ownsComplete($operation)) {
+                app(RustInstanceSettlement::class)->apply($operation->id, $operation->kind);
+            } else {
+                $definition->finish($operation, $this->run($operation->id));
+            }
 
             return;
         } catch (Throwable $exception) {

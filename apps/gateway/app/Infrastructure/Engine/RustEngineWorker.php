@@ -7,6 +7,7 @@ namespace App\Infrastructure\Engine;
 use App\Domain\Engine\Engine;
 use App\Domain\Engine\RustHostControl;
 use App\Domain\Engine\RustLocalOperation;
+use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Instances\RustInstanceSettlement;
 use App\Domain\Nodes\RustWorkerKnownHosts;
 use App\Infrastructure\Executor\ExecutorJournalLookup;
@@ -63,7 +64,8 @@ final readonly class RustEngineWorker
         if ($operation === null) {
             return false;
         }
-        if ($endpoint === 'receipt' && RustLocalOperation::owns($operation)) {
+        if (($endpoint === 'receipt' && RustLocalOperation::owns($operation))
+            || (RustInstanceAdmission::ownsComplete($operation) && ($endpoint === 'receipt' || $operation->status->terminal()))) {
             return true;
         }
 
@@ -96,7 +98,7 @@ final readonly class RustEngineWorker
 
         if (RustWorkerKnownHosts::owns($operation)) {
             app(RustWorkerKnownHosts::class)->settle($operationId);
-        } else {
+        } elseif ($operation->kind !== 'instance.complete') {
             app(RustInstanceSettlement::class)->apply($operationId, $operation->kind);
         }
         if (RustReceiptPlan::owns($operation)) {

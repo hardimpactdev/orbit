@@ -42,7 +42,7 @@ final readonly class StartInstanceCompleteAction
             // first completion, which the create's projection admits, keeps the ones its create admitted.
             app(InstantiateProjectRuntimeDefinitionsAction::class)->captureForDevelopment(Instance::query()->lockForUpdate()->findOrFail($instance->id));
 
-            return $this->admit($instance, $caller, $requestId);
+            return $this->admit($instance, $caller, $requestId, publicRetry: true);
         });
     }
 
@@ -50,7 +50,7 @@ final readonly class StartInstanceCompleteAction
      * Admits inside the caller's transaction, so a create's projection can end the create and take the Instance lock for the completion
      * in one commit. A clone that is not `source_resolved` with its starting commit and a registered T3 server is refused.
      */
-    public function admit(Instance $instance, ?string $caller, ?string $requestId): Operation
+    public function admit(Instance $instance, ?string $caller, ?string $requestId, bool $publicRetry = false): Operation
     {
         $instance = Instance::query()->with(['node', 'project'])->lockForUpdate()->findOrFail($instance->id);
         $runtime = $instance->runtime()->first();
@@ -86,7 +86,7 @@ final readonly class StartInstanceCompleteAction
                 preserveEnvironment: true, preparedWorkloads: true)];
         }
 
-        if (($rust = app(RustInstanceAdmission::class)->complete($instance, $runtime, $create, $input, $caller, $requestId)) !== null) {
+        if ($publicRetry && ($rust = app(RustInstanceAdmission::class)->complete($instance, $runtime, $create, $input, $caller, $requestId)) !== null) {
             return $rust;
         }
 

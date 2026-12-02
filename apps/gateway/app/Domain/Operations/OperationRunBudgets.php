@@ -6,6 +6,7 @@ namespace App\Domain\Operations;
 
 use App\Domain\Engine\RustLocalOperation;
 use App\Domain\InstanceMigration\DeferredMigrationScheduleRuns;
+use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Proof\ProofChildStarts;
 use App\Domain\Tasks\TaskEnd;
 use App\Models\Operation;
@@ -52,7 +53,7 @@ final class OperationRunBudgets
         if (($binding = RustLocalOperation::binding($operation)) !== null) {
             return $binding['budget_seconds'];
         }
-        if (! isset($operation->state['swamp_run_id']) && $operation->attempts === 0) {
+        if (RustInstanceAdmission::completeUnclaimed($operation) || (! isset($operation->state['swamp_run_id']) && $operation->attempts === 0)) {
             return self::AdmissionSeconds;
         }
         $captured = $operation->input['run_budget_seconds'] ?? null;
