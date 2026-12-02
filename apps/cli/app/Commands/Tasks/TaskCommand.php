@@ -389,6 +389,16 @@ abstract class TaskCommand extends GatewayCommand implements GatedExtensionComma
             );
         }
 
+        if ($group->todoReadiness !== null && $group->todoReadiness->warnings !== []) {
+            $this->writeText(
+                'Todo readiness warnings',
+                implode("\n", array_map(
+                    static fn (array $warning): string => "- {$warning['code']}: {$warning['message']}",
+                    $group->todoReadiness->warnings,
+                )),
+            );
+        }
+
         $group->work === null ? $this->writeSubtasks($group->subtasks) : $this->writeDeliverables($group->work->deliverables);
         $repros = [];
 
