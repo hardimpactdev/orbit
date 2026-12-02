@@ -77,11 +77,19 @@ PidFile $base/sshd.pid
 AuthorizedKeysFile $base/id.pub
 UsePAM yes
 PasswordAuthentication no
+KbdInteractiveAuthentication no
+Subsystem sftp internal-sftp
+LogLevel VERBOSE
 PermitRootLogin no
 AllowUsers orbit
 SSHD
 ip link set lo up
 /usr/sbin/sshd -f "$base/sshd.conf" -E "$base/sshd.log"
+if [[ $(<"$base/proof") == update ]]; then
+    runuser -u orbit -- timeout 5 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
+        -o ConnectTimeout=2 -i /etc/orbit/swamp-role-worker/ssh-identity orbit@127.0.0.1 \
+        /usr/bin/sudo -n /usr/bin/true >"$base/ssh-preflight.log" 2>&1
+fi
 exec runuser -u orbit -- env HOME=/home/orbit SWAMP_HOME="$base/swamp" SWAMP_CONFIG_DIR="$base/config" \
     SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 \
     SWAMP_SERVER_TOKEN_FILE="$base/serve-driver.token" DENO_DIR="$base/swamp/deno-cache" PATH="$PATH" bash "$base/runtime.sh" "$base" "$owner"
