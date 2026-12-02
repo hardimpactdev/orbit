@@ -16,3 +16,5 @@ Run the idempotent cleanup again on interruption. Remove the driver directory af
 Run `./run-empty php` and `./run-empty rust /path/to/locked-build` from the outer Instance. Both use [proof-empty.yaml](proof-empty.yaml) as `orbit` on `nested-gateway`. The launcher starts each leg with a unique private repository, database, network namespace and identity, holds the outer fleet lock, and verifies teardown. Both legs admit through the ordinary PHP setup endpoint and poll the public Operation. The Rust leg binds only the fixture's queued Operation, then invokes the PHP engine event entry point twice to exercise the production PHP-to-Rust worker relay on a private socket. It does not publish to the fleet bus.
 
 The workflow checks the exact successful no-op result, cleared setup failure and pending state, unchanged checkout, zero machine steps, zero setup members and stable duplicate delivery on Rust. The nonempty case above requires an approved runner.
+
+Both legs passed with HTTP 202 and the same terminal result. See the [PHP evidence](evidence/php-empty.json) and [Rust evidence](evidence/rust-empty.json) for the run IDs, assertions, timings and teardown verdicts.
