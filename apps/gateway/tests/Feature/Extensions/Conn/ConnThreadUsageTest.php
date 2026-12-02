@@ -1,0 +1,165 @@
+<?php
+
+declare(strict_types=1);
+
+use App\Domain\Extensions\ExtensionStore;
+use App\Models\Activity;
+use App\Models\AgentThread;
+use App\Models\Node;
+use App\Models\Project;
+use App\Models\Task;
+use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
+use Illuminate\Support\Arr;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Queue;
+use Illuminate\Testing\TestResponse;
+use Orbit\Extensions\Conn\Models\ConnEnvironment;
+use Orbit\Extensions\Conn\Models\ConnThreadUsage;
+
+uses(LazilyRefreshDatabase::class);
+
+beforeEach(function (): void {
+    Queue::fake();
+    Http::preventStrayRequests();
+    app(ExtensionStore::class)->set('conn', true);
+    $node = static fn (string $name, string $ip): Node => Node::withoutEvents(fn (): Node => Node::query()->create(['name' => $name, 'status' => 'active',
+        'platform' => 'linux', 'public_ssh_host' => $ip, 'wireguard_ip' => $ip, 'user' => 'orbit']));
+    $this->beast = $node('beast', '10.44.0.7');
+    $this->phone = $node('phone', '10.44.0.77');
+    $this->stranger = $node('stranger', '10.44.0.78');
+    $this->phone->accessibleNodes()->attach($this->beast->id);
+    $this->environment = ConnEnvironment::query()->create(['environment_id' => 'env-beast', 'label' => 'beast', 'url' => 'http://10.44.0.7:3773',
+        'node_id' => $this->beast->id, 'admin_session' => 'host', 'admin_session_expires_at' => now()->addDays(20), 'registered_at' => now()]);
+    $project = Project::query()->create(['name' => 'web', 'slug' => 'web', 'repository_url' => 'https://github.com/example/web.git', 'default_branch' => 'main', 'root' => 'public']);
+    $this->group = Task::topLevel()->create(['project_id' => $project->id, 'title' => 'Group', 'brief' => 'Brief']);
+});
+
+/** @param array<string, mixed> $body */
+function usageCall(Node $caller, string $method, string $thread, array $body = []): TestResponse
+{
+    return test()->withServerVariables(['REMOTE_ADDR' => $caller->wireguard_ip])->json($method, "/api/v1/conn/environments/env-beast/threads/{$thread}/usage", $body);
+}
+
+/**
+ * A usage body as Conn Server sends it: input counts include the cache.
+ *
+ * @param  array<string, mixed>  $usage
+ * @return array<string, mixed>
+ */
+function usageBody(string $thread, string $root, int $revision, array $usage = []): array
+{
+    return [
+        'thread_id' => $thread, 'parent_thread_id' => $thread === $root ? null : $root, 'root_thread_id' => $root, 'revision' => $revision,
+        'driver' => 'claudeAgent', 'provider_instance_id' => 'claude-main', 'model' => 'claude-opus-5-5',
+        'usage' => [
+            'status' => 'completed', 'tokens' => 1100, 'input_tokens' => 1000, 'cached_input_tokens' => 600, 'cache_creation_tokens' => 100,
+            'output_tokens' => 100, 'reasoning_tokens' => 20, 'peak_context_tokens' => 900, 'model_calls' => 3, 'tool_uses' => 4, 'turn_count' => 1,
+            'duration_ms' => 5000, 'cost_usd' => 0.5,
+            'by_model' => ['claude-opus-5-5' => ['tokens' => 1100, 'input_tokens' => 1000, 'cached_input_tokens' => 600, 'output_tokens' => 100, 'model_calls' => 3, 'cost_usd' => 0.5]],
+            ...$usage,
+        ],
+    ];
+}
+
+function usageAgent(Task $group, Node $node, string $externalId, string $role = 'implementer'): AgentThread
+{
+    return AgentThread::query()->create(['task_group_id' => $group->id, 'node_id' => $node->id, 'driver' => 't3', 'runtime_key' => 'node:'.$node->id,
+        'external_id' => $externalId, 'role' => $role]);
+}
+
+/** @return array<string, mixed> */
+function usageMetrics(AgentThread $thread): array
+{
+    return Arr::only($thread->fresh()?->toArray() ?? [], ['tokens', 'input_tokens', 'cached_input_tokens', 'cache_creation_tokens', 'output_tokens',
+        'reasoning_tokens', 'model_calls', 'peak_context_tokens', 'tool_uses', 'duration_ms', 'cost_usd', 'usage_revision', 'usage_root_thread_id']);
+}
+
+it('takes the same node access as conn:thread:record, refuses a body for another thread, and records no Activity', function (): void {
+    usageCall($this->stranger, 'POST', 'root', usageBody('root', 'root', 1))->assertForbidden()->assertJsonPath('error.code', 'node_access.required');
+    usageCall($this->stranger, 'GET', 'root')->assertForbidden();
+    usageCall($this->phone, 'POST', 'root', usageBody('other', 'other', 1))->assertStatus(422)->assertJsonPath('error.code', 'conn.thread_usage_thread_mismatch');
+    usageCall($this->phone, 'POST', 'root', Arr::except(usageBody('root', 'root', 1), 'usage'))->assertStatus(422);
+    usageCall($this->phone, 'POST', 'root', usageBody('root', 'root', 1, ['tokens' => '5']))->assertStatus(422);
+    usageCall($this->phone, 'POST', 'root', usageBody('root', 'root', 1, ['cached_input_tokens' => 1001]))->assertStatus(422);
+    usageCall($this->phone, 'POST', 'child', [...usageBody('child', 'root', 1), 'parent_thread_id' => null])->assertStatus(422);
+    usageCall($this->phone, 'GET', 'root')->assertNotFound()->assertJsonPath('error.code', 'conn.thread_usage_missing');
+    expect(ConnThreadUsage::query()->count())->toBe(0);
+
+    usageCall($this->phone, 'POST', 'root', usageBody('root', 'root', 1))->assertCreated()
+        ->assertJsonPath('data.usage.input_tokens', 1000)->assertJsonPath('data.family.revision', 1);
+    usageCall($this->phone, 'GET', 'root')->assertOk()->assertJsonPath('data.thread_id', 'root');
+    expect(Activity::query()->where('description', 'like', 'conn:thread:usage%')->count())->toBe(0);
+});
+
+it('keeps a thread row to its highest revision: a replay and a lower revision change nothing, another body of the same revision conflicts', function (): void {
+    $agent = usageAgent($this->group, $this->beast, 'root');
+
+    usageCall($this->phone, 'POST', 'root', usageBody('root', 'root', 2))->assertCreated();
+    // The snapshot is stored as sent; the agent thread holds cache-exclusive input.
+    expect(ConnThreadUsage::query()->sole()->usage['input_tokens'])->toBe(1000)
+        ->and(usageMetrics($agent))->toBe(['tokens' => 1100, 'input_tokens' => 400, 'cached_input_tokens' => 600, 'output_tokens' => 100,
+            'model_calls' => 3, 'peak_context_tokens' => 900, 'cost_usd' => 0.5, 'usage_revision' => 2, 'usage_root_thread_id' => null,
+            'cache_creation_tokens' => 100, 'reasoning_tokens' => 20, 'tool_uses' => 4, 'duration_ms' => 5000])
+        ->and($agent->fresh()?->by_model)->toBe(['claude-opus-5-5' => ['tokens' => 1100, 'input_tokens' => 400, 'cached_input_tokens' => 600,
+            'cache_creation_tokens' => null, 'output_tokens' => 100, 'reasoning_tokens' => null, 'model_calls' => 3, 'cost_usd' => 0.5]]);
+
+    usageCall($this->phone, 'POST', 'root', usageBody('root', 'root', 2))->assertOk()->assertJsonPath('data.revision', 2);
+    usageCall($this->phone, 'POST', 'root', usageBody('root', 'root', 1, ['tokens' => 50, 'input_tokens' => 40, 'cached_input_tokens' => 0, 'output_tokens' => 10]))
+        ->assertOk()->assertJsonPath('data.revision', 2)->assertJsonPath('data.usage.tokens', 1100);
+    usageCall($this->phone, 'POST', 'root', usageBody('root', 'root', 2, ['tokens' => 1200, 'output_tokens' => 200]))
+        ->assertStatus(409)->assertJsonPath('error.code', 'conn.thread_usage_conflict');
+    expect(usageMetrics($agent)['tokens'])->toBe(1100);
+
+    // No cost sent: the cost stays null.
+    usageCall($this->phone, 'POST', 'root', usageBody('root', 'root', 3, ['tokens' => 2200, 'input_tokens' => 2000, 'output_tokens' => 200, 'cost_usd' => null, 'by_model' => null]))
+        ->assertOk()->assertJsonPath('data.revision', 3)->assertJsonPath('data.usage.tokens', 2200);
+    expect(usageMetrics($agent))->toMatchArray(['tokens' => 2200, 'input_tokens' => 1400, 'cost_usd' => null, 'usage_revision' => 3])
+        ->and($agent->fresh()?->by_model)->toBeNull();
+});
+
+it('rolls children that arrive before their root into the family total on the root agent thread, and a child agent thread takes its own row', function (): void {
+    $root = usageAgent($this->group, $this->beast, 'root');
+    $child = usageAgent($this->group, $this->beast, 'child-a', 'reviewer');
+    $elsewhere = usageAgent($this->group, $this->phone, 'root');
+
+    usageCall($this->phone, 'POST', 'child-a', usageBody('child-a', 'root', 2))->assertCreated();
+    usageCall($this->phone, 'POST', 'child-b', usageBody('child-b', 'root', 3, ['peak_context_tokens' => 4000, 'cost_usd' => 0.25, 'reasoning_tokens' => null,
+        'by_model' => ['claude-haiku-5-5' => ['tokens' => 1100, 'cost_usd' => 0.25]]]))->assertCreated();
+    expect(usageMetrics($root))->toMatchArray(['tokens' => 2200, 'usage_revision' => 5, 'peak_context_tokens' => 4000, 'reasoning_tokens' => 20]);
+
+    usageCall($this->phone, 'POST', 'root', usageBody('root', 'root', 4))->assertCreated()
+        ->assertJsonPath('data.family', ['root_thread_id' => 'root', 'revision' => 9, 'threads' => 3, 'usage' => [
+            'tokens' => 3300, 'input_tokens' => 3000, 'cached_input_tokens' => 1800, 'output_tokens' => 300, 'model_calls' => 9,
+            'cache_creation_tokens' => 300, 'reasoning_tokens' => 40, 'peak_context_tokens' => 4000, 'tool_uses' => 12, 'turn_count' => 3,
+            'duration_ms' => 15000, 'cost_usd' => 1.25,
+            'by_model' => [
+                'claude-opus-5-5' => ['tokens' => 2200, 'input_tokens' => 2000, 'cached_input_tokens' => 1200, 'cache_creation_tokens' => null,
+                    'output_tokens' => 200, 'reasoning_tokens' => null, 'model_calls' => 6, 'cost_usd' => 1],
+                'claude-haiku-5-5' => ['tokens' => 1100, 'input_tokens' => null, 'cached_input_tokens' => null, 'cache_creation_tokens' => null,
+                    'output_tokens' => null, 'reasoning_tokens' => null, 'model_calls' => null, 'cost_usd' => 0.25],
+            ],
+        ]]);
+
+    expect(usageMetrics($root))->toMatchArray(['tokens' => 3300, 'input_tokens' => 1200, 'cached_input_tokens' => 1800, 'cost_usd' => 1.25,
+        'usage_revision' => 9, 'usage_root_thread_id' => null])
+        ->and(usageMetrics($child))->toMatchArray(['tokens' => 1100, 'input_tokens' => 400, 'usage_revision' => 2, 'usage_root_thread_id' => 'root'])
+        // Only agent threads on the environment's Node match.
+        ->and(usageMetrics($elsewhere)['tokens'])->toBeNull();
+    usageCall($this->phone, 'GET', 'child-b')->assertOk()->assertJsonPath('data.parent_thread_id', 'root')->assertJsonPath('data.family.revision', 9);
+});
+
+it('gives an agent thread that links to a Conn thread later the family total on the next push', function (): void {
+    usageCall($this->phone, 'POST', 'root', usageBody('root', 'root', 1))->assertCreated();
+    usageCall($this->phone, 'POST', 'child', usageBody('child', 'root', 1))->assertCreated();
+
+    // The copy's turn reports the T3 thread id after the pushes, and the next push of the family, here a replay, rolls it up.
+    $root = usageAgent($this->group, $this->beast, 'pending:1');
+    $root->update(['external_id' => 'root']);
+    $child = usageAgent($this->group, $this->beast, 'child', 'reviewer');
+    expect(usageMetrics($root)['tokens'])->toBeNull();
+
+    usageCall($this->phone, 'POST', 'child', usageBody('child', 'root', 1))->assertOk();
+
+    expect(usageMetrics($root))->toMatchArray(['tokens' => 2200, 'usage_revision' => 2])
+        ->and(usageMetrics($child))->toMatchArray(['tokens' => 1100, 'usage_revision' => 1, 'usage_root_thread_id' => 'root']);
+});

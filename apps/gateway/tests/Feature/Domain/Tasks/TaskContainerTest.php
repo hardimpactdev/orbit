@@ -2993,6 +2993,43 @@ describe('a turn of a group that owns a copy', function (): void {
         }
     });
 
+    it('maps a copy turn\'s family snapshot through the shared mapper, skips a stale one, and still takes a legacy usage', function (): void {
+        $group = copyGroup(copySource()->project);
+        finishedCopy($group, startCopy($group));
+        $thread = static fn (): AgentThread => AgentThread::query()->where('task_group_id', $group->id)->sole();
+        $columns = ['tokens', 'input_tokens', 'cached_input_tokens', 'cache_creation_tokens', 'output_tokens', 'reasoning_tokens', 'model_calls',
+            'peak_context_tokens', 'tool_uses', 'duration_ms', 'cost_usd', 'usage_revision'];
+        $rich = ['revision' => 5, 'status' => 'completed', 'tokens' => 2300, 'input_tokens' => 2000, 'cached_input_tokens' => 1500,
+            'cache_creation_tokens' => 200, 'output_tokens' => 300, 'reasoning_tokens' => 40, 'peak_context_tokens' => 1800, 'model_calls' => 6,
+            'tool_uses' => 9, 'turn_count' => 2, 'duration_ms' => 61000, 'cost_usd' => 1.5,
+            'by_model' => ['claude-opus-5-5' => ['tokens' => 2300, 'input_tokens' => 2000, 'cached_input_tokens' => 1500, 'output_tokens' => 300]]];
+
+        // A family snapshot counts input with its cache; the agent thread holds it without.
+        copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), 'usage' => $rich]);
+        $stored = ['tokens' => 2300, 'input_tokens' => 500, 'cached_input_tokens' => 1500, 'cache_creation_tokens' => 200, 'output_tokens' => 300,
+            'reasoning_tokens' => 40, 'model_calls' => 6, 'peak_context_tokens' => 1800, 'tool_uses' => 9, 'duration_ms' => 61000, 'cost_usd' => 1.5, 'usage_revision' => 5];
+        expect(Arr::only($thread()->toArray(), $columns))->toEqual($stored)
+            ->and($thread()->by_model['claude-opus-5-5'] ?? null)->toMatchArray(['input_tokens' => 500, 'cached_input_tokens' => 1500]);
+
+        // A lower family revision, a Conn push's total already newer, changes nothing; an equal one applies.
+        copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), 'usage' => [...$rich, 'revision' => 4, 'tokens' => 99, 'output_tokens' => 1]]);
+        expect(Arr::only($thread()->toArray(), $columns))->toEqual($stored);
+        copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), 'usage' => [...$rich, 'cost_usd' => null]]);
+        expect($thread()->cost_usd)->toBeNull();
+
+        // A legacy usage of five cache-exclusive counts sets those five and keeps the rest.
+        copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'),
+            'usage' => ['tokens' => 2400, 'input_tokens' => 550, 'cached_input_tokens' => 1500, 'output_tokens' => 350, 'model_calls' => 7]]);
+        expect(Arr::only($thread()->toArray(), $columns))->toMatchArray(['tokens' => 2400, 'input_tokens' => 550, 'cached_input_tokens' => 1500,
+            'output_tokens' => 350, 'model_calls' => 7, 'reasoning_tokens' => 40, 'usage_revision' => 5]);
+
+        // A family snapshot whose cached input exceeds its input, or without a revision count, changes nothing.
+        foreach ([[...$rich, 'revision' => 9, 'cached_input_tokens' => 2001], [...$rich, 'revision' => '9']] as $usage) {
+            copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), 'usage' => $usage]);
+            expect($thread()->tokens)->toBe(2400);
+        }
+    });
+
     it('names the agent thread and the agent\'s last reply in the result, so a driver reads the turn in one call', function (): void {
         Storage::fake('local');
         $group = copyGroup(copySource()->project);

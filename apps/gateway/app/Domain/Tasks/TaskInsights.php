@@ -178,8 +178,20 @@ final class TaskInsights
         }
         $threads = [];
         $threadRows = AgentThread::query()->whereIn('task_group_id', $ids)->orderBy('id')->toBase()
-            ->get(['id', 'task_group_id', 'task_id', 'role', 'model', 'tokens', 'input_tokens', 'cached_input_tokens', 'cost_usd']);
+            ->get(['id', 'task_group_id', 'task_id', 'node_id', 'external_id', 'role', 'model', 'tokens', 'input_tokens', 'cached_input_tokens', 'cost_usd',
+                'usage_revision', 'usage_root_thread_id']);
+        // A Conn root thread's family total already holds each child's usage, so a child thread of a root in the same group on the same
+        // Node counts no tokens of its own: the group counts each token once.
+        $families = [];
         foreach ($threadRows as $thread) {
+            if ($thread->usage_revision !== null && $thread->usage_root_thread_id === null) {
+                $families[$thread->task_group_id.'|'.$thread->node_id.'|'.$thread->external_id] = true;
+            }
+        }
+        foreach ($threadRows as $thread) {
+            if ($thread->usage_root_thread_id !== null && isset($families[$thread->task_group_id.'|'.$thread->node_id.'|'.$thread->usage_root_thread_id])) {
+                $thread->tokens = $thread->input_tokens = $thread->cached_input_tokens = $thread->cost_usd = null;
+            }
             $threads[self::number($thread->task_group_id)][] = [
                 'id' => self::number($thread->id), 'task' => self::number($thread->task_id),
                 'role' => ValidatedData::string($thread->role), 'model' => ValidatedData::nullableString($thread->model),

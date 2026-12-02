@@ -1,0 +1,236 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Domain\Tasks;
+
+use App\Models\AgentThread;
+use Illuminate\Support\Facades\DB;
+
+/**
+ * The one mapper from an agent thread's usage snapshot to its `agent_threads` columns, for Conn thread usage and for a copy turn's result
+ * (docs/reference/conn.md#thread-usage, docs/cli/task/turn.mdx). A snapshot counts input with its cache: `input_tokens` includes
+ * `cached_input_tokens`. The thread's `input_tokens` column excludes the cache, as task insights read it, so the mapper subtracts it.
+ * A count that no snapshot reports stays null, never 0; an unsent cost stays null.
+ *
+ * @phpstan-type ModelUsage array<string, int|float|null>
+ * @phpstan-type Snapshot array{tokens: int, input_tokens: int, cached_input_tokens: int, output_tokens: int, model_calls: int,
+ *     cache_creation_tokens: ?int, reasoning_tokens: ?int, peak_context_tokens: ?int, tool_uses: ?int, turn_count: ?int, duration_ms: ?int,
+ *     cost_usd: ?float, by_model: array<string, ModelUsage>|null}
+ */
+final readonly class ThreadUsage
+{
+    /** The counts every snapshot holds. */
+    public const array Required = ['tokens', 'input_tokens', 'cached_input_tokens', 'output_tokens', 'model_calls'];
+
+    /** The counts a snapshot may leave out or send as null when unknown. */
+    public const array Optional = ['cache_creation_tokens', 'reasoning_tokens', 'peak_context_tokens', 'tool_uses', 'turn_count', 'duration_ms'];
+
+    /** The counts of one model's entry in `by_model`, each optional. */
+    public const array ModelCounts = ['tokens', 'input_tokens', 'cached_input_tokens', 'cache_creation_tokens', 'output_tokens', 'reasoning_tokens', 'model_calls'];
+
+    /**
+     * The snapshot's known fields, or null when it is not a usage snapshot: a required count missing or not a non-negative integer, or a
+     * cached input larger than the input that includes it.
+     *
+     * @return Snapshot|null
+     */
+    public static function snapshot(mixed $usage): ?array
+    {
+        if (! is_array($usage)) {
+            return null;
+        }
+        $snapshot = [];
+        foreach (self::Required as $key) {
+            if (! self::isCount($usage[$key] ?? null)) {
+                return null;
+            }
+            $snapshot[$key] = $usage[$key];
+        }
+        foreach (self::Optional as $key) {
+            $count = $usage[$key] ?? null;
+            if ($count !== null && ! self::isCount($count)) {
+                return null;
+            }
+            $snapshot[$key] = $count;
+        }
+        $cost = self::cost($usage['cost_usd'] ?? null);
+        $models = self::models($usage['by_model'] ?? null);
+        if ($cost === false || $models === false || $snapshot['cached_input_tokens'] > $snapshot['input_tokens']) {
+            return null;
+        }
+
+        /** @var Snapshot */
+        return [...$snapshot, 'cost_usd' => $cost, 'by_model' => $models];
+    }
+
+    /**
+     * The usage of a thread family: the sum of its members' snapshots. The peak context is the largest member's. A count no member reports
+     * stays null; the cost is null when a member with tokens sent none.
+     *
+     * @param  list<Snapshot>  $members
+     * @return Snapshot
+     */
+    public static function family(array $members): array
+    {
+        $family = [];
+        foreach ([...self::Required, ...self::Optional] as $key) {
+            $known = array_values(array_filter(array_column($members, $key), static fn (mixed $count): bool => $count !== null));
+            $family[$key] = $known === [] ? (in_array($key, self::Required, true) ? 0 : null)
+                : ($key === 'peak_context_tokens' ? max($known) : array_sum($known));
+        }
+        $cost = 0.0;
+        foreach ($members as $member) {
+            $cost = $cost === null || ($member['cost_usd'] === null && $member['tokens'] > 0) ? null : $cost + ($member['cost_usd'] ?? 0.0);
+        }
+        $models = null;
+        foreach ($members as $member) {
+            foreach ($member['by_model'] ?? [] as $model => $entry) {
+                $models[$model] = self::addModel($models[$model] ?? null, $entry);
+            }
+        }
+
+        /** @var Snapshot */
+        return [...$family, 'cost_usd' => $cost, 'by_model' => $models];
+    }
+
+    /**
+     * The `agent_threads` columns of a snapshot. Input, also each model's, becomes cache-exclusive.
+     *
+     * @param  Snapshot  $snapshot
+     * @return array<string, mixed>
+     */
+    public static function columns(array $snapshot): array
+    {
+        return [
+            'tokens' => $snapshot['tokens'],
+            'input_tokens' => $snapshot['input_tokens'] - $snapshot['cached_input_tokens'],
+            'cached_input_tokens' => $snapshot['cached_input_tokens'],
+            'cache_creation_tokens' => $snapshot['cache_creation_tokens'],
+            'output_tokens' => $snapshot['output_tokens'],
+            'reasoning_tokens' => $snapshot['reasoning_tokens'],
+            'model_calls' => $snapshot['model_calls'],
+            'peak_context_tokens' => $snapshot['peak_context_tokens'],
+            'tool_uses' => $snapshot['tool_uses'],
+            'duration_ms' => $snapshot['duration_ms'],
+            'cost_usd' => $snapshot['cost_usd'],
+            'by_model' => $snapshot['by_model'] === null ? null : array_map(static fn (array $entry): array => is_int($entry['input_tokens'] ?? null) && is_int($entry['cached_input_tokens'] ?? null)
+                ? [...$entry, 'input_tokens' => max(0, $entry['input_tokens'] - $entry['cached_input_tokens'])] : $entry, $snapshot['by_model']),
+        ];
+    }
+
+    /**
+     * The columns a copy turn's `usage` sets on its thread. A family snapshot carries its family `revision` and applies only when that
+     * revision is not lower than the thread's stored one. A legacy usage of five cache-exclusive counts, from an older worker, sets those
+     * five. Anything else sets nothing.
+     *
+     * @return array<string, mixed>
+     */
+    public static function turn(mixed $usage, ?int $storedRevision): array
+    {
+        if (is_array($usage) && array_key_exists('revision', $usage)) {
+            $revision = $usage['revision'];
+            $snapshot = self::snapshot($usage);
+
+            return $snapshot === null || ! self::isCount($revision) || ! self::applies($storedRevision, $revision)
+                ? [] : [...self::columns($snapshot), 'usage_revision' => $revision];
+        }
+        $metrics = [];
+        foreach (self::Required as $column) {
+            $count = is_array($usage) ? ($usage[$column] ?? null) : null;
+            if (! self::isCount($count)) {
+                return [];
+            }
+            $metrics[$column] = $count;
+        }
+
+        return $metrics;
+    }
+
+    /** A usage of a revision applies over a stored revision that is not higher; a thread without one takes any. */
+    public static function applies(?int $storedRevision, int $revision): bool
+    {
+        return $storedRevision === null || $revision >= $storedRevision;
+    }
+
+    /**
+     * Records a snapshot of a revision on an agent thread, under the thread's row lock, unless its stored revision is higher. `$root` names
+     * the Conn root thread whose family total includes this one's usage, or null for a root's own family total. The save refreshes the
+     * group's task insights.
+     *
+     * @param  Snapshot  $snapshot
+     */
+    public static function record(int $threadId, array $snapshot, int $revision, ?string $root): void
+    {
+        DB::transaction(static function () use ($threadId, $snapshot, $revision, $root): void {
+            $thread = AgentThread::query()->lockForUpdate()->find($threadId);
+            if ($thread instanceof AgentThread && self::applies($thread->usage_revision, $revision)) {
+                $thread->update([...self::columns($snapshot), 'usage_revision' => $revision, 'usage_root_thread_id' => $root]);
+            }
+        });
+    }
+
+    /** @phpstan-assert-if-true int<0, max> $count */
+    private static function isCount(mixed $count): bool
+    {
+        return is_int($count) && $count >= 0;
+    }
+
+    private static function cost(mixed $cost): float|false|null
+    {
+        if ($cost === null) {
+            return null;
+        }
+
+        return (is_int($cost) || is_float($cost)) && $cost >= 0 ? (float) $cost : false;
+    }
+
+    /** @return array<string, ModelUsage>|false|null */
+    private static function models(mixed $models): array|false|null
+    {
+        if ($models === null) {
+            return null;
+        }
+        if (! is_array($models)) {
+            return false;
+        }
+        $known = [];
+        foreach ($models as $model => $entry) {
+            if (! is_string($model) || $model === '' || ! is_array($entry)) {
+                return false;
+            }
+            $known[$model] = [];
+            foreach (self::ModelCounts as $key) {
+                $count = $entry[$key] ?? null;
+                if ($count !== null && ! self::isCount($count)) {
+                    return false;
+                }
+                $known[$model][$key] = $count;
+            }
+            $cost = self::cost($entry['cost_usd'] ?? null);
+            if ($cost === false) {
+                return false;
+            }
+            $known[$model]['cost_usd'] = $cost;
+        }
+
+        return $known;
+    }
+
+    /**
+     * @param  ModelUsage|null  $sum
+     * @param  ModelUsage  $entry
+     * @return ModelUsage
+     */
+    private static function addModel(?array $sum, array $entry): array
+    {
+        if ($sum === null) {
+            return $entry;
+        }
+        foreach ([...self::ModelCounts, 'cost_usd'] as $key) {
+            $sum[$key] = $sum[$key] === null || $entry[$key] === null ? ($sum[$key] ?? $entry[$key]) : $sum[$key] + $entry[$key];
+        }
+
+        return $sum;
+    }
+}

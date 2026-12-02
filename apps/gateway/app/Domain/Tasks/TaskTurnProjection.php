@@ -196,7 +196,8 @@ final readonly class TaskTurnProjection implements DirectOperationProjection, Di
 
     /**
      * Records the thread's final state and error, and archives its transcript. A result's `usage` is the T3 thread's whole token use, so
-     * it replaces the thread's metrics; a result without it, unknown or from an older worker, leaves them as they are.
+     * it replaces the thread's metrics through ThreadUsage: a family snapshot older than the stored revision, a result without usage,
+     * or an unknown one leaves them as they are.
      *
      * @param  array<string,mixed>  $result
      */
@@ -204,7 +205,7 @@ final readonly class TaskTurnProjection implements DirectOperationProjection, Di
     {
         $record = AgentThread::query()->where('task_group_id', $group)->lockForUpdate()->findOrFail($thread);
         $record->update(['state' => $result['state'] ?? 'failed', 'error' => $result['error'] ?? null, 'observed_at' => now(), 'observation_error' => null,
-            ...self::usage($result['usage'] ?? null)]);
+            ...ThreadUsage::turn($result['usage'] ?? null, $record->usage_revision)]);
         if (isset($result['transcript'])) {
             // A user message keeps only its ID, author and time, also from a worker that still sends its text: the prompt stays out of the archive.
             app(ArchiveAgentTranscriptsAction::class)->record($record, array_map(static function (mixed $entry): array {
@@ -213,24 +214,5 @@ final readonly class TaskTurnProjection implements DirectOperationProjection, Di
                 return ($entry['label'] ?? null) === 'user' ? [...$entry, 'text' => ''] : $entry;
             }, is_array($result['transcript']) ? array_values($result['transcript']) : []));
         }
-    }
-
-    /**
-     * The thread's metrics from a result's usage, or none when it is absent or not a set of non-negative counts.
-     *
-     * @return array<string, int>
-     */
-    private static function usage(mixed $usage): array
-    {
-        $metrics = [];
-        foreach (['tokens', 'input_tokens', 'cached_input_tokens', 'output_tokens', 'model_calls'] as $column) {
-            $count = is_array($usage) ? ($usage[$column] ?? null) : null;
-            if (! is_int($count) || $count < 0) {
-                return [];
-            }
-            $metrics[$column] = $count;
-        }
-
-        return $metrics;
     }
 }
