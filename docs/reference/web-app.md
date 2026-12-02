@@ -15,7 +15,7 @@ Its TypeScript API schema is generated from `docs/openapi.json` via `bun run typ
 
 ## Open the app
 
-Open `https://gateway.orbit` from any machine on the Orbit WireGuard network whose browser trusts the Orbit root CA (installed via `orbit gateway:trust`). The Gateway identifies the browser by its WireGuard IP, so there is no login. Other browser origins are refused under [Browser access to the Gateway](/reference/browser-access).
+Open `https://gateway.orbit` from any machine on the Orbit WireGuard network whose browser trusts the Orbit root CA (installed via `orbit gateway:trust`). The Gateway identifies the browser by its WireGuard IP, so there is no login. Pages served from private Instance Routes can also call the API with the viewing device's permissions. See [Browser access to the Gateway](/reference/browser-access).
 
 ## How the Gateway site routes requests
 

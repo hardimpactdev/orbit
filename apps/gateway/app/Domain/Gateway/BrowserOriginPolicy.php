@@ -5,14 +5,13 @@ declare(strict_types=1);
 namespace App\Domain\Gateway;
 
 use App\Domain\Nodes\RoleName;
+use App\Domain\Routes\RoutePublication;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\WireGuard\VpnSettings;
 use App\Models\Node;
+use App\Models\Route;
 
-/**
- * Names the Gateway's own browser origin that may call its API
- * ([ADR 0126](/decisions/0126-limit-browser-api-calls-to-orbit-origins)).
- */
+/** Admits the Gateway node's origin and private Route origins that target an Instance. */
 final readonly class BrowserOriginPolicy
 {
     public function __construct(private VpnSettings $vpnSettings) {}
@@ -25,7 +24,11 @@ final readonly class BrowserOriginPolicy
             return false;
         }
 
-        return $host === $this->gatewayHost();
+        return Route::query()
+            ->where('domain', $host)
+            ->where('publication', RoutePublication::Private)
+            ->has('targets')
+            ->exists() || $host === $this->gatewayHost();
     }
 
     /** The lowercase host of an `https://host[:443]` origin, or null for anything else. */
