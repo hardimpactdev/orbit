@@ -65,10 +65,20 @@ php -r '
     }
 ' "$base" >"$base/seed.log" 2>&1
 php "$base/observe.php" "$base" seed >"$base/container.json" 2>>"$base/seed.log"
-jq -er .name "$base/container.json" >"$base/container-name"
-spec=$(jq -er .spec "$base/container.json")
-process=$(jq -er .id "$base/container.json")
-name=$(<"$base/container-name")
+python3 - "$base/container.json" >"$base/container-spec" <<'PYTHON'
+import json
+import re
+import sys
+
+with open(sys.argv[1]) as file:
+    spec = json.load(file)
+assert re.fullmatch(r"orbit-process-[1-9][0-9]*-plausible", spec["name"])
+assert re.fullmatch(r"[a-f0-9]{64}", spec["spec"])
+assert type(spec["id"]) is int and spec["id"] > 0
+print(spec["name"], spec["spec"], spec["id"])
+PYTHON
+read -r name spec process <"$base/container-spec"
+printf '%s\n' "$name" >"$base/container-name"
 sudo -n "$base/docker/docker" run -d --name "$name" --network host --log-driver none --env-file "$base/plausible.env" \
     --restart unless-stopped --label orbit.managed=true --label orbit.container.kind=process \
     --label "orbit.process.id=$process" --label "orbit.process.spec=$spec" \
@@ -104,4 +114,11 @@ php "$base/observe.php" "$base" "$owner" >"$base/operation.json"
 after=$(sudo -n "$base/docker/docker" inspect --format '{{.Id}} {{.State.StartedAt}}' "$name")
 [[ "$before" == "$after" ]]
 curl --noproxy '*' -fs http://127.0.0.1:8000/api/health >/dev/null
-jq -c '. + {container_unchanged:true, health_verified:true}' "$base/operation.json"
+python3 - "$base/operation.json" <<'PYTHON'
+import json
+import sys
+
+with open(sys.argv[1]) as file:
+    observation = json.load(file)
+print(json.dumps({**observation, "container_unchanged": True, "health_verified": True}))
+PYTHON
