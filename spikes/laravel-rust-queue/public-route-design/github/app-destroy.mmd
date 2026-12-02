@@ -1,0 +1,28 @@
+sequenceDiagram
+  %% Target design: remove the Gateway-held GitHub App state and report the operator's GitHub follow-up.
+  %% status: draft
+  %% command: github:app:destroy
+  %% kind: github.app_destroy
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  participant CLI as CLI / API<br/>orbit · clients
+  participant GW as Gateway<br/>App settings
+  CLI->>GW: github:app:destroy<br/>DELETE /github/app
+  %%> Command:
+  %%> - orbit github:app:destroy
+  %%> - syntax: github:app:destroy [--yes] [--json]
+  %%> Requirements:
+  %%> - The CLI confirms removal before sending the request. The API requires Gateway authority.
+  alt App registered and caller admitted
+    Note over GW: Delete local App state
+    %%> Result:
+    %%> - Delete App metadata, encrypted key, pending registration and installation observation in one transaction.
+    GW-->>CLI: Return removed identity
+    %%> Result:
+    %%> - Return the redacted App identity and the GitHub settings URL for owner removal.
+  else Request refused
+    GW--xCLI: Return destroy error
+    %%> Result:
+    %%> - A missing registered App gives github.app_missing. Storage failures fail the request.
+  end
