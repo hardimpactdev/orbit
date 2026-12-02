@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+[[ $# == 3 && $1 == env_import && $3 =~ ^p1-[a-f0-9]{16}$ ]]
+phase=$2 fixture=$3
+base=/home/orbit/mig-env-$fixture
+unit=mig-env-$fixture.service
+[[ $(realpath -- "$0") == "$base/driver" && $(id -un) == orbit ]]
+cd "$base"
+inside() {
+    local pid
+    pid=$(sudo -n systemctl show -p MainPID --value "$unit")
+    [[ $pid =~ ^[1-9][0-9]*$ ]]
+    sudo -n nsenter -t "$pid" --mount --net -- runuser -u orbit -- "$base/runtime" "$base" "$@"
+}
+stop() {
+    if [[ $(sudo -n systemctl show -p LoadState --value "$unit") != not-found ]]; then
+        sudo -n systemctl stop "$unit"
+        sudo -n systemctl reset-failed "$unit" 2>/dev/null || :
+    fi
+    [[ $(sudo -n systemctl show -p MainPID --value "$unit") == 0 ]]
+    [[ ! -d /sys/fs/cgroup/system.slice/$unit ]]
+}
+case $phase in
+    setup)
+        sudo -n systemd-run --quiet --unit="$unit" --property=RuntimeMaxSec=12min \
+            --property=TimeoutStopSec=10s --property=StandardOutput=null --property=StandardError=null \
+            unshare --mount --net -- "$base/runtime" "$base" hold
+        for ((i=0;i<140;i++)); do
+            [[ ! -f ready ]] || exit 0
+            sudo -n systemctl is-active --quiet "$unit" || exit 1
+            sleep 1
+        done
+        exit 1
+        ;;
+    act|observe) inside "$phase" >"$phase.out" 2>"$phase.err" ;;
+    cleanup) stop; touch cleaned ;;
+    diagnostic|evidence)
+        python3 - "$phase" <<'PY'
+import json
+import re
+import sqlite3
+import sys
+from pathlib import Path
+
+def read(name):
+    return Path(name).read_text() if Path(name).is_file() else ""
+
+decoder = json.JSONDecoder()
+runs = []
+raw = read("run.json")
+for match in re.finditer(r"(?m)^\{", raw):
+    try:
+        run, _ = decoder.raw_decode(raw, match.start())
+    except ValueError:
+        continue
+    if re.fullmatch(r"[a-f0-9-]{36}", str(run.get("id"))) and "jobs" in run:
+        runs.append(run)
+
+def facts(run):
+    return {job["name"]: {step["name"]: step["status"] for step in job["steps"]} for job in run["jobs"]}
+
+if sys.argv[1] == "diagnostic":
+    operations = []
+    if Path("gateway.sqlite").is_file():
+        with sqlite3.connect("file:gateway.sqlite?mode=ro", uri=True) as db:
+            if db.execute("select 1 from sqlite_master where name='operations'").fetchone():
+                operations = db.execute(
+                    "select id, status, error_code, failed_step, json_extract(state, ?) from operations",
+                    ("$.swamp_run_id",),
+                ).fetchall()
+    diagnostic = {
+        "runs": [{"run_id": run["id"], "status": run["status"], "steps": facts(run)} for run in runs],
+        "operations": operations,
+        "fixture_stage": read("stage").strip(),
+        "error_codes": sorted(set(re.findall(r'"error_code":"([a-z0-9_.]+)"', read("act.err") + read("php.log")))),
+        "diagnostics": {
+            name: sorted(set(re.findall(
+                r"permission denied|not found|operation not permitted|connection refused|unauthorized|"
+                r"unknown option|missing privilege separation directory|SQLSTATE\[[A-Z0-9]+\]|"
+                r"no such file or directory|invalid token|not ready|address already in use|"
+                r"cannot [a-z]+|traceback|typeerror|valueerror|keyerror|jsondecodeerror|runtimeexception|"
+                r"failed to (?:connect|enroll|register)|unrecognized|enrollment failed|authentication failed",
+                read(name), re.IGNORECASE)))
+            for name in ("services.err", "migrate.log", "sshd.log", "vault.log", "serve.log",
+                         "worker.log", "token.err", "queue.log", "act.err", "observe.err", "run.err", "ready.err")
+        },
+        "readiness_http_status": read("ready.status").strip(),
+        "http_status": read("accepted.status").strip(),
+        "cleanup_verified": Path("cleaned").is_file(),
+    }
+    print(json.dumps(diagnostic), file=sys.stderr)
+else:
+    run = runs[-1]
+    assert run["status"] == "succeeded"
+    for job, checks in {"stock": ["check-setup", "check-act", "check-observe"], "cleanup": ["check-cleanup"]}.items():
+        assert all(facts(run)[job][step] == "succeeded" for step in checks)
+    assert Path("cleaned").is_file()
+    observed = json.loads(read("observe.out"))
+    assert all(value is True for value in observed["checks"].values())
+    print(json.dumps({
+        "scenario_id": "host-env-import-adopts-owned-file",
+        "run_id": run["id"],
+        "php_build": read("source-revision").strip(),
+        "owner": "php",
+        "status": run["status"],
+        "steps": facts(run),
+        **observed,
+    }))
+PY
+        ;;
+    *) exit 2 ;;
+esac

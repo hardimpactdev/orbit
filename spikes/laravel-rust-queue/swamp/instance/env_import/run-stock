@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+revision=09fa067316d9cab98609f71769f9785ffd5e3a11
+exec 9>/run/lock/mig-instance-fleet-proof.lock
+flock -w 600 9 || { echo "Timed out waiting for the outer fleet lock" >&2; exit 1; }
+df -P /home/agent | awk 'NR == 2 { sub(/%/, "", $5); exit !($5 + 0 < 80) }'
+remote() { sudo -n incus exec nested-gateway -- "$@"; }
+orbit() {
+    remote runuser -u orbit -- env HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key \
+        SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 CARGO_TARGET_DIR=/home/agent/cargo-target "$@"
+}
+fixture=p1-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+base=/home/orbit/mig-env-$fixture
+unit=mig-env-$fixture.service
+orbit df -P /home/orbit | awk 'NR == 2 { sub(/%/, "", $5); exit !($5 + 0 < 80) }'
+orbit mkdir -m 700 "$base"
+cleanup() {
+    local status=$?
+    trap - EXIT
+    if ! remote sh -ec '
+        if [ "$(systemctl show -p LoadState --value "$1")" != not-found ]; then
+            systemctl stop "$1"
+            systemctl reset-failed "$1" 2>/dev/null || :
+        fi
+        test "$(systemctl show -p MainPID --value "$1")" = 0
+        test ! -d "/sys/fs/cgroup/system.slice/$1"
+        rm -rf -- "$2"
+        test ! -e "$2"
+    ' _ "$unit" "$base"; then
+        printf 'Teardown verification failed for %s\n' "$fixture" >&2
+        exit 1
+    fi
+    if [[ -n ${summary:-} ]]; then
+        python3 -c 'import json,sys; print(json.dumps({**json.loads(sys.argv[1]), "leftovers": 0}, indent=2))' "$summary"
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+tar -C "$here" -cf - driver runtime fixture.php proof.yaml | orbit tar -xf - -C "$base"
+orbit bash -euo pipefail -c '
+    cd "$1"
+    export SWAMP_HOME="$1/swamp-home" DENO_DIR="$1/deno"
+    mkdir repo
+    swamp repo init repo --tool none --no-vault --json >init.out 2>init.err
+    cp proof.yaml repo/workflows/workflow-stock.yaml
+    cd repo
+    swamp workflow validate php-stock-env-import --json >../validate.out 2>../validate.err
+' _ "$base" || { echo 'Swamp initialization or validation failed' >&2; exit 1; }
+orbit bash -euo pipefail -c '
+    base=$1; revision=$2
+    cd /home/orbit/orbit
+    git cat-file -e "$revision^{commit}"
+    for package in apps/gateway packages/php-sdk; do
+        git show "$revision:$package/composer.lock" | cmp - "$package/composer.lock"
+    done
+    mkdir "$base/source"
+    git archive "$revision" apps/gateway packages/php-sdk swamp/.swamp.yaml \
+        swamp/workflows/workflow-operation-instance-env-import.yaml \
+        swamp/extensions/behaviors/operations/instance-env-import | tar -xf - -C "$base/source"
+    for package in apps/gateway packages/php-sdk; do
+        cp -a --reflink=auto "$package/vendor" "$base/source/$package/"
+    done
+    mkdir -p "$base/deno" "$base/source/swamp/extensions/models/ssh"
+    cp -a --reflink=auto /home/orbit/.swamp/deno-cache/{npm,remote} "$base/deno/"
+    cp -a --reflink=auto swamp/.swamp/pulled-extensions/@swamp/ssh/models/. "$base/source/swamp/extensions/models/ssh/"
+    printf "%s\n" "$revision" >"$base/source-revision"
+' _ "$base" "$revision" || { echo 'Stock source staging failed' >&2; exit 1; }
+orbit timeout -k 5 90 "$base/runtime" "$base" provision || {
+    orbit "$base/driver" env_import diagnostic "$fixture"
+    exit 1
+}
+status=0
+orbit bash -ec '
+    cd "$1/repo"
+    export SWAMP_HOME="$1/swamp-home" DENO_DIR="$1/deno"
+    swamp workflow run php-stock-env-import --input "fixture=$2" --skip-reports --timeout 12m --json >../run.json 2>../run.err
+' _ "$base" "$fixture" || status=$?
+orbit "$base/driver" env_import diagnostic "$fixture"
+(( status == 0 )) || exit "$status"
+summary=$(orbit "$base/driver" env_import evidence "$fixture")
