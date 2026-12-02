@@ -7,6 +7,7 @@ fixture=${base##*/}
 phase=${1:?}
 cd "$base"
 owner=$(cat owner)
+case_name=$(cat case)
 product="$base/source/swamp"
 php_fixture() { php "$base/fixture.php" "$base" "$1"; }
 stage() { printf '%s\n' "$1" >stage; }
@@ -29,6 +30,7 @@ export APP_ENV=local APP_DEBUG=false APP_URL=http://10.45.0.1:18431 BROADCAST_CO
 export APP_CONFIG_CACHE="$base/cache/config.php" APP_PACKAGES_CACHE="$base/cache/packages.php" APP_SERVICES_CACHE="$base/cache/services.php"
 export DB_CONNECTION=sqlite DB_DATABASE="$base/gateway.sqlite" LARAVEL_STORAGE_PATH="$base/storage"
 export ORBIT_GATEWAY_CHECKOUT="$base/source/apps/gateway" ORBIT_HOME="$base/home" ORBIT_GATEWAY_QUEUE_DRIVER=database LOG_CHANNEL=stderr
+export ORBIT_AGENT_DELIVERY="$base/delivery.json"
 export ORBIT_SWAMP_ADDRESS=127.0.0.1 ORBIT_SWAMP_CA_PATH="$base/keys/ca.pem"
 export ORBIT_SWAMP_SSH_PUBLIC_KEY="$(cat keys/client.pub)"
 export APP_KEY="$(cat keys/laravel)"
@@ -37,7 +39,7 @@ if [[ -f keys/api ]]; then
 fi
 if [[ $owner == rust ]]; then
     export ORBIT_NATS_PORT=$(cat nats-port)
-    export ORBIT_RUST_RECEIPT_PLANS=instance.node_service_detach ORBIT_RUST_ENGINE_SOCKET="$base/engine.sock"
+    export ORBIT_RUST_RECEIPT_PLANS="instance.$case_name" ORBIT_RUST_ENGINE_SOCKET="$base/engine.sock"
     export SPIKE_NATS_SEED_FILE="$base/keys/worker" SPIKE_NATS_URL="nats://10.45.0.1:$ORBIT_NATS_PORT"
     if [[ -f keys/nats ]]; then
         export ORBIT_NATS_SEED="$(cat keys/nats)" ORBIT_EXECUTOR_SIGNING_KEY="$(cat keys/signing)"
@@ -67,7 +69,7 @@ case "$phase" in
             php artisan migrate --force --no-interaction
         ) >migrate.log 2>&1
         php_fixture seed
-        test -s "$base/target"
+        [[ $case_name != node_service_detach ]] || test -s "$base/target"
         if [[ $owner == rust ]]; then
             php_fixture keys
             export ORBIT_NATS_SEED="$(cat keys/nats)" ORBIT_EXECUTOR_SIGNING_KEY="$(cat keys/signing)"
@@ -78,6 +80,9 @@ case "$phase" in
             cd "$product"
             sed -i "s/^repoId:.*/repoId: $(cat /proc/sys/kernel/random/uuid)/" .swamp.yaml
             principal="user:$fixture"
+            if [[ $case_name == connection_environment ]]; then
+                swamp vault create local_encryption orbit-control-inputs --json >/dev/null
+            fi
             swamp access token mint gateway --principal "$principal" --duration 15m --json >/dev/null
             swamp access token reveal gateway --yes --json |
                 python3 -c 'import json,sys; row=json.load(sys.stdin); print(row.get("token") or row.get("credential") or row["value"])' >"$base/keys/api"
@@ -137,13 +142,18 @@ case "$phase" in
     act)
         stage admission
         id=$(python3 -c 'import json; print(json.load(open("guest.json"))["id"])')
-        target=$(cat target)
-        status=$(api -X DELETE -H "Idempotency-Key: $fixture" -o accepted.json -w '%{http_code}' \
-            "http://10.45.0.1:18431/api/v1/instances/$id/node-service-targets/$target")
+        url="http://10.45.0.1:18431/api/v1/instances/$id"
+        case "$case_name" in
+            node_service_detach) request=(-X DELETE "$url/node-service-targets/$(cat target)") ;;
+            connection_environment) request=(-X POST -H 'Content-Type: application/json' --data '{"force":false}' "$url/environment/sync") ;;
+            mail_update) request=(-X POST -H 'Content-Type: application/json' --data '{}' "$url/mail") ;;
+            *) exit 2 ;;
+        esac
+        status=$(api -H "Idempotency-Key: $fixture" -o accepted.json -w '%{http_code}' "${request[@]}")
         printf '%s\n' "$status" >accepted.status
         [[ $status == 202 ]]
         date +%s%3N >accepted.ms
-        op=$(python3 -c 'import json; row=json.load(open("accepted.json"))["data"]; assert row["kind"]=="instance.node_service_detach"; print(row["id"])')
+        op=$(python3 -c 'import json,sys; row=json.load(open("accepted.json"))["data"]; assert row["kind"]=="instance."+sys.argv[1]; print(row["id"])' "$case_name")
         printf '%s\n' "$op" >admitted
         stage settlement
         for attempt in {1..90}; do

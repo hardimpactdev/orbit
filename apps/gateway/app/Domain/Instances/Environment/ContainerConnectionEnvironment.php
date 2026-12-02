@@ -132,7 +132,8 @@ final readonly class ContainerConnectionEnvironment implements DirectOperationPr
             }
             $content = json_encode(['lines' => $lines], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
             $reference = app(EngineBus::class)->putContent(ValidatedData::integer($current->node_id), $content);
-            $input['connection_environment']['lines_sha256'] = $reference['sha256'];
+            $intent['lines_sha256'] = $reference['sha256'];
+            $input['connection_environment'] = $intent;
             $current->forceFill(['input' => $input])->saveOrFail();
 
             return true;

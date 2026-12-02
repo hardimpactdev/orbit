@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+# The fixture uses a real Mailpit server and one exact Docker-chain publication.
+set -Eeuo pipefail
+umask 077
+trap 'printf "Node fixture %s failed at line %s\n" "${1:-unknown}" "$LINENO" >&2' ERR
+base=$(dirname "$(realpath "$0")")
+fixture=${base##*/}
+[[ $EUID == 0 && $fixture =~ ^p1-[a-f0-9]{16}$ && $base == "/var/lib/mig-detach/$fixture" ]]
+id=$((1000000000 + 16#${fixture:3:7}))
+guest="instance-$id"
+link="d${fixture:3:10}"
+peer="p${fixture:3:10}"
+octet=$((100 + 16#${fixture:13:2} % 120))
+bridge="10.251.$octet.1"
+address="10.251.$octet.2"
+source="10.251.$octet.0/24"
+project=orbit-instances
+smtp_port=10250
+api_port=$((38000 + 16#${fixture:3:4} % 4000))
+unit="mailpit-$fixture.service"
+marker="mail-proof-$fixture"
+host() { incus --force-local --project "$project" "$@"; }
+inside() { host exec "$guest" -- "$@"; }
+dnat() { iptables -t nat "$@" DOCKER -d "$bridge/32" -p tcp --dport 1025 -m comment --comment "$marker" -j DNAT --to-destination "$bridge:$smtp_port"; }
+allow() { ufw "$@" allow in on "$link" from "$address" to "$bridge" port "$smtp_port" proto tcp comment "$marker"; }
+
+bridge_cleanup() {
+    local state=$1
+    python3 -B - "$state" "$bridge" "$source" "$smtp_port" <<'PY'
+import importlib.machinery
+import importlib.util
+import pathlib
+import sys
+
+root, host, source, port = sys.argv[1:]
+root = pathlib.Path(root)
+loader = importlib.machinery.SourceFileLoader("bridge_fixture_cleanup", "/usr/local/libexec/orbit-instance-bridge")
+spec = importlib.util.spec_from_loader(loader.name, loader)
+bridge = importlib.util.module_from_spec(spec)
+loader.exec_module(bridge)
+
+def owns(row):
+    return bridge.owned_endpoint(row, source) and row["destination"] == host + "/32" and row["destination_port"] == port
+
+with bridge.writer_lock(root):
+    current, etag = bridge.api("orbitinst0-egress")
+    egress = [row for row in current["egress"] if not owns(row)]
+    if len(egress) != len(current["egress"]):
+        current = {key: current[key] for key in ("description", "config", "ingress", "egress")}
+        current["egress"] = egress
+        bridge.api("orbitinst0-egress", current, etag)
+    for folder in ("endpoints", ".staged"):
+        for record in (root / folder).glob(host + "-1025-*.json"):
+            record.unlink()
+        assert not list((root / folder).glob(host + "-1025-*.json"))
+    read_back, _ = bridge.api("orbitinst0-egress")
+    assert not any(owns(row) for row in read_back["egress"])
+PY
+}
+
+case "${1:?}" in
+    prepare)
+        "$base/app-fixture" prepare >"$base/app.json"
+        printf 'mail-publication\n' >"$base/node-stage"
+        inside test ! -e /srv/workspace/.env.orbit-mail
+        host file push --uid 33 --gid 33 --mode 0640 - "$guest/srv/workspace/.env" <<'ENV'
+HAND_WRITTEN="preserve exactly"
+MAIL_MAILER=log
+ENV
+        inside touch -t 202001020304 /srv/workspace/.env
+        inside stat -c '%u:%g:%a:%Y' /srv/workspace/.env >"$base/file-metadata"
+        inside test -f /srv/workspace/bootstrap/cache/config.php
+        ! ip link show "$link" >/dev/null 2>&1
+        ! ip link show "$peer" >/dev/null 2>&1
+        pid=$(incus --force-local query "/1.0/instances/$guest/state?project=$project" |
+            python3 -c 'import json,sys; print(json.load(sys.stdin)["pid"])')
+        [[ $pid =~ ^[1-9][0-9]*$ ]]
+        ip link add "$link" type veth peer name "$peer"
+        touch "$base/link-owned"
+        ip link set "$peer" netns "$pid"
+        ip addr add "$bridge/24" dev "$link"
+        ip link set "$link" up
+        nsenter -t "$pid" -n ip addr add "$address/24" dev "$peer"
+        nsenter -t "$pid" -n ip link set "$peer" up
+        allow >/dev/null
+        dnat -A
+        systemd-run --quiet --unit="$unit" --property=RuntimeMaxSec=15min \
+            --property="StandardOutput=append:$base/mailpit.log" --property="StandardError=append:$base/mailpit.log" \
+            "$base/mailpit" --smtp "$bridge:$smtp_port" --listen "127.0.0.1:$api_port" --database "$base/mailpit.sqlite"
+        for attempt in {1..100}; do
+            if curl --noproxy '*' -fsS --max-time 1 "http://127.0.0.1:$api_port/api/v1/messages" >/dev/null 2>&1; then
+                break
+            fi
+            sleep .25
+        done
+        curl --noproxy '*' -fsS --max-time 1 "http://127.0.0.1:$api_port/api/v1/messages" >/dev/null
+        python3 -c '
+import json,sys
+row=json.load(open(sys.argv[1]))
+row.update(bridge=sys.argv[2],address=sys.argv[3])
+print(json.dumps(row))
+' "$base/app.json" "$source" "$address"
+        ;;
+    observe)
+        "$base/app-fixture" observe-refresh >"$base/refresh.json"
+        printf 'HAND_WRITTEN="preserve exactly"\nMAIL_MAILER=smtp\n' | cmp -s <(inside cat /srv/workspace/.env)
+        inside test ! -e /srv/workspace/.env.orbit-mail
+        for port in 1025 2525; do
+            inside systemctl is-active --quiet "orbit-mail-$port.socket"
+            inside systemctl is-enabled --quiet "orbit-mail-$port.socket"
+            inside /usr/bin/python3 -c '
+import email.message,smtplib,sys
+port=int(sys.argv[1])
+message=email.message.EmailMessage()
+message["From"]="source@example.test"
+message["To"]="fixture@example.test"
+message["Subject"]=f"{sys.argv[2]}:{port}"
+message.set_content("Disposable fixture")
+with smtplib.SMTP("127.0.0.1", port, timeout=5) as smtp:
+    smtp.send_message(message)
+' "$port" "$fixture"
+        done
+        curl --noproxy '*' -fsS --max-time 2 "http://127.0.0.1:$api_port/api/v1/messages" |
+            python3 -c '
+import json,sys
+rows=json.load(sys.stdin)["messages"]
+assert {row["Subject"] for row in rows} == {sys.argv[1]+":1025",sys.argv[1]+":2525"}
+' "$fixture"
+        incus --force-local query "/1.0/network-acls/$guest?project=default" | python3 -c '
+import json,sys
+rules=json.load(sys.stdin)["egress"]
+assert sum(rule["description"] == "Orbit development SMTP" and rule["destination_port"] == "1025" for rule in rules) == 1
+'
+        python3 -c '
+import json,sys
+checks=json.load(open(sys.argv[1]))
+checks.update(exact_mailer_only=True, mailpit_two_deliveries=True, scoped_smtp_acl=True)
+print(json.dumps(checks))
+' "$base/refresh.json"
+        ;;
+    cleanup)
+        if [[ $(systemctl show -p LoadState --value "$unit") != not-found ]]; then
+            systemctl stop "$unit"
+            systemctl reset-failed "$unit" >/dev/null 2>&1 || :
+        fi
+        if dnat -C >/dev/null 2>&1; then dnat -D; fi
+        if ufw show added | grep -Fq -- "$marker"; then allow --force delete >/dev/null; fi
+        if [[ -f $base/link-owned ]]; then
+            state=/var/lib/orbit/instance-bridge
+            if [[ $(cat "$base/owner") == rust ]]; then state="$base/state/instance-bridge"; fi
+            if [[ -d $state ]]; then bridge_cleanup "$state"; fi
+        fi
+        "$base/app-fixture" cleanup >/dev/null
+        if [[ -f $base/link-owned ]] && ip link show "$link" >/dev/null 2>&1; then ip link del "$link"; fi
+        ! ip link show "$link" >/dev/null 2>&1
+        ! dnat -C >/dev/null 2>&1
+        ! ufw show added | grep -Fq -- "$marker"
+        [[ $(systemctl show -p LoadState --value "$unit") == not-found ]]
+        printf '{"leftovers":0}\n'
+        ;;
+    *) exit 2 ;;
+esac

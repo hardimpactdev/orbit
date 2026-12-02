@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+export MIG_INSTANCE_SERVICE_CASE=connection_environment
+export MIG_DETACH_WORKER=${MIG_CONNECTION_WORKER:-}
+export MIG_DETACH_AGENT=${MIG_CONNECTION_AGENT:-}
+export MIG_DETACH_NATS=${MIG_CONNECTION_NATS:-}
+exec "$here/../node_service_detach/run-pair" "$@"

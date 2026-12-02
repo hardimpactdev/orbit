@@ -5,12 +5,26 @@ umask 077
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 repo=$(git -C "$here" rev-parse --show-toplevel)
 revision=$(git -C "$repo" rev-parse --verify "${MIG_GATEWAY_REVISION:-HEAD}^{commit}")
+binary_revision=$(git -C "$repo" rev-parse --verify "${MIG_INSTANCE_SERVICE_BINARY_REVISION:-$revision}^{commit}")
 mode=${1:-pair}
 [[ $mode =~ ^(php|rust|pair)$ ]]
+case_name=${MIG_INSTANCE_SERVICE_CASE:-node_service_detach}
+case "$case_name" in
+    node_service_detach) workflow=php-stock-node-service-detach; scenario=detach-one-local-proxy-preserves-sibling ;;
+    connection_environment) workflow=php-stock-connection-environment; scenario=container-sync-sets-one-stored-key ;;
+    mail_update) workflow=php-stock-mail-update; scenario=development-mail-delivers-through-socket ;;
+    *) exit 2 ;;
+esac
+case_dir="$here/../$case_name"
+if [[ $case_name != node_service_detach || $mode != php ]]; then
+    : "${MIG_DETACH_AGENT:?Pass the rebuilt orbit-agent binary}"
+fi
 if [[ $mode != php ]]; then
     : "${MIG_DETACH_WORKER:?Pass the rebuilt Gateway worker binary}"
-    : "${MIG_DETACH_AGENT:?Pass the rebuilt orbit-agent binary}"
     : "${MIG_DETACH_NATS:?Pass the verified nats-server binary}"
+fi
+if [[ $case_name == mail_update ]]; then
+    : "${MIG_MAILPIT:?Pass the verified Mailpit binary}"
 fi
 node() { sudo -n incus exec nested-app-dev -- "$@"; }
 gateway() { sudo -n incus exec nested-gateway -- "$@"; }
@@ -29,7 +43,7 @@ run() (
     local service="detach-$fixture.service" executor="detach-executor-$fixture.service" relay="$fixture-egress"
     local nats_port=$((24000 + 16#${fixture:3:4} % 12000))
     local gateway_made=false node_made=false relay_made=false key_added=false
-    local summary='' observations run_id
+    local summary='' observations run_id worker_sha='' agent_sha=''
     cleanup() {
         local status=$?
         trap - EXIT
@@ -43,7 +57,7 @@ run() (
                 fi
                 if test -f accepted.status; then grep -xE "[0-5][0-9]{2}" accepted.status || true; fi
                 for file in runtime.log provision.log driver.log; do
-                    if test -f "$file"; then grep -E "phase [a-z-]+ failed at line [0-9]+|Fixture [a-z-]+ failed: [A-Za-z\\\\]+ at line [0-9]+" "$file" | head -8 || true; fi
+                    if test -f "$file"; then grep -E "phase [a-z-]+ failed at line [0-9]+|Node fixture [a-z-]+ failed at line [0-9]+|Fixture [a-z-]+ failed: [A-Za-z\\\\]+ at line [0-9]+" "$file" | head -8 || true; fi
                 done
                 if test -f swamp.log; then
                     grep -oE "Permission denied|Address already in use|address in use|PermissionDenied|EACCES" swamp.log | head -8 || true
@@ -118,6 +132,14 @@ assert all(not line.endswith(marker) for line in p.read_text().splitlines())
     relay_made=true
     orbit mkdir -m 0700 "$base/keys" "$base/source"
     printf '%s\n' "$owner" | orbit tee "$base/owner" >/dev/null
+    printf '%s\n' "$case_name" | orbit tee "$base/case" >/dev/null
+    if [[ -n ${MIG_DETACH_AGENT:-} ]]; then
+        sha=$(sha256sum "$MIG_DETACH_AGENT" | cut -d ' ' -f1)
+        version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$repo/apps/agent/Cargo.toml" | head -1)
+        jq -nc --arg sha "$sha" --arg revision "$revision" --arg version "$version" \
+            '{commit:$revision,version:$version,artifacts:{"linux-x86_64":{sha256:$sha,path:"executor"}}}' |
+            orbit tee "$base/delivery.json" >/dev/null
+    fi
     printf '%s\n' "$nats_port" | orbit tee "$base/nats-port" >/dev/null
     printf '127.0.0.1 localhost swamp.orbit\n' | orbit tee "$base/hosts" >/dev/null
     printf 'base64:%s\n' "$(openssl rand -base64 32)" | orbit sh -ec 'umask 077; cat >"$1"' _ "$base/keys/laravel"
@@ -135,13 +157,30 @@ with path.open("a+") as stream:
 '
     node cat /etc/ssh/ssh_host_ed25519_key.pub | orbit tee "$base/keys/node-host.pub" >/dev/null
     { printf '10.45.0.2 '; orbit cat "$base/keys/node-host.pub"; } | orbit tee "$base/keys/known_hosts" >/dev/null
-    tar -C "$here" -cf - driver fixture.php runtime proof.yaml | orbit tar -xf - -C "$base"
+    tar -cf - -C "$here" driver runtime -C "$case_dir" fixture.php proof.yaml | orbit tar -xf - -C "$base"
     node install -m 700 /dev/null "$node_base/node-fixture"
-    node tee "$node_base/node-fixture" <"$here/node-fixture" >/dev/null
-    if ! node sh -ec 'timeout -k 10 150 "$1/node-fixture" prepare 2>"$1/prepare.log"' _ "$node_base" |
+    node tee "$node_base/node-fixture" <"$case_dir/node-fixture" >/dev/null
+    if [[ $case_name != node_service_detach ]]; then
+        orbit sh -ec 'umask 077; openssl rand -hex 16 >"$1"' _ "$base/keys/env-value"
+        tar -C "$repo/apps/gateway" -cf - vendor |
+            node sh -ec 'umask 077; cat >"$1"' _ "$node_base/vendor.tar"
+        input() { orbit cat "$base/keys/env-value"; }
+    else
+        input() { true; }
+    fi
+    if [[ $case_name == connection_environment ]]; then
+        git -C "$repo" show "$revision:swamp/ansible/instance_env_keys.py" | node tee "$node_base/editor.py" >/dev/null
+    fi
+    if [[ $case_name == mail_update ]]; then
+        printf '%s\n' "$owner" | node tee "$node_base/owner" >/dev/null
+        node tee "$node_base/app-fixture" <"$here/../connection_environment/node-fixture" >/dev/null
+        node tee "$node_base/mailpit" <"$MIG_MAILPIT" >/dev/null
+        node chmod 700 "$node_base/app-fixture" "$node_base/mailpit"
+    fi
+    if ! input | node sh -ec 'timeout -k 10 150 "$1/node-fixture" prepare 2>"$1/prepare.log"' _ "$node_base" |
         orbit tee "$base/guest.json" >/dev/null; then
         node sh -ec 'cat "$1/node-stage" 2>/dev/null || true
-            grep -xE "Node fixture prepare failed at line [0-9]+|Error: [A-Za-z0-9 .:_-]+" "$1/prepare.log" || true' _ "$node_base" >&2
+            grep -xE "Node fixture prepare failed at line [0-9]+|Error: [A-Za-z0-9 .:_-]+|Stock editor prerequisite failed: [a-z,]*|Stock editor preflight could not preserve metadata" "$1/prepare.log" || true' _ "$node_base" >&2
         exit 1
     fi
     git -C "$repo" archive "$revision" apps/gateway packages/php-sdk swamp |
@@ -175,6 +214,8 @@ with path.open("a+") as stream:
         orbit sh -ec 'umask 077; cat >"$1"; chmod 700 "$1"' _ "$base/rust-gateway" <"$MIG_DETACH_WORKER"
         orbit sh -ec 'umask 077; cat >"$1"; chmod 700 "$1"' _ "$base/nats-server" <"$MIG_DETACH_NATS"
         node sh -ec 'umask 077; cat >"$1"; chmod 700 "$1"' _ "$node_base/executor" <"$MIG_DETACH_AGENT"
+        worker_sha=$(orbit sha256sum "$base/rust-gateway" | cut -d ' ' -f1)
+        agent_sha=$(node sha256sum "$node_base/executor" | cut -d ' ' -f1)
         node install -d -m 0700 "$node_base/etc/executor" "$node_base/state/executor" "$node_base/run"
         orbit cat "$base/keys/executor.pub" | node tee "$node_base/etc/executor/gateway.pub" >/dev/null
         node sh -ec '
@@ -204,8 +245,8 @@ with path.open("a+") as stream:
             swamp repo init repo --tool none --no-vault --json >init.out 2>init.err
             cp proof.yaml repo/workflows/workflow-stock.yaml
             cd repo
-            swamp workflow validate php-stock-node-service-detach --json >../validate.out 2>../validate.err
-            swamp workflow run php-stock-node-service-detach --input "fixture=$2" --skip-reports --timeout 8m --json >../run.json 2>../run.err
+            swamp workflow validate "$3" --json >../validate.out 2>../validate.err
+            swamp workflow run "$3" --input "fixture=$2" --skip-reports --timeout 8m --json >../run.json 2>../run.err
             id=$(python3 -c "import json; row=json.load(open(\"../run.json\")); print(row.get(\"id\") or row[\"runId\"])")
             swamp workflow history get "$id" --json >../history.json
             python3 -c "
@@ -216,11 +257,13 @@ jobs = {job[\"name\"]:{step[\"name\"]:step[\"status\"] for step in job[\"steps\"
 assert jobs[\"stock\"][\"check-observe\"] == jobs[\"cleanup\"][\"check-cleanup\"] == \"succeeded\"
 "
             printf "%s\n" "$id"
-        ' _ "$base" "$fixture")
+        ' _ "$base" "$fixture" "$workflow")
     [[ $run_id =~ ^[0-9a-f-]{36}$ ]]
     observations=$(orbit cat "$base/observed.json")
     summary=$(jq -ce --arg owner "$owner" --arg revision "$revision" --arg run_id "$run_id" \
-        '. + {owner:$owner,gateway_build:$revision,run_id:$run_id,job:"stock",assert_step:"check-observe",cleanup_assert_step:"check-cleanup"}' \
+        --arg binaries "$binary_revision" --arg worker "$worker_sha" --arg agent "$agent_sha" \
+        '. + {owner:$owner,gateway_build:$revision,run_id:$run_id,job:"stock",assert_step:"check-observe",cleanup_assert_step:"check-cleanup"}
+         + (if $owner == "rust" then {binary_source:$binaries,worker_sha256:$worker,executor_sha256:$agent} else {} end)' \
         <<<"$observations")
 )
 
@@ -228,6 +271,6 @@ if [[ $mode == php ]]; then run php; exit; fi
 if [[ $mode == rust ]]; then run rust; exit; fi
 stock=$(run php)
 rust=$(run rust)
-jq -cen --argjson php "$stock" --argjson rust "$rust" '
+jq -cen --arg scenario "$scenario" --argjson php "$stock" --argjson rust "$rust" '
     select(($php.result | del(.instance_id)) == ($rust.result | del(.instance_id)) and $php.leftovers == 0 and $rust.leftovers == 0) |
-    {scenario_id:"detach-one-local-proxy-preserves-sibling",php_vs_rust_parity:true,leftovers:0,php:$php,rust:$rust}'
+    {scenario_id:$scenario,php_vs_rust_parity:true,leftovers:0,php:$php,rust:$rust}'

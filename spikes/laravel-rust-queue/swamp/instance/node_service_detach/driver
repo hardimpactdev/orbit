@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 base=$(dirname "$(realpath "$0")")
-[[ $# == 3 && $1 == node_service_detach && $3 =~ ^p1-[a-f0-9]{16}$ && $base == "/home/orbit/mig-detach/$3" ]]
+[[ $# == 3 && $3 =~ ^p1-[a-f0-9]{16}$ && $base == "/home/orbit/mig-detach/$3" && $1 == "$(cat "$base/case")" ]]
 exec 2>>"$base/driver.log"
 case "$2" in
     setup|act|observe|cleanup) exec "$base/runtime" "$2" ;;
