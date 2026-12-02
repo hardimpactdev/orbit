@@ -7,7 +7,8 @@
         "Typed independent installed package and hold read",
         "Scoped APT index refresh",
         "Approved pinned Caddy DEB acquisition and blob staging",
-        "Run the stock PHP baseline with a qualified disposable fleet adapter"
+        "Run the stock PHP baseline with a qualified disposable fleet adapter",
+        "Rust admission is dormant. Durable worker binding, terminal projection and disposable PHP/Rust parity remain pending."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:26:57Z",
@@ -21,16 +22,19 @@
       },
       "family": "cluster",
       "implementation": {
-        "commit": null,
+        "commit": "90e841dd84f0e8de8e51ac658d3e0b52a49f5165",
         "missing_primitives": [
           "Typed independent installed package and hold read",
           "Scoped APT index refresh",
           "Approved pinned Caddy DEB acquisition and blob staging"
         ],
-        "rust_modules": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/node_tool/mod.rs",
+          "spikes/laravel-rust-queue/src/families/node_tool/scope.rs"
+        ],
         "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "cluster.router_set",
       "stage": "blocked",
@@ -98,5 +102,5 @@
   },
   "owner_instance": "mig-node-tool",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:45:10Z"
+  "updated_at": "2026-12-02T14:08:15Z"
 }
