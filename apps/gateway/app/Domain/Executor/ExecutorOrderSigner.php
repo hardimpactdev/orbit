@@ -77,6 +77,8 @@ final readonly class ExecutorOrderSigner
         'mysql.database.ensure',
         'mysql.grant.ensure',
         'mysql.role.ensure',
+        'nft.counter.read',
+        'nft.table.ensure',
         'package.ensure',
         'posix.acl.ensure',
         'postgres.database.ensure',
@@ -276,6 +278,7 @@ final readonly class ExecutorOrderSigner
                 throw new InvalidArgumentException("The executor order's {$field} is not 1 to 128 characters of [A-Za-z0-9._:-].");
             }
         }
+        NftTableAdmission::admit($action, $node, $target, $input);
 
         return json_encode([
             'action' => $action,

@@ -304,6 +304,10 @@ actions! {
     MysqlGrantEnsure = "mysql.grant.ensure", Host, Node, fenced;
     /// Converge one `MySQL` role to present or absent. Its target is the Node.
     MysqlRoleEnsure = "mysql.role.ensure", Host, Node, fenced;
+    /// Read the anonymous counters of one inet nftables table (ADR 0271 N3). Read-only. Its target is the Node.
+    NftCounterRead = "nft.counter.read", Host, Node, read_only;
+    /// Converge one inet nftables table, or delete it (ADR 0271 N3). Its target is the Node.
+    NftTableEnsure = "nft.table.ensure", Host, Node, fenced;
     /// Converge one Debian package to one exact version, or to absent (ADR 0271 N3). Its target is the Node.
     PackageEnsure = "package.ensure", Host, Node, fenced;
     /// Converge one entry of the access list of one path (ADR 0271 N3). Its target is the Node.

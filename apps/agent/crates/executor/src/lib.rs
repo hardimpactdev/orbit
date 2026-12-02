@@ -129,6 +129,8 @@ impl Run for Families {
             Action::MysqlDatabaseEnsure => host(order, orbit_executor_host::mysql_database_ensure, applied),
             Action::MysqlGrantEnsure => host(order, orbit_executor_host::mysql_grant_ensure, applied),
             Action::MysqlRoleEnsure => host(order, orbit_executor_host::mysql_role_ensure, applied),
+            Action::NftCounterRead => host(order, orbit_executor_host::nft_counter_read, json),
+            Action::NftTableEnsure => host(order, orbit_executor_host::nft_table_ensure, applied),
             Action::PackageEnsure => host(order, orbit_executor_host::package_ensure, applied),
             Action::PosixAclEnsure => host(order, orbit_executor_host::acl_ensure, json),
             Action::PostgresDatabaseEnsure => host(order, orbit_executor_host::postgres_database_ensure, applied),
