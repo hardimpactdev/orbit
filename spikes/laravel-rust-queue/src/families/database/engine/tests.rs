@@ -221,7 +221,7 @@ async fn cancellation_after_read_prevents_the_next_order() {
 }
 
 #[tokio::test]
-async fn only_bound_terminal_receipt_projects_using_persisted_evidence() {
+async fn bound_terminal_receipt_waits_for_atomic_projection_and_can_be_replayed() {
     let file = tempfile::NamedTempFile::new().unwrap();
     setup(&file).scope(async || {
         admit().await;
@@ -234,7 +234,7 @@ async fn only_bound_terminal_receipt_projects_using_persisted_evidence() {
         on_receipt(&DEFINITION, 9, result.clone()).await.unwrap(); // Nothing sent.
         published("ensure").await;
         on_receipt(&DEFINITION, 8, result.clone()).await.unwrap();
-        for (field, invalid) in [("target", "8"), ("action", "docker.container.read"), ("operation", "1:inspect")] {
+        for (field, invalid) in [("target", "8"), ("action", "docker.container.read"), ("operation", "1:inspect"), ("operation", "01:ensure")] {
             let mut line = result.clone();
             line[field] = json!(invalid);
             on_receipt(&DEFINITION, 9, line).await.unwrap();
@@ -245,6 +245,14 @@ async fn only_bound_terminal_receipt_projects_using_persisted_evidence() {
         assert_eq!(db.query("select count(*) from resource").scalar::<i64>().await.unwrap(), Some(1));
         assert_eq!(current().await.previous, Some(json!("observed")));
         let replay = json!({"status":"refused","reason":"replayed_nonce","operation":"1:ensure","first":result});
+        db.query("update operations set cancel_requested_at='requested'").statement().await.unwrap();
+        db.query("create trigger reject_projection before delete on resource
+                  begin select raise(abort,'fixture projection'); end").statement().await.unwrap();
+        assert!(on_receipt(&DEFINITION, 9, replay.clone()).await.is_err());
+        let unfinished = current().await;
+        assert_eq!(unfinished.step.status, "sent");
+        assert_eq!(unfinished.op.lock_key.as_deref(), Some("process:1"));
+        db.query("drop trigger reject_projection").statement().await.unwrap();
         on_receipt(&DEFINITION, 9, replay.clone()).await.unwrap();
         on_receipt(&DEFINITION, 9, replay).await.unwrap();
         assert_eq!(db.query("select count(*) from resource").scalar::<i64>().await.unwrap(), Some(0));
