@@ -560,6 +560,10 @@ fn docker_ensure(order: &VerifiedOrder) -> Outcome {
 /// `docker.container.read` of the docker family (ADR 0271 N3): one container's run, status and image as JSON in the receipt's
 /// output. It changes nothing.
 fn docker_read(order: &VerifiedOrder) -> Outcome {
+    if order.input().get("presence").is_some() {
+        return orbit_executor_docker::container_read_presence(order.input())
+            .map_or_else(|failure| docker_failed(order, &failure), json);
+    }
     orbit_executor_docker::container_read(order.input()).map_or_else(|failure| docker_failed(order, &failure), json)
 }
 
