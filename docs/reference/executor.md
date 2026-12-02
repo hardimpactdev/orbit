@@ -227,6 +227,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `user.tty.read` | Whether one session or one tty is active, read only | Built | The session and tty a restart reads on a service's processes |
 | `valkey.acl_user.ensure` | One Valkey default ACL user and its persisted entry | Built | |
 | `valkey.config.read` | The database count of one exact Valkey run | Built | |
+| `valkey.endpoint.read` | Passwordless PING on one published Valkey TCP endpoint | Built | |
 | `wake` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
 | `wireguard.key.read` | The public key of one WireGuard key file | Built ([contract](#host-identity-and-network-checks)) | Key readiness check of `node.remove` |
 | `wireguard.peers.ensure` | The public keys and allowed IPs of one live WireGuard interface | Built ([contract](#host-identity-and-network-checks)) | Hub peer update of `node.remove` |
@@ -875,6 +876,8 @@ PostgreSQL requires an authenticated login to the named database. The update req
 Before COMMIT, the executor journals the transaction ID, database OID, postmaster start and affected count. Recovery of an open order with that evidence checks PostgreSQL transaction status on the pinned run. A committed transaction yields the original count. An aborted transaction fails `postgres.query_failed`. Missing authoritative status after a possible COMMIT fails `postgres.write_outcome_unknown`. Recovery never sends the UPDATE again.
 
 The Valkey ACL change requires an enabled passwordless default user in both live state and the ACL file. It checks that its own session is the only default session. A competing session fails `valkey.acl_in_use`. It records intent, replaces the default user's password list with the new credential's SHA-256 hash, saves the ACL and reads back the live and persisted default entry. It then kills other default sessions while keeping its own. Recovery verifies the saved state and absence of other default sessions using the new login. An unconfirmed effect fails `valkey.acl_outcome_unknown`.
+
+The durable `valkey.endpoint.read` order takes the full Docker `id`, exact `started_at`, container TCP `port` and the published socket address as `endpoint`. It checks the TCP binding before and after sending PING on a fresh socket without AUTH. The result repeats `id`, `started_at` and `endpoint` and reports `requires_password: true` only for NOAUTH. PONG reports `false`. Other replies or a changed run fail the order. The probe has a five-second budget.
 
 #### One nftables table
 

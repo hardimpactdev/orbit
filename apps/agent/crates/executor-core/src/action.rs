@@ -415,6 +415,8 @@ actions! {
     ValkeyAclUserEnsure = "valkey.acl_user.ensure", Host, Node, fenced, once_per_order;
     /// Read the database count of one exact Valkey run.
     ValkeyConfigRead = "valkey.config.read", Host, Node, fenced, once_per_order;
+    /// Probe passwordless access to one exact run on its published Valkey endpoint.
+    ValkeyEndpointRead = "valkey.endpoint.read", Host, Node, fenced, once_per_order;
     /// Restore and resume a sleeping Instance container.
     Wake = "wake", Power, Instance;
     /// Derive the public key of one `WireGuard` private key file.
@@ -560,6 +562,7 @@ mod tests {
             Action::PostgresRowUpdate,
             Action::ValkeyAclUserEnsure,
             Action::ValkeyConfigRead,
+            Action::ValkeyEndpointRead,
         ] {
             assert_eq!(action.replay(&input), Replay::OncePerOrder, "{action}");
             assert!(!action.outside_journal(&input), "{action}");

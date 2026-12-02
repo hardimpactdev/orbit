@@ -186,6 +186,7 @@ impl Run for Families {
             Action::UserTtyRead => host(order, orbit_executor_host::user_tty_read, json),
             Action::ValkeyAclUserEnsure => database(order, |key| orbit_executor_host::valkey_acl_user_ensure(order, key, &|_| Err("no journal".to_owned()))),
             Action::ValkeyConfigRead => database(order, |key| orbit_executor_host::valkey_config_read(order, key)),
+            Action::ValkeyEndpointRead => host(order, orbit_executor_host::valkey_endpoint_read, json),
             Action::Wake => self.wake(order),
             Action::WireguardKeyRead => host(order, orbit_executor_host::wireguard_key_read, json),
             Action::WireguardPeersEnsure => host(order, orbit_executor_host::wireguard_peers_ensure, applied),

@@ -1,0 +1,101 @@
+{
+  "case_id": "migration-database-server-close-signed",
+  "run_id": "8c585e67-8ceb-48e8-8dcc-240df2207398",
+  "fixture": "mdbd-11c66be3f07b8b2b",
+  "status": "succeeded",
+  "duration_ms": 65144,
+  "jobs": [
+    {
+      "name": "stock",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "candidate",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "parity",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "compare",
+          "status": "succeeded"
+        },
+        {
+          "name": "verify-parity",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove",
+          "status": "succeeded"
+        },
+        {
+          "name": "zero-leftovers",
+          "status": "succeeded"
+        }
+      ]
+    }
+  ],
+  "observations": {
+    "comparison": {
+      "candidate": {
+        "authenticated_ping": true,
+        "http": 202,
+        "keyed_replay": true,
+        "kind": "database_server.close",
+        "published_noauth": true,
+        "result": {
+          "default_open": false
+        },
+        "status": "succeeded"
+      },
+      "matched": true,
+      "operation_ids": {
+        "php": 685,
+        "rust": 690
+      },
+      "owners": {
+        "candidate": "rust",
+        "stock": "php"
+      },
+      "receipted_actions": [
+        "docker.container.read",
+        "valkey.acl_user.ensure",
+        "valkey.endpoint.read"
+      ],
+      "scenario": "close",
+      "stock": {
+        "authenticated_ping": true,
+        "http": 202,
+        "keyed_replay": true,
+        "kind": "database_server.close",
+        "published_noauth": true,
+        "result": {
+          "default_open": false
+        },
+        "status": "succeeded"
+      }
+    },
+    "cleanup": {
+      "leftovers": 0
+    }
+  }
+}

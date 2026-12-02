@@ -332,13 +332,27 @@ pub(super) async fn advance(def: &Definition, id: i64, deadline: bool) -> larave
     };
     bus::schedule_deadline(id, run.spec.name, sends, resend).await?;
     bus::ensure_node(run.op.node_id).await?;
-    let (wire, nonce, expires) = bus::sign_order(
+    let input = order_input(run.spec, &run.intent, run.previous.as_ref())?;
+    let secret = super::server_close::order_secret(run.spec.action, &run.intent).await?;
+    let (wire, nonce, expires) = bus::sign_order_with(
         id,
         run.spec.name,
         run.op.node_id,
         run.spec.action.name(),
         &run.step.target,
-        order_input(run.spec, &run.intent, run.previous.as_ref())?,
+        |nonce| {
+            let Some((recipient, secret)) = secret else {
+                return Ok(input);
+            };
+            let mut input = input;
+            let envelope = json!({"binding":{
+                "action":run.spec.action.name(), "operation":format!("{id}:{}", run.spec.name),
+                "node":run.step.target, "nonce":nonce, "input":input,
+            },"secret":secret});
+            input["sealed"] = json!(orbit_executor_core::seal::seal(&recipient, envelope.to_string().as_bytes())
+                .map_err(|_| invalid("database.credentials_unavailable"))?);
+            Ok(input)
+        },
     )?;
     {
         let _writer = bus::WRITER.lock().await;

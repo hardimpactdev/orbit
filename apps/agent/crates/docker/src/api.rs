@@ -329,12 +329,51 @@ impl NodeSystem {
     ///
     /// The ID is malformed, the inspect failed, or Docker reports a different run.
     pub fn exact_running_pid(&self, id: &str, started_at: &str) -> Result<u32, Failure> {
+        self.exact_run(id, started_at, None)
+    }
+
+    /// Verifies a TCP endpoint is published by the named running container.
+    ///
+    /// # Errors
+    ///
+    /// The run changed, the inspect failed, or the endpoint is not a matching TCP binding.
+    pub fn exact_published_tcp(
+        &self,
+        id: &str,
+        started_at: &str,
+        port: u16,
+        endpoint: std::net::SocketAddr,
+    ) -> Result<u32, Failure> {
+        self.exact_run(id, started_at, Some((port, endpoint)))
+    }
+
+    fn exact_run(
+        &self,
+        id: &str,
+        started_at: &str,
+        published: Option<(u16, std::net::SocketAddr)>,
+    ) -> Result<u32, Failure> {
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "PascalCase")]
         struct Container {
             id: String,
             state: State,
             host_config: HostConfig,
+            network_settings: Option<NetworkSettings>,
+        }
+
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct NetworkSettings {
+            ports: Option<std::collections::BTreeMap<String, Option<Vec<Binding>>>>,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct Binding {
+            #[serde(rename = "HostIp")]
+            ip: std::net::IpAddr,
+            #[serde(rename = "HostPort")]
+            port: String,
         }
 
         #[derive(serde::Deserialize)]
@@ -375,6 +414,22 @@ impl NodeSystem {
         {
             return Err(stale());
         }
+        if let Some((port, endpoint)) = published {
+            let bindings = found
+                .network_settings
+                .and_then(|network| network.ports)
+                .and_then(|mut ports| ports.remove(&format!("{port}/tcp")).flatten())
+                .ok_or_else(stale)?;
+            if !bindings.iter().any(|binding| {
+                binding.port.parse::<u16>() == Ok(endpoint.port())
+                    && (binding.ip == endpoint.ip()
+                        || (binding.ip.is_unspecified()
+                            && endpoint.ip().is_loopback()
+                            && binding.ip.is_ipv4() == endpoint.is_ipv4()))
+            }) {
+                return Err(stale());
+            }
+        }
         Ok(found.state.pid)
     }
 }
@@ -407,38 +462,83 @@ mod exact_run_tests {
             ),
             ("different", started_at, "running", "bridge", false),
         ] {
-            let directory = tempfile::tempdir().expect("socket directory");
-            let socket = directory.path().join("docker.sock");
-            let listener = UnixListener::bind(&socket).expect("mock Docker socket");
             let body = json!({
                 "Id": returned_id,
                 "State": {"Status": status, "StartedAt": start, "Pid": 2345},
                 "HostConfig": {"NetworkMode": mode},
                 "Config": {"Env": ["FIXTURE_SECRET=ignored"]},
             });
-            std::thread::scope(|scope| {
-                let server = scope.spawn(|| {
-                    let (mut stream, _) = listener.accept().expect("inspect");
-                    let mut request = String::new();
-                    let mut reader = BufReader::new(&stream);
-                    reader.read_line(&mut request).expect("request line");
-                    assert_eq!(request, format!("GET /containers/{id}/json HTTP/1.0\r\n"));
-                    loop {
-                        request.clear();
-                        reader.read_line(&mut request).expect("header");
-                        if request == "\r\n" || request.is_empty() {
-                            break;
-                        }
-                    }
-                    write!(stream, "HTTP/1.0 200 OK\r\n\r\n{body}").expect("inspect response");
-                });
-                let api = NodeSystem::new(&socket, Instant::now() + Duration::from_secs(2));
+            inspect(&id, &body, |api| {
                 assert_eq!(
                     api.exact_running_pid(&id, started_at).ok(),
                     accepted.then_some(2345)
                 );
-                server.join().expect("inspect request");
             });
         }
+    }
+
+    #[test]
+    fn published_attachment_requires_the_matching_tcp_address_and_port() {
+        let id = "a".repeat(64);
+        let started_at = "2026-12-02T10:00:00.900Z";
+        let body = json!({
+            "Id": id,
+            "State": {"Status": "running", "StartedAt": started_at, "Pid": 2345},
+            "HostConfig": {"NetworkMode": "bridge"},
+            "NetworkSettings": {"Ports": {
+                "6379/tcp": [
+                    {"HostIp":"10.45.0.3", "HostPort":"42731"},
+                    {"HostIp":"0.0.0.0", "HostPort":"42732"}
+                ],
+                "6380/udp": [{"HostIp":"10.45.0.3", "HostPort":"42731"}],
+                "6381/tcp": null,
+            }},
+        });
+        for (port, endpoint, accepted) in [
+            (6379, "10.45.0.3:42731", true),
+            (6379, "127.0.0.1:42732", true),
+            (6379, "10.45.0.3:42732", false),
+            (6379, "10.45.0.4:42731", false),
+            (6379, "10.45.0.3:42730", false),
+            (6379, "[::1]:42732", false),
+            (6380, "10.45.0.3:42731", false),
+            (6381, "10.45.0.3:42731", false),
+        ] {
+            inspect(&id, &body, |api| {
+                assert_eq!(
+                    api.exact_published_tcp(&id, started_at, port, endpoint.parse().unwrap())
+                        .ok(),
+                    accepted.then_some(2345)
+                );
+            });
+        }
+    }
+
+    fn inspect(id: &str, body: &serde_json::Value, check: impl FnOnce(&NodeSystem)) {
+        let directory = tempfile::tempdir().expect("socket directory");
+        let socket = directory.path().join("docker.sock");
+        let listener = UnixListener::bind(&socket).expect("mock Docker socket");
+        std::thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let (mut stream, _) = listener.accept().expect("inspect");
+                let mut request = String::new();
+                let mut reader = BufReader::new(&stream);
+                reader.read_line(&mut request).expect("request line");
+                assert_eq!(request, format!("GET /containers/{id}/json HTTP/1.0\r\n"));
+                loop {
+                    request.clear();
+                    reader.read_line(&mut request).expect("header");
+                    if request == "\r\n" || request.is_empty() {
+                        break;
+                    }
+                }
+                write!(stream, "HTTP/1.0 200 OK\r\n\r\n{body}").expect("inspect response");
+            });
+            check(&NodeSystem::new(
+                &socket,
+                Instant::now() + Duration::from_secs(2),
+            ));
+            server.join().expect("inspect request");
+        });
     }
 }

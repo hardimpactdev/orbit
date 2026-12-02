@@ -130,6 +130,7 @@ final readonly class ExecutorOrderSigner
         'user.tty.read',
         'valkey.acl_user.ensure',
         'valkey.config.read',
+        'valkey.endpoint.read',
         'wake',
         'wireguard.key.read',
         'wireguard.peers.ensure',

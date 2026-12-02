@@ -167,7 +167,7 @@ pub use unit::{manager_ensure, unit_ensure, unit_ensure_answer, Ensured};
 pub use unit_once::{unit_restart, unit_signal};
 pub use unit_parity::{unit_read, Attempt};
 pub use postgres_managed::{postgres_catalog_read, postgres_row_update};
-pub use valkey::{valkey_acl_user_ensure, valkey_config_read};
+pub use valkey::{valkey_acl_user_ensure, valkey_config_read, valkey_endpoint_read};
 pub use postgres::{postgres_database_ensure, postgres_dump, postgres_grant_ensure, postgres_restore, postgres_role_ensure};
 
 const TIMEOUT: &str = "/usr/bin/timeout";

@@ -43,15 +43,15 @@ def operation(identifier):
     raise RuntimeError("no terminal receipt")
 
 
-def docker(*args):
+def docker(*args, stdin=None):
     ssh = Path.home() / ".orbit/ssh"
     try:
         return subprocess.run(
-            ["ssh", "-n", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oConnectTimeout=10",
+            ["ssh", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oConnectTimeout=10",
              "-oControlMaster=auto", "-oControlPersist=10s", f"-oControlPath={stage / 'ssh.sock'}",
              f"-oUserKnownHostsFile={ssh / 'known_hosts'}", "-i", str(ssh / "id_ed25519"),
              "orbit@10.45.0.2", shlex.join(("sudo", "-n", "docker", *args))],
-            text=True, capture_output=True, timeout=90,
+            input=stdin if stdin is not None else "", text=True, capture_output=True, timeout=90,
         )
     except subprocess.TimeoutExpired as error:
         raise AssertionError(f"Docker {args[0]} {args[1]} timed out") from error
@@ -142,7 +142,64 @@ def connection(base, slug):
             "error_family": error_family, "reason": reason}
 
 
+def close(base, slug):
+    identifier, process = provision(slug)
+    target = f"orbit-process-{process}-{slug}"
+    port = db.execute("select port from database_servers where id=?", (identifier,)).fetchone()[0]
+    php = r'require "vendor/autoload.php"; $app = require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); echo App\Models\DatabaseServer::where("slug", $argv[1])->firstOrFail()->root_password;'
+    password = subprocess.run(["php", "-r", php, slug], cwd=Path.home() / "orbit/apps/gateway",
+                              capture_output=True, text=True, timeout=15, check=True).stdout
+    assert re.fullmatch(r"[A-Za-z0-9+/=_-]+", password)
+    before = docker("exec", "-i", target, "valkey-cli", "--raw",
+                    stdin=f"AUTH default {password}\nACL SETUSER default nopass\nACL SAVE\n")
+    assert before.returncode == 0 and before.stdout.splitlines() == ["OK", "OK", "OK"]
+    with db:
+        db.execute("update database_servers set default_open=1 where id=?", (identifier,))
+
+    def ping(commands):
+        return subprocess.run(["valkey-cli", "--raw", "-h", "10.45.0.2", "-p", str(port)],
+                              input=commands, capture_output=True, text=True, timeout=10,
+                              check=True).stdout.splitlines()
+
+    assert ping("PING\n") == ["PONG"]
+    route = f"database-servers/{slug}"
+    status, admitted = api(base, "PATCH", route, {"require_password": True}, key=slug)
+    assert status == 202, ("close admission", status, admitted if isinstance(admitted, str) else None)
+    receipt = operation(admitted["id"])
+    assert receipt["status"] == "succeeded", ("close receipt", receipt["status"], receipt["error_code"], receipt.get("failed_step"))
+    assert receipt["kind"] == "database_server.close" and receipt["target_id"] == identifier
+    assert receipt["result"] == {"default_open": False}
+    assert db.execute("select default_open from database_servers where id=?", (identifier,)).fetchone() == (0,)
+    assert ping("PING\n")[0].startswith("NOAUTH ")
+    assert ping(f"AUTH default {password}\nPING\n") == ["OK", "PONG"]
+    replay, same = api(base, "PATCH", route, {"require_password": True}, key=slug)
+    assert replay == 202 and same["id"] == admitted["id"]
+    owner = db.execute("select json_extract(state,'$.engine.owner') from operations where id=?",
+                       (admitted["id"],)).fetchone()[0]
+    result = {"http": status, "kind": receipt["kind"], "status": receipt["status"],
+              "result": receipt["result"], "published_noauth": True, "authenticated_ping": True,
+              "keyed_replay": True}
+    evidence = {"server": result, "operation_id": admitted["id"], "owner": owner or "php"}
+    if base == candidate:
+        assert owner == "rust"
+        rows = db.execute(
+            "select action,status,first_order_expires_ms,output from operation_engine_steps where operation_id=? order by id",
+            (admitted["id"],),
+        ).fetchall()
+        assert [(action, status) for action, status, _, _ in rows] == [
+            ("docker.container.read", "done"), ("valkey.acl_user.ensure", "done"),
+            ("valkey.endpoint.read", "done")]
+        assert all(expiry and output for _, _, expiry, output in rows)
+        evidence["receipted_actions"] = [action for action, _, _, _ in rows]
+    else:
+        assert owner is None
+    return evidence
+
+
 def exercise(runtime, listener):
+    if scenario == "close":
+        emit(close(listener, f"{stage.name}-{runtime}"), f"{runtime}.json")
+        return
     snapshot, expected_id = server(listener, f"{stage.name}-{runtime}")
     evidence = {"server": snapshot}
     if scenario == "container" and runtime == "rust":
@@ -166,7 +223,11 @@ def compare():
     php, rust = (json.loads((stage / f"{runtime}.json").read_text()) for runtime in ("php", "rust"))
     assert php["server"] == rust["server"]
     data = {"scenario": scenario, "stock": php["server"], "candidate": rust["server"], "matched": True}
-    if scenario == "container":
+    if scenario == "close":
+        data["operation_ids"] = {"php": php["operation_id"], "rust": rust["operation_id"]}
+        data["owners"] = {"stock": php["owner"], "candidate": rust["owner"]}
+        data["receipted_actions"] = rust["receipted_actions"]
+    elif scenario == "container":
         data["receipted_actions"] = rust["receipted_actions"]
     else:
         stock_connection, rust_connection = php["connection"], rust["connection"]
@@ -186,7 +247,7 @@ def cleanup():
             status, admitted = api(stock, "DELETE", f"database-servers/{slug}")
             assert status == 202, ("cleanup admission", status, admitted if isinstance(admitted, str) else None)
             assert operation(admitted["id"])["status"] == "succeeded"
-        if scenario == "container":
+        if scenario != "record":
             volume = f"orbit-{slug}-data"
             listed = docker("volume", "ls", "-q", "--filter", f"name=^{volume}$")
             assert listed.returncode == 0
