@@ -3,9 +3,7 @@
   "family": "tool",
   "operations": {
     "tool.apt_repository_add": {
-      "blockers": [
-        "Provision isolated PHP and Rust Gateway legs with a locally served signed APT repository and run the paired add proof."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:26:57Z",
         "approved_by": "delegated-parent",
@@ -29,24 +27,22 @@
         "uses_orbit_nats": true
       },
       "kind": "tool.apt_repository_add",
-      "stage": "implemented",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "apt-repository-add-one-signed-source",
-          "evidence_path": null,
-          "notes": "Validated the Swamp workflow as orbit with the managed key file. Both private Gateway runtimes started, the candidate verified the advertised worker plan on its SQLite store, and staging cleanup passed. The stock Swamp service and Operation fixture provisioning are pending.",
-          "php_vs_rust_parity": false,
-          "run_id": null,
-          "verdict": "planned",
-          "verified_at": null,
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tool/apt_repository_add/evidence/nested-gateway-live-pair.json",
+          "notes": "The live pair matched ordinary HTTPS receipts and keyed replay. Independent observation verified the signed repository, held pins and visible APT index with unchanged package state. Rust emitted seven signed reads and four correlated durable orders and receipts. Both fixture namespaces and staging trees retired.",
+          "php_vs_rust_parity": true,
+          "run_id": "8d4ca8aa-67b2-477b-9d02-82fba161896e",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T19:24:42Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tool/apt_repository_add/proof.yaml"
         }
       ]
     },
     "tool.apt_repository_remove": {
-      "blockers": [
-        "Provision isolated PHP and Rust Gateway legs with a seeded signed APT repository and run the paired removal proof."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:26:57Z",
         "approved_by": "delegated-parent",
@@ -70,16 +66,16 @@
         "uses_orbit_nats": true
       },
       "kind": "tool.apt_repository_remove",
-      "stage": "implemented",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "apt-repository-remove-one-signed-source",
-          "evidence_path": null,
-          "notes": "Validated the Swamp workflow as orbit with the managed key file. Both private Gateway runtimes started, the candidate verified the advertised worker plan on its SQLite store, and staging cleanup passed. The stock Swamp service and Operation fixture provisioning are pending.",
-          "php_vs_rust_parity": false,
-          "run_id": null,
-          "verdict": "planned",
-          "verified_at": null,
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tool/apt_repository_remove/evidence/nested-gateway-live-pair.json",
+          "notes": "The live pair matched ordinary HTTPS receipts and keyed replay. Independent observation verified removal of the row and all three managed files with unchanged package state and APT indexes. Rust emitted seven signed reads and three correlated durable orders and receipts. Both fixture namespaces and staging trees retired.",
+          "php_vs_rust_parity": true,
+          "run_id": "b5c3ebbe-3e2b-4a1a-b69b-78c8c47dcf96",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T19:27:55Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tool/apt_repository_remove/proof.yaml"
         }
       ]

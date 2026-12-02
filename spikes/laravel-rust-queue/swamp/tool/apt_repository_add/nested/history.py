@@ -18,6 +18,19 @@ identifier, status, error_code, state = row
 state = json.loads(state)
 verdict = {"admitted": True, "status": status, "error_code": error_code,
            "owner": state.get("engine", {}).get("owner")}
+if verdict["owner"] == "rust":
+    with sqlite3.connect(f"file:{base}/gateway.sqlite?mode=ro", uri=True) as db:
+        steps = db.execute(
+            "SELECT name, status, sends, error_code FROM operation_engine_steps "
+            "WHERE operation_id=? ORDER BY id", (identifier,),
+        ).fetchall()
+    verdict["steps"] = [
+        {"name": name, "status": status, "sends": sends, "error_code": code}
+        for name, status, sends, code in steps
+        if re.fullmatch(r"[a-z0-9-]+", name)
+        and status in ("pending", "sent", "done", "failed")
+        and (code is None or re.fullmatch(r"[a-z0-9_.-]+", code))
+    ]
 run = state.get("swamp_run_id")
 if run and not run.startswith("engine-"):
     verdict["product_run_id"] = str(uuid.UUID(run))
