@@ -502,7 +502,9 @@ Verified Gateway releases stamp `deployed_at` on merged tasks carried by that re
 
 ### Thread token metrics
 
-Each `AgentThread` records input, output, cache read/write tokens, and cost per turn.
+Each `AgentThread` records input, output, cache read/write tokens, and cost per turn. A thread with a usage snapshot also records reasoning tokens, tool uses, duration, its usage revision, and a split by model ([Thread usage](/reference/conn#thread-usage)). Its `input_tokens` excludes the cache.
+
+A Conn root thread's total includes its child threads. A group's insights skip a child thread's tokens when its root is in the same group, so each token counts once.
 
 ### Tokens and line diff
 
