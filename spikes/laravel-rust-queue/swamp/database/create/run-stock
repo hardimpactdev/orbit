@@ -1,16 +1,23 @@
 #!/usr/bin/env bash
 # Run on the outer Instance with the disposable nested fleet already running.
+# An optional integrated Rust binary enables the paired admission checks.
 set -euo pipefail
 export CARGO_TARGET_DIR=/home/agent/cargo-target
 case_name=${1:?supply create, destroy, or import}
 port=${2:?supply a reserved app-dev fixture port between 20000 and 59999}
+candidate_binary=${3:-}
+candidate=false
+if [[ -n "$candidate_binary" ]]; then
+    [[ -f "$candidate_binary" && -x "$candidate_binary" ]] || exit 2
+    candidate=true
+fi
 case "$case_name" in create|destroy|import) ;; *) exit 2 ;; esac
 [[ "$port" =~ ^[2-5][0-9]{4}$ ]] || exit 2
 base=$(cd -- "$(dirname -- "$0")/.." && pwd)
 fixture=mdb-$(python3 -c 'import secrets; print(secrets.token_hex(6))')
 stage=/home/orbit/$fixture
 gateway=(sudo -n incus exec nested-gateway --)
-as_orbit=(runuser -u orbit --)
+as_orbit=(runuser -u orbit -- env HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key)
 "${gateway[@]}" "${as_orbit[@]}" mkdir -m 700 "$stage"
 remove_stage() {
     # Preserve the claim and known Operation IDs if the workflow could not clean up.
@@ -18,6 +25,21 @@ remove_stage() {
 }
 finish() {
     local status=$?
+    if [[ "$candidate" == true ]]; then
+        "${gateway[@]}" "${as_orbit[@]}" bash -c '
+            if [[ -s "$1/rust.pid" ]]; then
+                read -r pid < "$1/rust.pid"
+                if [[ $(readlink "/proc/$pid/exe") == "$1/rust-gateway" ]]; then
+                    kill -TERM "$pid"
+                    for _ in {1..30}; do
+                        [[ $(readlink "/proc/$pid/exe") == "$1/rust-gateway" ]] || exit 0
+                        sleep 0.1
+                    done
+                    kill -KILL "$pid"
+                fi
+            fi
+        ' bash "$stage" || status=1
+    fi
     if "${gateway[@]}" "${as_orbit[@]}" test -e "$stage/claimed"; then
         # A hard interruption can prevent the final job from running. Reconcile this fixture only.
         if ! "${gateway[@]}" "${as_orbit[@]}" python3 "$stage/create/stock.py" "$case_name" "$fixture" "$port" cleanup >&2; then
@@ -38,13 +60,32 @@ run_swamp() {
 }
 "${gateway[@]}" "${as_orbit[@]}" mkdir -m 700 "$stage/create"
 "${gateway[@]}" "${as_orbit[@]}" tee "$stage/create/stock.py" < "$base/create/stock.py" >/dev/null
+if [[ "$candidate" == true ]]; then
+    "${gateway[@]}" "${as_orbit[@]}" tee "$stage/rust-gateway" < "$candidate_binary" >/dev/null
+    "${gateway[@]}" "${as_orbit[@]}" bash -c '
+        set -eu
+        chmod 700 "$1/rust-gateway"
+        export DB_DATABASE="$HOME/.orbit/gateway.sqlite"
+        export SPIKE_NATIVE_DB="$1/native.sqlite" SPIKE_FIREWALL_SOCKET="$1/rust.sock"
+        nohup "$1/rust-gateway" serve >"$1/rust.log" 2>&1 </dev/null &
+        pid=$!
+        echo "$pid" > "$1/rust.pid"
+        for _ in {1..50}; do
+            [[ -S "$SPIKE_FIREWALL_SOCKET" ]] && exit 0
+            kill -0 "$pid" || break
+            sleep 0.1
+        done
+        echo "Rust candidate listener failed to start." >&2
+        exit 1
+    ' bash "$stage"
+fi
 run_swamp repo init "$stage/repo" --tool none --no-vault --no-telemetry --quiet >/dev/null
 "${gateway[@]}" "${as_orbit[@]}" mkdir -p "$stage/repo/workflows"
 "${gateway[@]}" "${as_orbit[@]}" tee "$stage/repo/workflows/workflow-mig-database-$case_name-stock.yaml" < "$base/$case_name/proof.yaml" >/dev/null
 run_swamp workflow validate "mig-database-$case_name-stock" --repo-dir "$stage/repo" --no-telemetry --quiet >/dev/null
 result=$(mktemp)
 status=0
-run_swamp workflow run "mig-database-$case_name-stock" --repo-dir "$stage/repo" --no-telemetry --skip-reports --timeout 20m --json --input "{\"fixture\":\"$fixture\",\"port\":\"$port\"}" > "$result" || status=$?
+run_swamp workflow run "mig-database-$case_name-stock" --repo-dir "$stage/repo" --no-telemetry --skip-reports --timeout 20m --json --input "{\"fixture\":\"$fixture\",\"port\":\"$port\",\"candidate\":\"$candidate\"}" > "$result" || status=$?
 if [[ -s "$result" ]]; then
     "${gateway[@]}" "${as_orbit[@]}" python3 -c '
 import json, pathlib, sys
@@ -67,7 +108,7 @@ print(json.dumps({
     ],
     "observations": {
         phase: [json.loads(line) for line in (root / f"{phase}.jsonl").read_text().splitlines()]
-        for phase in ("setup", "exercise", "cleanup")
+        for phase in ("setup", "candidate", "exercise", "cleanup")
         if (root / f"{phase}.jsonl").exists()
     },
 }, indent=2))

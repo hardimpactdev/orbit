@@ -1,10 +1,11 @@
 id: 7304ace3-daff-4dcc-98b7-8cd258c5ddc1
 name: mig-database-destroy-stock
 version: 1
-description: Prove database.destroy on the nested stock PHP Gateway.
+description: Prove database.destroy on nested PHP and optionally prove the isolated Rust admission gate.
 inputs:
   type: object
   properties:
+    candidate: {type: string, enum: ["true", "false"], default: "false"}
     fixture: {type: string, pattern: '^mdb-[a-f0-9]{12}$'}
     port: {type: string, pattern: '^[2-5][0-9]{4}$'}
   required: [fixture, port]
@@ -18,8 +19,31 @@ jobs:
       inputs:
         env: &env {FIXTURE: '${{ inputs.fixture }}', PORT: '${{ inputs.port }}'}
         run: 'python3 "$HOME/$FIXTURE/create/stock.py" destroy "$FIXTURE" "$PORT" setup'
-- name: exercise
+- name: candidate
   dependsOn: [{job: setup, condition: &ok {type: succeeded}}]
+  steps:
+  - name: probe
+    task:
+      <<: *command
+      behaviorName: 'mdb-destroy-candidate'
+      inputs:
+        env:
+          <<: *env
+          WITH_CANDIDATE: '${{ inputs.candidate }}'
+        run: 'if [ "$WITH_CANDIDATE" = true ]; then python3 "$HOME/$FIXTURE/create/stock.py" destroy "$FIXTURE" "$PORT" candidate; else test "$WITH_CANDIDATE" = false; fi'
+  - name: refusal-without-effects
+    dependsOn: [{step: probe, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        inputs.candidate == "false" ||
+        (steps.probe.outputs.stdout.contains("\"executor_refused\": true") &&
+        steps.probe.outputs.stdout.contains("\"sqlite_unchanged\": true") &&
+        steps.probe.outputs.stdout.contains("\"postgres_unchanged\": true"))
+      message: The Rust request must reach the admission gate and refuse without effects.
+      severity: high
+- name: exercise
+  dependsOn: [{job: candidate, condition: *ok}]
   steps:
   - name: probe
     task:
@@ -34,12 +58,16 @@ jobs:
       type: assert
       expr: >-
         steps.probe.outputs.stdout.contains("\"connections_restored\": true") && steps.probe.outputs.stdout.contains("\"database_and_role_absent\": true") &&
-        steps.probe.outputs.stdout.contains("\"sibling_unchanged\": true")
+        steps.probe.outputs.stdout.contains("\"sibling_unchanged\": true") &&
+        (inputs.candidate == "false" ||
+        (steps.probe.outputs.stdout.contains("\"stock_intent_replayed\": true") &&
+        steps.probe.outputs.stdout.contains("\"idempotency_conflict\": true")))
       message: The stock Gateway result and PostgreSQL state must match the case.
       severity: high
 - name: cleanup
   dependsOn:
   - {job: setup, condition: &finished {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: candidate, condition: *finished}
   - {job: exercise, condition: *finished}
   steps:
   - name: remove
