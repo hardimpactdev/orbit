@@ -4,7 +4,9 @@
   "operations": {
     "metrics.credentials_reset": {
       "blockers": [
-        "Shared durable role and credential fence, bounded Grafana transport, and protected setting projection."
+        "Bind one durable writer across reset, Metrics removal and role convergence before admitting direct credential work.",
+        "Wire protected Laravel setting reads and guarded generation promotion to the persisted Rust owner.",
+        "Qualify Gateway WireGuard reachability and run a paired disposable Grafana credential-reset proof through both ordinary Gateway paths."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:55:47Z",
@@ -22,7 +24,7 @@
           "spikes/laravel-rust-queue/src/families/core_ops/metrics_credentials_reset.rs"
         ],
         "status": "blocked",
-        "uses_laravel_rust_012": false,
+        "uses_laravel_rust_012": true,
         "uses_orbit_nats": false
       },
       "kind": "metrics.credentials_reset",
@@ -37,6 +39,16 @@
           "verdict": "failed",
           "verified_at": "2026-12-02T13:55:08.076Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/metrics/credentials_reset/proof.yaml"
+        },
+        {
+          "case_id": "metrics-credentials-reset-transport",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/metrics/credentials_reset/evidence/wave4-transport.json",
+          "run_id": "5343c2f7-28e0-4b2f-a8b8-c1405b045dac",
+          "verified_at": "2026-12-02T17:36:36.067Z",
+          "notes": "Rust Gateway HTTP transport and rotation decisions only, using a disposable loopback HTTP fixture.",
+          "php_vs_rust_parity": false,
+          "verdict": "passed",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/metrics/credentials_reset/transport-proof.yaml"
         }
       ]
     },
@@ -193,5 +205,5 @@
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T15:41:25.779Z"
+  "updated_at": "2026-12-02T17:36:36.067Z"
 }

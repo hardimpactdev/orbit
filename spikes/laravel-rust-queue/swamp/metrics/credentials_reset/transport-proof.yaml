@@ -1,0 +1,52 @@
+id: 6f412019-fdf6-4181-9515-59fc882dda5d
+name: metrics-credentials-reset-transport
+version: 1
+description: Exercise the Rust Gateway Grafana transport against a disposable loopback HTTP fixture.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^metrics-transport-[a-zA-Z0-9]{8}$'}
+  required: [fixture]
+jobs:
+- name: transport
+  steps:
+  - name: exercise
+    task:
+      <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: metrics-grafana-transport
+      inputs:
+        env: &fixture {FIXTURE: '${{ inputs.fixture }}'}
+        run: '/home/orbit/"$FIXTURE"/transport-tests --test-threads=2'
+        timeout: 35000
+  - name: verify-http-contract
+    dependsOn: [{step: exercise, condition: &ok {type: succeeded}}]
+    task:
+      type: assert
+      expr: steps["exercise"].outputs.stdout.contains("gateway_rotation_confirms_a_lost_put_and_leaves_redirects_indeterminate ... ok") && steps["exercise"].outputs.stdout.contains("2 passed")
+      severity: high
+      message: The pinned transport must confirm an ambiguous write without following redirects.
+- name: cleanup
+  dependsOn:
+  - job: transport
+    condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}
+  steps:
+  - name: remove-artifact
+    task:
+      <<: *command
+      behaviorName: metrics-grafana-transport-cleanup
+      inputs:
+        env: *fixture
+        run: |-
+          set -eu
+          path="/home/orbit/$FIXTURE/transport-tests"
+          test -z "$(pgrep -f "^$path( |$)" || true)"
+          rm -f -- "$path"
+          test ! -e "$path"
+          echo leftovers=0
+  - name: no-leg-state
+    dependsOn: [{step: remove-artifact, condition: *ok}]
+    task:
+      type: assert
+      expr: steps["remove-artifact"].outputs.stdout.trim() == "leftovers=0"
+      severity: high
+      message: The loopback server and test executable must be gone.
