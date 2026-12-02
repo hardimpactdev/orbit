@@ -23,3 +23,11 @@ pub(crate) fn register_private_routes(routing: &mut Routing) {
         route.patch("/v1/routes/{route}", route_ingress::update);
     });
 }
+
+
+pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[super::EngineHandler {
+    supports: |kind| matches!(kind, "firewall.allow" | "firewall.deny" | "firewall.remove")
+        || crate::route_engine::for_kind(kind),
+    advance: |id, deadline| Box::pin(crate::engine::advance_core(id, deadline)),
+    on_receipt: |node, line| Box::pin(crate::engine::on_receipt_core(node, line)),
+}];
