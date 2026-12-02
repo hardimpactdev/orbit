@@ -345,7 +345,7 @@ final readonly class Engine
 
     public static function requiresReceipt(Operation $operation): bool
     {
-        if (RustWorkerKnownHosts::owns($operation) || RustReceiptPlan::owns($operation) || ($operation->kind === 'database_server.destroy' && RustEngineWorker::owns($operation))) {
+        if (RustWorkerKnownHosts::owns($operation) || RustReceiptPlan::owns($operation) || (in_array($operation->kind, ['database.destroy', 'database_server.destroy'], true) && RustEngineWorker::owns($operation))) {
             return true;
         }
 

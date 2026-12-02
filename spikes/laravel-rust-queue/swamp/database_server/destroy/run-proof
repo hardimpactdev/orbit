@@ -3,17 +3,22 @@
 # MDBD_NATS_BIN (pinned nats-server), MDBD_EXECUTOR_BIN, and MDBD_NATS_PORT.
 set -euo pipefail
 
-scenario=${1:?supply record or container}
+scenario=${1:?supply record, container, or managed}
 binary=${2:?supply the integrated Rust Gateway binary}
 stock_port=${3:?supply an unused nested Gateway port for stock PHP}
 candidate_port=${4:?supply a second unused port for PHP routing to Rust}
-case "$scenario" in record|container) ;; *) exit 2 ;; esac
+case "$scenario" in record|container|managed) ;; *) exit 2 ;; esac
 [[ -x "$binary" && "$stock_port" =~ ^[2-5][0-9]{4}$ && "$candidate_port" =~ ^[2-5][0-9]{4}$ && "$stock_port" != "$candidate_port" ]]
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 stage="/home/orbit/mdbd-$(openssl rand -hex 8)"
 stock="http://10.45.0.1:$stock_port"
 candidate="http://10.45.0.1:$candidate_port"
 workflow=migration-database-server-destroy-paired
+proof="$here"
+if [[ "$scenario" == managed ]]; then
+    proof="$here/../../database/destroy"
+    workflow=migration-managed-database-destroy-paired
+fi
 gateway=(sudo -n incus exec nested-gateway --)
 orbit=(runuser -u orbit -- env HOME=/home/orbit)
 target=(sudo -n incus exec nested-app-dev --)
@@ -28,7 +33,7 @@ finish() {
     if ! remote test -f "$stage/cleanup.json" && remote test -f "$stage/exercised"; then
         remote python3 "$stage/fixture.py" "$stage" "$stock" "$candidate" "$scenario" cleanup >&2 || status=1
     fi
-    if [[ "$scenario" == container ]]; then
+    if [[ "$scenario" != record ]]; then
         "${target[@]}" systemctl stop "$exec_unit" 2>/dev/null || true
         "${target[@]}" rm -rf -- "$target_stage" || status=1
     fi
@@ -53,10 +58,14 @@ finish() {
     exit "$status"
 }
 trap finish EXIT
-remote tee "$stage/fixture.py" < "$here/fixture.py" >/dev/null
+remote tee "$stage/fixture.py" < "$proof/fixture.py" >/dev/null
+if [[ "$scenario" == managed ]]; then
+    remote tee "$stage/stock.py" < "$proof/../create/stock.py" >/dev/null
+    remote tee "$stage/encryption.php" < "$proof/encryption.php" >/dev/null
+fi
 remote tee "$stage/rust-gateway" < "$binary" >/dev/null
 remote chmod 700 "$stage/rust-gateway"
-if [[ "$scenario" == container ]]; then
+if [[ "$scenario" != record ]]; then
     nats_bin=${MDBD_NATS_BIN:?supply pinned nats-server}
     exec_bin=${MDBD_EXECUTOR_BIN:?supply the built orbit-executor}
     nats_port=${MDBD_NATS_PORT:?supply an unused nested Gateway port for NATS}
@@ -87,8 +96,19 @@ print(db.execute(\"select id from nodes where name=?\", (\"app-dev\",)).fetchone
         mkdir -m 700 "$1"
         mkdir -m 700 "$1/config" "$1/journal"
         printf "docker\n" >"$1/config/enabled"
+        if [[ "$2" == managed ]]; then printf "host\n" >>"$1/config/enabled"; fi
         printf "16\n" >"$1/config/restore-threads"
-    ' bash "$target_stage"
+    ' bash "$target_stage" "$scenario"
+    if [[ "$scenario" == managed ]]; then
+        "${target[@]}" bash -ec '
+            cd "$1/config"
+            umask 077
+            openssl genpkey -algorithm X25519 -outform DER -out key.der
+            tail -c 32 key.der | base64 -w0 > database.key
+            openssl pkey -inform DER -in key.der -pubout -outform DER | tail -c 32 | base64 -w0
+            rm key.der
+        ' bash "$target_stage" | remote tee "$stage/recipient.pub" >/dev/null
+    fi
     for file in node gateway.pub nats.json; do
         remote cat "$stage/$file" | "${target[@]}" tee "$target_stage/config/$file" >/dev/null
     done
@@ -107,6 +127,13 @@ remote bash -ec '
     cd "$HOME/orbit/apps/gateway"
     umask 077
     export DB_DATABASE="$HOME/.orbit/gateway.sqlite"
+    if [[ -f "$stage/recipient.pub" ]]; then
+        php "$stage/encryption.php" >"$stage/encryption.env"
+        source "$stage/encryption.env"
+        rm "$stage/encryption.env"
+        export ORBIT_DATABASE_RECIPIENTS
+        export ORBIT_DATABASE_RECIPIENTS="$(python3 "$stage/fixture.py" "$stage" - - managed recipient)"
+    fi
     export SPIKE_NATIVE_DB="$stage/native.sqlite" SPIKE_FIREWALL_SOCKET="$stage/rust.sock"
     if [[ -f "$stage/machine.env" ]]; then
         set -a
@@ -145,7 +172,7 @@ remote bash -ec '
         curl --noproxy "*" -fsS "http://10.45.0.1:$port/api/v1/nodes" >/dev/null
     done
 ' bash "$stage" "$stock_port" "$candidate_port"
-if [[ "$scenario" == container ]]; then
+if [[ "$scenario" != record ]]; then
     "${target[@]}" bash -ec '
         for _ in {1..100}; do
             if journalctl -u "$1" --no-pager -o cat | grep -q "nats bus waits for consumer"; then exit 0; fi
@@ -164,7 +191,7 @@ swamp() {
 }
 swamp repo init "$stage/repo" --tool none --no-vault --no-telemetry --quiet >/dev/null
 remote mkdir -p "$stage/repo/workflows"
-remote tee "$stage/repo/workflows/workflow-$workflow.yaml" < "$here/paired.yaml" >/dev/null
+remote tee "$stage/repo/workflows/workflow-$workflow.yaml" < "$proof/paired.yaml" >/dev/null
 swamp workflow validate "$workflow" --repo-dir "$stage/repo" --no-telemetry --quiet >/dev/null
 remote touch "$stage/exercised"
 result=$(mktemp)

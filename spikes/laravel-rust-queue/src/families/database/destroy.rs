@@ -8,16 +8,21 @@ use laravel::axum::{
 };
 use laravel::{db::AnyTransaction, routing::Routing};
 use orbit_executor_core::action::Action;
-use serde_json::json;
+use orbit_nats::machine::{NodeCapabilities, Outcome};
+use serde_json::{Value, json};
 
 use super::create::{
-    admission, executor_unavailable, finish, outside_scope, problem, reserved_role,
-    system_database, system_database_error,
+    finish, outside_scope, problem, reserved_role, system_database, system_database_error,
 };
+use super::server_create::{accepted, authorize, blocked, key, replay};
+use super::{credentials, engine as worker};
 use crate::{
-    activity_http::{Answer, error, request_id},
+    activity_http::{Answer, error, gateway_db, request_id},
+    engine, firewall,
     firewall_ingress::PhpIngress,
 };
+
+const KIND: &str = "database.destroy";
 
 pub(super) fn register(routing: &mut Routing) {
     routing.api(|route| {
@@ -33,10 +38,15 @@ async fn destroy(
 ) -> Response {
     let request = request_id(&headers);
     let result = async {
-        let mut tx = match admission(peer, &ingress, &headers, "database.destroy", &request).await? {
-            Ok(tx) => tx,
-            Err(answer) => return Ok(answer),
-        };
+        if let Some(answer) = authorize(peer).await? {
+            return Ok(answer);
+        }
+        let writer = engine::WRITER.lock().await;
+        let mut tx = gateway_db()?.begin().await?;
+        tx.query("update database_servers set id=id where 0").statement().await?;
+        if let Some(answer) = replay(&mut tx, KIND, &headers, &ingress, &request).await? {
+            return Ok(answer);
+        }
         let Some(target) = connection(&mut tx, &slug).await? else {
             return Ok(connection_missing());
         };
@@ -94,11 +104,57 @@ async fn destroy(
         if !exclusively_recorded {
             return Ok(ownership_unproven());
         }
-        // Recorded ownership is insufficient for a drop. The guarded executor must
-        // prove live OID ownership and keep the fence through readback.
-        drop(tx);
-        Ok(executor_unavailable(node, &[Action::DockerContainerRead, Action::PostgresDatabaseEnsure,
-            Action::PostgresRoleEnsure], "PostgreSQL destroy").await)
+        let Some(process) = tx.query(
+            "select p.id from database_servers s join processes p on p.id=s.process_id
+             where s.id=? and p.owner_type=? and p.owner_id=?"
+        ).bind(server).bind(r"App\Models\Node").bind(node).scalar::<i64>().await? else {
+            return Ok(ownership_unproven());
+        };
+        let Some(name) = target.process_name.as_ref().filter(|name|
+            !name.is_empty() && name.bytes().all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+        ) else { return Ok(ownership_unproven()) };
+        let container = format!("orbit-process-{process}-{name}");
+        let Some(image) = target.process_image.as_deref() else { return Ok(ownership_unproven()) };
+        let Some(database) = target.database.as_deref().filter(|name| name.len() <= 63) else {
+            return Ok(ownership_unproven());
+        };
+        if owner.len() > 63 {
+            return Ok(ownership_unproven());
+        }
+        let fence = format!("database_server:{server}");
+        if tx.query("select id from operations where status in ('queued','running','waiting')
+            and (lock_key in (?, ?, ?) or (target_type='database_connection' and target_id=?)
+                 or (target_type='database_server' and target_id=?)) limit 1")
+            .bind(&fence).bind(format!("process:{process}")).bind(format!("database_connection:{}", target.id))
+            .bind(target.id).bind(server).scalar::<i64>().await?.is_some() {
+            return Ok(problem(StatusCode::CONFLICT, "operation.target_busy", "Another Operation owns this target."));
+        }
+        let recipient = credentials::recipient(node);
+        let intent = json!({"server_id":server,"process_id":process,"connection_id":target.id,
+            "container":container,"image":image,"database":database,"owner":owner,"recipient":recipient});
+        if recipient.is_none() || !executor_ready(node).await {
+            tx.rollback().await?;
+            drop(writer);
+            return Ok(blocked(node, &ACTIONS.map(Action::name), "sealed PostgreSQL identity and guarded drop").await);
+        }
+        let now = engine::now();
+        let keyed = key(&headers, &ingress);
+        let operation = tx.query("insert into operations
+            (operation_version,kind,target_type,target_id,node_id,input,state,status,sequence,attempts,
+             triggered_by,request_id,idempotency_key,idempotency_fingerprint,lock_key,created_at,updated_at)
+            values (1,?,'database_server',?,?,?,'[]','queued',1,0,'operator',?,?,?,?,?,?) returning id")
+            .bind(KIND).bind(server).bind(node).bind(intent.to_string()).bind(&request)
+            .bind(keyed.map(|(key, _)| key)).bind(keyed.map(|(_, digest)| digest))
+            .bind(&fence).bind(&now).bind(&now).insert_returning_id().await?.ok_or_else(intent_invalid)?;
+        worker::record_start(&mut tx, operation, &ENGINE).await?;
+        crate::firewall_notices::operation(&mut tx, operation, true, true).await?;
+        let data = firewall::operation_data(&mut tx, operation, false).await?;
+        tx.commit().await?;
+        drop(writer);
+        if let Err(error) = engine::publish_start(operation).await {
+            tracing::error!(operation, %error, "Database removal start publish was not confirmed");
+        }
+        Ok(accepted(data, &request))
     }.await;
     finish("database.destroy", &request, result)
 }
@@ -186,4 +242,189 @@ mod tests {
             assert!(!valid_identifier(bad));
         }
     }
+}
+
+const LABELS: [&str; 3] = ["orbit.managed", "orbit.container.kind", "orbit.process.id"];
+const ACTIONS: [Action; 4] = [
+    Action::DockerContainerRead,
+    Action::PostgresDatabaseGuard,
+    Action::PostgresDatabaseDrop,
+    Action::PostgresRoleDrop,
+];
+
+async fn executor_ready(node: i64) -> bool {
+    tokio::time::timeout(std::time::Duration::from_secs(2), engine::node_report(node))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|report| serde_json::from_value::<NodeCapabilities>(report).ok())
+        .is_some_and(|report| {
+            ACTIONS.iter().all(|action| {
+                report.actions.iter().any(|name| name == action.name())
+                    && report.node_targets.iter().any(|name| name == action.name())
+            }) && [
+                "docker.container.read_membership",
+                "docker.container.read_replay",
+            ]
+            .iter()
+            .all(|name| report.features.iter().any(|feature| feature == name))
+        })
+}
+
+pub(super) static ENGINE: worker::Definition = worker::Definition {
+    kind: KIND,
+    fence: |intent| Some(format!("database_server:{}", intent["server_id"].as_i64()?)),
+    steps: &[
+        worker::StepDefinition {
+            name: "inspect-run",
+            action: Action::DockerContainerRead,
+            budget_ms: 30_000,
+            resend_ms: 10_000,
+            order_input: |intent, _| {
+                Ok(json!({
+                    "name": intent["container"].as_str().ok_or_else(intent_invalid)?,
+                    "labels": LABELS, "timeout_seconds": 5, "replay": "first"
+                }))
+            },
+            evidence: run_evidence,
+            failure_code: failure,
+        },
+        worker::StepDefinition {
+            name: "guard-database",
+            action: Action::PostgresDatabaseGuard,
+            budget_ms: 90_000,
+            resend_ms: 40_000,
+            order_input: postgres_input,
+            evidence: guard_evidence,
+            failure_code: failure,
+        },
+        worker::StepDefinition {
+            name: "drop-database",
+            action: Action::PostgresDatabaseDrop,
+            budget_ms: 90_000,
+            resend_ms: 40_000,
+            order_input: postgres_input,
+            evidence: drop_evidence,
+            failure_code: failure,
+        },
+        worker::StepDefinition {
+            name: "drop-role",
+            action: Action::PostgresRoleDrop,
+            budget_ms: 90_000,
+            resend_ms: 40_000,
+            order_input: postgres_input,
+            evidence: drop_evidence,
+            failure_code: failure,
+        },
+    ],
+    project: |tx, intent, _| {
+        Box::pin(async move {
+            let deleted = tx
+                .query(
+                    "delete from database_connections where id=? and database_server_id=?
+            and database=? and username=?",
+                )
+                .bind(
+                    intent["connection_id"]
+                        .as_i64()
+                        .ok_or_else(intent_invalid)?,
+                )
+                .bind(intent["server_id"].as_i64().ok_or_else(intent_invalid)?)
+                .bind(intent["database"].as_str().ok_or_else(intent_invalid)?)
+                .bind(intent["owner"].as_str().ok_or_else(intent_invalid)?)
+                .statement()
+                .await?;
+            if deleted.rows_affected() != 1 {
+                return Err(intent_invalid());
+            }
+            Ok(json!({"backend":"absent"}))
+        })
+    },
+    project_failure: Some(|_, _, _, step, code| {
+        Box::pin(async move {
+            Ok(match (step, code) {
+                (_, "database.destroy_incomplete") => "Check they are gone",
+                (_, "database.in_use") | ("drop-database" | "drop-role", _) => {
+                    "Drop databases and users"
+                }
+                _ => "Fence new clients",
+            })
+        })
+    }),
+};
+
+fn intent_invalid() -> laravel::Error {
+    laravel::abort_with(500, "database.destroy_intent_invalid")
+}
+
+fn failure(code: Option<&str>) -> &'static str {
+    match code {
+        Some("postgres.in_use") => "database.in_use",
+        Some("postgres.drop_incomplete") => "database.destroy_incomplete",
+        Some("postgres.identity_mismatch") => "database.ownership_unproven",
+        _ => "database.server_admin_failed",
+    }
+}
+
+fn output(outcome: Outcome) -> Option<Value> {
+    let Outcome::Output { stdout } = outcome else {
+        return None;
+    };
+    serde_json::from_str(&stdout).ok()
+}
+
+fn run_evidence(intent: &Value, _: Option<&Value>, outcome: Outcome) -> Option<Value> {
+    let seen = output(outcome)?;
+    let id = seen["id"].as_str().filter(|id| {
+        id.len() == 64
+            && id
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })?;
+    let start = seen["started_at"]
+        .as_str()
+        .filter(|start| start.ends_with('Z'))?;
+    if seen["labels"][LABELS[0]] != "true"
+        || seen["labels"][LABELS[1]] != "process"
+        || seen["labels"][LABELS[2]] != intent["process_id"].as_i64()?.to_string()
+        || seen["status"] != "running"
+        || seen["image"] != intent["image"]
+    {
+        return None;
+    }
+    Some(json!({"run":{"id":id,"started_at":start,"port":5432,"user":"postgres"}}))
+}
+
+fn postgres_input(intent: &Value, previous: Option<&Value>) -> laravel::Result<Value> {
+    let previous = previous.ok_or_else(intent_invalid)?;
+    let run = previous.get("run").ok_or_else(intent_invalid)?;
+    let mut input = json!({
+        "run":run,
+        "database":intent["database"].as_str().ok_or_else(intent_invalid)?,
+        "owner":intent["owner"].as_str().ok_or_else(intent_invalid)?,
+    });
+    if let Some(identity) = previous.get("identity") {
+        input["identity"] = identity.clone();
+    }
+    Ok(input)
+}
+
+fn guard_evidence(_: &Value, previous: Option<&Value>, outcome: Outcome) -> Option<Value> {
+    let read = output(outcome)?;
+    let system_id: u64 = read["system_id"].as_str()?.parse().ok()?;
+    let epoch = read["epoch"].as_i64()?;
+    let database_oid = u32::try_from(read["database_oid"].as_u64()?).ok()?;
+    let role_oid = u32::try_from(read["role_oid"].as_u64()?).ok()?;
+    if system_id == 0 || epoch <= 0 || database_oid < 16384 || role_oid < 16384 {
+        return None;
+    }
+    let identity = json!({"system_id": system_id.to_string(), "epoch":epoch, "database_oid":database_oid, "role_oid":role_oid});
+    Some(json!({"run":previous?.get("run")?, "identity":identity}))
+}
+
+fn drop_evidence(_: &Value, previous: Option<&Value>, outcome: Outcome) -> Option<Value> {
+    let previous = previous?;
+    let read = output(outcome)?;
+    (read["absent"] == true && read.get("identity")? == previous.get("identity")?)
+        .then(|| previous.clone())
 }

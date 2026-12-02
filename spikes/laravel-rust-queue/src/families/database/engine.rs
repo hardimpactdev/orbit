@@ -332,13 +332,22 @@ pub(super) async fn advance(def: &Definition, id: i64, deadline: bool) -> larave
     };
     bus::schedule_deadline(id, run.spec.name, sends, resend).await?;
     bus::ensure_node(run.op.node_id).await?;
-    let (wire, nonce, expires) = bus::sign_order(
+    let credential = match run.spec.action {
+        Action::PostgresDatabaseGuard | Action::PostgresDatabaseDrop | Action::PostgresRoleDrop =>
+            Some(super::credentials::admin(run.op.node_id, &run.intent).await?),
+        _ => None,
+    };
+    let (wire, nonce, expires) = bus::sign_order_with(
         id,
         run.spec.name,
         run.op.node_id,
         run.spec.action.name(),
         &run.step.target,
         order_input(run.spec, &run.intent, run.previous.as_ref())?,
+        |payload| match credential {
+            Some(credential) => credential.seal(payload),
+            None => Ok(()),
+        },
     )?;
     {
         let _writer = bus::WRITER.lock().await;

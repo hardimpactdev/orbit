@@ -763,10 +763,17 @@ fn sign(id: i64, step: &StepRow, input: impl serde::Serialize) -> laravel::Resul
 pub(crate) fn sign_order(id: i64, step: &str, node: i64, action: &str, target: &str, input: Value)
     -> laravel::Result<(String, String, u64)>
 {
+    sign_order_with(id, step, node, action, target, input, |_| Ok(()))
+}
+
+pub(crate) fn sign_order_with(
+    id: i64, step: &str, node: i64, action: &str, target: &str, input: Value,
+    prepare: impl FnOnce(&mut OrderPayload) -> laravel::Result<()>,
+) -> laravel::Result<(String, String, u64)> {
     let mut nonce = [0_u8; 16];
     getrandom::fill(&mut nonce).map_err(fail)?;
     let expires_ms = u64::try_from(now_ms()).map_err(fail)? + EXPIRES_AFTER_MS;
-    let payload = OrderPayload {
+    let mut payload = OrderPayload {
         action: action.to_owned(),
         node: node_id(node)?,
         target: target.parse().map_err(fail)?,
@@ -776,6 +783,7 @@ pub(crate) fn sign_order(id: i64, step: &str, node: i64, action: &str, target: &
         power_check: PowerCheck::Default,
         input,
     };
+    prepare(&mut payload)?;
     let wire = OrderSigner::from_seed(signing_key()?.as_bytes()).sign(&payload).map_err(fail)?.0;
     Ok((wire, payload.nonce.to_string(), expires_ms))
 }
