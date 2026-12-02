@@ -517,19 +517,25 @@ final class EngineBus implements MachineBus, NodeReadBus
      * A receipt as the engine reads it. The Node is the one in the subject, `orbit.receipts.<node>`, which only that Node's NATS
      * user may publish on; a `node` in the body is ignored, so no Node can answer for another.
      *
-     * @return array{node: int, line: array<string, mixed>}
+     * @return array{node: int, line: array<string, mixed>, message_id?: string}
      */
     public static function receipt(Payload $payload): array
     {
         if (preg_match('/\Aorbit\.receipts\.([1-9][0-9]{0,9})\z/D', (string) $payload->subject, $match) !== 1) {
             throw new MalformedMessage('engine.receipt_subject_invalid');
         }
-        $line = self::decode($payload)['line'] ?? null;
-        if (! is_array($line)) {
+        $body = self::decode($payload);
+        $line = $body['line'] ?? null;
+        // The client also hydrates headers from JetStream API response bodies. A pushed receipt
+        // has no message.hdrs wrapper, so it must not be able to replace a transport header.
+        if (! is_array($line) || isset($body['message']['hdrs'])) {
             throw new MalformedMessage('engine.receipt_invalid');
         }
 
-        return ['node' => (int) $match[1], 'line' => ValidatedData::object($line)];
+        $id = $payload->getHeader('Nats-Msg-Id');
+
+        return ['node' => (int) $match[1], 'line' => ValidatedData::object($line),
+            ...(is_string($id) && $id !== '' ? ['message_id' => $id] : [])];
     }
 
     /** @return array<string, mixed> */

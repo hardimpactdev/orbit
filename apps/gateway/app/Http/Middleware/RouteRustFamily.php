@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Http\Middleware;
 
+use App\Domain\Instances\RustInstanceAdmission;
 use App\Http\Requests\Activities\ListActivitiesRequest;
 use App\Http\Requests\Operations\StartsOperation;
 use App\Http\Responses\ApiErrorResponse;
@@ -35,6 +36,10 @@ final readonly class RouteRustFamily
         if (! $route instanceof Route) {
             throw new LogicException('Family routing requires a matched API route.');
         }
+        if ($family === 'instance' && RustInstanceAdmission::keepsPhpAdmission($request, $route)) {
+            return $next($request);
+        }
+
         // Use the matched route, never an address or a forwarding header supplied by the caller.
         $path = $route->uri();
         foreach ($route->parameterNames() as $name) {

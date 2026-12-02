@@ -18,6 +18,7 @@ pub struct NodeReceipt {
     /// PHP takes the node from the authenticated receipt subject.
     node: i64,
     line: serde_json::Value,
+    message_id: Option<String>,
 }
 
 pub async fn event(Json(event): Json<Event>) -> StatusCode {
@@ -40,7 +41,7 @@ pub async fn receipt(Json(receipt): Json<NodeReceipt>) -> Response {
         )
             .into_response();
     };
-    settled(super::engine::on_receipt(receipt.node, receipt.line).await).into_response()
+    settled(super::engine::on_receipt(receipt.node, receipt.line, receipt.message_id).await).into_response()
 }
 
 fn settled(result: laravel::Result<()>) -> StatusCode {

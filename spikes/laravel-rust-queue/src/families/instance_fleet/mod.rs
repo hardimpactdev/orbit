@@ -1,8 +1,9 @@
 mod complete;
+mod power;
+mod power_bus;
 mod run_steps;
-mod sleep;
-mod sleep_bus;
 mod unregister;
+mod wake;
 
 use laravel::{db::AnyTransaction, routing::Routing};
 use serde_json::{Value, json};
@@ -11,12 +12,14 @@ use crate::{activity_http::gateway_db, engine::now_ms};
 
 pub(super) fn register(routing: &mut Routing) {
     routing.api(|route| {
-        route.post("/v1/private/instance-power/sleep/admit", sleep::admit);
+        route.post("/v1/private/instance-power/sleep/admit", power::admit);
+        route.post("/v1/private/instance-power/wake/admit", wake::admit);
     });
 }
 
 pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
-    sleep::ENGINE_HANDLER,
+    power::ENGINE_HANDLER,
+    wake::ENGINE_HANDLER,
     run_steps::HANDLER,
     super::EngineHandler {
         supports: |kind| kind == unregister::KIND,

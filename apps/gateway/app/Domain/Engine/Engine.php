@@ -108,7 +108,9 @@ final readonly class Engine
             return; // Not an engine order's receipt.
         }
         $operationId = (int) $match[1];
-        if ($this->rustWorker->deliverIfOwned($operationId, 'receipt', ['node' => $node, 'line' => $line])) {
+        $messageId = $receipt['message_id'] ?? null;
+        if ($this->rustWorker->deliverIfOwned($operationId, 'receipt', ['node' => $node, 'line' => $line,
+            ...(is_string($messageId) ? ['message_id' => $messageId] : [])])) {
             return;
         }
         $repeat = null;
@@ -229,6 +231,15 @@ final readonly class Engine
      */
     public function nudgeIfStalled(Operation $operation): void
     {
+        if (RustEngineWorker::owns($operation) && ($operation->state['engine']['start_pending'] ?? null) === true) {
+            try {
+                $this->bus->publishStart($operation->id);
+            } catch (Throwable $exception) {
+                report($exception);
+            }
+
+            return;
+        }
         $now = self::nowMs();
         $stalled = OperationEngineStep::query()->where('operation_id', $operation->id)
             ->where(static fn ($query) => $query->where('status', 'pending')

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Infrastructure\Engine;
 
+use App\Domain\Instances\RustInstanceSettlement;
 use App\Models\Operation;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\Http;
@@ -24,7 +25,8 @@ final readonly class RustEngineWorker
     /** @param array<string, mixed> $payload */
     public function deliverIfOwned(int $operationId, string $endpoint, array $payload): bool
     {
-        if (! Operation::query()->whereKey($operationId)->where('state->engine->owner', self::Owner)->exists()) {
+        $operation = Operation::query()->whereKey($operationId)->where('state->engine->owner', self::Owner)->first(['id', 'kind']);
+        if ($operation === null) {
             return false;
         }
 
@@ -46,6 +48,8 @@ final readonly class RustEngineWorker
         if ($reply->status() !== 204) {
             throw new RuntimeException('engine.rust_delivery_unconfirmed');
         }
+
+        app(RustInstanceSettlement::class)->apply($operationId, $operation->kind);
 
         return true;
     }

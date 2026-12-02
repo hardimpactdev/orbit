@@ -2,13 +2,17 @@
 
 declare(strict_types=1);
 
+use App\Domain\Engine\Engine;
 use App\Domain\Executor\SignedExecutorOrder;
 use App\Infrastructure\Engine\EngineBus;
 use App\Infrastructure\Engine\NatsCredentials;
 use Basis\Nats\Client;
+use App\Models\Operation;
+use Basis\Nats\Message\Msg;
 use Basis\Nats\Message\Payload;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Tests\Support\NatsTestClient;
 
@@ -155,6 +159,48 @@ it('takes a receipt\'s Node from its subject and ignores the Node its body names
     $payload->subject = 'orbit.receipts.3';
 
     expect(EngineBus::receipt($payload))->toBe(['node' => 3, 'line' => ['operation' => '5:ensure-0', 'status' => 'applied']]);
+});
+
+/** Parse a push delivery using the same HMSG decoder as the live Basis client. */
+function engineReceiptFromWire(array $body, string $messageId): Payload
+{
+    $headers = "NATS/1.0\r\nNats-Msg-Id: {$messageId}\r\n\r\n";
+    $content = $headers.json_encode($body, JSON_THROW_ON_ERROR);
+    $framing = 'orbit.receipts.3 1 $JS.ACK.RECEIPTS.gateway-receipts.1.1.1.0.0 '.strlen($headers).' '.strlen($content);
+
+    return Msg::create($framing)->parse($content)->payload;
+}
+
+it('relays the wire message ID and intact line only for a Rust owner, acknowledging after worker confirmation', function (): void {
+    config(['orbit.rust_engine_socket' => '/test/engine.sock']);
+    DB::table('nodes')->insert(['id' => 3, 'name' => 'receipt-fixture', 'status' => 'active']);
+    $operation = Operation::query()->create(['kind' => 'instance.sleep', 'target_type' => 'instance',
+        'target_id' => 7, 'node_id' => 3, 'input' => [], 'status' => 'running', 'state' => ['engine' => ['owner' => 'rust']]]);
+    Http::fake(['http://127.0.0.1/engine/receipt' => Http::sequence()->pushStatus(503)->pushStatus(204)]);
+    $line = ['operation' => $operation->id.':sleep', 'action' => 'sleep', 'target' => '7',
+        'status' => 'done', 'message_id' => 'body-value', 'receipt' => ['sleep' => 'frozen']];
+    $body = ['node' => 29, 'message_id' => 'body-envelope-value', 'line' => $line];
+    $payload = engineReceiptFromWire($body, 'wire-value');
+    $handle = EngineBus::settle(static fn (Payload $payload) => app(Engine::class)->onReceipt(EngineBus::receipt($payload)));
+
+    expect($handle($payload))->toBe(EngineBus::Nak)
+        ->and($handle($payload))->toBe(EngineBus::Ack);
+    Http::assertSentCount(2);
+    foreach (Http::recorded() as [$request]) {
+        expect($request->data())->toBe(['node' => 3, 'line' => $line, 'message_id' => 'wire-value']);
+    }
+
+    $operation->update(['state' => []]);
+    expect($handle($payload))->toBe(EngineBus::Ack);
+    Http::assertSentCount(2);
+});
+
+it('rejects a receipt body that would replace the wire header through the NATS client', function (): void {
+    $payload = engineReceiptFromWire(['line' => ['operation' => '5:sleep'],
+        'message' => ['hdrs' => base64_encode("NATS/1.0\r\nNats-Msg-Id: body-value\r\n\r\n")]], 'wire-value');
+    $handle = EngineBus::settle(static fn (Payload $payload) => EngineBus::receipt($payload));
+
+    expect($handle($payload))->toBe(EngineBus::Term);
 });
 
 it('terminates a message it cannot read, so it never comes back', function (): void {
