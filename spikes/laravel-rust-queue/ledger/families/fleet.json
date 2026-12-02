@@ -87,13 +87,11 @@
       ]
     },
     "fleet.peer_dns": {
-      "blockers": [
-        "Paired Rust proof requires the shared writer fence and production handler wiring."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:25:43Z",
         "approved_by": "delegated-parent",
-        "blob_sha": "767507bdb585e4855237662e12e586e52454e021",
+        "blob_sha": "a1ea47f6daeb14def35d7c49290327c39af5fe13",
         "brief_path": "spikes/laravel-rust-queue/fleet-gateway-charts-4225/peer-dns-r2.md",
         "path": "spikes/laravel-rust-queue/fleet-gateway-charts-4225/peer-dns-r2.mmd",
         "revision": "R2",
@@ -102,17 +100,17 @@
       },
       "family": "fleet",
       "implementation": {
-        "commit": null,
-        "missing_primitives": [
-          "Authoritative peer-config writer fence shared by stock DNS, converge, removal and native repair through terminal settlement."
+        "commit": "19e3a51319",
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/instance_fleet/peer_dns.rs"
         ],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "fleet.peer_dns",
-      "stage": "blocked",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "peer-dns-split-policy",
@@ -123,6 +121,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T16:31:38Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/fleet/peer_dns/proof.yaml"
+        },
+        {
+          "case_id": "fleet-peer-dns-public-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/fleet/peer_dns/evidence/wave-5-rust.json",
+          "notes": "Public split-DNS scope matched stock run 261ba144-a05f-43b4-85b9-d78919d47d68. Both verified the hook, marker, live DNS, replay and zero leftovers. Stock verified HTTP 409 for overlapping work; Rust settled five first-send steps.",
+          "php_vs_rust_parity": true,
+          "run_id": "28b75a6c-65aa-429d-b5d9-579fc5b588b8",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T19:24:59Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/fleet/peer_dns/proof-rust.yaml"
         }
       ]
     },
@@ -212,5 +220,5 @@
   },
   "owner_instance": "mig-instance-fleet",
   "schema_version": 1,
-  "updated_at": "2026-12-02T18:45:02Z"
+  "updated_at": "2026-12-02T19:24:59Z"
 }
