@@ -24,9 +24,29 @@ struct Input {
     sha256: String,
     uid: u32,
     gid: u32,
-    args: Vec<String>,
+    probe: Probe,
     version: String,
     seconds: u8,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Probe {
+    LongVersion,
+    ShortVersion,
+    VersionSubcommand,
+    Help,
+}
+
+impl Probe {
+    const fn argument(&self) -> &'static str {
+        match self {
+            Self::LongVersion => "--version",
+            Self::ShortVersion => "-V",
+            Self::VersionSubcommand => "version",
+            Self::Help => "--help",
+        }
+    }
 }
 
 fn failed() -> Failure {
@@ -64,12 +84,6 @@ fn check(
         || input.uid == u32::MAX
         || input.gid == u32::MAX
         || !(1..=10).contains(&input.seconds)
-        || input.args.is_empty()
-        || input.args.len() > 64
-        || input
-            .args
-            .iter()
-            .any(|arg| arg.len() > 4096 || arg.as_bytes().contains(&0))
         || input.version.is_empty()
         || input.version.len() > 64
         || !input
@@ -117,7 +131,7 @@ fn check(
         Ok((meta.dev(), meta.ino()))
     };
     let before = pin()?;
-    let mut argv = vec![
+    let argv = vec![
         COMMAND.into(),
         "--pipe".into(),
         "--wait".into(),
@@ -136,8 +150,8 @@ fn check(
         "--property=RestrictNamespaces=yes".into(),
         "--".into(),
         system.path(&input.path).display().to_string(),
+        input.probe.argument().into(),
     ];
-    argv.extend(input.args);
     let (mut output, errors) = run(input.seconds, &argv).map_err(|_| failed())?;
     output.extend(errors);
     if !output
@@ -215,7 +229,7 @@ mod tests {
             "path": executable, "working_directory": scratch.path(),
             "uid": metadata.uid(), "gid": metadata.gid(),
             "sha256": format!("{:x}", Sha256::digest(b"fixture program")),
-            "args": ["--version"], "version": "2.3.4", "seconds": 10,
+            "probe": "long_version", "version": "2.3.4", "seconds": 10,
         });
         assert_eq!(
             check(&system, &input, |seconds, argv| {
@@ -251,6 +265,21 @@ mod tests {
                 .code,
             "host.input_invalid"
         );
+    }
+
+    #[test]
+    fn refuses_order_supplied_arguments_and_unknown_probes() {
+        let input = serde_json::json!({
+            "path": "/release/tool", "working_directory": "/release",
+            "uid": 1000, "gid": 1000, "sha256": "a".repeat(64),
+            "probe": "long_version", "version": "2.3.4", "seconds": 10,
+        });
+        let mut arbitrary = input.clone();
+        arbitrary["args"] = serde_json::json!(["--arbitrary"]);
+        assert!(serde_json::from_value::<Input>(arbitrary).is_err());
+        let mut unknown = input;
+        unknown["probe"] = serde_json::json!("--arbitrary");
+        assert!(serde_json::from_value::<Input>(unknown).is_err());
     }
 
     #[test]

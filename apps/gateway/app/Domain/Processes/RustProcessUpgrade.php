@@ -29,10 +29,19 @@ final readonly class RustProcessUpgrade
         $node = Node::query()->findOrFail(ValidatedData::integer($input['node_id']));
         $asset = ValidatedData::string($input['asset']);
         $format = str_ends_with($asset, '.tar.gz') ? 'tar.gz' : (str_ends_with($asset, '.tar') ? 'tar' : null);
-        if (! in_array($kind, config()->array('orbit.rust_receipt_plans'), true)
+        $args = ValidatedData::stringList($input['version_args']);
+        $probe = match ($args) {
+            ['--version'] => 'long_version',
+            ['-V'] => 'short_version',
+            ['version'] => 'version_subcommand',
+            ['--help'] => 'help',
+            default => null,
+        };
+        $features = $probe === null ? self::Features : [...self::Features, 'file.executable.version_typed_probe'];
+        if (($args !== [] && $probe === null) || ! in_array($kind, config()->array('orbit.rust_receipt_plans'), true)
             || $node->platform !== 'linux' || $node->placementEnvironment() !== 'development'
             || $node->user === 'root' || $process->owner_type !== Node::class || $process->owner_id !== $node->id
-            || $format === null || ! $this->plans->available($kind, $node->id, self::Actions, self::Features)) {
+            || $format === null || ! $this->plans->available($kind, $node->id, self::Actions, $features)) {
             return null;
         }
         $folder = ValidatedData::string($input['folder']);
@@ -115,10 +124,9 @@ final readonly class RustProcessUpgrade
         }
         $binaryExpect = ['type' => 'file', 'execute_owner' => true, ...$guard];
         $phase['read-binary'] = [...self::read($path, $binaryExpect), 'capture' => true];
-        $args = ValidatedData::stringList($input['version_args']);
-        if ($args !== []) {
+        if ($probe !== null) {
             $phase['check-version'] = ['action' => 'file.executable.version', 'input' => [
-                'path' => $path, 'working_directory' => $checked, ...$guard, 'args' => $args, 'version' => $version, 'seconds' => 10,
+                'path' => $path, 'working_directory' => $checked, ...$guard, 'probe' => $probe, 'version' => $version, 'seconds' => 10,
             ], 'input_from' => ['step' => 'read-binary', 'field' => 'sha256', 'target' => 'sha256']];
         }
         if (! $reuse) {
