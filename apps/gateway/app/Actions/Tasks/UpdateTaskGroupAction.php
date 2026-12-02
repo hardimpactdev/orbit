@@ -61,6 +61,9 @@ final readonly class UpdateTaskGroupAction
                 TaskPrModeChoice::refuseLocked($locked);
                 $locked->pr_mode = $data->prMode;
             }
+            if ($data->mode !== null) {
+                $locked->mode = $data->mode;
+            }
             if ($data->agents !== []) {
                 TaskAgent::assertChangeable($locked, $data->agents);
                 $locked->fill(TaskAgent::groupColumns($data->agents));

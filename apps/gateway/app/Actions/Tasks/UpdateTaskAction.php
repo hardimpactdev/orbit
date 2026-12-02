@@ -15,6 +15,7 @@ use App\Domain\Tasks\TaskGroupGuard;
 use App\Domain\Tasks\TaskGroupStatus;
 use App\Domain\Tasks\TaskHandoffs;
 use App\Domain\Tasks\TaskPositions;
+use App\Domain\Tasks\TaskResume;
 use App\Domain\Tasks\TaskReviewBase;
 use App\Domain\Tasks\TaskStatus;
 use App\Domain\Tasks\TaskStatusMoves;
@@ -94,6 +95,9 @@ final readonly class UpdateTaskAction
                     && $data->deliverables === null) {
                     if ($task->status !== $data->status) {
                         $task->update(['status' => $data->status]);
+                    }
+                    if (in_array($data->status, [TaskStatus::Running, TaskStatus::Reviewing], true)) {
+                        TaskResume::promoteIfHealthyCopy($locked);
                     }
                     if ($reopen) {
                         // The reopen adds no state: the group is not done again until the subtask completes again (docs/reference/tasks.md#reopen-the-last-subtask).

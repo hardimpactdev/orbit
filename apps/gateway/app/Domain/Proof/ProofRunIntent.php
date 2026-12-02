@@ -17,6 +17,7 @@ use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskCapacityException;
 use App\Domain\Tasks\TaskGroupStatus;
+use App\Domain\Tasks\TaskMode;
 use App\Domain\Tasks\TaskStart;
 use App\Domain\Tasks\TaskVmRemoved;
 use App\Domain\Tasks\TaskWait;
@@ -372,7 +373,7 @@ final readonly class ProofRunIntent
 
         // A task with no subtask: its own deliverable is the proof's verdict (docs/reference/tasks.md#a-task-with-no-subtask).
         return app(CreateTaskGroupAction::class)->execute(new CreateTaskGroupData($this->settings->projectId(), $text['title'], $text['brief'], TaskGroupStatus::Todo, [],
-            ProofWarmPool::Deliverables));
+            ProofWarmPool::Deliverables, mode: TaskMode::Manual));
     }
 
     /**

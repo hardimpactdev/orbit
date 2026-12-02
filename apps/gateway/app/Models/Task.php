@@ -17,6 +17,7 @@ use App\Domain\Tasks\TaskHierarchyException;
 use App\Domain\Tasks\TaskInsightObserver;
 use App\Domain\Tasks\TaskLevelStatusCast;
 use App\Domain\Tasks\TaskMergeStatus;
+use App\Domain\Tasks\TaskMode;
 use App\Domain\Tasks\TaskOrchestration;
 use App\Domain\Tasks\TaskPrMode;
 use App\Domain\Tasks\TaskQuestions;
@@ -88,6 +89,7 @@ use LogicException;
  * @property string $title
  * @property string $brief
  * @property TaskOrchestration|null $orchestration
+ * @property TaskMode|null $mode
  * @property TaskStatus|TaskGroupStatus $status
  * @property int $project_id
  * @property string|null $taskable_type
@@ -161,6 +163,7 @@ final class Task extends Model
     private const array TOP_LEVEL_COLUMNS = [
         'created_by_node_id',
         'orchestration',
+        'mode',
         'watched_pr_completion',
         'watched_pr_url',
         'watched_pr_number',
@@ -258,6 +261,7 @@ final class Task extends Model
         'maintenance',
         'created_by_node_id',
         'orchestration',
+        'mode',
         'watched_pr_completion',
         'watched_pr_url',
         'watched_pr_number',
@@ -652,6 +656,7 @@ final class Task extends Model
             'maintenance' => 'array',
             'created_by_node_id' => 'integer',
             'orchestration' => TaskOrchestration::class,
+            'mode' => TaskMode::class,
             'type' => TaskType::class,
             'position' => 'integer',
             'status' => TaskLevelStatusCast::class,
@@ -727,7 +732,10 @@ final class Task extends Model
     {
         if ($this->parentKey() === null) {
             if (! $this->exists) {
-                $this->fillIfMissing(['orchestration' => TaskOrchestration::External->value]);
+                $this->fillIfMissing([
+                    'orchestration' => TaskOrchestration::External->value,
+                    'mode' => TaskMode::Automatic->value,
+                ]);
             }
             $this->fillIfMissing([
                 'status' => TaskGroupStatus::Backlog->value,

@@ -1,0 +1,130 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Domain\Tasks;
+
+use App\Domain\Instances\DefaultInstanceName;
+use App\Domain\Shared\ResourceOperationException;
+use App\Models\Instance;
+use App\Models\Node;
+use App\Models\Task;
+use Closure;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Config;
+use Illuminate\Support\Facades\DB;
+
+/**
+ * Per-Node tasks-in-motion capacity accounting and Node-wide admission lock (ADR 0276).
+ *
+ * Counts both `automatic` and `manual` tasks in motion on a Node and serializes FIFO claims,
+ * manual `task:start` admissions, and warm proof admissions under one lock per Node.
+ */
+final class TaskNodeCapacity
+{
+    public const int BeastDefaultLimit = 12;
+
+    /** @var list<TaskGroupStatus> */
+    public const array InMotionStatuses = [
+        TaskGroupStatus::Reserved,
+        TaskGroupStatus::Running,
+        TaskGroupStatus::Reviewing,
+    ];
+
+    /** @var array<int, true> */
+    private static array $held = [];
+
+    public static function limit(Node $node): int
+    {
+        if ($node->tasks_max !== null) {
+            return max(0, (int) $node->tasks_max);
+        }
+
+        if ($node->name === 'beast') {
+            return self::BeastDefaultLimit;
+        }
+
+        return max(0, Config::integer('orbit.tasks.node_tasks_max', 1));
+    }
+
+    /**
+     * Number of top-level task groups currently in motion on the Node across both automatic and manual modes.
+     */
+    public static function inMotion(int $nodeId, ?int $excludingGroupId = null): int
+    {
+        $instanceMorph = (new Instance)->getMorphClass();
+        $inMotionValues = array_map(static fn (TaskGroupStatus $status): string => $status->value, self::InMotionStatuses);
+
+        return Task::topLevel()
+            ->whereIn('status', $inMotionValues)
+            ->when($excludingGroupId !== null, static fn (Builder $query) => $query->whereKeyNot($excludingGroupId))
+            ->where(static function (Builder $query) use ($nodeId, $instanceMorph): void {
+                $query
+                    ->where(static function (Builder $bound) use ($nodeId, $instanceMorph): void {
+                        $bound->where('taskable_type', $instanceMorph)
+                            ->whereIn('taskable_id', Instance::query()->select('id')->where('node_id', $nodeId));
+                    })
+                    ->orWhere(static function (Builder $unbound) use ($nodeId): void {
+                        $unbound->whereNull('taskable_id')
+                            ->whereIn('project_id', Instance::query()
+                                ->select('project_id')
+                                ->where('node_id', $nodeId)
+                                ->where('name', DefaultInstanceName::Name));
+                    });
+            })
+            ->count();
+    }
+
+    public static function waitReason(Node $node, int $inMotion, int $limit): string
+    {
+        return "Node [{$node->name}] is at capacity ({$inMotion}/{$limit} tasks in motion).";
+    }
+
+    public static function nodeFull(Node $node, int $inMotion, int $limit): ResourceOperationException
+    {
+        return new ResourceOperationException(
+            'tasks.node_full',
+            self::waitReason($node, $inMotion, $limit),
+            409,
+            details: [
+                'node_id' => $node->id,
+                'node' => $node->name,
+                'in_motion' => $inMotion,
+                'limit' => $limit,
+                'retryable' => true,
+            ],
+        );
+    }
+
+    /**
+     * Runs `$callback` under the single Node-wide admission lock and row lock.
+     * Re-entrant within the same process so nested admissions (e.g. claim -> provision or warm pool -> admitRead) do not deadlock.
+     *
+     * @template T
+     *
+     * @param  Closure(Node): T  $callback
+     * @return T
+     */
+    public static function lock(int $nodeId, Closure $callback): mixed
+    {
+        $run = static fn (): mixed => DB::transaction(static function () use ($nodeId, $callback): mixed {
+            $node = Node::query()->lockForUpdate()->findOrFail($nodeId);
+
+            return $callback($node);
+        });
+
+        if (isset(self::$held[$nodeId])) {
+            return $run();
+        }
+
+        return Cache::lock("tasks:node-admission:{$nodeId}", 30)->block(10, static function () use ($nodeId, $run): mixed {
+            self::$held[$nodeId] = true;
+            try {
+                return $run();
+            } finally {
+                unset(self::$held[$nodeId]);
+            }
+        });
+    }
+}

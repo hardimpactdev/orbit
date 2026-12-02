@@ -12,6 +12,8 @@ use App\Domain\Settings\SettingScope;
 use App\Domain\Settings\SettingScopeType;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskGroupStatus;
+use App\Domain\Tasks\TaskMode;
+use App\Domain\Tasks\TaskNodeCapacity;
 use App\Domain\Tasks\TaskStart;
 use App\Models\Instance;
 use App\Models\InstanceRuntime;
@@ -169,14 +171,27 @@ final readonly class ProofWarmPool
             $nodes = Node::query()->findMany(array_keys($places))->keyBy('id');
             $groups = [];
             foreach (ProofCopies::spread($places, $need) as $nodeId) {
-                if (TaskStart::live($nodeId) >= Config::integer('orbit.tasks.copies_max')) {
+                $node = $nodes->get($nodeId);
+                if (! $node instanceof Node) {
                     continue;
                 }
-                $group = $this->group();
-                app(TaskStart::class)->admitRead($group, self::Trigger, null, $read, $nodes->get($nodeId));
-                ProofWarmCopy::query()->create(['task_id' => $group->id, 'node_id' => $nodeId,
-                    'seed_commit' => $source->seed_commit, 'seed_taken_at' => $source->seed_taken_at]);
-                $groups[] = $group->id;
+                $createdId = TaskNodeCapacity::lock($nodeId, function (Node $lockedNode) use ($read, $source): ?int {
+                    if (TaskStart::live($lockedNode->id) >= Config::integer('orbit.tasks.copies_max')) {
+                        return null;
+                    }
+                    if (TaskNodeCapacity::inMotion($lockedNode->id) >= TaskNodeCapacity::limit($lockedNode)) {
+                        return null;
+                    }
+                    $group = $this->group();
+                    app(TaskStart::class)->admitRead($group, self::Trigger, null, $read, $lockedNode);
+                    ProofWarmCopy::query()->create(['task_id' => $group->id, 'node_id' => $lockedNode->id,
+                        'seed_commit' => $source->seed_commit, 'seed_taken_at' => $source->seed_taken_at]);
+
+                    return $group->id;
+                });
+                if ($createdId !== null) {
+                    $groups[] = $createdId;
+                }
             }
 
             return $groups;
@@ -255,6 +270,7 @@ final readonly class ProofWarmPool
             TaskGroupStatus::Todo,
             [],
             self::Deliverables,
+            mode: TaskMode::Manual,
         ));
     }
 

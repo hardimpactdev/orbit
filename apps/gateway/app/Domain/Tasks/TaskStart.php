@@ -107,24 +107,39 @@ final readonly class TaskStart
         if (Instance::query()->where('project_id', $project->id)->where('name', $name)->exists()) {
             throw new ResourceOperationException('tasks.copy_name_taken', "Instance [{$name}] already exists in Project [{$project->slug}].", 409);
         }
-        // The cap guards what a nested-fleet copy costs the Node (memory and its isolated ID range); a copy of another Project is a
-        // plain clone and counts as every clone does.
-        $limit = Config::integer('orbit.tasks.copies_max');
-        $live = self::live($default->node_id);
-        if ($place === null && $runtime->incus_project === InstancePlacement::NestedProject && $live >= $limit) {
-            throw new ResourceOperationException('tasks.copy_capacity_full',
-                "The Node holds {$live} task copies; the Gateway allows {$limit} at once.", 409, details: ['live' => $live, 'limit' => $limit]);
-        }
         // The copy starts from the seed of the Node it is placed on.
         $node = $place ?? $default->node()->firstOrFail();
-        self::seed($runtime, $node);
-        $this->assertIdRanges($node, $runtime, $read['hosts'][$node->id] ?? null);
-        $operation = app(StartDevelopmentInstanceCreateAction::class)->execute(
-            new CreateInstanceData($project->id, $node->id, $name, null, null, $name), $caller, $request, $group, $place !== null, agent: $read['agent'] ?? null);
-        $group->taskable()->associate(Instance::query()->findOrFail($operation->target_id));
-        $group->fill(['status' => TaskGroupStatus::Reserved, 'reserved_at' => now(), 'capacity_wait_reason' => null])->save();
 
-        return $operation;
+        return TaskNodeCapacity::lock($node->id, function (Node $lockedNode) use ($group, $project, $runtime, $name, $caller, $request, $read, $place): Operation {
+            $alreadyClaimed = $group->status === TaskGroupStatus::Running && $group->taskable_id === null;
+            if (! $alreadyClaimed) {
+                $limit = TaskNodeCapacity::limit($lockedNode);
+                $inMotion = TaskNodeCapacity::inMotion($lockedNode->id);
+                if ($inMotion >= $limit) {
+                    throw TaskNodeCapacity::nodeFull($lockedNode, $inMotion, $limit);
+                }
+            }
+            // The cap guards what a nested-fleet copy costs the Node (memory and its isolated ID range); a copy of another Project is a
+            // plain clone and counts as every clone does.
+            $copyLimit = Config::integer('orbit.tasks.copies_max');
+            $live = self::live($lockedNode->id);
+            if ($place === null && $runtime->incus_project === InstancePlacement::NestedProject && $live >= $copyLimit) {
+                throw new ResourceOperationException('tasks.copy_capacity_full',
+                    "The Node holds {$live} task copies; the Gateway allows {$copyLimit} at once.", 409, details: ['live' => $live, 'limit' => $copyLimit]);
+            }
+            self::seed($runtime, $lockedNode);
+            $this->assertIdRanges($lockedNode, $runtime, $read['hosts'][$lockedNode->id] ?? null);
+            $operation = app(StartDevelopmentInstanceCreateAction::class)->execute(
+                new CreateInstanceData($project->id, $lockedNode->id, $name, null, null, $name), $caller, $request, $group, $place !== null, agent: $read['agent'] ?? null);
+            $group->taskable()->associate(Instance::query()->findOrFail($operation->target_id));
+            $group->fill([
+                'status' => $alreadyClaimed ? TaskGroupStatus::Running : TaskGroupStatus::Reserved,
+                'reserved_at' => now(),
+                'capacity_wait_reason' => null,
+            ])->save();
+
+            return $operation;
+        });
     }
 
     /**
