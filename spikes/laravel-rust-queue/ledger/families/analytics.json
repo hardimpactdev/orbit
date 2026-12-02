@@ -77,10 +77,7 @@
       ]
     },
     "analytics.update": {
-      "blockers": [
-        "Advertise analytics.update.r1 on the private Rust worker socket. The scoped admission, Process fence and receipt projection are implemented and covered by tests.",
-        "Run the paired already-applied container proof on the disposable nested Gateway and Node."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:55:47Z",
         "approved_by": "delegated-parent",
@@ -96,12 +93,13 @@
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/core_ops/mod.rs"
         ],
-        "status": "blocked",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
-        "uses_orbit_nats": true
+        "uses_orbit_nats": true,
+        "commit": "3d60388725"
       },
       "kind": "analytics.update",
-      "stage": "blocked",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "analytics-update-paired-preflight",
@@ -112,11 +110,21 @@
           "verdict": "failed",
           "verified_at": "2026-12-02T13:54:35.842Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/analytics/update/proof.yaml"
+        },
+        {
+          "case_id": "analytics-update-already-applied",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/analytics/update/evidence/sabre-paired.json",
+          "notes": "Both ordinary Gateways projected v3.2.1 while preserving container identity and start time. Health, replay, and cleanup passed.",
+          "php_vs_rust_parity": true,
+          "run_id": "2c28681d-1fcf-46c1-b3c6-aa70980239b1",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T22:39:43.428Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/analytics/update/fixture/paired.yaml"
         }
       ]
     }
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T20:50:39Z"
+  "updated_at": "2026-12-02T22:39:43.428Z"
 }
