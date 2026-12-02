@@ -74,8 +74,7 @@
     "database.destroy": {
       "blockers": [
         "Durable worker fencing and database operation dispatch and receipt integration",
-        "Executor capabilities listed in implementation.missing_primitives",
-        "Unmanaged connection removal parity: stock deletes the record without an Operation; Rust refuses outside candidate scope"
+        "Executor capabilities listed in implementation.missing_primitives"
       ],
       "chart": {
         "approved_at": "2026-12-02T13:36:13Z",
@@ -136,6 +135,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:25:28.778Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database/read/public-ingress.yaml"
+        },
+        {
+          "case_id": "database-destroy-public-unmanaged-record",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database/destroy/evidence/public-paired-record.json",
+          "notes": "Both public listeners use PHP for unmanaged record deletion. Both returned HTTP 200 with equivalent connection data and absent fixture records. Managed Rust destroy remains unproven.",
+          "php_vs_rust_parity": false,
+          "run_id": "9f2ccbf1-ceab-47f8-823b-ee7f92488f6d",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T16:16:24Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database/destroy/public-paired.yaml"
         }
       ]
     },
@@ -391,5 +400,5 @@
   },
   "owner_instance": "mig-database",
   "schema_version": 1,
-  "updated_at": "2026-12-02T16:04:04Z"
+  "updated_at": "2026-12-02T16:16:24Z"
 }
