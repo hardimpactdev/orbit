@@ -27,7 +27,6 @@ case ${3:-} in
         printf '/opt/orbit-clients/proof-client/proof-fixture.conf\n' >"$work/deb/DEBIAN/conffiles"
         dpkg-deb --root-owner-group --build "$work/deb" "public/apt/$deb"
         sed -i 's/^Version: .*/Version: 2.0.0/' "$work/deb/DEBIAN/control"
-        printf 'updated default\n' >"$work/deb/opt/orbit-clients/proof-client/proof-fixture.conf"
         dpkg-deb --root-owner-group --build "$work/deb" "public/apt/${deb/1.0.0/2.0.0}"
         sed -i 's/^Package: .*/Package: orbit-proof-neighbor/; s/^Version: .*/Version: 1.0.0/' "$work/deb/DEBIAN/control"
         rm -r "$work/deb/opt"
