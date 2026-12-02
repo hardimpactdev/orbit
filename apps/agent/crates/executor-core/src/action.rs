@@ -337,6 +337,8 @@ actions! {
     JsonEnsure = "json.ensure", Host, Node, fenced;
     /// Read the kernel boot id (ADR 0271 N3). Read-only. Its target is the Node.
     MachineBootRead = "machine.boot.read", Host, Node, read_only;
+    /// Read the running kernel release.
+    MachineKernelRead = "machine.kernel.read", Host, Node, read_only;
     /// Request one reboot of this machine, at most once for the step reference the order carries (ADR 0271 N3).
     /// Its target is the Node.
     MachineReboot = "machine.reboot", Host, Node, fenced, once_per_order;

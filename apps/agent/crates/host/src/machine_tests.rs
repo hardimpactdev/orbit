@@ -143,6 +143,31 @@ fn boot_read_returns_the_kernel_boot_id() {
 }
 
 #[test]
+fn kernel_read_requires_one_bounded_release_line() {
+    let host = Host::with_boot();
+    let path = host.path("/proc/sys/kernel/osrelease");
+    fs::write(&path, b"6.14.0-42-generic\n").expect("release fixture");
+    assert_eq!(
+        super::kernel_read(&host, &json!({})).expect("read").release,
+        "6.14.0-42-generic"
+    );
+    assert_eq!(
+        super::kernel_read(&host, &json!({"path": "/elsewhere"}))
+            .expect_err("fixed source")
+            .code,
+        "host.input_invalid"
+    );
+    for malformed in [b"6.14\nextra\n".as_slice(), &vec![b'a'; 257]] {
+        fs::write(&path, malformed).expect("malformed fixture");
+        assert_eq!(
+            super::kernel_read(&host, &json!({})).expect_err("malformed").code,
+            "machine.kernel_read_failed"
+        );
+    }
+    assert!(host.reboots.borrow().is_empty());
+}
+
+#[test]
 fn the_marker_is_synced_before_the_reboot_command() {
     let host = Host::with_boot();
     let wanted = marker_bytes(STEP, BOOT);

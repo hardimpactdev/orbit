@@ -153,7 +153,6 @@
         "commit": null,
         "missing_primitives": [
           "Due-marker stat including UTC mtime and authoritative absence",
-          "Typed running kernel release read",
           "Bounded systemd failed-unit list"
         ],
         "rust_modules": [],
@@ -220,5 +219,5 @@
   },
   "owner_instance": "mig-instance-fleet",
   "schema_version": 1,
-  "updated_at": "2026-12-02T19:24:59Z"
+  "updated_at": "2026-12-02T20:15:11Z"
 }

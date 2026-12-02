@@ -191,6 +191,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `incus.volume.snapshot.ensure` | One snapshot of one custom storage volume, or its absence | Built; [its contract](#incusvolumesnapshotensure) | Creating and deleting one custom volume snapshot. Rename and restore are separate operations |
 | `json.ensure` | Keys of one JSON file, each present with a value or absent | Built | The JSON merges of `instance.prepare` |
 | `machine.boot.read` | The kernel boot id of the machine the executor runs on | Built; [its contract](#the-machine-boot-id) | The boot-id read of `fleet.reboot` |
+| `machine.kernel.read` | The running kernel release of the machine | Built; [its contract](#the-machine-boot-id) | Fleet reboot assessment |
 | `machine.reboot` | One reboot of that machine, once for the step reference its order carries | Built; [its contract](#the-machine-boot-id) | The reboot of `fleet.reboot` |
 | `mysql.database.ensure` | One MySQL database, present or absent | Built | The database of `database.create` and `database.destroy` |
 | `mysql.dump` | One snapshot file of one MySQL database | Built | The database copy of `instance.clone` |
@@ -491,6 +492,7 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | `dotenv.ensure` | Path, the user who must own the file, and key/value pairs; optionally `at` (feature `dotenv.ensure_at`) | Replaces each named key and copies a value as text. See below. |
 | `json.ensure` | Path, owner and mode, and `keys`: each a `pointer` with `state` `present` and a `value`, or `absent`; optionally `at` (feature `json.ensure_at`) | Sets or removes each key, writes a changed file as `file.ensure` does, and reads it back. See below. |
 | `machine.boot.read` | No fields | Reads `/proc/sys/kernel/random/boot_id` and answers `{"boot_id"}`. Changes nothing. See [The machine boot id](#the-machine-boot-id). |
+| `machine.kernel.read` | No fields | Reads `/proc/sys/kernel/osrelease` and answers `{"release"}`. Changes nothing. |
 | `machine.reboot` | `marker`, one absolute path | Writes the order's `operation` value and the current boot id, syncs that file, then runs `/usr/bin/systemctl reboot` once for that step. See [The machine boot id](#the-machine-boot-id). |
 | `mysql.database.ensure` | `host`, `port`, `user`, `password_file`, `catalog`, `database`, `state` `present` or `absent` | Creates or drops that one database and reads it back. See [Databases](#databases). |
 | `mysql.dump` | The session fields, `server`, `connection`, `database` and `path` | Writes one snapshot of that database and answers its digest and size. See [Databases](#databases). |
@@ -742,6 +744,8 @@ So `account.ensure` meets the [five conditions](#what-a-primitive-may-be). It is
 #### The machine boot id
 
 `machine.boot.read` reads the kernel boot id and changes nothing. Its input is `{}`. It opens `/proc/sys/kernel/random/boot_id` without following a link and answers `{"boot_id"}`, the UUID on that one line. A missing file, a link, a folder, or any other bytes fail `machine.boot_read_failed`. It runs no command, writes no journal record, and takes no target lock.
+
+`machine.kernel.read` accepts `{}` and returns the running release from procfs. The read requires one line of 1 to 255 printable ASCII characters without spaces. A missing, linked, oversized, or malformed release file fails with `machine.kernel_read_failed`.
 
 `machine.reboot` requests one reboot of the machine, once for the step its order names. Its input is `{"marker"}`, an absolute path with one spelling. The line it writes first is the order's `operation` value: 1 to 128 characters of letters, digits, `.`, `_`, `:` and `-`.
 
