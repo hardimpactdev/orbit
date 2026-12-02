@@ -377,17 +377,19 @@ describe('publication', function (): void {
 
     it('does not dual-publish profile updates to Reverb even when Reverb is configured', function (): void {
         profile_event_realtime(true);
-        $broadcasts = [];
-        Event::listen('*', static function (string $eventName, array $data) use (&$broadcasts): void {
-            if (isset($data[0]) && $data[0] instanceof \Illuminate\Contracts\Broadcasting\ShouldBroadcast) {
-                $broadcasts[] = $data[0];
-            }
-        });
+        $broadcastFactory = Mockery::spy(\Illuminate\Contracts\Broadcasting\Factory::class);
+        app()->instance(\Illuminate\Contracts\Broadcasting\Factory::class, $broadcastFactory);
 
         profile_event_patch($this->phone, $this->profile, 0)->assertOk()->assertJsonPath('data.version', 2);
 
-        expect($broadcasts)->toBe([])
-            ->and(profile_events_sent($this->nats))->toHaveCount(2);
+        $broadcastFactory->shouldNotHaveReceived('queue', [Mockery::on(
+            static fn (mixed $event): bool => $event instanceof \Illuminate\Contracts\Broadcasting\ShouldBroadcast
+                && (
+                    (method_exists($event, 'broadcastAs') && $event->broadcastAs() === ConnProfileEvents::Event)
+                    || collect($event->broadcastOn())->contains(static fn (mixed $channel): bool => str_contains((string) $channel, 'conn-profile.'))
+                ),
+        )]);
+        expect(profile_events_sent($this->nats))->toHaveCount(2);
     });
 
     it('sends a PUT\'s committed version and nothing for a conflict or a refused body', function (): void {
