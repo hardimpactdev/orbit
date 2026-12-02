@@ -17,6 +17,7 @@ exec 8>"$base/driver.lock"
 flock -w 175 8
 clone=$((1000000000 + 16#${fixture:4:7} * 3 + 1))
 unit="$fixture-services.service"
+broker="$fixture-power-broker.service"
 in_fixture() { "$base/runtime" inside "$@"; }
 guest() { incus --force-local --project orbit-instances exec "instance-$1" -- "${@:2}"; }
 site() {
@@ -63,6 +64,13 @@ print(json.dumps({"http_status": int(sys.argv[2]), "body": {"data": safe}}, sepa
 }
 prepare() {
     "$base/incus-fixture" prepare "$fixture" >"$base/guests.json"
+    systemd-run --quiet --unit="$broker" --property=RuntimeMaxSec=22min "$base/runtime" power-broker
+    for _ in {1..20}; do
+        [[ -f $base/power-broker-ready ]] && break
+        systemctl is-active --quiet "$broker" || return 1
+        sleep .25
+    done
+    [[ -f $base/power-broker-ready ]]
     systemd-run --quiet --unit="$unit" --property=RuntimeMaxSec=22min \
         --property="WorkingDirectory=$base" --property="StandardOutput=append:$base/services.log" \
         --property="StandardError=append:$base/services.log" "$base/runtime" launch
@@ -133,25 +141,46 @@ def safe(text):
 op = db.execute("select status,error_code,current_step from operations where id=? and kind=?", (id,"instance.destroy")).fetchone()
 if op is None:
     sys.exit(0)
+executor = base / "executor.log"
+if executor.exists():
+    prefix = f"{id}:discard discard failed: "
+    for line in executor.read_text().splitlines():
+        if line.startswith(prefix):
+            detail = re.sub(r"/\S+", "<path>", line[len(prefix):])
+            if re.fullmatch(r"[a-zA-Z0-9._:;()=<> ,!-]{1,280}", detail):
+                print("Destroy discard:", detail, file=sys.stderr)
 sent, done = db.execute(
     "select count(first_order_expires_ms),sum(status=?) from operation_engine_steps where operation_id=?",
     ("done",id),
 ).fetchone()
 print("Destroy state:", *(safe(field) for field in op), "sent", sent, "done", done or 0, file=sys.stderr)
 for row in db.execute(
-    "select name,status,error_code from operation_engine_steps where operation_id=? and status in (?,?)",
+    "select name,status,error_code,error_detail from operation_engine_steps where operation_id=? and status in (?,?)",
     (id,"failed","sent"),
 ):
-    print("Destroy step:", *(safe(field) for field in row), file=sys.stderr)
+    print("Destroy step:", *(safe(field) for field in row[:3]), file=sys.stderr)
+    detail = row[3] or ""
+    notes = ("Failed to connect to bus", "No such file or directory", "Operation not permitted",
+             "Permission denied", "systemd-run", "nsenter", "legacy discard did not report a terminal result",
+             "orbit-instance-power: Refused", "Unit has failed", "Failed to start transient service",
+             "unable to start", "name already in use", "Failed with result")
+    for index, note in enumerate(notes):
+        if note in detail:
+            print("Destroy detail category:", index + 1, file=sys.stderr)
 ' "$base"
 }
 cleanup() {
-    local failure=0 helper="orbit-instance-power-$clone.service" command pid
+    local failure=0 helper="orbit-instance-power-$clone.service" command mounts
     diagnose || true
+    if [[ $(systemctl show "$broker" -p LoadState --value) != not-found ]]; then
+        systemctl stop "$broker" || failure=1
+        systemctl reset-failed "$broker" 2>/dev/null || true
+    fi
+    [[ $(systemctl show "$broker" -p LoadState --value) == not-found ]] || failure=1
     if [[ $(systemctl show "$helper" -p LoadState --value) != not-found ]]; then
-        pid=$(cat "$base/service-pid")
         command=$(systemctl show "$helper" -p ExecStart --value)
-        if [[ $pid =~ ^[1-9][0-9]*$ && $command == *"nsenter -t $pid -m -n -- /usr/local/libexec/orbit-instance-power discard --instance $clone"* ]]; then
+        mounts=$(systemctl show "$helper" -p BindPaths --value)
+        if [[ $mounts == *"$base/orbit-data/hibernation"* && $command == *"/usr/local/libexec/orbit-instance-power discard --instance $clone"* ]]; then
             systemctl stop "$helper" || failure=1
             systemctl reset-failed "$helper" 2>/dev/null || true
         else

@@ -23,8 +23,10 @@ app_env() {
     export CACHE_STORE=file ORBIT_GATEWAY_QUEUE_DRIVER=database LOG_CHANNEL=stderr
     export ORBIT_ENGINE_KINDS=instance.destroy ORBIT_DOCUMENT_CLEANUP_RUNTIME=/var/lib/orbit/documents
     export ORBIT_AGENT_DELIVERY="$base/delivery.json"
-    export ORBIT_SWAMP_SSH_PUBLIC_KEY
+    export ORBIT_SWAMP_ADDRESS=127.0.0.3 ORBIT_SWAMP_CA_PATH="$base/vault-ca.pem"
+    export ORBIT_SWAMP_SSH_PUBLIC_KEY ORBIT_SWAMP_RUN_TOKEN
     ORBIT_SWAMP_SSH_PUBLIC_KEY=$(cat "$base/host.pub")
+    ORBIT_SWAMP_RUN_TOKEN=$(cat "$base/vault-token")
     unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
     export APP_KEY
     APP_KEY=$(cat "$base/app-key")
@@ -95,12 +97,15 @@ wait_for() {
     return 1
 }
 start() {
-    mkdir -p "$base"/{run,libexec,orbit-user,orbit-data/executor,orbit-etc/executor,caddy,caddy-data,shm,work,cache,home/ca,storage/framework/cache/data,storage/framework/views,storage/framework/sessions,storage/logs}
+    mkdir -p "$base"/{run,libexec,orbit-user,orbit-data/executor,orbit-etc/executor,caddy,caddy-data,caddy-home,shm,work,tmp,cache,home/ca,storage/framework/cache/data,storage/framework/views,storage/framework/sessions,storage/logs}
     chmod 755 "$base/run" "$base/caddy"
+    chmod 1777 "$base/tmp"
     cp -a /etc/ufw "$base/ufw"
     cp /etc/passwd "$base/passwd"
     grep -q '^orbit-executor-relay:' "$base/passwd" || printf 'orbit-executor-relay:x:61890:61890::/nonexistent:/usr/sbin/nologin\n' >>"$base/passwd"
-    chown root:caddy "$base/caddy"
+    chown root:caddy "$base/caddy" "$base/caddy-data"
+    chown caddy:caddy "$base/caddy-home"
+    chmod 2775 "$base/caddy-data"
     cat >"$base/systemctl" <<'SHIM'
 #!/bin/sh
 set -eu
@@ -109,38 +114,46 @@ exec /usr/bin/caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
 SHIM
     chmod 755 "$base/systemctl"
 
-    cp -a /usr/local/libexec/. "$base/libexec/"
     install -m 755 "$base/stock/swamp/ansible/files/instance-container-power.py" "$base/libexec/orbit-instance-power"
-    cp --preserve=mode /usr/bin/systemd-run "$base/systemd-run.real"
     cat >"$base/systemd-run" <<RUN_HELPER
 #!/bin/bash
 set -euo pipefail
 [[ \$# == 9 && \$1 == --unit=orbit-instance-power-$clone && \$2 == --wait && \$3 == --pipe &&
    \$4 == --collect && \$5 == --quiet && \$6 == /usr/local/libexec/orbit-instance-power &&
    \$7 == discard && \$8 == --instance && \$9 == $clone ]]
-exec "$base/systemd-run.real" "\${@:1:5}" /usr/bin/nsenter -t $$ -m -n -- "\${@:6}"
+# The executor has a private network namespace. The outer broker reaches the real system manager.
+touch "$base/power-request"
+for attempt in {1..500}; do
+    [[ -s "$base/power-status" ]] && break
+    sleep .1
+done
+read -r status <"$base/power-status"
+[[ \$status =~ ^[0-9]{1,3}\$ ]] && (( status <= 255 ))
+cat "$base/power-stdout"
+cat "$base/power-stderr" >&2
+exit "\$status"
 RUN_HELPER
     chmod 755 "$base/systemd-run"
 
     mount --make-rprivate /
     mount --bind "$base/run" /run
-    mkdir -p /run/systemd /run/dbus
-    touch /run/systemd/private /run/dbus/system_bus_socket
-    mount --bind /proc/1/root/run/systemd/private /run/systemd/private
-    mount --bind /proc/1/root/run/dbus/system_bus_socket /run/dbus/system_bus_socket
-    mount --bind "$base/libexec" /usr/local/libexec
     mount --bind "$base/orbit-etc" /etc/orbit
     mount --bind "$base/orbit-data" /var/lib/orbit
     mount --bind "$base/orbit-user" /home/orbit
     mount --bind "$base/caddy" /etc/caddy
     mount --bind "$base/caddy-data" /data/caddy
+    mount --bind "$base/caddy-home" /var/lib/caddy
     mount --bind "$base/shm" /dev/shm
     mount --bind "$base/work" /var/tmp
+    mount --bind "$base/tmp" /tmp
     mount --bind "$base/ufw" /etc/ufw
     mount --bind "$base/passwd" /etc/passwd
     mount --bind "$base/systemctl" /usr/bin/systemctl
     mount --bind "$base/systemd-run" /usr/bin/systemd-run
-    mkdir -p /run/lock /data/caddy/orbit/hibernation /dev/shm/orbit/hibernation
+    mkdir -p /run/lock /data/caddy/orbit/hibernation /dev/shm/orbit/hibernation "/var/lib/orbit/hibernation/instances/$clone"
+    touch "/var/lib/orbit/hibernation/instances/$clone/plan"
+    chown root:caddy /data/caddy/orbit /data/caddy/orbit/hibernation
+    chmod 2775 /data/caddy/orbit /data/caddy/orbit/hibernation
     ip link set lo up
     printf '%s\n' "$$" >"$base/service-pid"
 
@@ -168,6 +181,12 @@ RUN_HELPER
             touch "$path"
         fi
     done < <(owned_paths)
+    for id in "$clone" "$sibling"; do
+        log="/data/caddy/orbit/hibernation/app-instance-$id.log"
+        touch "$log"
+        chown caddy:caddy "$log"
+        chmod 660 "$log"
+    done
 
     touch "$base/gateway.sqlite"
     printf 'base64:%s\n' "$(openssl rand -base64 32)" >"$base/app-key"
@@ -178,7 +197,7 @@ RUN_HELPER
     app_env
     php_fixture nats-config
 
-    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=Destroy-Proof-CA \
+    openssl req -x509 -newkey rsa:4096 -nodes -days 1 -subj /CN=Destroy-Proof-CA -addext 'basicConstraints=critical,CA:TRUE' \
         -keyout "$base/ca.key" -out "$base/home/ca/root.pem" >/dev/null 2>&1
     for role in clone sibling; do
         if [[ $role == clone ]]; then id=$clone; domain="$fixture-copy.test"; else id=$sibling; domain="$fixture-sibling.test"; fi
@@ -199,6 +218,7 @@ RUN_HELPER
     grep -Fq "$fixture-sibling.test" /etc/caddy/Caddyfile
     chown root:caddy /etc/caddy/Caddyfile
     chmod 640 /etc/caddy/Caddyfile
+    runuser -u caddy -- /usr/bin/caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >"$base/caddy-validation.log" 2>&1
     cp "$base/public" /etc/orbit/executor/gateway.pub
     printf 'power\nhost\nincus\nfirewall\n' >/etc/orbit/executor/enabled
     printf '2\n' >/etc/orbit/executor/node
@@ -212,6 +232,8 @@ RUN_HELPER
         "$@" </dev/null >"$base/$name.log" 2>&1 &
         names[$!]=$name
     }
+    launch_service vault-relay python3 "$base/swamp-relay.py" inner "$base"
+    wait_for curl --noproxy '*' -fsS --max-time 1 --cacert "$base/vault-ca.pem" --resolve swamp.orbit:443:127.0.0.3 https://swamp.orbit/ready
     launch_service nats "$base/nats-server" -c "$base/nats.conf"
     wait_for grep -F 'Server is ready' "$base/nats.log"
     if [[ $(cat "$base/owner") == rust ]]; then
@@ -235,9 +257,26 @@ RUN_HELPER
     exit 1
 }
 
+power_broker() {
+    local unit="orbit-instance-power-$clone" status=0
+    [[ $(systemctl show "$unit.service" -p LoadState --value) == not-found ]]
+    touch "$base/power-broker-ready"
+    while [[ ! -e $base/power-request ]]; do sleep .25; done
+    [[ -d $base/orbit-data/hibernation && -d $base/shm/orbit/hibernation && -x $base/libexec/orbit-instance-power ]]
+    systemd-run --unit="$unit" --wait --pipe --collect --quiet \
+        --property="BindPaths=$base/orbit-data/hibernation:/var/lib/orbit/hibernation $base/shm/orbit/hibernation:/dev/shm/orbit/hibernation" \
+        --property="BindReadOnlyPaths=$base/libexec/orbit-instance-power:/usr/local/libexec/orbit-instance-power" \
+        /usr/local/libexec/orbit-instance-power discard --instance "$clone" \
+        >"$base/power-stdout" 2>"$base/power-stderr" || status=$?
+    printf 'Destroy legacy unit exit: %s\n' "$status" >>"$base/services.log"
+    printf '%s\n' "$status" >"$base/power-status.tmp"
+    mv -- "$base/power-status.tmp" "$base/power-status"
+}
+
 case "$action" in
     launch) exec unshare --net --mount -- "$base/runtime" services ;;
     services) start ;;
+    power-broker) power_broker ;;
     inside)
         pid=$(cat "$base/service-pid")
         [[ $pid =~ ^[1-9][0-9]*$ ]] && grep -zFxq -- "$base/runtime" "/proc/$pid/cmdline"
@@ -254,6 +293,7 @@ case "$action" in
     absent)
         [[ $# == 1 && $1 == "$clone" ]]
         [[ $(acl_exists) == False ]]
+        [[ ! -e /var/lib/orbit/hibernation/instances/$clone ]]
         rules=$(ufw status numbered)
         ! grep -Fq "orbit:instance-$clone-" <<<"$rules" || exit 1
         while IFS= read -r path; do

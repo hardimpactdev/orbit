@@ -25,7 +25,7 @@ git -C "$repo" archive "$revision" apps/gateway packages/php-sdk swamp/ansible/f
 # Candidate-only Gateway edits may be underway. The PHP leg uses its stock source.
 cp -a --reflink=auto "$repo/apps/gateway/vendor" "$bundle/stock/apps/gateway/vendor"
 install -m 700 "$here/"{driver,runtime,incus-fixture} "$bundle"
-install -m 600 "$here/fixture.php" "$here/../sleep/node-bus.py" "$bundle"
+install -m 600 "$here/fixture.php" "$here/swamp-relay.py" "$here/../sleep/node-bus.py" "$bundle"
 install -m 755 "$MIG_DESTROY_NATS" "$bundle/nats-server"
 install -m 755 "$MIG_DESTROY_EXECUTOR" "$bundle/executor"
 sha=$(sha256sum "$bundle/executor" | cut -d ' ' -f1)
