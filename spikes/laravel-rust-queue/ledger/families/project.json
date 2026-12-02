@@ -4,7 +4,7 @@
   "operations": {
     "project.detect": {
       "blockers": [
-        "Run the actual GitHub head and tree reads and the authenticated native workflow callback. The configured socket proof pairs settlement of a fixture unchanged-source receipt."
+        "Pair live native Swamp dispatch, vault custody and terminal delivery through the Gateway. The TLS pair runs the real head/tree commands and unchanged selector with fixture Swamp frames."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:37:58Z",
@@ -120,12 +120,22 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T17:01:21.244Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/project/provider-pair.yaml"
+        },
+        {
+          "case_id": "project-forge-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/project/evidence/wave6-forge-pair.json",
+          "notes": "Paired ordinary Gateway and TLS forge behavior. Swamp control frames remain a fixture boundary.",
+          "php_vs_rust_parity": true,
+          "run_id": "d6206953-7889-46e0-becf-2dbeab2d4c00",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T18:48:40.122Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/project/forge-pair.yaml"
         }
       ]
     },
     "project.observe": {
       "blockers": [
-        "Run the native watched-PR read and prove refresh of an existing findings index. The configured socket proof pairs the scheduled admission and settlement of a fixture without an index."
+        "Pair live native Swamp dispatch and the refresh of an existing findings index. The TLS pair runs the real watched-PR command with fixture Swamp frames and an empty index."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:37:58Z",
@@ -222,12 +232,22 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T17:01:21.244Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/project/provider-pair.yaml"
+        },
+        {
+          "case_id": "project-forge-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/project/evidence/wave6-forge-pair.json",
+          "notes": "Paired ordinary Gateway and TLS forge behavior. Swamp control frames remain a fixture boundary.",
+          "php_vs_rust_parity": true,
+          "run_id": "d6206953-7889-46e0-becf-2dbeab2d4c00",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T18:48:40.122Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/project/forge-pair.yaml"
         }
       ]
     },
     "project.pr_merge": {
       "blockers": [
-        "Prove scoped token issue, expected-head PUT and token revoke through native dispatch. The configured socket proof pairs supplied success and refusal receipts. Fixture timeout readback succeeded only in the candidate."
+        "Pair live native Swamp dispatch and vault/terminal delivery. The TLS pair runs the authenticated mint route, scoped grant, one expected-head PUT, revoke and both timeout verdicts using fixture Swamp frames."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:37:58Z",
@@ -241,7 +261,7 @@
       },
       "family": "project",
       "implementation": {
-        "commit": "ca3955c0bb1cc252c5d7a288950f2bc38930ec85",
+        "commit": "ddd2a26b56",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/conn_tasks/project.rs",
@@ -324,6 +344,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T17:01:21.244Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/project/provider-pair.yaml"
+        },
+        {
+          "case_id": "project-forge-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/project/evidence/wave6-forge-pair.json",
+          "notes": "Paired ordinary Gateway and TLS forge behavior. Swamp control frames remain a fixture boundary.",
+          "php_vs_rust_parity": true,
+          "run_id": "d6206953-7889-46e0-becf-2dbeab2d4c00",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T18:48:40.122Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/project/forge-pair.yaml"
         }
       ]
     },

@@ -1,0 +1,34 @@
+{
+  "scenario_id": "project-forge-pair",
+  "run_id": "d6206953-7889-46e0-becf-2dbeab2d4c00",
+  "job": "compare",
+  "assert_step": "verify-parity-and-cleanup",
+  "assert_step_status": "succeeded",
+  "verified_at": "2026-12-02T18:48:40.122Z",
+  "duration_ms": 18114,
+  "source_tree": "5899586f080fa80c4941dfbf62a4033b47fe2b79",
+  "php_vs_rust_parity": true,
+  "expected_and_observed": {
+    "detect": [
+      "read_admitted_head",
+      "read_exact_commit_tree",
+      "unchanged_inspection"
+    ],
+    "observe": [
+      "read_watched_pr",
+      "closed_pr_43",
+      "no_findings_index"
+    ],
+    "merge": [
+      "scoped_write_issue",
+      "expected_head_squash_once",
+      "write_revoke",
+      "confirmed_timeout_succeeds",
+      "unconfirmed_timeout_refuses",
+      "successful_timeout_readback_clears_native_error"
+    ],
+    "fixture_leftovers": 0
+  },
+  "scope": "Ordinary Gateway admission, scheduled Observe admission, native GitHub command and selector execution against a live loopback TLS forge, and stock versus Rust settlement. Swamp dispatch, vault copies and native terminal history use fixture frames. The merge command timeout is shortened for the fixture.",
+  "rust_worker_sha256": "0aeecce05d20e51f36e6d14e782eae8e66b04a7de7c2a0f9991d025e70dacdda"
+}

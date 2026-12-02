@@ -139,6 +139,8 @@ API responses, the SDK, MCP tools, and CLI JSON expose these fields:
 
 Project maintenance and PR merge requests use the same public routes on a development Gateway with the Project worker enabled. The API returns an Operation ID to poll for the recorded result. A keyed retry of a Routine or PR merge reuses the admitted Operation. [Project socket settings](/reference/gateway-environment#rust-development-sockets)
 
+Both Project merge owners check the admitted pull request after an ambiguous squash timeout and token cleanup. The merge result requires a confirmed commit on the admitted head and base. [Project PR merge](/cli/project/pr-merge)
+
 ### Project codes
 
 Each Project gets a unique three-letter uppercase `code`, derived from its slug unless sent on `POST /api/v1/projects`. The code stays fixed when the slug changes.
