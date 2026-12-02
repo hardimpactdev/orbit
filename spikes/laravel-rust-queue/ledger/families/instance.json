@@ -229,7 +229,7 @@
     "instance.destroy": {
       "blockers": [
         "Register the handler and advertise its plan in the tracked Rust worker.",
-        "Finish the paired proof against the isolated non-default development clone and private Route."
+        "Run the paired proof from the branch registration."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:25:56Z",
@@ -257,12 +257,12 @@
       "swamp_proofs": [
         {
           "case_id": "force-destroy-development-clone",
-          "evidence_path": null,
-          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
-          "php_vs_rust_parity": false,
-          "run_id": null,
-          "verdict": "planned",
-          "verified_at": null,
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/destroy/evidence/paired.json",
+          "notes": "Live PHP and Rust matched public and machine effects, including 23 signed sends per leg, with zero leftovers. PHP run 9a47e3b9-d9d7-4bc8-804d-f9dd858958e3. The Rust worker required temporary registration.",
+          "php_vs_rust_parity": true,
+          "run_id": "c68fd2b9-1c67-4ae0-82ec-0ea8df50e8bb",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T22:26:49Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/destroy/proof.yaml"
         }
       ]
@@ -1147,5 +1147,5 @@
   },
   "owner_instance": "mig-instance-shark",
   "schema_version": 1,
-  "updated_at": "2026-12-02T22:08:46Z"
+  "updated_at": "2026-12-02T22:26:49Z"
 }
