@@ -186,8 +186,14 @@ actions! {
     /// Apply one set of configuration files that share a lock: guard, write, validate, load, and roll back on failure
     /// (ADR 0271 N3). Its target is the Node, so the Node's sets apply one at a time.
     ConfigApply = "config.apply", Host, Node, fenced;
+    /// Inspect one existing Conn project, recording a witness for its server state and sealing its provider catalogue.
+    ConnGuestProjectInspect = "conn.guest_project.inspect", Host, Node, fenced, at_most_once, issues_once;
     /// Issue one session in a local guest, with the credential sealed to the order's recipient. Its target is the Node.
     ConnGuestSessionIssue = "conn.guest_session.issue", Host, Node, issues_once;
+    /// Read the acceptance of an exact first-message identity in one verified guest Conn thread.
+    ConnGuestThreadRead = "conn.guest_thread.read", Host, Node, fenced, at_most_once, issues_once;
+    /// Submit one signed first message to a verified guest Conn thread.
+    ConnGuestThreadSend = "conn.guest_thread.send", Host, Node, fenced, at_most_once, issues_once;
     /// Issue one pairing link of a Conn Server, its code sealed to the Gateway (ADR 0271 N3). Its target is the Node.
     ConnPairingIssue = "conn.pairing.issue", Host, Node, issues_once;
     /// Make one folder a project of a Conn Server (ADR 0271 N3). Its target is the Node.

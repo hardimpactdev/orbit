@@ -47,6 +47,12 @@ impl<'a, S: System> Server<'a, S> {
             environment_id,
             ..
         } = request;
+        Self::open_target(system, at, binary, home, *uid, *gid, environment_id)
+    }
+
+    pub(crate) fn open_target(
+        system: &'a S, at: &'a At, binary: &'a str, home: &'a str, uid: u32, gid: u32, environment_id: &'a str,
+    ) -> Result<Self, Failure> {
         let known_binary = matches!(
             Path::new(binary).file_name().and_then(|name| name.to_str()),
             Some("conn-server" | "t3")
@@ -58,8 +64,8 @@ impl<'a, S: System> Server<'a, S> {
         if !bounded(binary)
             || !bounded(home)
             || !known_binary
-            || *uid == 0
-            || *gid == 0
+            || uid == 0
+            || gid == 0
             || !environment_valid
         {
             return Err(invalid("guest binary, home, uid, gid or environment_id"));
@@ -76,12 +82,12 @@ impl<'a, S: System> Server<'a, S> {
             binary,
             home,
             environment_id,
-            uid: *uid,
-            gid: *gid,
+            uid,
+            gid,
         })
     }
 
-    fn check_binary(&self) -> Result<(), Failure> {
+    pub(crate) fn check_binary(&self) -> Result<(), Failure> {
         let untrusted = || {
             Failure::new(
                 "conn.binary_untrusted",
@@ -121,7 +127,7 @@ impl<'a, S: System> Server<'a, S> {
         Ok(())
     }
 
-    fn check_environment(&self) -> Result<(), Failure> {
+    pub(crate) fn check_environment(&self) -> Result<(), Failure> {
         let changed = || {
             Failure::new(
                 "conn.environment_changed",
@@ -145,45 +151,69 @@ impl<'a, S: System> Server<'a, S> {
         Ok(())
     }
 
+    pub(crate) fn still(&self) -> Result<(), Failure> {
+        self.at
+            .still_with(&self.guest, |argv| {
+                At::query_local(self.system, Duration::from_secs(u64::from(SECONDS)), argv)
+            })
+            .map_err(|_| Failure::new(CODE, "the guest changed during the session call"))
+    }
+
+    pub(crate) fn guest(&self) -> &Guest {
+        &self.guest
+    }
+
+    pub(crate) fn version(&self) -> Result<String, Failure> {
+        let version = self.command("conn.version.read", &["--version"], false)?;
+        String::from_utf8(version).map(|version| version.trim().to_owned())
+            .map_err(|_| Failure::new(CODE, "the guest server version could not be read"))
+    }
+
+    pub(crate) fn revoke(&self, witness: &str) -> Result<(), Failure> {
+        self.command("conn.session.revoke", &["auth", "session", "revoke", witness], true).map(|_| ())
+    }
+
     pub(crate) fn json(&self, operation: &'static str, words: &[&str]) -> Result<Value, Failure> {
-        let still = || {
-            self.at
-                .still_with(&self.guest, |argv| {
-                    At::query_local(self.system, Duration::from_secs(u64::from(SECONDS)), argv)
-                })
-                .map_err(|_| Failure::new(CODE, "the guest changed during the session call"))
-        };
+        let bytes = self.command(operation, words, true)?;
+        serde_json::from_slice(&bytes).map_err(|_| command_failed(operation))
+    }
+
+    fn command(&self, operation: &'static str, words: &[&str], base_dir: bool) -> Result<Vec<u8>, Failure> {
         self.check_binary()?;
         self.check_environment()?;
-        still()?;
+        self.still()?;
         let mut argv = vec![self.binary.to_owned()];
         argv.extend(strings(words));
-        argv.extend(strings(&["--base-dir", self.home]));
+        if base_dir {
+            argv.extend(strings(&["--base-dir", self.home]));
+        }
         let call = self.at.exec_account(
             Duration::from_secs(u64::from(SECONDS)),
             self.uid,
             self.gid,
             &argv,
         );
-        let failed = || {
-            let code = if operation == "conn.session.issue" {
-                "conn.issue_outcome_unknown"
-            } else {
-                CODE
-            };
-            Failure::new(code, format!("{operation} gave no verified answer"))
-        };
+        let failed = || command_failed(operation);
         let answer = self
             .system
             .exec_bounded(SECONDS, &call, MAX_ANSWER)
             .map_err(|_| failed())?;
-        still().map_err(|_| failed())?;
+        self.still().map_err(|_| failed())?;
         self.check_environment().map_err(|_| failed())?;
         if answer.code != Some(0) {
             return Err(failed());
         }
-        serde_json::from_slice(&answer.stdout).map_err(|_| failed())
+        Ok(answer.stdout)
     }
+}
+
+fn command_failed(operation: &'static str) -> Failure {
+    let code = if operation == "conn.session.issue" {
+        "conn.issue_outcome_unknown"
+    } else {
+        CODE
+    };
+    Failure::new(code, format!("{operation} gave no verified answer"))
 }
 
 pub(crate) fn uuid(id: &str) -> bool {

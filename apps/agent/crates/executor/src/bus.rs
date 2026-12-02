@@ -241,7 +241,14 @@ const FEATURES: [Features; 8] = [
 /// Builds the capability report stored in KV `NODES`: enabled actions, which of them accept `<node>:<part>` targets,
 /// the optional inputs its actions take (`features`), version, and kernel clock synchronization state.
 fn capability_report(settings: &Settings) -> serde_json::Value {
-    capability_report_with(settings, super::transient_runtime_available())
+    let mut report = capability_report_with(settings, super::transient_runtime_available());
+    if settings.enabled.allows(orbit_executor_core::action::Action::ConnGuestThreadSend) {
+        if let Some(fingerprint) = super::conn_recipient_fingerprint() {
+            report["features"].as_array_mut().expect("capability features are an array")
+                .push(serde_json::json!(format!("conn.guest_thread.recipient.{fingerprint}")));
+        }
+    }
+    report
 }
 
 fn capability_report_with(settings: &Settings, transient_ready: bool) -> serde_json::Value {

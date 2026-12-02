@@ -141,7 +141,10 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `ca.trust.ensure` | One certificate in a trust store | Built | The trust steps of `route.publish_site` and `instance.prepare` |
 | `cgroup.busy.read` | Whether one cgroup path has a live member process, read only: busy, idle or absent | Built | Partial. A restart still needs the main PID, allowed workers, terminals and a readable child-cgroup layout. |
 | `config.apply` | One set of configuration files that share a lock | Built | `dns.publish_records`; the Caddy and PHP-FPM parts of `route.publish_site` and `route.withdraw_site` |
+| `conn.guest_project.inspect` | One existing Conn project and provider catalogue in a verified local Incus guest | Built ([contract](#the-conn-server-primitives)) | Workspace preparation of `conn.launch_inspect` |
 | `conn.guest_session.issue` | One Conn Server or T3 session in a verified local Incus guest | Built ([contract](#the-conn-server-primitives)) | The local session issue of `conn.environment_renew` |
+| `conn.guest_thread.read` | The acceptance of one exact first message in a verified guest Conn thread | Built ([contract](#the-conn-server-primitives)) | Acceptance recovery for `conn.launch_dispatch` |
+| `conn.guest_thread.send` | Submit one first message to a verified guest Conn thread | Built ([contract](#the-conn-server-primitives)) | First-message submission for `conn.launch_dispatch` |
 | `conn.pairing.issue` | One pairing link of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
 | `conn.project.ensure` | One project of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
 | `conn.session.issue` | One session of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
@@ -1396,6 +1399,12 @@ It meets the [five conditions](#what-a-primitive-may-be). It acts on one resourc
 An executor reports `hostname.ensure` in its actions from agent 0.42.0, so the Gateway admits a flow that uses it only on Nodes that report it. No flow sends it yet.
 
 #### The Conn Server primitives
+
+`conn.guest_project.inspect` takes the Incus guest in `at`, the absolute `workspace`, and a `server` with its pinned `binary`, state `home`, non-root numeric `uid` and `gid`, expected `environment_id`, and a leaf `witness_folder`. It connects to the server's literal loopback origin inside the verified guest and uses a one-minute session with orchestration read access. It returns the existing unarchived project's identity and a witness for the server database. The requested `seal_to` key encrypts the bounded provider catalogue. The Gateway selects the model from that catalogue.
+
+`conn.guest_thread.send` and `conn.guest_thread.read` take the same guest and server fields, the expected `incarnation`, and one sealed request. The executor opens it with the Node's root-owned mode-0600 raw X25519 `conn.key` beside its pinned Gateway public key. The envelope binds the action, target, Operation and expected incarnation. The open journal record omits the envelope, so recovery answers an interrupted send as uncertain. The read checks the exact project, thread, message ID and message digest in the Conn thread projection. The transport caps the projection at 1 MiB. Both actions return the accepted timestamp and incarnation. The capability report names `conn.guest_thread.recipient.<sha256>` for the public key fingerprint. The Gateway admits these actions only for the corresponding configured public key. Set `ORBIT_CONN_LAUNCH_RECIPIENTS` to a JSON object keyed by Node ID with each Node’s base64-encoded raw X25519 public key as its value, such as `{"42":"<base64 public key>"}`. Install that key’s raw 32-byte private half only in the corresponding Node’s `conn.key`.
+
+
 
 `conn.session.issue`, `conn.project.ensure` and `conn.pairing.issue` act on one Conn Server on the Node. Each takes `server`: `{"binary", "home", "user", "group"}`. The binary and the state home are absolute paths, and the account owns the home. They run the server's own local control plane, the commands `instance.t3` runs, with a fixed argv: `/usr/bin/setpriv --reuid <uid> --regid <gid> --clear-groups -- /proc/self/fd/<n> <command…> --base-dir <home>`. Each call runs under `timeout` 15 s with an empty environment.
 

@@ -9,6 +9,8 @@ use App\Domain\Operations\NativeRunCancellation;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationKinds;
 use App\Domain\Operations\OperationStore;
+use App\Infrastructure\Engine\RustReceiptPlan;
+use App\Infrastructure\Swamp\SwampDispatch;
 use App\Infrastructure\Swamp\SwampScheduleWorkflows;
 use App\Models\Instance;
 use App\Models\Operation;
@@ -25,6 +27,7 @@ final readonly class ConnLaunchNativeWork
         private OperationIdempotency $idempotency,
         private SwampScheduleWorkflows $vault,
         private NativeRunCancellation $cancellation,
+        private ConnLaunchReceiptPlan $receipts,
     ) {}
 
     public function inspect(Operation $launch, Instance $instance, ConnEnvironment $environment, ?stdClass $model): ?Operation
@@ -60,11 +63,11 @@ final readonly class ConnLaunchNativeWork
         return $this->state->admitDispatch($launch->id, $environmentId, $incarnation, $projectId, $model,
             fn (Operation $parent, bool $recover): Operation => $this->admit($parent, $instance, OperationKinds::ConnLaunchDispatch,
                 ConnLaunchInstances::key($parent, $recover ? 'reconcile' : 'dispatch', 'launch'),
-                ['action' => $recover ? 'reconcile-launch' : 'launch']));
+                ['action' => $recover ? 'reconcile-launch' : 'launch'], $environmentId));
     }
 
     /** @param array<string, mixed> $intent */
-    private function admit(Operation $launch, Instance $instance, string $kind, string $key, array $intent): Operation
+    private function admit(Operation $launch, Instance $instance, string $kind, string $key, array $intent, ?string $environmentId = null): Operation
     {
         $runtime = $instance->runtime()->firstOrFail();
         $input = ['launch_operation_id' => $launch->id, 'intent' => [
@@ -72,9 +75,34 @@ final readonly class ConnLaunchNativeWork
             'runtime' => ['project' => $runtime->incus_project, 'name' => $runtime->container_name, 'program' => $runtime->server()->program()],
         ]];
 
+        $recover = $intent['action'] === 'reconcile-launch';
+        $previous = $recover ? self::attempt($launch, 'launch_dispatch_operation_id') : null;
+        $rustRecovery = $previous !== null && RustReceiptPlan::owns($previous);
+        $target = $recover ? ($rustRecovery ? $previous->state['conn_launch_guest'] : null)
+            : $this->receipts->target($launch, $runtime, $environmentId ?? ($intent['environment_id'] ?? null));
+
         return $this->idempotency->under($kind, $key, hash('sha256', $kind."\0".$key),
-            fn (): Operation => $this->start->execute($kind, 'instance', $instance->id, $launch->node_id, $input,
-                $launch->triggered_by, $launch->request_id, lockKey: OperationStore::lockKey('conn_launch', $launch->id)), parent: $launch);
+            function () use ($kind, $instance, $launch, $input, $target, $recover): Operation {
+                $operation = $this->start->execute($kind, 'instance', $instance->id, $launch->node_id, $input,
+                    $launch->triggered_by, $launch->request_id, lockKey: OperationStore::lockKey('conn_launch', $launch->id), start: $target === null);
+                if ($target !== null && $operation->wasRecentlyCreated) {
+                    if ($kind === OperationKinds::ConnLaunchInspect) {
+                        $this->receipts->inspect($operation, $target);
+                    } else {
+                        $step = $this->receipts->dispatch($launch, $operation->id, $target, $recover);
+                        if ($step !== null) {
+                            $this->receipts->bindDispatch($operation, $step);
+                            $this->store->change($operation, ['state' => [...$operation->state, 'conn_launch_guest' => $target]]);
+                        } elseif ($recover) {
+                            throw new \LogicException('The frozen Conn acceptance read cannot be sealed for the admitted Node.');
+                        } else {
+                            app(SwampDispatch::class)->start($operation);
+                        }
+                    }
+                }
+
+                return $operation;
+            }, parent: $launch);
     }
 
     public static function attempt(Operation $launch, string $field): ?Operation
@@ -96,7 +124,13 @@ final readonly class ConnLaunchNativeWork
         if (($launch->state['launch_dispatch_copy_removed'] ?? null) === $dispatch->id) {
             return;
         }
-        $this->vault->deleteSecrets(ConnLaunchNativeProjection::Vault, [ConnLaunchNativeProjection::executionCopyKey($dispatch)]);
+        if (RustReceiptPlan::owns($dispatch)) {
+            if (! $this->cancellation->settled($dispatch) || data_get($dispatch->state, 'engine.receipt_plan.steps') !== null) {
+                throw new \LogicException('The Rust dispatch still owns its private order.');
+            }
+        } else {
+            $this->vault->deleteSecrets(ConnLaunchNativeProjection::Vault, [ConnLaunchNativeProjection::executionCopyKey($dispatch)]);
+        }
         DB::transaction(function () use ($launch, $dispatch): void {
             $parent = $this->state->locked($launch->id);
             if (($parent->state['launch_dispatch_operation_id'] ?? null) === $dispatch->id) {

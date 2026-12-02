@@ -79,6 +79,8 @@ pub async fn local_plans() -> Result<Json<serde_json::Value>, StatusCode> {
         "tool.update.r1",
         "tool.converge.r1",
         "cluster.router_set.r1",
+        "conn.launch_inspect.r1",
+        "conn.launch_dispatch.r1",
         "conn.environment_renew.r1",
         "conn.environment_restart.r1",
     ]

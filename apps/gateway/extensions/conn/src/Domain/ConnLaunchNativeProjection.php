@@ -4,18 +4,27 @@ declare(strict_types=1);
 
 namespace Orbit\Extensions\Conn\Domain;
 
+use App\Domain\Engine\EngineRun;
+use App\Domain\Executor\ExecutorOrderSigner;
 use App\Domain\Nodes\SwampNode;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
+use App\Domain\Operations\DirectOperationReceiptProjection;
+use App\Domain\Operations\OperationKinds;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Swamp\SwampCommandStep;
 use App\Infrastructure\Swamp\SwampSshExecutionInput;
 use App\Models\Node;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
 use App\Support\ValidatedData;
+use Illuminate\Support\Facades\DB;
+use JsonException;
 use Orbit\Extensions\Conn\Data\ConnLaunchRequestData;
+use RuntimeException;
 
-final readonly class ConnLaunchNativeProjection implements DirectOperationProjection
+final readonly class ConnLaunchNativeProjection implements DirectOperationProjection, DirectOperationReceiptProjection
 {
     public const string Vault = 'orbit-control-inputs';
 
@@ -61,6 +70,68 @@ final readonly class ConnLaunchNativeProjection implements DirectOperationProjec
         }
 
         return $this->direct->project($operation, $data, $inspect ? self::preparation($operation, $raw) : self::acceptance($raw));
+    }
+
+    public function applyReceipt(Operation $operation): void
+    {
+        DB::transaction(function () use ($operation): void {
+            $locked = Operation::query()->lockForUpdate()->findOrFail($operation->id);
+            if ($locked->status->terminal() || ! RustReceiptPlan::owns($locked)) {
+                return;
+            }
+            $engine = ValidatedData::object($locked->state['engine'] ?? []);
+            $outcome = ValidatedData::object($engine['receipt_outcome'] ?? []);
+            $status = ValidatedData::string($outcome['status'] ?? null);
+            if (! in_array($status, ['succeeded', 'failed', 'cancelled'], true)) {
+                throw new RuntimeException('conn.launch_receipt_invalid');
+            }
+            $data = [...(new EngineRun($locked->id, [],
+                ValidatedData::integer($engine['started_ms'] ?? null), ValidatedData::integer($engine['finished_ms'] ?? null)))->times(),
+                'status' => $status];
+            $step = OperationEngineStep::query()->where('operation_id', $locked->id)->where('name', ConnLaunchReceiptPlan::Step)->sole();
+            $inspect = $locked->kind === OperationKinds::ConnLaunchInspect;
+            $fallback = $inspect ? 'conn.launch_workspace_failed' : 'conn.launch_first_message_unconfirmed';
+            $result = [];
+            if ($status === 'succeeded') {
+                try {
+                    $result = $this->receipt($locked, $step, $inspect);
+                } catch (RuntimeException|JsonException|\InvalidArgumentException $exception) {
+                    $data['status'] = 'failed';
+                    $data['error_code'] = $fallback;
+                }
+            } elseif ($status === 'failed') {
+                $data['error_code'] = ($outcome['timed_out'] ?? false) === true ? 'operation.timed_out'
+                    : ($step->error_code === 'conn.launch_server_changed' ? $step->error_code : $fallback);
+            }
+
+            $step->forceFill(['output' => null])->save();
+            $this->direct->project($locked, $data, $result);
+        });
+    }
+
+    /** @return array<string,mixed> */
+    private function receipt(Operation $operation, OperationEngineStep $step, bool $inspect): array
+    {
+        $intent = ValidatedData::object($operation->input['intent']);
+        $action = $inspect ? ConnLaunchReceiptPlan::Inspect
+            : (($intent['action'] ?? null) === 'reconcile-launch' ? ConnLaunchReceiptPlan::Read : ConnLaunchReceiptPlan::Send);
+        if ($step->status !== 'done' || $step->action !== $action || $step->node_id !== $operation->node_id
+            || $step->target !== (string) $operation->node_id || $step->first_order_expires_ms === null) {
+            throw new RuntimeException('conn.launch_receipt_invalid');
+        }
+        $receipt = ValidatedData::object(json_decode(ValidatedData::string($step->output), true, flags: JSON_THROW_ON_ERROR));
+        if (! $inspect) {
+            return self::acceptance($receipt);
+        }
+
+        $catalog = ValidatedData::object(json_decode(ExecutorOrderSigner::fromConfig()->open(
+            ValidatedData::string($receipt['sealed_catalog'] ?? null)), true, flags: JSON_THROW_ON_ERROR));
+        $selection = ConnLaunchProviderSelection::select($catalog, $intent['requested_provider'] ?? null);
+        if ($selection === null) {
+            throw new RuntimeException('conn.launch_workspace_failed');
+        }
+
+        return self::preparation($operation, [...$receipt, ...$selection]);
     }
 
     /** @param array<string, mixed> $receipt
