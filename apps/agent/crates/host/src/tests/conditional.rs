@@ -1,6 +1,83 @@
 use super::*;
 
 #[test]
+fn file_ensure_path_guard_publishes_and_unlinks_only_the_owned_file() {
+    let mut system = Fake::new();
+    let content = system.put(b"contents");
+    let (uid, gid) = me();
+    let create = json!({
+        "state": "file", "path": "/entry", "content": content,
+        "owner": {"user": "self", "group": "self", "mode": "0640"}, "expect_absent": true
+    });
+    let remove = json!({
+        "state": "absent", "path": "/entry",
+        "from_revision": {"sha256": sha256(b"contents"), "uid": uid, "gid": gid, "mode": "0640"}
+    });
+    assert_eq!(file_ensure(&system, &create), Ok(1));
+    assert_eq!(file_ensure(&system, &create), Ok(0));
+    assert_eq!(system.read("/entry"), b"contents");
+
+    for (field, value) in [
+        ("sha256", json!(sha256(b"other"))),
+        ("uid", json!(uid ^ 1)),
+        ("gid", json!(gid ^ 1)),
+        ("mode", json!("0600")),
+    ] {
+        let mut wrong = remove.clone();
+        wrong["from_revision"][field] = value;
+        assert_eq!(file_ensure(&system, &wrong).expect_err(field).code, "owned_revision_conflict");
+        assert_eq!(system.read("/entry"), b"contents");
+    }
+
+    fs::hard_link(system.path("/entry"), system.path("/alias")).expect("alias");
+    for order in [&create, &remove] {
+        assert_eq!(file_ensure(&system, order).expect_err("hard link").code, "owned_revision_conflict");
+    }
+    fs::remove_file(system.path("/alias")).expect("unlink alias");
+    assert_eq!(file_ensure(&system, &remove), Ok(1));
+    assert_eq!(file_ensure(&system, &remove), Ok(0));
+    assert_eq!(fs::read_dir(system.root()).expect("root").count(), 0);
+
+    let mut missing = remove.clone();
+    missing["path"] = json!("/missing/entry");
+    assert_eq!(file_ensure(&system, &missing), Ok(0));
+}
+
+#[test]
+fn file_ensure_path_guard_refuses_other_entries_and_conflicting_inputs() {
+    let mut system = Fake::new();
+    let content = system.put(b"contents");
+    let (uid, gid) = me();
+    let create = |path| json!({
+        "state": "file", "path": path, "content": content,
+        "owner": {"user": "self", "group": "self", "mode": "0640"}, "expect_absent": true
+    });
+    let remove = |path| json!({
+        "state": "absent", "path": path,
+        "from_revision": {"sha256": sha256(b"contents"), "uid": uid, "gid": gid, "mode": "0640"}
+    });
+    system.write("/real/file", b"unowned");
+    std::os::unix::fs::symlink(system.path("/real/file"), system.path("/link")).expect("file link");
+    std::os::unix::fs::symlink(system.path("/real"), system.path("/parent")).expect("parent link");
+    for path in ["/link", "/parent/file", "/real", "/real/file"] {
+        assert!(file_ensure(&system, &create(path)).is_err(), "{path}");
+        assert!(file_ensure(&system, &remove(path)).is_err(), "{path}");
+    }
+    assert_eq!(system.read("/real/file"), b"unowned");
+    assert!(fs::symlink_metadata(system.path("/link")).expect("kept").is_symlink());
+
+    let mut conflicting = create("/new");
+    conflicting["from_sha256"] = json!(sha256(b"contents"));
+    let mut recursive = remove("/real");
+    recursive["recursive"] = json!(true);
+    for input in [&conflicting, &recursive] {
+        assert_eq!(file_ensure(&system, input).expect_err("invalid guard").code, "host.input_invalid");
+    }
+    assert!(!system.path("/new").exists());
+    assert!(system.path("/real/file").is_file());
+}
+
+#[test]
 fn creates_a_complete_file_and_only_deletes_the_matching_revision() {
     let mut system = Fake::new();
     let content = system.put(b"complete contents");
