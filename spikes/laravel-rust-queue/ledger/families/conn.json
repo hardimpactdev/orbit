@@ -86,8 +86,7 @@
     },
     "conn.gateway_sessions_revoke": {
       "blockers": [
-        "Register the private Conn Unix routes in the parent-owned module and dispatch the admitted Rust attempt with the frozen credential and run.",
-        "Wire the private terminal receipt into the stock projection and verify public RouteRustFamily parity on nested-gateway."
+        "Use a qualified disposable Conn provider pair to compare both owners through public Gateway callers."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:50Z",
@@ -101,7 +100,7 @@
       },
       "family": "conn",
       "implementation": {
-        "commit": "2388a9183d45156d87e3d5ef347bf36a8efc1ecd",
+        "commit": "86902b82e9",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/conn_tasks/conn.rs",
@@ -110,7 +109,7 @@
           "spikes/laravel-rust-queue/src/families/conn_tasks/conn/selection.rs",
           "spikes/laravel-rust-queue/src/families/conn_tasks/conn/attempt.rs"
         ],
-        "status": "in_progress",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": false
       },
@@ -156,6 +155,26 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:48:36.149Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/paired/proof.yaml"
+        },
+        {
+          "case_id": "conn-php-rust-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/paired/evidence/wave-4.json",
+          "notes": "Compared the stock PHP feature fixtures and Rust provider and attempt contract tests using disposable fixtures.",
+          "php_vs_rust_parity": false,
+          "run_id": "17207f52-d131-4d57-a20d-c553c06c7445",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:13:26.466Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/paired/proof.yaml"
+        },
+        {
+          "case_id": "conn-gateway-settlement",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/evidence/wave-4.json",
+          "notes": "The candidate admitted and settled four Operations through the real private Unix listener and a disposable loopback provider. Replays sent no additional requests. Both encrypted snapshot and attempt receipt were retired. The stock live-provider leg and public routing were outside this comparison.",
+          "php_vs_rust_parity": false,
+          "run_id": "b06f9a18-a72d-4f7c-9f7a-61865741a3f9",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:53:48.322Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/proof.yaml"
         }
       ]
     },
@@ -295,8 +314,7 @@
     },
     "conn.pairing_create": {
       "blockers": [
-        "Register the private Conn Unix routes in the parent-owned module and dispatch the admitted Rust attempt with the frozen credential and run.",
-        "Wire the private terminal receipt into the stock projection and verify public RouteRustFamily parity on nested-gateway."
+        "Use a qualified disposable Conn provider pair to compare both owners through public Gateway callers."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:50Z",
@@ -310,7 +328,7 @@
       },
       "family": "conn",
       "implementation": {
-        "commit": "2388a9183d45156d87e3d5ef347bf36a8efc1ecd",
+        "commit": "86902b82e9",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/conn_tasks/conn.rs",
@@ -318,7 +336,7 @@
           "spikes/laravel-rust-queue/src/families/conn_tasks/conn/http.rs",
           "spikes/laravel-rust-queue/src/families/conn_tasks/conn/attempt.rs"
         ],
-        "status": "in_progress",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": false
       },
@@ -354,13 +372,32 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:48:36.149Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/paired/proof.yaml"
+        },
+        {
+          "case_id": "conn-php-rust-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/paired/evidence/wave-4.json",
+          "notes": "Compared the stock PHP feature fixtures and Rust provider and attempt contract tests using disposable fixtures.",
+          "php_vs_rust_parity": false,
+          "run_id": "17207f52-d131-4d57-a20d-c553c06c7445",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:13:26.466Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/paired/proof.yaml"
+        },
+        {
+          "case_id": "conn-gateway-settlement",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/evidence/wave-4.json",
+          "notes": "The candidate admitted and settled four Operations through the real private Unix listener and a disposable loopback provider. Replays sent no additional requests. Both encrypted snapshot and attempt receipt were retired. The stock live-provider leg and public routing were outside this comparison.",
+          "php_vs_rust_parity": false,
+          "run_id": "b06f9a18-a72d-4f7c-9f7a-61865741a3f9",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:53:48.322Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/proof.yaml"
         }
       ]
     },
     "conn.pairing_revoke": {
       "blockers": [
-        "Register the private Conn Unix routes in the parent-owned module and dispatch the admitted Rust attempt with the frozen credential and run.",
-        "Wire the private terminal receipt into the stock projection and verify public RouteRustFamily parity on nested-gateway."
+        "Use a qualified disposable Conn provider pair to compare both owners through public Gateway callers."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:50Z",
@@ -374,7 +411,7 @@
       },
       "family": "conn",
       "implementation": {
-        "commit": "2388a9183d45156d87e3d5ef347bf36a8efc1ecd",
+        "commit": "86902b82e9",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/conn_tasks/conn.rs",
@@ -383,7 +420,7 @@
           "spikes/laravel-rust-queue/src/families/conn_tasks/conn/selection.rs",
           "spikes/laravel-rust-queue/src/families/conn_tasks/conn/attempt.rs"
         ],
-        "status": "in_progress",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": false
       },
@@ -429,13 +466,32 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:48:36.149Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/paired/proof.yaml"
+        },
+        {
+          "case_id": "conn-php-rust-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/paired/evidence/wave-4.json",
+          "notes": "Compared the stock PHP feature fixtures and Rust provider and attempt contract tests using disposable fixtures.",
+          "php_vs_rust_parity": false,
+          "run_id": "17207f52-d131-4d57-a20d-c553c06c7445",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:13:26.466Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/paired/proof.yaml"
+        },
+        {
+          "case_id": "conn-gateway-settlement",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/evidence/wave-4.json",
+          "notes": "The candidate admitted and settled four Operations through the real private Unix listener and a disposable loopback provider. Replays sent no additional requests. Both encrypted snapshot and attempt receipt were retired. The stock live-provider leg and public routing were outside this comparison.",
+          "php_vs_rust_parity": false,
+          "run_id": "b06f9a18-a72d-4f7c-9f7a-61865741a3f9",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:53:48.322Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/proof.yaml"
         }
       ]
     },
     "conn.session_hold": {
       "blockers": [
-        "Register the private Conn Unix routes in the parent-owned module and dispatch the admitted Rust attempt with the frozen credential and run.",
-        "Wire the private terminal receipt into the stock projection and verify public RouteRustFamily parity on nested-gateway."
+        "Use a qualified disposable Conn provider pair to compare both owners through public Gateway callers."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:50Z",
@@ -449,7 +505,7 @@
       },
       "family": "conn",
       "implementation": {
-        "commit": "2388a9183d45156d87e3d5ef347bf36a8efc1ecd",
+        "commit": "86902b82e9",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/conn_tasks/conn.rs",
@@ -457,7 +513,7 @@
           "spikes/laravel-rust-queue/src/families/conn_tasks/conn/http.rs",
           "spikes/laravel-rust-queue/src/families/conn_tasks/conn/attempt.rs"
         ],
-        "status": "in_progress",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": false
       },
@@ -493,11 +549,31 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:48:36.149Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/paired/proof.yaml"
+        },
+        {
+          "case_id": "conn-php-rust-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/paired/evidence/wave-4.json",
+          "notes": "Compared the stock PHP feature fixtures and Rust provider and attempt contract tests using disposable fixtures.",
+          "php_vs_rust_parity": false,
+          "run_id": "17207f52-d131-4d57-a20d-c553c06c7445",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:13:26.466Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/paired/proof.yaml"
+        },
+        {
+          "case_id": "conn-gateway-settlement",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/evidence/wave-4.json",
+          "notes": "The candidate admitted and settled four Operations through the real private Unix listener and a disposable loopback provider. Replays sent no additional requests. Both encrypted snapshot and attempt receipt were retired. The stock live-provider leg and public routing were outside this comparison.",
+          "php_vs_rust_parity": false,
+          "run_id": "b06f9a18-a72d-4f7c-9f7a-61865741a3f9",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:53:48.322Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/proof.yaml"
         }
       ]
     }
   },
   "owner_instance": "mig-conn-tasks",
   "schema_version": 1,
-  "updated_at": "2026-12-02T14:48:36.149Z"
+  "updated_at": "2026-12-02T15:53:48.322Z"
 }

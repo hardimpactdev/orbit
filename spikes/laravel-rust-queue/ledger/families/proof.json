@@ -4,8 +4,7 @@
   "operations": {
     "proof.command": {
       "blockers": [
-        "The parent baseline Gateway has zero undropped warm proof copies and zero nested-fleet Projects. A qualified CI warm copy pair is required.",
-        "Apply the staged report admission and projection patch to the isolated candidate Gateway and exercise it with its bound native report."
+        "A qualified CI warm copy pair is required. The Wave 4 preflight found no undropped warm copies or nested-fleet Projects."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:29:07Z",
@@ -19,13 +18,13 @@
       },
       "family": "proof",
       "implementation": {
-        "commit": "9e475a63fe915f7282c1560295a29a244563d036",
+        "commit": "86902b82e9",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/conn_tasks/proof.rs",
           "spikes/laravel-rust-queue/src/families/conn_tasks/proof_command_report.rs"
         ],
-        "status": "in_progress",
+        "status": "implemented",
         "uses_laravel_rust_012": false,
         "uses_orbit_nats": false
       },
@@ -60,6 +59,16 @@
           "run_id": "8238abb1-d1c7-4a3e-96a5-20a6be3aeff3",
           "verdict": "passed",
           "verified_at": "2026-12-02T14:47:21.027Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/proof.yaml"
+        },
+        {
+          "case_id": "proof-report-reducer-parity",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/evidence/wave-4.json",
+          "notes": "Identical synthetic report bytes matched the stock PHP reducers. Native runner, admission and durable projection were outside this comparison.",
+          "php_vs_rust_parity": false,
+          "run_id": "915036f4-1fb4-4871-aac7-cebca6315bf0",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:07:39.842Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/proof.yaml"
         }
       ]
@@ -135,8 +144,7 @@
     },
     "proof.verify": {
       "blockers": [
-        "The parent baseline Gateway has zero task-owned Instances and zero nested-fleet Projects. A qualified standalone copy pair is required.",
-        "Apply the staged report admission and projection patch to the isolated candidate Gateway and exercise it with its bound native report."
+        "A qualified standalone task copy pair is required. The Wave 4 preflight found no task-owned Instances or nested-fleet Projects."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:29:07Z",
@@ -150,13 +158,13 @@
       },
       "family": "proof",
       "implementation": {
-        "commit": "9e475a63fe915f7282c1560295a29a244563d036",
+        "commit": "86902b82e9",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/conn_tasks/proof.rs",
           "spikes/laravel-rust-queue/src/families/conn_tasks/proof_verify_report.rs"
         ],
-        "status": "in_progress",
+        "status": "implemented",
         "uses_laravel_rust_012": false,
         "uses_orbit_nats": false
       },
@@ -192,11 +200,21 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:47:21.027Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/proof.yaml"
+        },
+        {
+          "case_id": "proof-report-reducer-parity",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/evidence/wave-4.json",
+          "notes": "Identical synthetic report bytes matched the stock PHP reducers. Native runner, admission and durable projection were outside this comparison.",
+          "php_vs_rust_parity": false,
+          "run_id": "915036f4-1fb4-4871-aac7-cebca6315bf0",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:07:39.842Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/proof.yaml"
         }
       ]
     }
   },
   "owner_instance": "mig-conn-tasks",
   "schema_version": 1,
-  "updated_at": "2026-12-02T14:47:21.027Z"
+  "updated_at": "2026-12-02T15:07:39.842Z"
 }

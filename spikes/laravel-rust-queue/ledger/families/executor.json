@@ -4,8 +4,7 @@
   "operations": {
     "executor.power_proof": {
       "blockers": [
-        "The parent baseline inventory has no qualified swap-backed disposable sleep pair. The existing inner Instance in nested-app-dev is outside the proof scope.",
-        "The managed helper must capture the Rust owner at admission and call the private transition adapter."
+        "A qualified swap-backed disposable sleep pair is required. The existing inner Instance is outside the proof scope."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:29:07Z",
@@ -19,13 +18,13 @@
       },
       "family": "executor",
       "implementation": {
-        "commit": "9e475a63fe915f7282c1560295a29a244563d036",
+        "commit": "86902b82e9",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/conn_tasks/executor.rs",
           "spikes/laravel-rust-queue/src/families/conn_tasks/executor_proof.rs"
         ],
-        "status": "in_progress",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": false
       },
@@ -61,13 +60,22 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:47:29.648Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/executor/gateway-parity/proof.yaml"
+        },
+        {
+          "case_id": "executor-gateway-transition-parity",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/executor/gateway-parity/evidence/wave-4.json",
+          "notes": "Five PHP and Rust SQLite settlements matched through the managed PHP entry point with synthetic waiter results. No executor order was sent.",
+          "php_vs_rust_parity": false,
+          "run_id": "aafa01bf-dbf3-4704-9462-626794e5fe04",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:11:18.313Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/executor/gateway-parity/proof.yaml"
         }
       ]
     },
     "executor.proof": {
       "blockers": [
-        "The parent baseline inventory has no enrolled disposable executor pair. The existing nested-app-dev guest has no executor unit.",
-        "The managed helper must capture the Rust owner at admission and call the private transition adapter."
+        "An enrolled disposable executor pair is required. The Wave 4 preflight found no executor unit in the existing app guest."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:29:07Z",
@@ -81,13 +89,13 @@
       },
       "family": "executor",
       "implementation": {
-        "commit": "9e475a63fe915f7282c1560295a29a244563d036",
+        "commit": "86902b82e9",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/conn_tasks/executor.rs",
           "spikes/laravel-rust-queue/src/families/conn_tasks/executor_proof.rs"
         ],
-        "status": "in_progress",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": false
       },
@@ -123,11 +131,21 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:47:29.648Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/executor/gateway-parity/proof.yaml"
+        },
+        {
+          "case_id": "executor-gateway-transition-parity",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/executor/gateway-parity/evidence/wave-4.json",
+          "notes": "Five PHP and Rust SQLite settlements matched through the managed PHP entry point with synthetic waiter results. No executor order was sent.",
+          "php_vs_rust_parity": false,
+          "run_id": "aafa01bf-dbf3-4704-9462-626794e5fe04",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:11:18.313Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/executor/gateway-parity/proof.yaml"
         }
       ]
     }
   },
   "owner_instance": "mig-conn-tasks",
   "schema_version": 1,
-  "updated_at": "2026-12-02T14:47:29.648Z"
+  "updated_at": "2026-12-02T15:11:18.313Z"
 }

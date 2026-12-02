@@ -70,7 +70,7 @@ final class RustProofEvaluator
 
     /**
      * @param  list<array<string,mixed>>  $assignments
-     * @return array<string,mixed>
+     * @return array{ran: bool, cases: list<array<string,mixed>>}
      */
     public static function command(Operation $operation, string $run, array $assignments, string $report): array
     {
@@ -90,7 +90,14 @@ final class RustProofEvaluator
             throw new RuntimeException('Rust proof command verdict has different report evidence.');
         }
 
-        return self::verdict($result, $run);
+        $verdict = self::verdict($result, $run);
+        $cases = $verdict['cases'] ?? null;
+        $ran = $verdict['ran'] ?? null;
+        if (! is_bool($ran) || ! is_array($cases) || ! array_is_list($cases)) {
+            throw new RuntimeException('Invalid Rust proof command verdict.');
+        }
+
+        return ['ran' => $ran, 'cases' => array_map(ValidatedData::object(...), $cases)];
     }
 
     /**

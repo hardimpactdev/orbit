@@ -21,3 +21,7 @@ Use [paired/proof.yaml](paired/proof.yaml) in a disposable Swamp repository on `
 The stock side exercises PHP admission and projection fixtures. The launch filter covers existing-target authorization, encrypted intent, the child version pins, and late cancel refusal. The Rust side uses a disposable loopback HTTP and WebSocket provider and checks launch settlement against an exact child identity. The proof leaves end-to-end Gateway ownership and live Conn effects pending.
 
 The paired runner also checks the SQLite attempt fence. It exercises wrong-run rejection, receipt replay, recovery of an elapsed attempt, terminal receipt reads and retirement after the Operation reaches a terminal state. The [provider attempt design](../../conn-project-tasks-design/conn/provider-attempts.md) records the parent-owned runtime wiring needed for a public mutation comparison.
+
+## Candidate Gateway settlement
+
+Run [paired/run-nested](paired/run-nested) with the locked main test binary to stage and clean up the paired contracts. Run [gateway-parity/run](gateway-parity/run) with the candidate serving binary and PHP commit to exercise the candidate Gateway's private settlement. The second fixture drives all four PHP admissions through the Unix listener and a loopback provider. It verifies the durable domain results, encrypted receipt retirement, and absence of duplicate provider calls on replay. The workflow ends the fixture processes and removes its database, socket and staging directory.
