@@ -16,6 +16,7 @@ use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskEnd;
 use App\Domain\Tasks\TaskLifecycle;
 use App\Jobs\Operations\ReconcileSwampOperations;
+use App\Models\Instance;
 use App\Models\Operation;
 use Illuminate\Database\QueryException;
 use Illuminate\Database\UniqueConstraintViolationException;
@@ -41,11 +42,15 @@ final readonly class OperationStore
     public function create(string $kind, string $targetType, int $targetId, ?int $nodeId, array $input, ?string $triggeredBy, ?string $requestId, ?string $lockKey = null, ?Operation $parent = null, bool $prepareNativeStart = true, bool $rustExecutorProof = false): Operation
     {
         $parent ??= $this->idempotency->parent($kind);
-        if ($rustExecutorProof && ($kind !== OperationKinds::ExecutorProof || $targetType !== 'node' || $targetId <= 0
-            || $targetId !== $nodeId || $input !== ['action' => ExecutorProofOperation::Action]
+        $rustFixtureSleep = $rustExecutorProof && $kind === OperationKinds::ExecutorPowerProof;
+        $validRustTarget = $rustFixtureSleep
+            ? $targetType === 'instance' && $input === ['action' => 'sleep']
+            : $kind === OperationKinds::ExecutorProof && $targetType === 'node' && $targetId === $nodeId
+                && $input === ['action' => ExecutorProofOperation::Action];
+        if ($rustExecutorProof && (! $validRustTarget || $targetId <= 0 || $nodeId === null || $nodeId <= 0
             || $triggeredBy !== ExecutorProofOperation::TriggeredBy || ! Str::isUuid($requestId)
             || $lockKey !== null || $parent !== null || $this->idempotency->key !== null)) {
-            throw new LogicException('A Rust executor proof requires one fresh Node no-op.');
+            throw new LogicException('A Rust executor proof requires a fresh managed fixture Operation.');
         }
         if ($this->idempotency->key !== null && $this->idempotency->kind !== $kind) {
             throw new LogicException('The Operation kind must match the request idempotency key.');
@@ -59,7 +64,11 @@ final readonly class OperationStore
             throw new ResourceOperationException('operation.node_required', 'A direct Operation requires its admitted root Node.', 422);
         }
         try {
-            $operation = DB::transaction(function () use ($kind, $targetType, $targetId, $nodeId, $input, $triggeredBy, $requestId, $gatewayJob, $lockKey, $parent, $prepareNativeStart, $rustExecutorProof): Operation {
+            $operation = DB::transaction(function () use ($kind, $targetType, $targetId, $nodeId, $input, $triggeredBy, $requestId, $gatewayJob, $lockKey, $parent, $prepareNativeStart, $rustExecutorProof, $rustFixtureSleep): Operation {
+                if ($rustFixtureSleep && ! Instance::query()->whereKey($targetId)->where('node_id', $nodeId)
+                    ->where('name', '!=', 'default')->exists()) {
+                    throw new LogicException('A Rust fixture sleep requires a non-default Instance on its Node.');
+                }
                 $beside = app(NodeWorkAdmission::class)->check($kind, $nodeId, $input, $parent?->id);
                 $direct = app(DirectOperation::class);
                 $version = $parent === null ? OperationVersions::admit($kind) : $this->childVersion($parent, $kind, $input);
@@ -80,6 +89,11 @@ final readonly class OperationStore
                     'input' => $input, 'state' => [
                         ...($beside === [] ? [] : ['admitted_beside' => $beside]),
                         ...($rustExecutorProof ? ['executor_proof_owner' => 'rust'] : []),
+                        ...($rustFixtureSleep ? ['executor_power_fixture' => [
+                            'scope' => ExecutorProofOperation::FixtureSleepScope,
+                            'instance_id' => $targetId,
+                            'node_id' => $nodeId,
+                        ]] : []),
                     ], 'status' => OperationStatus::Queued, 'sequence' => 1, 'attempts' => 0,
                     'triggered_by' => $triggeredBy, 'request_id' => $requestId,
                 ]);

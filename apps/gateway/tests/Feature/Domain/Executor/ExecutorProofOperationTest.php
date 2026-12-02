@@ -25,6 +25,7 @@ use App\Infrastructure\Executor\ExecutorWaitStatus;
 use App\Models\Instance;
 use App\Models\Node;
 use App\Models\Operation;
+use App\Models\Project;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Route as RoutingRoute;
@@ -141,6 +142,37 @@ it('admits the Rust fixture no-op under its owner before any work starts', funct
         ->and($operation->started_at)->toBeNull();
     Event::assertDispatched(RecordBroadcast::class, fn (RecordBroadcast $notice): bool => $notice->id === $operation->id
         && $notice->data['status'] === 'queued' && $notice->data['sequence'] === 1);
+    Event::assertNotDispatched(ExecutorOrderBroadcast::class);
+});
+
+it('binds one Rust fixture sleep to its admitted Instance and Node before any order', function (): void {
+    $project = Project::query()->create([
+        'name' => 'Executor fixture', 'slug' => 'executor-fixture',
+        'repository_url' => 'https://github.com/example/executor-fixture.git',
+    ]);
+    $instance = Instance::withoutEvents(fn (): Instance => Instance::query()->create([
+        'project_id' => $project->id, 'node_id' => $this->node->id, 'name' => 'default',
+        'checkout_path' => '/srv/executor-fixture', 'status' => 'active',
+    ]));
+    expect(fn () => $this->proof->admitRustFixtureSleep($this->node, $instance))->toThrow(LogicException::class);
+    $instance->name = 'executor-sleep-clone';
+    $instance->saveQuietly();
+    $foreign = (new Node)->forceFill(['id' => $this->node->id + 1]);
+    expect(fn () => $this->proof->admitRustFixtureSleep($foreign, $instance))->toThrow(LogicException::class);
+    expect(Operation::query()->where('kind', OperationKinds::ExecutorPowerProof)->count())->toBe(0);
+
+    $operation = $this->proof->admitRustFixtureSleep($this->node, $instance)->refresh();
+    expect($operation->kind)->toBe(OperationKinds::ExecutorPowerProof)
+        ->and($operation->operation_version)->toBe(1)
+        ->and($operation->target_type)->toBe('instance')
+        ->and($operation->target_id)->toBe($instance->id)
+        ->and($operation->node_id)->toBe($this->node->id)
+        ->and($operation->input)->toBe(['action' => 'sleep'])
+        ->and($operation->state)->toBe(['executor_proof_owner' => 'rust', 'executor_power_fixture' => [
+            'scope' => ExecutorProofOperation::FixtureSleepScope, 'instance_id' => $instance->id, 'node_id' => $this->node->id,
+        ]])
+        ->and($operation->status)->toBe(OperationStatus::Queued)
+        ->and($operation->lock_key)->toBeNull();
     Event::assertNotDispatched(ExecutorOrderBroadcast::class);
 });
 

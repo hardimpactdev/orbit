@@ -2019,6 +2019,8 @@ Every frozen Instance remembers which engine froze it (`signed_power` on the sle
 
 The managed fixture helper can select a matched Rust worker for one ordinary no-op round trip. PHP admits the bound Operation and uses the existing signer, Reverb publisher and Valkey waiter. Rust commits the running and terminal statuses and their notices, and checks the wait result against the listener's first retained receipt.
 
+For the managed sleep fixture, the helper binds an `executor.power_proof` Operation to the admitted Instance and its Node. PHP publishes the signed sleep and resolves the first retained receipt within a nine-second wait. The selected Rust worker owns the status transitions and preserves success for both `done` and `partial`. The fixture separately requires `done` and checks the frozen clone and its recovery state.
+
 ## Proof key
 
 Nested proof runs (`swamp/proof/node/converge.cases.yaml`) generate a throwaway Ed25519 key pair on the nested Gateway via `tools/swamp-proof-guest/executor-order.php` (`storage/app/private/executor-proof.key`, mode `0600`). The suite tests relay execution, order tampering, replay rejection, round-trip latency, and lost-result recovery. Its `install` mode plans each proof batch's executor install. For each nested Node it answers what the nested Gateway's converge would install from its delivery (`NodeExecutorInput::intent`). The install is keyed by the proof key's public half and has no machine bus. A Node whose roles enable no family gets null. The batch setup applies it with the converge's own `swamp/ansible/tasks/node-executor.yml` through `swamp/ansible/proof-executors.yml` ([the agent under test](/cli/proof/proof#the-agent-under-test)).

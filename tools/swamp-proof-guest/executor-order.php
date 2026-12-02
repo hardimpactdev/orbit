@@ -13,9 +13,11 @@ use App\Infrastructure\Engine\RustEngineWorker;
 use App\Infrastructure\Executor\ExecutorResults;
 use App\Infrastructure\Executor\ExecutorResultWait;
 use App\Infrastructure\Executor\ExecutorWaitResult;
+use App\Infrastructure\Executor\ExecutorWaitStatus;
 use App\Models\Instance;
 use App\Models\Node;
 use App\Models\NodeRole;
+use App\Models\Operation;
 use Illuminate\Contracts\Console\Kernel;
 
 // Test support only. Runs inside the nested Gateway as its managed user, never installed in a release.
@@ -220,40 +222,53 @@ function proofRoundTrip(array $input): array
 /** @return array{wait_ms: int, round_trips: list<array<string, mixed>>} */
 function rustProofRoundTrip(Node $node, ExecutorProofOperation $proof): array
 {
+    [$operation, $order, $result, $latency] = rustFixtureProof($node, $proof);
+    $trip = [
+        'operation' => (string) $operation->id,
+        'nonce' => $order->nonce,
+        'latency_ms' => $latency,
+        'status' => $result->status->value,
+        'line' => $result->line,
+        'recorded' => $operation->executor_result,
+    ] + waited($result);
+
+    return ['wait_ms' => (int) round(ExecutorResultWait::boundSeconds() * 1000), 'round_trips' => [$trip]];
+}
+
+/** @return array{Operation, SignedExecutorOrder, ExecutorWaitResult, float} */
+function rustFixtureProof(Node $node, ExecutorProofOperation $proof, ?Instance $instance = null): array
+{
     $worker = app(RustEngineWorker::class);
-    if (! $worker->supportsLocalPlan(ExecutorProofOperation::RustPlan)) {
+    $plan = $instance === null ? ExecutorProofOperation::RustPlan : ExecutorProofOperation::RustSleepPlan;
+    if (! $worker->supportsLocalPlan($plan)) {
         throw new RuntimeException('The matched Rust executor proof worker is unavailable.');
     }
 
-    $operation = $proof->admitRustFixtureNoop($node);
+    $operation = $instance === null ? $proof->admitRustFixtureNoop($node) : $proof->admitRustFixtureSleep($node, $instance);
     try {
         $worker->executorProofTransition($operation, start: true);
         $operation->refresh();
         $started = hrtime(true);
         $order = $proof->send($operation, ExecutorOrderSigner::fromConfig());
-        $result = app(ExecutorResultWait::class)->wait($operation->id);
+        $result = $instance === null ? app(ExecutorResultWait::class)->wait($operation->id) : $proof->wait($operation, 9.0);
         $latency = elapsedMs($started);
         $reply = $worker->executorProofTransition($operation, start: false, wait: [
             'status' => $result->status->value,
             'accepted_ms' => $result->acceptedMs,
             'line_json' => $result->line === null ? null : json_encode($result->line, JSON_THROW_ON_ERROR),
         ]);
-        $line = $reply->json('line_json');
-        $trip = [
-            'operation' => (string) $operation->id,
-            'nonce' => $order->nonce,
-            'latency_ms' => $latency,
-            'status' => $reply->json('status'),
-            'line' => $line === null ? null : json_decode($line, true, flags: JSON_THROW_ON_ERROR),
-            'recorded' => $operation->refresh()->executor_result,
-        ] + waited($result);
+        if ($instance === null) {
+            $line = $reply->json('line_json');
+            $result = new ExecutorWaitResult(ExecutorWaitStatus::from($reply->json('status')), $result->acceptedMs,
+                $result->elapsedMs, $line === null ? null : json_decode($line, true, flags: JSON_THROW_ON_ERROR));
+        }
+
+        return [$operation->refresh(), $order, $result, $latency];
     } catch (Throwable $exception) {
         $worker->executorProofTransition($operation, start: false);
 
         throw $exception;
     }
-
-    return ['wait_ms' => (int) round(ExecutorResultWait::boundSeconds() * 1000), 'round_trips' => [$trip]];
 }
 
 /**
@@ -326,6 +341,13 @@ function proofPower(array $input): array
     $action = (string) ($input['action'] ?? 'sleep');
     $proof = app(ExecutorProofOperation::class);
 
+    if (getenv('ORBIT_FIXTURE_EXECUTOR_POWER_PROOF_OWNER') === 'rust' && ($input['action'] ?? null) === 'sleep'
+        && array_diff(array_keys($input), ['mode', 'node', 'instance', 'action']) === []) {
+        [$operation, , $result, $latency] = rustFixtureProof($node, $proof, $instance);
+
+        return powerProofOutput($operation, $instance, $result, $latency);
+    }
+
     return $proof->run($node, function (Closure $start) use ($proof, $instance): array {
         $operation = $start();
         $started = hrtime(true);
@@ -334,9 +356,15 @@ function proofPower(array $input): array
         $latency = elapsedMs($started);
         $proof->finish($operation, $result);
 
-        return ['operation' => (string) $operation->id, 'instance' => $instance->id, 'instance_name' => $instance->name, 'latency_ms' => $latency] + waited($result)
-            + ['recorded' => $operation->refresh()->executor_result, 'operation_status' => $operation->status->value];
+        return powerProofOutput($operation->refresh(), $instance, $result, $latency);
     }, $instance, $action);
+}
+
+/** @return array<string, mixed> */
+function powerProofOutput(Operation $operation, Instance $instance, ExecutorWaitResult $result, float $latency): array
+{
+    return ['operation' => (string) $operation->id, 'instance' => $instance->id, 'instance_name' => $instance->name, 'latency_ms' => $latency] + waited($result)
+        + ['recorded' => $operation->executor_result, 'operation_status' => $operation->status->value];
 }
 
 if (realpath($_SERVER['SCRIPT_FILENAME']) === __FILE__) {

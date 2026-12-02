@@ -39,6 +39,10 @@ final readonly class ExecutorProofOperation
 
     public const string RustPlan = 'executor.proof';
 
+    public const string RustSleepPlan = 'executor.power_proof';
+
+    public const string FixtureSleepScope = 'fixture-sleep-one-order';
+
     public function __construct(
         private OperationStore $operations,
         private ExecutorOrderPublisher $publisher,
@@ -109,6 +113,12 @@ final readonly class ExecutorProofOperation
     public function admitRustFixtureNoop(Node $node): Operation
     {
         return $this->admit($node, null, self::Action, (string) Str::uuid(), rustOwner: true);
+    }
+
+    /** The isolated managed fixture has selected Rust for a single sleep. */
+    public function admitRustFixtureSleep(Node $node, Instance $instance): Operation
+    {
+        return $this->admit($node, $instance, 'sleep', (string) Str::uuid(), rustOwner: true);
     }
 
     private function admit(Node $node, ?Instance $instance, string $action, string $requestId, bool $rustOwner = false): Operation
