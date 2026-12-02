@@ -37,6 +37,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 import xml.etree.ElementTree as ET
@@ -78,24 +79,72 @@ PIN_TESTS = {
                      'tests/Feature/InstanceNodeServiceTargetsTest.php', 'tests/Feature/Http/CollectionAccessContractTest.php'),
     'apps/cli': ('tests/Feature/CommandSurfaceTest.php',),
 }
-# Domain-to-test mapping for selected Pest suites: a changed production file matching any source glob runs the
-# matching test files even when no test file was edited. Start with the Tasks domain so single-worker copies stay fast.
+# Domain-to-test mapping for selected Pest suites: each project's rules are checked in order per changed file
+# (first match wins for that file), so specific files run focused tests within the 1-worker budget while broad
+# shared files (such as Models/Task.php or routes/api/tasks.php) run the full domain suite.
+GATEWAY_TASKS_BROAD_TESTS = (
+    'tests/Feature/Tasks/*Test.php', 'tests/Feature/Domain/Tasks/*Test.php',
+    'tests/Unit/Domain/Tasks/*Test.php', 'tests/Feature/Http/Task*Test.php',
+    'tests/Feature/Http/Mcp/TaskBriefContractMcpTest.php',
+    'tests/Feature/Database/RepairTaskCheckStartCommitsTest.php',
+)
 DOMAIN_TESTS = {
     'apps/gateway': (
         (
-            ('app/Actions/Tasks/**', 'app/Data/Tasks/**', 'app/Domain/Tasks/**', 'app/Http/Requests/Tasks/**',
-             'app/Infrastructure/Tasks/**', 'app/Jobs/Tasks/**', 'app/Models/Task*.php',
-             'app/Console/Commands/Task*.php', 'app/Http/Controllers/Api/Task*.php',
+            ('app/Domain/Tasks/TaskTurn.php', 'app/Actions/Tasks/StartTaskTurnAction.php',
+             'app/Data/Tasks/TaskTurnData.php'),
+            ('tests/Feature/Tasks/TaskTurn*Test.php', 'tests/Feature/Tasks/TaskBriefContract*Test.php',
+             'tests/Feature/Http/Mcp/TaskBriefContractMcpTest.php', 'tests/Feature/Tasks/TaskHandoff*Test.php',
+             'tests/Feature/Tasks/TaskReviewModeTest.php', 'tests/Feature/Tasks/TaskApprovalCarryTest.php',
+             'tests/Feature/Tasks/TaskWithoutSubtask*Test.php', 'tests/Feature/Tasks/TaskGroupDoneTest.php'),
+        ),
+        (
+            ('app/Domain/Tasks/direct-operations.php',),
+            ('tests/Feature/Domain/Tasks/TaskContainerTest.php', 'tests/Feature/Tasks/TaskCheckDeliverablesIntentTest.php',
+             'tests/Feature/Tasks/TaskProvisionCancelledTest.php', 'tests/Feature/Tasks/TaskSyncTest.php'),
+        ),
+        (
+            ('database/migrations/*repair_task_check_start_commits*.php',),
+            ('tests/Feature/Database/RepairTaskCheckStartCommitsTest.php',),
+        ),
+        (
+            ('config/task_pull_requests.php',),
+            ('tests/Feature/Tasks/TaskPullRequest*Test.php', 'tests/Unit/Domain/Tasks/PullRequestGateTest.php',
+             'tests/Feature/Tasks/TaskPrModeTest.php', 'tests/Feature/Http/TaskPrModeSettingsTest.php',
+             'tests/Feature/Tasks/TaskMergeRoundTest.php'),
+        ),
+        (
+            ('app/Http/Controllers/Api/AgentThreadsController.php', 'app/Models/AgentThread*.php',
+             'app/Actions/Tasks/*AgentThread*.php', 'app/Data/Tasks/AgentThreadData.php',
+             'app/Domain/Tasks/AgentThread*.php'),
+            ('tests/Feature/Tasks/TaskTurn*Test.php', 'tests/Feature/Tasks/RecordedTaskReadsTest.php',
+             'tests/Feature/Http/TaskFamilyTest.php', 'tests/Feature/Http/TaskManualModeReadsTest.php',
+             'tests/Feature/Http/TaskOpenClaimTest.php'),
+        ),
+        (
+            ('app/Http/Controllers/Api/DependencyBatchMergeController.php',
+             'app/Actions/Tasks/StartDependencyBatchMergeAction.php',
+             'app/Domain/Tasks/DependencyBatchMergeGuard.php',
+             'app/Http/Requests/Tasks/DependencyBatchMergeRequest.php'),
+            ('tests/Feature/Tasks/TaskMergeRoundTest.php', 'tests/Feature/Tasks/TaskNoMergeTest.php',
+             'tests/Feature/Tasks/TaskGroupDoneTest.php', 'tests/Feature/Tasks/TaskPullRequestGateTest.php'),
+        ),
+        (
+            ('routes/api/tasks.php', 'app/Actions/Tasks/**', 'app/Data/Tasks/**', 'app/Domain/Tasks/**',
+             'app/Http/Requests/Tasks/**', 'app/Infrastructure/Tasks/**', 'app/Jobs/Tasks/**',
+             'app/Models/Task*.php', 'app/Console/Commands/Task*.php', 'app/Http/Controllers/Api/Task*.php',
              'app/Http/Middleware/RequireTask*.php', 'app/Providers/TasksServiceProvider.php',
              'app/Providers/Domains/TasksServiceProvider.php'),
-            ('tests/Feature/Tasks/*Test.php', 'tests/Feature/Domain/Tasks/*Test.php',
-             'tests/Unit/Domain/Tasks/*Test.php', 'tests/Feature/Http/Task*Test.php'),
+            GATEWAY_TASKS_BROAD_TESTS,
         ),
     ),
     'apps/cli': (
         (
-            ('app/Commands/Tasks/**', 'app/Support/CommandVocabulary/task.php'),
-            ('tests/Feature/Tasks/*Test.php',),
+            ('app/Commands/Tasks/**', 'app/Commands/Concerns/ReadsTaskAgentOptions.php',
+             'app/Commands/Projects/Concerns/ParsesTaskWorkspaceRouted.php',
+             'app/Commands/AiRouter/TaskGuardAiRouterCommand.php',
+             'app/Support/CommandVocabulary/task.php'),
+            ('tests/Feature/Tasks/*Test.php', 'tests/Feature/Extensions/TasksExtensionTest.php'),
         ),
     ),
 }
@@ -131,13 +180,24 @@ class Part:
         self.output = tail(output) if output.strip() else ''
 
 
-def run(argv, cwd=ROOT, env=None, timeout=None):
+def run(argv, cwd=ROOT, env=None, timeout=None, tracker=None):
     """Run one command; return its exit code and combined output. A missing program is exit 127 and says so.
     A command stopped at its timeout returns None."""
+    process = None
     try:
-        process = subprocess.Popen(argv, cwd=cwd, env={**os.environ, 'COMPOSER_PROCESS_TIMEOUT': '0', **(env or {})},
-                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                   text=True, start_new_session=True)
+        if tracker is not None:
+            lock, active, cancelled = tracker
+            with lock:
+                if cancelled.is_set():
+                    return None, ''
+                process = subprocess.Popen(argv, cwd=cwd, env={**os.environ, 'COMPOSER_PROCESS_TIMEOUT': '0', **(env or {})},
+                                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                           text=True, start_new_session=True)
+                active.add(process)
+        else:
+            process = subprocess.Popen(argv, cwd=cwd, env={**os.environ, 'COMPOSER_PROCESS_TIMEOUT': '0', **(env or {})},
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                       text=True, start_new_session=True)
     except FileNotFoundError as error:
         return 127, f'{error.filename or argv[0]}: required tool not found\n'
     try:
@@ -149,14 +209,25 @@ def run(argv, cwd=ROOT, env=None, timeout=None):
         # A stop of the check itself, such as Orbit's outer timeout, stops the command too.
         stop(process)
         raise
+    finally:
+        if tracker is not None and process is not None:
+            lock, active, _cancelled = tracker
+            with lock:
+                active.discard(process)
 
 
 def stop(process):
-    os.killpg(process.pid, signal.SIGTERM)
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
     try:
         output, _ = process.communicate(timeout=15)
     except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGKILL)
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
         output, _ = process.communicate()
     return output
 
@@ -270,7 +341,7 @@ def test_files(paths, project):
 
 
 def domain_test_files(paths, project):
-    """Test files mapped from changed production files in PROJECT."""
+    """Test files mapped from changed production files in PROJECT (first matching rule per changed file)."""
     rules = DOMAIN_TESTS.get(project, ())
     if not rules:
         return []
@@ -278,15 +349,19 @@ def domain_test_files(paths, project):
     rel_paths = [path[len(prefix):] for path in paths if path.startswith(prefix)]
     if not rel_paths:
         return []
+    compiled = [(units.selection.input_rules(source_globs), test_globs) for source_globs, test_globs in rules]
+    matched_globs = set()
+    for rel in rel_paths:
+        for source_rules, test_globs in compiled:
+            if units.selection.matches(rel, source_rules):
+                matched_globs.update(test_globs)
+                break
     mapped = set()
     project_root = ROOT / project
-    for source_globs, test_globs in rules:
-        source_rules = units.selection.input_rules(source_globs)
-        if any(units.selection.matches(rel, source_rules) for rel in rel_paths):
-            for pattern in test_globs:
-                for match in project_root.glob(pattern):
-                    if match.is_file() and match.name.endswith('Test.php'):
-                        mapped.add(str(match.relative_to(ROOT)))
+    for pattern in matched_globs:
+        for match in project_root.glob(pattern):
+            if match.is_file() and match.name.endswith('Test.php'):
+                mapped.add(str(match.relative_to(ROOT)))
     return sorted(mapped)
 
 
@@ -386,12 +461,34 @@ def pest(name, project, files, detail, deadline):
     bucket_count = min(workers, len(files))
     buckets = [files[index::bucket_count] for index in range(bucket_count)]
     commands = [pest_argv(project, bucket, limit, workers=1) for bucket in buckets]
-    with ThreadPoolExecutor(max_workers=bucket_count) as pool:
-        futures = [(argv, pool.submit(run, argv, ROOT / project, None, max(deadline - time.monotonic(), 0.1)))
-                   for argv in commands]
+    lock, active, cancelled = threading.Lock(), set(), threading.Event()
+    tracker = (lock, active, cancelled)
+    pool = ThreadPoolExecutor(max_workers=bucket_count)
+    futures = []
+    try:
+        for argv in commands:
+            futures.append((argv, pool.submit(run, argv, ROOT / project, None,
+                                              max(deadline - time.monotonic(), 0.1), tracker=tracker)))
         results = [(argv, *future.result()) for argv, future in futures]
+    except BaseException:
+        cancelled.set()
+        for _argv, future in futures:
+            future.cancel()
+        with lock:
+            running = list(active)
+        for process in running:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    else:
+        pool.shutdown(wait=True)
     seconds = time.monotonic() - started
-    output = '\n'.join(text for _argv, _code, text in results if text.strip())
+    failed_outputs = [text for _argv, code, text in results if code != 0 and text.strip()]
+    passing_outputs = [text for _argv, code, text in results if code == 0 and text.strip()]
+    output = '\n'.join(failed_outputs) if failed_outputs else '\n'.join(passing_outputs)
     if any(code is None for _argv, code, _text in results):
         return Part(name, 'FAILED', seconds, f'budget: stopped after {seconds:.0f}s' + (f'; {detail}' if detail else ''), output)
     for argv, code, _text in results:
@@ -688,7 +785,8 @@ def main(argv=None):
     # input rules for the expensive checks, including inputs outside docs/ such as apps/docs and charts.
     input_jobs = review['ci_select'](paths)['jobs']
     tooling = any(path.startswith(('bin/', 'tools/', '.github/')) for path in paths)
-    policy_input = ci_policy_input(policy_paths(base, committed, paths))
+    all_paths = policy_paths(base, committed, paths)
+    policy_input = ci_policy_input(all_paths)
     docs_inputs = tooling or input_jobs['docs'] or input_jobs['api-reference']
     if want('docs-impact'):
         common = Path(review['git'](ROOT, 'rev-parse', '--path-format=absolute', '--git-common-dir'))
@@ -725,7 +823,7 @@ def main(argv=None):
         if not projects:
             record(Part('phpstan', 'not selected', 0, 'no static analysis job is selected'))
     if want('pest'):
-        for name, project, files, status, detail in pest_plan(jobs, paths, base):
+        for name, project, files, status, detail in pest_plan(jobs, all_paths, base):
             record(pest(name, project, files, detail, deadline) if status == 'run' else Part(name, status, 0, detail))
     if want('swamp-shape'):
         if jobs['swamp']:

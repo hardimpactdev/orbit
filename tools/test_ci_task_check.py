@@ -78,24 +78,119 @@ class PestSelectionTest(unittest.TestCase):
         self.assertEqual(plan['pest apps/gateway'], ([], 'not selected', 'CI does not select the gateway-tests job'))
 
     def test_tasks_production_files_map_to_gateway_and_cli_tasks_suites(self):
-        for path in ('apps/gateway/app/Models/Task.php',
-                     'apps/gateway/app/Domain/Tasks/TaskTurn.php',
-                     'apps/gateway/app/Actions/Tasks/StartTaskCheckAction.php',
-                     'apps/gateway/app/Console/Commands/TaskSettleCommand.php'):
+        cases = [
+            ('apps/gateway/app/Models/Task.php',
+             ['apps/gateway/tests/Feature/Tasks/TaskCheckPartsTest.php',
+              'apps/gateway/tests/Feature/Domain/Tasks/TaskContainerTest.php',
+              'apps/gateway/tests/Unit/Domain/Tasks/PullRequestGateTest.php',
+              'apps/gateway/tests/Feature/Http/TaskCompleteTest.php',
+              'apps/gateway/tests/Feature/Http/Mcp/TaskBriefContractMcpTest.php',
+              'apps/gateway/tests/Feature/Database/RepairTaskCheckStartCommitsTest.php']),
+            ('apps/gateway/routes/api/tasks.php',
+             ['apps/gateway/tests/Feature/Http/TaskCompleteTest.php',
+              'apps/gateway/tests/Feature/Http/Mcp/TaskBriefContractMcpTest.php']),
+            ('apps/gateway/app/Domain/Tasks/TaskTurn.php',
+             ['apps/gateway/tests/Feature/Tasks/TaskTurnContractTest.php',
+              'apps/gateway/tests/Feature/Http/Mcp/TaskBriefContractMcpTest.php']),
+            ('apps/gateway/app/Domain/Tasks/direct-operations.php',
+             ['apps/gateway/tests/Feature/Domain/Tasks/TaskContainerTest.php',
+              'apps/gateway/tests/Feature/Tasks/TaskSyncTest.php']),
+            ('apps/gateway/app/Http/Controllers/Api/AgentThreadsController.php',
+             ['apps/gateway/tests/Feature/Tasks/TaskTurnContractTest.php',
+              'apps/gateway/tests/Feature/Http/TaskFamilyTest.php']),
+            ('apps/gateway/app/Models/AgentThread.php',
+             ['apps/gateway/tests/Feature/Tasks/TaskTurnContractTest.php']),
+            ('apps/gateway/app/Http/Controllers/Api/DependencyBatchMergeController.php',
+             ['apps/gateway/tests/Feature/Tasks/TaskMergeRoundTest.php',
+              'apps/gateway/tests/Feature/Tasks/TaskPullRequestGateTest.php']),
+            ('apps/gateway/config/task_pull_requests.php',
+             ['apps/gateway/tests/Unit/Domain/Tasks/PullRequestGateTest.php',
+              'apps/gateway/tests/Feature/Tasks/TaskPullRequestContractTest.php']),
+            ('apps/gateway/database/migrations/2027_01_31_000000_repair_task_check_start_commits.php',
+             ['apps/gateway/tests/Feature/Database/RepairTaskCheckStartCommitsTest.php']),
+        ]
+        for path, expected_tests in cases:
             with self.subTest(path=path):
                 files, status, detail = pest_plan({'gateway-tests': True}, [path])['pest apps/gateway']
                 self.assertEqual(status, 'run')
-                self.assertIn('apps/gateway/tests/Feature/Tasks/TaskCheckPartsTest.php', files)
-                self.assertIn('apps/gateway/tests/Feature/Domain/Tasks/TaskContainerTest.php', files)
-                self.assertIn('apps/gateway/tests/Unit/Domain/Tasks/PullRequestGateTest.php', files)
-                self.assertIn('apps/gateway/tests/Feature/Http/TaskCompleteTest.php', files)
+                for expected in expected_tests:
+                    self.assertIn(expected, files)
                 for pin in GATEWAY_PINS:
                     self.assertIn(pin, files)
                 self.assertIn('changed or mapped, 6 pin test files', detail)
-        cli_files, cli_status, _detail = pest_plan({'cli-tests': True}, ['apps/cli/app/Commands/Tasks/CheckTaskGroupCommand.php'])['pest apps/cli']
-        self.assertEqual(cli_status, 'run')
-        self.assertIn('apps/cli/tests/Feature/Tasks/TaskCommandsTest.php', cli_files)
-        self.assertIn('apps/cli/tests/Feature/CommandSurfaceTest.php', cli_files)
+        for cli_path in ('apps/cli/app/Commands/Tasks/CheckTaskGroupCommand.php',
+                         'apps/cli/app/Commands/Concerns/ReadsTaskAgentOptions.php',
+                         'apps/cli/app/Commands/Projects/Concerns/ParsesTaskWorkspaceRouted.php',
+                         'apps/cli/app/Commands/AiRouter/TaskGuardAiRouterCommand.php'):
+            with self.subTest(path=cli_path):
+                cli_files, cli_status, _detail = pest_plan({'cli-tests': True}, [cli_path])['pest apps/cli']
+                self.assertEqual(cli_status, 'run')
+                self.assertIn('apps/cli/tests/Feature/Tasks/TaskCommandsTest.php', cli_files)
+                self.assertIn('apps/cli/tests/Feature/Extensions/TasksExtensionTest.php', cli_files)
+                self.assertIn('apps/cli/tests/Feature/CommandSurfaceTest.php', cli_files)
+
+    def test_renaming_a_tasks_file_out_of_tasks_still_selects_tasks_tests(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            repo = Path(scratch)
+            git = lambda *args: subprocess.run(['git', *args], cwd=repo, check=True, capture_output=True,
+                                               env={**os.environ, **IDENTITY})
+            git('init', '-q')
+            (repo / 'apps/gateway/app/Domain/Tasks').mkdir(parents=True)
+            (repo / 'apps/gateway/app/Support').mkdir(parents=True)
+            (repo / 'apps/gateway/app/Domain/Tasks/TaskTurn.php').write_text('<?php\n// ' + 'x' * 200 + '\n')
+            git('add', '.')
+            git('commit', '-qm', 'start')
+            base = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=repo, text=True).strip()
+            git('mv', 'apps/gateway/app/Domain/Tasks/TaskTurn.php', 'apps/gateway/app/Support/Turn.php')
+            for committed in (False, True):
+                if committed:
+                    git('commit', '-qm', 'rename')
+                with patch.dict(check['policy_paths'].__globals__, {'ROOT': repo}):
+                    all_paths = check['policy_paths'](base, committed, ['apps/gateway/app/Support/Turn.php'])
+                self.assertIn('apps/gateway/app/Domain/Tasks/TaskTurn.php', all_paths)
+                files, status, _detail = pest_plan({'gateway-tests': True}, all_paths)['pest apps/gateway']
+                self.assertEqual(status, 'run')
+                self.assertIn('apps/gateway/tests/Feature/Tasks/TaskTurnContractTest.php', files)
+
+    def test_parallel_pest_prioritizes_failing_worker_output_over_passing_noise(self):
+        files = [GATEWAY_PINS[0], GATEWAY_PINS[1]]
+        noise = '\n'.join(f'passing line {index}' for index in range(200))
+
+        def fake_run(argv, *_args, **_kwargs):
+            if str(Path(GATEWAY_PINS[0]).relative_to('apps/gateway')) in argv:
+                return 1, 'ASSERTION_FAILED: expected true to be false\n'
+            return 0, noise
+
+        with patch.dict(check['pest'].__globals__, {'pest_workers': lambda: 2, 'run': fake_run}):
+            part = check['pest']('pest apps/gateway', 'apps/gateway', files, 'detail', time.monotonic() + 30)
+        self.assertEqual(part.status, 'FAILED')
+        self.assertIn('ASSERTION_FAILED: expected true to be false', part.output)
+        self.assertNotIn('passing line 199', part.output)
+
+    def test_parallel_pest_cancellation_stops_active_workers_and_prevents_queued_work(self):
+        files = [GATEWAY_PINS[0], GATEWAY_PINS[1], GATEWAY_PINS[2]]
+        with tempfile.TemporaryDirectory() as scratch:
+            started_flag = Path(scratch) / 'started'
+            script = ['python3', '-c', f'import pathlib, time; pathlib.Path({str(started_flag)!r}).write_text("1"); time.sleep(30)']
+            previous = signal.getsignal(signal.SIGTERM)
+            self.addCleanup(signal.signal, signal.SIGTERM, previous)
+            check['exit_on_sigterm']()
+
+            def trigger():
+                deadline = time.monotonic() + 5
+                while not started_flag.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                os.kill(os.getpid(), signal.SIGTERM)
+
+            import threading
+            t0 = time.monotonic()
+            killer = threading.Thread(target=trigger, daemon=True)
+            killer.start()
+            with patch.dict(check['pest'].__globals__, {'pest_workers': lambda: 2,
+                                                        'pest_argv': lambda *_args, **_kwargs: script}):
+                with self.assertRaises(SystemExit):
+                    check['pest']('pest apps/gateway', 'apps/gateway', files, 'detail', time.monotonic() + 60)
+            self.assertLess(time.monotonic() - t0, 10)
 
     def test_exact_selected_tests_run_under_one_and_multiple_workers(self):
         files = [GATEWAY_PINS[0], GATEWAY_PINS[1], GATEWAY_PINS[2]]
