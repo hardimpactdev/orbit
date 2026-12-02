@@ -11,7 +11,7 @@ use Illuminate\Contracts\Console\Kernel;
 require 'vendor/autoload.php';
 $app = require 'bootstrap/app.php';
 $app->make(Kernel::class)->bootstrap();
-$base = getenv('PROOF_BASE');
+$base = $argv[2];
 $data = $base.'/runtime-state/data';
 $keys = $base.'/runtime-state/keys';
 umask(0077);

@@ -11,11 +11,11 @@ progress unregister-rust-migrate
 as_orbit touch "$DB_DATABASE"
 as_orbit php artisan migrate --force --no-interaction >"$state/migrate.log" 2>&1
 as_orbit php "$base/stock.php" seed >"$state/seed.log" 2>&1
-as_orbit php "$base/rust.php" keys
+as_orbit php "$base/rust.php" keys "$base"
 export ORBIT_NATS_SEED="$(cat "$state/keys/nats-account")"
 export ORBIT_EXECUTOR_SIGNING_KEY="$(cat "$state/keys/signing-key")"
 ip route replace local 127.0.0.4/32 dev lo src 127.0.0.2 table local
-as_orbit php "$base/rust.php" nats >"$state/nats.conf"
+as_orbit php "$base/rust.php" nats "$base" >"$state/nats.conf"
 printf 'http: 127.0.0.1:18222\n' >>"$state/nats.conf"
 chmod 0644 "$state/nats.conf"
 launch nats as_orbit "$base/nats-server" -c "$state/nats.conf"
@@ -48,7 +48,7 @@ mount --bind "$base/rust-executor" "$guest/run/orbit-executor"
 launch executor chroot "$guest" /run/orbit-executor serve
 progress unregister-rust-node-report
 wait_for test -S "$guest/run/orbit-executor.sock"
-wait_for as_orbit php "$base/rust.php" report
+wait_for as_orbit php "$base/rust.php" report "$base"
 
 launch http as_orbit php -S 127.0.0.1:8080 -t public public/index.php
 wait_for curl -sS http://127.0.0.1:8080/
@@ -61,7 +61,7 @@ status=$(public -H 'Content-Type: application/json' -H "Idempotency-Key: ${base#
     -o "$state/data/http.json" http://127.0.0.1:8080/api/v1/instances/1/unregister)
 progress "http_status=$status"
 [[ $status == 202 ]]
-id=$(as_orbit php "$base/rust.php" id)
+id=$(as_orbit php "$base/rust.php" id "$base")
 for _ in {1..75}; do
     [[ $(public -o "$state/data/public-operation.json" "http://127.0.0.1:8080/api/v1/operations/$id") == 200 ]]
     status=$(php -r '
