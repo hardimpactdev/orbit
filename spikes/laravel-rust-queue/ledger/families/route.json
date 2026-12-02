@@ -136,23 +136,18 @@
       ]
     },
     "route.target_set": {
-      "blockers": [
-        "The current executor does not report config.caddy_staged_publication or accept the staged Caddy publication input.",
-        "The stock PHP target-set fixture has yet to reach its terminal parity assertion."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:51:38Z",
         "approved_by": "delegated-parent",
         "blob_sha": "00b84b583eecde3762699bcccbe9901600d731e2",
         "path": "spikes/laravel-rust-queue/route-target-set/target-set.mmd",
-        "scope_notes": "Approval recorded for the reviewed chart at this blob. Runtime and proof status are recorded separately.",
+        "scope_notes": "Delegated approval is recorded at the original chart blob. Wave 4 documented the staged input on the same scope. The paired proof covers one effectful binding-only private app Route on one serving Node with no DNS or probe steps.",
         "status": "approved"
       },
       "family": "route",
       "implementation": {
-        "missing_primitives": [
-          "config.caddy_staged_publication"
-        ],
+        "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/core_ops/route_target_set.rs"
         ],
@@ -161,7 +156,7 @@
         "uses_orbit_nats": true
       },
       "kind": "route.target_set",
-      "stage": "blocked",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "route-target-set-php",
@@ -189,6 +184,16 @@
           "run_id": "115c32bd-6d7a-4167-bf30-0b313e6c52f1",
           "verdict": "failed",
           "verified_at": "2026-12-02T15:55:14Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/route/target_set/proof.yaml"
+        },
+        {
+          "case_id": "private-route-target-set-wave4",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/route/target_set/evidence/wave4ts11.json",
+          "notes": "Both owners accepted and replayed the same keyed PUT and converged the association to target B at position zero. The terminal result and trusted HTTPS response matched. Teardown passed.",
+          "php_vs_rust_parity": true,
+          "run_id": "dce3a1ba-4fa0-4bc2-913a-3be2f6488bbb",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T17:46:28.411Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/route/target_set/proof.yaml"
         }
       ]
@@ -231,5 +236,5 @@
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T17:38:36Z"
+  "updated_at": "2026-12-02T17:47:04Z"
 }

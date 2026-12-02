@@ -1,5 +1,9 @@
 # Move one published hostname from checkout A to B
 
+Wave 4 exercised the scoped private development Route against both owners. The Rust publisher used the staged Caddy configuration input. The keyed replay, terminal projection, stored association and trusted HTTPS response matched. [Paired evidence](swamp/route/target_set/evidence/wave4ts11.json)
+
+## Original review
+
 **Draft, pending Nick’s review. Rust site publication is blocked.** One explicit private Route moves between checkouts A and B of the same Project on one app-dev Node. Its ID, hostname, DNS answer and publication stay fixed. B’s bytes at A’s former HTTPS URL establish the change. [Corrected raw chart](route-target-set/target-set.mmd) · [Stock chart](../../docs/cli/route/target-set.mmd) · [Command page](../../docs/cli/route/target-set.mdx)
 
 On Beast `gateway-rust-spike`, Instance 4225, the former raw chart at commit `431bfedfb2bac3bcf4302553154b1210ec0bca6c`, blob `c71881c1d0eccb51777382019a523067dd13770b`, is **superseded**. Its PHP trace, chart history and fixture sources remain in that commit. The correction replaces its PHP-worker-to-Swamp handoff on the Rust leg. The PHP reference is `0517c52bf0120bfbaa7bc8259ae76aa00abf86a4`.
