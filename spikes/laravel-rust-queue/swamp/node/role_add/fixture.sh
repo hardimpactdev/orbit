@@ -29,7 +29,11 @@ case "$action" in
         ;;
     run)
         mkdir -p -- "$fixture"
-        cp -a --reflink=auto "$repo/source" "$fixture/source"
+        source_tree="$repo/source"
+        if [[ "$owner" == rust ]]; then
+            source_tree="$repo/candidate-source"
+        fi
+        cp -a --reflink=auto "$source_tree" "$fixture/source"
         timeout --kill-after=5 90 unshare -Urnpf --kill-child --mount-proc \
             env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$fixture" TMPDIR="$fixture" \
             bash "$0" isolated "$case_name" "$owner"

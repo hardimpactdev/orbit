@@ -66,14 +66,9 @@ if [[ "$mode" != baseline ]]; then
     spike=$(cd -- "$here/../../.." && pwd -P)
     [[ -z $(git -C "$spike" status --porcelain -- src/families/node_tool) ]]
     candidate_commit=$(git -C "$spike" rev-parse HEAD)
-    git -C "$(git -C "$spike" rev-parse --show-toplevel)" archive "$candidate_commit" \
-        apps/gateway/app/Domain/Nodes/RustNodeRoles.php \
-        apps/gateway/app/Http/Controllers/Api/NodeRolesController.php \
-        apps/gateway/app/Console/Commands/EngineConsumeCommand.php \
-        apps/gateway/config/orbit.php \
-        apps/gateway/app/Infrastructure/Engine/RustFirewallNotices.php \
-        apps/gateway/database/migrations/2027_04_02_000000_create_rust_firewall_notices.php |
-        nested "umask 077; tar -xf - -C '$repo/source'"
+    nested "umask 077; mkdir '$repo/candidate-source'"
+    git -C "$(git -C "$spike" rev-parse --show-toplevel)" archive "$candidate_commit" apps/gateway packages/php-sdk swamp |
+        nested "umask 077; tar -xf - -C '$repo/candidate-source'"
     (cd -- "$spike" && cargo build --locked) >&2
     # The shared Cargo target may be used by other checkouts of this package.
     # Pin this inode before checking it and streaming it to the private repo.
@@ -91,10 +86,14 @@ if [[ "$mode" != baseline ]]; then
     nested "umask 077; cat > '$repo/bundle/candidate'; chmod 700 '$repo/bundle/candidate'; test \"\$(sha256sum '$repo/bundle/candidate' | cut -d' ' -f1)\" = '$candidate_sha'" <"$artifact"
 fi
 evidence=$(nested "set -eu
-    staged='$repo/source/apps/gateway'
     installed=/home/orbit/orbit/apps/gateway
-    cmp -s \"\$staged/composer.lock\" \"\$installed/composer.lock\"
-    cp -R --reflink=auto \"\$installed/vendor\" \"\$staged/vendor\"
+    for tree in source candidate-source; do
+        staged='$repo'/"\$tree"/apps/gateway
+        if test -d "\$staged"; then
+            cmp -s "\$staged/composer.lock" "\$installed/composer.lock"
+            cp -R --reflink=auto "\$installed/vendor" "\$staged/vendor"
+        fi
+    done
     cd '$repo'
     umask 077
     export HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
