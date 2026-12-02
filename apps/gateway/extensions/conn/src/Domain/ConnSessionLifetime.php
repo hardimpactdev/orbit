@@ -114,10 +114,11 @@ final readonly class ConnSessionLifetime
 
     /**
      * Whether a Conn Server release is at least `$minimum`, a plain release, by SemVer: a prerelease comes before its release, so
-     * `0.7.1-rc.1` is below `0.7.1` and `0.7.2-rc.1` above it. Build metadata never reaches here.
+     * `0.7.1-rc.1` is below `0.7.1` and `0.7.2-rc.1` above it. Build metadata (`+…`) does not order, so `0.7.1+build.7` is `0.7.1`.
      */
     public static function atLeast(string $version, string $minimum): bool
     {
+        $version = explode('+', $version, 2)[0];
         if (preg_match('/\A(\d+)\.(\d+)\.(\d+)(-.+)?\z/D', $version, $parts) !== 1 || preg_match('/\A(\d+)\.(\d+)\.(\d+)\z/D', $minimum, $floor) !== 1) {
             return false;
         }

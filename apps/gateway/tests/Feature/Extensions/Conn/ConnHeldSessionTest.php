@@ -2280,5 +2280,22 @@ describe('the final tightenings of the held-session review', function (): void {
     })->with([
         ['0.7.1', true], ['0.7.2', true], ['0.8.0', true], ['1.0.0', true], ['0.7.2-rc.1', true],
         ['0.7.1-rc.1', false], ['0.7.0', false], ['0.6.9', false], ['0.10.0', true], ['0.7.10', true],
+        ['0.7.1+build.7', true], ['0.7.1-rc.1+build.7', false], ['0.7.0+build.7', false],
     ]);
+
+    it('reads no server for provenance when expiring renewals already spent the tick', function (): void {
+        foreach (range(1, ConnHeldSessionSweep::PerTick) as $index) {
+            $node = heldNode('due-'.$index, '10.44.3.'.$index);
+            NodeAccess::query()->create(['consumer_node_id' => $node->id, 'serving_node_id' => $this->host->id]);
+            ConnPairing::query()->create(['node_id' => $node->id, 'conn_environment_id' => $this->hostServer->id, 'held' => true,
+                'client_label' => 'due-'.$index.' via Orbit due'.str_pad((string) $index, 5, '0', STR_PAD_LEFT), 'session' => 'due-'.$index,
+                'session_expires_at' => now()->addDays(3), 'expires_at' => now()->addMinutes(5)]);
+        }
+        $seen = connServer('0.7.1');
+
+        $admitted = app(ConnHeldSessionSweep::class)->run();
+
+        expect($admitted)->toHaveCount(ConnHeldSessionSweep::PerTick)
+            ->and($seen->getArrayCopy())->toBe([]);
+    });
 });

@@ -66,8 +66,9 @@ final readonly class ConnHeldSessionSweep
         }
         // A server upgraded to Conn Server 0.7.1 without registering again: its held sessions get their Orbit-held provenance, and a
         // session held before is replaced, within what is left of this tick's renewals. Across servers, a session whose last
-        // provenance renewal failed goes after the others, as above, so failing ones never take every slot from healthy ones.
-        $unmarked = $this->running(ConnPairing::query()->where('held', true)->where('orbit_held', false)->whereNotNull('session')
+        // provenance renewal failed goes after the others, as above, so failing ones never take every slot from healthy ones. A tick
+        // whose renewals are spent reads no server for it.
+        $unmarked = count($admitted) >= self::PerTick ? collect() : $this->running(ConnPairing::query()->where('held', true)->where('orbit_held', false)->whereNotNull('session')
             ->whereNull('withdrawn_at')->whereNull('revoked_at'))->orderBy('conn_environment_id')->pluck('conn_environment_id')->unique();
         $candidates = [];
         foreach ($unmarked as $id) {
