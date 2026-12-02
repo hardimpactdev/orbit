@@ -1,5 +1,6 @@
 sequenceDiagram
   %% status: draft
+  %% Phase 1 delegated scope approved in the companion brief.
   %% command: instance:register
   %% kind: instance.register
   %% Proposed Rust path. Existing raw inputs and stock bindings are pinned in register-review.md.
@@ -15,6 +16,7 @@ sequenceDiagram
   participant EN as Rust Gateway<br/>handler and worker
   participant N as app-dev Node<br/>executor
   A->>GW: Report checkout facts<br/>source · owner · .env
+  %%> Use orbit-nats for the Rust binding. Keep the existing PHP ingress and notices. Qualify an inode-preserving host group/mode action before selecting the shared .env repair.
   %%> 1. The online Node agent reports this checkout and application on change. Reuse the stored report. Admission does not poll the machine.
   CLI->>GW: Repair a host checkout<br/>POST /api/v1/instances/register
   %%> 2. The CLI or instance-register MCP tool sends the caller's project_id and source_path, with the reserved name/root as needed.

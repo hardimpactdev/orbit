@@ -1,0 +1,18 @@
+{
+  "case_id": "instance-complete-no-work-stock",
+  "checked_at": "2026-12-02T13:25:41Z",
+  "expected": {
+    "disposable_swamp_repository_initializes": true,
+    "proof_run_directory_leftovers": 0
+  },
+  "observed": {
+    "disposable_swamp_repository_initializes": false,
+    "failure_code": "auth_gate_blocked",
+    "focused_gateway_tests_passed": 142,
+    "proof_run_directory_leftovers": 0
+  },
+  "php_base": "f9f06d2cb1",
+  "php_vs_rust_parity": false,
+  "run_id": null,
+  "verdict": "planned"
+}

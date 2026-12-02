@@ -1,6 +1,7 @@
 sequenceDiagram
   %% Instance Fleet R2. Stock instance/fleet and the source audit are pinned in fleet-r2-review.md.
   %% status: draft
+  %% Phase 1 delegated scope approved in the companion brief.
   %% command: none · create projection
   %% kind: instance.fleet
   autonumber
@@ -13,13 +14,14 @@ sequenceDiagram
   participant N as app-dev Node<br/>executor
   participant SW as Swamp<br/>Instance Start
   Note over GW: Record the create handover<br/>one PHP writer
+  %%> ADR 0275 owns the Rust machine wire types, subjects and signatures through orbit-nats. PHP retains its wire-compatible EngineBus.
   %%> Finish the real create and admit its ordinary Complete where due. In the Fleet admission savepoint, store one queued child and its composed plan, Rust owner, version and pending start, and set fleet_start_pending. Keep the create linkage, creator and request ID. Fleet takes no Instance hold.
   opt Candidate eligibility or Fleet admission fails
     Note over GW: Preserve stock selection<br/>before binding
     %%> Ineligible Rust uses stock Fleet admission. An actual Fleet admission refusal removes the background promise and leaves the stock Complete start decision in place. A rolled-back savepoint leaves neither a child nor a start.
   end
   GW->>EN: Deliver committed start<br/>ENGINE · start-ID
-  %%> Publish after the outer commit. The PHP durable subscriber follows stored ownership. The Fleet sweep republishes the same start after 60 seconds when it is still queued and nudges stalled work and unsettled outcomes.
+  %%> Publish after the outer commit. The PHP durable subscriber follows stored ownership. Use orbit_nats::subjects::ENGINE_START in Rust and keep the stock start message identity. The Fleet sweep republishes the same start after 60 seconds when it is still queued and nudges stalled work and unsettled outcomes.
   Note over EN: Claim the child and graph<br/>under the shared writer
   %%> Check the stored binding and current cancel and expiry state. A single claim binds engine-ID, graph, start time and 300-second readiness clock. A repeated delivery resumes the same state and leaves the clocks intact.
   par Three independent guest reads
@@ -30,7 +32,7 @@ sequenceDiagram
     %%> Stock Complete checks for the open Fleet child or a ready runtime at start. The present Fleet flow never makes the clone active.
   end
   N-->>EN: Persist guest answers<br/>RECEIPTS · all-reads barrier
-  %%> Verify the Node subject, step, action, target and signed send identity. Commit each accepted answer before acknowledging it. All three reads must finish before any starts.
+  %%> Preserve the receipt Nats-Msg-Id header through PHP delivery. Verify its retained signed send and the Node subject, step, action and target before applying a poll answer. Commit each accepted answer before acknowledging it. All three reads must finish before any starts.
   opt A guest read says it is stopped
     EN->>N: Start stopped guests<br/>incus.instance.ensure
     %%> Start each guest whose own status differs from Running, with at most 120 seconds left for its call. Distinct guest targets may proceed independently.
