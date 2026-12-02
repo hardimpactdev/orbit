@@ -28,6 +28,14 @@ final readonly class NativeRouteRemovalAdmission
 
     private function startOwned(string $kind, Route $route, bool $offline, ?Node $caller, ?string $requestId): Operation
     {
+        [$nodeId, $input] = $this->capture($kind, $route, $offline, $caller);
+
+        return $this->operations->execute($kind, 'route', $route->id, $nodeId, $input, 'operator', $requestId);
+    }
+
+    /** @return array{int,array<string,mixed>} */
+    public function capture(string $kind, Route $route, bool $offline, ?Node $caller): array
+    {
         $snapshot = $this->intent->capture($route, ['offline' => $offline]);
         $nodeId = $snapshot['nodes'][0]['node_id'] ?? null;
         if ($offline || $nodeId === null) {
@@ -43,7 +51,7 @@ final readonly class NativeRouteRemovalAdmission
         // No rollback: the run never restores, so no previous material is staged.
         $capture = app(NativeRouteLifecycleInput::class)->capture($route, ['offline' => $offline], true, restorable: false);
 
-        return $this->operations->execute($kind, 'route', $route->id, $nodeId, [
+        return [$nodeId, [
             'route_id' => $route->id, 'route_removal' => $snapshot, 'offline' => $offline, // A private Route without a Process or an Ingress placement: a Node-local proxy to a loopback upstream is one too.
             // Its own placement only: an Ingress elsewhere in its cluster serves other Routes; Ingress work of this one is in its plan.
             'route_private_development' => $route->publication === RoutePublication::Private && ($route->customProxy?->process_id === null),
@@ -52,7 +60,7 @@ final readonly class NativeRouteRemovalAdmission
             'route_lifecycle' => $capture['intent'], 'certificates' => $capture['certificates'], 'execution_secrets' => $capture['execution_secrets'],
             'node_ids' => $nodes, 'participant_node_ids' => array_values(array_unique([...$nodes, ...ValidatedData::integerList($capture['participant_node_ids'])])),
             'access_node_ids' => $nodes, 'caller_node_id' => $caller?->id,
-        ], 'operator', $requestId);
+        ]];
     }
 
     /**

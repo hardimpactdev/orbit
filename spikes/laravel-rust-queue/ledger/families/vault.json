@@ -62,7 +62,7 @@
     },
     "vault.teardown": {
       "blockers": [
-        "Archive handler is not wired into the upgraded binary.",
+        "The current PHP Gateway needs the archived keep-items capture and notice relay for the paired proof.",
         "Persistent paired Swamp proof on the upgraded runtime is pending."
       ],
       "chart": {
@@ -77,14 +77,14 @@
       "implementation": {
         "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/vault_retention.rs"
+          "spikes/laravel-rust-queue/src/families/core_ops/vault_retention.rs"
         ],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "vault.teardown",
-      "stage": "blocked",
+      "stage": "implemented",
       "swamp_proofs": []
     }
   },

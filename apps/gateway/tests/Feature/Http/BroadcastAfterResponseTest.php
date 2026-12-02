@@ -12,6 +12,7 @@ use App\Domain\WebSocket\WebSocketCredentials;
 use App\Infrastructure\Activity\ActivityShutdownFinalizer;
 use App\Infrastructure\AgentView\WebSocketClient;
 use App\Infrastructure\AgentView\WebSocketEndpoint;
+use App\Infrastructure\Engine\RustFirewallNotices;
 use App\Infrastructure\Swamp\SwampConnection;
 use App\Jobs\Operations\StartAdmittedSwampRun;
 use App\Models\Activity;
@@ -292,4 +293,33 @@ it('delivers to the Reverb event dispatcher before attempting JetStream', functi
     });
     app(RecordEventBroadcaster::class)->broadcast(RecordEventType::NodeUpdated, 7, []);
     expect($seen)->toBe([])->and($client->requests)->toHaveKey('orbit.events.node.updated');
+});
+
+it('relays each committed Rust role snapshot once through both Gateway broadcasters', function (): void {
+    $reverb = reverb_recorder();
+    $client = NatsTestClient::install();
+    $node = broadcast_node('role-target', '10.44.0.2');
+    $assignment = ['id' => 17, 'role' => 'agent', 'status' => 'active', 'failed_step' => null, 'error_code' => null];
+    $envelopes = [];
+    Event::listen(RecordBroadcast::class, static function (RecordBroadcast $event) use (&$envelopes): void {
+        $envelopes[] = $event->broadcastWith();
+    });
+
+    foreach ([[true, [$assignment]], [false, []]] as [$primary, $assignments]) {
+        DB::table('rust_firewall_notices')->insert([
+            'type' => 'node.updated', 'fleet' => true,
+            'notice' => json_encode(['id' => $node->id, 'primary_agent' => $primary, 'assignments' => $assignments], JSON_THROW_ON_ERROR),
+        ]);
+    }
+
+    $relay = app(RustFirewallNotices::class);
+    $relay->relay();
+    $relay->relay();
+
+    expect(array_column($reverb->sent, 'type'))->toBe(['node.updated', 'node.updated'])
+        ->and(array_column($reverb->sent, 'channels'))->toBe([['private-orbit'], ['private-orbit']])
+        ->and(array_column(array_column($envelopes, 'data'), 'assignments'))->toBe([[$assignment], []])
+        ->and(array_column(array_column($envelopes, 'data'), 'primary_agent'))->toBe([true, false])
+        ->and(json_decode($client->requests['orbit.events.node.updated']->body, true))->toBe($envelopes[1])
+        ->and(DB::table('rust_firewall_notices')->count())->toBe(0);
 });

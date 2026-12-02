@@ -1,0 +1,9 @@
+{
+  "baseline": "succeeded",
+  "case": "tool.apt_repository_remove",
+  "cleanup": "succeeded",
+  "fixture_directories_left": 0,
+  "run_id": "cdefea3e-00aa-4de9-ae3c-bd1c2fc3c59c",
+  "scope": "Swamp harness smoke with an HTTP test double",
+  "workflow_validated": true
+}

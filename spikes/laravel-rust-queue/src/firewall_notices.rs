@@ -8,12 +8,17 @@ fn shared_worker() -> bool {
 
 pub async fn operation(tx: &mut AnyTransaction<'_>, id: i64, created: bool, fleet: bool) -> laravel::Result<()> {
     if shared_worker() {
-        tx.query("insert into rust_firewall_notices (type, fleet, notice)
-            select ?, ?, json_object('id',id,'kind',kind,'target_type',target_type,'target_id',target_id,
-                'status',status,'sequence',sequence,'current_step',current_step) from operations where id = ?")
-            .bind(if created { "operation.created" } else { "operation.updated" })
-            .bind(fleet).bind(id).statement().await?;
+        committed_operation(tx, id, created, fleet).await?;
     }
+    Ok(())
+}
+
+pub(crate) async fn committed_operation(tx: &mut AnyTransaction<'_>, id: i64, created: bool, fleet: bool) -> laravel::Result<()> {
+    tx.query("insert into rust_firewall_notices (type, fleet, notice)
+        select ?, ?, json_object('id',id,'kind',kind,'target_type',target_type,'target_id',target_id,
+            'status',status,'sequence',sequence,'current_step',current_step) from operations where id = ?")
+        .bind(if created { "operation.created" } else { "operation.updated" })
+        .bind(fleet).bind(id).statement().await?;
     Ok(())
 }
 

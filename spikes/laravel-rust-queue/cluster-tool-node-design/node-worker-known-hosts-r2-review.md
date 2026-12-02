@@ -2,6 +2,19 @@
 
 R2 covers the ordinary first-pin API and its automatic publication on one already-provisioned, isolated, stable worker. The existing managed parent and file are prerequisites. The chart uses the normal PHP transaction and one Rust-owned receipt-bound file publication. [Optimized R2 chart](node-worker-known-hosts-r2.mmd)
 
+## Phase 1 source review
+
+Stock reference is `origin/main` at `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`. The transport contract is ADR 0275 and #4490 at `f9f06d2cb1917ed750371897a5805e0af5b797fe` on the migration base. The earlier pins below identify the historical design and fixture.
+
+The stock publisher still admits a complete snapshot as node-pins with independent idempotency and no lock_key. The R2 candidate retains the isolated writer boundary. No new host action is needed. Historical matched PHP patches and binary pins remain fixture references. ADR 0275 requires the port to use orbit_nats::machine and orbit_nats::subjects for signed orders, content keys and receipt correlation.
+
+| Changed stock source | Current blob |
+| --- | --- |
+| [apps/gateway/app/Domain/Operations/OperationStore.php](../../../apps/gateway/app/Domain/Operations/OperationStore.php) | `e5a75b8e4ccc452114c049d4adeaa7196fa9f5ff` |
+| [apps/gateway/app/Jobs/Operations/StartAdmittedSwampRun.php](../../../apps/gateway/app/Jobs/Operations/StartAdmittedSwampRun.php) | `eb899c96e0f5ec27a8b2d31ac1e3afd604b3a2b1` |
+| [apps/gateway/app/Infrastructure/Engine/EngineBus.php](../../../apps/gateway/app/Infrastructure/Engine/EngineBus.php) | `4fae6287be764c52c22d89f4c1ea76d3691be489` |
+| [apps/gateway/app/Domain/Executor/ExecutorOrderSigner.php](../../../apps/gateway/app/Domain/Executor/ExecutorOrderSigner.php) | `a56b4d856fcbc61a5edc2fdaaf35951b13f40ef7` |
+
 R1 is preserved at `1e686ee7a7d535fdac3fbd9e67094e3f6dddd6c8`, chart blob `9f06ebb806dc2d3d2774804a12df8b1f59ff3926` and brief blob `37d62efb026b9e7c3aec62982d1d81f2d89e7402`. R2 replaces R1's assumed shared file fence and keeps each admitted snapshot intact. [R1 chart](node-worker-known-hosts.mmd) · [R1 brief](node-worker-known-hosts-review.md)
 
 ## Existing and source pins

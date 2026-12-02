@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+export HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
+base=$(cd -- "$(dirname -- "$0")" && pwd)
+[[ $base =~ ^/home/orbit/schedule-disable-[a-zA-Z0-9]{8}$ ]]
+cd "$base"
+cleanup() {
+  local pid file
+  shopt -s nullglob
+  for file in "$base"/legs/*/*.pid; do
+    read -r pid <"$file"
+    if [[ -d /proc/$pid && $(readlink "/proc/$pid/cwd" 2>/dev/null || true) == "${file%/*}" ]]; then
+      kill "$pid" 2>/dev/null || true
+      for _ in {1..50}; do
+        [[ $(readlink "/proc/$pid/cwd" 2>/dev/null || true) == "${file%/*}" ]] || break
+        sleep 0.1
+      done
+      [[ $(readlink "/proc/$pid/cwd" 2>/dev/null || true) != "${file%/*}" ]] || return 1
+    fi
+  done
+  rm -rf -- "$base/legs"
+  test ! -e "$base/legs"
+}
+if [[ ${1:-} == cleanup ]]; then
+  cleanup
+  echo leftovers=0
+  exit
+fi
+trap cleanup EXIT
+trap 'printf "fixture step failed at line %s\n" "$LINENO" >&2' ERR
+set -E
+mkdir legs
+uuid=55ef0acc-8d20-416f-9080-473422752da6
+# Keep Swamp on its literal loopback address. Reserve the stock client's TLS port
+# for one paired proof at a time without touching the fleet's WireGuard listeners.
+exec 9</home/orbit
+flock -w 20 9
+addr=127.0.0.1
+for owner in php rust; do
+  mkdir "$base/legs/$owner"
+  (
+    cd "$base/legs/$owner"
+    printf 'leg=%s\n' "$owner" >&2
+    export APP_ENV=testing APP_KEY="base64:$(openssl rand -base64 32)" DB_DATABASE="$PWD/gateway.sqlite"
+    export DB_CONNECTION=sqlite CACHE_STORE=array QUEUE_CONNECTION=sync SESSION_DRIVER=array LOG_CHANNEL=stderr
+    export ORBIT_HOME="$PWD/orbit-home" ORBIT_SWAMP_ADDRESS="$addr" ORBIT_SWAMP_CA_PATH="$PWD/ca.pem"
+    export SWAMP_CA_CERT="$PWD/ca.pem" SWAMP_SERVER_TOKEN_FILE="$PWD/token"
+    unset SWAMP_SERVE_URL SWAMP_SERVER_URL SWAMP_SERVER_TOKEN ORBIT_RUST_SCHEDULE_SOCKET
+    mkdir "$ORBIT_HOME"
+    touch "$DB_DATABASE"
+    checkout="$base/$owner/apps/gateway"
+    (
+      cd "$checkout"
+      php artisan migrate --force --no-interaction
+    ) >migration.log 2>&1 || { tail -20 migration.log >&2; exit 1; }
+
+    swamp repo init serve --tool none --no-vault --no-telemetry >init.log 2>&1
+    swamp workflow create "schedule-$uuid" --repo-dir serve --no-telemetry >create.log 2>&1
+    swamp access token mint fixture --repo-dir serve --principal user:fixture --no-telemetry >mint.log 2>&1
+    swamp access token reveal fixture --repo-dir serve --json --no-telemetry |
+      python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$SWAMP_SERVER_TOKEN_FILE"
+    (
+      openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=fixture-ca -keyout ca.key -out ca.pem
+      openssl req -new -newkey rsa:2048 -nodes -subj /CN=swamp.orbit -keyout key.pem -out cert.csr
+      printf 'subjectAltName=DNS:swamp.orbit,IP:%s\nbasicConstraints=critical,CA:FALSE\n' "$addr" >cert.ext
+      openssl x509 -req -in cert.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 1 -extfile cert.ext -out cert.pem
+    ) >tls.log 2>&1
+    swamp serve --repo-dir serve --host "$addr" --port 443 --trusted-hosts swamp.orbit \
+      --cert-file "$PWD/cert.pem" --key-file "$PWD/key.pem" --auth-mode token --admins user:fixture --no-telemetry >serve.log 2>&1 &
+    echo $! >serve.pid
+    export SWAMP_SERVE_URL="wss://$addr"
+    for _ in {1..80}; do
+      curl --noproxy '*' -sf --cacert ca.pem "https://$addr/ready" >/dev/null && break
+      sleep 0.25
+    done
+    curl --noproxy '*' -sf --cacert ca.pem "https://$addr/ready" >/dev/null || { tail -15 serve.log >&2; exit 1; }
+    swamp workflow trigger set "schedule-$uuid" --schedule '0 0 1 1 *' --server "$SWAMP_SERVE_URL" --token-file "$SWAMP_SERVER_TOKEN_FILE" --ca-cert "$SWAMP_CA_CERT" \
+      --json --no-telemetry >trigger.json 2>trigger.log
+    python3 -c 'import json,sys; assert json.load(sys.stdin)["entry"]["schedule"] == "0 0 1 1 *"' <trigger.json
+    php "$base/gateway.php" "$checkout" seed
+
+    if [[ $owner == rust ]]; then
+      export ORBIT_RUST_SCHEDULE_SOCKET="$PWD/gateway.sock"
+      DB_DATABASE="$DB_DATABASE" SPIKE_ROUTE_SOCKET="$ORBIT_RUST_SCHEDULE_SOCKET" SPIKE_NATIVE_DB="$PWD/native.sqlite" \
+        SPIKE_TRACE_FAMILY_INGRESS=1 "$base/gateway-rust" serve >rust.log 2>&1 &
+      echo $! >rust.pid
+      for _ in {1..50}; do
+        [[ -S $ORBIT_RUST_SCHEDULE_SOCKET ]] && break
+        sleep 0.1
+      done
+      [[ -S $ORBIT_RUST_SCHEDULE_SOCKET ]] || { tail -10 rust.log >&2; exit 1; }
+    fi
+
+    started=$(date +%s%N)
+    php "$base/gateway.php" "$checkout" exercise >"$base/$owner.json"
+    echo "$owner gateway_ms=$(( ($(date +%s%N) - started) / 1000000 ))"
+    if [[ $owner == rust ]]; then
+      test "$(grep -c 'family-ingress.*202' rust.log)" = 1
+      test "$(sqlite3 "$DB_DATABASE" 'select count(*) from rust_firewall_notices')" = 2
+    fi
+    # The independent serve read reports an absent override while the workflow still resolves.
+    swamp workflow trigger get "schedule-$uuid" --server "$SWAMP_SERVE_URL" --json --no-telemetry >after.json
+    python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["override"] is None and d["effective"]["schedule"] is None' <after.json
+    swamp workflow get "schedule-$uuid" --repo-dir serve --no-telemetry >workflow.log 2>&1
+    kill "$(cat serve.pid)"
+    wait "$(cat serve.pid)" || true
+    rm serve.pid
+  )
+done
+python3 - <<'PY'
+import json
+from pathlib import Path
+php, rust = [json.loads(Path(f"{owner}.json").read_text()) for owner in ("php", "rust")]
+assert php == rust, [key for key in php if php[key] != rust[key]]
+assert php["operations"] == 1 and php["desired"] == "disabled" and php["schedule_status"] == "active"
+assert php["operation"]["status"] == "succeeded" and php["operation"]["result"] == {"ready": True}
+print('parity=passed')
+PY

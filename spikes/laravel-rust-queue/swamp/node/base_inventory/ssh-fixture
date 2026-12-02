@@ -1,0 +1,155 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd "$1"
+mount --make-rprivate /
+printf '%s  collector.py\n' "$2" | sha256sum --check --status
+mount -t tmpfs -o mode=0755 tmpfs /run
+mkdir -m 755 /run/sshd
+ip link set lo up
+test -z "$(ip route show default)"
+# OpenSSH checks the system account even with public-key-only authentication.
+# Give orbit a disabled password in this mount namespace while preserving the guest account.
+awk -F: 'BEGIN {OFS=":"} {$2=($1=="orbit" ? "*" : "!"); print}' /etc/shadow >shadow
+mount --bind "$PWD/shadow" /etc/shadow
+mkdir -p target/agent
+openssl rand -hex 32 >target/agent/secret
+mount --bind "$PWD/target" /etc/orbit
+sha256sum target/agent/secret | cut -d' ' -f1 >before
+python3 - <<'PYTHON'
+import hashlib
+import json
+from pathlib import Path
+
+secret = Path("target/agent/secret").read_bytes()
+Path("request.json").write_text(json.dumps({
+    "admission": {"operation_id": 1, "node_id": 17, "profile": "services",
+                  "expected": {}, "websocket_port": 0, "backing_containers": []},
+    "verifier": hashlib.sha256(secret).hexdigest(),
+}))
+PYTHON
+chown orbit:orbit request.json
+python3 - <<'PYTHON'
+from pathlib import Path
+
+source = Path("collector.py").read_text()
+Path("approved-command").write_text(
+    "sudo -n /usr/bin/python3 -B -c '" + source.replace("'", "'\\''") + "' 17 1"
+)
+PYTHON
+chmod 444 approved-command
+touch reads
+chown orbit:orbit reads
+cat >force <<SCRIPT
+#!/bin/bash
+set -euo pipefail
+test "\$(id -un)" = orbit
+case "\$SSH_ORIGINAL_COMMAND" in
+    inventory)
+        echo stock >>"$PWD/reads"
+        exec /usr/bin/sudo -n /usr/bin/python3 -B "$PWD/collector.py" 17 1
+        ;;
+    "\$(cat "$PWD/approved-command")")
+        echo rust >>"$PWD/reads"
+        exec /bin/bash -c "\$SSH_ORIGINAL_COMMAND"
+        ;;
+    'uname -sm')
+        case "\$SSH_CONNECTION" in
+            *' 22517') echo bootstrap-uname >>"$PWD/reads" ;;
+            *' 22') echo managed-uname >>"$PWD/reads" ;;
+            *) exit 1 ;;
+        esac
+        printf 'Darwin arm64\n'
+        ;;
+    ifconfig)
+        [[ "\$SSH_CONNECTION" == *' 22' ]]
+        echo managed-ifconfig >>"$PWD/reads"
+        printf 'utun0: flags=8051\n    inet 127.0.0.1 netmask 0xffffffff\n'
+        ;;
+    *) exit 1 ;;
+esac
+SCRIPT
+chmod 555 force
+chmod 444 collector.py
+ssh-keygen -q -t ed25519 -N '' -f host
+runuser -u orbit -- ssh-keygen -q -t ed25519 -N '' -f "$PWD/client"
+runuser -u orbit -- ssh-keygen -q -t ed25519 -N '' -f "$PWD/other"
+cat >sshd.conf <<CONFIG
+Port 22517
+Port 22
+ListenAddress 127.0.0.1
+HostKey $PWD/host
+PidFile $PWD/sshd.pid
+AuthorizedKeysFile $PWD/client.pub
+AllowUsers orbit
+AuthenticationMethods publickey
+PasswordAuthentication no
+PermitRootLogin no
+AllowTcpForwarding no
+PermitTTY no
+X11Forwarding no
+ForceCommand $PWD/force
+CONFIG
+for entry in host other; do
+    ssh-keygen -lf "$entry.pub" | cut -d' ' -f2 >"$entry.fingerprint"
+    chmod 444 "$entry.pub" "$entry.fingerprint"
+    printf '[127.0.0.1]:22517 %s\n' "$(cut -d' ' -f1,2 "$entry.pub")" >"$entry.known"
+done
+cat >connect <<'CONNECT'
+#!/bin/bash
+set -euo pipefail
+cd -- "$(dirname -- "$0")"
+options=(-F /dev/null -p 22517 -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes
+    -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=2 -i "$PWD/client")
+if ssh -T "${options[@]}" -o "UserKnownHostsFile=$PWD/other.known" orbit@127.0.0.1 inventory 2>/dev/null; then
+    exit 1
+fi
+ssh -T "${options[@]}" -o "UserKnownHostsFile=$PWD/host.known" orbit@127.0.0.1 inventory
+CONNECT
+chown orbit:orbit connect host.known other.known
+chmod 500 connect
+/usr/sbin/sshd -t -f "$PWD/sshd.conf"
+/usr/sbin/sshd -D -e -f "$PWD/sshd.conf" >sshd.log 2>&1 &
+server=$!
+trap 'kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true' EXIT
+for attempt in {1..20}; do
+    if grep -q "Server listening" sshd.log; then break; fi
+    kill -0 "$server"
+    sleep .1
+done
+if ! runuser -u orbit -- "$PWD/connect" <request.json >answer.json; then
+    # Surface only known setup failure reasons; keep addresses and keys private.
+    grep -Eo 'account is locked|bad ownership or modes|Operation not permitted' sshd.log >&2 || true
+    exit 1
+fi
+if [[ -x rust-tests ]]; then
+    runuser -u orbit -- "$PWD/rust-tests" --ignored --exact families::node_tool::ssh_fixture_tests::scoped_control_ssh >rust.log 2>&1 ||
+        { printf 'Rust SSH fixture assertion failed\n' >&2; exit 1; }
+    printf '%s\n' stock rust bootstrap-uname managed-uname managed-ifconfig | cmp - reads
+else
+    printf '%s\n' stock | cmp - reads
+fi
+sha256sum target/agent/secret | cut -d' ' -f1 | cmp - before
+python3 - <<'PYTHON'
+import json
+from pathlib import Path
+
+raw = Path("answer.json").read_bytes()
+request = json.loads(Path("request.json").read_bytes())
+secret = Path("target/agent/secret").read_bytes().strip()
+assert len(raw) <= 128 * 1024 and request["verifier"].encode() not in raw and secret not in raw
+result = json.loads(raw)
+assert result["node_id"] == 17 and result["profile"] == "services"
+assert result["agent_secret_match"] == {"status": "ok", "match": True}
+assert result["files"]["/etc/orbit/agent/secret"] == {
+    "status": "ok", "owner": "root", "group": "root", "mode": "0600", "type": "regular",
+}
+if Path("rust-answer.json").exists():
+    rust = Path("rust-answer.json").read_bytes()
+    assert len(rust) <= 128 * 1024 and request["verifier"].encode() not in rust and secret not in rust
+    candidate = json.loads(rust)
+    for observation in (result, candidate):
+        del observation["captured_at"], observation["uptime"], observation["apt_cache"]
+    assert result == candidate, sorted(key for key in result if result[key] != candidate.get(key))
+print("bounded pinned collector")
+PYTHON

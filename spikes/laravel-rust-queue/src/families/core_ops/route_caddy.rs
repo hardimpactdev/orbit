@@ -195,3 +195,28 @@ pub(crate) fn success(outputs: &Outputs) -> laravel::Result<Value> {
     let captured = observation(outputs, CAPTURE)?;
     Ok(json!({"ready":true, "result":"published", "version":text(&captured,"version")?}))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::route_engine::StepOutput;
+
+    #[test]
+    fn published_result_requires_the_captured_bytes_and_caddy_metadata() {
+        let content = "# Managed by Orbit: Node Caddy build\n";
+        let hash = hex::encode(Sha256::digest(content));
+        let outputs = [
+            (CAPTURE, json!({"content": content, "version": &hash[..32], "unserved": false, "listen_addresses": []})),
+            (ACCOUNT, json!({"state": "present", "user": "caddy", "group": "caddy", "gid": 42})),
+        ].into_iter().map(|(name, value)| (
+            name.to_owned(),
+            StepOutput { output: Some(value.to_string()), done_ms: None },
+        )).collect();
+        let mut observed = json!({"state": "present", "type": "file", "sha256": hash, "uid": 0, "gid": 42, "mode": "0640"});
+
+        verify(&outputs, &observed).unwrap();
+        assert_eq!(success(&outputs).unwrap(), json!({"ready": true, "result": "published", "version": &hash[..32]}));
+        observed["gid"] = json!(43);
+        assert!(verify(&outputs, &observed).is_err());
+    }
+}

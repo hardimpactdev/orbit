@@ -2,6 +2,12 @@
 
 The first slice is an explicit apps-root-only patch on an active Linux app-dev host. It has no child Operation and uses two landed host primitives. The chart keeps the record-only response because both paths enter the same public handler. Candidate execution is pending the shared hold and parity checks below. [Optimized chart](node-update.mmd)
 
+## Phase 1 source review
+
+Stock reference is `origin/main` at `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`. The transport contract is ADR 0275 and #4490 at `f9f06d2cb1917ed750371897a5805e0af5b797fe` on the migration base. The earlier pins below identify the historical design and fixture.
+
+The two landed file actions cover the explicit Linux app-dev apps-root-only candidate. Selection still needs a shared Gateway hold with settings, lifecycle and root writers. Stock can commit record-only members of a combined patch before the asynchronous apps check finishes. Keep combined patches stock-owned. Preserve the existing record event contract across both branches.
+
 ## Existing and source pins
 
 PHP and docs are pinned to `e41b21770bcdcebab1299b8476b61246484a48c5`. The table records the exact blobs.

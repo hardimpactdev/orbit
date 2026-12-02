@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Sign fixture leaf certificates in the Gateway namespace. Only the leaves travel to the target.
+set -euo pipefail
+umask 077
+D=$1 case_id=$2
+case "$case_id" in
+    create) sites=() ;;
+    update) sites=(app-instance-1:old.parity.test) ;;
+    destroy) sites=(app-instance-1:sibling.parity.test route-2:secondary.parity.test) ;;
+    *) exit 2 ;;
+esac
+mkdir "$D/published"
+mv "$D/prior.Caddyfile" "$D/published/Caddyfile"
+for site in "${sites[@]}"; do
+    scope=${site%%:*} host=${site#*:}
+    dir="$D/published/$scope"
+    mkdir "$dir"
+    openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=$host" \
+        -keyout "$dir/key.pem" -out "$D/prior.csr" 2>/dev/null
+    openssl x509 -req -in "$D/prior.csr" -CA "$D/ca/root.pem" -CAkey "$D/ca/root.key" \
+        -days 1 -extfile <(printf 'subjectAltName=DNS:%s\n' "$host") -out "$dir/cert.pem" 2>/dev/null
+done
+rm -f -- "$D/prior.csr"

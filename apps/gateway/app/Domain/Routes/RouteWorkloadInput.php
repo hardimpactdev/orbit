@@ -29,7 +29,10 @@ final readonly class RouteWorkloadInput
     public function forInstance(Instance $instance, Route $route, int $nodeId): array
     {
         $instance->loadMissing(['node.roles', 'project']);
-        if ($instance->node_id !== $nodeId || ! $route->targets()->where('instance_id', $instance->id)->exists()) {
+        $belongs = $route->exists
+            ? $route->targets()->where('instance_id', $instance->id)->exists()
+            : ($route->relationLoaded('targets') && $route->targets->contains('instance_id', $instance->id));
+        if ($instance->node_id !== $nodeId || ! $belongs) {
             throw new ResourceOperationException('operation.execution_forbidden', 'The recorded Route target must belong to the Operation Node.', 422);
         }
 

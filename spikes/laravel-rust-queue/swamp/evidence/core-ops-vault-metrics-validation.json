@@ -1,0 +1,31 @@
+{
+  "check": "swamp workflow validate",
+  "runner": "nested-gateway",
+  "user": "orbit",
+  "version": "20261114.210101.0-sha.537e03d1",
+  "workflows": [
+    {
+      "operation": "vault.teardown",
+      "workflow": "vault-retention-native",
+      "workflow_id": "2a0d8c6b-5db0-4dcf-b24a-11900c6edc81",
+      "passed": true,
+      "warnings": 0
+    },
+    {
+      "operation": "metrics.exporter_enable",
+      "workflow": "metrics-exporter-enable-r3",
+      "workflow_id": "24c89c18-c4d0-41d8-9ac6-cdc7b381b160",
+      "passed": true,
+      "warnings": 0
+    },
+    {
+      "operation": "metrics.exporter_disable",
+      "workflow": "exporter-disable-without-metrics-owner",
+      "workflow_id": "44b82043-97a3-429b-8842-db8a661cf770",
+      "passed": true,
+      "warnings": 0
+    }
+  ],
+  "validation_repository_removed": true,
+  "paired_runtime_run": null
+}
