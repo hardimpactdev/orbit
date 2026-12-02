@@ -8,7 +8,9 @@
 //! - [`container_read`] (`docker.container.read`): one container's run, status and image. With `labels`, also the named
 //!   labels and the networks it is attached to, when that answer fits one reply. It changes nothing.
 //! - [`image_ensure`] (`docker.image.ensure`): one image at a named digest, present or absent.
+//! - [`promtool_validate`] (`docker.promtool.validate`): one configuration checked with a pinned local image.
 //! - [`volume_ensure`] (`docker.volume.ensure`): one named volume, present or absent. The order decides retention and names its labels.
+//! - [`volume_read`] (`docker.volume.read`): one named volume and the ownership labels ordered by the Gateway.
 //!
 //! The Gateway sends every container name, image name and volume name. The socket is the Docker default unless the input
 //! names another one. A restart's record lives in the executor's journal, which hands it to the primitive, so this crate
@@ -18,6 +20,7 @@ mod api;
 mod container;
 mod create;
 mod image;
+mod promtool;
 mod volume;
 
 #[cfg(test)]
@@ -29,7 +32,8 @@ pub use container::{
     Container, Restart,
 };
 pub use image::image_ensure;
-pub use volume::volume_ensure;
+pub use promtool::promtool_validate;
+pub use volume::{volume_ensure, volume_read};
 
 /// Why a primitive failed: a stable code, and a detail for the executor's log only.
 #[derive(Debug, Clone, PartialEq, Eq)]

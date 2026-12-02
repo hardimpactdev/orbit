@@ -30,10 +30,34 @@ struct AuthorizedKey {
 struct SealedFile {
     path: String,
     recipient_path: String,
-    owner: Owner,
+    owner: SealedOwner,
     sealed: String,
     sha256: String,
     from_sha256: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SealedOwner {
+    Named(Owner),
+    Numeric(PrivateReader),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrivateReader {
+    uid: u32,
+    gid: u32,
+    mode: String,
+}
+
+impl PrivateReader {
+    fn ids(&self) -> Result<Ids, Failure> {
+        if self.uid == 0 || self.uid == u32::MAX || self.gid == u32::MAX || self.mode != "0400" {
+            return Err(invalid("private file owner or mode"));
+        }
+        Ok(Ids { uid: self.uid, gid: self.gid, mode: 0o400 })
+    }
 }
 
 #[derive(Deserialize)]
@@ -41,6 +65,7 @@ struct SealedFile {
 struct MatchFile {
     path: String,
     sha256: String,
+    owner: Option<PrivateReader>,
 }
 
 #[derive(Debug, Serialize)]
@@ -194,13 +219,13 @@ fn ssh_fields(mut bytes: &[u8], count: usize) -> bool {
 }
 
 /// Opens signed ciphertext with a root-owned, mode-0600 raw `X25519` recipient file.
-/// Publishes the plaintext as a root-owned, mode-0600 file.
+/// Publishes the plaintext as a root-owned mode-0600 file or a mode-0400 file for one numeric owner.
 ///
 /// # Errors
 ///
 /// Invalid input, unavailable recipient, revision conflict or failed I/O.
 pub fn sealed_file_ensure(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
-    let ids = private_ids(system);
+    let root_ids = private_ids(system);
     let SealedFile {
         path,
         recipient_path,
@@ -217,30 +242,31 @@ pub fn sealed_file_ensure(system: &impl System, input: &serde_json::Value) -> Re
             .as_ref()
             .is_some_and(|value| !DIGEST.is_match(value))
         || sealed.len() > 1432
-        || !owner.valid()
     {
         return Err(invalid("sealed file"));
     }
     let failed = || Failure::new("file.sealed_failed", "sealed file update failed");
-    if owner
-        .ids(system, "file.sealed_failed")
-        .map_err(|_| failed())?
-        != ids
-    {
-        return Err(invalid("private file owner or mode"));
-    }
+    let ids = match owner {
+        SealedOwner::Named(owner) => {
+            if !owner.valid() || owner.ids(system, "file.sealed_failed").map_err(|_| failed())? != root_ids {
+                return Err(invalid("private file owner or mode"));
+            }
+            root_ids
+        }
+        SealedOwner::Numeric(owner) => owner.ids()?,
+    };
     let entry = locked(system, &path, failed)?;
     let recipient = Entry::open(system, &recipient_path).map_err(|_| failed())?;
     for parent in [&entry.folder, &recipient.folder] {
         let metadata = parent.metadata().map_err(|_| failed())?;
-        if metadata.uid() != ids.uid || metadata.mode() & 0o022 != 0 {
+        if metadata.uid() != root_ids.uid || metadata.mode() & 0o022 != 0 {
             return Err(failed());
         }
     }
     let key = snapshot(system, &recipient, 32)
         .map_err(|_| failed())?
         .ok_or_else(failed)?;
-    if attributes(&key.meta) != ids {
+    if attributes(&key.meta) != root_ids {
         return Err(failed());
     }
     let key = Zeroizing::new(<[u8; 32]>::try_from(key.bytes.as_slice()).map_err(|_| failed())?);
@@ -276,7 +302,7 @@ pub fn sealed_file_ensure(system: &impl System, input: &serde_json::Value) -> Re
     )
 }
 
-/// Reads one root-owned mode-0600 file and answers only whether it matches.
+/// Answers only whether the expected protected contents, owner and mode match.
 ///
 /// # Errors
 ///
@@ -288,12 +314,14 @@ pub fn private_file_match(
     let MatchFile {
         path,
         sha256: expected,
+        owner,
     } = object(input)?;
     if !bounded(&path) || !DIGEST.is_match(&expected) {
         return Err(invalid("private file match"));
     }
     let failed = || Failure::new("file.match_failed", "private file check failed");
-    let matches = private_contents(system, &path, MAX_PRIVATE)
+    let owner = owner.as_ref().map(PrivateReader::ids).transpose()?.unwrap_or_else(|| private_ids(system));
+    let matches = contents_with_owner(system, &path, MAX_PRIVATE, owner)
         .map_err(|_| failed())?
         .is_some_and(|bytes| sha256(&bytes) == expected);
     Ok(FileMatch { matches })
@@ -304,13 +332,22 @@ pub(crate) fn private_contents(
     path: &str,
     limit: usize,
 ) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+    contents_with_owner(system, path, limit, private_ids(system))
+}
+
+fn contents_with_owner(
+    system: &impl System,
+    path: &str,
+    limit: usize,
+    owner: Ids,
+) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
     let entry = match Entry::open(system, path) {
         Ok(entry) => entry,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
     Ok(snapshot(system, &entry, limit)?
-        .filter(|file| attributes(&file.meta) == private_ids(system))
+        .filter(|file| attributes(&file.meta) == owner)
         .map(|file| file.bytes))
 }
 

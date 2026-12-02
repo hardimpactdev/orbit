@@ -1207,7 +1207,7 @@ fn inspect(docker: &NodeSystem, name: &str) -> Result<Option<Inspected>, Failure
     Ok(Some(found))
 }
 
-fn immutable_id(id: &str) -> bool {
+pub(crate) fn immutable_id(id: &str) -> bool {
     id.len() == 64
         && id
             .bytes()

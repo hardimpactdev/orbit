@@ -1,4 +1,4 @@
-//! `docker.volume.ensure`: one named Docker volume, present or absent.
+//! Converge or observe one named Docker volume.
 
 use std::collections::BTreeMap;
 
@@ -22,6 +22,16 @@ struct VolumeInput {
     name: String,
     state: Presence,
     /// Labels that mark this volume. The order names every key and value. Create writes them. A delete requires them.
+    labels: BTreeMap<String, String>,
+    timeout_seconds: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VolumeReadInput {
+    #[serde(default)]
+    socket: Option<String>,
+    name: String,
     labels: BTreeMap<String, String>,
     timeout_seconds: u64,
 }
@@ -67,6 +77,27 @@ pub fn volume_ensure(input: &Value) -> Result<u32, Failure> {
         Presence::Present => present(&docker, &input.name, &input.labels, found),
         Presence::Absent => absent(&docker, &input.name, &input.labels, found),
     }
+}
+
+/// Observes one named volume. A 404 answers `null`. A matching volume answers its name and the ordered labels only.
+///
+/// # Errors
+///
+/// Refuses invalid input, a different name, different ownership labels, and unexpected Docker responses.
+pub fn volume_read(input: &Value) -> Result<Value, Failure> {
+    let input: VolumeReadInput =
+        serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
+    target(input.socket.as_deref(), &input.name, input.timeout_seconds)?;
+    if !labels_valid(&input.labels) {
+        return Err(invalid("labels"));
+    }
+
+    let docker = system(input.socket.as_deref(), input.timeout_seconds);
+    let Some(found) = inspect(&docker, &input.name)? else {
+        return Ok(Value::Null);
+    };
+    same_volume(&input.name, &input.labels, &found)?;
+    Ok(json!({"name": found.name, "labels": input.labels}))
 }
 
 /// One to [`MAX_LABELS`] entries. Each key and value is non-empty, at most [`MAX_LABEL_BYTES`] bytes, and holds no space
