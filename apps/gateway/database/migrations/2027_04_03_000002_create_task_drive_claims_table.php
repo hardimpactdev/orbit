@@ -15,6 +15,8 @@ return new class extends Migration
             $table->string('idempotency_key', 128)->unique();
             $table->foreignId('task_id')->nullable()->constrained('tasks')->nullOnDelete();
             $table->foreignId('node_id')->nullable()->constrained('nodes')->nullOnDelete();
+            $table->unsignedBigInteger('request_node_id')->nullable();
+            $table->unsignedBigInteger('request_project_id')->nullable();
             $table->string('status', 32);
             $table->string('reason', 255)->nullable();
             $table->timestamps();

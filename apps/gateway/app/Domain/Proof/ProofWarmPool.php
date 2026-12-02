@@ -153,49 +153,62 @@ final readonly class ProofWarmPool
             return [];
         }
         $copies = app(ProofCopies::class);
-        $places = array_filter($copies->freePlaces($project, $copies->read()),
-            static fn (int $nodeId): bool => TaskStart::live($nodeId) < Config::integer('orbit.tasks.copies_max'), ARRAY_FILTER_USE_KEY);
+        $rawPlaces = $copies->freePlaces($project, $copies->read());
+        $placeNodes = Node::query()->findMany(array_keys($rawPlaces))->keyBy('id');
+        $places = [];
+        foreach ($rawPlaces as $nodeId => $freeSlots) {
+            $node = $placeNodes->get($nodeId);
+            if (! $node instanceof Node) {
+                continue;
+            }
+            if (TaskStart::live($nodeId) >= Config::integer('orbit.tasks.copies_max')) {
+                continue;
+            }
+            $room = max(0, TaskNodeCapacity::limit($node) - TaskNodeCapacity::inMotion($nodeId));
+            $usable = min($freeSlots, $room);
+            if ($usable > 0) {
+                $places[$nodeId] = $usable;
+            }
+        }
         if ($places === []) {
             return [];
         }
         $read = app(TaskStart::class)->read($project, array_keys($places));
         $places = array_intersect_key($places, $read['hosts']);
+        if ($places === []) {
+            return [];
+        }
 
-        return DB::transaction(function () use ($places, $need, $read, $source): array {
-            // The reads above are slow. Under the pool lock, a drain or a proof that came meanwhile still stops the refill, and the
-            // copy cap is counted as admitRead counts it.
-            $this->lock();
-            if ($this->drained() || ProofRunIntent::waitsForAdmission()) {
-                return [];
+        // Acquire each Node's admission lock BEFORE opening a DB transaction so lock order matches FIFO claim and manual start.
+        $groups = [];
+        foreach (ProofCopies::spread($places, $need) as $nodeId) {
+            if (count($groups) >= $need) {
+                break;
             }
-            $nodes = Node::query()->findMany(array_keys($places))->keyBy('id');
-            $groups = [];
-            foreach (ProofCopies::spread($places, $need) as $nodeId) {
-                $node = $nodes->get($nodeId);
-                if (! $node instanceof Node) {
-                    continue;
+            $createdId = TaskNodeCapacity::lock($nodeId, function (Node $lockedNode) use ($read, $source): ?int {
+                $this->lock();
+                if ($this->drained() || ProofRunIntent::waitsForAdmission()) {
+                    return null;
                 }
-                $createdId = TaskNodeCapacity::lock($nodeId, function (Node $lockedNode) use ($read, $source): ?int {
-                    if (TaskStart::live($lockedNode->id) >= Config::integer('orbit.tasks.copies_max')) {
-                        return null;
-                    }
-                    if (TaskNodeCapacity::inMotion($lockedNode->id) >= TaskNodeCapacity::limit($lockedNode)) {
-                        return null;
-                    }
-                    $group = $this->group();
-                    app(TaskStart::class)->admitRead($group, self::Trigger, null, $read, $lockedNode);
-                    ProofWarmCopy::query()->create(['task_id' => $group->id, 'node_id' => $lockedNode->id,
-                        'seed_commit' => $source->seed_commit, 'seed_taken_at' => $source->seed_taken_at]);
+                if (TaskStart::live($lockedNode->id) >= Config::integer('orbit.tasks.copies_max')) {
+                    return null;
+                }
+                if (TaskNodeCapacity::inMotion($lockedNode->id) >= TaskNodeCapacity::limit($lockedNode)) {
+                    return null;
+                }
+                $group = $this->group();
+                app(TaskStart::class)->admitRead($group, self::Trigger, null, $read, $lockedNode);
+                ProofWarmCopy::query()->create(['task_id' => $group->id, 'node_id' => $lockedNode->id,
+                    'seed_commit' => $source->seed_commit, 'seed_taken_at' => $source->seed_taken_at]);
 
-                    return $group->id;
-                });
-                if ($createdId !== null) {
-                    $groups[] = $createdId;
-                }
+                return $group->id;
+            });
+            if ($createdId !== null) {
+                $groups[] = $createdId;
             }
+        }
 
-            return $groups;
-        });
+        return $groups;
     }
 
     /**

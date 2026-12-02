@@ -13,6 +13,7 @@ return new class extends Migration
     {
         Schema::table('tasks', static function (Blueprint $table): void {
             $table->string('mode', 16)->nullable()->after('status');
+            $table->timestamp('auto_queued_at')->nullable()->after('mode');
         });
 
         // Existing top-level tasks migrated from before ADR 0276 stay manual; new tasks default to automatic.
@@ -22,7 +23,7 @@ return new class extends Migration
     public function down(): void
     {
         Schema::table('tasks', static function (Blueprint $table): void {
-            $table->dropColumn('mode');
+            $table->dropColumn(['mode', 'auto_queued_at']);
         });
     }
 };

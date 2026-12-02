@@ -33,7 +33,7 @@ Orbit refuses the start at once and records nothing in these cases:
 | `tasks.copy_name_taken` (409) | An Instance named `task-<id>` exists |
 | `tasks.copy_removing` (409) | The copy of a failed create is still bound to the task while Orbit removes it. Start the task again once it is gone |
 | `tasks.copy_capacity_full` (409) | Nested-fleet Project only: the default's Node holds as many nested-fleet task copies as the Gateway allows. There is no wait |
-| `tasks.node_capacity_full` (409) | The target Node already holds its maximum number of tasks in motion across both `automatic` and `manual` modes (for example, `beast: 12`). Retryable once a running task finishes |
+| `tasks.node_full` (409) | The target Node already holds its maximum number of tasks in motion across both `automatic` and `manual` modes (for example, `beast: 12`). Retryable once a running task finishes |
 | `tasks.copy_id_range_full` (409) | With the copy placed, the default's Node would keep no free [isolated ID range](/reference/development-containers#isolated-id-ranges) for the next seed of a default on it. The details name `free`, `size` and `seed_sizes_short`. There is no wait |
 | `tasks.copy_id_ranges_unreadable` (409) | One bounded read of the Node's ID ranges, at most about 4 s, did not answer. Without it no free range can be shown |
 

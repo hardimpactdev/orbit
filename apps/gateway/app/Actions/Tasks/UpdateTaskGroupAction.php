@@ -5,14 +5,20 @@ declare(strict_types=1);
 namespace App\Actions\Tasks;
 
 use App\Data\Tasks\UpdateTaskGroupData;
+use App\Domain\Proof\ProofGroup;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskAgent;
 use App\Domain\Tasks\TaskBriefContract;
 use App\Domain\Tasks\TaskExecutionLock;
 use App\Domain\Tasks\TaskGroupGuard;
 use App\Domain\Tasks\TaskGroupStatus;
+use App\Domain\Tasks\TaskMode;
+use App\Domain\Tasks\TaskNodeCapacity;
 use App\Domain\Tasks\TaskPrModeChoice;
 use App\Domain\Tasks\TaskStatusMoves;
+use App\Models\Node;
+use App\Models\Operation;
+use App\Models\ProofWarmCopy;
 use App\Models\Task;
 use Closure;
 use Illuminate\Support\Collection;
@@ -31,8 +37,12 @@ final readonly class UpdateTaskGroupAction
         if ($data->status === TaskGroupStatus::Todo && $group->status === TaskGroupStatus::Backlog) {
             self::leavesBacklog($data->brief ?? $group->brief, $group->tasks()->get());
         }
-        // The row lock makes a status move and a scheduler claim exclusive: whichever commits second sees the other's status.
-        $updated = $this->execution->synchronized($group->id, fn (): Task => DB::transaction(static function () use ($group, $data): Task {
+        $enteringInMotion = $data->status !== null
+            && in_array($data->status, TaskNodeCapacity::InMotionStatuses, true)
+            && ! in_array($group->status, TaskNodeCapacity::InMotionStatuses, true);
+        $targetNodeId = $enteringInMotion ? TaskNodeCapacity::targetNodeId($group) : null;
+
+        $run = fn (): Task => DB::transaction(static function () use ($group, $data): Task {
             $locked = Task::topLevel()->with('tasks')->lockForUpdate()->findOrFail($group->id);
 
             if (($data->title !== null || $data->brief !== null) && $locked->status !== TaskGroupStatus::Backlog) {
@@ -41,6 +51,15 @@ final readonly class UpdateTaskGroupAction
 
             if ($data->status !== null && $data->status !== $locked->status) {
                 TaskStatusMoves::group($locked, $data->status);
+
+                if (in_array($data->status, TaskNodeCapacity::InMotionStatuses, true)
+                    && ! in_array($locked->status, TaskNodeCapacity::InMotionStatuses, true)) {
+                    $nodeId = TaskNodeCapacity::targetNodeId($locked);
+                    if ($nodeId !== null) {
+                        $node = Node::query()->lockForUpdate()->findOrFail($nodeId);
+                        TaskNodeCapacity::assertRoom($node, excludingGroupId: $locked->id);
+                    }
+                }
 
                 if ($data->status === TaskGroupStatus::Todo) {
                     self::leavesBacklog($data->brief ?? $locked->brief, $locked->tasks);
@@ -62,6 +81,9 @@ final readonly class UpdateTaskGroupAction
                 $locked->pr_mode = $data->prMode;
             }
             if ($data->mode !== null) {
+                if ($data->mode === TaskMode::Automatic && self::isProofOwned($locked)) {
+                    throw new ResourceOperationException('tasks.proof_mode_locked', 'Proof tasks must remain in manual mode.', 409);
+                }
                 $locked->mode = $data->mode;
             }
             if ($data->agents !== []) {
@@ -80,7 +102,12 @@ final readonly class UpdateTaskGroupAction
             }
 
             return $locked;
-        }), wait: false);
+        });
+
+        // The row lock makes a status move and a scheduler claim exclusive: whichever commits second sees the other's status.
+        $updated = $this->execution->synchronized($group->id, static fn (): Task => $targetNodeId !== null
+            ? TaskNodeCapacity::lock($targetNodeId, static fn (): Task => $run())
+            : $run(), wait: false);
 
         return $updated->fresh(['project', 'tasks', 'taskable']) ?? $updated;
     }
@@ -126,5 +153,15 @@ final readonly class UpdateTaskGroupAction
     {
         [$ownDeliverables, $subtasks] = TaskBriefContract::fromRows($rows);
         TaskGroupGuard::leavesBacklog($brief, $ownDeliverables, $subtasks);
+    }
+
+    private static function isProofOwned(Task $group): bool
+    {
+        return ProofWarmCopy::query()->where('task_id', $group->id)->exists()
+            || Operation::query()
+                ->where('kind', ProofGroup::OwnerKind)
+                ->where('target_type', 'task_group')
+                ->where('target_id', $group->id)
+                ->exists();
     }
 }

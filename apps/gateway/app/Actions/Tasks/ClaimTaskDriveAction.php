@@ -6,6 +6,7 @@ namespace App\Actions\Tasks;
 
 use App\Data\Tasks\TaskGroupData;
 use App\Domain\Instances\DefaultInstanceName;
+use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskGroupStatus;
 use App\Domain\Tasks\TaskMode;
 use App\Domain\Tasks\TaskNodeCapacity;
@@ -21,7 +22,7 @@ final readonly class ClaimTaskDriveAction
 
     /**
      * Atomically claims the oldest waiting `automatic` `todo` task targeting a Node with room (ADR 0276).
-     * Replays the prior claim when the same `Idempotency-Key` (`drive:TASK`) is sent again.
+     * Replays the prior claim when the same `Idempotency-Key` (`drive:TASK`) is sent again with the same scope.
      *
      * @return array{
      *     claimed: bool,
@@ -39,87 +40,126 @@ final readonly class ClaimTaskDriveAction
         $this->requireExtension->execute();
 
         $existing = TaskDriveClaim::query()->where('idempotency_key', $idempotencyKey)->first();
-        if ($existing instanceof TaskDriveClaim) {
-            return $this->replay($existing);
+        if ($existing instanceof TaskDriveClaim && $existing->status === 'claimed') {
+            return $this->replay($existing, $nodeId, $projectId);
         }
 
-        $targetNodeId = $nodeId ?? $this->firstCandidateNodeId($projectId);
-        if ($targetNodeId === null) {
+        $targetTaskId = self::targetTaskIdFromKey($idempotencyKey);
+        $candidateNodeIds = $nodeId !== null
+            ? [$nodeId]
+            : $this->candidateNodeIds($projectId, $targetTaskId);
+
+        if ($candidateNodeIds === []) {
             return [
                 'claimed' => false,
                 'replayed' => false,
                 'status' => 'empty',
-                'node_id' => null,
+                'node_id' => $nodeId,
                 'reason' => 'No waiting automatic tasks.',
                 'task' => null,
             ];
         }
 
-        return TaskNodeCapacity::lock($targetNodeId, function (Node $node) use ($idempotencyKey, $projectId): array {
-            $existing = TaskDriveClaim::query()->where('idempotency_key', $idempotencyKey)->lockForUpdate()->first();
-            if ($existing instanceof TaskDriveClaim) {
-                return $this->replay($existing);
-            }
+        $lastFull = null;
+        foreach ($candidateNodeIds as $candidateNodeId) {
+            $result = TaskNodeCapacity::lock($candidateNodeId, function (Node $node) use ($idempotencyKey, $nodeId, $projectId, $targetTaskId): array {
+                $existing = TaskDriveClaim::query()->where('idempotency_key', $idempotencyKey)->lockForUpdate()->first();
+                if ($existing instanceof TaskDriveClaim && $existing->status === 'claimed') {
+                    return $this->replay($existing, $nodeId, $projectId);
+                }
 
-            $waiting = $this->waitingQuery($node->id, $projectId)->lockForUpdate()->get();
-            if ($waiting->isEmpty()) {
+                $waiting = $this->waitingQuery($node->id, $projectId, $targetTaskId)->lockForUpdate()->get();
+                if ($waiting->isEmpty()) {
+                    return [
+                        'claimed' => false,
+                        'replayed' => false,
+                        'status' => 'empty',
+                        'node_id' => $node->id,
+                        'reason' => 'No waiting automatic tasks.',
+                        'task' => null,
+                    ];
+                }
+
+                $limit = TaskNodeCapacity::limit($node);
+                $inMotion = TaskNodeCapacity::inMotion($node->id);
+                if ($inMotion >= $limit) {
+                    $reason = TaskNodeCapacity::waitReason($node, $inMotion, $limit);
+                    Task::topLevel()->whereIn('id', $waiting->pluck('id')->all())->update([
+                        'capacity_wait_reason' => $reason,
+                    ]);
+
+                    return [
+                        'claimed' => false,
+                        'replayed' => false,
+                        'status' => 'node_full',
+                        'node_id' => $node->id,
+                        'in_motion' => $inMotion,
+                        'limit' => $limit,
+                        'reason' => $reason,
+                        'task' => null,
+                    ];
+                }
+
+                $candidate = $waiting->first();
+                $candidate->fill([
+                    'status' => TaskGroupStatus::Running,
+                    'started_at' => $candidate->started_at ?? now(),
+                    'reserved_at' => now(),
+                    'capacity_wait_reason' => null,
+                ])->save();
+
+                TaskDriveClaim::query()->updateOrCreate(
+                    ['idempotency_key' => $idempotencyKey],
+                    [
+                        'task_id' => $candidate->id,
+                        'node_id' => $node->id,
+                        'request_node_id' => $nodeId,
+                        'request_project_id' => $projectId,
+                        'status' => 'claimed',
+                        'reason' => null,
+                    ],
+                );
+
+                $loaded = $candidate->refresh()->load(['project', 'tasks', 'taskable']);
+
                 return [
-                    'claimed' => false,
+                    'claimed' => true,
                     'replayed' => false,
-                    'status' => 'empty',
+                    'status' => 'claimed',
                     'node_id' => $node->id,
-                    'reason' => 'No waiting automatic tasks.',
-                    'task' => null,
+                    'reason' => null,
+                    'task' => TaskGroupData::fromModel($loaded)->toArray(),
                 ];
+            });
+
+            if ($result['claimed']) {
+                return $result;
             }
-
-            $limit = TaskNodeCapacity::limit($node);
-            $inMotion = TaskNodeCapacity::inMotion($node->id);
-            if ($inMotion >= $limit) {
-                $reason = TaskNodeCapacity::waitReason($node, $inMotion, $limit);
-                Task::topLevel()->whereIn('id', $waiting->pluck('id')->all())->update([
-                    'capacity_wait_reason' => $reason,
-                ]);
-
-                return [
-                    'claimed' => false,
-                    'replayed' => false,
-                    'status' => 'node_full',
-                    'node_id' => $node->id,
-                    'in_motion' => $inMotion,
-                    'limit' => $limit,
-                    'reason' => $reason,
-                    'task' => null,
-                ];
+            if ($result['status'] === 'node_full') {
+                $lastFull = $result;
             }
+        }
 
-            $candidate = $waiting->first();
-            $candidate->fill([
-                'status' => TaskGroupStatus::Running,
-                'started_at' => $candidate->started_at ?? now(),
-                'reserved_at' => now(),
-                'capacity_wait_reason' => null,
-            ])->save();
+        return $lastFull ?? [
+            'claimed' => false,
+            'replayed' => false,
+            'status' => 'empty',
+            'node_id' => $nodeId,
+            'reason' => 'No waiting automatic tasks.',
+            'task' => null,
+        ];
+    }
 
-            TaskDriveClaim::query()->create([
-                'idempotency_key' => $idempotencyKey,
-                'task_id' => $candidate->id,
-                'node_id' => $node->id,
-                'status' => 'claimed',
-                'reason' => null,
-            ]);
+    /**
+     * When `Idempotency-Key` is `drive:<TASK_ID>` with a positive integer task ID, bind the claim to that task.
+     */
+    private static function targetTaskIdFromKey(string $idempotencyKey): ?int
+    {
+        if (preg_match('/\Adrive:([1-9][0-9]*)\z/D', $idempotencyKey, $matches) === 1) {
+            return (int) $matches[1];
+        }
 
-            $loaded = $candidate->refresh()->load(['project', 'tasks', 'taskable']);
-
-            return [
-                'claimed' => true,
-                'replayed' => false,
-                'status' => 'claimed',
-                'node_id' => $node->id,
-                'reason' => null,
-                'task' => TaskGroupData::fromModel($loaded)->toArray(),
-            ];
-        });
+        return null;
     }
 
     /**
@@ -132,8 +172,16 @@ final readonly class ClaimTaskDriveAction
      *     task: array<string, mixed>|null,
      * }
      */
-    private function replay(TaskDriveClaim $claim): array
+    private function replay(TaskDriveClaim $claim, ?int $nodeId, ?int $projectId): array
     {
+        if ($claim->request_node_id !== $nodeId || $claim->request_project_id !== $projectId) {
+            throw new ResourceOperationException(
+                'tasks.claim_key_conflict',
+                'Idempotency-Key was already used with a different node_id or project_id scope.',
+                409,
+            );
+        }
+
         $task = $claim->task_id === null
             ? null
             : Task::topLevel()->with(['project', 'tasks', 'taskable'])->find($claim->task_id);
@@ -148,43 +196,58 @@ final readonly class ClaimTaskDriveAction
         ];
     }
 
-    private function firstCandidateNodeId(?int $projectId): ?int
+    /** @return list<int> */
+    private function candidateNodeIds(?int $projectId, ?int $targetTaskId): array
     {
-        $candidate = Task::topLevel()
+        $candidates = Task::topLevel()
             ->where('status', TaskGroupStatus::Todo->value)
             ->where('mode', TaskMode::Automatic->value)
             ->whereNull('taskable_id')
+            ->where('assistance_requested', false)
+            ->whereNull('assistance_kind')
             ->when($projectId !== null, static fn (Builder $query) => $query->where('project_id', $projectId))
+            ->when($targetTaskId !== null, static fn (Builder $query) => $query->whereKey($targetTaskId))
             ->whereIn('project_id', Instance::query()->select('project_id')->where('name', DefaultInstanceName::Name))
-            ->orderBy('created_at')
+            ->orderByRaw('COALESCE(auto_queued_at, created_at) ASC')
             ->orderBy('id')
-            ->first(['id', 'project_id']);
+            ->get(['id', 'project_id']);
 
-        if (! $candidate instanceof Task) {
-            return null;
+        if ($candidates->isEmpty()) {
+            return [];
         }
 
-        $nodeId = Instance::query()
-            ->where('project_id', $candidate->project_id)
+        $projectNodes = Instance::query()
+            ->whereIn('project_id', $candidates->pluck('project_id')->unique()->all())
             ->where('name', DefaultInstanceName::Name)
-            ->value('node_id');
+            ->pluck('node_id', 'project_id');
 
-        return is_int($nodeId) ? $nodeId : null;
+        $nodeIds = [];
+        foreach ($candidates as $candidate) {
+            $nodeId = $projectNodes->get($candidate->project_id);
+            if (is_int($nodeId) && ! in_array($nodeId, $nodeIds, true)) {
+                $nodeIds[] = $nodeId;
+            }
+        }
+
+        return $nodeIds;
     }
 
     /** @return Builder<Task> */
-    private function waitingQuery(int $nodeId, ?int $projectId): Builder
+    private function waitingQuery(int $nodeId, ?int $projectId, ?int $targetTaskId): Builder
     {
         return Task::topLevel()
             ->where('status', TaskGroupStatus::Todo->value)
             ->where('mode', TaskMode::Automatic->value)
             ->whereNull('taskable_id')
+            ->where('assistance_requested', false)
+            ->whereNull('assistance_kind')
             ->when($projectId !== null, static fn (Builder $query) => $query->where('project_id', $projectId))
+            ->when($targetTaskId !== null, static fn (Builder $query) => $query->whereKey($targetTaskId))
             ->whereIn('project_id', Instance::query()
                 ->select('project_id')
                 ->where('node_id', $nodeId)
                 ->where('name', DefaultInstanceName::Name))
-            ->orderBy('created_at')
+            ->orderByRaw('COALESCE(auto_queued_at, created_at) ASC')
             ->orderBy('id');
     }
 }

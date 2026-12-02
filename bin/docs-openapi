@@ -2671,6 +2671,15 @@ for route in sorted(routes, key=lambda r: (r['uri'], r['method'])):
             'required': ['environment_id', 'generation', *[k for k in existing_req if k not in ('environment_id', 'generation')]],
         }
         body_required = True
+    if route['name'] == 'task:drive:claim':
+        op['parameters'].append({
+            'name': 'Idempotency-Key',
+            'in': 'header',
+            'required': True,
+            'schema': {'type': 'string', 'pattern': r'^drive:[A-Za-z0-9._:-]{1,120}$'},
+            'description': 'Required claim idempotency key (`drive:<TASK_ID>` or `drive:<key>`).',
+            'example': 'drive:42',
+        })
     if route['name'] == 'conn:launch:create' and body_schema:
         props = body_schema['properties']
         op['parameters'].append({'name': 'Idempotency-Key', 'in': 'header', 'required': True, 'schema': props.pop('Idempotency-Key'),

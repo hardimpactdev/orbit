@@ -18,6 +18,7 @@ use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskCapacityException;
 use App\Domain\Tasks\TaskGroupStatus;
 use App\Domain\Tasks\TaskMode;
+use App\Domain\Tasks\TaskNodeCapacity;
 use App\Domain\Tasks\TaskStart;
 use App\Domain\Tasks\TaskVmRemoved;
 use App\Domain\Tasks\TaskWait;
@@ -234,8 +235,22 @@ final readonly class ProofRunIntent
                 return;
             }
             $waitStep = ProofCopies::WaitStep;
-            // Counted again under the lock, on the Nodes whose ID map was read.
-            $places = array_intersect_key($copies->places($project, $placeRead), $read['hosts']);
+            // Counted again under the lock, on the Nodes whose ID map was read, capped by each Node's tasks-in-motion limit.
+            $rawPlaces = array_intersect_key($copies->places($project, $placeRead), $read['hosts']);
+            $warmTakeable = app(ProofWarmPool::class)->takeable();
+            $placeNodes = Node::query()->findMany(array_keys($rawPlaces))->keyBy('id');
+            $places = [];
+            foreach ($rawPlaces as $nodeId => $slots) {
+                $node = $placeNodes->get($nodeId);
+                if (! $node instanceof Node) {
+                    continue;
+                }
+                $room = max(0, TaskNodeCapacity::limit($node) - TaskNodeCapacity::inMotion($nodeId)) + ($warmTakeable[$nodeId] ?? 0);
+                $usable = min($slots, $room);
+                if ($usable > 0) {
+                    $places[$nodeId] = $usable;
+                }
+            }
             if ($places === []) {
                 throw new TaskCapacityException(TaskWait::Capacity, 'Waiting for a free CI place on a CI Node.');
             }

@@ -9,6 +9,7 @@ use App\Domain\Shared\ResourceOperationException;
 use App\Models\Instance;
 use App\Models\Operation;
 use App\Models\Task;
+use App\Models\TaskDriveClaim;
 
 /**
  * Where a task starts (docs/cli/task/start.mmd): a copy of its Project's default Instance. A Project whose default is no container
@@ -25,7 +26,7 @@ final readonly class TaskProvisionIntent
         return app(TaskStart::class)->start($group, $caller, $request);
     }
 
-    public function assertProvisionable(Task $group): void
+    public function assertProvisionable(Task $group, ?string $idempotencyKey = null): void
     {
         if (in_array($group->status, TaskGroupStatus::endedStatuses(), true)) {
             throw new ResourceOperationException('tasks.group_closed', 'This task group has ended.', 409);
@@ -39,7 +40,19 @@ final readonly class TaskProvisionIntent
             throw new ResourceOperationException('tasks.copy_removing',
                 'The copy of a failed create is still bound to this task. Orbit removes it, unless it holds work: then the task asks for assistance. Start the task again once the copy is gone.', 409, details: ['instance_id' => $group->taskable_id]);
         }
-        if (! in_array($group->status, [TaskGroupStatus::Todo, TaskGroupStatus::Running], true) || $group->taskable_id !== null) {
+        if ($group->status === TaskGroupStatus::Running && $group->taskable_id === null) {
+            $claim = TaskDriveClaim::query()
+                ->where('task_id', $group->id)
+                ->where('status', 'claimed')
+                ->latest('id')
+                ->first();
+            if (! $claim instanceof TaskDriveClaim || $idempotencyKey === null || $claim->idempotency_key !== $idempotencyKey) {
+                throw TaskGroupGuard::alreadyClaimed();
+            }
+
+            return;
+        }
+        if ($group->status !== TaskGroupStatus::Todo || $group->taskable_id !== null) {
             throw TaskGroupGuard::alreadyClaimed();
         }
     }

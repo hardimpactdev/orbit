@@ -153,6 +153,7 @@ final readonly class TaskTurn
         if ($task->status === TaskStatus::Todo) {
             $task->update(['status' => TaskStatus::Running, 'started_at' => $task->started_at ?? now()]);
         }
+        TaskResume::promoteIfHealthyCopy($group);
         ($role === TaskThreadRole::Implementer ? $task : $group)->update([$role->value.'_agent_thread_id' => $thread->id]);
         app(TaskBroadcasts::class)->threadChanged($thread->id);
         $target = $workspace->intent();

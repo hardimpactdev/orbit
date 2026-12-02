@@ -90,6 +90,7 @@ use LogicException;
  * @property string $brief
  * @property TaskOrchestration|null $orchestration
  * @property TaskMode|null $mode
+ * @property Carbon|null $auto_queued_at
  * @property TaskStatus|TaskGroupStatus $status
  * @property int $project_id
  * @property string|null $taskable_type
@@ -164,6 +165,7 @@ final class Task extends Model
         'created_by_node_id',
         'orchestration',
         'mode',
+        'auto_queued_at',
         'watched_pr_completion',
         'watched_pr_url',
         'watched_pr_number',
@@ -262,6 +264,7 @@ final class Task extends Model
         'created_by_node_id',
         'orchestration',
         'mode',
+        'auto_queued_at',
         'watched_pr_completion',
         'watched_pr_url',
         'watched_pr_number',
@@ -355,6 +358,7 @@ final class Task extends Model
         self::saving(static function (Task $task): void {
             $task->ensureParentId();
             $task->applyLevelDefaults();
+            $task->syncAutoQueueState();
             $task->guardHierarchy();
             $task->guardWorkspace();
             $task->guardStatus();
@@ -657,6 +661,7 @@ final class Task extends Model
             'created_by_node_id' => 'integer',
             'orchestration' => TaskOrchestration::class,
             'mode' => TaskMode::class,
+            'auto_queued_at' => 'datetime',
             'type' => TaskType::class,
             'position' => 'integer',
             'status' => TaskLevelStatusCast::class,
@@ -761,6 +766,26 @@ final class Task extends Model
             'review_attempt' => 1,
             'communication_failures' => 0,
         ]);
+    }
+
+    private function syncAutoQueueState(): void
+    {
+        if ($this->parentKey() !== null) {
+            return;
+        }
+        $eligible = $this->status === TaskGroupStatus::Todo && $this->mode === TaskMode::Automatic;
+        if ($eligible) {
+            if (! $this->exists || $this->isDirty(['status', 'mode']) || $this->auto_queued_at === null) {
+                $this->auto_queued_at = now();
+            }
+
+            return;
+        }
+
+        $this->auto_queued_at = null;
+        if ($this->isDirty(['status', 'mode'])) {
+            $this->capacity_wait_reason = null;
+        }
     }
 
     /** @param  array<string, mixed>  $defaults */

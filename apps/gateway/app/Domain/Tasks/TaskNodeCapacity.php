@@ -19,7 +19,8 @@ use Illuminate\Support\Facades\DB;
  * Per-Node tasks-in-motion capacity accounting and Node-wide admission lock (ADR 0276).
  *
  * Counts both `automatic` and `manual` tasks in motion on a Node and serializes FIFO claims,
- * manual `task:start` admissions, and warm proof admissions under one lock per Node.
+ * manual `task:start` admissions, warm/cold proofs, and resume transitions under one lock per Node.
+ * Always acquires the Node cache lock BEFORE opening a database transaction.
  */
 final class TaskNodeCapacity
 {
@@ -46,6 +47,21 @@ final class TaskNodeCapacity
         }
 
         return max(0, Config::integer('orbit.tasks.node_tasks_max', 1));
+    }
+
+    public static function targetNodeId(Task $group): ?int
+    {
+        $taskable = $group->taskable;
+        if ($taskable instanceof Instance) {
+            return $taskable->node_id;
+        }
+
+        $nodeId = Instance::query()
+            ->where('project_id', $group->project_id)
+            ->where('name', DefaultInstanceName::Name)
+            ->value('node_id');
+
+        return is_int($nodeId) ? $nodeId : null;
     }
 
     /**
@@ -76,6 +92,15 @@ final class TaskNodeCapacity
             ->count();
     }
 
+    public static function assertRoom(Node $node, ?int $excludingGroupId = null): void
+    {
+        $limit = self::limit($node);
+        $inMotion = self::inMotion($node->id, $excludingGroupId);
+        if ($inMotion >= $limit) {
+            throw self::nodeFull($node, $inMotion, $limit);
+        }
+    }
+
     public static function waitReason(Node $node, int $inMotion, int $limit): string
     {
         return "Node [{$node->name}] is at capacity ({$inMotion}/{$limit} tasks in motion).";
@@ -98,8 +123,8 @@ final class TaskNodeCapacity
     }
 
     /**
-     * Runs `$callback` under the single Node-wide admission lock and row lock.
-     * Re-entrant within the same process so nested admissions (e.g. claim -> provision or warm pool -> admitRead) do not deadlock.
+     * Runs `$callback` under the single Node-wide admission lock (acquired BEFORE opening a DB transaction)
+     * and the Node row lock. Re-entrant within the same process.
      *
      * @template T
      *

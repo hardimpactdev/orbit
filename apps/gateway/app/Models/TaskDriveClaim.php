@@ -12,6 +12,8 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * @property string $idempotency_key
  * @property int|null $task_id
  * @property int|null $node_id
+ * @property int|null $request_node_id
+ * @property int|null $request_project_id
  * @property string $status
  * @property string|null $reason
  * @property-read Task|null $task
@@ -25,6 +27,8 @@ final class TaskDriveClaim extends Model
         'idempotency_key',
         'task_id',
         'node_id',
+        'request_node_id',
+        'request_project_id',
         'status',
         'reason',
     ];

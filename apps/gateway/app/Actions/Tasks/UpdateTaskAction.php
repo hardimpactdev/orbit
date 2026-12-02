@@ -225,6 +225,9 @@ final readonly class UpdateTaskAction
             if ($data->status !== null && $task->status !== $data->status) {
                 $task->update(['status' => $data->status]);
             }
+            if ($data->status !== null && in_array($data->status, [TaskStatus::Running, TaskStatus::Reviewing], true)) {
+                TaskResume::promoteIfHealthyCopy($locked);
+            }
 
             return $task->refresh();
         });

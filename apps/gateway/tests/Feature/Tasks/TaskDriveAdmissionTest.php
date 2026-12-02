@@ -7,8 +7,10 @@ use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Instances\InstanceState;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Shared\ResourceOperationException;
+use App\Domain\Tasks\AssistanceKind;
 use App\Domain\Tasks\TaskExtensionState;
 use App\Domain\Tasks\TaskGroupStatus;
+use App\Domain\Tasks\TaskMode;
 use App\Domain\Tasks\TaskNodeCapacity;
 use App\Domain\Tasks\TaskProvisionIntent;
 use App\Domain\Tasks\TaskResume;
@@ -18,6 +20,7 @@ use App\Models\Instance;
 use App\Models\InstanceRuntime;
 use App\Models\Node;
 use App\Models\Project;
+use App\Models\ProofWarmCopy;
 use App\Models\Task;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 
@@ -223,16 +226,31 @@ it('accepts a claimed running task in copy provisioning without double-charging 
     expect($group->groupStatus())->toBe(TaskGroupStatus::Running);
     expect(TaskNodeCapacity::inMotion($this->gateway->id))->toBe(1);
 
-    // TaskProvisionIntent accepts a claimed running task with no taskable yet.
-    app(TaskProvisionIntent::class)->assertProvisionable($group);
+    // TaskProvisionIntent refuses an unrelated manual start (without matching claim key),
+    // and accepts the driver's start with the matching claim key.
+    expect(fn () => app(TaskProvisionIntent::class)->assertProvisionable($group))
+        ->toThrow(ResourceOperationException::class);
+    app(TaskProvisionIntent::class)->assertProvisionable($group, 'drive:handoff-1');
 
-    // And if provisioning fails after reservation (e.g., unreadable ID ranges), rollback leaves no orphan instance.
+    // If provisioning fails after reservation (e.g., unreadable ID ranges), rollback leaves no orphan instance
+    // and releaseClaimedGroup reverts the group to todo so the next claim succeeds.
     $read = ['asleep' => false, 'hosts' => [$this->gateway->id => null]];
-    expect(fn () => app(TaskStart::class)->admitRead($group, 'driver', null, $read))
+    expect(fn () => app(TaskStart::class)->admitRead($group, 'driver', null, $read, claimKey: 'drive:handoff-1'))
         ->toThrow(ResourceOperationException::class, 'ID ranges');
+    app(TaskStart::class)->releaseClaimedGroup($group->id, 'drive:handoff-1');
 
+    expect($group->fresh()->groupStatus())->toBe(TaskGroupStatus::Todo);
+    expect($group->fresh()->reserved_at)->toBeNull();
     expect($group->fresh()->taskable_id)->toBeNull();
+    expect(TaskNodeCapacity::inMotion($this->gateway->id))->toBe(0);
     expect(Instance::query()->where('task_workspace_owner_id', $group->id)->exists())->toBeFalse();
+
+    $nextClaim = $this->withHeaders(['Idempotency-Key' => 'drive:handoff-2'])
+        ->postJson('/api/v1/tasks/drive/claim', ['node_id' => $this->gateway->id])
+        ->assertOk()
+        ->json('data');
+    expect($nextClaim['claimed'])->toBeTrue();
+    expect($nextClaim['task']['id'])->toBe($first['id']);
 });
 
 it('promotes a todo task with a healthy copy to running when a subtask resumes, but not when the copy is failed or removing', function (): void {
@@ -362,4 +380,155 @@ it('promotes a todo task with a healthy copy to running when a subtask resumes, 
     $removingCopy->status = InstanceState::Removing;
     $removingGroup->setRelation('taskable', $removingCopy);
     expect(TaskResume::hasHealthyCopy($removingGroup))->toBeFalse();
+});
+
+it('binds drive:<TASK_ID> claims, rejects mismatched replay scopes, orders FIFO by auto_queued_at, and skips assistance tasks', function (): void {
+    $this->gateway->update(['tasks_max' => 5]);
+
+    // Task A created first in backlog (not eligible yet).
+    $taskA = createTaskViaApi($this, $this->project->id, ['title' => 'Older A', 'status' => 'backlog']);
+    // Task B created later directly in todo+automatic (enters queue first).
+    $taskB = createTaskViaApi($this, $this->project->id, ['title' => 'Newer B', 'status' => 'todo']);
+    // Move A into todo later -> A must queue AFTER B.
+    Task::topLevel()->whereKey($taskB['id'])->update(['auto_queued_at' => now()->subMinutes(5)]);
+    $this->patchJson("/api/v1/tasks/{$taskA['id']}", ['status' => 'todo'])->assertOk();
+
+    // Task C waiting for operator assistance must be skipped.
+    $taskC = createTaskViaApi($this, $this->project->id, ['title' => 'Needs assistance', 'status' => 'todo']);
+    Task::topLevel()->whereKey($taskC['id'])->update([
+        'auto_queued_at' => now()->subMinutes(10),
+        'assistance_requested' => true,
+        'assistance_kind' => AssistanceKind::Failure->value,
+    ]);
+
+    // Unscoped FIFO claim skips C (assistance) and picks B (queued earlier than A).
+    $claim1 = $this->withHeaders(['Idempotency-Key' => 'drive:fifo-1'])
+        ->postJson('/api/v1/tasks/drive/claim', ['node_id' => $this->gateway->id])
+        ->assertOk()
+        ->json('data');
+    expect($claim1['task']['id'])->toBe($taskB['id']);
+
+    // Replaying drive:fifo-1 with a different node_id scope returns 409 tasks.claim_key_conflict.
+    $otherNode = Node::withoutEvents(fn (): Node => Node::query()->create([
+        'name' => 'other',
+        'status' => 'active',
+        'platform' => 'linux',
+        'public_ssh_host' => '10.44.0.10',
+        'wireguard_ip' => '10.44.0.10',
+        'user' => 'orbit',
+    ]));
+    $this->withHeaders(['Idempotency-Key' => 'drive:fifo-1'])
+        ->postJson('/api/v1/tasks/drive/claim', ['node_id' => $otherNode->id])
+        ->assertStatus(409)
+        ->assertJsonPath('error.code', 'tasks.claim_key_conflict');
+
+    // Key drive:<TASK_ID> targets that specific task.
+    $claimA = $this->withHeaders(['Idempotency-Key' => "drive:{$taskA['id']}"])
+        ->postJson('/api/v1/tasks/drive/claim', ['node_id' => $this->gateway->id])
+        ->assertOk()
+        ->json('data');
+    expect($claimA['task']['id'])->toBe($taskA['id']);
+});
+
+it('scans remaining eligible Nodes when the first Node is full', function (): void {
+    // Node 1 (gateway) is full (limit 1).
+    $running = createTaskViaApi($this, $this->project->id, ['title' => 'Busy on node 1']);
+    Task::topLevel()->findOrFail($running['id'])->update(['status' => TaskGroupStatus::Running]);
+    $waitingOnFull = createTaskViaApi($this, $this->project->id, ['title' => 'Waiting on node 1']);
+    Task::topLevel()->whereKey($waitingOnFull['id'])->update(['auto_queued_at' => now()->subMinutes(10)]);
+
+    // Node 2 has room (limit 1, 0 in motion).
+    $node2 = Node::withoutEvents(fn (): Node => Node::query()->create([
+        'name' => 'worker-2',
+        'status' => 'active',
+        'platform' => 'linux',
+        'public_ssh_host' => '10.44.0.11',
+        'wireguard_ip' => '10.44.0.11',
+        'user' => 'orbit',
+    ]));
+    $node2->forceFill(['instance_bridge' => '10.201.0.0/24'])->save();
+    $project2 = Project::query()->create([
+        'name' => 'app2',
+        'slug' => 'app2',
+        'repository_url' => 'https://github.com/example/app2.git',
+        'default_branch' => 'main',
+        'root' => 'public',
+    ]);
+    $default2 = Instance::query()->create([
+        'project_id' => $project2->id,
+        'node_id' => $node2->id,
+        'name' => DefaultInstanceName::Name,
+        'status' => InstanceState::Active,
+        'branch' => 'main',
+        'checkout_path' => '/srv/workspace-app2',
+    ]);
+    InstanceRuntime::query()->create([
+        'instance_id' => $default2->id,
+        'node_id' => $node2->id,
+        'incus_project' => 'default',
+        'container_name' => 'app2-default',
+        'bridge_address' => '10.201.0.10',
+        'power_state' => InstanceRuntimePowerState::Running,
+        'runtime_version' => 'v1',
+        'agent_version' => 'v1',
+        'seed_commit' => str_repeat('b', 40),
+        'seed_taken_at' => now(),
+    ]);
+    $waitingOnFree = createTaskViaApi($this, $project2->id, ['title' => 'Waiting on node 2']);
+
+    $claim = $this->withHeaders(['Idempotency-Key' => 'drive:multi-node'])
+        ->postJson('/api/v1/tasks/drive/claim')
+        ->assertOk()
+        ->json('data');
+
+    expect($claim['claimed'])->toBeTrue();
+    expect($claim['node_id'])->toBe($node2->id);
+    expect($claim['task']['id'])->toBe($waitingOnFree['id']);
+    expect(Task::topLevel()->findOrFail($waitingOnFull['id'])->capacity_wait_reason)->toContain('at capacity');
+});
+
+it('rejects switching proof tasks to automatic, clears stale capacity_wait_reason, and enforces ceiling on settling->running', function (): void {
+    $group = Task::topLevel()->create([
+        'project_id' => $this->project->id,
+        'title' => 'Proof warm copy',
+        'brief' => driveBrief(),
+        'status' => TaskGroupStatus::Todo,
+        'mode' => TaskMode::Manual,
+    ]);
+    ProofWarmCopy::query()->create([
+        'task_id' => $group->id,
+        'node_id' => $this->gateway->id,
+        'seed_commit' => str_repeat('a', 40),
+        'seed_taken_at' => now(),
+    ]);
+
+    $this->patchJson("/api/v1/tasks/{$group->id}", ['mode' => 'automatic'])
+        ->assertStatus(409)
+        ->assertJsonPath('error.code', 'tasks.proof_mode_locked');
+
+    // Stale capacity_wait_reason clears when moving to manual or backlog.
+    $waiting = createTaskViaApi($this, $this->project->id, ['title' => 'Waiting']);
+    Task::topLevel()->whereKey($waiting['id'])->update(['capacity_wait_reason' => 'Node full']);
+    $this->patchJson("/api/v1/tasks/{$waiting['id']}", ['mode' => 'manual'])
+        ->assertOk()
+        ->assertJsonPath('data.capacity_wait_reason', null);
+
+    // Returning a settling group to running respects the Node ceiling.
+    $running = createTaskViaApi($this, $this->project->id, ['title' => 'Occupies slot']);
+    Task::topLevel()->findOrFail($running['id'])->update(['status' => TaskGroupStatus::Running]);
+    $settling = createTaskViaApi($this, $this->project->id, ['title' => 'Settling']);
+    Task::topLevel()->findOrFail($settling['id'])->update(['status' => TaskGroupStatus::Settling]);
+
+    $this->patchJson("/api/v1/tasks/{$settling['id']}", ['status' => 'running'])
+        ->assertStatus(409)
+        ->assertJsonPath('error.code', 'tasks.node_full');
+});
+
+it('exposes Idempotency-Key in the generated MCP tool for task:drive:claim', function (): void {
+    $tools = json_decode((string) file_get_contents(resource_path('mcp/tools.json')), true, 512, JSON_THROW_ON_ERROR);
+    $claimTool = collect($tools['tools'] ?? $tools)->firstWhere('path', '/api/v1/tasks/drive/claim');
+
+    expect($claimTool)->not->toBeNull();
+    expect($claimTool['header_inputs'] ?? [])->toContain('Idempotency-Key');
+    expect($claimTool['input_schema']['required'] ?? [])->toContain('Idempotency-Key');
 });

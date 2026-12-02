@@ -28,6 +28,7 @@ use App\Models\Node;
 use App\Models\Operation;
 use App\Models\Project;
 use App\Models\Task;
+use App\Models\TaskDriveClaim;
 use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\DB;
 use LogicException;
@@ -56,8 +57,22 @@ final readonly class TaskStart
             return $replay;
         }
         $read = $this->read($group->project()->firstOrFail());
+        $nodeId = TaskNodeCapacity::targetNodeId($group);
+        $wasClaimed = $group->status === TaskGroupStatus::Running && $group->taskable_id === null;
 
-        return DB::transaction(fn (): Operation => $this->admitRead($group, $caller, $request, $read));
+        try {
+            if ($nodeId !== null) {
+                return TaskNodeCapacity::lock($nodeId, fn (): Operation => $this->admitRead($group, $caller, $request, $read));
+            }
+
+            return DB::transaction(fn (): Operation => $this->admitRead($group, $caller, $request, $read));
+        } catch (ResourceOperationException $exception) {
+            if ($wasClaimed && $exception->errorCode !== 'tasks.already_claimed') {
+                $this->releaseClaimedGroup($group->id, $this->idempotency->key);
+            }
+
+            throw $exception;
+        }
     }
 
     /**
@@ -88,11 +103,12 @@ final readonly class TaskStart
      *
      * @param  array{asleep: bool, hosts: array<int, array{ranges: IsolatedIdRanges, containers: list<string>}|null>, agent?: array{digest: string|null}}  $read
      */
-    public function admitRead(Task $group, string $caller, ?string $request, array $read, ?Node $place = null): Operation
+    public function admitRead(Task $group, string $caller, ?string $request, array $read, ?Node $place = null, ?string $claimKey = null): Operation
     {
         $asleep = $read['asleep'];
         $group = Task::topLevel()->with('project')->lockForUpdate()->findOrFail($group->id);
-        app(TaskProvisionIntent::class)->assertProvisionable($group);
+        $effectiveKey = $claimKey ?? $this->idempotency->key;
+        app(TaskProvisionIntent::class)->assertProvisionable($group, $effectiveKey);
         $project = $group->project;
         $default = Instance::query()->where('project_id', $project->id)->where('name', DefaultInstanceName::Name)->lockForUpdate()->first();
         $runtime = $default?->runtime;
@@ -112,12 +128,8 @@ final readonly class TaskStart
 
         return TaskNodeCapacity::lock($node->id, function (Node $lockedNode) use ($group, $project, $runtime, $name, $caller, $request, $read, $place): Operation {
             $alreadyClaimed = $group->status === TaskGroupStatus::Running && $group->taskable_id === null;
-            if (! $alreadyClaimed && $place === null) {
-                $limit = TaskNodeCapacity::limit($lockedNode);
-                $inMotion = TaskNodeCapacity::inMotion($lockedNode->id);
-                if ($inMotion >= $limit) {
-                    throw TaskNodeCapacity::nodeFull($lockedNode, $inMotion, $limit);
-                }
+            if (! $alreadyClaimed) {
+                TaskNodeCapacity::assertRoom($lockedNode);
             }
             // The cap guards what a nested-fleet copy costs the Node (memory and its isolated ID range); a copy of another Project is a
             // plain clone and counts as every clone does.
@@ -133,12 +145,36 @@ final readonly class TaskStart
                 new CreateInstanceData($project->id, $lockedNode->id, $name, null, null, $name), $caller, $request, $group, $place !== null, agent: $read['agent'] ?? null);
             $group->taskable()->associate(Instance::query()->findOrFail($operation->target_id));
             $group->fill([
-                'status' => $alreadyClaimed ? TaskGroupStatus::Running : TaskGroupStatus::Reserved,
+                'status' => TaskGroupStatus::Reserved,
                 'reserved_at' => now(),
                 'capacity_wait_reason' => null,
             ])->save();
 
             return $operation;
+        });
+    }
+
+    /**
+     * Releases a claimed `running` task back to `todo` when copy provisioning is definitively refused before creating a copy.
+     */
+    public function releaseClaimedGroup(int $groupId, ?string $idempotencyKey = null): void
+    {
+        DB::transaction(static function () use ($groupId, $idempotencyKey): void {
+            $locked = Task::topLevel()->lockForUpdate()->find($groupId);
+            if ($locked instanceof Task && $locked->status === TaskGroupStatus::Running && $locked->taskable_id === null) {
+                $locked->update([
+                    'status' => TaskGroupStatus::Todo,
+                    'reserved_at' => null,
+                    'capacity_wait_reason' => null,
+                ]);
+            }
+            if ($idempotencyKey !== null) {
+                TaskDriveClaim::query()
+                    ->where('idempotency_key', $idempotencyKey)
+                    ->where('task_id', $groupId)
+                    ->where('status', 'claimed')
+                    ->update(['status' => 'released']);
+            }
         });
     }
 
