@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 
+use super::{engine as worker, read};
 use laravel::axum::{
     Extension,
     body::Bytes,
@@ -7,8 +8,11 @@ use laravel::axum::{
     http::HeaderMap,
     response::Response,
 };
+use laravel::db::AnyTransaction;
 use laravel::routing::Routing;
+use orbit_executor_core::action::Action;
 use serde::Deserialize;
+use serde_json::{Value, json};
 
 use crate::firewall_ingress::PhpIngress;
 
@@ -35,7 +39,7 @@ async fn update(
         Candidate {
             kind: "database.update",
             driver: "redis",
-            action: "valkey.config.read",
+            definition: &ENGINE,
         },
         |connection| {
             let input: IndexPatch = serde_json::from_slice(&body).map_err(|_| {
@@ -61,7 +65,7 @@ async fn update(
             {
                 return Err(outside_scope());
             }
-            Ok(())
+            Ok(json!({"index":index.parse::<u32>().expect("validated index")}))
         },
     )
     .await
@@ -110,4 +114,62 @@ mod tests {
                 .is_none()
         );
     }
+}
+
+pub(super) static ENGINE: worker::Definition = worker::Definition {
+    kind: "database.update",
+    fence: read::fence,
+    steps: &[
+        read::INSPECT,
+        worker::StepDefinition {
+            name: "check-index",
+            action: Action::ValkeyConfigRead,
+            budget_ms: 60_000,
+            resend_ms: 35_000,
+            order_input: |intent, previous| {
+                Ok(json!({"run":read::run(intent, previous, 6379)?,"key":"databases"}))
+            },
+            evidence: |intent, previous, outcome| {
+                let output = read::output(outcome)?;
+                read::same_run(previous, &output)?;
+                let count = output["databases"].as_u64().filter(|count| *count > 0)?;
+                Some(json!({"index_valid":intent["index"].as_u64()? < count}))
+            },
+            failure_code: |_| "database.server_command_failed",
+        },
+    ],
+    project: |tx, intent, _| Box::pin(project(tx, intent)),
+    project_failure: Some(|_, _, _, _, _| Box::pin(async { Ok("Check the index fits") })),
+};
+
+async fn project(tx: &mut AnyTransaction<'_>, intent: &Value) -> laravel::Result<Value> {
+    let index = intent["index"].as_u64().ok_or_else(read::intent_invalid)?;
+    let result = tx
+        .query(
+            "update database_connections set \"database\"=?,updated_at=?
+        where id=? and database_server_id=? and \"database\"=?",
+        )
+        .bind(index.to_string())
+        .bind(crate::engine::now())
+        .bind(
+            intent["connection_id"]
+                .as_i64()
+                .ok_or_else(read::intent_invalid)?,
+        )
+        .bind(
+            intent["server_id"]
+                .as_i64()
+                .ok_or_else(read::intent_invalid)?,
+        )
+        .bind(
+            intent["database"]
+                .as_str()
+                .ok_or_else(read::intent_invalid)?,
+        )
+        .statement()
+        .await?;
+    if result.rows_affected() != 1 {
+        return Err(read::intent_invalid());
+    }
+    Ok(json!({"backend":"active"}))
 }

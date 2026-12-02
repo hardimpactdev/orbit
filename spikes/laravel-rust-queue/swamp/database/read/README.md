@@ -51,8 +51,8 @@ The workflow runs the stock request first and then sends a candidate request
 with a new idempotency key directly to the Rust ingress. It checks unknown-peer
 denial, repeats the authorized attempt, and verifies the Operation count,
 connection, Docker run and (for write) table rows. The expected candidate
-result is HTTP 409 `database.executor_unavailable` while the database executor
-contracts are missing. The same candidate also replays the exact PHP-created
+result is HTTP 409 `database.executor_unavailable` with an unenrolled or
+unsupported executor. The same candidate also replays the exact PHP-created
 Operation for the stock key and returns HTTP 409 for conflicting input. Cleanup
 still runs after a failed candidate assertion.
 
@@ -77,3 +77,9 @@ that five requests passed PHP route binding and reached the family
 middleware. Four requests were rejected by PHP model binding; the import
 route has no family middleware in the shared runtime at `a7b1c4cf1e`.
 The proof covers rejection only.
+
+## Signed public PHP and Rust proofs
+
+Use the [signed proof runner](../../database_server/close/README.md) with scenario values `read`, `write`, or `update`. Each run needs its own three nested Gateway ports. The stock and selected HTTP ports minus 10000 are the two fixture database ports on app-dev. The runner generates a disposable executor recipient for each scenario. The catalog read also uses a separate Gateway recipient pair for its sealed result.
+
+The Swamp jobs call both public listeners, poll the public Operation, and check keyed replay and result parity. Table listing asserts current-schema order. The row update checks a matched unchanged value, a missing primary key and the final rows through a separate PHP read. The Valkey update checks the connection record and exercises rejection of an index beyond the live bound. Every scenario verifies the exact Docker run stayed in place and that the Rust Operation recorded the expected signed-order receipts. The final job removes both fixtures before the runner shuts down the private services.

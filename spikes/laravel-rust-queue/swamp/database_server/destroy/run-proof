@@ -3,11 +3,11 @@
 # MDBD_NATS_BIN (pinned nats-server), MDBD_EXECUTOR_BIN, and MDBD_NATS_PORT.
 set -euo pipefail
 
-scenario=${1:?supply record, container or close}
+scenario=${1:?supply record, container, close, read, write or update}
 binary=${2:?supply the integrated Rust Gateway binary}
 stock_port=${3:?supply an unused nested Gateway port for stock PHP}
 candidate_port=${4:?supply a second unused port for PHP routing to Rust}
-case "$scenario" in record|container|close) ;; *) exit 2 ;; esac
+case "$scenario" in record|container|close|read|write|update) ;; *) exit 2 ;; esac
 [[ -x "$binary" && "$stock_port" =~ ^[2-5][0-9]{4}$ && "$candidate_port" =~ ^[2-5][0-9]{4}$ && "$stock_port" != "$candidate_port" ]]
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 stage="/home/orbit/mdbd-$(openssl rand -hex 8)"
@@ -16,6 +16,8 @@ candidate="http://10.45.0.1:$candidate_port"
 workflow=migration-database-server-destroy-paired
 if [[ "$scenario" == close ]]; then
     workflow=migration-database-server-close-signed
+elif [[ "$scenario" =~ ^(read|write|update)$ ]]; then
+    workflow=migration-database-connection-signed
 fi
 gateway=(sudo -n incus exec nested-gateway --)
 orbit=(runuser -u orbit -- env HOME=/home/orbit)
@@ -29,7 +31,9 @@ remote mkdir -m 700 "$stage"
 finish() {
     local status=$?
     if ! remote test -f "$stage/cleanup.json" && remote test -f "$stage/exercised"; then
-        remote python3 "$stage/fixture.py" "$stage" "$stock" "$candidate" "$scenario" cleanup >&2 || status=1
+        helper=fixture.py
+        if [[ "$workflow" == migration-database-connection-signed ]]; then helper=connection.py; fi
+        remote python3 "$stage/$helper" "$stage" "$stock" "$candidate" "$scenario" cleanup >&2 || status=1
     fi
     if [[ "$scenario" != record ]]; then
         "${target[@]}" systemctl stop "$exec_unit" 2>/dev/null || true
@@ -57,6 +61,10 @@ finish() {
 }
 trap finish EXIT
 remote tee "$stage/fixture.py" < "$here/fixture.py" >/dev/null
+if [[ "$workflow" == migration-database-connection-signed ]]; then
+    remote tee "$stage/stock.py" < "$here/../../database/read/stock.py" >/dev/null
+    remote tee "$stage/connection.py" < "$here/../../database/read/signed.py" >/dev/null
+fi
 remote tee "$stage/rust-gateway" < "$binary" >/dev/null
 remote chmod 700 "$stage/rust-gateway"
 if [[ "$scenario" != record ]]; then
@@ -92,7 +100,7 @@ print(db.execute(\"select id from nodes where name=?\", (\"app-dev\",)).fetchone
         printf "docker\n" >"$1/config/enabled"
         printf "16\n" >"$1/config/restore-threads"
     ' bash "$target_stage"
-    if [[ "$scenario" == close ]]; then
+    if [[ "$scenario" != container ]]; then
         "${target[@]}" bash -ec '
             cd "$1/config"
             umask 077
@@ -129,10 +137,17 @@ remote bash -ec '
     umask 077
     export DB_DATABASE="$HOME/.orbit/gateway.sqlite"
     export SPIKE_NATIVE_DB="$stage/native.sqlite" SPIKE_FIREWALL_SOCKET="$stage/rust.sock"
-    if [[ "$4" == close ]]; then
+    if [[ "$4" =~ ^(close|read|write|update)$ ]]; then
         APP_KEY=$(php -r '\''require "vendor/autoload.php"; $app = require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); echo config("app.key");'\'')
         [[ -n "$APP_KEY" ]]
         export APP_KEY
+    fi
+    if [[ "$4" == read ]]; then
+        openssl genpkey -algorithm X25519 -outform DER -out "$stage/catalog.der"
+        tail -c 32 "$stage/catalog.der" | base64 -w0 > "$stage/catalog.key"
+        SPIKE_DATABASE_CATALOG_PUBLIC=$(openssl pkey -inform DER -in "$stage/catalog.der" -pubout -outform DER | tail -c 32 | base64 -w0)
+        rm "$stage/catalog.der"
+        export SPIKE_DATABASE_CATALOG_PUBLIC SPIKE_DATABASE_CATALOG_KEY_FILE="$stage/catalog.key"
     fi
     if [[ -f "$stage/machine.env" ]]; then
         set -a
@@ -210,6 +225,8 @@ remote mkdir -p "$stage/repo/workflows"
 proof="$here/paired.yaml"
 if [[ "$scenario" == close ]]; then
     proof="$here/../close/signed.yaml"
+elif [[ "$workflow" == migration-database-connection-signed ]]; then
+    proof="$here/../../database/read/signed.yaml"
 fi
 remote tee "$stage/repo/workflows/workflow-$workflow.yaml" < "$proof" >/dev/null
 swamp workflow validate "$workflow" --repo-dir "$stage/repo" --no-telemetry --quiet >/dev/null

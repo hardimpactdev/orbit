@@ -333,7 +333,11 @@ pub(super) async fn advance(def: &Definition, id: i64, deadline: bool) -> larave
     bus::schedule_deadline(id, run.spec.name, sends, resend).await?;
     bus::ensure_node(run.op.node_id).await?;
     let input = order_input(run.spec, &run.intent, run.previous.as_ref())?;
-    let secret = super::server_close::order_secret(run.spec.action, &run.intent).await?;
+    let secret = if run.spec.action == Action::ValkeyAclUserEnsure {
+        super::server_close::order_secret(run.spec.action, &run.intent).await?
+    } else {
+        super::read::order_secret(run.spec.action, &run.intent).await?
+    };
     let (wire, nonce, expires) = bus::sign_order_with(
         id,
         run.spec.name,
@@ -485,6 +489,10 @@ pub(super) async fn on_receipt(def: &Definition, node: i64, line: Value) -> lara
             fail_run(&mut tx, id, def, &mut run, "failed", code).await?;
             return tx.commit().await;
         };
+        if run.spec.action == Action::ValkeyConfigRead && proof["index_valid"] == false {
+            fail_run(&mut tx, id, def, &mut run, "failed", "database.index_invalid").await?;
+            return tx.commit().await;
+        }
         settle_step(&mut tx, &run, Some(&proof), None).await?;
         if def.steps.last().is_some_and(|step| step.name == name) {
             let result = (def.project)(&mut tx, &run.intent, &proof).await?;

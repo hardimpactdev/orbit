@@ -37,6 +37,14 @@ The opt-in kinds cover first publication and unused removal of an APT repository
 | `engine.evidence_mismatch` | A signed read returned state that differed from the admitted expectation. |
 | `engine.order_not_run` | The executor journal proved the published order expired without running. |
 
+## Receipt-bound database operations in the development spike
+
+Set the database family socket on PHP to route the managed PostgreSQL table list and guarded integer row update, or the managed Valkey index update, to Rust. The database server family socket also selects closure of an open managed Valkey default user. The private Rust listener and worker share the Gateway SQLite store. Each admitted Operation records its Rust owner, its resource fence and its ordered steps before the Gateway publishes the start to NATS.
+
+The Node must report journaled Docker inspection and the operation's database action. Set `SPIKE_DATABASE_RECIPIENT_<node-id>` to the enrolled executor X25519 public key for the Node. PostgreSQL table listing also requires `SPIKE_DATABASE_CATALOG_PUBLIC` and `SPIKE_DATABASE_CATALOG_KEY_FILE` for the Gateway's own X25519 pair. The file holds the standard-base64 private key. Use separate pairs for these two directions and keep the private key files at mode `0600`. The Gateway uses its Laravel application key to read the stored credentials and seals each credential to the action, step, Node, nonce and public input of its signed order.
+
+The worker starts with a journaled Docker inspection and binds the remaining steps to the returned container ID and start time. Closing the Valkey default user additionally requires a fresh PING on that run's published endpoint to return NOAUTH before the Gateway records the server as closed. [Database executor contracts](/reference/executor#database-actions-bound-to-a-container-run)
+
 ## Which kinds run on the engine
 
 For Operations started through `StartSwampRun`, `EngineKinds::routes()` chooses the engine when all of these hold:
