@@ -1,0 +1,117 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+B=/home/orbit/schedule-enable-r1-5387844a
+N=$1 leg=$2 revision=$3 action=$4
+[[ $N =~ ^se-[a-z0-9-]{1,25}$ ]]
+if [[ $leg == php && $revision == stock ]]; then
+    release=$B/stock
+else
+    [[ $leg == rust && $revision =~ ^rust-[a-f0-9]{12}-[a-f0-9]{12}-[a-f0-9]{12}$ ]]
+    release=$B/$revision
+fi
+export FX_ROOT="$B/runs" FX_ARTIFACTS
+FX_ARTIFACTS=$(cat "$B/artifacts")
+export PATH="$FX_ARTIFACTS/bin:$PATH" LD_LIBRARY_PATH="$FX_ARTIFACTS/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+D="$FX_ROOT/$N"
+fx() { "$B/fixture/fx" "$@"; }
+ssh_node() {
+    fx in "$N" -- ssh -F /dev/null -p 2222 -o BatchMode=yes -o ConnectTimeout=3 -o IdentitiesOnly=yes         -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$D/known_hosts" -i "$D/keys/fixture-ssh" root@10.231.0.2 "$@"
+}
+schedule_id() { jq -er ".$1 | select(test(\"^[a-f0-9-]{36}$\"))" "$D/fixture.json"; }
+observe() {
+    local phase=$1 role id unit
+    for role in schedule sibling; do
+        id=$(schedule_id "$role")
+        unit="orbit-schedule-$id"
+        ssh_node systemctl show "$unit.timer" -p LoadState -p ActiveState -p UnitFileState -p NextElapseUSecRealtime             -p LastTriggerUSec -p ActiveEnterTimestampMonotonic -p Triggers -p FragmentPath | tee "$D/$phase-$role.timer"
+        ssh_node systemctl show "$unit.service" -p LoadState -p ActiveState -p InvocationID -p ExecMainStartTimestampMonotonic             -p InactiveExitTimestampMonotonic | tee "$D/$phase-$role.service"
+        ssh_node "if test -e /var/lib/systemd/timers/stamp-$unit.timer; then stat -c %Y /var/lib/systemd/timers/stamp-$unit.timer; else echo absent; fi"             | tee "$D/$phase-$role.stamp"
+    done
+    ssh_node systemd-analyze calendar --iterations=2 "'$(jq -er .calendar "$D/fixture.json")'" | tee "$D/$phase-calendar"
+    ssh_node systemctl list-jobs --no-legend --no-pager | tee "$D/$phase-jobs"
+}
+case $action in
+    setup)
+        (
+            cd "$release/php"
+            sha256sum -c --quiet ../source.sha256
+            cat ../source
+            sha256sum ../source.sha256 apps/gateway/public/index.php
+        )
+        sha256sum "$FX_ARTIFACTS/orbit-agent" "$FX_ARTIFACTS/nats-server" "$B/proof/enable.mmd"             "$B/repo/workflows/workflow-schedule-enable.yaml"
+        jq -ec '{binary_source_commit,sha256:.sha256["orbit-agent"]}' "$FX_ARTIFACTS/manifest.json"
+        fx up "$N"
+        printf '[10.231.0.2]:2222 %s\n' "$(cat "$D/target/host.pub")" >"$D/known_hosts"
+        ssh-keygen -lf "$D/target/host.pub" | awk '{print $2}' >"$D/host-fingerprint"
+        ssh_node getent passwd orbit >"$D/account"
+        ssh_node id -gn orbit >"$D/group"
+        python3 "$B/proof/install.py" "$D" "$B/proof/unit-templates.json"
+        checkout=$(jq -er .checkout "$D/fixture.json")
+        ssh_node "test ! -e '$checkout' && runuser -u orbit -- git init -q -b main '$checkout'"
+        ssh_node "runuser -u orbit -- git -C '$checkout' -c user.email=proof@example.invalid -c user.name=proof commit --allow-empty -qm fixture"
+        for role in schedule sibling; do
+            unit=orbit-schedule-$(schedule_id "$role")
+            for kind in timer service; do
+                ssh_node "umask 022; test ! -e /etc/systemd/system/$unit.$kind && cat >/etc/systemd/system/$unit.$kind" <"$D/$unit.$kind"
+            done
+        done
+        ssh_node systemctl daemon-reload
+        fx in "$N" -- "$B/proof/control" "$D" "$B" "$release" "$leg"
+        ssh_node 'install -d /etc/orbit/agent && cat >/etc/orbit/agent/ca.pem' <"$D/routing/cert"
+        fx target "$N" -- sh -ec 'pid=$(pidof orbit-agent); test -n "$pid"; sha256sum /proc/"$pid"/exe /usr/local/bin/orbit-agent'
+        ;;
+    before)
+        observe before
+        fx in "$N" -- python3 "$B/proof/probe.py" "$D" before
+        python3 "$B/proof/collect.py" "$D" before
+        ;;
+    act)
+        fx in "$N" -- bash -ec 'source "$1/env.sh"; export APP_CONFIG_CACHE="$1/routing/cache/config.php"; cd "$2/php/apps/gateway"; php "$3/proof/seed.php" "$1" presence' _ "$D" "$release" "$B"
+        fx in "$N" -- python3 "$B/proof/probe.py" "$D" act
+        ;;
+    after)
+        observe after
+        python3 "$B/proof/collect.py" "$D" after
+        ;;
+    collect)
+        fx target "$N" -- cat /var/lib/orbit/executor/journal >"$D/executor-journal.jsonl"
+        fx in "$N" -- python3 "$B/proof/collect.py" "$D" "$leg"
+        ;;
+    cleanup)
+        mkdir -p "$B/attempts"
+        evidence="$B/attempts/$N"
+        mkdir -m700 "$evidence"
+        if [[ -d $D ]]; then
+            shopt -s nullglob
+            for file in "$D"/{fixture,capability,topology,accepted,polls,public-disabled,public-enabled,comparison}.json \
+                "$D"/{before-*,after-*,delivery.log,tap.log,executor-journal.jsonl,worker.log,server.log,consumer.log,queue.log,holder.log,failed,migrate.log,config.log} \
+                "$D"/routing/{fpm.log,fpm-access.log,caddy-access.jsonl} "$D"/target/{executor.log,out.log,manager.log,sshd.log}; do
+                [[ ! -f $file ]] || cp "$file" "$evidence/${file##*/}"
+            done
+        fi
+        units=fixture-not-created
+        if [[ -s $D/target/manager.pid && -s $D/fixture.json ]]; then
+            units=not-found
+            for role in schedule sibling; do
+                unit=orbit-schedule-$(schedule_id "$role")
+                if ! ssh_node "set -eu; systemctl disable --now '$unit.timer'; rm -f /etc/systemd/system/'$unit'.{timer,service};
+                    systemctl clean --what=state '$unit.timer' 2>/dev/null || rm -f /var/lib/systemd/timers/stamp-'$unit.timer';
+                    systemctl daemon-reload; for kind in timer service; do
+                        test ! -e /etc/systemd/system/'$unit'.\$kind;
+                        state=\$(systemctl show '$unit'.\$kind -p LoadState --value) || test \"\$state\" = not-found;
+                        test \"\$state\" = not-found;
+                    done" >>"$evidence/unit-cleanup.log" 2>&1; then
+                    units=verification-failed
+                fi
+            done
+        fi
+        result=$(fx down "$N")
+        [[ $D == "$B/runs/$N" ]]
+        sudo -n rm -rf --one-file-system -- "$D"
+        [[ ! -e $D && ! -d /sys/fs/cgroup/system.slice/orbit-$N.scope ]]
+        printf '%s units=%s\n' "$result" "$units"
+        [[ $result == "down $N left=0" && $units != verification-failed ]]
+        ;;
+    *) exit 2 ;;
+esac
