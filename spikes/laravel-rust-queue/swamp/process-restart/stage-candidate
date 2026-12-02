@@ -20,7 +20,7 @@ manifest=$(mktemp)
 trap 'rm -f -- "$manifest"' EXIT
 jq -n --arg candidate "$commit" --arg gateway "$gateway" --arg sdk "$sdk" --arg binary "$binary" --arg binary_sha "$binary_sha" \
     --arg archive "$build/source.tar" --arg archive_sha "$archive_sha" '
-        {$candidate, $gateway, $sdk, release: {path:$binary, sha256:$binary_sha, command:"cargo build --offline --locked --release -j 2"},
+        {$candidate, $gateway, $sdk, release: {path:$binary, sha256:$binary_sha, command:"cargo build --offline --locked --release -j 1"},
          archive: {path:$archive, sha256:$archive_sha}}' >"$manifest"
 manifest_sha=$(sha256sum "$manifest" | cut -d' ' -f1)
 name="rust-${commit:0:12}-${binary_sha:0:12}-${manifest_sha:0:12}"
