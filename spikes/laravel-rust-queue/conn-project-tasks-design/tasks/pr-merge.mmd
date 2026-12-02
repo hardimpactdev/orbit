@@ -17,7 +17,7 @@ sequenceDiagram
   %%> - POST /api/v1/tasks/{task}/pr-merge. Send the expected head and ordinary Idempotency-Key.
   GW->>GH: Read the merge gate
   %%> Requirements:
-  %%> - Require an open external group, no competing owner, exact head, eligible watched PR and the current approval and CI evidence.
+  %%> - Require an open external group and reject published Task-copy PRs, even for the matching group or branch. Pin a non-draft exact head with current or carried approval and green CI.
   Note over GW: Pin the repository and SHA
   %%> How:
   %%> - Replay before external reads. Hold the group fence and bind a typed provider effect before any write token or merge.

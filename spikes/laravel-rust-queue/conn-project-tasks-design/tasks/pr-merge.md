@@ -1,6 +1,6 @@
 # tasks.pr_merge
 
-Draft for owner review on Beast 4225. [Numbered chart](pr-merge.mmd) · chart blob `d5c8d9eba1704d5ad22fd1741e5df88649204157`.
+Draft for owner review on Beast 4225. [Numbered chart](pr-merge.mmd) · chart blob `322e32150a59b543edaa550409a435c1a2d8cc55`.
 
 ## Scope and ownership
 
@@ -11,6 +11,8 @@ Select a same-repository, open, eligible PR with green required checks and a fix
 Use one authorized ordinary request on each of two equivalent disposable PRs. Verify the base before calling and independently assert exact closed/merged PR identity, head SHA and merge commit on the base afterwards. Expect one logical squash PUT and one short-lived write token grant/revoke per successful leg. Candidate adds one PR readback after PUT. Stock uses its native merge reply and cleanup, and the same independent readback is measured separately. Admission reads and request polls are reported separately because the check/approval read has polling and pagination branches. Zero Node orders.
 
 Comparison proposed and unrun.
+
+The selected PR must be a non-copy PR watched by the eligible group. RunTaskPullRequestGateAction can admit this kind from its scheduled review/merge progression. Route it using the same stable caller scope, gate key and checked head. Reconcile GitHub state before interpreting a lost response as a failed merge.
 
 ## Source pins
 
@@ -30,3 +32,5 @@ All blobs are from `e41b21770bcdcebab1299b8476b61246484a48c5`.
 - `9d32535286de9084b67c04cce33581f6d786d3fb` `apps/gateway/app/Jobs/Operations/ReconcileSwampOperations.php`
 - `fed982d1170bfa4b39663bcb2f366cb5b97f7022` `apps/gateway/app/Domain/Engine/Engine.php`
 - `7bfd251c789e61f37baa7a4a9f8b9ec67d790a9e` `docs/reference/executor.md`
+- `f53c54a8ce829e7db5797acca7602909b6c09129` `apps/gateway/app/Actions/Tasks/RunTaskPullRequestGateAction.php`
+- `a775732a404aef4e28f4dfe1b751e528f916c0cc` `apps/gateway/app/Domain/Tasks/TaskApprovalCarry.php`
