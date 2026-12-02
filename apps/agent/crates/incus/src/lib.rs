@@ -17,6 +17,8 @@
 //! - [`profile_read`] (`incus.profile.read`): one profile's description, configuration, devices and users, or its absence, read only.
 //! - [`project_ensure`] (`incus.project.ensure`): selected configuration of one project, or its absence.
 //! - [`project_read`] (`incus.project.read`): one project's description, configuration and users, or its absence, read only.
+//! - [`snapshot_ensure`] (`incus.snapshot.ensure`): one snapshot of one instance, or its absence.
+//! - [`volume_snapshot_ensure`] (`incus.volume.snapshot.ensure`): one snapshot of one custom storage volume, or its absence.
 //! - [`volume_read`] (`incus.volume.read`): the state, description, configuration, users and snapshots of one storage volume,
 //!   read only.
 //!
@@ -42,8 +44,10 @@ mod profile;
 mod project;
 mod read;
 mod shift;
+mod snapshot;
 mod volume;
 mod volume_read;
+mod volume_snapshot;
 
 #[cfg(test)]
 mod read_tests;
@@ -74,8 +78,10 @@ pub use pool::{pool_read, PoolRead};
 pub use profile::{profile_ensure, profile_read, ProfileRead};
 pub use project::{project_ensure, project_read, ProjectRead};
 pub use read::{instance_read, Devices, Disk, Expanded, InstanceRead, Origin, Snapshot};
+pub use snapshot::snapshot_ensure;
 pub use volume::volume_ensure;
 pub use volume_read::{volume_read, VolumeRead};
+pub use volume_snapshot::volume_snapshot_ensure;
 
 /// Why a primitive failed: a stable code, and a detail for the executor's log only.
 #[derive(Debug, Clone, PartialEq, Eq)]

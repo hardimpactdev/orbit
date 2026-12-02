@@ -168,21 +168,27 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `incus.profile.read` | One profile's description, configuration, devices and users, or its absence, read only | Built; [its contract](#incusprofileread) | A read of one profile, including keys the order leaves in place |
 | `incus.project.ensure` | Selected configuration of one project, or its absence | Built; [its contract](#incusprojectensure) | The container-host project: its feature flags, restrictions and the disk-path key that stays unset |
 | `incus.project.read` | One project's description, configuration and users, or its absence, read only | Built; [its contract](#incusprojectread) | The project read that precedes `incus.project.ensure` |
+| `incus.snapshot.ensure` | One snapshot of one instance, or its absence | Built; [its contract](#incussnapshotensure) | Creating and deleting one instance snapshot. The caller stages a retake under next- and keeps the old seed |
 | `incus.volume.ensure` | One storage volume; on `absent`, with its snapshots and backups (`with_snapshots`, feature `incus.volume.absent_snapshots`); on `present`, a missing volume taken by a rename from another of the same source (`take_from`, feature `incus.volume.ensure_take`) | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.volume.list` | The type and name of each storage volume of one pool in one project, read only | Built; [its contract](#incusvolumelist) | The volume inventory and read-back of `instance.destroy` |
 | `incus.volume.read` | The state, description, configuration, users and snapshots of one Incus storage volume, read only | Built; [its contract](#incusvolumeread) | The seed take of `instance.copy_volume`, the take of `instance.spare_volume`, the volume keys of `instance.start` |
+| `incus.volume.snapshot.ensure` | One snapshot of one custom storage volume, or its absence | Built; [its contract](#incusvolumesnapshotensure) | Creating and deleting one custom volume snapshot. Rename and restore are separate operations |
 | `json.ensure` | Keys of one JSON file, each present with a value or absent | Built | The JSON merges of `instance.prepare` |
 | `machine.boot.read` | The kernel boot id of the machine the executor runs on | Built; [its contract](#the-machine-boot-id) | The boot-id read of `fleet.reboot` |
 | `machine.reboot` | One reboot of that machine, once for the step reference its order carries | Built; [its contract](#the-machine-boot-id) | The reboot of `fleet.reboot` |
 | `mysql.database.ensure` | One MySQL database, present or absent | Built | The database of `database.create` and `database.destroy` |
+| `mysql.dump` | One snapshot file of one MySQL database | Built | The database copy of `instance.clone` |
 | `mysql.grant.ensure` | One privilege set of one MySQL role on one database, present or absent | Built | The grants of `database.create` and `database_user.create` |
+| `mysql.restore` | One MySQL database replaced from a snapshot file | Built | The database install of `instance.clone` |
 | `mysql.role.ensure` | One MySQL role, present or absent | Built | The owner of `database.create` and `database_user.create` |
 | `nft.counter.read` | The anonymous counters on the rules of one nftables table, read only | Built; [its contract](#one-nftables-table) | The counter reads of the model forwarder |
 | `nft.table.ensure` | One inet nftables table: present with its typed sets, chains and rules, or absent | Built; [its contract](#one-nftables-table) | The nftables tables of the model forwarder and the instance egress proxy |
 | `package.ensure` | One Debian package at one exact version, or absent | Built; [its contract](#one-debian-package) | The pinned apt install and removal of `tool.install`, `tool.update`, `tool.remove` and `tool.converge` |
 | `posix.acl.ensure` | One entry of the access or default list of one path, or of one folder tree with `scope: tree` (feature `posix.acl.tree`), its hard-linked files with `hard_links: change` (feature `posix.acl.tree_hard_links`) | Built | The `setfacl` calls of `route.publish_site` |
 | `postgres.database.ensure` | One PostgreSQL database, present or absent | Built | The database of `database.create` and `database.destroy` |
+| `postgres.dump` | One snapshot file of one PostgreSQL database | Built | The database copy of `instance.clone` |
 | `postgres.grant.ensure` | One privilege set of one PostgreSQL role on one database, present or absent | Built | The grants of `database.create` and `database_user.create` |
+| `postgres.restore` | One PostgreSQL database replaced from a snapshot file | Built | The database install of `instance.clone` |
 | `postgres.role.ensure` | One PostgreSQL role, present or absent | Built | The owner of `database.create` and `database_user.create` |
 | `proof.noop` | Nothing: it proves the order path | Built | |
 | `resolved.link.ensure` | The DNS servers, routing domains and default-route flag of one link | Built; [its contract](#one-resolved-link) | The live resolver settings of `fleet.peer_dns` |
@@ -450,14 +456,18 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | `machine.boot.read` | No fields | Reads `/proc/sys/kernel/random/boot_id` and answers `{"boot_id"}`. Changes nothing. See [The machine boot id](#the-machine-boot-id). |
 | `machine.reboot` | `marker`, one absolute path | Writes the order's `operation` value and the current boot id, syncs that file, then runs `/usr/bin/systemctl reboot` once for that step. See [The machine boot id](#the-machine-boot-id). |
 | `mysql.database.ensure` | `host`, `port`, `user`, `password_file`, `catalog`, `database`, `state` `present` or `absent` | Creates or drops that one database and reads it back. See [Databases](#databases). |
+| `mysql.dump` | The session fields, `server`, `connection`, `database` and `path` | Writes one snapshot of that database and answers its digest and size. See [Databases](#databases). |
 | `mysql.grant.ensure` | The session fields, `database`, `role`, `state`, and for `present` a `privileges` list | Grants or revokes that privilege set and reads it back. See [Databases](#databases). |
+| `mysql.restore` | The session fields, `server`, `connection`, `database`, `source`, `path` and `sha256` | Replaces that database after the digest, engine, server, connection and source match. See [Databases](#databases). |
 | `mysql.role.ensure` | The session fields, `role`, `state`, and `credential_file` when `present` | Creates the account locked, installs that credential, then unlocks it, or drops it. See [Databases](#databases). |
 | `nft.counter.read` | `family` `inet` and `table` | Reads the anonymous counters of that table and answers `{"counters": [{"chain", "rule", "packets", "bytes"}]}`. See [One nftables table](#one-nftables-table). |
 | `nft.table.ensure` | `family` `inet`, `table`, and `state` `present` or `absent`. Present adds `chains` and may add `sets` | Converges that one table, or deletes it. A repeat answers `0`. See [One nftables table](#one-nftables-table). |
 | `package.ensure` | `package`, and `state` `present` with one `version` or `absent` | Reads the installed version with `dpkg-query`, installs or removes only that package, and reads it back. See [One Debian package](#one-debian-package). |
 | `posix.acl.ensure` | One absolute path; exactly one of `user` and `group`; `rwx` permissions, where `X` is search on folders and executables; `default`; `optional`; `scope` `path` (the default) or `tree`; `mask` `widen` (the default), `keep` or `recalculate`; and, with `tree` only, `mask` `keep`, `owner`, `walk` `{special_files}` and `hard_links` `skip` or `change` (see the features below) | Reads each list through the path's own descriptor and sets the entry only where it or the mask differs. With `path`, nothing below the path changes. Answers `{changes, skipped_mounts, skipped_hard_links}`; `tree` adds `{skipped_links, skipped_special_files, skipped_foreign_owner, skipped_inaccessible, skipped_unreachable, skipped}`. |
 | `postgres.database.ensure` | The session fields, `database`, `state`, `owner` when `present`, and optional `expected_owner` | Creates the database, transfers it only when `expected_owner` matches, or drops it. See [Databases](#databases). |
+| `postgres.dump` | The session fields, `server`, `connection`, `database` and `path` | Writes one snapshot of that database and answers its digest and size. See [Databases](#databases). |
 | `postgres.grant.ensure` | The session fields, `database`, `role`, `state`, and for `present` a `privileges` list | Grants or revokes that privilege set and reads it back. See [Databases](#databases). |
+| `postgres.restore` | The session fields, `server`, `connection`, `database`, `source`, `path` and `sha256` | Replaces that database after the digest, engine, server, connection and source match. See [Databases](#databases). |
 | `postgres.role.ensure` | The session fields, `role`, `state`, and optional `expected_role` | Creates the role, changes its rights only when `expected_role` matches, or drops it. See [Databases](#databases). |
 | `ca.trust.ensure` | A `<name>.crt`, exactly one PEM certificate and its owner and mode, or `absent` | Places a certificate that openssl reads in `/usr/local/share/ca-certificates/` and runs the plain updater after a change |
 | `systemd.manager.ensure` | `reloaded: true` and `budget_ms` from 1 s to 300 s; optionally `files` (feature `systemd.manager.ensure_files`) | Reads `NeedDaemonReload` for units in memory, and one `yes`, or an unrecorded nonce for an omitted unit, runs `daemon-reload` once. A repeat answers 0. See [The systemd manager](#the-systemd-manager). |
@@ -759,6 +769,22 @@ An existing PostgreSQL database whose owner is not `owner` stays as it is unless
 A statement names one database, one role, or one role on one database. A neighboring database or role stays as it was. A database create does not create its owner, and a grant does not create the role or the database. A client that fails answers `mysql.ensure_failed` or `postgres.ensure_failed`. A read-back that differs answers `mysql.not_converged` or `postgres.not_converged`. A PostgreSQL object held under another owner or other rights answers `postgres.name_conflict`. The detail stays in the log.
 
 A repeat that already holds the state runs the read and answers 0. Each action meets the [five conditions](#what-a-primitive-may-be). It is one database, one role, or one privilege set on one database for one role. The name describes that object. The Gateway sends every host, port, user, path and name. The action reads, changes only where the object differs, and reads it back. The client and the statements are fixed in Rust.
+
+##### Snapshots
+
+`mysql.dump` and `postgres.dump` each write one snapshot of one database through one client session. MySQL sets that transaction to `REPEATABLE READ` before it reads, so a server whose default is `READ COMMITTED` cannot mix two commits in the file. PostgreSQL reads in one `REPEATABLE READ` transaction. The dump only reads, so the source database stays as it was.
+
+The file begins `DBSNAP 1`, then the engine, the source server, the source connection, the source database, and each base table. `server` and `connection` are the slugs of the Database server and the connection the Gateway admitted. A slug is lowercase letters, digits and single hyphens, at most 63 bytes. A table records its collation, then each column's name, plain type and collation, then each row. A field is lowercase hex, or `\N` for null, and each row line starts with its field count, so an empty string is not an empty line.
+
+The file mode is `0600`. The answer is the SHA-256, the size and `changes`: 0 when that same file already held those bytes at mode `0600`. The dump opens an existing path once, without following a link, and reads the type, the mode and the bytes from that descriptor. A snapshot `psql` adds `--field-separator` set to a tab and `--set=VERBOSITY=verbose`.
+
+A dump refuses a schema it cannot restore, before it writes the file, with `mysql.schema_unsupported` or `postgres.schema_unsupported`. A key, a constraint, a default, an identity, a domain, or a type modifier is refused. An admitted column is nullable and has none of those. MySQL keeps the source table collation and each text column collation. MySQL admits `tinyint`, `smallint`, `mediumint`, `int`, `bigint`, `text`, `tinytext`, `mediumtext`, `longtext`, `date`, `datetime` and `timestamp`, and only on InnoDB. PostgreSQL admits `smallint`, `integer`, `bigint`, `boolean`, `text`, `date` and `timestamp without time zone`, and only in `public`.
+
+Every PostgreSQL read and write names `public`. A snapshot holds at most 8 MiB, 128 tables, 32 columns and 10000 rows. Removing the file is `file.ensure` with `state` `absent`.
+
+`mysql.restore` and `postgres.restore` take `server`, `connection` and `source`. Those are the server slug, the connection slug and the database the dump read. The file is opened only after the SHA-256, the engine and those three match. A mismatch, a link, or a file that is not the snapshot fails before a client starts. Those failures are `mysql.source_mismatch`, `postgres.source_mismatch`, `mysql.engine_mismatch`, `postgres.engine_mismatch`, `mysql.digest_mismatch`, `postgres.digest_mismatch`, `mysql.artifact_corrupt` and `postgres.artifact_corrupt`.
+
+Restore loads staging tables and checks the admitted schema before it replaces the destination. MySQL creates each InnoDB stage with the source collation and reads it back before one rename. PostgreSQL uses one transaction and rolls it back on failure. A failure before the MySQL rename, or a PostgreSQL rollback, leaves the destination as it was, and a later restore can replace it. A repeat that already holds the snapshot answers 0. A client failure reports a status, or a SQLSTATE taken from the client error header. The log and the receipt copy no row text.
 
 #### One nftables table
 
@@ -2321,9 +2347,47 @@ It sends one `GET /1.0/projects/<name>`. A 404 answers `{"state": "absent"}`. Ot
 
 It meets the [five conditions](#what-a-primitive-may-be): one project, no Orbit name, the name from the Gateway, read only, and one fixed request.
 
+#### incus.snapshot.ensure
+
+`incus.snapshot.ensure` takes `project`, `instance`, `name`, `state`, `timeout_ms` (1000 to 600000) and optionally `socket`. The project and instance are checked as `incus.device.ensure` checks them. The snapshot `name` is an [Incus resource name](#incus-resource-names), so a timestamp such as `2026-11-28T13:00:00Z` passes. Present also takes `stateful` (`true` or `false`). Absent takes no `stateful`. An unknown field fails `incus.input_invalid` before any request.
+
+It sends `GET /1.0/instances/<instance>/snapshots/<name>?project=<project>`. Incus 7.0.2 unescapes that snapshot segment twice, in the router and again with `QueryUnescape`, so the name is percent-encoded twice. A single encoding does not round-trip a literal percent, such as `release%candidate1`. A missing snapshot is created with `POST /1.0/instances/<instance>/snapshots?project=<project>` and `{name, stateful}`. The body carries the snapshot name, not the encoded path.
+
+An existing snapshot whose `stateful` flag already matches is not converged while a `Snapshotting instance` operation for that snapshot is still running. The action reads `GET /1.0/operations?project=<project>&recursion=1` and waits for each running operation whose `instances_snapshots` resource is this snapshot. It then reads the snapshot again and answers 0 only when that snapshot is still there with the same flag. Incus writes the snapshot record before the storage operation and removes the record if that operation fails, so a failure answers `incus.api_failed` and is not success.
+
+Each `instances_snapshots` URL names one snapshot. That name is the path segment after `/1.0/instances/<instance>/snapshots/`, percent-decoded once, and a literal `+` stays. It is the only name compared with the order. `a%2Bb` is `a+b`. `release%25candidate1` is `release%candidate1`. The segment `release%candidate1` decodes `%ca` into bytes, so it is a different snapshot from the literal name.
+
+A GET `name` is the decoded name Incus already returned, and the action compares that field with the order. A URL for another snapshot is left unsettled. A record whose name is another snapshot fails `incus.api_failed` and is not treated as present. The action waits only for an operation whose URL names this snapshot.
+
+One whose flag differs fails `incus.snapshot_conflict` before a write: the action does not delete it. A read-back whose name or flag differs fails `incus.not_converged`.
+
+Before a create or a delete, the action reads the parent instance and its `expanded_devices`. A missing parent fails `incus.instance_missing` and writes nothing. An expanded disk with a pool, a path other than `/`, and a `dependent` value other than empty, `false`, `0`, `no` or `off` is a dependent custom volume, including one inherited from a profile. Incus 7.0.2 also snapshots or deletes that volume's snapshot. The action refuses `incus.device_dependent` and does not write. A root disk and a disk that is not dependent are left out of that check.
+
+Absent sends `DELETE` for that snapshot only. A missing snapshot answers 0. Another snapshot of the same instance is left as Incus holds it.
+
+`incus.instance.read` already lists snapshot names and creation times. This action creates or deletes one of them. A rename and a restore are not desired state of one snapshot. A retake of the seed for the PHP index stages the new snapshot under `next-` and keeps the old seed until both halves succeed. Deleting the old seed first loses that recovery point if the new snapshot fails. The old seed stays until the new snapshot is whole. Staged promotion remains the caller's step.
+
+It meets the [five conditions](#what-a-primitive-may-be): one instance snapshot, no Orbit name, the project, instance, name and flag from the Gateway, desired state with a read-back, and fixed requests.
+
+#### incus.volume.snapshot.ensure
+
+`incus.volume.snapshot.ensure` takes `project`, `pool`, `type`, `volume`, `name`, `state`, `timeout_ms` (1000 to 600000) and optionally `socket`. `type` is `custom`. Any other type fails `incus.input_invalid` before any request. The project, pool, volume and snapshot name are [Incus resource names](#incus-resource-names). There is no `stateful` flag: a custom volume snapshot has none.
+
+Before it looks up or changes the snapshot, it reads `GET /1.0/projects/<project>`, the same ownership check as `incus.volume.ensure`. The project name is percent-encoded once, as in the snapshot path. A missing project fails `incus.project_missing`. A project whose `features.storage.volumes` is not `true` fails `incus.project_storage_not_owned` and sends no snapshot request. With that flag off, Incus resolves custom volumes and their snapshots to `default`, so an absent order could otherwise delete another project's snapshot.
+
+It sends `GET /1.0/storage-pools/<pool>/volumes/custom/<volume>/snapshots/<name>?project=<project>`. Each name is percent-encoded once. A missing snapshot is created with `POST` to that snapshot collection and `{name}`. This order waits for the background operation that create starts. A read-back for another name fails `incus.not_converged`. Absent sends `DELETE` for that snapshot only, after the same project check. A missing snapshot answers 0.
+
+A snapshot row that is already there is not converged by that GET. Incus 7.0.2 inserts the row before the storage driver and removes it if that driver fails. A recovered order lists `GET /1.0/operations?project=<project>&recursion=1` and waits for a running `Creating storage volume snapshot` whose resources name this snapshot. The project in that query is percent-encoded once. One that fails answers `incus.api_failed`. One still running at the deadline answers `incus.operation_timeout`. When no such operation is running, the action answers 0. A waited create that succeeds, and whose read-back still names this snapshot, also answers 0.
+
+This action creates or deletes one custom volume snapshot. Deleting one and creating the same name again stores the volume as it is now. That new snapshot does not hold the bytes the deleted one saved. The delete can also remove the only recovery point. Rename and restore are separate operations, and neither is built here.
+
+The seed phase stages a new volume snapshot under another name when the seed name is taken, and renames that pair only after both the container snapshot and the volume snapshot exist. `incus.volume.read` already lists snapshot names and creation times. A container volume's snapshot is not this resource.
+
+It meets the [five conditions](#what-a-primitive-may-be): one custom volume snapshot, no Orbit name, the project, pool, volume and name from the Gateway, desired state with a read-back, and fixed requests.
+
 #### Caller steps
 
-These are the Incus steps of `instance.connection_environment`, `instance.node_service_detach`, `instance.php_index`, the bridge writer and the container-host bootstrap, against the primitives that hold them. A step this table does not name yet has no primitive.
+These are the Incus steps of `instance.connection_environment`, `instance.node_service_detach`, `instance.php_index`, the bridge writer and the container-host bootstrap, against the primitives that hold them. A step this table names is the primitive that holds it. The stock image publisher stays a phase: it creates an instance, publishes an image, moves an alias and deletes the build instance, which is more than one resource. Snapshot rename and restore are not the desired state of one snapshot.
 
 | Step | Primitive |
 | --- | --- |
@@ -2337,12 +2401,15 @@ These are the Incus steps of `instance.connection_environment`, `instance.node_s
 | Write one network ACL, including the bridge writer's rules once the Gateway has chosen them | `incus.acl.ensure` |
 | The bridge writer's host files and its read of Docker's DNAT table | Not an Incus resource |
 | Read an instance, including its snapshot names and creation times | `incus.instance.read` |
+| Create or delete one instance snapshot. A retake is staged under next- until both halves succeed. Rename and restore are not desired state | `incus.snapshot.ensure` |
 | Copy, start, stop or remove an instance, and selected config on a copy that records its source | `incus.instance.ensure` |
 | One device of one instance. The bridge writer attaches no device | `incus.device.ensure` |
 | Read one storage pool | `incus.pool.read` |
 | Copy or remove one custom volume | `incus.volume.ensure` |
 | List the volumes of one pool | `incus.volume.list` |
 | Read one volume, including its snapshot names and creation times | `incus.volume.read` |
+| Create or delete one custom volume snapshot. Rename and restore are separate operations | `incus.volume.snapshot.ensure` |
+| Publish a stock image from a build instance | Stays a phase: an instance, an image, an alias and the build instance's removal |
 
 #### No ZFS dataset repair
 
