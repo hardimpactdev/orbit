@@ -244,6 +244,26 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T22:52:09.373Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/dependency_merge/live/proof.yaml"
+        },
+        {
+          "case_id": "tasks-dependency-merge-sabre-existing",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/dependency_merge/evidence/sabre-existing-pair.json",
+          "notes": "An already-merged Composer patch with an authoritative merge SHA. Both legs produced matching receipts and independently observed the same base. Neither performed a squash. Rust obtained and revoked only the policy read grant. Clean teardown.",
+          "php_vs_rust_parity": true,
+          "run_id": "cad897ab-2b9f-45d1-a106-3db63adb18b0",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:00:10.297Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/dependency_merge/live/proof.yaml"
+        },
+        {
+          "case_id": "tasks-dependency-merge-sabre-fresh",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/dependency_merge/evidence/sabre-fresh-pair.json",
+          "notes": "Fresh Composer patch rerun against the same candidate as the already-merged case. Both legs squashed once and observed the matching terminal state. Rust retired the read grant before its write grant. Clean teardown.",
+          "php_vs_rust_parity": true,
+          "run_id": "d31d8475-30e2-438d-8f5a-0acac032c5de",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:01:31.293Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/dependency_merge/live/proof.yaml"
         }
       ]
     },

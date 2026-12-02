@@ -373,6 +373,14 @@ async fn advance(id: i64) -> laravel::Result<()> {
         Outcome::Failed {
             code: "operation.timed_out".into(),
         }
+    } else if step == Step::Dependency && !engine["observed_merge_sha"].is_null() {
+        let merge = engine["observed_merge_sha"]
+            .as_str()
+            .filter(|value| sha(value))
+            .ok_or_else(mismatch)?;
+        Outcome::Succeeded {
+            result: json!({"merged": true, "head_sha": intent.head_sha, "merge_sha": merge}),
+        }
     } else if let Some(github) = &github {
         match step {
             Step::Ready => match github.read().await {

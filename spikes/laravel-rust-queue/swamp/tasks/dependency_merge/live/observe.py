@@ -46,7 +46,7 @@ def independent_read():
         connection.close()
 
 
-def run(fields):
+def run(fields, before):
     started = time.monotonic()
     key = "task-dependency-proof"
     route = "tasks/1/dependency-merge"
@@ -67,8 +67,12 @@ def run(fields):
         assert state["engine"]["owner"] == "rust"
         assert state["engine"]["local_plan"] == "tasks.dependency_merge.r1"
         UUID(state["dependency_policy_run_id"])
-        assert state["engine"]["base_commit"] == "a" * 40
-        assert state["engine"]["forge_write_claimed"]
+        assert state["engine"]["base_commit"] == before["base_tip"]
+        if before["merged"]:
+            assert state["engine"]["observed_merge_sha"] == merge
+            assert "forge_write_claimed" not in state["engine"]
+        else:
+            assert state["engine"]["forge_write_claimed"]
         assert "forge_grant" not in state["engine"]
         assert state["swamp_run_id"] == f"engine-{operation}"
     else:
@@ -81,13 +85,14 @@ def run(fields):
 
 
 before = independent_read()
-assert not before["draft"] and not before["merged"]
-merged, run = run({"head_sha": head, "publish_operation_id": 1})
+assert not before["draft"]
+merged, run = run({"head_sha": head, "publish_operation_id": 1}, before)
 after = independent_read()
 assert merged == {"head_sha": head, "merged": True, "merge_sha": merge}
 assert after == {**before, "merged": True, "merge_sha": merge, "base_tip": merge}
 (base / "result.json").write_text(json.dumps({
     "operations": {"dependency_merge": merged},
+    "already_merged": before["merged"],
     "independent_forge": {"dependency_merge": after},
     "calls": {"dependency_merge": run},
 }))

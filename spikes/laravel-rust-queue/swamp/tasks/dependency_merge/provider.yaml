@@ -427,7 +427,8 @@ jobs:
         run: >-
           python3 -c 'import json, sys; pr = json.load(open(sys.argv[1]));
           print(json.dumps({"number": pr["number"], "head": pr["head"]["sha"],
-          "base": pr["base"]["ref"], "base_commit": pr["base"]["sha"]}))' "$ORBIT_DIRECTORY/pr.json"
+          "base": pr["base"]["ref"], "base_commit": pr["base"]["sha"],
+          "merged": pr["merged"], "merge_sha": pr["merge_commit_sha"]}))' "$ORBIT_DIRECTORY/pr.json"
         env:
           ORBIT_DIRECTORY: ${{ steps["Create merge scratch"].outputs.stdout.trim() }}
 - name: cleanup

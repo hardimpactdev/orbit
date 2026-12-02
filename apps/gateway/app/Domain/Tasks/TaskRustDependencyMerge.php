@@ -70,10 +70,13 @@ final readonly class TaskRustDependencyMerge
             $result = ValidatedData::object($data['result'] ?? []);
             $identity = ValidatedData::object(json_decode(ValidatedData::string($result['dependency_identity']), true, flags: JSON_THROW_ON_ERROR));
             $baseCommit = $identity['base_commit'] ?? null;
+            $merged = $identity['merged'] ?? null;
+            $mergeSha = $identity['merge_sha'] ?? null;
             if (($identity['head'] ?? null) !== $fresh->input['head_sha']
                 || ($identity['base'] ?? null) !== $fresh->input['default_branch']
                 || ($identity['number'] ?? null) !== $fresh->input['pr_number']
-                || ! is_string($baseCommit) || preg_match('/\A[a-f0-9]{40}\z/D', $baseCommit) !== 1) {
+                || ! is_string($baseCommit) || preg_match('/\A[a-f0-9]{40}\z/D', $baseCommit) !== 1
+                || ! is_bool($merged) || ($merged && (! is_string($mergeSha) || preg_match('/\A[a-f0-9]{40}\z/D', $mergeSha) !== 1))) {
                 throw new ResourceOperationException('operation.invalid_result', 'The dependency policy result names a different pull request head or base.', 422);
             }
             $started = NativeRunTimestamp::parse($data['started_at'] ?? null);
@@ -90,6 +93,7 @@ final readonly class TaskRustDependencyMerge
             $state['engine'] = [
                 'owner' => 'rust', 'local_plan' => self::Kind.'.r1', 'start_pending' => true,
                 'base_ref' => $fresh->input['default_branch'], 'base_commit' => $baseCommit,
+                ...($merged ? ['observed_merge_sha' => $mergeSha] : []),
                 'deadline_ms' => (int) $deadline->getPreciseTimestamp(3), 'budget_seconds' => OperationRunBudgets::seconds($fresh),
             ];
             $this->store->change($fresh, ['state' => $state]);

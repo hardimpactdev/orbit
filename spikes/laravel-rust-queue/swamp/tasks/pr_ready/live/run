@@ -141,8 +141,8 @@ incus exec nested-gateway --cwd /home/orbit -- timeout -k 5 400 unshare --net --
     mount --bind "$base/hosts" /etc/hosts
     setpriv --reuid=orbit --regid=orbit --init-groups --inh-caps=+net_bind_service --ambient-caps=+net_bind_service \
         env HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 \
-        bash "$base/runtime" "$base" "$2" "$3"
-' _ "$base" "$mode" "$fixture"
+        ORBIT_DEPENDENCY_PROOF_ALREADY_MERGED="$4" bash "$base/runtime" "$base" "$2" "$3"
+' _ "$base" "$mode" "$fixture" "${ORBIT_DEPENDENCY_PROOF_ALREADY_MERGED:-0}"
 
 managed python3 - "$base" "$mode" <<'PYTHON'
 import json

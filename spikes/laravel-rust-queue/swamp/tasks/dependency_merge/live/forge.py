@@ -4,6 +4,7 @@ import base64
 from datetime import datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer
 import json
+import os
 import re
 import secrets
 import ssl
@@ -33,8 +34,8 @@ class DependencyForge(TaskForge):
         self.tokens = {}
         self.lock = threading.Lock()
         self.draft = False
-        self.merged = False
-        self.base_tip = BASE
+        self.merged = os.environ.get("ORBIT_DEPENDENCY_PROOF_ALREADY_MERGED") == "1"
+        self.base_tip = MERGE if self.merged else BASE
         self.reviewers = []
 
 

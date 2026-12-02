@@ -92,7 +92,7 @@ final readonly class TaskRustForge
         if (! is_array($engine) || ! self::binds($operation, ValidatedData::object($engine)) || $operation->status->terminal()
             || ($engine['start_pending'] ?? null) !== true || $operation->cancel_requested_at !== null
             || ! is_int($engine['deadline_ms'] ?? null) || Engine::nowMs() >= $engine['deadline_ms']
-            || isset($engine['forge_grant']) || isset($engine['forge_grant_refused'])) {
+            || isset($engine['forge_grant']) || isset($engine['forge_grant_refused']) || isset($engine['observed_merge_sha'])) {
             return;
         }
         $group = Task::topLevel()->with('project')->find($operation->target_id);
