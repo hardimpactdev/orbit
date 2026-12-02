@@ -16,12 +16,14 @@ https://gateway.orbit {
     reverse_proxy 10.231.0.1:18431
 }
 CADDY
-launch gateway-tls env XDG_DATA_HOME="$D/gateway-caddy" XDG_CONFIG_HOME="$D/gateway-config" caddy run --config "$D/GatewayCaddyfile"
+phase=gateway-tls
+launch gateway-tls env XDG_DATA_HOME="$D/gateway-caddy" XDG_CONFIG_HOME="$D/gateway-config" caddy run --adapter caddyfile --config "$D/GatewayCaddyfile"
 until curl --noproxy '*' -fsS --cacert "$D/keys/gateway.pem" --resolve gateway.orbit:443:10.231.0.1 https://gateway.orbit/up >/dev/null 2>&1; do
     if [[ -z ${started_waiting:-} ]]; then started_waiting=$SECONDS; fi
     (( SECONDS - started_waiting < 15 ))
     sleep .1
 done
+phase=wrapper
 php "$base/fixture.php" "$D" >"$D/scenario.partial" 2>"$D/admit.log"
 mv "$D/scenario.partial" "$D/scenario.json"
 phase=operation-result

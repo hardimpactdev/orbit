@@ -9,11 +9,17 @@ phase=environment
 failure() {
     {
         printf '%s:%s\n' "$phase" "$1"
+        if [[ $phase == gateway-tls ]]; then
+            grep -Eo 'command not found|permission denied|address already in use|unknown directive|unrecognized directive|wrong argument count|invalid Caddyfile|no such file or directory' "$D/gateway-tls.log" | sort -u || true
+        fi
         if [[ $phase == wrapper || $phase == operation-result ]]; then
+            grep -E '^qualification failed [a-z_]+$' "$D/admit.log" 2>/dev/null || true
             grep -E '^fixture failure [A-Za-z\\]+ [A-Za-z]+\.php:[0-9]+ ([a-z_.]+)?$' "$D/admit.log" 2>/dev/null || true
             sqlite3 "$DB_DATABASE" "select status,error_code,current_step,json_extract(state,'$.failure.failed_step') from operations; select name,status,error_code from operation_engine_steps;" 2>/dev/null || true
             if [[ $owner == php && $phase == operation-result && -n ${status:-} && $status == failed ]]; then
-                for workflow in operation-schedule-install-instance-definitions operation-schedule-create; do
+                local workflows=(operation-schedule-install-instance-definitions operation-schedule-create)
+                if [[ $FIXTURE_KIND == schedule.run ]]; then workflows=(task-command-run); fi
+                for workflow in "${workflows[@]}"; do
                     swamp workflow history get "$workflow" --server ws://127.0.0.1:9418 \
                         --repo-dir "$D/swamp" --token-file "$D/keys/swamp-access" --json \
                         >"$D/$workflow.history" 2>/dev/null || true
@@ -35,7 +41,8 @@ if p.stat().st_size:
     print(json.dumps(summary(data)))
     matches = re.findall(r"extension_not_found|Permission denied|Connection refused|"
                          r"could not resolve|Host key verification failed|no ready worker|"
-                         r"not permitted|failed to load|schema validation|timed out|model_not_found",
+                         r"not permitted|failed to load|schema validation|timed out|model_not_found|"
+                         r"schedule\.[a-z_]+|exit [1-9][0-9]*|journal unavailable|sudo: a password is required",
                          p.read_text(), re.IGNORECASE)
     print("history indicators:", ", ".join(sorted(set(matches))))
 PYTHON
@@ -52,7 +59,7 @@ export APP_ENV=testing APP_DEBUG=false APP_URL=http://10.231.0.1:18431
 export APP_KEY="base64:$(openssl rand -base64 32)" DB_CONNECTION=sqlite DB_DATABASE="$D/gateway.sqlite"
 export LARAVEL_STORAGE_PATH="$D/storage" APP_CONFIG_CACHE="$D/cache/config.php" APP_PACKAGES_CACHE="$D/cache/packages.php" APP_SERVICES_CACHE="$D/cache/services.php"
 export LOG_CHANNEL=stderr CACHE_STORE=file ORBIT_GATEWAY_QUEUE_DRIVER=database ORBIT_DOCUMENT_CLEANUP_RUNTIME="$D/documents"
-export ORBIT_ENGINE_KINDS=schedule.enable ORBIT_NATS_PORT=14222
+export ORBIT_ENGINE_KINDS="$FIXTURE_KIND,schedule.enable" ORBIT_NATS_PORT=14222
 export ORBIT_SWAMP_SSH_PUBLIC_KEY="$(cat "$D/keys/fixture-ssh.pub")"
 unset ORBIT_RUST_ENGINE_SOCKET ORBIT_RUST_HOST_CONTROL ORBIT_RUST_RECEIPT_PLANS
 php -r 'require "vendor/autoload.php"; use App\Infrastructure\Engine\NatsCredentials as N; $seed=N::newSeed(); file_put_contents($argv[1],$seed); file_put_contents($argv[2],N::userSeed($seed,"gateway"));' "$D/keys/account" "$D/keys/user"
@@ -94,6 +101,9 @@ if [[ $owner == rust ]]; then
 fi
 if [[ $owner == php ]]; then
     phase=swamp-tls
+    if [[ $FIXTURE_KIND == schedule.run ]]; then
+        install -d -m 0700 /tmp/swamp-ssh/schedule-run-10-231-0-2
+    fi
     export SWAMP_HOME="$D/swamp-home" SWAMP_CONFIG_DIR=/home/orbit/.config/swamp DENO_DIR="$D/swamp-home/deno-cache"
     export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
     export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1

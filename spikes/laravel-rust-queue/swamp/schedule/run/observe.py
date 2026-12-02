@@ -41,6 +41,8 @@ def target(*args):
 marker = "/home/orbit/current/.schedule-run-proof"
 assert target("cat", marker).splitlines() == ["private-fixture-sentinel"]
 assert target("stat", "-c", "%U", marker).strip() == "orbit"
+journal = target("journalctl", "--quiet", "--output=cat", "--no-pager", f"SYSLOG_IDENTIFIER=orbit-schedule-{schedule}")
+assert journal.splitlines().count("schedule-run-journal") == 1, "expected one attributed journal marker"
 assert "private-fixture-sentinel" not in captured + json.dumps(state) + (run / "delivery.log").read_text()
 steps = db.execute(
     "SELECT action,status FROM operation_engine_steps WHERE operation_id=? ORDER BY id", [operation["id"]]

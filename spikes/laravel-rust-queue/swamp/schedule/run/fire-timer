@@ -5,6 +5,16 @@ dir="$FX_ROOT/$name"
 fx() { "$base/fixture/fx" "$@"; }
 fx target "$name" -- install -d -o orbit -g orbit /home/orbit/current
 fx target "$name" -- sh -ec 'printf "10.231.0.1 gateway.orbit\n" >>/etc/hosts'
+target() { fx target "$name" -- "$@"; }
+target install -m 0644 /usr/lib/systemd/system/dbus.socket /usr/lib/systemd/system/dbus.service /etc/systemd/system/
+target systemctl daemon-reload
+target systemctl start dbus.service
+target kill -USR1 1
+for _ in {1..20}; do
+    if acquired=$(target busctl --system --no-pager --acquired list) && grep -q '^org\.freedesktop\.systemd1 ' <<<"$acquired"; then break; fi
+    sleep .25
+done
+grep -q '^org\.freedesktop\.systemd1 ' <<<"$acquired"
 fx target "$name" -- systemd-run --quiet --unit=proof-journal -- /lib/systemd/systemd-journald
 fx target "$name" -- timeout 5 sh -c 'until test -S /run/systemd/journal/stdout; do sleep .1; done'
 fx in "$name" -- "$base/control" "$dir" "$base" "$owner" &

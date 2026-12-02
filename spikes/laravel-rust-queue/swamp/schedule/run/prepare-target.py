@@ -20,3 +20,9 @@ install -m 0600 "$(dirname "$0")/../releases/rust/apps/gateway/resources/agent/s
 '''
 assert source.count(anchor) == 1
 target.write_text(source.replace(anchor, profile + anchor))
+
+holder = base / "fixture/holder.sh"
+source = holder.read_text()
+anchor = "ip link set lo up"
+assert source.count(anchor) == 1
+holder.write_text(source.replace(anchor, anchor + "\nmount --make-rprivate /\nmount -t tmpfs -o mode=1777 schedule-proof-tmp /tmp"))
