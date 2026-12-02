@@ -26,7 +26,7 @@ final readonly class ConnProfileSections
      */
     public const string SidebarHiddenThreads = 'sidebarHiddenThreads';
 
-    /** Synced Orbit-hosted web panels shared across desktop and mobile devices bound to this profile. */
+    /** The ordered panel list shared by devices bound to this profile. */
     public const string Panels = 'panels';
 
     /** The sections that are one name each; the device sections are `devices.<type>`. */
@@ -47,7 +47,9 @@ final readonly class ConnProfileSections
 
     public const int MaxAttachedThreadsBytes = 64 * 1024;
 
-    public const int MaxPanels = 32;
+    public const int PanelsSchema = 2;
+
+    public const int MaxPanels = 64;
 
     public const int MaxPanelTools = 32;
 

@@ -609,11 +609,20 @@ describe('Conn OpenAPI contract', function (): void {
         ]);
         assert_response_matches_openapi($settingsPatch, 'PATCH', '/api/v1/conn/profiles/{profile}/settings', 200, $covered);
 
-        $panelUpsert = openapi_http($caller, 'PUT', "/api/v1/conn/profiles/{$profileId}/panels/orbit", [
-            'name' => 'Orbit',
-            'url' => 'https://orbit-panel.orbit',
+        $panelsBefore = openapi_http($caller, 'GET', "/api/v1/conn/profiles/{$profileId}/panels");
+        assert_response_matches_openapi($panelsBefore, 'GET', '/api/v1/conn/profiles/{profile}/panels', 200, $covered);
+
+        $panelUpsert = openapi_http($caller, 'PUT', "/api/v1/conn/profiles/{$profileId}/panels", [
+            'item' => [
+                'id' => 'orbit',
+                'driver' => 'builtin',
+                'name' => 'Orbit',
+            ],
         ]);
-        assert_response_matches_openapi($panelUpsert, 'PUT', '/api/v1/conn/profiles/{profile}/panels/{panel_id}', 200, $covered);
+        assert_response_matches_openapi($panelUpsert, 'PUT', '/api/v1/conn/profiles/{profile}/panels', 200, $covered);
+
+        $panelsAfter = openapi_http($caller, 'GET', '/api/v1/conn/profiles/Personal/panels');
+        assert_response_matches_openapi($panelsAfter, 'GET', '/api/v1/conn/profiles/{profile}/panels', 200, $covered);
 
         $panelDelete = openapi_http($caller, 'DELETE', "/api/v1/conn/profiles/{$profileId}/panels/orbit");
         assert_response_matches_openapi($panelDelete, 'DELETE', '/api/v1/conn/profiles/{profile}/panels/{panel_id}', 200, $covered);

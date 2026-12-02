@@ -10,7 +10,7 @@ use stdClass;
 
 /**
  * PHP arrays cannot tell an empty object from an empty list.
- * Objects stay arrays with string keys, and an empty object stays stdClass, so encoding keeps {}.
+ * Objects that PHP would encode as lists stay stdClass, including {} and {"0": "value"}.
  *
  * @internal
  */
@@ -34,8 +34,9 @@ final class JsonObjects
         if ($value instanceof stdClass) {
             $properties = get_object_vars($value);
 
-            if ($properties === []) {
-                return new stdClass;
+            if (array_is_list($properties)) {
+                // Numeric property names, including an empty object, must encode as an object.
+                return $value;
             }
 
             $object = [];
