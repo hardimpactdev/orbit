@@ -134,6 +134,8 @@ The Process executable must run `<folder>/current/<binary>` with releases stored
 
 The development receipt plan for an eligible host systemd Process checks the downloaded archive, publishes the staged release at a vacant name, and observes the restarted service twice before pruning. A verified switch back reports `process.upgrade_rolled_back` and keeps the recorded installed version. [Process upgrade receipt plan](/reference/gateway-engine#process-lifecycle-receipt-plans)
 
+A version check on the receipt plan uses one of four fixed invocations: `--version`, `-V`, `version` or `--help`. A release configured with another argument list uses the stock upgrade path.
+
 | Request | Result |
 | --- | --- |
 | `GET /api/v1/processes` | Lists Processes on reachable Nodes (`target_type` and `target_id` filter to one owner), including desired state, runtime status, `keep_alive`, `restart_on_deploy`, `cpu`, and `memory_bytes`. |
