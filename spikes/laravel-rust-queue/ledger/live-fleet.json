@@ -1,30 +1,30 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-02T15:55:51Z",
+  "updated_at": "2026-12-02T15:58:13Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
     "approved_operations": 125,
-    "implemented_operations": 22,
-    "proven_operations": 12,
-    "passed_swamp_baselines": 58,
-    "active_instances": 2,
-    "running_subagents": 4,
-    "in_progress_families_count": 10,
-    "in_progress_operations_count": 56
+    "implemented_operations": 27,
+    "proven_operations": 20,
+    "passed_swamp_baselines": 66,
+    "active_instances": 1,
+    "running_subagents": 2,
+    "in_progress_families_count": 4,
+    "in_progress_operations_count": 33
   },
   "instances": [
     {
       "name": "mig-core-ops",
       "instance_id": 4253,
       "branch": "migration/core-ops",
-      "head_sha": "0f718ef859",
+      "head_sha": "046e509dfd",
       "env_id": "e38c602e-c499-4f2a-a802-37093db39ef2",
       "thread_id": "orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
-      "status": "running",
+      "status": "idle",
       "coordinator_run_status": "completed",
-      "root_disk_pct": "27%",
+      "root_disk_pct": "28%",
       "inner_pool_pct": "59%",
       "owned_families": [
         "firewall",
@@ -37,94 +37,11 @@
         "vault",
         "ai_router"
       ],
-      "active_families": [
-        "route",
-        "websocket",
-        "process",
-        "analytics",
-        "metrics",
-        "vault"
-      ],
-      "active_operations": [
-        "route.caddy_converge",
-        "route.target_set",
-        "websocket.app_create",
-        "websocket.app_destroy",
-        "websocket.app_rotate",
-        "websocket.sync",
-        "process.create",
-        "process.destroy",
-        "process.install_instance_definitions",
-        "process.restart",
-        "process.start",
-        "process.stop",
-        "process.update",
-        "process.upgrade",
-        "analytics.disable",
-        "analytics.enable",
-        "analytics.update",
-        "metrics.credentials_reset",
-        "metrics.disable",
-        "metrics.enable",
-        "metrics.exporter_disable",
-        "metrics.exporter_enable",
-        "vault.setup",
-        "vault.sync",
-        "vault.teardown"
-      ],
-      "running_subagents": [
-        {
-          "id": "node:delegated-task:command:mcp:314aa428-00dd-4b3b-8b0e-ea7526c37c5b:delegate-task:4b3db7de-21ec-4300-a80e-0521770ad34d",
-          "title": "Finish Route and WebSocket admission and proofs",
-          "status": "running",
-          "families": [
-            "route",
-            "websocket"
-          ],
-          "operations": [
-            "route.caddy_converge",
-            "route.target_set",
-            "websocket.app_create",
-            "websocket.app_destroy",
-            "websocket.app_rotate",
-            "websocket.sync"
-          ]
-        },
-        {
-          "id": "node:delegated-task:command:mcp:314aa428-00dd-4b3b-8b0e-ea7526c37c5b:delegate-task:b9218e07-e398-4292-83e6-6e43f8977e00",
-          "title": "Finish Process, Analytics, Metrics, and Vault proofs",
-          "status": "running",
-          "families": [
-            "process",
-            "analytics",
-            "metrics",
-            "vault"
-          ],
-          "operations": [
-            "process.create",
-            "process.destroy",
-            "process.install_instance_definitions",
-            "process.restart",
-            "process.start",
-            "process.stop",
-            "process.update",
-            "process.upgrade",
-            "analytics.disable",
-            "analytics.enable",
-            "analytics.update",
-            "metrics.credentials_reset",
-            "metrics.disable",
-            "metrics.enable",
-            "metrics.exporter_disable",
-            "metrics.exporter_enable",
-            "vault.setup",
-            "vault.sync",
-            "vault.teardown"
-          ]
-        }
-      ],
-      "completed_subagents_count": 9,
-      "summary": "command:mcp:314aa428-00dd-4b3b-8b0e-ea7526c37c5b:delegate-task:b9218e07-e398-4292-83e6-6e43f8977e00)  I\u2019ll integrate completed slices into local `migration/core-ops` as they return. Each `proven` entry requires a passing paired Swamp run and verified teardown."
+      "active_families": [],
+      "active_operations": [],
+      "running_subagents": [],
+      "completed_subagents_count": 11,
+      "summary": "cause the executor lacks `config.caddy_staged_publication`. Process start, stop, and restart still need worker integration and paired proofs.  The combined branch passed **95 Rust tests** under the two-job and two-thread caps, plus **37 serial Gateway tests**."
     },
     {
       "name": "mig-database",
@@ -261,21 +178,13 @@
     }
   ],
   "in_progress_families": {
-    "analytics": {
-      "instance": "mig-core-ops",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
-      "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
-      "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
-    },
     "conn": {
       "instance": "mig-conn-tasks",
       "branch": "migration/conn-tasks",
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "activity": "Wave 4 C \u00b7 Conn, Proof and Executor PHP bridges",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
+      "updated_at": "2026-12-02T15:58:13Z"
     },
     "executor": {
       "instance": "mig-conn-tasks",
@@ -283,23 +192,7 @@
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "activity": "Wave 4 C \u00b7 Conn, Proof and Executor PHP bridges",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
-    },
-    "metrics": {
-      "instance": "mig-core-ops",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
-      "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
-      "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
-    },
-    "process": {
-      "instance": "mig-core-ops",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
-      "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
-      "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
+      "updated_at": "2026-12-02T15:58:13Z"
     },
     "project": {
       "instance": "mig-conn-tasks",
@@ -307,7 +200,7 @@
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "activity": "Wave 4 A \u00b7 Project PHP bridges",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
+      "updated_at": "2026-12-02T15:58:13Z"
     },
     "proof": {
       "instance": "mig-conn-tasks",
@@ -315,31 +208,7 @@
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "activity": "Wave 4 C \u00b7 Conn, Proof and Executor PHP bridges",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
-    },
-    "route": {
-      "instance": "mig-core-ops",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
-      "activity": "Finish Route and WebSocket admission and proofs",
-      "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
-    },
-    "vault": {
-      "instance": "mig-core-ops",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
-      "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
-      "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
-    },
-    "websocket": {
-      "instance": "mig-core-ops",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
-      "activity": "Finish Route and WebSocket admission and proofs",
-      "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
+      "updated_at": "2026-12-02T15:58:13Z"
     }
   },
   "in_progress_operations": {
@@ -356,33 +225,6 @@
       "branch": "migration/core-ops",
       "activity": "Active in ledger",
       "status": "in_progress"
-    },
-    "analytics.disable": {
-      "instance": "mig-core-ops",
-      "family": "analytics",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
-      "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
-      "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
-    },
-    "analytics.enable": {
-      "instance": "mig-core-ops",
-      "family": "analytics",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
-      "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
-      "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
-    },
-    "analytics.update": {
-      "instance": "mig-core-ops",
-      "family": "analytics",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
-      "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
-      "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
     },
     "conn.gateway_sessions_revoke": {
       "instance": "mig-conn-tasks",
@@ -496,7 +338,7 @@
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "activity": "Wave 4 C \u00b7 Conn, Proof and Executor PHP bridges",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
+      "updated_at": "2026-12-02T15:58:13Z"
     },
     "instance.complete": {
       "instance": "mig-instance-fleet",
@@ -526,51 +368,6 @@
       "activity": "Active in ledger",
       "status": "in_progress"
     },
-    "metrics.credentials_reset": {
-      "instance": "mig-core-ops",
-      "family": "metrics",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
-      "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
-      "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
-    },
-    "metrics.disable": {
-      "instance": "mig-core-ops",
-      "family": "metrics",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
-      "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
-      "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
-    },
-    "metrics.enable": {
-      "instance": "mig-core-ops",
-      "family": "metrics",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
-      "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
-      "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
-    },
-    "metrics.exporter_disable": {
-      "instance": "mig-core-ops",
-      "family": "metrics",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
-      "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
-      "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
-    },
-    "metrics.exporter_enable": {
-      "instance": "mig-core-ops",
-      "family": "metrics",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
-      "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
-      "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
-    },
     "node.add": {
       "instance": "mig-node-tool",
       "family": "node",
@@ -585,78 +382,6 @@
       "activity": "Active in ledger",
       "status": "in_progress"
     },
-    "process.create": {
-      "instance": "mig-core-ops",
-      "family": "process",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
-      "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
-      "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
-    },
-    "process.destroy": {
-      "instance": "mig-core-ops",
-      "family": "process",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
-      "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
-      "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
-    },
-    "process.install_instance_definitions": {
-      "instance": "mig-core-ops",
-      "family": "process",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
-      "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
-      "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
-    },
-    "process.restart": {
-      "instance": "mig-core-ops",
-      "family": "process",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
-      "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
-      "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
-    },
-    "process.start": {
-      "instance": "mig-core-ops",
-      "family": "process",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
-      "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
-      "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
-    },
-    "process.stop": {
-      "instance": "mig-core-ops",
-      "family": "process",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
-      "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
-      "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
-    },
-    "process.update": {
-      "instance": "mig-core-ops",
-      "family": "process",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
-      "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
-      "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
-    },
-    "process.upgrade": {
-      "instance": "mig-core-ops",
-      "family": "process",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
-      "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
-      "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
-    },
     "project.detect": {
       "instance": "mig-conn-tasks",
       "family": "project",
@@ -664,7 +389,7 @@
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "activity": "Wave 4 A \u00b7 Project PHP bridges",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
+      "updated_at": "2026-12-02T15:58:13Z"
     },
     "project.observe": {
       "instance": "mig-conn-tasks",
@@ -673,7 +398,7 @@
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "activity": "Wave 4 A \u00b7 Project PHP bridges",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
+      "updated_at": "2026-12-02T15:58:13Z"
     },
     "project.pr_merge": {
       "instance": "mig-conn-tasks",
@@ -682,7 +407,7 @@
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "activity": "Wave 4 A \u00b7 Project PHP bridges",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
+      "updated_at": "2026-12-02T15:58:13Z"
     },
     "project.routine": {
       "instance": "mig-conn-tasks",
@@ -691,7 +416,7 @@
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "activity": "Wave 4 A \u00b7 Project PHP bridges",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
+      "updated_at": "2026-12-02T15:58:13Z"
     },
     "proof.command": {
       "instance": "mig-conn-tasks",
@@ -707,24 +432,6 @@
       "activity": "Active in ledger",
       "status": "in_progress"
     },
-    "route.caddy_converge": {
-      "instance": "mig-core-ops",
-      "family": "route",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
-      "activity": "Finish Route and WebSocket admission and proofs",
-      "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
-    },
-    "route.target_set": {
-      "instance": "mig-core-ops",
-      "family": "route",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
-      "activity": "Finish Route and WebSocket admission and proofs",
-      "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
-    },
     "tasks.sync": {
       "instance": "mig-conn-tasks",
       "family": "tasks",
@@ -736,64 +443,15 @@
       "instance": "mig-core-ops",
       "family": "vault",
       "branch": "migration/core-ops",
-      "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
-      "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
-      "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
+      "activity": "Active in ledger",
+      "status": "in_progress"
     },
     "vault.sync": {
       "instance": "mig-core-ops",
       "family": "vault",
       "branch": "migration/core-ops",
-      "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
-      "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
-      "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
-    },
-    "vault.teardown": {
-      "instance": "mig-core-ops",
-      "family": "vault",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
-      "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
-      "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
-    },
-    "websocket.app_create": {
-      "instance": "mig-core-ops",
-      "family": "websocket",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
-      "activity": "Finish Route and WebSocket admission and proofs",
-      "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
-    },
-    "websocket.app_destroy": {
-      "instance": "mig-core-ops",
-      "family": "websocket",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
-      "activity": "Finish Route and WebSocket admission and proofs",
-      "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
-    },
-    "websocket.app_rotate": {
-      "instance": "mig-core-ops",
-      "family": "websocket",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
-      "activity": "Finish Route and WebSocket admission and proofs",
-      "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
-    },
-    "websocket.sync": {
-      "instance": "mig-core-ops",
-      "family": "websocket",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
-      "activity": "Finish Route and WebSocket admission and proofs",
-      "status": "running",
-      "updated_at": "2026-12-02T15:55:51Z"
+      "activity": "Active in ledger",
+      "status": "in_progress"
     }
   }
 }
