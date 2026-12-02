@@ -38,7 +38,7 @@ cleanup() {
     fi
   fi
   if [[ -n $transport ]]; then
-    if "$transport" cleanup "$fixture" "$base"; then
+    if MIG_INSTANCE_PROOF_STATUS=$status "$transport" cleanup "$fixture" "$base"; then
       preserve_fixture=no
     else
       printf '%s\n' "Transport teardown needs intervention: $fixture" >&2

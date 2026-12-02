@@ -63,6 +63,16 @@ CONFIG
     if ! orbit test -f "$gateway_base/node-owned"; then
       exit 0
     fi
+    if [[ ${MIG_INSTANCE_PROOF_STATUS:-0} != 0 ]]; then
+      node bash -ec '
+        cd "$1"
+        for log in services.log driver.log; do
+          if [[ -f $log ]]; then
+            grep -xE "(Runtime failed at line [0-9]+|Service readiness failed: [a-z_-]+|Fixture service exited: [a-z_-]+|Driver failed at line [0-9]+)" "$log" || true
+          fi
+        done
+      ' _ "$base" >&2
+    fi
     if [[ $(node systemctl show "$unit" -p LoadState --value) != not-found ]]; then
       node systemctl stop "$unit"
       node systemctl reset-failed "$unit" 2>/dev/null || true
