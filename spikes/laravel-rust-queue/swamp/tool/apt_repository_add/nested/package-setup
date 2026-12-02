@@ -16,3 +16,17 @@ if [[ $(cat "$base/case") != tool.install ]]; then
     apt-get install -y --no-remove orbit-proof-fixture=1.0.0
     printf 'fixture local conffile\n' >/opt/orbit-clients/proof-client/proof-fixture.conf
 fi
+
+if [[ -f $base/oversized-plan ]]; then
+    # Populate only the private dpkg status file. These synthetic dependents have
+    # no files or maintainer scripts. Their names exceed the signed reply limit.
+    python3 - <<'PYTHON'
+with open("/var/lib/dpkg/status", "a") as status:
+    for index in range(32):
+        name = f"orbit-proof-dependent-{index:02d}-" + "x" * 140
+        status.write(f"Package: {name}\nStatus: install ok installed\n"
+                     "Architecture: amd64\nVersion: 1.0.0\n"
+                     "Maintainer: Orbit Proof <fixture@example.invalid>\n"
+                     "Depends: orbit-proof-fixture\nDescription: Disposable dependency\n\n")
+PYTHON
+fi

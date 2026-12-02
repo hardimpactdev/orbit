@@ -194,7 +194,10 @@ def packages(root, db, config):
         "conffile": conf.read_text().strip() if conf.is_file() else None,
         "staging_leftovers": len(list((root / "var/tmp").glob("apt-apply-*"))),
     }
-    return facts, [neighbor, tree(root / "etc/apt")]
+    neighbors = [neighbor, tree(root / "etc/apt")]
+    if config.get("oversized_plan"):
+        neighbors.append(digest((root / "var/lib/dpkg/status").read_bytes()))
+    return facts, neighbors
 
 
 def observe(config, root, database):
@@ -220,7 +223,7 @@ def observe(config, root, database):
             identifier, raw_state, status = rows[0]
             state = json.loads(raw_state)
             operation = (identifier, state)
-            if status == "succeeded":
+            if status == "succeeded" or (config.get("oversized_plan") and status == "failed"):
                 if state.get("engine", {}).get("owner") == "rust":
                     owner = "rust"
                 elif state.get("swamp_run_id"):

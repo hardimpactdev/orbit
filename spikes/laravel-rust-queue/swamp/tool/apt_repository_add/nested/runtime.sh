@@ -120,6 +120,9 @@ fi
 sudo -n env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
     "${executor[@]}" >"$base/executor.log" 2>&1 &
 php "$base/bus.php" ready "$base" >"$base/bus-ready.log" 2>&1 || { echo no-engine-capability-report; exit 1; }
+if [[ $owner == rust && -f $base/oversized-plan ]]; then
+    php "$base/bus.php" oversized-plan "$base" >"$base/plan-limit.json" 2>"$base/plan-limit.log"
+fi
 php "$base/delivery.php" "$base" >"$base/wire.log" 2>&1 &
 export WIRE="$base/wire.log"
 timeout 10 bash -c 'until grep -q "^ready" "$WIRE"; do sleep .1; done'

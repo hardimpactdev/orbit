@@ -9,6 +9,8 @@ case ${1:-} in
     cluster.router_set|tool.apt_repository_add|tool.apt_repository_remove|tool.release|tool.install|tool.remove|tool.update|tool.converge) operation=$1 ;;
     *) exit 2 ;;
 esac
+scenario=${2:-standard}
+[[ $scenario == standard || ( $operation == tool.remove && $scenario == oversized-plan ) ]]
 export CARGO_TARGET_DIR=/home/agent/cargo-target CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 PATH=/home/agent/.cargo/bin:$PATH
 stock=$(git rev-parse "${STOCK_REF:-origin/main}^{commit}")
 candidate=$(git rev-parse "${CANDIDATE_REF:-HEAD}^{commit}")
@@ -117,8 +119,8 @@ for owner in php rust; do
         cp -a --reflink=auto "$3/vendor" source/apps/gateway/vendor
         ln -s /home/orbit/orbit/packages/php-sdk/vendor source/packages/php-sdk/vendor
         for item in "$base"/bundle/* "$base/observe.py" "$base/baseline.py"; do ln -s "$item"; done
-        python3 configure.py "$leg" "$4" "$5"
-    ' _ "$leg" "$base" "$installed" "$operation" "$owner"
+        python3 configure.py "$leg" "$4" "$5" "$6"
+    ' _ "$leg" "$base" "$installed" "$operation" "$owner" "$scenario"
     sed -e 's/10\.231\.0\.1/127.0.0.1/' \
         -e 's/orbit\.node\.2\.orders 3/orbit.node.1.orders 3\\r\\nSUB orbit.node.1.reads 4/' \
         -e 's/if (\$entry\[.sid.\] === 3)/if (in_array($entry["sid"], [3, 4], true))/' \

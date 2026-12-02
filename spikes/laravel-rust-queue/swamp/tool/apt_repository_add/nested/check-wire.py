@@ -20,6 +20,7 @@ else:
         "tool.apt_repository_remove": (7, 3),
         "tool.install": (7, 1),
         "tool.remove": (7, 1),
+        "tool.remove-oversized": (3, 0),
         "tool.update": (7, 1),
         "tool.converge": (15, 2),
         "tool.release": (6, 6),  # Three admission reads precede the nine Operation exchanges.

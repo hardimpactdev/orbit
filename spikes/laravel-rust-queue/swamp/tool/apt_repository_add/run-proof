@@ -79,18 +79,27 @@ exchange, = outputs(json.loads(Path("exchange.json").read_text()))
 data = json.loads(exchange)
 assert data["case"] == case and data["paired"] is True
 observed = {}
+oversized = data["php"].get("scenario") == "oversized-plan"
+assert not oversized or case == "tool.remove"
+terminal = "failed" if oversized else "succeeded"
 for owner in ("php", "rust"):
     row = data[owner]
     assert row["owner"] == owner and row["case"] == case and row["http"] == 202
-    assert row["terminal"] == "succeeded" and row["replay"] is True and row["effects_verified"] is True
+    assert row["terminal"] == terminal and row["replay"] is True and row["effects_verified"] is True
     assert type(row["elapsed_seconds"]) in (int, float) and 0 <= row["elapsed_seconds"] < 1000
     wire = row["wire"]
     assert set(wire) == {"signed_reads", "signed_orders", "durable_receipts"}
     assert all(type(count) is int and 0 <= count <= 24 for count in wire.values())
     observed[owner] = {field: row[field] for field in ("http", "terminal", "replay", "effects_verified", "elapsed_seconds", "wire")}
+    if oversized:
+        assert row["public_error"] == "tool.removal_plan_unsafe"
+        observed[owner]["public_error"] = row["public_error"]
+        if owner == "rust":
+            assert row["executor_error"] == "apt.plan_too_large"
+            observed[owner]["executor_error"] = row["executor_error"]
 print(json.dumps({
-    "case": case, "run_id": str(run_id), "job": "pair", "assert_step": "parity",
+    "case": case, **({"scenario": "oversized-plan"} if oversized else {}), "run_id": str(run_id), "job": "pair", "assert_step": "parity",
     "cleanup_assert_step": "retired", "fixture_leftovers": 0, "observed": observed,
-    "expected": {"http": 202, "terminal": "succeeded", "replay": True, "effects_verified": True},
+    "expected": {"http": 202, "terminal": terminal, "replay": True, "effects_verified": True},
 }, indent=2))
 PY
