@@ -2,7 +2,12 @@ use laravel::db::AnyTransaction;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{DetectPrefix, RoutineIntent, Snapshot, configured, detect_capture, routine_capture};
+use super::{
+    DetectPrefix, RoutineIntent, Snapshot, configured, detect_capture,
+    forge::{MergeEvidence, MergeIntent},
+    observation::{ObserveEvidence, ObserveIntent},
+    routine_capture,
+};
 
 #[derive(laravel::db::FromRow)]
 struct Operation {
@@ -10,6 +15,7 @@ struct Operation {
     operation_version: i64,
     target_type: String,
     target_id: i64,
+    lock_key: Option<String>,
     input: String,
     state: String,
     status: String,
@@ -34,24 +40,36 @@ fn mismatch() -> laravel::Error {
     laravel::abort_with(503, "project.plan_mismatch")
 }
 
-fn same_snapshot(left: &Snapshot, right: &Snapshot) -> bool {
-    left.id == right.id
-        && left.repository == right.repository
-        && left.default_branch == right.default_branch
-        && left.check == right.check
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoundEvidence<T> {
+    operation_id: i64,
+    outcome: T,
+}
+
+fn evidence<T: serde::de::DeserializeOwned>(
+    state: &Value,
+    key: &str,
+    id: i64,
+) -> laravel::Result<T> {
+    let bound: BoundEvidence<T> =
+        serde_json::from_value(state["engine"][key].clone()).map_err(|_| mismatch())?;
+    if bound.operation_id != id {
+        return Err(mismatch());
+    }
+    Ok(bound.outcome)
 }
 
 async fn inspect(
     tx: &mut AnyTransaction<'_>,
+    id: i64,
     project: i64,
     state: &Value,
     snapshot: &Snapshot,
     now: &str,
 ) -> laravel::Result<Value> {
-    let evidence: DetectEvidence =
-        serde_json::from_value(state["engine"]["project_detect"].clone())
-            .map_err(|_| mismatch())?;
-    if !same_snapshot(snapshot, &evidence.project) {
+    let evidence: DetectEvidence = evidence(state, "project_detect", id)?;
+    if snapshot != &evidence.project {
         return Err(mismatch());
     }
     let capture = detect_capture(evidence.prefix).ok_or_else(mismatch)?;
@@ -81,8 +99,73 @@ async fn inspect(
     }))
 }
 
+async fn settings_match(tx: &mut AnyTransaction<'_>, snapshot: &Snapshot) -> laravel::Result<bool> {
+    let (matches,) = tx
+        .query("select coalesce(maintenance = 1 and repository_url = ? and default_branch = ? and task_check = ?, 0) from projects where id = ?")
+        .bind(&snapshot.repository)
+        .bind(&snapshot.default_branch)
+        .bind(&snapshot.check)
+        .bind(snapshot.id)
+        .select_one_as::<(i64,)>().await?.ok_or_else(mismatch)?;
+    Ok(matches != 0)
+}
+
+async fn observe(
+    tx: &mut AnyTransaction<'_>,
+    id: i64,
+    row: &Operation,
+    state: &Value,
+    now: &str,
+) -> laravel::Result<(Snapshot, Value)> {
+    let intent: ObserveIntent = serde_json::from_str(&row.input).map_err(|_| mismatch())?;
+    if intent.project.id != row.target_id || configured(&intent.project).is_none() {
+        return Err(mismatch());
+    }
+    let evidence: ObserveEvidence = evidence(state, "project_observe", id)?;
+    let observations = evidence.observations(&intent).ok_or_else(mismatch)?;
+    if settings_match(tx, &intent.project).await? {
+        for entry in &observations {
+            let Some((number, state, maintenance)) = tx
+                .query(
+                    "select watched_pr_number, watched_pr_state, maintenance from tasks
+                    where id = ? and project_id = ? and parent_id is null and watched_pr_url = ?",
+                )
+                .bind(entry.group_id)
+                .bind(row.target_id)
+                .bind(entry.url)
+                .select_one_as::<(Option<i64>, Option<String>, Option<String>)>()
+                .await?
+            else {
+                continue;
+            };
+            if state != entry.group.watched_pr_state {
+                continue;
+            }
+            // Maintenance groups can require a child Operation and need the parent projector.
+            if maintenance.is_some() {
+                return Err(mismatch());
+            }
+            let state = serde_json::to_value(entry.state).expect("serializable pull state");
+            let state = state.as_str().expect("pull state is a string");
+            if number != Some(entry.number)
+                || Some(state) != entry.group.watched_pr_state.as_deref()
+            {
+                tx.query("update tasks set watched_pr_number = ?, watched_pr_state = ?, updated_at = ? where id = ?")
+                    .bind(entry.number).bind(state).bind(now).bind(entry.group_id)
+                    .statement().await?;
+            }
+        }
+    }
+    let result = json!({
+        "project_id": row.target_id, "observations": observations, "resume_group_ids": [], "requests": []
+    });
+    drop(observations);
+    Ok((intent.project, result))
+}
+
 async fn project(
     tx: &mut AnyTransaction<'_>,
+    id: i64,
     row: &Operation,
     state: &Value,
     now: &str,
@@ -93,12 +176,7 @@ async fn project(
             if intent.project.id != row.target_id {
                 return Err(mismatch());
             }
-            let snapshot = Snapshot {
-                id: intent.project.id,
-                repository: intent.project.repository.clone(),
-                default_branch: intent.project.default_branch.clone(),
-                check: intent.project.check.clone(),
-            };
+            let snapshot = intent.project.clone();
             let capture = routine_capture(intent).ok_or_else(mismatch)?;
             (snapshot, capture["maintenance"].clone())
         }
@@ -110,21 +188,15 @@ async fn project(
             {
                 return Err(mismatch());
             }
-            let result = inspect(tx, row.target_id, state, &intent.project, now).await?;
+            let result = inspect(tx, id, row.target_id, state, &intent.project, now).await?;
             (intent.project, result)
         }
+        "project.observe" => observe(tx, id, row, state, now).await?,
         _ => return Err(mismatch()),
     };
 
-    let (settings_match,) = tx
-        .query("select coalesce(maintenance = 1 and repository_url = ? and default_branch = ? and task_check = ?, 0) from projects where id = ?")
-        .bind(&snapshot.repository)
-        .bind(&snapshot.default_branch)
-        .bind(&snapshot.check)
-        .bind(snapshot.id)
-        .select_one_as::<(i64,)>().await?.ok_or_else(mismatch)?;
     result["admitted_group_ids"] = json!([]);
-    if settings_match == 0 {
+    if !settings_match(tx, &snapshot).await? {
         result["admission_blocked"] = json!("project_settings_changed");
     }
     Ok(result)
@@ -145,7 +217,7 @@ async fn settle(tx: &mut AnyTransaction<'_>, id: i64, deadline_event: bool) -> l
         .bind(id)
         .statement()
         .await?;
-    let row = tx.query("select kind, operation_version, target_type, target_id, input, state, status, sequence, started_at,
+    let row = tx.query("select kind, operation_version, target_type, target_id, lock_key, input, state, status, sequence, started_at,
         cast(round(unixepoch(cancel_requested_at, 'subsec') * 1000) as integer) as cancel_ms from operations where id = ?")
         .bind(id).select_one_as::<Operation>().await?.ok_or_else(mismatch)?;
     if matches!(
@@ -197,14 +269,29 @@ async fn settle(tx: &mut AnyTransaction<'_>, id: i64, deadline_event: bool) -> l
     } else if deadline_event {
         return Ok(());
     } else {
-        let result = project(tx, &row, &state, &now).await?;
-        (
-            "succeeded",
-            None,
-            Some(result),
-            row.started_at.or_else(|| Some(now.clone())),
-            None,
-        )
+        let outcome = if row.kind == "project.pr_merge" {
+            let intent: MergeIntent = serde_json::from_str(&row.input).map_err(|_| mismatch())?;
+            if intent.project_id != row.target_id
+                || row.lock_key.as_deref() != Some(&format!("project:{}", row.target_id))
+            {
+                return Err(mismatch());
+            }
+            let receipt: MergeEvidence = evidence(&state, "project_pr_merge", id)?;
+            receipt.project(&intent).ok_or_else(mismatch)?
+        } else {
+            Ok(project(tx, id, &row, &state, &now).await?)
+        };
+        let start = row.started_at.or_else(|| Some(now.clone()));
+        match outcome {
+            Ok(result) => ("succeeded", None, Some(result), start, None),
+            Err(code) => (
+                "failed",
+                Some(code),
+                Some(json!({"error_code": code})),
+                start,
+                None,
+            ),
+        }
     };
     state["engine"]["start_pending"] = json!(false);
     state["engine"]["finished_ms"] = json!(now_ms);
@@ -245,6 +332,11 @@ mod tests {
              manifests text, sources text, targets text, blocked text, registry_checked_at text,
              inspected_at text, updated_at text)",
             "create table rust_firewall_notices (type text, fleet integer, notice text)",
+            "create table tasks (id integer primary key, project_id integer, parent_id integer,
+             watched_pr_url text, watched_pr_number integer, watched_pr_state text, maintenance text, updated_at text)",
+            "insert into tasks (id, project_id, watched_pr_url, watched_pr_state)
+             values (10, 32, 'https://github.com/nckrtl/launch/pull/42', 'open'),
+                    (11, 32, 'https://github.com/nckrtl/launch/pull/42', 'merged')",
             "insert into project_inspections (project_id, source_commit, manifests, sources, targets, blocked, registry_checked_at)
              values (32, 'old', '{}', '[1]', '[2]', '[3]', 'registry-stamp')",
         ] {
@@ -262,6 +354,20 @@ mod tests {
             .statement()
             .await?;
         let commit = "b".repeat(40);
+        let pull_url = "https://github.com/nckrtl/launch/pull/42";
+        let groups = [10, 11].map(|id| {
+            json!({"id": id, "project_id": 32, "status": "in_progress",
+            "watched_pr_url": pull_url, "watched_pr_state": "open"})
+        });
+        let merge_intent = json!({"project_id": 32, "repository": "nckrtl/launch", "pr_number": 42, "head_sha": commit});
+        let mut merge = merge_intent.clone();
+        let merge_sha = "c".repeat(40);
+        merge["outcome"] = json!({"status": "ambiguous", "readback": {
+            "repository": "nckrtl/launch", "number": 42, "head_sha": commit,
+            "merged": true, "merge_commit_sha": merge_sha
+        }});
+        let mut refused = merge.clone();
+        refused["outcome"]["readback"]["head_sha"] = json!("d".repeat(40));
         for (id, kind, input, cancelled) in [
             (
                 1,
@@ -276,15 +382,29 @@ mod tests {
                 Some("2026-01-01 00:00:00"),
             ),
             (3, "project.routine", routine.clone(), None),
+            (
+                4,
+                "project.observe",
+                json!({"project": snapshot, "groups": groups, "pr_urls": [pull_url]}),
+                None,
+            ),
+            (5, "project.pr_merge", merge_intent.clone(), None),
+            (6, "project.pr_merge", merge_intent, None),
         ] {
             let state = json!({
                 "swamp_run_id": format!("engine-{id}"),
                 "engine": {"owner": "rust", "local_plan": kind, "start_pending": true,
                     "deadline_ms": crate::engine::now_ms() + 60_000, "budget_seconds": 60,
-                    "project_detect": {"project": snapshot, "prefix": {
+                    "project_detect": {"operation_id": id, "outcome": {"project": snapshot, "prefix": {
                         "commit": commit, "open": false, "check_due": false, "manifests": {},
                         "changed": [], "fetch": ""
-                    }}
+                    }}},
+                    "project_observe": {"operation_id": id, "outcome": {"project": snapshot,
+                        "findings": {"status": "no_index"},
+                        "readings": [{"number": 42, "url": pull_url, "state": "CLOSED", "headRefOid": commit}]
+                    }},
+                    "project_pr_merge": {"operation_id": id, "outcome": if id == 6 { &refused } else { &merge }}
+
                 }
             });
             tx.query("insert into operations (id, kind, operation_version, target_type, target_id, input,
@@ -293,7 +413,7 @@ mod tests {
                 .statement().await?;
         }
 
-        for id in 1..=3 {
+        for id in 1..=6 {
             settle(&mut tx, id, true).await?;
             settle(&mut tx, id, false).await?;
         }
@@ -302,6 +422,14 @@ mod tests {
         assert_eq!(
             (source, sources.as_str(), stamp.as_str()),
             (commit.clone(), "[1]", "registry-stamp")
+        );
+        let watched = tx
+            .query("select id, watched_pr_number, watched_pr_state from tasks order by id")
+            .select_as::<(i64, Option<i64>, String)>()
+            .await?;
+        assert_eq!(
+            watched,
+            vec![(10, Some(42), "closed".into()), (11, None, "merged".into())]
         );
         // A replay must not reapply Detect projection over a newer inspection.
         tx.query("update project_inspections set source_commit = 'newer'")
@@ -332,6 +460,28 @@ mod tests {
                     "project_id": 32, "key": "32-routine-2026-11-16", "blocked": [],
                     "requests": [], "admitted_group_ids": []
                 })),
+            ),
+            (
+                4,
+                "succeeded",
+                Some(json!({
+                    "project_id": 32,
+                    "observations": ([10, 11].map(|id| json!({
+                        "group_id": id, "url": pull_url, "state": "closed", "head": commit
+                    }))),
+                    "resume_group_ids": [], "requests": [], "admitted_group_ids": []
+                })),
+            ),
+            (
+                5,
+                "succeeded",
+                Some(json!({"pull_request_number": 42, "head_sha": commit,
+                "merged": true, "merge_sha": merge_sha})),
+            ),
+            (
+                6,
+                "failed",
+                Some(json!({"error_code": "tasks_pr.merge_refused"})),
             ),
         ] {
             let (status, result, sequence, lock) = tx

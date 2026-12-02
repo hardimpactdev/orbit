@@ -1,5 +1,7 @@
 //! Gateway-local Project operation decisions and SQLite projection.
 
+mod forge;
+mod observation;
 mod settlement;
 
 use laravel::time::{Timestamp, ToSpan, tz::TimeZone};
@@ -7,7 +9,12 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 pub(super) const ENGINE_HANDLER: super::super::EngineHandler = super::super::EngineHandler {
-    supports: |kind| matches!(kind, "project.detect" | "project.routine"),
+    supports: |kind| {
+        matches!(
+            kind,
+            "project.detect" | "project.observe" | "project.pr_merge" | "project.routine"
+        )
+    },
     advance: |id, deadline| Box::pin(settlement::advance(id, deadline)),
     // These plans have no machine steps.
     on_receipt: |_, _| Box::pin(async { Ok(()) }),
@@ -17,7 +24,7 @@ const POLICY: &str = include_str!(
     "../../../../../swamp/extensions/behaviors/operations/project-maintenance/projects.json"
 );
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, PartialEq)]
 struct Snapshot {
     id: i64,
     repository: String,
@@ -110,7 +117,7 @@ fn routine_capture(intent: RoutineIntent) -> Option<Value> {
                 || group.taskable_id.is_some();
         }
     }
-    completed.then(|| {
+    (completed || blocked).then(|| {
         json!({"maintenance": {
             "project_id": project.id,
             "key": key,
@@ -132,10 +139,16 @@ struct DetectPrefix {
 }
 
 fn object_sha(sha: &str) -> bool {
-    sha.len() == 40
-        && sha
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    sha.len() == 40 && lowercase_hex(sha)
+}
+
+fn blob_sha(sha: &str) -> bool {
+    (40..=64).contains(&sha.len()) && lowercase_hex(sha)
+}
+
+fn lowercase_hex(sha: &str) -> bool {
+    sha.bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn detect_capture(prefix: DetectPrefix) -> Option<Value> {
@@ -148,11 +161,9 @@ fn detect_capture(prefix: DetectPrefix) -> Option<Value> {
         && prefix.fetch.is_empty()
         && object_sha(&prefix.commit)
         && prefix.manifests.values().all(|files| {
-            files.as_object().is_some_and(|files| {
-                files
-                    .values()
-                    .all(|sha| sha.as_str().is_some_and(object_sha))
-            })
+            files
+                .as_object()
+                .is_some_and(|files| files.values().all(|sha| sha.as_str().is_some_and(blob_sha)))
         }))
     .then(|| {
         json!({"manifests": {
