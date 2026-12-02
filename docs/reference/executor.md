@@ -175,14 +175,18 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `machine.boot.read` | The kernel boot id of the machine the executor runs on | Built; [its contract](#the-machine-boot-id) | The boot-id read of `fleet.reboot` |
 | `machine.reboot` | One reboot of that machine, once for the step reference its order carries | Built; [its contract](#the-machine-boot-id) | The reboot of `fleet.reboot` |
 | `mysql.database.ensure` | One MySQL database, present or absent | Built | The database of `database.create` and `database.destroy` |
+| `mysql.dump` | One snapshot file of one MySQL database | Built | The database copy of `instance.clone` |
 | `mysql.grant.ensure` | One privilege set of one MySQL role on one database, present or absent | Built | The grants of `database.create` and `database_user.create` |
+| `mysql.restore` | One MySQL database replaced from a snapshot file | Built | The database install of `instance.clone` |
 | `mysql.role.ensure` | One MySQL role, present or absent | Built | The owner of `database.create` and `database_user.create` |
 | `nft.counter.read` | The anonymous counters on the rules of one nftables table, read only | Built; [its contract](#one-nftables-table) | The counter reads of the model forwarder |
 | `nft.table.ensure` | One inet nftables table: present with its typed sets, chains and rules, or absent | Built; [its contract](#one-nftables-table) | The nftables tables of the model forwarder and the instance egress proxy |
 | `package.ensure` | One Debian package at one exact version, or absent | Built; [its contract](#one-debian-package) | The pinned apt install and removal of `tool.install`, `tool.update`, `tool.remove` and `tool.converge` |
 | `posix.acl.ensure` | One entry of the access or default list of one path, or of one folder tree with `scope: tree` (feature `posix.acl.tree`), its hard-linked files with `hard_links: change` (feature `posix.acl.tree_hard_links`) | Built | The `setfacl` calls of `route.publish_site` |
 | `postgres.database.ensure` | One PostgreSQL database, present or absent | Built | The database of `database.create` and `database.destroy` |
+| `postgres.dump` | One snapshot file of one PostgreSQL database | Built | The database copy of `instance.clone` |
 | `postgres.grant.ensure` | One privilege set of one PostgreSQL role on one database, present or absent | Built | The grants of `database.create` and `database_user.create` |
+| `postgres.restore` | One PostgreSQL database replaced from a snapshot file | Built | The database install of `instance.clone` |
 | `postgres.role.ensure` | One PostgreSQL role, present or absent | Built | The owner of `database.create` and `database_user.create` |
 | `proof.noop` | Nothing: it proves the order path | Built | |
 | `resolved.link.ensure` | The DNS servers, routing domains and default-route flag of one link | Built; [its contract](#one-resolved-link) | The live resolver settings of `fleet.peer_dns` |
@@ -450,14 +454,18 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | `machine.boot.read` | No fields | Reads `/proc/sys/kernel/random/boot_id` and answers `{"boot_id"}`. Changes nothing. See [The machine boot id](#the-machine-boot-id). |
 | `machine.reboot` | `marker`, one absolute path | Writes the order's `operation` value and the current boot id, syncs that file, then runs `/usr/bin/systemctl reboot` once for that step. See [The machine boot id](#the-machine-boot-id). |
 | `mysql.database.ensure` | `host`, `port`, `user`, `password_file`, `catalog`, `database`, `state` `present` or `absent` | Creates or drops that one database and reads it back. See [Databases](#databases). |
+| `mysql.dump` | The session fields, `server`, `connection`, `database` and `path` | Writes one snapshot of that database and answers its digest and size. See [Databases](#databases). |
 | `mysql.grant.ensure` | The session fields, `database`, `role`, `state`, and for `present` a `privileges` list | Grants or revokes that privilege set and reads it back. See [Databases](#databases). |
+| `mysql.restore` | The session fields, `server`, `connection`, `database`, `source`, `path` and `sha256` | Replaces that database after the digest, engine, server, connection and source match. See [Databases](#databases). |
 | `mysql.role.ensure` | The session fields, `role`, `state`, and `credential_file` when `present` | Creates the account locked, installs that credential, then unlocks it, or drops it. See [Databases](#databases). |
 | `nft.counter.read` | `family` `inet` and `table` | Reads the anonymous counters of that table and answers `{"counters": [{"chain", "rule", "packets", "bytes"}]}`. See [One nftables table](#one-nftables-table). |
 | `nft.table.ensure` | `family` `inet`, `table`, and `state` `present` or `absent`. Present adds `chains` and may add `sets` | Converges that one table, or deletes it. A repeat answers `0`. See [One nftables table](#one-nftables-table). |
 | `package.ensure` | `package`, and `state` `present` with one `version` or `absent` | Reads the installed version with `dpkg-query`, installs or removes only that package, and reads it back. See [One Debian package](#one-debian-package). |
 | `posix.acl.ensure` | One absolute path; exactly one of `user` and `group`; `rwx` permissions, where `X` is search on folders and executables; `default`; `optional`; `scope` `path` (the default) or `tree`; `mask` `widen` (the default), `keep` or `recalculate`; and, with `tree` only, `mask` `keep`, `owner`, `walk` `{special_files}` and `hard_links` `skip` or `change` (see the features below) | Reads each list through the path's own descriptor and sets the entry only where it or the mask differs. With `path`, nothing below the path changes. Answers `{changes, skipped_mounts, skipped_hard_links}`; `tree` adds `{skipped_links, skipped_special_files, skipped_foreign_owner, skipped_inaccessible, skipped_unreachable, skipped}`. |
 | `postgres.database.ensure` | The session fields, `database`, `state`, `owner` when `present`, and optional `expected_owner` | Creates the database, transfers it only when `expected_owner` matches, or drops it. See [Databases](#databases). |
+| `postgres.dump` | The session fields, `server`, `connection`, `database` and `path` | Writes one snapshot of that database and answers its digest and size. See [Databases](#databases). |
 | `postgres.grant.ensure` | The session fields, `database`, `role`, `state`, and for `present` a `privileges` list | Grants or revokes that privilege set and reads it back. See [Databases](#databases). |
+| `postgres.restore` | The session fields, `server`, `connection`, `database`, `source`, `path` and `sha256` | Replaces that database after the digest, engine, server, connection and source match. See [Databases](#databases). |
 | `postgres.role.ensure` | The session fields, `role`, `state`, and optional `expected_role` | Creates the role, changes its rights only when `expected_role` matches, or drops it. See [Databases](#databases). |
 | `ca.trust.ensure` | A `<name>.crt`, exactly one PEM certificate and its owner and mode, or `absent` | Places a certificate that openssl reads in `/usr/local/share/ca-certificates/` and runs the plain updater after a change |
 | `systemd.manager.ensure` | `reloaded: true` and `budget_ms` from 1 s to 300 s; optionally `files` (feature `systemd.manager.ensure_files`) | Reads `NeedDaemonReload` for units in memory, and one `yes`, or an unrecorded nonce for an omitted unit, runs `daemon-reload` once. A repeat answers 0. See [The systemd manager](#the-systemd-manager). |
@@ -759,6 +767,22 @@ An existing PostgreSQL database whose owner is not `owner` stays as it is unless
 A statement names one database, one role, or one role on one database. A neighboring database or role stays as it was. A database create does not create its owner, and a grant does not create the role or the database. A client that fails answers `mysql.ensure_failed` or `postgres.ensure_failed`. A read-back that differs answers `mysql.not_converged` or `postgres.not_converged`. A PostgreSQL object held under another owner or other rights answers `postgres.name_conflict`. The detail stays in the log.
 
 A repeat that already holds the state runs the read and answers 0. Each action meets the [five conditions](#what-a-primitive-may-be). It is one database, one role, or one privilege set on one database for one role. The name describes that object. The Gateway sends every host, port, user, path and name. The action reads, changes only where the object differs, and reads it back. The client and the statements are fixed in Rust.
+
+##### Snapshots
+
+`mysql.dump` and `postgres.dump` each write one snapshot of one database through one client session. MySQL sets that transaction to `REPEATABLE READ` before it reads, so a server whose default is `READ COMMITTED` cannot mix two commits in the file. PostgreSQL reads in one `REPEATABLE READ` transaction. The dump only reads, so the source database stays as it was.
+
+The file begins `DBSNAP 1`, then the engine, the source server, the source connection, the source database, and each base table. `server` and `connection` are the slugs of the Database server and the connection the Gateway admitted. A slug is lowercase letters, digits and single hyphens, at most 63 bytes. A table records its collation, then each column's name, plain type and collation, then each row. A field is lowercase hex, or `\N` for null, and each row line starts with its field count, so an empty string is not an empty line.
+
+The file mode is `0600`. The answer is the SHA-256, the size and `changes`: 0 when that same file already held those bytes at mode `0600`. The dump opens an existing path once, without following a link, and reads the type, the mode and the bytes from that descriptor. A snapshot `psql` adds `--field-separator` set to a tab and `--set=VERBOSITY=verbose`.
+
+A dump refuses a schema it cannot restore, before it writes the file, with `mysql.schema_unsupported` or `postgres.schema_unsupported`. A key, a constraint, a default, an identity, a domain, or a type modifier is refused. An admitted column is nullable and has none of those. MySQL keeps the source table collation and each text column collation. MySQL admits `tinyint`, `smallint`, `mediumint`, `int`, `bigint`, `text`, `tinytext`, `mediumtext`, `longtext`, `date`, `datetime` and `timestamp`, and only on InnoDB. PostgreSQL admits `smallint`, `integer`, `bigint`, `boolean`, `text`, `date` and `timestamp without time zone`, and only in `public`.
+
+Every PostgreSQL read and write names `public`. A snapshot holds at most 8 MiB, 128 tables, 32 columns and 10000 rows. Removing the file is `file.ensure` with `state` `absent`.
+
+`mysql.restore` and `postgres.restore` take `server`, `connection` and `source`. Those are the server slug, the connection slug and the database the dump read. The file is opened only after the SHA-256, the engine and those three match. A mismatch, a link, or a file that is not the snapshot fails before a client starts. Those failures are `mysql.source_mismatch`, `postgres.source_mismatch`, `mysql.engine_mismatch`, `postgres.engine_mismatch`, `mysql.digest_mismatch`, `postgres.digest_mismatch`, `mysql.artifact_corrupt` and `postgres.artifact_corrupt`.
+
+Restore loads staging tables and checks the admitted schema before it replaces the destination. MySQL creates each InnoDB stage with the source collation and reads it back before one rename. PostgreSQL uses one transaction and rolls it back on failure. A failure before the MySQL rename, or a PostgreSQL rollback, leaves the destination as it was, and a later restore can replace it. A repeat that already holds the snapshot answers 0. A client failure reports a status, or a SQLSTATE taken from the client error header. The log and the receipt copy no row text.
 
 #### One nftables table
 
