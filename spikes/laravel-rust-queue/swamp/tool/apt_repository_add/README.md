@@ -30,3 +30,7 @@ done
 ```
 
 These legs use two signed versions of a disposable package and a held neighbor. The private fixture exposes its only default source through `/etc/apt/sources.list`. Removal verifies dpkg's retained conffile. Update and convergence verify preservation of a locally changed conffile. The convergence selection names an exact held Tool and a Tool that needs repair. Independent observation checks membership, ownership, package versions, the hold and staging cleanup. The pair also compares public results and keyed replay.
+
+Run `"$stage" tool.remove oversized-plan` to compare stock removal refusal with Rust eligibility enabled. The fixture adds synthetic reverse dependencies to its private package status database. A signed probe must return `apt.plan_too_large`. Both public requests must then settle on the stock worker with `tool.removal_plan_unsafe`, keep the package and ownership, and replay the original Operation. The candidate must emit no durable mutation order.
+
+Set `ORBIT_TOOL_PROOF_BINARIES` to a private directory containing pinned `agent` and `worker` executables when builds share the Cargo target. The launcher checks the candidate worker advertises the selected Tool plan before making a request.

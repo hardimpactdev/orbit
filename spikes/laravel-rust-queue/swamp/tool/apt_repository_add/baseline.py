@@ -95,6 +95,8 @@ def run(fixture, case, owner):
     admitted = api(path, 202, method, body, key)
     identifier = int(admitted["id"])
     require(admitted["kind"] == case, "Unexpected Operation kind")
+    if owner == "rust" and case in ("tool.install", "tool.remove", "tool.update", "tool.converge") and not oversized:
+        require(adapter(fixture, "observe")["operation_owner"] == "rust", "Rust admission did not bind the Tool plan")
     deadline = started + 300
     while time.monotonic() < deadline:
         if owner == "php" or oversized:

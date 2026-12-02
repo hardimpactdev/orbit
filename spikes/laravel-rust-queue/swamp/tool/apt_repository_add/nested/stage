@@ -54,6 +54,15 @@ trap 'exit 130' INT
 # These binaries must have been built serially from the candidate revision.
 agent="$CARGO_TARGET_DIR/debug/orbit-agent"
 worker="$CARGO_TARGET_DIR/debug/orbit-gateway-laravel-rust-queue"
+if [[ -n ${ORBIT_TOOL_PROOF_BINARIES:-} ]]; then
+    agent="$ORBIT_TOOL_PROOF_BINARIES/agent"
+    worker="$ORBIT_TOOL_PROOF_BINARIES/worker"
+fi
+case $operation in
+    tool.install|tool.remove|tool.update|tool.converge)
+        rg -aq -F "$operation.r1" "$worker"
+        ;;
+esac
 objcopy --strip-debug "$agent" "$build/agent"
 objcopy --strip-debug "$worker" "$build/worker"
 chmod 0500 "$build/"{agent,worker}

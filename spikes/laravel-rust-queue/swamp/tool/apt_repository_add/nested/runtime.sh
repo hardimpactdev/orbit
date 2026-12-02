@@ -108,6 +108,12 @@ if [[ $owner == rust ]]; then
     timeout 10 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
     curl --noproxy '*' -fsS -H 'Accept: application/json' --unix-socket "$ORBIT_RUST_ENGINE_SOCKET" http://127.0.0.1/engine/local-plans >"$base/plans.json"
     export ORBIT_RUST_RECEIPT_PLANS="$(cat "$base/case")"
+    case $ORBIT_RUST_RECEIPT_PLANS in
+        tool.install|tool.remove|tool.update|tool.converge)
+            python3 -c 'import json,sys; assert sys.argv[2] + ".r1" in json.load(open(sys.argv[1]))["plans"]' \
+                "$base/plans.json" "$ORBIT_RUST_RECEIPT_PLANS"
+            ;;
+    esac
 fi
 php artisan orbit:engine-consume >"$base/consumer.log" 2>&1 &
 export CONSUMER_LOG="$base/consumer.log"

@@ -223,11 +223,11 @@ def observe(config, root, database):
             identifier, raw_state, status = rows[0]
             state = json.loads(raw_state)
             operation = (identifier, state)
-            if status == "succeeded" or (config.get("oversized_plan") and status == "failed"):
-                if state.get("engine", {}).get("owner") == "rust":
-                    owner = "rust"
-                elif state.get("swamp_run_id"):
-                    owner = "php"
+            if state.get("engine", {}).get("owner") == "rust":
+                owner = "rust"
+            elif state.get("swamp_run_id") and (status == "succeeded" or
+                                                 (config.get("oversized_plan") and status == "failed")):
+                owner = "php"
         if case == "cluster.router_set":
             facts, neighbors = router(root, db, config)
             os_release = (root / "usr/lib/os-release").read_text().splitlines()
