@@ -56,7 +56,7 @@ final readonly class RustInstanceStart
             'link' => ['file.read', ['path' => "/etc/systemd/system/multi-user.target.wants/{$unit}", 'at' => ['instance' => $at]]],
             'unit' => ['file.read', ['path' => "/etc/systemd/system/{$unit}", 'at' => ['instance' => $at], 'content' => ['offset' => 0, 'length' => 3072]]],
         ]);
-        $encoded = $facts['unit']['content']['base64'] ?? null;
+        $encoded = data_get($facts, 'unit.content.base64');
         $bytes = is_string($encoded) ? base64_decode($encoded, true) : false;
         if (($facts['guest']['status'] ?? null) !== 'Stopped'
             || ($facts['link']['type'] ?? null) !== 'symlink'
@@ -80,9 +80,12 @@ final readonly class RustInstanceStart
             if ($current->status->terminal()) {
                 return false;
             }
+            $state = $current->state ?? [];
+            $engine = ValidatedData::object($state['engine'] ?? []);
+            $plan = ValidatedData::object($engine['receipt_plan'] ?? []);
+            $deadline = ValidatedData::integer($engine['deadline_ms'] ?? 0);
             if ($current->status !== OperationStatus::Queued || $current->cancel_requested_at !== null
-                || isset($current->state['engine']['receipt_plan']['intent'])
-                || now()->getTimestampMs() >= ($current->state['engine']['deadline_ms'] ?? 0)) {
+                || isset($plan['intent']) || now()->getTimestampMs() >= $deadline) {
                 return true;
             }
 
@@ -99,10 +102,9 @@ final readonly class RustInstanceStart
             }
 
             $node = ValidatedData::integer($current->node_id);
-            $state = $current->state ?? [];
             $club = ValidatedData::object($container['club_key']);
             $dropIn = self::serverDropIn($container);
-            $state['engine']['receipt_plan']['intent'] = ['rust_start' => [
+            $plan['intent'] = ['rust_start' => [
                 'target' => (string) $current->target_id, 'club_target' => (string) $node,
                 'club' => [
                     'project' => $container['project'], 'name' => $container['name'],
@@ -111,6 +113,8 @@ final readonly class RustInstanceStart
                 ],
                 ...($dropIn === null ? [] : ['drop_in' => $dropIn]),
             ]];
+            $engine['receipt_plan'] = $plan;
+            $state['engine'] = $engine;
             app(OperationStore::class)->change($current, ['state' => $state]);
 
             return true;

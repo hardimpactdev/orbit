@@ -103,8 +103,10 @@ final readonly class InstanceStart implements DirectOperationProjection, DirectO
                 throw new RuntimeException('engine.start_outcome_invalid');
             }
             $phase = ValidatedData::object($engine['receipt_result'] ?? []);
+            $failedName = $outcome['failed_step'] ?? null;
+            $failedName = is_string($failedName) ? $failedName : '';
             $steps = OperationEngineStep::query()->where('operation_id', $current->id)
-                ->whereIn('name', ['discard', 'club-key', $outcome['failed_step'] ?? ''])->get()->keyBy('name');
+                ->whereIn('name', ['discard', 'club-key', $failedName])->get()->keyBy('name');
             $discard = $steps->get('discard');
             if ($discard?->action === 'discard' && $discard->node_id === $current->node_id
                 && $discard->target === (string) $current->target_id && $discard->first_order_expires_ms !== null
@@ -116,15 +118,16 @@ final readonly class InstanceStart implements DirectOperationProjection, DirectO
             }
             $club = $steps->get('club-key');
             if ($club?->action === 'instance.club_key' && $club->status === 'done' && $club->output !== null) {
-                $word = json_decode($club->output, true)['club_key'] ?? null;
+                $word = data_get(json_decode($club->output, true), 'club_key');
                 if (in_array($word, ['changed', 'changed_serve_pending', 'unchanged'], true)) {
                     $phase['club_key'] = $word;
                 }
             }
+            $stepError = $steps->get($failedName)?->error_code;
             $error = match (true) {
                 ($outcome['timed_out'] ?? false) === true => 'operation.timed_out',
                 $status === 'failed' => $outcome['error_code']
-                    ?? $steps->get($outcome['failed_step'] ?? '')?->error_code ?? 'operation.native_failed',
+                    ?? $stepError ?? 'operation.native_failed',
                 default => null,
             };
             $this->apply($current, [
