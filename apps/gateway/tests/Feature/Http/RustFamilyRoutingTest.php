@@ -346,3 +346,51 @@ it('routes only fresh Valkey on the approved Node to the server creation worker'
         ->assertJsonPath('error.code', 'swamp.ssh_target_unavailable');
     Http::assertSentCount(1);
 });
+
+it('serves database server reads in PHP with the Rust socket configured', function (): void {
+    config(['orbit.rust_family_sockets.database_server' => '/test/valkey.sock']);
+    $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
+    Http::fake();
+    DatabaseServer::query()->create([
+        'slug' => 'cache', 'node_id' => $this->target->id, 'driver' => 'redis',
+        'tag' => '8.1', 'status' => 'active', 'port' => 6379, 'root_password' => 'test-credential',
+    ]);
+
+    $this->getJson('/api/v1/database-servers')->assertOk()->assertJsonPath('data.0.slug', 'cache');
+    $this->getJson('/api/v1/database-servers/cache')->assertOk();
+    Http::assertNothingSent();
+});
+
+it('returns database server mutations to PHP only for explicit pre-admission declines', function (string $code, int $status): void {
+    config([
+        'orbit.rust_family_sockets.database_server' => '/test/valkey.sock',
+        'orbit.rust_family_sockets.database_server_create' => '/test/valkey-create.sock',
+        'orbit.rust_database_server_create_node' => (string) $this->target->id,
+    ]);
+    $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
+    Http::fake(fn () => Http::response(['error' => ['code' => $code, 'message' => 'Test reply.']], $status));
+    $path = '/api/v1/database-servers';
+
+    $responses = [
+        $this->postJson($path, ['slug' => 'cache-new', 'node_id' => $this->target->id, 'driver' => 'redis']),
+        $this->patchJson($path.'/missing', ['require_password' => true]),
+        $this->deleteJson($path.'/missing'),
+    ];
+
+    if ($status === 409 && $code !== 'operation.target_busy') {
+        $responses[0]->assertServiceUnavailable()->assertJsonPath('error.code', 'swamp.ssh_target_unavailable');
+        $responses[1]->assertNotFound();
+        $responses[2]->assertNotFound();
+    } else {
+        foreach ($responses as $response) {
+            $response->assertStatus($status)->assertJsonPath('error.code', $code);
+        }
+    }
+
+    Http::assertSentCount(3);
+})->with([
+    ['database.candidate_scope_unavailable', 409],
+    ['database.executor_unavailable', 409],
+    ['operation.target_busy', 409],
+    ['database.executor_unavailable', 503],
+]);

@@ -49,12 +49,12 @@ Route::middleware([
         ->where('table', '[A-Za-z_][A-Za-z0-9_]*')
         ->name('database:describe');
     Route::get('database-servers', [DatabaseServersController::class, 'index'])
-        ->middleware(RouteRustFamily::class.':database_server')->name('database:server:list');
+        ->name('database:server:list');
     Route::post('database-servers', [DatabaseServersController::class, 'store'])
         ->middleware(RouteRustFamily::class.':database_server_create')->name('database:server:create');
     Route::get('database-servers/{database_server}', [DatabaseServersController::class, 'show'])
         ->where('database_server', '[a-z0-9]+(?:-[a-z0-9]+)*')
-        ->middleware(RouteRustFamily::class.':database_server')->name('database:server:show');
+        ->name('database:server:show');
     Route::patch('database-servers/{database_server}', [DatabaseServersController::class, 'update'])
         ->where('database_server', '[a-z0-9]+(?:-[a-z0-9]+)*')
         ->middleware(RouteRustFamily::class.':database_server')->name('database:server:update');

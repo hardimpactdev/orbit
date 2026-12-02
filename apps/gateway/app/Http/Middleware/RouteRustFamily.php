@@ -69,6 +69,21 @@ final readonly class RouteRustFamily
             return $next($request);
         }
 
+        if (in_array($family, ['database_server', 'database_server_create'], true)) {
+            $reply = $this->forward($request, $family, $socket);
+            // These declines are returned before Rust admits the operation.
+            if ($reply->getStatusCode() === 409 && in_array($request->attributes->get('orbit.error_code'), [
+                'database.candidate_scope_unavailable', 'database.executor_unavailable',
+            ], true)) {
+                $request->attributes->remove('orbit.error_code');
+                $request->attributes->remove('orbit.error_message');
+
+                return $next($request);
+            }
+
+            return $reply;
+        }
+
         if (in_array($family, ['database', 'database_import'], true)) {
             return app(HandleOperationIdempotency::class)->handle(
                 $request, function (Request $request) use ($route, $socket, $next): Response {
