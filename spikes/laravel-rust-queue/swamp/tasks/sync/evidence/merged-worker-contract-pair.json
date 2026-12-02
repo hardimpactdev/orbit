@@ -1,0 +1,31 @@
+{
+  "assert_step": "both-contracts-pass",
+  "candidate_rust_commit": "3e4b45d43d3823731f2fa2e19be846467066d687",
+  "candidate_test_binary_sha256": "159367d7f09d72a05c478bde10d4ef355d969acf757b7eb207906b4f3bb72a5a",
+  "case_id": "tasks-sync-merged-worker-contract-pair",
+  "cleanup": {
+    "fixture_removed": true,
+    "leftovers": 0
+  },
+  "duration_ms": {
+    "php": 16026,
+    "rust": 57
+  },
+  "job": "contract",
+  "observed": {
+    "php_assertions": 296,
+    "php_tests": 89,
+    "rust_tests": 5
+  },
+  "php_vs_rust_parity": false,
+  "run_id": "9149dbdb-af5f-4cd4-8246-f7f0af97624f",
+  "runner": {
+    "instance": "nested-gateway",
+    "user": "orbit"
+  },
+  "scope": "Both fixture suites ran on the nested Gateway using the committed registry and receipt interfaces. This run exercises simulated receipts. A live signed parity run still needs independently reserved copies, a trusted HTTPS origin and real Node receipts.",
+  "stock_gateway_commit": "60793c2f3661caad11ae047d9b92273fc6885bf8",
+  "verdict": "passed",
+  "verified_at": "2026-12-02T16:24:21.199Z",
+  "workflow_id": "20daa06b-149f-40c4-99f4-197e7373a23d"
+}

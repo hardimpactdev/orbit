@@ -20,5 +20,5 @@ trap 'exit 130' INT
 mkdir "$fixture/home" "$fixture/tmp"
 env -i "PATH=$PATH" "HOME=$fixture/home" "TMPDIR=$fixture/tmp" \
     timeout --kill-after=1s 10s "$root/rust-tests" \
-    families::conn_tasks::tasks_sync::tests:: --test-threads=1 > "$fixture/test.log" 2>&1
+    families::conn_tasks::tasks_sync::tests:: --test-threads=2 > "$fixture/test.log" 2>&1
 grep -q '^test result: ok\. 5 passed; 0 failed;' "$fixture/test.log"

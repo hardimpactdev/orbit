@@ -20,9 +20,9 @@ The merged Phase 2 base cannot start that pair. It carries the Rust cancel write
 
 ## Paired Sync contract fixtures
 
-Build a Rust test executable with the family handler and shared receipt-bound interfaces attached as described in the [registry integration notes](../../conn-project-tasks-design/tasks/registry-integration.md). Stage the `tasks` directory and the executable, named `rust-tests`, under a fresh `/home/orbit/tasks-sync.XXXXXXXX` directory owned by `orbit` on nested-gateway. Initialize a Swamp repo there and install `sync/contract-pair.yaml` as `workflows/workflow-sync-pair.yaml`. Run `tasks-sync-contract-pair` with that directory as `proof_root` and the stock inputs above. Save the sanitized run summary and remove the staged directory.
+Build the main Gateway test executable with `cargo test --locked --no-run` from the spike crate, using the shared cargo target directory. Run `sync/run-native-contract-pair STOCK_COMMIT CANDIDATE_TEST_BINARY` on this checkout. The stock commit must be present in the nested Gateway checkout. The runner stages the suite, pins the executable hash and stock source, validates the workflow, runs it as `orbit`, and verifies removal of the staging directory.
 
-The pair runs the PHP fixture suite and the Rust transition fixtures, including cancellation after publication and receipt correlation. Both legs use disposable databases. An ordinary signed Sync comparison still requires the live copy, trusted origin and projection handoff in the integration notes.
+The workflow runs the stock PHP fixture suite and the Rust transition fixtures, including cancellation after publication and receipt correlation. Both legs use disposable databases. A signed Sync parity run still needs independently reserved disposable copies with a trusted HTTPS origin and real executor receipts. [Sync comparison scope](../../conn-project-tasks-design/tasks/sync-r1-comparison.md)
 
 ## Provision and Cancel routing controls
 

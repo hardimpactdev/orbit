@@ -4,8 +4,7 @@
   "operations": {
     "conn.environment_renew": {
       "blockers": [
-        "Guest-local session issuer with private recipient-bound result and uncertain-issue recovery.",
-        "Live Conn 0.7.0 provider effects and PHP\u2013Rust parity remain unverified."
+        "Integrate the guest primitive committed in cee8d0673f with Gateway admission, signed attempt recovery, and terminal projection. Qualify an actual guest on both legs."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:50Z",
@@ -45,8 +44,7 @@
     },
     "conn.environment_restart": {
       "blockers": [
-        "Guest member guard and journaled restart with coherent activity and configuration checks.",
-        "Live Conn 0.7.0 provider effects and PHP\u2013Rust parity remain unverified."
+        "Integrate the guest primitive committed in cee8d0673f with Gateway admission, signed attempt recovery, and terminal projection. Qualify an actual guest on both legs."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:50Z",
@@ -86,7 +84,7 @@
     },
     "conn.gateway_sessions_revoke": {
       "blockers": [
-        "Use a qualified disposable Conn provider pair to compare both owners through public Gateway callers."
+        "Run the remaining chart cases against disposable Conn Server 0.7.0, including WireGuard ingress and additional failure and uncertain-provider cases."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:50Z",
@@ -100,7 +98,7 @@
       },
       "family": "conn",
       "implementation": {
-        "commit": "86902b82e9",
+        "commit": "3e4b45d43d3823731f2fa2e19be846467066d687",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/conn_tasks/conn.rs",
@@ -114,7 +112,7 @@
         "uses_orbit_nats": false
       },
       "kind": "conn.gateway_sessions_revoke",
-      "stage": "in_progress",
+      "stage": "implemented",
       "swamp_proofs": [
         {
           "case_id": "conn-gateway-sessions-revoke-php-baseline",
@@ -175,6 +173,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T15:53:48.322Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/proof.yaml"
+        },
+        {
+          "case_id": "conn-public-provider-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/evidence/public-provider-pair.json",
+          "notes": "Scoped success parity through the public Gateway HTTP routes and queue. Stock Swamp and the candidate Rust worker called independent loopback Conn providers.",
+          "php_vs_rust_parity": true,
+          "run_id": "10fc9694-2a39-4512-9d8e-ad3b8488b4e9",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T16:26:22.449Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/public-pair.yaml"
         }
       ]
     },
@@ -314,7 +322,7 @@
     },
     "conn.pairing_create": {
       "blockers": [
-        "Use a qualified disposable Conn provider pair to compare both owners through public Gateway callers."
+        "Run the remaining chart cases against disposable Conn Server 0.7.0, including WireGuard ingress and additional failure and uncertain-provider cases."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:50Z",
@@ -328,7 +336,7 @@
       },
       "family": "conn",
       "implementation": {
-        "commit": "86902b82e9",
+        "commit": "3e4b45d43d3823731f2fa2e19be846467066d687",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/conn_tasks/conn.rs",
@@ -341,7 +349,7 @@
         "uses_orbit_nats": false
       },
       "kind": "conn.pairing_create",
-      "stage": "in_progress",
+      "stage": "implemented",
       "swamp_proofs": [
         {
           "case_id": "conn-pairing-create-php-baseline",
@@ -392,12 +400,22 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T15:53:48.322Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/proof.yaml"
+        },
+        {
+          "case_id": "conn-public-provider-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/evidence/public-provider-pair.json",
+          "notes": "Scoped success parity through the public Gateway HTTP routes and queue. Stock Swamp and the candidate Rust worker called independent loopback Conn providers.",
+          "php_vs_rust_parity": true,
+          "run_id": "10fc9694-2a39-4512-9d8e-ad3b8488b4e9",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T16:26:22.449Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/public-pair.yaml"
         }
       ]
     },
     "conn.pairing_revoke": {
       "blockers": [
-        "Use a qualified disposable Conn provider pair to compare both owners through public Gateway callers."
+        "Run the remaining chart cases against disposable Conn Server 0.7.0, including WireGuard ingress and additional failure and uncertain-provider cases."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:50Z",
@@ -411,7 +429,7 @@
       },
       "family": "conn",
       "implementation": {
-        "commit": "86902b82e9",
+        "commit": "3e4b45d43d3823731f2fa2e19be846467066d687",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/conn_tasks/conn.rs",
@@ -425,7 +443,7 @@
         "uses_orbit_nats": false
       },
       "kind": "conn.pairing_revoke",
-      "stage": "in_progress",
+      "stage": "implemented",
       "swamp_proofs": [
         {
           "case_id": "conn-pairing-revoke-php-baseline",
@@ -486,12 +504,22 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T15:53:48.322Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/proof.yaml"
+        },
+        {
+          "case_id": "conn-public-provider-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/evidence/public-provider-pair.json",
+          "notes": "Scoped success parity through the public Gateway HTTP routes and queue. Stock Swamp and the candidate Rust worker called independent loopback Conn providers.",
+          "php_vs_rust_parity": true,
+          "run_id": "10fc9694-2a39-4512-9d8e-ad3b8488b4e9",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T16:26:22.449Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/public-pair.yaml"
         }
       ]
     },
     "conn.session_hold": {
       "blockers": [
-        "Use a qualified disposable Conn provider pair to compare both owners through public Gateway callers."
+        "Run the remaining chart cases against disposable Conn Server 0.7.0, including WireGuard ingress and additional failure and uncertain-provider cases."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:50Z",
@@ -505,7 +533,7 @@
       },
       "family": "conn",
       "implementation": {
-        "commit": "86902b82e9",
+        "commit": "3e4b45d43d3823731f2fa2e19be846467066d687",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/conn_tasks/conn.rs",
@@ -518,7 +546,7 @@
         "uses_orbit_nats": false
       },
       "kind": "conn.session_hold",
-      "stage": "in_progress",
+      "stage": "implemented",
       "swamp_proofs": [
         {
           "case_id": "conn-session-hold-php-baseline",
@@ -569,11 +597,21 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T15:53:48.322Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/proof.yaml"
+        },
+        {
+          "case_id": "conn-public-provider-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/evidence/public-provider-pair.json",
+          "notes": "Scoped success parity through the public Gateway HTTP routes and queue. Stock Swamp and the candidate Rust worker called independent loopback Conn providers.",
+          "php_vs_rust_parity": true,
+          "run_id": "10fc9694-2a39-4512-9d8e-ad3b8488b4e9",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T16:26:22.449Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/public-pair.yaml"
         }
       ]
     }
   },
   "owner_instance": "mig-conn-tasks",
   "schema_version": 1,
-  "updated_at": "2026-12-02T15:53:48.322Z"
+  "updated_at": "2026-12-02T16:26:22.449Z"
 }

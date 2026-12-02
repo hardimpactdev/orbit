@@ -20,6 +20,10 @@ The Gateway is a Laravel application that reads its settings from a `.env` file.
 
 `ORBIT_RUST_FIREWALL_SOCKET` and `ORBIT_RUST_ACTIVITY_SOCKET` select private listeners for those public API families. `ORBIT_RUST_ENGINE_SOCKET` identifies the worker for persisted Rust-owned Operations. Set `ORBIT_RUST_NODE_ROLES_SOCKET` to select the private listener that records changes to the agent role after PHP authorizes and validates the request. These settings default to empty. [Rust development worker](/reference/gateway-engine#rust-development-worker)
 
+Set `ORBIT_RUST_CONN_OPERATIONS_SOCKET` on both the PHP Gateway and the candidate `serve` process to select Rust for pairing creation, held-session creation, pairing revocation, and Gateway session cleanup. The process opens the existing Gateway SQLite store and serves those provider transitions on the private socket. PHP admits the caller and projects the result. Keep the listener available until its admitted work has settled.
+
+Set `ORBIT_RUST_TASKS_SYNC=true` with `ORBIT_RUST_ENGINE_SOCKET` to select the Rust worker for eligible signed task-copy syncs. Admission uses the existing engine capability and copy checks. The flag defaults to false. [Task sync engine](/reference/gateway-engine#taskssync)
+
 ## Where the file lives
 
 The environment file path depends on how the Gateway is deployed:

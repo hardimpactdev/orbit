@@ -242,6 +242,8 @@ Subtasks move through `todo` -> `running` -> `reviewing` -> `completed` (or `fai
 
 `POST /api/v1/tasks/{task}/sync` (`tasks.sync`) runs `operation-task-sync-copy` to fetch the default branch into the Node mirror and import objects into `refs/remotes/origin/<default>` without touching working files. When the copy's Node reports the sync primitives, the same steps run on the [Gateway engine](/reference/gateway-engine#taskssync).
 
+In a development Gateway, an eligible sync can use the Rust engine worker with the same copy fence and terminal projection. [Gateway settings](/reference/gateway-environment#rust-development-sockets)
+
 ## Checks and deliverables
 
 ### Start commit

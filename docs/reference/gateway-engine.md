@@ -433,6 +433,8 @@ The copy's Node must report these actions: `instance.fetch_branch`, `git.history
 
 An executor without one of the git features, such as the 0.44.0 pin, runs the whole sync on Swamp. The intent must name the group's own running copy on that Node, with its runtime, branch, mirrors and published commits in the flow's shape. Any other intent, a Project that reads with the Gateway's GitHub CLI login, or a Node without one of them runs the whole `operation-task-sync-copy` workflow.
 
+For development with the Rust worker enabled for sync, PHP stages the admitted credential under the target Node's content key. It commits the owner, plan, run ID, receipt-bound steps and Instance fence together before publishing the start event. The Rust worker keeps the fence through the last signed receipt. PHP projects the committed finish and retires the credential. Disabling the setting affects new admissions, so keep the worker available until its open syncs drain. [Gateway settings](/reference/gateway-environment#rust-development-sockets)
+
 | Step | After | What it does |
 | --- | --- | --- |
 | `fetch` | | `instance.fetch_branch` with the default branch into the copy's mirror, with the read token minted at routing. |

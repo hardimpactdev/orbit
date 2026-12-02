@@ -25,3 +25,9 @@ The paired runner also checks the SQLite attempt fence. It exercises wrong-run r
 ## Candidate Gateway settlement
 
 Run [paired/run-nested](paired/run-nested) with the locked main test binary to stage and clean up the paired contracts. Run [gateway-parity/run](gateway-parity/run) with the candidate serving binary and PHP commit to exercise the candidate Gateway's private settlement. The second fixture drives all four PHP admissions through the Unix listener and a loopback provider. It verifies the durable domain results, encrypted receipt retirement, and absence of duplicate provider calls on replay. The workflow ends the fixture processes and removes its database, socket and staging directory.
+
+## Public Gateway provider pair
+
+Run `gateway-parity/run-public-pair STOCK_COMMIT CANDIDATE_COMMIT CANDIDATE_BINARY` from this directory. The runner stages both committed Gateway trees with matching dependencies on `nested-gateway`. Swamp runs as `orbit` and starts a temporary, token-authenticated Swamp serve and a labeled worker for stock PHP. The candidate runs with a separate Gateway database and the dedicated `ORBIT_RUST_CONN_OPERATIONS_SOCKET` listener. The runner reserves loopback TCP port 443 for the stock Gateway's Swamp client and uses a private mount namespace for temporary files.
+
+Both legs send HTTP requests to the Gateway front controller and use the ordinary start queue, with independent providers implementing the Conn wire contract on loopback. The workflow compares the four terminal polls and provider request counts, checks keyed replays and protected credential custody, and removes all staged files. [Paired run evidence](gateway-parity/evidence/public-provider-pair.json)
