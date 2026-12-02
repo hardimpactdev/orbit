@@ -27,7 +27,7 @@ final readonly class ProjectRustObservation
         $project = ValidatedData::object($operation->input['project']);
         $repository = GitHubRepository::fromOrigin(ValidatedData::string($project['repository']));
         $readings = [];
-        $observations = array_map(ValidatedData::object(...), Arr::array($result, 'observations', []));
+        $observations = array_map(ValidatedData::object(...), array_values(Arr::array($result, 'observations', [])));
         foreach ($observations as $observation) {
             $url = $observation['url'] ?? null;
             $state = $observation['state'] ?? null;

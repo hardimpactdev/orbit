@@ -10,6 +10,7 @@ use App\Domain\Operations\OperationVersions;
 use App\Domain\Shared\ResourceOperationException;
 use App\Models\Operation;
 use App\Models\Task;
+use Illuminate\Support\Arr;
 
 final class TaskRustMaintenance
 {
@@ -32,7 +33,10 @@ final class TaskRustMaintenance
     public static function plans(Operation $operation, array $observations): ?array
     {
         $plans = [];
-        foreach ($operation->input['groups'] as $captured) {
+        foreach (Arr::array($operation->input, 'groups') as $captured) {
+            if (! is_array($captured) || ! is_int($captured['id'] ?? null)) {
+                return null;
+            }
             if (($captured['maintenance'] ?? null) === null) {
                 continue;
             }
@@ -46,10 +50,14 @@ final class TaskRustMaintenance
             if ($observation === null || $observation['url'] !== $group->watched_pr_url) {
                 return null;
             }
-            if ($observation['state'] === 'open') {
+            $state = $observation['state'] ?? null;
+            if ($state === 'open') {
                 continue;
             }
-            $group->watched_pr_state = $observation['state'];
+            if ($state !== 'merged' && $state !== 'closed') {
+                return null;
+            }
+            $group->watched_pr_state = $state;
             $check = $group->maintenance['check_operation_id'] ?? null;
             $publish = $group->maintenance['publish_operation_id'] ?? null;
             if (! is_int($check) || ! is_int($publish)) {
