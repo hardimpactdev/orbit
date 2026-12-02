@@ -1,0 +1,37 @@
+sequenceDiagram
+  %% Design reference e41b21770bcdcebab1299b8476b61246484a48c5. See the paired brief for exact source blobs.
+  %% status: draft
+  %% command: task:publish
+  %% kind: tasks.publish
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=executes tone=purple
+  %% lane N icon=server pill=target tone=amber
+  %% lane GH icon=server pill=target tone=amber
+  participant CLI as Caller<br/>HTTP / MCP
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>Durable worker
+  participant N as Target Node<br/>Signed executor
+  participant GH as GitHub<br/>App installation
+  CLI->>GW: task:publish GROUP
+  %%> Command:
+  %%> - POST /api/v1/tasks/{task}/publish with the passed check ID and ordinary request key. Done/release automation uses the same durable kind.
+  Note over GW: Fence checked candidate
+  %%> Requirements:
+  %%> - Hold group and qualify copy identity, current check, source access, approved export policy and token authority before starting a candidate.
+  GW-->>CLI: 202 · Operation
+  %%> Returns:
+  %%> - Preserve the publication envelope and poll result.
+  EN->>N: Read and export the copy
+  %%> How:
+  %%> - Guest reads must use its real UID. Bind the exact checked tree and head, scan export and intended content, validate parity and transfer only a digest-pinned bundle.
+  Note over EN: Qualify base and content
+  %%> How:
+  %%> - Enforce workflow-change, approved work, environment and secret refusals. Keep one Gateway-owned plan and compile any Git operations as thin resource primitives.
+  EN->>GH: Push and settle the PR
+  %%> How:
+  %%> - Use exact expected refs and typed read/write calls. Claim push and PR change independently. Read back remote branch after a lost reply and reuse only matching open PR.
+  Note over GW: Project checked publication
+  %%> Result:
+  %%> - Validate exact head, base, check identity and PR result. Revoke the write token and clean only owned temporary material. Preserve an outstanding fence on uncertain provider state.
