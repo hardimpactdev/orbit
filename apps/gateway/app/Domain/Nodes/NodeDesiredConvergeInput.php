@@ -85,9 +85,9 @@ final readonly class NodeDesiredConvergeInput
      *
      * @return array<string,mixed>
      */
-    public function baseIntent(Node $node): array
+    public function baseIntent(Node $node, ?DesiredCliReleaseData $cli = null): array
     {
-        return $this->intent($node, $this->agent($node), [], false, null, [], null);
+        return $this->intent($node, $this->agent($node), [], false, null, [], null, cli: $cli);
     }
 
     /** The digest of {@see baseIntent()}: it holds no time, token or random id, so it moves only when the base intent does. */

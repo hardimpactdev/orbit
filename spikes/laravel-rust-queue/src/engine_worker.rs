@@ -69,6 +69,8 @@ pub async fn local_plans() -> Result<Json<serde_json::Value>, StatusCode> {
         crate::families::instance_fleet::reboot::PLAN,
         crate::families::node_tool::worker_known_hosts::PLAN,
         crate::families::node_tool::update::PLAN,
+        crate::families::node_tool::agent_rekey::PLAN,
+        crate::families::node_tool::converge::PLAN,
         "tool.apt_repository_add.r1",
         "tool.apt_repository_remove.r1",
         "tool.release.r1",

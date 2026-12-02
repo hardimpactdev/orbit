@@ -5,6 +5,7 @@ use super::conn_tasks::environment_restart as restart;
 
 use crate::{
     activity_http::gateway_db,
+    families::node_tool::agent_rekey,
     engine::{self, OpRow, StepRow, WRITER, receipt_bound},
 };
 
@@ -303,6 +304,9 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
         };
         if spec["expect"].is_null() {
             let mut input = spec["input"].clone();
+            if spec["action"] == "file.sealed.ensure" && step.name == agent_rekey::WRITE_STEP {
+                input["sealed"] = json!(agent_rekey::sealed_transfer(id).await?);
+            }
             engine::put_content(step.node_id, &mut input).await?;
             if !receipt_bound::publish_step(id, &step, input, &fence).await? {
                 return Ok(());

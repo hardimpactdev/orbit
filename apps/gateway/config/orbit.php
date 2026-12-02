@@ -60,6 +60,8 @@ return [
     'rust_held_fleet_reboot' => env('ORBIT_RUST_HELD_FLEET_REBOOT', false),
     'rust_engine_socket' => env('ORBIT_RUST_ENGINE_SOCKET', ''),
     'rust_host_control' => (bool) env('ORBIT_RUST_HOST_CONTROL', false),
+    'node_converge_bundle' => env('ORBIT_NODE_CONVERGE_BUNDLE'),
+    'node_agent_rekey_recipients' => json_decode((string) env('ORBIT_NODE_AGENT_REKEY_RECIPIENTS', '{}'), true) ?: [],
     'rust_receipt_plans' => array_values(array_filter(explode(',', (string) env('ORBIT_RUST_RECEIPT_PLANS', '')))),
     'rust_tool_key_hosts' => array_values(array_filter(explode(',', (string) env('ORBIT_RUST_TOOL_KEY_HOSTS', '')))),
     'rust_router_apt_source' => env('ORBIT_RUST_ROUTER_APT_SOURCE', ''),

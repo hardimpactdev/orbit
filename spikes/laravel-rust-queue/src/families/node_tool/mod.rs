@@ -23,14 +23,18 @@ mod cluster_router_set;
 mod control_ssh;
 #[cfg(test)]
 mod ssh_fixture_tests;
+pub(crate) mod agent_rekey;
+pub(crate) mod converge;
 mod roles;
+#[allow(dead_code, reason = "removal candidate remains private until fleet qualification")]
+mod remove;
 mod scope;
 pub(crate) mod update;
 pub(crate) mod worker_known_hosts;
 mod worker_known_hosts_runtime;
 
 use scope::Scope;
-pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[worker_known_hosts_runtime::HANDLER, update::HANDLER, ssh_operations::HANDLER];
+pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[worker_known_hosts_runtime::HANDLER, update::HANDLER, ssh_operations::HANDLER, agent_rekey::HANDLER, converge::HANDLER];
 
 pub(crate) fn register(routing: &mut Routing) {
     routing.api(|route| {
