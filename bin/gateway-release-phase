@@ -41,15 +41,54 @@ check_recovery() {
   done
 }
 # Manual moves and offline recovery already hold the same lock.
+lock=/home/orbit/.orbit/gateway-release.lock
+if [[ ${ORBIT_GATEWAY_RELEASE_LOCK_HELD:-0} != 1 || ! /proc/self/fd/9 -ef $lock ]]; then
+  exec 9<"$lock"
+fi
+flock -w 130 9 || { echo 'Gateway release lock is busy' >&2; exit 1; }
+export ORBIT_GATEWAY_RELEASE_LOCK_HELD=1
+
+# Keep the host generation fenced across separate reads and Gateway settlement,
+# including after a process exit.
+refusal=$journal/retained-refusal
 case "$phase" in
-  reconcile-begin|reconcile-end|reconcile-idle|reconcile-verify|check-load|check-recovery|build|build-checked|web|clone|park-preparation|switch|recover|start-horizon|quiesce|retire|settle|cleanup-versions|release-unused)
-    if [[ ${ORBIT_GATEWAY_RELEASE_LOCK_HELD:-0} != 1 ]]; then
-      exec 9</home/orbit/.orbit/gateway-release.lock
-      flock -w 130 9 || { echo 'Gateway release lock is busy' >&2; exit 1; }
-      export ORBIT_GATEWAY_RELEASE_LOCK_HELD=1
+  retained-refusal-acquire|retained-refusal-release)
+    [[ $# == 2 ]] || exit 64
+    record=$1 live=$2
+    [[ $record =~ ^[1-9][0-9]*$ && $live =~ ^[a-f0-9]{40}$ && $live != "$sha" ]] || exit 64
+    # Match the entire retained generation and the journal markers that stock
+    # recovery would act on. Stale or partially staged handovers are unqualified.
+    for marker in operation operation.next rollback rollback.next prep-owed reconcile; do
+      [[ ! -e $journal/$marker && ! -L $journal/$marker ]] || exit 1
+    done
+    jq -e --arg live "$live" --arg old "$sha" \
+      '.live == $live and .old == $old and (.earlier // "") == ""' "$inventory" >/dev/null
+    digest=$(sha256sum < "$inventory")
+    identity="r2 $operation $record $live $sha ${digest%% *}"
+    if [[ -e $refusal || -L $refusal ]]; then
+      [[ ! -L $refusal && -f $refusal && $(cat "$refusal") == "$identity" ]] || exit 1
+      if [[ $phase == retained-refusal-release ]]; then
+        rm -- "$refusal"
+        sync -f "$journal"
+      fi
+      exit 0
     fi
+    if [[ $phase == retained-refusal-release ]]; then exit 0; fi
+    install -d -m 0700 "$journal"
+    tmp=$(mktemp "$journal/.retained-refusal.XXXXXXXX")
+    trap 'rm -f -- "$tmp"' EXIT
+    printf '%s\n' "$identity" > "$tmp"
+    sync -f "$tmp"
+    mv -fT -- "$tmp" "$refusal"
+    sync -f "$journal"
+    exit 0
     ;;
 esac
+if [[ -e $refusal || -L $refusal ]]; then
+  echo 'A retained Gateway refusal owns this release generation' >&2
+  exit 1
+fi
+
 # Node 209 publishes definitions across several SSH steps. Keep the serving
 # generation fixed between them, including when an operator rolls back offline.
 lease=$journal/reconcile
