@@ -231,10 +231,12 @@ pub struct Restart {
     pub started_at: String,
 }
 
-/// Converges one existing container to the order's state and answers the number of changes; a repeat answers 0.
+/// Converges one container to the order's state and answers the number of changes; a repeat answers 0.
 ///
-/// It never creates a container. `absent` deletes exactly the container of that name, by its ID, and never a volume; a
-/// running one only with `force`. A container that Docker removes when it stops is never started, stopped or deleted.
+/// Without `create` it never creates a container. `absent` deletes exactly the container of that name, by its ID, and
+/// never a volume; a running one only with `force`. A container that Docker removes when it stops is never started,
+/// stopped or deleted. With `create` (feature `docker.container.create`) a missing container is created from the named
+/// image. See [`crate::create::ensure`].
 ///
 /// # Errors
 ///
@@ -249,6 +251,9 @@ pub fn container_ensure(input: &Value) -> Result<u32, Failure> {
     if input.get("parity").is_some() {
         return ensure_parity(input);
     }
+    if input.get("create").is_some() {
+        return crate::create::ensure(input);
+    }
     let input: EnsureInput = serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
     check(input.socket.as_deref(), &input.name, input.timeout_seconds, input.stop_seconds)?;
     let docker = system(input.socket.as_deref(), input.timeout_seconds);
@@ -259,7 +264,7 @@ pub fn container_ensure(input: &Value) -> Result<u32, Failure> {
         let Some(container) = found else { return Ok(0) };
         // Docker may already be removing it, and a delete would race that removal: whatever its status, with or without
         // `force`, the order refuses it like a start or a stop.
-        refuse_auto_remove(&input.name, &container)?;
+        refuse_auto_remove(&input.name, if container.auto_remove { WhenStopped::Removed } else { WhenStopped::Kept })?;
         if container.status != "exited" && container.status != "created" && !input.force {
             return Err(Failure::new("docker.container_running", format!("{} is {}", input.name, container.status)));
         }
@@ -286,7 +291,7 @@ pub fn container_ensure(input: &Value) -> Result<u32, Failure> {
             return Err(Failure::new("docker.container_state_unsupported", format!("{} is {status}", input.name)));
         }
     };
-    refuse_auto_remove(&input.name, &container)?;
+    refuse_auto_remove(&input.name, if container.auto_remove { WhenStopped::Removed } else { WhenStopped::Kept })?;
     // 304: Docker found the container already in that state, so this order changed nothing.
     let changes = match docker.request("POST", &url)? {
         Answer { status: 204, .. } => 1,
@@ -390,7 +395,7 @@ pub fn container_restart(input: &Value, attempt: Attempt<'_>, record: &dyn Fn(&V
     } else {
         let container = read(&docker, &input.name)?
             .ok_or_else(|| Failure::new("docker.container_missing", format!("{} is missing", input.name)))?;
-        refuse_auto_remove(&input.name, &container)?;
+        refuse_auto_remove(&input.name, if container.auto_remove { WhenStopped::Removed } else { WhenStopped::Kept })?;
         let before = started(&container.started_at)
             .ok_or_else(|| Failure::new(API_FAILED, format!("{}: StartedAt {}", input.name, container.started_at)))?;
         record(&json!({"id": container.id, "started_at": container.started_at}))
@@ -559,13 +564,27 @@ fn started(text: &str) -> Option<(String, u32)> {
     Some((parts[1].to_owned(), nanos))
 }
 
+/// Whether `name` is one Docker name: no wildcard and nothing to escape in a URL.
+pub(crate) fn name_ok(name: &str) -> bool {
+    NAME.is_match(name)
+}
+
+/// What Docker does with a container when it stops.
+#[derive(Clone, Copy)]
+pub(crate) enum WhenStopped {
+    /// `HostConfig.AutoRemove`: a stop deletes the container.
+    Removed,
+    /// The container stays after it stops.
+    Kept,
+}
+
 /// Docker deletes a container with `HostConfig.AutoRemove` once it stops, so a start, a stop or a restart of it would be a
 /// deletion.
-fn refuse_auto_remove(name: &str, container: &Found) -> Result<(), Failure> {
-    if container.auto_remove {
-        return Err(Failure::new("docker.container_auto_remove", format!("{name} is removed when it stops")));
+pub(crate) fn refuse_auto_remove(name: &str, when_stopped: WhenStopped) -> Result<(), Failure> {
+    match when_stopped {
+        WhenStopped::Removed => Err(Failure::new("docker.container_auto_remove", format!("{name} is removed when it stops"))),
+        WhenStopped::Kept => Ok(()),
     }
-    Ok(())
 }
 
 /// An input the order does not admit.
@@ -588,7 +607,7 @@ pub(crate) fn target(socket: Option<&str>, name: &str, timeout: u64) -> Result<(
             return Err(invalid("socket"));
         }
     }
-    if !NAME.is_match(name) {
+    if !name_ok(name) {
         return Err(invalid("name"));
     }
     if timeout == 0 || timeout > MAX_SECONDS {
