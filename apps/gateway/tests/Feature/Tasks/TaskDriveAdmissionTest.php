@@ -805,6 +805,7 @@ Illuminate\Support\Facades\Artisan::call('migrate', ['--force' => true]);
 ]));
 \$node->forceFill(['instance_bridge' => '10.210.0.0/24'])->save();
 \$node->roles()->create(['role' => App\Domain\Nodes\RoleName::Gateway, 'status' => 'active']);
+\$node->roles()->create(['role' => App\Domain\Nodes\RoleName::AppDev, 'status' => 'active']);
 app(App\Domain\Tasks\TaskExtensionState::class)->enable();
 \$project = App\Models\Project::query()->create([
     'name' => 'race', 'slug' => 'race', 'repository_url' => 'https://github.com/example/race.git',
@@ -819,6 +820,7 @@ App\Models\InstanceRuntime::query()->create([
     'container_name' => 'race-default', 'bridge_address' => '10.210.0.10',
     'power_state' => App\Domain\Instances\InstanceRuntimePowerState::Running,
     'runtime_version' => 'v1', 'agent_version' => 'v1', 'seed_commit' => str_repeat('a', 40), 'seed_taken_at' => now(),
+    'seed_agent_digest' => App\Jobs\Instances\RefreshDefaultAgentInstructions::wanted(\$project),
 ]);
 \$brief = "**Problem:**\n- Race.\n\n**Expected outcome:**\n- One wins.\n\n**Guardrails:**\n- Cap 1.\n\n**Proof:**\n- Test.";
 \$t1 = App\Models\Task::topLevel()->create(['project_id' => \$project->id, 'title' => 'T1', 'brief' => \$brief, 'status' => App\Domain\Tasks\TaskGroupStatus::Todo, 'mode' => App\Domain\Tasks\TaskMode::Automatic]);
@@ -852,6 +854,7 @@ if (\$mode === 'claim') {
                 'containers' => [],
             ],
         ],
+        'agent' => ['digest' => App\Jobs\Instances\RefreshDefaultAgentInstructions::wanted(\$group->project)],
     ];
     try {
         Illuminate\Support\Facades\Queue::fake();
@@ -906,8 +909,8 @@ PHP;
             ['php', $workerFile, 'claim', 'drive:conc-3', (string) $ids['node_id']],
             ['php', $workerFile, 'manual', (string) $ids['t3'], (string) $ids['node_id']],
         );
-        expect(($c1['won'] ? 1 : 0) + ($m1['won'] ? 1 : 0))->toBe(1);
-        expect(($c1['status'] === 'node_full' ? 1 : 0) + ($m1['status'] === 'node_full' ? 1 : 0))->toBe(1);
+        expect(($c1['won'] ? 1 : 0) + ($m1['won'] ? 1 : 0))->toBe(1, json_encode([$c1, $m1]));
+        expect(($c1['status'] === 'node_full' ? 1 : 0) + ($m1['status'] === 'node_full' ? 1 : 0))->toBe(1, json_encode([$c1, $m1]));
     } finally {
         @unlink($dbPath);
         @unlink($tmpDir.'/setup.php');
