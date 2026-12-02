@@ -42,7 +42,7 @@ UsePAM yes
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 Subsystem sftp internal-sftp
-LogLevel ERROR
+LogLevel VERBOSE
 PermitRootLogin no
 AllowUsers orbit
 SSHD

@@ -53,9 +53,14 @@ install -o root -g caddy -m 0640 "$base/base-caddyfile" /etc/caddy/Caddyfile
 systemctl start caddy.service
 
 if [[ $owner == stock-php ]]; then
-    as_orbit ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=5 -o IdentitiesOnly=yes \
-        -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$base/ssh/known_hosts" \
-        -i /etc/orbit/swamp-role-worker/ssh-identity "orbit@$GATEWAY_ADDRESS" sudo -n true >"$base/ssh-ready.log" 2>&1
+    if ! timeout 15 bash -c '
+        until as_orbit ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=4 -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$1/ssh/known_hosts" \
+            -i /etc/orbit/swamp-role-worker/ssh-identity "orbit@$GATEWAY_ADDRESS" sudo -n true; do sleep .3; done
+    ' _ "$base" >"$base/ssh-ready.log" 2>&1; then
+        printf 'metrics fixture: stock-ssh-readiness\n'
+        exit 1
+    fi
     export SWAMP_HOME="$base/swamp" SWAMP_CONFIG_DIR="$base/config" DENO_DIR="$base/swamp/deno-cache"
     export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
     export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
@@ -68,8 +73,9 @@ if [[ $owner == stock-php ]]; then
             --club-api-key-file "$SWAMP_API_KEY_FILE" --trusted-hosts swamp.orbit --remote-only
     ) >"$base/serve.log" 2>&1 &
     timeout 20 bash -c 'until curl --noproxy "*" -fs -o /dev/null http://127.0.0.1:9418/ready; do sleep .3; done'
+    # Publication dispatches a Metrics workflow, a Caddy workflow, and a leaf behavior.
     as_orbit swamp worker connect ws://127.0.0.1:9418 --token-file="$base/enrollment.token" --server-token-file="$base/worker-access.token" \
-        --cache-dir="$base/worker-cache" --concurrency 2 --label role=swamp --label node=1 >"$base/worker.log" 2>&1 &
+        --cache-dir="$base/worker-cache" --concurrency 3 --label role=swamp --label node=1 >"$base/worker.log" 2>&1 &
     timeout 20 bash -c '
         until as_orbit swamp worker list --server ws://127.0.0.1:9418 --token-file "$1/serve-driver.token" --json >"$1/workers.json" 2>"$1/list.log" &&
             python3 -c "import json,sys; assert \"swamp\" in str(json.load(sys.stdin))" <"$1/workers.json" 2>/dev/null; do sleep .5; done

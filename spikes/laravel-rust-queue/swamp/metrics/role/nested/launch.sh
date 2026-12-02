@@ -37,6 +37,7 @@ if [[ $owner == stock-php ]]; then
     swamp worker token create metrics-role-worker --duration 1d --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$base/enrollment.token"
 fi
 
+touch "$base/"{systemd,runtime,sshd,ssh-ready,swamp-ready,swamp-websocket,nats,rust,executor}.log
 sudo -n timeout --kill-after=5 535 bash -s "$base" "$owner" "$bundle" <<'OUTER'
 set -eu
 base=$1 owner=$2 bundle=$3

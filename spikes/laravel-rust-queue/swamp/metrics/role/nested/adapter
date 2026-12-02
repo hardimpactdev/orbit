@@ -38,6 +38,10 @@ for path in sorted([*base.glob("*.log"), *app_logs.glob("laravel*.log")]):
         r"operation\.(?:native_failed|timed_out)|swamp\.(?:start_(?:unavailable|uncertain|job_failed|rejected)|vault_sync_unavailable)|"
         r"Permission denied|Connection refused|configuration failed|config is not valid JSON|"
         r"SSL certificate problem|Failed to connect|no matching worker|no ready worker|"
+        r"Host key verification failed|Connection closed|bad ownership or modes|a password is required|"
+        r"accepted publickey|session opened|session closed|invalid user|user not allowed|preauth|"
+        r"kex_exchange_identification|fork failed|resource temporarily unavailable|no such file or directory|"
+        r"failed to mount|failed to start|failed to create|failed to set up|"
         r"timed out waiting for (?:an? )?(?:available |matching )?worker(?: slot)?|"
         r"not found|exit code [0-9]+|timed out|mount point busy|certificate\.request_invalid|address already in use|"
         r'"stage":"(?:connect|submit|receive)"',
