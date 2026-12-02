@@ -47,10 +47,8 @@
     "instance.complete": {
       "blockers": [
         "The disposable fixture driver must be implemented and staged under the shared fleet lock.",
-        "R5 requires prepared clone and correlated zero-order, zero-receipt and zero-product-Swamp observations. Candidate requires the R5 Gateway binding.",
-        "PHP admission must bind Rust ownership and checked outcome projection must complete before delivery acknowledgement.",
-        "R5 requires zero-step recovery and timeout hooks.",
-        "R5 public admission and worker compatibility are wired. Live parity requires a retained clone from a real ended seeded create with live T3 and no Fleet debt."
+        "R5 public admission and worker compatibility are wired. Live parity requires a retained clone from a real ended seeded create with live T3 and no Fleet debt.",
+        "R5 still needs correlated zero-order, zero-receipt, and zero-product-Swamp observations on a real retained clone."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:27:43Z",
@@ -64,7 +62,7 @@
       },
       "family": "instance",
       "implementation": {
-        "commit": "c01c7d3a33",
+        "commit": "ea52d09232",
         "missing_primitives": [
           "Composed only: Guest inventory, workspace ownership traversal, runtime setup and PHP check, guest manager reload, and complete unit diagnostics"
         ],
@@ -1137,5 +1135,5 @@
   },
   "owner_instance": "mig-instance-fleet",
   "schema_version": 1,
-  "updated_at": "2026-12-02T18:45:02Z"
+  "updated_at": "2026-12-02T18:45:51Z"
 }
