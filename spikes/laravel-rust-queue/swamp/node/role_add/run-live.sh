@@ -26,7 +26,11 @@ nested() {
 
 repo=$(nested 'umask 077; mktemp -d /home/orbit/node-php-proof.XXXXXXXX')
 [[ "$repo" =~ ^/home/orbit/node-php-proof\.[a-zA-Z0-9]{8}$ ]]
+artifact=
 retire_repo() {
+    if [[ -n "$artifact" ]]; then
+        rm -f -- "$artifact"
+    fi
     nested "rm -rf -- '$repo' && test ! -e '$repo'"
 }
 trap retire_repo EXIT
@@ -76,9 +80,11 @@ if [[ "$mode" != baseline ]]; then
             exit 1
         }
     fi
-    nested "umask 077; cat > '$repo/bundle/candidate'; chmod 700 '$repo/bundle/candidate'" <&"$candidate_fd"
-    candidate_sha=$(sha256sum "/proc/$$/fd/$candidate_fd" | cut -d' ' -f1)
+    artifact=$(mktemp /home/agent/wave4-candidate.XXXXXXXX)
+    objcopy --strip-debug "/proc/$$/fd/$candidate_fd" "$artifact"
     exec {candidate_fd}<&-
+    candidate_sha=$(sha256sum "$artifact" | cut -d' ' -f1)
+    nested "umask 077; cat > '$repo/bundle/candidate'; chmod 700 '$repo/bundle/candidate'; test \"\$(sha256sum '$repo/bundle/candidate' | cut -d' ' -f1)\" = '$candidate_sha'" <"$artifact"
 fi
 evidence=$(nested "set -eu
     staged='$repo/source/apps/gateway'
