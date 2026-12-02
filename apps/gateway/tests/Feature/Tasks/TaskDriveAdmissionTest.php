@@ -1149,16 +1149,12 @@ it('keeps a group with an unsettled ended=false copy turn counted in-motion and 
     expect(TaskNodeCapacity::inMotion($node->id, excludingGroupId: $group->id))->toBe(0);
     TaskNodeCapacity::assertRoom($node, excludingGroupId: $group->id);
 
-    // Once a subsequent turn settles it, the slot is freed.
-    Operation::query()->create([
-        'kind' => OperationKinds::TasksCopyTurn,
-        'status' => OperationStatus::Succeeded->value,
-        'target_type' => OperationKinds::TaskGroupTarget,
-        'target_id' => $group->id,
-        'triggered_by' => 'test',
-        'input' => [],
-        'state' => ['swamp_run_id' => 'run-124'],
-        'result' => ['ended' => true, 'settled' => [$unsettled->id]],
-    ]);
+    // Destroying the copy Instance releases the Node slot immediately even while the turn has ended=false.
+    Task::withoutEvents(fn () => $group->forceFill([
+        'status' => TaskGroupStatus::Cancelled,
+        'taskable_type' => null,
+        'taskable_id' => null,
+    ])->save());
+    $copy->delete();
     expect(TaskNodeCapacity::inMotion($node->id))->toBe(0);
 });

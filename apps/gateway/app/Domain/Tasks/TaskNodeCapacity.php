@@ -115,7 +115,10 @@ final class TaskNodeCapacity
         $candidateIds = Task::topLevel()
             ->when($excludingGroupId !== null, static fn (Builder $query) => $query->whereKeyNot($excludingGroupId))
             ->when($countedIds !== [], static fn (Builder $query) => $query->whereNotIn('id', $countedIds))
-            ->where($onNode)
+            // Only count an unsettled turn while the task's copy Instance still exists on this Node;
+            // once the copy is destroyed, the Node slot is released immediately.
+            ->where('taskable_type', $instanceMorph)
+            ->whereIn('taskable_id', Instance::query()->select('id')->where('node_id', $nodeId))
             ->whereIn('id', Operation::query()
                 ->select('target_id')
                 ->where('target_type', OperationKinds::TaskGroupTarget)
