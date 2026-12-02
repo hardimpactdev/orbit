@@ -34,6 +34,7 @@ final readonly class ExecutorOrderSigner
         'conn.pairing.issue',
         'conn.project.ensure',
         'conn.session.issue',
+        'directory.publish_if_absent',
         'discard',
         'dns.private.query',
         'docker.container.ensure',

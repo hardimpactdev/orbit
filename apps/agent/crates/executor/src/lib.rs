@@ -60,6 +60,7 @@ impl Run for Families {
     // Restarts and guarded database effects record evidence through the journal callback before they act.
     fn run_noted(&self, order: &VerifiedOrder, note: &dyn Fn(&serde_json::Value) -> Result<(), String>) -> Outcome {
         match order.action() {
+            Action::DirectoryPublishIfAbsent => directory_publish(order, note),
             Action::DockerContainerEnsure => docker_ensure(order),
             Action::DockerContainerRestart => docker_restart(order, note),
             Action::SystemdUnitRestart => unit_restart(order, note),
@@ -91,6 +92,7 @@ impl Run for Families {
             Action::ConnPairingIssue => host(order, orbit_executor_host::pairing_issue, json),
             Action::ConnProjectEnsure => host(order, orbit_executor_host::project_ensure, applied),
             Action::ConnSessionIssue => host(order, orbit_executor_host::session_issue, json),
+            Action::DirectoryPublishIfAbsent => directory_publish(order, &|_| Err("no journal".to_owned())),
             Action::Discard => self.discard(order),
             Action::DnsPrivateQuery => host(order, orbit_executor_host::private_dns_query, json),
             Action::DockerContainerEnsure => docker_ensure(order),
@@ -673,6 +675,17 @@ fn unit_restart(order: &VerifiedOrder, note: &dyn Fn(&serde_json::Value) -> Resu
             Outcome::failed(failure.code)
         },
         output,
+    )
+}
+
+fn directory_publish(order: &VerifiedOrder, note: &dyn Fn(&serde_json::Value) -> Result<(), String>) -> Outcome {
+    let system = orbit_executor_host::NodeSystem::new(bus::BLOBS_PATH);
+    orbit_executor_host::publish_directory(&system, order, note).map_or_else(
+        |failure| {
+            log(&format!("{} {} failed: {}", order.action(), order.operation(), failure.code));
+            Outcome::failed(failure.code)
+        },
+        applied,
     )
 }
 
