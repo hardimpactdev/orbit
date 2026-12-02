@@ -73,7 +73,7 @@ pub async fn settle(
     id: i64,
     deadline_event: bool,
 ) -> laravel::Result<()> {
-    let invalid = || super::engine::fail("engine.local_plan_mismatch");
+    let invalid = || crate::engine::fail("engine.local_plan_mismatch");
     let row = tx.query("select kind, operation_version, parent_operation_id, target_type, target_id, node_id,
         input, state, status, sequence, cast(round(unixepoch(cancel_requested_at, 'subsec') * 1000) as integer) as cancel_ms
         from operations where id = ?")
@@ -104,8 +104,8 @@ pub async fn settle(
         return Err(invalid());
     }
 
-    let started_ms = super::engine::now_ms();
-    let finished_ms = super::engine::now_ms();
+    let started_ms = crate::engine::now_ms();
+    let finished_ms = crate::engine::now_ms();
     let (status, error, result, start, cancel) = match outcome(
         deadline_event,
         row.cancel_ms,
@@ -140,7 +140,49 @@ pub async fn settle(
         .bind(start).bind(finished_ms).bind(cancel).bind(finished_ms).bind(id).bind(row.sequence)
         .statement().await?;
     if updated.rows_affected() != 1 {
-        return Err(super::engine::fail("engine.local_settlement_unconfirmed"));
+        return Err(crate::engine::fail("engine.local_settlement_unconfirmed"));
     }
-    super::firewall_notices::operation(tx, id, false, true).await
+    crate::firewall_notices::operation(tx, id, false, true).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_exporter_kinds_project_only_the_bound_preference() {
+        for (kind, enabled, preference) in [
+            ("metrics.exporter_enable", true, "enabled"),
+            ("metrics.exporter_disable", false, "disabled"),
+        ] {
+            let input = json!({
+                "exporter_node_id": 2, "enabled": enabled,
+                "metrics_address": null, "runtime": null, "service": null,
+            });
+            let state = json!({
+                "engine": {"owner": "rust", "observed_preference": preference},
+                "swamp_run_id": "engine-7",
+            });
+            let mut row = Operation {
+                kind: kind.into(),
+                operation_version: 1,
+                parent_operation_id: None,
+                target_type: "metrics".into(),
+                target_id: 2,
+                node_id: Some(2),
+                input: input.to_string(),
+                state: state.to_string(),
+                status: "queued".into(),
+                sequence: 1,
+                cancel_ms: None,
+            };
+            assert_eq!(
+                metrics_result(7, &row, &state),
+                Some(json!({"node_id": 2, "status": preference, "preference_only": true})),
+            );
+            assert_eq!(metrics_result(8, &row, &state), None);
+            row.input = json!({"exporter_node_id": 2, "enabled": enabled}).to_string();
+            assert_eq!(metrics_result(7, &row, &state), None);
+        }
+    }
 }

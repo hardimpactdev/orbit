@@ -47,7 +47,7 @@ const EVENTS_DELIVER: &str = "orbit.gw.events";
 static STEP_LINE: LazyLock<pcre2::bytes::Regex> =
     LazyLock::new(|| pcre2::bytes::Regex::new(r"\A(\d+):([A-Za-z0-9._-]{1,100})\z").expect("pattern"));
 
-fn fail(e: impl std::fmt::Display) -> laravel::Error {
+pub(crate) fn fail(e: impl std::fmt::Display) -> laravel::Error {
     laravel::abort_with(500, e.to_string())
 }
 
@@ -311,7 +311,7 @@ pub async fn publish_start(id: i64) -> laravel::Result<()> {
 
 /// The first write of a transaction: the Operation's row, as PHP's `lockForUpdate`. SQLite has one writer, so taking it before
 /// any read serializes this transaction against every other process's writes and gives its reads a current snapshot.
-async fn claim(tx: &mut laravel::db::AnyTransaction<'_>, id: i64) -> laravel::Result<()> {
+pub(crate) async fn claim(tx: &mut laravel::db::AnyTransaction<'_>, id: i64) -> laravel::Result<()> {
     tx.query("update operations set id = id where id = ?").bind(id).statement().await?;
     Ok(())
 }

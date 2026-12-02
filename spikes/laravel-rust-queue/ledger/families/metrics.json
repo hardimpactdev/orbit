@@ -120,7 +120,7 @@
     },
     "metrics.exporter_disable": {
       "blockers": [
-        "Archive handler is not wired into the upgraded binary.",
+        "The current PHP Gateway needs the archived preference-only admission and local-plan relay for the paired proof.",
         "Persistent paired Swamp proof on the upgraded runtime is pending."
       ],
       "chart": {
@@ -134,18 +134,20 @@
       "family": "metrics",
       "implementation": {
         "missing_primitives": [],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/core_ops/metrics_exporter.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "metrics.exporter_disable",
-      "stage": "blocked",
+      "stage": "implemented",
       "swamp_proofs": []
     },
     "metrics.exporter_enable": {
       "blockers": [
-        "Archive handler is not wired into the upgraded binary.",
+        "The current PHP Gateway needs the archived preference-only admission and local-plan relay for the paired proof.",
         "Persistent paired Swamp proof on the upgraded runtime is pending."
       ],
       "chart": {
@@ -159,13 +161,15 @@
       "family": "metrics",
       "implementation": {
         "missing_primitives": [],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/core_ops/metrics_exporter.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "metrics.exporter_enable",
-      "stage": "blocked",
+      "stage": "implemented",
       "swamp_proofs": []
     }
   },
