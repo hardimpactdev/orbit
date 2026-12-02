@@ -184,6 +184,7 @@ impl Run for Families {
             Action::SymlinkDigestRead => host(order, orbit_executor_host::symlink_digest_read, json),
             Action::SymlinkPublishIfAbsent => host(order, orbit_executor_host::symlink_publish_if_absent, applied),
             Action::SystemdManagerEnsure => host(order, orbit_executor_host::manager_ensure, applied),
+            Action::SystemdTransientExecRead => host(order, orbit_executor_host::transient_exec_read, json),
             Action::SystemdUnitEnsure => host(order, orbit_executor_host::unit_ensure_answer, ensured),
             Action::SystemdUnitRead => host(order, orbit_executor_host::unit_read, output),
             Action::SystemdUnitRestart => unit_restart(order, &|_| Err("no journal".to_owned())),

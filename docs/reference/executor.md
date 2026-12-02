@@ -222,6 +222,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `symlink.digest.read` | One symlink bound to the digest of its resolved file | Built ([contract](#host-identity-and-network-checks)) | CLI link check of `node.converge` |
 | `symlink.publish_if_absent` | Publish one symlink at a vacant name. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `systemd.manager.ensure` | The systemd manager on the machine: its unit files are loaded, so no unit answers `NeedDaemonReload=yes` | Built; [its contract](#the-systemd-manager) | The explicit `daemon-reload` of schedule create, schedule destroy and an instance server switch |
+| `systemd.transient.exec.read` | One transient service's invocation and main process result from the systemd manager | Built. [Its contract](#transient-service-observation) | Observe an admitted transient invocation |
 | `systemd.unit.ensure` | One unit: enabled, running or stopped. `reset_failed` clears a failed unit. `try_restart` restarts only the invocation read just before the command, and a stopped unit stays stopped | Built; [its contract](#the-systemd-manager) | `process.ensure_state` for units, `schedule.ensure_timer`, the pool units of `route.publish_site`, the unit starts of `instance.t3` and `instance.fleet_ready` |
 | `systemd.unit.read` | The load, active and boot state of one unit and its run's `InvocationID`, read only; with `replay` (feature `systemd.unit.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#systemdunitread-and-restart-parity) | `process.read_instance` for units |
 | `systemd.unit.restart` | One run of one unit, restarted at most once per order; with `parity` (feature `systemd.unit.restart_parity`) once per order, as `process.restart` restarts a unit | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
@@ -1504,6 +1505,12 @@ They meet the [five conditions](#what-a-primitive-may-be). Each acts on one run 
 `systemd.unit.restart` with `expect_invocation` and local `at` takes a nonzero 32-digit lowercase hexadecimal invocation ID. It verifies the local guest and checks that the unit is active in that invocation before journaling the attempt. It reads the invocation again before `systemctl try-restart --no-block`. A stale invocation fails `unit.invocation_changed`. Recovery with a matching note reads for a new active invocation in the recorded host boot and guest init, identified by its PID, start time and UTS namespace. A missing or mismatched note fails `unit.restart_unresolved`. The Gateway supplies the expected invocation, the unit, and the budget. The feature is `systemd.unit.restart_guest_guard`.
 
 A guarded guest restart can also take `expect_members`, a sorted list of 1 to 256 distinct nonzero guest PIDs. The executor re-reads the active unit’s cgroup before the restart and requires the exact members with zero child cgroups. A changed membership or any child cgroup fails `unit.members_changed`. An unreadable cgroup fails `unit.members_unreadable`. The Gateway decides which members can be interrupted. The feature is `systemd.unit.restart_guest_members`.
+
+#### Transient service observation
+
+`systemd.transient.exec.read` takes one plain service `unit`, expected `boot_id`, `launch_id`, optional `invocation_id`, and `budget_ms` from 1,000 to 300,000. IDs are 32 lowercase hexadecimal digits. The service must be transient and have the manager description `transient execution <launch_id>`. A supplied invocation ID must match exactly.
+
+The read reports `pending`, `running`, `exited`, `signalled`, or `timed_out` and includes the identity. Terminal evidence includes `exit_monotonic_us` and the exit code or signal where available. `boot_changed` means the previous boot ended. `absent` means the manager currently shows an unloaded, inactive service with no job. The caller needs its durable launch record to determine the outcome of an earlier request. A mismatch or incomplete observation fails the read.
 
 #### systemd.unit.read and restart parity
 

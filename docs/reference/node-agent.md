@@ -98,6 +98,8 @@ A Docker-enabled executor that supports guarded removal lists `docker.container.
 
 For guarded unit installation and removal on the Node, check the capability report for `file.ensure.path_guard`, `file.read_root`, `systemd.manager.ensure_force` and `systemd.unit.read_runtime`. The report identifies support for these options on the selected Node. [Host action contracts](/reference/executor#the-host-family)
 
+The `systemd.transient.exec.read` action checks the boot and launch identity of one transient systemd service before reporting its state. [Transient service observation](/reference/executor#transient-service-observation)
+
 The observer listens on no network port. To build and test the agent workspace, see [Bun and Rust projects](/reference/bun-and-rust-projects#node-agent).
 
 Check a Node's report for the action or feature you need. Look for `file.download.ensure` to download a file and verify its digest, or `git.blob.read` to read part of a file at a specific commit. The `file.line.ensure_existing` feature lets you replace a line in a named section after checking the file's digest. The `file.line.ensure_first_key` feature replaces the first matching row or prepends a missing row under the same digest guard. The `wireguard.link.read` action reports the administrative link state and installed public key. Look for `systemd.unit.ensure_try_restart_at` to try-restart the observed service invocation inside a running guest. [Executor action contracts](/reference/executor#primitives)

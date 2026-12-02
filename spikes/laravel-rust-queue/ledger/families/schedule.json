@@ -151,7 +151,7 @@
     },
     "schedule.run": {
       "blockers": [
-        "The landed seal delivers private output to the Gateway. The candidate needs recipient-bound private input to the Node and signed transient execution that can identify, observe and stop the exact invocation."
+        "The signed transient read checks the boot, launch and optional invocation ID before it reports manager evidence. The candidate still needs recipient-bound private input, transient start and exact stop."
       ],
       "chart": {
         "blob_sha": "ad182d72ef1b664b8fba7ac3693025a5295bfb80",
@@ -166,7 +166,6 @@
         "missing_primitives": [
           "Node-bound protected stdin",
           "systemd.transient.exec.start",
-          "systemd.transient.exec.read",
           "systemd.transient.exec.stop"
         ],
         "rust_modules": [],

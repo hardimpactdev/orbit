@@ -400,6 +400,8 @@ actions! {
     SymlinkPublishIfAbsent = "symlink.publish_if_absent", Host, Node, fenced;
     /// Converge the systemd manager so it has loaded its unit files (ADR 0271 N3). Its target is the Node.
     SystemdManagerEnsure = "systemd.manager.ensure", Host, Node, fenced;
+    /// Read one exact transient service, including its main process result from the manager.
+    SystemdTransientExecRead = "systemd.transient.exec.read", Host, Node, read_only;
     /// Converge one systemd unit to enabled or disabled, running or stopped (ADR 0271 N3). Its target is the Node.
     SystemdUnitEnsure = "systemd.unit.ensure", Host, Node, fenced;
     /// Read one systemd unit's load, active and boot state and its run's `InvocationID` (ADR 0271 N3). Read-only. Its target

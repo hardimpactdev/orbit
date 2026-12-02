@@ -125,6 +125,7 @@ final readonly class ExecutorOrderSigner
         'symlink.digest.read',
         'symlink.publish_if_absent',
         'systemd.manager.ensure',
+        'systemd.transient.exec.read',
         'systemd.unit.ensure',
         'systemd.unit.read',
         'systemd.unit.restart',
