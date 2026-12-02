@@ -97,6 +97,18 @@ run_owner() {
             orbit grep -E '^(gateway (launch|runtime) error line [0-9]+|artifact readiness: (Caddy|curl) exit [0-9]+)$' "$base/launch.err" >&2 || true
         fi
         if [[ $scenario == conn_server_rollout ]] && (( original != 0 && owns_base )); then
+            orbit python3 -c '
+import json, re, sqlite3, sys
+db = sqlite3.connect("file:" + sys.argv[1] + "/gateway.sqlite?mode=ro", uri=True)
+def label(value):
+    return value if value and re.fullmatch(r"[a-z0-9_.-]{1,128}", value) else None
+for name, status, code in db.execute("SELECT name, status, error_code FROM operation_engine_steps ORDER BY id"):
+    print(json.dumps({"step": label(name), "status": label(status), "error_code": label(code)}))
+' "$base" >&2 2>/dev/null || true
+            for name in "${owned_nodes[@]}"; do
+                incus exec "$name" -- journalctl -u orbit-executor --no-pager -o cat -n 100 2>/dev/null |
+                    grep -Eo '(systemd.unit.exec_start.read|archive.member.read|http.probe) [0-9]+ failed: [a-z0-9_.-]+' >&2 || true
+            done
             for phase in create before request terminal observe cleanup; do
                 orbit grep -E '^Conn Server fixture [a-z]+ failed at line [0-9]+$' "$base/$phase.log" >&2 2>/dev/null || true
                 orbit grep -Eio 'permission denied|no such file or directory|command not found|connection refused|host key verification failed|SQLSTATE|RuntimeException|TypeError|AssertionError|undefined (method|property|variable)' "$base/$phase.log" >&2 2>/dev/null || true
