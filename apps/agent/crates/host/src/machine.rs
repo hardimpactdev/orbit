@@ -63,14 +63,14 @@ struct Marker {
     boot_id: String,
 }
 
-/// Reads the kernel boot id. The input is `{}`. Changes nothing.
+/// Reads the kernel boot id. The order may omit input or send an empty object. Changes nothing.
 ///
 /// # Errors
 ///
-/// `host.input_invalid` for an input other than an empty object, and `machine.boot_read_failed` when
+/// `host.input_invalid` for fields or another input shape, and `machine.boot_read_failed` when
 /// `/proc/sys/kernel/random/boot_id` is missing, a link, or not one UUID line.
 pub fn boot_read(system: &impl System, input: &serde_json::Value) -> Result<BootId, Failure> {
-    if input.as_object().is_none_or(|fields| !fields.is_empty()) {
+    if !input.is_null() && input.as_object().is_none_or(|fields| !fields.is_empty()) {
         return Err(invalid("input"));
     }
     Ok(BootId {

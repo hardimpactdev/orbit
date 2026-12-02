@@ -180,7 +180,7 @@ pub use unit_failed::{unit_failed_list, FailedUnits};
 pub use unit_once::{unit_restart, unit_signal};
 pub use unit_parity::{unit_read, Attempt};
 pub use unit_transient::{transient_exec_read, transient_exec_stop};
-pub use unit_transient_launch::{transient_exec_available, transient_exec_start};
+pub use unit_transient_launch::{transient_exec_identity, transient_exec_start};
 pub use postgres_load::postgres_plain_load;
 pub use postgres_managed::{postgres_catalog_read, postgres_row_update};
 pub use postgres_removal::{postgres_database_drop, postgres_database_guard, postgres_role_drop, postgres_role_read};

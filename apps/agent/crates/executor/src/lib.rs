@@ -702,10 +702,10 @@ fn transient_start(order: &VerifiedOrder, note: &dyn Fn(&serde_json::Value) -> R
     )
 }
 
-fn transient_runtime_available() -> bool {
+fn transient_runtime_identity() -> Option<(String, String)> {
     let system = orbit_executor_host::NodeSystem::new(bus::BLOBS_PATH);
     let (catalogue, recipient) = transient_paths();
-    orbit_executor_host::transient_exec_available(&system, &catalogue, &recipient)
+    orbit_executor_host::transient_exec_identity(&system, &catalogue, &recipient)
 }
 
 fn transient_paths() -> (String, String) {
