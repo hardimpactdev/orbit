@@ -167,6 +167,8 @@ actions! {
     AccountEnsure = "account.ensure", Host, Node, fenced;
     /// Read the uid, primary group and home of one account through the host's NSS (ADR 0271 N3). Read-only. Its target is the Node.
     AccountRead = "account.read", Host, Node, read_only;
+    /// Apply one exact Debian package change under the frontend lock. Its target is the Node.
+    AptApply = "apt.apply", Host, Node, fenced, at_most_once;
     /// Refresh one system APT source list. Its target is the Node.
     AptIndexRefresh = "apt.index_refresh", Host, Node, fenced;
     /// Read the host APT version. Its target is the Node.

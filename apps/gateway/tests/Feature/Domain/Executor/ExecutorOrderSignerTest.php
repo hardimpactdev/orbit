@@ -117,6 +117,18 @@ it('signs the guest session terms and exact Incus target for the serving Node', 
         ->and($payload['input'])->toBe($input);
 });
 
+it('signs the prior APT coordinate, hold and desired change for one Node', function (): void {
+    [$secret, $public] = executor_test_keypair();
+    $input = ['package' => 'tree', 'expected' => ['coordinate' => '2.1.1-2', 'held' => false],
+        'desired' => ['state' => 'absent']];
+    $order = (new ExecutorOrderSigner($secret))->signStep(executor_operation(), 7, 'remove', 'apt.apply', '7', $input);
+    [$payload, $bytes, $signature] = executor_split($order->wire);
+
+    expect(sodium_crypto_sign_verify_detached($signature, $bytes, $public))->toBeTrue()
+        ->and($payload)->toMatchArray(['action' => 'apt.apply', 'node' => '7', 'target' => '7', 'operation' => '42:remove'])
+        ->and($payload['input'])->toBe($input);
+});
+
 it('gives every order a new nonce', function (): void {
     [$secret] = executor_test_keypair();
     $signer = new ExecutorOrderSigner($secret);

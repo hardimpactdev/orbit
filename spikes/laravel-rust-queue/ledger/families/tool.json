@@ -86,7 +86,6 @@
     },
     "tool.converge": {
       "blockers": [
-        "Receipt-fenced APT install that checks the expected prior coordinate and hold state and limits the live transaction to the approved package and pin under APT serialization.",
         "Stock-equivalent bounded refresh of the configured default APT sources, or proof that the qualified fixture has exactly one applicable source file.",
         "Define parity for apt.plan_too_large before selecting the Rust owner for an oversized plan."
       ],
@@ -103,9 +102,7 @@
       "family": "tool",
       "implementation": {
         "commit": null,
-        "missing_primitives": [
-          "Receipt-fenced APT install that checks the expected prior coordinate and hold state and limits the live transaction to the approved package and pin under APT serialization."
-        ],
+        "missing_primitives": [],
         "rust_modules": [],
         "status": "blocked",
         "uses_laravel_rust_012": false,
@@ -117,7 +114,6 @@
     },
     "tool.install": {
       "blockers": [
-        "Receipt-fenced APT install that checks the expected prior coordinate and hold state and limits the live transaction to the approved package and pin under APT serialization.",
         "Define parity for apt.plan_too_large before selecting the Rust owner for an oversized plan."
       ],
       "chart": {
@@ -133,9 +129,7 @@
       "family": "tool",
       "implementation": {
         "commit": null,
-        "missing_primitives": [
-          "Receipt-fenced APT install that checks the expected prior coordinate and hold state and limits the live transaction to the approved package and pin under APT serialization."
-        ],
+        "missing_primitives": [],
         "rust_modules": [],
         "status": "blocked",
         "uses_laravel_rust_012": false,
@@ -189,7 +183,6 @@
     },
     "tool.remove": {
       "blockers": [
-        "Receipt-fenced removal that checks the expected prior coordinate and hold state under the package database lock and retains conffiles.",
         "Define parity for apt.plan_too_large before selecting the Rust owner for an oversized plan."
       ],
       "chart": {
@@ -205,9 +198,7 @@
       "family": "tool",
       "implementation": {
         "commit": null,
-        "missing_primitives": [
-          "Receipt-fenced removal that checks the expected prior coordinate and hold state under the package database lock and retains conffiles."
-        ],
+        "missing_primitives": [],
         "rust_modules": [],
         "status": "blocked",
         "uses_laravel_rust_012": false,
@@ -219,7 +210,6 @@
     },
     "tool.update": {
       "blockers": [
-        "Receipt-fenced APT install that checks the expected prior coordinate and hold state and limits the live transaction to the approved package and pin under APT serialization.",
         "Define parity for apt.plan_too_large before selecting the Rust owner for an oversized plan."
       ],
       "chart": {
@@ -235,9 +225,7 @@
       "family": "tool",
       "implementation": {
         "commit": null,
-        "missing_primitives": [
-          "Receipt-fenced APT install that checks the expected prior coordinate and hold state and limits the live transaction to the approved package and pin under APT serialization."
-        ],
+        "missing_primitives": [],
         "rust_modules": [],
         "status": "blocked",
         "uses_laravel_rust_012": false,
@@ -250,5 +238,5 @@
   },
   "owner_instance": "mig-node-tool",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:27:55Z"
+  "updated_at": "2026-12-02T19:00:55Z"
 }

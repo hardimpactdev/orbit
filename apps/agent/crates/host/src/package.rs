@@ -45,10 +45,10 @@ struct Absent {
 }
 
 /// The installed package, from the rows `dpkg-query` answered.
-struct Installed {
-    version: String,
+pub(crate) struct Installed {
+    pub(crate) version: String,
     /// Any installed row is `hold ok installed`.
-    held: bool,
+    pub(crate) held: bool,
 }
 
 /// The package database observation for one package name.
@@ -194,7 +194,7 @@ fn absent(system: &impl System, package: &str) -> Result<u32, Failure> {
 }
 
 /// The installed version, or `None` when the package is not installed. Configuration files left behind count as absent.
-fn read(system: &impl System, package: &str) -> Result<Option<Installed>, Failure> {
+pub(crate) fn read(system: &impl System, package: &str) -> Result<Option<Installed>, Failure> {
     let absent = format!("dpkg-query: no packages found matching {package}");
     match system.run_clean(QUERY, &query_argv(package)) {
         Ok(stdout) => parse_rows(package, &stdout),

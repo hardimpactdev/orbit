@@ -107,22 +107,17 @@ pub fn apt_plan(system: &impl System, input: &serde_json::Value) -> Result<Plan,
             if !package_ok(&package) {
                 return Err(invalid("package"));
             }
-            // Exact-name patterns disable APT's legacy regex and trailing +/− interpretation.
-            let exact = format!("?exact-name({package})");
-            strings(&[
-                "/usr/bin/env",
-                "LC_ALL=C",
-                "/usr/bin/apt-get",
-                "--simulate",
-                "remove",
-                "--",
-                &exact,
-            ])
+            plan_remove_argv(&package)
         }
     };
     let stdout = system
         .run_clean(Duration::from_secs(120), &argv)
         .map_err(|_| plan_failed())?;
+    parse_plan(&stdout, &mut plan)?;
+    Ok(plan)
+}
+
+fn parse_plan(stdout: &str, plan: &mut Plan) -> Result<(), Failure> {
     for line in stdout.lines() {
         if let Some(row) = line.strip_prefix("Inst ") {
             let (package, rest) = plan_row(row)?;
@@ -147,7 +142,20 @@ pub fn apt_plan(system: &impl System, input: &serde_json::Value) -> Result<Plan,
             plan.remove.push(plan_row(row)?.0.to_owned());
         }
     }
-    Ok(plan)
+    Ok(())
+}
+
+fn plan_remove_argv(package: &str) -> Vec<String> {
+    // Exact-name patterns disable APT's legacy regex and trailing +/− interpretation.
+    strings(&[
+        "/usr/bin/env",
+        "LC_ALL=C",
+        "/usr/bin/apt-get",
+        "--simulate",
+        "remove",
+        "--",
+        &format!("?exact-name({package})"),
+    ])
 }
 
 fn plan_row(row: &str) -> Result<(&str, &str), Failure> {
@@ -323,3 +331,7 @@ fn object<T: serde::de::DeserializeOwned>(input: &serde_json::Value) -> Result<T
     }
     parse(input).map_err(|_| invalid("input"))
 }
+
+#[path = "apt_apply.rs"]
+mod apply;
+pub use apply::apt_apply;

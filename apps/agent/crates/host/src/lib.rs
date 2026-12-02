@@ -149,7 +149,7 @@ pub use mysql::{mysql_database_ensure, mysql_dump, mysql_grant_ensure, mysql_res
 pub use dotenv::dotenv_ensure;
 pub use download::download_ensure;
 pub use file::file_ensure;
-pub use apt::{apt_index_refresh, apt_manager_version, apt_plan, ManagerVersion, Plan};
+pub use apt::{apt_apply, apt_index_refresh, apt_manager_version, apt_plan, ManagerVersion, Plan};
 pub use conditional::{file_create_if_absent, file_delete_if_digest, symlink_publish_if_absent};
 pub use observe::{platform_read, private_dns_query, symlink_digest_read};
 pub use private_file::{authorized_key_ensure, private_file_match, sealed_file_ensure};
