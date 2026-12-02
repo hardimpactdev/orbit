@@ -56,10 +56,21 @@ struct ReadInput {
     /// Stash commits whose entries `stashes` leaves out, before any bound: a list, or a blob of a JSON list.
     #[serde(default, deserialize_with = "crate::given")]
     stashes_except: Option<Except>,
+    /// A page of all untracked paths, including ignored entries, with directory markers and original bytes.
+    #[serde(default, deserialize_with = "crate::given")]
+    others_page: Option<OthersPage>,
     /// The file of ignore patterns every call reads as `core.excludesFile`, an absolute path (feature
     /// `git.worktree.excludes_file`).
     #[serde(default, deserialize_with = "crate::given")]
     excludes_file: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OthersPage {
+    #[serde(default)]
+    skip: usize,
+    limit: usize,
 }
 
 /// The paths of `untracked_except`, or the commits of `stashes_except`.
@@ -153,6 +164,11 @@ pub struct Bounded<T> {
 pub enum Worktree {
     /// Nothing is at the path.
     Absent,
+    /// One page of the untracked entries as named by Git.
+    Others {
+        entries_hex: Vec<String>,
+        next_skip: Option<usize>,
+    },
     /// A work tree is there.
     Present {
         /// The commit `HEAD` names, `None` before the first commit.
@@ -228,6 +244,14 @@ pub fn worktree_read(system: &NodeSystem, input: &Value) -> Result<Worktree, Fai
         .as_deref()
         .map(|file| crate::path(file, "excludes_file"))
         .transpose()?;
+    if let Some(page) = input.others_page.as_ref() {
+        if !(1..=128).contains(&page.limit) || input.account.is_none() || input.budget_ms.is_none()
+            || input.against.is_some() || input.counts_only || input.renames || input.optioned()
+            || input.excludes_file.is_some()
+        {
+            return Err(crate::invalid("others_page requires a host account and budget, a limit from 1 to 128, and no other read options"));
+        }
+    }
     let (except, stashes_except) = options(system, &input)?;
     let system = &system
         .checkout_account(input.account.as_ref(), input.at.as_ref())?
@@ -242,6 +266,12 @@ pub fn worktree_read(system: &NodeSystem, input: &Value) -> Result<Worktree, Fai
             "git.repository_refused",
             "the work tree uses a split index",
         ));
+    }
+    if let Some(page) = input.others_page {
+        let system = system.capped(crate::tree::MAX_CAPTURE);
+        let bytes = system.bytes(CODE, &tree, &["ls-files", "-z", "--others", "--directory"])?;
+        let (entries_hex, next_skip) = crate::tree::page(&system, &bytes, page.skip, page.limit, CODE)?;
+        return Ok(Worktree::Others { entries_hex, next_skip });
     }
     if input.counts_only {
         return counted(system, &tree, &input);

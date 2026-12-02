@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::{commit, invalid, parse, path, Failure, HostAccount, NodeSystem};
 
 const CODE: &str = "git.tree_read_failed";
-const MAX_CAPTURE: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_CAPTURE: usize = 8 * 1024 * 1024;
 const PAGE_BYTES: usize = 24 * 1024;
 
 #[derive(Debug, Deserialize)]
@@ -79,8 +79,16 @@ fn read(
             revision,
         ],
     )?;
+    let (directories_hex, next_skip) = page(system, &bytes, skip, limit, CODE)?;
+    Ok(DirectoryPage { directories_hex, next_skip })
+}
+
+/// Split bounded NUL-delimited output into a page without interpreting the entry bytes.
+pub(crate) fn page(
+    system: &NodeSystem, bytes: &[u8], skip: usize, limit: usize, code: &'static str,
+) -> Result<(Vec<String>, Option<usize>), Failure> {
     if !bytes.is_empty() && bytes.last() != Some(&0) {
-        return Err(Failure::new(CODE, "directory listing ended inside a path"));
+        return Err(Failure::new(code, "listing ended inside a path"));
     }
     let mut entries = crate::entries(&bytes).skip(skip).peekable();
     let mut directories_hex = Vec::new();
@@ -101,14 +109,11 @@ fn read(
     }
     if entries.peek().is_some() && directories_hex.is_empty() {
         return Err(Failure::new(
-            CODE,
-            "one directory path exceeded the page bound",
+            code,
+            "one path exceeded the page bound",
         ));
     }
     let next_skip = entries.peek().map(|_| skip + directories_hex.len());
     system.within_budget()?;
-    Ok(DirectoryPage {
-        directories_hex,
-        next_skip,
-    })
+    Ok((directories_hex, next_skip))
 }

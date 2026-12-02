@@ -823,6 +823,7 @@ mod tests {
             "git.checkout.guard_head",
             "git.worktree.renames",
             "git.worktree.counts_only",
+            "git.worktree.others_page",
             "git.worktree.lossy_names",
             "git.worktree.untracked_except",
             "git.worktree.heads_bound",

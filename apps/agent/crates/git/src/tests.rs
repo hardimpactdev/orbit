@@ -8222,3 +8222,31 @@ fn host_checkout_pins_the_account_and_refuses_a_held_worktree_lock() {
     assert_eq!(done.head.as_deref(), Some(first.as_str()));
     assert_eq!(checkout(&s.system, &order).unwrap().changes, 0);
 }
+
+#[test]
+fn untracked_directory_pages_include_ignored_entries_and_preserve_original_bytes() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let s = scratch();
+    let (tree, _, _) = work(&s);
+    let account = Command::new(GETENT)
+        .args(["passwd", &unsafe { libc::geteuid() }.to_string()])
+        .output()
+        .unwrap();
+    assert!(account.status.success());
+    let account = String::from_utf8(account.stdout).unwrap();
+    let fields = account.trim_end_matches('\n').split(':').collect::<Vec<_>>();
+    std::fs::write(tree.join(".git/info/exclude"), "ignored/\n").unwrap();
+    std::fs::create_dir(tree.join("ignored")).unwrap();
+    std::fs::write(tree.join("ignored/file"), "ignored").unwrap();
+    std::fs::write(tree.join(std::ffi::OsStr::from_bytes(b"raw\n\xff")), "").unwrap();
+    let order = |skip| json!({
+        "worktree": tree, "budget_ms": 5000,
+        "account": {"name": fields[0], "uid": fields[2].parse::<u32>().unwrap(), "gid": fields[3].parse::<u32>().unwrap(), "home": fields[5]},
+        "others_page": {"skip": skip, "limit": 1}
+    });
+    let page = |skip| serde_json::to_value(worktree_read(&s.system, &order(skip)).unwrap()).unwrap();
+    assert_eq!(page(0), json!({"state": "others", "entries_hex": ["69676e6f7265642f"], "next_skip": 1}));
+    assert_eq!(page(1), json!({"state": "others", "entries_hex": ["7261770aff"], "next_skip": null}));
+    assert_eq!(page(2), json!({"state": "others", "entries_hex": [], "next_skip": null}));
+}
