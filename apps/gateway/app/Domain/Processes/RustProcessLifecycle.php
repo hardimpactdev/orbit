@@ -50,7 +50,7 @@ final readonly class RustProcessLifecycle
         }
         $features = ['systemd.unit.strict_parity', 'systemd.manager.ensure_files'];
         $features = [...$features, ...match ($kind) {
-            'process.create' => ['systemd.manager.ensure_force'],
+            'process.create' => ['systemd.manager.ensure_force', 'file.ensure.path_guard'],
             'process.destroy' => ['systemd.unit.read_runtime', 'systemd.unit.ensure_reset_failed'],
             'process.update' => ['systemd.manager.ensure_force', 'systemd.unit.ensure_try_restart', 'file.read_root'],
         }];
@@ -77,10 +77,11 @@ final readonly class RustProcessLifecycle
         $marker = self::marker($id);
         $plan = $updating
             ? ['check-mount' => self::readFile('/', ['state' => 'present', 'type' => 'directory'])]
-            : ['check-unit-path' => self::readFile($path, ['state' => 'absent'])];
+            : [];
         $plan['publish-unit'] = ['action' => 'file.ensure', 'input' => [
             'path' => $path, 'state' => 'file', 'content' => ['blob' => ['base64' => base64_encode($unitBytes)]],
             'owner' => ['user' => 'root', 'group' => 'root', 'mode' => '0644'],
+            ...($updating ? [] : ['expect_absent' => true]),
         ]];
         $plan['load-unit-file'] = [...self::manager($unit, $marker), 'when' => ['step' => 'publish-unit', 'changed' => true]];
         $read = ['action' => 'systemd.unit.read', 'input' => ['unit' => $unit, 'budget_ms' => self::Budget]];
@@ -184,7 +185,7 @@ final readonly class RustProcessLifecycle
     {
         return match ($name) {
             'check-mount' => 'Check required mounts',
-            'check-unit-path', 'publish-unit', 'load-unit-file', 'pin-invocation', 'apply-unit' => 'Apply the unit',
+            'publish-unit', 'load-unit-file', 'pin-invocation', 'apply-unit' => 'Apply the unit',
             'activate-unit-file', 'reload-manager', 'clear-reload-marker' => 'Reload systemd',
             'restart-pinned-run' => 'Restart if changed',
             'final-stop', 'stop-unit' => 'Stop the unit',
