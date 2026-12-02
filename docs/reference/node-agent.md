@@ -20,6 +20,8 @@ The Gateway selects the [receipt-bound Tool and Router plans](/reference/gateway
 
 The executor's authenticated PostgreSQL and Valkey actions connect inside the named Docker run. They use a separate Node encryption key for inbound credentials. The Gateway signing key verifies order authority. The Valkey endpoint probe checks Docker's published TCP binding for the named run and sends PING over a fresh unauthenticated socket. [Database actions bound to a container run](/reference/executor#database-actions-bound-to-a-container-run)
 
+Fresh Valkey provisioning requires the Docker and host actions for a dedicated volume, exclusive ACL creation, configured container health and both published endpoint checks. The Node reports each action in its executor capabilities. [Fresh Valkey provisioning](/reference/gateway-engine#fresh-valkey-provisioning-in-the-development-spike)
+
 Managed PostgreSQL removal requires `postgres.database.guard`, `postgres.database.drop` and `postgres.role.drop` from the host family, and a Docker family report that supports journaled container inspection with labels. Provision the executor recipient key before selecting the Rust handler. The host family reports `postgres.role.read` for preflight of a named role in the inspected PostgreSQL run.
 
 A host executor reporting `config.caddy_staged_publication` can validate a staged Caddyfile, promote it under a revision guard, and reload the named service. [Staged Caddy publication](/reference/executor#staged-caddy-publication)
