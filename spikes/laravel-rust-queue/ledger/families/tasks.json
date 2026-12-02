@@ -231,9 +231,7 @@
       ]
     },
     "tasks.maintenance_finish": {
-      "blockers": [
-        "The stock Project observe transaction admits and settles the finish row atomically with the group update. The Rust Project observe writer explicitly rejects groups with maintenance state. A candidate needs that writer to settle the finish in its transaction."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:38:17Z",
         "approved_by": "delegated-parent",
@@ -246,15 +244,19 @@
       },
       "family": "tasks",
       "implementation": {
-        "commit": null,
+        "commit": "7c7628022c0d1cb40cbf0c09c763bad5b0fe7491",
         "missing_primitives": [],
-        "rust_modules": [],
-        "status": "not_started",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/conn_tasks/project/observation.rs",
+          "spikes/laravel-rust-queue/src/families/conn_tasks/project/settlement.rs",
+          "spikes/laravel-rust-queue/src/families/conn_tasks/tasks_maintenance_finish.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "tasks.maintenance_finish",
-      "stage": "approved",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "tasks-maintenance-finish-stock-contract",
@@ -295,6 +297,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:51:15.368Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/maintenance_finish/proof.yaml"
+        },
+        {
+          "case_id": "tasks-maintenance-finish-live",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/maintenance_finish/evidence/sabre-live-pair.json",
+          "notes": "Closed watched PR settled the workspace-free maintenance group and its finish row in the Project observe transaction. Replay kept one finish, linked work matched, and there were zero Node orders, finish workflows, forge writes and fixture leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "603d2803-f1f4-4566-af73-f8472da5f25a",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T22:20:56Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/maintenance_finish/live-pair.yaml"
         }
       ]
     },
@@ -644,5 +656,5 @@
   },
   "owner_instance": "mig-tasks-sabre",
   "schema_version": 1,
-  "updated_at": "2026-12-02T21:52:08Z"
+  "updated_at": "2026-12-02T22:20:56Z"
 }
