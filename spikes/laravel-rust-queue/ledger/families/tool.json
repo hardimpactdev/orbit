@@ -81,9 +81,7 @@
       ]
     },
     "tool.converge": {
-      "blockers": [
-        "Full live PHP and Rust parity remains pending for the approved slice."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:23:05Z",
         "approved_by": "delegated-parent",
@@ -107,7 +105,7 @@
         "uses_orbit_nats": true
       },
       "kind": "tool.converge",
-      "stage": "implemented",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "tool.converge-paired-attempt",
@@ -117,6 +115,16 @@
           "run_id": "9045d073-a018-42ed-a098-fc8d2d90a908",
           "verdict": "failed",
           "verified_at": "2026-12-02T20:47:31Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tool/converge/proof.yaml"
+        },
+        {
+          "case_id": "tool.converge-paired-live",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tool/converge/evidence/nested-gateway-live-pair.json",
+          "notes": "Both owners matched the report and keyed replay for one repaired pin and one held compliant pin. Independent readback verified the package effects, retained conffile, ownership, and cleanup. Both fixture namespaces and staging trees retired.",
+          "php_vs_rust_parity": true,
+          "run_id": "cc130cc7-4789-4e72-868a-0f29ee20769e",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T21:11:10Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tool/converge/proof.yaml"
         }
       ]
@@ -324,5 +332,5 @@
   },
   "owner_instance": "mig-node-tool",
   "schema_version": 1,
-  "updated_at": "2026-12-02T21:10:14Z"
+  "updated_at": "2026-12-02T21:11:51Z"
 }
