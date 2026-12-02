@@ -17,7 +17,7 @@ final class CiRunnersController extends Controller
     public function show(Request $request, ShowCiRunnersAction $action): JsonResponse
     {
         return response()->json([
-            'data' => $action->execute()->toArray(),
+            'data' => $action->execute($request)->toArray(),
             'meta' => ['request_id' => $request->attributes->getString('orbit.request_id')],
         ])->header('Cache-Control', 'no-store');
     }

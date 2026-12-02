@@ -16,6 +16,7 @@
 
 mod activity_http;
 mod activity_list;
+mod ci_runners;
 mod doctor_role;
 mod engine;
 mod engine_worker;
@@ -430,14 +431,16 @@ fn main() -> ExitCode {
     let firewall_socket = std::env::var_os("SPIKE_FIREWALL_SOCKET");
     let route_socket = std::env::var_os("SPIKE_ROUTE_SOCKET");
     let doctor_socket = std::env::var_os("SPIKE_DOCTOR_ROLE_SOCKET");
+    let ci_socket = std::env::var_os("SPIKE_CI_RUNNERS_SOCKET");
     let extension_socket = std::env::var_os("SPIKE_EXTENSION_READ_SOCKET").map(std::path::PathBuf::from);
-    if serving && [activity_socket.is_some(), firewall_socket.is_some(), route_socket.is_some(), extension_socket.is_some(), doctor_socket.is_some()].into_iter().filter(|enabled| *enabled).count() > 1 {
+    if serving && [activity_socket.is_some(), firewall_socket.is_some(), route_socket.is_some(), extension_socket.is_some(), doctor_socket.is_some(), ci_socket.is_some()].into_iter().filter(|enabled| *enabled).count() > 1 {
         eprintln!("configure one family socket per serve process");
         return ExitCode::FAILURE;
     }
     let private_activity = serving && activity_socket.is_some();
     let private_route = serving && route_socket.is_some();
     let private_doctor = serving && doctor_socket.is_some();
+    let private_ci = serving && ci_socket.is_some();
     let extension_boot = extension_socket.clone().filter(|_| serving);
     let private_extension = extension_boot.is_some();
     let extension_store = std::path::PathBuf::from(&gateway_db);
@@ -504,6 +507,12 @@ fn main() -> ExitCode {
                 });
                 return;
             }
+            if private_ci {
+                routing.api(|route| {
+                    route.post("/v1/private/ci/runners", ci_runners::from_gateway);
+                });
+                return;
+            }
             if private_extension {
                 routing.api(|route| {
                     route.get("/v1/extensions", extension_read::from_gateway);
@@ -558,7 +567,7 @@ fn main() -> ExitCode {
         }
         return firewall_ingress::serve(app.try_create().map_err(std::io::Error::other), std::path::Path::new(&path), false);
     }
-    if serving && let Some(path) = activity_socket.or(firewall_socket).or(route_socket).or(doctor_socket).or(extension_socket.map(std::path::PathBuf::into_os_string)) {
+    if serving && let Some(path) = activity_socket.or(firewall_socket).or(route_socket).or(doctor_socket).or(ci_socket).or(extension_socket.map(std::path::PathBuf::into_os_string)) {
         return firewall_ingress::serve(app.try_create().map_err(std::io::Error::other), std::path::Path::new(&path), true);
     }
     app.run()

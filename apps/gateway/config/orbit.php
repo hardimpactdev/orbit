@@ -31,6 +31,7 @@ return [
         'route' => env('ORBIT_RUST_ROUTE_SOCKET', ''),
     ],
     'rust_doctor_role_socket' => env('ORBIT_RUST_DOCTOR_ROLE_SOCKET', ''),
+    'rust_ci_runners_socket' => env('ORBIT_RUST_CI_RUNNERS_SOCKET', ''),
     // Extension List selects only a release-qualified regular SQLite file (device:inode).
     'rust_extension_read_socket' => env('ORBIT_RUST_EXTENSION_READ_SOCKET', ''),
     'rust_extension_read_store' => env('ORBIT_RUST_EXTENSION_READ_STORE', ''),

@@ -22,11 +22,13 @@ use App\Domain\Nodes\RoleName;
 use App\Domain\Nodes\Storage\NodeSettingsNormalizer;
 use App\Domain\Proof\ProofCopyHosts;
 use App\Domain\Shared\LifecycleStatus;
+use App\Infrastructure\Ci\RustCiRunners;
 use App\Infrastructure\GitHub\GitHubActionsJobs;
 use App\Infrastructure\Metrics\PrometheusCiRunnerStates;
 use App\Models\Node;
 use App\Models\NodeFact;
 use Carbon\CarbonImmutable;
+use Illuminate\Http\Request;
 
 /**
  * The CI runner view (docs/reference/ci-runner-view.md): each CI Node's places, resources and runners, and the self-hosted jobs of
@@ -48,9 +50,10 @@ final readonly class ShowCiRunnersAction
         private GitHubActionsJobs $github,
         private ShowNodeMetricsAction $metrics,
         private NodeSettingsNormalizer $settings,
+        private RustCiRunners $aggregate,
     ) {}
 
-    public function execute(): CiRunnersData
+    public function execute(?Request $request = null): CiRunnersData
     {
         $now = CarbonImmutable::now();
         $nodes = Node::query()->whereHas('roles', static fn ($roles) => $roles->where('role', RoleName::CiRunner)->where('status', LifecycleStatus::Active))
@@ -60,12 +63,34 @@ final readonly class ShowCiRunnersAction
         $copies = $this->proofCopies($nodes->map(static fn (Node $node): int => $node->id)->all());
         $facts = NodeFact::query()->whereIn('node_id', $nodes->modelKeys())->where('kind', NodeFactKind::Metrics)->get()->keyBy('node_id');
 
+        $socket = $this->aggregate->socket($request);
+        $observations = [];
+        if ($socket !== null) {
+            foreach ($nodes as $node) {
+                $state = $states[$node->name] ?? null;
+                $records = [];
+                if ($state !== null && $state['read_ok']) {
+                    foreach ($state['runners'] as $name => $record) {
+                        if (! is_string($name)) {
+                            // Let the stock projection handle PHP's integer array keys.
+                            $socket = null;
+                            break 2;
+                        }
+                        $records[] = ['name' => $name, ...$record];
+                    }
+                }
+                $observations[$node->id] = $records;
+            }
+        }
+
         $views = [];
         foreach ($nodes as $node) {
             $state = $states === null ? null : ($states[$node->name] ?? null);
-            $runners = $state !== null && $state['read_ok'] ? $this->runners($state, $jobs->jobs) : [];
+            $runners = $socket === null && $state !== null && $state['read_ok'] ? $this->runners($state, $jobs->jobs) : [];
             $own = $copies[$node->id] ?? [];
-            $busy = count(array_filter($runners, static fn (CiRunnerData $runner): bool => $runner->busy));
+            $busy = $socket === null
+                ? count(array_filter($runners, static fn (CiRunnerData $runner): bool => $runner->busy))
+                : count(array_filter($observations[$node->id], static fn (array $runner): bool => $runner['busy']));
             $fact = $facts->get($node->id);
 
             $views[] = new CiNodeData(
@@ -79,8 +104,14 @@ final readonly class ShowCiRunnersAction
             );
         }
 
-        return new CiRunnersData($now->utc()->toIso8601ZuluString(), GitHubActionsJobs::WindowHours, $views,
+        $report = new CiRunnersData($now->utc()->toIso8601ZuluString(), GitHubActionsJobs::WindowHours, $views,
             $jobs->repositories, $jobs->github_error_code, $jobs->jobs);
+
+        if ($socket !== null && $request !== null) {
+            $this->aggregate->project($request, $socket, $report, $observations);
+        }
+
+        return $report;
     }
 
     /**
