@@ -1,12 +1,14 @@
-# GitHub App Sync
+# GitHub App Sync R2
 
 [Annotated chart](app-sync.mmd) · Draft for Instance 4225. `POST /api/v1/github/app/sync` requires Gateway authority and valid registered credentials. The Gateway signs an App JWT and reads installation pages at the fixed GitHub API origin. The stock adapter uses 100 rows per page and succeeds on a short page within ten pages. Exhausting ten full pages, a malformed row, a foreign App ID, duplicate ID or a provider failure gives `github.unavailable` 503 and preserves the observation. Missing credentials give `github.app_missing` 404.
 
 ## Candidate and runtime replacement
 
-First scope is an ordinary authorized Sync with a registered App in the Gateway settings store and the existing Gateway HTTP adapter. Keep credential resolution, signing, transport and page validation inside the PHP Gateway. Pass the validated public installation rows, observation timestamp and bound App ID to the private Rust writer. Replace `GitHubAppStore::observe` with an atomic compare-and-write using the same Gateway key and public JSON shape. The transaction must serialize against all App settings writes and test the expected App identity in its own snapshot. Preserve the stock matching behavior when an App is replaced during the provider read. A superseded response cannot write stale observations for a newer App. Build the response from current stored state using the redacted [Show](app-show.md) projection. The App private key, JWT and raw provider payload stay with the trusted PHP adapter.
+First scope is an ordinary authorized Sync with a registered App in the Gateway settings store and the existing Gateway HTTP adapter. Keep credential resolution, signing, transport and page validation inside the PHP Gateway. Pass the validated public installation rows, observation timestamp and bound App ID to the private Rust writer. Replace `GitHubAppStore::observe` with an atomic compare-and-write using the same Gateway key and public JSON shape. The transaction must serialize against all App settings writes and test the expected App identity in its own snapshot. Preserve the stock matching behavior when an App is replaced during the provider read. A superseded response cannot write stale observations for a newer App. After the write, PHP reads current stored state and runs the existing `GitHubAppData::fromStore` projection. This shares the [Show](app-show.md) public contract. Sync makes one private call for the writer, and the standalone Show selector applies to its GET route. The App private key, JWT and raw provider payload stay with the trusted PHP adapter.
 
-Require a compatible SQLite writer boundary with PHP registration and [Destroy](app-destroy.md) before selecting Sync writes. Provider error never calls the writer. Ambiguous commit acknowledgement settles against the identified App observation or reports the error without a second write. The successful path has four chart steps and one ordinary request. The private exchange is local. Each page is an independent bounded provider exchange. The request creates zero Operations or worker runs.
+Require a compatible SQLite writer boundary with PHP registration and [Destroy](app-destroy.md) before selecting Sync writes. Provider error never calls the writer. Ambiguous commit acknowledgement settles against the identified App observation or reports the error without a second write. PHP reads the public App JSON and protected private key through the settings repository and signs the request locally. Its HTTP adapter uses a five-second connect and 15-second request timeout, with redirects disabled. A successful provider read uses one to ten authenticated GET exchanges, with no installation token mint. On a provider error there are zero private writer calls.
+
+The successful route has eight numbered steps and one ordinary request. The candidate adds one Gateway-local writer request/response, then PHP projects the public state. The route has zero signed executor orders, Operations or worker runs. Stock PHP still records ordinary POST Activity. These are source and design counts. Candidate measurements remain withheld.
 
 ## Proposed ordinary comparison
 
@@ -29,3 +31,5 @@ Stock checkout `1cb521c36259c51b1402d4e42b0bc3e070b19b23`.
 | `23f34631e9ab3f4b7acdfcdcadebf11ac6214b51` | `docs/cli/github/app-sync.mmd` |
 | `835780bd4b3f429d1605c96ecfb7067df4f7d787` | `docs/cli/github/app-sync.mdx` |
 | `5cea647e64fa611aa7fb78463ba374b4fe54b4cc` | `docs/reference/github-app.md` |
+| `ca769badab251211136992c455f697d08745d062` | `apps/gateway/app/Domain/Settings/SettingRepository.php` |
+| `a964990a1bb2484b259c55bb081fd94a8c64020a` | `apps/gateway/app/Http/Middleware/RecordCommandActivity.php` |

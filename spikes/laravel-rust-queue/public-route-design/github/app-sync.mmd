@@ -1,37 +1,51 @@
 sequenceDiagram
-  %% Target design: bounded installation read and observation of the same Gateway-held App.
+  %% Target design: GitHub App Sync R2. PHP owns the signed provider read and Rust owns the bound observation write.
   %% status: draft
   %% command: github:app:sync
   %% kind: github.app_sync
   autonumber
   %% lane CLI icon=terminal pill=caller tone=gray
-  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane PHP icon=gateway pill=intent tone=blue
   %% lane GH icon=server pill=target tone=purple
+  %% lane R icon=server pill=executes tone=green
   participant CLI as CLI / API<br/>orbit · clients
-  participant GW as Gateway<br/>App observation
+  participant PHP as PHP Gateway<br/>App custody
   participant GH as GitHub<br/>installations API
-  CLI->>GW: github:app:sync<br/>POST /github/app/sync
+  participant R as Rust Gateway<br/>private writer
+  CLI->>PHP: github:app:sync<br/>POST /github/app/sync
   %%> Command:
   %%> - orbit github:app:sync
   %%> - syntax: github:app:sync [--json]
+  Note over PHP: Admit and read App
+  %%> Requirements:
+  %%> - Enforce Gateway authority and resolve registered credentials in PHP.
   alt Gateway access and registered App
-    GW->>GH: Read App installations<br/>App JWT · bounded pages
+    PHP->>GH: Read App installations<br/>App JWT · bounded pages
     %%> How:
-    %%> - The Gateway signs the request locally. It validates the App ID, installation rows, and page bounds before storing any observation.
+    %%> - Sign in PHP. Read up to ten GET pages, ending successfully at a short page. Validate App ID and rows before writing.
     alt Complete provider result
-      Note over GW: Store the observation
-      %%> Requirements:
-      %%> - Bind the complete result and its timestamp to the App that was read. Write only for the same current App.
-      GW-->>CLI: Return stored App state
+      PHP->>R: Persist App observation<br/>bound App ID · public rows
+      %%> Input:
+      %%> - Send only the validated public snapshot and observation time.
+      Note over R: Compare and write App row
+      %%> How:
+      %%> - Write the observation only for the same current App, under the shared settings writer boundary.
+      R-->>PHP: Return write outcome
       %%> Result:
-      %%> - Reuse the public Show shape after applying the observation.
+      %%> - Return committed or superseded for the bound App ID.
+      Note over PHP: Read current public view
+      %%> How:
+      %%> - Use the existing PHP public projection against current stored state.
+      PHP-->>CLI: Return stored App state
+      %%> Result:
+      %%> - Use the same public shape as App Show with this request's metadata.
     else Provider read failed
-      GW--xCLI: Return provider error<br/>github.unavailable
+      PHP--xCLI: Return provider error<br/>github.unavailable
       %%> Result:
-      %%> - Keep the last stored observation.
+      %%> - Preserve the last observation. This path makes no private write.
     end
   else No authorized App
-    GW--xCLI: Return request error
+    PHP--xCLI: Return request error
     %%> Result:
-    %%> - Access failures retain their ordinary status. A missing App answers github.app_missing.
+    %%> - Keep the ordinary access failures and github.app_missing for absent credentials.
   end
