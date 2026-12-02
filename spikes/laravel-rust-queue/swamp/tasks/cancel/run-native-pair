@@ -25,7 +25,11 @@ fixture=$(remote mktemp -d /home/orbit/tasks-cancel.XXXXXXXX)
 cleanup() {
     local status=$?
     trap - EXIT
-    remote rm -rf -- "$fixture" && remote test ! -e "$fixture" || status=1
+    if remote rm -rf -- "$fixture" && remote test ! -e "$fixture"; then
+        printf 'staging_disposed=yes\n'
+    else
+        status=1
+    fi
     exit "$status"
 }
 trap cleanup EXIT
@@ -38,6 +42,7 @@ tar -C "$repo/$spike/conn-project-tasks-design/tasks/cancel-r2-native" \
     -cf - pair compare.py observe.php snapshot.py | remote tar -xf - -C "$fixture/tools"
 remote tee "$fixture/rust-gateway" < "$binary" >/dev/null
 remote chmod 0500 "$fixture/rust-gateway"
+remote chmod 0500 "$fixture/tools/pair"
 binary_sha=$(sha256sum "$binary")
 remote bash -euc '
     cd "$1"
@@ -69,6 +74,10 @@ remote bash -euc '
     if [[ -s run.json ]]; then
         python3 -c "import json; d=json.load(open(\"run.json\")); print(json.dumps({k:d[k] for k in (\"id\",\"status\",\"startedAt\",\"completedAt\")}))"
     fi
-    if [[ ${status:-0} == 0 ]]; then cat "$1/summary.json"; fi
+    if [[ ${status:-0} == 0 ]]; then
+        cat "$1/summary.json"
+    else
+        if [[ -s "$1/failure" ]]; then cat "$1/failure" >&2; fi
+    fi
     exit "${status:-0}"
 ' bash "$fixture"

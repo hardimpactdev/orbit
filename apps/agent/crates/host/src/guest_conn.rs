@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use rustix::fs::{fstat, FileType};
+use rustix::fs::{fstat, fstatvfs, FileType, StatVfsMountFlags};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -98,16 +98,20 @@ impl<'a, S: System> Server<'a, S> {
                 .map_err(|_| untrusted())?
                 .ok_or_else(untrusted)?;
             let info = fstat(&fd).map_err(|_| untrusted())?;
-            let (uid, _) = self
+            let guest_root = self
                 .guest
                 .guest_ids(info.st_uid, info.st_gid)
-                .map_err(|_| untrusted())?;
+                .is_ok_and(|(uid, _)| uid == 0);
+            // Nested development hosts expose Orbit's shared agent folder as an unshifted
+            // read-only mount. Its files are owned by host root outside the guest's ID map.
+            let shared_root = info.st_uid == 0
+                && fstatvfs(&fd).is_ok_and(|fs| fs.f_flag.contains(StatVfsMountFlags::RDONLY));
             let kind = if index == 0 {
                 FileType::RegularFile
             } else {
                 FileType::Directory
             };
-            if uid != 0
+            if !(guest_root || shared_root)
                 || info.st_mode & 0o022 != 0
                 || FileType::from_raw_mode(info.st_mode) != kind
             {

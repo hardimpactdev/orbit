@@ -2,6 +2,8 @@
 
 declare(strict_types=1);
 
+use App\Domain\Engine\EngineRun;
+use App\Domain\Executor\ExecutorOrderSigner;
 use App\Domain\Extensions\ExtensionStore;
 use App\Domain\Instances\ContainerServer;
 use App\Domain\Instances\InstanceState;
@@ -14,23 +16,28 @@ use App\Domain\Projects\ProjectType;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\AgentView\WebSocketClient;
 use App\Infrastructure\AgentView\WebSocketEndpoint;
+use App\Infrastructure\Engine\RustReceiptSettlement;
 use App\Models\Instance;
 use App\Models\InstanceRuntime;
 use App\Models\Node;
 use App\Models\NodeAccess;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
 use App\Models\Project;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
+use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Orbit\Extensions\Conn\Actions\AdmitConnCleanupAction;
 use Orbit\Extensions\Conn\Actions\AdmitConnRenewalAction;
 use Orbit\Extensions\Conn\Actions\IssueConnPairingAction;
 use Orbit\Extensions\Conn\Data\ConnEnvironmentData;
+use Orbit\Extensions\Conn\Domain\ConnRenewalPlan;
 use Orbit\Extensions\Conn\Domain\ConnRenewalProjection;
 use Orbit\Extensions\Conn\Domain\ConnRenewalSweep;
 use Orbit\Extensions\Conn\Domain\RustConnOperations;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
+use Orbit\Extensions\Conn\Models\ConnOwedGatewayRevoke;
 use Orbit\Extensions\Conn\Models\ConnPairing;
 use Tests\Support\SwampNodeFixture;
 
@@ -242,6 +249,61 @@ it('stores the proven session, clears the last refusal, and only then admits the
     expect(collect($this->vault->sent)->where('type', 'vault.delete')->pluck('payload.key')->all())->toBe([sprintf(RenewKey, $environment->instance_id)]);
 });
 
+it('projects only a verified signed renewal receipt for the admitted revision', function (string $fate): void {
+    $host = renewNode(1);
+    $environment = renewServer($this->project, $host, 'signed', -1, server: ContainerServer::Conn);
+    $operation = renewOperation($environment);
+    $keys = sodium_crypto_sign_keypair();
+    config(['orbit.executor.signing_key' => base64_encode(sodium_crypto_sign_secretkey($keys))]);
+    $recipient = base64_decode(ExecutorOrderSigner::fromConfig()->sealRecipient(), true);
+    $expires = now()->addYears(5)->toISOString();
+    $private = ['token' => 'signed-session-sentinel', 'expires_at' => $expires];
+    $sealed = base64_encode(sodium_crypto_box_seal(json_encode($private, JSON_THROW_ON_ERROR), $recipient));
+    $operation->forceFill(['node_id' => $host->id, 'input' => [...$operation->input, 'cleanup_version' => 0],
+        'state' => ['swamp_run_id' => EngineRun::runIdOf($operation->id), 'engine' => [
+            'owner' => 'rust', 'started_ms' => (int) now()->subSeconds(5)->getTimestampMs(), 'finished_ms' => (int) now()->getTimestampMs(),
+            'receipt_plan' => ['kind' => $operation->kind], 'receipt_outcome' => ['status' => $fate === 'cancelled' ? 'cancelled' : 'succeeded'],
+        ]]])->save();
+    $step = new OperationEngineStep(['operation_id' => $operation->id, 'name' => ConnRenewalPlan::Step, 'action' => ConnRenewalPlan::Action,
+        'node_id' => $host->id, 'target' => (string) $host->id, 'after' => [], 'budget_ms' => 180000, 'resend_ms' => 10000]);
+    $step->forceFill(['status' => 'done', 'first_order_expires_ms' => (int) now()->getTimestampMs(), 'output' => json_encode([
+        'session_id' => '0f6b6c1e-6c1a-4e1f-9d0e-2a7b0c4d5e61', 'scopes' => IssueConnPairingAction::Scopes, 'sealed' => $sealed,
+    ], JSON_THROW_ON_ERROR)])->save();
+    if ($fate === 'stale') {
+        $environment->forceFill(['cleanup_version' => 3])->save();
+    }
+
+    Http::fake([
+        $environment->url.'/.well-known/t3/environment' => Http::response(['environmentId' => $environment->environment_id, 'label' => 'signed', 'serverVersion' => '0.1.10']),
+        $environment->url.'/api/auth/session' => Http::response(['authenticated' => true, 'expiresAt' => $expires, 'scopes' => IssueConnPairingAction::Scopes]),
+    ]);
+    $settlement = app(RustReceiptSettlement::class);
+    $settlement->apply($operation->id);
+    $settlement->apply($operation->id);
+    Http::assertSentCount(2);
+    Http::assertSent(fn (Request $request): bool => str_ends_with($request->url(), '/api/auth/session')
+        && $request->hasHeader('Authorization', 'Bearer signed-session-sentinel'));
+    expect($step->fresh()->output)->toBeNull()->and($operation->refresh()->lock_key)->toBeNull();
+    expect(json_encode([$operation->input, $operation->state, $operation->result], JSON_THROW_ON_ERROR))
+        ->not->toContain('signed-session-sentinel')->not->toContain($sealed);
+    if ($fate !== 'current') {
+        $owed = ConnOwedGatewayRevoke::query()->sole();
+        expect($operation->status)->toBe($fate === 'cancelled' ? OperationStatus::Cancelled : OperationStatus::Failed)
+            ->and($operation->error_code)->toBe($fate === 'stale' ? 'conn.environment_changed' : null)
+            ->and($environment->refresh()->admin_session)->toBe('old-session-signed')
+            ->and($owed->admin_session)->toBe('signed-session-sentinel')
+            ->and($owed->getRawOriginal('admin_session'))->not->toContain('signed-session-sentinel')
+            ->and(Operation::query()->where('kind', 'conn.gateway_sessions_revoke')->exists())->toBeFalse();
+
+        return;
+    }
+
+    expect($operation->status)->toBe(OperationStatus::Succeeded)
+        ->and($environment->refresh()->admin_session)->toBe('signed-session-sentinel')
+        ->and($environment->getRawOriginal('admin_session'))->not->toContain('signed-session-sentinel')
+        ->and(Operation::query()->where('kind', 'conn.gateway_sessions_revoke')->sole()->input['cleanup_version'])->toBe(1);
+})->with(['current revision' => ['current'], 'replaced revision' => ['stale'], 'cancel after issue' => ['cancelled']]);
+
 it('refuses a report that names another environment or another Instance key, and stores nothing', function (array $change): void {
     $environment = renewServer($this->project, renewNode(1), 'clone-a', 3);
     $operation = renewOperation($environment);
@@ -343,6 +405,19 @@ it('refuses the route without node access to the server, and for a host server',
     $this->postJson('/api/v1/conn/environments/env-host/renew', [], ['Idempotency-Key' => 'renew-4'])
         ->assertConflict()->assertJsonPath('error.code', 'conn.environment_not_instance');
     expect(app(ConnRenewalSweep::class)->run())->toBe([]);
+});
+
+it('refuses signed renewal admission without a worker serving the Gateway database', function (): void {
+    $host = renewNode(1);
+    renewServer($this->project, $host, 'signed-unavailable', 2, server: ContainerServer::Conn);
+    $caller = renewNode(7);
+    $caller->accessibleNodes()->attach($host->id);
+    config(['orbit.rust_receipt_plans' => [AdmitConnRenewalAction::Kind], 'orbit.rust_engine_socket' => '']);
+
+    $this->withServerVariables(['REMOTE_ADDR' => $caller->wireguard_ip])
+        ->postJson('/api/v1/conn/environments/env-signed-unavailable/renew', [], ['Idempotency-Key' => 'renew-signed-unavailable'])
+        ->assertServiceUnavailable()->assertJsonPath('error.code', 'conn.renewal_unavailable');
+    expect(Operation::query()->where('kind', AdmitConnRenewalAction::Kind)->exists())->toBeFalse();
 });
 
 it('never lets a server that keeps failing hold its Node slot from a due server on the same Node', function (): void {

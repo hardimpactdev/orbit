@@ -75,16 +75,21 @@ final readonly class ExecutorProofOperation
      * @param  Closure(Closure(): Operation): T  $body
      * @return T
      */
-    public function run(Node $node, Closure $body, ?Instance $instance = null, string $action = self::Action): mixed
+    public function run(Node $node, Closure $body, ?Instance $instance = null, string $action = self::Action, ?string $managedSocket = null): mixed
     {
         if ($instance !== null && (! in_array($action, ['sleep', 'wake', 'discard'], true) || $instance->node_id !== $node->id)) {
             throw new InvalidArgumentException('Power proof needs a sleep, wake or discard target on its Node.');
         }
+        if ($managedSocket !== null && $instance !== null && $action !== 'sleep') {
+            throw new InvalidArgumentException('A managed power proof only admits sleep.');
+        }
         $started = [];
 
         try {
-            return $body(function () use ($node, $instance, $action, &$started): Operation {
-                return $started[] = $this->start($node, $instance, $action, (string) Str::uuid());
+            return $body(function () use ($node, $instance, $action, $managedSocket, &$started): Operation {
+                return $started[] = $managedSocket === null
+                    ? $this->start($node, $instance, $action, (string) Str::uuid())
+                    : $this->startManaged($node, $managedSocket, $instance);
             });
         } catch (Throwable $exception) {
             foreach ($started as $operation) {

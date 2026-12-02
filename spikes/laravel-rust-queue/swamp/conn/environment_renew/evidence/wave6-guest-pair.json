@@ -1,0 +1,21 @@
+{
+  "scenario_id": "conn-environment-renew-guest-pair",
+  "run_id": "23fbf885-2522-4399-8217-58ab83ea77a6",
+  "verified_at": "2026-12-02T18:56:36.384Z",
+  "duration_ms": 17893,
+  "job": "compare",
+  "assert_step": "verify-guest-results-and-cleanup",
+  "assert_step_status": "succeeded",
+  "observed": {
+    "stock_authenticated": true,
+    "signed_authenticated": true,
+    "replay_returns_original_session": true,
+    "old_session_revoked_both_legs": true
+  },
+  "release_sha256": "bfa310147dc9b1b7611a91979066b16865368d8d090e4b99a6fc2764e1f40781",
+  "fixture_leftovers": 0,
+  "guest_issuer_parity": true,
+  "php_vs_rust_parity": false,
+  "scope": "Two fresh Incus guests booted Conn Server 0.7.0 from an unshifted, read-only host-root-owned mount. The stock CLI and signed executor relay issued credentials with matching scopes. Signed journal replay returned the first session. Both replacements authenticated and both older sessions were revoked. Gateway admission, JetStream delivery, receipt projection and Gateway cleanup remain to be paired in one run.",
+  "executor_input_sha256": "9a3c75765232732573780f40b5c7077fb817884f15000bd6adab5e5a36bc4c98"
+}

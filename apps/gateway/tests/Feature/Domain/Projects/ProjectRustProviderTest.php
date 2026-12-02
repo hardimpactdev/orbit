@@ -33,7 +33,7 @@ if (getenv('PROJECT_PROOF_WORKER_SOCKET') === false) {
     ProjectWorkerProof::useMigratedDatabase();
 }
 
-it('pins the authenticated native result before waking the Project worker', function (string $kind, bool $timeout = false, bool $refused = false): void {
+it('pins the authenticated native result before waking the Project worker', function (string $kind, bool $timeout = false, bool $refused = false, bool $cleanup = true): void {
     Queue::fake();
     $gateway = SwampNodeFixture::ensure();
     $gateway->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
@@ -55,7 +55,11 @@ it('pins the authenticated native result before waking the Project worker', func
         $github->shouldReceive('repositoryChecksToken')->andReturn('fixture-check-read');
         $open = new GitHubPullRequest(GitHubPullRequestState::Open, true, 'clean', $head, 'main', headRef: 'topic');
         $merged = new GitHubPullRequest(GitHubPullRequestState::Merged, null, null, $head, 'main', mergeCommitSha: $sha, headRef: 'topic');
-        $github->shouldReceive('pullRequest')->times(getenv('PROJECT_PROOF_WORKER_SOCKET') === false ? 1 : ($timeout ? 3 : 2))->andReturn($open, $open, $merged);
+        $reads = $timeout && $cleanup ? [$open, $refused ? $open : $merged] : [$open];
+        if (getenv('PROJECT_PROOF_WORKER_SOCKET') !== false) {
+            $reads = [...$reads, ...$reads];
+        }
+        $github->shouldReceive('pullRequest')->times(count($reads))->andReturn(...$reads);
         $github->shouldReceive('checkRuns')->andReturn([
             new GitHubCheckRun('Required checks', 'success', null, status: 'completed', headSha: $head, appSlug: 'github-actions'),
         ]);
@@ -111,12 +115,13 @@ it('pins the authenticated native result before waking the Project worker', func
     if ($timeout) {
         $capture = ['steps' => [
             'Squash on expected head' => ['status' => 'failed', 'exit_code' => 124],
-            'Clean up the token' => ['status' => 'succeeded'],
+            'Clean up the token' => ['status' => $cleanup ? 'succeeded' : 'failed'],
         ]];
     }
     $settle = static function (Operation $operation) use ($capture, $timeout, $refused): Operation {
         $operation->update(['state' => [...$operation->state, 'swamp_run_id' => 'fixture-'.$operation->id]]);
         $result = ['run_id' => 'fixture-'.$operation->id, 'status' => $timeout || $refused ? 'failed' : 'succeeded', 'result' => $capture,
+            'error_code' => $timeout || $refused ? 'operation.native_failed' : null,
             'failure' => ['failed_step' => 'Squash on expected head', 'detail' => 'tasks_pr.merge_refused'],
             'started_at' => now()->toIso8601String(), 'finished_at' => now()->toIso8601String(),
             'native_run' => ['jobs' => [['name' => 'observe', 'steps' => [[
@@ -128,7 +133,12 @@ it('pins the authenticated native result before waking the Project worker', func
     };
 
     $stock = $settle($admit(false));
-    expect($stock->status->value)->toBe($timeout || $refused ? 'failed' : 'succeeded');
+    expect($stock->status->value)->toBe($refused ? 'failed' : 'succeeded');
+    if ($timeout && ! $refused) {
+        expect($stock->error_code)->toBeNull()->and($stock->result)->toBe([
+            'pull_request_number' => 42, 'head_sha' => $head, 'merged' => true, 'merge_sha' => $sha,
+        ]);
+    }
     $inspection->refresh()->update(['source_commit' => str_repeat('a', 40)]);
     $group->refresh()->update(['watched_pr_state' => 'open', 'watched_pr_number' => null]);
 
@@ -165,9 +175,8 @@ it('pins the authenticated native result before waking the Project worker', func
     $proof->deliverStart($operation);
     $this->getJson('/api/v1/operations/'.$operation->id)->assertOk()->assertJsonPath('data.status', 'succeeded');
     expect($operation->refresh()->status->value)->toBe('succeeded')
-        ->and($operation->result)->toEqual($timeout ? [
-            'pull_request_number' => 42, 'head_sha' => $head, 'merged' => true, 'merge_sha' => $sha,
-        ] : $stock->result)
+        ->and($operation->error_code)->toBeNull()
+        ->and($operation->result)->toEqual($stock->result)
         ->and($operation->lock_key)->toBeNull();
     if ($kind === 'project.detect') {
         expect($inspection->fresh()->source_commit)->toBe($head);
@@ -189,4 +198,6 @@ it('pins the authenticated native result before waking the Project worker', func
     'PR merge refusal' => ['project.pr_merge', false, true],
     'PR merge receipt' => ['project.pr_merge'],
     'PR merge with confirmed timeout readback' => ['project.pr_merge', true],
+    'PR merge with unconfirmed timeout readback' => ['project.pr_merge', true, true],
+    'PR merge with a timeout and failed token cleanup' => ['project.pr_merge', true, true, false],
 ]);

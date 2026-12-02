@@ -70,7 +70,7 @@ final readonly class ConnSessionLifetime
     }
 
     /**
-     * Revokes the Gateway session an unregistered host server still holds, once the server passes the gate; until then it stays owed.
+     * Revokes an unheld Gateway session once the server passes the gate; until then it stays owed.
      * After the gate it reads the row fresh and checks for a holder, then logs out at once with no transaction open, so a
      * registration with the same bearer that commits during the gate leaves no logout to send.
      */

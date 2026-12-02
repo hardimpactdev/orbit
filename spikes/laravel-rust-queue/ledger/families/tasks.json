@@ -3,10 +3,7 @@
   "family": "tasks",
   "operations": {
     "tasks.cancel": {
-      "blockers": [
-        "The PHP execution lock supports descriptor custody. Public cancellation still needs qualification, the private exchange, listener boot, and the grouped effect relay.",
-        "The current shared runtime lacks the notice snapshot helper and private socket binding visibility expected by the archived writer."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:38:17Z",
         "approved_by": "delegated-parent",
@@ -19,17 +16,17 @@
       },
       "family": "tasks",
       "implementation": {
-        "commit": "95cb4c59cf11650b564a2f5da32775e2d35ea2a9",
+        "commit": "8d059f82617de9a41beacebb79f25c01709aa4a8",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/task_cancel.rs"
         ],
         "status": "implemented",
-        "uses_laravel_rust_012": false,
+        "uses_laravel_rust_012": true,
         "uses_orbit_nats": false
       },
       "kind": "tasks.cancel",
-      "stage": "implemented",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "tasks-cancel-stock-contract",
@@ -53,12 +50,12 @@
         },
         {
           "case_id": "tasks-cancel-current-native-pair",
-          "evidence_path": null,
-          "notes": "Fresh stock and candidate trees with explicit source and executable pins. Paired execution awaits restoration of the cancel writer integration.",
-          "php_vs_rust_parity": false,
-          "run_id": null,
-          "verdict": "planned",
-          "verified_at": null,
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/cancel/evidence/wave-6b-native-pair.json",
+          "notes": "Authorized public HTTP, current durable writer parity, keyed replay, ordered notices and cleanup.",
+          "php_vs_rust_parity": true,
+          "run_id": "17a9a1d4-5d4e-40ff-8461-906793caf392",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T18:25:10.341Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/cancel/pair.yaml"
         },
         {
@@ -600,11 +597,21 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T16:24:21.199Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/sync/contract-pair.yaml"
+        },
+        {
+          "case_id": "tasks-sync-wave-6b-contract-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/sync/evidence/wave-6b-contract-pair.json",
+          "notes": "Serial stock Pest and Rust transition tests in Swamp. Fixture receipts only.",
+          "php_vs_rust_parity": false,
+          "run_id": "a8451d17-987f-4ccb-acbc-8f343c9d7fa8",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T18:12:43.379Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/sync/contract-pair.yaml"
         }
       ]
     }
   },
   "owner_instance": "mig-conn-tasks",
   "schema_version": 1,
-  "updated_at": "2026-12-02T16:24:21.199Z"
+  "updated_at": "2026-12-02T18:30:12Z"
 }

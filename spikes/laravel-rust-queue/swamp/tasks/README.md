@@ -16,7 +16,7 @@ The baselines test stock Gateway contracts. The sync suite exercises the signed 
 
 From the repository root, run `spikes/laravel-rust-queue/swamp/tasks/cancel/run-native-pair STOCK_COMMIT CANDIDATE_COMMIT CANDIDATE_BINARY`. Use matching PHP lockfiles, a candidate binary built from the given commit, and a nested Gateway whose disposable Node can reach its WireGuard address on port 18468. The runner stages both trees as `orbit`, validates the workflow, and emits the source pins, run ID and sanitized comparison metrics. It disposes of the staged repository and both runtime fixtures. Each leg runs through PHP's authenticated HTTP entry point, and the assertions require Rust writer provenance on the candidate leg.
 
-The merged Phase 2 base cannot start that pair. It carries the Rust cancel writer source, but needs the PHP lock-transfer hook, qualification SQL, effect relay schema, and the private listener boot path. Restore the matching cancel support before registering the listener through `task_cancel::serve`. The current writer calls private or absent shared helpers for socket binding and notice snapshots.
+The Rust leg configures `ORBIT_RUST_TASK_CANCEL_SOCKET` on both processes and pins the PHP store with `ORBIT_RUST_TASK_CANCEL_STORE` in `device:inode` form. Both processes run under the same account with the same canonical SQLite and `ORBIT_HOME` paths. The Gateway machine-bus subscriber claims abandoned batches under the Task's execution lock.
 
 ## Paired Sync contract fixtures
 

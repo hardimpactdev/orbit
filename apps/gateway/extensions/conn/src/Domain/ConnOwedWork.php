@@ -78,7 +78,7 @@ final readonly class ConnOwedWork
             $this->advance($environment);
             $advanced[] = $environment;
         }
-        // An unregistered host server's Gateway session; one the server cannot revoke yet stays owed.
+        // A Gateway session whose server cannot revoke it yet stays owed.
         foreach (ConnOwedGatewayRevoke::query()->orderBy('id')->get() as $owed) {
             $this->lifetimes->revokeOwed($owed);
         }

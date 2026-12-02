@@ -4,8 +4,7 @@
   "operations": {
     "conn.environment_renew": {
       "blockers": [
-        "cee8d0673f supplies guest issuance and a recipient-bound receipt. Gateway admission still needs to pin the trusted resolved binary, guest account, environment and attempt identity.",
-        "Bind the signed attempt and recovery, authenticate the new session, and project the new credential and cleanup revision through the normal Gateway path. Run paired real-guest proofs."
+        "Pair the ordinary Gateway renew route and stock Swamp workflow with the Rust worker, real JetStream delivery and Gateway custody through cleanup in one real guest fixture. The guest pair exercises the real stock issuer and signed executor journal in isolation."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:50Z",
@@ -19,15 +18,18 @@
       },
       "family": "conn",
       "implementation": {
-        "commit": null,
+        "commit": "3dc1576da69de49465c425360c09924e4cee7747",
         "missing_primitives": [],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "src/families/conn_tasks/environment_renew.rs",
+          "src/families/receipt_plan.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "conn.environment_renew",
-      "stage": "blocked",
+      "stage": "implemented",
       "swamp_proofs": [
         {
           "case_id": "conn-environment-renew-php-baseline",
@@ -38,6 +40,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T13:37:34.125Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/environment_renew/proof.yaml"
+        },
+        {
+          "case_id": "conn-environment-renew-guest-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/environment_renew/evidence/wave6-guest-pair.json",
+          "notes": "Paired real guest issuance, sealed receipt replay, authentication and revocation. Full Gateway parity remains open.",
+          "php_vs_rust_parity": false,
+          "run_id": "23fbf885-2522-4399-8217-58ab83ea77a6",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T18:56:36.384Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/environment_renew/guest-pair.yaml"
         }
       ]
     },

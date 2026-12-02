@@ -46,10 +46,10 @@ final readonly class ProjectRustSettlement
         return is_array($engine) && ($engine['owner'] ?? null) === 'rust' && isset($engine['provider_terminal']);
     }
 
-    public function startProvider(Operation $operation, ?string $mergeBase = null): void
+    public function startProvider(Operation $operation): void
     {
         if ($operation->wasRecentlyCreated) {
-            $this->store->change($operation, ['state' => [...($operation->state ?? []), self::Provider => true, ...($mergeBase === null ? [] : ['project_merge_base' => $mergeBase])]]);
+            $this->store->change($operation, ['state' => [...($operation->state ?? []), self::Provider => true]]);
             app(SwampDispatch::class)->start($operation);
         }
     }

@@ -26,6 +26,8 @@ The call is the approval: no review is read, because the caller is the reviewer.
 
 A merge conflict with the base branch refuses the merge. The author rebases, which reruns CI and the proof, and the caller asks again.
 
+If the merge request times out, Orbit checks the pull request after token cleanup. The operation succeeds only if GitHub confirms the merge on the admitted head and base and returns a merge commit SHA. Orbit sends the merge request once.
+
 ## How it works
 
 <div className="flow-at" data-chart="project/pr-merge"></div>

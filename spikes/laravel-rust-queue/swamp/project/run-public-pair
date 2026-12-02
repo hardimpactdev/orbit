@@ -42,14 +42,23 @@ stage "$here/routine/start-broker.php" start-broker.php 600
 stage "$here/routine/fulfilled-slot.json" fulfilled-slot.json 600
 stage "$here/stock-captures.ts" stock-captures.ts 600
 stage "$here/provider-pair.yaml" repo/workflows/workflow-provider.yaml 600
+stage "$here/forge-fixture.py" forge-fixture.py 600
+stage "$here/forge-captures.ts" forge-captures.ts 600
+stage "$here/forge-pair.yaml" repo/workflows/workflow-forge.yaml 600
 stage "$here/routine/worker-pair.yaml" repo/workflows/workflow-routine.yaml 600
 stage "$worker" rust-gateway 700
 stage "$broker" nats-server 700
+if [[ ${4:-} == project-forge-pair ]]; then
+    gh_binary=${PROJECT_PROOF_GH:-$(command -v gh)}
+    stage "$gh_binary" gh 700
+fi
 printf 'source_tree=%s\n' "$revision" >&2
 sha256sum "$worker" "$broker" >&2
 
 status=0
-for workflow in project-native-provider-pair project-routine-worker-pair; do
+workflows=(project-native-provider-pair project-routine-worker-pair)
+if [[ -n ${4:-} ]]; then workflows=("$4"); fi
+for workflow in "${workflows[@]}"; do
     run=$(mktemp)
     if ! managed swamp workflow run "$workflow" --repo-dir "$fixture/repo" --timeout 190s --json --input "bundle=$fixture" > "$run"; then
         status=1

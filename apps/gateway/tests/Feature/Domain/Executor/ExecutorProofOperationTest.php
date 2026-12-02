@@ -538,7 +538,9 @@ it('binds only the managed fixture to the private executor transitions', functio
         },
     ]);
 
-    $operation = $this->proof->startManaged($this->node, '/fixture/executor.sock', $target);
+    $operation = $this->proof->run($this->node, function (Closure $start): Operation {
+        return $start();
+    }, $target, $power ? 'sleep' : 'proof.noop', '/fixture/executor.sock');
     $this->proof->finish($operation, new ExecutorWaitResult(ExecutorWaitStatus::Timeout, null, 1.0, null));
     expect($operation->status)->toBe(OperationStatus::Failed)->and($operation->error_code)->toBe('executor.proof_timeout');
     $http::assertSentCount(2);

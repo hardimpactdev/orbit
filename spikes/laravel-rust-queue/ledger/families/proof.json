@@ -18,7 +18,7 @@
       },
       "family": "proof",
       "implementation": {
-        "commit": "86902b82e9",
+        "commit": "8d059f82617de9a41beacebb79f25c01709aa4a8",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/conn_tasks/proof.rs",
@@ -69,6 +69,16 @@
           "run_id": "915036f4-1fb4-4871-aac7-cebca6315bf0",
           "verdict": "passed",
           "verified_at": "2026-12-02T15:07:39.842Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/proof.yaml"
+        },
+        {
+          "case_id": "proof-report-reducer-wave-6b",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/evidence/wave-6b.json",
+          "notes": "Stock PHP and Rust CLI reducers matched synthetic reports. Live copy placement and proof execution remain open.",
+          "php_vs_rust_parity": false,
+          "run_id": "cfaa1688-1318-4bda-af89-dc7f00f6d42d",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T18:21:15.308Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/proof.yaml"
         }
       ]
@@ -158,7 +168,7 @@
       },
       "family": "proof",
       "implementation": {
-        "commit": "86902b82e9",
+        "commit": "8d059f82617de9a41beacebb79f25c01709aa4a8",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/conn_tasks/proof.rs",
@@ -210,11 +220,21 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T15:07:39.842Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/proof.yaml"
+        },
+        {
+          "case_id": "proof-report-reducer-wave-6b",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/evidence/wave-6b.json",
+          "notes": "Stock PHP and Rust CLI reducers matched synthetic reports. Live copy placement and proof execution remain open.",
+          "php_vs_rust_parity": false,
+          "run_id": "cfaa1688-1318-4bda-af89-dc7f00f6d42d",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T18:21:15.308Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/proof.yaml"
         }
       ]
     }
   },
   "owner_instance": "mig-conn-tasks",
   "schema_version": 1,
-  "updated_at": "2026-12-02T15:07:39.842Z"
+  "updated_at": "2026-12-02T18:30:12Z"
 }

@@ -6,7 +6,7 @@
 
 Public container renewal, due sweep and wake, with the recorded T3/Conn Server program and private vault result. Host servers renew themselves.
 
-No landed typed guest provider issuer with private recipient-bound result and recovery of an uncertain issue. Generic guest file mutation and shared sealed-box crypto alone do not provide this contract.
+The signed `conn.guest_session.issue` primitive checks the admitted guest, environment ID, account and regular server binary. It seals the token and expiry to the Gateway. The receipt plan keeps the original step identity through journal recovery, and uses the same server-side session subject for any further admission of that credential revision.
 
 Conn 0.7.0 supports `auth session issue` with `--label`, `--ttl` and `--json`. Stock passes the Gateway label and a 3650-day TTL for Conn Server. The JSON is secret-bearing. [Conn CLI](https://github.com/nckrtl/conn/blob/baecc15ef8ade21b72c512fbb93b1c126375c456/apps/server/crates/conn-server/src/cli.rs)
 
@@ -19,6 +19,8 @@ Conn 0.7.0 is pinned by #4489. ADR 0275 and #4490 put managed-authority notices 
 Use a registered running Conn Server container, verify exactly one local issue, new usable credential and expiry, revision increment and eligible follow-up. Verify refusal preserves the old credential.
 
 [Persistent PHP feature baseline](../../swamp/conn/environment_renew/proof.yaml) runs the selected stock tests against isolated SQLite and fake provider or Swamp boundaries. The live comparison above requires a disposable Conn 0.7.0 target and real nested Swamp execution.
+
+The [guest pair](../../swamp/conn/environment_renew/guest-pair.yaml) exercises the stock CLI and signed executor on separate disposable Conn 0.7.0 guests. Run `swamp/conn/environment_renew/run-guest-pair EXECUTOR CONN_TARBALL` from the spike checkout. It drives the isolated guests from Swamp on the nested Gateway and checks that the signed replay returned the first session, the replacements authenticate, and older sessions and fixtures were removed. The ordinary Gateway admission, JetStream delivery, receipt projection and cleanup need a combined fleet proof.
 
 ## Source pins
 

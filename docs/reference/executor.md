@@ -5,7 +5,7 @@ covers:
   - apps/agent/{crates/orbit-nats/**,crates/executor-core/**,crates/executor/**,crates/instance/**,crates/host/**,crates/power/**,crates/firewall/**,crates/route/**,clippy.toml,contract/fixtures/{executor-order,executor-instance-work-read}.json}
   - apps/gateway/app/{Domain/Nodes/NodeExecutorInput.php,Domain/Executor/**,Infrastructure/Executor/**,Console/Commands/ExecutorParityCommand.php}
   - tools/swamp-proof-guest/executor-order.php
-  - spikes/laravel-rust-queue/src/families/instance_fleet/wake.rs
+  - spikes/laravel-rust-queue/{src/families/instance_fleet/wake.rs,swamp/executor/gateway-parity/evidence/**}
   - bin/check-executor-actions
   - swamp/ansible/tasks/node-executor.yml
 ---
@@ -1307,7 +1307,7 @@ The server's CLI takes no `--`, so every value is checked first and none may sta
 | `conn.project.ensure` | `workspace`, a folder at its real path; `title`, with no leading or trailing space | `project add <workspace> --title <title>`, only when the server's `userdata/projects.json` lacks that folder under that title, then a read-back | Changes: 0 or 1 |
 | `conn.pairing.issue` | `label`; `scopes`; `ttl`, how long the code works; `session_ttl`, how long a redeemed session lasts; `seal_to` | `auth pairing list --json` and `auth session list --json`, then `auth pairing create --label <label> --scopes <a,b> --ttl <ttl> --json` | Output `{"pairing_id", "expires_at", "sealed"}`; `sealed` opens to `{"credential"}` |
 
-`conn.guest_session.issue` takes `at: {instance: {project, name}}`, `binary`, `home`, `uid`, `gid`, `environment_id` and `session: {label, subject, scopes, ttl, seal_to}`. The guest must be a running local container. The binary path names a regular file called `conn-server` or `t3` through real directories owned by guest root. The file and directories reject group and other write permission.
+`conn.guest_session.issue` takes `at: {instance: {project, name}}`, `binary`, `home`, `uid`, `gid`, `environment_id` and `session: {label, subject, scopes, ttl, seal_to}`. The guest must be a running local container. The binary path names a regular file called `conn-server` or `t3` through real directories owned by guest root. An unshifted, read-only mount can carry files and directories owned by host root. The file and directories reject group and other write permission.
 
 The executor verifies the guest init and reads `<home>/userdata/environment-id` against the requested environment around the fixed session calls. Incus runs each call as the non-root numeric account from the order with an empty environment. The list and issue commands use the same arguments as `conn.session.issue`. The executor checks that the issuer returned the requested subject and scopes. The output gives the session UUID, the confirmed scopes, and a sealed result that opens to `{"token", "expires_at"}`. An ambiguous issue returns `conn.issue_outcome_unknown`.
 
@@ -2988,6 +2988,10 @@ Every frozen Instance remembers which engine froze it (`signed_power` on the sle
 ## The proof Operation
 
 `executor.proof` runs a no-op `proof.noop` diagnostic directly from the Gateway without Swamp. Operators with target Node access and Gateway authority can trigger one via `POST /api/v1/nodes/{node}/executor/proof` (empty body and query), which waits up to `ORBIT_EXECUTOR_WAIT_MS` and returns the terminal Operation with HTTP 200.
+
+The Gateway records `executor.proof_not_accepted` when the no-op has a `done` result without an acceptance. The no-op and managed power proof both record `executor.proof_timeout` when the wait reaches its bound.
+
+A leased proof fixture can select the private Rust worker for one no-op or one sleep. The fixture launcher sets `ORBIT_FIXTURE_EXECUTOR_PROOF_OWNER=rust` or `ORBIT_FIXTURE_EXECUTOR_POWER_PROOF_OWNER=rust` for the corresponding helper and supplies `ORBIT_RUST_ENGINE_SOCKET`. Signing, delivery and waiting still use the standard Gateway path.
 
 ## Proof key
 
