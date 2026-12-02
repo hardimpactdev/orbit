@@ -4,9 +4,7 @@
   "operations": {
     "cluster.router_set": {
       "blockers": [
-        "Gateway acquisition and digest-verified staging of the approved Caddy DEB are pending.",
-        "The five-exchange APT and package fragment uses apt.index_refresh and package.read from 0b4f3ca10f. The Gateway still needs to bind the full first-Router graph, establish qualification that preserves the Caddy floor, and coordinate the Cluster and Route publication holds.",
-        "Account, release and UFW observations, terminal projection and qualified stock PHP versus Rust Swamp parity are pending."
+        "Run the paired proof on independent disposable Gateway stores and executor-enabled targets with live resource observers. The available nested guests have no active executor service."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:26:57Z",
@@ -20,24 +18,23 @@
       },
       "family": "cluster",
       "implementation": {
-        "commit": "89a77ee538",
+        "commit": "0700f695e1",
         "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/families/node_tool/mod.rs",
-          "spikes/laravel-rust-queue/src/families/node_tool/scope.rs",
-          "spikes/laravel-rust-queue/src/families/node_tool/cluster_router_set.rs"
+          "spikes/laravel-rust-queue/src/families/cluster/router_set.rs",
+          "spikes/laravel-rust-queue/src/families/receipt_plan.rs"
         ],
-        "status": "blocked",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": true
       },
       "kind": "cluster.router_set",
-      "stage": "blocked",
+      "stage": "implemented",
       "swamp_proofs": [
         {
           "case_id": "cluster-router-set-first-empty-cluster",
           "evidence_path": null,
-          "notes": "Swamp schema and harness smoke passed on the nested Gateway. Stock PHP fleet qualification and execution remain pending.",
+          "notes": "Validated the paired workflow schema on nested-gateway as orbit with the managed key file and removed the private validation repository. Live fixture provisioning and PHP/Rust execution are pending.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
