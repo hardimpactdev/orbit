@@ -17,6 +17,12 @@ interface ConnServerLifetimes
     /** GET /health: whether the server is a Conn Server that takes `until-revoked`. A TypeScript T3 server or an older one does not. */
     public function untilRevoked(string $baseUrl): bool;
 
+    /**
+     * GET /health: the Conn Server's release, as `0.7.1`, or null when the server is no Conn Server, answers no release, or fails the
+     * call. It never throws.
+     */
+    public function connServerVersion(string $baseUrl): ?string;
+
     /** POST /api/auth/clients/extend: the new end of the bearer's own session, or with `$sessionId` of that session. */
     public function extend(string $baseUrl, #[SensitiveParameter] string $bearer, ?string $sessionId = null): CarbonImmutable;
 
@@ -26,7 +32,7 @@ interface ConnServerLifetimes
     /**
      * GET /api/auth/clients: the server's client sessions, as the bearer's `access:read` sees them.
      *
-     * @return list<array{session_id: string, subject: ?string, label: ?string, current: bool}>
+     * @return list<array{session_id: string, subject: string, label: ?string, current: bool}>
      */
     public function clients(string $baseUrl, #[SensitiveParameter] string $bearer): array;
 

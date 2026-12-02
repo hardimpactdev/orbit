@@ -12,6 +12,7 @@ use App\Models\Node;
 use App\Models\Operation;
 use App\Support\ValidatedData;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -20,6 +21,7 @@ use Orbit\Extensions\Conn\Domain\ConnSessionLifetime;
 use Orbit\Extensions\Conn\Domain\T3ServerClient;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
 use Orbit\Extensions\Conn\Models\ConnOwedGatewayRevoke;
+use SensitiveParameter;
 
 /**
  * Registers a T3 server. The Gateway checks that the URL serves the named environment and that T3 accepts
@@ -43,6 +45,9 @@ final readonly class RegisterConnEnvironmentAction
         $this->assertMayRegister($node, $prior);
         $revision = $prior?->cleanup_version;
         $marker = $this->cleanupMarker($prior?->id);
+        // The owed rows of this bearer before validation: a logout that finishes during validation deletes its row, and the
+        // transaction below then refuses the bearer it may have revoked.
+        $owedBefore = $this->owedRows($data, $data->adminSession)->modelKeys();
         $descriptor = $this->server->describe($data->url);
 
         if ($descriptor->environmentId !== $data->environmentId) {
@@ -60,7 +65,7 @@ final readonly class RegisterConnEnvironmentAction
                 details: ['missing_scopes' => implode(' ', $missing)]);
         }
         $now = Carbon::now();
-        $environment = DB::transaction(function () use ($node, $data, $descriptor, $now, $prior, $revision, $marker, $session): ConnEnvironment {
+        $environment = DB::transaction(function () use ($node, $data, $descriptor, $now, $prior, $revision, $marker, $session, $owedBefore): ConnEnvironment {
             $environment = ConnEnvironment::query()->where('environment_id', $data->environmentId)->lockForUpdate()->first()
                 ?? new ConnEnvironment(['environment_id' => $data->environmentId]);
             if ($this->cleanupMarker($environment->id) !== $marker || $environment->id !== $prior?->id || ($environment->exists ? $environment->cleanup_version : null) !== $revision) {
@@ -78,17 +83,17 @@ final readonly class RegisterConnEnvironmentAction
                 'cleanup_version' => $environment->cleanup_version + 1])->save();
             // A host server that registers again with the bearer it kept uses that session again, so the Gateway owes it no logout.
             // The held sessions of the earlier registration stay owed: the reconcile revokes them and then, finding the bearer
-            // registered, sends no logout. Once that logout was claimed the bearer may be revoked already, so it is refused
-            // ([Unregister a host server](/reference/conn#unregister-a-host-server)).
-            foreach (ConnOwedGatewayRevoke::query()->where(fn ($owed) => $owed->where('environment_id', $data->environmentId)->orWhere('url', $data->url))->get()
-                ->filter(fn (ConnOwedGatewayRevoke $owed): bool => hash_equals($owed->admin_session, $session->token)) as $owed) {
-                if ($owed->logout_started_at !== null) {
-                    throw new ResourceOperationException('conn.session_revoking', 'The Gateway is revoking this admin session on the server. Register with a new admin session.', 409);
-                }
-                if (($owed->held_labels ?? []) === []) {
-                    $owed->delete();
+            // registered, sends no logout. Once that logout was claimed, or a row of the bearer seen before validation is gone, the
+            // bearer may be revoked already, so it is refused ([Unregister a host server](/reference/conn#unregister-a-host-server)).
+            $owed = $this->owedRows($data, $session->token);
+            if (array_diff($owedBefore, $owed->modelKeys()) !== [] || $owed->contains(static fn (ConnOwedGatewayRevoke $row): bool => $row->logout_started_at !== null)) {
+                throw new ResourceOperationException('conn.session_revoking', 'The Gateway is revoking this admin session on the server. Register with a new admin session.', 409);
+            }
+            foreach ($owed as $row) {
+                if (($row->held_labels ?? []) === []) {
+                    $row->delete();
                 } else {
-                    $owed->forceFill(['url' => $data->url, 'admin_session_expires_at' => $session->expiresAt])->save();
+                    $row->forceFill(['url' => $data->url, 'admin_session_expires_at' => $session->expiresAt])->save();
                 }
             }
 
@@ -124,6 +129,18 @@ final readonly class RegisterConnEnvironmentAction
         }
 
         throw new ResourceOperationException('conn.environment_owned', "Another Node registered environment {$prior->environment_id}.", 409);
+    }
+
+    /**
+     * The owed revokes of the server's environment or URL that hold `$bearer`. Sessions are stored encrypted, so only the decrypted
+     * rows compare.
+     *
+     * @return Collection<int, ConnOwedGatewayRevoke>
+     */
+    private function owedRows(RegisterConnEnvironmentData $data, #[SensitiveParameter] string $bearer): Collection
+    {
+        return ConnOwedGatewayRevoke::query()->where(static fn (Builder $owed): Builder => $owed->where('environment_id', $data->environmentId)->orWhere('url', $data->url))
+            ->get()->filter(static fn (ConnOwedGatewayRevoke $owed): bool => hash_equals($owed->admin_session, $bearer))->values();
     }
 
     /** Whether a Conn Operation that names the server has not ended. */

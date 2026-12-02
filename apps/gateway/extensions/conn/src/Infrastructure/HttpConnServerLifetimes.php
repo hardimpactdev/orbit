@@ -26,17 +26,23 @@ final readonly class HttpConnServerLifetimes implements ConnServerLifetimes
 
     public function untilRevoked(string $baseUrl): bool
     {
-        // Any failure of the gate, as a TypeScript server or an unreachable one gives, keeps the sessions dated.
+        $version = $this->connServerVersion($baseUrl);
+
+        return $version !== null && version_compare($version, ConnSessionLifetime::MinimumVersion, '>=');
+    }
+
+    public function connServerVersion(string $baseUrl): ?string
+    {
+        // Any failure of the gate, as a TypeScript server or an unreachable one gives, counts as no Conn Server.
         try {
             $response = $this->request()->get($this->endpoint($baseUrl, '/health'));
         } catch (Throwable) {
-            return false;
+            return null;
         }
         $server = $response->successful() ? $response->json('server') : null;
         $version = $response->successful() ? $response->json('version') : null;
 
-        return $server === 'conn-server' && is_string($version) && preg_match('/\A\d+\.\d+\.\d+/', $version, $match) === 1
-            && version_compare($match[0], ConnSessionLifetime::MinimumVersion, '>=');
+        return $server === 'conn-server' && is_string($version) && preg_match('/\A\d+\.\d+\.\d+/', $version, $match) === 1 ? $match[0] : null;
     }
 
     public function extend(string $baseUrl, #[SensitiveParameter] string $bearer, ?string $sessionId = null): CarbonImmutable
@@ -58,9 +64,10 @@ final readonly class HttpConnServerLifetimes implements ConnServerLifetimes
     }
 
     /**
-     * The reply must be a JSON array of objects, each with a non-empty `sessionId` and, where present, a string `subject`, a boolean
-     * `current` and a `client` object or null whose `label` is a string or null. Anything else, as `{}` or one malformed row, is
-     * refused whole: a partial read would let the caller think a held session gone that the server still has.
+     * The reply must be a JSON array of objects, as Conn Server 0.5.0 and later answer it: each with a non-empty string `sessionId`,
+     * a string `subject`, a boolean `current` and a `client` object whose `label`, when present, is a string or null. Anything else,
+     * as `{}`, or one row that omits a field or has the wrong type, is refused whole: a partial read would let the caller think a held
+     * session gone that the server still has.
      */
     public function clients(string $baseUrl, #[SensitiveParameter] string $bearer): array
     {
@@ -81,14 +88,15 @@ final readonly class HttpConnServerLifetimes implements ConnServerLifetimes
             $fields = get_object_vars($row);
             $client = $fields['client'] ?? null;
             $label = $client instanceof stdClass ? (get_object_vars($client)['label'] ?? null) : null;
-            if (! is_string($fields['sessionId'] ?? null) || $fields['sessionId'] === ''
-                || (array_key_exists('subject', $fields) && ! is_string($fields['subject']))
-                || (array_key_exists('current', $fields) && ! is_bool($fields['current']))
-                || ($client !== null && ! $client instanceof stdClass) || ($label !== null && ! is_string($label))) {
+            $sessionId = $fields['sessionId'] ?? null;
+            $subject = $fields['subject'] ?? null;
+            $current = $fields['current'] ?? null;
+            if (! is_string($sessionId) || $sessionId === '' || ! is_string($subject) || ! is_bool($current)
+                || ! $client instanceof stdClass || ($label !== null && ! is_string($label))) {
                 throw T3ServerException::malformed($baseUrl, 'clients');
             }
 
-            return ['session_id' => $fields['sessionId'], 'subject' => $fields['subject'] ?? null, 'label' => $label, 'current' => ($fields['current'] ?? false) === true];
+            return ['session_id' => $sessionId, 'subject' => $subject, 'label' => $label, 'current' => $current];
         }, array_values($rows));
     }
 

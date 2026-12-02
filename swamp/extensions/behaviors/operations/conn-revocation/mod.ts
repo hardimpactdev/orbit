@@ -58,7 +58,10 @@ export function selectSessions(stdout: string, labels: string[]): string[] {
         .map((row) => row.sessionId);
 }
 
-/** Conn preserves the grant label; MCP OAuth discards it and requires bounded attribution. */
+/**
+ * Conn preserves the grant label; MCP OAuth discards it and requires bounded attribution. A held pairing's session is a
+ * `one-time-token`, or an `orbit-held-session` once a Conn Server from 0.7.1 recorded its Orbit-held provenance.
+ */
 export function selectPairings(
     stdout: string,
     pairings: z.infer<typeof Pairing>[],
@@ -67,7 +70,9 @@ export function selectPairings(
     const selected = pairings.map((pairing) =>
         rows.filter((row) =>
             !row.current && (
-                (row.subject === "one-time-token" &&
+                ((row.subject === "one-time-token" ||
+                    (pairing.held === true &&
+                        row.subject === "orbit-held-session")) &&
                     row.client?.label === pairing.label) ||
                 (row.subject === "mcp-client" && pairing.held !== true &&
                     row.client?.ipAddress === pairing.ipAddress &&

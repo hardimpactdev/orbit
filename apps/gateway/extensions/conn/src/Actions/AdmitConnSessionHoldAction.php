@@ -16,6 +16,7 @@ use App\Models\Node;
 use App\Models\Operation;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use Orbit\Extensions\Conn\Domain\ConnHeldSessions;
 use Orbit\Extensions\Conn\Domain\ConnRenewalSweep;
@@ -36,27 +37,29 @@ final readonly class AdmitConnSessionHoldAction
     /** The Node's current held session, else its open hold Operation, else a new one. */
     public function hold(Node $node, ConnEnvironment $environment): ConnPairing|Operation
     {
-        return $this->admit($environment->id, $node, null) ?? throw new ResourceOperationException('http.404', 'Resource not found.', 404);
+        return $this->admit($environment->id, $node, null, false) ?? throw new ResourceOperationException('http.404', 'Resource not found.', 404);
     }
 
     /**
      * A renewal of a held session that nears its end; its projection withdraws the session it renews. Under the server's lock it reads
      * and locks the pairing again, so a session withdrawn, settled, renewed or removed with an unregistered server since the caller
-     * read it renews nothing, nor one whose Node lost its access to the server.
+     * read it renews nothing, nor one whose Node lost its access to the server. A provenance renewal replaces a session held before
+     * the server recorded Orbit-held provenance, however far its end; it admits nothing while a hold of the Node runs, nor for a
+     * session that such a renewal made, so a server that still gives no provenance is not renewed again and again.
      */
-    public function renew(ConnPairing $current): ?Operation
+    public function renew(ConnPairing $current, bool $forProvenanceUpgrade = false): ?Operation
     {
-        $operation = $this->admit($current->conn_environment_id, null, $current->id);
+        $operation = $this->admit($current->conn_environment_id, null, $current->id, $forProvenanceUpgrade);
 
         return $operation instanceof Operation ? $operation : null;
     }
 
-    private function admit(int $environmentId, ?Node $node, ?int $renewsId): ConnPairing|Operation|null
+    private function admit(int $environmentId, ?Node $node, ?int $renewsId, bool $provenance): ConnPairing|Operation|null
     {
         IntegrationAvailability::assertKind(ConnHeldSessions::Kind);
         $gateway = $this->nodes->activeGatewayId() ?? throw new ResourceOperationException('conn.gateway_missing', 'A held session needs one active Gateway Node.', 409);
 
-        return DB::transaction(function () use ($environmentId, $node, $renewsId, $gateway): ConnPairing|Operation|null {
+        return DB::transaction(function () use ($environmentId, $node, $renewsId, $provenance, $gateway): ConnPairing|Operation|null {
             $environment = ConnEnvironment::query()->lockForUpdate()->find($environmentId);
             if (! $environment instanceof ConnEnvironment) {
                 return null;
@@ -64,7 +67,15 @@ final readonly class AdmitConnSessionHoldAction
             if ($renewsId !== null) {
                 $renews = ConnPairing::query()->lockForUpdate()->whereKey($renewsId)->where('conn_environment_id', $environment->id)->where('held', true)
                     ->whereNotNull('session')->whereNull('withdrawn_at')->whereNull('revoked_at')
-                    ->where('session_expires_at', '<', CarbonImmutable::now()->addDays(ConnRenewalSweep::MarginDays))->first();
+                    ->where(static fn ($due) => $provenance
+                        ? $due->where('orbit_held', false)->where('session_expires_at', '>', CarbonImmutable::now())
+                        : $due->where('session_expires_at', '<', CarbonImmutable::now()->addDays(ConnRenewalSweep::MarginDays)))->first();
+                if ($provenance && $renews instanceof ConnPairing && Operation::query()->where('kind', ConnHeldSessions::Kind)
+                    ->where('target_type', 'conn_pairing')->where('target_id', $renews->id)->where('input->provenance_upgrade', true)->exists()) {
+                    Log::warning('conn.held_provenance_missing', ['environment_id' => $environment->environment_id, 'pairing_id' => $renews->id]);
+
+                    return null;
+                }
                 $node = $renews instanceof ConnPairing ? Node::query()->find($renews->node_id) : null;
                 // A Node that lost its access gets no new session; the sweep withdraws its old one.
                 if (! $node instanceof Node || ! $this->access->allows($node, $environment)) {
@@ -77,6 +88,9 @@ final readonly class AdmitConnSessionHoldAction
             $open = Operation::query()->where('kind', ConnHeldSessions::Kind)->where('input->conn_environment_id', $environment->id)
                 ->where('input->caller_node_id', $node->id)->whereNotIn('status', OperationStatus::terminalValues())->first();
             if ($open instanceof Operation) {
+                if ($provenance) {
+                    return null;
+                }
                 if ($renewsId !== null && $open->status === OperationStatus::Queued && $open->attempts === 0
                     && $open->cancel_requested_at === null && ($open->input['renews_pairing_id'] ?? null) === $renewsId) {
                     app(SwampDispatch::class)->retry($open);
@@ -94,7 +108,7 @@ final readonly class AdmitConnSessionHoldAction
 
             return $this->operations->execute(ConnHeldSessions::Kind, 'conn_pairing', $pairing->id, $gateway, [
                 'conn_environment_id' => $environment->id, 'caller_node_id' => $node->id, 'pairing_ids' => [$pairing->id],
-                'renews_pairing_id' => $renewsId,
+                'renews_pairing_id' => $renewsId, ...$provenance ? ['provenance_upgrade' => true] : [],
                 'intent' => ['url' => $environment->url, 'environment' => $environment->id, 'pairing_id' => $pairing->id, 'label' => $pairing->client_label,
                     // orbitHeld: a Conn Server from 0.7.1 records the session as Orbit-held, which its opt-out and sender attribution
                     // trust; an older one ignores the field.

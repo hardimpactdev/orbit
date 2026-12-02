@@ -61,7 +61,7 @@ sequenceDiagram
   SW->>T3: Mint a pairing link<br/>POST /api/auth/pairing-token
   %%> How:
   %%> - one bounded curl from 209 with the admin session from `vault.get`, the label, the scopes, `sessionTtl: "until-revoked"` and `orbitHeld: true`
-  %%> - a Conn Server from 0.7.1 records the session as Orbit-held, which its linked-environment opt-out and sender attribution trust; an older one ignores the field
+  %%> - a Conn Server from 0.7.1 records the session as Orbit-held (subject `orbit-held-session`), which its linked-environment opt-out and sender attribution trust; an older one ignores the field
   Note over SW: Read the link
   %%> What it does:
   %%> - a typed data method reads T3's pairing result; the echoed label must match
@@ -104,6 +104,7 @@ sequenceDiagram
     %%> When:
     %%> - each held session that ends within seven days, on host and container servers; also on servers no device uses; a wake renews a sleeping Instance's
     %%> - a long-lived session, one that ends more than a year away, is never renewed; only a dated one from an older server is
+    %%> - except for provenance: on a Conn Server from 0.7.1, a held session the client list names `one-time-token` is renewed once, however far its end; one named `orbit-held-session` is marked `orbit_held`
     %%> What it does:
     %%> - the same run makes the new session; on success the old one is withdrawn and revoked by its pairing id
     %%> - each renewal locks ENV, then reads and locks the session it renews: one withdrawn, settled, not due, ungranted, or removed with an unregistered server renews nothing, and the sweep goes on with the next

@@ -19,14 +19,16 @@ use Orbit\Extensions\Conn\Models\ConnPairing;
 /**
  * The hourly care of held sessions ([Held sessions](/reference/conn#held-sessions)). No device takes part. It withdraws a session whose
  * Node lost its grant, renews each session within the margin of its end, also on servers no device uses, and admits each owed revoke
- * while its server runs. A host server always counts as running. A sleeping Instance is skipped; its wake renews its sessions.
+ * while its server runs. On a server that runs Conn Server 0.7.1 or later, it gives each held session its Orbit-held provenance and
+ * replaces one held before ([Session lifetimes](/reference/conn#session-lifetimes)). A host server always counts as running. A
+ * sleeping Instance is skipped; its wake renews its sessions.
  */
 final readonly class ConnHeldSessionSweep
 {
     /** Clones made on one day reach the margin in the same hour; one tick renews at most this many. */
     public const int PerTick = 20;
 
-    public function __construct(private ConnHeldSessions $held, private ConnServerAccess $access) {}
+    public function __construct(private ConnHeldSessions $held, private ConnServerAccess $access, private ConnSessionLifetime $lifetimes) {}
 
     /** @return list<int> the Operation ids it admitted */
     public function run(?CarbonImmutable $now = null): array
@@ -60,6 +62,16 @@ final readonly class ConnHeldSessionSweep
             }
             if (! $open->has($pairing->node_id.':'.$pairing->conn_environment_id) && ($operation = $this->held->renew($pairing)) instanceof Operation) {
                 $admitted[] = $operation->id;
+            }
+        }
+        // A server upgraded to Conn Server 0.7.1 without registering again: its held sessions get their Orbit-held provenance, and a
+        // session held before is replaced, within what is left of this tick's renewals.
+        $unmarked = $this->running(ConnPairing::query()->where('held', true)->where('orbit_held', false)->whereNotNull('session')
+            ->whereNull('withdrawn_at')->whereNull('revoked_at'))->orderBy('conn_environment_id')->pluck('conn_environment_id')->unique();
+        foreach ($unmarked as $id) {
+            $environment = ConnEnvironment::query()->find(ValidatedData::integer($id));
+            if (count($admitted) < self::PerTick && $environment instanceof ConnEnvironment) {
+                array_push($admitted, ...$this->lifetimes->migrate($environment, self::PerTick - count($admitted)));
             }
         }
         // A session past its end needs no revoke; the server refuses it already. Each revoke's end starts the next one on its server.

@@ -77,11 +77,11 @@ T3 and the Conn Server refuse a session that revokes itself, so the Gateway's ad
 
 A second unregister of the same server with the same bearer adds its labels to the earlier row while that row's logout has not started, so one row owes each bearer.
 
-The reconcile revokes what the row owes only on a server whose `GET /health` names `conn-server` 0.5.0 or later. It lists the server's sessions with `GET /api/auth/clients`. A session matches when its subject is `one-time-token`, it is not the caller's own, and its label is in the row. The reconcile revokes each match with `POST /api/auth/clients/revoke`, then drops the labels it covered. Then it calls `POST /api/auth/logout` with the kept admin session's own bearer and no body, and deletes the row.
+The reconcile revokes what the row owes only on a server whose `GET /health` names `conn-server` 0.5.0 or later. It lists the server's sessions with `GET /api/auth/clients`. A session matches when its subject is `one-time-token` or `orbit-held-session`, it is not the caller's own, and its label is in the row. The reconcile revokes each match with `POST /api/auth/clients/revoke`, then drops the labels it covered. Then it calls `POST /api/auth/logout` with the kept admin session's own bearer and no body, and deletes the row.
 
-The held revokes use the kept admin session. When the server is registered again under the same environment ID, they use that registration's current admin session and URL instead. A registration with a replacement session starts a cleanup that revokes the kept one, so the held sessions are still revoked after that cleanup.
+The held revokes use the kept admin session. When the server is registered again under the same environment ID, they use that registration's current admin session and URL instead. A registration with a replacement session starts a cleanup that revokes the kept one, so the held sessions are still revoked after that cleanup. When the kept session answers 401 and a registration of the server has appeared since the reconcile began, the labels stay owed for the next run, which uses that registration.
 
-The client list must be a JSON array of objects. Each object has a non-empty `sessionId`, and where present a string `subject`, a boolean `current`, and a `client` object or null whose `label` is a string or null. Any other reply, such as `{}` or one malformed row, fails the list. A failed list or revoke keeps the labels and the logout owed, and the next run lists the server again.
+The client list must be a JSON array of objects, as a Conn Server from 0.5.0 answers it. Each object has a non-empty string `sessionId`, a string `subject`, a boolean `current`, and a `client` object whose `label`, when present, is a string or null. Any other reply, such as `{}` or one row that omits a field, fails the list. A failed list or revoke keeps the labels and the logout owed, and the next run lists the server again.
 
 A 401 on the kept session means the server has dropped it, so the reconcile can revoke nothing more and the row goes. Against an older server the row stays owed. A row whose admin session has ended and whose server has no live registration goes. Both log a `conn.held_owed_revoke_lapsed` warning when the row still names held sessions.
 
@@ -91,6 +91,8 @@ The reconcile holds no transaction or lock across a network call. After the `/he
 
 If an unregister added labels, the row stays owed for the next run. If a registered server or another owed row uses the bearer, the row goes without logout; the other row logs the bearer out after its own held revokes. Otherwise the transaction records `logout_started_at`, and the reconcile then logs out and deletes the row. From then on a registration with that bearer is refused with `conn.session_revoking` (409), also while a failed logout is retried.
 
+A registration notes the owed rows of its bearer before it validates the bearer, and is refused the same way when one of them is gone by its write: that logout may have finished during the validation.
+
 ### Session lifetimes
 
 Orbit asks for sessions that last until revoked. The Conn Server stores `until-revoked` as its about 10-year cap and still answers a date, which the Gateway stores.
@@ -99,13 +101,15 @@ The Gateway session of an Instance's Conn Server is issued with `--ttl 3650d`. E
 
 Each pairing-token request sends `sessionTtl: "until-revoked"`. That covers held sessions and the pairing links that devices and peer links spend. The code itself still lasts 5 minutes. A server older than 0.5.0 ignores the field and grants 30 days.
 
-A held session's pairing-token request also sends `orbitHeld: true`. A Conn Server from 0.7.1 records the session it issues as Orbit-held. Its opt-out from linked environments and its sender attribution trust only that recorded mark. An older server ignores the field.
+A held session's pairing-token request also sends `orbitHeld: true`. A Conn Server from 0.7.1 records the session it issues as Orbit-held, with the subject `orbit-held-session`. Its opt-out from linked environments and its sender attribution trust only that recorded mark. An older server ignores the field.
+
+A session held before the server took the field keeps the subject `one-time-token`. On a Conn Server from 0.7.1, `migrate` reads the client list: it marks a held session listed as `orbit-held-session` with `orbit_held`, and admits a renewal for one listed as `one-time-token`, however far its end. That renewal withdraws and revokes the old session. Registration, a wake, and the hourly sweep run it while a served held session lacks the mark, within the sweep's renewals per tick. A session that such a renewal made is never renewed for provenance again, and an older server is left alone.
 
 At a host server's registration and at an Instance's wake, the Gateway reads `GET /health`. On a `conn-server` of 0.5.0 or later, it calls `POST /api/auth/clients/extend` for the Gateway session and each held session that ends within a year, each with its own bearer.
 
 Only `GET /health` tells an old server, which gets no `extend`. A 409 `operation_forbidden` keeps a T3-carried session dated and renewed. A 404 means the session is gone. A gone held session is settled, and the Node's next read holds a new one. A gone Gateway session is recorded as ended, so the renewal issues a new one. A 400 `invalid_session_ttl` is logged as an error and keeps the session dated.
 
-Before it extends a held session, the Gateway marks the pairing with `extending_at`. While the mark is set, the session's end is unknown, so a withdrawn session is never settled at its earlier end. Each attempt also takes a claim in `extend_claim`, and only the attempt that holds the claim may clear the mark. A grant removal can withdraw the session during the call. A confirmed new end is then still recorded on the withdrawn session, and its revoke stays owed until that end. A confirmed end never replaces a later one.
+Before it extends a held session, the Gateway marks the pairing with `extending_at`. While the mark is set, the session's end is unknown, so a withdrawn session is never settled at its earlier end. Each attempt takes the claim in `extend_claim` and sets the mark in one locked write, and only the attempt that holds the claim may clear the mark. A grant removal can withdraw the session during the call. A confirmed new end is then still recorded on the withdrawn session, and its revoke stays owed until that end. A confirmed end never replaces a later one.
 
 If the call times out, fails with a 5xx, or answers unreadably, the server may have moved the end. A withdrawn session then gets no recorded end and owes its revoke until a revoke by its pairing id covers it. A served session keeps its mark and its date. A confirmed end clears the mark. An answer below 500, such as a 429, clears it only when this attempt set it: an earlier attempt whose answer was lost may have moved the end.
 

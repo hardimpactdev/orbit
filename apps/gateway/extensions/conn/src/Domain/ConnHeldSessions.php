@@ -146,10 +146,10 @@ final readonly class ConnHeldSessions
         }
     }
 
-    public function renew(ConnPairing $pairing, bool $retryQueueFailure = false): ?Operation
+    public function renew(ConnPairing $pairing, bool $retryQueueFailure = false, bool $forProvenanceUpgrade = false): ?Operation
     {
         try {
-            return app(AdmitConnSessionHoldAction::class)->renew($pairing);
+            return app(AdmitConnSessionHoldAction::class)->renew($pairing, $forProvenanceUpgrade);
         } catch (ResourceOperationException $error) {
             if ($retryQueueFailure && $error->errorCode === 'swamp.start_enqueue_failed') {
                 throw $error;

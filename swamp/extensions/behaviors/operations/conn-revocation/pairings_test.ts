@@ -283,3 +283,19 @@ Deno.test("a held pairing matches only its exact label, never an MCP session of 
     assertEquals(selectPairings(JSON.stringify(inventory), [held]).ids, ["held"]);
     assertEquals(selectPairings(JSON.stringify(inventory), [{ ...held, held: false }]).ids, ["held", "cli"]);
 });
+
+Deno.test("a held pairing matches its exact label as an Orbit-held session too, and a device pairing never does", () => {
+    const label = "mini via Orbit h3ld0001";
+    const inventory = [
+        { sessionId: "token", subject: "one-time-token", current: false, client: { label } },
+        { sessionId: "orbit", subject: "orbit-held-session", current: false, client: { label } },
+        { sessionId: "other", subject: "orbit-held-session", current: false, client: { label: "mini via Orbit other000" } },
+    ];
+    const held = { ...mini, id: 1901, label, held: true };
+    for (const row of inventory.slice(0, 2)) {
+        assertEquals(selectPairings(JSON.stringify([row, inventory[2]]), [held]).ids, [row.sessionId]);
+    }
+    assertEquals(selectPairings(JSON.stringify(inventory), [held]).ids, ["token", "orbit"]);
+    // A device pairing with the same label keeps matching only its token-exchange session.
+    assertEquals(selectPairings(JSON.stringify(inventory), [{ ...held, held: false }]).ids, ["token"]);
+});
