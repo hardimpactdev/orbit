@@ -105,7 +105,11 @@ final readonly class ProcessUpgradeProjection implements DirectOperationProjecti
         if ($operation->kind !== 'process.upgrade' || $operation->target_type !== 'process' || $operation->target_id !== ($input['process_id'] ?? null)) {
             throw new ResourceOperationException('operation.execution_forbidden', 'The Process intent does not match its target.', 422);
         }
-        $intent = ['upgrade' => [...Arr::only($input, ['process_id', 'name', 'folder', 'binary', 'version', 'asset', 'url', 'sha256', 'version_args']), 'previous_version' => $input['previous_version'] ?? null],
+        $upgrade = Arr::only($input, ['process_id', 'name', 'folder', 'binary', 'version', 'asset', 'url', 'sha256', 'version_args']);
+        if (isset($input['previous_version'])) {
+            $upgrade['previous_version'] = $input['previous_version'];
+        }
+        $intent = ['upgrade' => $upgrade,
             'ssh_execution' => app(SwampSshExecutionInput::class)->forNode(Node::query()->findOrFail($operation->node_id))];
 
         return ['intent' => $intent, 'execution_secrets' => []];
