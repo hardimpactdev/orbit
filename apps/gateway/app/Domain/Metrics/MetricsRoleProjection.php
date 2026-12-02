@@ -4,24 +4,28 @@ declare(strict_types=1);
 
 namespace App\Domain\Metrics;
 
+use App\Domain\Engine\EngineRun;
 use App\Domain\Nodes\NodeRolePublicationState;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
+use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Routes\RouteExecutionProof;
 use App\Domain\Settings\SettingRepository;
 use App\Domain\Settings\SettingScope;
 use App\Domain\Settings\SettingScopeType;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Metrics\NativeMetricsCredentialManager;
 use App\Infrastructure\Swamp\SwampCommandStep;
 use App\Models\NodeRole;
 use App\Models\Operation;
 use App\Support\ValidatedData;
 use Illuminate\Support\Facades\DB;
+use RuntimeException;
 
-final readonly class MetricsRoleProjection implements DirectOperationProjection
+final readonly class MetricsRoleProjection implements DirectOperationProjection, DirectOperationReceiptProjection
 {
     public function input(Operation $operation): array
     {
@@ -35,6 +39,37 @@ final readonly class MetricsRoleProjection implements DirectOperationProjection
         }
 
         return ['intent' => $operation->input, 'execution_secrets' => $secrets];
+    }
+
+    public function applyReceipt(Operation $operation): void
+    {
+        DB::transaction(function () use ($operation): void {
+            $current = Operation::query()->lockForUpdate()->findOrFail($operation->id);
+            if ($current->status->terminal() || ! RustReceiptPlan::owns($current)) {
+                return;
+            }
+            $engine = ValidatedData::object($current->state['engine'] ?? []);
+            $outcome = ValidatedData::object($engine['receipt_outcome'] ?? []);
+            $status = $outcome['status'] ?? null;
+            if ($current->kind === 'metrics.enable' && $status === 'succeeded' && ($engine['metrics_enable_phase'] ?? null) !== 'settled') {
+                return;
+            }
+            if ($current->lock_key !== MetricsMutationFence::LockKey
+                || ! in_array($status, ['succeeded', 'failed', 'cancelled'], true)
+                || ! is_int($engine['started_ms'] ?? null) || ! is_int($engine['finished_ms'] ?? null)) {
+                throw new RuntimeException('metrics.receipt_outcome_invalid');
+            }
+
+            $this->apply($current, [
+                ...(new EngineRun($current->id, [], $engine['started_ms'], $engine['finished_ms']))->times(),
+                'status' => $status,
+                'error_code' => match (true) {
+                    ($outcome['timed_out'] ?? null) === true => 'operation.timed_out',
+                    $status === 'failed' => 'operation.native_failed',
+                    default => null,
+                },
+            ]);
+        });
     }
 
     public function apply(Operation $operation, array $data): Operation

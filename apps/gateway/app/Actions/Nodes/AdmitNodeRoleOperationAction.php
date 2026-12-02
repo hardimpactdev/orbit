@@ -14,6 +14,7 @@ use App\Domain\Broadcasting\RecordEventBroadcaster;
 use App\Domain\Broadcasting\RecordEventType;
 use App\Domain\Clusters\ClusterRouterOperationLock;
 use App\Domain\Engine\EngineTargetFence;
+use App\Domain\Metrics\MetricsMutationFence;
 use App\Domain\Nodes\ManagedNodeEligibility;
 use App\Domain\Nodes\NativeNodeRoleAddInput;
 use App\Domain\Nodes\NativeNodeRoleRelocateInput;
@@ -71,6 +72,9 @@ final readonly class AdmitNodeRoleOperationAction
 
         return DB::transaction(function () use ($node, $role, $converge, $analytics, $requestId, $duringProvisioning, $kind, $full, $agentClients): Operation {
             $node = Node::query()->lockForUpdate()->findOrFail($node->id);
+            if ($role === RoleName::Metrics) {
+                MetricsMutationFence::assertAvailable();
+            }
             if ($role === RoleName::Database && (! is_string($node->wireguard_ip) || $node->wireguard_ip === '')) {
                 throw new ResourceOperationException('database.wireguard_ip_missing', 'The database role requires its recorded WireGuard address.', 422);
             }
@@ -109,6 +113,8 @@ final readonly class AdmitNodeRoleOperationAction
                 return $operation;
             }
             if ($role === RoleName::Analytics) {
+                EngineTargetFence::processesFree(Process::query()->where('owner_type', Node::class)->where('owner_id', $node->id)
+                    ->where('name', PlausibleProcess::NAME)->pluck('id')->all());
                 app(ProcessOwnershipClaim::class)->forNode($node->id, PlausibleProcess::NAME);
                 $analytics ??= $this->analytics->find($node);
                 if ($analytics === null) {
@@ -173,6 +179,9 @@ final readonly class AdmitNodeRoleOperationAction
 
         $admit = fn (): Operation => DB::transaction(function () use ($node, $role, $purgeData, $offline, $deleted, $requestId): Operation {
             $node = Node::query()->lockForUpdate()->findOrFail($node->id);
+            if ($role === RoleName::Metrics) {
+                MetricsMutationFence::assertAvailable();
+            }
             if ($role === RoleName::Analytics) {
                 // Its cleanup deletes the Plausible Process (NodeRoleRemovalProjection::recordCleanup).
                 EngineTargetFence::processesFree(Process::query()->where('owner_type', Node::class)->where('owner_id', $node->id)
@@ -306,6 +315,9 @@ final readonly class AdmitNodeRoleOperationAction
 
         return DB::transaction(function () use ($target, $role, $force, $from, $requestId): Operation {
             $target = Node::query()->lockForUpdate()->findOrFail($target->id);
+            if ($role === RoleName::Metrics) {
+                MetricsMutationFence::assertAvailable();
+            }
             $prepared = app(NodeRoleRelocateInput::class)->prepare($target, $role, $force, $from);
             $this->guardMutable($target, $role);
             $source = Node::query()->lockForUpdate()->findOrFail($prepared['source']->id);

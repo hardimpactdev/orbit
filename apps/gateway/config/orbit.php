@@ -60,6 +60,7 @@ return [
     'rust_tasks_sync' => (bool) env('ORBIT_RUST_TASKS_SYNC', false),
     'rust_conn_operations_socket' => env('ORBIT_RUST_CONN_OPERATIONS_SOCKET'),
     'rust_analytics_disable_socket' => env('ORBIT_RUST_ANALYTICS_DISABLE_SOCKET', ''),
+    'rust_vault_cli' => env('ORBIT_RUST_VAULT_CLI', ''),
     'rust_metrics_exporter_preference' => (bool) env('ORBIT_RUST_METRICS_EXPORTER_PREFERENCE', false),
     'recipe_snapshot_cache' => env('ORBIT_RECIPE_SNAPSHOT_CACHE'),
     'ssh_mux_directory' => env('ORBIT_GATEWAY_SSH_MUX'),

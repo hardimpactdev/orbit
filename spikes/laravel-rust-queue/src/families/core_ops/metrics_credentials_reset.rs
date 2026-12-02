@@ -52,7 +52,7 @@ impl GatewayGrafana<'_> {
         let source = self.source;
         client::request(method, format!("http://{}{path}", self.target))
             .basic_auth("admin", password)
-            .timeout(10.seconds())
+            .timeout(2.seconds())
             .configure_transport(move |transport| {
                 transport
                     .local_address(source)

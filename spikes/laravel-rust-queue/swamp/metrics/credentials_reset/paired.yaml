@@ -1,0 +1,100 @@
+id: 299765b2-c19a-4540-8ff3-e35f0d76870b
+name: metrics-credentials-reset-paired
+description: Rotate the Grafana administrator through the ordinary Gateway and independently verify the two credential generations.
+version: 1
+tags: {proof: metrics.credentials_reset}
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^[a-z0-9][a-z0-9-]{0,40}$'}
+    adapter: {type: string, pattern: '^/[^\s]+$'}
+    mode: {type: string, enum: [paired, stock], default: paired}
+  required: [fixture, adapter]
+  additionalProperties: false
+jobs:
+- name: compare
+  steps:
+  - name: rotate-and-observe
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "metrics-credentials-reset-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        timeout: 600000
+        env: &env
+          ADAPTER: '${{ inputs.adapter }}'
+          FIXTURE: '${{ inputs.fixture }}'
+          CASE: rotate-grafana-admin-once
+          MODE: '${{ inputs.mode }}'
+        run: |-
+          set -eu
+          umask 077
+          observations=$(mktemp -d)
+          trap 'rm -rf -- "$observations"' EXIT
+          owners=stock-php
+          if [ "$MODE" = paired ]; then owners="stock-php rust"; fi
+          for owner in $owners; do
+            ready=$(timeout 120 "$ADAPTER" prepare "$CASE" "$FIXTURE" "$owner")
+            test "$ready" = "ready $FIXTURE $owner disposable"
+            timeout 240 "$ADAPTER" observe "$CASE" "$FIXTURE" "$owner" >"$observations/$owner.json"
+          done
+          python3 - "$observations" $owners <<'PYTHON'
+          import json
+          import sys
+          from pathlib import Path
+          from uuid import UUID
+
+          directory = Path(sys.argv[1])
+          owners = sys.argv[2:]
+          for owner in owners:
+              leg = json.loads((directory / f"{owner}.json").read_text())
+              assert leg["owner"] == owner and leg["status"] == "succeeded"
+              assert leg["http_status"] == 202 and leg["result"] == {"reset": True}
+              assert leg["protected_generation_promoted"] is True
+              assert leg["old_login"] == 401 and leg["new_admin_login"] == 200
+              assert leg["same_receipt"] is True and leg["fence_released"] is True
+              assert leg["host_engine_steps"] == 0
+              assert leg["grafana_version"] == "12.1.1"
+              assert type(leg["terminal_ms"]) is int and leg["terminal_ms"] >= 0
+              if owner == "stock-php":
+                  UUID(leg["run_id"])
+              else:
+                  assert leg["run_id"].startswith("engine-")
+          print("paired observations verified" if len(owners) == 2 else "stock observation verified")
+          PYTHON
+  - name: verify-observations
+    dependsOn: [{step: rotate-and-observe, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["rotate-and-observe"].outputs.stdout.trim() == (inputs.mode == "paired" ? "paired observations verified" : "stock observation verified")'
+      message: Each selected owner must confirm the new admin login, promote the protected generation and release the role fence.
+      severity: high
+- name: cleanup
+  dependsOn: [{job: compare, condition: {type: always}}]
+  steps:
+  - name: remove-fixtures
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "metrics-credentials-cleanup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        timeout: 250000
+        env: *env
+        run: |-
+          set -eu
+          failed=0
+          for owner in rust stock-php; do
+            status=$(timeout 120 "$ADAPTER" down "$CASE" "$FIXTURE" "$owner") || failed=1
+            test "$status" = "down $FIXTURE $owner left=0" || failed=1
+          done
+          test "$failed" = 0
+          printf 'both fixtures left=0'
+  - name: zero-leftovers
+    dependsOn: [{step: remove-fixtures, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["remove-fixtures"].outputs.stdout.trim() == "both fixtures left=0"'
+      severity: high
+      message: Verify teardown even after a partial fixture setup or a failed rotation.

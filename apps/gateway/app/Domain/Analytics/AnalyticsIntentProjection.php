@@ -4,16 +4,20 @@ declare(strict_types=1);
 
 namespace App\Domain\Analytics;
 
+use App\Domain\Engine\EngineRun;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
+use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Operations\NativeFailedStep;
 use App\Domain\Operations\NativeOperationProjection;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\Operation;
 use App\Support\ValidatedData;
 use Illuminate\Support\Facades\DB;
+use RuntimeException;
 
 /** Native execution uses immutable inputs; only the shared terminal reader projects. */
-final readonly class AnalyticsIntentProjection implements DirectOperationProjection, NativeOperationProjection
+final readonly class AnalyticsIntentProjection implements DirectOperationProjection, DirectOperationReceiptProjection, NativeOperationProjection
 {
     /** Each chart step's error code. A step fails with its own exit code; its stderr carries the reason (rule 14). */
     public const array StepCodes = [
@@ -36,6 +40,50 @@ final readonly class AnalyticsIntentProjection implements DirectOperationProject
     {
         return ['intent' => ValidatedData::object($operation->input['native_enable']),
             'execution_secrets' => ValidatedData::object($operation->input['execution_secrets'])];
+    }
+
+    public function applyReceipt(Operation $operation): void
+    {
+        DB::transaction(function () use ($operation): void {
+            $current = Operation::query()->lockForUpdate()->findOrFail($operation->id);
+            if ($current->status->terminal() || ! RustReceiptPlan::owns($current)) {
+                return;
+            }
+            $engine = ValidatedData::object($current->state['engine'] ?? []);
+            $outcome = ValidatedData::object($engine['receipt_outcome'] ?? []);
+            $status = $outcome['status'] ?? null;
+            if ($current->kind !== 'analytics.enable' || $current->target_type !== 'instance'
+                || ! in_array($status, ['succeeded', 'failed', 'cancelled'], true)
+                || ! is_int($engine['started_ms'] ?? null) || ! is_int($engine['finished_ms'] ?? null)) {
+                throw new RuntimeException('analytics.receipt_outcome_invalid');
+            }
+            app(AnalyticsPublicationHold::class)->assertRetained($current);
+
+            $timedOut = ($outcome['timed_out'] ?? null) === true;
+            $step = $timedOut ? null : self::receiptFailedStep($outcome['failed_step'] ?? null);
+            $this->apply($current, [
+                ...(new EngineRun($current->id, [], $engine['started_ms'], $engine['finished_ms']))->times(),
+                'status' => $status,
+                'error_code' => $timedOut ? 'operation.timed_out' : null,
+                ...($step === null ? [] : ['failure' => ['failed_step' => $step, 'stderr_recorded' => false]]),
+            ]);
+        });
+    }
+
+    private static function receiptFailedStep(mixed $step): ?string
+    {
+        if (! is_string($step)) {
+            return null;
+        }
+
+        return match (explode('-', $step, 2)[0]) {
+            'plausible' => 'Converge the site',
+            'csr' => 'Request the certificate',
+            'sign' => 'Sign the CSR',
+            'site' => 'Publish Caddy, reload',
+            'probe' => 'Probe the tracking host',
+            default => null,
+        };
     }
 
     public function apply(Operation $operation, array $data): Operation

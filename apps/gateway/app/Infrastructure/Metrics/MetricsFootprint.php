@@ -29,6 +29,10 @@ final readonly class MetricsFootprint
     /** The port Grafana listens on, and the port the Gateway upstream rule opens. */
     public const string PublicationPort = '3000';
 
+    public const string GrafanaPasswordPath = '/etc/orbit/metrics/grafana/admin-password';
+
+    public const array GrafanaPasswordOwner = ['uid' => 472, 'gid' => 472, 'mode' => '0400'];
+
     public const string ExporterFirewallComment = 'orbit:metrics-node-exporter';
 
     public const string PublicationFirewallComment = 'orbit:metrics-grafana-upstream';
@@ -38,6 +42,8 @@ final readonly class MetricsFootprint
     public const string WireGuardInterface = 'orbit';
 
     public const string CadvisorBinaryPath = '/usr/local/bin/orbit-cadvisor';
+
+    public const string CadvisorSha256 = '6f258bed28113218c88729634c47ead8d928b81b1504b75fd911b98d29003a87';
 
     public const string CadvisorUnitPath = '/etc/systemd/system/orbit-cadvisor.service';
 

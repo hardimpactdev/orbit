@@ -5,11 +5,15 @@ declare(strict_types=1);
 namespace Orbit\Extensions\Vault\Actions;
 
 use App\Actions\Operations\StartOperationAction;
+use App\Domain\Engine\RustLocalOperation;
 use App\Domain\Integrations\IntegrationAvailability;
 use App\Domain\Nodes\NodeAccessAuthorizer;
+use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationOutcome;
 use App\Domain\Operations\OperationStore;
+use App\Domain\Operations\OperationVersions;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Engine\RustEngineWorker;
 use App\Infrastructure\Swamp\SwampCommandStep;
 use App\Models\Operation;
 use App\Support\ValidatedData;
@@ -27,15 +31,25 @@ final readonly class StartVaultOperationAction
 {
     public function __construct(private StartOperationAction $operations, private VaultOperationSecrets $secrets, private NodeAccessAuthorizer $nodes) {}
 
+    public function supportsLocal(string $action): bool
+    {
+        $kind = 'vault.'.$action;
+        $cli = Config::string('orbit.rust_vault_cli');
+
+        return in_array($kind, RustLocalOperation::VaultKinds, true) && str_starts_with($cli, '/') && is_executable($cli)
+            && app(OperationIdempotency::class)->parent($kind) === null && OperationVersions::admit($kind) === 1
+            && app(RustEngineWorker::class)->supportsLocalPlan($kind.'.r1');
+    }
+
     /** @param array<string, mixed> $configuration */
-    public function execute(string $action, #[SensitiveParameter] array $configuration, string $trigger = 'operator'): Operation
+    public function execute(string $action, #[SensitiveParameter] array $configuration, string $trigger = 'operator', bool $local = false): Operation
     {
         $nodeId = $this->nodes->activeGatewayId() ?? throw new VaultException('vault.gateway_missing', 'Vault needs one active Gateway Node.', 409);
 
         IntegrationAvailability::assertKind('vault.'.$action);
 
         try {
-            return DB::transaction(function () use ($nodeId, $action, $configuration, $trigger): Operation {
+            return DB::transaction(function () use ($nodeId, $action, $configuration, $trigger, $local): Operation {
                 if ($action === 'teardown' && ($configuration['keep_items'] ?? false) === true) {
                     $result = ['outcome' => 'succeeded', 'data' => ['backend' => 'absent']];
                     $operation = $this->operations->record('vault.teardown', 'vault', $nodeId, $nodeId,
@@ -46,13 +60,18 @@ final readonly class StartVaultOperationAction
 
                     return $operation;
                 }
-                $operation = $this->operations->execute('vault.'.$action, 'vault', $nodeId, $nodeId,
-                    (match ($action) {
-                        'sync' => $this->syncInput($configuration),
-                        'setup' => $this->setupInput($configuration),
-                        'teardown' => $this->teardownInput($configuration),
-                        default => throw new VaultException('vault.action_invalid', 'Unknown Vault action.', 422),
-                    }), $trigger, null, lockKey: OperationStore::lockKey('vault', $nodeId));
+                $kind = 'vault.'.$action;
+                $input = match ($action) {
+                    'sync' => $this->syncInput($configuration),
+                    'setup' => $this->setupInput($configuration),
+                    'teardown' => $this->teardownInput($configuration),
+                    default => throw new VaultException('vault.action_invalid', 'Unknown Vault action.', 422),
+                };
+                $lock = OperationStore::lockKey('vault', $nodeId);
+                if ($local && in_array($kind, RustLocalOperation::VaultKinds, true)) {
+                    return $this->admitLocal($kind, $nodeId, $lock, $input['intent'], $configuration, $trigger);
+                }
+                $operation = $this->operations->execute($kind, 'vault', $nodeId, $nodeId, $input, $trigger, null, lockKey: $lock);
                 if ($operation->wasRecentlyCreated) {
                     $reference = ValidatedData::object(ValidatedData::object($operation->input['execution_secrets'])['configuration']);
                     app(SwampCommandStep::class)->executionCopy(ValidatedData::string($reference['vault']),
@@ -70,6 +89,25 @@ final readonly class StartVaultOperationAction
             }
             throw new VaultException('vault.sync_busy', 'Another setup, sync or teardown is running.', 409);
         }
+    }
+
+    /** @param array<string,mixed> $intent
+     * @param  array<string,mixed>  $configuration
+     */
+    private function admitLocal(string $kind, int $nodeId, string $lock, array $intent, #[SensitiveParameter] array $configuration, string $trigger): Operation
+    {
+        $operation = app(RustLocalOperation::class)->admit($kind, 'vault', $nodeId, $nodeId,
+            ['intent' => Arr::except($intent, ['ca_file'])], null, $kind.'.r1', ['receipt_plan' => ['kind' => $kind, 'fence' => $lock]],
+            lockKey: $lock, trigger: $trigger);
+        if ($operation->wasRecentlyCreated) {
+            $digest = $this->secrets->store($operation, [...$configuration, 'ca_file' => rtrim(Config::string('orbit.home'), '/').'/ca/root.pem']);
+            $state = $operation->state;
+            $engine = ValidatedData::object($state['engine'] ?? []);
+            $state['engine'] = [...$engine, 'vault_snapshot' => $digest];
+            $operation->update(['state' => $state]);
+        }
+
+        return $operation;
     }
 
     /** @param array<string,mixed> $configuration

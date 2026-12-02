@@ -4,9 +4,8 @@
   "operations": {
     "metrics.credentials_reset": {
       "blockers": [
-        "Bind Metrics role convergence, removal and relocation through the generic Node role paths to the durable metrics:role fence. Dedicated Metrics enable, removal and reset admission already share this fence.",
-        "Wire protected Laravel setting reads and guarded generation promotion to the persisted Rust owner.",
-        "Qualify Gateway WireGuard reachability and run a paired disposable Grafana credential-reset proof through both ordinary Gateway paths."
+        "Advertise the exact metrics.credentials_reset local plan on the private Rust worker socket before ordinary Gateway admission can bind it.",
+        "Complete the Rust leg against the disposable Grafana fixture and record paired parity. The stock PHP leg passed with protected generation promotion and zero leftovers."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:55:47Z",
@@ -21,7 +20,8 @@
       "implementation": {
         "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/families/core_ops/metrics_credentials_reset.rs"
+          "spikes/laravel-rust-queue/src/families/core_ops/metrics_credentials_reset.rs",
+          "spikes/laravel-rust-queue/src/families/core_ops/metrics_credentials_worker.rs"
         ],
         "status": "blocked",
         "uses_laravel_rust_012": true,
@@ -49,13 +49,23 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T17:36:36.067Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/metrics/credentials_reset/transport-proof.yaml"
+        },
+        {
+          "case_id": "rotate-grafana-admin-once-stock",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/metrics/credentials_reset/evidence/sabre-stock.json",
+          "notes": "The ordinary Gateway accepted the operation and the original native workflow rotated Grafana 12.1.1. Independent logins, protected generation promotion, keyed replay, lock release, and cleanup passed.",
+          "php_vs_rust_parity": false,
+          "run_id": "6bdafd12-5999-4276-8bfe-a24301412923",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T20:44:26Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/metrics/credentials_reset/paired.yaml"
         }
       ]
     },
     "metrics.disable": {
       "blockers": [
-        "Shared role and publication fence.",
-        "Guarded removal and signed read-only retention prerequisites."
+        "Advertise the implemented metrics.disable.r1 receipt plan in the private worker capability response.",
+        "Run the guarded retain-data removal through matched disposable PHP and Rust Gateway legs, verify the retained volume contents and exact host cleanup, and record passing Swamp evidence."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:55:47Z",
@@ -68,13 +78,13 @@
       },
       "family": "metrics",
       "implementation": {
-        "missing_primitives": [
-          "Identity-guarded container removal, definite absence read, and read-only Docker volume observation"
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/core_ops/metrics_disable.rs"
         ],
-        "rust_modules": [],
         "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "metrics.disable",
       "stage": "blocked",
@@ -93,8 +103,8 @@
     },
     "metrics.enable": {
       "blockers": [
-        "Shared role and publication fence.",
-        "Pinned Prometheus validation and protected Grafana delivery."
+        "Advertise the implemented metrics.enable.r1 receipt plan in the private worker capability response.",
+        "Resolve swamp.start_unavailable on the ordinary stock leg, then run paired Gateway enable legs with the pinned packages and enrolled executor recipient and record authenticated login, scrapes, HTTPS and cleanup."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:55:47Z",
@@ -107,13 +117,13 @@
       },
       "family": "metrics",
       "implementation": {
-        "missing_primitives": [
-          "Typed pinned promtool validation and protected file delivery"
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/core_ops/metrics_enable.rs"
         ],
-        "rust_modules": [],
         "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "metrics.enable",
       "stage": "blocked",
@@ -127,6 +137,16 @@
           "verdict": "failed",
           "verified_at": "2026-12-02T13:54:42.788Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/metrics/enable/proof.yaml"
+        },
+        {
+          "case_id": "metrics-role-stock-lifecycle",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/metrics/role/evidence/sabre-stock-start.json",
+          "notes": "The stock Gateway returned 202. The operation failed to start its native Swamp run, and the fixture and cgroup cleanup checks passed.",
+          "php_vs_rust_parity": false,
+          "run_id": "17879d6b-6f25-4f35-a3b0-3d265991769b",
+          "verdict": "failed",
+          "verified_at": "2026-12-02T21:28:13Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/metrics/role/paired.yaml"
         }
       ]
     },
@@ -205,5 +225,5 @@
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T18:23:57Z"
+  "updated_at": "2026-12-02T20:44:26Z"
 }

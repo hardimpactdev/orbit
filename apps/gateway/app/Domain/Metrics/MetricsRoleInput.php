@@ -18,6 +18,18 @@ use App\Support\ValidatedData;
 /** Full public specifications for the official native role workflow. */
 final readonly class MetricsRoleInput
 {
+    /** @param array<string,mixed> $input
+     * @return list<int>
+     */
+    public static function publicationNodes(array $input): array
+    {
+        $nodes = [data_get($input, 'caddy.node_id'), ...(array) data_get($input, 'fleet.*.service.caddy.node_id', [])];
+        $nodes = array_values(array_unique(array_filter($nodes, is_int(...))));
+        sort($nodes);
+
+        return $nodes;
+    }
+
     /** @param array<int,array<string,mixed>> $beforeDns
      * @return array<string,mixed>
      */

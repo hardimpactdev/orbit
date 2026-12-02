@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace App\Domain\Metrics;
 
+use App\Infrastructure\Metrics\MetricsFootprint;
+
 /**
  * The canonical Prometheus and Grafana container specifications, their systemd units and the files that own them.
  * The native Metrics workflows apply this plan with official behaviors; it holds public data only.
@@ -11,6 +13,12 @@ namespace App\Domain\Metrics;
 final readonly class MetricsContainerPlan
 {
     public const string HashLabel = 'com.orbit.metrics.spec-hash';
+
+    /** Manifest digests for the product's pinned releases. */
+    public const array PinnedImages = [
+        'prom/prometheus' => 'sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996',
+        'grafana/grafana' => 'sha256:a1701c2180249361737a99a01bc770db39381640e4d631825d38ff4535efa47d',
+    ];
 
     private const array Paths = [
         '/etc/orbit/metrics/prometheus.yml',
@@ -20,19 +28,44 @@ final readonly class MetricsContainerPlan
         '/etc/orbit/metrics/grafana/dashboards/orbit-node-resources.json',
         '/etc/orbit/metrics/grafana/dashboards/orbit-caddy.json',
         '/etc/orbit/metrics/grafana/dashboards/orbit-fpm.json',
-        '/etc/orbit/metrics/grafana/admin-password',
+        MetricsFootprint::GrafanaPasswordPath,
     ];
+
+    /** @return array<string,array<string,string>> */
+    public function ownedContainers(int $assignment): array
+    {
+        $containers = [];
+        foreach (['prometheus', 'grafana'] as $service) {
+            $containers[$this->name($service)] = [
+                ...$this->labels($service, false),
+                'com.orbit.metrics.assignment' => (string) $assignment,
+            ];
+        }
+
+        return $containers;
+    }
+
+    /** @return array<string,array<string,string>> */
+    public function retainedVolumes(): array
+    {
+        $volumes = [];
+        foreach (['prometheus', 'grafana'] as $service) {
+            $volumes[$this->volume($service)] = $this->labels($service, true);
+        }
+
+        return $volumes;
+    }
 
     /**
      * @param  array<string,string>  $configuration  Metrics configuration files by path; never the admin password
      * @return array{services:list<array{name:string,image:string,unit:string,volume_args:list<string>,argv:list<string>,check:array{volumes:list<string>,restart:string,ports:list<string>}}>,files:list<array{path:string,content:string}>}
      */
-    public function for(int $assignment, string $address, array $configuration): array
+    public function for(int $assignment, string $address, array $configuration, bool $pinned = false): array
     {
         if (array_filter(array_keys($configuration), static fn (string $path): bool => str_ends_with($path, '/admin-password')) !== []) {
             throw new \InvalidArgumentException('metrics.public_plan_private_field');
         }
-        $services = array_map(fn (string $service): array => $this->unit($service, $assignment, $address, $configuration), ['prometheus', 'grafana']);
+        $services = array_map(fn (string $service): array => $this->unit($service, $assignment, $address, $configuration, $pinned), ['prometheus', 'grafana']);
         $files = [['path' => '/etc/orbit/metrics/.orbit-owner', 'content' => "metrics\n"]];
         foreach ($services as $service) {
             $files[] = ['path' => '/etc/systemd/system/'.$service['name'].'.service', 'content' => $service['unit']];
@@ -45,9 +78,10 @@ final readonly class MetricsContainerPlan
      * @param  array<string,string>  $configuration
      * @return array{name:string,image:string,unit:string,volume_args:list<string>,argv:list<string>,check:array{volumes:list<string>,restart:string,ports:list<string>}}
      */
-    private function unit(string $service, int $assignment, string $address, array $configuration): array
+    private function unit(string $service, int $assignment, string $address, array $configuration, bool $pinned): array
     {
-        $spec = $this->spec($service, $assignment, $address, $configuration);
+        $image = $this->image($service, $pinned);
+        $spec = $this->spec($service, $assignment, $address, $configuration, $image);
         $quoted = implode(' ', array_map(
             fn (string $value): string => str_replace('$', '$$', $this->json(str_replace('%', '%%', $value))),
             $spec['args'],
@@ -55,7 +89,7 @@ final readonly class MetricsContainerPlan
 
         return [
             'name' => $this->name($service),
-            'image' => $this->image($service),
+            'image' => $image,
             'unit' => "[Unit]\nDescription=Orbit Metrics {$service}\nAfter=docker.service network-online.target\nRequires=docker.service\n"
                 ."[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/usr/bin/docker {$quoted}\n",
             'volume_args' => ['/usr/bin/docker', 'volume', 'create', ...$this->labelArgs($this->labels($service, true)), $this->volume($service)],
@@ -68,7 +102,7 @@ final readonly class MetricsContainerPlan
      * @param  array<string,string>  $configuration
      * @return array{args:list<string>,volumes:list<string>}
      */
-    private function spec(string $service, int $assignment, string $address, array $configuration): array
+    private function spec(string $service, int $assignment, string $address, array $configuration, string $image): array
     {
         $prometheus = $service === 'prometheus';
         $args = ['container', 'run', '--detach', '--pull=never', '--name', $this->name($service), '--restart', 'unless-stopped',
@@ -97,10 +131,10 @@ final readonly class MetricsContainerPlan
             $prometheus ? array_slice(self::Paths, 0, 1) : array_slice(self::Paths, 1, 3));
         // The hash names the spec on the container; it must stay stable across releases, so the input is encoded
         // exactly as the earlier Swamp-side renderer encoded it.
-        $hash = hash('sha256', $this->json([$args, $this->image($service), $command, $inputs]));
+        $hash = hash('sha256', $this->json([$args, $image, $command, $inputs]));
 
         return [
-            'args' => [...$args, '--label', self::HashLabel."={$hash}", '--', $this->image($service), ...$command],
+            'args' => [...$args, '--label', self::HashLabel."={$hash}", '--', $image, ...$command],
             'volumes' => [$this->volume($service).($prometheus ? ':/prometheus' : ':/var/lib/grafana'), ...$binds],
         ];
     }
@@ -115,8 +149,14 @@ final readonly class MetricsContainerPlan
         return $this->name($service).'-data';
     }
 
-    private function image(string $service): string
+    private function image(string $service, bool $pinned): string
     {
+        if ($pinned) {
+            $repository = $service === 'prometheus' ? 'prom/prometheus' : 'grafana/grafana';
+
+            return $repository.'@'.self::PinnedImages[$repository];
+        }
+
         return $service === 'prometheus' ? 'prom/prometheus:v3.5.0' : 'grafana/grafana:12.1.1';
     }
 

@@ -1,0 +1,29 @@
+{
+  "scenario": "rotate-grafana-admin-once",
+  "run_id": "6bdafd12-5999-4276-8bfe-a24301412923",
+  "native_workflow_run_id": "da329c10-32a0-44e1-843e-65ea96fb9d60",
+  "stock_gateway_commit": "e39758c985e89f384508d2c7f698201e7c6c6f79",
+  "runner": "nested-gateway private Swamp and Grafana",
+  "verdict": "passed",
+  "observed": {
+    "owner": "stock-php",
+    "admission_http_status": 202,
+    "terminal_status": "succeeded",
+    "result": {"reset": true},
+    "protected_generation_promoted": true,
+    "old_login_http_status": 401,
+    "new_admin_login_http_status": 200,
+    "replay_same_receipt": true,
+    "role_fence_released": true,
+    "host_engine_steps": 0,
+    "grafana_version": "12.1.1",
+    "terminal_ms": 4520
+  },
+  "assertions": {
+    "rotate-and-observe": "succeeded",
+    "verify-observations": "succeeded",
+    "remove-fixtures": "succeeded",
+    "zero-leftovers": "succeeded"
+  },
+  "php_vs_rust_parity": false
+}

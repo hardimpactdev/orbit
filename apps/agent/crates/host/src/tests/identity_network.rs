@@ -109,6 +109,52 @@ fn sealed_file_checks_recipient_expected_revision_and_match_only_output() {
 }
 
 #[test]
+fn sealed_file_delivers_for_one_numeric_reader_at_mode_0400() {
+    let system = Fake::new();
+    fs::set_permissions(system.root(), fs::Permissions::from_mode(0o700))
+        .expect("private directory");
+    let secret = SecretKey::generate(&mut OsRng);
+    system.write("/recipient", &secret.to_bytes());
+    fs::set_permissions(system.path("/recipient"), fs::Permissions::from_mode(0o600))
+        .expect("recipient mode");
+    let bytes = b"fixture-reader-value";
+    let digest = sha256(bytes);
+    let sealed = secret.public_key().seal(&mut OsRng, bytes).expect("seal");
+    let (uid, gid) = me();
+    let reader = json!({"uid": uid, "gid": gid, "mode": "0400"});
+    let mut input = json!({
+        "path": "/private", "recipient_path": "/recipient",
+        "owner": reader, "sealed": STANDARD.encode(&sealed), "sha256": digest
+    });
+    assert_eq!(sealed_file_ensure(&system, &input).expect("publish"), 1);
+    assert_eq!(sealed_file_ensure(&system, &input).expect("repeat"), 0);
+    assert_eq!(attributes_of(&system, "/private"), (uid, gid, 0o400));
+    let check = |input: &serde_json::Value| {
+        serde_json::to_value(private_file_match(&system, input).expect("match")).expect("answer")
+    };
+    let mut matching = json!({"path": "/private", "sha256": digest, "owner": reader});
+    assert_eq!(check(&matching), json!({"matches": true}));
+    matching["owner"]["uid"] = json!(uid + 1);
+    assert_eq!(check(&matching), json!({"matches": false}));
+    assert_eq!(
+        check(&json!({"path": "/private", "sha256": digest})),
+        json!({"matches": false})
+    );
+    input["owner"]["mode"] = json!("0440");
+    assert!(sealed_file_ensure(&system, &input).is_err());
+    input["owner"]["mode"] = json!("0400");
+    input["owner"]["uid"] = json!(0);
+    assert!(sealed_file_ensure(&system, &input).is_err());
+    assert_eq!(attributes_of(&system, "/private"), (uid, gid, 0o400));
+    assert_eq!(system.read("/private"), bytes);
+}
+
+fn attributes_of(system: &Fake, path: &str) -> (u32, u32, u32) {
+    let metadata = fs::metadata(system.path(path)).expect("file attributes");
+    (metadata.uid(), metadata.gid(), metadata.mode() & 0o777)
+}
+
+#[test]
 fn platform_and_symlink_evidence_match_only_the_admitted_resource() {
     let system = Fake::new();
     system.write(

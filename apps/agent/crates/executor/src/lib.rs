@@ -97,7 +97,11 @@ impl Run for Families {
             Action::DockerContainerRead => docker_read(order),
             Action::DockerContainerRestart => docker_restart(order, &|_| Err("no journal".to_owned())),
             Action::DockerImageEnsure => docker_image(order),
+            Action::DockerPromtoolValidate => orbit_executor_docker::promtool_validate(order.input(), order.operation().as_str())
+                .map_or_else(|failure| docker_failed(order, &failure), applied),
             Action::DockerVolumeEnsure => docker_volume(order),
+            Action::DockerVolumeRead => orbit_executor_docker::volume_read(order.input())
+                .map_or_else(|failure| docker_failed(order, &failure), json),
             Action::DotenvEnsure => host(order, orbit_executor_host::dotenv_ensure, applied),
             Action::FileCreateIfAbsent => host(order, orbit_executor_host::file_create_if_absent, applied),
             Action::FileDeleteIfDigest => host(order, orbit_executor_host::file_delete_if_digest, applied),

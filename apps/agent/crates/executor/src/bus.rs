@@ -730,6 +730,7 @@ mod tests {
             "ufw.ensure_rule_tuple",
             "ufw.ensure_rule_fenced",
             "ufw.ensure_rule_placed",
+            "ufw.ensure_rule_untagged_input",
         ]),
         ("host", &[
             "account.ensure_assigned",
@@ -756,6 +757,8 @@ mod tests {
             "file.read_at",
             "file.ensure_metadata",
             "file.ensure.path_guard",
+            "file.sealed.ensure_numeric_owner",
+            "file.private.match_numeric_owner",
             "systemd.unit.read_at",
             "systemd.unit.restart_at",
             "systemd.unit.restart_reset_failed",

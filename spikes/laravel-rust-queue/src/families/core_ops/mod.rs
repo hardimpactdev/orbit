@@ -3,16 +3,21 @@ mod process_lifecycle;
 pub(crate) mod schedule_enable;
 pub(crate) mod schedule_install;
 pub(crate) mod metrics_exporter;
+mod metrics_credentials_reset;
+mod metrics_credentials_worker;
 mod vault_retention;
 pub(crate) mod route_caddy;
 pub(crate) mod route_target_set;
 mod websocket_admission;
+mod metrics_disable;
+mod metrics_enable;
 
 #[cfg(test)]
 mod ai_router_result;
 mod schedule_disable;
-#[cfg(test)]
 mod vault_result;
+mod vault_session;
+mod vault_worker;
 
 use laravel::routing::Routing;
 
@@ -84,6 +89,21 @@ pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
     process_lifecycle::HANDLER,
     schedule_install::ENGINE,
     super::EngineHandler {
+        supports: vault_worker::for_kind,
+        advance: |id, deadline| Box::pin(vault_worker::advance(id, deadline)),
+        on_receipt: |_, _| Box::pin(async { Ok(()) }),
+    },
+    super::EngineHandler {
+        supports: |kind| kind == "analytics.update",
+        advance: |id, deadline| Box::pin(super::receipt_plan::advance(id, deadline)),
+        on_receipt: |node, line| Box::pin(super::receipt_plan::on_receipt(node, line)),
+    },
+    super::EngineHandler {
+        supports: metrics_credentials_worker::for_kind,
+        advance: |id, deadline| Box::pin(metrics_credentials_worker::advance(id, deadline)),
+        on_receipt: |_, _| Box::pin(async { Ok(()) }),
+    },
+    super::EngineHandler {
         supports: metrics_exporter::for_kind,
         advance: |id, deadline| Box::pin(advance_metrics(id, deadline)),
         on_receipt: |_, _| Box::pin(async { Ok(()) }),
@@ -94,6 +114,8 @@ pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
         advance: |id, deadline| Box::pin(crate::engine::advance_core(id, deadline)),
         on_receipt: |node, line| Box::pin(crate::engine::on_receipt_core(node, line)),
     },
+    metrics_disable::HANDLER,
+    metrics_enable::HANDLER,
 ];
 
 pub(crate) const PROCESS_LIFECYCLE_PLANS: &[&str] = process_lifecycle::PLANS;

@@ -232,8 +232,21 @@ fn valid(tuple: &Tuple) -> bool {
         && tuple.interface_out.as_deref().map_or(true, |out| tuple.route && tuple.interface_in.is_some() && interface_shape(out))
         && port_shape(&tuple.port)
         && matches!(tuple.protocol.as_str(), "tcp" | "udp")
-        && exact_comment(&tuple.comment)
+        && (exact_comment(&tuple.comment) || untagged_input(tuple))
         && families(tuple, BOTH).is_some()
+}
+
+/// An exact legacy inbound allow that has no comment, interface, or destination narrowing.
+fn untagged_input(tuple: &Tuple) -> bool {
+    tuple.comment.is_empty()
+        && tuple.action == "allow"
+        && !tuple.route
+        && tuple.interface_in.is_none()
+        && tuple.interface_out.is_none()
+        && tuple.destination == "any"
+        && tuple.position.is_none()
+        && tuple.protocol == "tcp"
+        && matches!(address(&tuple.source), Some(Side::Address(IpFamily::Four)))
 }
 
 /// The words after `ufw` that add or delete the rule's record of one family, without the comment. A side that is `any` of a
@@ -424,7 +437,9 @@ fn add_args(tuple: &Tuple, family: IpFamily, insert: Option<u32>) -> Vec<String>
         words.extend(["insert".to_owned(), position.to_string()]);
     }
     words.extend(spec(tuple, family));
-    words.extend(["comment".to_owned(), tuple.comment.clone()]);
+    if !tuple.comment.is_empty() {
+        words.extend(["comment".to_owned(), tuple.comment.clone()]);
+    }
     words
 }
 
