@@ -22,6 +22,30 @@ ip link set lo up
 sysctl -qw net.ipv4.ip_unprivileged_port_start=0
 printf '127.0.0.1 localhost\n10.44.0.1 gateway.orbit analytics.orbit shop.fixture.test analytics.shop.fixture.test\n127.0.0.4 swamp.orbit\n' >"$base/hosts"
 mount --bind "$base/hosts" /etc/hosts
+# PAM gives stock SSH commands the host proxy configuration. These private
+# addresses exist only inside this namespace and must reach its local listeners.
+python3 - <<'PYTHON'
+from pathlib import Path
+
+environment = Path("/etc/environment")
+local = ("10.44.0.1", "gateway.orbit", "analytics.orbit", "swamp.orbit", "analytics.shop.fixture.test")
+names = {"NO_PROXY", "no_proxy"}
+seen = set()
+updated = []
+for line in environment.read_text().splitlines():
+    name, separator, value = line.partition("=")
+    if not separator or name.strip() not in names:
+        updated.append(line)
+        continue
+    name = name.strip()
+    seen.add(name)
+    hosts = (host.strip() for host in value.strip().strip("\"'").split(","))
+    merged = dict.fromkeys((*filter(None, hosts), *local))
+    updated.append(f'{name}="{",".join(merged)}"')
+for name in sorted(names - seen):
+    updated.append(f'{name}="{",".join(local)}"')
+environment.write_text("\n".join(updated) + "\n")
+PYTHON
 
 install -o root -g root -m 0755 "$bundle/docker/docker" /usr/bin/docker
 install -o root -g root -m 0755 "$bundle/agent" /usr/local/bin/orbit-agent

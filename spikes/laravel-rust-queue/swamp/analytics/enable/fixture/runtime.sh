@@ -65,6 +65,13 @@ install -d -o root -g caddy -m 0750 "$leaf" "$leaf/versions" "$leaf/versions/fix
 issue_fixture_leaf shop.fixture.test "$leaf/versions/fixture/key.pem" "$leaf/versions/fixture/cert.pem" 3
 ln -s versions/fixture "$leaf/current"
 install -o root -g caddy -m 0640 "$base/base-caddyfile" /etc/caddy/Caddyfile
+install -d -m 0755 /etc/systemd/system/caddy.service.d
+cat >/etc/systemd/system/caddy.service.d/analytics-fixture.conf <<CADDY
+[Service]
+StandardOutput=append:$base/caddy-runtime.log
+StandardError=inherit
+CADDY
+systemctl daemon-reload
 systemctl start caddy.service
 
 if [[ $owner == stock-php ]]; then
@@ -165,11 +172,21 @@ as_orbit php artisan queue:work gateway --queue=operation-starts,operations-prom
 if ! timeout 20 bash -c '
     until curl --noproxy "*" --cacert "$ORBIT_HOME/ca/root.pem" --max-time 3 -fs -o /dev/null https://gateway.orbit/up; do sleep .3; done
 '; then
-    status=$(curl --noproxy '*' --cacert "$ORBIT_HOME/ca/root.pem" --max-time 3 -sS -o /dev/null \
-        -w '%{http_code}' https://gateway.orbit/up 2>"$base/gateway-ready.log") || true
-    [[ $status =~ ^[0-9]{3}$ ]] || status=000
-    printf 'analytics fixture: gateway-readiness-http-%s\n' "$status"
-    journalctl -u caddy.service --no-pager -n 25 >"$base/caddy-ready.log" 2>&1 || true
+    result=$(curl --noproxy '*' --cacert "$ORBIT_HOME/ca/root.pem" --max-time 3 -sS -o /dev/null \
+        -w '%{http_code}-%{exitcode}' https://gateway.orbit/up 2>"$base/gateway-ready.log") || true
+    direct=$(curl --noproxy '*' --cacert "$ORBIT_HOME/ca/root.pem" --max-time 3 -sS -o /dev/null \
+        --resolve "gateway.orbit:443:$GATEWAY_ADDRESS" -w '%{http_code}-%{exitcode}' https://gateway.orbit/up \
+        2>"$base/gateway-direct.log") || true
+    [[ $result =~ ^[0-9]{3}-[0-9]+$ ]] || result=000-99
+    [[ $direct =~ ^[0-9]{3}-[0-9]+$ ]] || direct=000-99
+    printf 'analytics fixture: gateway-readiness-http-%s\n' "$result"
+    printf 'analytics fixture: gateway-direct-http-%s\n' "$direct"
+    if systemctl is-active --quiet caddy.service; then
+        printf 'analytics fixture: caddy-active\n'
+    fi
+    if ss -H -ltn 'sport = :443' | grep -Fq "$GATEWAY_ADDRESS:443"; then
+        printf 'analytics fixture: gateway-port-listening\n'
+    fi
     exit 1
 fi
 
