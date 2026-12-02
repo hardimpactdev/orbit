@@ -121,6 +121,8 @@ The only exception to one resource is the tree scope of `posix.acl.ensure`: one 
 
 On 2026-11-29 Nick widened it for hard links only. With `hard_links: change`, the tree walk changes a plain file that has more than one name, so the entry also reaches the file's names outside the tree. Main's `setfacl -R -m` over a checkout and its served roots does the same. Package managers such as bun and pnpm install `node_modules` as hard links, and a Route that refused them would fail where main succeeds. No other primitive acts on a tree, and the tree scope takes no other entry, root or command.
 
+Nick approved one exception to typed input for host Schedule execution through `systemd.transient.exec.start`. It covers one transient service using the Node's root-owned profile catalogue, one verified non-root account, and at most 4,096 bytes of stdin sealed to that Node. The order selects a catalogue entry by name and digest. The executable and argument list come from that entry.
+
 Desired state applies wherever the resource allows it; a restart, for example, is bound to its order instead. A workspace folder and a unit name pattern are examples of Orbit paths and names that arrive in the input. The order of the steps, the content of each file, and what a failure means for the Operation belong to the Operation's flow in the Gateway.
 
 ### The catalogue
@@ -1546,6 +1548,8 @@ A guarded guest restart can also take `expect_members`, a sorted list of 1 to 25
 The read reports `pending`, `running`, `quiescent`, `exited`, `signalled`, or `timed_out` and includes the identity and manager active state. A quiescent service is still loaded but inactive with no job or invocation. Terminal evidence includes `exit_monotonic_us` and the exit code or signal where available. `boot_changed` means the previous boot ended. `absent` means the manager currently shows an unloaded, inactive service with no job. The caller needs its durable launch record to determine the outcome of an earlier request. A mismatch or incomplete observation fails the read.
 
 #### Transient service start and stop
+
+Each transient action targets one generic systemd service. The Gateway supplies the unit identity and launch inputs. Start is fenced and journaled once per launch, read observes that launch, and stop verifies quiescence of the same invocation. The manager calls are fixed. Start's Node-sealed stdin is the approved typed-input exception described above.
 
 `systemd.transient.exec.start` takes the service and boot and launch IDs, a local `profile` and `profile_sha256`, the exact runtime `account` with `user`, `uid`, `gid`, and `shell`, a `working_directory`, `journal_identifier`, and `runtime_seconds` from 1 to 86,400. It takes a `budget_ms` from 1,000 to 300,000 for the manager submission. The Node must resolve the admitted non-root account.
 

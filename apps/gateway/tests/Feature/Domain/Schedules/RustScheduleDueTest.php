@@ -6,9 +6,11 @@ use App\Domain\Operations\OperationStatus;
 use App\Domain\Schedules\RustScheduleCron;
 use App\Domain\Schedules\RustScheduleDue;
 use App\Domain\Schedules\SchedulePrivateMaterial;
+use App\Domain\Shared\ResourceOperationException;
 use App\Models\Node;
 use App\Models\Operation;
 use App\Models\Schedule;
+use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
@@ -16,7 +18,7 @@ use Illuminate\Support\Facades\Http;
 uses(LazilyRefreshDatabase::class);
 
 it('fences a cron offer and advances the cursor only when a disposition is recorded', function (
-    bool $missed, bool $busy, bool $sameSchedule, int $leaseEpoch, ?string $expected,
+    bool $missed, bool $busy, bool $sameSchedule, int $leaseEpoch, ?string $expected, bool $loseLease = false,
 ): void {
     $key = tempnam(sys_get_temp_dir(), 'schedule-key-');
     if ($key === false) {
@@ -67,8 +69,22 @@ it('fences a cron offer and advances the cursor only when a disposition is recor
                 'due_at' => $at, 'seen_next_due' => $at, 'next_due' => $at + 60, 'missed' => $missed],
         ]])]);
 
-        app(RustScheduleDue::class)->dispatch();
-        app(RustScheduleDue::class)->dispatch();
+        if ($loseLease) {
+            $expired = false;
+            DB::listen(static function (QueryExecuted $query) use (&$expired, $at): void {
+                if (! $expired && str_contains($query->sql, 'schedule_native_material')) {
+                    $expired = true;
+                    DB::table('schedule_native_lease')->where('id', 1)->update(['expires_at' => $at]);
+                }
+            });
+            expect(fn () => app(RustScheduleDue::class)->dispatch())
+                ->toThrow(ResourceOperationException::class, 'The Schedule runtime is unavailable.');
+            expect($expired)->toBeTrue()
+                ->and(DB::table('schedule_native_lease')->where('id', 1)->value('expires_at'))->toBe($at + 120);
+        } else {
+            app(RustScheduleDue::class)->dispatch();
+            app(RustScheduleDue::class)->dispatch();
+        }
 
         expect(DB::table('schedule_native_fires')->where('schedule_id', $schedule->id)->where('due_at', $at)->pluck('disposition')->all())
             ->toBe($expected === null ? [] : [$expected])
@@ -83,5 +99,6 @@ it('fences a cron offer and advances the cursor only when a disposition is recor
     'overlap' => [false, true, true, 4, 'overlap'],
     'concurrency deferral' => [false, true, false, 4, null],
     'unavailable recipient' => [false, false, false, 4, 'unavailable'],
+    'lease lost during command admission' => [false, false, false, 4, null, true],
     'stale lease' => [false, false, false, 3, null],
 ]);
