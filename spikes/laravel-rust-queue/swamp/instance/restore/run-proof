@@ -1,0 +1,277 @@
+#!/usr/bin/env bash
+# Run a persistent Restore proof against an isolated stock or Rust-backed Gateway.
+set -euo pipefail
+umask 077
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+repo=$(git -C "$here" rev-parse --show-toplevel)
+owner=${1:-php}
+[[ $owner == php || $owner == rust ]]
+revision=$(git -C "$repo" rev-parse --verify "${MIG_RESTORE_STOCK_REVISION:-845c1e18a2}^{commit}")
+: "${MIG_RESTORE_POSTGRES_IMAGE:?Path to the pinned PostgreSQL Docker export}"
+if [[ $owner == rust ]]; then
+    : "${MIG_RESTORE_GATEWAY:?Path to the rebuilt Rust Gateway}"
+    : "${MIG_RESTORE_EXECUTOR:?Path to the rebuilt orbit-executor}"
+    : "${MIG_RESTORE_NATS:?Path to the pinned nats-server}"
+fi
+
+exec 9>/run/lock/mig-instance-fleet-proof.lock
+flock -w 600 9
+check_disk() { awk 'NR > 1 {sub(/%/, "", $5); if ($5 + 0 >= 75) exit 1}'; }
+df -P / /srv/inner-pool | check_disk
+for host in nested-gateway nested-app-dev; do incus exec "$host" -- df -P / | check_disk; done
+fixture=p1-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+node_base="/var/tmp/mig-restore-$fixture"
+gateway_base="/home/orbit/mig-restore-$fixture"
+image=localhost/restore-proof:18.6-bookworm
+postgres_sha=$(sha256sum "$MIG_RESTORE_POSTGRES_IMAGE" | cut -d ' ' -f1)
+worker_sha=
+executor_sha=
+nats_sha=
+relay=
+club_mount=
+egress_unit=
+node_owned=
+owned_image=
+authorized=
+staged=
+status_phase=staging
+node() { incus exec nested-app-dev -- "$@"; }
+gateway() { incus exec nested-gateway -- "$@"; }
+orbit() {
+    gateway runuser -u orbit -- env HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key \
+        HTTPS_PROXY=http://127.0.0.1:38081 https_proxy=http://127.0.0.1:38081 \
+        SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 \
+        SWAMP_HOME="$gateway_base/swamp-home" SWAMP_CONFIG_DIR="$gateway_base/swamp-config" "$@"
+}
+orbit mkdir -m 700 "$gateway_base"
+cleanup() {
+    local status=$?
+    trap - EXIT
+    if [[ -n $node_owned ]]; then
+        if [[ -n $egress_unit ]]; then
+            node systemctl stop "$egress_unit" || status=1
+            [[ $(node systemctl show -p MainPID --value "$egress_unit") == 0 ]] || status=1
+        fi
+        if [[ $status != 0 ]]; then
+            node bash -c '
+                base=$1
+                grep -hoE "fixture-check: [a-z_]+|SQLSTATE\\[[A-Z0-9]+\\]|Runtime failed at line [0-9]+|Service readiness failed: [^ ]+|Fixture service exited: [a-z_-]+|Permission denied|Connection refused|certificate refused|Unknown command|No such file|Unauthorized|Request failed|Unable to load|permission denied|not allowed|invalid user|libcrypto|sshd-session|sshd-auth|refused|reexec|API key|SWAMP_API_KEY|license|verification|certificate problem|Could not resolve host|curl: ([0-9]+)|error: [A-Za-z0-9_ -]{1,60}|fatal: [A-Za-z0-9_ -]{1,70}|error code [0-9]+" \
+                    "$base"/{services.err,act.err,sshd.log,logs/*.log} 2>/dev/null | sort -u
+            ' _ "$node_base" >&2 || :
+            node bash -c '
+                grep -h "^curl:" "$1/services.err" 2>/dev/null || :
+                if [[ -f $1/caddy-data/validation.log ]]; then
+                    grep -Ei "error|failed|permission|not found|not exist|unknown" "$1/caddy-data/validation.log" |
+                        sed -E "s/[A-Za-z0-9_+=-]{32,}/[redacted]/g" | head -8
+                fi
+                for log in "$1/act.out" "$1/act.err" "$1/logs/serve.log" "$1/logs/worker.log"; do
+                    if [[ -f $log ]]; then
+                        sed -E "s/[A-Za-z0-9_+\/=.-]{24,}/[redacted]/g" "$log" | head -35
+                    fi
+                done
+                grep -hoE "[A-Za-z]+Exception|TypeError|ArgumentCountError|Call to undefined method [A-Za-z0-9_\\:]+|/app/[A-Za-z0-9_/-]+\.php:[0-9]+|app/[A-Za-z0-9_/-]+\.php\([0-9]+\)" "$1/logs/api.log" "$1/logs/rust.log" 2>/dev/null |
+                  awk "!seen[\$0]++" | head -35
+            ' _ "$node_base" >&2 || :
+        fi
+        if [[ -n $authorized ]]; then
+            node python3 -c '
+import os, sys
+keyfile = "/home/orbit/.ssh/authorized_keys"
+marker = (" " + sys.argv[1]).encode()
+with open(keyfile, "r+b") as keys:
+    lines = [line for line in keys if not line.rstrip().endswith(marker)]
+    keys.seek(0)
+    keys.writelines(lines)
+    keys.truncate()
+    os.fsync(keys.fileno())
+' "$fixture" || status=1
+        fi
+        if [[ -n $staged ]]; then
+            if ! node "$node_base/driver" cleanup "$fixture" | jq -e '.leftovers == 0' >/dev/null; then
+                printf 'Restore fixture teardown failed for %s\n' "$fixture" >&2
+                status=1
+            fi
+        fi
+        if [[ -n $owned_image ]]; then
+            if node docker image inspect "$image" >/dev/null 2>&1; then node docker image rm "$image" >/dev/null || status=1; fi
+            if node docker image inspect "$image" >/dev/null 2>&1; then status=1; fi
+        fi
+        node rm -rf -- "$node_base" && node test ! -e "$node_base" || status=1
+    fi
+    orbit rm -rf -- "$gateway_base" && orbit test ! -e "$gateway_base" || status=1
+    if [[ -n $club_mount ]]; then incus config device remove nested-app-dev "$club_mount" >/dev/null || status=1; fi
+    if [[ -n $relay ]]; then incus config device remove nested-gateway "$relay" >/dev/null || status=1; fi
+    if [[ -n ${build_dir:-} ]]; then rm -rf -- "$build_dir" || status=1; fi
+    if [[ $status == 0 && -n ${summary:-} ]]; then
+        jq -ce --arg owner "$owner" --arg revision "$revision" --arg postgres "$postgres_sha" \
+            --arg worker "$worker_sha" --arg executor "$executor_sha" --arg nats "$nats_sha" '
+                . + {owner:$owner,gateway_base_commit:$revision,postgres_archive_sha256:$postgres,leftovers:0}
+                + (if $owner == "rust" then {rust_worker_sha256:$worker,executor_sha256:$executor,nats_sha256:$nats} else {} end)
+            ' <<<"$summary"
+    elif [[ $status != 0 ]]; then
+        printf 'Restore %s fixture failed during %s\n' "$owner" "$status_phase" >&2
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+proxy=${HTTPS_PROXY:-${https_proxy:-}}
+[[ $proxy =~ ^http://([[:alnum:].-]+):([0-9]+)/?$ ]]
+proxy_host=${BASH_REMATCH[1]} proxy_port=${BASH_REMATCH[2]}
+incus config device add nested-gateway "$fixture-egress" proxy bind=instance \
+    listen=tcp:127.0.0.1:38081 "connect=tcp:$proxy_host:$proxy_port" >/dev/null
+relay=$fixture-egress
+node mkdir -m 700 "$node_base"
+node_owned=yes
+node install -d -m 700 "$node_base/source" "$node_base/keys" "$node_base/home/ca"
+tar -C "$here" -cf - driver fixture.php runtime postgres-fixture egress.py | node tar -xf - -C "$node_base"
+staged=yes
+printf '%s\n' "$owner" | node tee "$node_base/owner" >/dev/null
+agent_sha=$(node sha256sum /usr/local/bin/orbit-agent | cut -d ' ' -f1)
+jq -n --arg sha "$agent_sha" --arg commit "$revision" '
+    {commit:$commit,version:"0.1.0",artifacts:{"linux-x86_64":{sha256:$sha,path:"/usr/local/bin/orbit-agent"}}}
+' | node tee "$node_base/delivery.json" >/dev/null
+git -C "$repo" archive "$revision" apps/gateway packages/php-sdk swamp | node tar -xf - -C "$node_base/source"
+node bash -eu -c '
+    cd /home/orbit/orbit
+    for package in apps/gateway packages/php-sdk; do
+        cmp "$1/source/$package/composer.lock" "$package/composer.lock"
+        cp -a --reflink=auto "$package/vendor" "$1/source/$package/"
+    done
+' _ "$node_base"
+if [[ $owner == rust ]]; then
+    build_dir=$(mktemp -d /home/agent/restore-build.XXXXXXXX)
+    install -m 700 "$MIG_RESTORE_GATEWAY" "$build_dir/rust-gateway"
+    install -m 700 "$MIG_RESTORE_EXECUTOR" "$build_dir/executor"
+    install -m 700 "$MIG_RESTORE_NATS" "$build_dir/nats-server"
+    strip --strip-debug "$build_dir/"{rust-gateway,executor}
+    worker_sha=$(sha256sum "$build_dir/rust-gateway" | cut -d ' ' -f1)
+    executor_sha=$(sha256sum "$build_dir/executor" | cut -d ' ' -f1)
+    nats_sha=$(sha256sum "$build_dir/nats-server" | cut -d ' ' -f1)
+    df -P / /srv/inner-pool | check_disk
+    tar -C "$build_dir" -cf - . | node tar -xf - -C "$node_base"
+    node tee "$node_base/node-bus.py" <"$here/../sleep/node-bus.py" >/dev/null
+    for patch in \
+        app/Actions/Instances/StartInstanceRestoreAction.php \
+        app/Domain/Executor/ExecutorOrderSigner.php \
+        app/Domain/Instances/InstanceRestoreProjection.php \
+        app/Domain/Instances/RustInstanceAdmission.php \
+        app/Domain/Instances/RustInstanceRestore.php \
+        app/Domain/Operations/RoutePublicationHolds.php \
+        app/Infrastructure/Engine/RustReceiptPlan.php; do
+        node tee "$node_base/source/apps/gateway/$patch" <"$repo/apps/gateway/$patch" >/dev/null
+    done
+fi
+orbit tee "$gateway_base/driver" <"$here/gateway-driver" >/dev/null
+orbit chmod 700 "$gateway_base/driver"
+orbit ssh-keygen -q -t ed25519 -N '' -f "$gateway_base/client"
+node ssh-keygen -q -t ed25519 -N '' -f "$node_base/keys/host"
+node ssh-keygen -q -t ed25519 -N '' -f "$node_base/keys/identity"
+{ printf '10.45.0.2 '; node cat /etc/ssh/ssh_host_ed25519_key.pub; } |
+    orbit tee "$gateway_base/known_hosts" >/dev/null
+node bash -eu -c '
+    umask 077
+    cd "$1"
+    printf "base64:%s\n" "$(openssl rand -base64 32)" >keys/laravel
+    openssl rand -hex 24 >keys/database-password
+    openssl rand -hex 24 >keys/connection-password
+    openssl req -x509 -newkey rsa:4096 -nodes -days 1 -subj "/CN=Restore fixture CA" \
+        -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
+        -keyout home/ca/root.key -out home/ca/root.pem >/dev/null 2>&1
+    openssl req -new -newkey rsa:2048 -nodes -subj /CN=gateway.orbit -keyout keys/swamp-tls.key -out keys/swamp-tls.csr >/dev/null 2>&1
+    printf "%s\n" "subjectAltName=DNS:gateway.orbit,DNS:swamp.orbit" "basicConstraints=critical,CA:FALSE" "extendedKeyUsage=serverAuth" >keys/swamp-tls.ext
+    openssl x509 -req -in keys/swamp-tls.csr -CA home/ca/root.pem -CAkey home/ca/root.key -set_serial 1 \
+        -days 1 -extfile keys/swamp-tls.ext -out keys/swamp-tls.pem >/dev/null 2>&1
+' _ "$node_base"
+status_phase=swamp-provisioning
+orbit tee "$gateway_base/proof.yaml" <"$here/proof.yaml" >/dev/null
+orbit bash -euo pipefail -c '
+    base=$1
+    cd "$base"
+    swamp repo init repo --tool none --no-vault --json >init.out 2>init.err
+    cp proof.yaml repo/workflows/workflow-proof.yaml
+    swamp workflow validate instance-restore-proof --repo-dir repo --json >validate.out 2>validate.err
+' _ "$gateway_base" >/dev/null 2>&1 || { echo 'Unable to provision disposable Swamp configuration' >&2; exit 1; }
+node touch "$node_base/keys/swamp-api"
+if [[ $owner == php ]]; then
+    # Use the dedicated nested-fleet Club key in place. The file stays on its existing tmpfs.
+    [[ $(incus config device get nested-gateway club-key source) == /run/orbit-club ]]
+    [[ $(findmnt -T /run/orbit-club -n -o FSTYPE) == tmpfs ]]
+    incus config device add nested-app-dev "$fixture-club" disk source=/run/orbit-club \
+        "path=/run/mig-restore-club-$fixture" readonly=true >/dev/null
+    club_mount=$fixture-club
+    gateway cat /usr/local/bin/swamp | node sh -ec 'umask 077; cat >"$1/swamp"; chmod 700 "$1/swamp"' _ "$node_base"
+    node install -d -m 755 "$node_base/opt-orbit"
+    node cp -a --reflink=auto /opt/orbit/. "$node_base/opt-orbit/"
+    gateway tar -C /opt/orbit -cf - ansible | node tar -xf - -C "$node_base/opt-orbit"
+    egress_unit="mig-restore-egress-$fixture.service"
+    node systemd-run --quiet --collect --unit="$egress_unit" --property=RuntimeMaxSec=20min \
+        python3 "$node_base/egress.py" outside "$node_base/egress.sock" "$proxy_host" "$proxy_port"
+    for ((try=0;try<20;try++)); do
+        if node test -S "$node_base/egress.sock"; then break; fi
+        sleep .25
+    done
+    node test -S "$node_base/egress.sock"
+    node install -d -m 700 "$node_base/deno" "$node_base/source/swamp/.swamp/pulled-extensions/@swamp"
+    orbit tar -C /home/orbit/.swamp/deno-cache -cf - npm remote | node tar -xf - -C "$node_base/deno"
+    orbit tar -C /home/orbit/orbit/swamp/.swamp/pulled-extensions/@swamp -cf - ssh cfgmgmt |
+        node tar -xf - -C "$node_base/source/swamp/.swamp/pulled-extensions/@swamp"
+fi
+status_phase=postgres-image
+if node docker image inspect "$image" >/dev/null 2>&1; then
+    echo 'Restore image tag is already in use' >&2
+    exit 1
+fi
+owned_image=yes
+node docker load <"$MIG_RESTORE_POSTGRES_IMAGE" >/dev/null
+node docker image inspect "$image" >/dev/null
+df -P / /srv/inner-pool | check_disk
+status_phase=transport
+authorized=yes
+orbit cat "$gateway_base/client.pub" | node python3 -c '
+import os, re, sys
+base, marker = sys.argv[1:]
+key_type, public_key, *_ = sys.stdin.readline().split()
+assert key_type == "ssh-ed25519" and re.fullmatch(r"[A-Za-z0-9+/]{68}", public_key)
+keyfile = "/home/orbit/.ssh/authorized_keys"
+assert not os.path.islink(keyfile)
+with open(keyfile, "r+b") as keys:
+    assert not any(line.rstrip().endswith((" " + marker).encode()) for line in keys)
+    command = r"sudo -n " + base + r"/driver " + chr(92) + chr(34) + "$SSH_ORIGINAL_COMMAND" + chr(92) + chr(34)
+    keys.write(("restrict,from=" + chr(34) + "10.45.0.1" + chr(34) + ",command=" + chr(34) + command + chr(34) + f" {key_type} {public_key} {marker}\n").encode())
+    os.fsync(keys.fileno())
+' "$node_base" "$fixture"
+for ((try=0;try<20;try++)); do
+    if orbit "$gateway_base/driver" ping "$fixture" 2>/dev/null | grep -Fxq ready; then break; fi
+    sleep .25
+done
+orbit "$gateway_base/driver" ping "$fixture" | grep -Fxq ready
+status_phase=workflow
+started_at=$(date +%s%3N)
+run_status=0
+run_id=$(orbit bash -ec '
+    cd "$1/repo"
+    exec swamp workflow run instance-restore-proof --input "fixture=$2" --skip-reports --timeout 12m --json
+' _ "$gateway_base" "$fixture" 2>/dev/null | jq -er '(.id // .runId) | strings | select(test("^[a-f0-9-]{36}$"))') || run_status=$?
+[[ -n $run_id ]] || exit 1
+history=$(orbit swamp workflow history get "$run_id" --repo-dir "$gateway_base/repo" --json 2>/dev/null |
+    jq -ce '{status, checks: [.jobs[].steps[] | select(.name == "check" or .name == "check-cleanup") | .status], steps: [.jobs[].steps[] | {name,status}]}')
+if ((run_status != 0)) || ! jq -e '.status == "succeeded" and .checks == ["succeeded","succeeded"]' <<<"$history" >/dev/null; then
+    printf '%s %s\n' "$run_id" "$history" >&2
+    node cat "$node_base/accepted.json" 2>/dev/null | jq -ce 'select(.error) | {error_code:.error.code}' >&2 || :
+    node cat "$node_base/terminal.json" 2>/dev/null | jq -ce '.data | {status,error_code,failed_step}' >&2 || :
+    node python3 -c '
+        import json, sqlite3, sys
+        db = sqlite3.connect("file:" + sys.argv[1] + "/gateway.sqlite?mode=ro", uri=True)
+        for row in db.execute("select name,action,status,error_code from operation_engine_steps order by id"):
+            print(json.dumps(row))
+    ' "$node_base" >&2 || :
+    exit 1
+fi
+elapsed_ms=$(( $(date +%s%3N) - started_at ))
+summary=$(orbit cat "$gateway_base/observed.json" |
+    jq -ce --arg run_id "$run_id" --argjson elapsed_ms "$elapsed_ms" '
+        {scenario_id:"restore-interrupted-postgresql-removal",run_id:$run_id,elapsed_ms:$elapsed_ms,
+         job:"restore",assert_step:"check",cleanup_job:"cleanup",cleanup_assert_step:"check-cleanup",observed:.}
+    ')

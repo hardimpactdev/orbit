@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Run both owners with independent PostgreSQL, Gateway and Route fixtures.
+set -euo pipefail
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+stock=$("$here/run-proof" php)
+rust=$("$here/run-proof" rust)
+jq -cen --argjson php "$stock" --argjson rust "$rust" '
+    select($php.owner == "php" and $rust.owner == "rust")
+    | select($php.leftovers == 0 and $rust.leftovers == 0)
+    | select(($php.observed | del(.operation_id)) == ($rust.observed | del(.operation_id)))
+    | {scenario_id:$php.scenario_id,php_vs_rust_parity:true,leftovers:0,php:$php,rust:$rust}
+'

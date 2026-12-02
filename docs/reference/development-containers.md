@@ -561,6 +561,8 @@ Refresh compares `orbit:node-converge-digest --base` digests and skips convergin
 
 ### The seed on each CI Node
 
+The opt-in Rust seed copy checks the destination's WireGuard listener and pins its TLS certificate before copying. It sends the inner volume and stopped holder as separate orders, then checks the two snapshots and the remapped devices before recording the new seed. [Receipt-bound Instance plans](/reference/gateway-engine#receipt-bound-instance-plans-in-the-development-spike)
+
 `instance.seed_copy` pushes updated nested-fleet default seeds over WireGuard port `8444` (`incus copy --refresh --mode=push`) to every CI Node offering proof places ([The seed listener](/reference/node-provisioning#the-seed-listener)).
 
 ### The doctor warning

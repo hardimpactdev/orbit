@@ -2,6 +2,7 @@
 use serde_json::{Value, json};
 
 use super::conn_tasks::environment_restart as restart;
+use super::instance::restore;
 use super::instance::seed_copy;
 
 use crate::{
@@ -138,9 +139,10 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             };
             let work = if let Some(step) = next {
                 let mut spec = spec(step).clone();
+                let restore = row.kind == restore::KIND;
                 if spec["action"] != step.action
                     || spec["node"] != step.node_id
-                    || step.target != step.node_id.to_string()
+                    || step.target != if restore && step.node_id == 0 { "gateway".into() } else { step.node_id.to_string() }
                     || !spec["input"].is_object()
                 {
                     return Err(engine::fail("engine.order_invalid"));
@@ -189,11 +191,16 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                         vec![json!(step.name)],
                     )
                     .await?;
+                    let context = restore.then(|| {
+                        let input: Value = serde_json::from_str(&row.input).map_err(engine::fail)?;
+                        Ok::<_, laravel::Error>((input, restore::outputs(&steps)))
+                    }).transpose()?;
                     Some((
                         step,
                         spec,
                         conn_restart,
                         plan["fence"].as_str().unwrap_or_default().to_owned(),
+                        context,
                     ))
                 }
             } else {
@@ -244,10 +251,14 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             tx.commit().await?;
             work
         };
-        let Some((step, spec, conn_restart, fence)) = work else {
+        let Some((step, spec, conn_restart, fence, context)) = work else {
             return Ok(());
         };
-        if spec["expect"].is_null() {
+        if let Some((input, outputs)) = context {
+            if !restore::execute(id, &step, &spec, &fence, &input, &outputs).await? {
+                return Ok(());
+            }
+        } else if spec["expect"].is_null() {
             let mut input = spec["input"].clone();
             engine::put_content(step.node_id, &mut input).await?;
             if !receipt_bound::publish_step(id, &step, input, &fence).await? {
@@ -389,6 +400,11 @@ fn mutation_result(
     spec: &Value,
     steps: &[StepRow],
 ) -> Option<receipt_bound::Receipt> {
+    if let Some(mode @ ("output" | "applied")) = spec["restore"].as_str() {
+        return receipt_bound::result(step, line, identity, mode, |stdout| {
+            restore::output_evidence(&step.action, stdout)
+        });
+    }
     let output = spec["receipt_expect"].is_object();
     receipt_bound::result(
         step,

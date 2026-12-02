@@ -560,6 +560,7 @@ fn main() -> ExitCode {
                     route.post("/engine/event", engine_worker::event);
                     route.post("/engine/receipt", engine_worker::receipt);
                     route.get("/engine/local-plans", engine_worker::local_plans);
+                    route.post("/engine/instance-restore-plan", families::instance::restore::plan);
                 });
                 families::conn_tasks::executor::register_private_routes(routing);
                 return;

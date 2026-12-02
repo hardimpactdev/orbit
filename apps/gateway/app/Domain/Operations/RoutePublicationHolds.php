@@ -8,6 +8,7 @@ use App\Actions\Instances\StartInstanceRestoreAction;
 use App\Actions\Operations\ExpireOperationAction;
 use App\Domain\Instances\ClonePublication;
 use App\Domain\Instances\InstanceDestroyKind;
+use App\Domain\Instances\RustInstanceRestore;
 use App\Domain\Routes\NativeRouteCreatePlan;
 use App\Domain\Routes\RouteUpdateEngineFlow;
 use App\Domain\Shared\ResourceOperationException;
@@ -781,6 +782,11 @@ final class RoutePublicationHolds
             }
             try {
                 $this->refreshPublication($operation);
+                if ($operation->kind === RustInstanceRestore::Kind && isset($operation->input['rust_restore'])) {
+                    app(RustInstanceRestore::class)->promote($operation);
+
+                    continue;
+                }
             } catch (Throwable $exception) {
                 // A failed render never dispatches a run and gives its Nodes back to the next waiter.
                 app(StartSwampRun::class)->refuse($operation, $exception instanceof ResourceOperationException ? $exception

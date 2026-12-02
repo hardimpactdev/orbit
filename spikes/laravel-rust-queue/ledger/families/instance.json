@@ -620,11 +620,7 @@
       ]
     },
     "instance.restore": {
-      "blockers": [
-        "PostgreSQL catalog availability read and OID/name-matched fence clearance transaction; staged Caddy validation and exact promotion for general publication.",
-        "Isolated stock fixture driver pending.",
-        "Phase 2 contract and runtime audit: spikes/laravel-rust-queue/instance-create-register/phase-2-audit.md"
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:25:56Z",
         "approved_by": "delegated-parent",
@@ -638,25 +634,25 @@
       "family": "instance",
       "implementation": {
         "commit": null,
-        "missing_primitives": [
-          "Typed catalog read of all admitted names and `datallowconn` before publication. After publication, a transaction that repeats availability checks and clears only journal rows matching the admitted live database names and OIDs. General Route publication also requires staged Caddy validation and exact promotion."
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/instance/restore.rs"
         ],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "instance.restore",
-      "stage": "approved",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "restore-interrupted-postgresql-removal",
-          "evidence_path": null,
-          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
-          "php_vs_rust_parity": false,
-          "run_id": null,
-          "verdict": "planned",
-          "verified_at": null,
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/restore/evidence/restore-pair.json",
+          "notes": "Matched stock PHP Swamp and Rust worker outcomes for one interrupted host checkout removal, one retiring private Route and PostgreSQL. Both legs verified trusted TLS, the same restored records, unchanged database OIDs and availability, exact fence clearance, sibling and stale fences, and zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "6604ac3f-755c-4efd-9c4e-c861b935a77a",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:54:02Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/restore/proof.yaml"
         }
       ]

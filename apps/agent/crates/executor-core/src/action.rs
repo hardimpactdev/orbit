@@ -378,12 +378,16 @@ actions! {
     PosixAclEnsure = "posix.acl.ensure", Host, Node, fenced;
     /// Read the fixed current-schema catalogue of one exact PostgreSQL run.
     PostgresCatalogRead = "postgres.catalog.read", Host, Node, fenced, once_per_order;
+    /// Read the OID and connection policy of admitted names on one exact PostgreSQL run.
+    PostgresDatabaseAvailabilityRead = "postgres.database.availability.read", Host, Node, fenced, once_per_order;
     /// Drop one PostgreSQL database with a previously attested identity.
     PostgresDatabaseDrop = "postgres.database.drop", Host, Node, fenced, once_per_order;
     /// Converge one `PostgreSQL` database to present or absent. Its target is the Node.
     PostgresDatabaseEnsure = "postgres.database.ensure", Host, Node, fenced;
     /// Read live identity and blockers for one PostgreSQL database and its owner.
     PostgresDatabaseGuard = "postgres.database.guard", Host, Node, fenced, once_per_order;
+    /// Check database availability and clear matching database identities in one journal.
+    PostgresDatabaseJournalClear = "postgres.database.journal.clear", Host, Node, fenced, at_most_once;
     /// Write one snapshot file of one `PostgreSQL` database. Its target is the Node.
     PostgresDump = "postgres.dump", Host, Node, fenced;
     /// Converge one privilege set of one `PostgreSQL` role on one database to present or absent. Its target is the Node.
@@ -593,6 +597,7 @@ mod tests {
         let input = serde_json::json!({});
         for action in [
             Action::PostgresCatalogRead,
+            Action::PostgresDatabaseAvailabilityRead,
             Action::PostgresDatabaseDrop,
             Action::PostgresDatabaseGuard,
             Action::PostgresPlainLoad,
@@ -606,6 +611,9 @@ mod tests {
             assert_eq!(action.replay(&input), Replay::OncePerOrder, "{action}");
             assert!(!action.outside_journal(&input), "{action}");
         }
+        let clear = Action::PostgresDatabaseJournalClear;
+        assert_eq!(clear.replay(&input), Replay::AtMostOnce);
+        assert!(!clear.outside_journal(&input));
     }
 
     #[test]

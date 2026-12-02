@@ -1,7 +1,7 @@
 use laravel::routing::Routing;
 
 mod create;
-mod credentials;
+pub(super) mod credentials;
 mod destroy;
 mod engine;
 mod import;

@@ -170,6 +170,8 @@ The Gateway's own `.env` file and local contributor tooling variables are comple
 
 The Gateway's development worker settings belong to its own environment file. See [Gateway Rust development sockets](/reference/gateway-environment#rust-development-sockets). The Route, engine, and WebSocket socket settings select their respective development listeners. [WebSocket registry admission](/reference/websocket-apps#rust-development-admission)
 
+In the Instance migration proofs, `DB_DATABASE` names the disposable Gateway SQLite file shared by PHP and the Rust worker during a run. Configure `ORBIT_RUST_RECEIPT_PLANS` in that Gateway's environment to select the cases under test. [Receipt-bound Instance plans](/reference/gateway-engine#receipt-bound-instance-plans-in-the-development-spike)
+
 For Gateway self-releases, `ORBIT_GATEWAY_RELEASES_KEEP` defaults to `3` (minimum `2`), always retaining the current release, previous release, and the build served by `web/current`. Each release build requires 1 GiB plus a copy of the database above a floor of 2 GiB and 10% free disk, retains the two newest [database snapshots](/reference/gateway-recovery#migrations-and-the-snapshot) (plus any paused snapshot), and verifies `/up` and Gateway status at `https://gateway.orbit` using `/etc/caddy/orbit-cert-current/root-ca.pem`.
 
 ## Errors

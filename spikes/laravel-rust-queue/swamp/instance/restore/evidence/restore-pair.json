@@ -1,0 +1,58 @@
+{
+  "scenario_id": "restore-interrupted-postgresql-removal",
+  "php_vs_rust_parity": true,
+  "leftovers": 0,
+  "php": {
+    "scenario_id": "restore-interrupted-postgresql-removal",
+    "run_id": "3b929881-7704-4bfe-b3d8-7f5f3733fc10",
+    "elapsed_ms": 43884,
+    "job": "restore",
+    "assert_step": "check",
+    "cleanup_job": "cleanup",
+    "cleanup_assert_step": "check-cleanup",
+    "observed": {
+      "operation_id": 2,
+      "ready": true,
+      "restored": true,
+      "same_route": true,
+      "abandoned_removal": true,
+      "instance_lock_released": true,
+      "databases_available": true,
+      "matching_fence_cleared": true,
+      "unrelated_fences_preserved": true,
+      "tls_site_served": true
+    },
+    "owner": "php",
+    "gateway_base_commit": "845c1e18a23c99ab0b1381820b940e912d9e36b1",
+    "postgres_archive_sha256": "97b6af50c33e3a07577b1a76b8acc914e801e229e4cf18ff03474a59f8bf6bcc",
+    "leftovers": 0
+  },
+  "rust": {
+    "scenario_id": "restore-interrupted-postgresql-removal",
+    "run_id": "6604ac3f-755c-4efd-9c4e-c861b935a77a",
+    "elapsed_ms": 17737,
+    "job": "restore",
+    "assert_step": "check",
+    "cleanup_job": "cleanup",
+    "cleanup_assert_step": "check-cleanup",
+    "observed": {
+      "operation_id": 2,
+      "ready": true,
+      "restored": true,
+      "same_route": true,
+      "abandoned_removal": true,
+      "instance_lock_released": true,
+      "databases_available": true,
+      "matching_fence_cleared": true,
+      "unrelated_fences_preserved": true,
+      "tls_site_served": true
+    },
+    "owner": "rust",
+    "gateway_base_commit": "845c1e18a23c99ab0b1381820b940e912d9e36b1",
+    "postgres_archive_sha256": "97b6af50c33e3a07577b1a76b8acc914e801e229e4cf18ff03474a59f8bf6bcc",
+    "leftovers": 0,
+    "rust_worker_sha256": "882c0dc07f188536be6c34c6d317da4b233b0951cf6cd66a0368a00385ef16ea",
+    "executor_sha256": "630186367b793a8214e3b498c1c700fd5e8b52449f97db225eda0c07161dee37",
+    "nats_sha256": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66"
+  }
+}
