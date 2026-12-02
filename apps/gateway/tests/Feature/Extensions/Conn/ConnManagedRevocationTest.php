@@ -34,13 +34,13 @@ use Orbit\Extensions\Conn\Domain\ConnSessionLifetime;
 use Orbit\Extensions\Conn\Domain\Managed\ConnManagedAuthority;
 use Orbit\Extensions\Conn\Domain\Managed\ConnManagedNoticePublisher;
 use Orbit\Extensions\Conn\Domain\Managed\ConnManagedRevocation;
-use Orbit\Extensions\Conn\Domain\Managed\RelayConnManagedNoticePublisher;
+use Orbit\Extensions\Conn\Domain\Managed\NatsConnManagedNoticePublisher;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
 use Orbit\Extensions\Conn\Models\ConnManagedRevision;
 use Orbit\Extensions\Conn\Models\ConnManagedTarget;
 use Orbit\Extensions\Conn\Models\ConnManagedToken;
 use Orbit\Extensions\Conn\Models\ConnOwedGatewayRevoke;
-use Tests\Support\RelayTestClient;
+use Tests\Support\NatsTestClient;
 
 uses(LazilyRefreshDatabase::class);
 
@@ -804,8 +804,8 @@ describe('unregister', function (): void {
     });
 });
 
-it('binds relay access to the serving peer, credential and generation', function (): void {
-    $client = RelayTestClient::install();
+it('binds realtime bus access to the serving peer, credential and generation', function (): void {
+    $client = NatsTestClient::install();
     $authorize = function (string $host, int $generation, string $credential): array {
         $claims = ['nats' => ['user_nkey' => 'UCONNECT', 'server_id' => ['id' => 'NSERVER'],
             'client_info' => ['id' => 37, 'kind' => 'Client', 'type' => 'websocket', 'host' => $host],
@@ -816,7 +816,7 @@ it('binds relay access to the serving peer, credential and generation', function
     };
     config(['orbit.engine.nats.ws_key' => '/tls/key', 'orbit.engine.nats.ws_cert' => '/tls/cert']);
     managed_target_call($this->serving, $this->credential, $this->target, 'realtime')
-        ->assertOk()->assertJsonPath('data.relay_url', 'wss://10.44.0.2:4223');
+        ->assertOk()->assertJsonPath('data.nats_url', 'wss://10.44.0.2:4223')->assertJsonPath('data.relay_url', 'wss://10.44.0.2:4223');
     $name = 'conn-t-NSERVER-37';
     $scope = 'orbit.conn.target.'.hash('sha256', $this->environmentId).'.1.revoked';
     $response = $authorize($this->serving->wireguard_ip, 1, $this->credential);
@@ -824,7 +824,10 @@ it('binds relay access to the serving peer, credential and generation', function
     expect($client->requests)->toBe([])
         ->and($jwt['aud'])->toBe('RELAY_CLIENTS')
         ->and($jwt['nats']['sub']['allow'])->toBe(["_INBOX.{$name}.>"])
-        ->and($jwt['nats']['pub']['allow'])->toBe(["relay.open.TARGET_NOTICES.{$name}.{$scope}", "relay.INFO.TARGET_NOTICES.{$name}", "relay.MSG.NEXT.TARGET_NOTICES.{$name}"])
+        ->and($jwt['nats']['pub']['allow'])->toBe([
+            "nats.open.TARGET_NOTICES.{$name}.{$scope}", "nats.INFO.TARGET_NOTICES.{$name}", "nats.MSG.NEXT.TARGET_NOTICES.{$name}",
+            "relay.open.TARGET_NOTICES.{$name}.{$scope}", "relay.INFO.TARGET_NOTICES.{$name}", "relay.MSG.NEXT.TARGET_NOTICES.{$name}",
+        ])
         ->and($jwt['nats'])->not->toHaveKey('resp')
         ->and($authorize($this->serving->wireguard_ip, 2, $this->credential))->not->toHaveKey('jwt')
         ->and($authorize($this->serving->wireguard_ip, 1, 'incorrect'))->not->toHaveKey('jwt')
@@ -834,7 +837,7 @@ it('binds relay access to the serving peer, credential and generation', function
 });
 
 it('sends the same revocation to Reverb even when JetStream fails', function (bool $unreachable): void {
-    $client = RelayTestClient::install();
+    $client = NatsTestClient::install();
     $client->unreachable = $unreachable;
     app()->forgetInstance(RealtimeConnection::class);
     $this->mock(WebSocketCredentialManager::class)->shouldReceive('current')->andReturn(new WebSocketCredentials('app', 'key', 'secret'));
@@ -844,15 +847,15 @@ it('sends the same revocation to Reverb even when JetStream fails', function (bo
     $broadcaster->expects('broadcast')->withArgs(fn (array $channels, string $event, array $payload): bool => (string) $channels[0] === $channel && $event === 'conn.authority.revoked' && $payload === $data);
     Broadcast::extend('reverb', fn () => $broadcaster);
 
-    expect(app(RelayConnManagedNoticePublisher::class)->publish($channel, $data))->toBeTrue()
+    expect(app(NatsConnManagedNoticePublisher::class)->publish($channel, $data))->toBeTrue()
         ->and(json_decode($client->requests['orbit.conn.target.'.hash('sha256', $this->environmentId).'.1.revoked']->body, true))->toBe($data);
 })->with([false, true]);
 
 it('keeps the Reverb sent marker clear when only JetStream accepts a revocation', function (): void {
-    $client = RelayTestClient::install();
+    $client = NatsTestClient::install();
     app()->forgetInstance(RealtimeConnection::class);
     $this->mock(WebSocketCredentialManager::class)->shouldReceive('current')->andReturn(null);
-    app()->instance(ConnManagedNoticePublisher::class, app(RelayConnManagedNoticePublisher::class));
+    app()->instance(ConnManagedNoticePublisher::class, app(NatsConnManagedNoticePublisher::class));
     managed_remove($this->operator, $this->serving, $this->callerA)->assertOk();
     $subject = 'orbit.conn.target.'.hash('sha256', $this->environmentId).'.1.revoked';
     expect($client->requests)->toHaveKey($subject)

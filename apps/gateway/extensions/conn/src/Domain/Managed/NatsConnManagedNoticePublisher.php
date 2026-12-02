@@ -15,7 +15,7 @@ use Throwable;
 /**
  * Offers the same revision to JetStream and the serving Reverb. A target that misses a notice finds it on its next probe.
  */
-final readonly class RelayConnManagedNoticePublisher implements ConnManagedNoticePublisher
+final readonly class NatsConnManagedNoticePublisher implements ConnManagedNoticePublisher
 {
     public function __construct(private RealtimeConnection $realtime, private EngineBus $bus) {}
 

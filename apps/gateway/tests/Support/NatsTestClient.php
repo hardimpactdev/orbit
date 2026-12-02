@@ -10,7 +10,7 @@ use Basis\Nats\Client;
 use Basis\Nats\Message\Payload;
 use RuntimeException;
 
-final class RelayTestClient extends Client
+final class NatsTestClient extends Client
 {
     /** @var array<string, mixed> */
     public array $requests = [];

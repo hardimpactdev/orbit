@@ -743,7 +743,7 @@ A Gateway can serve from containers while its inventory lacks `engine: "containe
 
 Nodes hold no NATS credentials. The bus admits each Node by its WireGuard address, matching the Gateway API trust boundary.
 
-The Gateway environment stores one nkey account seed in `ORBIT_NATS_SEED`, generated with `php artisan orbit:engine-keys`. Without `ORBIT_NATS_SEED`, the Gateway runs no `nats-server` and exposes no bus address. `nats.conf` contains only public keys: the auth callout issuer and separate Gateway users for the ORBIT and RELAY accounts. Both users require raw TCP.
+The Gateway environment stores one nkey account seed in `ORBIT_NATS_SEED`, generated with `php artisan orbit:engine-keys`. Without `ORBIT_NATS_SEED`, the Gateway runs no `nats-server` and exposes no bus address. `nats.conf` contains only public keys: the auth callout issuer and separate Gateway users for the ORBIT and RELAY accounts. Both users require raw TCP. The RELAY and RELAY_CLIENTS account names and the RELAY user's key predate `orbit-nats` and stay unchanged. JetStream stores streams per account, so the retained replay streams survive an upgrade or a rollback of the Gateway and `nats-server` in either order.
 
 When any other client connects, `nats-server` sends an authorization request to `$SYS.REQ.USER.AUTH` and the consumer process answers it:
 
@@ -751,7 +751,11 @@ When any other client connects, `nats-server` sends an authorization request to 
 2. Look up the active Node with that WireGuard address; refuse unknown or inactive addresses with `peer.identity_unknown`.
 3. On raw TCP, require an empty set of credentials and issue the Node's executor permissions.
 
-TLS WebSocket connections receive [relay permissions](/reference/events#jetstream-replay). WebSocket peers join RELAY_CLIENTS, which has JetStream disabled. RELAY owns the two replay streams and exports scoped services for opening, inspecting and pulling consumers. The open service sets the filter and pull mode from the authorized subject. A separate worker under the engine service handles provisioning. The auth callout only signs or refuses the connection. Service imports keep replies in the client account. ORBIT exports no services to relay clients.
+TLS WebSocket connections receive [replay permissions](/reference/events#jetstream-replay). WebSocket peers join RELAY_CLIENTS, which has JetStream disabled. RELAY owns the two replay streams and exports scoped services for opening, inspecting and pulling consumers.
+
+RELAY_CLIENTS imports them as `nats.open`, `nats.INFO` and `nats.MSG.NEXT`, and again under the `relay.` prefix that `conn-server 0.6.6` uses. The Gateway drops that prefix once no Node runs `conn-server 0.6.6`. A connection may publish only its own consumer's subjects under each prefix. The open service sets the filter and pull mode from the authorized subject. A separate worker under the engine service, `orbit:engine-consume --nats-clients`, handles provisioning. The auth callout only signs or refuses the connection. Service imports keep replies in the client account. ORBIT exports no services to WebSocket clients.
+
+The engine service and its provisioning worker stay up when `nats-server` restarts. Their subscriptions reconnect and subscribe again. An open whose cached request connection the restart closed is retried once on a new connection, because creating the same consumer twice is harmless. A failure on a new connection answers `{}`.
 
 When the JWT expires, the server disconnects the client and it re-authenticates, so a removed Node loses bus access within an hour. Rotating `ORBIT_NATS_SEED` requires no changes on Nodes.
 
