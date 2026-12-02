@@ -224,7 +224,7 @@
     },
     "node.role_add": {
       "blockers": [
-        "The Gateway projects the committed role state through its NodeUpdated broadcaster. Live Reverb and JetStream delivery remain unverified."
+        "The paired proof calls the private Rust candidate directly. Ordinary PHP Gateway admission and public API/MCP hand-off to that same candidate remain unverified."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:22:03Z",
@@ -238,7 +238,7 @@
       },
       "family": "node",
       "implementation": {
-        "commit": "835b4cea57390d3b25384238f3823d5f061de2b6",
+        "commit": "c1e04e91ce5cd4455b1cd621c899cadc65dbbe3b",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/node_tool/mod.rs",
@@ -279,6 +279,16 @@
           "run_id": "72fa16c8-7aca-4ffb-81d4-d0bae66f6b3b",
           "verdict": "passed",
           "verified_at": "2026-12-02T14:49:08.714Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/node/role_add/pair.yaml"
+        },
+        {
+          "case_id": "node-role-add-pair-live-notices",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/node/role_add/evidence/php-vs-rust-live-notices.json",
+          "notes": "Both isolated legs delivered the complete NodeUpdated envelope through live JetStream and Reverb. Swamp compared the payload, receipt and persisted effects, checked zero extra notices on keyed replay, and verified cleanup.",
+          "php_vs_rust_parity": true,
+          "run_id": "47a93889-e167-4e20-99e0-51f307f0f75b",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:11:15.146Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/node/role_add/pair.yaml"
         }
       ]
