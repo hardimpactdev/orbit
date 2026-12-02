@@ -129,6 +129,7 @@ services)
         fi
         export ORBIT_NATS_SEED="$(cat "$base/keys/nats-account")"
         export ORBIT_RUST_ENGINE_SOCKET="$base/engine.sock" ORBIT_RUST_INSTANCE_SOCKET="$base/engine.sock"
+        export SPIKE_INSTANCE_SOCKET="$base/engine.sock"
         export SPIKE_NATS_SEED_FILE="$base/keys/nats-worker" SPIKE_NATS_URL=nats://127.0.0.1:4222
         "$base/nats-server" -c "$base/nats.conf" >"$base/nats.log" 2>&1 &
         for ((i=0;i<50;i++)); do
@@ -161,7 +162,7 @@ services)
     for ((i=0;i<45;i++)); do
         kill -0 "$worker"
         if grep -q 'Enrolled' "$base/worker.log"; then
-            api --fail http://127.0.0.1:18431/up >/dev/null
+            api --fail http://127.0.0.1:18431/up >/dev/null 2>/dev/null || { sleep 1; continue; }
             echo ready >"$base/stage"
             touch "$base/ready"
             wait -n

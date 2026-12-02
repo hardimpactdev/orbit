@@ -9,13 +9,10 @@ case "$case_name:$owner" in
     run_steps:php|run_steps:rust) workflow=instance-empty-setup; proof="$here/../run_steps/proof-empty.yaml" ;;
     *) exit 2 ;;
 esac
-revision=09fa067316d9cab98609f71769f9785ffd5e3a11
-if [[ $case_name == run_steps || $owner == rust ]]; then
-    revision=$(git rev-parse HEAD)
-fi
+revision=$(git rev-parse HEAD)
 exec 9>/run/lock/mig-instance-fleet-proof.lock
 flock -w 600 9 || { echo "Timed out waiting for the outer fleet lock" >&2; exit 1; }
-df -P / /srv/inner-pool | awk 'NR > 1 { sub(/%/, "", $5); if ($5 + 0 >= 80) exit 1 }'
+df -P / /srv/inner-pool | awk 'NR > 1 { sub(/%/, "", $5); if ($5 + 0 >= 75) exit 1 }'
 remote() { sudo -n incus exec nested-gateway -- "$@"; }
 orbit() {
     remote runuser -u orbit -- env HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key \
@@ -24,7 +21,7 @@ orbit() {
 fixture=p1-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
 base=/home/orbit/mig-env-$fixture
 unit=mig-env-$fixture.service
-orbit df -P /home/orbit | awk 'NR == 2 { sub(/%/, "", $5); exit !($5 + 0 < 80) }'
+orbit df -P /home/orbit | awk 'NR == 2 { sub(/%/, "", $5); exit !($5 + 0 < 75) }'
 orbit mkdir -m 700 "$base"
 cleanup() {
     local status=$?
