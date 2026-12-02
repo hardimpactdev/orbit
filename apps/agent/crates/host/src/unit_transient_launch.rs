@@ -31,7 +31,7 @@ const MAX_ENVELOPE_BYTES: usize = 32768;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Launch {
+struct StartInput {
     unit: String,
     boot_id: String,
     launch_id: String,
@@ -95,7 +95,7 @@ pub fn transient_exec_start(
     recipient_path: &str,
     note: &dyn Fn(&Value) -> Result<(), String>,
 ) -> Result<Value, Failure> {
-    let input: Launch = parse(order.input()).map_err(|_| invalid("transient service order"))?;
+    let input: StartInput = parse(order.input()).map_err(|_| invalid("transient service order"))?;
     if !crate::unit_once::plain(&input.unit)
         || !input.unit.ends_with(".service")
         || !identity(&input.boot_id)

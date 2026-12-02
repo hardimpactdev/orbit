@@ -17,16 +17,9 @@ fn setup() -> (Fake, serde_json::Value) {
     (host, input)
 }
 
-fn answer(
-    host: &Fake,
-    active: &str,
-    sub: &str,
-    job: &str,
-    result: &str,
-    code: u32,
-    status: u32,
-    exit_at: u64,
-) {
+type ManagerResult<'a> = (&'a str, &'a str, &'a str, &'a str, u32, u32, u64);
+
+fn answer(host: &Fake, (active, sub, job, result, code, status, exit_at): ManagerResult<'_>) {
     let output = format!(
         "LoadState=loaded\nTransient=yes\nDescription=transient execution {LAUNCH}\nInvocationID={INVOCATION}\n\
          ActiveState={active}\nSubState={sub}\nJob={job}\nResult={result}\nExecMainCode={code}\n\
@@ -64,13 +57,12 @@ fn transient_read_matches_the_exact_invocation_and_records_manager_results() {
             json!({"state": "timed_out", "exit_monotonic_us": 40}),
         ),
     ] {
-        let (active, sub, job, result, code, status, exit_at) = fields;
-        answer(&host, active, sub, job, result, code, status, exit_at);
+        answer(&host, fields);
         let mut wanted = wanted;
         wanted["boot_id"] = json!(BOOT);
         wanted["launch_id"] = json!(LAUNCH);
         wanted["invocation_id"] = json!(INVOCATION);
-        wanted["active_state"] = json!(active);
+        wanted["active_state"] = json!(fields.0);
         assert_eq!(transient_exec_read(&host, &input), Ok(wanted));
     }
     assert!(host
@@ -117,7 +109,7 @@ fn transient_read_keeps_absence_distinct_from_missing_evidence_and_boot_change()
 #[test]
 fn transient_read_refuses_mismatched_or_unproved_invocations() {
     let (host, mut input) = setup();
-    answer(&host, "active", "running", "", "success", 0, 0, 0);
+    answer(&host, ("active", "running", "", "success", 0, 0, 0));
     input["invocation_id"] = json!(LAUNCH);
     assert_eq!(
         transient_exec_read(&host, &input)
@@ -134,7 +126,7 @@ fn transient_read_refuses_mismatched_or_unproved_invocations() {
         "transient.identity_mismatch"
     );
     input["launch_id"] = json!(LAUNCH);
-    answer(&host, "active", "exited", "", "success", 1, 0, 0);
+    answer(&host, ("active", "exited", "", "success", 1, 0, 0));
     assert_eq!(
         transient_exec_read(&host, &input)
             .expect_err("no exit time")
@@ -190,10 +182,13 @@ impl System for StopSystem {
             .output
             .borrow_mut()
             .pop_front()
-            .expect("expected command");
-        assert_eq!(argv[0], "/usr/bin/systemctl");
-        assert_eq!(argv[1], verb);
-        assert_eq!(argv[argv.len() - 2..], ["--", "fixed-test.service"]);
+            .ok_or_else(|| "unexpected systemd call".to_owned())?;
+        if argv.first().map(String::as_str) != Some("/usr/bin/systemctl")
+            || argv.get(1).map(String::as_str) != Some(verb)
+            || !argv.ends_with(&["--".to_owned(), "fixed-test.service".to_owned()])
+        {
+            return Err("systemd call differed from script".to_owned());
+        }
         self.calls.borrow_mut().push(verb);
         Ok(response)
     }
@@ -207,7 +202,7 @@ impl System for StopSystem {
 fn transient_stop_requires_an_exact_match_and_confirms_absence_after_stop() {
     let (host, mut input) = setup();
     input["budget_ms"] = json!(5000);
-    answer(&host, "active", "running", "", "success", 0, 0, 0);
+    answer(&host, ("active", "running", "", "success", 0, 0, 0));
     let running = host.answers.borrow()[0].1.clone();
     let script = StopSystem {
         host,
