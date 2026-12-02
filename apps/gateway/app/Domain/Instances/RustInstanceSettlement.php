@@ -51,19 +51,30 @@ final readonly class RustInstanceSettlement
             }
             $outcome = ValidatedData::object($engine['instance_outcome'] ?? []);
             $status = ValidatedData::nullableString($outcome['status'] ?? null);
+            $result = ValidatedData::object($outcome['result'] ?? []);
             if (! is_int($started) || ! is_int($finished) || $finished < $started
                 || ! in_array($status, [OperationStatus::Succeeded->value, OperationStatus::Failed->value, OperationStatus::Cancelled->value], true)) {
                 throw new RuntimeException('engine.instance_outcome_invalid');
             }
+            if ($kind === 'instance.complete' && (! RustInstanceAdmission::ownsComplete($operation)
+                || $operation->lock_key !== OperationStore::lockKey('instance', $operation->target_id)
+                || ($result['instance_id'] ?? null) !== $operation->target_id
+                || ! is_bool($result['ready'] ?? null)
+                || ! in_array($status, ['succeeded', 'cancelled'], true)
+                || $result['ready'] !== ($status === 'succeeded'))) {
+                throw new RuntimeException('engine.instance_outcome_invalid');
+            }
             if ($kind === 'instance.complete' && $operation->cancel_requested_at !== null) {
                 $status = OperationStatus::Cancelled->value;
-                $outcome = ['error_code' => 'operation.cancelled', 'result' => ['instance_id' => $operation->target_id, 'ready' => false]];
+                $outcome['error_code'] = 'operation.cancelled';
+                $result = ['instance_id' => $operation->target_id, 'ready' => false];
             }
+            $precision = $kind === 'instance.complete' ? 'millisecond' : 'second';
             $data = ['run_id' => 'engine-'.$operation->id, 'status' => $status,
-                'started_at' => Carbon::createFromTimestampMs($started)->toIso8601ZuluString(),
-                'finished_at' => Carbon::createFromTimestampMs($finished)->toIso8601ZuluString(),
+                'started_at' => Carbon::createFromTimestampMs($started)->toIso8601ZuluString($precision),
+                'finished_at' => Carbon::createFromTimestampMs($finished)->toIso8601ZuluString($precision),
                 'error_code' => ValidatedData::nullableString($outcome['error_code'] ?? null),
-                'result' => ValidatedData::object($outcome['result'] ?? [])];
+                'result' => $result];
             if ($kind === 'instance.complete') {
                 app(InstanceCompleteProjection::class)->apply($operation, $data);
             } elseif ($kind === 'instance.register') {

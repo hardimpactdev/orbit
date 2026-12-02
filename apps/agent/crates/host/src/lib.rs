@@ -153,7 +153,7 @@ pub use apt::{apt_index_refresh, apt_manager_version, apt_plan, ManagerVersion, 
 pub use conditional::{file_create_if_absent, file_delete_if_digest, symlink_publish_if_absent};
 pub use observe::{platform_read, private_dns_query, symlink_digest_read};
 pub use private_file::{authorized_key_ensure, private_file_match, sealed_file_ensure};
-pub use wireguard::{wireguard_key_read, wireguard_peers_ensure, wireguard_peers_read};
+pub use wireguard::{wireguard_key_read, wireguard_link_read, wireguard_peers_ensure, wireguard_peers_read};
 pub use package::{package_ensure, package_read, PackageRead};
 pub use hostname::hostname_ensure;
 pub use json::json_ensure;
@@ -777,7 +777,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `systemd.unit.signal` takes `at`: the unit inside one running Incus instance, signalled as root through `incus exec`.
         (5, "systemd.unit.signal", &["systemd.unit.signal_at"]),
         // `file.line.ensure` takes `at`: one file inside one Incus instance, through `incus file` alone.
-        (5, "file.line.ensure", &["file.line.ensure_at", "file.line.ensure_existing"]),
+        (5, "file.line.ensure", &["file.line.ensure_at", "file.line.ensure_existing", "file.line.ensure_first_key"]),
         // `json.ensure` takes `at`: one JSON file inside one Incus instance, through `incus file` alone.
         (5, "json.ensure", &["json.ensure_at"]),
         // `systemd.unit.ensure` takes `at` with `strict`: the unit inside one running Incus instance, through `incus exec`, with
@@ -787,7 +787,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "systemd.unit.ensure", &["systemd.unit.ensure_reset_failed"]),
         // `systemd.unit.ensure` takes `try_restart` and `from_invocation`: the read immediately before `try-restart` must still be
         // that invocation. The command itself is not conditional on it, and a stopped unit stays stopped.
-        (5, "systemd.unit.ensure", &["systemd.unit.ensure_try_restart"]),
+        (5, "systemd.unit.ensure", &["systemd.unit.ensure_try_restart", "systemd.unit.ensure_try_restart_at"]),
         // `file.read` takes `filesystem: true`: the type of the file system that holds the path (`fstatfs`), also inside one
         // running Incus instance under its init's root.
         (5, "file.read", &["file.read_filesystem"]),

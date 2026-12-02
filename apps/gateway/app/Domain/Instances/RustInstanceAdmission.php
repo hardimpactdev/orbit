@@ -9,6 +9,7 @@ use App\Domain\Engine\EngineKinds;
 use App\Domain\Engine\EngineRun;
 use App\Domain\Engine\MachineBus;
 use App\Domain\Instances\Power\ExecutorPowerIntent;
+use App\Domain\Operations\OperationBudgetTable;
 use App\Domain\Operations\OperationRunBudgets;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Shared\ResourceOperationException;
@@ -28,6 +29,8 @@ use Throwable;
 /** Binds worker ownership within stock Instance admission, before the queued intent can dispatch. */
 final readonly class RustInstanceAdmission
 {
+    public const string CompletePlan = 'instance.complete.r5';
+
     private const string Selected = 'orbit.instance_rust_admission';
 
     public static function select(Request $request, Route $route): void
@@ -35,10 +38,9 @@ final readonly class RustInstanceAdmission
         if (! $route->named('instance:setup', 'instance:sleep', 'instance:wake', 'instance:complete', 'instance:unregister', 'instance:register')) {
             return;
         }
-        if (! $route->named('instance:complete') || app(RustEngineWorker::class)->supportsLocalPlan('instance.complete.r5')) {
+        if (! $route->named('instance:complete') || app(RustEngineWorker::class)->supportsLocalPlan(self::CompletePlan)) {
             $request->attributes->set(self::Selected, $route->getName());
         }
-
     }
 
     public static function selected(string $route): bool
@@ -86,6 +88,23 @@ final readonly class RustInstanceAdmission
         return $operation;
     }
 
+    public static function ownsComplete(Operation $operation): bool
+    {
+        return $operation->kind === 'instance.complete' && $operation->operation_version === 1
+            && $operation->target_type === 'instance' && $operation->parent_operation_id === null
+            && $operation->triggered_by === 'node:'.$operation->node_id
+            && ($operation->state['swamp_run_id'] ?? null) === EngineRun::runIdOf($operation->id)
+            && data_get($operation->state, 'engine.owner') === 'rust'
+            && data_get($operation->state, 'engine.instance_plan') === self::CompletePlan;
+    }
+
+    public static function completeUnclaimed(Operation $operation): bool
+    {
+        return self::ownsComplete($operation) && $operation->started_at === null
+            && data_get($operation->state, 'engine.start_pending') === true
+            && data_get($operation->state, 'engine.started_ms') === null;
+    }
+
     /** @param array<string, mixed> $input */
     public function complete(Instance $instance, InstanceRuntime $runtime, Operation $create, array $input, ?string $caller, ?string $requestId): ?Operation
     {
@@ -94,7 +113,8 @@ final readonly class RustInstanceAdmission
             || $runtime->incus_project !== 'orbit-instances' || $runtime->power_state !== InstanceRuntimePowerState::Running
             || $runtime->fleet_start_pending || InstanceFleetOperation::open($instance->id)
             || ($create->result['fleet_start'] ?? null) === 'background'
-            || $input['route_id'] !== null || ! $instance->placedOnAppDev()) {
+            || $create->node_id !== $instance->node_id
+            || $input['route_id'] !== null || $instance->routes()->exists() || ! $instance->placedOnAppDev()) {
             return null;
         }
         $draft = (new Operation)->forceFill(['kind' => 'instance.complete', 'target_type' => 'instance',
@@ -102,9 +122,9 @@ final readonly class RustInstanceAdmission
         if (! app(EngineKinds::class)->routes($draft)) {
             return null;
         }
-        $operation = app(StartOperationAction::class)->execute('instance.complete', 'instance', $instance->id, $instance->node_id, $input,
+        $operation = app(StartOperationAction::class)->execute('instance.complete', 'instance', $instance->id, $instance->node_id, $draft->input,
             $caller, $requestId, lockKey: OperationStore::lockKey('instance', $instance->id), start: false);
-        $this->bind($operation, ['instance_plan' => 'instance.complete.r5']);
+        $this->bind($operation, ['instance_plan' => self::CompletePlan]);
 
         return $operation;
     }
@@ -192,6 +212,10 @@ final readonly class RustInstanceAdmission
         $operation->state = $state;
         $seconds = OperationRunBudgets::seconds($operation);
         $state['engine'] = [...$engine, 'budget_seconds' => $seconds, 'deadline_ms' => $now + 1000 * $seconds];
+        if (self::ownsComplete($operation)) {
+            $state['engine']['deadline_ms'] = OperationRunBudgets::deadline($operation)?->getTimestampMs();
+            $state['engine']['budget_seconds'] = OperationBudgetTable::SecondsByKind[$operation->kind];
+        }
         app(OperationStore::class)->change($operation, ['state' => $state]);
         DB::afterCommit(static function () use ($operation): void {
             try {

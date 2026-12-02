@@ -9,6 +9,7 @@ use App\Domain\Engine\Engine;
 use App\Domain\Engine\RustLocalOperation;
 use App\Domain\Gateway\GatewayQueue;
 use App\Domain\InstanceMigration\InstanceMigrateProjection;
+use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\NativeRunCancellation;
 use App\Domain\Operations\OperationReconcileHealth;
@@ -257,6 +258,11 @@ final class ReconcileSwampOperations implements ShouldBeUnique, ShouldQueue
         // An engine Operation has no Swamp run to read (ADR 0271): the engine ends it. Here its run budget is enforced, and an
         // Operation whose start or order was lost before its publish gets a nudge.
         if (Engine::owns($operation)) {
+            if (ExpireOperationAction::awaitsSettlement($operation) && RustInstanceAdmission::completeUnclaimed($operation)) {
+                $expire->releaseUnclaimedComplete($operation->id);
+
+                return $operation->refresh();
+            }
             $deadline = OperationRunBudgets::deadline($operation);
             $expired = $deadline !== null && ! $deadline->isFuture();
             $this->expireAtDeadline($operation, $expired, $expire);

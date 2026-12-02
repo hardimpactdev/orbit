@@ -21,13 +21,13 @@ fn create_id(input: &Value, target: i64) -> Option<i64> {
     .then_some(id)
 }
 
-pub(super) async fn advance(id: i64) -> laravel::Result<()> {
+pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
     let db = gateway_db()?;
     let mut tx = db.begin().await?;
     let Some((row, input, mut state)) = load(&mut tx, id, KIND, PLAN).await? else {
         return Ok(());
     };
-    if !state["engine"]["finished_ms"].is_null() {
+    if !state["engine"]["finished_ms"].is_null() || (deadline && row.status == "queued") {
         return Ok(());
     }
     if row.triggered_by.as_deref() != Some(&format!("node:{}", row.node_id))
@@ -53,12 +53,21 @@ pub(super) async fn advance(id: i64) -> laravel::Result<()> {
         and not exists (select 1 from operations f where f.kind = 'instance.fleet'
             and f.target_type = 'instance' and f.target_id = c.target_id
             and f.status in ('queued','running'))
+        and not exists (select 1 from route_targets where instance_id = c.target_id)
         and not exists (select 1 from operation_engine_steps where operation_id = ?)")
         .bind(create).bind(row.target_id).bind(row.node_id).bind(id).scalar::<i64>().await?;
     if checked != Some(1) {
         return Err(incompatible());
     }
     claim(&mut tx, id, &row, &mut state).await?;
+    let started = state["engine"]["started_ms"]
+        .as_i64()
+        .ok_or_else(incompatible)?;
+    let budget = state["engine"]["budget_seconds"]
+        .as_i64()
+        .filter(|seconds| *seconds > 0)
+        .ok_or_else(incompatible)?;
+    state["engine"]["deadline_ms"] = json!(started + 1000 * budget);
     let cancelled = row.cancel_requested_at.is_some();
     end(
         &mut tx,

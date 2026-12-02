@@ -113,7 +113,7 @@ pub fn unit_ensure_answer(system: &impl System, input: &serde_json::Value) -> Re
     }
     let (input, at) = crate::at::take(input)?;
     let input: Input = parse(&input)?;
-    if at.is_some() && !input.strict {
+    if at.is_some() && !input.strict && input.try_restart != Some(true) {
         return Err(invalid("at takes strict"));
     }
     if !UNIT.is_match(&input.unit) || input.unit.starts_with('-') || input.budget_ms < MIN_BUDGET_MS || input.budget_ms > MAX_BUDGET_MS {
@@ -123,7 +123,7 @@ pub fn unit_ensure_answer(system: &impl System, input: &serde_json::Value) -> Re
         return Err(invalid("try_restart"));
     }
     if input.try_restart == Some(true) {
-        if at.is_some() || input.strict || input.state.is_some() || input.report.is_some() || input.final_stop.is_some() {
+        if input.strict || input.state.is_some() || input.report.is_some() || input.final_stop.is_some() {
             return Err(invalid("try_restart"));
         }
         let Some(invocation) = input.from_invocation.as_deref() else {
@@ -132,7 +132,7 @@ pub fn unit_ensure_answer(system: &impl System, input: &serde_json::Value) -> Re
         if invocation.contains(['\n', '\r', '\0']) || invocation.len() > 128 {
             return Err(invalid("from_invocation"));
         }
-        return try_restart(system, &input, invocation);
+        return try_restart(system, &input, invocation, at.as_ref());
     }
     if input.strict {
         return strict(system, &input, at.as_ref());
@@ -225,31 +225,14 @@ fn strict(system: &impl System, input: &Input, at: Option<&At>) -> Result<Ensure
     if input.final_stop.is_some() && input.state != Some(State::Stopped) {
         return Err(invalid("final_stop"));
     }
-    let limit = Duration::from_millis(input.budget_ms);
-    // Each call gets the whole limit to itself, in the executor's own environment, as each of the process family's calls got
-    // `timeout 20`. Only `timeout`'s exit says whether the limit ended the call: a late wakeup after an answer is the answer.
-    let run = |argv: Vec<String>, code: &'static str| system.run_for(limit, &at.map_or_else(|| argv.clone(), |at| at.exec(limit, &argv))).map_err(|error| Failure::new(code, error));
-    let systemctl = |args: &[&str], code: &'static str| {
-        let exit = run([strings(&[SYSTEMCTL]), strings(args), strings(&["--", &input.unit])].concat(), code)?;
-        match exit.code {
-            Some(0) => Ok(String::from_utf8_lossy(&exit.stdout).into_owned()),
-            // `timeout` exits 124 when the limit ended the call, and 137 when it had to kill it.
-            Some(124 | 137) => Err(Failure::new(code, format!("{}: systemctl {} outlasted {} ms", input.unit, args[0], input.budget_ms))),
-            _ => Err(Failure::new(code, String::from_utf8_lossy(&exit.stderr).trim().to_owned())),
-        }
-    };
+    let commands = UnitCommands { system, input, at };
+    commands.require_running()?;
+    let systemctl = |args: &[&str], code| commands.systemctl(args, code);
     let mut changes = 0;
-    if let Some(at) = at {
-        let exit = system.run_for(limit, &at.state()).map_err(|error| Failure::new("unit.apply_failed", error))?;
-        if exit.code != Some(0) {
-            return Err(Failure::new("unit.apply_failed", String::from_utf8_lossy(&exit.stderr).trim().to_owned()));
-        }
-        at.running(&String::from_utf8_lossy(&exit.stdout)).map_err(|detail| Failure::new("unit.apply_failed", detail))?;
-    }
     let mut before = shown(&systemctl, input, at, "unit.apply_failed")?;
     if before.reload {
         // `daemon-reload` takes no unit: systemd loads every changed unit file again.
-        let exit = run(strings(&[SYSTEMCTL, "daemon-reload"]), "unit.apply_failed")?;
+        let exit = commands.run(strings(&[SYSTEMCTL, "daemon-reload"]), "unit.apply_failed")?;
         if exit.code != Some(0) {
             return Err(Failure::new("unit.apply_failed", format!("{}: daemon-reload exited {:?}", input.unit, exit.code)));
         }
@@ -382,6 +365,45 @@ fn observe(systemctl: &impl Fn(&[&str]) -> Result<String, String>) -> Result<(bo
     Ok((enabled, active, failed, loaded))
 }
 
+/// Fixed systemctl calls on the Node or inside the selected running guest, with a bound per call.
+struct UnitCommands<'a, S> {
+    system: &'a S,
+    input: &'a Input,
+    at: Option<&'a At>,
+}
+
+impl<S: System> UnitCommands<'_, S> {
+    fn run(&self, argv: Vec<String>, code: &'static str) -> Result<crate::Exit, Failure> {
+        let limit = Duration::from_millis(self.input.budget_ms);
+        let argv = match self.at {
+            Some(at) => at.exec(limit, &argv),
+            None => argv,
+        };
+        self.system.run_for(limit, &argv).map_err(|detail| Failure::new(code, detail))
+    }
+
+    fn systemctl(&self, args: &[&str], code: &'static str) -> Result<String, Failure> {
+        let unit = &self.input.unit;
+        let exit = self.run([strings(&[SYSTEMCTL]), strings(args), strings(&["--", unit])].concat(), code)?;
+        match exit.code {
+            Some(0) => Ok(String::from_utf8_lossy(&exit.stdout).into_owned()),
+            Some(124 | 137) => Err(Failure::new(code, format!("{unit}: systemctl {} outlasted {} ms", args[0], self.input.budget_ms))),
+            _ => Err(Failure::new(code, String::from_utf8_lossy(&exit.stderr).trim().to_owned())),
+        }
+    }
+
+    fn require_running(&self) -> Result<(), Failure> {
+        let Some(at) = self.at else { return Ok(()); };
+        let code = "unit.apply_failed";
+        let limit = Duration::from_millis(self.input.budget_ms);
+        let exit = self.system.run_for(limit, &at.state()).map_err(|detail| Failure::new(code, detail))?;
+        if exit.code != Some(0) {
+            return Err(Failure::new(code, String::from_utf8_lossy(&exit.stderr).trim().to_owned()));
+        }
+        at.running(&String::from_utf8_lossy(&exit.stdout)).map_err(|detail| Failure::new(code, detail))
+    }
+}
+
 /// One run as `try_restart` reads it.
 struct Run {
     load: String,
@@ -399,17 +421,10 @@ struct Run {
 /// `unit.apply_failed` for a failed read, reset or try-restart, or one that outlasts `budget_ms`. `unit.state_mismatch`
 /// when the invocation changed before `try-restart`, when a try-restart does not replace the run, or when a unit that was
 /// not that run reads back as started.
-fn try_restart(system: &impl System, input: &Input, invocation: &str) -> Result<Ensured, Failure> {
-    let limit = Duration::from_millis(input.budget_ms);
-    let run = |argv: Vec<String>, code: &'static str| system.run_for(limit, &argv).map_err(|error| Failure::new(code, error));
-    let systemctl = |args: &[&str], code: &'static str| {
-        let exit = run([strings(&[SYSTEMCTL]), strings(args), strings(&["--", &input.unit])].concat(), code)?;
-        match exit.code {
-            Some(0) => Ok(String::from_utf8_lossy(&exit.stdout).into_owned()),
-            Some(124 | 137) => Err(Failure::new(code, format!("{}: systemctl {} outlasted {} ms", input.unit, args[0], input.budget_ms))),
-            _ => Err(Failure::new(code, String::from_utf8_lossy(&exit.stderr).trim().to_owned())),
-        }
-    };
+fn try_restart(system: &impl System, input: &Input, invocation: &str, at: Option<&At>) -> Result<Ensured, Failure> {
+    let commands = UnitCommands { system, input, at };
+    commands.require_running()?;
+    let systemctl = |args: &[&str], code| commands.systemctl(args, code);
     let read = |code| run_of(&systemctl, input, code);
     let mut changes = 0;
     let mut before = read("unit.apply_failed")?;

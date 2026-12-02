@@ -188,6 +188,7 @@ impl Run for Families {
             Action::ValkeyConfigRead => database(order, |key| orbit_executor_host::valkey_config_read(order, key)),
             Action::Wake => self.wake(order),
             Action::WireguardKeyRead => host(order, orbit_executor_host::wireguard_key_read, json),
+            Action::WireguardLinkRead => host(order, orbit_executor_host::wireguard_link_read, json),
             Action::WireguardPeersEnsure => host(order, orbit_executor_host::wireguard_peers_ensure, applied),
             Action::WireguardPeersRead => host(order, orbit_executor_host::wireguard_peers_read, json),
         }
