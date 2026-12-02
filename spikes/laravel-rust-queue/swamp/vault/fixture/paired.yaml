@@ -21,7 +21,7 @@ jobs:
       behaviorName: '${{ "vault-setup-sync-" + inputs.fixture }}'
       methodName: execute
       inputs:
-        timeout: 850000
+        timeout: 1200000
         env: &env
           ADAPTER: '${{ inputs.adapter }}'
           FIXTURE: '${{ inputs.fixture }}'
@@ -37,7 +37,7 @@ jobs:
           for owner in $owners; do
             ready=$(timeout 120 "$ADAPTER" prepare "$CASE" "$FIXTURE" "$owner")
             test "$ready" = "ready $FIXTURE $owner disposable"
-            timeout 360 "$ADAPTER" observe "$CASE" "$FIXTURE" "$owner" >"$observations/$owner.json"
+            timeout 540 "$ADAPTER" observe "$CASE" "$FIXTURE" "$owner" >"$observations/$owner.json"
           done
           python3 - "$observations" $owners <<'PYTHON'
           import json
@@ -52,8 +52,9 @@ jobs:
               assert leg["owner"] == owner
               assert leg["setup"] == "configured" and leg["sync"] == "synced"
               assert leg["probe_leftovers"] == 0 and leg["verified_database_items"] == 1
+              assert leg["edited_existing_cipher"] is True and leg["deleted_existing_cipher"] is True
               assert leg["released"] is True
-              for run in (leg["setup_run"], leg["sync_run"]):
+              for run in (leg["setup_run"], leg["sync_run"], leg["edit_run"], leg["delete_run"]):
                   if owner == "stock-php":
                       UUID(run)
                   else:

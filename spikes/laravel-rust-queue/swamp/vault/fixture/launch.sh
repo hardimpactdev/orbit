@@ -26,7 +26,7 @@ if [[ $owner == stock-php ]]; then
     swamp worker token create vault-proof-worker --duration 1d --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$base/enrollment.token"
 fi
 
-timeout --kill-after=5 300 sudo -n unshare --net --mount --pid --fork --mount-proc --kill-child bash -s "$base" "$owner" <<'INNER'
+timeout --kill-after=5 480 sudo -n unshare --net --mount --pid --fork --mount-proc --kill-child bash -s "$base" "$owner" <<'INNER'
 set -Eeuo pipefail
 trap 'printf "vault launch failed at line %s\n" "$LINENO" >&2' ERR
 umask 077
