@@ -1,3 +1,5 @@
+# database.create
+
 R1 remains at `ecf318df97bc324afe66632b5bdb8d20d462e696`, chart blob `ec63188bca889453a8e8081dd70faac3db3a4413`, brief blob `ecbe8515556f875903e5b05f63833ba59c6db1b4`. Stock behavior stays pinned at `e41b21770bcdcebab1299b8476b61246484a48c5`. Public POST with `--server` emits the 202 Operation through `CreateServerDatabaseAction`. Plain registration returns a Connection in PHP. Instance create and complete have their own parent-bound execution. [R1 chart](create.mmd) · [R1 brief](create.md) · [Stock action](../../../apps/gateway/app/Actions/DatabaseConnections/CreateServerDatabaseAction.php) · [Stock SQL](../../../apps/gateway/app/Domain/DatabaseServers/DatabaseStatements.php) · [Stock docs](../../../docs/cli/database/create.mdx)
 
 ## Landed contract
