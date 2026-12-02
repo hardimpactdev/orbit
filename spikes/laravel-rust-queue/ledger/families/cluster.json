@@ -82,11 +82,21 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T13:26:57Z",
           "workflow_path": "spikes/laravel-rust-queue/cluster-tool-node-design/cluster-router-unset-r2-proof/native/workflow.yaml"
+        },
+        {
+          "case_id": "cluster-router-unset-stock-php",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/cluster/router_unset/evidence/stock-php.json",
+          "notes": "Live stock PHP baseline on mig-node-tool over disposable WireGuard. Ordinary DELETE plus keyed replay verified one terminal Operation, exact role deletion, and fixture teardown.",
+          "php_vs_rust_parity": false,
+          "run_id": "26e976c8-0c00-45e1-bbcb-151fb3ea3823",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:45:10Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/cluster/router_unset/proof.yaml"
         }
       ]
     }
   },
   "owner_instance": "mig-node-tool",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:26:57Z"
+  "updated_at": "2026-12-02T13:45:10Z"
 }
