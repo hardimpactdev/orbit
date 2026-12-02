@@ -1,4 +1,10 @@
-# Proof Command R1 review
+# Proof Command R2 review
+
+## Phase 1
+
+Assigned-shard report reduction only. Exact checkout, per-step deployment authority, native batch execution and group teardown stay in their stock paths. Git, Incus and filesystem primitives cover individual resources. The copy-scoped deployment and native runner remain workflow dependencies.
+
+Stock PHP pin `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`. Forward migration reference `f9f06d2cb1917ed750371897a5805e0af5b797fe` (ADR 0275 and #4490). Historical links and original fixture scope follow.
 
 The eligible seam is the Gateway's assigned-report reducer on one already-bound CI shard. Bind the reducer at admission, reuse native terminal inputs, and preserve PHP's terminal transaction, child projection, cancel, expiry, parent settlement and group cleanup. The candidate runs no Node work. The native proof workflow remains a designed dependency. Product copy creation and destruction remain ordinary product operations with their own runtime and owner. [R1 chart](proof-command.mmd) · [Stock chart](https://github.com/hardimpactdev/orbit/blob/0517c52bf0120bfbaa7bc8259ae76aa00abf86a4/docs/cli/proof/command.mmd)
 

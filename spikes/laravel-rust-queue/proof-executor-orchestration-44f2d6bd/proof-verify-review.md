@@ -1,4 +1,10 @@
-# Proof Verify R1 review
+# Proof Verify R2 review
+
+## Phase 1
+
+Standalone terminal projection only. The stock native runner retains checkout access, pinned SSH, agent preparation, batch resets, cases and full-artifact delivery. The host primitive registry contains individual Git and Incus actions. The proof runner and report lifecycle remain Swamp dependencies.
+
+Stock PHP pin `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`. Forward migration reference `f9f06d2cb1917ed750371897a5805e0af5b797fe` (ADR 0275 and #4490). Historical links and original fixture scope follow.
 
 The eligible seam is the standalone projection of a terminal native report into the `proof.verify` Operation. Select its owner at admission and preserve it across retries and late delivery. Retain the PHP admission, durable queue/start/cancel and the native proof runner. The native `proof.command` child projection remains stock. This is a proof service with a deliberate Swamp execution and report dependency. There is no signed executor action for the proof job as a whole. [R1 chart](proof-verify.mmd) · [Stock chart](https://github.com/hardimpactdev/orbit/blob/0517c52bf0120bfbaa7bc8259ae76aa00abf86a4/docs/cli/proof/proof.mmd)
 

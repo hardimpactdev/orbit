@@ -1,6 +1,12 @@
-# Executor proof R1 review
+# Executor proof R2 review
 
-The selected comparison exercises one `executor.proof` no-op from the existing managed fixture helper. The fixture is a disposable nested Node with the proof capability, an already-pinned throwaway key, one serving Reverb and a running listener. The proposed replacement is the fixture helper's successful coordinator path. Keep the public diagnostic, burst, tamper, replay and lost-result callers on stock PHP. Keep signer, publisher, relay, executor, listener and waiter on their real stock contracts. The candidate must bind its owner before creating the row and own closing that row. This is a draft with no execution or approval. [R1 chart](executor-proof.mmd)
+## Phase 1
+
+One managed count=1 no-op coordinator using the existing proof.noop primitive. The no-op remains on the PHP Reverb delivery path at both pins. ADR 0275 owns the Rust machine-bus contracts for calls that use NATS. The historical harness specifies source and chart pins and expected receipts. The imported archive lacks its final paired run and cleanup receipts, so the former proven verdict remains unverified in this checkout.
+
+Stock PHP pin `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`. Forward migration reference `f9f06d2cb1917ed750371897a5805e0af5b797fe` (ADR 0275 and #4490). Historical links and original fixture scope follow.
+
+The selected comparison exercises one `executor.proof` no-op from the existing managed fixture helper. The fixture is a disposable nested Node with the proof capability, an already-pinned throwaway key, one serving Reverb and a running listener. The proposed replacement is the fixture helper's successful coordinator path. Keep the public diagnostic, burst, tamper, replay and lost-result callers on stock PHP. Keep signer, publisher, relay, executor, listener and waiter on their real stock contracts. The candidate must bind its owner before creating the row and own closing that row.  [R1 chart](executor-proof.mmd)
 
 ## Runtime and source pins
 

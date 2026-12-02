@@ -1,6 +1,6 @@
 sequenceDiagram
-  %% Proposed R1 scope. Stock PHP reference 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4.
-  %% status: draft
+  %% R2 scope. Stock PHP reference 3c2770a9d8422540e6dfd48c8af2491ee4e4cd96.
+  %% status: approved
   %% command: executor_power
   %% kind: executor.power_proof
   autonumber
@@ -26,6 +26,10 @@ sequenceDiagram
   %%> An acknowledged outcome must match the Operation, action and Instance. A repeat can yield the first journal result. Success in the selected native case requires done.
   OB->>GW: Record and queue reply
   %%> The authenticated listener records the first matched reply before its Valkey hand-off. A late reply can add receipt evidence without reopening the Operation. The list expires after 60 s.
+  opt Send fails
+    Note over GW: Abort the open proof
+    %%> The managed helper aborts still-open rows after a thrown sign or publish. Preserve a terminal cancellation and inspect the fixture for any already-dispatched effect.
+  end
   Note over GW: Close proof within bound<br/>9 s waiter
   %%> The bound begins at wait, after publish. Stock proof close accepts done or partial for power and fails other statuses. A caught helper throw aborts still-open rows. A prior cancel wins without undoing host work. Report the difference between helper close and native case verdict.
   GW-->>RN: Return result and timings

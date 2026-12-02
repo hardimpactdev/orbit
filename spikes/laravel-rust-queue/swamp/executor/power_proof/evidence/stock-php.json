@@ -1,0 +1,29 @@
+{
+  "case_id": "executor-power-proof-stock-php",
+  "fixture_directory_removed": true,
+  "instance": "mig-conn-tasks",
+  "instance_id": 4256,
+  "job_steps": {
+    "case/exercise": {
+      "duration_ms": 26038,
+      "status": "succeeded"
+    },
+    "case/verify": {
+      "duration_ms": 57,
+      "status": "succeeded"
+    },
+    "cleanup/verify-cleanup": {
+      "duration_ms": 808,
+      "status": "succeeded"
+    }
+  },
+  "kind": "executor.power_proof",
+  "node": "beast",
+  "php_vs_rust_parity": false,
+  "run_id": "bd1552fb-3164-4d46-9bd7-1f062fd4f448",
+  "scope": "stock_php_gateway_contract",
+  "source": "3c2770a9d8422540e6dfd48c8af2491ee4e4cd96",
+  "swamp_identity": "nested-gateway/orbit",
+  "swamp_version": "20261114.210101.0-sha.537e03d1",
+  "workflow_status": "succeeded"
+}

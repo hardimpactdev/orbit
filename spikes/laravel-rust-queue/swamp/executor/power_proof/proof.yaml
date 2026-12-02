@@ -1,0 +1,43 @@
+id: eb565b9d-31e9-4ae3-b13a-084150be914c
+name: executor-power-proof-stock-php
+version: 1
+description: Exercise the stock PHP contract in a private staged checkout using focused Gateway tests.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^/home/orbit/migration-proof\.[a-zA-Z0-9]+$'}
+  required: [fixture]
+  additionalProperties: false
+jobs:
+- name: case
+  steps:
+  - name: exercise
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: executor-power-proof-stock-php-exercise
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: 'exec "$FIXTURE/stock-check" "$FIXTURE" executor.power_proof'
+  - name: verify
+    dependsOn: [{step: exercise, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.exercise.outputs.stdout.contains("stock_php_passed=executor.power_proof")'
+      message: The selected stock Gateway tests executed and passed.
+      severity: high
+- name: cleanup
+  dependsOn: [{job: case, condition: {type: completed}}]
+  steps:
+  - name: verify-cleanup
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: executor-power-proof-stock-php-cleanup
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: 'test ! -e "$FIXTURE/runtime"'

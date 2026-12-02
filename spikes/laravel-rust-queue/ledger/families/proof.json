@@ -1,0 +1,123 @@
+{
+  "branch": "migration/conn-tasks",
+  "family": "proof",
+  "operations": {
+    "proof.command": {
+      "blockers": [
+        "No eligible warm CI proof copy in the fresh nested inventory."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:29:07Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "11beee260a2c47834517cd67505affbe89878a4c",
+        "brief_path": "spikes/laravel-rust-queue/proof-executor-orchestration-44f2d6bd/proof-command-review.md",
+        "path": "spikes/laravel-rust-queue/proof-executor-orchestration-44f2d6bd/proof-command.mmd",
+        "revision": "R2",
+        "scope_notes": "Assigned report reduction only. PHP and native Swamp retain shard admission, checkout, deploy, execution, terminal writes and teardown.",
+        "status": "approved"
+      },
+      "family": "proof",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "proof.command",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "proof-command-stock-php",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/proof/command/evidence/stock-php.json",
+          "notes": "PHP contract baseline, separate from native parity case one-assigned-ci-shard.",
+          "php_vs_rust_parity": false,
+          "run_id": "9439a02c-6bb3-45e9-a25d-61b7190c2660",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:34:10Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/proof/command/proof.yaml"
+        }
+      ]
+    },
+    "proof.run": {
+      "blockers": [
+        "Native CLI and queue comparison needs a controlled trusted GitHub source."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:29:07Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "482980a184559613084e81d2b6bd4f3e14a0f2ed",
+        "brief_path": "spikes/laravel-rust-queue/proof-executor-orchestration-44f2d6bd/proof-run-review.md",
+        "path": "spikes/laravel-rust-queue/proof-executor-orchestration-44f2d6bd/proof-run.mmd",
+        "revision": "R2",
+        "scope_notes": "Trusted explicit equal-base empty selection only. Retain source reads, queued admission, terminal guard and watchdog. Case-bearing admission stays with PHP at both pins.",
+        "status": "approved"
+      },
+      "family": "proof",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "proof.run",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "proof-run-stock-php",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/proof/run/evidence/stock-php.json",
+          "notes": "PHP contract baseline, separate from native parity case trusted-equal-base-no-work.",
+          "php_vs_rust_parity": false,
+          "run_id": "0e57e95d-698c-40a2-bd41-cc8e11b276db",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:34:49Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/proof/run/proof.yaml"
+        }
+      ]
+    },
+    "proof.verify": {
+      "blockers": [
+        "No ready task-owned copy in the fresh nested inventory."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:29:07Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "a8e83e73b495445fd27ab81bf37e42219d0deed3",
+        "brief_path": "spikes/laravel-rust-queue/proof-executor-orchestration-44f2d6bd/proof-verify-review.md",
+        "path": "spikes/laravel-rust-queue/proof-executor-orchestration-44f2d6bd/proof-verify.mmd",
+        "revision": "R2",
+        "scope_notes": "Standalone terminal projection of a bound full native report. Native child reports, admission, reset, runner and copy lifetime stay with stock.",
+        "status": "approved"
+      },
+      "family": "proof",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "proof.verify",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "proof-verify-stock-php",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/proof/verify/evidence/stock-php.json",
+          "notes": "PHP contract baseline, separate from native parity case standalone-node-list-verdict.",
+          "php_vs_rust_parity": false,
+          "run_id": "c0b6fa13-3738-4dba-9e75-81ef17d36d24",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:33:10Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/proof/verify/proof.yaml"
+        }
+      ]
+    }
+  },
+  "owner_instance": "mig-conn-tasks",
+  "schema_version": 1,
+  "updated_at": "2026-12-02T13:34:49Z"
+}
