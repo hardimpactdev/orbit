@@ -1,5 +1,6 @@
 pub(crate) mod process_control;
 mod process_lifecycle;
+mod schedule_cron_calendar;
 pub(crate) mod schedule_enable;
 pub(crate) mod schedule_install;
 pub(crate) mod schedule_run;
