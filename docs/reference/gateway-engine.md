@@ -780,6 +780,14 @@ In the disposable first-pin fixture, PHP admits `node.worker_known_hosts` with a
 
 With `node.update` in `ORBIT_RUST_RECEIPT_PLANS`, PHP can bind the Rust worker for a standalone explicit apps-root patch on an active managed Linux app-dev Node. PHP qualifies the executor, account and root-owned parent directories. The worker rechecks that evidence, sends a signed directory write and checks the final UID, GID and mode. PHP applies the settings patch and releases the Node hold after settlement.
 
+#### Process lifecycle receipt plans
+
+Select one or more of `process.create`, `process.update` and `process.destroy` through `ORBIT_RUST_RECEIPT_PLANS`. PHP admits eligible Node-owned development systemd Processes under their existing Process lock and records the worker's plan before publishing the start. The worker checks the signed executor receipts and queues the next step from that evidence. PHP applies the existing completion projection once the worker records its outcome.
+
+A stopped create publishes the unit only at a vacant name. Create and update refresh the manager after a changed publication, apply the desired state, and issue an explicit reload for pending activation. Update stats the host root before publication and pins the running unit's invocation before apply. A guarded try-restart acts on that pinned invocation while it remains current.
+
+Destroy stops the unit, removes its file and private directory, and verifies both the unit path and boot link are absent. It reads the full unloaded state twice and clears a failed cache entry only when the first snapshot shows an inert failed unit.
+
 #### Schedule definition installation
 
 With `schedule.install_instance_definitions` in `ORBIT_RUST_RECEIPT_PLANS`, the internal Schedule installation wrapper can bind the Rust worker for a retained AppProd checkout. PHP captures disabled timer members in UUID order and qualifies the worker and executor. The parent holds the Instance and its captured Schedule UUIDs. The worker installs the public unit files, checks manager reload and stopped timer receipts, and verifies the unit digests, ownership, modes and timer state. PHP then settles the parent and projects the same result to its members. An unowned revision at a unit or obsolete-file path refuses admission.
