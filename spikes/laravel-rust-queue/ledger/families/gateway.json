@@ -5,7 +5,7 @@
     "gateway.release": {
       "blockers": [
         "Drain any publication that passed the legacy check-load before installing the updated dispatcher and workflow.",
-        "Run the isolated host qualification and verify exact stock native failure transport.",
+        "Host qualification passed on real disposable Incus containers with zero leftovers. Exact native failure transport remains to be verified through public admission.",
         "Connect the host fixture to two private serving Gateway deployments and run the paired persistent Swamp proof."
       ],
       "chart": {
@@ -20,10 +20,10 @@
       },
       "family": "gateway",
       "implementation": {
-        "commit": null,
+        "commit": "bb0a5259a2",
         "missing_primitives": [],
         "rust_modules": [
-          "src/families/gateway/release.rs"
+          "spikes/laravel-rust-queue/src/families/gateway/release.rs"
         ],
         "status": "implemented",
         "uses_laravel_rust_012": true,
@@ -47,5 +47,5 @@
   },
   "owner_instance": "mig-instance-fleet",
   "schema_version": 1,
-  "updated_at": "2026-12-02T22:00:52Z"
+  "updated_at": "2026-12-02T22:55:52Z"
 }
