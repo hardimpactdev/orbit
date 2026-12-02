@@ -32,3 +32,13 @@ After a private worker delivery commits, `Engine::onEvent` and `Engine::onReceip
 | Provision | Current admission transfers the key and successful creation to `instance.create`. The Tasks kind is retained for request scope and legacy projection. It has no new durable run to register. |
 
 The nested Swamp stock workflows exercise all seven source contracts. The Sync contract pair runs those PHP fixtures alongside the Rust transition fixtures with fixture receipts. An ordinary authenticated request, real signed execution and terminal projection comparison are still required for parity.
+
+## Wave 4 handoff
+
+The PHP execution lock now exposes the held file description for transfer and uses close-only cleanup once a transfer is attempted. A socket-pair regression exercises custody across a throwing PHP scope. Public Cancel still needs the qualification query, descriptor exchange, SQLite store identity check, and grouped effect relay. The Rust listener also needs writable_gateway and unix_descriptor registered, access to the private socket binder, and an Operation snapshot helper that can record both notice identities in the cancel transaction. Keep public PHP admission ahead of the private writer when wiring the cancel route.
+
+A committed tasks.sync.signed-v1 finish can now enter PHP projection through the engine event path while the worker is offline. The receipt path projects after the worker acknowledges the commit, and late receipts still reach the Rust worker. Admission still needs to bind the Rust owner with the plan, run, graph, and copy fence. The first publishing attempt needs the Node-scoped credential content for the persisted digest. The parent registration in the Sync section still depends on the shared receipt interfaces listed there.
+
+The Gateway verifies the ready receipt's PR number and head, and bounds the dependency merge result to its admitted head and merge commit. The ready, merge, and dependency merge mutations still run on their existing provider workflows. An independent Rust provider writer requires the authority and reconciliation described above. Provision resolves the transferred instance.create key before looking at current placement. Maintenance finish continues inside the observe transaction.
+
+The Wave 4 Swamp run passed the public provision and cancel routing control on nested-gateway. Both provision legs returned the same placement refusal. The configured cancel route returned 503 with the writer socket absent. The runner removed both runtime fixtures and its staging directory. [Wave 4 routing evidence](../../swamp/tasks/provision/evidence/wave4-routing-control.json)

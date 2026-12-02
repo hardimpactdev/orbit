@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationStatus;
+use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskCancelIntent;
+use App\Domain\Tasks\TaskCancelProjection;
 use App\Domain\Tasks\TaskExtensionState;
 use App\Domain\Tasks\TaskGroupStatus;
 use App\Domain\Tasks\TaskStatus;
@@ -114,11 +116,12 @@ it('correlates a historical terminal cancellation with its own native run', func
         'state' => ['swamp_run_id' => 'historical-cancel'],
         'result' => ['group_id' => $this->group->id, 'instance_id' => null, 'released' => true],
     ]);
-    $projection = app(\App\Domain\Tasks\TaskCancelProjection::class);
+    $operation->refresh();
+    $projection = app(TaskCancelProjection::class);
     $receipt = ['status' => 'succeeded', 'run_id' => 'historical-cancel'];
 
     expect($projection->apply($operation, $receipt)->sequence)->toBe($operation->sequence)
         ->and(fn () => $projection->apply($operation, [...$receipt, 'run_id' => 'another-run']))
-        ->toThrow(\App\Domain\Shared\ResourceOperationException::class, 'This status belongs to another Swamp run.')
+        ->toThrow(ResourceOperationException::class, 'This status belongs to another Swamp run.')
         ->and($this->group->refresh()->status)->toBe(TaskGroupStatus::Todo);
 });

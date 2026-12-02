@@ -93,6 +93,7 @@ final readonly class Engine
             }
             if ($this->rustWorker->deliverIfOwned($operation, 'event', ['subject' => $subject, 'operation' => $operation])) {
                 $this->finishRustSync($operation);
+
                 return;
             }
             $this->advance($operation, $subject === 'orbit.engine.deadline');
@@ -114,6 +115,7 @@ final readonly class Engine
         $operationId = (int) $match[1];
         if ($this->rustWorker->deliverIfOwned($operationId, 'receipt', ['node' => $node, 'line' => $line])) {
             $this->finishRustSync($operationId);
+
             return;
         }
         $repeat = null;

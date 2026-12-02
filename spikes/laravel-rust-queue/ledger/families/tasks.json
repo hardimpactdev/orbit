@@ -4,7 +4,7 @@
   "operations": {
     "tasks.cancel": {
       "blockers": [
-        "Current candidate is missing the PHP lock-transfer hook, shared qualification SQL, effect relay schema and private listener boot integration.",
+        "The PHP execution lock supports descriptor custody. Public cancellation still needs qualification, the private exchange, listener boot, and the grouped effect relay.",
         "The current shared runtime lacks the notice snapshot helper and private socket binding visibility expected by the archived writer."
       ],
       "chart": {
@@ -89,6 +89,16 @@
           "run_id": "e56e2434-da9a-4af7-bea4-a0f01fa117b1",
           "verdict": "passed",
           "verified_at": "2026-12-02T14:50:52.748Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/provision/routing-control.yaml"
+        },
+        {
+          "case_id": "tasks-wave4-public-routing-control",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/provision/evidence/wave4-routing-control.json",
+          "notes": "Provision placement refused on both public legs. Cancel through RouteRustFamily returned 503 with the private endpoint absent. Runtime fixtures and staging were removed.",
+          "php_vs_rust_parity": false,
+          "run_id": "a4355c83-75ef-4394-887e-3864f9373f7d",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:08:19.872Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/provision/routing-control.yaml"
         }
       ]
@@ -448,6 +458,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:50:52.748Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/provision/routing-control.yaml"
+        },
+        {
+          "case_id": "tasks-wave4-public-routing-control",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/provision/evidence/wave4-routing-control.json",
+          "notes": "Provision placement refused on both public legs. Cancel through RouteRustFamily returned 503 with the private endpoint absent. Runtime fixtures and staging were removed.",
+          "php_vs_rust_parity": false,
+          "run_id": "a4355c83-75ef-4394-887e-3864f9373f7d",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:08:19.872Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/provision/routing-control.yaml"
         }
       ]
     },
@@ -494,7 +514,7 @@
     "tasks.sync": {
       "blockers": [
         "Parent registry entry and shared receipt-bound engine interfaces still require integration on e456184dbb.",
-        "PHP admission ownership, credential content and finish projection integration are pending.",
+        "PHP projects a committed Rust finish marker. Atomic Rust admission ownership and Node-scoped credential content are pending.",
         "Ordinary paired proof needs a reserved disposable app-dev copy and trusted HTTPS fixture origin."
       ],
       "chart": {
@@ -577,5 +597,5 @@
   },
   "owner_instance": "mig-conn-tasks",
   "schema_version": 1,
-  "updated_at": "2026-12-02T14:51:26.120Z"
+  "updated_at": "2026-12-02T15:08:19.872Z"
 }

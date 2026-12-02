@@ -1,0 +1,27 @@
+{
+  "scenario_id": "tasks-wave4-public-routing-control",
+  "source_sha": "9c239bb4a833f0148497898ede39707311e099d7",
+  "run_id": "a4355c83-75ef-4394-887e-3864f9373f7d",
+  "started_at": "2026-12-02T15:06:36.520Z",
+  "verified_at": "2026-12-02T15:08:19.872Z",
+  "job": "comparison",
+  "assert_step": "refusal-and-cleanup",
+  "expected": {
+    "provision_http_status": 422,
+    "cancel_unavailable_http_status": 503,
+    "operation_delta": 0,
+    "queue_delta": 0,
+    "fixture_disposed": true,
+    "staging_disposed": true
+  },
+  "observed": {
+    "provision_http_status": 422,
+    "cancel_unavailable_http_status": 503,
+    "operation_delta": 0,
+    "queue_delta": 0,
+    "fixture_disposed": true,
+    "staging_disposed": true
+  },
+  "php_vs_rust_parity": false,
+  "verdict": "passed"
+}
