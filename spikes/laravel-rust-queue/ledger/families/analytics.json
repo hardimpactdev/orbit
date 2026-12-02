@@ -40,7 +40,7 @@
     },
     "analytics.enable": {
       "blockers": [
-        "Run the paired ordinary Gateway proof with a disposable Plausible site and one private Router, verifying staged Caddy publication and tracking JavaScript over the private TLS route."
+        "The stock fixture's private SSH readiness check closed its connection before Analytics admission. Correct the fixture startup and rerun both ordinary Gateway owners."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:55:47Z",
@@ -53,6 +53,7 @@
       },
       "family": "analytics",
       "implementation": {
+        "commit": "dabde6b15c1d9133566ebbac7e2399c04224d997",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/core_ops/analytics_enable.rs"
@@ -73,6 +74,16 @@
           "verdict": "failed",
           "verified_at": "2026-12-02T13:54:26.568Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/analytics/enable/proof.yaml"
+        },
+        {
+          "case_id": "analytics-enable-existing-site-private-tracking",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/analytics/enable/evidence/paired-stock-ssh-readiness.json",
+          "notes": "Real Plausible and Gateway data seeded. Private stock SSH closed before admission, the Rust leg did not start, and teardown verified zero leftovers.",
+          "php_vs_rust_parity": false,
+          "run_id": "f68306ef-03f9-4c3f-b712-f875be944c3d",
+          "verdict": "failed",
+          "verified_at": "2026-12-02T22:44:38Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/analytics/enable/fixture/paired.yaml"
         }
       ]
     },
@@ -89,14 +100,14 @@
       },
       "family": "analytics",
       "implementation": {
+        "commit": "3d60388725",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/core_ops/mod.rs"
         ],
         "status": "implemented",
         "uses_laravel_rust_012": true,
-        "uses_orbit_nats": true,
-        "commit": "3d60388725"
+        "uses_orbit_nats": true
       },
       "kind": "analytics.update",
       "stage": "proven",
@@ -126,5 +137,5 @@
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T22:39:43.428Z"
+  "updated_at": "2026-12-02T22:44:38Z"
 }
