@@ -50,7 +50,7 @@ if [[ $proof == update ]]; then
 fi
 if [[ $proof == base_inventory || $proof == ssh_access_converge ]]; then
     cp "$here/../../ssh-operation-fixture/"{observe.py,setup.sh} "$stage/"
-    git archive "$base_commit" swamp/extensions swamp/ansible swamp/scripts | tar -xf - -C "$stage"
+    git archive "$base_commit" swamp/extensions swamp/ansible swamp/scripts swamp/proof swamp/manifest.yaml | tar -xf - -C "$stage"
 fi
 spike="$root/spikes/laravel-rust-queue"
 cp "$spike/swamp/fixture/tls-front.php" "$stage/"

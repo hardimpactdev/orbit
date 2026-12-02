@@ -22,6 +22,8 @@ The collector records platform, boot uptime, agent and base policy files, packag
 
 Take one capture before admission and one after settlement. Then compare public file digests, kernel policy, service starts, and network or publication digests.
 
+### Development setup
+
 In the Rust development setup, Node 17 can collect inventory from the Swamp identity holder. The Gateway validates the bounded services receipt and adds Doctor evidence from separately ingested facts. [Gateway environment](/reference/gateway-environment#rust-development-sockets)
 
 ## Read the Doctor evidence

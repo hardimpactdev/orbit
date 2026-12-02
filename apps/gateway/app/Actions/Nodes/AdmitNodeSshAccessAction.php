@@ -45,8 +45,9 @@ final readonly class AdmitNodeSshAccessAction
         });
     }
 
-    /** @return array<string,mixed> The SSH target, its platform, which picks how the keys are written, and Orbit's keys: the swamp role
-     * key, then operator keys Orbit records (none yet). */
+    /**
+     * @return array{control_node_id:int,identity_file:string,public_key:string,target:array{name:string,node_id:int,host:string,user:string,port:int,host_keys:?list<string>},platform:?string,keys:list<string>,digest:string}
+     */
     private function intent(Node $node): array
     {
         $intent = $this->ssh->forNode($node);

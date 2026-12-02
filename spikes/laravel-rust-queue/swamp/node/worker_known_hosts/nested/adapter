@@ -31,6 +31,7 @@ case "$action" in
             python3 - "$base" "$bundle/$owner-failure.json" <<'PYTHON'
 import json
 import re
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -44,11 +45,22 @@ for path in sorted([*base.glob("*.log"), base / "verdict.json"]):
     indicators = sorted(set(re.findall(
         r"AssertionError|RuntimeException|TypeError|KeyError|ValueError|Permission denied(?: \(publickey\))?|Connection refused|"
         r"Host key verification failed|Authentication refused|Bad owner or permissions|sudo: a password is required|Accepted publickey|extension_not_found|Failed to download|no matching worker|no ready worker|"
-        r"Document cleanup state is unavailable|engine[.][a-z_]+|Authorization Violation|"
+        r"Document cleanup state is unavailable|engine[.][a-z_]+|node[.]base_inventory_[a-z_]+|Authorization Violation|"
+        r"NotFound|extensionFile|CompileError|connection closed|node[.]ssh_access_[a-z_]+|"
         r"(?:runtime|launch) error at line [0-9]+|observe[.]py\", line [0-9]+|no-engine-capability-report|guard-failed|private-serve-exited|timed out|curl: \(22\) The requested URL returned error: [0-9]+", log
     )))
     if indicators:
         diagnostics[path.name] = indicators
+if (base / "setup.sh").exists() and (base / "gateway.sqlite").is_file():
+    try:
+        with sqlite3.connect(base / "gateway.sqlite") as db:
+            rows = db.execute("select status,error_code,failed_step from operations").fetchall()
+        diagnostics["operations"] = [
+            [item if item is None or re.fullmatch(r"[a-zA-Z0-9._ -]{1,100}", item) else "redacted"
+             for item in row] for row in rows
+        ]
+    except sqlite3.Error:
+        pass
 output.write_text(json.dumps(diagnostics))
 PYTHON
             exit 1

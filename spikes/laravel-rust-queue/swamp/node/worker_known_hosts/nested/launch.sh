@@ -32,7 +32,7 @@ if [[ $proof == base_inventory || $proof == ssh_access_converge ]]; then
         fi
     fi
     if [[ $proof == base_inventory && $owner == stock-php ]]; then
-        cp -a "$base/product/"{extensions,ansible,scripts} .
+        cp -a "$base/product/"{extensions,ansible,scripts,proof,manifest.yaml} .
         swamp vault create local_encryption orbit-control-inputs --json >"$base/vault.log" 2>&1
         DENO_DIR="$SWAMP_HOME/deno-cache" timeout 45 deno bundle --platform deno --no-lock \
             extensions/behaviors/operations/ansible-input/write.ts --output "$base/ansible-input.bundle.js" >"$base/deno-prime.log" 2>&1

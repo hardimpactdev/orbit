@@ -15,6 +15,7 @@ use App\Infrastructure\Engine\RustEngineWorker;
 use App\Models\Node;
 use App\Models\Operation;
 use App\Models\OperationEngineStep;
+use App\Support\ValidatedData;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Crypt;
@@ -59,11 +60,12 @@ final readonly class RustNodeSshPlan
         }
     }
 
-    /** @param array<string,mixed> $input
-     * @param  array<string,mixed>  $ssh
-     * @param  array<string,mixed>  $inventory
+    /**
+     * @param  array<string,mixed>  $input
+     * @param  array{control_node_id:int,public_key:string,target:array{name:string,node_id:int,host:string,user:string,port:int,host_keys:?list<string>}}  $ssh
+     * @param  array{node_id:int,profile:string,target:array<string,mixed>,expected:array<string,string>,websocket_port:int,backing_containers:list<string>}|null  $inventory
      */
-    public function admit(string $kind, Node $node, array $input, array $ssh, ?string $requestId, array $inventory = [], ?string $verifier = null): ?Operation
+    public function admit(string $kind, Node $node, array $input, array $ssh, ?string $requestId, ?array $inventory = null, ?string $verifier = null): ?Operation
     {
         $pin = $node->ssh_host_fingerprint;
         $key = $node->ssh_host_key;
@@ -88,7 +90,7 @@ final readonly class RustNodeSshPlan
                 || ! app(ManagedNodeEligibility::class)->allows($node)) {
                 return null;
             }
-        } elseif ($node->id !== 17 || ($inventory['profile'] ?? null) !== 'services'
+        } elseif ($node->id !== 17 || $inventory === null || $inventory['profile'] !== 'services'
             || count($inventory['backing_containers']) > 64
             || ! array_all($inventory['backing_containers'], static fn (string $name): bool => strlen($name) <= 100
                 && preg_match('/\Aorbit-process-[1-9][0-9]*-[a-z0-9-]+\z/D', $name) === 1)) {
@@ -141,18 +143,18 @@ final readonly class RustNodeSshPlan
             if (! self::owns($operation) || $operation->status->terminal()) {
                 return;
             }
-            $engine = $operation->state['engine'];
+            $engine = ValidatedData::object($operation->state['engine'] ?? null);
             if (! isset($engine['finished_ms'])) {
                 return;
             }
-            $outcome = $engine['node_outcome'];
+            $outcome = ValidatedData::object($engine['node_outcome'] ?? null);
             $data = ['run_id' => EngineRun::runIdOf($id), 'status' => $outcome['status'],
-                'started_at' => Carbon::createFromTimestampMs($engine['started_ms'])->toIso8601ZuluString(),
-                'finished_at' => Carbon::createFromTimestampMs($engine['finished_ms'])->toIso8601ZuluString(),
+                'started_at' => Carbon::createFromTimestampMs(ValidatedData::integer($engine['started_ms'] ?? null))->toIso8601ZuluString(),
+                'finished_at' => Carbon::createFromTimestampMs(ValidatedData::integer($engine['finished_ms']))->toIso8601ZuluString(),
                 'error_code' => $outcome['error_code'] ?? null, 'result' => $outcome['result'] ?? []];
             app(DirectOperation::class)->projection($operation)->apply($operation, $data);
             unset($engine['node_outcome']);
-            app(OperationStore::class)->change($operation->refresh(), ['state' => [...$operation->state, 'engine' => $engine]]);
+            app(OperationStore::class)->change($operation->refresh(), ['state' => [...($operation->state ?? []), 'engine' => $engine]]);
         });
     }
 }
