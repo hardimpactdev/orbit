@@ -11,6 +11,7 @@ use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\Instance;
 use App\Models\Operation;
 use App\Models\Schedule;
+use App\Support\ValidatedData;
 use Illuminate\Support\Facades\DB;
 use SensitiveParameter;
 
@@ -68,6 +69,10 @@ final readonly class RustScheduleRun
             return null;
         }
 
+        $command = $schedule->command;
+        if (! hash_equals(ValidatedData::string($input['command_hash']), hash('sha256', $command))) {
+            throw new ResourceOperationException('schedule.target_unavailable', 'The Schedule command changed before admission.', 409);
+        }
         $launch = bin2hex(random_bytes(16));
         $operation = $this->operations->execute(self::Kind, $owner, $schedule->target_id, $target->node->id, $input,
             $slot === null ? 'operator' : 'schedule', $requestId, lockKey: 'schedule-run:'.$launch, start: false);
@@ -81,7 +86,7 @@ final readonly class RustScheduleRun
             'journal_identifier' => 'orbit-schedule-'.$schedule->id, 'budget_ms' => 3000,
             'stdin' => ['recipient' => $runtime['digest'], 'command_sha256' => $input['command_hash'], 'ciphertext' => null],
         ];
-        $start['stdin']['ciphertext'] = self::seal($operation, $start, $runtime['public'], $schedule->command);
+        $start['stdin']['ciphertext'] = self::seal($operation, $start, $runtime['public'], $command);
         $this->worker->bind($operation, [
             'start' => ['action' => 'systemd.transient.exec.start', 'input' => $start,
                 'receipt_expect' => ['boot_id' => $identity['boot_id'], 'launch_id' => $launch]],

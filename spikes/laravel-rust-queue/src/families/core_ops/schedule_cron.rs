@@ -30,7 +30,7 @@ pub(crate) fn start() {
         return;
     }
     let worker = WORKER.get_or_init(|| uuid::Uuid::new_v4().to_string());
-    tokio::spawn(async move {
+    laravel::task::spawn(async move {
         loop {
             if let Err(error) = maintain_lease(worker).await {
                 tracing::warn!(%error, "Schedule cron lease could not be renewed");
