@@ -196,6 +196,7 @@ impl Run for Families {
             Action::SystemdTransientExecStart => transient_start(order, &|_| Err("no journal".to_owned())),
             Action::SystemdTransientExecStop => host(order, orbit_executor_host::transient_exec_stop, json),
             Action::SystemdUnitEnsure => host(order, orbit_executor_host::unit_ensure_answer, ensured),
+            Action::SystemdUnitExecutableRead => host(order, orbit_executor_host::unit_executable_read, output),
             Action::SystemdUnitFailedList => host(order, orbit_executor_host::unit_failed_list, json),
             Action::SystemdUnitRead => host(order, orbit_executor_host::unit_read, output),
             Action::SystemdUnitRestart => unit_restart(order, &|_| Err("no journal".to_owned())),
