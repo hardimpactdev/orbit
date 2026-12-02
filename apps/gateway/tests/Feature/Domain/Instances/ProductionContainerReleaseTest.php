@@ -79,6 +79,31 @@ function appProdReleasePlacement(Node $node, string $name, ?string $legacy = nul
     return $instance;
 }
 
+/** A managed server on its Node's private address, one login on it attached under the prefix, and its projected env values.
+ * @param  list<string>  $ports
+ * @param  array<string,mixed>  $login
+ * @return array{values:array<string,string>,process:Process,server:DatabaseServer,connection:DatabaseConnection,target:DatabaseConnectionTarget}
+ */
+function appProdReleaseDatabase(Node $node, Instance $instance, string $driver, string $prefix, int $port, array $ports, array $login = []): array
+{
+    $process = Process::query()->create(['owner_type' => Node::class, 'owner_id' => $node->id, 'name' => $driver.'-'.$port,
+        'runtime' => 'docker', 'runtime_config' => ['ports' => $ports], 'desired_state' => 'running', 'restart_policy' => 'always', 'status' => 'active']);
+    $server = DatabaseServer::query()->create(['slug' => $driver.'-'.$port, 'driver' => $driver, 'node_id' => $node->id,
+        'tag' => '8', 'port' => $port, 'root_password' => 'fixture', 'status' => 'active', 'process_id' => $process->id]);
+    $slug = strtolower($prefix).'-'.$instance->id;
+    $connection = DatabaseConnection::query()->forceCreate(['slug' => $slug, 'driver' => $driver, 'node_id' => $node->id,
+        'database_server_id' => $server->id, 'host' => $node->wireguard_ip, 'port' => $port, 'database' => $driver === 'redis' ? null : $slug, 'username' => $slug,
+        'password' => 'private-'.$slug, ...$login]);
+    $target = DatabaseConnectionTarget::query()->create(['instance_id' => $instance->id, 'database_connection_id' => $connection->id,
+        'prefix' => $prefix, 'network' => 'wireguard']);
+    $values = app(DatabaseConnectionEnvProjection::class)->project($connection, $prefix)['values'];
+    foreach ($values as $key => $value) {
+        InstanceEnvironmentValue::query()->create(['instance_id' => $instance->id, 'env_key' => $key, 'env_value' => $value]);
+    }
+
+    return ['values' => $values, 'process' => $process, 'server' => $server, 'connection' => $connection, 'target' => $target];
+}
+
 function appProdReleaseReceipt(Operation $operation, array $overrides = [], string $status = 'succeeded', array $failure = []): Operation
 {
     $run = 'native-release-'.$operation->id;
@@ -298,6 +323,105 @@ describe('production container deployments', function (): void {
         $serverProcess->update(['runtime_config' => ['ports' => ['127.0.0.1:55432:5432']]]);
         expect(fn () => $endpoints->project($instance->id, $values))->toThrow(ResourceOperationException::class)
             ->and(fn () => app(NativeInstanceEnvironmentSync::class)->admittedFiles($run))->toThrow(ResourceOperationException::class);
+    });
+
+    it('projects a managed Valkey user onto its own guest loopback and rewrites only its host and port', function (): void {
+        $instance = appProdReleasePlacement($this->prod, 'valkey-placement');
+        $valkey = appProdReleaseDatabase($this->prod, $instance, 'redis', 'REDIS', 56379, ['10.44.0.7:56379:6379'], ['database' => '2']);
+        $projected = app(ProductionDatabaseEndpoints::class)->project($instance->id, $valkey['values']);
+        $listen = long2ip(0x7F000000 | (0x400000 + $valkey['target']->id));
+        expect($projected['values'])->toBe([...$valkey['values'], 'REDIS_HOST' => $listen, 'REDIS_PORT' => '56379'])
+            ->and($projected['values']['REDIS_PASSWORD'])->toBe('private-redis-'.$instance->id)
+            ->and($projected['values']['REDIS_USERNAME'])->toBe('redis-'.$instance->id)
+            ->and($projected['values']['REDIS_DATABASE'])->toBe('2')
+            ->and($projected['sql'])->toBe([['target_id' => $valkey['target']->id, 'prefix' => 'REDIS', 'driver' => 'redis',
+                'host' => '10.44.0.7', 'port' => 56379, 'listen' => $listen, 'database' => '2',
+                'username' => 'redis-'.$instance->id, 'password' => 'private-redis-'.$instance->id]]);
+        $run = app(StartInstanceDeployAction::class)->execute($instance, 'operator', null, str_repeat('e', 40));
+        $files = app(NativeInstanceEnvironmentSync::class)->admittedFiles($run);
+        expect($files['sql'])->toBe($projected['sql'])->and($files['content'])->toContain($listen)->not->toContain('10.44.0.7')
+            ->and(json_encode($run->input, JSON_THROW_ON_ERROR))->not->toContain('private-redis-'.$instance->id);
+    });
+
+    it('refuses a Valkey user whose server is unverified, missing, public-only or unmanaged', function (): void {
+        $refused = function (int $instanceId, array $values): void {
+            try {
+                app(ProductionDatabaseEndpoints::class)->project($instanceId, $values);
+                $this->fail('The Valkey endpoint was admitted.');
+            } catch (ResourceOperationException $error) {
+                expect($error->errorCode)->toBe('deployment.database_endpoint_unconfirmed');
+            }
+        };
+        $instance = appProdReleasePlacement($this->prod, 'valkey-refusals');
+        $valkey = appProdReleaseDatabase($this->prod, $instance, 'redis', 'REDIS', 56379, ['10.44.0.7:56379:6379']);
+        foreach ([['127.0.0.1:56379:6379'], ['0.0.0.0:56379:6379'], ['56379:6379'], ['10.44.0.7:56379:6380'], ['10.44.0.7:56379:6379/udp'], []] as $ports) {
+            $valkey['process']->update(['runtime_config' => ['ports' => $ports]]);
+            $refused($instance->id, $valkey['values']);
+        }
+        $valkey['process']->update(['runtime_config' => ['ports' => ['10.44.0.7:56379:6379']]]);
+        $valkey['server']->update(['status' => 'failed']);
+        $refused($instance->id, $valkey['values']);
+        $valkey['server']->update(['status' => 'active']);
+        $valkey['process']->update(['runtime' => 'systemd']);
+        $refused($instance->id, $valkey['values']);
+        $valkey['process']->update(['runtime' => 'docker']);
+        $this->prod->update(['wireguard_ip' => '203.0.113.7']);
+        $refused($instance->id, $valkey['values']);
+        $this->prod->update(['wireguard_ip' => '10.44.0.7']);
+        expect(app(ProductionDatabaseEndpoints::class)->project($instance->id, $valkey['values'])['sql'])->toHaveCount(1);
+        $valkey['connection']->forceFill(['database_server_id' => null])->save();
+        $refused($instance->id, $valkey['values']);
+    });
+
+    it('accepts a Valkey user without an index while SQL still needs a database name', function (): void {
+        $endpoints = app(ProductionDatabaseEndpoints::class);
+        foreach ([null, ''] as $index => $database) {
+            $instance = appProdReleasePlacement($this->prod, 'valkey-index-'.$index);
+            $valkey = appProdReleaseDatabase($this->prod, $instance, 'redis', 'REDIS', 56379 + $index, ['10.44.0.7:'.(56379 + $index).':6379'], ['database' => $database]);
+            $rows = $endpoints->project($instance->id, $valkey['values'])['sql'];
+            expect($rows)->toHaveCount(1)->and($rows[0]['database'])->toBe($database);
+            foreach (['mysql' => 3306, 'pgsql' => 5432] as $driver => $native) {
+                $instance = appProdReleasePlacement($this->prod, $driver.'-empty-'.$index);
+                $port = 50000 + $native + $index;
+                $sql = appProdReleaseDatabase($this->prod, $instance, $driver, 'DB', $port, ['10.44.0.7:'.$port.':'.$native], ['database' => $database]);
+                expect(fn () => $endpoints->project($instance->id, $sql['values']))->toThrow(ResourceOperationException::class, 'verified private server endpoint');
+                $sql['connection']->forceFill(['database' => 'app'])->save();
+                $values = app(DatabaseConnectionEnvProjection::class)->project($sql['connection']->refresh(), 'DB')['values'];
+                expect($endpoints->project($instance->id, $values)['sql'])->toHaveCount(1);
+            }
+        }
+    });
+
+    it('refuses a URL or socket override of an attached Valkey prefix', function (): void {
+        $instance = appProdReleasePlacement($this->prod, 'valkey-override');
+        $valkey = appProdReleaseDatabase($this->prod, $instance, 'redis', 'REDIS', 56379, ['10.44.0.7:56379:6379']);
+        $endpoints = app(ProductionDatabaseEndpoints::class);
+        foreach (['REDIS_URL' => 'redis://10.44.0.9:6379', 'REDIS_SOCKET' => '/run/valkey.sock'] as $key => $value) {
+            expect(fn () => $endpoints->project($instance->id, [...$valkey['values'], $key => $value]))
+                ->toThrow(ResourceOperationException::class, 'verified private server endpoint')
+                ->and($endpoints->project($instance->id, [...$valkey['values'], $key => ''])['sql'])->toHaveCount(1);
+        }
+        expect($endpoints->project($instance->id, [...$valkey['values'], 'CACHE_URL' => 'redis://elsewhere'])['sql'])->toHaveCount(1);
+    });
+
+    it('keeps an SQL login’s loopback and device when a Valkey user joins it', function (): void {
+        $instance = appProdReleasePlacement($this->prod, 'valkey-beside-sql');
+        $sql = appProdReleaseDatabase($this->prod, $instance, 'pgsql', 'DB', 55432, ['10.44.0.7:55432:5432']);
+        $endpoints = app(ProductionDatabaseEndpoints::class);
+        $alone = $endpoints->project($instance->id, $sql['values']);
+        $valkey = appProdReleaseDatabase($this->prod, $instance, 'redis', 'REDIS', 56379, ['10.44.0.7:56379:6379']);
+        $cache = DatabaseConnection::query()->forceCreate(['slug' => 'cache-'.$instance->id, 'driver' => 'redis', 'node_id' => $this->prod->id,
+            'database_server_id' => $valkey['server']->id, 'host' => '10.44.0.7', 'port' => 56379, 'database' => '1', 'username' => 'cache', 'password' => 'private-cache']);
+        $second = DatabaseConnectionTarget::query()->create(['instance_id' => $instance->id, 'database_connection_id' => $cache->id,
+            'prefix' => 'CACHE_REDIS', 'network' => 'wireguard']);
+        $cacheValues = app(DatabaseConnectionEnvProjection::class)->project($cache, 'CACHE_REDIS')['values'];
+        $both = $endpoints->project($instance->id, [...$sql['values'], ...$valkey['values'], ...$cacheValues]);
+        expect($both['sql'][0])->toBe($alone['sql'][0])
+            ->and($both['values']['DB_HOST'])->toBe($alone['values']['DB_HOST'])
+            ->and($both['sql'][0]['listen'])->toBe(long2ip(0x7F000000 | (0x400000 + $sql['target']->id)))
+            ->and(array_column($both['sql'], 'target_id'))->toBe([$sql['target']->id, $valkey['target']->id, $second->id])
+            ->and(count(array_unique(array_column($both['sql'], 'listen'))))->toBe(3)
+            ->and($both['sql'][1]['host'].':'.$both['sql'][1]['port'])->toBe($both['sql'][2]['host'].':'.$both['sql'][2]['port']);
     });
 
     it('refuses an unmanaged database before it admits the first switch', function (): void {

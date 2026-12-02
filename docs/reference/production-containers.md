@@ -57,7 +57,11 @@ Preparation containers already sleep and wake via `orbit-instance-power --releas
 
 ## Database and storage
 
-Orbit derives each MySQL or PostgreSQL route from the Instance's Database attachment and binds a guest-loopback listener inside the container to the server's WireGuard or LAN port. Preparation, `hot`, and rollback verify each attachment with `SELECT 1` before cutover. Every schema migration and queued job payload must be expand-only across one release so `live` and `old` both run safely against the current database.
+Orbit derives each MySQL, PostgreSQL, or Redis/Valkey route from the Instance's Database attachment and binds a guest-loopback listener inside the container to the server's WireGuard or LAN port. Each attachment gets its own `127.64.x.y` listener derived from its attachment ID, so attaching another Database never moves an existing one, and `<PREFIX>_HOST` and `<PREFIX>_PORT` name that listener while credentials and the Valkey index stay as recorded.
+
+A Redis/Valkey attachment must belong to an Orbit-managed Valkey server that publishes container port `6379` on a private Node address; an unmanaged or public-only server, or any non-empty `<PREFIX>_URL` or `<PREFIX>_SOCKET` for an attached prefix, refuses with `deployment.database_endpoint_unconfirmed` (409). Detaching an attachment or rolling back to a release without it removes its listener.
+
+Preparation, `hot`, and rollback verify each attachment before cutover, with `SELECT 1` for SQL and `AUTH`, `SELECT`, and `PING` for Valkey. Every schema migration and queued job payload must be expand-only across one release so `live` and `old` both run safely against the current database.
 
 Shared paths (default `storage`) symlink from the checkout into `/srv/shared`. For Laravel apps with `storage` shared, preparation automatically links `public/storage` to `../storage/app/public` when absent. Keep release-specific compiled views and caches off `/srv/shared`.
 

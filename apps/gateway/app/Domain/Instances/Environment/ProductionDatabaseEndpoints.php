@@ -14,11 +14,11 @@ use App\Models\DatabaseConnectionTarget;
 use App\Models\Instance;
 use App\Models\Node;
 
-/** Each attached SQL login reaches its recorded private listener through this guest's loopback only. */
+/** Each attached SQL login or managed Valkey user reaches its recorded private listener through this guest's loopback only. */
 final class ProductionDatabaseEndpoints
 {
     /** @param array<string,string> $values
-     * @return array{values:array<string,string>,sql:list<array<string,int|string>>}
+     * @return array{values:array<string,string>,sql:list<array<string,int|string|null>>}
      */
     public function project(int $instanceId, array $values): array
     {
@@ -31,7 +31,7 @@ final class ProductionDatabaseEndpoints
             if ($connection->driver === DatabaseDriver::Sqlite) {
                 continue;
             }
-            if (! in_array($connection->driver, [DatabaseDriver::Mysql, DatabaseDriver::Pgsql], true)) {
+            if (! in_array($connection->driver, [DatabaseDriver::Mysql, DatabaseDriver::Pgsql, DatabaseDriver::Redis], true)) {
                 $this->unavailable();
             }
             $server = $connection->server;
@@ -44,7 +44,7 @@ final class ProductionDatabaseEndpoints
             }
             $projected = app(DatabaseConnectionEnvProjection::class)->project($connection, $target->prefix, $target->network, $instance->node)['values'];
             $address = $target->network === 'lan' ? $server->node->lan_ip : $server->node->wireguard_ip;
-            $native = $connection->driver === DatabaseDriver::Mysql ? 3306 : 5432;
+            $native = $connection->driver->defaultPort();
             $ports = $server->process->runtime_config['ports'] ?? [];
             if (! is_string($address) || filter_var($address, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) === false
                 || ! preg_match('/^(?:10[.]|192[.]168[.]|172[.](?:1[6-9]|2[0-9]|3[01])[.])/', $address)
@@ -69,8 +69,7 @@ final class ProductionDatabaseEndpoints
                     $this->unavailable();
                 }
             }
-            if (isset($prefixes[$prefix]) || ! is_string($connection->database) || ! preg_match('/\A[a-zA-Z0-9_$.-]{1,128}\z/D', $connection->database)
-                || ! is_string($connection->username) || $connection->username === '' || ! is_string($connection->password) || $connection->password === '') {
+            if (isset($prefixes[$prefix]) || ! $this->login($connection->driver, $connection->database, $connection->username, $connection->password)) {
                 $this->unavailable();
             }
             if (isset($listeners[$listen.':'.$port])) {
@@ -78,6 +77,7 @@ final class ProductionDatabaseEndpoints
             }
             $listeners[$listen.':'.$port] = $prefixes[$prefix] = true;
             $values[$prefix.'_HOST'] = $listen;
+            $values[$prefix.'_PORT'] = (string) $port;
             $rows[] = ['target_id' => $target->id, 'prefix' => $prefix, 'driver' => $connection->driver->value,
                 'host' => $address, 'port' => $port, 'listen' => $listen, 'database' => $connection->database,
                 'username' => $connection->username, 'password' => $connection->password];
@@ -100,7 +100,7 @@ final class ProductionDatabaseEndpoints
     }
 
     /** Credentials are already bound by the rendered environment digest. Keep the route digest independent of them.
-     * @param  list<array<string,int|string>>  $rows
+     * @param  list<array<string,int|string|null>>  $rows
      */
     public static function routeDigest(array $rows): string
     {
@@ -111,8 +111,20 @@ final class ProductionDatabaseEndpoints
         return hash('sha256', json_encode($routes, JSON_THROW_ON_ERROR));
     }
 
+    /** SQL needs a named database and a full login; a Valkey user may omit its index and credentials. */
+    private function login(DatabaseDriver $driver, ?string $database, ?string $username, ?string $password): bool
+    {
+        if ($driver === DatabaseDriver::Redis) {
+            return ($database === null || preg_match('/\A(?:|0|[1-9][0-9]{0,2})\z/D', $database) === 1)
+                && $username !== '' && $password !== '';
+        }
+
+        return is_string($database) && preg_match('/\A[a-zA-Z0-9_$.-]{1,128}\z/D', $database) === 1
+            && is_string($username) && $username !== '' && is_string($password) && $password !== '';
+    }
+
     private function unavailable(): never
     {
-        throw new ResourceOperationException('deployment.database_endpoint_unconfirmed', 'The production Instance needs an attached SQL login with a verified private server endpoint.', 409);
+        throw new ResourceOperationException('deployment.database_endpoint_unconfirmed', 'The production Instance needs an attached SQL login or managed Valkey user with a verified private server endpoint.', 409);
     }
 }
