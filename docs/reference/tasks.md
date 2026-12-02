@@ -9,7 +9,7 @@ covers:
   - "apps/gateway/app/Models/{Task,TaskComment,TaskCheck,TaskQuestion,TaskReviewedCommit,AgentThread,JevDecision,ProblemFingerprint,ProblemCollectorState}.php"
   - "{apps/gateway/resources/tasks/**,swamp/extensions/behaviors/operations/{task-repository/{assets,lifecycle,publication,check}.ts,tasks/publish.ts,dependency-merge/**},swamp/workflows/{workflow-operation-dependency-merge,workflow-operation-task-publish,workflow-operation-task-pr-ready,workflow-operation-task-pr-merge,workflow-operation-task-check,workflow-task-check-ci}.yaml,swamp/extensions/behaviors/_lib/public_output.ts}"
   - apps/docs/app/{Documentation/DocsImpact.php,Console/Commands/DocsImpactCommand.php}
-  - "apps/gateway/database/migrations/{2026_12_03_000000_allow_cold_recipe_image_rebuilds,2026_12_31_000000_add_task_vm_publish_error_code,2027_01_04_000000_add_task_insight_fields,2027_01_18_000000_create_task_review_rounds_table,2027_01_20_000000_keep_review_mode_off_subtasks,2027_01_22_000000_run_review_round_as_one_operation,2027_01_31_000000_clear_copied_subtask_token_totals,2027_02_02_000001_add_task_idle_save,2027_02_19_000000_add_task_pr_modes,2027_03_07_000000_convert_legacy_problem_evidence,2027_03_12_000000_create_task_insight_records_and_totals,2027_03_13_000000_repair_watched_pr_state_of_completed_groups,2027_03_15_000000_rerecord_task_insights_with_unknown_tokens,2027_03_18_000000_rerecord_task_insights_with_handoffs,2027_03_20_000000_rerecord_task_insights_with_finding_categories}.php"
+  - "apps/gateway/database/migrations/{2026_12_03_000000_allow_cold_recipe_image_rebuilds,2026_12_31_000000_add_task_vm_publish_error_code,2027_01_04_000000_add_task_insight_fields,2027_01_18_000000_create_task_review_rounds_table,2027_01_20_000000_keep_review_mode_off_subtasks,2027_01_22_000000_run_review_round_as_one_operation,2027_01_31_000000_clear_copied_subtask_token_totals,2027_02_02_000001_add_task_idle_save,2027_02_19_000000_add_task_pr_modes,2027_03_07_000000_convert_legacy_problem_evidence,2027_03_12_000000_create_task_insight_records_and_totals,2027_03_13_000000_repair_watched_pr_state_of_completed_groups,2027_03_15_000000_rerecord_task_insights_with_unknown_tokens,2027_03_18_000000_rerecord_task_insights_with_handoffs,2027_03_20_000000_rerecord_task_insights_with_finding_categories,2027_04_03_000000_add_mode_to_tasks,2027_04_03_000001_add_tasks_max_to_nodes,2027_04_03_000002_create_task_drive_claims_table}.php"
 ---
 
 # Tasks
@@ -34,7 +34,7 @@ A single-step task can omit child subtasks and attach deliverables directly to t
 
 ### Task group modes
 
-All task groups run in `external` mode (`external` orchestration).
+All task groups run in `external` orchestration and declare a driving `mode` of `automatic` or `manual` ([ADR 0276](/decisions/0276-drive-every-task-from-todo-to-merged-by-itself)): new tasks default to `automatic`, migrated existing tasks and proof tasks stay `manual`, and `mode` is switchable at any time without locking agent settings. Each Node caps tasks in motion across both modes (`beast: 12`, default `1`) under one admission lock per Node, shared by `POST /api/v1/tasks/drive/claim` (`Idempotency-Key: drive:TASK`), manual `task:start` (which returns retryable `409 tasks.node_full` when full), and warm proofs. When a `todo` task already owns a healthy task copy and a subtask resumes, the parent task promotes to `running` so it stays visible in-progress.
 
 ### External orchestration
 

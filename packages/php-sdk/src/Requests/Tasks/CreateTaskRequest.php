@@ -38,6 +38,7 @@ final class CreateTaskRequest extends GatewayRequest implements HasBody
         private readonly ?TaskAgentsInput $agents = null,
         private readonly ?string $prMode = null,
         private readonly ?int $issue = null,
+        private readonly ?string $mode = null,
     ) {}
 
     public function resolveEndpoint(): string
@@ -70,6 +71,7 @@ final class CreateTaskRequest extends GatewayRequest implements HasBody
                 'brief' => $this->brief,
                 'deliverables' => $this->deliverables,
                 'status' => $this->status,
+                'mode' => $this->mode,
                 'preview' => $this->preview,
                 'current_recipe' => $this->currentRecipe,
                 'review' => $this->review,

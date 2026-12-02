@@ -15,6 +15,7 @@ use App\Infrastructure\Swamp\SwampSshExecutionInput;
 use App\Models\Activity;
 use App\Models\AgentThread;
 use App\Models\InstanceRuntime;
+use App\Models\Node;
 use App\Models\Operation;
 use App\Models\Task;
 use App\Models\TaskCheck;
@@ -189,11 +190,17 @@ final readonly class TaskTurn
         if ($prior !== null) {
             self::recordInheritedSwitch($group, $role, $prior, $resolved, $caller, $requestId, $previousThread);
         }
+        if (! in_array($group->status, TaskNodeCapacity::InMotionStatuses, true)) {
+            TaskNodeCapacity::lock($instance->node_id, static function (Node $node) use ($group): void {
+                TaskNodeCapacity::assertRoom($node, excludingGroupId: $group->id);
+            });
+        }
         // A turn starts the subtask: `todo` moves to `running` under the group's lock, and its first turn stamps its start, which its
         // duration counts from (docs/reference/tasks.md#metrics). Only the caller completes it (docs/reference/tasks.md#subtask-status-in-a-task-copy).
         if ($task->status === TaskStatus::Todo) {
             $task->update(['status' => TaskStatus::Running, 'started_at' => $task->started_at ?? now()]);
         }
+        TaskResume::promoteIfHealthyCopy($group);
         ($role === TaskThreadRole::Implementer ? $task : $group)->update([$role->value.'_agent_thread_id' => $thread->id]);
         app(TaskBroadcasts::class)->threadChanged($thread->id);
         $target = $workspace->intent();
