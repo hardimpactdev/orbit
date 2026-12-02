@@ -25,6 +25,7 @@ use App\Models\Node;
 use App\Models\NodeRole;
 use App\Models\Operation;
 use App\Models\Route;
+use App\Support\ValidatedData;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\DB;
 
@@ -83,7 +84,7 @@ final readonly class AdmitClusterRouterOperationAction
             return DB::transaction(function () use ($requestId, $capture): Operation {
                 [$current, $nodeId, $input] = $capture();
                 // R1: a Router that left no site, certificate or LAN rule on any Node clears with no run.
-                if ($input['cluster_router_plan']['check_nodes'] === []) {
+                if (ValidatedData::object($input['cluster_router_plan'])['check_nodes'] === []) {
                     $result = ['ready' => true, 'selected' => true, 'cleanup_complete' => true];
                     $operation = $this->operations->record('cluster.router_unset', 'cluster_router', $current->id, $nodeId, $input, $result, 'operator', $requestId);
                     if ($operation->wasRecentlyCreated) {

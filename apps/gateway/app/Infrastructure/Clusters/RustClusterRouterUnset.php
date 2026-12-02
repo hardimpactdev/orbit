@@ -12,6 +12,7 @@ use App\Domain\Operations\DirectOperationPrivateBindings;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationVersions;
+use App\Domain\Routes\RouteExecutionProof;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Engine\RustFirewallNotices;
 use App\Infrastructure\Engine\WritableGatewayStore;
@@ -42,15 +43,15 @@ final readonly class RustClusterRouterUnset
     public function attempt(Cluster $cluster, ?string $requestId, Closure $capture): ?Operation
     {
         $socket = config()->string('orbit.rust_cluster_router_unset.socket');
-        if ($socket === '' || ! $this->lock instanceof NativeClusterRouterOperationLock || $requestId === null
+        if ($socket === '' || ! function_exists('socket_sendmsg') || ! $this->lock instanceof NativeClusterRouterOperationLock || $requestId === null
             || $this->keys->kind !== self::Kind || $this->keys->key === null || $this->keys->fingerprint === null
             || $this->keys->parent(self::Kind) !== null || ($assignment = $this->scope($cluster->id)) === null) {
             return null;
         }
         $connection = $cluster->getConnection();
         $store = WritableGatewayStore::identity($connection, config()->string('orbit.rust_cluster_router_unset.store'));
-        if ($store === null || strtolower((string) $connection->scalar('PRAGMA journal_mode', useReadPdo: false)) !== 'wal'
-            || (int) $connection->scalar('PRAGMA foreign_keys', useReadPdo: false) !== 1) {
+        if ($store === null || $connection->scalar('PRAGMA journal_mode', useReadPdo: false) !== 'wal'
+            || $connection->scalar('PRAGMA foreign_keys', useReadPdo: false) !== 1) {
             return null;
         }
 
@@ -111,7 +112,10 @@ final readonly class RustClusterRouterUnset
         if ($pdo->inTransaction()) {
             throw self::unavailable();
         }
-        $prior = (int) $connection->scalar('PRAGMA query_only', useReadPdo: false);
+        $prior = $connection->scalar('PRAGMA query_only', useReadPdo: false);
+        if ($prior !== 0 && $prior !== 1) {
+            throw self::unavailable();
+        }
         $pdo->exec('PRAGMA query_only = ON');
         try {
             $pdo->exec('BEGIN DEFERRED');
@@ -168,21 +172,25 @@ final readonly class RustClusterRouterUnset
                 }
             }
             foreach (['lan', 'retire_lan'] as $name) {
-                foreach (data_get($phase, $name, []) as $node) {
+                foreach (RouteExecutionProof::objects(data_get($phase, $name)) as $node) {
                     if ($node['rules'] !== []) {
                         return false;
                     }
                 }
             }
-            foreach (data_get($phase, 'publications', []) as $publication) {
+            foreach (RouteExecutionProof::objects(data_get($phase, 'publications')) as $publication) {
                 if ($publication['before'] !== $publication['prepared'] || $publication['before'] !== $publication['withdrawn']
                     || $publication['before'] !== $publication['after']) {
                     return false;
                 }
             }
         }
-        foreach ($input['renders'] as $render) {
-            if ($render['before'] !== $render['prepared'] || $render['before'] !== $render['caddy'] || $render['dns'] !== $render['dns_before']) {
+        $renders = $input['renders'];
+        if (! is_array($renders)) {
+            return false;
+        }
+        foreach ($renders as $render) {
+            if (! is_array($render) || $render['before'] !== $render['prepared'] || $render['before'] !== $render['caddy'] || $render['dns'] !== $render['dns_before']) {
                 return false;
             }
         }

@@ -24,7 +24,10 @@ use stdClass;
 
 final readonly class RustFirewallNotices
 {
-    public function __construct(private RecordEventBroadcaster $broadcaster) {}
+    public function __construct(
+        private RecordEventBroadcaster $broadcaster,
+        private ClusterRouterOperationLock $clusterLock,
+    ) {}
 
     /** Called by the Gateway's existing machine-bus subscriber, including while the Rust worker is offline. */
     public function relay(): void
@@ -49,7 +52,7 @@ final readonly class RustFirewallNotices
                 // The live HTTP admission or another task writer still owns this group.
             }
         }
-        $lock = app(ClusterRouterOperationLock::class);
+        $lock = $this->clusterLock;
         if ($lock instanceof NativeClusterRouterOperationLock) {
             foreach (DB::table('rust_cluster_router_unset_notices')->orderBy('operation_id')->limit(16)->get() as $batch) {
                 $cluster = ValidatedData::integer($batch->cluster_id);

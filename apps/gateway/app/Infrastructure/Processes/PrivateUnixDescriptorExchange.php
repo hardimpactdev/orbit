@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Infrastructure\Processes;
 
+use App\Support\ValidatedData;
 use Closure;
 use RuntimeException;
 use Throwable;
@@ -124,7 +125,7 @@ final readonly class PrivateUnixDescriptorExchange
             throw self::unavailable();
         }
 
-        return $reply;
+        return ValidatedData::object($reply);
     }
 
     private static function unavailable(): RuntimeException
