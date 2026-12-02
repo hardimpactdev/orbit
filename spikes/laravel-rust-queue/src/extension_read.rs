@@ -115,7 +115,7 @@ impl Reader {
         };
         if !PROVIDERS
             .iter()
-            .all(|slug| catalog.iter().any(|entry| entry == slug))
+            .all(|slug| catalog.iter().any(|entry| entry.as_str() == *slug))
         {
             return Answer::InvalidRequest;
         }
