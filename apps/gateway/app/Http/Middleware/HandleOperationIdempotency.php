@@ -41,27 +41,12 @@ final readonly class HandleOperationIdempotency
         }
         $kind = $start->requestKind($request);
         OperationKinds::executor($kind);
-        if (! $request->headers->has('Idempotency-Key')) {
-            if ($start->requiresKey) {
-                throw ValidationException::withMessages(['Idempotency-Key' => ['Idempotency-Key is required.']]);
-            }
-
+        $identity = self::identity($request, $route, $start);
+        if ($identity === null) {
             return $next($request);
         }
 
-        $keys = $request->headers->all('Idempotency-Key');
-        $key = $keys[0] ?? '';
-
-        if (count($keys) !== 1 || preg_match('/\A[A-Za-z0-9._:-]{1,128}\z/D', $key) !== 1) {
-            throw ValidationException::withMessages(['Idempotency-Key' => ['The Idempotency-Key header must have 1 to 128 characters from A-Z a-z 0-9 . _ : -.']]);
-        }
-
-        $caller = $request->user();
-        $fingerprint = app(OperationRequestFingerprint::class)->make(
-            $caller instanceof Node ? $caller : null, $route->getName(), $route->parameters(), $request->getContent(), $start,
-        );
-
-        return $this->idempotency->under($kind, $key, $fingerprint, function () use ($kind, $next, $request): Response {
+        return $this->idempotency->under($kind, $identity['key'], $identity['fingerprint'], function () use ($kind, $next, $request): Response {
             $operation = $this->idempotency->replay($kind);
 
             return $operation === null ? $next($request) : response()->json([
@@ -71,5 +56,36 @@ final readonly class HandleOperationIdempotency
                 'meta' => ['request_id' => $request->attributes->getString('orbit.request_id')],
             ], 202);
         });
+    }
+
+    /**
+     * The public request determines the identity before either runtime owns admission or replay.
+     *
+     * @return array{key: string, fingerprint: string}|null
+     */
+    public static function identity(Request $request, Route $route, StartsOperation $start): ?array
+    {
+        if (! $request->headers->has('Idempotency-Key')) {
+            if ($start->requiresKey) {
+                throw ValidationException::withMessages(['Idempotency-Key' => ['Idempotency-Key is required.']]);
+            }
+
+            return null;
+        }
+
+        $keys = $request->headers->all('Idempotency-Key');
+        $key = $keys[0] ?? '';
+        if (count($keys) !== 1 || preg_match('/\A[A-Za-z0-9._:-]{1,128}\z/D', $key) !== 1) {
+            throw ValidationException::withMessages(['Idempotency-Key' => ['The Idempotency-Key header must have 1 to 128 characters from A-Z a-z 0-9 . _ : -.']]);
+        }
+
+        $caller = $request->user();
+
+        return [
+            'key' => $key,
+            'fingerprint' => app(OperationRequestFingerprint::class)->make(
+                $caller instanceof Node ? $caller : null, $route->getName(), $route->parameters(), $request->getContent(), $start,
+            ),
+        ];
     }
 }

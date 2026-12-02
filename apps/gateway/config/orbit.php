@@ -24,6 +24,11 @@ if (is_string($configuredHome) && $configuredHome !== '') {
 $gatewayPath = static fn (string $path): string => str_starts_with($path, '/') ? $path : base_path($path);
 
 return [
+    'rust_family_sockets' => [
+        'activity' => env('ORBIT_RUST_ACTIVITY_SOCKET', ''),
+        'firewall' => env('ORBIT_RUST_FIREWALL_SOCKET', ''),
+    ],
+    'rust_engine_socket' => env('ORBIT_RUST_ENGINE_SOCKET', ''),
     'recipe_snapshot_cache' => env('ORBIT_RECIPE_SNAPSHOT_CACHE'),
     'ssh_mux_directory' => env('ORBIT_GATEWAY_SSH_MUX'),
     // Set by the Gateway release container runtime. A container Gateway decides serving from the host inventory.

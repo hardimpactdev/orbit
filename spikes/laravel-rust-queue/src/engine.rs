@@ -10,8 +10,8 @@
 //!   terminal Operation and rule. Its reconciler (`reconcile_runs`) restarts a stalled run from the persisted intent.
 //!
 //! The order, its rule input and the receipt are the executor's own types from `orbit-executor-core`:
-//! [`orbit_executor_core::order::Payload`], [`orbit_executor_core::ufw::RuleInput`] and
-//! [`orbit_executor_core::receipt::Receipt`].
+//! [`OrderPayload`], the firewall input and
+//! [`Receipt`].
 //!
 //! In shared-worker mode PHP subscribes to both durable consumers and runs the Node auth callout. It forwards only
 //! Rust-owned firewall Operations to the private worker. Rust uses the Gateway NKey to publish to the same bus.
@@ -22,11 +22,10 @@ use std::time::Duration;
 
 use async_nats::jetstream::{self, consumer, stream};
 use futures_util::StreamExt as _;
-use orbit_executor_core::ids::Nonce;
-use orbit_executor_core::journal::Outcome;
-use orbit_executor_core::order::{Payload, PowerCheck};
-use orbit_executor_core::receipt::{Line, Receipt};
-use orbit_executor_core::ufw::RuleInput;
+use orbit_nats::crypto::OrderSigner;
+use orbit_nats::ids::NodeId;
+use orbit_nats::machine::{OrderPayload, PowerCheck, Receipt};
+use orbit_nats::subjects;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -101,9 +100,9 @@ pub async fn setup() -> laravel::Result<()> {
     };
     let hour = Duration::from_secs(3600);
     let configs = [
-        stream::Config { retention: stream::RetentionPolicy::WorkQueue, max_age: hour, ..limits("ORDERS", &["orbit.node.*.orders"]) },
-        stream::Config { retention: stream::RetentionPolicy::WorkQueue, max_age: hour, ..limits("RECEIPTS", &["orbit.receipts.*"]) },
-        stream::Config { max_age: Duration::from_secs(86_400), allow_message_schedules: true, ..limits("ENGINE", &["orbit.engine.>"]) },
+        stream::Config { retention: stream::RetentionPolicy::WorkQueue, max_age: hour, ..limits(subjects::ORDERS, &[subjects::ORDERS_FILTER]) },
+        stream::Config { retention: stream::RetentionPolicy::WorkQueue, max_age: hour, ..limits(subjects::RECEIPTS, &[subjects::RECEIPTS_FILTER]) },
+        stream::Config { max_age: Duration::from_secs(86_400), allow_message_schedules: true, ..limits(subjects::ENGINE, &[subjects::ENGINE_FILTER]) },
         stream::Config { max_age: hour, max_messages_per_subject: 1, max_message_size: 1024 * 1024, discard: stream::DiscardPolicy::Old,
             allow_direct: true, allow_rollup: true, ..limits("KV_CONTENT", &["$KV.CONTENT.>"]) },
         stream::Config { max_age: Duration::from_secs(300), max_messages_per_subject: 1, discard: stream::DiscardPolicy::Old,
@@ -118,11 +117,12 @@ pub async fn setup() -> laravel::Result<()> {
 /// EngineBus::ensureNode: the Node's durable order consumer.
 async fn ensure_node(node: i64) -> laravel::Result<()> {
     let (_, js) = bus().await?;
-    let orders = js.get_stream("ORDERS").await.map_err(fail)?;
+    let orders = js.get_stream(subjects::ORDERS).await.map_err(fail)?;
+    let node = node_id(node)?;
     orders
-        .get_or_create_consumer(&format!("node-{node}"), consumer::pull::Config {
-            durable_name: Some(format!("node-{node}")),
-            filter_subject: format!("orbit.node.{node}.orders"),
+        .get_or_create_consumer(&subjects::node_consumer(&node), consumer::pull::Config {
+            durable_name: Some(subjects::node_consumer(&node)),
+            filter_subject: subjects::node_orders(&node),
             ack_policy: consumer::AckPolicy::Explicit,
             ack_wait: Duration::from_secs(5),
             max_deliver: -1,
@@ -151,15 +151,15 @@ fn headers(pairs: &[(&'static str, String)]) -> async_nats::HeaderMap {
 /// EngineBus::scheduleDeadline: delivered to `orbit.engine.deadline` at the second after `at_ms`.
 async fn schedule_deadline(operation: i64, step: &str, sends: i64, at_ms: i64) -> laravel::Result<()> {
     let at = laravel::time::Timestamp::from_second((at_ms + 999).div_euclid(1000)).map_err(fail)?.strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
-    publish(format!("orbit.engine.schedule.{operation}.{step}.{sends}"), headers(&[("Nats-Schedule", format!("@at {at}")),
-        ("Nats-Schedule-Target", "orbit.engine.deadline".to_owned())]), json!({"operation": operation, "step": step}).to_string().into_bytes())
+    publish(subjects::engine_schedule(&operation.to_string().parse().map_err(fail)?, step, u32::try_from(sends).map_err(fail)?), headers(&[("Nats-Schedule", format!("@at {at}")),
+        ("Nats-Schedule-Target", subjects::ENGINE_DEADLINE.to_owned())]), json!({"operation": operation, "step": step}).to_string().into_bytes())
     .await
 }
 
 /// The Node's last report in KV `NODES`, or none.
 pub(crate) async fn node_report(node: i64) -> laravel::Result<Value> {
     let (client, _) = bus().await?;
-    let reply = client.request(format!("$JS.API.DIRECT.GET.KV_NODES.$KV.NODES.n{node}"), "".into()).await.map_err(fail)?;
+    let reply = client.request(format!("$JS.API.DIRECT.GET.KV_{}.{}", subjects::NODES, subjects::capabilities_subject(&node_id(node)?)), "".into()).await.map_err(fail)?;
     if reply.status.is_some_and(|s| s != async_nats::StatusCode::OK) {
         return Ok(Value::Null);
     }
@@ -172,7 +172,7 @@ async fn node_actions(node: i64) -> laravel::Result<Vec<String>> {
 }
 
 /// ExecutorOrderSigner's key: ORBIT_EXECUTOR_SIGNING_KEY, a base64 libsodium Ed25519 secret key (seed and public key).
-fn signing_key() -> laravel::Result<ed25519_dalek::SigningKey> {
+fn signing_key() -> laravel::Result<OrderSigner> {
     use base64::Engine as _;
     let text = std::env::var("ORBIT_EXECUTOR_SIGNING_KEY").map_err(|_| fail("executor.signing_key_missing"))?;
     let bytes = base64::engine::general_purpose::STANDARD.decode(text.trim()).map_err(fail)?;
@@ -181,7 +181,11 @@ fn signing_key() -> laravel::Result<ed25519_dalek::SigningKey> {
     if key.verifying_key().as_bytes() != public {
         return Err(fail("executor.signing_key_invalid"));
     }
-    Ok(key)
+    Ok(OrderSigner::from_seed(key.as_bytes()))
+}
+
+pub(crate) fn node_id(node: i64) -> laravel::Result<NodeId> {
+    node.to_string().parse().map_err(fail)
 }
 
 #[derive(laravel::db::FromRow)]
@@ -295,7 +299,7 @@ pub async fn publish_start(id: i64) -> laravel::Result<()> {
     if fault("start-publish-lost") {
         return Err(fail("fault: start event not published"));
     }
-    publish("orbit.engine.start".into(), headers(&[("Nats-Msg-Id", format!("start-{id}"))]), json!({"operation": id}).to_string().into_bytes()).await?;
+    publish(subjects::ENGINE_START.into(), headers(&[("Nats-Msg-Id", format!("start-{id}"))]), json!({"operation": id}).to_string().into_bytes()).await?;
     if fault("start-ack-lost") {
         // Published and stored, but the caller cannot know it.
         return Err(fail("fault: start event acknowledgment lost"));
@@ -552,7 +556,7 @@ async fn send(id: i64, sends: Vec<Dispatch>) -> laravel::Result<bool> {
         let published = async {
             schedule_deadline(id, &step.name, step.sends, step.resend_at_ms.unwrap_or_default()).await?;
             ensure_node(step.node_id).await?;
-            publish(format!("orbit.node.{}.orders", step.node_id), headers(&[("Nats-Msg-Id", nonce.clone())]), wire.into_bytes()).await
+            publish(subjects::node_orders(&node_id(step.node_id)?), headers(&[("Nats-Msg-Id", nonce.clone())]), wire.into_bytes()).await
         }
         .await;
         match published {
@@ -607,7 +611,7 @@ async fn put_content(node: i64, input: &mut Value) -> laravel::Result<()> {
     while let Some(value) = pending.pop() {
         if let Some(content) = value["blob"]["content"].as_str() {
             let digest = hex::encode(Sha256::digest(content.as_bytes()));
-            publish(format!("$KV.CONTENT.n{node}.{digest}"), Default::default(), content.as_bytes().to_vec()).await?;
+            publish(format!("$KV.{}.{}", subjects::CONTENT, subjects::node_content_key(&node_id(node)?, &digest)), Default::default(), content.as_bytes().to_vec()).await?;
             value["blob"] = json!({"sha256":digest});
         } else {
             match value {
@@ -621,22 +625,17 @@ async fn put_content(node: i64, input: &mut Value) -> laravel::Result<()> {
 }
 
 /// FirewallEngineFlow::input: the typed rule the executor's firewall family reads.
-fn rule_input(input: &Value) -> laravel::Result<RuleInput> {
+fn rule_input(input: &Value) -> laravel::Result<Value> {
     let rule = &input["firewall"]["rule"];
-    let text = |v: &Value| v.as_str().map(str::to_owned).ok_or_else(|| fail("firewall intent incomplete"));
-    Ok(RuleInput {
-        action: text(&rule["action"])?,
-        port: text(&rule["port"])?,
-        protocol: text(&rule["protocol"])?,
-        source: text(&rule["source"])?,
-        comment: text(&rule["comment"])?,
-        ensure: text(&input["firewall"]["ensure"])?,
-        retain: rule["retain"] == json!(true),
-        route: None,
-        interface_in: None,
-        interface_out: None,
-        destination: None,
-    })
+    let mut fields = serde_json::Map::new();
+    for field in ["action", "port", "protocol", "source", "comment"] {
+        let value = rule[field].as_str().ok_or_else(|| fail("firewall intent incomplete"))?;
+        fields.insert(field.into(), json!(value));
+    }
+    let ensure = input["firewall"]["ensure"].as_str().ok_or_else(|| fail("firewall intent incomplete"))?;
+    fields.insert("ensure".into(), json!(ensure));
+    fields.insert("retain".into(), json!(rule["retain"] == json!(true)));
+    Ok(Value::Object(fields))
 }
 
 /// ExecutorOrderSigner::signStep with the executor's own payload type: `<id>:<step>`, a fresh nonce, an 8 s expiry.
@@ -644,17 +643,17 @@ fn sign(id: i64, step: &StepRow, input: impl serde::Serialize) -> laravel::Resul
     let mut nonce = [0_u8; 16];
     getrandom::fill(&mut nonce).map_err(fail)?;
     let expires_ms = u64::try_from(now_ms()).map_err(fail)? + EXPIRES_AFTER_MS;
-    let payload = Payload {
+    let payload = OrderPayload {
         action: step.action.clone(),
-        node: step.node_id.to_string().parse().map_err(fail)?,
+        node: node_id(step.node_id)?,
         target: step.target.parse().map_err(fail)?,
         operation: format!("{id}:{}", step.name).parse().map_err(fail)?,
-        nonce: Nonce::from_bytes(nonce),
+        nonce: hex::encode(nonce).parse().map_err(fail)?,
         expires_ms,
         power_check: PowerCheck::Default,
-        input,
+        input: serde_json::to_value(input).map_err(fail)?,
     };
-    let wire = payload.sign(&signing_key()?).map_err(fail)?;
+    let wire = signing_key()?.sign(&payload).map_err(fail)?.0;
     Ok((wire, payload.nonce.to_string(), expires_ms))
 }
 
@@ -667,20 +666,22 @@ pub(crate) async fn request_file(operation: i64, node: i64, input: Value) -> lar
     };
     let (wire, _, _) = sign(operation, &step, input)?;
     let (client, _) = bus().await?;
-    let reply = client.request(format!("orbit.node.{node}.reads"), wire.into()).await.map_err(fail)?;
-    let line: Line = serde_json::from_slice(&reply.payload).map_err(fail)?;
-    let Line::Ran(ran) = &line else { return Ok(None) };
-    if ran.reply.operation.to_string() != format!("{operation}:guard-read")
-        || ran.reply.action.to_string() != step.action || ran.reply.target.to_string() != step.target
+    let reply = client.request(subjects::node_reads(&node_id(node)?), wire.into()).await.map_err(fail)?;
+    let line: Value = serde_json::from_slice(&reply.payload).map_err(fail)?;
+    if line["status"] == "refused" || !line.is_object() {
+        return Ok(None);
+    }
+    if line["operation"] != format!("{operation}:guard-read")
+        || line["action"] != step.action || line["target"] != step.target
     {
         return Err(fail("engine.receipt_mismatch"));
     }
-    line.to_value().map(Some).map_err(fail)
+    Ok(Some(line))
 }
 
 /// Engine::onReceipt: the receipt's Node comes from its subject; its line names `<id>:<step>`.
-pub async fn on_receipt(node: i64, line: Line) -> laravel::Result<()> {
-    let Some(operation_step) = line.operation().map(str::to_owned) else { return Ok(()) };
+pub async fn on_receipt(node: i64, line: Value) -> laravel::Result<()> {
+    let Some(operation_step) = line["operation"].as_str() else { return Ok(()) };
     let Some(captures) = STEP_LINE.captures(operation_step.as_bytes()).map_err(fail)? else { return Ok(()) };
     let id: i64 = std::str::from_utf8(&captures[1]).map_err(fail)?.parse().map_err(fail)?;
     let name = std::str::from_utf8(&captures[2]).map_err(fail)?.to_owned();
@@ -703,12 +704,8 @@ pub async fn on_receipt(node: i64, line: Line) -> laravel::Result<()> {
             return Ok(());
         }
         if route_engine::for_kind(&row.kind) {
-            let verified = match &line {
-                Line::Ran(ran) => Some(&ran.reply),
-                Line::Refused(refused) => refused.first.as_ref().and_then(Option::as_ref).map(|ran| &ran.reply),
-                _ => None,
-            };
-            if verified.is_some_and(|reply| reply.action.to_string() != step.action || reply.target.to_string() != step.target)
+            let verified = if line["status"] == "refused" { &line["first"] } else { &line };
+            if (verified.get("action").is_some() && (verified["action"] != step.action || verified["target"] != step.target))
                 || step.first_sent_ms.is_none()
             {
                 return Ok(());
@@ -722,7 +719,7 @@ pub async fn on_receipt(node: i64, line: Line) -> laravel::Result<()> {
 }
 
 /// Engine::record for a run that is not receipt-bound, on the executor's own result line.
-async fn record(tx: &mut laravel::db::AnyTransaction<'_>, step: &StepRow, line: &Line) -> laravel::Result<()> {
+async fn record(tx: &mut laravel::db::AnyTransaction<'_>, step: &StepRow, line: &Value) -> laravel::Result<()> {
     if step.status == "done" || step.status == "failed" {
         return step_update(tx, step.id, "late = late + 1", vec![]).await;
     }
@@ -734,26 +731,19 @@ async fn record(tx: &mut laravel::db::AnyTransaction<'_>, step: &StepRow, line: 
         let code: String = code.chars().scan(0, |bytes, c| { *bytes += c.len_utf8(); (*bytes <= 128).then_some(c) }).collect();
         ("status = 'failed', done_ms = ?, error_code = ?", vec![now.clone(), json!(code)])
     };
-    let (sets, binds) = match line {
-        // A redelivered order's replay carries the first order's result once it exists: that result is the step's.
-        Line::Refused(refused) if refused.reason == "replayed_nonce" => match &refused.first {
-            Some(Some(first)) => return Box::pin(record(tx, step, &Line::Ran((**first).clone()))).await,
-            _ => return Ok(()),
-        },
-        // The order waited past its expiry, or expired before the executor took its lock: it never acted; send a new one.
-        Line::Refused(refused) if refused.reason == "expired" => ("status = 'pending'", vec![]),
-        Line::Refused(refused) => failed(&refused.reason),
-        Line::Unrun(unrun) if unrun.code == expired => ("status = 'pending'", vec![]),
-        Line::Unrun(unrun) => failed(&unrun.code),
-        Line::Ran(ran) => match &ran.reply.outcome {
-            Outcome::Applied { changes } => ("status = 'done', done_ms = ?, output = ?", vec![now, json!(changes.to_string())]),
-            Outcome::Output { stdout } => ("status = 'done', done_ms = ?, output = ?", vec![now, json!(stdout)]),
-            Outcome::Failed { code, .. } if code == expired => ("status = 'pending'", vec![]),
-            Outcome::Failed { code, .. } | Outcome::Partial { code } => failed(code),
-            // `done`, and a sleep's result, which is sent as `done`.
-            _ => ("status = 'done', done_ms = ?, output = ?", vec![now, Value::Null]),
-        },
-        // A line shape this Gateway does not know settles nothing, as PHP's `default => null`.
+    let mut reply = line;
+    while reply["status"] == "refused" && reply["reason"] == "replayed_nonce" {
+        let Some(first) = reply.get("first").filter(|first| first.is_object()) else { return Ok(()) };
+        reply = first;
+    }
+    let (sets, binds) = match reply["status"].as_str() {
+        Some("refused") if reply["reason"] == "expired" => ("status = 'pending'", vec![]),
+        Some("failed") if reply["code"] == expired => ("status = 'pending'", vec![]),
+        Some("failed" | "partial") => failed(reply["code"].as_str().unwrap_or_default()),
+        Some("refused") => failed(reply["reason"].as_str().unwrap_or_default()),
+        Some("applied") => ("status = 'done', done_ms = ?, output = ?", vec![now, json!(reply["changes"].as_u64().unwrap_or_default().to_string())]),
+        Some("output") => ("status = 'done', done_ms = ?, output = ?", vec![now, json!(reply["stdout"].as_str())]),
+        Some("done" | "slept") => ("status = 'done', done_ms = ?, output = ?", vec![now, Value::Null]),
         _ => return Ok(()),
     };
     step_update(tx, step.id, sets, binds).await
@@ -867,17 +857,17 @@ pub async fn consume() -> laravel::Result<()> {
     }
     setup().await?;
     let (_, js) = bus().await?;
-    let receipts = js.get_stream("RECEIPTS").await.map_err(fail)?
+    let receipts = js.get_stream(subjects::RECEIPTS).await.map_err(fail)?
         .get_or_create_consumer("gateway-receipts", consumer::push::Config {
-            durable_name: Some("gateway-receipts".into()), deliver_subject: RECEIPTS_DELIVER.into(), filter_subject: "orbit.receipts.*".into(),
+            durable_name: Some("gateway-receipts".into()), deliver_subject: RECEIPTS_DELIVER.into(), filter_subject: subjects::RECEIPTS_FILTER.into(),
             ack_policy: consumer::AckPolicy::Explicit, ack_wait: Duration::from_secs(30), max_deliver: -1, ..Default::default()
         })
         .await
         .map_err(fail)?;
-    let events = js.get_stream("ENGINE").await.map_err(fail)?
+    let events = js.get_stream(subjects::ENGINE).await.map_err(fail)?
         .get_or_create_consumer("gateway-engine", consumer::push::Config {
             durable_name: Some("gateway-engine".into()), deliver_subject: EVENTS_DELIVER.into(),
-            filter_subjects: vec!["orbit.engine.start".into(), "orbit.engine.deadline".into()],
+            filter_subjects: vec![subjects::ENGINE_START.into(), subjects::ENGINE_DEADLINE.into()],
             ack_policy: consumer::AckPolicy::Explicit, ack_wait: Duration::from_secs(30), max_deliver: -1,
             deliver_policy: consumer::DeliverPolicy::New, ..Default::default()
         })
@@ -986,13 +976,13 @@ impl Stalled<'_> {
         let (id, sends) = (self.id, self.sends);
         let late = now - self.started_ms > stall;
         match (self.status, self.step) {
-            _ if self.ended => Some(("orbit.engine.deadline", format!("nudge-{id}-end"))),
-            ("queued", Some("pending")) if late => Some(("orbit.engine.start", format!("start-{id}"))),
-            ("running", Some("pending")) if late => Some(("orbit.engine.deadline", format!("nudge-{id}-pending-{sends}"))),
+            _ if self.ended => Some((subjects::ENGINE_DEADLINE, format!("nudge-{id}-end"))),
+            ("queued", Some("pending")) if late => Some((subjects::ENGINE_START, format!("start-{id}"))),
+            ("running", Some("pending")) if late => Some((subjects::ENGINE_DEADLINE, format!("nudge-{id}-pending-{sends}"))),
             ("running", Some("sent")) if now > self.resend_at_ms.unwrap_or(i64::MAX).saturating_add(stall) => {
-                Some(("orbit.engine.deadline", format!("nudge-{id}-sent-{sends}")))
+                Some((subjects::ENGINE_DEADLINE, format!("nudge-{id}-sent-{sends}")))
             }
-            ("running", Some("done" | "failed")) if late => Some(("orbit.engine.deadline", format!("nudge-{id}-ended-{sends}"))),
+            ("running", Some("done" | "failed")) if late => Some((subjects::ENGINE_DEADLINE, format!("nudge-{id}-ended-{sends}"))),
             _ => None,
         }
     }
@@ -1037,7 +1027,12 @@ async fn handle_receipt(message: &jetstream::Message) -> Handled {
     let Ok(receipt) = serde_json::from_slice::<Receipt>(&message.payload) else {
         return Handled::Malformed("engine.receipt_invalid".into());
     };
-    tracing::info!(subject, line = %String::from_utf8_lossy(&message.payload), "receipt");
+    if receipt.node.as_str() != node {
+        return Handled::Malformed("engine.receipt_subject_invalid".into());
+    }
+    if !receipt.line.is_object() {
+        return Handled::Malformed("engine.receipt_invalid".into());
+    };
     match on_receipt(node.parse().unwrap_or_default(), receipt.line).await {
         Ok(()) => Handled::Done,
         Err(e) => Handled::Failed(e.to_string()),
@@ -1047,7 +1042,7 @@ async fn handle_receipt(message: &jetstream::Message) -> Handled {
 async fn handle_event(message: &jetstream::Message) -> Handled {
     let Ok(event) = serde_json::from_slice::<Value>(&message.payload) else { return Handled::Malformed("engine.message_invalid".into()) };
     let Some(id) = event["operation"].as_i64().filter(|id| *id > 0) else { return Handled::Done };
-    let deadline = message.subject.as_str() == "orbit.engine.deadline";
+    let deadline = message.subject.as_str() == subjects::ENGINE_DEADLINE;
     tracing::info!(subject = %message.subject, operation = id, "engine event");
     match advance(id, deadline).await {
         Ok(()) => Handled::Done,
@@ -1061,14 +1056,14 @@ pub async fn tap() -> laravel::Result<()> {
     use base64::Engine as _;
     let (client, js) = bus().await?;
     let mut all = futures_util::stream::select_all([
-        client.subscribe("orbit.node.*.orders").await.map_err(fail)?,
-        client.subscribe("orbit.receipts.*").await.map_err(fail)?,
-        client.subscribe("orbit.engine.>").await.map_err(fail)?,
+        client.subscribe(subjects::ORDERS_FILTER).await.map_err(fail)?,
+        client.subscribe(subjects::RECEIPTS_FILTER).await.map_err(fail)?,
+        client.subscribe(subjects::ENGINE_FILTER).await.map_err(fail)?,
     ]);
     // What the ENGINE stream stored: a message schedule's deadline is appended by the server, which a plain subscriber does not
     // see, and a deduplicated republish is not stored twice. A read-only ordered consumer reads the stored messages.
     let deadlines = loop {
-        match js.get_stream("ENGINE").await {
+        match js.get_stream(subjects::ENGINE).await {
             Ok(stream) => break stream,
             Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
         }
@@ -1076,7 +1071,7 @@ pub async fn tap() -> laravel::Result<()> {
     let mut deadlines = deadlines
         .create_consumer(consumer::push::OrderedConfig {
             deliver_subject: client.new_inbox(),
-            filter_subjects: vec!["orbit.engine.start".into(), "orbit.engine.deadline".into()],
+            filter_subjects: vec![subjects::ENGINE_START.into(), subjects::ENGINE_DEADLINE.into()],
             deliver_policy: consumer::DeliverPolicy::All,
             ..Default::default()
         })
@@ -1111,7 +1106,7 @@ pub async fn tap() -> laravel::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{OpRow, Stalled, owns, reserve_ready_steps, steps};
+    use super::{OpRow, Stalled, owns, reserve_ready_steps, steps, subjects};
     use laravel::config::database::{ConnectionConfig, Database};
     use laravel::db::DatabaseManager;
     use serde_json::json;
@@ -1180,14 +1175,14 @@ mod tests {
     #[test]
     fn a_stalled_run_gets_the_event_that_moves_it_and_a_moving_run_none() {
         // A queued run whose start event was lost: its start event again, under the admission's own message id.
-        assert_eq!(run("queued", "pending", 0, None, false).event(5_000, 3_000), Some(("orbit.engine.start", "start-9".into())));
+        assert_eq!(run("queued", "pending", 0, None, false).event(5_000, 3_000), Some((subjects::ENGINE_START, "start-9".into())));
         assert_eq!(run("queued", "pending", 0, None, false).event(3_000, 3_000), None, "not stalled yet");
         // A sent step past its resend time and the grace: a deadline, once per send.
-        assert_eq!(run("running", "sent", 1, Some(11_000), false).event(14_001, 3_000), Some(("orbit.engine.deadline", "nudge-9-sent-1".into())));
+        assert_eq!(run("running", "sent", 1, Some(11_000), false).event(14_001, 3_000), Some((subjects::ENGINE_DEADLINE, "nudge-9-sent-1".into())));
         assert_eq!(run("running", "sent", 1, Some(11_000), false).event(13_000, 3_000), None, "its own deadline may still come");
         // A recorded result whose run did not end, and an ended run whose projection did not land.
-        assert_eq!(run("running", "done", 1, Some(11_000), false).event(5_000, 3_000), Some(("orbit.engine.deadline", "nudge-9-ended-1".into())));
-        assert_eq!(run("running", "done", 1, Some(11_000), true).event(5_000, 3_000), Some(("orbit.engine.deadline", "nudge-9-end".into())));
-        assert_eq!(run("running", "pending", 2, None, false).event(5_000, 3_000), Some(("orbit.engine.deadline", "nudge-9-pending-2".into())));
+        assert_eq!(run("running", "done", 1, Some(11_000), false).event(5_000, 3_000), Some((subjects::ENGINE_DEADLINE, "nudge-9-ended-1".into())));
+        assert_eq!(run("running", "done", 1, Some(11_000), true).event(5_000, 3_000), Some((subjects::ENGINE_DEADLINE, "nudge-9-end".into())));
+        assert_eq!(run("running", "pending", 2, None, false).event(5_000, 3_000), Some((subjects::ENGINE_DEADLINE, "nudge-9-pending-2".into())));
     }
 }

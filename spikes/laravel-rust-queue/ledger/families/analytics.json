@@ -1,0 +1,33 @@
+{
+  "branch": "migration/core-ops",
+  "family": "analytics",
+  "operations": {
+    "analytics.disable": {
+      "blockers": [
+        "Archive handler is not wired into the upgraded binary.",
+        "Persistent paired Swamp proof on the upgraded runtime is pending."
+      ],
+      "chart": {
+        "blob_sha": "d1a4748530a1897ee4ceee22d819adad3414555b",
+        "path": "spikes/laravel-rust-queue/analytics-disable-r2/disable.mmd",
+        "status": "draft"
+      },
+      "family": "analytics",
+      "implementation": {
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/analytics_disable_r2.rs"
+        ],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "analytics.disable",
+      "stage": "blocked",
+      "swamp_proofs": []
+    }
+  },
+  "owner_instance": "mig-core-ops",
+  "schema_version": 1,
+  "updated_at": "2026-12-02T13:30:43Z"
+}
