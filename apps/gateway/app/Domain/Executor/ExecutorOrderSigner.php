@@ -111,6 +111,7 @@ final readonly class ExecutorOrderSigner
         'postgres.database.guard',
         'postgres.dump',
         'postgres.grant.ensure',
+        'postgres.plain.load',
         'postgres.restore',
         'postgres.role.drop',
         'postgres.role.ensure',

@@ -439,6 +439,13 @@ pub(crate) async fn login(run: &Run<'_>, database: &str, password: &str) -> Resu
     Ok(client)
 }
 
+pub(crate) async fn login_service(run: &Run<'_>, database: &str, user: &str, password: &str) -> Result<Client, Failure> {
+    database_run::validate_password(password)?;
+    let client = connect(run.connect_service()?, database, user, password).await?;
+    run.check()?;
+    Ok(client)
+}
+
 async fn connect(
     stream: TcpStream,
     database: &str,

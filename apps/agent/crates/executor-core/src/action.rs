@@ -372,6 +372,8 @@ actions! {
     PostgresDump = "postgres.dump", Host, Node, fenced;
     /// Converge one privilege set of one `PostgreSQL` role on one database to present or absent. Its target is the Node.
     PostgresGrantEnsure = "postgres.grant.ensure", Host, Node, fenced;
+    /// Load a guarded plain dump into one empty PostgreSQL database.
+    PostgresPlainLoad = "postgres.plain.load", Host, Node, fenced, once_per_order;
     /// Replace one `PostgreSQL` database with a snapshot file. Its target is the Node.
     PostgresRestore = "postgres.restore", Host, Node, fenced;
     /// Drop one PostgreSQL role with a previously attested identity.
@@ -565,6 +567,7 @@ mod tests {
             Action::PostgresCatalogRead,
             Action::PostgresDatabaseDrop,
             Action::PostgresDatabaseGuard,
+            Action::PostgresPlainLoad,
             Action::PostgresRoleDrop,
             Action::PostgresRowUpdate,
             Action::ValkeyAclUserEnsure,

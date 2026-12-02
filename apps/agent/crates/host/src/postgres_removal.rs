@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use tokio_postgres::{error::SqlState, Client};
 
 use crate::database_run::{self, Login, Run, Target};
-use crate::postgres_managed::{check_login, login, query_failed, validate_names, within};
+use crate::postgres_managed::{check_login, login_service, query_failed, validate_names, within};
 use crate::{invalid, Failure};
 
 #[derive(Deserialize)]
@@ -25,11 +25,11 @@ struct Input {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Identity {
-    system_id: String,
-    epoch: i64,
-    database_oid: u32,
-    role_oid: u32,
+pub(crate) struct Identity {
+    pub(crate) system_id: String,
+    pub(crate) epoch: i64,
+    pub(crate) database_oid: u32,
+    pub(crate) role_oid: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -74,8 +74,7 @@ fn load(order: &VerifiedOrder, key: &Path) -> Result<(Input, Login), Failure> {
     Ok((input, login))
 }
 
-async fn cluster(client: &Client) -> Result<(String, i64), Failure> {
-    check_login(client, "postgres", "postgres").await?;
+pub(crate) async fn cluster(client: &Client) -> Result<(String, i64), Failure> {
     let row = client.query_one(
         "SELECT system_identifier::text, (extract(epoch FROM pg_postmaster_start_time()) * 1000000)::bigint
          FROM pg_catalog.pg_control_system() WHERE NOT pg_catalog.pg_is_in_recovery()",
@@ -87,7 +86,7 @@ async fn cluster(client: &Client) -> Result<(String, i64), Failure> {
     ))
 }
 
-async fn owner_oid(client: &Client, owner: &str) -> Result<Option<u32>, Failure> {
+pub(crate) async fn owner_oid(client: &Client, owner: &str) -> Result<Option<u32>, Failure> {
     let row = client
         .query_opt(
             "SELECT oid, oid >= 16384 AND rolcanlogin AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls)
@@ -107,7 +106,11 @@ async fn owner_oid(client: &Client, owner: &str) -> Result<Option<u32>, Failure>
     .transpose()
 }
 
-async fn database_oid(client: &Client, database: &str, owner: u32) -> Result<Option<u32>, Failure> {
+pub(crate) async fn database_oid(
+    client: &Client,
+    database: &str,
+    owner: u32,
+) -> Result<Option<u32>, Failure> {
     let row = client
         .query_opt(
             "SELECT oid, oid >= 16384 AND datdba=$2 AND NOT datistemplate
@@ -159,8 +162,9 @@ async fn blockers(client: &Client, identity: &Identity, database: &str) -> Resul
     Ok(())
 }
 
-async fn admin(run: &Run<'_>, password: &str) -> Result<Client, Failure> {
-    let client = login(run, "postgres", password).await?;
+pub(crate) async fn admin(run: &Run<'_>, password: &str) -> Result<Client, Failure> {
+    let client = login_service(run, "postgres", "postgres", password).await?;
+    check_login(&client, "postgres", "postgres").await?;
     client
         .batch_execute("SET search_path = pg_catalog, pg_temp; SET lock_timeout = '3s'")
         .await
