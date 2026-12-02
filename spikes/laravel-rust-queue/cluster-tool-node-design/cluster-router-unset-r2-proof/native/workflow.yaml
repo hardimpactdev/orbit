@@ -21,7 +21,7 @@ jobs:
         dependsOn: [{step: qualify, condition: &ok {type: succeeded}}]
         task:
           type: assert
-          expr: 'steps.qualify.outputs.stdout.contains(''"ready": true'') && steps.qualify.outputs.stdout.contains(''"managed_resources_clean": true'') && steps.qualify.outputs.stdout.contains(''"private_wireguard": true'')'
+          expr: 'steps.qualify.outputs.stdout.contains(''"ready": true'') && steps.qualify.outputs.stdout.contains(''"managed_resources_clean": true'') && steps.qualify.outputs.stdout.contains(''"private_wireguard": true'') && steps.qualify.outputs.stdout.contains(''"wire_capture_status": 200'')'
           message: The fixture independently qualified the dormant Router and private WireGuard peer.
           severity: high
       - name: delete-and-replay

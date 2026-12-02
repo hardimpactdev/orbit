@@ -85,14 +85,28 @@ snapshot() {
     run gateway python3 -B "$proofhome/snapshot.py" "$db" >"$state/$1.json"
 }
 
-request() {
-    local step=$1 id=$2
+capture_http() {
+    local step=$1 path=$2
+    shift 2
     run router curl --noproxy '*' --interface orbit --http1.1 -sS --max-time 25 \
         --cacert /etc/cluster-unset-r2-ca.pem --include \
-        -X DELETE -H 'Accept: application/json' -H 'Content-Type: application/json' \
-        -H 'Idempotency-Key: ordinary-router-unset-r2' -H "X-Orbit-Request-Id: $id" --data '{"force":true}' \
-        https://10.247.45.1:18443/api/v1/clusters/1/router >"$state/$step.wire" 2>"$state/$step.stderr" || return "$?"
+        "$@" "https://10.247.45.1:18443$path" >"$state/$step.wire" 2>"$state/$step.stderr" || return "$?"
     python3 -B "$job/harness/native/split-http.py" "$state/$step.wire"
+}
+
+request() {
+    local step=$1 id=$2
+    capture_http "$step" /api/v1/clusters/1/router \
+        -X DELETE -H 'Accept: application/json' -H 'Content-Type: application/json' \
+        -H 'Idempotency-Key: ordinary-router-unset-r2' -H "X-Orbit-Request-Id: $id" --data '{"force":true}'
+}
+
+expect_status() {
+    local step=$1 status=$2
+    if ! head -1 "$state/$step.headers" | grep -q "^HTTP/1.1 $status "; then
+        head -1 "$state/$step.headers" >&2
+        return 1
+    fi
 }
 
 case "$action" in
@@ -263,6 +277,10 @@ qualify)
     capacity 350000000
     test "$(ip -o link show master "$bridge" | wc -l)" -eq 3
     ip -j addr show "$bridge" | jq -e '.[0].addr_info | length == 0' >/dev/null
+    capture_http up /up -X GET
+    expect_status up 200
+    test -s "$state/up.json"
+    mv "$state/up.json" "$state/up.html"
     snapshot before
     capture_host before
     python3 -B "$job/harness/native/check.py" "$job" "$leg" qualify
@@ -276,6 +294,7 @@ act)
     fi
     snapshot after
     capture_host after
+    expect_status clear 202
     if ! request replay 15fd2b73-2ef2-4880-94c7-8fd99ea98443; then
         snapshot replay-capture-failed || true
         capture_host replay-capture-failed || true

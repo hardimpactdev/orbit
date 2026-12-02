@@ -12,6 +12,9 @@ def load(path):
     return json.loads(path.read_text())
 
 def qualify(directory):
+    status = (directory / "up.headers").read_text().splitlines()[0]
+    assert status.startswith("HTTP/1.1 200 "), status
+    assert (directory / "up.html").stat().st_size > 0
     before = load(directory / "before.json")
     assert before["journal"] == "wal"
     assert before["operations"] == before["activity"] == []
@@ -124,6 +127,7 @@ if sys.argv[2] == "compare":
     compare()
 elif sys.argv[3] == "qualify":
     qualify(JOB / sys.argv[2])
-    print(json.dumps({"ready": True, "private_wireguard": True, "managed_resources_clean": True, "assignment_id": 4}))
+    print(json.dumps({"ready": True, "private_wireguard": True, "wire_capture_status": 200,
+                      "managed_resources_clean": True, "assignment_id": 4}))
 else:
     act(sys.argv[2])
