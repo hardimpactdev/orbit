@@ -1,30 +1,97 @@
 //! Durable transition owner for the signed tasks.sync steps. PHP binds them and projects completion.
 use serde_json::{Value, json};
 
-use super::{
-    EXPIRES_AFTER_MS, OpRow, StepRow, TERMINAL, WRITER, change, crash, fail, gateway_db, now_ms,
-    owns, progress, put_content, receipt_bound, state_of, step_update, steps, task_sync::Sync,
+use super::super::EngineHandler;
+use super::tasks_sync_plan::{KIND, PLAN, Sync, output_valid};
+use crate::activity_http::gateway_db;
+use crate::engine::{
+    EXPIRES_AFTER_MS, OpRow, StepRow, TERMINAL, WRITER, change, claim, crash, fail, now_ms,
+    operation, progress, put_content, receipt_bound, receipt_step, state_of, step_update, steps,
 };
 
-pub(super) struct Dispatch {
-    sends: Vec<StepRow>,
-    intent: Value,
-    digest: Value,
-    fence: String,
+pub(super) const ENGINE_HANDLER: EngineHandler = EngineHandler {
+    supports: |kind| kind == KIND,
+    advance: |id, deadline| Box::pin(advance(id, deadline)),
+    on_receipt: |node, line| Box::pin(on_receipt(node, line)),
+};
+
+fn owns(row: &OpRow, state: &Value) -> bool {
+    row.kind == KIND
+        && state["engine"]["owner"] == "rust"
+        && state["engine"]["plan"] == PLAN
+        && state["swamp_run_id"] == format!("engine-{}", row.id)
 }
 
-pub(super) async fn reserve(
-    tx: &mut laravel::db::AnyTransaction<'_>,
-    row: &OpRow,
-    deadline: bool,
-) -> laravel::Result<Option<Dispatch>> {
-    if !owns(row) {
-        return Err(fail("engine.owner_mismatch"));
+async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
+    let batch = {
+        let _writer = WRITER.lock().await;
+        let mut tx = gateway_db()?.begin().await?;
+        claim(&mut tx, id).await?;
+        let Some(row) = operation(&mut tx, id).await? else {
+            return Ok(());
+        };
+        let batch = reserve(&mut tx, &row, deadline).await?;
+        tx.commit().await?;
+        batch
+    };
+    dispatch(id, batch).await
+}
+
+async fn on_receipt(node: i64, line: Value) -> laravel::Result<()> {
+    let Some((id, name)) = receipt_step(&line)? else {
+        return Ok(());
+    };
+    {
+        let _writer = WRITER.lock().await;
+        let mut tx = gateway_db()?.begin().await?;
+        claim(&mut tx, id).await?;
+        let Some(row) = operation(&mut tx, id).await? else {
+            return Ok(());
+        };
+        let state = state_of(&row);
+        if !owns(&row, &state) {
+            return Err(fail("engine.owner_mismatch"));
+        }
+        let Some(step) = steps(&mut tx, id)
+            .await?
+            .into_iter()
+            .find(|step| step.name == name)
+        else {
+            return Ok(());
+        };
+        if step.node_id != node {
+            return Ok(());
+        }
+        if TERMINAL.contains(&row.status.as_str()) || !state["engine"]["finished_ms"].is_null() {
+            if !matches!(step.status.as_str(), "done" | "failed") {
+                return Ok(());
+            }
+        } else {
+            fence(&row)?;
+        }
+        let Some(result) = receipt_bound::result(
+            &step,
+            &line,
+            &format!("{id}:{name}"),
+            step.success
+                .as_deref()
+                .unwrap_or(if step.action == "file.ensure" {
+                    "applied"
+                } else {
+                    "output"
+                }),
+            |stdout| output_valid(&step, stdout),
+        ) else {
+            return Ok(());
+        };
+        receipt_bound::record(&mut tx, &step, result).await?;
+        tx.commit().await?;
     }
-    let mut state = state_of(row);
-    if TERMINAL.contains(&row.status.as_str()) || !state["engine"]["finished_ms"].is_null() {
-        return Ok(None);
-    }
+    crash("crash-after-receipt-commit");
+    advance(id, false).await
+}
+
+fn fence(row: &OpRow) -> laravel::Result<(Value, String)> {
     let intent: Value = serde_json::from_str(&row.input).map_err(fail)?;
     let instance = intent["instance_id"]
         .as_i64()
@@ -34,9 +101,35 @@ pub(super) async fn reserve(
     if row.lock_key.as_deref() != Some(fence.as_str()) || row.status != "running" {
         return Err(fail("engine.fence_missing"));
     }
+    Ok((intent, fence))
+}
+
+struct Dispatch {
+    sends: Vec<StepRow>,
+    intent: Value,
+    digest: Value,
+    fence: String,
+}
+
+async fn reserve(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    row: &OpRow,
+    deadline: bool,
+) -> laravel::Result<Option<Dispatch>> {
+    let mut state = state_of(row);
+    if !owns(row, &state) {
+        return Err(fail("engine.owner_mismatch"));
+    }
+    if TERMINAL.contains(&row.status.as_str()) || !state["engine"]["finished_ms"].is_null() {
+        return Ok(None);
+    }
+    let (intent, fence) = fence(row)?;
     let digest = state["engine_credential"]["sha256"].clone();
     let now = now_ms();
     let mut graph = steps(tx, row.id).await?;
+    if graph.is_empty() {
+        return Err(fail("engine.steps_missing"));
+    }
     let mut sends = transition(tx, row, &intent, &mut graph, deadline, now).await?;
     let end = finished(row, &graph);
     if end {
@@ -67,7 +160,7 @@ pub(super) async fn reserve(
     }))
 }
 
-pub(super) async fn dispatch(id: i64, batch: Option<Dispatch>) -> laravel::Result<()> {
+async fn dispatch(id: i64, batch: Option<Dispatch>) -> laravel::Result<()> {
     let Some(Dispatch {
         sends,
         intent,
@@ -98,7 +191,7 @@ pub(super) async fn dispatch(id: i64, batch: Option<Dispatch>) -> laravel::Resul
         }
     }
     if invalid {
-        Box::pin(super::advance(id, false)).await?;
+        Box::pin(advance(id, false)).await?;
     }
     Ok(())
 }
@@ -259,10 +352,9 @@ fn finished(row: &OpRow, graph: &[StepRow]) -> bool {
 mod tests {
     use laravel::config::database::{ConnectionConfig, Database};
     use laravel::db::DatabaseManager;
-    use orbit_executor_core::receipt::Line;
 
     use super::*;
-    use crate::engine::receipt_bound::{self, Receipt};
+    use crate::engine::receipt_bound::Receipt;
 
     const HEAD: &str = "cccccccccccccccccccccccccccccccccccccccc";
     const OLD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -272,11 +364,7 @@ mod tests {
         StepRow {
             id,
             name: name.into(),
-            node_id: if action == super::super::task_sync::KIND {
-                0
-            } else {
-                2
-            },
+            node_id: if action == KIND { 0 } else { 2 },
             action: action.into(),
             target: "2".into(),
             after: json!(after).to_string(),
@@ -333,6 +421,25 @@ mod tests {
             .await?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn task_sync_requires_the_bound_owner_plan_and_instance_fence() {
+        let mut operation = row(false);
+        operation.input = json!({"instance_id":12}).to_string();
+        let mut state = json!({
+            "engine": {"owner":"rust", "plan":PLAN},
+            "swamp_run_id":"engine-8",
+        });
+        assert!(owns(&operation, &state));
+        assert_eq!(fence(&operation).unwrap().1, "instance:12");
+        operation.lock_key = Some("instance:13".into());
+        assert!(fence(&operation).is_err());
+        state["engine"]["plan"] = json!("other-plan");
+        assert!(!owns(&operation, &state));
+        state["engine"]["plan"] = json!(PLAN);
+        state["engine"]["owner"] = json!("php");
+        assert!(!owns(&operation, &state));
     }
 
     #[tokio::test]
@@ -443,33 +550,22 @@ mod tests {
     fn task_sync_uses_only_correlated_terminal_receipts_and_honors_the_replay_horizon() {
         let identity = "8:fetch";
         let mut fetch = step(1, "fetch", "instance.fetch_branch", &[]);
-        let read = |fields: Value| -> Line { serde_json::from_value(fields).unwrap() };
         let first = json!({"status":"output","operation":identity,"action":"instance.fetch_branch","target":"2",
             "stdout":json!({"commit":HEAD}).to_string(),"repeat":false});
         let mut success = first.clone();
         success["node_clock_ms"] = json!(999);
-        let evidence = |stdout: &str| super::super::task_sync::output_valid(&fetch, stdout);
-        assert!(
-            receipt_bound::result(&fetch, &read(success), identity, "output", evidence).is_none()
-        );
+        let evidence = |stdout: &str| output_valid(&fetch, stdout);
+        assert!(receipt_bound::result(&fetch, &success, identity, "output", evidence).is_none());
         fetch.first_order_expires_ms = Some(8_000);
-        let evidence = |stdout: &str| super::super::task_sync::output_valid(&fetch, stdout);
-        let failed_content = read(
-            json!({"status":"failed","operation":identity,"action":"instance.fetch_branch","target":"2","code":"blob.missing","node_clock_ms":1000}),
-        );
-        assert!(
-            receipt_bound::result(&fetch, &failed_content, identity, "output", evidence).is_none()
-        );
-        let replay = read(
-            json!({"status":"refused","reason":"replayed_nonce","operation":identity,"first":first,"node_clock_ms":1001}),
-        );
+        let evidence = |stdout: &str| output_valid(&fetch, stdout);
+        let expired = json!({"status":"failed","operation":identity,"action":"instance.fetch_branch","target":"2","code":orbit_executor_core::executor::ORDER_EXPIRED,"node_clock_ms":1000});
+        assert!(receipt_bound::result(&fetch, &expired, identity, "output", evidence).is_none());
+        let replay = json!({"status":"refused","reason":"replayed_nonce","operation":identity,"first":first,"node_clock_ms":1001});
         assert!(matches!(
             receipt_bound::result(&fetch, &replay, identity, "output", evidence),
             Some(Receipt::Done(_))
         ));
-        let forged = read(
-            json!({"status":"output","operation":identity,"action":"instance.fetch_branch","target":"3","stdout":"{}","repeat":false,"node_clock_ms":1002}),
-        );
+        let forged = json!({"status":"output","operation":identity,"action":"instance.fetch_branch","target":"3","stdout":"{}","repeat":false,"node_clock_ms":1002});
         assert!(receipt_bound::result(&fetch, &forged, identity, "output", evidence).is_none());
         assert!(receipt_bound::within_replay_window(
             fetch.first_order_expires_ms,

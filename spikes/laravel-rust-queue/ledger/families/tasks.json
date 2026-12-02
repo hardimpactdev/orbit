@@ -70,6 +70,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T13:52:37.489Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/cancel/proof.yaml"
+        },
+        {
+          "case_id": "tasks-cancel-registry-base-stock",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/cancel/evidence/registry-base-stock.json",
+          "notes": "PHP stock contract passed and disposable fixture cleanup was asserted on the merged registry base.",
+          "php_vs_rust_parity": false,
+          "run_id": "382b32df-96fd-4b0a-bc4b-1148c67d24de",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:14:20.272Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/cancel/proof.yaml"
         }
       ]
     },
@@ -170,12 +180,12 @@
         "commit": null,
         "missing_primitives": [],
         "rust_modules": [],
-        "status": "blocked",
+        "status": "not_started",
         "uses_laravel_rust_012": false,
         "uses_orbit_nats": false
       },
       "kind": "tasks.dependency_merge",
-      "stage": "blocked",
+      "stage": "approved",
       "swamp_proofs": [
         {
           "case_id": "tasks-dependency-merge-stock-contract",
@@ -185,6 +195,16 @@
           "run_id": "880ec4e2-6978-48ba-abb5-353c0ee20763",
           "verdict": "passed",
           "verified_at": "2026-12-02T13:36:24.542Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/dependency_merge/proof.yaml"
+        },
+        {
+          "case_id": "tasks-dependency-merge-registry-base-stock",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/dependency_merge/evidence/registry-base-stock.json",
+          "notes": "PHP stock contract passed and disposable fixture cleanup was asserted on the merged registry base.",
+          "php_vs_rust_parity": false,
+          "run_id": "fba430ff-5f99-40f2-8998-077b7e52b90d",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:15:29.642Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/dependency_merge/proof.yaml"
         }
       ]
@@ -234,6 +254,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T13:52:56.189Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/maintenance_finish/proof.yaml"
+        },
+        {
+          "case_id": "tasks-maintenance-finish-registry-base-stock",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/maintenance_finish/evidence/registry-base-stock.json",
+          "notes": "PHP stock contract passed and disposable fixture cleanup was asserted on the merged registry base.",
+          "php_vs_rust_parity": false,
+          "run_id": "f64e61bf-6e6c-41c6-b3e7-f34b696d7825",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:15:42.894Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/maintenance_finish/proof.yaml"
         }
       ]
     },
@@ -256,12 +286,12 @@
         "commit": null,
         "missing_primitives": [],
         "rust_modules": [],
-        "status": "blocked",
+        "status": "not_started",
         "uses_laravel_rust_012": false,
         "uses_orbit_nats": false
       },
       "kind": "tasks.pr_merge",
-      "stage": "blocked",
+      "stage": "approved",
       "swamp_proofs": [
         {
           "case_id": "tasks-pr-merge-stock-contract",
@@ -271,6 +301,16 @@
           "run_id": "912f280e-412c-44df-8ebe-6c1dfff7abe3",
           "verdict": "passed",
           "verified_at": "2026-12-02T13:36:48.043Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/pr_merge/proof.yaml"
+        },
+        {
+          "case_id": "tasks-pr-merge-registry-base-stock",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/pr_merge/evidence/registry-base-stock.json",
+          "notes": "PHP stock contract passed and disposable fixture cleanup was asserted on the merged registry base.",
+          "php_vs_rust_parity": false,
+          "run_id": "f8f4ee43-fba8-4e57-8031-db4111930c20",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:15:19.932Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/pr_merge/proof.yaml"
         }
       ]
@@ -294,12 +334,12 @@
         "commit": null,
         "missing_primitives": [],
         "rust_modules": [],
-        "status": "blocked",
+        "status": "not_started",
         "uses_laravel_rust_012": false,
         "uses_orbit_nats": false
       },
       "kind": "tasks.pr_ready",
-      "stage": "blocked",
+      "stage": "approved",
       "swamp_proofs": [
         {
           "case_id": "tasks-pr-ready-stock-contract",
@@ -309,6 +349,16 @@
           "run_id": "d4447dfb-2cdf-4b33-bf62-aa83f18a94b9",
           "verdict": "passed",
           "verified_at": "2026-12-02T13:36:11.240Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/pr_ready/proof.yaml"
+        },
+        {
+          "case_id": "tasks-pr-ready-registry-base-stock",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/pr_ready/evidence/registry-base-stock.json",
+          "notes": "PHP stock contract passed and disposable fixture cleanup was asserted on the merged registry base.",
+          "php_vs_rust_parity": false,
+          "run_id": "ea13bb1e-9c13-4853-8866-a164e5c77436",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:15:12.180Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/pr_ready/proof.yaml"
         }
       ]
@@ -358,6 +408,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T13:52:47.914Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/provision/proof.yaml"
+        },
+        {
+          "case_id": "tasks-provision-registry-base-stock",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/provision/evidence/registry-base-stock.json",
+          "notes": "PHP stock contract passed and disposable fixture cleanup was asserted on the merged registry base.",
+          "php_vs_rust_parity": false,
+          "run_id": "9531cfbe-0a3a-4742-9009-ac9dddb74adf",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:15:52.949Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/provision/proof.yaml"
         }
       ]
     },
@@ -403,8 +463,9 @@
     },
     "tasks.sync": {
       "blockers": [
-        "Merged runtime does not bind or project Rust-owned sync runs. The archived transition modules need shared engine and PHP admission integration.",
-        "Live signed stock and paired proof require a reserved disposable app-dev copy and trusted HTTPS fixture origin."
+        "Parent registry entry and shared receipt-bound engine interfaces are pending.",
+        "PHP admission ownership, credential content and finish projection integration are pending.",
+        "Ordinary paired proof needs a reserved disposable app-dev copy and trusted HTTPS fixture origin."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:17Z",
@@ -418,18 +479,18 @@
       },
       "family": "tasks",
       "implementation": {
-        "commit": "c2d09f34a5",
+        "commit": null,
         "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/task_sync.rs",
-          "spikes/laravel-rust-queue/src/task_sync_runtime.rs"
+          "spikes/laravel-rust-queue/src/families/conn_tasks/tasks_sync.rs",
+          "spikes/laravel-rust-queue/src/families/conn_tasks/tasks_sync_plan.rs"
         ],
-        "status": "implemented",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "in_progress",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "tasks.sync",
-      "stage": "implemented",
+      "stage": "in_progress",
       "swamp_proofs": [
         {
           "case_id": "tasks-sync-stock-contract",
@@ -450,11 +511,31 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T13:55:39.774Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/sync/proof.yaml"
+        },
+        {
+          "case_id": "tasks-sync-registry-base-stock",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/sync/evidence/registry-base-stock.json",
+          "notes": "PHP stock contract passed and disposable fixture cleanup was asserted on the merged registry base.",
+          "php_vs_rust_parity": false,
+          "run_id": "304a372a-98c0-4880-951f-bb5fbb1120ca",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:14:56.063Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/sync/proof.yaml"
+        },
+        {
+          "case_id": "tasks-sync-registry-contract-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/sync/evidence/registry-contract-pair.json",
+          "notes": "Both fixture suites passed. Live signed execution and PHP terminal projection were outside this run.",
+          "php_vs_rust_parity": false,
+          "run_id": "82b35cf6-cc2f-42ec-8797-860864c91b23",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:23:31.946Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/sync/contract-pair.yaml"
         }
       ]
     }
   },
   "owner_instance": "mig-conn-tasks",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:56:10Z"
+  "updated_at": "2026-12-02T14:23:55Z"
 }

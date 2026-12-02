@@ -1,7 +1,7 @@
 //! Gateway decisions for the signed tasks.sync graph bound by TaskSyncEngineFlow.
 use serde_json::{Value, json};
 
-use super::{StepRow, fail};
+use crate::engine::{StepRow, fail};
 
 pub(super) const KIND: &str = "tasks.sync";
 pub(super) const PLAN: &str = "tasks.sync.signed-v1";
