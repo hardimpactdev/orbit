@@ -4,23 +4,24 @@ umask 077
 source /etc/orbit/instance
 [[ $ORBIT_INSTANCE_ID == 4225 && $ORBIT_NODE == beast ]]
 base=/home/orbit/metrics-exporter-r3-disable-81337f55
-revision=999f9ec99eebefff89ce6d08f5b85a089901c81b
-source=/home/agent/metrics-exporter-r3-handoff/source-$revision.json
-archive=$(jq -er '.php_archive' "$source")
-sha=4dc4910157e2a4f8728e4cbe240057ebb3c98ca8b9d0e5df681d63e7749715ac
+revision=${1:?approved PHP commit}
+sha=${2:?approved PHP archive SHA-256}
+source=${3:?builder manifest}
+[[ $revision =~ ^[0-9a-f]{40}$ && $sha =~ ^[0-9a-f]{64}$ ]]
+archive=/home/agent/metrics-exporter-r3-handoff/php-$revision.tar.gz
 [[ $(jq -er '.php_source_commit' "$source") == "$revision" ]]
 [[ $(jq -er '.php_archive_sha256' "$source") == "$sha" ]]
-[[ $archive == /home/agent/metrics-exporter-r3-handoff/php-$revision.tar.gz ]]
 printf '%s  %s\n' "$sha" "$archive" | sha256sum -c
 remote() { sudo -n incus exec nested-gateway -- runuser -u orbit -- "$@"; }
-remote mkdir -m700 "$base/rust"
-remote tar -xzf - -C "$base/rust" < "$archive"
-remote sh -ec 'cat > "$1/rust/php-build-source.json"' _ "$base" < "$source"
+stage="$base/php-$revision"
+remote mkdir -m700 "$stage"
+remote tar -xzf - -C "$stage" < "$archive"
+remote sh -ec 'cat > "$1/php-build-source.json"' _ "$stage" < "$source"
 {
     printf 'commit=%s\n' "$revision"
     printf 'gateway_tree=%s\n' "$(git rev-parse "$revision:apps/gateway")"
     printf 'sdk_tree=%s\n' "$(git rev-parse "$revision:packages/php-sdk")"
-} | remote sh -ec 'cat > "$1/rust/source"; cat "$1/rust/source"' _ "$base"
+} | remote sh -ec 'cat > "$1/source"; cat "$1/source"' _ "$stage"
 git archive "$revision" apps/gateway packages/php-sdk |
     python3 -c 'import hashlib, sys, tarfile
 with tarfile.open(fileobj=sys.stdin.buffer, mode="r|*") as archive:
@@ -28,11 +29,23 @@ with tarfile.open(fileobj=sys.stdin.buffer, mode="r|*") as archive:
         if member.isfile():
             digest = hashlib.file_digest(archive.extractfile(member), "sha256").hexdigest()
             print(f"{digest}  {member.name}")' |
-    remote sh -ec 'cat > "$1/rust/source.sha256"' _ "$base"
+    remote sh -ec 'cat > "$1/source.sha256"' _ "$stage"
 remote bash -ec '
-    cd "$1/rust"
+    base=$1
+    stage=$2
+    cd "$stage"
     sha256sum --quiet -c source.sha256
-    cmp apps/gateway/composer.lock "$1/stock/apps/gateway/composer.lock"
-    cp -a --reflink=auto "$1/stock/apps/gateway/vendor" apps/gateway/
+    cmp apps/gateway/composer.lock "$base/stock/apps/gateway/composer.lock"
+    if [[ -d $base/rust ]]; then
+        prior=$(sed -n "1s/^commit=//p" "$base/rust/source")
+        [[ $prior =~ ^[0-9a-f]{40}$ && ! -e $base/php-$prior ]]
+        cmp apps/gateway/composer.lock "$base/rust/apps/gateway/composer.lock"
+        mv "$base/rust" "$base/php-$prior"
+        mv "$base/php-$prior/apps/gateway/vendor" apps/gateway/
+    else
+        cp -a --reflink=auto "$base/stock/apps/gateway/vendor" apps/gateway/
+    fi
     sha256sum source.sha256 apps/gateway/public/index.php apps/gateway/composer.lock
-' _ "$base"
+    cd "$base"
+    mv "$stage" rust
+' _ "$base" "$stage"

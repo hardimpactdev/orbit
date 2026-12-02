@@ -22,9 +22,11 @@ case $action in
             sha256sum --quiet -c source.sha256
             cat source
             sha256sum source.sha256 apps/gateway/public/index.php apps/gateway/composer.lock
-            if [[ $owner == stock ]]; then
-                grep -F -- "->roles()->where('role', RoleName::Metrics)->exists()" apps/gateway/app/Actions/Metrics/AdmitMetricsExporterAction.php
-                grep -F -- "'node.role_conflict'" apps/gateway/app/Actions/Metrics/AdmitMetricsExporterAction.php
+            grep -F -- "->roles()->where('role', RoleName::Metrics)->exists()" apps/gateway/app/Actions/Metrics/AdmitMetricsExporterAction.php
+            grep -F -- "'node.role_conflict'" apps/gateway/app/Actions/Metrics/AdmitMetricsExporterAction.php
+            if [[ $owner == rust ]]; then
+                sha256sum rust-gateway release.json runtime-pin.json
+                cat runtime-pin.json
             fi
         )
         (cd "$base"; sha256sum --quiet -c tools.sha256; sha256sum tools.sha256)
@@ -51,6 +53,10 @@ case $action in
         ! live
         exec python3 "$base/proof/probe.py" verify-saved-stock "$attempt"
         ;;
+    compare)
+        [[ $owner == rust ]] && ! live
+        exec python3 "$base/proof/probe.py" compare "$base/attempts/md3-stock05/stock" "$attempt"
+        ;;
     cleanup)
         if live; then
             sudo -n systemctl stop "$scope"
@@ -58,11 +64,17 @@ case $action in
         if live; then exit 1; fi
         if [[ -d $attempt ]]; then
             sudo -n python3 "$base/proof/probe.py" namespaces-gone "$attempt/namespaces"
+            restore_status=0
+            python3 "$base/proof/probe.py" restore "$attempt" || restore_status=$?
             sudo -n rm -rf -- "$attempt/runtime"
             [[ ! -e $attempt/runtime ]]
         fi
         mkdir -p "$attempt"
         printf 'cleanup=%s owner=%s runtime_absent=yes scope_absent=yes namespaces_absent=yes\n' "$fixture" "$owner" | tee "$attempt/cleanup"
+        if [[ $owner == rust && -f $attempt/after.json ]]; then
+            [[ ${restore_status:-0} == 0 && -f $attempt/preference-cleanup.json ]]
+            printf 'explicit_preference_restored=enabled\n'
+        fi
         ;;
     *) exit 2 ;;
 esac

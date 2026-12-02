@@ -39,7 +39,7 @@ jobs:
     dependsOn: [{step: ordinary-delete, condition: *ok}]
     task:
       type: assert
-      expr: 'steps["ordinary-delete"].outputs.stdout.contains("open_202=yes canonical_input=yes compact_get=yes stable_target=yes replayed_without_start=yes preference_only=yes preference_restored=yes redacted_both_channels=yes") && steps["ordinary-delete"].outputs.stdout.contains("host_unchanged=yes sshd_host_key_verified=yes")'
+      expr: 'steps["ordinary-delete"].outputs.stdout.contains("open_202=yes canonical_input=yes compact_get=yes stable_target=yes replayed_without_start=yes preference_only=yes redacted_both_channels=yes") && steps["ordinary-delete"].outputs.stdout.contains("host_unchanged=yes sshd_host_key_verified=yes")'
       message: The ordinary DELETE and replay preserve the public contract and change only the preference.
       severity: high
   - name: execution-owner
@@ -49,10 +49,29 @@ jobs:
       expr: '(inputs.owner == "stock" && steps["ordinary-delete"].outputs.stdout.contains("stock_workflow_start=1 registered_terminal_found=yes host_work=0")) || (inputs.owner == "rust" && steps["ordinary-delete"].outputs.stdout.contains("local_plan_get=1 logical_start=1 private_event_204=1 host_orders=0 receipts=0 runtime_swamp=0"))'
       message: The owner matches the pinned execution path and does zero host work.
       severity: high
+- name: parity
+  dependsOn: [{job: case, condition: *ok}]
+  steps:
+  - name: compare
+    guard: '${{ inputs.owner != "rust" }}'
+    task:
+      <<: *command
+      behaviorName: '${{ "md3-compare-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: '/home/orbit/metrics-exporter-r3-disable-81337f55/proof/run-step "$FIXTURE" "$OWNER" compare'
+  - name: matched-outcomes
+    dependsOn: [{step: compare, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.compare.outputs.stdout.contains("paired_full_input=yes paired_compact_terminal=yes paired_readback=yes separate_namespaces=yes")'
+      message: The original stock case and candidate agree on the canonical input, compact result and independent preference.
+      severity: high
 - name: cleanup
   dependsOn:
   - {job: setup, condition: &finished {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
   - {job: case, condition: *finished}
+  - {job: parity, condition: *finished}
   steps:
   - name: dispose
     task:

@@ -77,6 +77,7 @@ status=0
 runuser -u orbit -- env -i PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin HOME=/home/orbit \
     PYTHONDONTWRITEBYTECODE=1 python3 "$proof/probe.py" run "$owner" "$attempt" || status=$?
 snapshot > "$attempt/host-after.txt"
+chown orbit:orbit "$attempt/namespaces" "$attempt/host-before.txt" "$attempt/host-after.txt"
 if ! cmp "$attempt/host-before.txt" "$attempt/host-after.txt"; then
     printf 'Target host state changed\n' >&2
     exit 1

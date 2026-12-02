@@ -1,0 +1,35 @@
+Task check against 76dad1b7c42f, the merge base with 76dad1b7c42fd96f64e02cc528176ea753e5c2e8: 116 changed paths; budget 270s
+CI's per-unit time cap: a fixture unit declares at most 150s and is stopped at 180s (.github/ci/checks.toml); a Pest test stops at its project's limit (apps/gateway 5s, apps/cli 5s in CI). Keep each new or changed test unit within it.
+==> ci-plan: FAILED (0.1s); CI cannot plan this change
+Traceback (most recent call last):
+  File "/home/agent/.t3/userdata/worktrees/workspace/t3-81337f55-6bba08b6a0f72ffb/bin/ci-build-plan", line 421, in <module>
+    main()
+    ~~~~^^
+  File "/home/agent/.t3/userdata/worktrees/workspace/t3-81337f55-6bba08b6a0f72ffb/bin/ci-build-plan", line 377, in main
+    result = select(paths, a.main, registry_checks=registry_checks, pull_request=a.pull_request,
+                    population_changed=population_changed, merge_group=a.merge_group)
+  File "/home/agent/.t3/userdata/worktrees/workspace/t3-81337f55-6bba08b6a0f72ffb/bin/ci-build-plan", line 302, in select
+    check_source_roots(paths)
+    ~~~~~~~~~~~~~~~~~~^^^^^^^
+  File "/home/agent/.t3/userdata/worktrees/workspace/t3-81337f55-6bba08b6a0f72ffb/bin/ci-build-plan", line 258, in check_source_roots
+    raise ValueError(f'Unknown CI source root: {path}. Add [roots."{path.split("/")[0]}"] with inputs and default checks to {TABLE}.')
+ValueError: Unknown CI source root: spikes/laravel-rust-queue/metrics-exporter-disable-r3/bus-observer.php. Add [roots."spikes"] with inputs and default checks to .github/ci/checks.toml.
+
+Task check summary
+  FAILED       ci-plan (0.1s; CI cannot plan this change)
+Last lines of ci-plan:
+Traceback (most recent call last):
+  File "/home/agent/.t3/userdata/worktrees/workspace/t3-81337f55-6bba08b6a0f72ffb/bin/ci-build-plan", line 421, in <module>
+    main()
+    ~~~~^^
+  File "/home/agent/.t3/userdata/worktrees/workspace/t3-81337f55-6bba08b6a0f72ffb/bin/ci-build-plan", line 377, in main
+    result = select(paths, a.main, registry_checks=registry_checks, pull_request=a.pull_request,
+                    population_changed=population_changed, merge_group=a.merge_group)
+  File "/home/agent/.t3/userdata/worktrees/workspace/t3-81337f55-6bba08b6a0f72ffb/bin/ci-build-plan", line 302, in select
+    check_source_roots(paths)
+    ~~~~~~~~~~~~~~~~~~^^^^^^^
+  File "/home/agent/.t3/userdata/worktrees/workspace/t3-81337f55-6bba08b6a0f72ffb/bin/ci-build-plan", line 258, in check_source_roots
+    raise ValueError(f'Unknown CI source root: {path}. Add [roots."{path.split("/")[0]}"] with inputs and default checks to {TABLE}.')
+ValueError: Unknown CI source root: spikes/laravel-rust-queue/metrics-exporter-disable-r3/bus-observer.php. Add [roots."spikes"] with inputs and default checks to .github/ci/checks.toml.
+Not in this check: Rector, the full PHPStan analysis, the full Gateway, CLI and docs Pest suites, web app checks, Rust formatting, generated contracts, Swamp workflow validation. CI runs them.
+Task check FAILED against 76dad1b7c42f in 0.2s

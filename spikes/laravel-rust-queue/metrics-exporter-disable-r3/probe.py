@@ -418,17 +418,10 @@ https://10.231.0.1:18443 {{
                  [json.loads(line.split(' ', 1)[1]) for line in worker_log if line.startswith('engine-delivery ')])
             counts = verify_rust(attempt, record[0], sequences, terminal, db)
         save(attempt / 'counts.json', counts)
-    # Outside the measurement, put back the starting preference before disposing of the owned database.
-    with closing(sqlite3.connect(db)) as conn, conn:
-        conn.execute("update settings set value='enabled' where scope_type='node' and scope_id=2"
-                     " and key='metrics.exporter.preference'")
-    restored = json_helper('preference')
-    save(attempt / 'preference-restored.json', restored)
-    assert restored == before, restored
     shutil.copyfile(work / 'fpm-access.log', attempt / 'gateway-access.log')
     assert all(str(front) in line for line in (attempt / 'gateway-access.log').read_text().splitlines())
     print(f'owner={owner} open_202=yes canonical_input=yes compact_get=yes stable_target=yes replayed_without_start=yes '
-          'preference_only=yes preference_restored=yes redacted_both_channels=yes')
+          'preference_only=yes redacted_both_channels=yes')
     if owner == 'stock':
         print('stock_workflow_start=1 registered_terminal_found=yes host_work=0')
     else:
@@ -547,11 +540,58 @@ def verify_saved_stock(attempt):
     print('original_stock_receipt=yes original_native_terminal=yes host_unchanged=yes cleanup_verified=yes')
 
 
+def restore(attempt):
+    before_path = attempt / 'before.json'
+    db = attempt / 'runtime/gateway.sqlite'
+    if not db.is_file() or not before_path.is_file():
+        return
+    before = read_json(attempt, 'before.json')['preference']
+    assert before == 'enabled', before
+    statement = ("scope_type='node' AND scope_id=2 AND key='metrics.exporter.preference'")
+    with closing(sqlite3.connect(db)) as conn, conn:
+        result = conn.execute(f'UPDATE settings SET value=? WHERE {statement}', (before,))
+        assert result.rowcount == 1, result.rowcount
+    restored = sqlite_rows(db, f'SELECT value FROM settings WHERE {statement}')
+    assert restored == [{'value': before}], restored
+    save(attempt / 'preference-cleanup.json', {'explicit_preference_restored': before})
+
+
+def compare(stock, rust):
+    reference_counts = verify_stock(stock)
+    stock_calls = read_json(stock, 'http.json')
+    rust_calls = read_json(rust, 'http.json')
+    stock_fresh, rust_fresh = [calls[0]['body']['data'] for calls in (stock_calls, rust_calls)]
+    stock_get, rust_get = [calls[-2]['body']['data'] for calls in (stock_calls, rust_calls)]
+    stable = ['id', 'kind', 'target_type', 'target_id', 'status', 'result', 'attempts', 'cancel_requested']
+    assert all(stock_fresh[key] == rust_fresh[key] for key in stable + ['sequence']), (stock_fresh, rust_fresh)
+    assert all(stock_get[key] == rust_get[key] for key in stable + ['input']), (stock_get, rust_get)
+
+    def normalize(operation):
+        canonical = json.loads(json.dumps(operation['input']))
+        del canonical['ssh_execution']['public_key']
+        del canonical['ssh_execution']['target']['host_keys']
+        return canonical
+
+    assert normalize(stock_fresh) == normalize(rust_fresh)
+    for name in ('before.json', 'after.json'):
+        assert read_json(stock, name) == read_json(rust, name)
+    for leg in (stock, rust):
+        assert (leg / 'host-before.txt').read_bytes() == (leg / 'host-after.txt').read_bytes()
+    assert not set((stock / 'namespaces').read_text().splitlines()) & set((rust / 'namespaces').read_text().splitlines())
+    candidate_counts = read_json(rust, 'counts.json')
+    print(json.dumps({'stock': reference_counts, 'candidate': candidate_counts}, sort_keys=True))
+    print('paired_full_input=yes paired_compact_terminal=yes paired_readback=yes separate_namespaces=yes')
+
+
 if __name__ == '__main__':
     if sys.argv[1] == 'namespaces-gone':
         namespaces_gone(Path(sys.argv[2]))
     elif sys.argv[1] == 'verify-saved-stock':
         verify_saved_stock(Path(sys.argv[2]))
+    elif sys.argv[1] == 'restore':
+        restore(Path(sys.argv[2]))
+    elif sys.argv[1] == 'compare':
+        compare(Path(sys.argv[2]), Path(sys.argv[3]))
     else:
         assert sys.argv[1] == 'run'
         run(sys.argv[2], Path(sys.argv[3]))
