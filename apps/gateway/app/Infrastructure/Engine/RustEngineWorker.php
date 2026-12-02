@@ -8,6 +8,8 @@ use App\Domain\Engine\Engine;
 use App\Domain\Engine\RustHostControl;
 use App\Domain\Engine\RustLocalOperation;
 use App\Domain\Instances\Environment\RustInstanceEnvironmentSync;
+use App\Domain\Instances\Power\InstanceStart;
+use App\Domain\Instances\Power\RustInstanceStart;
 use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Instances\RustInstanceDestroy;
 use App\Domain\Instances\RustInstanceSettlement;
@@ -78,6 +80,10 @@ final readonly class RustEngineWorker
         }
         if ($endpoint === 'event' && $operation->kind === RustInstanceEnvironmentSync::Kind
             && ! app(RustInstanceEnvironmentSync::class)->publish($operation)) {
+            return true;
+        }
+        if ($endpoint === 'event' && $operation->kind === InstanceStart::Kind && RustReceiptPlan::owns($operation)
+            && ! app(RustInstanceStart::class)->prepare($operation)) {
             return true;
         }
         if ($endpoint === 'event' && ($payload['subject'] ?? null) === 'orbit.engine.deadline') {

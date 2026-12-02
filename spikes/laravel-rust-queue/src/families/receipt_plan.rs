@@ -1,4 +1,4 @@
-//! Executes an immutable, PHP-admitted graph of signed single-resource steps.
+//! Runs signed single-resource steps under the PHP-admitted Operation fence.
 use serde_json::{Value, json};
 
 use super::conn_tasks::environment_restart as restart;
@@ -7,6 +7,14 @@ use crate::{
     activity_http::gateway_db,
     engine::{self, OpRow, StepRow, WRITER, receipt_bound},
 };
+
+pub(super) enum Next {
+    Step { name: String, spec: Value },
+    Finish(Value),
+    Fail(&'static str),
+}
+
+pub(super) type Planner = fn(&Value, &[StepRow]) -> laravel::Result<Next>;
 
 fn plan(row: &OpRow, state: &Value) -> laravel::Result<Value> {
     let plan = state["engine"]["receipt_plan"].clone();
@@ -40,6 +48,14 @@ fn evidence(spec: &Value, stdout: &str) -> bool {
 }
 
 pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
+    advance_plan(id, deadline, None).await
+}
+
+pub(super) async fn advance_plan(
+    id: i64,
+    deadline: bool,
+    planner: Option<Planner>,
+) -> laravel::Result<()> {
     loop {
         let work = {
             let _writer = WRITER.lock().await;
@@ -55,6 +71,9 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                 return Ok(());
             }
             let plan = plan(&row, &state)?;
+            if (plan["dynamic"] == true) != planner.is_some() {
+                return Err(engine::fail("engine.plan_mismatch"));
+            }
             let now = engine::now_ms();
             if row.status == "queued" {
                 state["engine"]["started_ms"] = json!(now);
@@ -70,7 +89,7 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             }
             let mut steps = engine::steps(&mut tx, id).await?;
             apply_journal(&mut tx, id, &state, &plan, &mut steps).await?;
-            if steps.is_empty() {
+            if steps.is_empty() && planner.is_none() {
                 return Err(engine::fail("engine.steps_missing"));
             }
             let timed_out = state["engine"]["deadline_ms"]
@@ -120,9 +139,17 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             };
             let work = if let Some(step) = next {
                 let mut spec = spec(step).clone();
+                if step.status == "pending"
+                    && let Some(at) = spec["not_before_ms"].as_i64().filter(|at| *at > now)
+                {
+                    let at = at.min(state["engine"]["deadline_ms"].as_i64().unwrap_or(at));
+                    tx.commit().await?;
+                    drop(_writer);
+                    return engine::schedule_deadline(id, &step.name, 0, at).await;
+                }
                 if spec["action"] != step.action
                     || spec["node"] != step.node_id
-                    || step.target != step.node_id.to_string()
+                    || step.target != target(&spec, step.node_id)
                     || !spec["input"].is_object()
                 {
                     return Err(engine::fail("engine.order_invalid"));
@@ -170,8 +197,33 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                         || spec(step)["only_before"].is_string()
                 });
                 if waiting.is_none() && (stop || completed || settled.is_some()) {
-                    let failed = steps.iter().find(|step| step.status == "failed");
+                    let failed = steps.iter().find(|step| {
+                        step.status == "failed" && (planner.is_none() || step.optional == 0)
+                    });
+                    let mut planner_error = None;
+                    if let Some(planner) = planner.filter(|_| !stop) {
+                        let mut input: Value = serde_json::from_str(&row.input)
+                            .map_err(|_| engine::fail("engine.plan_input_invalid"))?;
+                        if let Some(fields) = plan["intent"].as_object() {
+                            let input = input
+                                .as_object_mut()
+                                .ok_or_else(|| engine::fail("engine.plan_input_invalid"))?;
+                            input.extend(fields.clone());
+                        }
+                        match planner(&input, &steps)? {
+                            Next::Step { name, spec } => {
+                                append_step(&mut tx, &row, &mut state, &name, spec).await?;
+                                tx.commit().await?;
+                                continue;
+                            }
+                            Next::Finish(result) => state["engine"]["receipt_result"] = result,
+                            Next::Fail(code) => planner_error = Some(code),
+                        }
+                    }
                     state["engine"]["receipt_plan"]["steps"] = Value::Null;
+                    if planner.is_some() {
+                        state["engine"]["receipt_plan"]["intent"] = Value::Null;
+                    }
                     state["engine"]["receipt_publication"] = Value::Null;
                     state["engine"]["receipt_journal"] = Value::Null;
                     state["engine"]["finished_ms"] = json!(now);
@@ -189,11 +241,16 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                     }
                     state["engine"]["receipt_outcome"] = json!({
                         "status": if timed_out { "failed" }
-                            else if row.cancel_requested_at.is_some() { "cancelled" } else if failed.is_some() && settled.is_none() { "failed" } else { "succeeded" },
+                            else if row.cancel_requested_at.is_some() { "cancelled" }
+                            else if (failed.is_some() && settled.is_none()) || planner_error.is_some() { "failed" }
+                            else { "succeeded" },
                         "timed_out": timed_out,
                         "failed_step": failed.map(|step| step.name.as_str()),
                         "published": steps.iter().any(|step| step.first_order_expires_ms.is_some()),
                     });
+                    if let Some(code) = planner_error {
+                        state["engine"]["receipt_outcome"]["error_code"] = json!(code);
+                    }
                     engine::change(
                         &mut tx,
                         id,
@@ -211,7 +268,7 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
         let Some((step, spec, conn_restart, fence)) = work else {
             return Ok(());
         };
-        if spec["expect"].is_null() {
+        if !is_read(&spec) {
             let mut input = spec["input"].clone();
             engine::put_content(step.node_id, &mut input).await?;
             if !receipt_bound::publish_step(id, &step, input, &fence).await? {
@@ -223,6 +280,61 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             }
         }
     }
+}
+
+fn is_read(spec: &Value) -> bool {
+    spec["observe"] == true || !spec["expect"].is_null()
+}
+
+fn target(spec: &Value, node: i64) -> String {
+    spec["target"]
+        .as_str()
+        .map_or_else(|| node.to_string(), str::to_owned)
+}
+
+async fn append_step(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    row: &OpRow,
+    state: &mut Value,
+    name: &str,
+    mut spec: Value,
+) -> laravel::Result<()> {
+    let identity = json!({"operation": format!("{}:{name}", row.id)});
+    if engine::receipt_step(&identity)?.is_none()
+        || !state["engine"]["receipt_plan"]["steps"][name].is_null()
+        || !spec["input"].is_object()
+        || name.len() > 100
+    {
+        return Err(engine::fail("engine.plan_step_invalid"));
+    }
+    let action = spec["action"]
+        .as_str()
+        .ok_or_else(|| engine::fail("engine.plan_step_invalid"))?;
+    let node = tx
+        .query("select node_id from operations where id = ?")
+        .bind(row.id)
+        .select_one_as::<(i64,)>()
+        .await?
+        .map(|(node,)| node)
+        .filter(|node| *node > 0)
+        .ok_or_else(|| engine::fail("engine.plan_step_invalid"))?;
+    let target = target(&spec, node);
+    if is_read(&spec) && target != node.to_string() {
+        return Err(engine::fail("engine.plan_step_invalid"));
+    }
+    let success = if is_read(&spec) {
+        "output"
+    } else {
+        mutation_success(&spec)
+    };
+    tx.query("insert into operation_engine_steps
+        (operation_id, name, node_id, action, target, after, budget_ms, resend_ms, success, optional, created_at, updated_at)
+        values (?, ?, ?, ?, ?, '[]', 180000, 10000, ?, ?, ?, ?)")
+        .bind(row.id).bind(name).bind(node).bind(action).bind(target).bind(success).bind(spec["optional"] == true)
+        .bind(engine::now()).bind(engine::now()).statement().await?;
+    spec["node"] = json!(node);
+    state["engine"]["receipt_plan"]["steps"][name] = spec;
+    engine::change(tx, row.id, false, "state=?", vec![state.clone()]).await
 }
 
 async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool) -> laravel::Result<bool> {
@@ -250,15 +362,7 @@ async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool) -> lara
         )
         .await;
         match result {
-            Ok(Some(line))
-                if line["status"] == "output"
-                    && line["stdout"].as_str().is_some_and(|s| evidence(spec, s)) =>
-            {
-                Some(receipt_bound::Receipt::Done(String::new()))
-            }
-            Ok(Some(_)) => Some(receipt_bound::Receipt::Failed {
-                code: "engine.evidence_mismatch".into(),
-            }),
+            Ok(Some(line)) => Some(read_result(spec, &line)),
             _ => None,
         }
     };
@@ -292,7 +396,46 @@ async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool) -> lara
     Ok(result_recorded)
 }
 
+fn read_result(spec: &Value, line: &Value) -> receipt_bound::Receipt {
+    if let Some(stdout) = line["stdout"].as_str().filter(|stdout| {
+        line["status"] == "output" && (spec["expect"].is_null() || evidence(spec, stdout))
+    }) {
+        if spec["observe"] != true {
+            return receipt_bound::Receipt::Done(String::new());
+        }
+        if let Ok(mut value) = serde_json::from_str::<Value>(stdout) {
+            if let Some(fields) = spec["observe_keys"].as_object() {
+                for (field, allowed) in fields {
+                    if let Some(entries) = value.get_mut(field).and_then(Value::as_object_mut) {
+                        for (key, entry) in entries {
+                            if !allowed
+                                .as_array()
+                                .is_some_and(|keys| keys.iter().any(|name| name == key.as_str()))
+                            {
+                                *entry = Value::Null;
+                            }
+                        }
+                    }
+                }
+                return receipt_bound::Receipt::Done(value.to_string());
+            }
+            return receipt_bound::Receipt::Done(stdout.to_owned());
+        }
+    }
+    receipt_bound::Receipt::Failed {
+        code: "engine.evidence_mismatch".into(),
+    }
+}
+
 pub(super) async fn on_receipt(node: i64, line: Value) -> laravel::Result<()> {
+    on_receipt_plan(node, line, None).await
+}
+
+pub(super) async fn on_receipt_plan(
+    node: i64,
+    line: Value,
+    planner: Option<Planner>,
+) -> laravel::Result<()> {
     let Some((id, name)) = engine::receipt_step(&line)? else {
         return Ok(());
     };
@@ -316,7 +459,10 @@ pub(super) async fn on_receipt(node: i64, line: Value) -> laravel::Result<()> {
             return Ok(());
         };
         let spec = &plan["steps"][&name];
-        if spec["action"] != step.action || !spec["expect"].is_null() {
+        if (plan["dynamic"] == true) != planner.is_some()
+            || spec["action"] != step.action
+            || is_read(spec)
+        {
             return Ok(());
         }
         let Some(result) = mutation_result(step, &line, &format!("{id}:{name}"), spec, &steps)
@@ -326,7 +472,7 @@ pub(super) async fn on_receipt(node: i64, line: Value) -> laravel::Result<()> {
         receipt_bound::record(&mut tx, step, result).await?;
         tx.commit().await?;
     }
-    advance(id, false).await
+    advance_plan(id, false, planner).await
 }
 
 fn mutation_result(
@@ -336,22 +482,24 @@ fn mutation_result(
     spec: &Value,
     steps: &[StepRow],
 ) -> Option<receipt_bound::Receipt> {
-    let output = spec["receipt_expect"].is_object();
-    receipt_bound::result(
-        step,
-        line,
-        identity,
-        if output { "output" } else { "applied" },
-        |stdout| {
-            if spec["receipt_expect"]["restart_receipt"] == true {
-                restart::guard(steps).is_ok_and(|guard| {
-                    restart::restart_evidence(stdout, &guard["expect_invocation"])
-                })
-            } else {
-                evidence(&json!({"expect": spec["receipt_expect"]}), stdout)
-            }
-        },
-    )
+    receipt_bound::result(step, line, identity, mutation_success(spec), |stdout| {
+        if spec["receipt_expect"]["restart_receipt"] == true {
+            restart::guard(steps)
+                .is_ok_and(|guard| restart::restart_evidence(stdout, &guard["expect_invocation"]))
+        } else {
+            evidence(&json!({"expect": spec["receipt_expect"]}), stdout)
+        }
+    })
+}
+
+fn mutation_success(spec: &Value) -> &str {
+    if spec["receipt_expect"].is_object() {
+        "output"
+    } else if spec["success"] == "done" {
+        "done"
+    } else {
+        "applied"
+    }
 }
 
 async fn apply_journal(
@@ -406,6 +554,35 @@ async fn apply_journal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observed_read_is_retained_only_after_matching_evidence() {
+        let line = json!({"status": "output", "stdout": r#"{"state":"present"}"#});
+        let spec = json!({"observe": true, "expect": {"state": "present"}});
+        assert!(matches!(read_result(&spec, &line),
+            receipt_bound::Receipt::Done(value) if value == line["stdout"]));
+        let bad = json!({"observe": true, "expect": {"state": "absent"}});
+        assert!(matches!(
+            read_result(&bad, &line),
+            receipt_bound::Receipt::Failed { .. }
+        ));
+        let static_spec = json!({"expect": {"state": "present"}});
+        assert!(matches!(read_result(&static_spec, &line),
+            receipt_bound::Receipt::Done(value) if value.is_empty()));
+    }
+
+    #[test]
+    fn masks_unqualified_fields_without_losing_presence_checks() {
+        let line = json!({"status": "output", "stdout": r#"{"config":{"admitted":"value","unexpected":"private"}}"#});
+        let spec = json!({"observe": true, "observe_keys": {"config": ["admitted"]}});
+        let receipt_bound::Receipt::Done(value) = read_result(&spec, &line) else {
+            panic!("expected matching read evidence");
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(&value).unwrap(),
+            json!({"config": {"admitted": "value", "unexpected": null}})
+        );
+    }
 
     #[test]
     fn read_evidence_requires_the_exact_managed_file_metadata() {

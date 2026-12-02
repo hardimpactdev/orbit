@@ -60,12 +60,12 @@ final readonly class RustReceiptPlan
     }
 
     /** @param array<string, array<string, mixed>> $steps */
-    public function bind(Operation $operation, array $steps): void
+    public function bind(Operation $operation, array $steps, bool $dynamic = false): void
     {
         if (! $operation->wasRecentlyCreated) {
             return;
         }
-        if ($operation->lock_key === null || $steps === []) {
+        if ($operation->lock_key === null || ($steps === [] && ! $dynamic)) {
             throw new RuntimeException('engine.fence_missing');
         }
         $after = [];
@@ -88,7 +88,10 @@ final readonly class RustReceiptPlan
         $state['engine'] = [
             'owner' => 'rust', 'start_pending' => true, 'admitted_ms' => $now, 'budget_seconds' => $seconds,
             'deadline_ms' => $now + 1000 * $seconds,
-            'receipt_plan' => ['kind' => $operation->kind, 'fence' => $operation->lock_key, 'steps' => $steps],
+            'receipt_plan' => [
+                'kind' => $operation->kind, 'fence' => $operation->lock_key, 'steps' => $steps === [] ? (object) [] : $steps,
+                ...($dynamic ? ['dynamic' => true] : []),
+            ],
         ];
         $this->store->change($operation, ['state' => $state]);
         DB::afterCommit(static function () use ($operation): void {

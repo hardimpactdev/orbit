@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use App\Domain\Engine\MachineBus;
 use App\Domain\GatewayReleases\GatewayReleaseLayout;
 use App\Domain\Instances\Deployment\InstanceDeploymentIntent;
 use App\Domain\Instances\InstanceContainer;
@@ -11,6 +12,7 @@ use App\Domain\Instances\NestedFleetIntent;
 use App\Domain\Instances\Power\InstanceSleep;
 use App\Domain\Instances\Power\InstanceStart;
 use App\Domain\Instances\Power\InstanceWake;
+use App\Domain\Instances\Power\RustInstanceStart;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationRunBudgets;
@@ -241,6 +243,29 @@ it('records a started copy as running with what it did with the key and the flee
     expect($operation->status->value)->toBe('succeeded')
         ->and($operation->result)->toBe(['power_state' => 'running', 'nested_fleet_club_key' => 'written', 'fleet_seconds' => 91.4])
         ->and($clone->runtime()->firstOrFail()->power_state)->toBe(InstanceRuntimePowerState::Running);
+});
+
+it('binds only the Node-scoped Club content reference when a Rust start is prepared', function (): void {
+    [, $clone] = startPair(true);
+    $operation = app(InstanceStart::class)->start($clone, null, null);
+    $operation->forceFill(['state' => [
+        'swamp_run_id' => 'engine-'.$operation->id,
+        'engine' => ['owner' => 'rust', 'deadline_ms' => now()->addMinute()->getTimestampMs(),
+            'receipt_plan' => ['kind' => InstanceStart::Kind, 'dynamic' => true]],
+    ]])->saveOrFail();
+    $fixture = 'fake-nested-club-for-rust-start';
+    startClubKey($fixture);
+    $reference = ['sha256' => hash('sha256', $fixture)];
+    $this->mock(MachineBus::class)->shouldReceive('putContent')->once()
+        ->with($clone->node_id, $fixture)->andReturn($reference);
+
+    $admission = app(RustInstanceStart::class);
+    expect($admission->prepare($operation))->toBeTrue()
+        ->and($admission->prepare($operation))->toBeTrue();
+    $state = $operation->refresh()->state;
+    expect($state['engine']['receipt_plan']['intent']['rust_start']['club']['key'])->toBe(['blob' => $reference])
+        ->and(json_encode($state, JSON_THROW_ON_ERROR))->not->toContain($fixture)
+        ->and($operation->input)->not->toHaveKey('rust_start');
 });
 
 it('keeps the power state of a failed start and turns a fleet failure into the redacted failure detail', function (): void {

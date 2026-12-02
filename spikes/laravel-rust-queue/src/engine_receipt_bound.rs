@@ -137,6 +137,7 @@ pub(crate) fn result(
         return None;
     }
     match serde_json::from_value::<Outcome>(reply.clone()).ok()? {
+        Outcome::Done if success == "done" => Some(Receipt::Done(String::new())),
         Outcome::Applied { changes } if success == "applied" => {
             Some(Receipt::Done(changes.to_string()))
         }
