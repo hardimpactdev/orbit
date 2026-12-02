@@ -1,0 +1,42 @@
+sequenceDiagram
+  %% Target design: CI runner view with the stock data sources and Gateway read contract.
+  %% status: draft
+  %% command: ci:runners · HTTP read
+  %% kind: ci.runners
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane M icon=server pill=source tone=amber
+  %% lane GH icon=server pill=source tone=purple
+  participant CLI as Web / API<br/>runner view
+  participant GW as Gateway<br/>CI runner snapshot
+  participant M as Prometheus<br/>runner metrics
+  participant GH as GitHub<br/>Actions API
+  CLI->>GW: Read CI runner view<br/>GET /ci/runners
+  %%> Command:
+  %%> - GET /api/v1/ci/runners
+  %%> Requirements:
+  %%> - Active peer with Gateway authority.
+  alt Gateway access granted
+    Note over GW: Read fleet snapshot
+    %%> How:
+    %%> - Select active CI-role Nodes, their managed capacity, current proof copies and stored metrics facts.
+    GW->>GH: Read self-hosted jobs<br/>48-hour window
+    %%> How:
+    %%> - The Gateway source can serve cached jobs. It retains per-repository errors and unfinished refresh markers.
+    opt Active CI Nodes
+      GW->>M: Read runner state<br/>one fleet query on cache miss
+      %%> Result:
+      %%> - Usable samples retain capture time and stale state. Missing sources retain their inline error.
+    end
+    Note over GW: Assemble the runner view
+    %%> How:
+    %%> - Join runner names to jobs, calculate places with the Proof capacity rule and derive recent job statistics.
+    GW-->>CLI: Return snapshot<br/>200 with no-store
+    %%> Result:
+    %%> - Return both available sources and the field-level errors for sources that failed.
+  else Gateway access refused
+    GW--xCLI: Return access error
+    %%> Result:
+    %%> - No provider reads after failed admission.
+  end
