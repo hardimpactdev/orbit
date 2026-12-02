@@ -92,9 +92,12 @@ except (OSError, ValueError):
 PY
             inside rm -f /srv/workspace/editor-precheck
         fi
+        inc "$project" file push --uid 33 --gid 33 --mode 0644 - "$guest/srv/workspace/composer.json" <<'JSON'
+{"extra":{"laravel":{"dont-discover":["*"]}}}
+JSON
         inc "$project" file push --uid 33 --gid 33 --mode 0644 - "$guest/srv/workspace/bootstrap/app.php" <<'PHP'
 <?php
-return Illuminate\Foundation\Application::configure(basePath: dirname(__DIR__))->create();
+return Illuminate\Foundation\Application::configure(basePath: dirname(__DIR__))->withExceptions()->create();
 PHP
         inc "$project" file push --uid 33 --gid 33 --mode 0644 - "$guest/srv/workspace/artisan" <<'PHP'
 <?php
