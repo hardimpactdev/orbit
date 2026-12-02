@@ -1,6 +1,6 @@
 # tasks.pr_ready
 
-Draft for owner review on Beast 4225. [Numbered chart](pr-ready.mmd) · chart blob `01dd0b86ae2934adf77466619ec381e867e26d55`.
+Draft for owner review on Beast 4225. [Numbered chart](pr-ready.mmd) · chart blob `c34e89381b7c8a04a3ad657ced8172f8b2e8420d`.
 
 ## Scope and ownership
 
@@ -11,6 +11,8 @@ Select a same-repo draft with stable admitted head and the mode that leaves revi
 Use one ready-only request per leg on equivalent disposable eligible drafts. Excluding read-only admission and independent reads, expect two PR reads, one mark-ready mutation, zero reviewer POSTs, one write grant/revoke and zero Node orders. Assert with an independent PR read that the number and SHA match, draft is false and the reviewer list is unchanged. Check the same terminal result.
 
 Comparison proposed and unrun.
+
+The internal gate action also admits ready (automatic and manual paths), keyed by group, phase and head. Keep manual reviewer request on stock before effects. GitHub’s mutation acts on PR ID. The candidate must prove a controlled head-writer policy as an eligibility condition. An immediate read and post-write check alone leave a race and do not qualify arbitrary repositories.
 
 ## Source pins
 
@@ -30,3 +32,5 @@ All blobs are from `e41b21770bcdcebab1299b8476b61246484a48c5`.
 - `9d32535286de9084b67c04cce33581f6d786d3fb` `apps/gateway/app/Jobs/Operations/ReconcileSwampOperations.php`
 - `fed982d1170bfa4b39663bcb2f366cb5b97f7022` `apps/gateway/app/Domain/Engine/Engine.php`
 - `7bfd251c789e61f37baa7a4a9f8b9ec67d790a9e` `docs/reference/executor.md`
+- `f53c54a8ce829e7db5797acca7602909b6c09129` `apps/gateway/app/Actions/Tasks/RunTaskPullRequestGateAction.php`
+- `5b9e36fc86fb197d881b48cc063b575144090f42` `apps/gateway/app/Http/Requests/Tasks/TaskPullRequestReadyRequest.php`

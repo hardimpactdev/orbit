@@ -14,7 +14,7 @@ sequenceDiagram
   participant GH as GitHub<br/>App installation
   CLI->>GW: Ready the Task PR
   %%> Command:
-  %%> - POST /api/v1/tasks/{task}/pr-ready with exact head, mode and key.
+  %%> - POST /api/v1/tasks/{task}/pr-ready with exact head, mode=automatic and key.
   GW->>GH: Read the candidate gate
   %%> Requirements:
   %%> - Under TaskExecutionLock, reject competing group work. Require open external group, matching watched PR and the head/check conditions for this mode.
