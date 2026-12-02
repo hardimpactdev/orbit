@@ -69,13 +69,16 @@ it('records the ready receipt only for the admitted head and the requested revie
 
     expect($projection->succeeded($operation, ['pull_request' => 57, 'head' => PR_HEAD, 'draft' => false, 'reviewers' => ['NckRtl']]))
         ->toBe(['pull_request_number' => 57, 'head_sha' => PR_HEAD, 'draft' => false, 'reviewers' => ['NckRtl']])
-        ->and(fn () => $projection->succeeded($operation, ['head' => PR_HEAD, 'draft' => true, 'reviewers' => ['nckrtl']]))->toThrow(ResourceOperationException::class)
-        ->and(fn () => $projection->succeeded($operation, ['head' => PR_HEAD, 'draft' => false, 'reviewers' => []]))->toThrow(ResourceOperationException::class)
-        ->and(fn () => $projection->succeeded($operation, ['head' => str_repeat('0', 40), 'draft' => false, 'reviewers' => ['nckrtl']]))->toThrow(ResourceOperationException::class);
+        ->and(fn () => $projection->succeeded($operation, ['pull_request' => 57, 'head' => PR_HEAD, 'draft' => true, 'reviewers' => ['nckrtl']]))->toThrow(ResourceOperationException::class)
+        ->and(fn () => $projection->succeeded($operation, ['pull_request' => 57, 'head' => PR_HEAD, 'draft' => false, 'reviewers' => []]))->toThrow(ResourceOperationException::class)
+        ->and(fn () => $projection->succeeded($operation, ['pull_request' => 57, 'head' => str_repeat('0', 40), 'draft' => false, 'reviewers' => ['nckrtl']]))->toThrow(ResourceOperationException::class);
+
+    expect(fn () => $projection->succeeded($operation, ['pull_request' => 58, 'head' => PR_HEAD, 'draft' => false, 'reviewers' => ['nckrtl']]))
+        ->toThrow(ResourceOperationException::class);
 
     $automatic = pr_operation(['pr_number' => 57, 'head_sha' => PR_HEAD, 'mode' => 'automatic', 'reviewer' => 'nckrtl']);
 
-    expect($projection->succeeded($automatic, ['head' => PR_HEAD, 'draft' => false, 'reviewers' => []])['reviewers'])->toBe([]);
+    expect($projection->succeeded($automatic, ['pull_request' => 57, 'head' => PR_HEAD, 'draft' => false, 'reviewers' => []])['reviewers'])->toBe([]);
 });
 
 it('records the merge receipt only with a merge commit', function (): void {

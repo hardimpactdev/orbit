@@ -88,7 +88,11 @@ final readonly class Engine
     {
         $operation = $event['operation'] ?? null;
         if (is_int($operation) && $operation > 0) {
+            if ($this->finishRustSync($operation)) {
+                return;
+            }
             if ($this->rustWorker->deliverIfOwned($operation, 'event', ['subject' => $subject, 'operation' => $operation])) {
+                $this->finishRustSync($operation);
                 return;
             }
             $this->advance($operation, $subject === 'orbit.engine.deadline');
@@ -109,6 +113,7 @@ final readonly class Engine
         }
         $operationId = (int) $match[1];
         if ($this->rustWorker->deliverIfOwned($operationId, 'receipt', ['node' => $node, 'line' => $line])) {
+            $this->finishRustSync($operationId);
             return;
         }
         $repeat = null;
@@ -538,6 +543,22 @@ final readonly class Engine
         if ($end !== null) {
             $this->finish($operation, $definition);
         }
+    }
+
+    /** A committed sync finish can be projected even while the Rust worker is offline. */
+    private function finishRustSync(int $id): bool
+    {
+        $operation = Operation::query()->whereKey($id)->where('kind', TaskSyncEngineFlow::Kind)
+            ->where('state->engine->owner', 'rust')->where('state->engine->plan', TaskSyncEngineFlow::RustPlan)
+            ->whereNotNull('state->engine->finished_ms')->first();
+        if ($operation === null || ! self::requiresReceipt($operation)) {
+            return false;
+        }
+        if (! $operation->status->terminal()) {
+            $this->finish($operation, $this->kinds->definition($operation->kind));
+        }
+
+        return true;
     }
 
     /**

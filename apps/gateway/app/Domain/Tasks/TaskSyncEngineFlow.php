@@ -65,6 +65,8 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
         'git.worktree.read' => 'output',
     ];
 
+    public const string RustPlan = 'tasks.sync.signed-v1';
+
     public const string Kind = 'tasks.sync';
 
     /** The executor input that seeds a missing mirror from the default's, which an older executor refuses. */

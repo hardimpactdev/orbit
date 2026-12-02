@@ -9,6 +9,7 @@ use App\Domain\Operations\DirectOperationProjection;
 use App\Domain\Operations\OperationStatus;
 use App\Models\Operation;
 use App\Models\Task;
+use App\Support\ValidatedData;
 use Illuminate\Support\Facades\DB;
 
 /** The end of an old cancel run, which released a task VM: success settles the group. No cancel starts a run any more (R1 or a copy destroy). */
@@ -27,19 +28,19 @@ final readonly class TaskCancelProjection implements DirectOperationProjection
 
         return DB::transaction(function () use ($operation, $data): Operation {
             $operation = Operation::query()->lockForUpdate()->findOrFail($operation->id);
+            $direct = app(DirectOperation::class);
+            $result = ['group_id' => $operation->target_id, 'instance_id' => $operation->input['instance_id'] ?? null, 'released' => $data['status'] === 'succeeded'];
             if ($operation->status->terminal()) {
-                return $operation;
+                return $direct->project($operation, $data, $result);
             }
-            $group = Task::topLevel()->lockForUpdate()->findOrFail($operation->target_id);
             if ($data['status'] === 'succeeded') {
+                $direct->assertRun($operation, ValidatedData::string($data['run_id']));
+                $group = Task::topLevel()->lockForUpdate()->findOrFail($operation->target_id);
                 app(TaskCancelIntent::class)->input($operation);
-            }
-            $result = ['group_id' => $group->id, 'instance_id' => $operation->input['instance_id'] ?? null, 'released' => $data['status'] === 'succeeded'];
-            if ($data['status'] === 'succeeded') {
                 app(TaskGroupEnding::class)->settle($group, $operation->kind);
             }
 
-            return app(DirectOperation::class)->project($operation, $data, $result);
+            return $direct->project($operation, $data, $result);
         });
     }
 }
