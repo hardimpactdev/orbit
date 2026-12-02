@@ -227,10 +227,7 @@
       ]
     },
     "instance.destroy": {
-      "blockers": [
-        "Register the handler and advertise its plan in the tracked Rust worker.",
-        "Run the paired proof from the branch registration."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:25:56Z",
         "approved_by": "delegated-parent",
@@ -243,17 +240,17 @@
       },
       "family": "instance",
       "implementation": {
-        "commit": "11e34c4059",
+        "commit": "9ab1a4e0b0",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/instance_fleet/instance_destroy.rs"
         ],
-        "status": "in_progress",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": true
       },
       "kind": "instance.destroy",
-      "stage": "in_progress",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "force-destroy-development-clone",
@@ -263,6 +260,16 @@
           "run_id": "c68fd2b9-1c67-4ae0-82ec-0ea8df50e8bb",
           "verdict": "passed",
           "verified_at": "2026-12-02T22:26:49Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/destroy/proof.yaml"
+        },
+        {
+          "case_id": "force-destroy-development-clone-tracked",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/destroy/evidence/wave3-paired.json",
+          "notes": "Live PHP and Rust matched from one pinned branch revision with tracked worker registration and zero leftovers. PHP run d72fedf7-28fc-4784-bb5d-abe463032593.",
+          "php_vs_rust_parity": true,
+          "run_id": "20382486-9f16-4bb9-a908-07e8bf409a09",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:18:40Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/destroy/proof.yaml"
         }
       ]
