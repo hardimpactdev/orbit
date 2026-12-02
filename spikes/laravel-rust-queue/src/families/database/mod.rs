@@ -26,7 +26,7 @@ pub(super) fn register(routing: &mut Routing) {
 }
 
 // A definition becomes routable only alongside its guarded admission and host contract.
-const ENGINE_DEFINITIONS: &[&engine::Definition] = &[];
+const ENGINE_DEFINITIONS: &[&engine::Definition] = &[&server_destroy::ENGINE];
 
 fn engine_definition(kind: &str) -> Option<&'static engine::Definition> {
     ENGINE_DEFINITIONS
@@ -74,6 +74,25 @@ async fn bound_definition(id: i64) -> laravel::Result<Option<&'static engine::De
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_guarded_database_server_removal_has_a_worker() {
+        let handler = &super::ENGINE_HANDLERS[0];
+        assert!((handler.supports)("database_server.destroy"));
+        for kind in [
+            "database.create",
+            "database.destroy",
+            "database.import",
+            "database.read",
+            "database.update",
+            "database.write",
+            "database_server.create",
+            "database_server.close",
+            "database_user.create",
+        ] {
+            assert!(!(handler.supports)(kind), "{kind}");
+        }
+    }
+
     #[test]
     fn all_database_routes_can_boot_together() {
         let app = laravel::Application::configure()

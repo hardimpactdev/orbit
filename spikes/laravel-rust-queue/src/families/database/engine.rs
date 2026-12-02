@@ -1,9 +1,5 @@
 //! Receipt-bound database operations. Admission and projection are supplied by the
 //! operation that owns the resource fence and knows the executor evidence contract.
-#![allow(
-    dead_code,
-    reason = "host-backed database adapters are gated on executor contracts"
-)]
 
 use laravel::db::AnyTransaction;
 use orbit_executor_core::{
