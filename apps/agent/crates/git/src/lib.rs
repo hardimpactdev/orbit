@@ -45,10 +45,13 @@ pub use bundle::bundle_ensure;
 pub use checkout::checkout;
 pub use config::config_ensure;
 pub use export::{bind_export, export_scan};
+mod tree;
+
 pub use fetch::fetch;
 pub use history::{history_read, history_shape_refused};
 pub use read::worktree_read;
 pub use reference::ref_ensure;
+pub use tree::tree_read;
 
 const GIT: &str = "/usr/bin/git";
 const HEAD_PROGRAM: &str = "/usr/bin/head";
@@ -169,6 +172,16 @@ pub struct NodeSystem {
 pub(crate) struct ReadRecord {
     pub(crate) relative: PathBuf,
     pub(crate) identity: Option<(u32, u32)>,
+}
+
+/// A host checkout account, pinned by its current passwd entry.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HostAccount {
+    name: String,
+    uid: u32,
+    gid: u32,
+    home: String,
 }
 
 /// `at` in an order: one Incus instance on this host and a non-root user in it.
@@ -633,6 +646,35 @@ impl NodeSystem {
         budget_ms: Option<u64>,
     ) -> Result<Self, Failure> {
         self.targeted_since(at, budget_ms, Instant::now())
+    }
+
+    pub(crate) fn checkout_account(
+        &self,
+        account: Option<&HostAccount>,
+        at: Option<&At>,
+    ) -> Result<Self, Failure> {
+        let Some(account) = account else { return Ok(self.clone()) };
+        let valid = !account.name.is_empty() && account.name.len() <= 32
+            && !account.name.starts_with('-')
+            && account.name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+        if at.is_some() || !valid || [0, u32::MAX].contains(&account.uid) || [0, u32::MAX].contains(&account.gid) {
+            return Err(invalid("checkout account"));
+        }
+        path(&account.home, "checkout account home")?;
+        let argv = [TIMEOUT, "5", GETENT, "passwd", "--", account.name.as_str()]
+            .into_iter().map(str::to_owned).collect::<Vec<_>>();
+        let held = self.capped(4096).limit_stderr(1024).exec(&argv, &[], &[])?;
+        let passwd = std::str::from_utf8(&held.stdout).ok().filter(|_| held.code == Some(0));
+        let fields = passwd.map(|line| line.trim_end_matches('\n').split(':').collect::<Vec<_>>());
+        let Some(fields) = fields.filter(|fields| fields.len() == 7) else {
+            return Err(Failure::new("git.account_changed", "the pinned host checkout account was not found"));
+        };
+        if fields[0] != account.name || fields[2].parse::<u32>().ok() != Some(account.uid)
+            || fields[3].parse::<u32>().ok() != Some(account.gid) || fields[5] != account.home
+        {
+            return Err(Failure::new("git.account_changed", "the pinned host checkout account changed"));
+        }
+        Ok(self.as_user(account.uid, account.gid))
     }
 
     /// [`Self::targeted`], with the budget counted from `since`: the moment the order's work began.
@@ -2426,6 +2468,8 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `counts_only`: `HEAD`, its branch, the top folder and the counts, with no path or other branch named. And
         // `lossy_names`, `untracked_except`, `heads_bound` and `stashes_except`: names as U+FFFD, untracked paths left out,
         // bounded branch and stash lists, and stash entries left out.
+        (6, "git.fetch", &["git.host_account"]),
+        (6, "git.checkout", &["git.checkout.lock_worktree"]),
         (6, "git.worktree.read", &["git.worktree.renames", "git.worktree.counts_only", "git.worktree.lossy_names", "git.worktree.untracked_except", "git.worktree.heads_bound", "git.worktree.stashes_except"]),
         // `git.history.read` takes the queries `ref`, `common_paths`, `count_set` and `reached`, and `reachable` takes
         // `not_remotes`, `skip`, and `tips_refs` with blob lists.

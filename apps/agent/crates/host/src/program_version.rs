@@ -28,6 +28,73 @@ struct Input {
 /// Refuses malformed selectors with `host.input_invalid`. Answers `program.version_unreadable`
 /// when the guest, mount, executable, invocation or output cannot be verified.
 pub fn program_version_read(system: &impl System, raw: &Value) -> Result<Value, Failure> {
+    let version = read(
+        system,
+        raw,
+        &["conn-server", "t3"],
+        "--version",
+        512,
+        "program.version_unreadable",
+    )?;
+    let version = version.trim();
+    if version.is_empty() || !version.bytes().all(|byte| matches!(byte, b' '..=b'~')) {
+        return Err(unreadable("program.version_unreadable"));
+    }
+    Ok(json!({"version": version}))
+}
+
+/// Read the loaded PHP CLI extensions as the admitted guest account.
+///
+/// # Errors
+///
+/// Refuses malformed selectors with `host.input_invalid`. Answers `php.extensions_unreadable`
+/// when the pinned interpreter or its module list cannot be verified.
+pub fn php_extensions_read(system: &impl System, raw: &Value) -> Result<Value, Failure> {
+    let output = read(
+        system,
+        raw,
+        &["php"],
+        "-m",
+        8192,
+        "php.extensions_unreadable",
+    )?;
+    let modules = php_modules(&output).ok_or_else(|| unreadable("php.extensions_unreadable"))?;
+    Ok(json!({"extensions": modules}))
+}
+
+fn php_modules(output: &str) -> Option<Vec<String>> {
+    let mut lines = output.lines();
+    if lines.next()? != "[PHP Modules]" {
+        return None;
+    }
+    let mut modules = Vec::new();
+    for line in lines.filter(|line| !line.is_empty() && *line != "[Zend Modules]") {
+        if line.len() > 128
+            || !line
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_-.+ ".contains(&byte))
+        {
+            return None;
+        }
+        modules.push(line.to_ascii_lowercase());
+    }
+    modules.sort_unstable();
+    modules.dedup();
+    Some(modules)
+}
+
+fn unreadable(code: &'static str) -> Failure {
+    Failure::new(code, "the pinned guest executable gave no verified output")
+}
+
+fn read(
+    system: &impl System,
+    raw: &Value,
+    names: &[&str],
+    arg: &str,
+    output_limit: usize,
+    code: &'static str,
+) -> Result<String, Failure> {
     let (input, at) = crate::at::take(raw)?;
     let at = at.ok_or_else(|| invalid("a guest is required"))?;
     if !input.is_object() {
@@ -43,22 +110,17 @@ pub fn program_version_read(system: &impl System, raw: &Value) -> Result<Value, 
     if ![&input.path, &input.trusted_root, &input.home]
         .into_iter()
         .all(|path| bounded(path))
-        || !matches!(
-            path.file_name().and_then(|name| name.to_str()),
-            Some("conn-server" | "t3")
-        )
+        || path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_none_or(|name| !names.contains(&name))
         || [0, u32::MAX].contains(&input.uid)
         || [0, u32::MAX].contains(&input.gid)
         || !(1..=30).contains(&input.budget_seconds)
     {
         return Err(invalid("program version path, account or budget"));
     }
-    let failed = || {
-        Failure::new(
-            "program.version_unreadable",
-            "the pinned guest executable gave no verified version",
-        )
-    };
+    let failed = || unreadable(code);
     let limit = Duration::from_secs(u64::from(input.budget_seconds));
     let query = |argv: &[String]| At::query_local(system, limit, argv);
     let guest = at.guest_with(system, query).map_err(|_| failed())?;
@@ -99,23 +161,17 @@ pub fn program_version_read(system: &impl System, raw: &Value) -> Result<Value, 
             "/usr/bin/env",
             &format!("HOME={}", input.home),
             &input.path,
-            "--version",
+            arg,
         ]),
     );
     let answer = system
-        .exec_bounded(input.budget_seconds, &argv, 512)
+        .exec_bounded(input.budget_seconds, &argv, output_limit)
         .map_err(|_| failed())?;
     at.still_with(&guest, query).map_err(|_| failed())?;
     if answer.code != Some(0) || identity(&executable()?) != before {
         return Err(failed());
     }
-    let version = std::str::from_utf8(&answer.stdout)
-        .map_err(|_| failed())?
-        .trim();
-    if version.is_empty() || !version.bytes().all(|byte| matches!(byte, b' '..=b'~')) {
-        return Err(failed());
-    }
-    Ok(json!({"version": version}))
+    String::from_utf8(answer.stdout).map_err(|_| failed())
 }
 
 fn trusted(info: &Stat, fd: &impl std::os::fd::AsFd) -> bool {
@@ -126,4 +182,19 @@ fn trusted(info: &Stat, fd: &impl std::os::fd::AsFd) -> bool {
 
 fn identity(info: &Stat) -> (u64, u64, i64, u64) {
     (info.st_dev, info.st_ino, info.st_ctime, info.st_ctime_nsec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn php_extensions_keep_the_cli_and_zend_module_names() {
+        let listing = "[PHP Modules]\npcov\njson\nZend OPcache\n\n[Zend Modules]\nZend OPcache\n";
+        assert_eq!(
+            php_modules(listing).unwrap(),
+            ["json", "pcov", "zend opcache"]
+        );
+        assert!(php_modules("PHP Startup warning\n[PHP Modules]\njson\n").is_none());
+    }
 }

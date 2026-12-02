@@ -174,7 +174,7 @@ pub use machine::{boot_read, kernel_read, machine_reboot, BootId, KernelRelease,
 pub use line::line_ensure;
 pub use probe::{body_output, probe, Probed, MAX_BODY as PROBE_MAX_BODY};
 pub use read::{file_read, Content, Read};
-pub use program_version::program_version_read;
+pub use program_version::{php_extensions_read, program_version_read};
 pub use resolved::{link_ensure, query_read as resolved_query_read};
 pub use trust::trust_ensure;
 pub use unit::{manager_ensure, unit_ensure, unit_ensure_answer, Ensured};

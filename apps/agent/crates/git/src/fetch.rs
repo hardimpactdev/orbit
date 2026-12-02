@@ -33,6 +33,8 @@ struct FetchInput {
     /// The instance and user Git runs as, instead of the Node; a bundle path is then read inside the instance.
     #[serde(default, deserialize_with = "crate::given")]
     at: Option<crate::At>,
+    #[serde(default, deserialize_with = "crate::given")]
+    account: Option<crate::HostAccount>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -149,7 +151,7 @@ pub fn fetch(system: &NodeSystem, input: &Value) -> Result<Fetched, Failure> {
         Checked::Url(_, Some(credential)) => credential.masks.iter().map(String::as_str).collect(),
         _ => Vec::new(),
     };
-    let system = &system.targeted(input.at.as_ref(), None)?;
+    let system = &system.checkout_account(input.account.as_ref(), input.at.as_ref())?.targeted(input.at.as_ref(), None)?;
     if let (Checked::Bundle(bundle), false) = (&source, system.in_guest()) {
         let plain = std::fs::symlink_metadata(bundle)
             .map_err(|error| Failure::new(CODE, format!("bundle: {error}")))?

@@ -8156,3 +8156,58 @@ fn blob_read_ignores_replace_refs_and_reads_only_the_requested_range() {
     assert!(blob_read(&s.system, &input(&first, "../a.txt")).is_err());
     assert!(blob_read(&s.system, &input(&first, "missing")).is_err());
 }
+
+#[test]
+fn commit_tree_pages_preserve_non_utf8_and_line_breaks_in_directories() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let s = scratch();
+    let (tree, _, _) = work(&s);
+    for bytes in [b"new\nline".as_slice(), b"raw-\xff".as_slice()] {
+        let path = tree.join(std::ffi::OsStr::from_bytes(bytes));
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("tracked"), "tracked").unwrap();
+    }
+    git(&tree, &["add", "-A"]);
+    git(&tree, &["commit", "--quiet", "-m", "paths"]);
+    let head = git(&tree, &["rev-parse", "HEAD"]);
+    let input = |skip| json!({"repository": tree, "commit": head, "budget_ms": 5000, "limit": 1, "skip": skip});
+    let first = serde_json::to_value(tree_read(&s.system, &input(0)).unwrap()).unwrap();
+    let second = serde_json::to_value(tree_read(&s.system, &input(1)).unwrap()).unwrap();
+    assert_eq!(first, json!({"directories_hex": ["6e65770a6c696e65"], "next_skip": 1}));
+    assert_eq!(second, json!({"directories_hex": ["7261772dff"], "next_skip": null}));
+}
+
+#[test]
+fn host_checkout_pins_the_account_and_refuses_a_held_worktree_lock() {
+    use std::os::fd::AsRawFd as _;
+
+    let s = scratch();
+    let (tree, first, before) = work(&s);
+    // SAFETY: this reads the current effective uid without changing it.
+    let uid = unsafe { libc::geteuid() };
+    assert_ne!(uid, 0, "run the checkout identity tests as a non-root account");
+    let passwd = Command::new(GETENT).args(["passwd", &uid.to_string()]).output().unwrap();
+    assert!(passwd.status.success());
+    let passwd = String::from_utf8(passwd.stdout).unwrap();
+    let fields = passwd.trim_end_matches('\n').split(':').collect::<Vec<_>>();
+    let mut order = json!({
+        "worktree": tree, "branch": "deployment", "start": first,
+        "account": {"name": fields[0], "uid": uid, "gid": fields[3].parse::<u32>().unwrap(), "home": fields[5]},
+        "lock_worktree": true,
+    });
+    let hold = std::fs::File::open(&tree).unwrap();
+    // SAFETY: the live directory descriptor belongs to this test.
+    assert_eq!(unsafe { libc::flock(hold.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+    assert_eq!(code(checkout(&s.system, &order)), "git.checkout_busy");
+    assert_eq!(git(&tree, &["rev-parse", "HEAD"]), before);
+    drop(hold);
+
+    let held = order["account"]["home"].clone();
+    order["account"]["home"] = json!("/does-not-match");
+    assert_eq!(code(checkout(&s.system, &order)), "git.account_changed");
+    assert_eq!(git(&tree, &["rev-parse", "HEAD"]), before);
+
+    order["account"]["home"] = held;
+    let done = checkout(&s.system, &order).unwrap();
+    assert_eq!(done.head.as_deref(), Some(first.as_str()));
+}

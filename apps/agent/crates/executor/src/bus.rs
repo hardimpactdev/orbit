@@ -818,6 +818,8 @@ mod tests {
             "systemd.manager.ensure_environment_at",
         ]),
         ("git", &[
+            "git.host_account",
+            "git.checkout.lock_worktree",
             "git.worktree.renames",
             "git.worktree.counts_only",
             "git.worktree.lossy_names",

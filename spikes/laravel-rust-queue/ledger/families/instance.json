@@ -186,7 +186,9 @@
     },
     "instance.deploy": {
       "blockers": [
-        "The disposable fixture driver must be implemented and staged under the shared fleet lock."
+        "The approved host case includes a configured deployment script. It needs a reviewed execution contract under the admitted checkout account and per-mutation worktree flock.",
+        "The host branch uses a worktree lock without a database target hold. Bind durable Rust ownership without changing that conflict behavior.",
+        "Run the paired host fast-forward proof and exercise container/AppProd release publication separately."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:23:06Z",
@@ -202,17 +204,20 @@
       "implementation": {
         "commit": null,
         "missing_primitives": [
-          "Host checkout-user identity",
-          "Lossless commit-directory enumeration",
-          "Per-mutation home flock with bounded admitted script execution"
+          "Git cleanup mutations under the same worktree lock",
+          "Scoped execution of the configured Project script",
+          "AppProd release publication and reversal across the live selector and serving routes"
         ],
         "rust_modules": [],
-        "status": "not_started",
+        "status": "in_progress",
         "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "uses_orbit_nats": false,
+        "verification": [
+          "Focused Git tests passed for pinned host account and worktree flock contention, and paginated commit directory paths with newline and non-UTF-8 bytes."
+        ]
       },
       "kind": "instance.deploy",
-      "stage": "approved",
+      "stage": "in_progress",
       "swamp_proofs": [
         {
           "case_id": "instance-deploy-php-host-fast-forward",
@@ -663,7 +668,8 @@
     },
     "instance.rollback": {
       "blockers": [
-        "The disposable fixture driver must be implemented and staged under the shared fleet lock."
+        "Bind the retained AppProd branch to a full Rust receipt plan with the admitted repository, artifact, Route, runtime and environment facts.",
+        "Stage paired disposable AppProd fixtures with a live and retained release, production Route, worker and valid PHP runtime."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:23:06Z",
@@ -679,18 +685,19 @@
       "implementation": {
         "commit": null,
         "missing_primitives": [
-          "Guarded release selection, publication and reversal",
-          "Guest manager and PHP verification",
-          "TCP Send-Q drain",
-          "Ownership readback"
+          "Coordinated guarded release publication and reversal across selector, Caddy configuration and worker ownership",
+          "TCP Send-Q drain and independent ownership readback"
         ],
         "rust_modules": [],
-        "status": "not_started",
+        "status": "in_progress",
         "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "uses_orbit_nats": false,
+        "verification": [
+          "The guarded selector replacement test passed under the shared publication lock (d937b5362a). Guest manager reload and a bounded pinned PHP CLI extension read are available as separate actions."
+        ]
       },
       "kind": "instance.rollback",
-      "stage": "approved",
+      "stage": "in_progress",
       "swamp_proofs": [
         {
           "case_id": "instance-rollback-php-retained-app-prod",

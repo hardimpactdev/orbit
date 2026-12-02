@@ -169,6 +169,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `git.fetch` | One ref fetched into one repository, from an https remote or a bundle file | Built ([the git family](#the-git-family)) | `instance.fetch_branch`; the bundle transfer of `instance.checkout` and `instance.sync_base` |
 | `git.history.read` | Answers about one repository's commit graph, read only | Built ([the git family](#the-git-family)) | The graph reads of `instance.sync_base` and `instance.work_read` |
 | `git.ref.ensure` | One ref, set only from an expected old value, or absent | Built | The ref moves of `instance.sync_base` and `instance.clear_base` |
+| `git.tree.read` | One commit’s directory paths as paginated hex-encoded bytes | Built ([contract](#the-git-family)) | The target tree read of `instance.deploy` |
 | `git.worktree.read` | The state of one work tree, read only | Built | `instance.work_read`, the evidence reads of `instance.sync_base` |
 | `hostname.ensure` | The host name of the machine the executor runs on: the kernel's and `/etc/hostname` | Built; [its contract](#the-host-name) | The host name steps of `instance.start` and `instance.names` |
 | `http.probe` | One HTTP answer, read with a bounded wait and a typed expectation, on the Node or in one Incus instance's network namespace (feature `http.probe.at`) | Built | The Caddy read-back of `route.withdraw_site`; the readiness waits of `instance.t3` and `instance.fleet_ready` |
@@ -205,6 +206,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `nft.table.ensure` | One inet nftables table: present with its typed sets, chains and rules, or absent | Built; [its contract](#one-nftables-table) | The nftables tables of the model forwarder and the instance egress proxy |
 | `package.ensure` | One Debian package at one exact version, or absent | Built; [its contract](#one-debian-package) | The pinned apt install and removal of `tool.install`, `tool.update`, `tool.remove` and `tool.converge` |
 | `package.read` | Read one Debian package coordinate and hold state. | Built ([contract](#conditional-files-and-apt-observations)) | |
+| `php.extensions.read` | The loaded extensions of one pinned PHP CLI in a local guest | Built ([contract](#reading-a-guest-executable)) | The PHP verification of `instance.rollback` |
 | `platform.read` | Host OS release and machine architecture | Built ([contract](#host-identity-and-network-checks)) | Platform check of `node.converge` |
 | `posix.acl.ensure` | One entry of the access or default list of one path, or of one folder tree with `scope: tree` (feature `posix.acl.tree`), its hard-linked files with `hard_links: change` (feature `posix.acl.tree_hard_links`) | Built | The `setfacl` calls of `route.publish_site` |
 | `postgres.catalog.read` | The table names of one PostgreSQL database in one exact container run | Built | |
@@ -1516,6 +1518,12 @@ With local `at` and `processes: true`, `systemd.unit.read` returns the active un
 
 A guarded guest restart can also take `expect_members`, a sorted list of 1 to 256 distinct nonzero guest PIDs. The executor re-reads the active unit’s cgroup before the restart and requires the exact members with zero child cgroups. A changed membership or any child cgroup fails `unit.members_changed`. An unreadable cgroup fails `unit.members_unreadable`. The Gateway decides which members can be interrupted. The feature is `systemd.unit.restart_guest_members`.
 
+#### Reading a guest executable
+
+`program.version.read` and `php.extensions.read` each take `at`, `trusted_root`, `path`, `home`, `uid`, `gid` and `budget_seconds`. The bound is 1 to 30 seconds. The path must resolve within a root-owned, read-only guest mount. The executor verifies the guest and executable before and after the call. The account must have a nonzero UID and GID.
+
+`program.version.read` runs `--version` on `conn-server` or `t3` and returns one line in `version`. `php.extensions.read` runs the pinned `php -m` and returns the loaded module names in `extensions`. Names are lowercase, sorted and unique. An unverified answer fails with `program.version_unreadable` or `php.extensions_unreadable`, respectively.
+
 #### systemd.unit.read and restart parity
 
 `systemd.unit.read` and `systemd.unit.restart` with `"parity": true` keep the unit branch of `process.read_instance` and `process.restart` call for call. Each call is `systemctl <args> -- <unit>` in the executor's environment with its own limit, as each of the process family's calls had its own `timeout`; no deadline spans the order. Only `timeout`'s exit (124 or 137) marks a call as outlasting its limit. `unit` is a plain unit name, as above, for the read; the restart keeps its own rule for `template`.
@@ -1681,7 +1689,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `file.ensure.guest_stopped` | `file.ensure` | `require_stopped: true` on a guest file or directory checks its local Incus state before changing it. Revision guards and expected-absent file writes require a running guest and cannot combine with this option. |
 | `file.ensure.guest_link` | `file.ensure` | Guest `state: "link"` takes `target`, `uid`, and `gid`. A null target removes a link. An existing entry of another kind is kept. |
 | `incus.device.grow_only` | `incus.device.ensure` | `grow_only: true` raises an existing local root disk to a whole GiB minimum. Other fields must match, and growth requires a current Incus revision. |
-| `systemd.manager.ensure_environment_at` | `systemd.manager.ensure` | `environment: {name, value}`, `at` and `budget_ms` converge one guest manager environment variable and verify it after a change. |
+| `systemd.manager.ensure_environment_at` | `systemd.manager.ensure` | `environment: {name, value}`, `at` and `budget_ms` converge `NO_PROXY` or `no_proxy` in the guest manager and verify it after a change. |
 | `hostname.ensure_at` | `hostname.ensure` | `at`: one running Incus instance's `/etc/hostname` and its kernel name in its init's UTS namespace |
 | `dotenv.ensure_at` | `dotenv.ensure` | `at`: one file of at most 1 MiB; owner from the open file; the original stays linked until verified |
 | `dotenv.ensure_guest_report` | `dotenv.ensure` | `content`: a private blob of rendered lines, with a receipt of key names and status |
@@ -1704,6 +1712,7 @@ The `git` family (`crates/git`, agent 0.42.0, app-dev Nodes) holds the Git primi
 | `git.checkout` | `worktree`, optional `branch`, `start`, `rename_from`, `reset`, `clean`, `destructive`, `recreate`, `excludes_file`, `detach`, and `add` or `remove` with `repository` | `{"changes"}`, plus `branch` and `head` when the work tree is left on a branch or at a commit |
 | `git.config.ensure` | `scope` (`global` or `file`), `key`, `state`, `values`, `at` required for `global`, `file` with `scope` `file` (feature `git.config.file`), optional `keep_existing` | `{"values", "changes"}`, and `"reason"` on a `keep_existing` no-op |
 | `git.ref.ensure` | `repository`, `ref`, `state`, `commit` with `present`, and the required `expect` | `{"commit", "changes"}` |
+| `git.tree.read` | `repository`, a full `commit` ID, `budget_ms`, `limit` from 1 to 128, optional `skip` and `account` | Lists directories in tree order as `directories_hex`, with `next_skip` null at the end. An incomplete listing or a scan above 8 MiB fails. |
 | `git.worktree.read` | `worktree`, optional `against`, `budget_ms`, `renames` (feature `git.worktree.renames`), `counts_only` (feature `git.worktree.counts_only`), `lossy_names`, `untracked_except`, `heads_bound` and `stashes_except` (features `git.worktree.lossy_names`, `git.worktree.untracked_except`, `git.worktree.heads_bound`, `git.worktree.stashes_except`), `excludes_file` (feature `git.worktree.excludes_file`) | `{"state": "absent"}`, or the state of the work tree, or with `counts_only` its counts |
 | `git.bundle.ensure` | `repository`, `ref`, `exclude`, `path`, `mode` | `{"path", "sha256", "bytes", "heads", "prerequisites", "changes"}` |
 | `git.history.read` | `repository`, `budget_ms`, `queries`; the `ref`, `common_paths`, `count_set` and `reached` queries need features `git.history.ref`, `git.history.common_paths`, `git.history.count_set` and `git.history.reached`, and `reachable`'s `not_remotes`, `skip`, and `tips_refs` with blob lists need `git.history.reachable_not_remotes`, `git.history.reachable_skip` and `git.history.reachable_sets` | `{"answers"}` |
@@ -2132,6 +2141,8 @@ An executor with the `git` family reports these features (`orbit_executor_git::f
 
 | Feature | Action | Input it admits |
 | --- | --- | --- |
+| `git.host_account` | `git.fetch`, `git.checkout`, `git.history.read`, `git.worktree.read`, `git.tree.read` | `account: {name, uid, gid, home}` pins the non-root checkout identity against the current host passwd entry. A mismatch fails with `git.account_changed`. |
+| `git.checkout.lock_worktree` | `git.checkout` | `lock_worktree: true` holds the host checkout directory's nonblocking flock through checkout. Contention fails with `git.checkout_busy`. |
 | `git.worktree.renames` | `git.worktree.read` | `renames` |
 | `git.worktree.counts_only` | `git.worktree.read` | `counts_only` |
 | `git.worktree.lossy_names` | `git.worktree.read` | `lossy_names` |

@@ -524,8 +524,7 @@ fn ensure_manager_variable(
     let value = details.get("environment").filter(|value| value.is_object())
         .ok_or_else(|| invalid("manager environment must be an object"))?;
     let ManagerVariable { name, value } = parse(value)?;
-    if name.is_empty() || name.len() > 128 || name.as_bytes()[0].is_ascii_digit()
-        || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    if !matches!(name.as_str(), "NO_PROXY" | "no_proxy")
         || value.len() > 4096
         || !value.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_.,:/-%+@[]".contains(&byte))
     {

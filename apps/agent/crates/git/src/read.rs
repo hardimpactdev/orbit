@@ -31,6 +31,8 @@ struct ReadInput {
     /// The instance and user Git runs as, instead of the Node.
     #[serde(default, deserialize_with = "crate::given")]
     at: Option<crate::At>,
+    #[serde(default, deserialize_with = "crate::given")]
+    account: Option<crate::HostAccount>,
     /// The read's budget, 1 ms to 10 s: every call is killed at it.
     #[serde(default, deserialize_with = "crate::given")]
     budget_ms: Option<u64>,
@@ -228,6 +230,7 @@ pub fn worktree_read(system: &NodeSystem, input: &Value) -> Result<Worktree, Fai
         .transpose()?;
     let (except, stashes_except) = options(system, &input)?;
     let system = &system
+        .checkout_account(input.account.as_ref(), input.at.as_ref())?
         .targeted(input.at.as_ref(), input.budget_ms)?
         .excluding(excludes_file.as_deref());
     if system.probe(CODE, &tree)?.0 == crate::Entry::Missing {

@@ -252,6 +252,8 @@ actions! {
     GitHistoryRead = "git.history.read", Git, Node, read_only;
     /// Set one ref only from its expected old value, or delete it (ADR 0271 N3). Its target is the Node.
     GitRefEnsure = "git.ref.ensure", Git, Node, fenced;
+    /// Read bounded pages of the original directory path bytes of one Git commit.
+    GitTreeRead = "git.tree.read", Git, Node, read_only;
     /// Read the HEAD, branch and change counts of one work tree (ADR 0271 N3). Read-only. Its target is the Node.
     GitWorktreeRead = "git.worktree.read", Git, Node, read_only;
     /// Converge the host name of the machine the executor runs on: the kernel's and `/etc/hostname` (ADR 0271 N3). Its target is
@@ -366,6 +368,8 @@ actions! {
     PackageEnsure = "package.ensure", Host, Node, fenced;
     /// Read one Debian package coordinate and hold state. Its target is the Node.
     PackageRead = "package.read", Host, Node, read_only;
+    /// One pinned PHP interpreter's loaded extensions in a verified guest.
+    PhpExtensionsRead = "php.extensions.read", Host, Node, read_only;
     /// Read host OS release and machine architecture.
     PlatformRead = "platform.read", Host, Node, read_only;
     /// Converge one entry of the access list of one path (ADR 0271 N3). Its target is the Node.
