@@ -724,6 +724,8 @@ In a development Gateway, set `ORBIT_RUST_<FAMILY>_SOCKET` to select a private l
 
 Tool and Cluster writes enter the PHP controllers, which validate the request and admit Operations under the applicable Tool or Cluster hold.
 
+For record-only agent role changes, start the Rust candidate with `SPIKE_NODE_ROLES_SOCKET` and give the PHP Gateway the same path in `ORBIT_RUST_NODE_ROLES_SOCKET`. PHP checks the directed Node grant, validates the request and resolves keyed replays. The candidate shares the Gateway SQLite writer and the `node:<id>` hold. It records the terminal receipt and snapshots the notices in the transaction that changes the role. Run `orbit:engine-consume` with the Node roles socket setting so the Gateway publishes committed notices through its normal broadcaster.
+
 Set `ORBIT_RUST_ENGINE_SOCKET` to the worker's socket for Operations admitted with `state.engine.owner = rust`. The PHP consumer forwards their events and receipts to that worker and acknowledges each delivery after the worker confirms its transition. The stored owner continues to govern in-flight work after the public family switch changes. The Rust worker reads the Operation kind from its stored row and dispatches to the family’s registered handler. An unregistered Rust-owned kind returns an error so JetStream can retry the delivery. The development worker opens the existing Gateway database and connects to `SPIKE_NATS_URL` using `SPIKE_NATS_SEED_FILE` before binding its socket.
 
 ### Where the consumer runs

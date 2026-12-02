@@ -10,18 +10,9 @@ Swamp checks the HTTP receipt against an independent database observation, repea
 
 On the same Instance, append `pair` to any of the three commands above. The launcher
 builds the committed Rust candidate, stages it alongside the pinned PHP source,
-and runs the operation's `pair.yaml`. Each leg starts with a fresh migrated
-database and a fresh private namespace. The candidate HTTP listener is enabled
-locally with `SPIKE_NODE_ROLES=1`.
+and runs the operation's `pair.yaml`. Each leg starts with a fresh migrated database and a fresh private namespace. Both legs enter the ordinary PHP HTTP routes. The Rust leg hands validated, authorized role writes to a private per-fixture Unix socket.
 
-The pair compares public receipt fields apart from wall-clock timestamps,
-stored fingerprints, replay and conflicting-key behavior, assignment and client
-settings, and the absence of queued or engine work. Both runtimes are queried
-over loopback. For role add and remove, the fixture also stages the shared notice migration and
-PHP relay. It compares the complete NodeUpdated payload on the private orbit
-channel and checks that keyed replay adds no notice. The fixture uses Laravel's
-log broadcaster. Reverb and JetStream network delivery and public Gateway
-routing remain outside this pair.
+The pair compares public receipt fields apart from wall-clock timestamps, stored fingerprints, replay and conflicting-key behavior, assignment and client settings, and the absence of queued or engine work. It checks that a caller without the directed grant is refused, that a competing Node hold blocks the write, and that the expected owner recorded the receipt. The `pair` mode uses Laravel's log broadcaster. Use `live` for JetStream and Reverb.
 
 ## Live notices
 
@@ -32,4 +23,4 @@ SPIKE_NATS_BIN=/absolute/path/to/nats-server ./run-live.sh role_add live
 SPIKE_NATS_BIN=/absolute/path/to/nats-server ./run-live.sh role_remove live
 ```
 
-Each leg starts a private JetStream store and Reverb server. A separate fixture Gateway identity authorizes the `private-orbit` subscription, and the role caller uses its directed grant to the target. The pair compares the complete envelope delivered to the WebSocket subscriber with the stored JetStream envelope. It checks the payload against PHP and checks that keyed replay adds no notice. The Swamp cleanup job retires the leg directories, and the launcher verifies removal of the repository.
+Each leg starts a private JetStream store and Reverb server. The Rust leg also runs the Gateway engine consumer to relay committed notices. A separate fixture Gateway identity authorizes the `private-orbit` subscription, and the role caller uses its directed grant to the target. The pair compares the complete envelope delivered to the WebSocket subscriber with the stored JetStream envelope. It checks the payload against PHP and checks that keyed replay adds no notice. The Swamp cleanup job retires the leg directories, and the launcher verifies removal of the repository.
