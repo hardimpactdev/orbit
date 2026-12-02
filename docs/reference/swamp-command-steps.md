@@ -19,6 +19,8 @@ Migrated Schedule log reads use the native vault key: `nckrtl-process-command-as
 
 Recorded reads such as [`node:metrics`](/cli/node/metrics) do not use command steps. The Gateway reads its saved observation and agent state without creating an Operation, starting a workflow, or asking Swamp to collect a fresh sample.
 
+Reconciliation checks recorded engine ownership before it selects a native result. [Preference-only Metrics exporter Operations](/reference/gateway-engine#preference-only-metrics-exporter-operations-in-the-development-spike) recover a pending engine start without reading workflow history.
+
 ## Secret inputs
 
 Call `executionCopy(string $vault, string $key, string $value): array{vault:string,key:string}` when the source value changes. The value is a sensitive parameter. The helper sends one native `vault.put` request over the authenticated TLS WebSocket and retains only a synchronization digest. The value is in `payload.value`, never process arguments. It accepts only a matching vault/key acknowledgement from a `local_encryption` vault before recording synchronization. Pass the returned descriptor in `execution_secrets`; never pass a secret value in workflow inputs.
