@@ -47,7 +47,7 @@ final class ProjectMaintenanceController extends Controller
     #[StartsOperation('project.routine', requiresKey: true)]
     public function routine(ProjectMaintenanceRequest $request, Project $project, ProjectMaintenanceIntent $intent): JsonResponse
     {
-        $operation = $intent->start($project, 'routine', $request->attributes->getString('orbit.request_id'));
+        $operation = $intent->start($project, 'routine', $request->attributes->getString('orbit.request_id'), manual: true);
 
         return response()->json(['data' => OperationData::fromModel($operation)->toArray(), 'meta' => ['request_id' => $request->attributes->getString('orbit.request_id')]], 202);
     }

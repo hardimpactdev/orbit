@@ -272,7 +272,7 @@
     },
     "project.routine": {
       "blockers": [
-        "PHP keyed manual qualification, durable owner binding and ordinary Gateway comparison"
+        "Complete the configured Project family socket comparison with native stock dispatch and durable bus delivery."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:37:58Z",
@@ -368,11 +368,21 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:47:29.348Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/project/selector-pair.yaml"
+        },
+        {
+          "case_id": "project-routine-fulfilled-worker-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/project/routine/evidence/worker-pair.json",
+          "notes": "Paired durable parity for the fulfilled manual Routine using PHP admission and the real Rust worker. Public Project socket and native run dispatch are outside this fixture.",
+          "php_vs_rust_parity": true,
+          "run_id": "5ea1deaf-179f-497d-8584-53dafbedf686",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:53:52.032Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/project/routine/worker-pair.yaml"
         }
       ]
     }
   },
   "owner_instance": "mig-conn-tasks",
   "schema_version": 1,
-  "updated_at": "2026-12-02T14:47:29.348Z"
+  "updated_at": "2026-12-02T15:53:52.032Z"
 }

@@ -1,13 +1,13 @@
 # Project Phase 2
 
-The Project module exposes `project::ENGINE_HANDLER` for `project.detect` and `project.routine`. Register it by declaring `mod project;` outside the test gate and adding `project::ENGINE_HANDLER` to `conn_tasks::ENGINE_HANDLERS`. The handler uses the existing engine event socket. These operations have zero machine steps.
+The Project module exposes `project::ENGINE_HANDLER` for `project.detect`, `project.observe`, `project.pr_merge` and `project.routine`. Register it by declaring `mod project;` outside the test gate and adding `project::ENGINE_HANDLER` to `conn_tasks::ENGINE_HANDLERS`. The handler uses the existing engine event socket. These operations have zero machine steps.
 
 The worker expects a version 1 Operation with a Project target and a durable Rust binding. The binding uses `state.swamp_run_id = "engine-<id>"`, `state.engine.owner = "rust"` and `state.engine.local_plan` equal to the admitted kind, with the original budget and deadline and `start_pending = true`. The worker acquires the SQLite writer before reading that binding or projection rows. It settles the Operation and releases any lock in the same transaction as projection. Terminal replay leaves subsequent inspection writes intact. Cancellation or expiry that wins before projection leaves the inspection untouched.
 
 | Operation | Rust implementation | Remaining integration |
 | --- | --- | --- |
 | `project.detect` | Projects fresh, unchanged manifest evidence and retains the registry fields already in SQLite. Applies the settings-drift verdict after the inspection write. | PHP needs to persist the attempt-bound collector output as `state.engine.project_detect`, including the admitted Project snapshot and actual prefix from the original attempt. It also needs authenticated continuation for changed evidence and prefix failure handling. |
-| `project.routine` | Uses the captured Project, groups and UTC admission instant to settle the already fulfilled weekly slot with zero group requests. | PHP needs a keyed manual qualification and owner binding before it wakes Rust. |
+| `project.routine` | Uses the captured Project, groups and UTC admission instant to settle the already fulfilled weekly slot with zero group requests. | PHP binds the keyed fulfilled manual case during admission and wakes Rust after commit. See [Project worker integration](worker-integration.md#routine-rollout). |
 | `project.observe` | PHP remains the active owner. | Bind watched PR evidence and the authoritative findings revision to the captured groups. Establish child eligibility before handing execution to Rust. |
 | `project.pr_merge` | PHP remains the active owner. | Persist the expected-head squash claim under the Project lock. Provide a scoped installation-token grant and revoke, with authoritative PR readback after an ambiguous PUT. |
 
