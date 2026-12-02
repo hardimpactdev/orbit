@@ -5,7 +5,7 @@
     "conn.environment_renew": {
       "blockers": [
         "Guest-local session issuer with private recipient-bound result and uncertain-issue recovery.",
-        "Live Conn 0.7.0 provider effects and PHP–Rust parity remain unverified."
+        "Live Conn 0.7.0 provider effects and PHP\u2013Rust parity remain unverified."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:50Z",
@@ -46,7 +46,7 @@
     "conn.environment_restart": {
       "blockers": [
         "Guest member guard and journaled restart with coherent activity and configuration checks.",
-        "Live Conn 0.7.0 provider effects and PHP–Rust parity remain unverified."
+        "Live Conn 0.7.0 provider effects and PHP\u2013Rust parity remain unverified."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:50Z",
@@ -86,8 +86,7 @@
     },
     "conn.gateway_sessions_revoke": {
       "blockers": [
-        "Trusted bounded Conn session-list and revoke transport with exact cleanup revision settlement.",
-        "Live Conn 0.7.0 provider effects and PHP–Rust parity remain unverified."
+        "Bind the stock admission and credential snapshot to a durable Rust effect attempt, project completion, and verify live paired parity."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:50Z",
@@ -101,13 +100,16 @@
       },
       "family": "conn",
       "implementation": {
-        "commit": null,
+        "commit": "2388a9183d45156d87e3d5ef347bf36a8efc1ecd",
         "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/families/conn_tasks/conn.rs"
+          "spikes/laravel-rust-queue/src/families/conn_tasks/conn.rs",
+          "spikes/laravel-rust-queue/src/families/conn_tasks/conn/gateway.rs",
+          "spikes/laravel-rust-queue/src/families/conn_tasks/conn/http.rs",
+          "spikes/laravel-rust-queue/src/families/conn_tasks/conn/selection.rs"
         ],
         "status": "in_progress",
-        "uses_laravel_rust_012": false,
+        "uses_laravel_rust_012": true,
         "uses_orbit_nats": false
       },
       "kind": "conn.gateway_sessions_revoke",
@@ -132,12 +134,22 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T13:58:11.168Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/pairing_revoke/component-proof.yaml"
+        },
+        {
+          "case_id": "conn-php-rust-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/paired/evidence/contracts.json",
+          "notes": "Paired stock PHP fixtures and Rust loopback or settlement contracts. Live Gateway parity remains unverified.",
+          "php_vs_rust_parity": false,
+          "run_id": "22ad4f92-677e-4988-9ce6-144a52a63214",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:29:10.810Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/paired/proof.yaml"
         }
       ]
     },
     "conn.launch": {
       "blockers": [
-        "Bound inspect and dispatch children with guest-equivalent authority and exact-attempt settlement."
+        "Typed inspect, first-message send, and authoritative readback under the exact guest-local incarnation witness."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:37:58Z",
@@ -151,11 +163,17 @@
       },
       "family": "conn",
       "implementation": {
-        "commit": null,
-        "missing_primitives": [],
-        "rust_modules": [],
+        "commit": "2388a9183d45156d87e3d5ef347bf36a8efc1ecd",
+        "missing_primitives": [
+          "Guest-equivalent typed Conn launch inspection, first-message send, and exact-incarnation acceptance readback."
+        ],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/conn_tasks/conn.rs",
+          "spikes/laravel-rust-queue/src/families/conn_tasks/conn/gateway.rs",
+          "spikes/laravel-rust-queue/src/families/conn_tasks/conn/launch.rs"
+        ],
         "status": "blocked",
-        "uses_laravel_rust_012": false,
+        "uses_laravel_rust_012": true,
         "uses_orbit_nats": false
       },
       "kind": "conn.launch",
@@ -170,6 +188,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T13:34:32.639Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/launch/proof.yaml"
+        },
+        {
+          "case_id": "conn-php-rust-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/paired/evidence/contracts.json",
+          "notes": "Paired stock PHP fixtures and Rust loopback or settlement contracts. Live Gateway parity remains unverified.",
+          "php_vs_rust_parity": false,
+          "run_id": "22ad4f92-677e-4988-9ce6-144a52a63214",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:29:10.810Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/paired/proof.yaml"
         }
       ]
     },
@@ -255,8 +283,7 @@
     },
     "conn.pairing_create": {
       "blockers": [
-        "Provider issuance correlation/replay after a lost response and private vault custody.",
-        "Live Conn 0.7.0 provider effects and PHP–Rust parity remain unverified."
+        "Bind the stock admission and credential snapshot to a durable Rust effect attempt, project completion, and verify live paired parity."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:50Z",
@@ -270,15 +297,19 @@
       },
       "family": "conn",
       "implementation": {
-        "commit": null,
+        "commit": "2388a9183d45156d87e3d5ef347bf36a8efc1ecd",
         "missing_primitives": [],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/conn_tasks/conn.rs",
+          "spikes/laravel-rust-queue/src/families/conn_tasks/conn/gateway.rs",
+          "spikes/laravel-rust-queue/src/families/conn_tasks/conn/http.rs"
+        ],
+        "status": "in_progress",
+        "uses_laravel_rust_012": true,
         "uses_orbit_nats": false
       },
       "kind": "conn.pairing_create",
-      "stage": "blocked",
+      "stage": "in_progress",
       "swamp_proofs": [
         {
           "case_id": "conn-pairing-create-php-baseline",
@@ -289,13 +320,22 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T13:36:26.253Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/pairing_create/proof.yaml"
+        },
+        {
+          "case_id": "conn-php-rust-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/paired/evidence/contracts.json",
+          "notes": "Paired stock PHP fixtures and Rust loopback or settlement contracts. Live Gateway parity remains unverified.",
+          "php_vs_rust_parity": false,
+          "run_id": "22ad4f92-677e-4988-9ce6-144a52a63214",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:29:10.810Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/paired/proof.yaml"
         }
       ]
     },
     "conn.pairing_revoke": {
       "blockers": [
-        "Trusted bounded Conn session-list and revoke transport with PHP selection and result classification.",
-        "Live Conn 0.7.0 provider effects and PHP–Rust parity remain unverified."
+        "Bind the stock admission and credential snapshot to a durable Rust effect attempt, project completion, and verify live paired parity."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:50Z",
@@ -309,13 +349,16 @@
       },
       "family": "conn",
       "implementation": {
-        "commit": null,
+        "commit": "2388a9183d45156d87e3d5ef347bf36a8efc1ecd",
         "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/families/conn_tasks/conn.rs"
+          "spikes/laravel-rust-queue/src/families/conn_tasks/conn.rs",
+          "spikes/laravel-rust-queue/src/families/conn_tasks/conn/gateway.rs",
+          "spikes/laravel-rust-queue/src/families/conn_tasks/conn/http.rs",
+          "spikes/laravel-rust-queue/src/families/conn_tasks/conn/selection.rs"
         ],
         "status": "in_progress",
-        "uses_laravel_rust_012": false,
+        "uses_laravel_rust_012": true,
         "uses_orbit_nats": false
       },
       "kind": "conn.pairing_revoke",
@@ -340,13 +383,22 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T13:58:11.168Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/pairing_revoke/component-proof.yaml"
+        },
+        {
+          "case_id": "conn-php-rust-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/paired/evidence/contracts.json",
+          "notes": "Paired stock PHP fixtures and Rust loopback or settlement contracts. Live Gateway parity remains unverified.",
+          "php_vs_rust_parity": false,
+          "run_id": "22ad4f92-677e-4988-9ce6-144a52a63214",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:29:10.810Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/paired/proof.yaml"
         }
       ]
     },
     "conn.session_hold": {
       "blockers": [
-        "Provider correlation for lost issuance and redemption responses, plus private credential custody.",
-        "Live Conn 0.7.0 provider effects and PHP–Rust parity remain unverified."
+        "Bind the stock admission and credential snapshot to a durable Rust effect attempt, project completion, and verify live paired parity."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:50Z",
@@ -360,15 +412,19 @@
       },
       "family": "conn",
       "implementation": {
-        "commit": null,
+        "commit": "2388a9183d45156d87e3d5ef347bf36a8efc1ecd",
         "missing_primitives": [],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/conn_tasks/conn.rs",
+          "spikes/laravel-rust-queue/src/families/conn_tasks/conn/gateway.rs",
+          "spikes/laravel-rust-queue/src/families/conn_tasks/conn/http.rs"
+        ],
+        "status": "in_progress",
+        "uses_laravel_rust_012": true,
         "uses_orbit_nats": false
       },
       "kind": "conn.session_hold",
-      "stage": "blocked",
+      "stage": "in_progress",
       "swamp_proofs": [
         {
           "case_id": "conn-session-hold-php-baseline",
@@ -379,6 +435,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T13:38:06.457Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/session_hold/proof.yaml"
+        },
+        {
+          "case_id": "conn-php-rust-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/paired/evidence/contracts.json",
+          "notes": "Paired stock PHP fixtures and Rust loopback or settlement contracts. Live Gateway parity remains unverified.",
+          "php_vs_rust_parity": false,
+          "run_id": "22ad4f92-677e-4988-9ce6-144a52a63214",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:29:10.810Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/paired/proof.yaml"
         }
       ]
     }
