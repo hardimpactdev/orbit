@@ -14,6 +14,7 @@ use App\Infrastructure\MachineSoftware\CurrentRecipe;
 use App\Models\InstanceRuntime;
 use App\Models\Node;
 use App\Models\Operation;
+use App\Support\ValidatedData;
 use Orbit\Extensions\Conn\Data\ConnLaunchRequestData;
 use Orbit\Extensions\Conn\Models\ConnLaunchIntent;
 use SodiumException;
@@ -84,10 +85,12 @@ final readonly class ConnLaunchReceiptPlan
     /** @param array<string, mixed> $target */
     public function inspect(Operation $operation, array $target): void
     {
+        $server = ValidatedData::object($target['server'] ?? null);
+        $environmentId = ValidatedData::string($server['environment_id'] ?? null);
         $this->plans->bind($operation, [self::Step => [
             'action' => self::Inspect,
             'input' => [...$target, 'workspace' => '/srv/workspace', 'seal_to' => ExecutorOrderSigner::fromConfig()->sealRecipient()],
-            'receipt_expect' => ['environment_id' => $target['server']['environment_id']],
+            'receipt_expect' => ['environment_id' => $environmentId],
         ]]);
     }
 
@@ -98,7 +101,8 @@ final readonly class ConnLaunchReceiptPlan
     {
         $encoded = ConnLaunchIntent::query()->findOrFail($parent->id)->dispatch;
         $frozen = $encoded === null ? null : json_decode($encoded, flags: JSON_THROW_ON_ERROR);
-        $recipient = $this->recipient($parent->node_id);
+        $nodeId = $parent->node_id;
+        $recipient = $nodeId === null ? null : $this->recipient($nodeId);
         if (! $frozen instanceof stdClass || $recipient === null) {
             return null;
         }

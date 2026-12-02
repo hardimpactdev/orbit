@@ -126,7 +126,8 @@ final readonly class ConnLaunchNativeProjection implements DirectOperationProjec
 
         $catalog = ValidatedData::object(json_decode(ExecutorOrderSigner::fromConfig()->open(
             ValidatedData::string($receipt['sealed_catalog'] ?? null)), true, flags: JSON_THROW_ON_ERROR));
-        $selection = ConnLaunchProviderSelection::select($catalog, $intent['requested_provider'] ?? null);
+        $requested = $intent['requested_provider'] ?? null;
+        $selection = ConnLaunchProviderSelection::select($catalog, is_string($requested) ? $requested : null);
         if ($selection === null) {
             throw new RuntimeException('conn.launch_workspace_failed');
         }

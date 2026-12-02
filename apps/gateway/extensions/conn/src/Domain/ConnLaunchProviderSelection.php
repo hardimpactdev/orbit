@@ -90,8 +90,13 @@ final class ConnLaunchProviderSelection
     /** @param array<string,mixed> $provider */
     private static function model(array $provider): ?string
     {
+        $models = $provider['models'] ?? null;
+        $driver = $provider['driver'] ?? null;
+        if (! is_array($models) || ! is_string($driver)) {
+            return null;
+        }
         $firstCustom = $firstStandard = null;
-        foreach ($provider['models'] as $model) {
+        foreach ($models as $model) {
             if (! is_array($model) || ! is_string($slug = $model['slug'] ?? null)) {
                 continue;
             }
@@ -104,6 +109,6 @@ final class ConnLaunchProviderSelection
             $firstCustom ??= $slug;
         }
 
-        return $firstStandard ?? $firstCustom ?? self::Defaults[$provider['driver']] ?? null;
+        return $firstStandard ?? $firstCustom ?? self::Defaults[$driver] ?? null;
     }
 }

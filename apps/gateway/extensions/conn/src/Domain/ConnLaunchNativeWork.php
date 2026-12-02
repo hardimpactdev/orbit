@@ -14,6 +14,7 @@ use App\Infrastructure\Swamp\SwampDispatch;
 use App\Infrastructure\Swamp\SwampScheduleWorkflows;
 use App\Models\Instance;
 use App\Models\Operation;
+use App\Support\ValidatedData;
 use Illuminate\Support\Facades\DB;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
 use stdClass;
@@ -78,8 +79,9 @@ final readonly class ConnLaunchNativeWork
         $recover = $intent['action'] === 'reconcile-launch';
         $previous = $recover ? self::attempt($launch, 'launch_dispatch_operation_id') : null;
         $rustRecovery = $previous !== null && RustReceiptPlan::owns($previous);
-        $target = $recover ? ($rustRecovery ? $previous->state['conn_launch_guest'] : null)
-            : $this->receipts->target($launch, $runtime, $environmentId ?? ($intent['environment_id'] ?? null));
+        $environmentId ??= is_string($intent['environment_id'] ?? null) ? $intent['environment_id'] : null;
+        $target = $recover ? ($rustRecovery ? ValidatedData::object($previous->state['conn_launch_guest'] ?? null) : null)
+            : $this->receipts->target($launch, $runtime, $environmentId);
 
         return $this->idempotency->under($kind, $key, hash('sha256', $kind."\0".$key),
             function () use ($kind, $instance, $launch, $input, $target, $recover): Operation {
@@ -92,7 +94,7 @@ final readonly class ConnLaunchNativeWork
                         $step = $this->receipts->dispatch($launch, $operation->id, $target, $recover);
                         if ($step !== null) {
                             $this->receipts->bindDispatch($operation, $step);
-                            $this->store->change($operation, ['state' => [...$operation->state, 'conn_launch_guest' => $target]]);
+                            $this->store->change($operation, ['state' => [...($operation->state ?? []), 'conn_launch_guest' => $target]]);
                         } elseif ($recover) {
                             throw new \LogicException('The frozen Conn acceptance read cannot be sealed for the admitted Node.');
                         } else {
