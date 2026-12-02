@@ -3,6 +3,8 @@ use orbit_executor_core::executor::ORDER_EXPIRED;
 use orbit_nats::machine::Outcome;
 
 const REMOVE_FAILED: &str = "database.server_remove_failed";
+const REMOVE_INCOMPLETE: &str = "database.server_remove_incomplete";
+const READBACK_MISMATCH: &str = "docker.readback_mismatch";
 
 static DEFINITION: Definition = Definition {
     kind: "database.test",
@@ -18,7 +20,7 @@ static DEFINITION: Definition = Definition {
                 Outcome::Output { stdout } if stdout == "observed" => Some(json!(stdout)),
                 _ => None,
             },
-            failure_code: REMOVE_FAILED,
+            failure_code: |_| REMOVE_FAILED,
         },
         StepDefinition {
             name: "ensure",
@@ -30,7 +32,10 @@ static DEFINITION: Definition = Definition {
                 (prior == Some(&json!("observed")) && matches!(outcome, Outcome::Applied { .. }))
                     .then(|| json!({"backend":"absent"}))
             },
-            failure_code: REMOVE_FAILED,
+            failure_code: |raw| match raw {
+                Some(READBACK_MISMATCH) => REMOVE_INCOMPLETE,
+                _ => REMOVE_FAILED,
+            },
         },
     ],
     project: |tx, _, proof| {
@@ -47,10 +52,10 @@ static DEFINITION: Definition = Definition {
                 .bind(code)
                 .statement()
                 .await?;
-            Ok(if step == "inspect" {
-                "Inspect fixture"
-            } else {
-                "Remove fixture"
+            Ok(match (step, code) {
+                ("inspect", _) => "Inspect fixture",
+                (_, REMOVE_INCOMPLETE) => "Check it is gone",
+                _ => "Remove fixture",
             })
         })
     }),
@@ -293,4 +298,24 @@ async fn unpublished_deadline_projects_failure_with_public_step_name() {
             );
         })
         .await;
+}
+
+#[tokio::test]
+async fn receipt_failure_maps_executor_code_before_projection() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    setup(&file).scope(async || {
+        admit().await;
+        let db = gateway_db().unwrap();
+        db.query("update operation_engine_steps set status='done',output=?,done_ms=? where name='inspect'")
+            .bind(json!("observed").to_string()).bind(bus::now_ms()).statement().await.unwrap();
+        published("ensure").await;
+        on_receipt(&DEFINITION, 9, json!({
+            "status":"failed","operation":"1:ensure","target":"9",
+            "action":"docker.container.ensure","code":READBACK_MISMATCH
+        })).await.unwrap();
+        assert_eq!(db.query("select failed_step from operations where status='failed' and lock_key is null")
+            .scalar::<String>().await.unwrap().as_deref(), Some("Check it is gone"));
+        assert_eq!(db.query("select error_code from resource").scalar::<String>().await.unwrap().as_deref(),
+            Some(REMOVE_INCOMPLETE));
+    }).await;
 }

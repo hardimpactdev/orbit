@@ -45,7 +45,7 @@ pub(super) struct StepDefinition {
     pub resend_ms: i64,
     pub order_input: fn(&Value, Option<&Value>) -> laravel::Result<Value>,
     pub evidence: fn(&Value, Option<&Value>, orbit_nats::machine::Outcome) -> Option<Value>,
-    pub failure_code: &'static str,
+    pub failure_code: fn(Option<&str>) -> &'static str,
 }
 
 #[derive(laravel::db::FromRow)]
@@ -298,7 +298,7 @@ pub(super) async fn advance(def: &Definition, id: i64, deadline: bool) -> larave
                 let (status, code) = if cancelled {
                     ("cancelled", "operation.cancelled")
                 } else {
-                    ("failed", run.spec.failure_code)
+                    ("failed", (run.spec.failure_code)(None))
                 };
                 fail_run(&mut tx, id, def, &mut run, status, code).await?;
                 return tx.commit().await;
@@ -465,13 +465,16 @@ pub(super) async fn on_receipt(def: &Definition, node: i64, line: Value) -> lara
         let Some(outcome) = receipt::outcome(&line, &run) else {
             return Ok(());
         };
-        let proof = if let orbit_nats::machine::Outcome::Failed { .. } = outcome {
-            None
-        } else {
-            (run.spec.evidence)(&run.intent, run.previous.as_ref(), outcome)
+        let proof = match outcome {
+            orbit_nats::machine::Outcome::Failed { code, .. } => {
+                let code = (run.spec.failure_code)(Some(&code));
+                fail_run(&mut tx, id, def, &mut run, "failed", code).await?;
+                return tx.commit().await;
+            }
+            outcome => (run.spec.evidence)(&run.intent, run.previous.as_ref(), outcome),
         };
         let Some(proof) = proof else {
-            let code = run.spec.failure_code;
+            let code = (run.spec.failure_code)(None);
             fail_run(&mut tx, id, def, &mut run, "failed", code).await?;
             return tx.commit().await;
         };
