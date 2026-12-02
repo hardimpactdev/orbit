@@ -50,8 +50,12 @@ final readonly class ConnHeldSessions
      */
     public function withdraw(ConnPairing $pairing): void
     {
-        // The row as it is now, so a session stored after the caller read it is cleared too.
-        $pairing = ConnPairing::query()->lockForUpdate()->findOrFail($pairing->id);
+        // The row as it is now, so a session stored after the caller read it is cleared too. One removed meanwhile, with an
+        // unregistered server or a destroyed Instance, owes nothing here.
+        $pairing = ConnPairing::query()->lockForUpdate()->find($pairing->id);
+        if (! $pairing instanceof ConnPairing) {
+            return;
+        }
         $pairing->forceFill(['session' => null, 'withdrawn_at' => $pairing->withdrawn_at ?? Carbon::now()])->save();
         DB::afterCommit(static fn () => app(ConnOwedWork::class)->advance($pairing->conn_environment_id));
     }
@@ -224,7 +228,7 @@ final readonly class ConnHeldSessions
     public function revokeNext(int $environment): ?Operation
     {
         $owed = ConnPairing::query()->where('conn_environment_id', $environment)->where('held', true)->whereNotNull('withdrawn_at')
-            ->where(static fn ($query) => $query->whereNull('session_expires_at')->orWhere('session_expires_at', '>', Carbon::now()))
+            ->where(static fn ($query) => $query->whereNull('session_expires_at')->orWhere('session_expires_at', '>', Carbon::now())->orWhereNotNull('extending_at'))
             ->whereNotIn('id', Operation::query()->where('kind', self::Kind)->where('target_type', 'conn_pairing')
                 ->whereNotIn('status', OperationStatus::terminalValues())->select('target_id'))->orderBy('id')->first();
 
@@ -233,11 +237,12 @@ final readonly class ConnHeldSessions
 
     /**
      * A withdrawn session past its end owes nothing: T3 refuses it already. One whose end is unknown, as a hold of unknown outcome
-     * leaves it, may never end, so it owes its revoke until a revoke by its pairing id covers it.
+     * leaves it, may never end, so it owes its revoke until a revoke by its pairing id covers it. So does one with an extension in
+     * flight or of unknown outcome: the server may have moved its end (/reference/conn#session-lifetimes).
      */
     public function settleEnded(CarbonImmutable $now): void
     {
-        ConnPairing::query()->where('held', true)->whereNotNull('withdrawn_at')->where('session_expires_at', '<=', $now)
+        ConnPairing::query()->where('held', true)->whereNotNull('withdrawn_at')->whereNull('extending_at')->where('session_expires_at', '<=', $now)
             ->update(['session' => null, 'withdrawn_at' => null, 'revoked_at' => $now]);
     }
 }

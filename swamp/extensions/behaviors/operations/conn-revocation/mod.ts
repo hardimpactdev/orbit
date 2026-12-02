@@ -131,7 +131,9 @@ export async function readReplies(
             valid = false;
         }
     }
-    const unmatched = family === "session" &&
+    // Unmatched claims the server answered every revoke and still revoked nothing of a pairing. A request that timed out, was
+    // refused or left an unreadable reply proves nothing of its session, so its receipt stays a retryable failure.
+    const unmatched = family === "session" && valid &&
         ((pairings.length > 0 && revoked === 0) ||
             pairings.some((pairing) =>
                 pairing.delivered &&
@@ -150,7 +152,7 @@ export async function readReplies(
 }
 export const behavior = {
     type: "@nckrtl/conn-revocation-plan",
-    version: "2026.11.14.1",
+    version: "2026.12.02.1",
     resources: {
         private: {
             schema: z.object({ directory: Directory, reader: z.string() }),

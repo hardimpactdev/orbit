@@ -6,6 +6,7 @@ namespace Orbit\Extensions\Conn\Domain;
 
 use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Instances\InstanceState;
+use App\Domain\Nodes\NodeAccessAuthorizer;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Models\InstanceRuntime;
@@ -45,9 +46,17 @@ final readonly class ConnOwedWork
         }
         $this->held->settleEnded(CarbonImmutable::now());
         $this->held->revokeNext($environment->id);
-        if ($environment->cleanup_version > $environment->cleanup_completed_version && $environment->node_id !== null) {
+        if ($environment->cleanup_version > $environment->cleanup_completed_version) {
+            // A server whose registering Node was removed is cleaned up for the Gateway Node; with none active, nothing can be.
+            $caller = ($environment->node_id === null ? null : Node::query()->find($environment->node_id))
+                ?? (($gateway = app(NodeAccessAuthorizer::class)->activeGatewayId()) === null ? null : Node::query()->find($gateway));
+            if (! $caller instanceof Node) {
+                Log::info('conn.cleanup_deferred', ['environment_id' => $environment->environment_id, 'error_code' => 'conn.gateway_missing']);
+
+                return;
+            }
             try {
-                app(AdmitConnCleanupAction::class)->execute($environment, Node::query()->findOrFail($environment->node_id));
+                app(AdmitConnCleanupAction::class)->execute($environment, $caller);
             } catch (ResourceOperationException $error) {
                 Log::info('conn.cleanup_deferred', ['environment_id' => $environment->environment_id, 'error_code' => $error->errorCode]);
             }

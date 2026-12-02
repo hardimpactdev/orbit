@@ -8,7 +8,8 @@ use Carbon\CarbonImmutable;
 use SensitiveParameter;
 
 /**
- * The Conn Server's session lifetime calls ([Session lifetimes](/reference/conn#session-lifetimes)). Every method throws
+ * The Conn Server's session lifetime calls ([Session lifetimes](/reference/conn#session-lifetimes)) and the client session calls that
+ * an unregistered host server's owed revoke uses ([Unregister a host server](/reference/conn#unregister-a-host-server)). Every method throws
  * T3ServerException when the server is unreachable or refuses the call.
  */
 interface ConnServerLifetimes
@@ -21,4 +22,14 @@ interface ConnServerLifetimes
 
     /** POST /api/auth/logout: revokes the bearer's own session. */
     public function revokeSelf(string $baseUrl, #[SensitiveParameter] string $bearer): void;
+
+    /**
+     * GET /api/auth/clients: the server's client sessions, as the bearer's `access:read` sees them.
+     *
+     * @return list<array{session_id: string, subject: ?string, label: ?string, current: bool}>
+     */
+    public function clients(string $baseUrl, #[SensitiveParameter] string $bearer): array;
+
+    /** POST /api/auth/clients/revoke: revokes another session; false when the server no longer had it. */
+    public function revokeClient(string $baseUrl, #[SensitiveParameter] string $bearer, string $sessionId): bool;
 }

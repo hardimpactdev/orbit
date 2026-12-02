@@ -5,11 +5,13 @@ declare(strict_types=1);
 namespace Orbit\Extensions\Conn\Actions;
 
 use App\Domain\Nodes\NodeAccessAuthorizer;
+use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Shared\ResourceOperationException;
 use App\Models\Node;
 use App\Models\Operation;
 use App\Support\ValidatedData;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -64,14 +66,27 @@ final readonly class RegisterConnEnvironmentAction
             if ($this->cleanupMarker($environment->id) !== $marker || $environment->id !== $prior?->id || ($environment->exists ? $environment->cleanup_version : null) !== $revision) {
                 throw new ResourceOperationException('conn.environment_changed', 'The environment changed during session validation. Register again.', 409);
             }
+            // An open Conn Operation froze the old URL at its admission and reads the admin session at its start, so a move now would
+            // send the new session to the old address.
+            if ($environment->exists && $environment->url !== $data->url && $this->running($environment)) {
+                throw new ResourceOperationException('operation.target_busy', "A Conn operation runs against {$environment->label} at its registered URL. Register the new URL once it ends.", 409);
+            }
 
             $environment->fill(['label' => $data->label, 'url' => $data->url, 'node_id' => $node->id,
                 'server_version' => $descriptor->serverVersion, 'admin_session' => $session->token,
                 'admin_session_expires_at' => $session->expiresAt, 'registered_at' => $now,
                 'cleanup_version' => $environment->cleanup_version + 1])->save();
-            // A host server that registers again with the bearer it kept uses that session again, so the Gateway no longer owes its revoke.
-            ConnOwedGatewayRevoke::query()->where(fn ($owed) => $owed->where('environment_id', $data->environmentId)->orWhere('url', $data->url))->get()
-                ->filter(fn (ConnOwedGatewayRevoke $owed): bool => hash_equals($owed->admin_session, $session->token))->each->delete();
+            // A host server that registers again with the bearer it kept uses that session again, so the Gateway no longer owes its
+            // logout. The held sessions of the earlier registration stay owed: the reconcile revokes them with that session and then,
+            // finding it registered, sends no logout ([Unregister a host server](/reference/conn#unregister-a-host-server)).
+            foreach (ConnOwedGatewayRevoke::query()->where(fn ($owed) => $owed->where('environment_id', $data->environmentId)->orWhere('url', $data->url))->get()
+                ->filter(fn (ConnOwedGatewayRevoke $owed): bool => hash_equals($owed->admin_session, $session->token)) as $owed) {
+                if (($owed->held_labels ?? []) === []) {
+                    $owed->delete();
+                } else {
+                    $owed->forceFill(['url' => $data->url, 'admin_session_expires_at' => $session->expiresAt])->save();
+                }
+            }
 
             DB::afterCommit(function () use ($environment, $node): void {
                 try {
@@ -105,6 +120,15 @@ final readonly class RegisterConnEnvironmentAction
         }
 
         throw new ResourceOperationException('conn.environment_owned', "Another Node registered environment {$prior->environment_id}.", 409);
+    }
+
+    /** Whether a Conn Operation that names the server has not ended. */
+    private function running(ConnEnvironment $environment): bool
+    {
+        return Operation::query()->where('kind', '>=', 'conn.')->where('kind', '<', 'conn/')->whereNotIn('status', OperationStatus::terminalValues())
+            ->where(static fn (Builder $query): Builder => $query->where('input->conn_environment_id', $environment->id)
+                ->orWhere('lock_key', OperationStore::lockKey('conn_environment', $environment->id)))
+            ->exists();
     }
 
     /** A revocation during validation may revoke the candidate; never store that stale candidate. */

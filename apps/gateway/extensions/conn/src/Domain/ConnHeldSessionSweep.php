@@ -31,7 +31,9 @@ final readonly class ConnHeldSessionSweep
     {
         $now ??= CarbonImmutable::now();
         $admitted = [];
-        foreach (ConnPairing::query()->where('held', true)->whereNull('withdrawn_at')->whereNull('revoked_at')->with(['node', 'environment.node'])->get() as $pairing) {
+        foreach (ConnPairing::query()->where('held', true)->whereNull('withdrawn_at')->whereNull('revoked_at')->whereHas('node')->whereHas('environment')
+            ->with(['node', 'environment.node'])->get() as $pairing) {
+            // A server unregistered since the read took its pairings with it; withdraw() finds no row then.
             if (! $this->access->allows($pairing->node, $pairing->environment)) {
                 DB::transaction(fn () => $this->held->withdraw($pairing));
             }

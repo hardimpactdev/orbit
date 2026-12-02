@@ -36,9 +36,18 @@ final readonly class AdmitConnSessionHoldAction
         return $this->admit($node, $environment, null);
     }
 
-    /** A renewal of a held session that nears its end; its projection withdraws the session it renews. */
-    public function renew(ConnPairing $current): Operation
+    /**
+     * A renewal of a held session that nears its end; its projection withdraws the session it renews. It reads the pairing, its Node
+     * and its server again, so a session that was withdrawn, settled or removed with an unregistered server since the caller read it
+     * renews nothing.
+     */
+    public function renew(ConnPairing $current): ?Operation
     {
+        $current = ConnPairing::query()->with(['node', 'environment'])->where('held', true)->whereNotNull('session')
+            ->whereNull('withdrawn_at')->whereNull('revoked_at')->whereHas('node')->whereHas('environment')->find($current->id);
+        if (! $current instanceof ConnPairing) {
+            return null;
+        }
         $operation = $this->admit($current->node, $current->environment, $current);
         assert($operation instanceof Operation);
 
@@ -51,7 +60,8 @@ final readonly class AdmitConnSessionHoldAction
         $gateway = $this->nodes->activeGatewayId() ?? throw new ResourceOperationException('conn.gateway_missing', 'A held session needs one active Gateway Node.', 409);
 
         return DB::transaction(function () use ($node, $environment, $renews, $gateway): ConnPairing|Operation {
-            $environment = ConnEnvironment::query()->lockForUpdate()->findOrFail($environment->id);
+            $environment = ConnEnvironment::query()->lockForUpdate()->find($environment->id)
+                ?? throw new ResourceOperationException('http.404', 'Resource not found.', 404);
             $open = Operation::query()->where('kind', ConnHeldSessions::Kind)->where('input->conn_environment_id', $environment->id)
                 ->where('input->caller_node_id', $node->id)->whereNotIn('status', OperationStatus::terminalValues())->first();
             if ($open instanceof Operation) {

@@ -127,7 +127,7 @@ Deno.test("zero actual revocations for any delivered pairing fail even when anot
             '{"revoked":true}',
         );
         for (
-            const statuses of [["succeeded"], ["failed"], [
+            const statuses of [["succeeded"], [
                 "succeeded",
                 "succeeded",
             ]]
@@ -157,6 +157,64 @@ Deno.test("zero actual revocations for any delivered pairing fail even when anot
                 ],
             )).valid,
             true,
+        );
+    } finally {
+        await Deno.remove(directory, { recursive: true });
+    }
+});
+
+Deno.test("a matched session whose revoke failed is a retryable failure, never unmatched", async () => {
+    const directory = await Deno.makeTempDir({
+        prefix: "orbit-conn-revoke.",
+        dir: "/tmp",
+    });
+    try {
+        const held = [{ id: 1900, delivered: true, indices: [0] }];
+        // A timeout, a refusal or a 5xx: curl fails the step and leaves no reply.
+        for (const status of ["failed", "cancelled", "skipped"]) {
+            assertEquals(
+                await readReplies(directory, "session", [status], held),
+                {
+                    valid: false,
+                    stdout: '{"valid":false,"completed":[],"revoked":0}',
+                },
+            );
+        }
+        // The request succeeded, but its reply is unreadable.
+        await Deno.writeTextFile(
+            `${directory}/session-0.json`,
+            "<html>502</html>",
+        );
+        assertEquals(
+            JSON.parse(
+                (await readReplies(directory, "session", ["succeeded"], held))
+                    .stdout,
+            ),
+            { valid: false, completed: [], revoked: 0 },
+        );
+        // One revoke answered that it found nothing, the other request failed: nothing is proven, so nothing is unmatched.
+        await Deno.writeTextFile(
+            `${directory}/session-0.json`,
+            '{"revoked":false}',
+        );
+        const partial = await readReplies(
+            directory,
+            "session",
+            ["succeeded", "failed"],
+            [
+                { id: mini.id, delivered: true, indices: [0] },
+                { id: conn.id, delivered: true, indices: [1] },
+            ],
+        );
+        assertEquals(partial.valid, false);
+        assertEquals(JSON.parse(partial.stdout).error_code, undefined);
+        // Every revoke answered and none revoked the pairing's session: that alone is unmatched.
+        assertEquals(
+            JSON.parse(
+                (await readReplies(directory, "session", ["succeeded"], held))
+                    .stdout,
+            ).error_code,
+            "conn.revocation_unmatched",
         );
     } finally {
         await Deno.remove(directory, { recursive: true });

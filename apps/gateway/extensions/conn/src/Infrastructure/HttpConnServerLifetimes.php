@@ -15,7 +15,7 @@ use Orbit\Extensions\Conn\Domain\T3ServerException;
 use SensitiveParameter;
 use Throwable;
 
-/** Speaks the Conn Server's session lifetime routes (conn-server `http.rs`, from 0.5.0). */
+/** Speaks the Conn Server's session lifetime and client session routes (conn-server `http.rs`, from 0.5.0). */
 final readonly class HttpConnServerLifetimes implements ConnServerLifetimes
 {
     private const int CONNECT_TIMEOUT_SECONDS = 3;
@@ -53,6 +53,35 @@ final readonly class HttpConnServerLifetimes implements ConnServerLifetimes
     {
         // No body: the bearer names the session. A 401 after an earlier success is refused as `conn.session_rejected`.
         $this->json($baseUrl, 'logout', fn (): Response => $this->request($bearer)->send('POST', $this->endpoint($baseUrl, ConnSessionLifetime::SelfRevokeRoute)), empty: true);
+    }
+
+    public function clients(string $baseUrl, #[SensitiveParameter] string $bearer): array
+    {
+        $body = $this->json($baseUrl, 'clients', fn (): Response => $this->request($bearer)->get($this->endpoint($baseUrl, '/api/auth/clients')));
+        if (! array_is_list($body)) {
+            throw T3ServerException::malformed($baseUrl, 'clients');
+        }
+
+        return array_map(function (mixed $row) use ($baseUrl): array {
+            $client = is_array($row) ? ($row['client'] ?? null) : null;
+            if (! is_array($row) || ! is_string($row['sessionId'] ?? null) || ($client !== null && ! is_array($client))) {
+                throw T3ServerException::malformed($baseUrl, 'clients');
+            }
+            $label = $client['label'] ?? null;
+
+            return ['session_id' => $row['sessionId'], 'subject' => is_string($row['subject'] ?? null) ? $row['subject'] : null,
+                'label' => is_string($label) ? $label : null, 'current' => ($row['current'] ?? false) === true];
+        }, $body);
+    }
+
+    public function revokeClient(string $baseUrl, #[SensitiveParameter] string $bearer, string $sessionId): bool
+    {
+        $body = $this->json($baseUrl, 'revoke', fn (): Response => $this->request($bearer)->post($this->endpoint($baseUrl, '/api/auth/clients/revoke'), ['sessionId' => $sessionId]));
+        if (! is_bool($body['revoked'] ?? null)) {
+            throw T3ServerException::malformed($baseUrl, 'revoke');
+        }
+
+        return $body['revoked'];
     }
 
     private function request(#[SensitiveParameter] ?string $bearer = null): PendingRequest

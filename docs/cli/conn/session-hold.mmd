@@ -44,6 +44,8 @@ sequenceDiagram
     %%> - ignores `Idempotency-Key`: a repeated read answers the current state, never a replay
     %%> - records held pairing 7 with a unique label, such as `phone via Orbit k3j9x0qa`
     %%> - pushes the admin session to the Swamp vault after commit (R3)
+    %%> - at the run's start, refuses with `conn.environment_changed` before that copy if ENV's URL is no longer the admitted one; the refused start reached no server, so pairing 7 is settled
+    %%> - a registration that moves a host server to another URL is refused with `operation.target_busy` while this hold is open
     %%> Pre-mint:
     %%> - the same admission runs without a read when the switch `ORBIT_CONN_HELD_SESSION_PREMINT` is on (off by default) and the Gateway records a container server at the end of instance:create or instance:migrate: once for each Node of the creating Node's profile that reaches ENV
     GW->>SW: Start run, full intent<br/>operation-conn-session-hold
@@ -103,12 +105,26 @@ sequenceDiagram
     %%> - a long-lived session, one that ends more than a year away, is never renewed; only a dated one from an older server is
     %%> What it does:
     %%> - the same run makes the new session; on success the old one is withdrawn and revoked by its pairing id
+    %%> - each renewal reads its session, Node and server again: one withdrawn or removed with an unregistered server since the sweep read it renews nothing, and the sweep goes on with the next
   end
   opt a withdrawn session owes its revoke
     Note over GW: Admit the owed revoke<br/>conn/pairing-revoke.mmd
     %%> Who starts it:
     %%> - the end of the hold, revoke or cleanup that held the server, and a container Instance's wake
-    %%> - the five-minute `conn:owed-work:advance` tick, for a revoke that failed at least 15 minutes ago or whose admission a crash lost; never the hourly renewal
+    %%> - the five-minute `conn:owed-work:advance` tick, for a revoke that failed at least 15 minutes ago or whose admission a crash lost
+    %%> - the hourly held-session sweep, for each server that owes one and runs; it settles a withdrawn session past its recorded end first
+    %%> Settles:
+    %%> - a revoke that covered the session; an unmatched revoke of one pairing alone, only when every revoke request answered or the inventory lookup found nothing
+    %%> - a matched session whose revoke timed out, was refused or answered unreadably fails as `conn.revocation_failed`: the pairing stays withdrawn and owed
     %%> Not included:
     %%> - a container whose Instance sleeps or is being removed starts nothing until its wake; a host server never waits
+  end
+  opt the host server is unregistered
+    Note over GW: Owe held labels<br/>with the Gateway session
+    %%> What it does:
+    %%> - unregister keeps the label of each held session no revoke settled, active or withdrawn, beside the Gateway's admin session in `conn_owed_gateway_revokes`, then removes the pairings
+    %%> Who revokes them:
+    %%> - the `conn:owed-work:advance` tick, once `GET /health` names `conn-server` 0.5.0 or later; it lists `GET /api/auth/clients` and revokes each non-current `one-time-token` session with an owed label through `POST /api/auth/clients/revoke`, with the kept admin session
+    %%> - only then `POST /api/auth/logout` ends the admin session; a failed call keeps everything owed for the next tick
+    %%> - a server registered again with the kept bearer still gets the held revokes, but no logout
   end

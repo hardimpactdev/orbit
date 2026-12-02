@@ -71,11 +71,17 @@ Remove a stale host T3 server entry from the Gateway registry with `DELETE /api/
 
 Access is owner-scoped and requires Conn enabled plus node access to the registering Node (or Gateway access after Node removal), returning `node_access.required` (403) otherwise. Servers bound to a container Instance (`instance_id` set) refuse with `conn.environment_is_instance` (409); destroy the Instance instead. A running `conn.*` Operation on the server refuses with `operation.target_busy` (409).
 
-Removal is synchronous, local, and idempotent without contacting the T3 server. In one transaction, the Gateway deletes the environment row (`admin_session`), pairings, held sessions, cached threads, and managed target records. After commit, it drops attached thread references from profiles and deletes execution secret vault copies. Like device pairings, the [held sessions](#held-sessions) go without a revoke on the server, also a withdrawn one whose revoke was still owed: a session a Node already read stays valid on the server until it ends. It returns HTTP `200` with `{"environment_id": "...", "removed": true|false}`, and a still-running host T3 server that registers again reappears.
+Removal is synchronous, local, and idempotent without contacting the T3 server. In one transaction, the Gateway deletes the environment row (`admin_session`), pairings, held sessions, cached threads, and managed target records. After commit, it drops attached thread references from profiles and deletes execution secret vault copies. Device pairings go without a revoke on the server. It returns HTTP `200` with `{"environment_id": "...", "removed": true|false}`, and a still-running host T3 server that registers again reappears.
 
-T3 and the Conn Server refuse a session that revokes itself, so the Gateway's admin session stays valid on the server after the row goes. Unregister keeps it in a hidden `conn_owed_gateway_revokes` row that no server list reads. The owed-work reconcile revokes it only on a server whose `GET /health` names `conn-server` 0.5.0 or later. It calls `POST /api/auth/logout` with that session's own bearer and no body. A 401 means an earlier logout already revoked it, so the row goes either way. Against an older server the row stays owed.
+T3 and the Conn Server refuse a session that revokes itself, so the Gateway's admin session stays valid on the server after the row goes. Unregister keeps it in a hidden `conn_owed_gateway_revokes` row that no server list reads. The same row keeps the client label of each [held session](#held-sessions) that no revoke settled, active or withdrawn, and not past its recorded end. On a Conn Server from 0.5.0 such a session lasts about 10 years, so the Gateway must still revoke it.
 
-A host server that registers again with the same bearer uses that session again: the registration deletes the owed row for its environment or URL, and the reconcile drops without logout any owed row whose session a registered server holds. The reconcile holds no transaction or lock across a network call. After the `/health` gate, it reads the owed row again and stops if a registration deleted it, drops it without logout if a registered server holds its session, and otherwise logs out at once and then deletes the row.
+The reconcile revokes what the row owes only on a server whose `GET /health` names `conn-server` 0.5.0 or later. It lists the server's sessions with `GET /api/auth/clients` and the kept admin session. A session matches when its subject is `one-time-token`, it is not the caller's own, and its label is in the row. The reconcile revokes each match with `POST /api/auth/clients/revoke`. Then it calls `POST /api/auth/logout` with the admin session's own bearer and no body, and deletes the row.
+
+A failed list or revoke keeps the labels and the logout owed, and the next run lists the server again. A 401 means the server has dropped the kept session, so the reconcile can revoke nothing more and the row goes. Against an older server the row stays owed. A row whose admin session has ended goes, with a `conn.held_owed_revoke_lapsed` warning when it still names held sessions.
+
+A host server that registers again with the same bearer uses that session again, so the Gateway owes it no logout. The registration deletes the owed row for its environment or URL, unless the row still names held sessions. The reconcile then revokes those first and drops the row without logout.
+
+The reconcile holds no transaction or lock across a network call. After the `/health` gate, it reads the owed row again and stops if a registration deleted it. Before the logout, it drops the row without logout if a registered server holds its session. Otherwise it logs out at once and then deletes the row.
 
 ### Session lifetimes
 
@@ -88,6 +94,10 @@ Each pairing-token request sends `sessionTtl: "until-revoked"`. That covers held
 At a host server's registration and at an Instance's wake, the Gateway reads `GET /health`. On a `conn-server` of 0.5.0 or later, it calls `POST /api/auth/clients/extend` for the Gateway session and each held session that ends within a year, each with its own bearer.
 
 Only `GET /health` tells an old server, which gets no `extend`. A 409 `operation_forbidden` keeps a T3-carried session dated and renewed. A 404 means the session is gone. A gone held session is settled, and the Node's next read holds a new one. A gone Gateway session is recorded as ended, so the renewal issues a new one. A 400 `invalid_session_ttl` is logged as an error and keeps the session dated.
+
+Before it extends a held session, the Gateway marks the pairing with `extending_at`. While the mark is set, the session's end is unknown, so a withdrawn session is never settled at its earlier end. A grant removal can withdraw the session during the call. A confirmed new end is then still recorded on the withdrawn session, and its revoke stays owed until that end.
+
+If the call times out, fails with a 5xx, or answers unreadably, the server may have moved the end. A withdrawn session then gets no recorded end and owes its revoke until a revoke by its pairing id covers it. A served session keeps its mark and its date, and the next extend clears the mark. Any answer below 500 clears the mark.
 
 Orbit does nothing for peer links: Conn owns them. The Gateway never extends a peer-link session, because the holder keeps the end it stored when it linked. A new link made with an until-revoked code lasts about 10 years on both sides. From Conn 0.5.1, the holder extends an existing dated link itself, with its own MCP bearer through `POST /api/auth/clients/extend`.
 
@@ -119,6 +129,10 @@ A held session lets a Node reach a T3 server without pairing with it as a device
 
 Any server refuses a new hold with `conn.session_expired` (409) once the Gateway admin session has ended. A container's server also refuses one while its Instance sleeps (`conn.environment_asleep`) or is being removed (`instance.removal_conflict`). A session the Node already holds still answers while the Instance sleeps. The hourly sweep renews each held session within seven days of its end, on host and container servers alike, and a container's wake renews its own. A withdrawn session owes its revoke as [owed work](#owed-work).
 
+A renewal reads the session, its Node and its server again. A session withdrawn since the sweep read it, or removed with an unregistered server, renews nothing, and the sweep goes on with the next.
+
+A hold records the server's URL at admission and reads the admin session when its run starts. A registration that moves a host server to another URL is refused with `operation.target_busy` (409) while a `conn.*` Operation on the server is open. The start also checks that the server's URL is still the admitted one, and refuses with `conn.environment_changed` (409) before it copies the admin session. A start the Gateway refused reached no server, so the hold's pairing is settled.
+
 ### Session cleanup
 
 `POST /api/v1/conn/environments/{environment}/sessions/cleanup` revokes stale sessions on a T3 server. Removing a Node access grant (`NodeAccessRemovalHook`) or removing a Node (`NodeRemovalHook`) automatically rotates profile event keys and cleans up held sessions.
@@ -129,7 +143,11 @@ Registered host servers and container servers both carry owed work. A server's o
 
 The end of a Conn Operation that holds the server (a hold, a revoke, a cleanup) and a container Instance's wake admit the next owed revoke, then the cleanup, without the hourly tick. An interrupted revoke or cleanup is admitted again at once. A container whose Instance sleeps or is being removed starts nothing until its wake; a host server has no such pause. The Gateway stops serving a withdrawn session at once.
 
-The `conn:owed-work:advance` command runs every five minutes while Conn is on. It admits what no such event will. A revoke or cleanup that failed, as an unreachable host leaves it, is admitted again once 15 minutes have passed. A revoke that waited while the Gateway admin session had ended starts once a session is recorded. Work whose after-commit admission a crash lost starts at the next run. A withdrawn session past its recorded end owes nothing, because T3 refuses it already. One whose end is unknown owes its revoke until a revoke by its pairing id covers it, however old.
+The `conn:owed-work:advance` command runs every five minutes while Conn is on. It admits what no such event will. A revoke or cleanup that failed, as an unreachable host leaves it, is admitted again once 15 minutes have passed. A host server whose registering Node was removed is cleaned up for the active Gateway Node.
+
+A revoke that waited while the Gateway admin session had ended starts once a session is recorded. Work whose after-commit admission a crash lost starts at the next run. A withdrawn session past its recorded end owes nothing, because T3 refuses it already. One whose end is unknown owes its revoke until a revoke by its pairing id covers it, however old.
+
+A revoke can match the session and still fail: its request times out, is refused, or leaves an unreadable reply. Such a revoke fails as `conn.revocation_failed`, and the pairing stays withdrawn and owed. A revoke ends as `conn.revocation_unmatched` only when every revoke request answered, or when its inventory lookup found nothing to revoke. That code settles a held pairing that the revoke named alone.
 
 ### Managed grant revocation
 
