@@ -1,0 +1,1 @@
+/home/agent/metrics-exporter-r3-handoff/release.json: OK

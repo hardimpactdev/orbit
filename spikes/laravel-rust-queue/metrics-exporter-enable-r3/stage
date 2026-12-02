@@ -52,9 +52,9 @@ php)
     expected=${4:-4dc4910157e2a4f8728e4cbe240057ebb3c98ca8b9d0e5df681d63e7749715ac}
     [[ $commit =~ ^[0-9a-f]{40}$ && $expected =~ ^[0-9a-f]{64}$ ]]
     stage_path="$base/candidate/php-$commit"
-    archive=$(jq -er .php_archive "$manifest")
-    [[ $(jq -er .php_source_commit "$manifest") == "$commit" ]]
-    [[ $(jq -er .php_archive_sha256 "$manifest") == "$expected" ]]
+    archive=$(jq -er '.php_archive // .php.archive' "$manifest")
+    [[ $(jq -er '.php_source_commit // .source.php_commit' "$manifest") == "$commit" ]]
+    [[ $(jq -er '.php_archive_sha256 // .php.archive_sha256' "$manifest") == "$expected" ]]
     [[ $(sha256sum "$archive" | cut -d' ' -f1) == "$expected" ]]
     [[ $(gzip -dc "$archive" | git get-tar-commit-id) == "$commit" ]]
     remote bash -ec 'umask 077; mkdir -p -m700 "$1"; mkdir -m700 "$2"' _ "$base/candidate" "$stage_path"
@@ -103,6 +103,7 @@ worker)
         cat <<'LAUNCH'
 export ORBIT_RUST_METRICS_EXPORTER_PREFERENCE=1
 export ORBIT_RUST_ENGINE_SOCKET="$D/engine.sock"
+export SPIKE_NATIVE_DB="$D/native.sqlite"
 worker=(env SPIKE_TRACE_ENGINE_DELIVERIES=1 "$ME3_WORKER_PATH" engine:worker)
 LAUNCH
     } | remote bash -ec 'umask 077; cat > "$1/candidate/launch"' _ "$base"

@@ -86,8 +86,18 @@ final class FixtureObserver extends ServiceProvider
 
                 return $handler($request, $options)->then(
                     static function (\Psr\Http\Message\ResponseInterface $response) use ($request, $path, $sent) {
-                        fixtureAppend('gateway-outbound', ['method' => $request->getMethod(), 'path' => $path,
-                            'sent_at_ms' => $sent, 'http' => $response->getStatusCode()]);
+                        $record = ['method' => $request->getMethod(), 'path' => $path,
+                            'sent_at_ms' => $sent, 'http' => $response->getStatusCode()];
+                        if ($path === '/engine/local-plans' && $response->getStatusCode() === 200) {
+                            $body = $response->getBody();
+                            $position = $body->tell();
+                            $plans = json_decode((string) $body, true, flags: JSON_THROW_ON_ERROR);
+                            $body->seek($position);
+                            $database = stat(getenv('DB_DATABASE'));
+                            $record['worker'] = $plans;
+                            $record['gateway_store'] = ['device' => $database['dev'], 'inode' => $database['ino']];
+                        }
+                        fixtureAppend('gateway-outbound', $record);
 
                         return $response;
                     },

@@ -296,6 +296,8 @@ def collect():
         outbound = rows("gateway-outbound.jsonl")
         require([(row["method"], row["path"], row["http"]) for row in outbound] ==
                 [("GET", "/engine/local-plans", 200), ("POST", "/engine/event", 204)], outbound)
+        require(outbound[0]["worker"]["store"] == outbound[0]["gateway_store"]
+                and outbound[0]["worker"]["plans"] == ["metrics.exporter_preference"], outbound[0])
         engine_stream = next(stream for item in load("nats-jsz.json")["account_details"] for stream in item.get("stream_detail", [])
                              if stream["name"] == "ENGINE")
         [durable] = engine_stream["consumer_detail"]
@@ -331,6 +333,9 @@ def compare():
     require(stock_terminal["result"] == rust_terminal["result"] == success, "Preference-only result differs.")
     require((stock / "namespace").read_text() != (root / "namespace").read_text(), "Namespace was reused.")
     for leg in (stock, root):
+        sessions = [line for line in (leg / "target-sshd.log").read_text().splitlines() if line.startswith("Accepted publickey")]
+        require(len(sessions) == 2, sessions)
+        require((leg / "host-before").read_text() == (leg / "host-after").read_text(), str(leg))
         require((leg / "cleanup").read_text().strip() ==
                 "fixture_disposed=yes scope_absent=yes namespace_absent=yes preference_restore=disabled", str(leg))
     print("full_input_matched=yes compact_get_matched=yes terminal_result_matched=yes separate_clean_namespaces=yes")
