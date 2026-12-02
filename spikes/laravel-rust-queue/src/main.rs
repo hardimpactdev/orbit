@@ -472,10 +472,18 @@ fn main() -> ExitCode {
             config.server.host = http_host;
             config.server.port = http_port;
         })
-        .booted(move |app| async move {
+        .with_services(move |services| {
             if let Some(socket) = extension_boot {
-                let reader = extension_read::Reader::open(&extension_store, &socket).await?;
-                app.insert(std::sync::Arc::new(reader));
+                services.singleton(move |_| {
+                    let store = extension_store.clone();
+                    let socket = socket.clone();
+                    async move { extension_read::Reader::open(&store, &socket).await }
+                });
+            }
+        })
+        .booted(move |app| async move {
+            if private_extension {
+                app.resolve::<extension_read::Reader>().await?;
             }
             Ok::<(), laravel::Error>(())
         })
