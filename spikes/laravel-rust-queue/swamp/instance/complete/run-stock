@@ -16,56 +16,77 @@ exec 9>/run/lock/mig-instance-fleet-proof.lock
 flock -w 60 9
 df -P /home/agent | awk 'NR == 2 { sub(/%/, "", $5); exit !($5 < 80) }'
 remote() { incus exec nested-gateway -- "$@"; }
-remote sh -ec 'df -P /var/tmp | awk '\''NR == 2 { sub(/%/, "", $5); exit !($5 < 80) }'\'''
+remote sh -ec 'df -P /home/orbit | awk '\''NR == 2 { sub(/%/, "", $5); exit !($5 < 80) }'\'''
+as_orbit() { remote runuser -u orbit -- "$@"; }
 fixture=mig-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')
-base=/var/tmp/mig-instance-fleet/$fixture
-remote install -d -o orbit -g orbit -m 0700 /var/tmp/mig-instance-fleet
-remote runuser -u orbit -- mkdir -m 0700 "$base"
+base=/home/orbit/mig-complete-$fixture
+as_orbit mkdir -m 0700 "$base"
 cleanup() {
   local status=$?
   trap - EXIT
   if [[ $driver != --validate && ${staged:-} == yes ]]; then
-    if ! remote runuser -u orbit -- "$base/step" "$scenario" cleanup >/dev/null 2>&1; then
+    if ! as_orbit "$base/step" "$scenario" cleanup >/dev/null 2>&1; then
       printf '%s\n' "Fixture teardown needs intervention: $fixture" >&2
       exit 1
     fi
   fi
-  remote rm -rf -- "$base"
+  as_orbit rm -rf -- "$base" && as_orbit test ! -e "$base" || exit 1
   exit "$status"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-swamp() { remote runuser -u orbit -- /usr/local/bin/swamp "$@" --no-telemetry; }
+swamp() {
+  as_orbit env HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key \
+    SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 \
+    sh -ec 'cd "$1"; shift; exec /usr/local/bin/swamp "$@"' _ "$base" "$@"
+}
 
-if ! swamp repo init "$base/repo" --tool none --no-vault --json 2>&1 |
-  jq -r 'select(.code == "auth_gate_blocked") | .code' >&2; then
+if ! swamp repo init "$base/repo" --tool none --no-vault --json >/dev/null 2>&1; then
   printf '%s\n' "Unable to initialize the disposable Swamp repo." >&2
   exit 1
 fi
-remote runuser -u orbit -- sh -ec 'cat > "$1"' _ "$base/repo/workflows/workflow-stock.yaml" < "$workflow"
+# Sibling workflows authored with the former staging path still use this launcher.
+sed 's@/var/tmp/mig-instance-fleet/"\$FIXTURE"@/home/orbit/mig-complete-"$FIXTURE"@g' "$workflow" |
+  as_orbit sh -ec 'cat > "$1"' _ "$base/repo/workflows/workflow-stock.yaml"
 swamp workflow validate "instance-$scenario-stock" --repo-dir "$base/repo" >/dev/null 2>&1
 if [[ $driver == --validate ]]; then
   printf '%s\n' "Validated instance-$scenario-stock"
   exit
 fi
-remote runuser -u orbit -- sh -ec 'umask 077; cat > "$1"; chmod 700 "$1"' _ "$base/step" < "$here/step"
-remote runuser -u orbit -- sh -ec 'umask 077; cat > "$1"; chmod 700 "$1"' _ "$base/fleet-driver" < "$driver"
+as_orbit sh -ec 'umask 077; cat > "$1"; chmod 700 "$1"' _ "$base/step" < "$here/step"
+as_orbit sh -ec 'umask 077; cat > "$1"; chmod 700 "$1"' _ "$base/fleet-driver" < "$driver"
 staged=yes
-summary=$(
+run_status=0
+run_id=$(
   swamp workflow run "instance-$scenario-stock" --repo-dir "$base/repo" --input "fixture=$fixture" \
     --skip-reports --timeout 20m --json 2>/dev/null |
-    jq -ce 'select(type == "object" and .status == "succeeded")
-            | {run_id: (.runId // .id), status}
-            | select((.run_id | type) == "string" and (.run_id | test("^[a-f0-9-]{36}$")))'
-) || {
-  printf '%s\n' "Stock workflow did not return a successful run summary: $fixture" >&2
+    jq -er '(.id // .runId) | strings | select(test("^[a-f0-9-]{36}$"))'
+) || run_status=$?
+if [[ ! $run_id =~ ^[a-f0-9-]{36}$ ]]; then
+  printf '%s\n' "Stock workflow did not return a run ID: $fixture" >&2
   exit 1
-}
-remote runuser -u orbit -- "$base/step" "$scenario" cleanup >/dev/null 2>&1
+fi
+
+history=$(
+  swamp workflow history get "$run_id" --repo-dir "$base/repo" --json 2>/dev/null |
+    jq -ce --arg id "$run_id" 'select(.id == $id) |
+      {status, stock: [.jobs[] | select(.name == "stock") | .steps[] | select(.name == "check") | .status],
+       cleanup: [.jobs[] | select(.name == "cleanup") | .steps[] | select(.name == "check-cleanup") | .status]}'
+)
+if (( run_status != 0 )) || ! jq -e '.status == "succeeded" and .stock == ["succeeded"] and .cleanup == ["succeeded"]' <<<"$history" >/dev/null; then
+  printf 'Stock workflow %s failed: %s\n' "$run_id" "$history" >&2
+  exit 1
+fi
+
+evidence=$(as_orbit cat -- "$base/observed.json")
+as_orbit "$base/step" "$scenario" cleanup >/dev/null 2>&1
 staged=no
-jq -ce --arg case_id "instance-$scenario-stock" --argjson run "$summary" \
-  '{case_id: $case_id, run_id: $run.run_id, verdict: "passed", job: "stock", assert_step: "check",
+as_orbit rm -rf -- "$base"
+as_orbit test ! -e "$base"
+trap - EXIT
+
+jq -ce --arg case_id "instance-$scenario-stock" --arg run_id "$run_id" \
+  '{case_id: $case_id, run_id: $run_id, verdict: "passed", job: "stock", assert_step: "check",
     cleanup_job: "cleanup", cleanup_assert_step: "check-cleanup", leftovers: 0,
-    php_vs_rust_parity: false, observed: .}' \
-  < <(remote cat -- "$base/observed.json")
+    php_vs_rust_parity: false, observed: .}' <<<"$evidence"

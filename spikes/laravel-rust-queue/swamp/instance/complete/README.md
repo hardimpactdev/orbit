@@ -2,7 +2,9 @@
 
 Run `./run-stock complete-no-work --validate` to validate the R5 workflow in a temporary Swamp repo on `nested-gateway`. The same launcher accepts `create`, `complete-composed`, `finalize`, `fleet`, `register` and `unregister`.
 
-To execute a case, pass the path to the executable driver for the parent-coordinated disposable fixture instead of `--validate`. The launcher takes the outer fleet lock, checks disk usage, generates a fresh fixture ID and stages a private run directory. The driver owns a fresh database and any guest, database rows, authority and repository material it creates. It must refuse any target outside the coordinated disposable fleet. The shared nested Gateway database must stay outside the fixture. The launcher invokes idempotent cleanup on exit as well as running the workflow's final cleanup job. A cleanup failure preserves the run directory and reports the fixture ID for recovery.
+To execute a case, pass the path to the executable driver for the coordinated disposable fixture instead of `--validate`. The launcher takes the outer fleet lock, checks disk usage, and stages a private run directory under `/home/orbit/mig-complete-*`. It runs Swamp as `orbit` using the account's existing API key file. The driver owns a fresh database and any guest, database rows, authority and repository material it creates. It must refuse any target outside the coordinated disposable fleet. The shared nested Gateway database must stay outside the fixture.
+
+The workflow runs a final cleanup job even when preparation fails. The launcher also calls the driver's idempotent cleanup on exit. A cleanup failure preserves the run directory and reports the fixture ID for recovery. The launcher reports a pass only after native history confirms that both assertions succeeded and the disposable directory is gone.
 
 The driver takes `CASE ACTION FIXTURE [ARGS...]`, runs on `nested-gateway` as `orbit`, and returns one JSON value on stdout.
 

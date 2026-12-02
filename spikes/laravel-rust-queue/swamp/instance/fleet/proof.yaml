@@ -19,7 +19,7 @@ jobs:
       inputs:
         env:
           FIXTURE: '${{ inputs.fixture }}'
-        run: '/var/tmp/mig-instance-fleet/"$FIXTURE"/step fleet prepare'
+        run: '/home/orbit/mig-complete-"$FIXTURE"/step fleet prepare'
   - name: submit
     dependsOn: [{step: prepare, condition: {type: succeeded}}]
     task:
@@ -30,7 +30,7 @@ jobs:
       inputs:
         env:
           FIXTURE: '${{ inputs.fixture }}'
-        run: '/var/tmp/mig-instance-fleet/"$FIXTURE"/step fleet submit'
+        run: '/home/orbit/mig-complete-"$FIXTURE"/step fleet submit'
   - name: observe
     dependsOn: [{step: submit, condition: {type: succeeded}}]
     task:
@@ -41,7 +41,7 @@ jobs:
       inputs:
         env:
           FIXTURE: '${{ inputs.fixture }}'
-        run: '/var/tmp/mig-instance-fleet/"$FIXTURE"/step fleet observe'
+        run: '/home/orbit/mig-complete-"$FIXTURE"/step fleet observe'
   - name: check
     dependsOn: [{step: observe, condition: {type: succeeded}}]
     task:
@@ -73,7 +73,7 @@ jobs:
       inputs:
         env:
           FIXTURE: '${{ inputs.fixture }}'
-        run: '/var/tmp/mig-instance-fleet/"$FIXTURE"/step fleet cleanup'
+        run: '/home/orbit/mig-complete-"$FIXTURE"/step fleet cleanup'
   - name: check-cleanup
     dependsOn: [{step: remove-fixture, condition: {type: succeeded}}]
     task:
