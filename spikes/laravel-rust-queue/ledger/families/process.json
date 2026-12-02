@@ -1,0 +1,81 @@
+{
+  "branch": "migration/core-ops",
+  "family": "process",
+  "operations": {
+    "process.restart": {
+      "blockers": [
+        "Archive handler is not wired into the upgraded binary.",
+        "Persistent paired Swamp proof on the upgraded runtime is pending."
+      ],
+      "chart": {
+        "blob_sha": "a6a2909a9c991d63873a562374977bc03a18181b",
+        "path": "spikes/laravel-rust-queue/process-control/restart.mmd",
+        "status": "draft"
+      },
+      "family": "process",
+      "implementation": {
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/process_control.rs"
+        ],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "process.restart",
+      "stage": "blocked",
+      "swamp_proofs": []
+    },
+    "process.start": {
+      "blockers": [
+        "Archive handler is not wired into the upgraded binary.",
+        "Persistent paired Swamp proof on the upgraded runtime is pending."
+      ],
+      "chart": {
+        "blob_sha": "1bedbaab12442277ca664e27ab420a83e8d5973c",
+        "path": "spikes/laravel-rust-queue/process-control/start.mmd",
+        "status": "draft"
+      },
+      "family": "process",
+      "implementation": {
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/process_control.rs"
+        ],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "process.start",
+      "stage": "blocked",
+      "swamp_proofs": []
+    },
+    "process.stop": {
+      "blockers": [
+        "Archive handler is not wired into the upgraded binary.",
+        "Persistent paired Swamp proof on the upgraded runtime is pending."
+      ],
+      "chart": {
+        "blob_sha": "fed46097a114af122104ae94377b56fc1fdb6ad0",
+        "path": "spikes/laravel-rust-queue/process-control/stop.mmd",
+        "status": "draft"
+      },
+      "family": "process",
+      "implementation": {
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/process_control.rs"
+        ],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "process.stop",
+      "stage": "blocked",
+      "swamp_proofs": []
+    }
+  },
+  "owner_instance": "mig-core-ops",
+  "schema_version": 1,
+  "updated_at": "2026-12-02T13:30:43Z"
+}

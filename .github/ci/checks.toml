@@ -511,6 +511,10 @@ default = ["docs"]
 inputs = [".githooks/**"]
 default = ["docs"]
 
+[roots."spikes"]
+inputs = ["spikes/**"]
+default = []
+
 [roots."swamp"]
 inputs = ["swamp/**"]
 default = ["swamp-shape"]

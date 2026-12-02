@@ -1,0 +1,78 @@
+{
+  "branch": "migration/core-ops",
+  "family": "firewall",
+  "operations": {
+    "firewall.allow": {
+      "blockers": [
+        "Persistent paired Swamp proof on the upgraded runtime is pending."
+      ],
+      "chart": {
+        "blob_sha": "2c681bad8dcb7a175e8ff7125724e0f7aec2af05",
+        "path": "docs/cli/firewall/allow.mmd",
+        "status": "draft"
+      },
+      "family": "firewall",
+      "implementation": {
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/firewall.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "firewall.allow",
+      "stage": "implemented",
+      "swamp_proofs": []
+    },
+    "firewall.deny": {
+      "blockers": [
+        "Persistent paired Swamp proof on the upgraded runtime is pending."
+      ],
+      "chart": {
+        "blob_sha": "921fd05e0e0fb1ffdfe782c9f1731be7aac734ba",
+        "path": "docs/cli/firewall/deny.mmd",
+        "status": "draft"
+      },
+      "family": "firewall",
+      "implementation": {
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/firewall_deny.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "firewall.deny",
+      "stage": "implemented",
+      "swamp_proofs": []
+    },
+    "firewall.remove": {
+      "blockers": [
+        "Persistent paired Swamp proof on the upgraded runtime is pending."
+      ],
+      "chart": {
+        "blob_sha": "5a62d9fd0dd639220d1be19380c7f0e2ce115b66",
+        "path": "docs/cli/firewall/remove.mmd",
+        "status": "draft"
+      },
+      "family": "firewall",
+      "implementation": {
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/firewall_remove.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "firewall.remove",
+      "stage": "implemented",
+      "swamp_proofs": []
+    }
+  },
+  "owner_instance": "mig-core-ops",
+  "schema_version": 1,
+  "updated_at": "2026-12-02T13:30:43Z"
+}
