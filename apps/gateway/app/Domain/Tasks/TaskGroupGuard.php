@@ -33,7 +33,7 @@ final class TaskGroupGuard
      * subtasks that each have deliverables; never one subtask, plus the universal brief and verification contract.
      *
      * @param  list<array<string, mixed>|TaskDeliverable>|null  $ownDeliverables  non-null for a task with no subtask
-     * @param  array<string, array{brief: string, deliverables: list<array<string, mixed>|TaskDeliverable>}>  $subtasks  keyed by display label, in position order
+     * @param  array<string, array{brief: string, deliverables: list<array<string, mixed>|TaskDeliverable>, open?: bool}>  $subtasks  keyed by display label, in position order
      */
     public static function leavesBacklog(string $brief, ?array $ownDeliverables, array $subtasks): void
     {
