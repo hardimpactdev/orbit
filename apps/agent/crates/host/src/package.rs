@@ -34,6 +34,8 @@ enum Input {
 struct Present {
     package: String,
     version: String,
+    #[serde(default)]
+    verify_only: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -111,7 +113,7 @@ pub fn package_ensure(system: &impl System, input: &serde_json::Value) -> Result
             if !package_ok(&wanted.package) || !version_ok(&wanted.version) {
                 return Err(invalid("package"));
             }
-            present(system, &wanted.package, &wanted.version)
+            present(system, &wanted.package, &wanted.version, wanted.verify_only)
         }
         Input::Absent(wanted) => {
             if !package_ok(&wanted.package) {
@@ -122,9 +124,18 @@ pub fn package_ensure(system: &impl System, input: &serde_json::Value) -> Result
     }
 }
 
-fn present(system: &impl System, package: &str, version: &str) -> Result<u32, Failure> {
+fn present(
+    system: &impl System,
+    package: &str,
+    version: &str,
+    verify_only: bool,
+) -> Result<u32, Failure> {
     match read(system, package)? {
         Some(installed) if installed.version == version => Ok(0),
+        _ if verify_only => Err(Failure::new(
+            "package.version_mismatch",
+            "The installed coordinate changed",
+        )),
         Some(installed) if installed.held => {
             let found = installed.version;
             Err(Failure::new(

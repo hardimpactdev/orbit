@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Domain\Engine;
 
 use App\Domain\Executor\ExecutorOrderSigner;
+use App\Domain\Nodes\RustWorkerKnownHosts;
 use App\Domain\Operations\OperationBroadcaster;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
@@ -12,6 +13,7 @@ use App\Domain\Operations\RoutePublicationHolds;
 use App\Domain\Schedules\ScheduleEnableEngineFlow;
 use App\Domain\Tasks\TaskSyncEngineFlow;
 use App\Infrastructure\Engine\RustEngineWorker;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Executor\ExecutorJournalLookup;
 use App\Infrastructure\Swamp\NativeStepFailure;
 use App\Models\Operation;
@@ -343,7 +345,7 @@ final readonly class Engine
 
     public static function requiresReceipt(Operation $operation): bool
     {
-        if ($operation->kind === 'database_server.destroy' && RustEngineWorker::owns($operation)) {
+        if (RustWorkerKnownHosts::owns($operation) || RustReceiptPlan::owns($operation) || ($operation->kind === 'database_server.destroy' && RustEngineWorker::owns($operation))) {
             return true;
         }
 

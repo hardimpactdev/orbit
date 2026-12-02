@@ -1,11 +1,13 @@
-use orbit_nats::{ids::NodeId, machine::Outcome, subjects};
+use orbit_nats::{ids::NodeId, subjects};
+#[cfg(test)]
+use orbit_nats::machine::Outcome;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::route_engine::{Step, invalid};
 
-use super::{matches_step, steps, verified};
+use super::{matches_step, steps};
 
 pub(crate) const KIND: &str = "node.worker_known_hosts";
 pub(crate) const PLAN: &str = "worker_known_hosts.first_pin.v1";
@@ -107,17 +109,23 @@ impl Input {
     }
 
     // Outcomes are correlated to these steps by the bound engine before projection.
+    #[cfg(test)]
     pub(crate) fn result(&self, write: &Outcome, read: &Outcome) -> Option<Value> {
+        let Outcome::Output { stdout } = read else { return None };
+        (matches!(write, Outcome::Applied { .. }) && self.verified_metadata(stdout))
+            .then(|| self.ready_result())
+    }
+
+    pub(crate) fn verified_metadata(&self, stdout: &str) -> bool {
         let scope = &self.worker_known_hosts;
-        verified(
-            write,
-            read,
-            json!({
-                "state": "present", "type": "file", "sha256": self.intent.digest,
-                "uid": scope.uid, "gid": scope.gid, "mode": "0600",
-            }),
-        )
-        .then(|| json!({"known_hosts_ready":true,"digest":self.intent.digest}))
+        serde_json::from_str::<Value>(stdout).is_ok_and(|value| value == json!({
+            "state": "present", "type": "file", "sha256": self.intent.digest,
+            "uid": scope.uid, "gid": scope.gid, "mode": "0600",
+        }))
+    }
+
+    pub(crate) fn ready_result(&self) -> Value {
+        json!({"known_hosts_ready":true,"digest":self.intent.digest})
     }
 }
 

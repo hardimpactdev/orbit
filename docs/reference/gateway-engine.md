@@ -7,7 +7,7 @@ covers:
   - apps/gateway/database/migrations/{2027_03_10_000000_create_operation_engine_steps_table,2027_03_21_000000_add_fleet_readiness_to_instance_runtimes}.php
   - apps/gateway/database/migrations/2027_04_02_00000{0_create_rust_firewall_notices,1_create_rust_firewall_starts}.php
   - apps/gateway/app/Http/Middleware/RouteRustFamily.php
-  - spikes/laravel-rust-queue/{src/families/instance_fleet/{complete,power,run_steps,unregister}.rs,src/{engine,engine_worker}.rs,swamp/instance/run_steps/fixture.php,src/families/conn_tasks/project/settlement.rs,src/families/core_ops/{process_control,schedule_enable}.rs}
+  - spikes/laravel-rust-queue/{src/families/{core_ops/{process_control,schedule_enable}.rs,instance_fleet/{complete,power,run_steps,unregister}.rs,conn_tasks/project/settlement.rs,node_tool/worker_known_hosts_runtime.rs,receipt_plan.rs,tool/**,cluster/**},src/{engine,engine_worker,engine_receipt_bound}.rs,swamp/instance/run_steps/fixture.php}
   - apps/agent/contract/fixtures/ufw-ensure-rule-input.json
   - swamp/ansible/tasks/gateway-nats.yml
 ---
@@ -25,6 +25,17 @@ Set `ORBIT_RUST_METRICS_EXPORTER_PREFERENCE=1` on PHP to enable the candidate. S
 PHP writes and reads back the preference and admits a queued Operation in one transaction. It freezes the pre-start deadline, binds the Rust owner and returns the queued 202 snapshot. The binding has zero engine steps. PHP publishes the start after commit and reconciles a lost start with the same JetStream message ID. Cancellation and expiry wake the worker through a separate deadline event.
 
 The worker settles the stored readback. A cancel recorded before the deadline wins. At or after the deadline, an unsettled start times out. An early deadline wake leaves the start pending. Rust records the terminal state, next sequence and both private-channel notices in one transaction. The PHP subscriber acknowledges the delivery after the worker confirms it.
+
+## Receipt-bound Tool and Router plans
+
+`ORBIT_RUST_RECEIPT_PLANS` selects individual Operation kinds for the private Rust worker. Public routes still authorize and admit requests in PHP. Selection requires the worker to share the Gateway SQLite store and the Node to advertise every required action and feature. The Operation retains its recorded worker owner and lock through cancellation, expiry and receipt reconciliation.
+
+The opt-in kinds cover first publication and unused removal of an APT repository, a first install of a bounded pinned release archive, and first-Router preparation for an empty Cluster. APT key retrieval requires an approved HTTPS host in `ORBIT_RUST_TOOL_KEY_HOSTS`. First-Router preparation uses the admitted APT source in `ORBIT_RUST_ROUTER_APT_SOURCE`.
+
+| Step code | Meaning |
+| --- | --- |
+| `engine.evidence_mismatch` | A signed read returned state that differed from the admitted expectation. |
+| `engine.order_not_run` | The executor journal proved the published order expired without running. |
 
 ## Which kinds run on the engine
 
@@ -742,6 +753,8 @@ To record changes to the agent role in Rust, start the candidate with `SPIKE_NOD
 Set `ORBIT_RUST_ENGINE_SOCKET` to the worker's socket for Operations admitted with `state.engine.owner = rust`. The PHP consumer forwards their events and receipts to that worker and acknowledges each delivery after the worker confirms its transition. The stored owner continues to govern in-flight work after the public family switch changes. The Rust worker reads the Operation kind from its stored row and dispatches to the family’s registered handler. An unregistered Rust-owned kind returns an error so JetStream can retry the delivery. The development worker opens the existing Gateway database and connects to `SPIKE_NATS_URL` using `SPIKE_NATS_SEED_FILE` before binding its socket.
 
 With `ORBIT_RUST_HOST_CONTROL=true`, PHP can bind the Rust worker for signed start, stop and restart of ordinary Node-owned app-dev systemd Processes, and for the first enable of an active, disabled app-dev host timer with a future one-shot UTC calendar. PHP checks the worker's supported plan and SQLite identity before binding. PHP commits the owner with the steps and resource lock, then publishes the start. Rust dispatches signed steps and records matched receipts. PHP applies the existing completion projection after Rust commits the finish. After the step budget, a deadline can recover a matching terminal executor journal record through the same receipt handler.
+
+In the disposable first-pin fixture, PHP admits `node.worker_known_hosts` with a Rust owner, a frozen public pin snapshot and a worker-file hold. The Rust worker stages the bytes and sends a signed file write followed by a signed metadata read. PHP projects readiness after the worker records both receipts and verifies the digest, account IDs and mode. Cancellation or timeout stops new steps. A step that may already have reached the executor keeps the hold until it settles. [Fixture settings](/reference/gateway-environment#node-worker-first-pin-fixture)
 
 With `ORBIT_RUST_INSTANCE_SOCKET` set, the public Instance routes keep their normal admission checks. Eligible requests bind the Rust worker in the same commit as the Operation. Start the private Instance listener with `SPIKE_INSTANCE_SOCKET` set to the same path. Routed signed Sleep and Wake also check the executor's advertised power action. Host-checkout unregister uses the Rust worker when only the three hibernation files need removal. Empty Project setup runs locally on the worker. To retry completion for a prepared clone without a Route, the worker must advertise the R5 plan and open the Gateway's SQLite file.
 

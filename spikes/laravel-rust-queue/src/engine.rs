@@ -190,7 +190,7 @@ async fn node_actions(node: i64) -> laravel::Result<Vec<String>> {
 }
 
 /// ExecutorOrderSigner's key: ORBIT_EXECUTOR_SIGNING_KEY, a base64 libsodium Ed25519 secret key (seed and public key).
-fn signing_key() -> laravel::Result<OrderSigner> {
+fn signing_key() -> laravel::Result<ed25519_dalek::SigningKey> {
     use base64::Engine as _;
     let text = std::env::var("ORBIT_EXECUTOR_SIGNING_KEY").map_err(|_| fail("executor.signing_key_missing"))?;
     let bytes = base64::engine::general_purpose::STANDARD.decode(text.trim()).map_err(fail)?;
@@ -199,7 +199,15 @@ fn signing_key() -> laravel::Result<OrderSigner> {
     if key.verifying_key().as_bytes() != public {
         return Err(fail("executor.signing_key_invalid"));
     }
-    Ok(OrderSigner::from_seed(key.as_bytes()))
+    Ok(key)
+}
+
+pub(crate) fn check_signer(expected: &str) -> laravel::Result<()> {
+    let key = signing_key()?;
+    if hex::encode(Sha256::digest(key.verifying_key().as_bytes())) != expected {
+        return Err(fail("engine.signer_mismatch"));
+    }
+    Ok(())
 }
 
 pub(crate) fn node_id(node: i64) -> laravel::Result<NodeId> {
@@ -708,11 +716,19 @@ async fn settle_route_step(step: &StepRow, result: laravel::Result<Option<String
 }
 
 pub(crate) async fn put_content(node: i64, input: &mut Value) -> laravel::Result<()> {
+    use base64::Engine as _;
     let mut pending = vec![input];
     while let Some(value) = pending.pop() {
-        if let Some(content) = value["blob"]["content"].as_str() {
-            let digest = hex::encode(Sha256::digest(content.as_bytes()));
-            publish(format!("$KV.{}.{}", subjects::CONTENT, subjects::node_content_key(&node_id(node)?, &digest)), Default::default(), content.as_bytes().to_vec()).await?;
+        let bytes = if let Some(content) = value["blob"]["content"].as_str() {
+            Some(content.as_bytes().to_vec())
+        } else if let Some(content) = value["blob"]["base64"].as_str() {
+            Some(base64::engine::general_purpose::STANDARD.decode(content).map_err(fail)?)
+        } else {
+            None
+        };
+        if let Some(bytes) = bytes {
+            let digest = hex::encode(Sha256::digest(&bytes));
+            publish(format!("$KV.{}.{}", subjects::CONTENT, subjects::node_content_key(&node_id(node)?, &digest)), Default::default(), bytes).await?;
             value["blob"] = json!({"sha256":digest});
         } else {
             match value {
@@ -760,7 +776,7 @@ pub(crate) fn sign_order(id: i64, step: &str, node: i64, action: &str, target: &
         power_check: PowerCheck::Default,
         input,
     };
-    let wire = signing_key()?.sign(&payload).map_err(fail)?.0;
+    let wire = OrderSigner::from_seed(signing_key()?.as_bytes()).sign(&payload).map_err(fail)?.0;
     Ok((wire, payload.nonce.to_string(), expires_ms))
 }
 

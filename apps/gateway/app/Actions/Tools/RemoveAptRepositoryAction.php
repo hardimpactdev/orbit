@@ -9,8 +9,10 @@ use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tools\AptRepositoryOutcomes;
 use App\Domain\Tools\AptRepositoryStatus;
+use App\Domain\Tools\RustAptRepositoryAdmission;
 use App\Domain\Tools\ToolConvergeIntent;
 use App\Domain\Tools\ToolManagerName;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Swamp\SwampSshExecutionInput;
 use App\Models\AptRepository;
 use App\Models\Node;
@@ -41,14 +43,19 @@ final readonly class RemoveAptRepositoryAction
             }
             $this->intent->assertIdle($node->id, [ToolManagerName::Apt->scope()->value]);
             $previous = ['status' => $record->status->value, 'error_code' => $record->error_code, 'operation_id' => $record->operation_id];
+            $plan = app(RustAptRepositoryAdmission::class)->plan($node, $record->definition, true);
             $record->update(['status' => AptRepositoryStatus::Removing, 'error_code' => null]);
             $intent = ['node_id' => $node->id, 'user' => $node->user, 'tools' => [], 'repositories' => [], 'tools_seconds' => 500,
                 'removed_repositories' => [$record->name], 'ssh' => $this->ssh->forNode($node)];
 
             $operation = $this->start->execute('tool.apt_repository_remove', 'node_tools', $node->id, $node->id,
                 ['manager' => ToolManagerName::Apt->value, 'repository_id' => $record->id, 'name' => $record->name, 'previous' => $previous, 'intent' => $intent],
-                'operator', $requestId, lockKey: ToolManagerName::Apt->scope()->operationLockKey($node->id));
+                'operator', $requestId, lockKey: ToolManagerName::Apt->scope()->operationLockKey($node->id), start: $plan === null);
             AptRepositoryOutcomes::claim([$record->id], $operation->id);
+
+            if ($plan !== null) {
+                app(RustReceiptPlan::class)->bind($operation, $plan);
+            }
 
             return $operation;
         });

@@ -203,6 +203,8 @@ fn candidate(system: &impl System, package: &str) -> Result<Option<String>, Fail
 #[serde(deny_unknown_fields)]
 struct Refresh {
     source_list: String,
+    #[serde(default)]
+    require_package_index: bool,
 }
 
 /// Refreshes the package index for one file in APT's standard system source locations.
@@ -211,7 +213,10 @@ struct Refresh {
 ///
 /// Invalid source path, an unavailable or non-regular source, or a failed refresh.
 pub fn apt_index_refresh(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
-    let Refresh { source_list } = object(input)?;
+    let Refresh {
+        source_list,
+        require_package_index,
+    } = object(input)?;
     if !bounded(&source_list) || !default_source(&source_list) {
         return Err(invalid("source_list"));
     }
@@ -258,7 +263,42 @@ pub fn apt_index_refresh(system: &impl System, input: &serde_json::Value) -> Res
         "--error-on=any",
     ]);
     system.change(300, &argv).map_err(|_| failed())?;
+    if require_package_index && !has_package_index(system, &source).map_err(|_| failed())? {
+        return Err(failed());
+    }
     Ok(1)
+}
+
+fn has_package_index(system: &impl System, source: &str) -> Result<bool, String> {
+    let output = system.run_clean(
+        Duration::from_secs(30),
+        &strings(&[
+            "/usr/bin/env",
+            "LC_ALL=C",
+            "/usr/bin/apt-get",
+            "-o",
+            source,
+            "-o",
+            "Dir::Etc::sourceparts=-",
+            "indextargets",
+            "--format",
+            "$(FILENAME)",
+            "Created-By: Packages",
+        ]),
+    )?;
+    let lists = system.path("/var/lib/apt/lists");
+    Ok(output.lines().any(|filename| {
+        let path = Path::new(filename);
+        path.strip_prefix(&lists).is_ok_and(|name| {
+            name.components().count() == 1
+                && matches!(
+                    name.components().next(),
+                    Some(std::path::Component::Normal(_))
+                )
+                && std::fs::symlink_metadata(path)
+                    .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+        })
+    }))
 }
 
 fn default_source(path: &str) -> bool {

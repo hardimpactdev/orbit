@@ -6,6 +6,9 @@ use serde_json::Value;
 
 pub(crate) mod core_ops;
 mod database;
+mod receipt_plan;
+mod tool;
+mod cluster;
 pub(crate) mod node_tool;
 pub(crate) mod conn_tasks;
 pub(crate) mod instance_fleet;
@@ -36,6 +39,8 @@ fn handler(kind: &str) -> laravel::Result<&'static EngineHandler> {
         node_tool::ENGINE_HANDLERS,
         conn_tasks::ENGINE_HANDLERS,
         instance_fleet::ENGINE_HANDLERS,
+        tool::ENGINE_HANDLERS,
+        cluster::ENGINE_HANDLERS,
     ]
     .into_iter()
     .flatten()

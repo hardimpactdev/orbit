@@ -124,6 +124,8 @@ The phase downloads the pinned tarball and checks the pin's SHA-256 or SHA-512 b
 
 Any failure removes the new folder and keeps the old link. A start Swamp refuses runs nothing on the Node: the Tool fails with `swamp.start_refused`, like a failed phase. A removal drops the link and the version folders. `tool:converge` hands a release Tool that failed its install or update, or links another version than it desires, to the same phase. Package discovery and inventory scans leave release Tools out: only their phase reads the linked version.
 
+The [receipt-bound release plan](/reference/gateway-engine#receipt-bound-tool-and-router-plans) can own the first installation of a pinned archive on an eligible Linux Node with established release directories.
+
 ### Host Conn Server membership
 
 `orbit tool:install conn-server --node=ID --manager=conn-server --tool-version=VERSION` enrolls a configured service in database mode and records its exact desired release. In file mode omit `--tool-version` and declare `manager: conn-server`, `package: conn-server`, and the quoted release version in the active catalog. `tool:update` records a desired release without restarting anything; `tool:remove` withdraws the membership from rollout selection without stopping the service. Package discovery cannot adopt the host service. The install and update Operations report `execution: membership_only` and return `unchanged` when membership and the desired release already match.
@@ -253,6 +255,8 @@ One URI and suite belongs to one repository per Node: apt stops every read when 
 `tool:install`, `tool:adopt`, and `tool:update` take `repository` as the name of a repository of that Node. They refuse `tool.repository_missing` (422) when it does not exist and `tool.repository_not_ready` (409) when it is not ready. A Tool write never publishes or changes a repository. It writes only the per-package preference: the held one before its package write, then the confirmed one that adds the package once Orbit verified it from the repository. A Tool keeps the repository it references; change it by removing and installing the Tool again (`tool.repository_conflict`). Only an admitted install, adoption, update or convergence sets the reference; no package receipt or observation, on time or late, changes it.
 
 `tool:apt-repository-remove` refuses with `tool.repository_in_use` while any Tool references the repository, then removes its source, keyring, and preference.
+
+The Gateway checks the managed source, preferences and keyring before admitting a repository Operation to the [Rust worker](/reference/gateway-engine#receipt-bound-tool-and-router-plans). A removal that finds unexpected file contents or metadata refuses with `tool.repository_conflict`.
 
 Only the newest Operation admitted to publish or remove a repository decides its state. An add, a removal, and each convergence that publishes it take that place at admission. A report of older work read later changes nothing.
 

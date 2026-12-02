@@ -4,10 +4,7 @@
   "operations": {
     "tool.apt_repository_add": {
       "blockers": [
-        "The pinned base does not wire the Rust receipt-bound worker into the active engine. Scope-specific admission requires that worker to preserve committed owner, partial failure, cancellation and timeout settlement.",
-        "Preserve the stock Tool admission and APT hold while qualifying the opted-in operation. The existing Tool socket forwards the whole family before controller admission.",
-        "Verify and normalize the pinned repository key before publication. apt.index_refresh reports command success; qualify a usable index for the admitted source.",
-        "Run a paired PHP/Rust Swamp proof on independently qualified disposable targets. The existing nested Swamp check validated the stock workflow schema only."
+        "Run the paired proof on independent disposable Gateway stores and executor-enabled targets with live resource observers. The available nested guests have no active executor service."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:26:57Z",
@@ -21,20 +18,23 @@
       },
       "family": "tool",
       "implementation": {
-        "commit": null,
+        "commit": "0700f695e1",
         "missing_primitives": [],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/tool/repository.rs",
+          "spikes/laravel-rust-queue/src/families/receipt_plan.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "tool.apt_repository_add",
-      "stage": "blocked",
+      "stage": "implemented",
       "swamp_proofs": [
         {
           "case_id": "apt-repository-add-one-signed-source",
           "evidence_path": null,
-          "notes": "Existing evidence is an HTTP test-double smoke. Revalidated the stock workflow in a private Swamp repository on nested-gateway as orbit with the managed key file, then verified repository removal. No live fixture or paired run was executed.",
+          "notes": "Validated the paired workflow schema on nested-gateway as orbit with the managed key file and removed the private validation repository. Live fixture provisioning and PHP/Rust execution are pending.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -45,9 +45,7 @@
     },
     "tool.apt_repository_remove": {
       "blockers": [
-        "The pinned base does not wire the Rust receipt-bound worker into the active engine. Scope-specific admission requires that worker to preserve committed owner, partial failure, cancellation and timeout settlement.",
-        "Preserve the stock Tool admission and APT hold while qualifying the opted-in operation. Bind each expected owned file digest before sending a conditional delete, and settle the remaining items after an individual deletion failure.",
-        "Run a paired PHP/Rust Swamp proof on independently qualified disposable targets. The existing nested Swamp check validated the stock workflow schema only."
+        "Run the paired proof on independent disposable Gateway stores and executor-enabled targets with live resource observers. The available nested guests have no active executor service."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:26:57Z",
@@ -61,20 +59,23 @@
       },
       "family": "tool",
       "implementation": {
-        "commit": null,
+        "commit": "0700f695e1",
         "missing_primitives": [],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/tool/repository.rs",
+          "spikes/laravel-rust-queue/src/families/receipt_plan.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "tool.apt_repository_remove",
-      "stage": "blocked",
+      "stage": "implemented",
       "swamp_proofs": [
         {
           "case_id": "apt-repository-remove-one-signed-source",
           "evidence_path": null,
-          "notes": "Existing evidence is an HTTP test-double smoke. Revalidated the stock workflow in a private Swamp repository on nested-gateway as orbit with the managed key file, then verified repository removal. No live fixture or paired run was executed.",
+          "notes": "Validated the paired workflow schema on nested-gateway as orbit with the managed key file and removed the private validation repository. Live fixture provisioning and PHP/Rust execution are pending.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -146,10 +147,8 @@
     },
     "tool.release": {
       "blockers": [
-        "The pinned base does not wire the Rust receipt-bound worker into the active engine. Scope-specific admission requires that worker to preserve committed owner, partial failure, cancellation and timeout settlement.",
-        "Route the internal first-install dispatch with the stock Tool request alias, hold and projection. The Tool socket alone cannot select the internal release operation.",
-        "Qualify a small pinned recipe archive, and bind release failure cleanup to settled receipts and an independent live-link observation.",
-        "Prepare and run a persistent paired PHP/Rust Swamp proof on independently qualified disposable targets."
+        "Run the paired proof on independent disposable Gateway stores and executor-enabled targets with live resource observers. The available nested guests have no active executor service.",
+        "Qualify a small recipe archive and prove cleanup on interruption. The current worker retains a version tree after possible link publication."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:23:05Z",
@@ -163,16 +162,30 @@
       },
       "family": "tool",
       "implementation": {
-        "commit": null,
+        "commit": "0700f695e1",
         "missing_primitives": [],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/tool/release.rs",
+          "spikes/laravel-rust-queue/src/families/receipt_plan.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "tool.release",
-      "stage": "blocked",
-      "swamp_proofs": []
+      "stage": "implemented",
+      "swamp_proofs": [
+        {
+          "case_id": "release-tool-fresh-pinned-archive",
+          "evidence_path": null,
+          "notes": "Validated the paired workflow schema on nested-gateway as orbit with the managed key file and removed the private validation repository. Live fixture provisioning and PHP/Rust execution are pending.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tool/release/proof.yaml"
+        }
+      ]
     },
     "tool.remove": {
       "blockers": [

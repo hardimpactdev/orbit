@@ -8,6 +8,7 @@ use App\Domain\Engine\Engine;
 use App\Domain\Engine\RustHostControl;
 use App\Domain\Engine\RustLocalOperation;
 use App\Domain\Instances\RustInstanceSettlement;
+use App\Domain\Nodes\RustWorkerKnownHosts;
 use App\Infrastructure\Executor\ExecutorJournalLookup;
 use App\Models\Operation;
 use App\Models\OperationEngineStep;
@@ -76,6 +77,9 @@ final readonly class RustEngineWorker
             if (RustHostControl::owns($operation) && ! $operation->status->terminal()) {
                 $this->observeHostJournal($operation, $socket);
             }
+            if (RustReceiptPlan::owns($operation)) {
+                app(RustReceiptSettlement::class)->observeJournal($operation);
+            }
         }
         try {
             $reply = $this->client($socket)->timeout(10)
@@ -90,7 +94,14 @@ final readonly class RustEngineWorker
             throw new RuntimeException('engine.rust_delivery_unconfirmed');
         }
 
-        app(RustInstanceSettlement::class)->apply($operationId, $operation->kind);
+        if (RustWorkerKnownHosts::owns($operation)) {
+            app(RustWorkerKnownHosts::class)->settle($operationId);
+        } else {
+            app(RustInstanceSettlement::class)->apply($operationId, $operation->kind);
+        }
+        if (RustReceiptPlan::owns($operation)) {
+            app(RustReceiptSettlement::class)->apply($operationId);
+        }
 
         return true;
     }

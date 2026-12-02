@@ -401,6 +401,19 @@ final class EngineBus implements MachineBus, NodeReadBus
         return is_array($report['features'] ?? null) ? array_values(array_filter($report['features'], is_string(...))) : [];
     }
 
+    /** @param list<string> $actions
+     * @param  list<string>  $features
+     */
+    public function supportsNodePlan(int $node, array $actions, array $features): bool
+    {
+        $report = $this->nodeReport($node);
+        $strings = static fn (mixed $field): array => is_array($field) ? array_filter($field, is_string(...)) : [];
+
+        return array_diff($actions, $strings($report['actions'] ?? null)) === []
+            && array_diff($actions, $strings($report['node_targets'] ?? null)) === []
+            && array_diff($features, $strings($report['features'] ?? null)) === [];
+    }
+
     public function nodeClock(int $node): ?bool
     {
         $clock = $this->nodeReport($node)['clock_synchronized'] ?? null;

@@ -556,8 +556,8 @@
     },
     "node.worker_known_hosts": {
       "blockers": [
-        "The shared Rust worker has no active receipt-bound dispatcher. Its core path can expire sent steps and release the Operation on cancellation before publication is settled; the bound plans cannot use that path.",
-        "PHP must atomically bind the first pin, frozen digest and bytes, worker file hold, and durable start. Rust needs verified blob staging, durable publication and receipt settlement through the bound owner. The qualified isolated co-role worker pair is still missing."
+        "The isolated first-pin PHP/Rust pair still needs two qualified co-role workers and a product adapter with fixture-local Swamp authorization. The latest run failed before either product leg.",
+        "General mixed-owner admission and an authoritative no-dispatch resolution beyond the executor replay window remain outside the approved first-pin fixture."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:24:24Z",
@@ -571,12 +571,13 @@
       },
       "family": "node",
       "implementation": {
-        "commit": "b4e821cb5626993c439a8a6d54ea5bad335da245",
+        "commit": "b3f7c20d7df1d53ff232e813cf857eadfcb6fa67",
         "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/families/node_tool/worker_known_hosts.rs"
+          "spikes/laravel-rust-queue/src/families/node_tool/worker_known_hosts.rs",
+          "spikes/laravel-rust-queue/src/families/node_tool/worker_known_hosts_runtime.rs"
         ],
-        "status": "blocked",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": true
       },
@@ -602,11 +603,21 @@
           "verdict": "failed",
           "verified_at": "2026-12-02T14:05:19Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/node/worker_known_hosts/paired.yaml"
+        },
+        {
+          "case_id": "worker-known-hosts-first-pin-stable-worker",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/node/worker_known_hosts/evidence/merged-base-qualification.json",
+          "notes": "The managed nested runner exercised the qualification and cleanup jobs. No product leg ran.",
+          "php_vs_rust_parity": false,
+          "run_id": "9643395e-a999-4060-ac55-fbd6a8683804",
+          "verdict": "failed",
+          "verified_at": "2026-12-02T17:35:03Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/node/worker_known_hosts/paired.yaml"
         }
       ]
     }
   },
   "owner_instance": "mig-node-tool",
   "schema_version": 1,
-  "updated_at": "2026-12-02T15:41:14Z"
+  "updated_at": "2026-12-02T17:35:03Z"
 }

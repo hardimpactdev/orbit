@@ -1,47 +1,49 @@
 id: 17585d82-d446-4672-b5b4-55a409b99b36
-name: tool-apt-repository-remove-php-baseline
+name: tool-apt-repository-remove-paired
 version: 1
-description: Verify the stock PHP tool-apt-repository-remove Operation on a disposable fleet.
+description: Compare the public tool.apt_repository_remove Operation on independent PHP and Rust fixtures.
 inputs:
   type: object
   properties:
-    fixture: {type: string, pattern: '^slice-a-[a-z0-9][a-z0-9-]{0,40}$'}
-  required: [fixture]
+    php_fixture: {type: string, pattern: '^slice-a-[a-z0-9][a-z0-9-]{0,40}$'}
+    rust_fixture: {type: string, pattern: '^slice-a-[a-z0-9][a-z0-9-]{0,40}$'}
+  required: [php_fixture, rust_fixture]
 jobs:
-  - name: baseline
+  - name: pair
     steps:
       - name: exchange
         task:
           <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
-          behaviorName: tool-apt-repository-remove-exchange
+          behaviorName: tool-apt-repository-remove-paired-exchange
           inputs:
-            env: &env {FIXTURE: '${{ inputs.fixture }}'}
-            run: 'python3 /home/orbit/slice-a-proofs/baseline.py run tool.apt_repository_remove "$FIXTURE"'
-      - name: effects
+            env: &env
+              PHP_FIXTURE: '${{ inputs.php_fixture }}'
+              RUST_FIXTURE: '${{ inputs.rust_fixture }}'
+            run: 'python3 /home/orbit/slice-a-proofs/baseline.py run tool.apt_repository_remove "$PHP_FIXTURE" "$RUST_FIXTURE"'
+      - name: parity
         dependsOn: [{step: exchange, condition: &ok {type: succeeded}}]
         task:
           type: assert
           expr: >-
-            steps.exchange.outputs.stdout.contains('"http":202') &&
-            steps.exchange.outputs.stdout.contains('"terminal":"succeeded"') &&
-            steps.exchange.outputs.stdout.contains('"replay":true') &&
-            steps.exchange.outputs.stdout.contains('"effects_verified":true')
-          message: The public Operation replayed and the independent resource observations matched.
+            steps.exchange.outputs.stdout.contains('"paired":true') &&
+            steps.exchange.outputs.stdout.contains('"owner":"php"') &&
+            steps.exchange.outputs.stdout.contains('"owner":"rust"')
+          message: Both worker owners passed the public receipt and independent effect checks.
           severity: high
   - name: cleanup
-    dependsOn: [{job: baseline, condition: {type: always}}]
+    dependsOn: [{job: pair, condition: {type: always}}]
     steps:
       - name: retire
         task:
           <<: *command
-          behaviorName: tool-apt-repository-remove-retire
+          behaviorName: tool-apt-repository-remove-paired-retire
           inputs:
             env: *env
-            run: 'python3 /home/orbit/slice-a-proofs/baseline.py cleanup tool.apt_repository_remove "$FIXTURE"'
+            run: 'python3 /home/orbit/slice-a-proofs/baseline.py cleanup tool.apt_repository_remove "$PHP_FIXTURE" "$RUST_FIXTURE"'
       - name: retired
         dependsOn: [{step: retire, condition: *ok}]
         task:
           type: assert
           expr: 'steps.retire.outputs.stdout.contains(''"leftovers":0'')'
-          message: The disposable fleet resources and fixture directory were removed.
+          message: Both disposable fleets and fixture directories were removed.
           severity: high

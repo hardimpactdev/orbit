@@ -24,6 +24,16 @@ pub(crate) async fn publish_step(
     input: Value,
     fence: &str,
 ) -> laravel::Result<bool> {
+    publish_step_before(id, step, input, fence, i64::MAX).await
+}
+
+pub(crate) async fn publish_step_before(
+    id: i64,
+    step: &StepRow,
+    input: Value,
+    fence: &str,
+    first_dispatch_deadline: i64,
+) -> laravel::Result<bool> {
     let (wire, nonce, expiry) = match sign(id, step, input) {
         Ok(signed) => signed,
         Err(_) => return fail_unpublished(step).await,
@@ -41,7 +51,11 @@ pub(crate) async fn publish_step(
         let mut tx = gateway_db()?.begin().await?;
         claim(&mut tx, id).await?;
         let expiry = expiry as i64;
-        if now_ms() >= expiry || !within_replay_window(step.first_order_expires_ms, expiry) {
+        let current = now_ms();
+        if current >= expiry
+            || (step.first_order_expires_ms.is_none() && current >= first_dispatch_deadline)
+            || !within_replay_window(step.first_order_expires_ms, expiry)
+        {
             return Ok(false);
         }
         let changed = tx.query("update operation_engine_steps
@@ -51,15 +65,23 @@ pub(crate) async fn publish_step(
                 and json_extract(state,'$.engine.owner')='rust'
                 and json_extract(state,'$.swamp_run_id')='engine-' || operations.id
                 and json_extract(state,'$.engine.finished_ms') is null
+                and (json_extract(state,'$.engine.receipt_plan') is null
+                    or json_type(state, '$.engine.receipt_plan.steps.' || operation_engine_steps.name || '.cleanup_after') = 'text'
+                    or (cancel_requested_at is null and json_extract(state,'$.engine.deadline_ms') > ?))
                 and (operation_engine_steps.first_order_expires_ms is not null or operation_engine_steps.on_failure=1
+                    or json_type(state, '$.engine.receipt_plan.steps.' || operation_engine_steps.name || '.cleanup_after') = 'text'
                     or (cancel_requested_at is null and not exists (select 1 from operation_engine_steps failed
                         where failed.operation_id=operations.id and failed.status='failed'
                         and failed.on_failure=0 and failed.optional=0))))")
-            .bind(expiry).bind(now()).bind(step.id).bind(step.sends).bind(id).bind(fence)
+            .bind(expiry).bind(now()).bind(step.id).bind(step.sends).bind(id).bind(fence).bind(now_ms())
             .statement().await?.rows_affected();
         if changed != 1 {
             return Ok(false);
         }
+        tx.query("update operations set state=json_set(state, '$.engine.receipt_publication',
+            json_object('step', ?, 'expires_ms', ?, 'sends', ?)) where id=?
+            and json_type(state, '$.engine.receipt_plan')='object'")
+            .bind(&step.name).bind(expiry).bind(step.sends).bind(id).statement().await?;
         tx.commit().await?;
     }
     publish(

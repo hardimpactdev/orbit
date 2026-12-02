@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the ordinary PHP API from an isolated fixture's WireGuard peer."""
+"""Exercise the ordinary API from each isolated fixture's WireGuard peer."""
 import json
 import re
 import subprocess
@@ -44,9 +44,9 @@ def request(base, path, expected, method="GET", body=None, key=None):
         return json.load(response)["data"]
 
 
-def run(fixture, case):
+def run(fixture, case, owner):
     config = json.loads((fixture / "config.json").read_text())
-    require(config["owner"] == "php", "Expected stock PHP")
+    require(config["owner"] == owner, "Fixture owner mismatch")
     require(config["case"] == case, "Fixture case mismatch")
     before = adapter(fixture, "observe")
     require(before["qualified"] is True, "Fixture qualification failed")
@@ -62,6 +62,10 @@ def run(fixture, case):
                 "Expected absent repository record and files")
         path, method = "apt-repositories", "POST"
         body = {"node_id": node, "name": config["name"], "definition": config["definition"]}
+    elif case == "tool.release":
+        require(not before["link_present"], "Expected an absent release link")
+        path, method = "tools", "POST"
+        body = {"node_id": node, "manager": "release", "package": config["package"]}
     else:
         require(before["repository_id"] == int(config["repository_id"])
                 and before["fixtures_present"] == ["key", "preferences", "source"],
@@ -88,6 +92,7 @@ def run(fixture, case):
     require(replay["id"] == identifier and replay["kind"] == case,
             "Keyed replay selected a different Operation")
     after = adapter(fixture, "observe")
+    require(after["operation_owner"] == owner, "The requested worker did not own the Operation")
     require(after["neighbors_digest"] == before["neighbors_digest"], "Neighbor resources changed")
     result = operation["result"]
     if case == "cluster.router_set":
@@ -96,6 +101,12 @@ def run(fixture, case):
         require(after["router_ids"] == [node] and after["packages_at_floor"]
                 and after["artifact_digest"] == config["artifact_digest"],
                 "Unexpected Router assignment, packages or artifact")
+    elif case == "tool.release":
+        require(result.get("outcome") == "installed" and result.get("installed_version") == config["version"]
+                and result.get("error_code") is None, "Unexpected release projection")
+        require(after["link_matches"] and after["markers_match"] and after["binary_digest"] == config["binary_digest"]
+                and after["tool_status"] == "installed" and after["manager_status"] == "active"
+                and after["staging_leftovers"] == 0, "Release effects were incomplete")
     else:
         require(after["dpkg_digest"] == before["dpkg_digest"], "Package state changed")
         if case == "tool.apt_repository_add":
@@ -109,23 +120,37 @@ def run(fixture, case):
                     "Repository withdrawal is incomplete or refreshed indexes")
         require(result["repository"] == config["name"] and result["error_code"] is None,
                 "Unexpected repository projection")
-    print(json.dumps({"case": case, "http": 202, "terminal": "succeeded",
-                      "replay": True, "effects_verified": True,
-                      "elapsed_seconds": round(time.monotonic() - started, 3)}, separators=(",", ":")))
+    return {"case": case, "owner": owner, "http": 202, "terminal": "succeeded",
+            "replay": True, "effects_verified": True, "result": result,
+            "elapsed_seconds": round(time.monotonic() - started, 3)}
 
 
-def main():
-    action, case, name = sys.argv[1:]
+def fixture_path(name):
     require(re.fullmatch(r"slice-a-[a-z0-9][a-z0-9-]{0,40}", name), "Invalid fixture name")
     fixture = Path("/home/orbit/slice-a-fixtures") / name
     require(fixture.is_dir() and not fixture.is_symlink(), "Missing fixture directory")
+    return fixture
+
+
+def main():
+    action, case, first, second = sys.argv[1:]
+    require(first != second, "PHP and Rust require independent fixtures")
     if action == "cleanup":
-        require(adapter(fixture, "cleanup") == {"leftovers": 0}, "Fixture cleanup left resources")
-        require(not fixture.exists(), "Fixture directory still exists")
+        clean = True
+        for name in (first, second):
+            try:
+                fixture = fixture_path(name)
+                clean = (adapter(fixture, "cleanup") == {"leftovers": 0} and not fixture.exists()) and clean
+            except (BaselineError, OSError, ValueError, subprocess.SubprocessError):
+                clean = False
+        require(clean, "Fixture cleanup left resources")
         print('{"leftovers":0}')
     else:
         require(action == "run", "Invalid action")
-        run(fixture, case)
+        php = run(fixture_path(first), case, "php")
+        rust = run(fixture_path(second), case, "rust")
+        require(php.pop("result") == rust.pop("result"), "The public results differed")
+        print(json.dumps({"case": case, "paired": True, "php": php, "rust": rust}, separators=(",", ":")))
 
 
 if __name__ == "__main__":

@@ -97,6 +97,8 @@ When a bound Operation reaches its deadline, the reconciler marks it `failed` wi
 
 A run that ended after its deadline stays timed out, but a projection that declares `DirectOperationLateResult` receives the run's terminal result and its verified history once, as the reconciler records that end, so its records keep what the run proved. It also learns when an Operation never ran: a cancel before its run, or a lost start Swamp has no run for. Tool Operations and Tool and Node convergence use it ([Ownership](/reference/tools#ownership)).
 
+A signed worker known-hosts publication keeps its file hold beyond its deadline while a published order is unsettled. The saved owner continues to receive its receipts and releases the hold with the terminal result. Competing worker publications and Node Add admissions return `operation.target_busy` during that window.
+
 A [signed clone removal](/reference/gateway-engine#instancedestroy) does not release its Instance lock on a deadline. After dispatch only an executor result can settle it; the Gateway keeps asking for the result of the same step.
 
 `instance.migrate` adds a 60-second grace window after verified native end for missing finish output; proven rollback releases the reservation (`instance.migrate_result_unavailable`), while uncertain cutover keeps the reservation fenced (`instance.migrate_recovery_required`).
@@ -184,6 +186,8 @@ Two special rules protect data integrity:
 
 - **Database fill (`server-database-fill`):** Cancellation waits until the fill step finishes (up to its 600-second limit plus 60-second grace) before forwarding cancel so an orphaned dump cannot keep running on the database server.
 - **Started `tasks.publish` push:** Cancellation keeps the task group held until the push records success or failure.
+
+Cancelling a [Tool or first-Router Operation on Rust](/reference/gateway-engine#receipt-bound-tool-and-router-plans) stops new work. The worker reconciles outstanding mutations before it frees the locks. A release can still remove its own staging files during settlement.
 
 Cancelling a parent Operation cascades to all non-terminal children in the same transaction.
 
