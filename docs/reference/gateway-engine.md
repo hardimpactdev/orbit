@@ -784,6 +784,8 @@ In the disposable first-pin fixture, PHP admits `node.worker_known_hosts` with a
 
 With `node.update` in `ORBIT_RUST_RECEIPT_PLANS`, PHP can bind the Rust worker for a standalone explicit apps-root patch on an active managed Linux app-dev Node. PHP qualifies the executor, account and root-owned parent directories. The worker rechecks that evidence, sends a signed directory write and checks the final UID, GID and mode. PHP applies the settings patch and releases the Node hold after settlement.
 
+A Rust receipt plan can choose later steps from the results of earlier ones. PHP binds the worker and resource lock at admission. Rust records each selected step before sending it, and uses the same step identity for any resend. Cancellation or timeout stops new orders while the worker settles any order it may have published. PHP applies the existing result projection before acknowledging the delivery.
+
 With the Instance Rust socket configured, host registration can bind a Rust worker for a request that only needs to protect a shared `.env`. The Node must advertise metadata-only `file.ensure`. The PHP consumer projects the checked result before acknowledging the delivery.
 
 With `ORBIT_RUST_INSTANCE_SOCKET` set, the public Instance routes keep their normal admission checks. Eligible requests bind the Rust worker in the same commit as the Operation. Start the private Instance listener with `SPIKE_INSTANCE_SOCKET` set to the same path. Routed signed Sleep and Wake also check the executor's advertised power action. Host-checkout unregister uses the Rust worker when only the three hibernation files need removal. Empty Project setup runs locally on the worker.

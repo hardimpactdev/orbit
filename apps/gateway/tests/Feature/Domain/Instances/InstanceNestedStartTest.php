@@ -9,6 +9,7 @@ use App\Domain\Instances\InstanceContainer;
 use App\Domain\Instances\InstancePlacement;
 use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Instances\NestedFleetIntent;
+use App\Domain\Instances\Power\ExecutorPowerIntent;
 use App\Domain\Instances\Power\InstanceSleep;
 use App\Domain\Instances\Power\InstanceStart;
 use App\Domain\Instances\Power\InstanceWake;
@@ -23,6 +24,7 @@ use App\Infrastructure\AgentView\WebSocketClient;
 use App\Infrastructure\GatewayReleases\GatewayReleaseLock;
 use App\Models\Instance;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
@@ -266,6 +268,38 @@ it('binds only the Node-scoped Club content reference when a Rust start is prepa
     expect($state['engine']['receipt_plan']['intent']['rust_start']['club']['key'])->toBe(['blob' => $reference])
         ->and(json_encode($state, JSON_THROW_ON_ERROR))->not->toContain($fixture)
         ->and($operation->input)->not->toHaveKey('rust_start');
+});
+
+it('projects a Rust boot from the correlated discard and the ready fleet verdict', function (): void {
+    [, $clone] = startPair(true);
+    $clone->runtime()->update(['power_state' => 'stopped']);
+    $operation = app(InstanceStart::class)->start($clone, null, null);
+    $started = now()->subSecond()->getTimestampMs();
+    $operation->forceFill([
+        'status' => 'running',
+        'input' => [...$operation->input, ExecutorPowerIntent::Managed => true, ExecutorPowerIntent::LifecyclePhase => 'boot'],
+        'state' => [
+            'swamp_run_id' => 'engine-'.$operation->id,
+            'engine' => ['owner' => 'rust', 'started_ms' => $started, 'finished_ms' => $started + 1000,
+                'receipt_plan' => ['kind' => InstanceStart::Kind, 'dynamic' => true],
+                'receipt_outcome' => ['status' => 'succeeded'],
+                'receipt_result' => ['wake' => 'started', 'club_key' => 'changed', 'fleet_seconds' => 0.9]],
+        ],
+    ])->saveOrFail();
+    OperationEngineStep::query()->create([
+        'operation_id' => $operation->id, 'name' => 'discard', 'node_id' => $operation->node_id,
+        'action' => 'discard', 'target' => (string) $clone->id, 'status' => 'done', 'after' => [],
+        'budget_ms' => 180000, 'resend_ms' => 10000, 'first_order_expires_ms' => $started + 8000, 'success' => 'done',
+    ]);
+
+    app(InstanceStart::class)->applyReceipt($operation);
+
+    $operation->refresh();
+    expect($operation->status->value)->toBe('succeeded')
+        ->and($operation->result)->toMatchArray(['power_state' => 'running', 'nested_fleet_club_key' => 'written', 'fleet_seconds' => 0.9,
+            'executor' => ['action' => 'discard', 'operation' => (string) $operation->id, 'target' => (string) $clone->id, 'status' => 'done']])
+        ->and($operation->lock_key)->toBeNull()
+        ->and($clone->runtime()->firstOrFail()->power_state)->toBe(InstanceRuntimePowerState::Running);
 });
 
 it('keeps the power state of a failed start and turns a fleet failure into the redacted failure detail', function (): void {
