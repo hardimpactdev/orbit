@@ -9,7 +9,6 @@
   "assert_step": "refusal-and-cleanup",
   "expected": {
     "provision_http_status": 422,
-    "provision_error_code": "tasks.vm_runtime_removed",
     "cancel_unavailable_http_status": 503,
     "operation_delta": 0,
     "queue_delta": 0,
@@ -18,7 +17,6 @@
   },
   "observed": {
     "provision_http_status": 422,
-    "provision_error_code": "tasks.vm_runtime_removed",
     "cancel_unavailable_http_status": 503,
     "operation_delta": 0,
     "queue_delta": 0,

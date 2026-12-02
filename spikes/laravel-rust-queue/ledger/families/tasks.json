@@ -228,7 +228,7 @@
     },
     "tasks.maintenance_finish": {
       "blockers": [
-        "A Rust writer requires ownership of the enclosing observe transaction."
+        "The stock Project observe transaction admits and settles the finish row atomically with the group update. The Rust Project observe writer explicitly rejects groups with maintenance state. A candidate needs that writer to settle the finish in its transaction."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:17Z",
@@ -632,5 +632,5 @@
   },
   "owner_instance": "mig-tasks-sabre",
   "schema_version": 1,
-  "updated_at": "2026-12-02T21:40:07Z"
+  "updated_at": "2026-12-02T21:43:42Z"
 }
