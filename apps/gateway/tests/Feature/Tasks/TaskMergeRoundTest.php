@@ -5,9 +5,11 @@ declare(strict_types=1);
 use App\Actions\Tasks\RunTaskMergeRoundAction;
 use App\Actions\Tasks\StartTaskPublishAction;
 use App\Data\Tasks\StartTaskPublishData;
+use App\Domain\Instances\InstanceContainer;
 use App\Domain\Operations\OperationKinds;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Tasks\AssistanceKind;
+use App\Domain\Tasks\TaskAgent;
 use App\Domain\Tasks\TaskAssistance;
 use App\Domain\Tasks\TaskCheckStatus;
 use App\Domain\Tasks\TaskExtensionState;
@@ -16,6 +18,7 @@ use App\Domain\Tasks\TaskHandoffType;
 use App\Domain\Tasks\TaskPrMode;
 use App\Domain\Tasks\TaskPublishProjection;
 use App\Domain\Tasks\TaskStatus;
+use App\Domain\Tasks\TaskThreadRole;
 use App\Jobs\Operations\StartAdmittedSwampRun;
 use App\Models\Activity;
 use App\Models\AgentThread;
@@ -79,8 +82,11 @@ function mergeRoundWorldFrom(TaskDoneFixture $world, Closure $admit): array
     $runtime->delete();
     InstanceRuntime::query()->create([...$runtime->only(['node_id', 'power_state', 'runtime_version', 'agent_version', 'instance_id', 'incus_project', 'container_name', 'bridge_address', 'seed_commit']),
         't3_port' => 3800, 'container_server' => 't3']);
+    $implementerAgent = TaskAgent::resolve($world->group, TaskThreadRole::Implementer);
     $implementer = AgentThread::query()->create(['task_group_id' => $world->group->id, 'task_id' => $world->subtask->id, 'node_id' => $world->instance->node_id, 'driver' => 't3',
-        'runtime_key' => 'instance:'.$world->instance->id, 'external_id' => 'implementer-thread', 'role' => 'implementer', 'model' => 'claude', 'effort' => 'high']);
+        'runtime_key' => 'instance:'.$world->instance->id, 'external_id' => 'implementer-thread', 'role' => 'implementer',
+        'provider_instance' => InstanceContainer::providerInstance($implementerAgent['provider']['value'], $implementerAgent['effort']['value']),
+        'model' => $implementerAgent['model']['value'], 'effort' => $implementerAgent['effort']['value']]);
     $world->subtask->update(['implementer_agent_thread_id' => $implementer->id]);
 
     return [$world, mergeRoundConflict($admit())];

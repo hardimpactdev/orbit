@@ -50,10 +50,9 @@ Route::middleware([
             Route::post('launches/{operation_id}/cancel', [ConnLaunchesController::class, 'cancel'])->whereNumber('operation_id')->name('conn:launch:cancel');
             Route::post('launches/{operation_id}/retry', [ConnLaunchesController::class, 'retry'])->whereNumber('operation_id')->name('conn:launch:retry');
         });
-        // Profile events (/reference/conn#profile-events): discovery and the auth of the caller's own profile channel only.
+        // Profile events (/reference/conn#profile-events): NATS WebSocket discovery for Conn profile notices.
         Route::withoutMiddleware(RecordCommandActivity::class)->group(function (): void {
             Route::get('realtime', [ConnRealtimeController::class, 'show'])->name('conn:realtime:show');
-            Route::post('broadcasting/auth', [ConnRealtimeController::class, 'authenticate'])->name('conn:realtime:auth');
         });
         Route::put('me/profile', [ConnNodesController::class, 'bindProfile'])->name('conn:me:profile');
         Route::middleware(RequireConnPush::class)->group(function (): void {
@@ -75,6 +74,12 @@ Route::middleware([
         Route::patch('profiles/{profile}/settings', [ConnProfilesController::class, 'patchSettings'])
             ->whereNumber('profile')
             ->name('conn:profile:settings:patch');
+        Route::put('profiles/{profile}/panels/{panel_id}', [ConnProfilesController::class, 'upsertPanel'])
+            ->whereNumber('profile')
+            ->name('conn:profile:panel:upsert');
+        Route::delete('profiles/{profile}/panels/{panel_id}', [ConnProfilesController::class, 'deletePanel'])
+            ->whereNumber('profile')
+            ->name('conn:profile:panel:delete');
         Route::get('projects/{project}/branches', [ConnProjectBranchesController::class, 'index'])->whereNumber('project')->name('conn:project:branches');
         Route::get('projects', [ConnProjectsController::class, 'index'])->withoutMiddleware(RecordCommandActivity::class)->name('conn:project:list');
         Route::get('projects/{project}/instances/check', [ConnProjectsController::class, 'checkInstanceName'])

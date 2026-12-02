@@ -314,6 +314,24 @@ abstract class TaskCommand extends GatewayCommand implements GatedExtensionComma
     /** The values of a task group's pull request mode (docs/reference/tasks.md#task-group-modes). */
     public const array PR_MODES = ['review_before_pr', 'pr_when_done'];
 
+    public const array TASK_MODES = ['automatic', 'manual'];
+
+    /** A `--mode` option: null when omitted, false after the refusal. */
+    protected function taskModeOption(string $option): string|false|null
+    {
+        $mode = $this->option($option);
+        if ($mode === null && ! $this->input->hasParameterOption("--{$option}", true)) {
+            return null;
+        }
+        if (! is_string($mode) || ! in_array($mode, self::TASK_MODES, true)) {
+            $this->renderGatewayFailure('task.mode_invalid', 'Task mode must be automatic or manual.');
+
+            return false;
+        }
+
+        return $mode;
+    }
+
     /** A `--pr-mode`-style option: null when omitted, false after the refusal. */
     protected function prModeOption(string $option): string|false|null
     {
@@ -343,6 +361,7 @@ abstract class TaskCommand extends GatewayCommand implements GatedExtensionComma
             'Title' => $group->title,
             'Project' => $group->project ?? $group->projectId,
             'Status' => $group->status,
+            'Task mode' => $group->mode,
             ...($group->todoReadiness === null ? [] : ['Todo readiness' => $group->todoReadiness->ready ? 'ready' : 'not ready']),
             'Preview' => $group->preview,
             ...($group->previewUrl === null ? [] : ['Preview URL' => $group->previewUrl]),
@@ -385,6 +404,16 @@ abstract class TaskCommand extends GatewayCommand implements GatedExtensionComma
                 implode("\n", array_map(
                     static fn (array $issue): string => "- {$issue['code']}: {$issue['message']}",
                     $group->todoReadiness->issues,
+                )),
+            );
+        }
+
+        if ($group->todoReadiness !== null && $group->todoReadiness->warnings !== []) {
+            $this->writeText(
+                'Todo readiness warnings',
+                implode("\n", array_map(
+                    static fn (array $warning): string => "- {$warning['code']}: {$warning['message']}",
+                    $group->todoReadiness->warnings,
                 )),
             );
         }

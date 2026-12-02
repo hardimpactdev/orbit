@@ -299,6 +299,8 @@ A Gateway migration changes Node 8's recorded LaunchAgent label from `com.nckrtl
 
 A Gateway migration makes Node 1842, the primary `agent` Node, the designated canary in place of Node 45. It clears every other record's `canary` flag and changes no service. It changes nothing when Node 1842 has no record.
 
+A Gateway migration enrolls Node 9 (`beast`), a Linux host, as a non-canary Conn Server: path `/opt/conn-server/current`, unit `conn-server`, port 3773, user `nckrtl`. It changes nothing when Node 9 is missing or already has a record.
+
 Scope `canary` reaches the canary alone. Scope `fleet` reaches the canary first on an ungated release and the eligible followers on a reviewed release. Scope `nodes` reaches one to four IDs in request order; on a reviewed release it can check but not update. An unknown or repeated ID fails validation. Fleet and canary runs require a configured, nonwithdrawn canary (`conn_server.canary_unset`).
 
 ##### Reviewed releases and promotion
@@ -403,7 +405,9 @@ The converge's T3 restart ignores an open run only when its thread and run ID ar
 
 ### Turn model and effort
 
-When creating a thread, the worker forwards the resolved model and its provider options to the copy's server. Antigravity takes its catalog model and a separate `thought_level` option ([Copy turn agents](/reference/tasks#copy-turn-agents)). Before checkout or launch, `task-copy-turn.yml` verifies the provider instance's driver in `settings.json` (`tasks.copy_turn_model_unverified` if unreadable or unknown). Claude and Codex check `model-manifest.json` (plus the Codex probe for uncatalogued Codex models). Because `agy` discovers models dynamically at runtime and T3's static cached `model-manifest.json` omits newer models such as `gemini-4-neon` and `gemini-4-hydrogen`, Antigravity validates the model and effort directly against Orbit's admitted Antigravity model map (`InstanceContainer::AntigravityModels`), failing unoffered models or efforts with `tasks.copy_turn_model_unoffered`.
+When creating a thread, the worker forwards the resolved model and its provider options to the copy's server. Antigravity takes its catalog model and a separate `thought_level` option ([Copy turn agents](/reference/tasks#copy-turn-agents)). A provider or model change starts a new role thread on the next turn and keeps the old thread in history. An effort-only change on the same provider and base model continues the existing role thread after reconfiguring its `modelSelection` (`thread.model-selection.set`) before sending the turn.
+
+Before checkout or launch, `task-copy-turn.yml` verifies the provider instance's driver in `settings.json` (`tasks.copy_turn_model_unverified` if unreadable or unknown). Claude and Codex check `model-manifest.json` (plus the Codex probe for uncatalogued Codex models). Because `agy` discovers models dynamically at runtime and T3's static cached `model-manifest.json` omits newer models such as `gemini-4-neon` and `gemini-4-hydrogen`, Antigravity validates the model and effort directly against Orbit's admitted Antigravity model map (`InstanceContainer::AntigravityModels`), failing unoffered models or efforts with `tasks.copy_turn_model_unoffered`.
 
 ## Lifecycle
 
@@ -447,7 +451,7 @@ Existing host-checkout defaults move to containers via [`instance:migrate`](/cli
 
 ### Create
 
-Non-default container creation (`instance.create`) clones the default's `seed-<commit>` snapshot, sets up ACLs, NICs, T3 proxy, and branch checkout, and hands off to `instance.complete`.
+Non-default container creation (`instance.create`) clones the default's `seed-<commit>` snapshot on the default's Node, or on another active `app-dev` Node that holds the default's current [proof seed](#the-seed-on-each-ci-node), sets up ACLs, NICs, T3 proxy, and branch checkout, and hands off to `instance.complete`.
 
 #### The address during the create
 

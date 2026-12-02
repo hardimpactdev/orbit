@@ -28,6 +28,7 @@ use App\Models\Node;
 use App\Models\Operation;
 use App\Models\Project;
 use App\Models\Task;
+use App\Models\TaskDriveClaim;
 use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\DB;
 use LogicException;
@@ -55,9 +56,35 @@ final readonly class TaskStart
         if (($replay = $this->idempotency->replay('instance.create')) !== null) {
             return $replay;
         }
-        $read = $this->read($group->project()->firstOrFail());
+        // Check lifecycle eligibility BEFORE Node capacity so permanent refusals (backlog, group_closed,
+        // copy_removing, already_claimed) are never masked by retryable tasks.node_full.
+        app(TaskProvisionIntent::class)->assertProvisionable($group, $this->idempotency->key);
+        $nodeId = TaskNodeCapacity::targetNodeId($group);
+        $wasClaimed = $group->status === TaskGroupStatus::Running && $group->taskable_id === null;
 
-        return DB::transaction(fn (): Operation => $this->admitRead($group, $caller, $request, $read));
+        // Check Node capacity BEFORE fallible source/host reads so a full Node returns retryable tasks.node_full
+        // instead of failing on an unreachable source; admitRead rechecks under the Node lock.
+        if (! $wasClaimed && $nodeId !== null) {
+            $node = Node::query()->find($nodeId);
+            if ($node instanceof Node) {
+                TaskNodeCapacity::assertRoom($node);
+            }
+        }
+
+        try {
+            $read = $this->read($group->project()->firstOrFail());
+            if ($nodeId !== null) {
+                return TaskNodeCapacity::lock($nodeId, fn (): Operation => $this->admitRead($group, $caller, $request, $read));
+            }
+
+            return DB::transaction(fn (): Operation => $this->admitRead($group, $caller, $request, $read));
+        } catch (ResourceOperationException $exception) {
+            if ($wasClaimed && $exception->errorCode !== 'tasks.already_claimed') {
+                $this->releaseClaimedGroup($group->id, $this->idempotency->key);
+            }
+
+            throw $exception;
+        }
     }
 
     /**
@@ -88,11 +115,12 @@ final readonly class TaskStart
      *
      * @param  array{asleep: bool, hosts: array<int, array{ranges: IsolatedIdRanges, containers: list<string>}|null>, agent?: array{digest: string|null}}  $read
      */
-    public function admitRead(Task $group, string $caller, ?string $request, array $read, ?Node $place = null): Operation
+    public function admitRead(Task $group, string $caller, ?string $request, array $read, ?Node $place = null, ?string $claimKey = null): Operation
     {
         $asleep = $read['asleep'];
         $group = Task::topLevel()->with('project')->lockForUpdate()->findOrFail($group->id);
-        app(TaskProvisionIntent::class)->assertProvisionable($group);
+        $effectiveKey = $claimKey ?? $this->idempotency->key;
+        app(TaskProvisionIntent::class)->assertProvisionable($group, $effectiveKey);
         $project = $group->project;
         $default = Instance::query()->where('project_id', $project->id)->where('name', DefaultInstanceName::Name)->lockForUpdate()->first();
         $runtime = $default?->runtime;
@@ -107,24 +135,69 @@ final readonly class TaskStart
         if (Instance::query()->where('project_id', $project->id)->where('name', $name)->exists()) {
             throw new ResourceOperationException('tasks.copy_name_taken', "Instance [{$name}] already exists in Project [{$project->slug}].", 409);
         }
-        // The cap guards what a nested-fleet copy costs the Node (memory and its isolated ID range); a copy of another Project is a
-        // plain clone and counts as every clone does.
-        $limit = Config::integer('orbit.tasks.copies_max');
-        $live = self::live($default->node_id);
-        if ($place === null && $runtime->incus_project === InstancePlacement::NestedProject && $live >= $limit) {
-            throw new ResourceOperationException('tasks.copy_capacity_full',
-                "The Node holds {$live} task copies; the Gateway allows {$limit} at once.", 409, details: ['live' => $live, 'limit' => $limit]);
-        }
         // The copy starts from the seed of the Node it is placed on.
         $node = $place ?? $default->node()->firstOrFail();
-        self::seed($runtime, $node);
-        $this->assertIdRanges($node, $runtime, $read['hosts'][$node->id] ?? null);
-        $operation = app(StartDevelopmentInstanceCreateAction::class)->execute(
-            new CreateInstanceData($project->id, $node->id, $name, null, null, $name), $caller, $request, $group, $place !== null, agent: $read['agent'] ?? null);
-        $group->taskable()->associate(Instance::query()->findOrFail($operation->target_id));
-        $group->fill(['status' => TaskGroupStatus::Reserved, 'reserved_at' => now(), 'capacity_wait_reason' => null])->save();
 
-        return $operation;
+        return TaskNodeCapacity::lock($node->id, function (Node $lockedNode) use ($group, $project, $runtime, $name, $caller, $request, $read, $place): Operation {
+            $alreadyClaimed = $group->status === TaskGroupStatus::Running && $group->taskable_id === null;
+            if (! $alreadyClaimed) {
+                TaskNodeCapacity::assertRoom($lockedNode);
+            }
+            // The cap guards what a nested-fleet copy costs the Node (memory and its isolated ID range); a copy of another Project is a
+            // plain clone and counts as every clone does.
+            $copyLimit = Config::integer('orbit.tasks.copies_max');
+            $live = self::live($lockedNode->id);
+            if ($place === null && $runtime->incus_project === InstancePlacement::NestedProject && $live >= $copyLimit) {
+                throw new ResourceOperationException('tasks.copy_capacity_full',
+                    "The Node holds {$live} task copies; the Gateway allows {$copyLimit} at once.", 409, details: ['live' => $live, 'limit' => $copyLimit]);
+            }
+            self::seed($runtime, $lockedNode);
+            $this->assertIdRanges($lockedNode, $runtime, $read['hosts'][$lockedNode->id] ?? null);
+            $operation = app(StartDevelopmentInstanceCreateAction::class)->execute(
+                new CreateInstanceData($project->id, $lockedNode->id, $name, null, null, $name), $caller, $request, $group, $place !== null, agent: $read['agent'] ?? null);
+            $group->taskable()->associate(Instance::query()->findOrFail($operation->target_id));
+            $group->fill([
+                'status' => TaskGroupStatus::Reserved,
+                'reserved_at' => now(),
+                'capacity_wait_reason' => null,
+            ])->save();
+
+            return $operation;
+        });
+    }
+
+    /**
+     * Releases a claimed `running` task back to `todo` and marks its claim row `released` atomically
+     * when copy provisioning is definitively refused before creating a copy.
+     * Only the matching claimant (`$idempotencyKey`) may release the reservation.
+     */
+    public function releaseClaimedGroup(int $groupId, ?string $idempotencyKey = null): void
+    {
+        if ($idempotencyKey === null) {
+            return;
+        }
+
+        DB::transaction(static function () use ($groupId, $idempotencyKey): void {
+            $locked = Task::topLevel()->lockForUpdate()->find($groupId);
+            if (! $locked instanceof Task || $locked->status !== TaskGroupStatus::Running || $locked->taskable_id !== null) {
+                return;
+            }
+            $claim = TaskDriveClaim::query()
+                ->where('idempotency_key', $idempotencyKey)
+                ->where('task_id', $groupId)
+                ->where('status', 'claimed')
+                ->lockForUpdate()
+                ->first();
+            if (! $claim instanceof TaskDriveClaim) {
+                return;
+            }
+            $claim->update(['status' => 'released']);
+            $locked->update([
+                'status' => TaskGroupStatus::Todo,
+                'reserved_at' => null,
+                'capacity_wait_reason' => null,
+            ]);
+        });
     }
 
     /**

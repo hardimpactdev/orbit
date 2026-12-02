@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-use App\Domain\Broadcasting\NamedBroadcast;
+use Tests\Support\NatsTestClient;
 use App\Domain\Extensions\ExtensionStore;
 use App\Http\Mcp\ToolManifest;
 use App\Models\Node;
@@ -96,7 +96,7 @@ describe('ConnProfile panels section', function (): void {
         expect($desktopChannel)->toStartWith(ConnProfileEvents::ChannelPrefix)
             ->and($phoneChannel)->toStartWith(ConnProfileEvents::ChannelPrefix);
 
-        Event::fake([NamedBroadcast::class]);
+        $client = NatsTestClient::install();
 
         $panels = panels_value([
             [
@@ -147,16 +147,16 @@ describe('ConnProfile panels section', function (): void {
             ->and(panels_read($this->phone)['settings']['panels'])->toBe($panels)
             ->and(panels_read($this->phone)['sections']['panels']['updated_by'])->toBe('beast');
 
-        // Both desktop and phone bindings received `conn.profile.updated` with version 2.
-        $delivered = Event::dispatched(NamedBroadcast::class)->map(static fn (array $call): array => [
-            'channel' => $call[0]->broadcastOn()[0]->name,
-            'event' => $call[0]->broadcastAs(),
-            'payload' => $call[0]->broadcastWith(),
-        ])->values()->all();
-        $channels = array_column($delivered, 'channel');
-        expect($channels)->toContain($desktopChannel, $phoneChannel)
-            ->and($delivered[0]['event'])->toBe(ConnProfileEvents::Event)
-            ->and($delivered[0]['payload'])->toBe(['profile_id' => $this->profile->id, 'version' => 2]);
+        // Both desktop and phone bindings received `conn.profile.updated` over NATS PROFILE_NOTICES with version 2.
+        $desktopKey = substr((string) $desktopChannel, strlen(ConnProfileEvents::ChannelPrefix));
+        $phoneKey = substr((string) $phoneChannel, strlen(ConnProfileEvents::ChannelPrefix));
+        $desktopSubject = "orbit.conn.profile.{$desktopKey}.updated";
+        $phoneSubject = "orbit.conn.profile.{$phoneKey}.updated";
+        expect(array_keys($client->requests))->toContain($desktopSubject, $phoneSubject)
+            ->and(json_decode((string) $client->requests[$desktopSubject], true, flags: JSON_THROW_ON_ERROR))
+            ->toBe(['profile_id' => $this->profile->id, 'version' => 2])
+            ->and(json_decode((string) $client->requests[$phoneSubject], true, flags: JSON_THROW_ON_ERROR))
+            ->toBe(['profile_id' => $this->profile->id, 'version' => 2]);
     });
 
     it('versions panels independently from appearance, refuses stale versions, and removes on null', function (): void {

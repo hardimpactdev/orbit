@@ -666,6 +666,25 @@ fn map_id_translates_shifted_ranges_and_refuses_unmapped_or_malformed() {
     assert_eq!(crate::guest::map_id(identity, u32::MAX - 1, "uid_map"), Ok(u32::MAX - 1));
     assert!(crate::guest::map_id(identity, u32::MAX, "uid_map").is_err());
 
+    assert_eq!(crate::guest::unmap_id(shifted, 100_000, "uid_map"), Ok(0));
+    assert_eq!(crate::guest::unmap_id(shifted, 101_000, "uid_map"), Ok(1000));
+    assert_eq!(crate::guest::unmap_id(shifted, 165_535, "uid_map"), Ok(65535));
+    assert!(crate::guest::unmap_id(shifted, 99_999, "uid_map").is_err());
+    assert!(crate::guest::unmap_id(shifted, 165_536, "uid_map").is_err());
+    assert!(crate::guest::unmap_id(shifted, u32::MAX, "uid_map").is_err());
+
+    assert_eq!(crate::guest::unmap_id(multi, 100_999, "uid_map"), Ok(999));
+    assert_eq!(crate::guest::unmap_id(multi, 200_000, "uid_map"), Ok(1000));
+    assert_eq!(crate::guest::unmap_id(multi, 101_001, "uid_map"), Ok(1001));
+
+    assert_eq!(crate::guest::unmap_id(identity, 0, "uid_map"), Ok(0));
+    assert_eq!(crate::guest::unmap_id(identity, u32::MAX - 1, "uid_map"), Ok(u32::MAX - 1));
+    assert!(crate::guest::unmap_id(identity, u32::MAX, "uid_map").is_err());
+
+    let overflow = b"4294967290 100 10\n";
+    assert_eq!(crate::guest::unmap_id(overflow, 100, "uid_map"), Ok(4_294_967_290));
+    assert!(crate::guest::unmap_id(overflow, 106, "uid_map").is_err());
+
     for bad in [
         &b""[..],
         b"0 100000\n",
@@ -676,6 +695,7 @@ fn map_id_translates_shifted_ranges_and_refuses_unmapped_or_malformed() {
         b"\xff\xfe",
     ] {
         assert!(crate::guest::map_id(bad, 5, "uid_map").is_err(), "{bad:?}");
+        assert!(crate::guest::unmap_id(bad, 5, "uid_map").is_err(), "{bad:?}");
     }
 }
 

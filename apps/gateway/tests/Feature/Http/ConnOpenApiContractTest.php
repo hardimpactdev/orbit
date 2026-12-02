@@ -609,12 +609,17 @@ describe('Conn OpenAPI contract', function (): void {
         ]);
         assert_response_matches_openapi($settingsPatch, 'PATCH', '/api/v1/conn/profiles/{profile}/settings', 200, $covered);
 
-        // 8-9. Conn realtime show & auth (bare {auth})
+        $panelUpsert = openapi_http($caller, 'PUT', "/api/v1/conn/profiles/{$profileId}/panels/orbit", [
+            'name' => 'Orbit',
+            'url' => 'https://orbit-panel.orbit',
+        ]);
+        assert_response_matches_openapi($panelUpsert, 'PUT', '/api/v1/conn/profiles/{profile}/panels/{panel_id}', 200, $covered);
+
+        $panelDelete = openapi_http($caller, 'DELETE', "/api/v1/conn/profiles/{$profileId}/panels/orbit");
+        assert_response_matches_openapi($panelDelete, 'DELETE', '/api/v1/conn/profiles/{profile}/panels/{panel_id}', 200, $covered);
+
+        // 8. Conn realtime show (NATS PROFILE_NOTICES discovery)
         assert_response_matches_openapi(openapi_http($caller, 'GET', '/api/v1/conn/realtime'), 'GET', '/api/v1/conn/realtime', 200, $covered);
-        assert_response_matches_openapi(openapi_http($caller, 'POST', '/api/v1/conn/broadcasting/auth', [
-            'socket_id' => '123.456',
-            'channel_name' => $profileChannel,
-        ]), 'POST', '/api/v1/conn/broadcasting/auth', 200, $covered);
 
         // 10-15. Environments: list, register, renew, cleanup, session, unregister
         assert_response_matches_openapi(openapi_http($caller, 'GET', '/api/v1/conn/environments'), 'GET', '/api/v1/conn/environments', 200, $covered);

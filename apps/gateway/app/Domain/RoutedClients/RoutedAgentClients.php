@@ -58,4 +58,12 @@ interface RoutedAgentClients
 
     /** The digest of the snapshot's routed providers and their models: a change starts the client converge on agent Nodes. */
     public function routingDigest(): string;
+
+    /**
+     * The providers and model IDs listed by the AI router's authoritative snapshot, keyed by provider name (`claude`, `codex`,
+     * `antigravity`, …), or null when no authoritative snapshot is available yet.
+     *
+     * @return array<string, list<string>>|null
+     */
+    public function offeredModels(): ?array;
 }

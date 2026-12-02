@@ -11,6 +11,7 @@ import {
     formatCompactCount,
     formatDurationMs,
     formatLineDiff,
+    formatResolvedAgent,
     formatSignedLineChanges,
     formatTokens,
     isActiveTaskGroup,
@@ -248,4 +249,28 @@ it("reads every page of task groups at the largest page size", async () => {
 
     expect((await allTaskGroups()).map((found) => found.id)).toEqual([4, 3, 2]);
     expect(paths).toEqual(["/api/v1/tasks?limit=100", "/api/v1/tasks?limit=100&cursor=3"]);
+});
+
+it("formats a role's resolved copy turn agent with unified or per-field sources", () => {
+    const resolved = {
+        implementer: {
+            provider: { value: "claude", source: "group" },
+            model: { value: "claude-opus-5-5", source: "group" },
+            effort: { value: "high", source: "group" },
+        },
+        reviewer: {
+            provider: { value: "codex", source: "group" },
+            model: { value: "gpt-6.1-sol", source: "project" },
+            effort: { value: "high", source: "gateway" },
+        },
+    };
+
+    expect(formatResolvedAgent(resolved, "implementer")).toBe(
+        "claude / claude-opus-5-5 / high (group)",
+    );
+    expect(formatResolvedAgent(resolved, "reviewer")).toBe(
+        "codex / gpt-6.1-sol / high (group / project / gateway)",
+    );
+    expect(formatResolvedAgent(null, "implementer")).toBeNull();
+    expect(formatResolvedAgent({}, "reviewer")).toBeNull();
 });

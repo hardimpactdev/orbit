@@ -18,6 +18,7 @@ use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskGroupStatus;
 use App\Domain\Tasks\TaskInstanceWorkspace;
 use App\Domain\Tasks\TaskLifecycle;
+use App\Domain\Tasks\TaskNodeCapacity;
 use App\Infrastructure\Metrics\PrometheusCiRunnerStates;
 use App\Infrastructure\Metrics\PrometheusMemAvailable;
 use App\Models\Instance;
@@ -120,7 +121,20 @@ final readonly class ProofCopies
      */
     public function mostPlaces(Project $project, array $read): int
     {
-        return array_sum($this->count($project, $read, true));
+        $byNode = $this->count($project, $read, true);
+        if ($byNode === []) {
+            return 0;
+        }
+        $nodes = Node::query()->findMany(array_keys($byNode))->keyBy('id');
+        $total = 0;
+        foreach ($byNode as $nodeId => $ciPlaces) {
+            $node = $nodes->get($nodeId);
+            if ($node instanceof Node) {
+                $total += min($ciPlaces, TaskNodeCapacity::limit($node));
+            }
+        }
+
+        return $total;
     }
 
     /**

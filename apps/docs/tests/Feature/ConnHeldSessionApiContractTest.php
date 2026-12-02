@@ -14,7 +14,8 @@ describe('the generated Conn held-session contract', function (): void {
             ->and($data('200')['$ref'])->toBe('#/components/schemas/ConnHeldSession')
             ->and($data('202')['$ref'])->toBe('#/components/schemas/Operation')
             ->and($operation['responses'])->toHaveKeys(['403', '409'])
-            ->and($operation['responses']['409']['description'])->toContain('conn.environment_not_instance', 'conn.environment_asleep', 'conn.session_expired', 'instance.removal_conflict')
+            ->and($operation['responses']['409']['description'])->toContain('conn.environment_asleep', 'conn.session_expired', 'instance.removal_conflict')
+            ->and($operation['responses']['409']['description'])->not->toContain('conn.environment_not_instance')
             ->and($operation['responses']['409']['description'])->not->toContain('operation.idempotency_conflict')
             ->and($operation['responses'])->not->toHaveKey('422');
     });
