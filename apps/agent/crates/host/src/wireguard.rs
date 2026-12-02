@@ -213,6 +213,65 @@ pub fn wireguard_peers_ensure(
     Ok(changes)
 }
 
+const PEER_LOCK: &str = "/run/lock/orbit-wireguard-peer.lock";
+const PEER_CONFIGURATION: &str = "/etc/wireguard/orbit.conf";
+const DNS_HOOK_PREFIX: &str = "PostUp = resolvectl dns %i ";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DnsHook {
+    public_key: String,
+    from_sha256: String,
+    server: IpAddr,
+    domains: Vec<String>,
+}
+
+/// Replaces the managed split-DNS hook of the existing Orbit peer, under the native peer writer lock.
+///
+/// # Errors
+///
+/// Refuses invalid policy, an unrelated live key, pending recovery, a stale digest or a missing or ambiguous hook.
+pub fn wireguard_dns_hook_ensure(
+    system: &impl System,
+    input: &serde_json::Value,
+) -> Result<u32, Failure> {
+    let DnsHook { public_key, from_sha256, server, domains } = object(input)?;
+    if !valid_key(&public_key)
+        || domains.is_empty()
+        || domains.len() > 512
+        || domains.iter().any(|domain| {
+            domain.is_empty()
+                || domain.len() > 253
+                || !domain.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
+        })
+    {
+        return Err(invalid("WireGuard peer DNS policy"));
+    }
+    let routing = domains.iter().map(|domain| format!(r"\~{domain}")).collect::<Vec<_>>().join(" ");
+    let hook = format!("{DNS_HOOK_PREFIX}{server}; resolvectl domain %i {routing}");
+    let _guard = crate::lock::exclusive(system, PEER_LOCK, crate::lock::WAIT)?;
+    for marker in [
+        "/etc/wireguard/.orbit.peer-transaction",
+        "/etc/wireguard/.orbit.native-network-transaction",
+    ] {
+        match std::fs::symlink_metadata(system.path(marker)) {
+            Ok(_) => return Err(Failure::new("wireguard.peer_recovery_pending", "an earlier peer transaction needs recovery")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(failure()),
+        }
+    }
+    if key(system, "orbit")?.as_ref() != Some(&public_key) {
+        return Err(conflict());
+    }
+    crate::line::line_ensure(system, &serde_json::json!({
+        "path": PEER_CONFIGURATION,
+        "state": "present",
+        "line": hook,
+        "existing": {"section": "Interface", "prefix": DNS_HOOK_PREFIX},
+        "from_sha256": from_sha256,
+    }))
+}
+
 fn validate_interface(name: &str) -> Result<(), Failure> {
     if name.is_empty()
         || name.len() > 15

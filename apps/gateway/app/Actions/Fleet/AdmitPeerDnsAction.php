@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Actions\Fleet;
 
 use App\Actions\Operations\StartOperationAction;
+use App\Domain\Fleet\RustPeerDnsAdmission;
 use App\Domain\Nodes\NodeNetworkConvergeInput;
 use App\Domain\Nodes\PeerConfigurationFence;
 use App\Domain\Operations\OperationIdempotency;
@@ -34,13 +35,22 @@ final readonly class AdmitPeerDnsAction
             $server = $this->policy->server($node);
             $domains = $this->policy->domains($node);
 
-            return $this->start->execute('fleet.peer_dns', 'peer_dns', $node->id, $node->id, [
+            $input = [
                 'peer_configuration_nodes' => [$node->id],
                 'intent' => ['ssh' => app(SwampSshExecutionInput::class)->forNode($node),
                     'server' => $server, 'dns_server' => $server, 'public_key' => $node->wireguard_public_key,
                     'domains' => $domains,
                     'dns_hook' => NodeNetworkConvergeInput::dnsHook($server, $domains), 'probe' => PeerDnsPolicy::PRIVATE_PROBE],
-            ], $triggeredBy, $requestId, lockKey: OperationStore::lockKey('peer_dns', $node->id));
+            ];
+            $rust = app(RustPeerDnsAdmission::class);
+            $plan = $rust->plan($node->id, $input['intent']);
+            $operation = $this->start->execute('fleet.peer_dns', 'peer_dns', $node->id, $node->id, $input,
+                $triggeredBy, $requestId, lockKey: OperationStore::lockKey('peer_dns', $node->id), start: $plan === null);
+            if ($plan !== null) {
+                $rust->bind($operation, $plan);
+            }
+
+            return $operation;
         }, kind: 'fleet.peer_dns');
     }
 }

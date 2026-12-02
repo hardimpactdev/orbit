@@ -378,6 +378,8 @@ actions! {
     ProofNoop = "proof.noop", Proof, Node;
     /// Converge the DNS servers, routing domains and default-route flag of one link (ADR 0271 N3). Its target is the Node.
     ResolvedLinkEnsure = "resolved.link.ensure", Host, Node, fenced;
+    /// Observe the link used by an uncached DNS lookup.
+    ResolvedQueryRead = "resolved.query.read", Host, Node, read_only;
     /// Hibernate the entire Instance container.
     Sleep = "sleep", Power, Instance;
     /// Ensure one entry in an SSH authorized keys file.
@@ -423,6 +425,8 @@ actions! {
     WireguardLinkRead = "wireguard.link.read", Host, Node, read_only;
     /// Converge one `WireGuard` interface public peer set.
     WireguardPeersEnsure = "wireguard.peers.ensure", Host, Node, fenced;
+    /// Replace the managed split-DNS hook of the local Orbit peer under the peer writer lock.
+    WireguardDnsHookEnsure = "wireguard.dns_hook.ensure", Host, Node, fenced;
     /// Read one `WireGuard` interface public peer set.
     WireguardPeersRead = "wireguard.peers.read", Host, Node, read_only;
 }

@@ -84,7 +84,7 @@ AllowUsers orbit
 PidFile /run/sshd.pid
 Subsystem sftp internal-sftp
 CONF
-if [[ $case_name == peer_dns ]]; then
+if [[ $case_name == peer_dns* ]]; then
     # shellcheck source=/dev/null
     source "$base/dns-fixture"
     progress peer-dns-setup
@@ -96,7 +96,7 @@ else
 fi
 progress ssh-preflight
 ssh_target=127.0.0.2
-if [[ $case_name == peer_dns ]]; then ssh_target=10.44.0.2; fi
+if [[ $case_name == peer_dns* ]]; then ssh_target=10.44.0.2; fi
 ssh_ready() {
     as_orbit timeout 5 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=2 \
         -i /etc/orbit/swamp-role-worker/ssh-identity "orbit@$ssh_target" /usr/bin/sudo -n /usr/bin/true \
@@ -129,7 +129,7 @@ mkdir -p "$guest/dev/shm/orbit/hibernation" "$guest/data/caddy/orbit/hibernation
 for path in dev/shm/orbit/hibernation/app-instance-1.awake data/caddy/orbit/hibernation/app-instance-1.{cold,log}; do
     printf 'fixture\n' >"$guest/$path"
 done
-if [[ $case_name == register-rust || $case_name == unregister-rust ]]; then
+if [[ $case_name == register-rust || $case_name == unregister-rust || $case_name == peer_dns-rust ]]; then
     source "$base/rust-runtime"
     exit
 fi
