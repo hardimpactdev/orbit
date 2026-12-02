@@ -18,6 +18,7 @@ mod activity_http;
 mod activity_list;
 mod engine;
 mod engine_worker;
+mod cluster_router_unset;
 mod firewall;
 mod firewall_deny;
 mod firewall_desired;
@@ -40,6 +41,7 @@ mod worker_known_hosts;
 mod route_engine;
 mod sanitizer;
 mod task_cancel;
+mod writable_gateway;
 mod unix_descriptor;
 
 use std::io::Read as _;
@@ -433,15 +435,36 @@ fn main() -> ExitCode {
     let firewall_socket = std::env::var_os("SPIKE_FIREWALL_SOCKET");
     let route_socket = std::env::var_os("SPIKE_ROUTE_SOCKET");
     let schedule_enable_socket = std::env::var_os("SPIKE_SCHEDULE_ENABLE_SOCKET");
-    let task_cancel_socket = std::env::var_os("ORBIT_RUST_TASK_CANCEL_SOCKET").filter(|p| !p.is_empty());
-    if serving && [&activity_socket, &firewall_socket, &route_socket, &schedule_enable_socket, &task_cancel_socket].into_iter().filter(|s| s.is_some()).count() > 1 {
+    let task_cancel_socket =
+        std::env::var_os("ORBIT_RUST_TASK_CANCEL_SOCKET").filter(|p| !p.is_empty());
+    let unset_socket =
+        std::env::var_os("ORBIT_RUST_CLUSTER_ROUTER_UNSET_SOCKET").filter(|p| !p.is_empty());
+    if serving
+        && [
+            &activity_socket,
+            &firewall_socket,
+            &route_socket,
+            &schedule_enable_socket,
+            &task_cancel_socket,
+            &unset_socket,
+        ]
+        .into_iter()
+        .filter(|s| s.is_some())
+        .count()
+            > 1
+    {
         eprintln!("configure one family socket per serve process");
         return ExitCode::FAILURE;
     }
     let private_activity = serving && activity_socket.is_some();
     let private_route = serving && route_socket.is_some();
     let private_schedule_enable = serving && schedule_enable_socket.is_some();
-    let task_cancel_store = task_cancel_socket.as_ref().map(|_| std::path::PathBuf::from(&gateway_db));
+    let task_cancel_store = task_cancel_socket
+        .as_ref()
+        .map(|_| std::path::PathBuf::from(&gateway_db));
+    let unset_store = unset_socket
+        .as_ref()
+        .map(|_| std::path::PathBuf::from(&gateway_db));
     let app = Application::configure()
         // laravel-rust reads Laravel's variable names (LOG_CHANNEL, DB_*, REDIS_*, QUEUE_CONNECTION) with its own
         // allowed values, so the Gateway's environment (LOG_CHANNEL=single) stops it booting. Start from an empty
@@ -522,6 +545,34 @@ fn main() -> ExitCode {
             commands.add::<BusPublish>();
             commands.add::<EngineReconcile>();
         });
+    if serving && let (Some(socket), Some(store)) = (unset_socket, unset_store) {
+        let Some(home) = std::env::var_os("ORBIT_HOME").filter(|path| !path.is_empty()) else {
+            eprintln!("the private Cluster Router writer requires ORBIT_HOME");
+            return ExitCode::FAILURE;
+        };
+        return cluster_router_unset::serve(
+            app.try_create().map_err(std::io::Error::other),
+            std::path::Path::new(&socket),
+            &store,
+            std::path::PathBuf::from(home).join("locks/cluster-router"),
+        );
+    }
+    if worker {
+        let Some(path) = std::env::var_os("ORBIT_RUST_ENGINE_SOCKET").filter(|p| !p.is_empty())
+        else {
+            eprintln!("engine:worker requires ORBIT_RUST_ENGINE_SOCKET");
+            return ExitCode::FAILURE;
+        };
+        if std::env::var_os("SPIKE_NATS_SEED_FILE").is_none() {
+            eprintln!("engine:worker requires the authenticated bus user seed file");
+            return ExitCode::FAILURE;
+        }
+        return firewall_ingress::serve(
+            app.try_create().map_err(std::io::Error::other),
+            std::path::Path::new(&path),
+            false,
+        );
+    }
     if serving && let (Some(socket), Some(store)) = (task_cancel_socket, task_cancel_store) {
         let Some(home) = std::env::var_os("ORBIT_HOME").filter(|path| !path.is_empty()) else {
             eprintln!("the private Task cancellation listener requires ORBIT_HOME");

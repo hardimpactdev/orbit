@@ -31,7 +31,7 @@ final class ClusterRouterController extends Controller
     #[StartsOperation('cluster.router_unset')]
     public function unset(ClusterDestructiveRequest $request, Cluster $cluster, AdmitClusterRouterOperationAction $action): JsonResponse
     {
-        $operation = $action->unset($cluster, $request->attributes->getString('orbit.request_id'));
+        $operation = $action->unset($cluster, $request->attributes->getString('orbit.request_id'), publicRequest: true);
 
         return response()->json(['data' => OperationData::fromModel($operation)->toArray(), 'meta' => ['request_id' => $request->attributes->getString('orbit.request_id')]], 202);
     }

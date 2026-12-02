@@ -19,6 +19,7 @@ use App\Domain\Routes\StaleRouterAssignment;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Shared\StoredInteger;
+use App\Infrastructure\Clusters\RustClusterRouterUnset;
 use App\Models\Cluster;
 use App\Models\Node;
 use App\Models\NodeRole;
@@ -71,42 +72,56 @@ final readonly class AdmitClusterRouterOperationAction
         }));
     }
 
-    public function unset(Cluster $cluster, ?string $requestId = null): Operation
+    public function unset(Cluster $cluster, ?string $requestId = null, bool $publicRequest = false): Operation
     {
-
-        return app(ClusterRouterOperationLock::class)->run($cluster->id, fn (): Operation => DB::transaction(function () use ($cluster, $requestId): Operation {
-            $cluster = Cluster::query()->lockForUpdate()->findOrFail($cluster->id);
-            $this->refuseStaleRemoval($cluster);
-            $this->routes->assertClusterRouterMutable($cluster->id);
-            $this->removal->assertRouterRemovable($cluster);
-            if ($cluster->state === ClusterState::Active && $cluster->tld !== null) {
-                throw new ResourceOperationException('cluster.active_router_required', 'Deactivate the TLD-bearing Cluster or remove its TLD before clearing its Router.', 409);
-            }
-            $assignments = NodeRole::query()->where('cluster_id', $cluster->id)->where('role', RoleName::Router)->lockForUpdate()->orderBy('id')->get();
-            $nodeIds = array_values(array_unique([...$assignments->map(static fn (NodeRole $row): int => $row->node_id)->all(), ...$this->dnsNodeIds()]));
-            $nodeId = $nodeIds[0] ?? $cluster->nodes()->orderBy('id')->value('id');
-            if (! is_int($nodeId)) {
-                throw new ResourceOperationException('cluster.node_required', 'The Cluster requires a stored Node for this Operation.', 409);
+        return app(ClusterRouterOperationLock::class)->run($cluster->id, function () use ($cluster, $requestId, $publicRequest): Operation {
+            $capture = fn (): array => $this->captureUnset($cluster->id);
+            if ($publicRequest && ($operation = app(RustClusterRouterUnset::class)->attempt($cluster, $requestId, $capture)) !== null) {
+                return $operation;
             }
 
-            $admitted = ['cluster_id' => $cluster->id, 'assignment_ids' => $assignments->modelKeys(), 'node_ids' => $nodeIds];
-            $draft = new Operation()->forceFill(['kind' => 'cluster.router_unset', 'node_id' => $nodeId, 'input' => $admitted]);
-            $intent = app(NativeClusterRouterIntent::class)->forOperation($draft);
-            $input = [...$admitted, 'cluster_router' => $intent, ...app(NativeClusterRouterPublicationInput::class)->capture($draft, $intent)];
-            $input['cluster_router_plan'] = app(NativeClusterRouterSteps::class)->build($input, true);
-            // R1: a Router that left no site, certificate or LAN rule on any Node clears with no run.
-            if ($input['cluster_router_plan']['check_nodes'] === []) {
-                $result = ['ready' => true, 'selected' => true, 'cleanup_complete' => true];
-                $operation = $this->operations->record('cluster.router_unset', 'cluster_router', $cluster->id, $nodeId, $input, $result, 'operator', $requestId);
-                if ($operation->wasRecentlyCreated) {
-                    app(NativeClusterRouterProjection::class)->project($operation, ['status' => 'succeeded', 'result' => $result]);
+            return DB::transaction(function () use ($requestId, $capture): Operation {
+                [$current, $nodeId, $input] = $capture();
+                // R1: a Router that left no site, certificate or LAN rule on any Node clears with no run.
+                if ($input['cluster_router_plan']['check_nodes'] === []) {
+                    $result = ['ready' => true, 'selected' => true, 'cleanup_complete' => true];
+                    $operation = $this->operations->record('cluster.router_unset', 'cluster_router', $current->id, $nodeId, $input, $result, 'operator', $requestId);
+                    if ($operation->wasRecentlyCreated) {
+                        app(NativeClusterRouterProjection::class)->project($operation, ['status' => 'succeeded', 'result' => $result]);
+                    }
+
+                    return $operation->refresh();
                 }
 
-                return $operation->refresh();
-            }
+                return $this->operations->execute('cluster.router_unset', 'cluster_router', $current->id, $nodeId, $input, 'operator', $requestId)->refresh();
+            });
+        });
+    }
 
-            return $this->operations->execute('cluster.router_unset', 'cluster_router', $cluster->id, $nodeId, $input, 'operator', $requestId)->refresh();
-        }));
+    /** @return array{Cluster,int,array<string,mixed>} */
+    private function captureUnset(int $clusterId): array
+    {
+        $cluster = Cluster::query()->lockForUpdate()->findOrFail($clusterId);
+        $this->refuseStaleRemoval($cluster);
+        $this->routes->assertClusterRouterMutable($cluster->id);
+        $this->removal->assertRouterRemovable($cluster);
+        if ($cluster->state === ClusterState::Active && $cluster->tld !== null) {
+            throw new ResourceOperationException('cluster.active_router_required', 'Deactivate the TLD-bearing Cluster or remove its TLD before clearing its Router.', 409);
+        }
+        $assignments = NodeRole::query()->where('cluster_id', $cluster->id)->where('role', RoleName::Router)->lockForUpdate()->orderBy('id')->get();
+        $nodeIds = array_values(array_unique([...$assignments->map(static fn (NodeRole $row): int => $row->node_id)->all(), ...$this->dnsNodeIds()]));
+        $nodeId = $nodeIds[0] ?? $cluster->nodes()->orderBy('id')->value('id');
+        if (! is_int($nodeId)) {
+            throw new ResourceOperationException('cluster.node_required', 'The Cluster requires a stored Node for this Operation.', 409);
+        }
+
+        $admitted = ['cluster_id' => $cluster->id, 'assignment_ids' => $assignments->modelKeys(), 'node_ids' => $nodeIds];
+        $draft = new Operation()->forceFill(['kind' => 'cluster.router_unset', 'node_id' => $nodeId, 'input' => $admitted]);
+        $intent = app(NativeClusterRouterIntent::class)->forOperation($draft);
+        $input = [...$admitted, 'cluster_router' => $intent, ...app(NativeClusterRouterPublicationInput::class)->capture($draft, $intent)];
+        $input['cluster_router_plan'] = app(NativeClusterRouterSteps::class)->build($input, true);
+
+        return [$cluster, $nodeId, $input];
     }
 
     private function refuseStaleRemoval(Cluster $cluster): void

@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace App\Infrastructure\Processes;
 
+use Closure;
 use RuntimeException;
+use Throwable;
 
 /** A bounded request on an owner-only Unix socket, preceded by one SCM_RIGHTS descriptor. */
 final readonly class PrivateUnixDescriptorExchange
@@ -19,6 +21,28 @@ final readonly class PrivateUnixDescriptorExchange
      * @return array<string, mixed>
      */
     public function request(string $path, $descriptor, array $request): array
+    {
+        return $this->exchange($path, $descriptor, $request, null);
+    }
+
+    /**
+     * @param  resource  $descriptor
+     * @param  array<string,mixed>  $request
+     * @param  Closure(): (array<string,mixed>|null)  $capture
+     * @return array<string,mixed>
+     */
+    public function reserve(string $path, $descriptor, array $request, Closure $capture): array
+    {
+        return $this->exchange($path, $descriptor, $request, $capture);
+    }
+
+    /**
+     * @param  resource  $descriptor
+     * @param  array<string,mixed>  $request
+     * @param  (Closure(): (array<string,mixed>|null))|null  $capture
+     * @return array<string,mixed>
+     */
+    private function exchange(string $path, $descriptor, array $request, ?Closure $capture): array
     {
         $directory = dirname($path);
         clearstatcache(true, $path);
@@ -51,19 +75,56 @@ final readonly class PrivateUnixDescriptorExchange
             ], MSG_NOSIGNAL) !== 1 || @fwrite($stream, $body) !== strlen($body)) {
                 throw self::unavailable();
             }
-            $line = @fgets($stream, self::MessageLimit + 1);
-            if (! is_string($line) || ! str_ends_with($line, "\n")) {
+            $reply = self::reply($stream);
+            if ($capture === null || ($reply['outcome'] ?? null) !== 'ready') {
+                return $reply;
+            }
+            $failure = null;
+            try {
+                $apply = $capture();
+            } catch (Throwable $exception) {
+                $failure = $exception;
+                $apply = null;
+            }
+            $frame = json_encode($apply ?? ['abort' => true], JSON_THROW_ON_ERROR)."\n";
+            if (strlen($frame) > 4_194_304) {
+                $apply = null;
+                $frame = "{\"abort\":true}\n";
+            }
+            $timeout = $this->deadline->cap(15);
+            stream_set_timeout($stream, (int) $timeout, (int) (($timeout - (int) $timeout) * 1_000_000));
+            if (@fwrite($stream, $frame) !== strlen($frame)) {
                 throw self::unavailable();
             }
-            $reply = json_decode($line, true);
-            if (! is_array($reply) || array_is_list($reply)) {
+            $reply = self::reply($stream);
+            if ($apply === null && ($reply['outcome'] ?? null) !== 'declined') {
                 throw self::unavailable();
+            }
+            if ($failure !== null) {
+                throw $failure;
             }
 
             return $reply;
         } finally {
             fclose($stream);
         }
+    }
+
+    /** @param resource $stream
+     * @return array<string,mixed>
+     */
+    private static function reply($stream): array
+    {
+        $line = @fgets($stream, self::MessageLimit + 1);
+        if (! is_string($line) || ! str_ends_with($line, "\n")) {
+            throw self::unavailable();
+        }
+        $reply = json_decode($line, true);
+        if (! is_array($reply) || array_is_list($reply)) {
+            throw self::unavailable();
+        }
+
+        return $reply;
     }
 
     private static function unavailable(): RuntimeException

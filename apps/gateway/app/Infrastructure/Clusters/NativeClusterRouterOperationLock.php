@@ -16,6 +16,11 @@ final class NativeClusterRouterOperationLock implements ClusterRouterOperationLo
     /** @var array<int, positive-int> */
     private array $depths = [];
 
+    /** @var resource|null */
+    private $held = null;
+
+    private bool $shared = false;
+
     /** @var Closure(): float */
     private readonly Closure $clock;
 
@@ -42,7 +47,18 @@ final class NativeClusterRouterOperationLock implements ClusterRouterOperationLo
         };
     }
 
-    public function run(int $clusterId, Closure $operation): mixed
+    /** @return resource */
+    public function share(int $clusterId)
+    {
+        if ($this->held === null || ($this->depths[$clusterId] ?? 0) !== 1) {
+            throw new LogicException('A Cluster descriptor requires its outer lock.');
+        }
+        $this->shared = true;
+
+        return $this->held;
+    }
+
+    public function run(int $clusterId, Closure $operation, bool $wait = true): mixed
     {
         if (array_key_exists($clusterId, $this->depths)) {
             $this->depths[$clusterId]++;
@@ -75,7 +91,8 @@ final class NativeClusterRouterOperationLock implements ClusterRouterOperationLo
                 throw new RuntimeException("Could not protect Cluster Router lock [{$path}].");
             }
 
-            $this->acquire($handle);
+            $this->acquire($handle, $wait);
+            $this->held = $handle;
             $this->depths[$clusterId] = 1;
 
             try {
@@ -84,7 +101,11 @@ final class NativeClusterRouterOperationLock implements ClusterRouterOperationLo
                 unset($this->depths[$clusterId]);
             }
         } finally {
-            flock($handle, LOCK_UN);
+            if (! $this->shared) {
+                flock($handle, LOCK_UN);
+            }
+            $this->shared = false;
+            $this->held = null;
             fclose($handle);
         }
     }
@@ -109,10 +130,13 @@ final class NativeClusterRouterOperationLock implements ClusterRouterOperationLo
     }
 
     /** @param resource $handle */
-    private function acquire(mixed $handle): void
+    private function acquire(mixed $handle, bool $wait): void
     {
         if (flock($handle, LOCK_EX | LOCK_NB)) {
             return;
+        }
+        if (! $wait) {
+            throw $this->busy();
         }
 
         try {

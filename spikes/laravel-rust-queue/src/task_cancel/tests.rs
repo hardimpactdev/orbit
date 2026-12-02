@@ -1,11 +1,11 @@
 use super::*;
 
 use std::{
-    fs::{OpenOptions, Permissions},
+    fs::{self, OpenOptions, Permissions},
     io::Write as _,
     mem::{size_of, zeroed},
     os::{
-        fd::RawFd,
+        fd::{AsRawFd, RawFd},
         unix::{
             fs::{OpenOptionsExt, PermissionsExt},
             net::UnixStream as BlockingStream,
@@ -151,7 +151,7 @@ async fn keeps_the_php_flock_through_receiver_settlement_after_disconnect() {
         .write(true)
         .open(&lock_path)
         .unwrap();
-    assert!(verify_lock(&contender, directory.path(), 7).is_err());
+    assert!(verify_lock(&contender, directory.path(), "task-7.lock").is_err());
     let socket = directory.path().join("cancel.sock");
     let (listener, _socket_lock) = firewall_ingress::bind_private(&socket).unwrap();
     let mut sender = BlockingStream::connect(&socket).unwrap();

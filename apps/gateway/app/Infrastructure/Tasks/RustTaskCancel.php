@@ -11,6 +11,7 @@ use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationVersions;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Engine\RustFirewallNotices;
+use App\Infrastructure\Engine\WritableGatewayStore;
 use App\Infrastructure\Processes\PrivateUnixDescriptorExchange;
 use App\Models\Operation;
 use App\Models\Task;
@@ -40,7 +41,7 @@ final readonly class RustTaskCancel
             || ! Schema::hasTable('rust_task_cancel_effects')) {
             return null;
         }
-        $store = $this->store($group);
+        $store = WritableGatewayStore::identity($group->getConnection(), config()->string('orbit.tasks.rust_cancel_store'));
         if ($store === null) {
             return null;
         }
@@ -88,42 +89,6 @@ final readonly class RustTaskCancel
         }
 
         return $operation;
-    }
-
-    /** @return array{device: string, inode: string}|null */
-    private function store(Task $group): ?array
-    {
-        $connection = $group->getConnection();
-        $path = $connection->getDatabaseName();
-        if ($connection !== (new Operation)->getConnection() || $connection->getDriverName() !== 'sqlite'
-            || $connection->getRawReadPdo() !== null || $connection->transactionLevel() !== 0 || ! str_starts_with($path, '/')) {
-            return null;
-        }
-        clearstatcache(true, $path);
-        $configured = @stat($path);
-        if ($configured === false || ($configured['mode'] & 0170000) !== 0100000 || realpath($path) !== $path
-            || $configured['ino'] <= 0 || config()->string('orbit.tasks.rust_cancel_store') !== $configured['dev'].':'.$configured['ino']) {
-            return null;
-        }
-
-        // Query the actual write PDO's main filename. Under the stable-file pin it must have a writable descriptor for that inode.
-        foreach ($connection->selectFromWriteConnection('PRAGMA database_list') as $database) {
-            if (($database->name ?? null) === 'main' && ($database->file ?? null) === $path) {
-                foreach (glob('/proc/self/fd/[0-9]*') ?: [] as $descriptor) {
-                    if (@readlink($descriptor) !== $path) {
-                        continue;
-                    }
-                    $opened = @stat($descriptor);
-                    $info = @file_get_contents('/proc/self/fdinfo/'.basename($descriptor));
-                    if ($opened !== false && $opened['dev'] === $configured['dev'] && $opened['ino'] === $configured['ino']
-                        && is_string($info) && preg_match('/^flags:\s+([0-7]+)$/m', $info, $flags) === 1 && (octdec($flags[1]) & 3) === 2) {
-                        return ['device' => (string) $opened['dev'], 'inode' => (string) $opened['ino']];
-                    }
-                }
-            }
-        }
-
-        return null;
     }
 
     private static function unavailable(?RuntimeException $previous = null): ResourceOperationException

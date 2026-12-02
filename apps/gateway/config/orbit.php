@@ -33,6 +33,11 @@ return [
     // Keep serving persisted Rust-owned Operations while public admission is switched back to PHP.
     'rust_engine_socket' => env('ORBIT_RUST_ENGINE_SOCKET', ''),
     'rust_schedule_enable_socket' => env('ORBIT_RUST_SCHEDULE_ENABLE_SOCKET', ''),
+    'rust_cluster_router_unset' => [
+        'socket' => env('ORBIT_RUST_CLUSTER_ROUTER_UNSET_SOCKET', ''),
+        'store' => env('ORBIT_RUST_CLUSTER_ROUTER_UNSET_STORE', ''),
+        'scope_file' => env('ORBIT_RUST_CLUSTER_ROUTER_UNSET_SCOPE_FILE', ''),
+    ],
     'rust_worker_known_hosts' => [
         'pin_node_id' => (int) env('ORBIT_RUST_WORKER_KNOWN_HOSTS_PIN_NODE', 0),
         'caller_node_id' => (int) env('ORBIT_RUST_WORKER_KNOWN_HOSTS_CALLER_NODE', 0),
