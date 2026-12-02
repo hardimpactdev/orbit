@@ -8,7 +8,7 @@ use tokio::sync::Mutex;
 
 use super::metrics_credentials_reset::{GatewayGrafana, Rotation, rotate};
 
-const ACTIVE_KEY: &str = "metrics.grafana.admin_password";
+pub(super) const ACTIVE_KEY: &str = "metrics.grafana.admin_password";
 const PENDING_KEY: &str = "metrics.grafana.pending_admin_password";
 const PLAN: &str = "metrics.credentials_reset";
 static ROTATION: Mutex<()> = Mutex::const_new(());
@@ -17,7 +17,7 @@ pub(super) fn for_kind(kind: &str) -> bool {
     kind == PLAN
 }
 
-async fn protected_setting(
+pub(super) async fn protected_setting(
     tx: &mut AnyTransaction<'_>,
     node: i64,
     key: &str,

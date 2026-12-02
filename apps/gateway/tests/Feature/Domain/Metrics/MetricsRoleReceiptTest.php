@@ -79,3 +79,52 @@ it('projects an owned Metrics removal receipt once and keeps the retained creden
     $settlement->apply($operation->id);
     expect($operation->refresh()->sequence)->toBe($sequence);
 })->with([true, false]);
+
+it('holds Metrics enable through certificate installation and the verified HTTPS check', function (): void {
+    Queue::fake();
+    $node = Node::withoutEvents(fn (): Node => Node::query()->create([
+        'name' => 'metrics-owner', 'platform' => 'linux', 'status' => 'active', 'wireguard_ip' => '10.44.0.2',
+        'public_ssh_host' => '10.44.0.2', 'user' => 'orbit',
+    ]));
+    $assignment = $node->roles()->create(['role' => RoleName::Metrics, 'status' => LifecycleStatus::Provisioning]);
+    $store = app(OperationStore::class);
+    $operation = $store->create('metrics.enable', 'metrics', $node->id, $node->id, [
+        'enabled' => true,
+        'purge_data' => false,
+        'assignment_id' => $assignment->id,
+        'certificates' => ['leaves' => [], 'withdrawals' => []],
+        'caddy' => ['node_id' => $node->id],
+    ], 'operator', null, lockKey: MetricsMutationFence::LockKey, prepareNativeStart: false);
+    expect(app(RoutePublicationHolds::class)->holdRun($operation, [$node->id]))->toBeTrue();
+    $now = now()->getTimestampMs();
+    $state = [
+        'swamp_run_id' => EngineRun::runIdOf($operation->id),
+        'engine' => [
+            'owner' => 'rust',
+            'receipt_plan' => ['kind' => 'metrics.enable'],
+            'started_ms' => $now,
+            'finished_ms' => $now,
+            'receipt_outcome' => ['status' => 'succeeded', 'published' => true],
+        ],
+    ];
+    $held = fn (): bool => DB::table('route_publication_holds')->where('operation_id', $operation->id)->exists();
+    $settlement = app(RustReceiptSettlement::class);
+    foreach (['prepare', 'publish'] as $phase) {
+        $state['engine']['metrics_enable_phase'] = $phase;
+        $store->change($operation, ['status' => OperationStatus::Running, 'state' => $state]);
+        $settlement->apply($operation->id);
+        expect($operation->refresh()->status)->toBe(OperationStatus::Running)
+            ->and($operation->lock_key)->toBe(MetricsMutationFence::LockKey)
+            ->and($assignment->refresh()->status)->toBe(LifecycleStatus::Provisioning)
+            ->and($held())->toBeTrue();
+    }
+
+    $state['engine']['metrics_enable_phase'] = 'settled';
+    $store->change($operation, ['state' => $state]);
+    $settlement->apply($operation->id);
+    expect($operation->refresh()->status)->toBe(OperationStatus::Succeeded)
+        ->and($operation->lock_key)->toBeNull()
+        ->and($assignment->refresh()->status)->toBe(LifecycleStatus::Active)
+        ->and($operation->result)->toBe(['node_id' => $node->id, 'ready' => true, 'status' => 'active', 'publication_cleanup' => null])
+        ->and($held())->toBeFalse();
+});

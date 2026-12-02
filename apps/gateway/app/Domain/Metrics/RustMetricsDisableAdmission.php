@@ -22,10 +22,6 @@ final readonly class RustMetricsDisableAdmission
 
     private const string CertificateDirectory = '/etc/caddy/orbit-metrics-cert-current';
 
-    private const string PasswordPath = '/etc/orbit/metrics/grafana/admin-password';
-
-    private const array PasswordOwner = ['uid' => 472, 'gid' => 472, 'mode' => '0400'];
-
     public function __construct(private RustReceiptPlan $worker, private SettingRepository $settings) {}
 
     /** @param array<string,mixed> $input
@@ -56,14 +52,19 @@ final readonly class RustMetricsDisableAdmission
         if (! is_string($password) || $password === '') {
             return null;
         }
-        $protected = ['path' => self::PasswordPath, 'sha256' => hash('sha256', $password)];
-        $retained = app(MetricsContainerPlan::class)->retainedVolumes();
-        $containers = app(MetricsContainerPlan::class)->ownedContainers($assignment->id);
+        $protected = ['path' => MetricsFootprint::GrafanaPasswordPath, 'sha256' => hash('sha256', $password)];
+        $containerPlan = app(MetricsContainerPlan::class);
+        $retained = $containerPlan->retainedVolumes();
+        $containers = $containerPlan->ownedContainers($assignment->id);
+        $current = ValidatedData::stringMap(app(MetricsFleetCapture::class)->captureFor($assignment, true)['runtime_files']);
+        $address = ValidatedData::string($node->wireguard_ip);
+        $stockUnits = $containerPlan->for($assignment->id, $address, $current)['files'];
+        $pinnedUnits = $containerPlan->for($assignment->id, $address, $current, pinned: true)['files'];
         $reads = [
             'caddy' => ['file.read', ['path' => RouteHostSteps::Caddyfile]],
             'role-marker' => ['file.read', ['path' => '/etc/orbit/metrics/.orbit-owner']],
             'exporter-marker' => ['file.read', ['path' => MetricsFootprint::ExporterDropIn]],
-            'grafana-file' => ['file.private.match', [...$protected, 'owner' => self::PasswordOwner]],
+            'grafana-file' => ['file.private.match', [...$protected, 'owner' => MetricsFootprint::GrafanaPasswordOwner]],
         ];
         $certificateFiles = ['metrics.key', 'metrics.pem', 'root-ca.pem'];
         foreach ($certificateFiles as $index => $file) {
@@ -76,6 +77,9 @@ final readonly class RustMetricsDisableAdmission
         }
         foreach ($retained as $name => $labels) {
             $reads['volume-'.$name] = ['docker.volume.read', ['name' => $name, 'labels' => $labels, 'timeout_seconds' => 3]];
+        }
+        foreach ($stockUnits as $index => $file) {
+            $reads['unit-'.$index] = ['file.read', ['path' => $file['path']]];
         }
         $live = $this->worker->read($node->id, $reads);
         $from = self::digest($live['caddy'] ?? []);
@@ -107,7 +111,7 @@ final readonly class RustMetricsDisableAdmission
             $observed = $live['container-'.$name] ?? [];
             $id = $observed['id'] ?? null;
             if (! is_string($id) || ! preg_match('/\A[0-9a-f]{64}\z/D', $id)
-                || array_diff_assoc($labels, ValidatedData::object($observed['labels'] ?? [])) !== []) {
+                || array_diff_assoc($labels, ValidatedData::stringMap($observed['labels'] ?? [])) !== []) {
                 return null;
             }
             $steps['stop-service-'.$index] = self::stop($name.'.service');
@@ -118,11 +122,15 @@ final readonly class RustMetricsDisableAdmission
         foreach (RouteExecutionProof::objects($service['units']) as $index => $unit) {
             $steps['stop-exporter-'.$index] = self::stop(ValidatedData::string($unit['service']));
         }
-        foreach (RouteExecutionProof::objects($plan['files']) as $index => $file) {
-            if (! str_ends_with(ValidatedData::string($file['path']), '.service')) {
+        foreach ($stockUnits as $index => $file) {
+            if (! str_ends_with($file['path'], '.service')) {
                 continue;
             }
-            $steps['remove-unit-'.$index] = self::delete(ValidatedData::string($file['path']), hash('sha256', ValidatedData::string($file['content'])));
+            $observed = self::digest($live['unit-'.$index] ?? []);
+            if (! in_array($observed, [hash('sha256', $file['content']), hash('sha256', $pinnedUnits[$index]['content'])], true)) {
+                return null;
+            }
+            $steps['remove-unit-'.$index] = self::delete($file['path'], $observed);
         }
         $steps['create-exporter-drop-in-directory'] = self::step('file.ensure', RouteHostSteps::directory(MetricsFootprint::ExporterDropInDirectory, 'root', 'root', '0755'));
         $steps['create-exporter-config-directory'] = self::step('file.ensure', RouteHostSteps::directory('/etc/orbit/service-metrics', 'root', 'root', '0755'));
@@ -144,9 +152,8 @@ final readonly class RustMetricsDisableAdmission
             ]);
         }
 
-        $current = ValidatedData::stringMap(app(MetricsFleetCapture::class)->captureFor($assignment, true)['runtime_files']);
-        foreach (array_keys($current) as $index => $path) {
-            $steps['remove-config-'.$index] = self::delete($path, hash('sha256', $current[$path]));
+        foreach ($current as $path => $bytes) {
+            $steps['remove-config-'.count($steps)] = self::delete($path, hash('sha256', $bytes));
         }
         $steps['remove-grafana-file'] = self::step('file.delete_if_digest', $protected);
         $steps['remove-role-marker'] = self::delete('/etc/orbit/metrics/.orbit-owner', hash('sha256', "metrics\n"));
@@ -218,7 +225,7 @@ final readonly class RustMetricsDisableAdmission
     }
 
     /** @param array<string,mixed> $input
-     * @param array<string,mixed>|null $expect
+     * @param  array<string,mixed>|null  $expect
      * @return array<string,mixed>
      */
     private static function step(string $action, array $input, ?array $expect = null): array

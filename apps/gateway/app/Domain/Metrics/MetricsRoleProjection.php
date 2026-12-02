@@ -51,6 +51,9 @@ final readonly class MetricsRoleProjection implements DirectOperationProjection,
             $engine = ValidatedData::object($current->state['engine'] ?? []);
             $outcome = ValidatedData::object($engine['receipt_outcome'] ?? []);
             $status = $outcome['status'] ?? null;
+            if ($current->kind === 'metrics.enable' && $status === 'succeeded' && ($engine['metrics_enable_phase'] ?? null) !== 'settled') {
+                return;
+            }
             if ($current->lock_key !== MetricsMutationFence::LockKey
                 || ! in_array($status, ['succeeded', 'failed', 'cancelled'], true)
                 || ! is_int($engine['started_ms'] ?? null) || ! is_int($engine['finished_ms'] ?? null)) {

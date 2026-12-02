@@ -29,6 +29,10 @@ final readonly class MetricsFootprint
     /** The port Grafana listens on, and the port the Gateway upstream rule opens. */
     public const string PublicationPort = '3000';
 
+    public const string GrafanaPasswordPath = '/etc/orbit/metrics/grafana/admin-password';
+
+    public const array GrafanaPasswordOwner = ['uid' => 472, 'gid' => 472, 'mode' => '0400'];
+
     public const string ExporterFirewallComment = 'orbit:metrics-node-exporter';
 
     public const string PublicationFirewallComment = 'orbit:metrics-grafana-upstream';
