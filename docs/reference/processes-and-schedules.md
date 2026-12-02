@@ -10,6 +10,7 @@ covers:
   - apps/gateway/app/Actions/Instances/InstantiateProjectRuntimeDefinitionsAction.php
   - apps/gateway/app/Http/{Controllers/Api/ProjectRuntimeDefinitionsController,Requests/ProjectDefinitions/*}.php
   - apps/gateway/app/Models/{Process,ProcessArtifact,ProcessDefinition,ScheduleDefinition}.php
+  - spikes/laravel-rust-queue/swamp/process/upgrade/observe.py
 ---
 
 # Processes and schedules
@@ -131,6 +132,8 @@ A systemd Process running a downloaded GitHub release can carry a release artifa
 | `version`, `previous_version`, `sha256` | Installed version (without leading `v`), retained previous version, and installed asset SHA-256. |
 
 The Process executable must run `<folder>/current/<binary>` with releases stored under `<folder>/releases/<version>/` and no other Process on the Node sharing `<folder>`.
+
+The development receipt plan for an eligible host systemd Process checks the downloaded archive, publishes the staged release at a vacant name, and observes the restarted service twice before pruning. A verified switch back reports `process.upgrade_rolled_back` and keeps the recorded installed version. [Process upgrade receipt plan](/reference/gateway-engine#process-lifecycle-receipt-plans)
 
 | Request | Result |
 | --- | --- |
