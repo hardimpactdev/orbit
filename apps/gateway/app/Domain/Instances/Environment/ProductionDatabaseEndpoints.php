@@ -138,10 +138,12 @@ final class ProductionDatabaseEndpoints
         }
     }
 
-    /** A Process environment overrides `.env`, so each key it names for an attached Valkey prefix must keep the release's route:
-     * no URL or socket, and a host and port, even an empty one, only as that attachment's listener. With `$members`, the
-     * selected container serves only those attachments: a Process control refuses any key for another one, and with
-     * `$omitUnserved`, as for a rollback, the Process drops them as its `.env` does.
+    /** A Process environment overrides `.env`, so it must keep the selected container's routes:
+     * - no non-empty URL or socket for any attached Valkey prefix, served or not;
+     * - for a Valkey attachment the container does not serve (`$members` names those it does; null serves every one), none of its
+     *   managed keys: a Process control refuses its host or port, and every placement drops the rest, as the rollback's `.env` does;
+     * - for a served one, a host and port, even an empty one, only as its listener;
+     * - and no value naming an Orbit listener address that the container does not route, such as one of a detached attachment.
      *
      * @param  array<array-key,mixed>  $environment
      * @param  list<string>|null  $members
@@ -149,18 +151,47 @@ final class ProductionDatabaseEndpoints
      */
     public function valkeyProcessEnvironment(int $instanceId, array $environment, ?array $members, bool $omitUnserved = false): array
     {
-        foreach ($this->valkeyTargets($instanceId) as $target) {
-            $routes = ['URL' => null, 'SOCKET' => null, 'HOST' => self::listener($target->id), 'PORT' => (string) $target->databaseConnection->port];
-            $served = $members === null || in_array(self::member($target), $members, true);
-            foreach ($routes as $suffix => $route) {
-                $key = $target->prefix.'_'.$suffix;
-                if (! array_key_exists($key, $environment) || $route === null && $environment[$key] === '') {
-                    continue;
-                }
-                if (! $served && $omitUnserved) {
-                    unset($environment[$key]);
-                } elseif (! $served || $environment[$key] !== $route) {
+        $routed = [];
+        foreach (DatabaseConnectionTarget::query()->where('instance_id', $instanceId)->with('databaseConnection')->orderBy('id')->get() as $target) {
+            $driver = $target->databaseConnection->driver;
+            if ($driver === DatabaseDriver::Mysql || $driver === DatabaseDriver::Pgsql) {
+                $routed[self::listener($target->id)] = true;
+            }
+            if ($driver !== DatabaseDriver::Redis) {
+                continue;
+            }
+            foreach (['URL', 'SOCKET'] as $suffix) {
+                $value = $environment[$target->prefix.'_'.$suffix] ?? '';
+                if (! is_string($value) || $value !== '') {
                     $this->unavailable();
+                }
+            }
+            $listen = self::listener($target->id);
+            $route = ['HOST' => $listen, 'PORT' => (string) $target->databaseConnection->port];
+            if ($members !== null && ! in_array(self::member($target), $members, true)) {
+                foreach ([...DatabaseConnectionEnvProjection::Suffixes, 'URL', 'SOCKET'] as $suffix) {
+                    $key = $target->prefix.'_'.$suffix;
+                    if (isset($route[$suffix]) && array_key_exists($key, $environment) && ! $omitUnserved) {
+                        $this->unavailable();
+                    }
+                    unset($environment[$key]);
+                }
+
+                continue;
+            }
+            $routed[$listen] = true;
+            foreach ($route as $suffix => $only) {
+                $key = $target->prefix.'_'.$suffix;
+                if (array_key_exists($key, $environment) && $environment[$key] !== $only) {
+                    $this->unavailable();
+                }
+            }
+        }
+        foreach ($environment as $value) {
+            preg_match_all('/(?<![0-9.])127[.]([0-9]{1,3})[.][0-9]{1,3}[.][0-9]{1,3}(?![0-9])/', is_scalar($value) ? (string) $value : '', $found, PREG_SET_ORDER);
+            foreach ($found as [$address, $second]) {
+                if ((int) $second >= 64 && ! isset($routed[$address])) {
+                    $this->unavailable(); // Only an Orbit listener lives in 127.64.0.0 and above; this one is not routed here.
                 }
             }
         }

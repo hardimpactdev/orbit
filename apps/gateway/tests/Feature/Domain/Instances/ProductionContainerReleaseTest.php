@@ -22,6 +22,7 @@ use App\Domain\Operations\DirectOperation;
 use App\Domain\Processes\ProcessLifecycleInput;
 use App\Domain\Processes\ProcessOperationAdmission;
 use App\Domain\Processes\ProcessOperationSecrets;
+use App\Domain\Schedules\ScheduleControlProjection;
 use App\Domain\Schedules\ScheduleTargetResolver;
 use App\Domain\Schedules\ScheduleTargetType;
 use App\Domain\Shared\ResourceOperationException;
@@ -41,6 +42,7 @@ use App\Models\Operation;
 use App\Models\Process;
 use App\Models\Project;
 use App\Models\Route;
+use App\Models\Schedule;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\Http;
@@ -645,6 +647,86 @@ describe('production container deployments', function (): void {
         appProdReleaseReceipt($back);
         appProdReleaseEndpointRefused(fn () => $admission->execute($process->refresh(), 'restart'));
         expect($admission->execute($process->refresh(), 'stop')->kind)->toBe('process.stop');
+    });
+
+    it('refuses every release and control that would keep a worker on a detached Valkey listener', function (): void {
+        $instance = appProdReleasePlacement($this->prod, 'valkey-worker-detached');
+        $deploy = app(StartInstanceDeployAction::class);
+        [$a, $b] = [str_repeat('a', 40), str_repeat('b', 40)];
+        appProdReleaseReceipt($deploy->execute($instance, 'operator', null, $a));
+        $valkey = appProdReleaseDatabase($this->prod, $instance, 'redis', 'CACHE', 56379, ['10.44.0.7:56379:6379']);
+        appProdReleaseReceipt($deploy->execute($instance->refresh(), 'operator', null, $b));
+        $process = Process::query()->create(['owner_type' => Instance::MorphAlias, 'owner_id' => $instance->id, 'name' => 'worker',
+            'runtime' => 'systemd', 'working_directory' => $instance->checkout_path, 'desired_state' => 'running', 'restart_policy' => 'always', 'status' => 'active',
+            'runtime_config' => ['command' => ['php', 'artisan', 'queue:work'], 'environment' => [
+                'CACHE_HOST' => ProductionDatabaseEndpoints::listener($valkey['target']->id), 'CACHE_PORT' => '56379']]]);
+        $valkey['target']->delete();
+        InstanceEnvironmentValue::query()->where('instance_id', $instance->id)->where('env_key', 'like', 'CACHE_%')->delete();
+        appProdReleaseEndpointRefused(fn () => $deploy->execute($instance->refresh(), 'operator', null, str_repeat('c', 40)));
+        appProdReleaseEndpointRefused(fn () => app(StartInstanceRollbackAction::class)->execute($instance->refresh(), substr($a, 0, 12), 'operator', null));
+        appProdReleaseEndpointRefused(fn () => app(ProcessOperationAdmission::class)->execute($process->refresh(), 'restart'));
+        $process->update(['runtime_config' => [...$process->runtime_config, 'environment' => ['CACHE_HOST' => 'redis.internal']]]);
+        expect(app(ProcessOperationAdmission::class)->execute($process->refresh(), 'restart')->kind)->toBe('process.restart');
+    });
+
+    it('refuses a worker URL or socket for a Valkey attachment that the rollback omits, and drops the rest of its keys', function (): void {
+        $instance = appProdReleasePlacement($this->prod, 'valkey-worker-login');
+        $deploy = app(StartInstanceDeployAction::class);
+        [$a, $b] = [str_repeat('a', 40), str_repeat('b', 40)];
+        appProdReleaseReceipt($deploy->execute($instance, 'operator', null, $a));
+        $valkey = appProdReleaseDatabase($this->prod, $instance, 'redis', 'CACHE', 56379, ['10.44.0.7:56379:6379'], ['database' => '3']);
+        appProdReleaseReceipt($deploy->execute($instance->refresh(), 'operator', null, $b));
+        $login = ['CACHE_CONNECTION' => 'redis', 'CACHE_DATABASE' => '3', 'CACHE_USERNAME' => 'cache-'.$instance->id, 'CACHE_PASSWORD' => 'private-cache-'.$instance->id,
+            'CACHE_HOST' => ProductionDatabaseEndpoints::listener($valkey['target']->id), 'CACHE_PORT' => '56379', 'QUEUE' => 'default'];
+        $process = Process::query()->create(['owner_type' => Instance::MorphAlias, 'owner_id' => $instance->id, 'name' => 'worker',
+            'runtime' => 'systemd', 'working_directory' => $instance->checkout_path, 'desired_state' => 'running', 'restart_policy' => 'always', 'status' => 'active',
+            'runtime_config' => ['command' => ['php', 'artisan', 'queue:work'], 'environment' => $login]]);
+        foreach (['CACHE_URL' => 'redis://10.44.0.9:6379', 'CACHE_SOCKET' => '/run/valkey.sock'] as $key => $value) {
+            $process->update(['runtime_config' => [...$process->runtime_config, 'environment' => [...$login, $key => $value]]]);
+            appProdReleaseEndpointRefused(fn () => app(StartInstanceRollbackAction::class)->execute($instance->refresh(), substr($a, 0, 12), 'operator', null));
+        }
+        $process->update(['runtime_config' => [...$process->runtime_config, 'environment' => [...$login, 'CACHE_URL' => '']]]);
+        $back = app(StartInstanceRollbackAction::class)->execute($instance->refresh(), substr($a, 0, 12), 'operator', null);
+        $units = (fn (): array => $this->material($instance->refresh(), true))->call(app(ProductionContainerRelease::class))['units'];
+        $worker = json_encode(collect($units)->firstWhere('name', app(SystemdProcessRenderer::class)->unitName($process)), JSON_THROW_ON_ERROR);
+        expect($worker)->not->toContain('CACHE_', $login['CACHE_PASSWORD'])->toContain('QUEUE');
+        appProdReleaseReceipt($back);
+        appProdReleaseEndpointRefused(fn () => app(ProcessOperationAdmission::class)->execute($process->refresh(), 'update'));
+        $process->update(['runtime_config' => [...$process->runtime_config, 'environment' => array_diff_key($login, array_flip(['CACHE_HOST', 'CACHE_PORT']))]]);
+        $update = app(ProcessOperationAdmission::class)->execute($process->refresh(), 'update');
+        expect(json_encode(app(ProcessOperationSecrets::class)->resolve($update, $process->id, '', 'installation')->value, JSON_THROW_ON_ERROR))
+            ->not->toContain('CACHE_', $login['CACHE_PASSWORD'])->toContain('QUEUE');
+    });
+
+    it('installs a timer whatever the Valkey routes of a worker it neither installs nor starts', function (): void {
+        $instance = appProdReleasePlacement($this->prod, 'valkey-timer');
+        $process = Process::query()->create(['owner_type' => Instance::MorphAlias, 'owner_id' => $instance->id, 'name' => 'worker',
+            'runtime' => 'systemd', 'working_directory' => $instance->checkout_path, 'desired_state' => 'running', 'restart_policy' => 'always', 'status' => 'active',
+            'runtime_config' => ['command' => ['php', 'artisan', 'queue:work'], 'environment' => ['CACHE_PORT' => '']]]);
+        appProdReleaseReceipt(app(StartInstanceDeployAction::class)->execute($instance, 'operator', null, str_repeat('a', 40)));
+        appProdReleaseDatabase($this->prod, $instance, 'redis', 'CACHE', 56379, ['10.44.0.7:56379:6379']);
+        appProdReleaseEndpointRefused(fn () => app(ProcessOperationAdmission::class)->execute($process->refresh(), 'restart'));
+        $schedule = Schedule::query()->create(['target_type' => Instance::MorphAlias, 'target_id' => $instance->id, 'host_node_id' => $this->prod->id,
+            'name' => 'nightly', 'calendar' => '*-*-* 03:00:00', 'command' => 'php artisan schedule:run', 'timeout_seconds' => 60,
+            'desired_timer_state' => 'enabled', 'status' => 'active', 'trigger' => 'node']);
+        $operation = Operation::query()->create(['kind' => 'schedule.create', 'target_type' => 'instance_schedules', 'target_id' => $instance->id,
+            'node_id' => $this->prod->id, 'status' => 'queued', 'input' => ['id' => $schedule->id, 'production_control' => ProductionContainerRelease::target($instance->refresh())]]);
+        $frames = new ArrayObject;
+        $socket = Mockery::mock(WebSocketClient::class);
+        $socket->shouldReceive('connect', 'close')->andReturnNull();
+        $socket->shouldReceive('isConnected')->andReturnTrue();
+        $socket->shouldReceive('send')->andReturnUsing(fn (array $frame) => $frames->append($frame));
+        $socket->shouldReceive('receive')->andReturnUsing(function () use ($frames): array {
+            $message = $frames[count($frames) - 1];
+
+            return [['id' => $message['id'], 'type' => 'vault.put', 'payload' => ['data' => ['vaultName' => $message['payload']['vaultName'],
+                'secretKey' => $message['payload']['key'], 'vaultType' => 'local_encryption']]]];
+        });
+        app()->instance(WebSocketClient::class, $socket);
+        config(['swamp.address' => '192.0.2.209', 'swamp.ca_path' => __FILE__, 'swamp.run_token' => 'fixture']);
+        app(ScheduleControlProjection::class)->input($operation);
+        $plan = json_decode($frames[0]['payload']['value'], true, flags: JSON_THROW_ON_ERROR);
+        expect(array_column($plan['units'], 'name'))->toBe(['orbit-schedule-'.$schedule->id.'.service', 'orbit-schedule-'.$schedule->id.'.timer']);
     });
 
     it('refuses an unmanaged database before it admits the first switch', function (): void {

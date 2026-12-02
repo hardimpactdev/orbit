@@ -68,12 +68,13 @@ final readonly class ProductionContainerUnits
         return $process;
     }
 
-    /** A rollback passes the members of the release it selects; a deploy routes every attachment.
+    /** A rollback passes the members of the release it selects; a deploy routes every attachment. Without `$routed`, as for a
+     * caller that installs only Schedule units, a Process unit is rendered without checking the routes it would install.
      *
      * @param  list<string>|null  $members
      * @return array{units:list<array<string,mixed>>,processes:list<array{unit:string,desired:string}>,timers:list<string>,host_units:list<string>}
      */
-    public function forInstance(Instance $instance, ?array $members = null): array
+    public function forInstance(Instance $instance, ?array $members = null, bool $routed = true): array
     {
         $checkout = '/srv/workspace/current';
         $directory = $checkout.ProductionApplicationPaths::suffix($instance->root ?? $instance->project->root);
@@ -88,7 +89,7 @@ final readonly class ProductionContainerUnits
             }
             $name = $renderer->unitName($process);
             $host[] = $name;
-            $process = self::placed($process, $instance, members: $members, omitUnserved: $members !== null);
+            $process = self::placed($process, $instance, $routed, $members, omitUnserved: $members !== null);
             $content = $renderer->render($process, $target);
             $path = $renderer->environmentPath($process, $target);
             $units[] = ['name' => $name, 'content' => $content, 'desired' => $process->desired_state->value,
