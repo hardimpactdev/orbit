@@ -454,6 +454,15 @@ async fn connect(
 ) -> Result<Client, Failure> {
     stream.set_nonblocking(true).map_err(|_| query_failed())?;
     let stream = tokio::net::TcpStream::from_std(stream).map_err(|_| query_failed())?;
+    connect_stream(stream, database, user, password).await
+}
+
+pub(crate) async fn connect_stream(
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    database: &str,
+    user: &str,
+    password: &str,
+) -> Result<Client, Failure> {
     let (client, mut connection) = Config::new()
         .user(user)
         .dbname(database)

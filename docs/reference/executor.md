@@ -204,18 +204,24 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `package.read` | Read one Debian package coordinate and hold state. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `platform.read` | Host OS release and machine architecture | Built ([contract](#host-identity-and-network-checks)) | Platform check of `node.converge` |
 | `posix.acl.ensure` | One entry of the access or default list of one path, or of one folder tree with `scope: tree` (feature `posix.acl.tree`), its hard-linked files with `hard_links: change` (feature `posix.acl.tree_hard_links`) | Built | The `setfacl` calls of `route.publish_site` |
+| `postgres.acl.ensure` | Direct privilege of one identified PostgreSQL resource | Built | |
+| `postgres.acl.read` | Direct privilege read of one identified PostgreSQL resource | Built | |
 | `postgres.catalog.read` | The table names of one PostgreSQL database in one exact container run | Built | |
 | `postgres.database.drop` | One OID-bound PostgreSQL database in one exact container run | Built | |
 | `postgres.database.ensure` | One PostgreSQL database, present or absent | Built | The database of `database.create` and `database.destroy` |
 | `postgres.database.guard` | Identity and blockers of one PostgreSQL database and its login owner | Built | |
 | `postgres.dump` | One snapshot file of one PostgreSQL database | Built | The database copy of `instance.clone` |
 | `postgres.grant.ensure` | One privilege set of one PostgreSQL role on one database, present or absent | Built | The grants of `database.create` and `database_user.create` |
+| `postgres.login.read` | Fresh SCRAM login on one identified PostgreSQL database | Built | |
 | `postgres.plain.load` | One empty PostgreSQL database loaded from a bounded plain pg_dump | Built | |
 | `postgres.restore` | One PostgreSQL database replaced from a snapshot file | Built | The database install of `instance.clone` |
+| `postgres.role.create` | PostgreSQL fresh role and its issued OID | Built | |
+| `postgres.role.credential.ensure` | PostgreSQL SCRAM credential of one identified role | Built | |
 | `postgres.role.drop` | One OID-bound PostgreSQL login role in one exact container run | Built | |
 | `postgres.role.ensure` | One PostgreSQL role, present or absent | Built | The owner of `database.create` and `database_user.create` |
 | `postgres.role.read` | One PostgreSQL role in one exact container run | Built | |
 | `postgres.row.update` | One integer column of one PostgreSQL row in one exact container run | Built | |
+| `postgres.schema_acl.read` | One PostgreSQL schema and its bounded relation inventory | Built | |
 | `proof.noop` | Nothing: it proves the order path | Built | |
 | `resolved.link.ensure` | The DNS servers, routing domains and default-route flag of one link | Built; [its contract](#one-resolved-link) | The live resolver settings of `fleet.peer_dns` |
 | `resolved.query.read` | The link used by one uncached DNS lookup | Built ([contract](#host-identity-and-network-checks)) | Verify split resolution of `fleet.peer_dns` |
@@ -892,15 +898,26 @@ The executor reads its X25519 secret from `/etc/orbit/executor/database.key`, a 
 
 | Action | Additional input | Box's `secret` | JSON receipt output |
 | --- | --- | --- | --- |
+| `postgres.acl.ensure` | `cluster`, `database`, `owner`, `schema`, `identity`, `role`, `role_oid`, and `resource` | `password` | `identity`, `role_oid`, and `present: true`. |
+| `postgres.acl.read` | Same as `postgres.acl.ensure` | `password` | `identity`, `role_oid`, and `present`. |
 | `postgres.catalog.read` | `database`, `selector: "tables_current_schema"`, `seal_to` | `password` | `id`, `started_at`, `database` and `sealed`. The box opens to ordered `tables` and a boolean `truncated`, with at most 500 names and a 44,000-byte plaintext limit. |
 | `postgres.database.drop` | `database`, `owner`, `identity` | `password` | `absent: true` and the admitted identity. |
 | `postgres.database.guard` | `database`, `owner` | `password` | PostgreSQL system ID, postmaster start in microseconds, database OID and role OID. |
+| `postgres.login.read` | `database`, `schema`, `role`, `database_oid`, `owner_oid`, `schema_oid`, `role_oid`, and `epoch` | The named role's `password` | `database_oid`, `role_oid`, `epoch`, and `authenticated: true`. |
 | `postgres.plain.load` | `database`, `owner`, `identity`, absolute `path`, Node login `file_account` | `password`, `owner_password` | `exit_code: 0`, `bytes_read`, `tables`. |
+| `postgres.role.create` | `cluster` and `role` | Administrative `password` | `cluster` and the OID assigned by this order as `role_oid`. |
+| `postgres.role.credential.ensure` | `cluster`, `role`, and `role_oid` | Administrative `password` and SCRAM `verifier` | `cluster`, `role_oid`, and `assigned: true`. |
 | `postgres.role.drop` | `database`, `owner`, `identity` | `password` | `absent: true` and the admitted identity. |
 | `postgres.role.read` | `role`. `run.user` is `postgres`. | `password` | `system_id`, postmaster `epoch` in microseconds, and `role_oid`. A null OID records absence at the time of the read. |
 | `postgres.row.update` | `database`, `schema`, `table`, `key_column`, `value_column` | `password`, signed 64-bit integer `key` and `value` | `committed: true`, `row_count` of 0 or 1. |
+| `postgres.schema_acl.read` | `cluster`, `database`, `owner`, and `schema` | `password` | `cluster`, `identity`, and at most 64 ordered `relations` with `oid`, `name`, and `kind`. |
 | `valkey.acl_user.ensure` | `acl_file`, the absolute configured ACL file inside the container. `run.user` is `default`. | `password`, `new_password` | `id`, `started_at`, `saved: true`. |
 | `valkey.config.read` | `key: "databases"` | `password` | `id`, `started_at`, positive integer `databases`. |
+
+PostgreSQL creation actions take a `cluster` with the PostgreSQL `system_id` as a decimal string and the postmaster start time as `epoch` in microseconds. The ACL `identity` contains `database_oid`, `owner_oid`, and `schema_oid`. The `resource.kind` selects `database` for CONNECT, `schema` for USAGE, `relation` with a `relation` object for SELECT, or `default` with `object` set to `table` or `sequence` for default SELECT. The schema inventory requires owner-controlled tables and sequences and refuses PUBLIC grants outside the supported scope. Run these actions with quiescent DDL and exclusive administrative writers.
+
+These actions use the exact container's service address inside its network namespace. Set `run.user` to `postgres`. The login action opens a fresh session as the named role and requires a SCRAM exchange. Role creation requires the name to be absent in its transaction. Credential assignment binds the issued role OID and takes its verifier only in the sealed order. The executor suppresses statement and parameter logging in that transaction and refuses configured preload libraries.
+
 
 The PostgreSQL guard, drops and plain load use the single IPv4 address of the inspected Docker container to reach PostgreSQL from its network namespace. The removal actions use the `postgres` login in the maintenance database. The guard checks the dedicated login role, live database ownership, active connections, replication slots, prepared transactions, subscriptions and the role's dependencies outside the database. The drop actions take the guard's `identity` fields `system_id`, `epoch`, `database_oid` and `role_oid`. Database drop uses PostgreSQL's native non-forced command, which refuses concurrent connections without changing the database's connection policy.
 
