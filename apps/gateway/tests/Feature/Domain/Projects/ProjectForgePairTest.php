@@ -78,6 +78,7 @@ it('compares Project squash projection across a TLS forge', function (string $mo
             $callback = '/api/v1/direct-operations/'.$operation->id.'/github-token';
             $this->postJson($callback, ['run_id' => (string) Str::uuid(), 'purpose' => 'pull_request'])->assertStatus(409);
             $serve->frames = [];
+            $serve->answer = null;
             $issued = $this->postJson($callback, ['run_id' => $run, 'purpose' => 'pull_request'])->assertOk();
             $issued->assertJsonPath('data.execution_secrets.write_token', $operation->input['execution_secrets']['write_token']);
             $copy = collect($serve->frames)->sole('type', 'vault.put');
