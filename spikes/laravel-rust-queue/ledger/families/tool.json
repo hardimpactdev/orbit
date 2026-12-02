@@ -137,8 +137,7 @@
     },
     "tool.release": {
       "blockers": [
-        "Stock PHP passed live admission, keyed replay and independent release effects. The Rust operation failed at archive unpack after staging and retired its archive. Full parity remains pending.",
-        "Qualify a small recipe archive and prove cleanup on interruption. The current worker retains a version tree after possible link publication."
+        "Prove interruption cleanup and publication-boundary recovery in a paired live release run. The current worker retains a version tree after possible link publication."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:23:05Z",
@@ -163,10 +162,20 @@
         "uses_orbit_nats": true
       },
       "kind": "tool.release",
-      "stage": "implemented",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "release-tool-fresh-pinned-archive",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tool/release/evidence/nested-gateway-live-pair.json",
+          "notes": "Both owners matched the ordinary HTTPS receipt and keyed replay for a fresh install. Independent target checks verified the version link, both markers, the pinned executable, Tool and manager state and no staging residue. Rust emitted three admission reads plus three execution reads and six correlated durable orders and receipts. Both fixture namespaces and staging trees retired.",
+          "php_vs_rust_parity": true,
+          "run_id": "83082a6a-a1ee-4198-96dc-b5a6906269e4",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T20:05:31Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tool/release/proof.yaml"
+        },
+        {
+          "case_id": "release-tool-fresh-pinned-archive-earlier-attempt",
           "evidence_path": "spikes/laravel-rust-queue/swamp/tool/release/evidence/nested-gateway-live-attempt.json",
           "notes": "Stock PHP passed live admission, keyed replay and independent release effects. The Rust operation failed at archive unpack after staging and retired its archive. Full parity remains pending.",
           "php_vs_rust_parity": false,

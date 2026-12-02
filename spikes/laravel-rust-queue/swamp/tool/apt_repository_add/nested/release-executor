@@ -12,5 +12,8 @@ for path in /proc /run/orbit /etc/orbit/executor /var/lib/orbit /opt/orbit-clien
     mkdir -p "$root$path"
     mount --bind "$path" "$root$path"
 done
+mkdir -p "$root/dev"
+touch "$root/dev/null"
+mount --bind /dev/null "$root/dev/null"
 chroot "$root" /usr/bin/timeout 5 /usr/bin/getent passwd root >/dev/null
 exec chroot "$root" "$base/agent" execute serve
