@@ -15,7 +15,7 @@ sequenceDiagram
   CLI->>GW: database:destroy SLUG
   %%> Command:
   %%> - `orbit database:destroy SLUG`
-  %%> - syntax: `orbit database:destroy SLUG`
+  %%> - syntax: `orbit database:destroy SLUG [--force] [--json]`
   Note over GW: Select and bind plan
   %%> Requirements:
   %%> - Select one unattached standalone managed PostgreSQL database with one exclusive owner and no test pool.

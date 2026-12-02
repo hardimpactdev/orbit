@@ -10,4 +10,4 @@ After refusal, timeout or partial failure, resolve earlier writers first. If the
 
 ## Proposed PHP comparison
 
-Use ordinary `orbit database:destroy SLUG --json` on equivalent disposable databases with one blocking session. Compare `database.in_use`, retained Gateway record and restored connection policy. Close the blocking session and repeat through the same public path. Compare final absence of the database and owner and preservation of a sibling. Swamp may drive the future paired scenario.
+Use ordinary `orbit database:destroy SLUG --force --json` on equivalent disposable databases with one blocking session. Compare `database.in_use`, retained Gateway record and restored connection policy. Close the blocking session and repeat through the same public path. Compare final absence of the database and owner and preservation of a sibling. Swamp may drive the future paired scenario.
