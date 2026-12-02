@@ -1,6 +1,6 @@
 sequenceDiagram
-  %% Optimized R1. PHP and Existing reference e41b21770bcdcebab1299b8476b61246484a48c5. Ordinary Gateway-console apply on an eligible agent Node.
-  %% status: draft
+  %% Optimized R2. PHP and Existing reference e41b21770bcdcebab1299b8476b61246484a48c5. Ordinary Gateway-console apply on an eligible agent Node.
+  %% status: approved
   %% command: Gateway console ai-router:model-forwarder
   %% kind: ai_router.model_forwarder
   autonumber
@@ -33,6 +33,7 @@ sequenceDiagram
     SW->>N: Install local protection<br/>table · units · listener
     %%> What it does:
     %%> - Install the no-key service, early boot table and bridge-only allow. Verify active table before listening and before guard admission.
+    %%> - Use nft.table.ensure and nft.counter.read for orbit_ai_router_forwarder under the agent Node's ai-router-forwarder target scope.
     SW->>R: Add the guard source<br/>signed guard resource orders
     %%> What it does:
     %%> - Apply the shared guard plan with the agent WireGuard source. Only the router executor gets sealed task and anchor slots.
@@ -55,7 +56,7 @@ sequenceDiagram
     SW-->>GW: Record the forwarder<br/>origin · admitted digest
     %%> Result:
     %%> - Succeed once under the router fence. Consumers read origin and presence from succeeded Operation history.
-  else Failure or cancellation
+  else Failure, cancellation or deadline
     SW--xGW: Record safe outcome<br/>stage · refusal code
     %%> Result:
     %%> - Preserve last succeeded state and reconcile issued writes before releasing the fence. A partially installed table remains protective.

@@ -1,6 +1,8 @@
 sequenceDiagram
   %% Beast 4225. Existing PHP and docs at 0517c52bf0.
-  %% status: draft
+  %% status: reviewed
+  %% main review: f9f06d2cb1917ed750371897a5805e0af5b797fe
+  %% prerequisite: Hold Caddy publication across PHP and Rust writers. For the private scope, verify the admitted TLS origin and pinned Router. PHP can use its private publish step as terminal evidence.
   %% command: orbit instance:analytics:enable <instance>
   %% kind: analytics.enable
   autonumber
@@ -37,7 +39,7 @@ sequenceDiagram
   %%> - Validate the expected timezone again and prove readability with the protected Stats key. GET logout closes the session.
   R->>N: Generate one CSR
   %%> How:
-  %%> - One signed TLS CSR order and one receipt. Keep the key on its Router and validate CSR scope and origin.
+  %%> - One signed tls.ensure_csr order and one receipt. Keep the key on its Router and validate CSR scope and origin.
   R->>R: Sign the admitted CSR
   %%> How:
   %%> - One Gateway CA call, with the same leaf name, role and generation guard as stock.

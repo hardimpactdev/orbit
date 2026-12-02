@@ -8,6 +8,7 @@ use App\Http\Middleware\RecordCommandActivity;
 use App\Http\Middleware\RequireActiveWireGuardPeer;
 use App\Http\Middleware\RequireNodeAccess;
 use App\Http\Middleware\RequireWebSocketRuntimeSecret;
+use App\Http\Middleware\RouteRustFamily;
 use Illuminate\Support\Facades\Route;
 
 Route::middleware([RequireActiveWireGuardPeer::class, RequireWebSocketRuntimeSecret::class])
@@ -21,6 +22,7 @@ Route::middleware([RequireActiveWireGuardPeer::class, RequireWebSocketRuntimeSec
 Route::middleware([
     RequireActiveWireGuardPeer::class,
     RequireNodeAccess::class,
+    RouteRustFamily::class.':websocket',
 ])->group(function (): void {
     Route::post('websocket-sync', [WebSocketAppsController::class, 'sync'])->name('websocket:sync');
     Route::get('websocket-operations/{operation}', [WebSocketAppsController::class, 'operation'])->whereUuid('operation')->name('websocket:operation:show');

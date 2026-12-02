@@ -40,16 +40,21 @@ final readonly class RouteRustFamily
         foreach ($route->parameterNames() as $name) {
             $path = str_replace('{'.$name.'}', rawurlencode((string) $route->originalParameter($name)), $path);
         }
+        $contentType = 'application/json';
         if ($family === 'activity') {
             // Validate the same Laravel input as the controller, including a JSON body on GET.
             $query = $route->named('activity:list')
                 ? http_build_query(app(ListActivitiesRequest::class)->validated(), '', '&', PHP_QUERY_RFC3986)
                 : '';
             $body = '';
-        } else {
+        } elseif ($family === 'firewall' && ! $request->isMethodSafe()) {
             $query = $request->server->getString('QUERY_STRING');
             // Firewall writes consume parsed FormRequest input. Retry identity uses the public request below.
-            $body = $request->isMethodSafe() ? $request->getContent() : json_encode((object) $request->all(), JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION);
+            $body = json_encode((object) $request->all(), JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION);
+        } else {
+            $query = $request->server->getString('QUERY_STRING');
+            $body = $request->getContent();
+            $contentType = $request->headers->get('Content-Type') ?? 'application/json';
         }
         $url = 'http://127.0.0.1/'.$path.($query === '' ? '' : '?'.$query);
         $headers = [
@@ -72,7 +77,7 @@ final readonly class RouteRustFamily
         try {
             $upstream = Http::withoutRedirecting()->connectTimeout(1)->timeout($this->deadline->cap(15))
                 ->withOptions(['proxy' => '', 'curl' => [CURLOPT_UNIX_SOCKET_PATH => $socket]])
-                ->withHeaders($headers)->acceptJson()->withBody($body)->send($request->method(), $url);
+                ->withHeaders($headers)->acceptJson()->withBody($body, $contentType)->send($request->method(), $url);
         } catch (ConnectionException) {
             $code = $family.'.gateway_unavailable';
             $request->attributes->set('orbit.error_code', $code);

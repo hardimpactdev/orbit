@@ -18,6 +18,7 @@ mod update;
 mod worker_known_hosts;
 
 use scope::Scope;
+pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[];
 
 pub(super) fn register(routing: &mut Routing) {
     // Candidate ingress on a dedicated local listener. The stock Gateway still owns public dispatch.

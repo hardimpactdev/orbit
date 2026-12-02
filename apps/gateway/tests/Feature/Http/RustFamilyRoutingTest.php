@@ -169,3 +169,18 @@ it('keeps the original Swamp start durable when the PHP queue rejects the enqueu
     Bus::assertDispatchedTimes(StartAdmittedSwampRun::class, 1);
     expect($starts->count())->toBe(0);
 });
+
+it('routes an enabled node family only after peer access and leaves other families on PHP', function (): void {
+    config(['orbit.rust_family_sockets.node' => '/test/node.sock']);
+    Http::fake(fn () => Http::response(['data' => ['served_by' => 'node-socket']]));
+    $url = '/api/v1/nodes/'.$this->target->id;
+
+    $this->getJson($url)->assertOk()->assertJsonPath('data.served_by', 'node-socket');
+    $this->getJson('/api/v1/firewall-rules?node='.$this->target->id)->assertOk()
+        ->assertJsonPath('data.0.node_id', $this->target->id);
+
+    $this->caller->accessibleNodes()->detach($this->target);
+    $this->getJson($url)->assertForbidden();
+    Http::assertSentCount(1);
+    Http::assertSent(fn (Request $request): bool => $request->url() === 'http://127.0.0.1'.$url);
+});

@@ -1,5 +1,14 @@
 # Change the command of a running Process
 
+## Phase 1 review against `f9f06d2cb1917ed750371897a5805e0af5b797fe`
+
+Sparse argv update of a running enabled Node-owned systemd Process.
+
+- Host stat of / before applying a running unit with no explicit mounts.
+- Explicit post-apply daemon-reload for pending activation even after an equal-byte apply.
+
+The capability check occurs before candidate admission and before mutating the fixture. The stock PHP owner retains start, terminal selection, cancellation and timeout. A future candidate must bind its owner before start and settle late receipts against the bound owner and terminal state.
+
 Draft for parent review, then Nick. The ordinary PATCH changes argv on an active, enabled, Node-owned systemd unit. PHP records the sparse edit under the Process runtime lease and reuses the create installer. [Raw update chart](update.mmd) · [Shared installer trace and comparison protocol](create-review.md)
 
 ## Signed executor proposal
