@@ -1,0 +1,72 @@
+sequenceDiagram
+  %% Target design: App registration and installation on the ordinary Gateway. Reuses the existing app_register chart identity.
+  %% status: draft
+  %% command: github:app:install
+  %% kind: github.app_register
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane B icon=terminal pill=browser tone=amber
+  %% lane GH icon=server pill=provider tone=purple
+  participant CLI as CLI / API<br/>orbit · clients
+  participant GW as Gateway<br/>App registration
+  participant B as Browser<br/>operator
+  participant GH as GitHub<br/>App management
+  CLI->>GW: github:app:install<br/>POST /github/app/install
+  %%> Command:
+  %%> - orbit github:app:install
+  %%> - syntax: github:app:install [--name=NAME] [--owner=ORGANIZATION] [--json]
+  %%> How:
+  %%> - The CLI first uses App Show to decide whether to prompt for a name.
+  alt Authorized and App registered
+    GW-->>CLI: Return install URL<br/>pending operator action
+    %%> Result:
+    %%> - Include observed accounts and their freshness. The CLI reports pending and leaves confirmation to the browser.
+    B->>GH: Choose installation
+    %%> How:
+    %%> - The operator chooses an account and repositories at GitHub. App Sync is a separate command.
+  else Authorized and no App
+    Note over GW: Store pending registration
+    %%> Result:
+    %%> - Bind a random state value, Gateway URL, name, optional owner and a one-hour expiry in protected settings.
+    GW-->>CLI: Return register URL
+    %%> Result:
+    %%> - The URL points to the authenticated Gateway page. The CLI reports pending.
+    B->>GW: Open registration page<br/>GET /github/app/register
+    %%> Requirements:
+    %%> - Reach the Gateway over WireGuard with matching unexpired state.
+    B->>GH: Confirm App manifest
+    %%> How:
+    %%> - GitHub returns the browser to the Gateway with one-time conversion code and state.
+    B->>GW: Open App callback<br/>GET /github/app/callback
+    %%> Requirements:
+    %%> - Gateway access, matching unused state and a bounded nonempty code.
+    alt Callback admitted
+      Note over GW: Claim registration once
+      %%> Result:
+      %%> - Consume the pending state before any code exchange.
+      GW->>GH: Exchange one-time code
+      %%> How:
+      %%> - The trusted adapter validates the returned App metadata and RSA key.
+      alt Exchange and commit succeed
+        Note over GW: Store registered App
+        %%> Result:
+        %%> - Store App identity and encrypted key together. Clear displaced observation and pending state.
+        GW-->>B: Return redacted App
+        %%> Result:
+        %%> - The operator can run install again to choose the account.
+      else Exchange or commit fails
+        GW--xB: Return registration error
+        %%> Result:
+        %%> - Provider refusal returns github.registration_failed. The consumed state cannot replay, and the operator starts again.
+      end
+    else Callback refused
+      GW--xB: Return callback error
+      %%> Result:
+      %%> - Invalid, expired or reused state gives github.registration_invalid.
+    end
+  else Request refused
+    GW--xCLI: Return request error
+    %%> Result:
+    %%> - Preserve Gateway access and invalid input errors.
+  end
