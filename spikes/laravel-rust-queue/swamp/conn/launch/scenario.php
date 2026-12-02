@@ -16,8 +16,9 @@ use Orbit\Extensions\Conn\Models\ConnLaunchIntent;
 use Orbit\Extensions\Conn\Models\ConnProfile;
 use Orbit\Extensions\Conn\Models\ConnThread;
 
-function observeLaunch(string $gateway, string $owner, bool $lostReply): array
+function observeLaunch(string $gateway, string $owner, string $case): array
 {
+    $lostReply = $case === 'lost-reply';
     $environment = ConnEnvironment::query()->sole();
     $profile = ConnProfile::query()->create(['name' => 'Launch proof', 'settings' => [], 'settings_version' => 1]);
     $profile->bindings()->create(['node_id' => 1]);
@@ -50,6 +51,19 @@ function observeLaunch(string $gateway, string $owner, bool $lostReply): array
         check($show->ok(), 'launch-show-'.$show->status());
         $record = $show->json('data');
         check(! str_contains($show->body(), 'Disposable launch parity message'), 'launch-prompt-disclosed');
+        if ($case === 'missing-project' && $record['phase'] === 'needs_retry') {
+            $child = Operation::query()->where('kind', OperationKinds::ConnLaunchInspect)
+                ->where('input->launch_operation_id', $id)->sole();
+            check($child->status->value === 'failed' && $child->error_code === 'conn.launch_workspace_failed'
+                && ($child->state['conn_launch_owner'] ?? null) === $id, 'launch-missing-project-inspect');
+            check(! Operation::query()->where('kind', OperationKinds::ConnLaunchDispatch)
+                ->where('input->launch_operation_id', $id)->exists(), 'launch-missing-project-dispatch');
+            check($owner === 'rust' ? ($child->state['engine']['receipt_outcome']['status'] ?? null) === 'failed'
+                : Str::isUuid($child->state['swamp_run_id'] ?? null), 'launch-missing-project-owner');
+            return ['owner' => $owner, 'parent_id' => $id,
+                'children' => [OperationKinds::ConnLaunchInspect => ['id' => $child->id, 'run_id' => $child->state['swamp_run_id']]],
+                'launch' => ['phase' => $record['phase'], 'inspect_error' => $child->error_code, 'dispatched' => false]];
+        }
         check($record['phase'] !== 'needs_retry', 'launch-retry-'.($record['error_code'] ?? 'unknown'));
         if ($record['phase'] === 'ready') {
             break;
@@ -89,7 +103,8 @@ function observeLaunch(string $gateway, string $owner, bool $lostReply): array
         check($attempts->count() === ($recovered ? 2 : 1), 'launch-child-count');
         if ($recovered) {
             $first = $attempts->first();
-            check($first->status->value === 'failed' && $first->input['intent']['action'] === 'launch'
+            check($first->status->value === 'failed' && $first->error_code === 'conn.launch_first_message_unconfirmed'
+                && $first->input['intent']['action'] === 'launch'
                 && ($first->state['conn_launch_owner'] ?? null) === $id, 'launch-first-send-failed');
         }
         $child = $attempts->last();

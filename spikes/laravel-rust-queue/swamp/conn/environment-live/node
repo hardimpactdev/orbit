@@ -51,7 +51,11 @@ case ${1:-} in
         if [[ $proof == launch ]]; then
             workspace=/srv/workspace
             guest install -d -o agent -g agent -m 755 "$workspace"
-            arguments="--project $workspace"
+            if [[ $launch_case == missing-project ]]; then
+                workspace=/home/agent
+            else
+                arguments="--project $workspace"
+            fi
         fi
         if [[ $launch_case == lost-reply ]]; then conn_port=3774; fi
         printf 'PRETTY_HOSTNAME=stale.proof\n' | guest tee /etc/machine-info >/dev/null

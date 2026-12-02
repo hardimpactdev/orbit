@@ -138,7 +138,7 @@ try {
             [, , , $owner, $gateway, $proof] = $argv;
             if ($proof === 'launch') {
                 require $dir.'/../launch.php';
-                echo json_encode(observeLaunch($gateway, $owner, $argv[6] === 'lost-reply'), JSON_THROW_ON_ERROR)."\n";
+                echo json_encode(observeLaunch($gateway, $owner, $argv[6]), JSON_THROW_ON_ERROR)."\n";
                 break;
             }
             $http = Http::asJson()->acceptJson()->connectTimeout(2)->timeout(20);

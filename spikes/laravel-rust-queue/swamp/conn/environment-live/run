@@ -11,7 +11,7 @@ nats=$(realpath "${5:?Pass the pinned NATS executable}")
 proof=${6:-both}
 launch_case=${7:-accepted}
 [[ $proof == renew || $proof == restart || $proof == both || $proof == launch ]]
-[[ $launch_case == accepted || ($proof == launch && $launch_case == lost-reply) ]]
+[[ $launch_case == accepted || ($proof == launch && ($launch_case == lost-reply || $launch_case == missing-project)) ]]
 workflow=conn-environment-live-pair
 source_workflow="$here/live-pair.yaml"
 if [[ $proof == launch ]]; then
