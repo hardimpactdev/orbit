@@ -1,0 +1,285 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+job=$(realpath "${1:?private native directory}")
+leg=${2:?php or rust}
+action=${3:?provision, qualify, act or cleanup}
+case "$(basename "$job"):$leg" in
+    cluster-unset-native-4225.*:php) bridge=cu4225-php ;;
+    cluster-unset-native-4225.*:rust) bridge=cu4225-rust ;;
+    *) exit 64 ;;
+esac
+test "$(stat -c '%u:%a' "$job")" = "$(id -u):700"
+cd "$(git rev-parse --show-toplevel)"
+project=cluster-unset-r2-4225-$leg
+state="$job/$leg"
+mkdir -p "$state"
+gw=/home/orbit/release/apps/gateway
+proofhome=/home/orbit/fixture
+db="$proofhome/home/gateway.sqlite"
+stock=12e31ef8ce39ace868fe9f44cd52f7fceba54c3a
+candidate=311bf3d21bdff76e2773465fed95a62a3075d29d
+elf=$(<"$job/elf.path")
+elf_sha=$(<"$job/elf.sha")
+case "$leg" in php) source=$stock ;; rust) source=$candidate ;; esac
+run() { local role=$1; shift; incus --project "$project" exec "$project-$role" -- "$@"; }
+g() { run gateway runuser -u orbit -- "$@"; }
+push() { incus --project "$project" file push --create-dirs --mode "$4" "$2" "$project-$1$3"; }
+capacity() {
+    df -B1 "$job" / >>"$state/space.log"
+    test "$(df -B1 --output=avail "$job" | tail -1)" -ge "$1"
+    test "$(df -B1 --output=avail / | tail -1)" -ge 125000000
+}
+cleanup() {
+    if [[ -f $state/project-created ]]; then
+        [[ $(<"$state/project-created") == "$project" ]]
+        if incus project list --format json | jq -e --arg p "$project" 'any(.[]; .name == $p)' >/dev/null; then
+            local guests
+            guests=$(incus --project "$project" list --format json)
+            jq -e --arg p "$project" 'all(.[]; .name == ($p+"-router") or .name == ($p+"-gateway") or .name == ($p+"-neighbor"))' <<<"$guests" >/dev/null
+            for role in router gateway neighbor; do
+                if jq -e --arg n "$project-$role" 'any(.[]; .name == $n)' <<<"$guests" >/dev/null; then
+                    incus --project "$project" delete "$project-$role" --force >>"$state/cleanup-tools.log" 2>&1
+                fi
+            done
+            incus project delete "$project" >>"$state/cleanup-tools.log" 2>&1
+        fi
+    fi
+    if [[ -f $state/bridge-created ]]; then
+        [[ $(<"$state/bridge-created") == "$bridge" ]]
+        if ip link show "$bridge" >/dev/null 2>&1; then
+            [[ -z $(ip -o link show master "$bridge") ]]
+            sudo -n ip link delete "$bridge" type bridge
+        fi
+    fi
+    if [[ -d $state/rootfs ]]; then sudo -n rm -rf --one-file-system -- "$state/rootfs"; fi
+    ! ip link show "$bridge" >/dev/null 2>&1
+    incus project list --format json | jq -e --arg p "$project" 'all(.[]; .name != $p)' >/dev/null
+    printf '%s\n' '{"fixture_guests_left":0,"fixture_project_left":false,"fixture_bridge_left":false}'
+}
+
+if [[ $action == cleanup ]]; then cleanup; exit; fi
+
+capture_host() {
+    local phase=$1
+    for role in gateway router neighbor; do
+        run "$role" bash -se <<'BASH' >"$state/host-$phase-$role"
+set -euo pipefail
+for path in /etc/caddy /etc/dnsmasq.d /var/lib/orbit/private-dns /etc/ufw /etc/php; do
+    if [[ -d $path ]]; then
+        find "$path" -xdev -printf '%p %y %U:%G %m\n' | sort
+        find "$path" -xdev -type f -print0 | sort -z | xargs -0r sha256sum
+    else
+        printf 'absent %s\n' "$path"
+    fi
+done
+if [[ -d /etc/ufw ]]; then grep -R -h 'orbit:router-lan' /etc/ufw || true; fi
+printf 'nftables:\n'
+nft --stateless list ruleset
+BASH
+    done
+}
+
+snapshot() {
+    run gateway python3 -B "$proofhome/snapshot.py" "$db" >"$state/$1.json"
+}
+
+request() {
+    local step=$1 id=$2
+    run router curl --noproxy '*' --interface orbit --http1.1 -sS --max-time 25         --cacert /etc/cluster-unset-r2-ca.pem --dump-header /dev/stderr         -X DELETE -H 'Accept: application/json' -H 'Content-Type: application/json'         -H 'Idempotency-Key: ordinary-router-unset-r2' -H "X-Orbit-Request-Id: $id" --data '{"force":true}'         https://10.247.45.1:18443/api/v1/clusters/1/router >"$state/$step.json" 2>"$state/$step.headers"
+}
+
+case "$action" in
+provision)
+    capacity 1450000000
+    incus project list --format json | jq -e 'map(.name) == ["default"]' >/dev/null
+    ! ip link show "$bridge" >/dev/null 2>&1
+    test "$(git rev-parse "$candidate^{tree}")" = 93b4363d9fadabe0bbd4fe437d257d6220d53020
+    git show "$source:apps/gateway/composer.lock" | cmp - /srv/workspace/apps/gateway/composer.lock
+    printf '%s  %s\n' a9cf321066daf98850b3e48546302d135855b6d222228df0216c967322b5c71a "$job/rootfs.tar.xz" | sha256sum -c
+    test "$leg" = php || printf '%s  %s\n' "$elf_sha" "$elf" | sha256sum -c
+    mkdir "$state/rootfs"
+    sudo -n tar --numeric-owner --same-permissions --xattrs -xJf "$job/rootfs.tar.xz" -C "$state/rootfs"
+    sudo -n ip link add "$bridge" type bridge
+    printf '%s\n' "$bridge" >"$state/bridge-created"
+    sudo -n sysctl -qw "net.ipv6.conf.$bridge.disable_ipv6=1"
+    sudo -n ip link set "$bridge" up
+    incus project create "$project" -c features.networks=false -c features.profiles=true -c features.images=true -c features.storage.volumes=true
+    printf '%s\n' "$project" >"$state/project-created"
+    incus --project "$project" profile device add default eth0 nic nictype=bridged parent="$bridge" name=eth0
+    incus --project "$project" create --empty "$project-router" -s inner -c limits.memory=256MiB
+    (
+        shopt -s dotglob
+        sudo -n incus --project "$project" file push --archive "$state"/rootfs/* "$project-router/"
+    ) >"$state/file-push.log" 2>&1
+    sudo -n rm -rf --one-file-system -- "$state/rootfs"
+    capacity 850000000
+    incus --project "$project" copy "$project-router" "$project-gateway" -c limits.memory=768MiB
+    incus --project "$project" copy "$project-router" "$project-neighbor" -c limits.memory=256MiB
+    incus --project "$project" start "$project-router" "$project-gateway" "$project-neighbor"
+    for role in router gateway neighbor; do
+        run "$role" timeout 40 bash -ec 'until systemctl is-active --quiet multi-user.target; do sleep 1; done; command -v python3 curl ssh-keygen'
+        run "$role" bash -ec 'getent passwd orbit >/dev/null || useradd -m -s /bin/bash orbit; ssh-keygen -A'
+        push "$role" /usr/bin/wg /usr/local/bin/wg 0755
+        push "$role" /usr/sbin/nft /usr/sbin/nft 0755
+        for library in libnftables.so.1 libnftnl.so.11 libmnl.so.0 libxtables.so.12 libjansson.so.4; do
+            push "$role" "/usr/lib/x86_64-linux-gnu/$library" "/usr/local/lib/$library" 0644
+        done
+        run "$role" ldconfig
+        run "$role" bash -eu -c 'umask 077; install -d -m700 /etc/wireguard; wg genkey >/etc/wireguard/proof.key; wg pubkey </etc/wireguard/proof.key >/etc/wireguard/proof.pub; ip link set eth0 up; ip link add orbit type wireguard'
+    done
+    gpub=$(run gateway cat /etc/wireguard/proof.pub)
+    rpub=$(run router cat /etc/wireguard/proof.pub)
+    npub=$(run neighbor cat /etc/wireguard/proof.pub)
+    configure() {
+        run "$1" bash -eu -c '
+            ip addr add "10.247.44.$1/24" dev eth0
+            ip addr add "10.247.45.$1/24" dev orbit
+            wg set orbit private-key /etc/wireguard/proof.key listen-port 51839 peer "$2" allowed-ips "$3" endpoint "10.247.44.$4:51839"
+            ip link set orbit up
+        ' _ "$2" "$3" "$4" "$5"
+    }
+    configure gateway 1 "$rpub" 10.247.45.2/32 2
+    configure router 2 "$gpub" 10.247.45.1/32 1
+    configure neighbor 3 "$gpub" 10.247.45.1/32 1
+    run gateway wg set orbit peer "$npub" allowed-ips 10.247.45.3/32 endpoint 10.247.44.3:51839
+    ip -j addr show "$bridge" | jq -e '.[0].addr_info | length == 0' >/dev/null
+    test "$(ip -o link show master "$bridge" | wc -l)" -eq 3
+    for role in gateway router neighbor; do
+        run "$role" bash -ec 'test -z "$(ip -4 route show default)"; test -z "$(ip -6 route show default)"; test -z "$(nft --stateless list ruleset)"'
+    done
+    push gateway /opt/orbit-runtime/current/php/8.5/bin/php /usr/bin/php 0755
+    push gateway /opt/orbit-runtime/current/php/8.5/bin/frankenphp /usr/local/bin/frankenphp 0755
+    [[ $leg == php ]] || push gateway "$elf" /usr/local/libexec/cluster-unset-writer 0555
+    capacity 500000000
+    g install -d -m700 /home/orbit/release "$proofhome" "$proofhome/home" "$proofhome/output" "$proofhome/uds"
+    git archive "$source" apps/gateway packages/php-sdk | g tar -xf - -C /home/orbit/release
+    incus --project "$project" file push --recursive /srv/workspace/apps/gateway/vendor "$project-gateway$gw/"
+    for file in observe.php native/snapshot.py; do
+        push gateway "$job/harness/$file" "$proofhome/${file##*/}" 0644
+    done
+    run gateway chown -R orbit:orbit /home/orbit/release "$proofhome"
+    g bash -se <<'BASH'
+umask 077
+cd /home/orbit/fixture
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+    -subj /CN=RouterUnsetR2 -addext subjectAltName=IP:10.247.45.1 \
+    -keyout tls.key -out tls.pem 2>/dev/null
+ssh-keygen -q -t ed25519 -N '' -f fixture-worker
+touch home/gateway.sqlite
+BASH
+    run gateway cat "$proofhome/tls.pem" | incus --project "$project" file push --mode 0644 - "$project-router/etc/cluster-unset-r2-ca.pem"
+    g bash -eu -c '
+        umask 077
+        cd "$1"
+        cat >.env
+        printf "APP_KEY=base64:%s\n" "$(openssl rand -base64 32)" >>.env
+        printf "ORBIT_SWAMP_SSH_PUBLIC_KEY=\"%s\"\n" "$(cat "$2/fixture-worker.pub")" >>.env
+    ' _ "$gw" "$proofhome" <<ENV
+APP_ENV=local
+APP_DEBUG=false
+APP_URL=https://10.247.45.1:18443
+DB_CONNECTION=sqlite
+DB_DATABASE=$db
+ORBIT_HOME=$proofhome/home
+ORBIT_AGENT_DELIVERY=$gw/resources/agent/frozen-manifest.json
+BROADCAST_CONNECTION=null
+CACHE_STORE=array
+SESSION_DRIVER=array
+ORBIT_GATEWAY_QUEUE_DRIVER=database
+LOG_CHANNEL=stderr
+UNSET_GATEWAY=$gw
+UNSET_EVIDENCE=$proofhome/output
+ENV
+    g bash -eu -c '
+        cd "$1"
+        php artisan package:discover --quiet
+        php artisan migrate --force
+    ' _ "$gw" >"$state/migrations.log" 2>&1
+    for role in gateway router neighbor; do
+        host_key=$(run "$role" cat /etc/ssh/ssh_host_ed25519_key.pub)
+        fingerprint=$(run "$role" ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}')
+        wgpub=$(run "$role" cat /etc/wireguard/proof.pub)
+        jq -cn --arg role "$role" --arg ssh "$host_key" --arg fp "$fingerprint" --arg wg "$wgpub" '{($role):{host_key:$ssh,fingerprint:$fp,wireguard:$wg}}'
+    done | jq -sc add | g env UNSET_GATEWAY="$gw" php "$proofhome/observe.php" seed
+    g bash -eu -c '
+        cd "$1/bootstrap/cache"
+        mv packages.php original-packages.php
+        cat >packages.php
+    ' _ "$gw" <<'PHP'
+<?php
+$packages = require __DIR__.'/original-packages.php';
+if (class_exists(RouterUnsetProbe::class, false)) {
+    $packages['fixture/cluster-router-unset'] = ['providers' => [RouterUnsetProbe::class]];
+}
+return $packages;
+PHP
+    # Keep an independently observed neighboring resource at the managed path.
+    run neighbor bash -ec 'install -d /etc/caddy /etc/dnsmasq.d; printf "# Neighbor Caddy baseline\n" >/etc/caddy/Caddyfile; printf "address=/neighbor.fixture/10.247.45.3\n" >/etc/dnsmasq.d/orbit-records.conf'
+    if [[ $leg == rust ]]; then
+        g bash -eu -c '
+            umask 077
+            printf "%s\n" "{\"cluster_id\":1,\"assignment_id\":4,\"exclusive_fixture\":true,\"managed_resources_clean\":true}" >"$2/scope.json"
+            printf "ORBIT_RUST_CLUSTER_ROUTER_UNSET_SOCKET=%s\nORBIT_RUST_CLUSTER_ROUTER_UNSET_STORE=%s\nORBIT_RUST_CLUSTER_ROUTER_UNSET_SCOPE_FILE=%s\n" \
+                "$2/uds/writer.sock" "$(stat -c "%d:%i" "$3")" "$2/scope.json" >>"$1/.env"
+        ' _ "$gw" "$proofhome" "$db"
+        run gateway systemd-run --quiet --unit=cu-rust-writer --property=User=orbit \
+            --setenv=ORBIT_HOME="$proofhome/home" --setenv=DB_DATABASE="$db" \
+            --setenv=ORBIT_RUST_CLUSTER_ROUTER_UNSET_SOCKET="$proofhome/uds/writer.sock" \
+            --setenv=SPIKE_NATIVE_DB="$proofhome/uds/native.sqlite" --setenv=TOKIO_WORKER_THREADS=2 \
+            /usr/local/libexec/cluster-unset-writer serve
+        g timeout 10 bash -ec 'until test -S "$1"; do sleep .1; done; test "$(stat -c "%a" "$1")" = 600' _ "$proofhome/uds/writer.sock"
+        run gateway sha256sum /usr/local/libexec/cluster-unset-writer | awk '{print $1}' | cmp - "$job/elf.sha"
+    fi
+    g sh -ec 'cat >"$1/Caddyfile"' _ "$proofhome" <<CADDY
+{
+    frankenphp {
+        num_threads 2
+        php_ini auto_prepend_file $proofhome/observe.php
+    }
+    admin off
+    auto_https disable_redirects
+}
+https://10.247.45.1:18443 {
+    bind 10.247.45.1
+    tls $proofhome/tls.pem $proofhome/tls.key
+    root * $gw/public
+    php_server
+}
+CADDY
+    run gateway systemd-run --quiet --unit=cu-gateway-web --property=User=orbit \
+        --setenv=UNSET_GATEWAY="$gw" --setenv=UNSET_EVIDENCE="$proofhome/output" \
+        /usr/local/bin/frankenphp run --config "$proofhome/Caddyfile" --adapter caddyfile
+    run router timeout 15 bash -ec 'until curl --noproxy "*" --interface orbit --cacert /etc/cluster-unset-r2-ca.pem -fsS --max-time 1 -o /dev/null https://10.247.45.1:18443/up; do sleep .25; done'
+    run gateway wg show orbit latest-handshakes >"$state/wg-handshakes"
+    ;;
+qualify)
+    capacity 350000000
+    test "$(ip -o link show master "$bridge" | wc -l)" -eq 3
+    ip -j addr show "$bridge" | jq -e '.[0].addr_info | length == 0' >/dev/null
+    snapshot before
+    capture_host before
+    python3 -B "$job/harness/native/check.py" "$job" "$leg" qualify
+    ;;
+act)
+    python3 -B "$job/harness/native/check.py" "$job" "$leg" qualify > /dev/null
+    request clear f36336a8-2e96-41da-be23-7ad0114b59f6
+    snapshot after
+    capture_host after
+    request replay 15fd2b73-2ef2-4880-94c7-8fd99ea98443
+    # A final request makes the same connection exercise the ordinary PHP front door again.
+    run router curl --noproxy '*' --interface orbit --cacert /etc/cluster-unset-r2-ca.pem -fsS --max-time 4 -o /dev/null https://10.247.45.1:18443/up
+    g timeout 5 bash -ec 'until [[ $(grep -Fc "$2" "$1" 2>/dev/null || true) -eq 2 ]]; do sleep .1; done' _ "$proofhome/output/notices.jsonl" '"type":"activity.updated"'
+    snapshot replayed
+    capture_host replayed
+    for stream in notices php-writes; do
+        g cat "$proofhome/output/$stream.jsonl" >"$state/$stream.jsonl"
+    done
+    if g test -e "$proofhome/output/outbound.jsonl"; then
+        g cat "$proofhome/output/outbound.jsonl" >"$state/outbound.jsonl"
+    fi
+    python3 -B "$job/harness/native/check.py" "$job" "$leg" act
+    ;;
+*) exit 64 ;;
+esac
