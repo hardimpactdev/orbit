@@ -2,19 +2,35 @@
 
 declare(strict_types=1);
 
+use App\Domain\Instances\InstanceContainer;
+use App\Domain\Instances\InstanceState;
 use App\Domain\Nodes\RoleName;
+use App\Domain\RoutedClients\RoutedAgentClients;
 use App\Domain\Tasks\TaskAgent;
 use App\Domain\Tasks\TaskAgentDefaults;
 use App\Domain\Tasks\TaskExtensionState;
 use App\Domain\Tasks\TaskGroupStatus;
 use App\Domain\Tasks\TaskThreadRole;
+use App\Infrastructure\Processes\CommandResult;
+use App\Infrastructure\Processes\ProcessInvocation;
+use App\Infrastructure\Processes\ProcessRunner;
+use App\Infrastructure\Ssh\NativeSshExecutor;
+use App\Infrastructure\Ssh\RemoteCommand;
+use App\Infrastructure\Ssh\SshConnection;
+use App\Infrastructure\Ssh\SshExecutor;
+use App\Models\Activity;
 use App\Models\AgentThread;
+use App\Models\Instance;
+use App\Models\InstanceRuntime;
 use App\Models\Node;
 use App\Models\Project;
 use App\Models\Task;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
+use Orbit\Extensions\AiRouter\Domain\AiRouterAccount;
+use Orbit\Extensions\AiRouter\Domain\AiRouterModel;
+use Orbit\Extensions\AiRouter\Domain\AiRouterSnapshotStore;
 
 uses(LazilyRefreshDatabase::class);
 
@@ -249,25 +265,248 @@ describe('the copy turn agent of a task group', function (): void {
         $this->patchJson('/api/v1/projects/'.$this->project->id, ['task_reviewer_provider' => 'codex', 'task_reviewer_effort' => 'ultra'])->assertOk();
     });
 
-    it('changes and clears a role\'s values with task:update until the role\'s first thread, then refuses them with tasks.agent_settings_locked', function (): void {
+    it('changes and clears both roles with task:update before and after threads exist, records each switch, and refuses ended groups', function (): void {
         $group = Task::topLevel()->create(['project_id' => $this->project->id, 'title' => 'Group', 'brief' => 'Brief', 'status' => TaskGroupStatus::Todo,
             'implementer_agent_model' => 'claude-fable-5-2', 'reviewer_agent_effort' => 'max']);
 
+        // Before any turn: both roles update and record switch activity.
         $this->patchJson('/api/v1/tasks/'.$group->id, ['implementer_model' => null, 'implementer_effort' => 'low', 'reviewer_effort' => 'xhigh'])->assertOk()
-            ->assertJsonPath('data.implementer_effort', 'low')->assertJsonPath('data.resolved_agents.implementer.model.source', 'gateway');
+            ->assertJsonPath('data.implementer_effort', 'low')
+            ->assertJsonPath('data.resolved_agents.implementer.model', ['value' => 'claude-opus-5-5', 'source' => 'gateway'])
+            ->assertJsonPath('data.resolved_agents.reviewer.effort', ['value' => 'xhigh', 'source' => 'group']);
         expect($group->refresh()->only(['implementer_agent_model', 'implementer_agent_effort', 'reviewer_agent_effort']))
             ->toBe(['implementer_agent_model' => null, 'implementer_agent_effort' => 'low', 'reviewer_agent_effort' => 'xhigh']);
 
-        agentThreadOf($group, 'reviewer');
-        $this->patchJson('/api/v1/tasks/'.$group->id, ['implementer_model' => 'claude-sonnet-5-5', 'reviewer_model' => 'claude-haiku-5-5'])
-            ->assertStatus(409)->assertJsonPath('error.code', 'tasks.agent_settings_locked')->assertJsonPath('error.details.role', 'reviewer');
-        // A refusal changes nothing; the role without a thread still changes alone.
-        expect($group->refresh()->implementer_agent_model)->toBeNull();
-        $this->patchJson('/api/v1/tasks/'.$group->id, ['implementer_model' => 'claude-sonnet-5-5'])->assertOk()->assertJsonPath('data.implementer_model', 'claude-sonnet-5-5');
+        $switches = Activity::query()->where('log_name', 'tasks')->where('description', 'agent settings switched')
+            ->where('subject_id', $group->id)->orderBy('id')->get();
+        expect($switches)->toHaveCount(2)
+            ->and($switches[0]->properties?->toArray())->toMatchArray([
+                'task_group_id' => $group->id,
+                'role' => 'implementer',
+                'who' => 'gateway',
+                'from' => ['provider' => 'claude', 'model' => 'claude-fable-5-2', 'effort' => 'medium',
+                    'sources' => ['provider' => 'gateway', 'model' => 'group', 'effort' => 'gateway']],
+                'to' => ['provider' => 'claude', 'model' => 'claude-opus-5-5', 'effort' => 'low',
+                    'sources' => ['provider' => 'gateway', 'model' => 'gateway', 'effort' => 'group']],
+            ])
+            ->and($switches[0]->properties?->get('when'))->toBeString()->not->toBeEmpty()
+            ->and($switches[1]->properties?->toArray())->toMatchArray([
+                'task_group_id' => $group->id,
+                'role' => 'reviewer',
+                'who' => 'gateway',
+                'from' => ['provider' => 'claude', 'model' => 'claude-opus-5-5', 'effort' => 'max',
+                    'sources' => ['provider' => 'gateway', 'model' => 'gateway', 'effort' => 'group']],
+                'to' => ['provider' => 'claude', 'model' => 'claude-opus-5-5', 'effort' => 'xhigh',
+                    'sources' => ['provider' => 'gateway', 'model' => 'gateway', 'effort' => 'group']],
+            ]);
 
+        // After both roles already have threads, both remain switchable and clearable while the group is open.
+        agentThreadOf($group, 'reviewer');
         agentThreadOf($group, 'implementer');
-        $this->patchJson('/api/v1/tasks/'.$group->id, ['implementer_effort' => null])
-            ->assertStatus(409)->assertJsonPath('error.code', 'tasks.agent_settings_locked')->assertJsonPath('error.details.role', 'implementer');
+        $group->update(['status' => TaskGroupStatus::Running]);
+
+        $this->patchJson('/api/v1/tasks/'.$group->id, [
+            'implementer_provider' => 'codex', 'implementer_model' => 'gpt-6.1-sol', 'implementer_effort' => 'high',
+            'reviewer_model' => 'claude-haiku-5-5',
+        ])->assertOk()
+            ->assertJsonPath('data.resolved_agents.implementer', [
+                'provider' => ['value' => 'codex', 'source' => 'group'],
+                'model' => ['value' => 'gpt-6.1-sol', 'source' => 'group'],
+                'effort' => ['value' => 'high', 'source' => 'group'],
+            ])
+            ->assertJsonPath('data.resolved_agents.reviewer.model', ['value' => 'claude-haiku-5-5', 'source' => 'group']);
+
+        $this->patchJson('/api/v1/tasks/'.$group->id, ['implementer_provider' => null, 'implementer_model' => null, 'implementer_effort' => null])
+            ->assertOk()
+            ->assertJsonPath('data.resolved_agents.implementer', [
+                'provider' => ['value' => 'claude', 'source' => 'gateway'],
+                'model' => ['value' => 'claude-opus-5-5', 'source' => 'gateway'],
+                'effort' => ['value' => 'medium', 'source' => 'gateway'],
+            ]);
+
+        // No-op update records no extra switch activity.
+        $countBefore = Activity::query()->where('log_name', 'tasks')->where('description', 'agent settings switched')->count();
+        $this->patchJson('/api/v1/tasks/'.$group->id, ['reviewer_model' => 'claude-haiku-5-5'])->assertOk();
+        expect(Activity::query()->where('log_name', 'tasks')->where('description', 'agent settings switched')->count())->toBe($countBefore);
+
+        // Ended groups refuse agent changes with tasks.group_closed.
+        foreach (TaskGroupStatus::endedStatuses() as $ended) {
+            $group->update(['status' => $ended]);
+            $this->patchJson('/api/v1/tasks/'.$group->id, ['implementer_effort' => 'high'])
+                ->assertStatus(409)->assertJsonPath('error.code', 'tasks.group_closed');
+        }
+    });
+
+    it('refuses a provider or model absent from the AI router\'s authoritative snapshot at task:update time without recording a switch', function (): void {
+        app(AiRouterSnapshotStore::class)->write(
+            [
+                new AiRouterAccount('claude-1', 'claude', 'claude', false, 'active', []),
+                new AiRouterAccount('codex-1', 'codex', 'codex', false, 'active', []),
+            ],
+            '2026-12-01T00:00:00Z',
+            [
+                new AiRouterModel('claude-opus-5-5', 'claude'),
+                new AiRouterModel('claude-sonnet-5-5', 'claude'),
+                new AiRouterModel('gpt-6.1-sol', 'codex'),
+            ],
+        );
+        $group = Task::topLevel()->create(['project_id' => $this->project->id, 'title' => 'Group', 'brief' => 'Brief', 'status' => TaskGroupStatus::Running]);
+
+        // Unoffered model on a routed provider fails fast with tasks.copy_turn_model_unoffered.
+        $this->patchJson('/api/v1/tasks/'.$group->id, ['implementer_provider' => 'claude', 'implementer_model' => 'claude-missing-99', 'implementer_effort' => 'high'])
+            ->assertUnprocessable()
+            ->assertJsonPath('error.code', 'tasks.copy_turn_model_unoffered')
+            ->assertJsonPath('error.details.role', 'implementer')
+            ->assertJsonPath('error.details.offered', ['claude-opus-5-5', 'claude-sonnet-5-5']);
+
+        // Unrouted provider (antigravity absent from snapshot) fails fast too.
+        $this->patchJson('/api/v1/tasks/'.$group->id, ['implementer_provider' => 'antigravity', 'implementer_model' => 'gemini-4-neon', 'implementer_effort' => 'high'])
+            ->assertUnprocessable()
+            ->assertJsonPath('error.code', 'tasks.copy_turn_model_unoffered')
+            ->assertJsonPath('error.details.role', 'implementer');
+
+        expect($group->refresh()->only(['implementer_agent_provider', 'implementer_agent_model', 'implementer_agent_effort']))->each->toBeNull()
+            ->and(Activity::query()->where('log_name', 'tasks')->where('description', 'agent settings switched')->count())->toBe(0);
+
+        // An offered model succeeds and records the switch.
+        $this->patchJson('/api/v1/tasks/'.$group->id, ['implementer_provider' => 'claude', 'implementer_model' => 'claude-opus-5-5', 'implementer_effort' => 'high'])
+            ->assertOk()
+            ->assertJsonPath('data.resolved_agents.implementer', [
+                'provider' => ['value' => 'claude', 'source' => 'group'],
+                'model' => ['value' => 'claude-opus-5-5', 'source' => 'group'],
+                'effort' => ['value' => 'high', 'source' => 'group'],
+            ]);
+        expect(Activity::query()->where('log_name', 'tasks')->where('description', 'agent settings switched')->count())->toBe(1);
+
+        // Claude copy alias `opus` is accepted when `claude-opus-5-5` is offered by the router.
+        $this->patchJson('/api/v1/tasks/'.$group->id, ['implementer_model' => 'opus'])->assertOk();
+
+        // Exact Claude alias mapping: `opus` is refused when only `claude-opus-4-7` or literal `opus` is offered; `fable` is accepted when `claude-fable-5-2` is offered.
+        app(AiRouterSnapshotStore::class)->write(
+            [new AiRouterAccount('claude-1', 'claude', 'claude', false, 'active', [])],
+            '2026-12-01T00:00:00Z',
+            [new AiRouterModel('opus', 'claude'), new AiRouterModel('claude-opus-4-7', 'claude'), new AiRouterModel('claude-fable-5-2', 'claude')],
+        );
+        $this->patchJson('/api/v1/tasks/'.$group->id, ['implementer_model' => 'opus'])
+            ->assertUnprocessable()->assertJsonPath('error.code', 'tasks.copy_turn_model_unoffered');
+        $this->patchJson('/api/v1/tasks/'.$group->id, ['implementer_model' => 'fable'])->assertOk();
+    });
+
+    it('enforces enabled account availability, empty model lists, Google-owned Antigravity models, and base Antigravity model matching', function (): void {
+        $group = Task::topLevel()->create(['project_id' => $this->project->id, 'title' => 'Group', 'brief' => 'Brief', 'status' => TaskGroupStatus::Running]);
+
+        // pool_left: codex pool is gone even though a stale codex model remains in models -> codex refused (422).
+        // Disabled codex account with a listed codex model -> codex refused (422).
+        app(AiRouterSnapshotStore::class)->write(
+            [
+                new AiRouterAccount('claude-1', 'claude', 'claude', false, 'active', []),
+                new AiRouterAccount('codex-disabled', 'codex', 'codex', true, 'disabled', []),
+            ],
+            '2026-12-01T00:00:00Z',
+            [new AiRouterModel('claude-opus-5-5', 'claude'), new AiRouterModel('gpt-6.1-sol', 'codex')],
+        );
+        $this->patchJson('/api/v1/tasks/'.$group->id, ['implementer_provider' => 'codex', 'implementer_model' => 'gpt-6.1-sol', 'implementer_effort' => 'high'])
+            ->assertUnprocessable()->assertJsonPath('error.code', 'tasks.copy_turn_model_unoffered');
+
+        // Active codex pool with an empty model list refuses `never-offered-4398`.
+        // Active antigravity pool with only tiered `gemini-4-neon-high` refuses `gemini-4-neon` (agy sends base model).
+        // Google-owned non-Antigravity model `gemini-1.5-pro` is not mapped onto `antigravity`.
+        app(AiRouterSnapshotStore::class)->write(
+            [
+                new AiRouterAccount('codex-1', 'codex', 'codex', false, 'active', []),
+                new AiRouterAccount('ag-1', 'antigravity', 'ag', false, 'active', []),
+            ],
+            '2026-12-01T00:00:00Z',
+            [new AiRouterModel('gemini-4-neon-high', 'google'), new AiRouterModel('gemini-1.5-pro', 'google')],
+        );
+        $this->patchJson('/api/v1/tasks/'.$group->id, ['implementer_provider' => 'codex', 'implementer_model' => 'never-offered-4398', 'implementer_effort' => 'high'])
+            ->assertUnprocessable()->assertJsonPath('error.code', 'tasks.copy_turn_model_unoffered');
+        $this->patchJson('/api/v1/tasks/'.$group->id, ['implementer_provider' => 'antigravity', 'implementer_model' => 'gemini-4-neon', 'implementer_effort' => 'high'])
+            ->assertUnprocessable()->assertJsonPath('error.code', 'tasks.copy_turn_model_unoffered');
+        expect(app(RoutedAgentClients::class)->offeredModels()['antigravity'] ?? [])->not->toContain('gemini-1.5-pro');
+
+        // Active antigravity pool with Google-owned base `gemini-4-neon` is accepted.
+        app(AiRouterSnapshotStore::class)->write(
+            [new AiRouterAccount('ag-1', 'antigravity', 'ag', false, 'active', [])],
+            '2026-12-01T00:00:00Z',
+            [new AiRouterModel('gemini-4-neon', 'google')],
+        );
+        $this->patchJson('/api/v1/tasks/'.$group->id, ['implementer_provider' => 'antigravity', 'implementer_model' => 'gemini-4-neon', 'implementer_effort' => 'high'])
+            ->assertOk();
+    });
+
+    it('reads a live copy model manifest through a bound fake SshExecutor without spawning native SSH in tests', function (): void {
+        $node = Node::withoutEvents(fn (): Node => Node::query()->create([
+            'name' => 'copy-node', 'status' => 'active', 'platform' => 'linux', 'public_ssh_host' => '10.44.0.71', 'wireguard_ip' => '10.44.0.71', 'user' => 'orbit',
+        ]));
+        $node->forceFill(['instance_bridge' => '10.253.0.0/24'])->saveQuietly();
+        $instance = Instance::query()->create([
+            'project_id' => $this->project->id, 'node_id' => $node->id, 'name' => 'task-copy', 'checkout_path' => '/var/lib/incus/rootfs/srv/workspace',
+            'status' => InstanceState::Active, 'branch' => 'task-copy',
+        ]);
+        $runtime = InstanceRuntime::query()->create([
+            'node_id' => $node->id, 'power_state' => 'running', 'runtime_version' => 'test', 'agent_version' => 'test', 'instance_id' => $instance->id,
+            'incus_project' => 'orbit-instances', 'container_name' => 'instance-'.$instance->id, 'bridge_address' => '10.253.0.5', 'seed_commit' => str_repeat('a', 40),
+        ]);
+
+        // With NativeSshExecutor bound (default in tests), copyCatalog() never spawns a real ssh process.
+        $runner = new class implements ProcessRunner
+        {
+            public int $calls = 0;
+
+            public function run(ProcessInvocation $invocation): CommandResult
+            {
+                $this->calls++;
+
+                return new CommandResult(1, '', 'unexpected native ssh', 1, false);
+            }
+        };
+        app()->instance(ProcessRunner::class, $runner);
+
+        expect(app(SshExecutor::class))->toBeInstanceOf(NativeSshExecutor::class)
+            ->and(InstanceContainer::copyCatalog($runtime))->toBe(['models' => null, 'aliases' => []])
+            ->and($runner->calls)->toBe(0);
+
+        // With an explicit fake SshExecutor bound, the live SSH manifest fallback remains active and testable.
+        $ssh = new class implements SshExecutor
+        {
+            public int $calls = 0;
+
+            public ?string $host = null;
+
+            public ?string $command = null;
+
+            public function execute(SshConnection $connection, RemoteCommand $command): CommandResult
+            {
+                $this->calls++;
+                $this->host = $connection->host;
+                $this->command = $command->shellCommand();
+                $payload = json_encode([
+                    'manifest' => [
+                        'providers' => [
+                            'claudeAgent' => ['models' => [['slug' => 'claude-opus-5-5', 'aliases' => ['opus']]]],
+                            'codex' => ['models' => [['slug' => 'gpt-6.1-sol']]],
+                        ],
+                    ],
+                ], JSON_THROW_ON_ERROR);
+
+                return new CommandResult(0, $payload, '', 1, false);
+            }
+        };
+        app()->instance(SshExecutor::class, $ssh);
+
+        expect(InstanceContainer::copyCatalog($runtime))->toBe([
+            'models' => [
+                'claude' => ['claude-opus-5-5', 'opus'],
+                'codex' => ['gpt-6.1-sol'],
+            ],
+            'aliases' => [
+                'claude' => ['opus' => 'claude-opus-5-5'],
+            ],
+        ])
+            ->and($ssh->calls)->toBe(1)
+            ->and($ssh->host)->toBe('10.44.0.71')
+            ->and($ssh->command)->toContain('/home/agent/.t3/userdata/model-manifest.json');
     });
 });
 

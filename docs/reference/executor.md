@@ -140,7 +140,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `docker.container.read` | The run, status and image of one Docker container, read only; with `replay` (feature `docker.container.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#the-docker-family) | The container branch of `process.read_instance` |
 | `docker.container.restart` | One run of one Docker container, restarted at most once per order | Built; [its contract](#the-docker-family) | The container branches of the process family |
 | `docker.volume.ensure` | One named Docker volume: present with the order's labels, or absent when those labels match and it is unused | Built; [its contract](#the-docker-family) | The named volume a flow keeps or removes |
-| `dotenv.ensure` | Keys of one dotenv file | Built | The `APP_URL` edit of `route.publish_site`; the `.env` merge of `instance.checkout` |
+| `dotenv.ensure` | Keys of one dotenv file, on the Node or inside one Incus instance (`at`, feature `dotenv.ensure_at`) | Built | The `APP_URL` edit of `route.publish_site`; the `.env` merge of `instance.checkout` |
 | `file.ensure` | One file, folder or link on the Node or in one Incus instance (`at`): content from a blob or another file, owner, mode, a digest it must still hold, or absent | Built | Most of `instance.prepare`, `instance.club_key` and `instance.names`; the file removals of `instance.destroy`, `instance.clear_base` and `instance.sync_base`; its bundle push |
 | `file.line.ensure` | One line or one marked block of lines in a file, present or absent | Built ([contract](#one-line-of-a-file)) | The `/etc/hosts` and NSS edits of `instance.start` and `instance.prepare` |
 | `file.read` | The digest, type, owner and mode of one path, read only; content only when asked, by range (feature `file.read_content`) | Built | The unguarded Caddyfile, pool and dnsmasq catalog writes of `route.publish_site` and `dns.publish_records`: it reads the live digest that `config.apply` takes as `from_sha256` |
@@ -427,14 +427,14 @@ An executor with the `firewall` family reports these features (`orbit_executor_f
 
 The `host` family (`crates/host`) holds the host-resource primitives of the [catalogue](#the-catalogue). App-dev and vpn enable it from agent 0.36.0 (`NodeExecutorInput::FamilySince`), because the Route steps run there. `route.create`'s, `route.destroy`'s and `route.update`'s flows compose them; `route.create` composes Caddy's access as `posix.acl.ensure` tree orders on a Node that reports `posix.acl.tree`, `posix.acl.tree_options` and `posix.acl.tree_hard_links` ([gateway engine](/reference/gateway-engine#routecreate)). The Route rewrite moves `route.create`, `route.destroy` and `route.update` onto them ([ADR 0271](/decisions/0271-run-operations-on-a-gateway-state-machine-over-nats#actions-that-predate-the-rule)).
 
-Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.ensure` and `json.ensure` may instead act inside one Incus instance on it ([Inside an instance](#inside-an-instance)), and `systemd.unit.read` and `systemd.unit.restart` may act on a unit inside one ([A unit inside an instance](#a-unit-inside-an-instance)). The Gateway sends every path, owner, mode, unit, lock and digest. Content arrives as a blob whose bytes must hash to its SHA-256 reference.
+Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.ensure`, `json.ensure` and `dotenv.ensure` may instead act inside one Incus instance on it ([Inside an instance](#inside-an-instance)), and `systemd.unit.read` and `systemd.unit.restart` may act on a unit inside one ([A unit inside an instance](#a-unit-inside-an-instance)). The Gateway sends every path, owner, mode, unit, lock and digest. Content arrives as a blob whose bytes must hash to its SHA-256 reference.
 
 | Primitive | Input | Work |
 | --- | --- | --- |
 | `file.ensure` | `state` `file`, `directory`, `link` or `absent`, with path, owner and mode; a file takes exactly one of `content` (a blob) and `source_path` (an absolute path on the Node), and may carry `from_sha256`; with `source_path` it may carry `source_sha256` | Writes a changed file beside its final name and moves it in place, repairs owner and mode, and reads it back |
 | `archive.unpack` | `archive`, `sha256`, `destination`, and `format` of `tar` or `tar.gz` | Checks the digest, then unpacks into the destination, or answers 0 when that tree is already there. See [An archive](#an-archive). |
 | `file.line.ensure` | Path, `state` `present` or `absent`, exactly one of `line` (with an optional `key`), `key` alone when absent, and `block`; optional `from_sha256` and `at` (feature `file.line.ensure_at`) | See [One line of a file](#one-line-of-a-file). |
-| `dotenv.ensure` | Path, the user who must own the file, and key/value pairs | Replaces each key's last line or appends it. The file keeps its owner and mode. A missing file, or a link to another user's file, fails. |
+| `dotenv.ensure` | Path, the user who must own the file, and key/value pairs; optionally `at` (feature `dotenv.ensure_at`) | Replaces each named key and copies a value as text. See below. |
 | `json.ensure` | Path, owner and mode, and `keys`: each a `pointer` with `state` `present` and a `value`, or `absent`; optionally `at` (feature `json.ensure_at`) | Sets or removes each key, writes a changed file as `file.ensure` does, and reads it back. See below. |
 | `machine.boot.read` | No fields | Reads `/proc/sys/kernel/random/boot_id` and answers `{"boot_id"}`. Changes nothing. See [The machine boot id](#the-machine-boot-id). |
 | `machine.reboot` | `marker`, one absolute path | Writes the order's `operation` value and the current boot id, syncs that file, then runs `/usr/bin/systemctl reboot` once for that step. See [The machine boot id](#the-machine-boot-id). |
@@ -727,7 +727,7 @@ A repeat that already holds the state runs the read and answers 0. Each action m
 
 #### Inside an instance
 
-`file.ensure`, `file.read` and `account.read` take an optional `at`: `{"instance": {"project", "name"}}`, one Incus instance on the Node. The resource is the path inside that instance. They reach it through the fixed `incus --project <project> file` subcommands alone, never `incus exec`, so nothing runs inside the instance: the Incus daemon reads and writes the path itself, and no user inside it is named.
+`file.ensure`, `file.read`, `account.read` and `dotenv.ensure` take an optional `at`: `{"instance": {"project", "name"}}`, one Incus instance on the Node. The resource is the path inside that instance. `file.ensure`, `file.read` and `account.read` reach it through the fixed `incus --project <project> file` subcommands alone, never `incus exec`, so nothing runs inside the instance: the Incus daemon reads and writes the path itself, and no user inside it is named.
 
 `file.line.ensure` and `json.ensure` take that same `at`. Each edits one file through the verified root of a local container and runs no command inside it. `incus file` is not used. An older executor refuses `at`.
 
@@ -738,6 +738,22 @@ An instance name, as Incus 7.0.2 admits it, holds 1 to 63 ASCII letters, digits 
 A project name, as Incus 7.0.2 admits it, holds 1 to 64 bytes. Its first and last byte is ASCII alphanumeric. It holds no Unicode white space anywhere, and none of `_`, `/`, `$`, `?`, `&`, `+`, `"`, `'`, `*` or a backtick. `:`, control characters and DEL are admitted.
 
 Apart from the naming rule, a project name with a NUL fails too, because no command argument can carry one. The executor passes each name as one argument of `incus`.
+
+`dotenv.ensure` with `at` (feature `dotenv.ensure_at`) takes the same `at`, path, user and values as on the Node. The user is resolved from that instance's `/etc/passwd` and `/etc/group`, as `account.read` with `at` does, and the file's uid inside the instance must be that uid. A guest-only account is admitted. A numeric id that names a different account on the Node is not.
+
+The entry is opened in the verified local container before any byte is read. It must be a regular file of at most 1 MiB, the same bound as `file.read` with `at`, and the bytes are read from that inode. A later check, the one before publication included, continues only while that path still names the same inode.
+
+A missing path, a link, a folder, a device, a FIFO, a larger file, another user's file, or an `at` that is not this object fails before a write (`dotenv.ensure_failed`, or `host.input_invalid` for the shape). The owner is the open file's uid and gid, translated through the init's `uid_map` and `gid_map`. The mode is that file's permission bits. An id the map does not translate fails `dotenv.ensure_failed` before a write.
+
+A value is written as text, so `$VAR` and `${VAR}` stay those characters. An existing assignment whose text holds an unescaped `${` stays, every ordinary duplicate of a named key is updated, and every other byte stays, line endings included. A bare carriage return, or a multiline value of a named key, fails `dotenv.ensure_failed` and the file is unchanged.
+
+The new bytes are written beside the file. That copy must hold the same owner, mode, access list and other extended attributes as the verified inode. A different inode at the staged name is not published, and the original file stays.
+
+Publication holds an extra link to the original inode, then renames a new link of the opened copy over the path. The extra link stays until the path is checked. It is dropped only after that path names the copy, or the original inode is back there. When the path does not name the copy, the original inode is put back, including when the replaced name was that inode's only directory entry, and the call fails.
+
+An attribute set larger than 61,440 bytes, or one that cannot be copied onto the new file, refuses the replacement and leaves the original file unchanged. A transfer that stops is discarded, so the original bytes, owner, mode and attributes survive.
+
+No `incus exec` runs. The bytes move through `incus file`. The type check, the owner and the rename use the verified root. A repeat answers 0. An older executor refuses `at`.
 
 Each state first reads what the entry at the path is, itself, without following a final link ([how](#how-the-entry-is-read)).
 
@@ -827,7 +843,7 @@ ADR 0271 row 2 (`instance.create`, `instance.complete`, `instance.finalize`) com
 
 `file.ensure` `state: "link"` with `at` (B7 of the row 2 list) is split out to a follow-up task. `file.ensure` is as on main and refuses `at` with `link` as `host.input_invalid`.
 
-**Inside a verified local container.** `file.read` `filesystem` and `seal_to`, and `hostname.ensure` with `at` act through one mechanism, and never through `incus file`. Before any action, the executor establishes the container:
+**Inside a verified local container.** `file.read` `filesystem` and `seal_to`, and `hostname.ensure` with `at` act through one mechanism, and never through `incus file`. `dotenv.ensure` with `at` uses the same verification for its type check, the read of that inode, the owner of that open file and its rename. Before any action, the executor establishes the container:
 
 1. `incus query /1.0/instances/<name>` must read `type: container`; a virtual machine's state names the Node's QEMU process.
 2. `incus query /1.0` reads this server. A clustered server must name the instance's `location` as its own `server_name`. Incus forwards a state request to the member that holds the instance.
@@ -1349,6 +1365,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `file.read_sealed` | `file.read` | `seal_to` with `content`: the range sealed to an X25519 key, never in clear |
 | `file.read_entries` | `file.read` | `entries: {limit, after}`: a symlink target or directory names, continued with `after` |
 | `hostname.ensure_at` | `hostname.ensure` | `at`: one running Incus instance's `/etc/hostname` and its kernel name in its init's UTS namespace |
+| `dotenv.ensure_at` | `dotenv.ensure` | `at`: one file of at most 1 MiB; owner from the open file; the original stays linked until verified |
 | `systemd.unit.restart_at_nested` | `systemd.unit.restart` | `at: {instance, socket_root, socket}`: a unit of an instance of an inner Incus, through its exec API |
 | `systemd.manager.ensure_files` | `systemd.manager.ensure` | `files`: one nonce for unit files `show '*'` omits, reloaded once and recorded on the marker the Gateway names |
 

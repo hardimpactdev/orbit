@@ -193,9 +193,13 @@ Turn agent selection resolves `task` -> `project` -> `gateway` settings (`ORBIT_
 | `codex` | T3 catalog or probed Codex models (such as `gpt-6.1-sol`) | `low`, `medium`, `high`, `xhigh`, `max`, `ultra` |
 | `antigravity` | `gemini-4-neon`, `gemini-4-hydrogen` (`low`–`xhigh`); `gemini-4-carbon`, `gemini-4-argon`, `gemini-3.8-flash`, `gemini-3.7-flash`, `gemini-3.6-flash` (`low`–`high`); `gemini-3.1-pro` (`low`, `high`) | Per model (Conn Server copies only) |
 
-A new Antigravity thread uses its catalog model and passes its effort as the Conn option `thought_level`. For example, selecting `gemini-4-neon` at `high` starts the thread with `model: "gemini-4-neon"` and `options: {"thought_level": "high"}`. Later turns reuse the thread's first selection.
+A new Antigravity thread uses its catalog model and passes its effort as the Conn option `thought_level`. For example, selecting `gemini-4-neon` at `high` starts the thread with `model: "gemini-4-neon"` and `options: {"thought_level": "high"}`.
 
-Admission validates provider and effort (`422 tasks.copy_turn_unoffered`), and turn start verifies the provider instance's driver in `settings.json` and checks the model against T3's `model-manifest.json` (Claude/Codex), the Codex probe, or Orbit's admitted Antigravity model map (`tasks.copy_turn_model_unoffered`, `tasks.copy_turn_model_unverified`).
+Agent settings never lock while a task group is open. `task:update` accepts provider, model, and effort changes (or clears them back to Project/Gateway defaults) for either role at any time before the group ends (`409 tasks.group_closed` once ended), after any number of turns, after a failed launch, or while a turn is running. A running turn keeps the settings it started with, and the switch applies from the role's next turn. Every actual switch is recorded in task activity (`agent settings switched`) with who made the change, `from`, `to`, and `when`, and `resolved_agents` and the web task detail panel show the new settings immediately.
+
+When the role's resolved provider or model differs from its current role thread's settings, the next turn automatically starts a new role thread and leaves the old thread in the agent list as history. When only effort changes on the same provider and base model, the next turn continues the existing role thread at the new effort by reconfiguring its `modelSelection` (`thread.model-selection.set`) before sending the turn. Inherited switches from Project or Gateway default changes are also recorded in task activity when the next turn applies them.
+
+Both `task:update` and turn admission validate that the provider honours the resolved model and effort (`422 validation.failed` at update, `422 tasks.agent_unsupported` at admission). Once the group owns a task copy, they also check that the copy offers the provider instance (`422 tasks.copy_turn_unoffered`), and when the AI router has an authoritative snapshot, that the router offers the provider and model (`422 tasks.copy_turn_model_unoffered`). Turn start verifies the provider instance's driver in `settings.json` and checks the model against T3's `model-manifest.json` (Claude/Codex), the Codex probe, or Orbit's admitted Antigravity model map (`tasks.copy_turn_model_unoffered`, `tasks.copy_turn_model_unverified`).
 
 ### Drivers
 
@@ -316,7 +320,7 @@ The review gate verifies an approved review receipt on the current candidate com
 
 ### The reviewer rule
 
-This is the single rule for what a reviewer judges and what blocks a merge. Every task-copy reviewer turn receives it in `<review_rules>` in a thread separate from the implementer. Review rounds count per subtask, while the reviewer thread belongs to the group. A fresh reviewer thread starts only when the group has none in the copy or the caller passes `--thread=new`; otherwise a turn continues the group's reviewer thread across re-reviews and subsequent subtasks. Independent reviewers outside task copies apply the same rule, which wins over the implementer quality bar in `AGENTS.md`.
+This is the single rule for what a reviewer judges and what blocks a merge. Every task-copy reviewer turn receives it in `<review_rules>` in a thread separate from the implementer. Review rounds count per subtask, while the reviewer thread belongs to the group. A fresh reviewer thread starts when the group has none in the copy, the reviewer's resolved agent settings changed, or the caller passes `--thread=new`. Otherwise, a turn continues the group's reviewer thread across re-reviews and subsequent subtasks. Independent reviewers outside task copies apply the same rule, which wins over the implementer quality bar in `AGENTS.md`.
 
 Scope covers only the briefs, deliverables, the diff of the checked commit against the base, and what that diff directly affects. Reviewers report no out-of-scope ideas, refactors, or redesigns, and ask for changes outside the touched files only when a blocking finding forces it (naming that finding).
 

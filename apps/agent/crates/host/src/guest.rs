@@ -1,7 +1,9 @@
 //! A verified local container, reached through its init's root on this host: what `file.read` `filesystem` and `seal_to`,
-//! `hostname.ensure`, `file.line.ensure` and `json.ensure` with `at` act inside. No `incus file` call reads or writes the entry, so no probe is ever separate from the
-//! act: every path walks from one descriptor of the container's root with `openat2`, and the entry itself is opened, read or
-//! renamed through the descriptor of its verified parent.
+//! `hostname.ensure`, `file.line.ensure` and `json.ensure` with `at` act inside. `dotenv.ensure` with `at` uses the same root
+//! for its type check, the read of that inode, the owner of that open file and its rename. No `incus file` call reads
+//! or writes through these walks, so no
+//! probe is ever separate from the act: every path walks from one descriptor of the container's root with `openat2`, and the
+//! entry itself is opened, read or renamed through the descriptor of its verified parent.
 //!
 //! [`At::guest`] establishes the container before any action:
 //! - `incus query /1.0/instances/<name>` reads `type: container`, and its `location` is this host's own Incus server name
@@ -259,6 +261,14 @@ impl Guest {
         Ok(crate::Ids { uid, gid, mode: ids.mode })
     }
 
+    /// Translates host ids from an open file back to ids inside the instance, through the init's `/proc/<pid>/uid_map` and
+    /// `gid_map`.
+    pub(crate) fn guest_ids(&self, uid: u32, gid: u32) -> Result<(u32, u32), String> {
+        let uid_map = bounded_read(&self.process, "uid_map", ID_MAP_BOUND)?;
+        let gid_map = bounded_read(&self.process, "gid_map", ID_MAP_BOUND)?;
+        Ok((unmap_id(&uid_map, uid, "uid_map")?, unmap_id(&gid_map, gid, "gid_map")?))
+    }
+
     /// The folder at `path`, opened for reading from the root with [`WALK`]: no link anywhere on the way, the folder itself
     /// included, and no mount crossed. `None` when a component is missing.
     pub(crate) fn folder(&self, path: &str) -> Result<Option<OwnedFd>, String> {
@@ -326,6 +336,36 @@ pub(crate) fn map_id(text: &[u8], id: u32, name: &str) -> Result<u32, String> {
     mapped.ok_or_else(|| format!("{name}: guest id {id} is not mapped"))
 }
 
+/// Maps one host id back to its guest id through a `/proc/<pid>/{uid,gid}_map` table. Each non-empty line holds
+/// `inside outside length`. The first range that contains the host id wins, and a later malformed line still fails.
+/// [`map_id`] never produces `u32::MAX`, so that host id is not mapped.
+pub(crate) fn unmap_id(text: &[u8], id: u32, name: &str) -> Result<u32, String> {
+    if id == u32::MAX {
+        return Err(format!("{name}: host id {id} is not mapped"));
+    }
+    let text = std::str::from_utf8(text).map_err(|_| format!("{name}: not UTF-8"))?;
+    let mut mapped = None;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        let (Some(second), Some(third), None) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(format!("{name}: malformed map line"));
+        };
+        let inside: u32 = first.parse().map_err(|_| format!("{name}: malformed map line"))?;
+        let outside: u32 = second.parse().map_err(|_| format!("{name}: malformed map line"))?;
+        let length: u32 = third.parse().map_err(|_| format!("{name}: malformed map line"))?;
+        if mapped.is_none() {
+            if let Some(offset) = id.checked_sub(outside).filter(|offset| *offset < length) {
+                let guest = inside.checked_add(offset).filter(|guest| *guest != u32::MAX).ok_or_else(|| format!("{name}: mapped id overflows"))?;
+                mapped = Some(guest);
+            }
+        }
+    }
+    mapped.ok_or_else(|| format!("{name}: host id {id} is not mapped"))
+}
+
 fn is_unsupported(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::Unsupported || error.raw_os_error() == Some(Errno::OPNOTSUPP.raw_os_error())
 }
@@ -344,6 +384,67 @@ fn write_access_acl(system: &impl System, fd: BorrowedFd<'_>, acl: Option<&[u8]>
         Err(error) if acl.is_none() && is_unsupported(&error) => Ok(()),
         Err(error) => Err(error.to_string()),
     }
+}
+
+/// A regular file opened from the inode [`open_regular`] checked. The descriptor stays open on that inode, so a later read
+/// through it is the file the type check covered, even when the name has since been replaced.
+#[derive(Debug)]
+pub(crate) struct Opened {
+    /// The inode, opened for reading and not for a path lookup.
+    pub(crate) file: OwnedFd,
+    /// Every byte of the file, fewer than the bound.
+    pub(crate) bytes: Vec<u8>,
+    /// `st_dev` of the inode.
+    pub(crate) dev: u64,
+    /// `st_ino` of the inode.
+    pub(crate) ino: u64,
+    /// The uid this host sees.
+    pub(crate) uid: u32,
+    /// The gid this host sees.
+    pub(crate) gid: u32,
+    /// The permission bits.
+    pub(crate) mode: u32,
+}
+
+/// The regular file `leaf` in `folder`, of fewer than `bound` bytes, opened and read. `Ok(None)` when the name is absent.
+/// The entry opens `O_PATH | O_NOFOLLOW` with [`WALK`], as [`read_plain`] does, so a link is never followed and an entry on
+/// another mount fails. `fstat` decides: a folder, link, device, FIFO or socket fails before anything is opened for reading,
+/// and so does a regular file of `bound` bytes or more. Only then is that same inode opened through `/proc/self/fd/<n>`,
+/// checked again, and read. The returned descriptor is that read, and it is left open.
+///
+/// # Errors
+///
+/// The entry cannot be opened, it is not a regular file, it is at least `bound` bytes, or it changes during the read.
+pub(crate) fn open_regular(folder: &OwnedFd, leaf: &str, bound: u64) -> Result<Option<Opened>, String> {
+    let entry = match rustix::fs::openat2(folder, leaf, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty(), WALK) {
+        Ok(entry) => entry,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(Errno::XDEV) => return Err(format!("{leaf}: another mount is there")),
+        Err(error) => return Err(format!("{leaf}: {error}")),
+    };
+    let stat = rustix::fs::fstat(&entry).map_err(|error| format!("{leaf}: {error}"))?;
+    let kind = FileType::from_raw_mode(stat.st_mode);
+    if kind != FileType::RegularFile {
+        return Err(format!("{leaf} is a {}, not a plain file", kind_name(kind)));
+    }
+    // A size that does not fit `st_size` is larger than any file this host can name.
+    if i64::try_from(bound).is_ok_and(|limit| stat.st_size >= limit) {
+        return Err(format!("{leaf} is larger than the read bound"));
+    }
+    // The descriptor's own magic link names exactly the inode just looked at, so it is followed, once.
+    let file = rustix::fs::open(
+        format!("/proc/self/fd/{}", entry.as_raw_fd()),
+        OFlags::RDONLY | OFlags::NOCTTY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| format!("{leaf}: {error}"))?;
+    let again = rustix::fs::fstat(&file).map_err(|error| format!("{leaf}: {error}"))?;
+    if (again.st_dev, again.st_ino) != (stat.st_dev, stat.st_ino) || FileType::from_raw_mode(again.st_mode) != FileType::RegularFile {
+        return Err(format!("{leaf} changed during the read"));
+    }
+    let limit = usize::try_from(bound.saturating_sub(1)).unwrap_or(usize::MAX);
+    let bytes = read_up_to(&file, limit).map_err(|error| format!("{leaf}: {error}"))?.ok_or_else(|| format!("{leaf} is larger than the read bound"))?;
+    Ok(Some(Opened { file, bytes, dev: again.st_dev, ino: again.st_ino, uid: again.st_uid, gid: again.st_gid, mode: again.st_mode & 0o7777 }))
 }
 
 /// The plain file `leaf` in `folder`, read whole up to `bound` bytes. The entry opens `O_PATH | O_NOFOLLOW` with [`WALK`], as

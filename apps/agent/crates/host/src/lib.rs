@@ -94,6 +94,8 @@ mod guest_tests;
 #[cfg(test)]
 mod line_json_at_tests;
 #[cfg(test)]
+mod dotenv_at_tests;
+#[cfg(test)]
 mod probe_tests;
 #[cfg(test)]
 mod probe_curl_tests;
@@ -312,6 +314,17 @@ pub trait System {
         use std::os::unix::fs::MetadataExt as _;
         let meta = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
         Ok((meta.uid(), meta.gid(), meta.mode() & 0o7777))
+    }
+
+    /// The uid, gid and permission bits of an open file, in the caller's user namespace. The descriptor names the inode, so
+    /// a replaced directory entry is not consulted.
+    ///
+    /// # Errors
+    ///
+    /// The system error.
+    fn owner_of_fd(&self, file: std::os::fd::BorrowedFd<'_>) -> Result<(u32, u32, u32), String> {
+        let stat = rustix::fs::fstat(file).map_err(|error| error.to_string())?;
+        Ok((stat.st_uid, stat.st_gid, stat.st_mode & 0o7777))
     }
 
     /// Every group id a user is in: its primary group and each supplementary group.
@@ -721,6 +734,8 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `hostname.ensure` takes `at`: one running Incus instance's `/etc/hostname` through `incus file`, and its kernel name in
         // its init's UTS namespace.
         (5, "hostname.ensure", &["hostname.ensure_at"]),
+        // `dotenv.ensure` takes `at`: one regular file inside one local container. The user's id is that instance's own.
+        (5, "dotenv.ensure", &["dotenv.ensure_at"]),
         // `systemd.unit.restart` takes `at: {instance, socket_root, socket}`: the unit inside an instance of an inner Incus,
         // restarted through that Incus's exec API.
         (5, "systemd.unit.restart", &["systemd.unit.restart_at_nested"]),

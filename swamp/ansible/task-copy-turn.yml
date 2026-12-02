@@ -381,12 +381,96 @@
           no_log: true
         - name: Name the thread to continue
           ansible.builtin.set_fact:
-            turn_resumed: >-
+            turn_resumed_entries: >-
               {{ ((turn_threads.stdout | from_json) if turn_threads.rc == 0 else [])
-                 | selectattr('threadId', 'equalto', intent.turn.t3_thread_id) | map(attribute='threadId') | list
+                 | selectattr('threadId', 'equalto', intent.turn.t3_thread_id) | list
                  if intent.turn.t3_thread_id | default(none) is string and intent.turn.admission | default('') in ['confirmed', 'overwritten']
                  else ((turn_threads.stdout | from_json) if turn_threads.rc == 0 else [])
-                 | selectattr('title', 'equalto', intent.turn.title) | map(attribute='threadId') | list }}
+                 | selectattr('title', 'equalto', intent.turn.title) | list }}
+          no_log: true
+        - name: Check whether the continued thread was switched in place in Conn
+          ansible.builtin.set_fact:
+            turn_resumed: "{{ turn_resumed_entries | map(attribute='threadId') | list }}"
+            turn_resumed_provider: >-
+              {{ ((turn_resumed_entries | first).get('providerInstanceId')
+                  or (turn_resumed_entries | first).get('modelSelection', {}).get('provider')
+                  or (turn_resumed_entries | first).get('providerInstance'))
+                 if turn_resumed_entries | length == 1 else none }}
+            turn_resumed_model: >-
+              {{ ((turn_resumed_entries | first).get('model')
+                  or (turn_resumed_entries | first).get('modelSelection', {}).get('model'))
+                 if turn_resumed_entries | length == 1 else none }}
+            turn_resumed_reasoning_effort: >-
+              {{ ((turn_resumed_entries | first).get('modelSelection', {}).get('options', {}).get('reasoningEffort')
+                  or (turn_resumed_entries | first).get('options', {}).get('reasoningEffort'))
+                 if turn_resumed_entries | length == 1 else none }}
+            turn_resumed_thought_level: >-
+              {{ ((turn_resumed_entries | first).get('modelSelection', {}).get('options', {}).get('thought_level')
+                  or (turn_resumed_entries | first).get('options', {}).get('thought_level'))
+                 if turn_resumed_entries | length == 1 else none }}
+          no_log: true
+        - name: Detect an in-place Conn switch that requires a new thread or effort reconfiguration
+          ansible.builtin.set_fact:
+            turn_live_family: >-
+              {{ 'claude' if (turn_resumed_provider | default('') | string).startswith('claude')
+                 else ('codex' if (turn_resumed_provider | default('') | string).startswith('codex')
+                 else (turn_resumed_provider | default('', true))) }}
+            turn_expected_family: >-
+              {{ 'claude' if (intent.turn.expected_provider | default('') | string).startswith('claude')
+                 else ('codex' if (intent.turn.expected_provider | default('') | string).startswith('codex')
+                 else (intent.turn.expected_provider | default('', true))) }}
+            turn_live_base_model: >-
+              {{ (turn_resumed_model | default('') | string).rsplit('-', 1)[0]
+                 if (turn_resumed_provider | default('') | string) == 'antigravity'
+                    and (turn_resumed_model | default('') | string).endswith(('-minimal', '-low', '-medium', '-high', '-xhigh'))
+                 else (turn_resumed_model | default('', true)) }}
+            turn_expected_base_model: >-
+              {{ (intent.turn.expected_model | default('') | string).rsplit('-', 1)[0]
+                 if (intent.turn.expected_provider | default('') | string) == 'antigravity'
+                    and (intent.turn.expected_model | default('') | string).endswith(('-minimal', '-low', '-medium', '-high', '-xhigh'))
+                 else (intent.turn.expected_model | default('', true)) }}
+            turn_expected_reasoning_efforts: >-
+              {{ (intent.turn.expected_options | default([]))
+                 | selectattr('id', 'equalto', 'reasoningEffort') | map(attribute='value') | list
+                 if (intent.turn.expected_options is defined and intent.turn.expected_options is sequence and intent.turn.expected_options is not mapping)
+                 else [] }}
+            turn_expected_thought_level: >-
+              {{ intent.turn.expected_options.get('thought_level')
+                 if (intent.turn.expected_options is defined and intent.turn.expected_options is mapping)
+                 else none }}
+          no_log: true
+        - name: Decide whether the live Conn thread is replaced, reconfigured, or continued as-is
+          ansible.builtin.set_fact:
+            turn_force_new: >-
+              {{ (intent.turn.expected_provider | default(none, true) is not none)
+                 and (turn_resumed_provider | default(none, true) is not none)
+                 and (turn_resumed_model | default(none, true) is not none)
+                 and ((turn_live_family != turn_expected_family)
+                      or (turn_live_base_model != turn_expected_base_model)) }}
+            turn_live_matches_all: >-
+              {{ (intent.turn.expected_provider | default(none, true) is not none)
+                 and (turn_resumed_provider | default(none, true) is not none)
+                 and (turn_resumed_model | default(none, true) is not none)
+                 and (turn_resumed_provider == intent.turn.expected_provider)
+                 and (turn_resumed_model == intent.turn.expected_model)
+                 and ((turn_expected_reasoning_efforts | length == 0)
+                      or ((turn_resumed_reasoning_effort | default(none, true) is not none)
+                          and (turn_resumed_reasoning_effort == (turn_expected_reasoning_efforts | first))))
+                 and ((turn_expected_thought_level | default(none, true) is none)
+                      or ((turn_resumed_thought_level | default(none, true) is not none)
+                          and (turn_resumed_thought_level == turn_expected_thought_level))) }}
+            turn_force_configure: >-
+              {{ (intent.turn.expected_provider | default(none, true) is not none)
+                 and (turn_resumed_provider | default(none, true) is not none)
+                 and (turn_resumed_model | default(none, true) is not none)
+                 and (turn_live_family == turn_expected_family)
+                 and (turn_live_base_model == turn_expected_base_model)
+                 and ((turn_resumed_provider != intent.turn.expected_provider)
+                      or (turn_resumed_model != intent.turn.expected_model)
+                      or ((turn_expected_reasoning_efforts | length > 0)
+                          and (turn_resumed_reasoning_effort | default(none, true) != (turn_expected_reasoning_efforts | first)))
+                      or ((turn_expected_thought_level | default(none, true) is not none)
+                          and (turn_resumed_thought_level | default(none, true) != turn_expected_thought_level))) }}
           no_log: true
       rescue:
         - name: Name no thread
@@ -397,8 +481,9 @@
         - name: Write the thread evidence
           ansible.builtin.copy:
             content: >-
-              {{ {'list_exit': none if turn_threads_unreadable | default(false) else turn_threads.rc | default(none),
-                  'found': turn_resumed | default([]) | length} | to_json }}
+              {{ ({'list_exit': none if turn_threads_unreadable | default(false) else turn_threads.rc | default(none),
+                   'found': turn_resumed | default([]) | length}
+                  | combine({'replaced': true} if turn_force_new | default(false) | bool else {})) | to_json }}
             dest: "{{ run }}/continue.json"
             mode: "0600"
           delegate_to: localhost
@@ -416,7 +501,7 @@
     # A stopped run may leave a message-capability question pending in T3. Resolve only the admitted stored requests before the
     # answer's send, in one helper session. A refused or unreadable resolution launches nothing, and changes no reviewer checkout.
     - name: Resolve the stored answered questions
-      when: intent.turn.thread == 'continue' and intent.turn.answered | default([]) | length > 0
+      when: intent.turn.thread == 'continue' and not (turn_force_new | default(false)) and intent.turn.answered | default([]) | length > 0
       block:
         - name: Resolve the requests in T3
           ansible.builtin.command:
@@ -539,9 +624,65 @@
     # The run and its read; the reviewer's restore follows whatever happened in them.
     - name: Run the turn and read it back
       block:
+        # A new thread is made first, through T3's own RPC, with its title, provider instance, model and model options: stock T3's
+        # `thread start` takes no model options. Its first turn is then a send, as a continued thread's turn is.
+        - name: Create the new thread
+          when: intent.turn.thread == 'new' or (turn_force_new | default(false))
+          ansible.builtin.command:
+            argv: >-
+              {{ copy_exec + ['/usr/bin/timeout', '60', intent.turn.node, '-', intent.turn.t3, 'create', intent.turn.title,
+                 intent.turn.provider if intent.turn.thread == 'new' else intent.turn.expected_provider,
+                 intent.turn.model if intent.turn.thread == 'new' else intent.turn.expected_model,
+                 (intent.turn.options if intent.turn.thread == 'new' else intent.turn.expected_options | default([])) | to_json] }}
+            stdin: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/t3_copy_rpc.mjs') }}"
+          register: turn_create
+          failed_when: false
+          changed_when: true
+          no_log: true
+        # An effort-only switch on a continued thread updates its modelSelection before sending the turn.
+        - name: Configure the continued thread
+          when: >-
+            intent.turn.thread == 'continue'
+            and not (turn_force_new | default(false))
+            and not (turn_live_matches_all | default(false))
+            and ((intent.turn.provider | default(none, true) is not none) or (turn_force_configure | default(false)))
+          ansible.builtin.command:
+            argv: >-
+              {{ copy_exec + ['/usr/bin/timeout', '60', intent.turn.node, '-', intent.turn.t3, 'configure', turn_resumed | first,
+                 intent.turn.provider if intent.turn.provider | default(none, true) is not none else intent.turn.expected_provider,
+                 intent.turn.model if intent.turn.provider | default(none, true) is not none else intent.turn.expected_model,
+                 (intent.turn.options if intent.turn.provider | default(none, true) is not none else intent.turn.expected_options | default([])) | to_json] }}
+            stdin: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/t3_copy_rpc.mjs') }}"
+          register: turn_configure
+          failed_when: false
+          changed_when: true
+          no_log: true
+        # The helper prints one JSON object whenever it exits 0; any other exit made no thread, and its stderr says why.
+        - name: Name the thread of the run
+          ansible.builtin.set_fact:
+            turn_needs_configure: >-
+              {{ intent.turn.thread == 'continue'
+                 and not (turn_force_new | default(false))
+                 and not (turn_live_matches_all | default(false))
+                 and ((intent.turn.provider | default(none, true) is not none) or (turn_force_configure | default(false))) }}
+            turn_created: "{{ (turn_create.stdout | from_json) if (intent.turn.thread == 'new' or (turn_force_new | default(false))) and turn_create.rc == 0 else {} }}"
+            turn_configured: "{{ (turn_configure.stdout | from_json) if (turn_configure is defined and not (turn_configure.skipped | default(false)) and turn_configure.rc | default(1) == 0) else {} }}"
+          no_log: true
+        - name: Name the thread of the run and why a create made none
+          ansible.builtin.set_fact:
+            turn_target: >-
+              {{ (turn_created.thread_id | default(none)) if (intent.turn.thread == 'new' or (turn_force_new | default(false)))
+                 else ((turn_configured.thread_id | default(none)) if (turn_needs_configure | default(false)) else turn_resumed | first) }}
+            turn_create_error: >-
+              {{ (turn_created.error | default(none) or (turn_create.stderr | default(''))[-4096:] or 'The thread create printed nothing.')
+                 if (intent.turn.thread == 'new' or (turn_force_new | default(false)))
+                 else ((turn_configured.error | default(none) or (turn_configure.stderr | default(''))[-4096:] or 'The thread configure printed nothing.')
+                       if (turn_needs_configure | default(false)) else '') }}
+          no_log: true
         # Each evidence file is written as soon as its command ends, so a phase that the outer bound or a cancel cuts still tells
-        # whether a turn was launched and how far it came.
+        # whether a turn was launched and how far it came. Only mark launched once a target thread exists so a refused create reports sent: false.
         - name: Mark the turn as launched
+          when: turn_target | default(none, true) is not none
           ansible.builtin.copy:
             content: "{}"
             dest: "{{ run }}/launch.json"
@@ -552,31 +693,6 @@
           vars:
             ansible_connection: local
             ansible_python_interpreter: "{{ ansible_playbook_python }}"
-        # A new thread is made first, through T3's own RPC, with its title, provider instance, model and model options: stock T3's
-        # `thread start` takes no model options. Its first turn is then a send, as a continued thread's turn is.
-        - name: Create the new thread
-          when: intent.turn.thread == 'new'
-          ansible.builtin.command:
-            argv: >-
-              {{ copy_exec + ['/usr/bin/timeout', '60', intent.turn.node, '-', intent.turn.t3, 'create', intent.turn.title, intent.turn.provider,
-                 intent.turn.model, intent.turn.options | to_json] }}
-            stdin: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/t3_copy_rpc.mjs') }}"
-          register: turn_create
-          failed_when: false
-          changed_when: true
-          no_log: true
-        # The helper prints one JSON object whenever it exits 0; any other exit made no thread, and its stderr says why.
-        - name: Name the thread of the run
-          ansible.builtin.set_fact:
-            turn_created: "{{ (turn_create.stdout | from_json) if intent.turn.thread == 'new' and turn_create.rc == 0 else {} }}"
-          no_log: true
-        - name: Name the thread of the run and why a create made none
-          ansible.builtin.set_fact:
-            turn_target: "{{ (turn_created.thread_id | default(none)) if intent.turn.thread == 'new' else turn_resumed | first }}"
-            turn_create_error: >-
-              {{ (turn_created.error | default(none) or (turn_create.stderr | default(''))[-4096:] or 'The thread create printed nothing.')
-                 if intent.turn.thread == 'new' else '' }}
-          no_log: true
         - name: Run the thread's turn and wait for its run
           when: turn_target | default(none, true) is not none
           ansible.builtin.command:
