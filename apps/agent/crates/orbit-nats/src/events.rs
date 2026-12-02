@@ -59,7 +59,7 @@ record_events! {
     OperationUpdated => "operation.updated",
     /// Conn environment invalidation reserved for named realtime broadcasts in slice 2.
     ConnEnvironmentUpdated => "conn.environment.updated",
-    /// Conn profile invalidation emitted by the Gateway through `NamedBroadcast`.
+    /// Conn profile invalidation emitted by the Gateway on NATS `PROFILE_NOTICES`.
     ConnProfileUpdated => "conn.profile.updated",
 }
 
