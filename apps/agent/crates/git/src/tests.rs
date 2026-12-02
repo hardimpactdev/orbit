@@ -6030,6 +6030,23 @@ fn counts_only_gives_the_branch_as_main_abbreviates_it_beside_a_tag_of_its_name(
 }
 
 #[test]
+fn head_tree_with_counts_binds_the_tree_to_the_observed_head_without_writing_the_index() {
+    let s = scratch();
+    let (tree, _, head) = work(&s);
+    let index = tree.join(".git/index");
+    let before = std::fs::read(&index).expect("index");
+    let answer = serde_json::to_value(worktree_read(
+        &s.system,
+        &json!({"worktree": tree, "counts_only": true, "head_tree": true}),
+    ).expect("read")).expect("serialize");
+    assert_eq!(answer["head"], head);
+    assert_eq!(answer["head_tree"], git(&tree, &["rev-parse", "HEAD^{tree}"]));
+    assert_eq!(std::fs::read(&index).expect("index"), before);
+    assert!(!counted_json(&s, &tree, Some(true)).as_object().unwrap().contains_key("head_tree"));
+    assert!(worktree_read(&s.system, &json!({"worktree": tree, "head_tree": true})).is_err());
+}
+
+#[test]
 fn counts_only_counts_renames_as_the_renames_option_does_and_main_sync_counts_them() {
     let s = scratch();
     let (tree, _, _) = work(&s);

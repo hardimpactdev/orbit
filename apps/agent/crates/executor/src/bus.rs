@@ -790,6 +790,7 @@ mod tests {
             "git.worktree.untracked_except",
             "git.worktree.heads_bound",
             "git.worktree.stashes_except",
+            "git.worktree.head_tree",
         ]),
         ("docker", &[
             "docker.container.parity",

@@ -1933,6 +1933,8 @@ These are the facts main's `tasks.sync` reads of a copy in `instance/src/sync.rs
 
 The last fact is the whole of `refs/heads/`, and no count stands for it: two reads can match in number while a branch moved. So it needs the listing, which the full read gives within its bound. `counts_only` answers only whether `HEAD`'s branch exists and the commit it names.
 
+`head_tree: true` (feature `git.worktree.head_tree`) extends a `counts_only` answer with the committed tree object ID of the observed head. The executor resolves the tree from that head’s full object ID. An unborn branch omits the tree.
+
 An executor with the git family reports the `git.worktree.counts_only` feature. Earlier agents refuse the field with `git.input_invalid`, so the Gateway sends it only to a Node that reports the feature.
 
 `"lossy_names": true` decodes every path, branch name and stash label as UTF-8 with U+FFFD for each invalid sequence, as main's `instance.work_read` decodes them. `HEAD`'s branch reads the same way. Such a branch is not resolved by its decoded name, which would name another ref. Git checks the raw ref instead: when `symbolic-ref HEAD` through every level names another ref than `--no-recurse` does, the ref `HEAD` names is symbolic, existing or dangling, and the read refuses `git.ref_symbolic`.
@@ -2202,6 +2204,7 @@ An executor with the `git` family reports these features (`orbit_executor_git::f
 | --- | --- | --- |
 | `git.worktree.renames` | `git.worktree.read` | `renames` |
 | `git.worktree.counts_only` | `git.worktree.read` | `counts_only` |
+| `git.worktree.head_tree` | `git.worktree.read` | `head_tree` with `counts_only` |
 | `git.worktree.lossy_names` | `git.worktree.read` | `lossy_names` |
 | `git.worktree.untracked_except` | `git.worktree.read` | `untracked_except` |
 | `git.worktree.heads_bound` | `git.worktree.read` | `heads_bound` |

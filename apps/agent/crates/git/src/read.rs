@@ -41,6 +41,9 @@ struct ReadInput {
     /// branch.
     #[serde(default)]
     counts_only: bool,
+    /// Also return the committed tree of the HEAD reported by counts_only.
+    #[serde(default)]
+    head_tree: bool,
     /// Decode paths, branch names and stash labels as UTF-8 with U+FFFD instead of failing, and answer `heads` as a list
     /// of pairs, so two names that decode alike stay two entries.
     #[serde(default)]
@@ -186,6 +189,9 @@ pub enum Worktree {
     Counted {
         /// The commit `HEAD` names, `None` before the first commit.
         head: Option<String>,
+        /// The committed tree of the observed head, when requested and present.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        head_tree: Option<String>,
         /// The branch `HEAD` names, as `symbolic-ref --short` abbreviates it: `heads/<name>` where another ref, such as a
         /// tag, holds the short name. Only Git's line terminator is dropped, so white space in the name stays. `None` when
         /// `HEAD` is detached.
@@ -220,6 +226,9 @@ pub fn worktree_read(system: &NodeSystem, input: &Value) -> Result<Worktree, Fai
     let against = input.against.as_deref().map(full_ref).transpose()?;
     if input.counts_only && against.is_some() {
         return Err(crate::invalid("against does not go with counts_only"));
+    }
+    if input.head_tree && !input.counts_only {
+        return Err(crate::invalid("head_tree requires counts_only"));
     }
     let excludes_file = input
         .excludes_file
@@ -449,6 +458,15 @@ fn counted(system: &NodeSystem, tree: &Path, input: &ReadInput) -> Result<Worktr
     let toplevel = system.text(CODE, tree, &["rev-parse", "--show-toplevel"])?;
     let status = system.bytes(CODE, tree, &status_args(input))?;
     let listed = listed(&status)?;
+    let head_tree = if input.head_tree {
+        listed.head.as_deref().map(|head| -> Result<String, Failure> {
+            let revision = format!("{}^{{tree}}", crate::commit(head)?);
+            let oid = system.text(CODE, tree, &["rev-parse", "--verify", &revision])?;
+            Ok(crate::commit(oid.trim_end_matches('\n'))?.to_owned())
+        }).transpose()?
+    } else {
+        None
+    };
     let stashes = if resolve(system, CODE, tree, "refs/stash")?.is_none() {
         0
     } else {
@@ -468,6 +486,7 @@ fn counted(system: &NodeSystem, tree: &Path, input: &ReadInput) -> Result<Worktr
     };
     let read = Worktree::Counted {
         head: listed.head,
+        head_tree,
         branch,
         branch_exists,
         toplevel: toplevel.trim_end_matches('\n').to_owned(),
