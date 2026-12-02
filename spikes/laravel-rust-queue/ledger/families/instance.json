@@ -46,9 +46,9 @@
     },
     "instance.complete": {
       "blockers": [
-        "The disposable fixture driver must be implemented and staged under the shared fleet lock.",
-        "R5 public admission and worker compatibility are wired. Live parity requires a retained clone from a real ended seeded create with live T3 and no Fleet debt.",
-        "R5 still needs correlated zero-order, zero-receipt, and zero-product-Swamp observations on a real retained clone."
+        "Build a disposable retained clone through a genuine PHP-engine instance.create that ends with services=seed. No synthetic ended operation qualifies.",
+        "Prove R5 through the ordinary owning-Node POST with the original T3 environment, no Fleet debt, and correlated zero orders, receipts, and product Swamp calls.",
+        "Composed completion still requires the guest primitives recorded below and its own paired proof."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:27:43Z",
@@ -317,8 +317,8 @@
     },
     "instance.finalize": {
       "blockers": [
-        "The disposable fixture driver must be implemented and staged under the shared fleet lock.",
-        "Phase 2 contract and runtime audit: spikes/laravel-rust-queue/instance-create-register/phase-2-audit.md"
+        "Implement a Git mutation that verifies the expected source branch and commit while publishing the rename. Git 2.53 rejects a combined source deletion and conditional HEAD update on both files and reftable backends.",
+        "Build the disposable Conn device/profile and reservation fixture, then prove the ordinary finalize POST in PHP and Rust."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:27:43Z",
