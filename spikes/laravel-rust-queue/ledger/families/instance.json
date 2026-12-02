@@ -265,7 +265,6 @@
     "instance.env_import": {
       "blockers": [
         "Same-descriptor regular/nonlink expected UID and 1 MiB whole-file guard before reading or hashing, including growth checks and range identity.",
-        "Isolated stock fixture driver pending.",
         "Task-check CI planner has no spikes/ source-root mapping."
       ],
       "chart": {
@@ -294,12 +293,12 @@
       "swamp_proofs": [
         {
           "case_id": "host-env-import-adopts-owned-file",
-          "evidence_path": null,
-          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/env_import/evidence/php-stock.json",
+          "notes": "Live stock PHP baseline passed. Native assertions verified the public response, encrypted storage, preservation of existing values and the source file, and zero fixture leftovers.",
           "php_vs_rust_parity": false,
-          "run_id": null,
-          "verdict": "planned",
-          "verified_at": null,
+          "run_id": "9928a04e-ff2a-452d-817e-cdbdc17c9968",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:08:33Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/env_import/proof.yaml"
         }
       ]
@@ -1057,5 +1056,5 @@
   },
   "owner_instance": "mig-instance-fleet",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:28:31Z"
+  "updated_at": "2026-12-02T14:08:33Z"
 }
