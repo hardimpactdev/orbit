@@ -1,31 +1,33 @@
 # conn.pairing_revoke
 
-Draft for owner review on Beast 4225. [Numbered chart](pairing-revoke.mmd) · chart blob `c4615a0816cafa705ad17a48cfe2f6b2a6084675`.
+[Chart](pairing-revoke.mmd) · R1 · blob `f484b41eee863ff1eaa8359636e12802b8c97599`
 
-## Scope and ownership
+## Approved chart scope
 
-Select a registered host environment with exactly one issued non-held pairing, known provider link ID and no competing labels or renewals. Bound candidate uses encrypted revision-scoped lease plus typed T3 session list, client revoke and pairing-link revoke classification. Preserve stock for managed token revocation, held sessions and any case with owed work unless the total graph is explicitly approved. The operation has no authority to revoke any unrelated label. Cancel stops further effects and retains the fence for uncertain requests.
+Explicit and implicit selection, held withdrawal, exact session/link receipt validation, and PHP completion effects. Managed-grant revocation is a separate API and state machine.
 
-## One ordinary PHP comparison
+No signed host action. Candidate needs a trusted, bounded Conn session-list and revoke transport with PHP selector and receipt classification.
 
-Use a selected unredeemed link with no matching session and one unrelated control link. Expect one session list, zero client revoke calls and one link revoke call with one settled link. Compare independent listing proving the owned link is gone and the control link is retained. Read the terminal counters and matching local pairing status on each owner. Zero Node orders.
+Conn 0.7.0 exposes a scoped access snapshot and revoke-by-ID endpoints. HTTP success includes a boolean `revoked`. Revoking the current client is refused by the server, so preserve PHP’s selection and receipt checks. [Conn auth controller](https://github.com/nckrtl/conn/blob/baecc15ef8ade21b72c512fbb93b1c126375c456/apps/server/crates/conn-server/src/http/controllers/auth.rs) · [Access subscription](https://github.com/nckrtl/conn/blob/baecc15ef8ade21b72c512fbb93b1c126375c456/apps/server/crates/conn-server/src/methods/server.rs)
 
-Comparison proposed and unrun.
+The chart traces the stock PHP/Swamp owner. Keep public admission and caller authorization, run ownership, timeout reconciliation and terminal projection together. A lost provider reply needs its own recovery evidence before another write can be considered.
+
+Conn 0.7.0 is pinned by #4489. ADR 0275 and #4490 put managed-authority notices on JetStream `TARGET_NOTICES` under `orbit-nats`, alongside PHP’s configured Reverb publisher. Conn 0.7.0 still reads `relay_url` and fails closed on revocation consumer loss. Preserve the discovery alias and compatible imports while this release is deployed. The six ordinary Operations use provider APIs and private Swamp results. Managed-grant revocation has its own admission and notice publisher. [Conn 0.7.0 notice client](https://github.com/nckrtl/conn/blob/baecc15ef8ade21b72c512fbb93b1c126375c456/apps/server/crates/conn-server/src/managed/notices.rs)
+
+## Stock proof
+
+Revoke an owned delivered pairing with one matching usable session and an unrelated control client. Expect revoked_sessions=1 and local settlement. With zero revoked sessions, assert conn.revocation_unmatched and preserved local pairing data, including for an undelivered link.
+
+[Persistent PHP feature baseline](../../swamp/conn/pairing_revoke/proof.yaml) runs the selected stock tests against isolated SQLite and fake provider or Swamp boundaries. The live comparison above requires a disposable Conn 0.7.0 target and real nested Swamp execution.
 
 ## Source pins
 
-All blobs are from `e41b21770bcdcebab1299b8476b61246484a48c5`.
+PHP and stock workflow pins use `origin/main` at `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`. The landed Conn and executor contract pins use `f9f06d2cb1`, the parent migration’s upstream snapshot.
 
-- `e127c487851be0d081cc3627ef1bf82e6f253f72` `docs/cli/conn/pairing-revoke.mmd`
-- `7340d765d674fddff9aa2d1fa1102728d6abc808` `apps/gateway/extensions/conn/routes/api.php`
-- `73519ff46bb73ad01d15c87d3bcee0c3b4bfbea3` `apps/gateway/extensions/conn/src/Http/Controllers/ConnPairingsController.php`
 - `e4820cb0926979d10b26a1f88dae8e48a873ce48` `apps/gateway/extensions/conn/src/Actions/RevokeConnPairingsAction.php`
+- `7340d765d674fddff9aa2d1fa1102728d6abc808` `apps/gateway/extensions/conn/routes/api.php`
 - `a059813e9a3164dc0c0ecec5f5e7f3f873a2e3bd` `apps/gateway/extensions/conn/src/Domain/ConnRevocationProjection.php`
-- `02500ef6fc01519047af2e635e32d397963bf0ea` `apps/gateway/extensions/conn/src/Domain/ConnOperationCompletion.php`
+- `0797b3572d8d461fe2627deefed54e482456aebb` `apps/gateway/extensions/conn/src/Domain/ConnDirectOperations.php`
 - `23da9ffe037cc991cd5b08a60362e92337bac07b` `swamp/workflows/workflow-operation-conn-pairing-revoke.yaml`
-- `8a373e342e272c7895f205362898e1df7d48ac7d` `apps/gateway/app/Domain/Operations/OperationKinds.php`
-- `9fbc68c5c955a55b9c5aea57b334f8657096f29b` `apps/gateway/app/Infrastructure/Swamp/StartSwampRun.php`
-- `cdaa47f4e042cbf7e80b8454fba796fa8ddc1ae7` `apps/gateway/app/Actions/Operations/CancelOperationAction.php`
-- `9d32535286de9084b67c04cce33581f6d786d3fb` `apps/gateway/app/Jobs/Operations/ReconcileSwampOperations.php`
-- `fed982d1170bfa4b39663bcb2f366cb5b97f7022` `apps/gateway/app/Domain/Engine/Engine.php`
-- `7bfd251c789e61f37baa7a4a9f8b9ec67d790a9e` `docs/reference/executor.md`
+- `8abcb1958308e3707da18810f86e313a90fac837` `apps/gateway/extensions/conn/src/Domain/Managed/NatsConnManagedNoticePublisher.php`
+- `95a15517c71a16cd9d200c4104c33656e5ab637b` `apps/agent/crates/executor-core/src/action.rs`

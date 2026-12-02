@@ -1,32 +1,33 @@
 # conn.environment_renew
 
-Draft for owner review on Beast 4225. [Numbered chart](environment-renew.mmd) · chart blob `8236928664053f2c060d09409edda364963de56a`.
+[Chart](environment-renew.mmd) · R1 · blob `04d2a7aca7b9f14c1548f062c0fe714479655d4d`
 
-## Scope and ownership
+## Approved chart scope
 
-Candidate is blocked on typed admin issuance with encrypted transfer and the post-renew graph. Current Swamp runs the guest T3 issue command, copies a session into a private worker path and validates/stores it in Swamp vault for PHP projection. Proposed generic custody is a single recipient-encrypted use-bound credential object recovered by operation identity. Actual host privilege and provider idempotency must be qualified. Ordinary Gateway route and sweep share admission and cannot select candidate with unqualified cleanup or due hold successors. Stock remains active before effects.
+Public container renewal, due sweep and wake, with the recorded T3/Conn Server program and private vault result. Host servers renew themselves.
 
-## One ordinary PHP comparison
+No landed typed guest provider issuer with private recipient-bound result and recovery of an uncertain issue. Generic guest file mutation and shared sealed-box crypto alone do not provide this contract.
 
-Use isolated already registered active disposable Instances with exactly one expiring admin session, no held-session renewal due and a qualified cleanup owner. Expect one logical issuer call, one validation read, one durable credential replacement and one subsequent cleanup admission. The candidate design has one signed issuer crossing if a qualified action exists. Read expiry, environment identity, registration version and old-session revocation independently. Report the cleanup call counts under its own kind.
+Conn 0.7.0 supports `auth session issue` with `--label`, `--ttl` and `--json`. Stock passes the Gateway label and a 3650-day TTL for Conn Server. The JSON is secret-bearing. [Conn CLI](https://github.com/nckrtl/conn/blob/baecc15ef8ade21b72c512fbb93b1c126375c456/apps/server/crates/conn-server/src/cli.rs)
 
-Comparison proposed and unrun.
+The chart traces the stock PHP/Swamp owner. Keep public admission and caller authorization, run ownership, timeout reconciliation and terminal projection together. A lost provider reply needs its own recovery evidence before another write can be considered.
+
+Conn 0.7.0 is pinned by #4489. ADR 0275 and #4490 put managed-authority notices on JetStream `TARGET_NOTICES` under `orbit-nats`, alongside PHP’s configured Reverb publisher. Conn 0.7.0 still reads `relay_url` and fails closed on revocation consumer loss. Preserve the discovery alias and compatible imports while this release is deployed. The six ordinary Operations use provider APIs and private Swamp results. Managed-grant revocation has its own admission and notice publisher. [Conn 0.7.0 notice client](https://github.com/nckrtl/conn/blob/baecc15ef8ade21b72c512fbb93b1c126375c456/apps/server/crates/conn-server/src/managed/notices.rs)
+
+## Stock proof
+
+Use a registered running Conn Server container, verify exactly one local issue, new usable credential and expiry, revision increment and eligible follow-up. Verify refusal preserves the old credential.
+
+[Persistent PHP feature baseline](../../swamp/conn/environment_renew/proof.yaml) runs the selected stock tests against isolated SQLite and fake provider or Swamp boundaries. The live comparison above requires a disposable Conn 0.7.0 target and real nested Swamp execution.
 
 ## Source pins
 
-All blobs are from `e41b21770bcdcebab1299b8476b61246484a48c5`.
+PHP and stock workflow pins use `origin/main` at `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`. The landed Conn and executor contract pins use `f9f06d2cb1`, the parent migration’s upstream snapshot.
 
-- `02094a44fbfed09c4ad974578e44edebc268b3f8` `docs/cli/conn/environment-renew.mmd`
-- `7340d765d674fddff9aa2d1fa1102728d6abc808` `apps/gateway/extensions/conn/routes/api.php`
-- `d105c6e038e0be4e1ba596c58f74a9529f684974` `apps/gateway/extensions/conn/src/Http/Controllers/ConnEnvironmentsController.php`
 - `cd3a0ef66b450b3a2c44e72cea01cfd016cde772` `apps/gateway/extensions/conn/src/Actions/AdmitConnRenewalAction.php`
-- `f24c40996fde62aa51dbd4a70dd4fb93625ee141` `apps/gateway/extensions/conn/src/Domain/ConnRenewalSweep.php`
+- `7340d765d674fddff9aa2d1fa1102728d6abc808` `apps/gateway/extensions/conn/routes/api.php`
 - `ab4eaba4e17ebe9cb0ffcdf62a14722a183f4cf3` `apps/gateway/extensions/conn/src/Domain/ConnRenewalProjection.php`
-- `5faf0834b19b888e6739dd08888d06e6f1c39882` `apps/gateway/extensions/conn/src/Domain/ConnHeldSessions.php`
+- `0797b3572d8d461fe2627deefed54e482456aebb` `apps/gateway/extensions/conn/src/Domain/ConnDirectOperations.php`
 - `1549767c202e1a87e083639feaf72ab62b04b094` `swamp/workflows/workflow-operation-conn-environment-renew.yaml`
-- `8a373e342e272c7895f205362898e1df7d48ac7d` `apps/gateway/app/Domain/Operations/OperationKinds.php`
-- `9fbc68c5c955a55b9c5aea57b334f8657096f29b` `apps/gateway/app/Infrastructure/Swamp/StartSwampRun.php`
-- `cdaa47f4e042cbf7e80b8454fba796fa8ddc1ae7` `apps/gateway/app/Actions/Operations/CancelOperationAction.php`
-- `9d32535286de9084b67c04cce33581f6d786d3fb` `apps/gateway/app/Jobs/Operations/ReconcileSwampOperations.php`
-- `fed982d1170bfa4b39663bcb2f366cb5b97f7022` `apps/gateway/app/Domain/Engine/Engine.php`
-- `7bfd251c789e61f37baa7a4a9f8b9ec67d790a9e` `docs/reference/executor.md`
+- `8abcb1958308e3707da18810f86e313a90fac837` `apps/gateway/extensions/conn/src/Domain/Managed/NatsConnManagedNoticePublisher.php`
+- `95a15517c71a16cd9d200c4104c33656e5ab637b` `apps/agent/crates/executor-core/src/action.rs`

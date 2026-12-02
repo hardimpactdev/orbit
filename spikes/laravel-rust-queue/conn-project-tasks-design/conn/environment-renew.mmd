@@ -1,34 +1,37 @@
 sequenceDiagram
-  %% Design reference e41b21770bcdcebab1299b8476b61246484a48c5. See the paired brief for exact source blobs.
-  %% status: draft
+  %% PHP: 3c2770a9d8422540e6dfd48c8af2491ee4e4cd96; Conn 0.7.0 / orbit-nats: f9f06d2cb1. See brief.
+  %% status: approved
   %% command: POST conn environment renew
   %% kind: conn.environment_renew
   autonumber
   %% lane CLI icon=terminal pill=caller tone=gray
   %% lane GW icon=gateway pill=intent tone=blue
-  %% lane EN icon=workflow pill=executes tone=purple
-  %% lane N icon=server pill=target tone=amber
+  %% lane SW icon=workflow pill=executes tone=purple
+  %% lane N icon=server pill=host tone=amber
   %% lane T3 icon=server pill=target tone=amber
   participant CLI as Caller<br/>HTTP / MCP
   participant GW as Gateway<br/>Laravel API
-  participant EN as Rust Gateway<br/>Durable worker
-  participant N as Target Node<br/>Signed executor
-  participant T3 as T3 server<br/>Scoped API
+  participant SW as Swamp<br/>Stock worker
+  participant N as Serving Node<br/>SSH / Incus
+  participant T3 as Conn target<br/>Server
   CLI->>GW: Request renewal
-  %%> Command:
-  %%> - POST /api/v1/conn/environments/{environment}/renew or the hourly renewal sweep for eligible container environments.
-  Note over GW: Fence environment identity
-  %%> Requirements:
-  %%> - Check Conn, active app-dev Instance and recorded T3 runtime. Pin environment, URL and revision before selection.
-  EN->>N: Issue an admin session
-  %%> How:
-  %%> - Requires a scoped local T3 issuer surface and sealed recipient result. Never transport raw bearer in ordinary output or a signed receipt.
-  EN->>T3: Validate renewed access
-  %%> How:
-  %%> - Use the candidate bearer once on the pinned endpoint. Check identity, expiry and reported version before replacing current state.
-  Note over GW: Commit then advance work
-  %%> Result:
-  %%> - Verify the bound revision, replace credential and advance cleanup version. Admit cleanup and due held-session renewal only after commit under their own eligibility.
-  Note over EN: Settle private material
-  %%> Retry:
-  %%> - Cancel or timeout retains the old credential until verified terminal replacement. Recover the proven issue or retire the orphan; cleanup must settle before a retry issues again.
+  %%> Stock PHP:
+  %%> - POST /api/v1/conn/environments/{environment}/renew or the renewal schedule and wake hooks. Public path checks serving Node access.
+  Note over GW: Lock the environment
+  %%> Stock PHP:
+  %%> - Require an active Gateway, active Instance and runtime with T3 or Conn Server. Pin the recorded environment, Instance, URL and provider program. Use the environment Operation lock.
+  GW-->>CLI: 202 · Operation
+  %%> Stock PHP:
+  %%> - Return the admitted Operation on the public path. The run takes no existing admin session.
+  SW->>N: Issue in the container
+  %%> Stock PHP:
+  %%> - Invoke the runtime’s provider program through the admitted Node and container. Transfer the session through private files and keep it out of public inputs and output.
+  SW->>T3: Verify renewed access
+  %%> Stock PHP:
+  %%> - Use the newly issued session for one authenticated read at the bound URL before publishing the private vault reference.
+  SW-->>GW: Settle renewal
+  %%> Stock PHP:
+  %%> - Validate the run, Instance and environment binding before reading the vault reference and storing the session. Advance cleanup version and clear refusal. Clean private files. On refusal retain the old session. Successful settlement unblocks eligible cleanup and held-session renewal.
+  Note over GW,SW: Cancel or reconcile
+  %%> Lifecycle:
+  %%> - Cancel an unstarted Operation when eligible. For a known run request cancellation and reconcile its terminal result. Start ambiguity, unreadable terminal status and timeout do not authorize a fresh provider effect.

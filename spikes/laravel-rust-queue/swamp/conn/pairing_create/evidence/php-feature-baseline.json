@@ -1,0 +1,16 @@
+{
+  "assert_status": "succeeded",
+  "assert_step": "confirm-stock-and-cleanup",
+  "assertions": 166,
+  "case_id": "conn-pairing-create-php-baseline",
+  "duration_ms": 68775,
+  "execution": "Swamp CLI in nested-gateway",
+  "fixture": "orbit-conn-pairing_create.cUv5WDUc",
+  "fixture_leftovers": 0,
+  "job": "php-baseline",
+  "native_swamp_run_id": "475ee20f-6bf9-47ca-89b0-002289b83dc6",
+  "provider_boundary": "fake",
+  "stock_commit": "f9f06d2cb1917ed750371897a5805e0af5b797fe",
+  "tests": 53,
+  "verdict": "passed"
+}
