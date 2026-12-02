@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+bundle=$1
+export DENO_DIR="$bundle/cache/deno"
+trap 'printf "preparation failed at line %s\n" "$LINENO" >&2' ERR
+for owner in stock rust; do
+    (
+        base="$bundle/$owner"
+        mkdir -p "$base"/{repo,private}
+        cd "$base/repo"
+        swamp repo init . --tool none --no-vault --no-telemetry >"$base/init.log" 2>&1
+        cp -a "$bundle/swamp/extensions" "$bundle/swamp/models" .
+        for workflow in operation-task-pr-ready operation-task-pr-merge task-github-mint task-github-cleanup; do
+            cp "$bundle/swamp/workflows/workflow-$workflow.yaml" workflows/
+        done
+        cp "$bundle/proof.yaml" workflows/workflow-tasks-pr-live.yaml
+        swamp vault create local_encryption orbit-control-inputs --config '{"auto_generate":true}' --json >"$base/vault.log" 2>&1
+        swamp access token mint proof --principal user:fixture --duration 10m --json >"$base/token.log" 2>&1
+        swamp access token reveal proof --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$base/user.token"
+        swamp worker token create proof-worker --duration 10m --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$base/enrollment.token"
+    )
+done
