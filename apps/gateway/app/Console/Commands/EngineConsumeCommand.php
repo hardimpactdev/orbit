@@ -47,6 +47,8 @@ final class EngineConsumeCommand extends Command
             }
         };
         $maintainClientConsumers();
+        $rustEngine = config()->string('orbit.rust_engine_socket') !== '';
+        $relayNotices = $rustEngine || config()->string('orbit.rust_family_sockets.vault') !== '';
         $nextRustTick = 0;
         $this->line('orbit:engine-consume: consuming receipts and engine events');
         $bus->consume(
@@ -59,15 +61,17 @@ final class EngineConsumeCommand extends Command
                     Process::run(['systemd-notify', '--ready', '--pid='.getmypid()]);
                 }
             },
-            static function () use ($maintainClientConsumers, $notices, $starts, &$nextRustTick): void {
+            static function () use ($maintainClientConsumers, $notices, $starts, $rustEngine, $relayNotices, &$nextRustTick): void {
                 $maintainClientConsumers();
-                if (config()->string('orbit.rust_engine_socket') === '' || hrtime(true) < $nextRustTick) {
+                if (! $relayNotices || hrtime(true) < $nextRustTick) {
                     return;
                 }
                 $nextRustTick = hrtime(true) + 250_000_000;
                 try {
                     $notices->relay();
-                    $starts->dispatch();
+                    if ($rustEngine) {
+                        $starts->dispatch();
+                    }
                 } catch (Throwable $exception) {
                     report($exception);
                     $nextRustTick = hrtime(true) + 1_000_000_000;

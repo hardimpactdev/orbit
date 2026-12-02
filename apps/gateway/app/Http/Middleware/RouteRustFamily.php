@@ -57,21 +57,29 @@ final readonly class RouteRustFamily
                 return $next($request);
             }
 
-            return app(HandleOperationIdempotency::class)->handle($request, fn (Request $request): Response => $this->forward($request, $route, $family, $socket, $schedule));
+            return app(HandleOperationIdempotency::class)->handle($request, fn (Request $request): Response => $this->forward($request, $family, $socket, schedule: $schedule));
         }
 
-        return $this->forward($request, $route, $family, $socket);
+        return $this->forward($request, $family, $socket);
     }
 
-    private function forward(Request $request, Route $route, string $family, string $socket, ?Schedule $schedule = null): Response
+    /** @param array<string, mixed>|null $privateInput */
+    public function forward(Request $request, string $family, string $socket, ?array $privateInput = null, ?Schedule $schedule = null): Response
     {
+        $route = $request->route();
+        if (! $route instanceof Route) {
+            throw new LogicException('Family routing requires a matched API route.');
+        }
         // Use the matched route, never an address or a forwarding header supplied by the caller.
         $path = $route->uri();
         foreach ($route->parameterNames() as $name) {
             $path = str_replace('{'.$name.'}', rawurlencode((string) $route->originalParameter($name)), $path);
         }
         $contentType = 'application/json';
-        if ($schedule !== null) {
+        if ($privateInput !== null) {
+            $query = '';
+            $body = json_encode($privateInput, JSON_THROW_ON_ERROR);
+        } elseif ($schedule !== null) {
             app(EmptyScheduleRequest::class)->validated();
             $caller = $request->getUserResolver()();
             $query = '';
