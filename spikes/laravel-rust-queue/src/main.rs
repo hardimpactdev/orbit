@@ -542,6 +542,7 @@ fn main() -> ExitCode {
         .booted(move |app| async move {
             if worker {
                 engine::check_worker_dependencies().await?;
+                families::core_ops::schedule_cron::start();
             }
             if private_extension {
                 app.resolve::<extension_read::Reader>().await?;
@@ -561,6 +562,7 @@ fn main() -> ExitCode {
                     route.post("/engine/receipt", engine_worker::receipt);
                     route.get("/engine/local-plans", engine_worker::local_plans);
                 });
+                families::core_ops::schedule_cron::register(routing);
                 families::conn_tasks::executor::register_private_routes(routing);
                 return;
             }

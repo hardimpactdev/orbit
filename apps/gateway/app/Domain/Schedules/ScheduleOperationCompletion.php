@@ -38,7 +38,12 @@ final readonly class ScheduleOperationCompletion
             return;
         }
         if ($operation->kind === 'schedule.run') {
-            $schedule->update(['last_run_at' => now(), 'last_run_status' => $outcome->status === OperationStatus::Succeeded ? ScheduleRunStatus::Success : ScheduleRunStatus::Error,
+            $automatic = $operation->triggered_by === 'schedule';
+            $finished = $automatic ? ($operation->finished_at ?? now()) : now();
+            if ($automatic && $schedule->last_run_at?->greaterThanOrEqualTo($finished)) {
+                return;
+            }
+            $schedule->update(['last_run_at' => $finished, 'last_run_status' => $outcome->status === OperationStatus::Succeeded ? ScheduleRunStatus::Success : ScheduleRunStatus::Error,
                 'failed_step' => null, 'error_code' => $outcome->errorCode]);
         } else {
             $schedule->update(['status' => $outcome->status === OperationStatus::Succeeded ? LifecycleStatus::Active : ($operation->kind === 'schedule.create' ? LifecycleStatus::Failed : $schedule->status),

@@ -55,6 +55,9 @@ final readonly class NativeSchedules
 
     public function enable(Schedule $schedule, ?Node $caller, ?string $requestId): Operation
     {
+        if (RustScheduleCron::owns($schedule)) {
+            return app(RustNativeSchedules::class)->setTrigger($schedule, DesiredTimerState::Enabled, $caller, $requestId);
+        }
         $input = $this->input($schedule, $caller);
         if ($schedule->swamp_workflow_id === null) {
             // A copy from a Project definition starts with no workflow; enable writes it first.
@@ -70,6 +73,9 @@ final readonly class NativeSchedules
     /** Removes the trigger; the workflow stays, and a fire that already started finishes. */
     public function disable(Schedule $schedule, ?Node $caller, ?string $requestId): Operation
     {
+        if (RustScheduleCron::owns($schedule)) {
+            return app(RustNativeSchedules::class)->setTrigger($schedule, DesiredTimerState::Disabled, $caller, $requestId);
+        }
         if ($schedule->trigger !== ScheduleTrigger::Swamp || $schedule->status !== LifecycleStatus::Active) {
             throw new ResourceOperationException(ScheduleErrorCode::StateInvalid->value, 'Only an active native Schedule can be disabled.', 409);
         }
@@ -82,6 +88,9 @@ final readonly class NativeSchedules
 
     public function destroy(Schedule $schedule, ?Node $caller, ?string $requestId): Operation
     {
+        if (RustScheduleCron::owns($schedule)) {
+            return app(RustNativeSchedules::class)->destroy($schedule, $caller, $requestId);
+        }
         if (Instance::isMorphType($schedule->target_type) && ($instance = Instance::query()->find($schedule->target_id)) !== null) {
             InstanceMigration::assertSettled($instance);
         }
@@ -101,6 +110,9 @@ final readonly class NativeSchedules
     /** Removes the trigger, then the workflow; a fire that already started finishes and is still recorded. */
     public function remove(Schedule $schedule): void
     {
+        if (RustScheduleCron::owns($schedule)) {
+            throw RustScheduleCron::unavailable();
+        }
         $schedule->update(['status' => LifecycleStatus::Removing, 'failed_step' => null, 'error_code' => null]);
         try {
             $this->workflows->removeTrigger(self::workflowName($schedule));

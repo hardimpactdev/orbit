@@ -9,6 +9,7 @@ use App\Domain\Broadcasting\RecordEventBroadcaster;
 use App\Domain\Broadcasting\RecordEventType;
 use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Operations\OperationVersions;
+use App\Domain\Schedules\RustScheduleCron;
 use App\Http\Requests\Activities\ListActivitiesRequest;
 use App\Http\Requests\DatabaseConnections\ImportDatabaseConnectionRequest;
 use App\Http\Requests\Operations\StartsOperation;
@@ -78,7 +79,7 @@ final readonly class RouteRustFamily
 
         if ($family === 'schedule') {
             $schedule = $route->parameter('schedule');
-            if (! $route->named('schedule:disable') || ! $schedule instanceof Schedule || $schedule->target_type !== Node::class) {
+            if (! $route->named('schedule:disable') || ! $schedule instanceof Schedule || $schedule->target_type !== Node::class || RustScheduleCron::owns($schedule)) {
                 return $next($request);
             }
 

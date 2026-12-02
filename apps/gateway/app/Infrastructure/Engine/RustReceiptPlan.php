@@ -25,9 +25,9 @@ final readonly class RustReceiptPlan
     /** @param list<string> $actions
      * @param  list<string>  $features
      */
-    public function available(string $kind, int $node, array $actions, array $features): bool
+    public function available(string $kind, int $node, array $actions, array $features, bool $owned = false): bool
     {
-        if (! in_array($kind, config()->array('orbit.rust_receipt_plans'), true) || ! $this->worker->supportsLocalPlan($kind.'.r1')) {
+        if ((! $owned && ! in_array($kind, config()->array('orbit.rust_receipt_plans'), true)) || ! $this->worker->supportsLocalPlan($kind.'.r1')) {
             return false;
         }
 

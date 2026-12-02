@@ -4,6 +4,7 @@ mod schedule_cron_calendar;
 pub(crate) mod schedule_enable;
 pub(crate) mod schedule_install;
 pub(crate) mod schedule_run;
+pub(crate) mod schedule_cron;
 pub(crate) mod metrics_exporter;
 mod vault_retention;
 pub(crate) mod route_caddy;

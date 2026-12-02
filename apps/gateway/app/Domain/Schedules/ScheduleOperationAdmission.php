@@ -31,6 +31,9 @@ final readonly class ScheduleOperationAdmission
                 }
             }
             if ($verb === 'run') {
+                if (RustScheduleCron::owns($schedule)) {
+                    RustScheduleCron::writer();
+                }
                 if (($existing = app(OperationIdempotency::class)->replay(RustScheduleRun::Kind)) !== null) {
                     return $existing;
                 }
@@ -46,8 +49,13 @@ final readonly class ScheduleOperationAdmission
             // owner's other Schedules stay free.
             EngineTargetFence::free(EngineTargetFence::scheduleKey($schedule->id));
             $nodeId = ValidatedData::integer($input['node_id']);
-            if ($verb === 'run' && ($native = app(RustScheduleRun::class)->admit($schedule, $input, $owner, $requestId)) !== null) {
-                return $native;
+            if ($verb === 'run') {
+                if (($native = app(RustScheduleRun::class)->admit($schedule, $input, $owner, $requestId)) !== null) {
+                    return $native;
+                }
+                if (RustScheduleCron::owns($schedule)) {
+                    throw RustScheduleCron::unavailable();
+                }
             }
             $operation = $this->operations->execute('schedule.'.$verb, $owner, $schedule->target_id, $nodeId, $input, 'operator', $requestId);
             if (in_array($verb, ['create', 'destroy'], true)) {
