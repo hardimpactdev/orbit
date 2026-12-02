@@ -35,6 +35,11 @@ final readonly class TaskInsightObserver implements ShouldHandleEventsAfterCommi
             ? $this->changed($model) : null);
     }
 
+    public function record(int $groupId): void
+    {
+        $this->guarded(fn () => $this->recorder->record($groupId));
+    }
+
     private function changed(Model $model): void
     {
         $groupId = match (true) {

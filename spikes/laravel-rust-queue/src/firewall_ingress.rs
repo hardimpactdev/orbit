@@ -17,7 +17,7 @@ use laravel::axum::{
 
 /// Keep the lock for the listener's entire lifetime. After a crash the lock is released
 /// by the kernel, allowing the next process to remove just its predecessor's socket.
-fn bind_private(path: &Path) -> io::Result<(tokio::net::UnixListener, File)> {
+pub(crate) fn bind_private(path: &Path) -> io::Result<(tokio::net::UnixListener, File)> {
     let dir = path
         .parent()
         .ok_or_else(|| io::Error::other("missing socket directory"))?;

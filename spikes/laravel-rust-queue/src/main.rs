@@ -44,6 +44,9 @@ mod route_ingress;
 mod route_update;
 mod route_engine;
 mod sanitizer;
+mod task_cancel;
+mod unix_descriptor;
+mod writable_gateway;
 
 use std::io::Read as _;
 use std::process::ExitCode;
@@ -438,6 +441,9 @@ fn main() -> ExitCode {
     let analytics_disable_socket = std::env::var_os("SPIKE_ANALYTICS_DISABLE_SOCKET");
     let vault_socket = std::env::var_os("SPIKE_VAULT_SOCKET");
     let conn_socket = std::env::var_os("ORBIT_RUST_CONN_OPERATIONS_SOCKET").filter(|path| !path.is_empty());
+    let task_cancel_socket = std::env::var_os("ORBIT_RUST_TASK_CANCEL_SOCKET").filter(|p| !p.is_empty());
+    let private_task_cancel = serving && task_cancel_socket.is_some();
+    let task_cancel_store = std::path::PathBuf::from(&gateway_db);
     let private_conn = serving && conn_socket.is_some();
     let route_socket = std::env::var_os("SPIKE_ROUTE_SOCKET");
     let websocket_socket = std::env::var_os("SPIKE_WEBSOCKET_SYNC_SOCKET");
@@ -446,7 +452,7 @@ fn main() -> ExitCode {
     let ci_socket = std::env::var_os("SPIKE_CI_RUNNERS_SOCKET");
     let extension_socket = std::env::var_os("SPIKE_EXTENSION_READ_SOCKET").map(std::path::PathBuf::from);
     let write_socket = std::env::var_os("SPIKE_EXTENSION_WRITE_SOCKET").map(std::path::PathBuf::from);
-    if serving && [analytics_disable_socket.is_some(), vault_socket.is_some(), activity_socket.is_some(), firewall_socket.is_some(), instance_socket.is_some(), route_socket.is_some(), conn_socket.is_some(), websocket_socket.is_some(), node_roles_socket.is_some(), extension_socket.is_some(), doctor_socket.is_some(), ci_socket.is_some(), write_socket.is_some()].into_iter().filter(|enabled| *enabled).count() > 1 {
+    if serving && [private_task_cancel, analytics_disable_socket.is_some(), vault_socket.is_some(), activity_socket.is_some(), firewall_socket.is_some(), instance_socket.is_some(), route_socket.is_some(), conn_socket.is_some(), websocket_socket.is_some(), node_roles_socket.is_some(), extension_socket.is_some(), doctor_socket.is_some(), ci_socket.is_some(), write_socket.is_some()].into_iter().filter(|enabled| *enabled).count() > 1 {
         eprintln!("configure one family socket per serve process");
         return ExitCode::FAILURE;
     }
@@ -483,7 +489,7 @@ fn main() -> ExitCode {
             let gateway = if private_extension {
                 use laravel::db::sqlx::sqlite::SqliteConnectOptions;
                 DatabaseConnection::sqlite(SqliteConnectOptions::new().filename(&gateway_db).read_only(true))
-            } else if private_write || private_conn || worker {
+            } else if private_write || private_conn || private_task_cancel || worker {
                 use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous};
                 DatabaseConnection::sqlite(SqliteConnectOptions::new().filename(&gateway_db)
                     .read_only(false).create_if_missing(false).journal_mode(SqliteJournalMode::Wal)
@@ -631,6 +637,15 @@ fn main() -> ExitCode {
             commands.add::<BusPublish>();
             commands.add::<EngineReconcile>();
         });
+    if private_task_cancel {
+        let home = std::path::PathBuf::from(var("ORBIT_HOME", "/var/lib/orbit"));
+        return task_cancel::serve(
+            app.try_create().map_err(std::io::Error::other),
+            std::path::Path::new(&task_cancel_socket.unwrap()),
+            &task_cancel_store,
+            home.join("locks/task-execution"),
+        );
+    }
     if worker {
         let Some(path) = std::env::var_os("ORBIT_RUST_ENGINE_SOCKET").filter(|p| !p.is_empty()) else {
             eprintln!("engine:worker requires ORBIT_RUST_ENGINE_SOCKET");

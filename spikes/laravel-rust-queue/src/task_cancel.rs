@@ -221,16 +221,16 @@ async fn record(db: &mut SqliteConnection, request: &Request) -> sqlx::Result<An
         .bind(group).bind(request.node_id).bind(format!("task_group:{group}")).bind(input)
         .bind(&request.caller).bind(&request.request_id).bind(&request.key).bind(&request.fingerprint)
         .bind(request.version).fetch_one(&mut *db).await?;
-    let created_notice = firewall_notices::operation_snapshot(db, id, true).await?;
+    let created_notice = operation_snapshot(db, id, true).await?;
     let state = json!({"swamp_start": {"key": format!("operation:{id}"), "workflow": "operation-task-cancel"},
         "task_cancel_writer": "rust"}).to_string();
     sqlx::query("UPDATE operations SET status = 'succeeded', sequence = 2, state = ?, result = ?, lock_key = NULL,
         started_at = datetime('now'), finished_at = datetime('now'), updated_at = datetime('now') WHERE id = ?")
         .bind(state).bind(result).bind(id).execute(&mut *db).await?;
-    let updated_notice = firewall_notices::operation_snapshot(db, id, false).await?;
+    let updated_notice = operation_snapshot(db, id, false).await?;
     sqlx::query("UPDATE tasks SET taskable_type = NULL, taskable_id = NULL, status = 'cancelled',
         ended_at = COALESCE(ended_at, datetime('now')), settled_at = datetime('now'), reserved_at = NULL,
-        capacity_wait_reason = NULL, updated_at = datetime('now') WHERE id = ?")
+        capacity_wait_reason = NULL, auto_queued_at = NULL, updated_at = datetime('now') WHERE id = ?")
         .bind(group).execute(&mut *db).await?;
     sqlx::query("UPDATE tasks SET status = 'cancelled', settled_at = datetime('now'), updated_at = datetime('now')
         WHERE parent_id = ? AND status NOT IN ('completed', 'failed', 'cancelled')")
@@ -238,6 +238,16 @@ async fn record(db: &mut SqliteConnection, request: &Request) -> sqlx::Result<An
     sqlx::query("INSERT INTO rust_task_cancel_effects (operation_id, group_id, created_notice_id, updated_notice_id)
         VALUES (?, ?, ?, ?)").bind(id).bind(group).bind(created_notice).bind(updated_notice).execute(&mut *db).await?;
     Ok(Answer::Created { id })
+}
+
+async fn operation_snapshot(db: &mut SqliteConnection, id: i64, created: bool) -> sqlx::Result<i64> {
+    let result = sqlx::query(firewall_notices::OPERATION_SNAPSHOT)
+        .bind(if created { "operation.created" } else { "operation.updated" })
+        .bind(true)
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(result.last_insert_rowid())
 }
 
 async fn receive(stream: &mut UnixStream, lock_root: &Path) -> io::Result<(File, Request)> {
