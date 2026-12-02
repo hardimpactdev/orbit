@@ -20,7 +20,7 @@ A server's `driver` selects the engine: `mysql` runs MySQL, `pgsql` runs Postgre
 
 ## Create a server
 
-`database:server:create` creates the server record and its Docker Process in one command, returning HTTP 202 with an [Operation](/reference/operations). It refuses a server with an unfinished removal (`database.server_removing`) and a Node without a stored SSH host key (`swamp.ssh_target_unavailable`).
+`database:server:create` creates the server record and its Docker Process in one command, returning HTTP 202 with an [Operation](/reference/operations). It refuses a server with an unfinished removal (`database.server_removing`). The stock workflow also requires the Node’s stored SSH host key (`swamp.ssh_target_unavailable`).
 
 ```bash
 orbit database:server:create beast-mysql --node=beast
@@ -34,7 +34,7 @@ orbit database:server:create beast-valkey --node=beast --driver=redis
 | `--tag=TAG` | `8.4` (`mysql`), `18` (`pgsql`), `8.1` (`redis`) | Image tag: `mysql:<tag>`, `postgres:<tag>`, or `valkey/valkey:<tag>`. |
 | `--port=PORT` | `3306` (`mysql`), `5432` (`pgsql`), `6379` (`redis`) | Port published on the Node's WireGuard address and its LAN address when present. |
 
-Every server creation follows the [create flow](https://github.com/hardimpactdev/orbit/blob/main/docs/cli/database/server-create.mmd). Orbit pulls the image, writes the ACL file (Valkey only), starts the container, and waits up to 60 seconds for Docker's TCP health check. It then verifies the admin login over TCP and recreates MySQL or PostgreSQL containers without the first-start password variable. Passwords travel only on standard input and never enter command arguments, workflow inputs, or files on disk.
+Every server creation follows the [create flow](https://github.com/hardimpactdev/orbit/blob/main/docs/cli/database/server-create.mmd). Orbit pulls the image, writes the ACL file (Valkey only), starts the container, and waits up to 60 seconds for Docker's TCP health check. It then verifies the admin login over TCP and recreates MySQL or PostgreSQL containers without the first-start password variable. The stock workflow passes passwords over standard input. The [fresh Valkey development spike](/reference/gateway-engine#fresh-valkey-provisioning-in-the-development-spike) sends its admin credential in sealed executor orders. Plaintext passwords stay out of command arguments, workflow inputs and files on disk.
 
 ### A MySQL server
 
