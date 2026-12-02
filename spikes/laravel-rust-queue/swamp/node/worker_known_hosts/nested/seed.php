@@ -23,7 +23,7 @@ foreach (['gateway', 'vpn', 'swamp'] as $role) {
 $update = trim(file_get_contents($argv[2].'/proof')) === 'update';
 if ($update) {
     $worker->roles()->create(['role' => 'app-dev', 'status' => 'active']);
-    $worker->forceFill(['settings' => ['apps' => ['path' => '/mnt/previous-apps']]])->saveQuietly();
+    $worker->forceFill(['settings' => ['apps' => ['path' => '/mnt/previous-apps'], 'instance_host' => true]])->saveQuietly();
 }
 $pin = explode(' ', trim(file_get_contents($argv[2].($update ? '/host.pub' : '/worker-host.pub'))));
 $worker->forceFill([

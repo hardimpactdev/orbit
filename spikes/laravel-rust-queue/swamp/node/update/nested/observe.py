@@ -40,6 +40,9 @@ def request(path, data=None, expected=200):
 assert not root.exists()
 before = request("nodes/1")["settings"]
 assert before["apps"]["path"] == "/mnt/previous-apps"
+assert before["instance_host"] is True
+previous_file = Path(before["apps"]["path"]) / "fixture.txt"
+previous = previous_file.read_bytes(), previous_file.stat()
 patch = {"apps": {"path": str(root)}}
 started = time.monotonic()
 op_id = request("nodes/1", patch, expected=202)["id"]
@@ -59,7 +62,11 @@ assert after == {**before, **patch}
 metadata = root.lstat()
 assert stat.S_ISDIR(metadata.st_mode) and stat.S_IMODE(metadata.st_mode) == 0o755
 assert (metadata.st_uid, metadata.st_gid) == (os.getuid(), os.getgid())
-assert not Path(before["apps"]["path"]).exists()
+current = previous_file.read_bytes(), previous_file.stat()
+assert current[0] == previous[0]
+assert (current[1].st_ino, current[1].st_mode, current[1].st_mtime_ns) == (
+    previous[1].st_ino, previous[1].st_mode, previous[1].st_mtime_ns
+)
 assert request("nodes/1", patch, expected=202)["id"] == op_id
 
 with sqlite3.connect(base / "gateway.sqlite") as db:

@@ -98,7 +98,9 @@ remote bash -ec '
     cp -a --reflink=auto /home/orbit/orbit/apps/gateway/vendor .
     ln -s /home/orbit/orbit/packages/php-sdk/vendor ../../packages/php-sdk/vendor
 ' _ "$base"
-remote sh -c 'cat >"$1/paired.yaml"' _ "$base" <"$proof_dir/paired.yaml"
+paired="$proof_dir/paired.yaml"
+if [[ $proof == update ]]; then paired="$proof_dir/proof.yaml"; fi
+remote sh -c 'cat >"$1/paired.yaml"' _ "$base" <"$paired"
 remote bash -ec '
     cd "$1"
     export SWAMP_HOME="$1/runner-home" SWAMP_CONFIG_DIR="$1/runner-config"

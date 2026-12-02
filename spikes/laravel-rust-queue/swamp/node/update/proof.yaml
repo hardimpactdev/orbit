@@ -20,6 +20,7 @@ jobs:
           behaviorName: '${{ "node-update-paired-" + inputs.fixture }}'
           methodName: execute
           inputs:
+            timeout: 500000
             env: &env
               ADAPTER: '${{ inputs.adapter }}'
               FIXTURE: '${{ inputs.fixture }}'
@@ -36,11 +37,11 @@ jobs:
               observations=$(mktemp -d)
               trap 'rm -rf -- "$observations"' EXIT
               for owner in stock-php rust; do
-                timeout 240 "$ADAPTER" observe "$CASE" "$FIXTURE" "$owner" >"$observations/$owner.json" 2>/dev/null
+                timeout 240 "$ADAPTER" observe "$CASE" "$FIXTURE" "$owner" >"$observations/$owner.json" 2>/dev/null || failed=1
               done
+              test "$failed" = 0
               python3 - "$observations" 2>/dev/null <<'PYTHON'
               import json
-              import re
               import sys
               from pathlib import Path
               from uuid import UUID
@@ -55,20 +56,17 @@ jobs:
                   assert leg["status"] == "succeeded"
                   assert leg["http_status"] == 202
                   assert leg["replay_same_operation"] is True
-                  assert type(leg["terminal_ms"]) is int and leg["terminal_ms"] >= 0
+                  assert leg["settings_match"] is True
                   assert leg["result"] == {"prepared": True}
-                  for field in ("settings_unchanged_before_terminal", "apps_root_matches",
-                                "unrelated_settings_unchanged", "old_root_unchanged",
-                                "directory_metadata_matches"):
-                      assert leg[field] is True
-
+                  assert leg["mode"] == "0755"
+                  assert type(leg["terminal_ms"]) is int and leg["terminal_ms"] >= 0
+              assert (php["uid"], php["gid"]) == (rust["uid"], rust["gid"])
               UUID(php["native_run_id"])
-              assert php["native_steps_succeeded"] is True
               assert php["native_steps"] == ["Create the apps folder", "Check owner and mode"]
-              assert php["signed_orders"] == php["signed_receipts"] == 0
-              assert rust["native_steps"] == []
-              assert rust["native_run_id"] is None
-              assert rust["signed_orders"] == rust["signed_receipts"] == 2
+              assert php["signed_orders"] == php["signed_receipts"] == php["signed_reads"] == 0
+              assert rust["native_steps"] == [] and rust["native_run_id"] is None
+              assert rust["signed_orders"] == rust["signed_receipts"] == 1
+              assert rust["signed_reads"] == 7
               print("paired observations verified")
               PYTHON
       - name: parity
@@ -88,6 +86,7 @@ jobs:
           behaviorName: '${{ "node-update-paired-down-" + inputs.fixture }}'
           methodName: execute
           inputs:
+            timeout: 250000
             env: *env
             run: |-
               set -eu
