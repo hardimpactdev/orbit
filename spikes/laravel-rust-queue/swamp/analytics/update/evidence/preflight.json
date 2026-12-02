@@ -1,0 +1,28 @@
+{
+  "assert_step": "both-owners-present",
+  "candidate_base": "60521dce4d2306d4e8a8024178920c0570a33b73",
+  "cleanup": {
+    "assert_step": "no-leg-state",
+    "duration_ms": 309,
+    "fixture_leftovers": 0,
+    "job": "cleanup",
+    "status": "succeeded"
+  },
+  "expected": {
+    "candidate_module_registered": true,
+    "stock_registered": true
+  },
+  "fixture": "analytics-update-AMfuCDlA",
+  "job": "preflight",
+  "observed": {
+    "candidate_module_registered": false,
+    "stock_registered": true
+  },
+  "php_vs_rust_parity": false,
+  "run_duration_ms": 861,
+  "run_id": "1e8d74ee-1638-425e-9b69-e25d71c28e46",
+  "scenario_id": "analytics-update-paired-preflight",
+  "status": "blocked",
+  "stock_ref": "f9f06d2cb1917ed750371897a5805e0af5b797fe",
+  "verified_at": "2026-12-02T13:54:35.842Z"
+}

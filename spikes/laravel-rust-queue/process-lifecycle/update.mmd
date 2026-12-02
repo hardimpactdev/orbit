@@ -4,6 +4,7 @@ sequenceDiagram
   %% Landed executor source: a5ae47041137f8d3e7a2d90f8aae5e0e6fe1a5e0 (#4451), 6b96305b02febc1a2d80ccb7034b77935360588b (#4463)
   %% First author chart: b217525f2b3aefdf9cef41ab16926a545464db94 · blob fa62afabf6ac83aaf6145a4bd4ff2ee53f70e114
   %% status: draft
+  %% Phase 1 review base: f9f06d2cb1917ed750371897a5805e0af5b797fe
   %% command: process:update
   %% kind: process.update
   autonumber
@@ -18,14 +19,14 @@ sequenceDiagram
   CLI->>GW: Request Process update<br/>PATCH /api/v1/processes/{id}
   %%> Command:
   %%> - Edit only argv on an active, enabled, Node-owned systemd Process. Omitted settings and desired state carry forward.
-  GW->>R: Forward the update<br/>private Process handler
-  %%> Inputs:
-  %%> - The ordinary PHP endpoint checks the calling peer and Node access. The proposed private handler receives the authorized request, caller and request identity.
-  Note over R: Candidate blocked at pin<br/>executor capability check
+  Note over GW: Candidate blocked at pin<br/>executor capability check
   %%> Requirements:
   %%> - The stock mount check includes /, which file.read rejects. Manager convergence and guarded try-restart require a matched signer and executor containing #4451 and #4463. Pending activation also retains the stock post-apply reload boundary.
   %%> - The following frame is the required design. Candidate selection and dispatch stay blocked before mutation. The stock reference runs separately.
   opt Required candidate plan once all gaps are covered
+  GW->>R: Forward the update<br/>private Process handler
+  %%> Inputs:
+  %%> - The ordinary PHP endpoint checks the calling peer and Node access. The proposed private handler receives the authorized request, caller and request identity.
   Note over R: Merge the sparse edit<br/>runtime lease · fresh Process
   %%> Requirements:
   %%> - Validate database ownership, preset, omitted fields, services, Route listeners and start eligibility. Preserve the target and remember retired runtime only on a runtime change.

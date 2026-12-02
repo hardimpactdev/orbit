@@ -1,5 +1,16 @@
 # Upgrade a running Process from a release
 
+## Phase 1 review against `f9f06d2cb1917ed750371897a5805e0af5b797fe`
+
+Install a different release for a running host systemd Process, with the recorded-version shortcut and rollback semantics retained.
+
+- Verified Node-local download of the admitted archive.
+- Version argv under the release owner and no-clobber publication of a validated release tree.
+- Two active-state and NRestarts observations ten seconds apart during verification and rollback.
+- Resolve the full set of release references across symlink components before pruning.
+
+The capability check occurs before candidate admission and before mutating the fixture. The stock PHP owner retains start, terminal selection, cancellation and timeout. A future candidate must bind its owner before start and settle late receipts against the bound owner and terminal state.
+
 Draft for parent review, then Nick. The ordinary path upgrades a host systemd Process to a different released binary. The Gateway resolves the release. The Node downloads the archive, verifies its digest and serves the new executable through the existing unit. [Raw upgrade chart](upgrade.mmd)
 
 ## Signed executor proposal

@@ -2,15 +2,134 @@
   "branch": "migration/core-ops",
   "family": "metrics",
   "operations": {
+    "metrics.credentials_reset": {
+      "blockers": [
+        "Shared durable role and credential fence, bounded Grafana transport, and protected setting projection."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:55:47Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "b90adc817c4ae374652ffa20adb321c44e84df0b",
+        "brief_path": "spikes/laravel-rust-queue/analytics-metrics/metrics-credentials-reset-review.md",
+        "path": "spikes/laravel-rust-queue/analytics-metrics/metrics-credentials-reset.mmd",
+        "scope_notes": "One active managed Linux Metrics owner with guarded Grafana reachability and a single protected pending credential generation. The prerequisites are required before Rust admission.",
+        "status": "approved"
+      },
+      "family": "metrics",
+      "implementation": {
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/core_ops/metrics_credentials_reset.rs"
+        ],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "metrics.credentials_reset",
+      "stage": "blocked",
+      "swamp_proofs": [
+        {
+          "case_id": "metrics-credentials-reset-paired-preflight",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/metrics/credentials_reset/evidence/preflight.json",
+          "notes": "Registration preflight only. The PHP registration was present, the candidate module was absent, and both cleanup checks passed.",
+          "php_vs_rust_parity": false,
+          "run_id": "e7672738-c52a-4b97-8d51-d482dd60beab",
+          "verdict": "failed",
+          "verified_at": "2026-12-02T13:55:08.076Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/metrics/credentials_reset/proof.yaml"
+        }
+      ]
+    },
+    "metrics.disable": {
+      "blockers": [
+        "Shared role and publication fence.",
+        "Guarded removal and signed read-only retention prerequisites."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:55:47Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "ad3143ffdd9768487ef6c41923104fb82c74b32b",
+        "brief_path": "spikes/laravel-rust-queue/analytics-metrics/metrics-disable-review.md",
+        "path": "spikes/laravel-rust-queue/analytics-metrics/metrics-disable.mmd",
+        "scope_notes": "Retain data on one active managed Linux Metrics assignment with a singleton exporter plan and known owned footprint. The prerequisites are required before Rust admission.",
+        "status": "approved"
+      },
+      "family": "metrics",
+      "implementation": {
+        "missing_primitives": [
+          "Identity-guarded container removal, definite absence read, and read-only Docker volume observation"
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "metrics.disable",
+      "stage": "blocked",
+      "swamp_proofs": [
+        {
+          "case_id": "metrics-disable-paired-preflight",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/metrics/disable/evidence/preflight.json",
+          "notes": "Registration preflight only. The PHP registration was present, the candidate module was absent, and both cleanup checks passed.",
+          "php_vs_rust_parity": false,
+          "run_id": "f3b017df-8265-4544-94d6-4070a0bf7326",
+          "verdict": "failed",
+          "verified_at": "2026-12-02T13:54:52.890Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/metrics/disable/proof.yaml"
+        }
+      ]
+    },
+    "metrics.enable": {
+      "blockers": [
+        "Shared role and publication fence.",
+        "Pinned Prometheus validation and protected Grafana delivery."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:55:47Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "15af8e9feb9ba0a475c5f127c5cc25822c61c716",
+        "brief_path": "spikes/laravel-rust-queue/analytics-metrics/metrics-enable-review.md",
+        "path": "spikes/laravel-rust-queue/analytics-metrics/metrics-enable.mmd",
+        "scope_notes": "One active managed Linux Gateway and singleton exporter plan with no previous Metrics assignment and no DNS delta. The prerequisites are required before Rust admission.",
+        "status": "approved"
+      },
+      "family": "metrics",
+      "implementation": {
+        "missing_primitives": [
+          "Typed pinned promtool validation and protected file delivery"
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "metrics.enable",
+      "stage": "blocked",
+      "swamp_proofs": [
+        {
+          "case_id": "metrics-enable-paired-preflight",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/metrics/enable/evidence/preflight.json",
+          "notes": "Registration preflight only. The PHP registration was present, the candidate module was absent, and both cleanup checks passed.",
+          "php_vs_rust_parity": false,
+          "run_id": "0c999340-a2b6-4f28-b524-d8ff89127669",
+          "verdict": "failed",
+          "verified_at": "2026-12-02T13:54:42.788Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/metrics/enable/proof.yaml"
+        }
+      ]
+    },
     "metrics.exporter_disable": {
       "blockers": [
         "Archive handler is not wired into the upgraded binary.",
         "Persistent paired Swamp proof on the upgraded runtime is pending."
       ],
       "chart": {
+        "approved_at": "2026-12-02T13:51:38Z",
+        "approved_by": "delegated-parent",
         "blob_sha": "b13be8012260452d07e5165b71ac9320b54fe05b",
         "path": "spikes/laravel-rust-queue/analytics-metrics/metrics-exporter-disable-r3-loop-closed.mmd",
-        "status": "draft"
+        "scope_notes": "Approval recorded for the reviewed chart at this blob. Runtime and proof status are recorded separately.",
+        "status": "approved"
       },
       "family": "metrics",
       "implementation": {
@@ -30,9 +149,12 @@
         "Persistent paired Swamp proof on the upgraded runtime is pending."
       ],
       "chart": {
+        "approved_at": "2026-12-02T13:51:38Z",
+        "approved_by": "delegated-parent",
         "blob_sha": "35f0fe39bd7049fc306442ea77270d79d2f78f6a",
         "path": "spikes/laravel-rust-queue/analytics-metrics/metrics-exporter-enable-r3-loop-closed.mmd",
-        "status": "draft"
+        "scope_notes": "Approval recorded for the reviewed chart at this blob. Runtime and proof status are recorded separately.",
+        "status": "approved"
       },
       "family": "metrics",
       "implementation": {
@@ -49,5 +171,5 @@
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:30:43Z"
+  "updated_at": "2026-12-02T13:59:33Z"
 }

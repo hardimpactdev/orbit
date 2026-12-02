@@ -34,3 +34,12 @@ The pinned `systemd.unit.read` can observe the loaded forwarder/table unit, acti
 ## Planned ordinary comparison
 
 `apply-one-model-forwarder` uses equivalent already-provisioned disposable Gateway, router and agent placements with synthetic keys. Independently prove the guard present, exact bridge address assigned, and no existing forwarder or current guard allow for the agent Node. Run one stock Gateway-console admission and one on the separate candidate and follow each persisted ID. Assert succeeded, admitted origin and guard digest, exact boot ordering and table/UFW effects, no key files or embedded credentials on the agent Node, guard only admitting the intended new source, and the four typed path-check outcomes. Read back the fixed copy routes locally without exercising them. Record selected owner, source/Operation IDs, concrete per-effect receipts, phase counts, elapsed time and cleanup of probe resources. Execution status is planned.
+
+## Phase 1 chart review
+
+Reviewed against upstream main `f9f06d2cb1917ed750371897a5805e0af5b797fe`. Console apply and withdrawal for one eligible Linux agent Node, with the shared router fence and bridge and outside-source readback. Host execution remains pending.
+
+The landed nftables actions use the `<node>:ai-router-forwarder` target and only the `orbit_ai_router_forwarder` table. The namespace probe must still associate its before and after counter reads with the admitted bridge. [Admission](../../../apps/gateway/app/Domain/Executor/NftTableAdmission.php)
+
+- Durable multi-node stages and matching receipt settlement are required.
+- The landed nftables actions cover the owned table and counters. They leave the source-qualified bridge probe and cleanup outstanding.

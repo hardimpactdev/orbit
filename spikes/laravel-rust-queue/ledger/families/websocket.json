@@ -8,9 +8,12 @@
         "Persistent paired Swamp proof on the upgraded runtime is pending."
       ],
       "chart": {
+        "approved_at": "2026-12-02T13:51:38Z",
+        "approved_by": "delegated-parent",
         "blob_sha": "f0ec3d4a0e838b288c692dc0ea97a4bf9207ab35",
         "path": "spikes/laravel-rust-queue/websocket-create-r2/app-create.mmd",
-        "status": "draft"
+        "scope_notes": "Approval recorded for the reviewed chart at this blob. Runtime and proof status are recorded separately.",
+        "status": "approved"
       },
       "family": "websocket",
       "implementation": {
@@ -32,9 +35,12 @@
         "Persistent paired Swamp proof on the upgraded runtime is pending."
       ],
       "chart": {
+        "approved_at": "2026-12-02T13:51:38Z",
+        "approved_by": "delegated-parent",
         "blob_sha": "2f2b5a0452af0567e11c95b5ae130b735a0ce5be",
         "path": "spikes/laravel-rust-queue/websocket-destroy-r2/app-destroy.mmd",
-        "status": "draft"
+        "scope_notes": "Approval recorded for the reviewed chart at this blob. Runtime and proof status are recorded separately.",
+        "status": "approved"
       },
       "family": "websocket",
       "implementation": {
@@ -56,9 +62,12 @@
         "Persistent paired Swamp proof on the upgraded runtime is pending."
       ],
       "chart": {
+        "approved_at": "2026-12-02T13:51:38Z",
+        "approved_by": "delegated-parent",
         "blob_sha": "bf195af10a8475d6e283b43e868fceebf8d99aae",
         "path": "spikes/laravel-rust-queue/websocket-rotate-r2/app-rotate.mmd",
-        "status": "draft"
+        "scope_notes": "Approval recorded for the reviewed chart at this blob. Runtime and proof status are recorded separately.",
+        "status": "approved"
       },
       "family": "websocket",
       "implementation": {
@@ -80,9 +89,12 @@
         "Persistent paired Swamp proof on the upgraded runtime is pending."
       ],
       "chart": {
+        "approved_at": "2026-12-02T13:51:38Z",
+        "approved_by": "delegated-parent",
         "blob_sha": "267e6a3350026dbc9778e5159bc223016199df57",
         "path": "spikes/laravel-rust-queue/websocket-sync-r2/sync.mmd",
-        "status": "draft"
+        "scope_notes": "Approval recorded for the reviewed chart at this blob. Runtime and proof status are recorded separately.",
+        "status": "approved"
       },
       "family": "websocket",
       "implementation": {
@@ -101,5 +113,5 @@
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:30:43Z"
+  "updated_at": "2026-12-02T13:51:38Z"
 }
