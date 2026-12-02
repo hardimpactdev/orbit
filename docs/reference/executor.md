@@ -535,7 +535,7 @@ On the Node, `file.read` runs no command. With `at`, the Node runs `incus file p
 
 It opens the path with `O_PATH | O_NOFOLLOW` and reads owner, group, mode and type from that descriptor, so a link answers `symlink` with the link's own owner, never the file it names.
 
-`entries` (feature `file.read_entries`) is `{"limit"}` with `limit` from 1 to 64, and it is sent alone: not with `content`, `at`, `filesystem` or `seal_to`. The path is confined: absolute, with no empty, `.` or `..` component, each component at most 255 bytes and the path at most 4096.
+`entries` (feature `file.read_entries`) is `{"limit"}` with `limit` from 1 to 64. Use `at` with feature `file.read.guest_entries` to list one path in a verified local guest. An entries read takes neither `content`, `filesystem` nor `seal_to`. The path must be absolute, with no empty, `.` or `..` component, each component at most 255 bytes and the path at most 4096.
 
 A symlink answers `listing` `{"state": "target", "target"}`. The stored text comes from `readlinkat` on the open descriptor with an empty path, so a replaced name cannot supply a different target, and the path it names is not opened. A target longer than 4096 bytes answers `{"state": "truncated"}`. A directory answers `{"state": "names", "names", "truncated"}`: its own names, `.` and `..` left out, sorted, at most `limit`. A name is never joined onto the path. A plain file answers `{"state": "absent"}`. A missing path still answers `{"state": "absent"}` for the read. An older executor refuses `entries`.
 
@@ -1665,6 +1665,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `file.read_sealed` | `file.read` | `seal_to` with `content`: the range sealed to an X25519 key, never in clear |
 | `file.read_sealed_guard` | `file.read` | Guard the opened Node file by numeric UID and whole-file size before reading a sealed range |
 | `file.read_entries` | `file.read` | `entries: {limit, after}`: a symlink target or directory names, continued with `after` |
+| `file.read.guest_entries` | `file.read` | `entries: {limit, after}` with `at` for one path in a verified local guest |
 | `hostname.ensure_at` | `hostname.ensure` | `at`: one running Incus instance's `/etc/hostname` and its kernel name in its init's UTS namespace |
 | `dotenv.ensure_at` | `dotenv.ensure` | `at`: one file of at most 1 MiB; owner from the open file; the original stays linked until verified |
 | `systemd.unit.read_guest_processes` | `systemd.unit.read` | `processes: true` with local `at` returns facts for one active invocation |
