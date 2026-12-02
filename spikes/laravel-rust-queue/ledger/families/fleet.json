@@ -4,8 +4,7 @@
   "operations": {
     "fleet.cli_converge": {
       "blockers": [
-        "Needs disposable eligible CI fixtures, pinned artifact and fixture driver.",
-        "Native validation requires an authorized Swamp session for the isolated proof repository."
+        "Needs disposable eligible CI fixtures, pinned artifact and fixture driver."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:25:43Z",
@@ -37,7 +36,7 @@
         {
           "case_id": "cli-converge-versioned-profile",
           "evidence_path": "spikes/laravel-rust-queue/swamp/fleet/cli_converge/evidence/validation.json",
-          "notes": "Local YAML/graph checks passed. Native Swamp workflow validation blocked by auth_gate_blocked/no_credential. No stock or candidate operation ran.",
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -48,8 +47,7 @@
     },
     "fleet.conn_server_rollout": {
       "blockers": [
-        "Needs an enrolled disposable Conn Server fixture and fixture driver.",
-        "Native validation requires an authorized Swamp session for the isolated proof repository."
+        "Needs an enrolled disposable Conn Server fixture and fixture driver."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:25:43Z",
@@ -80,7 +78,7 @@
         {
           "case_id": "conn-linux-explicit-dry-run",
           "evidence_path": "spikes/laravel-rust-queue/swamp/fleet/conn_server_rollout/evidence/validation.json",
-          "notes": "Local YAML/graph checks passed. Native Swamp workflow validation blocked by auth_gate_blocked/no_credential. No stock or candidate operation ran.",
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -91,8 +89,7 @@
     },
     "fleet.peer_dns": {
       "blockers": [
-        "First proof needs an isolated stock PHP worker/database, enrolled disposable peer, resolver pair and fixture driver.",
-        "Native validation requires an authorized Swamp session for the isolated proof repository."
+        "First proof needs an isolated stock PHP worker/database, enrolled disposable peer, resolver pair and fixture driver."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:25:43Z",
@@ -123,7 +120,7 @@
         {
           "case_id": "peer-dns-split-policy",
           "evidence_path": "spikes/laravel-rust-queue/swamp/fleet/peer_dns/evidence/validation.json",
-          "notes": "Local YAML/graph checks passed. Native Swamp workflow validation blocked by auth_gate_blocked/no_credential. No stock or candidate operation ran.",
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -134,8 +131,7 @@
     },
     "fleet.reboot": {
       "blockers": [
-        "Needs disposable held ordinary Linux Nodes with separate due and absent markers and fixture driver.",
-        "Native validation requires an authorized Swamp session for the isolated proof repository."
+        "Needs disposable held ordinary Linux Nodes with separate due and absent markers and fixture driver."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:25:43Z",
@@ -166,7 +162,7 @@
         {
           "case_id": "held-boot-assessment",
           "evidence_path": "spikes/laravel-rust-queue/swamp/fleet/reboot/evidence/validation.json",
-          "notes": "Local YAML/graph checks passed. Native Swamp workflow validation blocked by auth_gate_blocked/no_credential. No stock or candidate operation ran.",
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -177,8 +173,7 @@
     },
     "fleet.rollout": {
       "blockers": [
-        "Needs a verified serving release, two eligible observer-only Nodes and fixture driver.",
-        "Native validation requires an authorized Swamp session for the isolated proof repository."
+        "Needs a verified serving release, two eligible observer-only Nodes and fixture driver."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:25:43Z",
@@ -209,7 +204,7 @@
         {
           "case_id": "observer-delivery-in-order",
           "evidence_path": "spikes/laravel-rust-queue/swamp/fleet/rollout/evidence/validation.json",
-          "notes": "Local YAML/graph checks passed. Native Swamp workflow validation blocked by auth_gate_blocked/no_credential. No stock or candidate operation ran.",
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -221,5 +216,5 @@
   },
   "owner_instance": "mig-instance-fleet",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:25:43Z"
+  "updated_at": "2026-12-02T13:28:31Z"
 }

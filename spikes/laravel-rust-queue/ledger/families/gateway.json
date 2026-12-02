@@ -4,8 +4,7 @@
   "operations": {
     "gateway.release": {
       "blockers": [
-        "The nested checkout has no adopted release layout. Needs an isolated stopped-old fixture, exact refusal transport and fixture driver.",
-        "Native validation requires an authorized Swamp session for the isolated proof repository."
+        "The nested checkout has no adopted release layout. Needs an isolated stopped-old fixture, exact refusal transport and fixture driver."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:25:43Z",
@@ -35,7 +34,7 @@
         {
           "case_id": "retained-recovery-protocol-refusal",
           "evidence_path": "spikes/laravel-rust-queue/swamp/gateway/release/evidence/validation.json",
-          "notes": "Local YAML/graph checks passed. Native Swamp workflow validation blocked by auth_gate_blocked/no_credential. No stock or candidate operation ran.",
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -47,5 +46,5 @@
   },
   "owner_instance": "mig-instance-fleet",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:25:43Z"
+  "updated_at": "2026-12-02T13:28:31Z"
 }

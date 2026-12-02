@@ -6,7 +6,6 @@
       "blockers": [
         "App-prod publisher with staged Caddy validation and exact inode promotion, scoped production environment and credential custody, member and root-mount qualification, recursive submodule and origin observations, optional SQLite and Vite+ contracts.",
         "Isolated stock fixture driver pending.",
-        "Native Swamp validation: auth_gate_blocked/no_credential.",
         "Task-check CI planner has no spikes/ source-root mapping."
       ],
       "chart": {
@@ -36,7 +35,7 @@
         {
           "case_id": "production-clone-private-preview",
           "evidence_path": null,
-          "notes": "Local YAML, dependency and shell checks passed. Native workflow validation blocked at account gate. No stock or candidate execution.",
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -48,7 +47,6 @@
     "instance.complete": {
       "blockers": [
         "The disposable fixture driver must be implemented and staged under the shared fleet lock.",
-        "Nested Swamp repo initialization is blocked by auth_gate_blocked (no_credential).",
         "R5 requires prepared clone and correlated zero-order, zero-receipt and zero-product-Swamp observations. Candidate requires the R5 Gateway binding."
       ],
       "chart": {
@@ -78,7 +76,7 @@
         {
           "case_id": "instance-complete-no-work-stock",
           "evidence_path": "spikes/laravel-rust-queue/swamp/instance/complete/evidence/phase-1-preflight.json",
-          "notes": "Stock scaffold. Native execution is pending.",
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -88,7 +86,7 @@
         {
           "case_id": "instance-complete-composed-stock",
           "evidence_path": null,
-          "notes": "Composed R1 uses product Swamp in the stock PHP path. Approved chart path is instance-create-register/complete.mmd.",
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver. Composed R1 uses product Swamp in the stock PHP path. Approved chart is instance-create-register/complete.mmd.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -101,7 +99,6 @@
       "blockers": [
         "Shared bridge endpoint ownership reconciliation, stock all-occurrence/reference/metadata guest dotenv edits, guest try-restart, and Laravel cache clear as the app account.",
         "Isolated stock fixture driver pending.",
-        "Native Swamp validation: auth_gate_blocked/no_credential.",
         "Task-check CI planner has no spikes/ source-root mapping."
       ],
       "chart": {
@@ -131,7 +128,7 @@
         {
           "case_id": "container-sync-sets-one-stored-key",
           "evidence_path": null,
-          "notes": "Local YAML, dependency and shell checks passed. Native workflow validation blocked at account gate. No stock or candidate execution.",
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -142,8 +139,7 @@
     },
     "instance.create": {
       "blockers": [
-        "The disposable fixture driver must be implemented and staged under the shared fleet lock.",
-        "Nested Swamp repo initialization is blocked by auth_gate_blocked (no_credential)."
+        "The disposable fixture driver must be implemented and staged under the shared fleet lock."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:27:43Z",
@@ -176,7 +172,7 @@
         {
           "case_id": "instance-create-stock",
           "evidence_path": null,
-          "notes": "Stock scaffold. Native execution is pending.",
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -187,8 +183,7 @@
     },
     "instance.deploy": {
       "blockers": [
-        "The disposable fixture driver must be implemented and staged under the shared fleet lock.",
-        "Nested Swamp repo initialization is blocked by auth_gate_blocked (no_credential)."
+        "The disposable fixture driver must be implemented and staged under the shared fleet lock."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:23:06Z",
@@ -219,7 +214,7 @@
         {
           "case_id": "instance-deploy-php-host-fast-forward",
           "evidence_path": null,
-          "notes": "Current-pin stock PHP scaffold. Native execution remains pending.",
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -231,7 +226,6 @@
     "instance.destroy": {
       "blockers": [
         "Isolated stock fixture driver pending.",
-        "Native Swamp validation: auth_gate_blocked/no_credential.",
         "Task-check CI planner has no spikes/ source-root mapping."
       ],
       "chart": {
@@ -259,7 +253,7 @@
         {
           "case_id": "force-destroy-development-clone",
           "evidence_path": null,
-          "notes": "Local YAML, dependency and shell checks passed. Native workflow validation blocked at account gate. No stock or candidate execution.",
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -272,7 +266,6 @@
       "blockers": [
         "Same-descriptor regular/nonlink expected UID and 1 MiB whole-file guard before reading or hashing, including growth checks and range identity.",
         "Isolated stock fixture driver pending.",
-        "Native Swamp validation: auth_gate_blocked/no_credential.",
         "Task-check CI planner has no spikes/ source-root mapping."
       ],
       "chart": {
@@ -302,7 +295,7 @@
         {
           "case_id": "host-env-import-adopts-owned-file",
           "evidence_path": null,
-          "notes": "Local YAML, dependency and shell checks passed. Native workflow validation blocked at account gate. No stock or candidate execution.",
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -313,8 +306,7 @@
     },
     "instance.finalize": {
       "blockers": [
-        "The disposable fixture driver must be implemented and staged under the shared fleet lock.",
-        "Nested Swamp repo initialization is blocked by auth_gate_blocked (no_credential)."
+        "The disposable fixture driver must be implemented and staged under the shared fleet lock."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:27:43Z",
@@ -344,7 +336,7 @@
         {
           "case_id": "instance-finalize-stock",
           "evidence_path": null,
-          "notes": "Stock scaffold. Native execution is pending.",
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -356,7 +348,6 @@
     "instance.fleet": {
       "blockers": [
         "The disposable fixture driver must be implemented and staged under the shared fleet lock.",
-        "Nested Swamp repo initialization is blocked by auth_gate_blocked (no_credential).",
         "Gateway receipt-header forwarding and checked PHP settlement are pending. A Swamp-free lifecycle requires a Start binding."
       ],
       "chart": {
@@ -384,7 +375,7 @@
         {
           "case_id": "instance-fleet-stock",
           "evidence_path": null,
-          "notes": "Stock scaffold. Native execution is pending.",
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -397,7 +388,6 @@
       "blockers": [
         "Full guest unit/link/listener ownership observation, shared bridge ownership reconciliation, exact mailer edit semantics, durable guest activation obligations, guest try-restart and app-account cache clear.",
         "Isolated stock fixture driver pending.",
-        "Native Swamp validation: auth_gate_blocked/no_credential.",
         "Task-check CI planner has no spikes/ source-root mapping."
       ],
       "chart": {
@@ -427,7 +417,7 @@
         {
           "case_id": "development-mail-delivers-through-socket",
           "evidence_path": null,
-          "notes": "Local YAML, dependency and shell checks passed. Native workflow validation blocked at account gate. No stock or candidate execution.",
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -440,7 +430,6 @@
       "blockers": [
         "Fresh image launch and runtime preparation, exact checkout transfer and comparison, identity-bound retention and recovery, validated forward and reverse publication. Non-default agent/T3 registration requires independent qualification.",
         "Isolated stock fixture driver pending.",
-        "Native Swamp validation: auth_gate_blocked/no_credential.",
         "Task-check CI planner has no spikes/ source-root mapping."
       ],
       "chart": {
@@ -470,7 +459,7 @@
         {
           "case_id": "host-default-migrates-with-first-seed",
           "evidence_path": null,
-          "notes": "Local YAML, dependency and shell checks passed. Native workflow validation blocked at account gate. No stock or candidate execution.",
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -483,7 +472,6 @@
       "blockers": [
         "Revision-guarded guest file edits/deletes, standalone guest daemon-reload, guest try-restart and complete unit/link/listener checks. Remote detach adds bridge ownership, UFW and NO_PROXY work.",
         "Isolated stock fixture driver pending.",
-        "Native Swamp validation: auth_gate_blocked/no_credential.",
         "Task-check CI planner has no spikes/ source-root mapping."
       ],
       "chart": {
@@ -513,7 +501,7 @@
         {
           "case_id": "detach-one-local-proxy-preserves-sibling",
           "evidence_path": null,
-          "notes": "Local YAML, dependency and shell checks passed. Native workflow validation blocked at account gate. No stock or candidate execution.",
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -526,7 +514,6 @@
       "blockers": [
         "Scoped Phpactor build as the guest agent, same-directory fingerprint rename as agent, snapshot rename and guarded seed promotion/recovery.",
         "Isolated stock fixture driver pending.",
-        "Native Swamp validation: auth_gate_blocked/no_credential.",
         "Task-check CI planner has no spikes/ source-root mapping."
       ],
       "chart": {
@@ -556,7 +543,7 @@
         {
           "case_id": "php-index-retakes-same-commit-seed",
           "evidence_path": null,
-          "notes": "Local YAML, dependency and shell checks passed. Native workflow validation blocked at account gate. No stock or candidate execution.",
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -567,8 +554,7 @@
     },
     "instance.register": {
       "blockers": [
-        "The disposable fixture driver must be implemented and staged under the shared fleet lock.",
-        "Nested Swamp repo initialization is blocked by auth_gate_blocked (no_credential)."
+        "The disposable fixture driver must be implemented and staged under the shared fleet lock."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:27:43Z",
@@ -597,7 +583,7 @@
         {
           "case_id": "instance-register-stock",
           "evidence_path": null,
-          "notes": "Stock scaffold. Native execution is pending.",
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -610,7 +596,6 @@
       "blockers": [
         "PostgreSQL catalog availability read and OID/name-matched fence clearance transaction; staged Caddy validation and exact promotion for general publication.",
         "Isolated stock fixture driver pending.",
-        "Native Swamp validation: auth_gate_blocked/no_credential.",
         "Task-check CI planner has no spikes/ source-root mapping."
       ],
       "chart": {
@@ -640,7 +625,7 @@
         {
           "case_id": "restore-interrupted-postgresql-removal",
           "evidence_path": null,
-          "notes": "Local YAML, dependency and shell checks passed. Native workflow validation blocked at account gate. No stock or candidate execution.",
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -651,8 +636,7 @@
     },
     "instance.rollback": {
       "blockers": [
-        "The disposable fixture driver must be implemented and staged under the shared fleet lock.",
-        "Nested Swamp repo initialization is blocked by auth_gate_blocked (no_credential)."
+        "The disposable fixture driver must be implemented and staged under the shared fleet lock."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:23:06Z",
@@ -684,7 +668,7 @@
         {
           "case_id": "instance-rollback-php-retained-app-prod",
           "evidence_path": null,
-          "notes": "Current-pin stock PHP scaffold. Native execution remains pending.",
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -697,7 +681,6 @@
       "blockers": [
         "Approved scoped setup runner with account, cwd, environment, argument, deadline, replay and redacted receipt guarantees for nonempty lists.",
         "Isolated stock fixture driver pending.",
-        "Native Swamp validation: auth_gate_blocked/no_credential.",
         "Task-check CI planner has no spikes/ source-root mapping."
       ],
       "chart": {
@@ -727,7 +710,7 @@
         {
           "case_id": "project-setup-stops-at-first-failure",
           "evidence_path": null,
-          "notes": "Local YAML, dependency and shell checks passed. Native workflow validation blocked at account gate. No stock or candidate execution.",
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -740,7 +723,6 @@
       "blockers": [
         "TLS-bound Incus remote management, remote volume and instance push/refresh with remapped devices, and snapshot rename preserving creation time.",
         "Isolated stock fixture driver pending.",
-        "Native Swamp validation: auth_gate_blocked/no_credential.",
         "Task-check CI planner has no spikes/ source-root mapping."
       ],
       "chart": {
@@ -770,7 +752,7 @@
         {
           "case_id": "ci-runner-converge-copies-one-seed",
           "evidence_path": null,
-          "notes": "Local YAML, dependency and shell checks passed. Native workflow validation blocked at account gate. No stock or candidate execution.",
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -781,8 +763,7 @@
     },
     "instance.server_switch": {
       "blockers": [
-        "The disposable fixture driver must be implemented and staged under the shared fleet lock.",
-        "Nested Swamp repo initialization is blocked by auth_gate_blocked (no_credential)."
+        "The disposable fixture driver must be implemented and staged under the shared fleet lock."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:23:06Z",
@@ -813,7 +794,7 @@
         {
           "case_id": "instance-server-switch-php-recorded-stopped",
           "evidence_path": null,
-          "notes": "Current-pin stock PHP scaffold. Native execution remains pending.",
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -824,8 +805,7 @@
     },
     "instance.sleep": {
       "blockers": [
-        "The disposable fixture driver must be implemented and staged under the shared fleet lock.",
-        "Nested Swamp repo initialization is blocked by auth_gate_blocked (no_credential)."
+        "The disposable fixture driver must be implemented and staged under the shared fleet lock."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:23:06Z",
@@ -852,7 +832,7 @@
         {
           "case_id": "instance-sleep-php-signed-routed",
           "evidence_path": null,
-          "notes": "Current-pin stock PHP scaffold. Native execution remains pending.",
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -873,8 +853,7 @@
     },
     "instance.start": {
       "blockers": [
-        "The disposable fixture driver must be implemented and staged under the shared fleet lock.",
-        "Nested Swamp repo initialization is blocked by auth_gate_blocked (no_credential)."
+        "The disposable fixture driver must be implemented and staged under the shared fleet lock."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:23:06Z",
@@ -905,7 +884,7 @@
         {
           "case_id": "instance-start-php-conn-owned-stopped-clone",
           "evidence_path": null,
-          "notes": "Current-pin stock PHP scaffold. Native execution remains pending.",
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -918,7 +897,6 @@
       "blockers": [
         "Account-equivalent host file writer and link/ownership parity, numeric standalone group readback or equivalent comparison, and private content retention and cleanup decision.",
         "Isolated stock fixture driver pending.",
-        "Native Swamp validation: auth_gate_blocked/no_credential.",
         "Task-check CI planner has no spikes/ source-root mapping."
       ],
       "chart": {
@@ -948,7 +926,7 @@
         {
           "case_id": "development-host-sync-publishes-exact-env",
           "evidence_path": null,
-          "notes": "Local YAML, dependency and shell checks passed. Native workflow validation blocked at account gate. No stock or candidate execution.",
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -961,7 +939,6 @@
       "blockers": [
         "Git-aware overlay/exclusions and private transport, identity-bound discard and retirement, selected setup runner, staged Caddy validation and exact promotion. Published native Schedules require Swamp lifecycle support.",
         "Isolated stock fixture driver pending.",
-        "Native Swamp validation: auth_gate_blocked/no_credential.",
         "Task-check CI planner has no spikes/ source-root mapping."
       ],
       "chart": {
@@ -991,7 +968,7 @@
         {
           "case_id": "host-checkout-transfers-private-route",
           "evidence_path": null,
-          "notes": "Local YAML, dependency and shell checks passed. Native workflow validation blocked at account gate. No stock or candidate execution.",
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -1002,8 +979,7 @@
     },
     "instance.unregister": {
       "blockers": [
-        "The disposable fixture driver must be implemented and staged under the shared fleet lock.",
-        "Nested Swamp repo initialization is blocked by auth_gate_blocked (no_credential)."
+        "The disposable fixture driver must be implemented and staged under the shared fleet lock."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:27:43Z",
@@ -1030,7 +1006,7 @@
         {
           "case_id": "instance-unregister-stock",
           "evidence_path": null,
-          "notes": "Stock scaffold. Native execution is pending.",
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -1042,7 +1018,6 @@
     "instance.wake": {
       "blockers": [
         "The disposable fixture driver must be implemented and staged under the shared fleet lock.",
-        "Nested Swamp repo initialization is blocked by auth_gate_blocked (no_credential).",
         "Rust-owned PHP boot handoff, journal reconciliation, and callback delivery require a recoverable runtime design."
       ],
       "chart": {
@@ -1070,7 +1045,7 @@
         {
           "case_id": "instance-wake-php-frozen-web",
           "evidence_path": null,
-          "notes": "Current-pin stock PHP scaffold. Native execution remains pending.",
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -1082,5 +1057,5 @@
   },
   "owner_instance": "mig-instance-fleet",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:27:43Z"
+  "updated_at": "2026-12-02T13:28:31Z"
 }
