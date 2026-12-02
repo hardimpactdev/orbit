@@ -5,7 +5,8 @@
 //! - [`container_ensure`] (`docker.container.ensure`): one container, running, stopped or absent. With `create` it can
 //!   create a missing container from a pinned image.
 //! - [`container_restart`] (`docker.container.restart`): one restart of one container, at most once per order.
-//! - [`container_read`] (`docker.container.read`): one container's run, status and image; it changes nothing.
+//! - [`container_read`] (`docker.container.read`): one container's run, status and image. With `labels`, also the named
+//!   labels and the networks it is attached to, when that answer fits one reply. It changes nothing.
 //! - [`image_ensure`] (`docker.image.ensure`): one image at a named digest, present or absent.
 //! - [`volume_ensure`] (`docker.volume.ensure`): one named volume, present or absent. The order decides retention and names its labels.
 //!
@@ -23,7 +24,9 @@ mod volume;
 mod tests;
 
 pub use api::NodeSystem;
-pub use container::{container_ensure, container_read, container_restart, Attempt, Container, Restart};
+pub use container::{
+    container_ensure, container_read, container_restart, Attempt, Container, Restart,
+};
 pub use image::image_ensure;
 pub use volume::volume_ensure;
 
@@ -55,10 +58,20 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (7, "docker.container.ensure", &["docker.container.parity"]),
         // `docker.container.restart` takes `parity` and its `image`, `expect` and `restart_seconds`: the container branch of
         // `process.restart`.
-        (7, "docker.container.restart", &["docker.container.restart_parity"]),
+        (
+            7,
+            "docker.container.restart",
+            &["docker.container.restart_parity"],
+        ),
         // `docker.container.read` takes `replay: "first"`, as `systemd.unit.read` does.
         (7, "docker.container.read", &["docker.container.read_replay"]),
         // `docker.container.ensure` takes `create`, and with it a pinned image reference, mounts and an env file.
         (7, "docker.container.ensure", &["docker.container.create"]),
+        // `docker.container.read` takes `labels`: the named labels, and the networks the container is attached to.
+        (
+            7,
+            "docker.container.read",
+            &["docker.container.read_membership"],
+        ),
     ]
 }

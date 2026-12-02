@@ -157,6 +157,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `http.probe` | One HTTP answer, read with a bounded wait and a typed expectation, on the Node or in one Incus instance's network namespace (feature `http.probe.at`) | Built | The Caddy read-back of `route.withdraw_site`; the readiness waits of `instance.t3` and `instance.fleet_ready` |
 | `incus.acl.ensure` | One network ACL | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.acl.read` | One network ACL: its owner, description, configuration, rules, users and ETag, or its absence, read only | Built; [its contract](#incusaclread) | The read a flow takes before it writes that ACL |
+| `incus.config.ensure` | Sets the given keys on one existing instance and does not clear omitted keys | Built; [its contract](#incusconfigensure) | The `environment.NO_PROXY` and `environment.no_proxy` keys `instance.node_service_detach` sets on a running instance |
 | `incus.device.ensure` | One device of one Incus instance | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.instance.ensure` | One Incus instance: copied from a snapshot, running, stopped or absent. Features: a forced stop from `Frozen` (`incus.instance.stop_frozen`), a socket inside a root (`incus.socket_root`), `config` (`incus.instance.ensure_config`), [the id-map shift](#the-id-map-shift) (`incus.instance.unshift`) | Built; [its contract](#the-incus-family) | The copy in `instance.clone`, `instance.start`, `instance.stop`, the removal in `instance.destroy`, the guest starts of `instance.fleet_ready` |
 | `incus.instance.read` | The state, configuration and snapshots of one Incus instance, read only; with `expanded` (feature `incus.instance.read_expanded`) its type, `ephemeral` and expanded disks; with `ready` (`incus.instance.read_ready`) after Incus is ready; with `devices` (`incus.instance.read_devices`); also inside a root (`incus.socket_root`) | Built; [its contract](#the-incus-family) | The seed choice of `instance.clone`; the machine id read of `instance.prepare` |
@@ -2123,6 +2124,18 @@ The bridge writer also keeps host files and reads Docker's DNAT table. Those are
 
 It meets the [five conditions](#what-a-primitive-may-be): one network ACL, no Orbit name, the project and name from the Gateway, read only, and one fixed request.
 
+#### incus.config.ensure
+
+`incus.config.ensure` sets the given keys and does not clear omitted keys. It takes `project`, `instance`, `config`, `timeout_ms` (1000 to 600000) and optionally `socket`, checked as `incus.device.ensure` checks the project, instance, socket and time limit. `config` is a non-empty map. Each key is one of `limits.cpu`, `limits.processes`, `limits.memory`, `limits.memory.swap`, `boot.autostart`, `environment.NO_PROXY` or `environment.no_proxy`, with the value grammar `incus.instance.ensure` already uses for those keys. An empty map, an empty value, a key outside that list, a padded value, or an unknown field fails `incus.input_invalid` before any request. `security.*`, `raw.*`, `user.*` and `volatile.*` stay refused.
+
+The instance must already exist. This action never creates, starts or stops one, and it takes no source snapshot. A missing instance fails `incus.instance_missing`.
+
+It sends `GET /1.0/instances/<instance>?project=<project>`. An answer for another name fails `incus.api_failed` and writes nothing. When every given key already holds its value, it answers 0 and sends no further request. Otherwise it sends `PATCH` of `{"config": <the given keys>}` under the `ETag` it read, which sets those keys and does not clear omitted keys or any other field, then reads the instance again. A read-back that does not hold every key fails `incus.not_converged`. A repeat that finds the keys right answers 0.
+
+`incus.instance.ensure` still sets configuration only on a copy that records its source. A running instance whose proxy exclusions change, such as the `environment.NO_PROXY` and `environment.no_proxy` keys of `instance.node_service_detach`, uses this action. The Gateway chooses the values.
+
+It meets the [five conditions](#what-a-primitive-may-be): one instance's selected keys, set only, no Orbit name, the project, instance and keys from the Gateway, desired state with a read-back, and two fixed requests.
+
 #### Caller steps
 
 These are the Incus steps of `instance.connection_environment`, `instance.node_service_detach`, `instance.php_index`, the bridge writer and the container-host bootstrap, against the primitives that hold them. A step this table does not name yet has no primitive.
@@ -2130,6 +2143,7 @@ These are the Incus steps of `instance.connection_environment`, `instance.node_s
 | Step | Primitive |
 | --- | --- |
 | Read one network ACL | `incus.acl.read` |
+| Set selected configuration keys on an existing instance, such as `environment.NO_PROXY` on a running instance | `incus.config.ensure` |
 | Write one network ACL, including the bridge writer's rules once the Gateway has chosen them | `incus.acl.ensure` |
 | The bridge writer's host files and its read of Docker's DNAT table | Not an Incus resource |
 | Read an instance, including its snapshot names and creation times | `incus.instance.read` |
@@ -2227,7 +2241,7 @@ The `docker` family (`crates/docker`) holds the Docker primitives of the [catalo
 | Action | Input | What it does |
 | --- | --- | --- |
 | `docker.container.ensure` | `name`, `state` (`running`, `stopped` or `absent`), `timeout_seconds` (1 to 600), and optionally `stop_seconds`, `force` and `socket`; with `parity` (feature `docker.container.parity`) also `image`; with `create` (feature `docker.container.create`) `image`, `mounts` and `env` | Converges one container to the state, reads it back, and answers its changes (`applied`). Without `create` it does not create a container. See below for `parity` and for `create`. |
-| `docker.container.read` | `name`, `timeout_seconds` (1 to 600), and optionally `socket` and `replay: "first"` | Answers the container's `{"id", "started_at", "status", "image"}` as JSON (`output`). Reads only, outside the journal unless `replay` asks for it. See below. |
+| `docker.container.read` | `name`, `timeout_seconds` (1 to 600), and optionally `socket` and `replay: "first"`; with `labels` (feature `docker.container.read_membership`) the label names to return | Answers `{"id", "started_at", "status", "image"}`, and with `labels` also `labels` and `networks`. Reads only, outside the journal unless `replay` asks for it. See below. |
 | `docker.container.restart` | `name`, `timeout_seconds` (1 to 600), and optionally `stop_seconds` and `socket`; with `parity` (feature `docker.container.restart_parity`) `image`, `expect` and `restart_seconds` instead of `stop_seconds` | Restarts the container at most once per order and answers `{"restarted", "started_at"}` (`output`), under `parity` `{"restarted", "id", "started_at"}`. See below for `parity`. |
 | `docker.image.ensure` | `name`, `digest`, `state` (`present` or `absent`), `timeout_seconds` (1 to 600), and optionally `socket` | Converges one image to the digest the order names: `present` pulls only when that digest is not local, and `absent` removes that image. See below. |
 | `docker.volume.ensure` | `name`, `labels`, `state` (`present` or `absent`), `timeout_seconds` (1 to 600), and optionally `socket` | Converges one named volume: `present` creates a missing one with the order's labels, and `absent` removes it only when unused and those labels match. See below. |
@@ -2325,6 +2339,20 @@ As the Docker client of `docker container inspect`, any 2xx or 3xx answer carrie
 
 With `"replay": "first"` (feature `docker.container.read_replay`) the journal keeps its first answer for every later delivery of its order ([Journaled reads](#journaled-reads)).
 
+`labels` (feature `docker.container.read_membership`) is the list of label names to return. An order without it answers only `id`, `started_at`, `status` and `image`. An executor reports the feature. An older executor refuses the field, so a flow sends it only to a Node that reports it.
+
+The list holds 0 to 32 names. Each name is 1 to 256 bytes, with no whitespace or control character, and no name is repeated. Any other shape fails `docker.input_invalid` before any request. An explicit `null` fails the same way. A positional order has no slot for `labels`, and an added element is still refused.
+
+With `labels`, the same inspect also answers `labels` and `networks`. `labels` holds each named label the container has, and no other. A named label that is missing or `null` is left out. `networks` is the network names the container is attached to, sorted by name. No attachment answers `[]`.
+
+Nothing else from the inspect is copied. Environment, other labels, addresses and the remaining fields stay out of the result. They also stay out of a failure's detail, which is the only line the executor logs. A `Labels` value that is not an object, a named label that is not a string, or a `Networks` value that is not an object fails `docker.container_missing`.
+
+With `labels`, the answer must fit one reply. Its JSON string encoding, escapes included, is at most 60 KiB (`relay::MAX_OUTPUT_BYTES`: the relay's 64 KiB reply bound less 4 KiB for the reply's other fields). A larger answer fails `docker.output_too_large` and returns none of the label values or network names.
+
+`replay: "first"` journals that answer, including `labels` and `networks` when the order names `labels`. A later delivery returns the recorded answer and does not inspect again. The two fields may be set together. Without `labels`, a replay still answers the four fields above.
+
+The read still meets the [five conditions](#what-a-primitive-may-be). It reads one container and changes nothing. The order sends the name and the label names. The request stays the one fixed inspect.
+
 #### Restart parity
 
 `"parity": true` keeps the container restart of `process.restart`. An executor with the docker family reports the `docker.container.restart_parity` feature; agent `0.46.0` and earlier do not, and refuse the field, so a flow that replaces that action sends a parity order only to a Node that reports it.
@@ -2413,6 +2441,7 @@ An executor with the `docker` family reports these features (`orbit_executor_doc
 | `docker.container.restart_parity` | `docker.container.restart` | `parity` and its `image`, `expect` and `restart_seconds` |
 | `docker.container.read_replay` | `docker.container.read` | `replay: "first"` |
 | `docker.container.create` | `docker.container.ensure` | `create`, and with it `image`, `mounts` and `env` |
+| `docker.container.read_membership` | `docker.container.read` | `labels`: the names to return, and with them the container's networks |
 
 ### The instance family
 

@@ -959,6 +959,7 @@ mod tests {
         assert!(fenced(Action::GitRefEnsure), "GitRefEnsure is fenced");
         assert!(fenced(Action::HostnameEnsure), "HostnameEnsure is fenced");
         assert!(fenced(Action::IncusAclEnsure), "IncusAclEnsure is fenced");
+        assert!(fenced(Action::IncusConfigEnsure), "IncusConfigEnsure is fenced");
         assert!(fenced(Action::IncusDeviceEnsure), "IncusDeviceEnsure is fenced");
         assert!(fenced(Action::IncusInstanceEnsure), "IncusInstanceEnsure is fenced");
         assert!(fenced(Action::IncusVolumeEnsure), "IncusVolumeEnsure is fenced");
