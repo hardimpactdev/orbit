@@ -45,20 +45,36 @@ def observe(expected_events=None):
     return state
 
 
-def request(method, path, body=None, key=None, source="127.0.0.1"):
+def request(method, path, body=None, key=None, source="127.0.0.1", *, mcp=False):
     headers = {"Accept": "application/json"}
     if body is not None:
         headers["Content-Type"] = "application/json"
     if key is not None:
         headers["Idempotency-Key"] = key
+    if mcp:
+        headers["Accept"] = "application/json, text/event-stream"
     connection = HTTPConnection("127.0.0.1", 18431, timeout=5, source_address=(source, 0))
     try:
-        connection.request(method, "/api/v1/" + path,
+        connection.request(method, "/mcp" if mcp else "/api/v1/" + path,
                            body=None if body is None else json.dumps(body).encode(), headers=headers)
         response = connection.getresponse()
         return response.status, json.load(response)
     finally:
         connection.close()
+
+
+def role_tool(method, target, body, key, source="127.0.0.1"):
+    removing = method == "DELETE"
+    arguments = {"node": target, "Idempotency-Key": key, **body}
+    if removing:
+        arguments["role"] = "agent"
+    status, payload = request("POST", "", {
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "node-role-remove" if removing else "node-role-add", "arguments": arguments},
+    }, source=source, mcp=True)
+    require(status == 200 and "result" in payload, f"MCP tool call returned HTTP {status}")
+    tool = payload["result"]
+    return tool.get("isError", False), json.loads(tool["content"][0]["text"])
 
 
 def refusal(method, path, body, status, code, key=None):
@@ -80,6 +96,10 @@ def exercise(method, path, body, expected_target, expected_result):
     subprocess.check_call([*fixture, "hold", case])
     try:
         refusal(method, path, body, 409, "operation.target_busy", key)
+        if before.get("live_notices_verified"):
+            failed, held = role_tool(method, before["target"]["id"], body, key)
+            require(failed and (held["status"], held["error"]["code"]) == (409, "operation.target_busy"),
+                    "MCP used the shared Node writer hold")
     finally:
         subprocess.check_call([*fixture, "release", case])
     require(observe() == before, "shared Node writer hold released after refusal")
@@ -118,6 +138,8 @@ def exercise(method, path, body, expected_target, expected_result):
     replay_status, replay = request(method, path, body, key)
     require(replay_status == 202 and replay["data"] == receipt, "keyed replay")
     if after.get("live_notices_verified"):
+        failed, tool = role_tool(method, before["target"]["id"], body, key)
+        require(not failed and tool["data"] == receipt, "MCP replay returned the HTTP receipt")
         time.sleep(0.3)
     require(observe(expected_events) == after, "replay preserved persisted state")
     changed = ({**body, "purge_data": True} if method == "DELETE"
@@ -131,7 +153,7 @@ def exercise(method, path, body, expected_target, expected_result):
         "neighbor_unchanged": True, "product_swamp_run": False,
         "queued_jobs": after["jobs"],
         "engine_steps": after["engine_steps"],
-        **({"live_notices_verified": True} if after.get("live_notices_verified") else {}),
+        **({"live_notices_verified": True, "mcp_parity_verified": True} if after.get("live_notices_verified") else {}),
         **({"node_updated": event_payload} if event_payload is not None else {}),
     }
 
