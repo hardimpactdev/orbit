@@ -1,0 +1,96 @@
+id: bf784787-4b89-42c6-a456-596e2c32a4e7
+name: fixture-noop-one-round-trip
+version: 1
+description: Prove one ordinary executor no-op on an already enrolled disposable fixture.
+inputs:
+  type: object
+  properties:
+    job:
+      type: string
+      pattern: '^/srv/inner-pool/orbit-4225-complete-build[.][a-zA-Z0-9]+/executor-proof-10ca914a[.][a-zA-Z0-9]+$'
+    leg: {type: string, enum: [php, rust]}
+  required: [job, leg]
+jobs:
+  - name: executor-proof
+    steps:
+      - name: qualify
+        task:
+          <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
+          behaviorName: '${{ "executor-proof-qualify-" + inputs.leg }}'
+          inputs:
+            env: &env {JOB: '${{ inputs.job }}', LEG: '${{ inputs.leg }}'}
+            run: 'python3 "$JOB/harness/fixture.py" "$JOB" "$LEG" qualify'
+      - name: eligible
+        dependsOn: [{step: qualify, condition: &ok {type: succeeded}}]
+        task:
+          type: assert
+          expr: 'steps.qualify.outputs.stdout.contains(''"ready":true'') && steps.qualify.outputs.stdout.contains(''"serving_reverb":1'')'
+          message: The pinned and enrolled fixture has one serving Reverb and an authorized observer and listener.
+          severity: high
+      - name: round-trip
+        dependsOn: [{step: eligible, condition: *ok}]
+        task:
+          <<: *command
+          behaviorName: '${{ "executor-proof-round-trip-" + inputs.leg }}'
+          inputs:
+            env: *env
+            run: 'python3 "$JOB/harness/fixture.py" "$JOB" "$LEG" act'
+      - name: durable-receipt
+        dependsOn: [{step: round-trip, condition: *ok}]
+        task:
+          type: assert
+          expr: >-
+            steps["round-trip"].outputs.stdout.contains('"owner":"' + inputs.leg + '"') &&
+            steps["round-trip"].outputs.stdout.contains('"operation_count":1') &&
+            steps["round-trip"].outputs.stdout.contains('"status":"succeeded"') &&
+            steps["round-trip"].outputs.stdout.contains('"code":null') &&
+            steps["round-trip"].outputs.stdout.contains('"binding":true') &&
+            steps["round-trip"].outputs.stdout.contains('"first_receipt":true') &&
+            !steps["round-trip"].outputs.stdout.contains('"accepted_ms":null') &&
+            steps["round-trip"].outputs.stdout.contains('"child_count":0') &&
+            steps["round-trip"].outputs.stdout.contains('"attempts":0') &&
+            steps["round-trip"].outputs.stdout.contains('"has_workflow":false')
+          message: The chosen owner settles one version-1 Node proof using the accepted and first durable result.
+          severity: high
+      - name: one-execution
+        dependsOn: [{step: durable-receipt, condition: *ok}]
+        task:
+          type: assert
+          expr: >-
+            steps["round-trip"].outputs.stdout.contains('"signed_publishes":1') &&
+            steps["round-trip"].outputs.stdout.contains('"valkey_pushes":2') &&
+            steps["round-trip"].outputs.stdout.contains('"blpop_attempts":2') &&
+            steps["round-trip"].outputs.stdout.contains('"journal_open":1') &&
+            steps["round-trip"].outputs.stdout.contains('"journal_done":1') &&
+            steps["round-trip"].outputs.stdout.contains('"journal_matches":true') &&
+            steps["round-trip"].outputs.stdout.contains('"stable_reverb_listener":true') &&
+            steps["round-trip"].outputs.stdout.contains('"unchanged_host":true')
+          message: The one signed exposure and two replies correspond to one journal execution and unchanged resources.
+          severity: high
+      - name: redacted-notices
+        dependsOn: [{step: one-execution, condition: *ok}]
+        task:
+          type: assert
+          expr: >-
+            steps["round-trip"].outputs.stdout.contains('"notices":[["operation.created",1,"queued","orbit"],["operation.updated",2,"running","operation.') &&
+            steps["round-trip"].outputs.stdout.contains('["operation.updated",2,"running","orbit"],["operation.updated",3,"succeeded","operation.') &&
+            steps["round-trip"].outputs.stdout.contains('["operation.updated",3,"succeeded","orbit"]]')
+          message: Both paths publish the normal redacted creation, running and terminal notices.
+          severity: high
+  - name: cleanup
+    dependsOn: [{job: executor-proof, condition: {type: always}}]
+    steps:
+      - name: retire
+        task:
+          <<: *command
+          behaviorName: '${{ "executor-proof-retire-" + inputs.leg }}'
+          inputs:
+            env: *env
+            run: 'python3 "$JOB/harness/fixture.py" "$JOB" "$LEG" cleanup'
+      - name: no-residue
+        dependsOn: [{step: retire, condition: *ok}]
+        task:
+          type: assert
+          expr: 'steps.retire.outputs.stdout.contains(''"fixture_guests_left":0'')'
+          message: The disposable fixture guests are gone after their teardown.
+          severity: high

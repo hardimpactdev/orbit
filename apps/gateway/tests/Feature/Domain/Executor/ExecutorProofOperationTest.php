@@ -123,6 +123,27 @@ function onProofPublish(Closure $reply): void
     });
 }
 
+it('admits the Rust fixture no-op under its owner before any work starts', function (): void {
+    $operation = $this->proof->admitRustFixtureNoop($this->node)->fresh();
+
+    expect($operation->kind)->toBe(OperationKinds::ExecutorProof)
+        ->and($operation->operation_version)->toBe(1)
+        ->and($operation->node_id)->toBe($this->node->id)
+        ->and($operation->target_type)->toBe('node')
+        ->and($operation->target_id)->toBe($this->node->id)
+        ->and($operation->input)->toBe(['action' => ExecutorProofOperation::Action])
+        ->and($operation->state)->toBe(['executor_proof_owner' => 'rust'])
+        ->and($operation->status)->toBe(OperationStatus::Queued)
+        ->and($operation->sequence)->toBe(1)
+        ->and($operation->attempts)->toBe(0)
+        ->and($operation->lock_key)->toBeNull()
+        ->and($operation->parent_operation_id)->toBeNull()
+        ->and($operation->started_at)->toBeNull();
+    Event::assertDispatched(RecordBroadcast::class, fn (RecordBroadcast $notice): bool => $notice->id === $operation->id
+        && $notice->data['status'] === 'queued' && $notice->data['sequence'] === 1);
+    Event::assertNotDispatched(ExecutorOrderBroadcast::class);
+});
+
 describe('the Node executor diagnostic', function (): void {
     beforeEach(function (): void {
         $this->gateway = Node::withoutEvents(fn (): Node => Node::query()->create([
