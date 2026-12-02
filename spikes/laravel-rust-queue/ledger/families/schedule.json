@@ -50,27 +50,41 @@
       "swamp_proofs": []
     },
     "schedule.disable": {
-      "blockers": [
-        "Swamp owns the live cron override. The Rust native path has no trigger owner that can withdraw it and verify future admission is closed."
-      ],
+      "blockers": [],
       "chart": {
-        "blob_sha": "634673f19fa3c02124fef58a5fbdb4721ac2035b",
-        "brief_path": "spikes/laravel-rust-queue/schedule-runtime-r2-4225/phase-1-brief.md",
+        "approved_at": "2026-12-02T14:37:36.442Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "6d1a46c98fbc5aeebd0251faeeba6d2b3000a170",
+        "brief_path": "spikes/laravel-rust-queue/swamp/schedule/disable/README.md",
         "path": "spikes/laravel-rust-queue/schedule-disable/disable.mmd",
-        "scope_notes": "Active Swamp-trigger records only. PHP removes the live trigger before recording ready and disabled.",
-        "status": "draft"
+        "scope_notes": "Node-owned active native Schedules via the opt-in PHP handoff. Swamp retains trigger, fire and workflow ownership. Instance-owned Schedules use stock PHP.",
+        "status": "approved"
       },
       "family": "schedule",
       "implementation": {
+        "commit": "8e553be14b9be1b37a48695e9ac76d357d3d54f3",
         "missing_primitives": [],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/core_ops/schedule_disable.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
         "uses_orbit_nats": false
       },
       "kind": "schedule.disable",
-      "stage": "blocked",
-      "swamp_proofs": []
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "schedule-disable-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/schedule/disable/evidence/paired.json",
+          "notes": "Both public Gateway legs returned the same terminal Operation and retained Schedule. Swamp confirmed the override was absent in both legs and cleanup verified zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "7b1f1a7e-c2b8-4f55-bf38-29413976c76c",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:37:36.442Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/schedule/disable/proof.yaml"
+        }
+      ]
     },
     "schedule.enable": {
       "blockers": [
