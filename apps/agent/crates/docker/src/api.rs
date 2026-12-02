@@ -137,6 +137,41 @@ impl NodeSystem {
         Ok((status, location))
     }
 
+    /// Pulls one image. Docker answers a stream of JSON objects; an object with `error` is a pull failure. The stream,
+    /// including that error text, is not copied into the detail or the receipt.
+    pub(crate) fn pull(&self, path: &str) -> Result<(), Failure> {
+        let fail = |detail: String| Failure::new("docker.pull_failed", detail);
+        let stream = self.send("POST", path, None, &[])?;
+        let mut body = std::io::BufReader::new(Within { stream, system: self }).take(MAX_INSPECT);
+        let head = Self::head(&mut body, "POST", path).map_err(|failure| fail(failure.detail))?;
+        let code = status(&head).map_err(|detail| fail(detail.to_owned()))?;
+        if code != 200 {
+            return Err(fail(format!("HTTP {code}")));
+        }
+        let mut values = serde_json::Deserializer::from_reader(&mut body).into_iter::<Value>();
+        let mut saw = false;
+        loop {
+            match values.next() {
+                Some(Ok(value)) => {
+                    saw = true;
+                    if streamed_pull_error(&value) {
+                        return Err(fail("the pull failed".to_owned()));
+                    }
+                }
+                Some(Err(error)) if error.is_eof() && saw => break,
+                Some(Err(error)) => return Err(fail(format!("an answer that is not JSON: {error}"))),
+                None => break,
+            }
+        }
+        if !saw {
+            return Err(fail("an empty pull".to_owned()));
+        }
+        if self.remaining().is_none() {
+            return Err(Failure::new(TIMEOUT, format!("POST {path}: past the deadline")));
+        }
+        Ok(())
+    }
+
     /// Reads an answer's headers, up to and including the blank line that ends them, within the deadline.
     fn head(answer: &mut impl std::io::Read, method: &str, path: &str) -> Result<Vec<u8>, Failure> {
         let fail = |detail: &str| Failure::new(API_FAILED, format!("{method} {path}: {detail}"));
@@ -232,6 +267,13 @@ fn io_failure(method: &str, path: &str, error: &std::io::Error) -> Failure {
     Failure::new(code, format!("{method} {path}: {error}"))
 }
 
+/// Whether one object of a pull stream reports a failure. The text itself is never kept: registry and proxy
+/// diagnostics can carry credentials.
+fn streamed_pull_error(value: &Value) -> bool {
+    let reported = |key: &str| matches!(value.get(key), Some(Value::String(_) | Value::Object(_)));
+    reported("error") || reported("errorDetail")
+}
+
 /// The status of an answer's headers, which must not announce a chunked body.
 fn status(head: &[u8]) -> Result<u16, &'static str> {
     let head = std::str::from_utf8(head).map_err(|_| "headers that are not UTF-8")?;
@@ -264,4 +306,18 @@ fn parse(raw: &[u8]) -> Result<Answer, String> {
             .map_err(|error| format!("HTTP {status}: an answer that is not JSON: {error}"))?
     };
     Ok(Answer { status, body })
+}
+
+/// Encodes `text` for one path segment or query value.
+pub(crate) fn encode(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(char::from(byte)),
+            _ => {
+                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("%{byte:02X}"));
+            }
+        }
+    }
+    out
 }

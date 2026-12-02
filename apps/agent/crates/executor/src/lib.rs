@@ -83,6 +83,7 @@ impl Run for Families {
             Action::DockerContainerEnsure => docker_ensure(order),
             Action::DockerContainerRead => docker_read(order),
             Action::DockerContainerRestart => docker_restart(order, &|_| Err("no journal".to_owned())),
+            Action::DockerImageEnsure => docker_image(order),
             Action::DockerVolumeEnsure => docker_volume(order),
             Action::DotenvEnsure => host(order, orbit_executor_host::dotenv_ensure, applied),
             Action::FileEnsure => host(order, orbit_executor_host::file_ensure, applied),
@@ -101,6 +102,7 @@ impl Run for Families {
             Action::HttpProbe => host(order, orbit_executor_host::probe, probed),
             Action::IncusAclEnsure => incus(order, orbit_executor_incus::acl_ensure),
             Action::IncusAclRead => incus_read(order, orbit_executor_incus::acl_read),
+            Action::IncusConfigEnsure => incus(order, orbit_executor_incus::config_ensure),
             Action::IncusDeviceEnsure => incus(order, orbit_executor_incus::device_ensure),
             Action::IncusInstanceEnsure => incus(order, orbit_executor_incus::instance_ensure),
             Action::IncusInstanceRead => incus_read(order, orbit_executor_incus::instance_read),
@@ -554,6 +556,12 @@ fn docker_restart(order: &VerifiedOrder, note: &dyn Fn(&serde_json::Value) -> Re
         orbit_executor_docker::Attempt::Fresh
     };
     orbit_executor_docker::container_restart(order.input(), attempt, note).map_or_else(|failure| docker_failed(order, &failure), json)
+}
+
+/// `docker.image.ensure` of the docker family (ADR 0271 N3): one image per order through the Docker Engine API, its
+/// repository and digest from the input. A failure's code goes to the Gateway, its detail only to the log.
+fn docker_image(order: &VerifiedOrder) -> Outcome {
+    orbit_executor_docker::image_ensure(order.input()).map_or_else(|failure| docker_failed(order, &failure), applied)
 }
 
 /// `docker.volume.ensure` of the docker family (ADR 0271 N3): one named Docker volume per order through the Docker Engine
