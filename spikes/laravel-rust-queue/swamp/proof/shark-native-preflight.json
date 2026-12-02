@@ -38,5 +38,42 @@
     "/srv/inner-pool": 56
   },
   "created_task_copies": 0,
-  "remaining": "Qualify a disposable nested-fleet default with stock-compatible storage, two standalone copies, and two current-seed CI warm copies with a trusted CI selection."
+  "remaining": "Qualify a disposable nested-fleet default with stock-compatible storage, two standalone copies, and two current-seed CI warm copies with a trusted CI selection.",
+  "read_only_recheck": {
+    "source_commit": "d452c2d51589435f1eeb504581d2597d56b7e606",
+    "observed_at": "2026-12-02T22:45:58Z",
+    "verdict": "blocked_before_admission",
+    "stock_storage_requirement": {
+      "constructor": "apps/gateway/app/Domain/Instances/InstanceContainer.php",
+      "configuration": "apps/gateway/app/Domain/Instances/NestedFleetInnerVolume.php",
+      "pool": "orbit-instances",
+      "size": "30GiB",
+      "zfs.block_mode": "true",
+      "block.filesystem": "btrfs"
+    },
+    "nested_app_dev": {
+      "pool": "orbit-instances",
+      "pool_driver": "btrfs",
+      "zfs_character_device_present": false,
+      "zpool_tool_present": false,
+      "loop_control_device_present": false,
+      "loop_block_devices": 0,
+      "ordinary_instances": 1,
+      "remaining_probe_volumes": 0
+    },
+    "outer_zfs_character_device_present": true,
+    "inventory": {
+      "task_owned_instances": 0,
+      "nested_fleet_projects": 0,
+      "stock_nested_fleet_defaults": 0,
+      "active_nodes_with_nested_fleet_enabled": 0,
+      "active_nodes_with_ci_nested_hosting": 0,
+      "undropped_warm_copies": 0
+    },
+    "disk_used_percent": {
+      "/": 18,
+      "/srv/inner-pool": 57
+    },
+    "created_fixtures": 0
+  }
 }
