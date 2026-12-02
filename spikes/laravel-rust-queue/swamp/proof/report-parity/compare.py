@@ -22,17 +22,17 @@ def invoke(command, request):
     return json.loads(reply.stdout)
 
 
-def compare(command, report, **fields):
+def compare(evaluator, report, **fields):
     request = {"operation": 123, "run": "fixture-run", **fields,
                "report_base64": base64.b64encode(report).decode("ascii")}
-    stock = invoke(["php", "stock.php", command], request)
-    rust = invoke(["./rust-gateway", command], request)
+    stock = invoke(["php", "stock.php", evaluator], request)
+    rust = invoke(["./rust-gateway", evaluator], request)
     expected = {"operation": request["operation"], "run": request["run"], "verdict": stock}
     if "parent" in request:
         expected.update(parent=request["parent"], report_sha256=hashlib.sha256(report).hexdigest())
     if rust != expected:
-        raise AssertionError(f"{command}: outputs differ for {hashlib.sha256(report).hexdigest()}")
-    print(json.dumps({"command": command, "report_sha256": hashlib.sha256(report).hexdigest(),
+        raise AssertionError(f"{evaluator}: outputs differ for {hashlib.sha256(report).hexdigest()}")
+    print(json.dumps({"command": evaluator, "report_sha256": hashlib.sha256(report).hexdigest(),
                       "case_count": len(stock["cases"]), "matched": True}))
 
 

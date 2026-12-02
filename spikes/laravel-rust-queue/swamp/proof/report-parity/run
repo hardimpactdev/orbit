@@ -21,7 +21,7 @@ trap cleanup EXIT
 
 managed mkdir -m700 "$fixture/runtime"
 managed swamp repo init "$fixture/repo" --tool none --no-vault --json >&2
-managed sh -c 'umask 077; cat > "$1"' _ "$fixture/repo/workflows/proof.yaml" < "$here/proof.yaml"
+managed sh -c 'umask 077; cat > "$1"' _ "$fixture/repo/workflows/workflow-proof-report-reducer-parity.yaml" < "$here/proof.yaml"
 for file in compare.py stock.php; do
     managed sh -c 'umask 077; cat > "$1"' _ "$fixture/runtime/$file" < "$here/$file"
 done

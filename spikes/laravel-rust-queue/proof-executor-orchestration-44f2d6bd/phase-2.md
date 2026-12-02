@@ -24,6 +24,12 @@ supply the bound identities and source or report data, validate the echoed
 identities, and apply the existing guarded terminal write. The report
 evaluators perform no fleet preparation or execution.
 
+Apply `phase-2-build.patch` with the shared registration. It enables
+Serde JSON's `unbounded_depth` feature, which the report parser uses with its
+own PHP-compatible depth limit. It also removes the archived coordinator's
+import of the deleted `executor_core::receipt::Line` and compares the existing
+Reverb result fields exactly as PHP does.
+
 The merged PHP tree does not invoke these private routes or commands. The
 archived R1 workflows describe the PHP and fixture prerequisites. In the
 fresh nested fleet there were no task-owned copies, warm proof copies, or

@@ -4,7 +4,8 @@
   "operations": {
     "executor.power_proof": {
       "blockers": [
-        "No qualified disposable swap-backed T3/Vite sleep clone was available."
+        "No qualified disposable swap-backed T3/Vite sleep clone was available.",
+        "Shared Rust registration and the PHP owner-bound caller bridge are pending."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:29:07Z",
@@ -18,15 +19,18 @@
       },
       "family": "executor",
       "implementation": {
-        "commit": null,
+        "commit": "8ee26b252e",
         "missing_primitives": [],
-        "rust_modules": [],
-        "status": "not_started",
-        "uses_laravel_rust_012": false,
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/conn_tasks/executor.rs",
+          "spikes/laravel-rust-queue/src/executor_proof.rs"
+        ],
+        "status": "in_progress",
+        "uses_laravel_rust_012": true,
         "uses_orbit_nats": false
       },
       "kind": "executor.power_proof",
-      "stage": "approved",
+      "stage": "in_progress",
       "swamp_proofs": [
         {
           "case_id": "executor-power-proof-stock-php",
@@ -42,7 +46,9 @@
     },
     "executor.proof": {
       "blockers": [
-        "The archive includes the paired harness and historical pins. Its final paired receipts and cleanup artifacts are unavailable in this checkout."
+        "The archive includes the paired harness and historical pins. Its final paired receipts and cleanup artifacts are unavailable in this checkout.",
+        "Shared Rust registration and the PHP owner-bound caller bridge are pending.",
+        "No dedicated enrolled disposable executor pair in the fresh nested inventory."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:29:07Z",
@@ -56,15 +62,18 @@
       },
       "family": "executor",
       "implementation": {
-        "commit": null,
+        "commit": "8ee26b252e",
         "missing_primitives": [],
-        "rust_modules": [],
-        "status": "not_started",
-        "uses_laravel_rust_012": false,
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/conn_tasks/executor.rs",
+          "spikes/laravel-rust-queue/src/executor_proof.rs"
+        ],
+        "status": "in_progress",
+        "uses_laravel_rust_012": true,
         "uses_orbit_nats": false
       },
       "kind": "executor.proof",
-      "stage": "approved",
+      "stage": "in_progress",
       "swamp_proofs": [
         {
           "case_id": "executor-proof-stock-php",
@@ -81,5 +90,5 @@
   },
   "owner_instance": "mig-conn-tasks",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:33:10Z"
+  "updated_at": "2026-12-02T14:03:09Z"
 }

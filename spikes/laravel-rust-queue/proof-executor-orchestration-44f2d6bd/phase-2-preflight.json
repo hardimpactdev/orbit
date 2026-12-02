@@ -1,0 +1,14 @@
+{
+  "checked_at": "2026-12-02T14:03:09.080Z",
+  "executor_orders_sent": 0,
+  "fleet": "nested-gateway/orbit",
+  "observations": {
+    "dedicated_executor_proof_projects": 0,
+    "recorded_ready_task_copy_candidates": 0,
+    "task_owned_instances": 0,
+    "undropped_warm_proof_copies": 0
+  },
+  "operation_parity": false,
+  "power_orders_sent": 0,
+  "proof_run_trusted_source": "A controlled GitHub source for the ordinary CLI and queue proof was unavailable."
+}
