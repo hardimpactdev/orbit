@@ -8,6 +8,7 @@ use App\Domain\Engine\Engine;
 use App\Domain\Engine\NodeReadBus;
 use App\Domain\Engine\StepSpec;
 use App\Domain\Operations\OperationStore;
+use App\Domain\Operations\OperationVersions;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Engine\RustEngineWorker;
@@ -18,7 +19,11 @@ use App\Models\Operation;
 use Illuminate\Container\Attributes\Scoped;
 use LogicException;
 
-/** The owner of a single, isolated first-pin publication bound by the ordinary Node update observer. */
+/**
+ * The owner of a single, isolated first-pin publication bound by the ordinary Node update observer.
+ *
+ * @phpstan-type PublicationPlan array{worker_id:int,group:string,uid:int,gid:int,previous_digest:string,signer_sha256:string,expires_ms:int}
+ */
 #[Scoped]
 final class RustWorkerKnownHosts
 {
@@ -26,11 +31,13 @@ final class RustWorkerKnownHosts
 
     public const string Plan = 'worker_known_hosts.first_pin.v1';
 
+    private const string Path = '/home/orbit/.ssh/known_hosts';
+
     private const array Writers = [self::Kind, 'node.add'];
 
     private ?Node $pinNode = null;
 
-    /** @var array<string, mixed>|null */
+    /** @var PublicationPlan|null */
     private ?array $plan = null;
 
     private bool $bound = false;
@@ -92,7 +99,7 @@ final class RustWorkerKnownHosts
         return OperationStore::lockKey('worker_known_hosts', $worker);
     }
 
-    /** @return array{worker_id:int,group:string,uid:int,gid:int,previous_digest:string,signer_sha256:string,expires_ms:int} */
+    /** @return PublicationPlan */
     private function qualify(Node $pin, Node $caller): array
     {
         // The private runner supplies this evidence after independently inspecting the worker file and settling
@@ -104,10 +111,14 @@ final class RustWorkerKnownHosts
         $now = Engine::nowMs();
         if (! is_array($scope) || ($scope['scope'] ?? null) !== self::Plan || ($scope['pin_node_id'] ?? null) !== $pin->id
             || ($scope['caller_node_id'] ?? null) !== $caller->id || ! is_int($scope['worker_id'] ?? null)
+            || $pin->id === $caller->id || OperationVersions::admit(self::Kind) !== 1
+            || ($scope['path'] ?? null) !== self::Path || ($scope['account'] ?? null) !== 'orbit'
+            || ($scope['file_identity_verified'] ?? null) !== true || ($scope['native_writers_settled'] ?? null) !== true
+            || ($scope['exclusive_worker_and_repo'] ?? null) !== true
             || ! is_int($scope['swamp_role_id'] ?? null) || ! is_int($scope['host_role_id'] ?? null)
             || ! is_string($scope['worker_ip'] ?? null) || ! is_string($scope['worker_fingerprint'] ?? null)
             || ! is_int($scope['writer_watermark'] ?? null) || $scope['writer_watermark'] < 0
-            || ! is_int($scope['expires_ms'] ?? null) || $scope['expires_ms'] <= $now || $scope['expires_ms'] > $now + 600_000
+            || ! is_int($scope['expires_ms'] ?? null) || $scope['expires_ms'] < $now + 10_000 || $scope['expires_ms'] > $now + 600_000
             || ! is_string($scope['group'] ?? null) || ! LinuxUserName::isValid($scope['group'])
             || ! self::accountId($scope['uid'] ?? null) || ! self::accountId($scope['gid'] ?? null)
             || ! self::digest($scope['previous_digest'] ?? null) || ! self::digest($scope['signer_sha256'] ?? null)) {
@@ -128,8 +139,8 @@ final class RustWorkerKnownHosts
             || ! $this->worker->supportsReceiptPlan(self::Plan, $scope['signer_sha256'])) {
             throw self::ineligible();
         }
-        $actions = $this->bus->capabilities($worker->id, microtime(true) + 1)['actions'];
-        if (! in_array('file.ensure', $actions, true) || ! in_array('file.read', $actions, true) || Engine::nowMs() >= $scope['expires_ms']) {
+        $actions = $this->bus->capabilities($worker->id, hrtime(true) / 1e9 + 1)['actions'];
+        if (! in_array('file.ensure', $actions, true) || ! in_array('file.read', $actions, true) || Engine::nowMs() + 10_000 > $scope['expires_ms']) {
             throw self::ineligible();
         }
 

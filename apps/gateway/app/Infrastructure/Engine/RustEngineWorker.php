@@ -36,8 +36,8 @@ final readonly class RustEngineWorker
     public function supportsReceiptPlan(string $plan, string $signerSha256): bool
     {
         $reply = $this->matchingWorker();
-        if (! is_array($plans = $reply?->json('receipt_plans')) || ! in_array($plan, $plans, true)
-            || $reply?->json('signer_sha256') !== $signerSha256) {
+        if ($reply === null || ! is_array($plans = $reply->json('receipt_plans'))
+            || ! in_array($plan, $plans, true) || $reply->json('signer_sha256') !== $signerSha256) {
             return false;
         }
 

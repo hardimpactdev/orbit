@@ -325,7 +325,11 @@ final readonly class Engine
 
     public static function receiptBound(string $kind): bool
     {
-        return $kind === RustWorkerKnownHosts::Kind || (EngineKinds::Definitions[$kind] ?? EngineDefinition::class)::ReceiptBound;
+        if ($kind === RustWorkerKnownHosts::Kind) {
+            return true;
+        }
+
+        return (EngineKinds::Definitions[$kind] ?? EngineDefinition::class)::ReceiptBound;
     }
 
     /**
