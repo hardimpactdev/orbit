@@ -18,6 +18,7 @@ use App\Models\DatabaseServer;
 use App\Models\FirewallRule;
 use App\Models\Node;
 use App\Models\Operation;
+use App\Models\Process;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Bus;
@@ -261,7 +262,19 @@ it('preserves a database creation hold after an ambiguous terminal result', func
 it('sends an enabled database import through the authenticated family ingress', function (): void {
     config(['orbit.rust_family_sockets.database_import' => '/test/database.sock']);
     $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
-    DatabaseConnection::query()->create(['slug' => 'sample', 'driver' => 'pgsql']);
+    $process = Process::query()->create([
+        'owner_type' => Node::class, 'owner_id' => $this->target->id, 'name' => 'isolated',
+        'runtime' => 'docker', 'runtime_config' => ['image' => 'postgres:17'],
+        'desired_state' => 'running', 'status' => 'active',
+    ]);
+    $server = DatabaseServer::query()->create([
+        'slug' => 'isolated', 'driver' => 'pgsql', 'node_id' => $this->target->id, 'process_id' => $process->id,
+        'tag' => '17', 'status' => 'active', 'port' => 5432, 'root_password' => 'test-credential',
+    ]);
+    DatabaseConnection::query()->create([
+        'slug' => 'sample', 'driver' => 'pgsql', 'database_server_id' => $server->id,
+        'database' => 'sample', 'username' => 'sample_owner', 'password' => 'test-credential',
+    ]);
     Http::fake(fn () => Http::response(['data' => ['kind' => 'database.import']], 202));
 
     $this->postJson('/api/v1/database-connections/sample/import', ['file' => []])->assertUnprocessable();

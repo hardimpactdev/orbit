@@ -46,7 +46,7 @@ for kind, method, path, body in cases:
         for label, base in (("stock", stock), ("candidate", candidate), ("missing_socket", missing_socket))
     }
 print(json.dumps(results, sort_keys=True))
-forwarded = {"database.create", "database.destroy", "database_server.create",
+forwarded = {"database.create", "database_server.create",
              "database_server.destroy", "database_server.close"}
 for kind, result in results.items():
     expected_missing = (503, f"{kind.split('.')[0]}.gateway_unavailable") if kind in forwarded else (404, "http.404")
@@ -54,4 +54,4 @@ for kind, result in results.items():
         raise SystemExit(f"{kind}: stock and candidate rejection differed")
     if result["missing_socket"] != expected_missing:
         raise SystemExit(f"{kind}: unexpected unavailable-socket response")
-print("absent-target-rejections=10 forwarded=5")
+print("absent-target-rejections=10 forwarded=4")

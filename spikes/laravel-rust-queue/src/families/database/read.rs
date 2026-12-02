@@ -215,10 +215,6 @@ async fn admit(
         keyed = Some((key, fingerprint));
     }
 
-    let mut intent = match validate(&connection) {
-        Ok(input) => input,
-        Err(answer) => return Ok(answer),
-    };
     let Some(node) = connection
         .node_id
         .filter(|_| connection.driver == candidate.driver)
@@ -241,6 +237,10 @@ async fn admit(
             return Ok(outside_scope());
         };
         user
+    };
+    let mut intent = match validate(&connection) {
+        Ok(input) => input,
+        Err(answer) => return Ok(answer),
     };
     if credential(&ciphertext).is_none() {
         return Ok(executor_unavailable("credentials_unavailable"));
