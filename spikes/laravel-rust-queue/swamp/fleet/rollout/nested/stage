@@ -50,15 +50,21 @@ run_owner() (
         fi
         if (( original != 0 && owns_base )); then
             orbit grep -Ex "create|before|request|terminal|observe|cleanup" "$base/phase" >&2 || true
+            orbit sh -c 'for name in before before.log plan.json; do
+                path=$1/$name
+                if test -f "$path"; then
+                    printf "fixture observation %s lines=%s bytes=%s\n" "$name" "$(wc -l <"$path")" "$(wc -c <"$path")"
+                fi
+            done' _ "$base" >&2 || true
+            for phase in before request terminal observe; do
+                orbit grep -E '^CLI fixture (before|request|terminal|observe) failed at line [0-9]+$|^  File "<stdin>", line [0-9]+, in <module>$' \
+                    "$base/$phase.log" >&2 2>/dev/null || true
+            done
             orbit cat "$base/proof.json" 2>/dev/null | jq -ce 'select(type == "object") |
                 {proof_run_id:(.id // .runId),status,failed_steps:[.jobs[]?.steps[]? | select(.status=="failed") | .name]}' >&2 || true
             orbit cat "$base/terminal.json" 2>/dev/null | jq -ce '.data | select(type == "object") |
                 {operation_status:.status,error_code:(.error.code // .error_code)}' >&2 || true
             orbit grep -E '^(gateway (launch|runtime) error line [0-9]+|artifact readiness: (Caddy|curl) exit [0-9]+)$' "$base/launch.err" >&2 || true
-            orbit cat "$base/proof.json" 2>/dev/null | jq -ce 'select(type == "object") |
-                {proof_run_id:(.id // .runId),status,failed_steps:[.jobs[]?.steps[]? | select(.status=="failed") | .name]}' >&2 || true
-            orbit cat "$base/terminal.json" 2>/dev/null | jq -ce '.data | select(type == "object") |
-                {operation_status:.status,error_code:(.error.code // .error_code)}' >&2 || true
         fi
         if (( owns_unit )); then
             remote systemctl stop "$unit" 2>/dev/null || true

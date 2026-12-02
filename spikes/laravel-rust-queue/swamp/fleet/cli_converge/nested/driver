@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
 umask 077
 base=$(cd -- "$(dirname -- "$0")" && pwd)
 [[ $1 =~ ^mf-[a-f0-9]{24}$ && $base == "/home/orbit/$1" ]]
@@ -10,6 +10,7 @@ source "$base/driver.env"
 if [[ $phase != cleanup ]]; then printf "%s\n" "$phase" >"$base/phase"; fi
 exec 3>&1
 exec >"$base/$phase.log" 2>&1
+trap 'printf "CLI fixture %s failed at line %s\n" "$phase" "$LINENO"' ERR
 api() {
     curl --noproxy '*' -fsS --max-time 10 -H 'Accept: application/json' "http://192.0.2.1:18431$1" "${@:2}"
 }
