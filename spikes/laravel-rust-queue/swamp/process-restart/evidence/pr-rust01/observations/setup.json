@@ -1,0 +1,17 @@
+{
+  "process_id": 1,
+  "node_id": 2,
+  "process": [
+    "chart-worker",
+    "systemd",
+    "running",
+    "active",
+    "app-dev",
+    "linux",
+    "active",
+    "active"
+  ],
+  "competing_operations": 0,
+  "attached_endpoints": 0,
+  "attached_routes": 0
+}

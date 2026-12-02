@@ -16,8 +16,23 @@ Stock run `6f1a4735-5a27-4d12-b3d2-1b149ba04d1f` passed all six native assertion
 
 First partial run `e293ab60-8fde-48fc-9230-64552d6318a6` passed the 202, public terminal/list and independent SSH assertions. It recorded terminal success after 4,198 ms but the collector timed out waiting for the local broker's monitoring response. The native correlation step failed and cleanup passed. The Incus event stream also disconnected during both exports, so the exact native YAML and captured fixture observations came from Incus file pull. [First native verdict](evidence/pr-stock01/native-run.yaml) · [First collector observations](evidence/pr-stock01/observations/comparison.json)
 
+## Native Rust leg
+
+Rust run `d935b63b-73e3-4cef-9c4a-6eb908da8c8e` passed the same six assertions. Both the private server and worker ran the locked release built from `fc0acb75c6b833261df2324a3bb8eb6e240a01a9`, SHA-256 `ac3cb949ee5157222a42dff55af991dde7b1e93676a3f3ee3e1d16c99ccd39e6`. The two legs ran the same pinned executor binary with the reported read replay and restart parity capabilities. [Release manifest](evidence/builds/rust-fc0acb75c6b8-ac3cb949ee51-8033fb0bcb3b/ready.json) · [Native setup result](evidence/pr-rust01/setup-launch-result.json)
+
+The ordinary POST returned 202. The first terminal public poll reported `succeeded`, `ready=true`, and `state=active`. The Process list reported active/running. SSH observed a loaded, active and enabled unit both times, with MainPID 39 and InvocationID `9742faef434a45019d49d45f99d329e0` before the POST and MainPID 60 and InvocationID `de889bc808a04993b4e7262cf4258e7a` after. The persisted read matched the old InvocationID. The signed restart expected that exact ID, journaled the attempt, and its matched output receipt reported the new ID and `restarted=now`. [Rust native history](evidence/pr-rust01/native-run.yaml) · [Rust wire and SSH correlation](evidence/pr-rust01/observations/comparison.json)
+
+In each leg, the broker recorded one start, two ordered and signed executor orders, two individually matched output receipts, two terminal deadlines, and zero redeliveries. The Rust worker returned 204 for all five private deliveries. In both legs the final job removed the installed unit and fixture namespace and confirmed `left=0 unit=not-found`. [Paired index, timings and native result IDs](evidence/comparison.json)
+
+| Leg | HTTP 202 to first terminal read | Polls at 2 s cadence |
+|---|---:|---:|
+| Stock PHP | 2,339 ms | 1 |
+| Rust | 6,096 ms | 3 |
+
+Each row is one observation from the approved case. The native case covers the ordinary replacement. Scoped tests cover the public selection gate, failure projection, ownership and receipt validation. The source audit traces cancellation, expiry and recovery through the bound worker.
+
 ## Scoped checks
 
-Pest passed 178 tests and 827 assertions after adding the command argv required by the Docker exclusion test fixture. The file-scoped PHPStan run reported zero errors. The test-only fixture correction is at `902082b479`. [PHP checks](evidence/process-restart-r2-php-final.log) · [PHPStan](evidence/process-restart-r2-phpstan.log)
+Pest passed 178 tests and 827 assertions after adding the command argv required by the Docker exclusion test fixture. The test-only fixture correction is at `902082b479`. PHPStan, Pint, and syntax checks passed. The pinned release build and all 82 Rust tests passed. The disk-backed single-job build completed after earlier interruptions under tmpfs memory pressure. [PHP checks](evidence/process-restart-r2-php-final.log) · [PHPStan](evidence/process-restart-r2-phpstan.log) · [Pint](evidence/pint.log) · [Rust checks](evidence/builds/rust-fc0acb75c6b8-ac3cb949ee51-8033fb0bcb3b/test.log)
 
-The Rust release and native candidate comparison are pending.
+`bin/task-check --base 552e0deed9` stopped during CI planning because `spikes/` has no registered source root. [Task check](evidence/task-check.log)

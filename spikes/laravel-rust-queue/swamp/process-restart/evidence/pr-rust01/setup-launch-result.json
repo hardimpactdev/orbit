@@ -1,0 +1,55 @@
+{
+  "predicate": "behavior(\"pr-launch-pr-rust01\") && name == \"result\"",
+  "results": [
+    {
+      "id": "2004ce69-7461-426c-8672-3362734929ec",
+      "name": "result",
+      "version": 1,
+      "isLatest": true,
+      "createdAt": "2026-12-02T00:49:02.337Z",
+      "namespace": "",
+      "tags": {
+        "type": "resource",
+        "specName": "result",
+        "modelName": "pr-launch-pr-rust01",
+        "source": "step-output",
+        "workflow": "process-restart",
+        "workflowId": "62ef7c91-d79e-49ce-bbf3-75a23ea58d91",
+        "workflowRunId": "d935b63b-73e3-4cef-9c4a-6eb908da8c8e",
+        "job": "setup",
+        "step": "launch",
+        "initiatedBy": "user:nckrtl",
+        "_swamp.kind": "resource"
+      },
+      "modelName": "pr-launch-pr-rust01",
+      "modelId": "533f01bf-49a0-4c65-99b6-7fb9dd2a29a3",
+      "modelType": "command/shell",
+      "specName": "result",
+      "dataType": "resource",
+      "contentType": "application/json",
+      "lifetime": "infinite",
+      "garbageCollection": 10,
+      "lifecycle": "active",
+      "ownerType": "model-method",
+      "streaming": false,
+      "size": 3423,
+      "path": "",
+      "ownerRef": "533f01bf-49a0-4c65-99b6-7fb9dd2a29a3",
+      "workflowRunId": "d935b63b-73e3-4cef-9c4a-6eb908da8c8e",
+      "workflowName": "process-restart",
+      "jobName": "setup",
+      "stepName": "launch",
+      "source": "step-output",
+      "content": {
+        "exitCode": 0,
+        "executedAt": "2026-12-02T00:49:02.283Z",
+        "command": "/home/orbit/pr-r2-1b44/proof/run-step \"$N\" \"$O\" \"$R\" setup",
+        "durationMs": 8662,
+        "stdout": "commit=fc0acb75c6b833261df2324a3bb8eb6e240a01a9\ngateway_tree=36cd69af7b7175daa47ecda1bc6073756d2665a5\nsdk_tree=91eb4cf5199ceab2c16861020f374b44fdc13827\n6e50dcee33e0f30aded16f72dd68114e60396b2479eb3cf0073384442b57d46e  ../source.sha256\nbcda9ec38b78c7f23eed674f019467e330193cafa9b7c64d48036a8b8b04496d  apps/gateway/public/index.php\n6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-agent\n33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66  /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/nats-server\n7465aa43b148402c3b5f6799b144bb7d7f41c3028736e7b7470f16dcae5a4e07  /home/orbit/pr-r2-1b44/proof/restart-r2.mmd\n34f11ff5cd8538878efaf59c6cd8bebf801c35fab30e73b00d8b2dfb3c329201  /home/orbit/pr-r2-1b44/repo/workflows/workflow-process-restart.yaml\nexecutor_artifact={\"binary_source_commit\":\"78bce7ff12126d5fce1b2d4ff2fdbcbf836558c9\",\"sha256\":\"6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca\"}\nready pr-rust01{\"actions\":[\"account.ensure\",\"account.read\",\"ca.trust.ensure\",\"config.apply\",\"conn.pairing.issue\",\"conn.project.ensure\",\"conn.session.issue\",\"dotenv.ensure\",\"file.ensure\",\"file.line.ensure\",\"file.read\",\"hostname.ensure\",\"http.probe\",\"json.ensure\",\"posix.acl.ensure\",\"systemd.unit.ensure\",\"systemd.unit.read\",\"systemd.unit.restart\",\"systemd.unit.signal\"],\"features\":[\"posix.acl.tree\",\"posix.acl.tree_options\",\"posix.acl.tree_hard_links\",\"systemd.unit.strict\",\"systemd.unit.strict_parity\",\"systemd.unit.restart_parity\",\"systemd.unit.read_replay\",\"file.read_content\",\"http.probe.at\",\"http.probe.request\",\"http.probe.prefix\",\"http.probe.body\",\"file.read_at\",\"systemd.unit.read_at\",\"systemd.unit.restart_at\",\"systemd.unit.restart_reset_failed\",\"systemd.unit.signal_at\",\"systemd.unit.ensure_at\",\"file.read_filesystem\",\"file.read_sealed\",\"hostname.ensure_at\",\"systemd.unit.restart_at_nested\"]}\n{\"php_consumer_count\": 1, \"executor_connection_count\": 1, \"executor_ip\": \"10.231.0.2\", \"executor_name\": null}\nphp_front_controller=/home/orbit/pr-r2-1b44/rust-fc0acb75c6b8-ac3cb949ee51-8033fb0bcb3b/php/apps/gateway/public/index.php\nnats 33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66  /proc/114/exe\nfpm 2a36e347a080a2bd774ae499ac744e86111899b611c24aaf9e54d6c6b1addab0  /proc/136/exe\nconsumer bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee  /proc/130/exe\nqueue bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee  /proc/131/exe\ntap 01676ba5af0e25c0040711b827dfc0707ad00b2499658b4c007a3fcafcfdbbda  /proc/132/exe\nserver_sha256=ac3cb949ee5157222a42dff55af991dde7b1e93676a3f3ee3e1d16c99ccd39e6 pid=122\nworker_sha256=ac3cb949ee5157222a42dff55af991dde7b1e93676a3f3ee3e1d16c99ccd39e6 pid=123\n6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  /proc/14/exe\n6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  /usr/local/bin/orbit-agent",
+        "stderr": "Created symlink '/etc/systemd/system/multi-user.target.wants/orbit-process-1-chart-worker.service' → '/etc/systemd/system/orbit-process-1-chart-worker.service'.\nsh: 0: getcwd() failed: No such file or directory"
+      }
+    }
+  ],
+  "total": 1,
+  "limited": false
+}
