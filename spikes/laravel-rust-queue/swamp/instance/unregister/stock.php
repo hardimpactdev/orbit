@@ -137,6 +137,16 @@ if (getenv('PROOF_REGISTER_RUST') === '1') {
     $observed['protect_step_applied'] = $step?->status === 'done';
     $observed['protect_step_sends'] = $step?->sends;
     $observed['worker_elapsed_ms'] = $operation->state['engine']['finished_ms'] - $operation->state['engine']['started_ms'];
+} elseif (getenv('PROOF_UNREGISTER_RUST') === '1') {
+    $engine = $operation->state['engine'] ?? [];
+    requireFact(($engine['owner'] ?? null) === 'rust' && ($engine['instance_plan'] ?? null) === 'instance.unregister.host'
+        && $observed['stock_run_id'] === 'engine-'.$operation->id, 'public admission did not bind Rust');
+    $steps = DB::table('operation_engine_steps')->where('operation_id', $id)->get();
+    requireFact($steps->count() === 3 && $steps->every(static fn (object $step): bool => $step->action === 'file.ensure'
+        && $step->status === 'done' && $step->sends === 1), 'each signed removal must settle once');
+    $observed['rust_worker'] = true;
+    $observed['three_machine_steps_once'] = true;
+    $observed['native_run_count'] = 0;
 } else {
     $history = json_decode(file_get_contents($data.'/native-history.json'), true, 512, JSON_THROW_ON_ERROR);
     requireFact($history['id'] === $observed['stock_run_id'] && $history['status'] === 'succeeded', 'native history disagreed');

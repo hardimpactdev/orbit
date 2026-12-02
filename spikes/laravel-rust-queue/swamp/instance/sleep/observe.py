@@ -135,7 +135,8 @@ def projection(action):
         require(state.get("engine", {}).get("owner") == "rust" and state.get("swamp_run_id") == "engine-" + identity,
                 "Rust ownership committed through public admission")
         wire_identity = identity + ":sleep" if action == "sleep" else identity
-        tap = json_lines(base / "bus-tap.log")
+        tap = [json.loads(line) for line in (base / "bus-tap.log").read_text().splitlines() if line.startswith("{")]
+        tap = [event for event in tap if "subject" in event and "body" in event]
         orders = [event["body"]["payload"] for event in tap if event["subject"] == "orbit.node.2.orders"
                   and event["body"].get("payload", {}).get("operation") == wire_identity]
         receipt_events = [event for event in tap if event["subject"] == "orbit.receipts.2"

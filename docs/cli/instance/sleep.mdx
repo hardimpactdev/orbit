@@ -54,6 +54,8 @@ A sleep, the idle sleep included, never waits for or is refused by a role conver
 
 A sleep cancels a nested clone's open fleet wait (`instance.fleet`), but keeps its recorded fleet. A clone whose fleet no start has proved ready still owes it, so its next wake starts the fleet ([A clone starts its fleet](/reference/development-containers#a-clone-starts-its-fleet)).
 
+A signed Sleep keeps its Instance hold when the Gateway cannot confirm the order's result. The executor journal can settle that hold after delivery recovers. [Executor receipts](/reference/executor)
+
 ## Errors
 
 | Code | Meaning |

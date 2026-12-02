@@ -129,7 +129,7 @@ mkdir -p "$guest/dev/shm/orbit/hibernation" "$guest/data/caddy/orbit/hibernation
 for path in dev/shm/orbit/hibernation/app-instance-1.awake data/caddy/orbit/hibernation/app-instance-1.{cold,log}; do
     printf 'fixture\n' >"$guest/$path"
 done
-if [[ $case_name == register-rust ]]; then
+if [[ $case_name == register-rust || $case_name == unregister-rust ]]; then
     source "$base/rust-runtime"
     exit
 fi
