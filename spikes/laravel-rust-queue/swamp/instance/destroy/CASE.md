@@ -17,4 +17,4 @@ The fixture uses isolated network and mount namespaces. Its Caddy service reload
 
 The Gateway projection deletes execution-copy keys through a disposable Swamp vault on `nested-gateway`. The app-dev fixture reaches it over a TLS-transparent relay across its private network namespace. The vault, relay, certificates and short-lived fixture credential are retired during cleanup.
 
-[Paired evidence](evidence/paired.json) records the source registration overlay used for the Rust replay, the binary digests, and both native Swamp run IDs.
+[Tracked paired evidence](evidence/wave3-paired.json) records the pinned Gateway revision, binary digests and native Swamp run IDs. Set `MIG_GATEWAY_REVISION=f001610c24` to replay the same revision. The earlier [overlay evidence](evidence/paired.json) records the first paired run.
