@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-02T18:04:24Z",
+  "updated_at": "2026-12-02T18:08:19Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -9,9 +9,9 @@
     "proven_operations": 37,
     "passed_swamp_baselines": 73,
     "active_instances": 2,
-    "running_subagents": 2,
-    "in_progress_families_count": 6,
-    "in_progress_operations_count": 40
+    "running_subagents": 4,
+    "in_progress_families_count": 8,
+    "in_progress_operations_count": 44
   },
   "instances": [
     {
@@ -76,7 +76,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "status": "running",
       "coordinator_run_status": "completed",
-      "root_disk_pct": "60%",
+      "root_disk_pct": "63%",
       "inner_pool_pct": "57%",
       "owned_families": [
         "cluster",
@@ -154,13 +154,13 @@
       "name": "mig-conn-tasks",
       "instance_id": 4256,
       "branch": "migration/conn-tasks",
-      "head_sha": "8957ceadbd",
+      "head_sha": "583e987130",
       "env_id": "01029dfc-7403-41a9-a0bd-b9fcb851a92a",
       "thread_id": "orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "status": "running",
-      "coordinator_run_status": "running",
-      "root_disk_pct": "62%",
+      "coordinator_run_status": "completed",
+      "root_disk_pct": "64%",
       "inner_pool_pct": "56%",
       "owned_families": [
         "conn",
@@ -170,19 +170,64 @@
         "executor"
       ],
       "active_families": [
+        "conn",
         "project",
         "proof",
-        "conn"
+        "executor",
+        "tasks"
       ],
       "active_operations": [
+        "conn.environment_renew",
+        "conn.environment_restart",
+        "conn.launch",
+        "conn.launch_dispatch",
+        "conn.launch_inspect",
         "project.detect",
         "project.observe",
         "project.pr_merge",
-        "proof.run"
+        "proof.command",
+        "proof.verify",
+        "executor.proof"
       ],
-      "running_subagents": [],
+      "running_subagents": [
+        {
+          "id": "node:delegated-task:command:mcp:45dda9b7-6a1e-4e44-8a34-9415ea117ad8:delegate-task:03cbb173-26f2-4d86-9c75-2461853080a2",
+          "title": "Wave 6 A \u00b7 Project provider and Conn renewal proofs",
+          "status": "running",
+          "families": [
+            "conn",
+            "project",
+            "proof"
+          ],
+          "operations": [
+            "conn.environment_renew",
+            "conn.environment_restart",
+            "conn.launch",
+            "conn.launch_dispatch",
+            "conn.launch_inspect",
+            "project.detect",
+            "project.observe",
+            "project.pr_merge",
+            "proof.command",
+            "proof.verify"
+          ]
+        },
+        {
+          "id": "node:delegated-task:command:mcp:45dda9b7-6a1e-4e44-8a34-9415ea117ad8:delegate-task:42b06aab-eb45-41ef-ac2b-254810512550",
+          "title": "Wave 6 B \u00b7 Tasks, Executor and Proof native pairs",
+          "status": "running",
+          "families": [
+            "executor",
+            "tasks",
+            "proof"
+          ],
+          "operations": [
+            "executor.proof"
+          ]
+        }
+      ],
       "completed_subagents_count": 24,
-      "summary": "anch passed **158 locked Rust tests** with one ignored, **34 targeted serial Pest tests**, `bin/check-flows`, and `git diff --check`. The earlier merged-base serial Pest run passed **1,588 tests**. Disk usage is **61%** on `/` and **56%** on `/srv/inner-pool`."
+      "summary": ", Executor and Proof native pairs](conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/thread:delegated-task:command:mcp:45dda9b7-6a1e-4e44-8a34-9415ea117ad8:delegate-task:42b06aab-eb45-41ef-ac2b-254810512550)  New parity verdicts and slice commits are pending."
     },
     {
       "name": "mig-instance-fleet",
@@ -215,15 +260,23 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 6 \u2014 Live Tool and Router Set parity",
       "status": "running",
-      "updated_at": "2026-12-02T18:04:24Z"
+      "updated_at": "2026-12-02T18:08:19Z"
     },
     "conn": {
       "instance": "mig-conn-tasks",
       "branch": "migration/conn-tasks",
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
-      "activity": "Coordinator active on migration/conn-tasks",
+      "activity": "Wave 6 A \u00b7 Project provider and Conn renewal proofs",
       "status": "running",
-      "updated_at": "2026-12-02T18:04:24Z"
+      "updated_at": "2026-12-02T18:08:19Z"
+    },
+    "executor": {
+      "instance": "mig-conn-tasks",
+      "branch": "migration/conn-tasks",
+      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
+      "activity": "Wave 6 B \u00b7 Tasks, Executor and Proof native pairs",
+      "status": "running",
+      "updated_at": "2026-12-02T18:08:19Z"
     },
     "node": {
       "instance": "mig-node-tool",
@@ -231,23 +284,31 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 6 \u2014 Live Node first-pin and next bridges",
       "status": "running",
-      "updated_at": "2026-12-02T18:04:24Z"
+      "updated_at": "2026-12-02T18:08:19Z"
     },
     "project": {
       "instance": "mig-conn-tasks",
       "branch": "migration/conn-tasks",
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
-      "activity": "Coordinator active on migration/conn-tasks",
+      "activity": "Wave 6 A \u00b7 Project provider and Conn renewal proofs",
       "status": "running",
-      "updated_at": "2026-12-02T18:04:24Z"
+      "updated_at": "2026-12-02T18:08:19Z"
     },
     "proof": {
       "instance": "mig-conn-tasks",
       "branch": "migration/conn-tasks",
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
-      "activity": "Coordinator active on migration/conn-tasks",
+      "activity": "Wave 6 B \u00b7 Tasks, Executor and Proof native pairs",
       "status": "running",
-      "updated_at": "2026-12-02T18:04:24Z"
+      "updated_at": "2026-12-02T18:08:19Z"
+    },
+    "tasks": {
+      "instance": "mig-conn-tasks",
+      "branch": "migration/conn-tasks",
+      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
+      "activity": "Wave 6 B \u00b7 Tasks, Executor and Proof native pairs",
+      "status": "running",
+      "updated_at": "2026-12-02T18:08:19Z"
     },
     "tool": {
       "instance": "mig-node-tool",
@@ -255,7 +316,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 6 \u2014 Live Tool and Router Set parity",
       "status": "running",
-      "updated_at": "2026-12-02T18:04:24Z"
+      "updated_at": "2026-12-02T18:08:19Z"
     }
   },
   "in_progress_operations": {
@@ -280,7 +341,52 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 6 \u2014 Live Tool and Router Set parity",
       "status": "running",
-      "updated_at": "2026-12-02T18:04:24Z"
+      "updated_at": "2026-12-02T18:08:19Z"
+    },
+    "conn.environment_renew": {
+      "instance": "mig-conn-tasks",
+      "family": "conn",
+      "branch": "migration/conn-tasks",
+      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
+      "activity": "Wave 6 A \u00b7 Project provider and Conn renewal proofs",
+      "status": "running",
+      "updated_at": "2026-12-02T18:08:19Z"
+    },
+    "conn.environment_restart": {
+      "instance": "mig-conn-tasks",
+      "family": "conn",
+      "branch": "migration/conn-tasks",
+      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
+      "activity": "Wave 6 A \u00b7 Project provider and Conn renewal proofs",
+      "status": "running",
+      "updated_at": "2026-12-02T18:08:19Z"
+    },
+    "conn.launch": {
+      "instance": "mig-conn-tasks",
+      "family": "conn",
+      "branch": "migration/conn-tasks",
+      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
+      "activity": "Wave 6 A \u00b7 Project provider and Conn renewal proofs",
+      "status": "running",
+      "updated_at": "2026-12-02T18:08:19Z"
+    },
+    "conn.launch_dispatch": {
+      "instance": "mig-conn-tasks",
+      "family": "conn",
+      "branch": "migration/conn-tasks",
+      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
+      "activity": "Wave 6 A \u00b7 Project provider and Conn renewal proofs",
+      "status": "running",
+      "updated_at": "2026-12-02T18:08:19Z"
+    },
+    "conn.launch_inspect": {
+      "instance": "mig-conn-tasks",
+      "family": "conn",
+      "branch": "migration/conn-tasks",
+      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
+      "activity": "Wave 6 A \u00b7 Project provider and Conn renewal proofs",
+      "status": "running",
+      "updated_at": "2026-12-02T18:08:19Z"
     },
     "database.create": {
       "instance": "mig-database",
@@ -356,8 +462,10 @@
       "instance": "mig-conn-tasks",
       "family": "executor",
       "branch": "migration/conn-tasks",
-      "activity": "Active in ledger",
-      "status": "in_progress"
+      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
+      "activity": "Wave 6 B \u00b7 Tasks, Executor and Proof native pairs",
+      "status": "running",
+      "updated_at": "2026-12-02T18:08:19Z"
     },
     "instance.complete": {
       "instance": "mig-instance-fleet",
@@ -380,7 +488,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 6 \u2014 Live Node first-pin and next bridges",
       "status": "running",
-      "updated_at": "2026-12-02T18:04:24Z"
+      "updated_at": "2026-12-02T18:08:19Z"
     },
     "node.agent_rekey": {
       "instance": "mig-node-tool",
@@ -389,7 +497,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 6 \u2014 Live Node first-pin and next bridges",
       "status": "running",
-      "updated_at": "2026-12-02T18:04:24Z"
+      "updated_at": "2026-12-02T18:08:19Z"
     },
     "node.base_inventory": {
       "instance": "mig-node-tool",
@@ -398,7 +506,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 6 \u2014 Live Node first-pin and next bridges",
       "status": "running",
-      "updated_at": "2026-12-02T18:04:24Z"
+      "updated_at": "2026-12-02T18:08:19Z"
     },
     "node.converge": {
       "instance": "mig-node-tool",
@@ -407,7 +515,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 6 \u2014 Live Node first-pin and next bridges",
       "status": "running",
-      "updated_at": "2026-12-02T18:04:24Z"
+      "updated_at": "2026-12-02T18:08:19Z"
     },
     "node.remove": {
       "instance": "mig-node-tool",
@@ -416,7 +524,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 6 \u2014 Live Node first-pin and next bridges",
       "status": "running",
-      "updated_at": "2026-12-02T18:04:24Z"
+      "updated_at": "2026-12-02T18:08:19Z"
     },
     "node.role_relocate": {
       "instance": "mig-node-tool",
@@ -425,7 +533,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 6 \u2014 Live Node first-pin and next bridges",
       "status": "running",
-      "updated_at": "2026-12-02T18:04:24Z"
+      "updated_at": "2026-12-02T18:08:19Z"
     },
     "node.ssh_access_converge": {
       "instance": "mig-node-tool",
@@ -434,7 +542,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 6 \u2014 Live Node first-pin and next bridges",
       "status": "running",
-      "updated_at": "2026-12-02T18:04:24Z"
+      "updated_at": "2026-12-02T18:08:19Z"
     },
     "node.update": {
       "instance": "mig-node-tool",
@@ -443,7 +551,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 6 \u2014 Live Node first-pin and next bridges",
       "status": "running",
-      "updated_at": "2026-12-02T18:04:24Z"
+      "updated_at": "2026-12-02T18:08:19Z"
     },
     "node.worker_known_hosts": {
       "instance": "mig-node-tool",
@@ -452,57 +560,52 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 6 \u2014 Live Node first-pin and next bridges",
       "status": "running",
-      "updated_at": "2026-12-02T18:04:24Z"
+      "updated_at": "2026-12-02T18:08:19Z"
     },
     "project.detect": {
       "instance": "mig-conn-tasks",
       "family": "project",
       "branch": "migration/conn-tasks",
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
-      "activity": "Coordinator active on migration/conn-tasks",
+      "activity": "Wave 6 A \u00b7 Project provider and Conn renewal proofs",
       "status": "running",
-      "updated_at": "2026-12-02T18:04:24Z"
+      "updated_at": "2026-12-02T18:08:19Z"
     },
     "project.observe": {
       "instance": "mig-conn-tasks",
       "family": "project",
       "branch": "migration/conn-tasks",
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
-      "activity": "Coordinator active on migration/conn-tasks",
+      "activity": "Wave 6 A \u00b7 Project provider and Conn renewal proofs",
       "status": "running",
-      "updated_at": "2026-12-02T18:04:24Z"
+      "updated_at": "2026-12-02T18:08:19Z"
     },
     "project.pr_merge": {
       "instance": "mig-conn-tasks",
       "family": "project",
       "branch": "migration/conn-tasks",
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
-      "activity": "Coordinator active on migration/conn-tasks",
+      "activity": "Wave 6 A \u00b7 Project provider and Conn renewal proofs",
       "status": "running",
-      "updated_at": "2026-12-02T18:04:24Z"
+      "updated_at": "2026-12-02T18:08:19Z"
     },
     "proof.command": {
       "instance": "mig-conn-tasks",
       "family": "proof",
       "branch": "migration/conn-tasks",
-      "activity": "Active in ledger",
-      "status": "in_progress"
-    },
-    "proof.run": {
-      "instance": "mig-conn-tasks",
-      "family": "proof",
-      "branch": "migration/conn-tasks",
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
-      "activity": "Coordinator active on migration/conn-tasks",
+      "activity": "Wave 6 A \u00b7 Project provider and Conn renewal proofs",
       "status": "running",
-      "updated_at": "2026-12-02T18:04:24Z"
+      "updated_at": "2026-12-02T18:08:19Z"
     },
     "proof.verify": {
       "instance": "mig-conn-tasks",
       "family": "proof",
       "branch": "migration/conn-tasks",
-      "activity": "Active in ledger",
-      "status": "in_progress"
+      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
+      "activity": "Wave 6 A \u00b7 Project provider and Conn renewal proofs",
+      "status": "running",
+      "updated_at": "2026-12-02T18:08:19Z"
     },
     "tool.apt_repository_add": {
       "instance": "mig-node-tool",
@@ -511,7 +614,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 6 \u2014 Live Tool and Router Set parity",
       "status": "running",
-      "updated_at": "2026-12-02T18:04:24Z"
+      "updated_at": "2026-12-02T18:08:19Z"
     },
     "tool.apt_repository_remove": {
       "instance": "mig-node-tool",
@@ -520,7 +623,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 6 \u2014 Live Tool and Router Set parity",
       "status": "running",
-      "updated_at": "2026-12-02T18:04:24Z"
+      "updated_at": "2026-12-02T18:08:19Z"
     },
     "tool.converge": {
       "instance": "mig-node-tool",
@@ -529,7 +632,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 6 \u2014 Live Tool and Router Set parity",
       "status": "running",
-      "updated_at": "2026-12-02T18:04:24Z"
+      "updated_at": "2026-12-02T18:08:19Z"
     },
     "tool.install": {
       "instance": "mig-node-tool",
@@ -538,7 +641,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 6 \u2014 Live Tool and Router Set parity",
       "status": "running",
-      "updated_at": "2026-12-02T18:04:24Z"
+      "updated_at": "2026-12-02T18:08:19Z"
     },
     "tool.release": {
       "instance": "mig-node-tool",
@@ -547,7 +650,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 6 \u2014 Live Tool and Router Set parity",
       "status": "running",
-      "updated_at": "2026-12-02T18:04:24Z"
+      "updated_at": "2026-12-02T18:08:19Z"
     },
     "tool.remove": {
       "instance": "mig-node-tool",
@@ -556,7 +659,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 6 \u2014 Live Tool and Router Set parity",
       "status": "running",
-      "updated_at": "2026-12-02T18:04:24Z"
+      "updated_at": "2026-12-02T18:08:19Z"
     },
     "tool.update": {
       "instance": "mig-node-tool",
@@ -565,7 +668,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 6 \u2014 Live Tool and Router Set parity",
       "status": "running",
-      "updated_at": "2026-12-02T18:04:24Z"
+      "updated_at": "2026-12-02T18:08:19Z"
     },
     "vault.setup": {
       "instance": "mig-core-ops",
