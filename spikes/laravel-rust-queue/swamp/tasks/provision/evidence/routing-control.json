@@ -1,0 +1,46 @@
+{
+  "assert_step": "refusal-and-cleanup",
+  "case_ids": [
+    "tasks-provision-public-routing-control",
+    "tasks-cancel-public-unavailable-control"
+  ],
+  "completed_at": "2026-12-02T14:50:52.748Z",
+  "environment": "nested-gateway",
+  "expected": {
+    "cancel_error_matched": true,
+    "cancel_unavailable_status": 503,
+    "fixture_disposed": true,
+    "group_has_workspace": false,
+    "matched_error_message": true,
+    "matched_placement_error_code": true,
+    "operation_delta": 0,
+    "queue_delta": 0,
+    "status": 422
+  },
+  "fixture_seed_sha256": "47f834e0d7f36c8e61a052df0fedf0a0c556d5419f7bc9f86af8e3a8ca979a12",
+  "gateway_source": "e456184dbbac21d5fd595a1214862652c88ce1ea",
+  "ingress": "Packaged PHP front controller behind Caddy and PHP-FPM, authenticated over WireGuard.",
+  "job": "comparison",
+  "observed": {
+    "cancel_error_matched": true,
+    "cancel_unavailable_status": 503,
+    "fixture_disposed": true,
+    "group_has_workspace": false,
+    "matched_error_message": true,
+    "matched_placement_error_code": true,
+    "operation_delta": 0,
+    "queue_delta": 0,
+    "status": 422
+  },
+  "php_vs_rust_parity": false,
+  "public_routing_source": "a7b1c4cf1e48d0be0ee9455145eccec4bfa943c4",
+  "run_id": "e56e2434-da9a-4af7-bea4-a0f01fa117b1",
+  "runner_sha256": "6f1181bb11ea04c3f1c03f8b195381fba21139e0a06f82eab0203324d58acad6",
+  "selection": [
+    "Tasks socket unset",
+    "Tasks socket configured to an absent endpoint"
+  ],
+  "staging_disposed": true,
+  "started_at": "2026-12-02T14:50:17.515Z",
+  "workflow_sha256": "e39d8b11e0cdc51ec41d6f35a52514188219338ec36b55c38a291784d828236d"
+}

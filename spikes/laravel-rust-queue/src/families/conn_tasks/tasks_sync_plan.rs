@@ -341,27 +341,41 @@ impl Sync<'_> {
             .get("base_count")
             .ok_or_else(|| LocalFailure::invalid("sync"))?;
         let count = common["count"]
-            .as_u64()
+            .as_i64()
+            .filter(|value| *value >= 0)
             .ok_or_else(|| LocalFailure::invalid("sync"))?;
         let names = common["names"]
             .as_array()
             .filter(|names| {
                 names.len() <= 5
-                    && names.len() as u64 <= count
+                    && names.len() as i64 <= count
                     && names.iter().all(Value::is_string)
             })
             .ok_or_else(|| LocalFailure::invalid("sync"))?;
         let counted = |name| {
             after[name]
-                .as_u64()
+                .as_i64()
+                .filter(|value| *value >= 0)
                 .ok_or_else(|| LocalFailure::invalid("sync"))
         };
         let modified = counted("modified")?;
         let untracked = counted("untracked")?;
         let stashes = counted("stashes")?;
         let behind = facts[2]
-            .as_u64()
+            .as_i64()
+            .filter(|value| *value >= 0)
             .ok_or_else(|| LocalFailure::invalid("sync"))?;
+        let workspace = &self.input["workspace"];
+        let start = &self.input["copy"]["start"];
+        if !workspace["default_branch"].is_string()
+            || !workspace["branch"].is_string()
+            || !start.is_string()
+            || !plan["branch_commit"].as_str().is_some_and(commit)
+            || !plan["bundled"].is_boolean()
+            || !plan["changed"].is_boolean()
+        {
+            return Err(LocalFailure::invalid("sync"));
+        }
         let approved = self.input["copy"]["approved"]
             .as_str()
             .filter(|value| !value.is_empty())
@@ -376,9 +390,9 @@ impl Sync<'_> {
             .into_iter()
             .any(|count| count > 0);
         Ok(
-            json!({"default_branch":self.input["workspace"]["default_branch"],"default_commit":head,
-            "branch":self.input["workspace"]["branch"],"branch_commit":plan["branch_commit"],"behind_by":behind,
-            "start":self.input["copy"]["start"],"bundled":plan["bundled"],"changed":plan["changed"],
+            json!({"default_branch":workspace["default_branch"],"default_commit":head,
+            "branch":workspace["branch"],"branch_commit":plan["branch_commit"],"behind_by":behind,
+            "start":start,"bundled":plan["bundled"],"changed":plan["changed"],
             "work":{"state": if dirty {"dirty"} else {"clean"},"head":plan["branch_commit"],"default_commit":head,
             "empty":base_count == 0,"paths":{"count":count,"names":names},
             "uncommitted":modified,"untracked":untracked,"stashes":stashes,"approved_held":approved}}),

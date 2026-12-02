@@ -11,6 +11,7 @@ use App\Models\Operation;
 use App\Models\Project;
 use App\Models\Task;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Queue;
 use Tests\Support\SwampNodeFixture;
 
@@ -57,6 +58,19 @@ it('settles an ended published PR once inside the observed project transaction',
     ];
 
     $projector = app(ProjectMaintenanceProjection::class);
+    DB::beginTransaction();
+    try {
+        $projector->apply($observe, $result);
+        expect(Operation::query()->where('kind', 'tasks.maintenance_finish')->sole()->status)
+            ->toBe(OperationStatus::Succeeded);
+    } finally {
+        DB::rollBack();
+    }
+    expect(Operation::query()->where('kind', 'tasks.maintenance_finish')->count())->toBe(0)
+        ->and($observe->refresh()->status)->toBe(OperationStatus::Running)
+        ->and($group->refresh()->status)->toBe(TaskGroupStatus::Running)
+        ->and($group->watched_pr_state)->toBe('open');
+
     $projector->apply($observe, $result);
     $finish = Operation::query()->where('kind', 'tasks.maintenance_finish')->sole();
     $key = "maintenance-finish:{$group->id}:{$publish->id}";

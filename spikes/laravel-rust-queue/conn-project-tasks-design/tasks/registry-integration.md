@@ -1,6 +1,6 @@
 # Tasks integration with the Gateway engine registry
 
-The base is `fdd9c1e3f5b621a8f2f1ea1670d19194f0ac96e5`, which includes the family registry at `c77157f0d8e674eaa39dff5903682a8b95b5ae15`. The current public Tasks routes and PHP worker selection are still authoritative.
+The base is `e456184dbbac21d5fd595a1214862652c88ce1ea`. It includes the family registry and public route assignments from `a7b1c4cf1e48d0be0ee9455145eccec4bfa943c4`. Configuring the Tasks family socket on this base forwards task list, create, show, update and cancel. Sync, PR ready, PR merge, dependency merge and provision still reach the PHP controllers. Maintenance finish is internal to the observation transaction.
 
 ## Sync
 
@@ -14,7 +14,11 @@ Register it after the engine exposes the existing transition interfaces to famil
 - Operation queries also loaded `lock_key`. Step queries also loaded `first_order_expires_ms`, `optional`, `on_failure` and `success`. These columns already exist in Gateway.
 - `engine::receipt_bound` was attached using the existing `engine_receipt_bound.rs`. The shared helper needs the current flat receipt line and `orbit_nats::machine::Outcome` in place of the removed executor-core receipt wrapper. Its signer entry used the current engine signer. Production diagnostic writes must retain PHP's existing sanitization contract.
 
-Before selecting Rust at admission, PHP must bind `engine.owner = rust`, `engine.plan = tasks.sync.signed-v1`, the run ID and current signed step graph with the instance fence. PHP owns the credential admission and refresh behavior. The Rust Fetch step uses the credential digest, so the first publication requires the corresponding content under the Node's key. PHP also needs a finish handoff for a committed engine finish marker and must retry that handoff during reconciliation. Keep credential cleanup and the established `TaskSyncProjection::applyEngine` result and terminal settlement. An ordinary paired run still needs a reserved disposable app-dev copy and a trusted disposable HTTPS origin.
+Before publishing the start event, the PHP engine must bind `engine.owner = rust`, `engine.plan = tasks.sync.signed-v1`, the run ID and signed step graph with the instance fence in one transaction. `Engine::start` currently replaces the engine state after its bind callback, so ownership set only in that callback would be lost.
+
+The Rust fetch order refers to the admitted credential by digest. The sender needs the Node-scoped content for that digest before first publication. PHP's stock `TaskSyncEngineFlow` keeps the bytes in an encrypted cache entry and can refresh them before first publication. The runtime handoff needs to reuse that policy, carry only the digest on the order, and preserve the original digest once publication is possible.
+
+After a private worker delivery commits, `Engine::onEvent` and `Engine::onReceipt` currently return when Rust owns the Operation. They need a projection handoff that sees the committed finish marker and calls the existing PHP finish path, including its retry and credential cleanup. Redelivery and reconciliation must still reach projection after a crash between the Rust commit and the PHP projection. The fence is held until PHP settles the Operation. An ordinary paired run needs a disposable app-dev copy and trusted HTTPS origin.
 
 ## Other Tasks operations
 

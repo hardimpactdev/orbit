@@ -547,6 +547,54 @@ mod tests {
     }
 
     #[test]
+    fn task_sync_validates_the_php_projection_before_finishing() {
+        let input = json!({
+            "workspace": {"branch":"copy", "default_branch":"main"},
+            "copy": {"start":TASK},
+        });
+        let mut graph = [
+            step(1, "fetch", "instance.fetch_branch", &[]),
+            step(2, "plan", KIND, &[]),
+            step(3, "kept-after", "git.worktree.read", &[]),
+            step(4, "facts", "git.history.read", &[]),
+            step(5, "paths", "git.history.read", &[]),
+        ];
+        done(&mut graph[0], json!({"commit": HEAD}));
+        done(
+            &mut graph[1],
+            json!({"branch":"copy", "branch_commit":TASK,
+            "branch_exists":true, "bundled":false, "changed":true}),
+        );
+        done(
+            &mut graph[2],
+            json!({"state":"present", "branch":"copy", "head":TASK,
+            "branch_exists":true, "modified":0, "untracked":0, "stashes":0}),
+        );
+        done(&mut graph[3], json!({"answers":[HEAD, [TASK], 1, TASK]}));
+        done(
+            &mut graph[4],
+            json!({"answers":[{"base_count":0, "count":0, "names":[]}]}),
+        );
+        let sync = |steps: &[StepRow]| {
+            Sync {
+                input: &input,
+                steps,
+            }
+            .local("sync")
+        };
+        let projected: Value = serde_json::from_str(&sync(&graph).ok().unwrap()).unwrap();
+        assert_eq!(projected["work"]["state"], "clean");
+        assert_eq!(projected["behind_by"], 1);
+
+        // A PHP integer cannot represent this count. Such evidence must fail instead of settling as success.
+        done(
+            &mut graph[3],
+            json!({"answers":[HEAD, [TASK], u64::MAX, TASK]}),
+        );
+        assert!(sync(&graph).is_err());
+    }
+
+    #[test]
     fn task_sync_uses_only_correlated_terminal_receipts_and_honors_the_replay_horizon() {
         let identity = "8:fetch";
         let mut fetch = step(1, "fetch", "instance.fetch_branch", &[]);

@@ -80,6 +80,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:14:20.272Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/cancel/proof.yaml"
+        },
+        {
+          "case_id": "tasks-cancel-public-unavailable-control",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/provision/evidence/routing-control.json",
+          "notes": "The public RouteRustFamily path returned HTTP 503 with the Tasks socket configured to an absent endpoint. The group stayed in Todo, no operation or queued job was written, and all fixtures were disposed.",
+          "php_vs_rust_parity": false,
+          "run_id": "e56e2434-da9a-4af7-bea4-a0f01fa117b1",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:50:52.748Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/provision/routing-control.yaml"
         }
       ]
     },
@@ -264,6 +274,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:15:42.894Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/maintenance_finish/proof.yaml"
+        },
+        {
+          "case_id": "tasks-maintenance-finish-observe-rollback",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/maintenance_finish/evidence/maintenance-finish-observe-rollback.json",
+          "notes": "Stock PHP fixture checked merged and closed observe results, an enclosing rollback, and replay after successful projection.",
+          "php_vs_rust_parity": false,
+          "run_id": "2b1f52f1-bc62-4eaa-a2b4-8d7bd44ac159",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:51:15.368Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/maintenance_finish/proof.yaml"
         }
       ]
     },
@@ -418,6 +438,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:15:52.949Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/provision/proof.yaml"
+        },
+        {
+          "case_id": "tasks-provision-public-routing-control",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/provision/evidence/routing-control.json",
+          "notes": "Authenticated public placement refusal matched with the Tasks socket unset and configured to an absent endpoint. PHP owned both legs. Zero Operations, zero queued jobs, and all fixtures disposed.",
+          "php_vs_rust_parity": false,
+          "run_id": "e56e2434-da9a-4af7-bea4-a0f01fa117b1",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:50:52.748Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/provision/routing-control.yaml"
         }
       ]
     },
@@ -463,7 +493,7 @@
     },
     "tasks.sync": {
       "blockers": [
-        "Parent registry entry and shared receipt-bound engine interfaces are pending.",
+        "Parent registry entry and shared receipt-bound engine interfaces still require integration on e456184dbb.",
         "PHP admission ownership, credential content and finish projection integration are pending.",
         "Ordinary paired proof needs a reserved disposable app-dev copy and trusted HTTPS fixture origin."
       ],
@@ -531,11 +561,21 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:23:31.946Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/sync/contract-pair.yaml"
+        },
+        {
+          "case_id": "tasks-sync-projection-contract-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/sync/evidence/sync-projection-contract-pair.json",
+          "notes": "Stock PHP and five Rust contract tests passed, including validation of the terminal projection shape. The Rust worker was compiled with temporary registry and receipt interfaces.",
+          "php_vs_rust_parity": false,
+          "run_id": "413ca581-c36a-45e6-a48b-8d996ab4ac69",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:51:26.120Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/sync/contract-pair.yaml"
         }
       ]
     }
   },
   "owner_instance": "mig-conn-tasks",
   "schema_version": 1,
-  "updated_at": "2026-12-02T14:23:55Z"
+  "updated_at": "2026-12-02T14:51:26.120Z"
 }

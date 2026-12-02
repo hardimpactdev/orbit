@@ -1,0 +1,30 @@
+{
+  "assert_step": "both-contracts-pass",
+  "case_id": "tasks-sync-projection-contract-pair",
+  "completed_at": "2026-12-02T14:51:26.120Z",
+  "environment": "nested-gateway",
+  "expected": {
+    "fixture_disposed": true,
+    "php_contract": "passed",
+    "rust_tests_passed": 5
+  },
+  "job": "contract",
+  "observed": {
+    "fixture_disposed": true,
+    "php_contract": "passed",
+    "rust_tests_passed": 5
+  },
+  "php_vs_rust_parity": false,
+  "run_id": "413ca581-c36a-45e6-a48b-8d996ab4ac69",
+  "rust_source_sha256": {
+    "tasks_sync.rs": "aa386cafd181c3af3a4d22d82a36925e04ca78125e250772b938fcaad7b5776a",
+    "tasks_sync_plan.rs": "758c845042dc4a94fddac579b2e8117b742243503acd931c93847030de814768"
+  },
+  "rust_test_executable_sha256": "1d1fd738653ad5167a3849eb40e8c036eee5e4c31c914cbecee76bcf7a942a82",
+  "rust_wiring": "Temporary registry entries, shared SQLite transition interfaces, and flat receipt adaptation to orbit_nats::machine::Outcome.",
+  "staging_disposed": true,
+  "started_at": "2026-12-02T14:50:40.883Z",
+  "stock_commit": "e456184dbbac21d5fd595a1214862652c88ce1ea",
+  "temporary_wiring_sha256": "d2937d6c22b14c51a41cb434a63513aa9ae4497b1ed8df7ebf6fd12298c8be93",
+  "workflow_sha256": "a7900a6ef6fe32e221f48cef826139e773ee0cdebbcd1177ca106758dc4bfc8f"
+}

@@ -1,0 +1,30 @@
+id: 21f72be0-361e-4d37-b017-73ddab320002
+name: tasks-provision-routing-control
+version: 1
+description: Compare the public placement refusal with the Tasks family socket unset and configured.
+inputs:
+  type: object
+  properties:
+    proof_root: {type: string, pattern: '^/home/orbit/tasks-provision\.[a-zA-Z0-9]+$'}
+  required: [proof_root]
+jobs:
+- name: comparison
+  steps:
+  - name: provision
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: tasks-provision-routing-control
+      methodName: execute
+      inputs:
+        env:
+          PROOF_ROOT: '${{ inputs.proof_root }}'
+        timeout: 175000
+        run: '"$PROOF_ROOT/run-routing-control" "$PROOF_ROOT"'
+  - name: refusal-and-cleanup
+    dependsOn: [{step: provision, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.provision.outputs.stdout.contains("placement_refusal=matched status=422 operation_delta=0 queue_delta=0 fixture_disposed=yes cancel_unavailable=503")'
+      message: The public placement refusals match, routed cancel fails closed, and all runtime fixtures are disposed.
+      severity: high
