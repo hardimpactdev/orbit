@@ -1,0 +1,91 @@
+id: 956586b0-845c-4975-96db-2b1a899c583a
+name: phase2-database-read-paired
+version: 1
+description: Compare the stock database.read contract with candidate admission on one disposable fixture.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^p1db-r-[a-f0-9]{12}$'}
+    base: {type: string, const: 'https://10.45.0.1'}
+    ca: {type: string}
+    node: {type: integer, enum: [3, 4]}
+    guest: {type: string, enum: [nested-app-dev, nested-app-prod]}
+    port: {type: integer, minimum: 1024, maximum: 65535}
+    lease: {type: string}
+    helper: {type: string}
+    candidate_socket: {type: string, minLength: 1}
+  required: [fixture, base, ca, node, guest, port, lease, helper, candidate_socket]
+jobs:
+- name: setup
+  steps:
+  - name: create_fixture
+    task:
+      <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: '${{ "setup-" + inputs.fixture }}'
+      inputs:
+        env: &environment
+          BASE: '${{ inputs.base }}'
+          CA: '${{ inputs.ca }}'
+          NODE: '${{ string(inputs.node) }}'
+          GUEST: '${{ inputs.guest }}'
+          FIXTURE: '${{ inputs.fixture }}'
+          PORT: '${{ string(inputs.port) }}'
+          LEASE: '${{ inputs.lease }}'
+          HELPER: '${{ inputs.helper }}'
+          CANDIDATE_SOCKET: '${{ inputs.candidate_socket }}'
+        run: 'python3 "$HELPER" setup read'
+- name: stock
+  dependsOn: [{job: setup, condition: &ok {type: succeeded}}]
+  steps:
+  - name: exercise
+    task:
+      <<: *command
+      behaviorName: '${{ "exercise-" + inputs.fixture }}'
+      inputs: {env: *environment, run: 'python3 "$HELPER" observe read'}
+  - name: check_contract
+    dependsOn: [{step: exercise, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps.exercise.outputs.stdout.contains('"asserted": true') &&
+        steps.exercise.outputs.stdout.contains('"http": 202') &&
+        steps.exercise.outputs.stdout.contains('"tables": ["alpha", "zebra"]')
+      message: The stock Operation and live fixture must match the Phase 1 contract.
+- name: candidate
+  dependsOn: [{job: stock, condition: *ok}]
+  steps:
+  - name: exercise
+    task:
+      <<: *command
+      behaviorName: '${{ "candidate-" + inputs.fixture }}'
+      inputs: {env: *environment, run: 'python3 "$HELPER" candidate read'}
+  - name: check_refusal
+    dependsOn: [{step: exercise, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps.exercise.outputs.stdout.contains('"candidate_http": 409') &&
+        steps.exercise.outputs.stdout.contains('"candidate_code": "database.executor_unavailable"') &&
+        steps.exercise.outputs.stdout.contains('"idempotency_retry_refused": true') &&
+        steps.exercise.outputs.stdout.contains('"stock_replayed": true') &&
+        steps.exercise.outputs.stdout.contains('"stock_key_conflict": true') &&
+        steps.exercise.outputs.stdout.contains('"new_operations": 0') &&
+        steps.exercise.outputs.stdout.contains('"retained_fixture": true')
+      message: The Rust admission must refuse before creating an Operation or changing the fixture.
+- name: cleanup
+  dependsOn:
+  - {job: setup, condition: &finished {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: stock, condition: *finished}
+  - {job: candidate, condition: *finished}
+  steps:
+  - name: teardown
+    task:
+      <<: *command
+      behaviorName: '${{ "cleanup-" + inputs.fixture }}'
+      inputs: {env: *environment, run: 'python3 "$HELPER" cleanup read'}
+  - name: check_no_leftovers
+    dependsOn: [{step: teardown, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.teardown.outputs.stdout.trim() == "left=0"'
+      message: The connection, server, container and retained Docker volume must be gone.

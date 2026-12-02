@@ -245,6 +245,7 @@ async fn admit_once(
         Err(answer) => return Ok(Err(answer)),
     };
     let node = id(&capture, "node_id")?;
+    let version = id(&capture, "operation_version")?;
     if !allows_serving(caller.id, node).await? {
         return Ok(Err(error(
             StatusCode::FORBIDDEN,
@@ -442,8 +443,8 @@ async fn admit_once(
     let operation = tx.query(
         "insert into operations (operation_version,kind,target_type,target_id,node_id,lock_key,input,state,status,sequence,attempts,
           triggered_by,request_id,idempotency_key,idempotency_fingerprint,write_nodes,created_at,updated_at)
-         values (1,?,'route',?,?,?,?,'[]','queued',1,0,'operator',?,?,?,?,?,?) returning id",
-    ).bind(KIND).bind(route).bind(node).bind(format!("route:{route}")).bind(plan.to_string())
+         values (?,?,'route',?,?,?,?,'[]','queued',1,0,'operator',?,?,?,?,?,?) returning id",
+    ).bind(version).bind(KIND).bind(route).bind(node).bind(format!("route:{route}")).bind(plan.to_string())
         .bind(request).bind(keyed.map(|(key,_)| key)).bind(keyed.map(|(_,fingerprint)| fingerprint))
         .bind(json!([node]).to_string()).bind(&at).bind(&at).insert_returning_id().await?
         .ok_or_else(|| invalid("route.operation_reserve_failed"))?;

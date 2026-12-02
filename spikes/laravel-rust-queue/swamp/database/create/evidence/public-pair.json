@@ -1,0 +1,307 @@
+{
+  "case_id": "database-public-pair-create",
+  "run_id": "f7fc4fb7-22b4-4cfb-ac87-b3f889a1663f",
+  "status": "succeeded",
+  "started_at": "2026-12-02T16:10:51.726Z",
+  "duration_ms": 130926,
+  "operation_owner": "php",
+  "php_vs_rust_parity": false,
+  "socket_control_http": 503,
+  "jobs": [
+    {
+      "name": "stock",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded",
+          "duration": 29077,
+          "observations": [
+            {
+              "kind": "database_server.create",
+              "http": 202,
+              "id": 629
+            },
+            {
+              "kind": "database_server.create",
+              "id": 629,
+              "status": "succeeded",
+              "error_code": null,
+              "elapsed_ms": 18572
+            },
+            {
+              "kind": "database.create",
+              "http": 202,
+              "id": 630
+            },
+            {
+              "kind": "database.create",
+              "id": 630,
+              "status": "succeeded",
+              "error_code": null,
+              "elapsed_ms": 2141
+            },
+            {
+              "setup": "ready"
+            },
+            {
+              "kind": "database.create",
+              "http": 202,
+              "id": 631
+            },
+            {
+              "kind": "database.create",
+              "id": 631,
+              "status": "succeeded",
+              "error_code": null,
+              "elapsed_ms": 4205
+            },
+            {
+              "kind": "database.read",
+              "http": 202,
+              "id": 632
+            },
+            {
+              "kind": "database.read",
+              "id": 632,
+              "status": "succeeded",
+              "error_code": null,
+              "elapsed_ms": 2134
+            },
+            {
+              "backend": "active",
+              "owner_login": true,
+              "owner_and_acls": true
+            },
+            {
+              "sibling_unchanged": true
+            },
+            {
+              "arm": "stock",
+              "phase": "exercise",
+              "verified": true
+            }
+          ]
+        },
+        {
+          "name": "verify-effect",
+          "status": "succeeded",
+          "duration": 3
+        }
+      ]
+    },
+    {
+      "name": "selected",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded",
+          "duration": 62248,
+          "observations": [
+            {
+              "kind": "database_server.create",
+              "http": 202,
+              "id": 633
+            },
+            {
+              "kind": "database_server.create",
+              "id": 633,
+              "status": "succeeded",
+              "error_code": null,
+              "elapsed_ms": 49742
+            },
+            {
+              "kind": "database.create",
+              "http": 202,
+              "id": 634
+            },
+            {
+              "kind": "database.create",
+              "id": 634,
+              "status": "succeeded",
+              "error_code": null,
+              "elapsed_ms": 4360
+            },
+            {
+              "setup": "ready"
+            },
+            {
+              "kind": "database.create",
+              "http": 202,
+              "id": 635
+            },
+            {
+              "owner": "php",
+              "kind": "database.create",
+              "id": 635
+            },
+            {
+              "kind": "database.create",
+              "id": 635,
+              "status": "succeeded",
+              "error_code": null,
+              "elapsed_ms": 4354
+            },
+            {
+              "kind": "database.read",
+              "http": 202,
+              "id": 636
+            },
+            {
+              "kind": "database.read",
+              "id": 636,
+              "status": "succeeded",
+              "error_code": null,
+              "elapsed_ms": 2140
+            },
+            {
+              "backend": "active",
+              "owner_login": true,
+              "owner_and_acls": true
+            },
+            {
+              "sibling_unchanged": true
+            },
+            {
+              "arm": "selected",
+              "phase": "exercise",
+              "verified": true
+            }
+          ]
+        },
+        {
+          "name": "verify-effect",
+          "status": "succeeded",
+          "duration": 1
+        }
+      ]
+    },
+    {
+      "name": "cleanup-stock",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove",
+          "status": "succeeded",
+          "duration": 36251,
+          "observations": [
+            {
+              "kind": "database.destroy",
+              "http": 202,
+              "id": 637
+            },
+            {
+              "kind": "database.destroy",
+              "id": 637,
+              "status": "succeeded",
+              "error_code": null,
+              "elapsed_ms": 23140
+            },
+            {
+              "kind": "database.destroy",
+              "http": 202,
+              "id": 639
+            },
+            {
+              "kind": "database.destroy",
+              "id": 639,
+              "status": "succeeded",
+              "error_code": null,
+              "elapsed_ms": 4649
+            },
+            {
+              "kind": "database_server.destroy",
+              "http": 202,
+              "id": 641
+            },
+            {
+              "kind": "database_server.destroy",
+              "id": 641,
+              "status": "succeeded",
+              "error_code": null,
+              "elapsed_ms": 6496
+            },
+            {
+              "left": 0,
+              "claimed": true
+            },
+            {
+              "arm": "stock",
+              "phase": "cleanup",
+              "verified": true
+            }
+          ]
+        },
+        {
+          "name": "verify-zero-leftovers",
+          "status": "succeeded",
+          "duration": 9
+        }
+      ]
+    },
+    {
+      "name": "cleanup-selected",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove",
+          "status": "succeeded",
+          "duration": 39412,
+          "observations": [
+            {
+              "kind": "database.destroy",
+              "http": 202,
+              "id": 638
+            },
+            {
+              "kind": "database.destroy",
+              "id": 638,
+              "status": "succeeded",
+              "error_code": null,
+              "elapsed_ms": 22945
+            },
+            {
+              "kind": "database.destroy",
+              "http": 202,
+              "id": 640
+            },
+            {
+              "kind": "database.destroy",
+              "id": 640,
+              "status": "succeeded",
+              "error_code": null,
+              "elapsed_ms": 8704
+            },
+            {
+              "kind": "database_server.destroy",
+              "http": 202,
+              "id": 642
+            },
+            {
+              "kind": "database_server.destroy",
+              "id": 642,
+              "status": "succeeded",
+              "error_code": null,
+              "elapsed_ms": 4374
+            },
+            {
+              "left": 0,
+              "claimed": true
+            },
+            {
+              "arm": "selected",
+              "phase": "cleanup",
+              "verified": true
+            }
+          ]
+        },
+        {
+          "name": "verify-zero-leftovers",
+          "status": "succeeded",
+          "duration": 62
+        }
+      ]
+    }
+  ]
+}

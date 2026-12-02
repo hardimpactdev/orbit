@@ -1,0 +1,241 @@
+{
+  "branch": "migration/database",
+  "family": "database_server",
+  "operations": {
+    "database_server.close": {
+      "blockers": [
+        "Durable worker fencing and database operation dispatch and receipt integration",
+        "Executor capabilities listed in implementation.missing_primitives",
+        "Node database X25519 key provisioning and public-key enrollment for signed fleet orders",
+        "Public route uses the PHP domain action even with a Rust family socket configured"
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:35:11Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "6716f47c2c96a58b457dc2627cb2ccc1429bd88a",
+        "brief_path": "spikes/laravel-rust-queue/database-design-105c6b09/server-close.md",
+        "path": "spikes/laravel-rust-queue/database-design-105c6b09/server-close.mmd",
+        "revision": "R1",
+        "scope_notes": "Drained, known-open adopted Valkey Docker server with managed ACL file and an isolated published endpoint. Known-closed servers stay on stock PHP.",
+        "status": "approved"
+      },
+      "family": "database_server",
+      "implementation": {
+        "commit": "21db4b17ea",
+        "missing_primitives": [
+          "Fresh unauthenticated Valkey probe through the published endpoint"
+        ],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/database/server_close.rs"
+        ],
+        "status": "in_progress",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "database_server.close",
+      "stage": "in_progress",
+      "swamp_proofs": [
+        {
+          "case_id": "migration-database-server-close-php",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database_server/close/evidence/stock-php.json",
+          "notes": "Stock PHP baseline passed in the nested fleet and verified zero fixture leftovers.",
+          "php_vs_rust_parity": false,
+          "run_id": "0fd979b8-4b7d-4a15-8b99-8e8e25a5b957",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:26:56.649Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database_server/close/proof.yaml"
+        },
+        {
+          "case_id": "database_server-close-paired-admission",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database_server/close/evidence/candidate-admission.json",
+          "notes": "Private Rust admission proof passed with stock PHP effect and zero fixture leftovers. Fresh host mutations were refused before dispatch.",
+          "php_vs_rust_parity": false,
+          "run_id": "e1497bef-7e6d-4ad4-8c25-4282e5e8f676",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:11:17.342Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database_server/close/paired-proof.yaml"
+        },
+        {
+          "case_id": "migration-database-public-ingress",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database/read/evidence/public-ingress.json",
+          "notes": "Public validation or absent-target status and code matched stock PHP, and the missing-socket control proved dispatch to the Rust ingress.",
+          "php_vs_rust_parity": false,
+          "run_id": "c48d1609-ef85-49fc-87c0-ae0bcd92383b",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:25:28.778Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database/read/public-ingress.yaml"
+        },
+        {
+          "case_id": "database-public-pair-server-close",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database_server/close/evidence/public-pair.json",
+          "notes": "Both public listeners used PHP for admission and execution orchestration. Accepted requests, host effects, and zero fixture leftovers matched.",
+          "php_vs_rust_parity": false,
+          "run_id": "f7a11147-8bcd-4097-bf15-55bb3f5744cb",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T16:17:50.623Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database_server/close/public-pair.yaml"
+        }
+      ]
+    },
+    "database_server.create": {
+      "blockers": [
+        "Durable worker fencing and database operation dispatch and receipt integration",
+        "Executor capabilities listed in implementation.missing_primitives",
+        "Public route uses the PHP domain action even with a Rust family socket configured"
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:35:11Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "f1b2b2811706f637a9ae41f64169fc84790285e2",
+        "brief_path": "spikes/laravel-rust-queue/database-design-105c6b09/server-create.md",
+        "path": "spikes/laravel-rust-queue/database-design-105c6b09/server-create.mmd",
+        "revision": "R1",
+        "scope_notes": "Fresh private Valkey Docker server with newly reserved Server and Process and a dedicated local volume. SQL initialization, retry, repair and adoption stay on stock PHP.",
+        "status": "approved"
+      },
+      "family": "database_server",
+      "implementation": {
+        "commit": "21db4b17ea",
+        "missing_primitives": [
+          "Volume mount-root and provenance attestation",
+          "Sealed exclusive ACL-file creation",
+          "Typed Valkey container configuration",
+          "Exact-run spec and health readback",
+          "Authenticated and unauthenticated Valkey endpoint probes"
+        ],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/database/server_create.rs"
+        ],
+        "status": "in_progress",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "database_server.create",
+      "stage": "in_progress",
+      "swamp_proofs": [
+        {
+          "case_id": "migration-database-server-create-php",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database_server/create/evidence/stock-php.json",
+          "notes": "Stock PHP baseline passed in the nested fleet and verified zero fixture leftovers.",
+          "php_vs_rust_parity": false,
+          "run_id": "0f92aa48-eab1-47fd-b1c0-7cc43055f0fe",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:33:20.145Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database_server/create/proof.yaml"
+        },
+        {
+          "case_id": "database_server-create-paired-admission",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database_server/create/evidence/candidate-admission.json",
+          "notes": "Private Rust admission proof passed with stock PHP effect and zero fixture leftovers. Fresh host mutations were refused before dispatch.",
+          "php_vs_rust_parity": false,
+          "run_id": "16f2acab-0323-48af-9e1e-b993511f0dcf",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:03:30.463Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database_server/create/paired-proof.yaml"
+        },
+        {
+          "case_id": "migration-database-public-ingress",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database/read/evidence/public-ingress.json",
+          "notes": "Public validation or absent-target status and code matched stock PHP, and the missing-socket control proved dispatch to the Rust ingress.",
+          "php_vs_rust_parity": false,
+          "run_id": "c48d1609-ef85-49fc-87c0-ae0bcd92383b",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:25:28.778Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database/read/public-ingress.yaml"
+        },
+        {
+          "case_id": "database-public-pair-server-create",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database_server/create/evidence/public-pair.json",
+          "notes": "Both public listeners used PHP for admission and execution orchestration. Accepted requests, host effects, and zero fixture leftovers matched.",
+          "php_vs_rust_parity": false,
+          "run_id": "81d23cbd-1f39-4d58-b13f-ae6798a7f01e",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T16:16:29.090Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database_server/create/public-pair.yaml"
+        }
+      ]
+    },
+    "database_server.destroy": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:35:11Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "c6f6a7f4d919cb2f6b73c1bd488afa0b8a2aa5e7",
+        "brief_path": "spikes/laravel-rust-queue/database-design-105c6b09/server-destroy.md",
+        "path": "spikes/laravel-rust-queue/database-design-105c6b09/server-destroy.mmd",
+        "revision": "R1",
+        "scope_notes": "Empty managed Docker server with recorded container ownership and volume retention, and stock record-only removal when there is no Process.",
+        "status": "approved"
+      },
+      "family": "database_server",
+      "implementation": {
+        "commit": "5c5e5317a2",
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/database/server_destroy.rs",
+          "spikes/laravel-rust-queue/src/families/database/engine.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "database_server.destroy",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "migration-database-server-destroy-php",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database_server/destroy/evidence/stock-php.json",
+          "notes": "Stock PHP baseline passed in the nested fleet and verified zero fixture leftovers.",
+          "php_vs_rust_parity": false,
+          "run_id": "2da8f899-ce52-43f3-84ef-5b75be59739b",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:25:45.333Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database_server/destroy/proof.yaml"
+        },
+        {
+          "case_id": "database_server-destroy-paired-admission",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database_server/destroy/evidence/candidate-admission.json",
+          "notes": "Private Rust admission proof passed with stock PHP effect and zero fixture leftovers. Fresh host mutations were refused before dispatch. Record-only removal also passed through SQLite, PHP polling, replay and fingerprint conflict.",
+          "php_vs_rust_parity": false,
+          "run_id": "c3db77b9-c9ab-4409-a2d2-31f5fd4fefa8",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:08:18.543Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database_server/destroy/paired-proof.yaml"
+        },
+        {
+          "case_id": "migration-database-public-ingress",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database/read/evidence/public-ingress.json",
+          "notes": "Public validation or absent-target status and code matched stock PHP, and the missing-socket control proved dispatch to the Rust ingress.",
+          "php_vs_rust_parity": false,
+          "run_id": "c48d1609-ef85-49fc-87c0-ae0bcd92383b",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:25:28.778Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database/read/public-ingress.yaml"
+        },
+        {
+          "case_id": "migration-database-server-destroy-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database_server/destroy/evidence/public-record-only.json",
+          "notes": "Public PHP and Rust result, keyed replay and conflict matched with zero fixture leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "a5434f9c-8dcc-49ee-9d38-dc6d19fbe364",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T16:04:04Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database_server/destroy/paired.yaml"
+        },
+        {
+          "case_id": "migration-database-server-destroy-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database_server/destroy/evidence/public-container.json",
+          "notes": "Public PHP and Rust result, keyed replay and conflict matched with zero fixture leftovers. Signed Docker read and guarded removal ran through the standalone Rust worker and disposable bus. The production PHP worker bridge remains unverified.",
+          "php_vs_rust_parity": true,
+          "run_id": "a392729b-d49e-43bd-af5e-512956fd3606",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T16:04:04Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database_server/destroy/paired.yaml"
+        }
+      ]
+    }
+  },
+  "owner_instance": "mig-database",
+  "schema_version": 1,
+  "updated_at": "2026-12-02T16:20:40Z"
+}

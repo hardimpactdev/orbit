@@ -2,7 +2,11 @@
 
 declare(strict_types=1);
 
+use App\Domain\Engine\Engine;
 use App\Domain\Operations\OperationRequestFingerprint;
+use App\Http\Middleware\RequireActiveWireGuardPeer;
+use App\Http\Middleware\RequireNodeAccess;
+use App\Http\Middleware\RouteRustFamily;
 use App\Http\Requests\Operations\StartsOperation;
 use App\Infrastructure\AgentCommands\AgentDelivery;
 use App\Infrastructure\Engine\RustFirewallStarts;
@@ -203,3 +207,29 @@ it('routes an enabled node family only after peer access and leaves other famili
     Http::assertSentCount(1);
     Http::assertSent(fn (Request $request): bool => $request->url() === 'http://127.0.0.1'.$url);
 });
+
+it('keeps the receipt fence for Rust-owned database server removal', function (): void {
+    $removal = new Operation;
+    $removal->forceFill(['id' => 1, 'kind' => 'database_server.destroy', 'state' => ['engine' => ['owner' => 'rust']]]);
+    expect(Engine::requiresReceipt($removal))->toBeTrue();
+
+    $removal->forceFill(['state' => []]);
+    expect(Engine::requiresReceipt($removal))->toBeFalse();
+});
+
+it('binds database mutations with PHP domain ownership directly to their controllers', function (string $name): void {
+    $route = app('router')->getRoutes()->getByName($name);
+    $middleware = $route->gatherMiddleware();
+
+    expect($middleware)->toContain(
+        RequireActiveWireGuardPeer::class,
+        RequireNodeAccess::class,
+    );
+    expect(array_filter($middleware, fn (string $entry): bool => str_starts_with($entry, RouteRustFamily::class)))->toBe([]);
+})->with([
+    'database:create',
+    'database:import',
+    'database:server:create',
+    'database:server:update',
+    'database:user:create',
+]);

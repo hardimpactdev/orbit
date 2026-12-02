@@ -1,0 +1,117 @@
+{
+  "scenario": "websocket.app_destroy",
+  "run_id": "d2ea2a9f-2d16-4370-ab7f-b3e236fcadaa",
+  "status": "succeeded",
+  "duration_ms": 50619,
+  "jobs": [
+    {
+      "name": "php",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "observe",
+          "status": "succeeded",
+          "duration_ms": 49548
+        },
+        {
+          "name": "live result",
+          "status": "succeeded",
+          "duration_ms": 15
+        }
+      ]
+    },
+    {
+      "name": "rust",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "observe",
+          "status": "succeeded",
+          "duration_ms": 49749
+        },
+        {
+          "name": "live result",
+          "status": "succeeded",
+          "duration_ms": 4
+        }
+      ]
+    },
+    {
+      "name": "parity",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "compare observations",
+          "status": "succeeded",
+          "duration_ms": 104
+        },
+        {
+          "name": "same live result",
+          "status": "succeeded",
+          "duration_ms": 2
+        }
+      ]
+    },
+    {
+      "name": "fixture-down",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "down",
+          "status": "succeeded",
+          "duration_ms": 686
+        },
+        {
+          "name": "zero leftovers",
+          "status": "succeeded",
+          "duration_ms": 2
+        }
+      ]
+    }
+  ],
+  "observed": {
+    "php": {
+      "kind": "websocket.app_destroy",
+      "http": 202,
+      "replay": true,
+      "terminal": "succeeded",
+      "backend": "applied",
+      "same_runtime": true,
+      "socket_close": 4001,
+      "signed_events_delivered": true,
+      "revision_delta": 1,
+      "old_event_status": 404,
+      "new_event_status": null
+    },
+    "rust": {
+      "kind": "websocket.app_destroy",
+      "http": 202,
+      "replay": true,
+      "terminal": "succeeded",
+      "backend": "applied",
+      "same_runtime": true,
+      "socket_close": 4001,
+      "signed_events_delivered": true,
+      "revision_delta": 1,
+      "old_event_status": 404,
+      "new_event_status": null
+    }
+  },
+  "expected": {
+    "kind": "websocket.app_destroy",
+    "http": 202,
+    "replay": true,
+    "terminal": "succeeded",
+    "backend": "applied",
+    "same_runtime": true,
+    "socket_close": 4001,
+    "signed_events_delivered": true,
+    "revision_delta": 1,
+    "old_event_status": 404,
+    "new_event_status": null
+  },
+  "cleanup_verified": {
+    "php_leftovers": 0,
+    "rust_leftovers": 0
+  }
+}

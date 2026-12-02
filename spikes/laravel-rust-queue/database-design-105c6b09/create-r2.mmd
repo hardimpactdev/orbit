@@ -1,6 +1,6 @@
 sequenceDiagram
-  %% Candidate design from pinned PHP. See create-r2.md.
-  %% status: draft
+  %% Phase 1 design reviewed against origin/main PHP. See create-r2.md.
+  %% status: reviewed
   %% command: database:create
   %% kind: database.create
   autonumber
@@ -8,24 +8,38 @@ sequenceDiagram
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane R icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
+  %% lane SW icon=workflow pill=executes tone=purple
   participant CLI as CLI / MCP<br/>orbit · API
   participant GW as Gateway<br/>PHP admission
   participant R as Rust Gateway<br/>operation worker
   participant N as Database Node<br/>signed executor
+  participant SW as Stock Swamp<br/>PHP workflow
   CLI->>GW: database:create SLUG<br/>--server=SERVER
   %%> Command:
   %%> - `orbit database:create SLUG --server=SERVER`
   %%> - syntax: `orbit database:create SLUG --server=SERVER`
   Note over GW: Select and bind plan
   %%> Requirements:
+  %%> - Validate access, active server, supported shape and recorded names before acceptance. Reject invalid or conflicting admission before native effects.
   %%> - Select one fresh standalone PostgreSQL database with inherited locale and no test pool.
   %%> - Bind the backend before reservation. Require the exact-run host session and every planned credential, identity and ACL capability.
+  alt Candidate capabilities absent
+  GW->>SW: Start stock workflow<br/>operation-database-create
+  %%> How:
+  %%> - Bind the ordinary PHP owner before effects; use the existing Swamp workflow with its stock projection.
+  else Candidate eligible
+  Note over GW: Bind worker and intent
+  %%> How:
+  %%> - Persist the candidate owner, holds and target identity with the admitted Operation.
+  end
   GW-->>CLI: 202 Accepted<br/>OPERATION
   %%> Result:
   %%> - Return the committed Operation ID for ordinary polling.
+  opt Candidate owner bound
   GW->>R: Wake bound worker
   %%> Inputs:
-  %%> - Load the persisted target, revision, capabilities and exact sequence. Sign one order per resource call.
+  %%> - Load the persisted target, revision, capabilities and exact sequence. Use ADR 0275 machine types and subject builders.
+  %%> - Stop issuing effects on cancellation or deadline. Reconcile outstanding receipts and quiescence before releasing holds or compensating.
   R->>N: Bind Docker run and TCP<br/>read plus session guard
   %%> How:
   %%> - Pin full container ID and start instant. Prove the private address and port lead to that run, and hold the mapping across all client calls.
@@ -52,7 +66,8 @@ sequenceDiagram
   else Refusal or uncertain effect
   Note over GW,R: Settle failure
   %%> Result:
-  %%> - Keep the admitted intent and exact partial evidence. Release host secrets and fences after quiescence. Leave unresolved or foreign objects untouched.
+  %%> - Keep the admitted PostgreSQL reservation and exact partial evidence, including on live name conflict. Release host secrets and fences after quiescence. Leave unresolved or foreign objects untouched.
+  end
   end
   loop Until terminal
   CLI->>GW: operation:show OPERATION

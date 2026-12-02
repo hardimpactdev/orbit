@@ -59,7 +59,7 @@ pub fn now_ms() -> i64 {
     laravel::time::Timestamp::now().as_millisecond()
 }
 
-fn now() -> String {
+pub(crate) fn now() -> String {
     laravel::time::Timestamp::now().strftime("%Y-%m-%d %H:%M:%S").to_string()
 }
 
@@ -132,7 +132,7 @@ pub async fn setup() -> laravel::Result<()> {
 }
 
 /// EngineBus::ensureNode: the Node's durable order consumer.
-async fn ensure_node(node: i64) -> laravel::Result<()> {
+pub(crate) async fn ensure_node(node: i64) -> laravel::Result<()> {
     let (_, js) = bus().await?;
     let orders = js.get_stream(subjects::ORDERS).await.map_err(fail)?;
     let node = node_id(node)?;
@@ -151,13 +151,13 @@ async fn ensure_node(node: i64) -> laravel::Result<()> {
     Ok(())
 }
 
-async fn publish(subject: String, headers: async_nats::HeaderMap, body: Vec<u8>) -> laravel::Result<()> {
+pub(crate) async fn publish(subject: String, headers: async_nats::HeaderMap, body: Vec<u8>) -> laravel::Result<()> {
     let (_, js) = bus().await?;
     js.publish_with_headers(subject, headers, body.into()).await.map_err(fail)?.await.map_err(fail)?;
     Ok(())
 }
 
-fn headers(pairs: &[(&'static str, String)]) -> async_nats::HeaderMap {
+pub(crate) fn headers(pairs: &[(&'static str, String)]) -> async_nats::HeaderMap {
     let mut map = async_nats::HeaderMap::new();
     for (name, value) in pairs {
         map.insert(*name, value.as_str());
@@ -166,7 +166,7 @@ fn headers(pairs: &[(&'static str, String)]) -> async_nats::HeaderMap {
 }
 
 /// EngineBus::scheduleDeadline: delivered to `orbit.engine.deadline` at the second after `at_ms`.
-async fn schedule_deadline(operation: i64, step: &str, sends: i64, at_ms: i64) -> laravel::Result<()> {
+pub(crate) async fn schedule_deadline(operation: i64, step: &str, sends: i64, at_ms: i64) -> laravel::Result<()> {
     let at = laravel::time::Timestamp::from_second((at_ms + 999).div_euclid(1000)).map_err(fail)?.strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
     publish(subjects::engine_schedule(&operation.to_string().parse().map_err(fail)?, step, u32::try_from(sends).map_err(fail)?), headers(&[("Nats-Schedule", format!("@at {at}")),
         ("Nats-Schedule-Target", subjects::ENGINE_DEADLINE.to_owned())]), json!({"operation": operation, "step": step}).to_string().into_bytes())
@@ -697,18 +697,24 @@ fn rule_input(input: &Value) -> laravel::Result<Value> {
 
 /// ExecutorOrderSigner::signStep with the executor's own payload type: `<id>:<step>`, a fresh nonce, an 8 s expiry.
 fn sign(id: i64, step: &StepRow, input: impl serde::Serialize) -> laravel::Result<(String, String, u64)> {
+    sign_order(id, &step.name, step.node_id, &step.action, &step.target, serde_json::to_value(input).map_err(fail)?)
+}
+
+pub(crate) fn sign_order(id: i64, step: &str, node: i64, action: &str, target: &str, input: Value)
+    -> laravel::Result<(String, String, u64)>
+{
     let mut nonce = [0_u8; 16];
     getrandom::fill(&mut nonce).map_err(fail)?;
     let expires_ms = u64::try_from(now_ms()).map_err(fail)? + EXPIRES_AFTER_MS;
     let payload = OrderPayload {
-        action: step.action.clone(),
-        node: node_id(step.node_id)?,
-        target: step.target.parse().map_err(fail)?,
-        operation: format!("{id}:{}", step.name).parse().map_err(fail)?,
+        action: action.to_owned(),
+        node: node_id(node)?,
+        target: target.parse().map_err(fail)?,
+        operation: format!("{id}:{step}").parse().map_err(fail)?,
         nonce: hex::encode(nonce).parse().map_err(fail)?,
         expires_ms,
         power_check: PowerCheck::Default,
-        input: serde_json::to_value(input).map_err(fail)?,
+        input,
     };
     let wire = signing_key()?.sign(&payload).map_err(fail)?.0;
     Ok((wire, payload.nonce.to_string(), expires_ms))

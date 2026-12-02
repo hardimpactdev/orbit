@@ -1,0 +1,46 @@
+{
+  "scenario": "database_server.close",
+  "run_id": "e1497bef-7e6d-4ad4-8c25-4282e5e8f676",
+  "workflow": "migration-database-server-close-pair",
+  "status": "succeeded",
+  "started_at": "2026-12-02T14:08:34.468Z",
+  "duration_ms": 162874,
+  "stock": {
+    "job": "exercise",
+    "assert_step": "verify-effect",
+    "duration_ms": 111627,
+    "expected": "succeeded",
+    "observed": {
+      "kind": "database_server.close",
+      "operation_id": 569,
+      "result": {
+        "default_open": false
+      },
+      "status": "succeeded"
+    }
+  },
+  "candidate": {
+    "job": "candidate",
+    "assert_step": "verify-admission",
+    "duration_ms": 27652,
+    "expected": {
+      "candidate_http": 409,
+      "executor_refusal": true,
+      "unknown_peer_http": 403,
+      "host_mutation": false
+    },
+    "observed": {
+      "candidate_admission_verified": true,
+      "case": "server-close",
+      "candidate_http": 409,
+      "unknown_peer_http": 403,
+      "host_mutation": false,
+      "executor_refusal": true
+    },
+    "transport": "private Rust Unix ingress without an executor bus"
+  },
+  "cleanup_leftovers": {
+    "cleanup": 0,
+    "cleanup-candidate": 0
+  }
+}

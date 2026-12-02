@@ -24,6 +24,12 @@ Set `ORBIT_RUST_CONN_OPERATIONS_SOCKET` on both the PHP Gateway and the candidat
 
 Set `ORBIT_RUST_TASKS_SYNC=true` with `ORBIT_RUST_ENGINE_SOCKET` to select the Rust worker for eligible signed task-copy syncs. Admission uses the existing engine capability and copy checks. The flag defaults to false. [Task sync engine](/reference/gateway-engine#taskssync)
 
+Set `ORBIT_RUST_VAULT_SOCKET` on PHP to the listener configured by Rust's `SPIKE_VAULT_SOCKET` to opt in to keep-items teardown. Keep the Gateway engine subscriber running to relay the committed notices.
+
+Set `ORBIT_RUST_ANALYTICS_DISABLE_SOCKET` on PHP to the listener configured by Rust's `SPIKE_ANALYTICS_DISABLE_SOCKET` to opt in to record-only Analytics detachment. Set `SPIKE_ANALYTICS_DISABLE_GATEWAY` on Rust to the deployed PHP Gateway directory so the private planner reads the same configuration. The Gateway engine subscriber relays the committed notices.
+
+Set `ORBIT_RUST_METRICS_EXPORTER_PREFERENCE=1` on PHP to opt in to [preference-only exporter Operations](/reference/gateway-engine#preference-only-metrics-exporter-operations-in-the-development-spike). The PHP engine subscriber and Rust worker share `ORBIT_RUST_ENGINE_SOCKET` and the Gateway database. Keep both running until admitted Operations settle after clearing the opt-in.
+
 ## Where the file lives
 
 The environment file path depends on how the Gateway is deployed:

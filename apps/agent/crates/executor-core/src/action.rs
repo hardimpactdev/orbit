@@ -354,6 +354,8 @@ actions! {
     PlatformRead = "platform.read", Host, Node, read_only;
     /// Converge one entry of the access list of one path (ADR 0271 N3). Its target is the Node.
     PosixAclEnsure = "posix.acl.ensure", Host, Node, fenced;
+    /// Read the fixed current-schema catalogue of one exact PostgreSQL run.
+    PostgresCatalogRead = "postgres.catalog.read", Host, Node, fenced, once_per_order;
     /// Converge one `PostgreSQL` database to present or absent. Its target is the Node.
     PostgresDatabaseEnsure = "postgres.database.ensure", Host, Node, fenced;
     /// Write one snapshot file of one `PostgreSQL` database. Its target is the Node.
@@ -364,6 +366,8 @@ actions! {
     PostgresRestore = "postgres.restore", Host, Node, fenced;
     /// Converge one `PostgreSQL` role to present or absent. Its target is the Node.
     PostgresRoleEnsure = "postgres.role.ensure", Host, Node, fenced;
+    /// Assign one integer column of one PostgreSQL row with durable commit evidence.
+    PostgresRowUpdate = "postgres.row.update", Host, Node, fenced, once_per_order;
     /// Does nothing and reports `done`. Its target is the Node itself.
     ProofNoop = "proof.noop", Proof, Node;
     /// Converge the DNS servers, routing domains and default-route flag of one link (ADR 0271 N3). Its target is the Node.
@@ -401,6 +405,10 @@ actions! {
     UfwRuleList = "ufw.rule.list", Firewall, Node, read_only;
     /// Read whether one session or one tty is active (ADR 0271 N3). Read-only. Its target is the Node.
     UserTtyRead = "user.tty.read", Host, Node, read_only;
+    /// Close and verify passwordless login for the default ACL user of one exact Valkey run.
+    ValkeyAclUserEnsure = "valkey.acl_user.ensure", Host, Node, fenced, once_per_order;
+    /// Read the database count of one exact Valkey run.
+    ValkeyConfigRead = "valkey.config.read", Host, Node, fenced, once_per_order;
     /// Restore and resume a sleeping Instance container.
     Wake = "wake", Power, Instance;
     /// Derive the public key of one `WireGuard` private key file.
@@ -537,6 +545,20 @@ impl Enabled {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_database_actions_take_the_durable_order_stream() {
+        let input = serde_json::json!({});
+        for action in [
+            Action::PostgresCatalogRead,
+            Action::PostgresRowUpdate,
+            Action::ValkeyAclUserEnsure,
+            Action::ValkeyConfigRead,
+        ] {
+            assert_eq!(action.replay(&input), Replay::OncePerOrder, "{action}");
+            assert!(!action.outside_journal(&input), "{action}");
+        }
+    }
 
     #[test]
     fn only_allowlisted_names_parse() {
