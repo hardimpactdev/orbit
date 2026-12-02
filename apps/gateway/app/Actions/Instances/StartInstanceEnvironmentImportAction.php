@@ -41,7 +41,9 @@ final readonly class StartInstanceEnvironmentImportAction
 
             $rust = ! $replace && $target === null && $context->environment === 'development'
                 && ! $context->laravel && $context->executionUser !== 'root'
-                && $this->canReadSealed($context->nodeId) && ! $instance->runtime()->exists();
+                && ! $instance->runtime()->exists()
+                && $context->node->roles()->where('role', 'app-dev')->where('status', 'active')->exists()
+                && $this->canReadSealed($context->nodeId);
             if ($rust) {
                 $recipient = ExecutorOrderSigner::fromConfig()->sealRecipient();
                 $operation = $this->operations->execute('instance.env_import', 'instance', $instance->id, $instance->node_id,
