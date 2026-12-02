@@ -117,6 +117,9 @@ impl Run for Families {
             Action::IncusVolumeEnsure => incus(order, orbit_executor_incus::volume_ensure),
             Action::IncusVolumeList => incus_read(order, orbit_executor_incus::volume_list),
             Action::IncusVolumeRead => incus_read(order, orbit_executor_incus::volume_read),
+            Action::IncusVolumeSnapshotEnsure => {
+                incus(order, orbit_executor_incus::volume_snapshot_ensure)
+            }
             Action::InstanceCheckout => instance(order, orbit_executor_instance::checkout, output),
             Action::InstanceClone => instance(order, orbit_executor_instance::clone, output),
             Action::InstanceClubKey => instance(order, orbit_executor_instance::club_key, output),
