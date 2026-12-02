@@ -121,6 +121,7 @@ it('pins the authenticated native result before waking the Project worker', func
     $settle = static function (Operation $operation) use ($capture, $timeout, $refused): Operation {
         $operation->update(['state' => [...$operation->state, 'swamp_run_id' => 'fixture-'.$operation->id]]);
         $result = ['run_id' => 'fixture-'.$operation->id, 'status' => $timeout || $refused ? 'failed' : 'succeeded', 'result' => $capture,
+            'error_code' => $timeout || $refused ? 'operation.native_failed' : null,
             'failure' => ['failed_step' => 'Squash on expected head', 'detail' => 'tasks_pr.merge_refused'],
             'started_at' => now()->toIso8601String(), 'finished_at' => now()->toIso8601String(),
             'native_run' => ['jobs' => [['name' => 'observe', 'steps' => [[
@@ -134,7 +135,7 @@ it('pins the authenticated native result before waking the Project worker', func
     $stock = $settle($admit(false));
     expect($stock->status->value)->toBe($refused ? 'failed' : 'succeeded');
     if ($timeout && ! $refused) {
-        expect($stock->result)->toBe([
+        expect($stock->error_code)->toBeNull()->and($stock->result)->toBe([
             'pull_request_number' => 42, 'head_sha' => $head, 'merged' => true, 'merge_sha' => $sha,
         ]);
     }
@@ -174,6 +175,7 @@ it('pins the authenticated native result before waking the Project worker', func
     $proof->deliverStart($operation);
     $this->getJson('/api/v1/operations/'.$operation->id)->assertOk()->assertJsonPath('data.status', 'succeeded');
     expect($operation->refresh()->status->value)->toBe('succeeded')
+        ->and($operation->error_code)->toBeNull()
         ->and($operation->result)->toEqual($stock->result)
         ->and($operation->lock_key)->toBeNull();
     if ($kind === 'project.detect') {

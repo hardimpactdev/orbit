@@ -42,6 +42,8 @@ stage "$here/routine/start-broker.php" start-broker.php 600
 stage "$here/routine/fulfilled-slot.json" fulfilled-slot.json 600
 stage "$here/stock-captures.ts" stock-captures.ts 600
 stage "$here/provider-pair.yaml" repo/workflows/workflow-provider.yaml 600
+stage "$here/forge-fixture.py" forge-fixture.py 600
+stage "$here/forge-pair.yaml" repo/workflows/workflow-forge.yaml 600
 stage "$here/routine/worker-pair.yaml" repo/workflows/workflow-routine.yaml 600
 stage "$worker" rust-gateway 700
 stage "$broker" nats-server 700
@@ -49,7 +51,7 @@ printf 'source_tree=%s\n' "$revision" >&2
 sha256sum "$worker" "$broker" >&2
 
 status=0
-for workflow in project-native-provider-pair project-routine-worker-pair; do
+for workflow in ${4:-project-native-provider-pair project-forge-pair project-routine-worker-pair}; do
     run=$(mktemp)
     if ! managed swamp workflow run "$workflow" --repo-dir "$fixture/repo" --timeout 190s --json --input "bundle=$fixture" > "$run"; then
         status=1

@@ -11,6 +11,7 @@ use App\Domain\GitHub\GitHubRepository;
 use App\Domain\GitHub\RepositoryPullRequestAccess;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
+use App\Domain\Operations\NativeOperationProjection;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Tasks\TaskPullRequestMergeProjection;
 use App\Infrastructure\Swamp\NativeRunResult;
@@ -19,13 +20,18 @@ use App\Support\ValidatedData;
 use Illuminate\Support\Facades\DB;
 
 /** The native run guards and performs the squash. Rust can settle its verified success after token cleanup. */
-final readonly class ProjectPullRequestMergeProjection implements DirectOperationProjection
+final readonly class ProjectPullRequestMergeProjection implements DirectOperationProjection, NativeOperationProjection
 {
     public function __construct(private TaskPullRequestMergeProjection $stock, private ProjectRustSettlement $settlement) {}
 
     public function input(Operation $operation): array
     {
         return $this->stock->input($operation);
+    }
+
+    public function native(Operation $operation): bool
+    {
+        return true;
     }
 
     public function apply(Operation $operation, array $data): Operation
@@ -59,6 +65,7 @@ final readonly class ProjectPullRequestMergeProjection implements DirectOperatio
 
             if ($ambiguous !== null) {
                 $data['status'] = 'succeeded';
+                $data['error_code'] = null;
                 $data['failure'] = null;
                 $result = $this->stock->succeeded($operation, [
                     'merged' => true, 'sha' => $ambiguous['readback']['merge_commit_sha'],
