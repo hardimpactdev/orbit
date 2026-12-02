@@ -6,6 +6,8 @@ namespace App\Domain\Projects;
 
 use App\Domain\GitHub\GitHubRepository;
 use App\Models\Operation;
+use App\Support\ValidatedData;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Str;
 
 final readonly class ProjectRustObservation
@@ -18,13 +20,13 @@ final readonly class ProjectRustObservation
     {
         $findings = $result['findings_refresh'] ?? null;
         if (($result['requests'] ?? null) !== [] || ($result['resume_group_ids'] ?? null) !== []
-            || ! is_array($findings) || ! $this->qualified($findings)) {
+            || ! is_array($findings) || ! $this->qualified(ValidatedData::object($findings))) {
             return false;
         }
-        $project = $operation->input['project'];
-        $repository = GitHubRepository::fromOrigin($project['repository']);
+        $project = ValidatedData::object($operation->input['project']);
+        $repository = GitHubRepository::fromOrigin(ValidatedData::string($project['repository']));
         $readings = [];
-        foreach ($result['observations'] ?? [] as $observation) {
+        foreach (array_map(ValidatedData::object(...), Arr::array($result, 'observations', [])) as $observation) {
             $url = $observation['url'] ?? null;
             $state = $observation['state'] ?? null;
             $head = $observation['head'] ?? null;
