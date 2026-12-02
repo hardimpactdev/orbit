@@ -23,6 +23,7 @@ use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use Orbit\Extensions\Conn\Actions\AdmitConnCleanupAction;
 use Orbit\Extensions\Conn\Actions\IssueConnPairingAction;
+use Orbit\Extensions\Conn\Actions\RegisterConnEnvironmentAction;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
 use Orbit\Extensions\Conn\Models\ConnOwedGatewayRevoke;
 use RuntimeException;
@@ -146,7 +147,8 @@ final readonly class ConnRenewalProjection implements DirectOperationProjection,
             throw new T3ServerException('conn.environment_mismatch', 'The server no longer serves the admitted environment.', 409);
         }
         $verified = $server->session($url, $token);
-        if (array_diff(IssueConnPairingAction::Scopes, $verified->scopes) !== [] || ! $verified->expiresAt->isFuture()
+        // Conn reports effective access. The sealed issuance receipt separately proves the requested scope list.
+        if (array_diff(RegisterConnEnvironmentAction::REQUIRED_SCOPES, $verified->scopes) !== [] || ! $verified->expiresAt->isFuture()
             || ! $verified->expiresAt->equalTo(Carbon::parse($expires))) {
             throw new T3ServerException('conn.renewal_receipt_invalid', 'The renewed session does not match the signed receipt.', 422);
         }

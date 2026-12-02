@@ -1,0 +1,236 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(git -C "$here" rev-parse --show-toplevel)
+source_commit=$(git -C "$repo" rev-parse "${1:?Pass the tested commit}^{commit}")
+worker=$(realpath "${2:?Pass the Rust Gateway worker binary}")
+executor=$(realpath "${3:?Pass the orbit-executor binary}")
+release=$(realpath "${4:?Pass the verified Conn Server 0.7.0 executable}")
+nats=$(realpath "${5:?Pass the pinned NATS executable}")
+proof=${6:-both}
+[[ $proof == renew || $proof == restart || $proof == both ]]
+[[ $("$release" --version) == 'conn-server 0.7.0 ('* ]]
+[[ $("$nats" --version) == 'nats-server: v2.15.2' ]]
+for volume in / /srv/inner-pool; do
+    usage=$(df --output=pcent "$volume" | tail -1 | tr -dc 0-9)
+    ((usage < 75)) || { printf 'Disk usage reached 75%% on %s\n' "$volume" >&2; exit 1; }
+done
+tag=$(openssl rand -hex 5)
+link="cg$tag"
+peer="cn$tag"
+gw_octet=$((4 * (16#${tag:0:2} % 60) + 1))
+prefix="198.18.$((16#${tag:2:2}))"
+gateway_ip="$prefix.$gw_octet"
+node_ip="$prefix.$((gw_octet + 1))"
+stock_id=$((920000000 + 2 * 16#${tag:0:6}))
+rust_id=$((stock_id + 1))
+gw() { sudo -n incus exec nested-gateway -- "$@"; }
+node() { sudo -n incus exec nested-app-dev -- "$@"; }
+managed() {
+    sudo -n incus exec nested-gateway --cwd /home/orbit -- runuser -u orbit -- env HOME=/home/orbit \
+        SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 "$@"
+}
+bundle=$(managed mktemp -d /home/orbit/conn-environment-live.XXXXXXXX)
+remote="/var/lib/conn-environment-live.$tag"
+scratch=$(mktemp -d)
+node_created=false
+node_started=false
+links_created=false
+firewall_rule=false
+allow=(-i "$peer" -s "$gateway_ip" -d "$node_ip" -p tcp -m multiport --dports 13773,13774,32222 -j ACCEPT)
+cleanup() {
+    local status=$?
+    trap - EXIT
+    set +e
+    if "$node_started"; then
+        node systemctl stop "conn-environment-$tag.service" >/dev/null 2>&1 || status=1
+        node systemctl reset-failed "conn-environment-$tag.service" >/dev/null 2>&1
+        [[ $(node systemctl show "conn-environment-$tag.service" -p LoadState --value) == not-found ]] || status=1
+    fi
+    if "$node_created"; then
+        if node test -x "$remote/node"; then node "$remote/node" cleanup >/dev/null || status=1; fi
+        node rm -rf -- "$remote" && node test ! -e "$remote" || status=1
+    fi
+    if "$firewall_rule"; then
+        node iptables -D INPUT "${allow[@]}" >/dev/null 2>&1 || status=1
+        ! node iptables -C INPUT "${allow[@]}" >/dev/null 2>&1 || status=1
+    fi
+    if "$links_created"; then
+        gw ip link del "$link" 2>/dev/null || true
+        node ip link del "$peer" 2>/dev/null || true
+        sudo -n ip link del "$link" 2>/dev/null || true
+        ! gw ip link show "$link" >/dev/null 2>&1 || status=1
+        ! node ip link show "$peer" >/dev/null 2>&1 || status=1
+    fi
+    if ns=$(managed cat "$bundle/pid-namespace" 2>/dev/null); then
+        if [[ $ns =~ ^pid:\[([0-9]+)\]$ ]]; then
+            ! gw lsns -t pid -n -o NS | grep -Fxq "${BASH_REMATCH[1]}" || status=1
+        else
+            status=1
+        fi
+    fi
+    managed rm -rf -- "$bundle" && managed test ! -e "$bundle" || status=1
+    if ((status == 0)); then jq '. + {fixture_leftovers:0}' "$scratch/evidence" || status=1; fi
+    rm -rf -- "$scratch"
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+stage() {
+    managed sh -ec 'umask 077; cat >"$1/$2"; chmod "$3" "$1/$2"' _ "$bundle" "$2" "$3" <"$1"
+}
+stage_node() {
+    node sh -ec 'umask 077; cat >"$1/$2"; chmod "$3" "$1/$2"' _ "$remote" "$2" "$3" <"$1"
+}
+printf 'tag=%s\nstock_id=%s\nrust_id=%s\ngateway_ip=%s\nnode_ip=%s\nproof=%s\n' "$tag" "$stock_id" "$rust_id" "$gateway_ip" "$node_ip" "$proof" >"$scratch/fixture"
+node mkdir -m 711 "$remote"
+node_created=true
+for file in node node-runtime; do stage_node "$here/$file" "$file" 700; done
+stage_node "$scratch/fixture" fixture 600
+stage_node "$release" conn-server 700
+strip --strip-debug -o "$scratch/executor" "$executor"
+strip --strip-debug -o "$scratch/worker" "$worker"
+stage_node "$scratch/executor" executor 755
+stage "$scratch/worker" rust-worker 700
+stage "$nats" nats 700
+stage "$scratch/fixture" fixture 600
+stage "$here/scenario.php" scenario.php 600
+stage "$here/gateway-runtime" gateway-runtime 700
+git -C "$repo" archive "$source_commit" apps/gateway packages/php-sdk swamp |
+    managed tar -xf - -C "$bundle"
+managed bash -ec '
+    cd "$1/apps/gateway"
+    cmp composer.lock /home/orbit/orbit/apps/gateway/composer.lock
+    ln -s /home/orbit/orbit/apps/gateway/vendor vendor
+    ln -s /home/orbit/orbit/packages/php-sdk/vendor ../../packages/php-sdk/vendor
+    cp /home/orbit/orbit/apps/agent/delivery/manifest.json "$1/agent-delivery.json"
+    ORBIT_AGENT_DELIVERY="$1/agent-delivery.json" ORBIT_GATEWAY_CHECKOUT=$PWD php "$1/scenario.php" recipe "$1" >"$1/recipe"
+    php "$1/scenario.php" keys "$1"
+' _ "$bundle"
+managed cat "$bundle/gateway.pub" | node sh -ec 'umask 077; cat >"$1/gateway.pub"' _ "$remote"
+managed ssh-keygen -q -t ed25519 -N '' -f "$bundle/ssh-client"
+node ssh-keygen -q -t ed25519 -N '' -f "$remote/ssh-host"
+managed cat "$bundle/ssh-client.pub" | node sh -ec 'cat >"$1/authorized_keys"; chmod 644 "$1/authorized_keys"' _ "$remote"
+node cat "$remote/ssh-host.pub" | managed sh -ec 'cat >"$1/ssh-host.pub"' _ "$bundle"
+managed sh -ec '{ printf "%s " "$2"; cat "$1/ssh-host.pub"; } >"$1/known_hosts"' _ "$bundle" "$node_ip"
+
+managed timeout -k 5 35 bash -Eec '
+    umask 077
+    trap "printf \"Private Swamp preparation failed at line %s\\n\" \$LINENO >&2" ERR
+    set -o pipefail
+    cd "$1"
+    mkdir stock rust deno
+    if test -d /home/orbit/.swamp/deno; then cp -a /home/orbit/.swamp/deno/. deno/; fi
+    export DENO_DIR="$1/deno"
+    for dir in proof serve; do swamp repo init "$dir" --tool none --no-vault --no-telemetry --json; done
+    swamp vault create local_encryption orbit-control-inputs --repo-dir serve --config "{\"auto_generate\":true}" --json
+    swamp access token mint fixture --repo-dir serve --principal user:fixture --duration 10m --json >/dev/null
+    swamp access token reveal fixture --repo-dir serve --yes --json | python3 -c "import json,sys; print(json.load(sys.stdin)[\"token\"])" >user.token
+    swamp worker token create fixture-worker --duration 10m --repo-dir serve --json | python3 -c "import json,sys; print(json.load(sys.stdin)[\"token\"])" >enrollment.token
+    cp -a swamp/extensions swamp/models swamp/ansible swamp/scripts swamp/proof swamp/manifest.yaml serve/
+    mkdir -p serve/.swamp/pulled-extensions
+    cp -a /home/orbit/orbit/swamp/.swamp/pulled-extensions/@swamp serve/.swamp/pulled-extensions/
+    cp /home/orbit/orbit/swamp/extensions/models/upstream_extensions.json serve/extensions/models/
+    for workflow in environment-renew environment-restart direct pairing-revoke; do
+        cp "swamp/workflows/workflow-operation-conn-$workflow.yaml" serve/workflows/
+    done
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+        -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
+        -subj /CN=conn-environment-proof -keyout ca.key -out ca.pem
+    openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+        -subj /CN=swamp.orbit -keyout tls.key -out cert.csr
+    printf "subjectAltName=DNS:swamp.orbit,IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n" >cert.ext
+    openssl x509 -req -in cert.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 1 -extfile cert.ext -out cert.pem
+' _ "$bundle" >"$scratch/prepare" 2>&1 || { grep -E '^Private Swamp preparation failed at line [0-9]+$' "$scratch/prepare" >&2 || true; exit 1; }
+stage "$here/live-pair.yaml" proof/workflows/workflow-conn-environment-live-pair.yaml 600
+managed swamp workflow validate conn-environment-live-pair --repo-dir "$bundle/proof" --json >"$scratch/validate"
+
+gateway_pid=$(sudo -n incus query /1.0/instances/nested-gateway/state | jq -er .pid)
+node_pid=$(sudo -n incus query /1.0/instances/nested-app-dev/state | jq -er .pid)
+sudo -n ip link add "$link" type veth peer name "$peer"
+links_created=true
+sudo -n ip link set "$link" netns "$gateway_pid"
+sudo -n ip link set "$peer" netns "$node_pid"
+node ip addr add "$node_ip/30" dev "$peer"
+node ip link set "$peer" up
+node iptables -I INPUT "${allow[@]}"
+firewall_rule=true
+for owner in stock rust; do
+    node "$remote/node" prepare "$owner" "$(managed cat "$bundle/recipe")" >"$scratch/guest-$owner"
+    node cat "$remote/$owner.session" | managed sh -ec 'umask 077; cat >"$1/$2/old.session"' _ "$bundle" "$owner"
+done
+node systemd-run --quiet --unit="conn-environment-$tag" --property=RuntimeMaxSec=8min \
+    timeout -k 5 430 unshare --mount "$remote/node-runtime" "$remote"
+node_started=true
+for _ in {1..100}; do node test -f "$remote/ready" && break; sleep .1; done
+if ! node test -f "$remote/ready"; then
+    node journalctl -u "conn-environment-$tag.service" --no-pager -o cat |
+        grep -oE 'node runtime failed at line [0-9]+|mount: [^:]+: [A-Za-z ]+|Address already in use|Permission denied' >&2 || true
+    node sh -ec 'grep -oE "Permission denied|Address already in use|failed to listen|[a-z]+ configuration|no hostkeys available|No such file or directory|invalid" "$1/sshd.log" "$1/executor.log" 2>/dev/null | cut -d: -f2- || true' _ "$remote" >&2
+    exit 1
+fi
+if ! gw timeout -k 5 400 bash -euc '
+    base=$1 link=$2 address=$3
+    old_net=$(readlink /proc/self/ns/net)
+    unshare --net --mount --pid --fork --mount-proc --kill-child bash -euc '"'"'
+        bundle=$1
+        mount --make-rprivate /
+        readlink /proc/self/ns/pid | runuser -u orbit -- tee "$bundle/pid-namespace" >/dev/null
+        mount -t tmpfs -o mode=1777,size=256m tmpfs /tmp
+        mount --bind "$bundle/ca.pem" /usr/local/share/ca-certificates/orbit-managed-root-ca.crt
+        install -d -o orbit -g orbit -m 700 "$bundle/worker-identity"
+        install -o orbit -g orbit -m 600 "$bundle/ssh-client" "$bundle/worker-identity/ssh-identity"
+        mount --bind "$bundle/worker-identity" /etc/orbit/swamp-role-worker
+        timeout 10 bash -c '"'"'"'"'"'"'"'"'until test -f "$1/network-ready"; do sleep .1; done'"'"'"'"'"'"'"'"' _ "$bundle"
+        cd /home/orbit
+        setpriv --reuid=orbit --regid=orbit --init-groups --inh-caps=+net_bind_service --ambient-caps=+net_bind_service \
+            env HOME=/home/orbit USER=orbit LOGNAME=orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 \
+            swamp workflow run conn-environment-live-pair --repo-dir "$bundle/proof" --input "fixture=$bundle" --timeout 365s --skip-reports --json
+    '"'"' _ "$base" &
+    outside=$!
+    trap '"'"'kill "$outside" 2>/dev/null || true; wait "$outside" 2>/dev/null || true'"'"' EXIT
+    for _ in {1..100}; do
+        current=$(readlink "/proc/$outside/ns/net" || true)
+        [[ -n $current && $current != "$old_net" ]] && break
+        kill -0 "$outside"
+        sleep .05
+    done
+    [[ -n $current && $current != "$old_net" ]]
+    ip link set "$link" netns "$outside"
+    nsenter -n -t "$outside" -- ip link set lo up
+    nsenter -n -t "$outside" -- ip addr add "$address/30" dev "$link"
+    nsenter -n -t "$outside" -- ip link set "$link" up
+    nsenter -n -t "$outside" -- iptables -t nat -A OUTPUT -d "$4" -p tcp --dport 22 -j DNAT --to-destination "$4:32222"
+    nsenter -n -t "$outside" -- runuser -u orbit -- ssh -F /dev/null -i "$base/ssh-client" \
+        -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=3 -o StrictHostKeyChecking=yes \
+        -o "UserKnownHostsFile=$base/known_hosts" "orbit@$4" sudo -n true
+    runuser -u orbit -- touch "$base/network-ready"
+    wait "$outside"
+' _ "$bundle" "$link" "$gateway_ip" "$node_ip" >"$scratch/results" 2>"$scratch/workflow-errors"; then
+    jq '{id,status,jobs:[.jobs[]?|{name,status,steps:[.steps[]|{name,status}]}]}' "$scratch/results" >&2 || true
+    managed bash -ec '
+        base=$1
+        shopt -s nullglob
+        for file in "$base"/diagnostic "$base"/*.log "$base"/*/*.log; do
+            printf "%s " "${file#"$base/"}"
+            grep -oE "Permission denied|Operation not permitted|No such file or directory|Connection refused|SQLSTATE\[[A-Z0-9]+\]|[A-Za-z]+Exception|[A-Z_]+: unbound variable|certificate verify failed|command not found|Could not open input file|Call to undefined function|not writable|not found|readiness failed: [a-z-]+|runtime failed at line [0-9]+|scenario [a-z]+ failed: [a-zA-Z0-9]+ at [a-zA-Z0-9.]+:[0-9]+( [a-z0-9_.-]+)?" "$file" | sort -u | paste -sd, -
+        done
+    ' _ "$bundle" >&2
+    managed sh -ec 'grep -oE "(ansible-input|Restart T3|input|result|cleanup)([^[:cntrl:]]{0,7}) (started|finished|failed|skipped)|Command exited with code [0-9]+|Extension file not found|Could not find [a-zA-Z/_.-]+|No module named [a-zA-Z_.-]+" "$1/worker.log" "$1/serve.log" 2>/dev/null | cut -d: -f2- || true' _ "$bundle" >&2
+    node sh -ec 'grep -oE "Accepted publickey|Permission denied|Authentication refused|Connection closed|Server listening|userauth_pubkey|Failed publickey|account is locked|bad ownership or modes" "$1/sshd.log" | sort -u || true' _ "$remote" >&2
+    grep -oE 'mount: .+ does not exist|RTNETLINK answers: [A-Za-z ]+|Permission denied|Connection refused|Host key verification failed|No route to host|Error: [A-Za-z ]+' "$scratch/workflow-errors" >&2 || true
+    exit 1
+fi
+for owner in stock rust; do
+    before=$(node cat "$remote/$owner.invocation")
+    after=$(node "$remote/node" invocation "$owner")
+    [[ $before =~ ^[0-9a-f]{32}$ && $after =~ ^[0-9a-f]{32}$ ]]
+    if [[ $proof == renew ]]; then [[ $before == "$after" ]]; else [[ $before != "$after" ]]; fi
+    managed cat "$bundle/$owner.json"
+done >"$scratch/observed"
+jq --arg source "$source_commit" --arg proof "$proof" --slurpfile observations "$scratch/observed" '
+    {scenario_id:.workflowName,source_commit:$source,run_id:(.id // .runId),status,verified_at:.completedAt,duration_ms:.duration,
+     conn_version:"0.7.0", jobs:[.jobs[]?|{name,status,steps:[.steps[]|{name,status,duration}]}],
+     proof:$proof, observed:$observations, invocation_changed:($proof != "renew")}' "$scratch/results" >"$scratch/evidence"

@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+trap 'printf "node runtime failed at line %s\n" "$LINENO" >&2' ERR
+here=$1
+source "$here/fixture"
+mount --make-rprivate /
+mkdir -p "$here"/{etc/executor,data/executor,run/systemd,run/sshd}
+chmod 755 "$here/run" "$here/run/sshd"
+cp /etc/passwd "$here/passwd"
+if ! grep -q '^orbit-executor-relay:' "$here/passwd"; then
+    printf 'orbit-executor-relay:x:61890:61890::/nonexistent:/usr/sbin/nologin\n' >>"$here/passwd"
+fi
+mount --bind /run/systemd "$here/run/systemd"
+mount --rbind "$here/run" /run
+mount --bind "$here/etc" /etc/orbit
+mount --bind "$here/data" /var/lib/orbit
+mount --bind "$here/passwd" /etc/passwd
+mount -t tmpfs -o mode=1777,size=64m tmpfs /tmp
+cp "$here/gateway.pub" /etc/orbit/executor/gateway.pub
+printf 'host\nincus\n' >/etc/orbit/executor/enabled
+printf '2\n' >/etc/orbit/executor/node
+printf '16\n' >/etc/orbit/executor/restore-threads
+printf '{"url":"nats://%s:14222"}\n' "$gateway_ip" >/etc/orbit/executor/nats.json
+cat >"$here/sshd.conf" <<CONFIG
+Port 32222
+ListenAddress $node_ip
+HostKey $here/ssh-host
+PidFile /run/sshd.pid
+AuthorizedKeysFile $here/authorized_keys
+PubkeyAuthentication yes
+UsePAM yes
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AllowUsers orbit@$gateway_ip
+Subsystem sftp internal-sftp
+CONFIG
+/usr/sbin/sshd -t -f "$here/sshd.conf"
+/usr/sbin/sshd -D -f "$here/sshd.conf" -E "$here/sshd.log" &
+"$here/executor" serve >"$here/executor.log" 2>&1 &
+for _ in {1..100}; do test -S /run/orbit-executor.sock && break; sleep .1; done
+test -S /run/orbit-executor.sock
+touch "$here/ready"
+wait -n
