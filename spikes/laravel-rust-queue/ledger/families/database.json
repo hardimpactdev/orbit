@@ -16,7 +16,7 @@
       },
       "family": "database",
       "implementation": {
-        "commit": "07884055863972ff4982232d8988162e6783ec86",
+        "commit": "65b02bdfc7101956bd974f4796898da813db8efa",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/database/create.rs",
@@ -78,6 +78,16 @@
           "run_id": "79642eaa-5343-4d7d-9518-b0983058141c",
           "verdict": "passed",
           "verified_at": "2026-12-02T21:36:51Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database/create/signed.yaml"
+        },
+        {
+          "case_id": "migration-database-create-signed",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database/create/evidence/signed-recovery.json",
+          "notes": "A definitive ACL failure released the server fence, and ordinary removal of the partial connection allowed a second create. Fixture-scoped fault injection discarded the persisted result of a real role receipt and aged replay. The signed resume returned the original live role OID and attempt identity. Healthy PHP and Rust public results matched and no fixture resources remained.",
+          "php_vs_rust_parity": true,
+          "run_id": "7a4f2f86-45e4-4033-8ef7-fef8373cdf48",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:31:47Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database/create/signed.yaml"
         }
       ]
