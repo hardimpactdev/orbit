@@ -445,6 +445,8 @@ it('refuses an Ingress move while a Route write holds a Node of the Cluster, bef
         'input' => [], 'status' => 'running', 'sequence' => 1, 'attempts' => 1]);
     DB::table('route_publication_holds')->insert(['node_id' => $source->id, 'operation_id' => $write->id, 'created_at' => now(), 'lease_until' => null]);
 
+    $this->mock(LeafCertificateSigner::class)->shouldNotReceive('rootCertificate');
+
     expect(fn () => app(AdmitNodeRoleOperationAction::class)->relocate($target, RoleName::Ingress, true))
         ->toThrow(fn (ResourceOperationException $e) => expect($e->errorCode)->toBe('route.publication_held'));
 

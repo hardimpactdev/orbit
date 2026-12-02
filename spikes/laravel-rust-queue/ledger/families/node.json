@@ -408,8 +408,8 @@
     "node.role_relocate": {
       "blockers": [
         "Stock NativeNodeRoleRelocateInput captures the target child with DNS excluded, independent DNS publications and the source withdrawal after grace. Freeze and qualify exact target preparation and source cleanup orders and read-backs against the shared Caddy publisher.",
-        "Stock admission takes RoutePublicationHolds::holdRun. Qualify candidate ownership of the same hold through target preparation, publication, grace, withdrawal and late receipt settlement.",
-        "Direct PHP admission, durable receipt-bound worker, stock terminal projection, and a live paired proof with verified teardown remain pending."
+        "Stock admission now acquires the shared run hold before rendering or moving the assignment. Rust must bind and retain that hold through late receipt settlement.",
+        "The multi-Node Rust worker, direct admission binding, stock terminal projection integration and qualified live fixture adapter remain pending."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:22:03Z",
@@ -445,6 +445,16 @@
           "verdict": "planned",
           "verified_at": null,
           "workflow_path": "spikes/laravel-rust-queue/swamp/node/role_relocate/proof.yaml"
+        },
+        {
+          "case_id": "role-relocate-dedicated-ingress",
+          "evidence_path": null,
+          "notes": "Paired workflow holds the shared host lock through both adapter legs and teardown. No live pair ran.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/node/role_relocate/paired.yaml"
         }
       ]
     },

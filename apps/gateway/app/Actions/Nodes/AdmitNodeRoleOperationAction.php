@@ -327,6 +327,11 @@ final readonly class AdmitNodeRoleOperationAction
             if (! $operation->wasRecentlyCreated) {
                 return $operation;
             }
+            // The run writes Caddyfiles rendered during admission, also when it gives the Ingress back, so no Route write may change them meanwhile.
+            if ($role === RoleName::Ingress && ! app(RoutePublicationHolds::class)->holdRun($operation, NativeNodeRoleRelocateInput::heldNodes($target))) {
+                throw new ResourceOperationException('route.publication_held', 'A Route write holds a Node of the Cluster. Run the move again once it ends.', 409);
+            }
+
             $native = app(NativeNodeRoleRelocateInput::class);
             $before = $native->before($target, $source, $role);
             // A retry finds the assignment on the target already: an earlier run may have switched private DNS.
@@ -342,10 +347,6 @@ final readonly class AdmitNodeRoleOperationAction
             $this->store->change($operation, ['input' => [...$operation->input, 'intent' => $intent,
                 '_relocate' => ['assignment_id' => $assignment->id, 'role' => $role->value,
                     'source_node_id' => $source->id, 'target_node_id' => $target->id, 'retry' => $retry]]]);
-            // The run writes Caddyfiles rendered now, also when it gives the Ingress back, so no Route write may change them meanwhile.
-            if ($role === RoleName::Ingress && ! app(RoutePublicationHolds::class)->holdRun($operation, NativeNodeRoleRelocateInput::heldNodes($target))) {
-                throw new ResourceOperationException('route.publication_held', 'A Route write holds a Node of the Cluster. Run the move again once it ends.', 409);
-            }
 
             return $operation;
         });

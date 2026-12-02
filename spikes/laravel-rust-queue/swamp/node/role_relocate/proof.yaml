@@ -20,9 +20,12 @@ jobs:
       behaviorName: '${{ "phase1-role_relocate-prepare-" + inputs.fixture }}'
       methodName: execute
       inputs:
+        timeout: 660000
         run: |-
           set -eu
-          status=$(timeout 120 "$ADAPTER" prepare "$CASE" "$FIXTURE" 2>/dev/null)
+          export CARGO_TARGET_DIR=/home/agent/cargo-target CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2
+          export PATH=/home/agent/.cargo/bin:$PATH ORBIT_CHECK_PROCESSES=1
+          status=$(flock -w 60 /srv/workspace/.git/wave12-nested-gateway.lock timeout 120 "$ADAPTER" prepare "$CASE" "$FIXTURE" 2>/dev/null)
           test "$status" = "ready $FIXTURE stock-php disposable"
           printf '%s' "$status"
         env:
@@ -44,13 +47,16 @@ jobs:
       behaviorName: '${{ "phase1-role_relocate-observe-" + inputs.fixture }}'
       methodName: execute
       inputs:
+        timeout: 660000
         run: |-
           set -eu
-          observation=$(timeout 240 "$ADAPTER" observe "$CASE" "$FIXTURE" 2>/dev/null)
+          export CARGO_TARGET_DIR=/home/agent/cargo-target CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2
+          export PATH=/home/agent/.cargo/bin:$PATH ORBIT_CHECK_PROCESSES=1
+          observation=$(flock -w 60 /srv/workspace/.git/wave12-nested-gateway.lock timeout 540 "$ADAPTER" observe "$CASE" "$FIXTURE" 2>/dev/null)
           printf '%s' "$observation" | jq -e -s '
               length == 1 and (.[0] |
               .status == "succeeded" and
-              .native_job == "runtime" and
+              .native_job == "confirm" and
               .native_step == "Confirm the move" and
               .native_step_status == "succeeded" and
               (.native_run_id | strings | test("^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")) and
@@ -88,9 +94,12 @@ jobs:
       behaviorName: '${{ "phase1-role_relocate-down-" + inputs.fixture }}'
       methodName: execute
       inputs:
+        timeout: 660000
         run: |-
           set -eu
-          status=$(timeout 120 "$ADAPTER" down "$CASE" "$FIXTURE" 2>/dev/null)
+          export CARGO_TARGET_DIR=/home/agent/cargo-target CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2
+          export PATH=/home/agent/.cargo/bin:$PATH ORBIT_CHECK_PROCESSES=1
+          status=$(flock -w 60 /srv/workspace/.git/wave12-nested-gateway.lock timeout 120 "$ADAPTER" down "$CASE" "$FIXTURE" 2>/dev/null)
           test "$status" = "down $FIXTURE left=0"
           printf '%s' "$status"
         env:

@@ -1,0 +1,92 @@
+id: 6fe60d8a-0f47-4ff2-a94b-78a2a3cf5cc3
+name: node-role-relocate-paired
+description: Compare dedicated Ingress relocation on two disposable fixtures inside one host lock.
+version: 1
+tags: {proof: node.role_relocate, leg: paired}
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^[a-z0-9][a-z0-9-]{0,40}$'}
+    adapter: {type: string, pattern: '^/[^\s]+$'}
+  required: [fixture, adapter]
+  additionalProperties: false
+jobs:
+  - name: compare
+    steps:
+      - name: run-pair
+        task:
+          type: behavior
+          behaviorType: command/shell
+          behaviorName: '${{ "node-role-relocate-paired-" + inputs.fixture }}'
+          methodName: execute
+          inputs:
+            timeout: 1800000
+            env:
+              ADAPTER: '${{ inputs.adapter }}'
+              FIXTURE: '${{ inputs.fixture }}'
+              CASE: role-relocate-dedicated-ingress
+            run: |-
+              set -eu
+              export CARGO_TARGET_DIR=/home/agent/cargo-target CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2
+              export PATH=/home/agent/.cargo/bin:$PATH ORBIT_CHECK_PROCESSES=1
+              flock -w 60 /srv/workspace/.git/wave12-nested-gateway.lock bash -s <<'PAIR'
+              set -eu
+              umask 077
+              observations=$(mktemp -d)
+              cleanup() {
+                result=$?
+                trap - EXIT
+                set +e
+                left=0
+                for owner in rust stock-php; do
+                  status=$(timeout -k 5 120 "$ADAPTER" down "$CASE" "$FIXTURE" "$owner" 2>/dev/null)
+                  if [ "$?" -ne 0 ] || [ "$status" != "down $FIXTURE $owner left=0" ]; then
+                    left=1
+                  fi
+                done
+                rm -rf -- "$observations" || left=1
+                test "$left" = 0 || exit 1
+                printf 'both fixtures left=0\n'
+                exit "$result"
+              }
+              trap cleanup EXIT
+              trap 'exit 1' HUP INT TERM
+              for owner in stock-php rust; do
+                status=$(timeout -k 5 120 "$ADAPTER" prepare "$CASE" "$FIXTURE" "$owner" 2>/dev/null)
+                test "$status" = "ready $FIXTURE $owner disposable"
+                timeout -k 5 540 "$ADAPTER" observe "$CASE" "$FIXTURE" "$owner" >"$observations/$owner.json" 2>/dev/null
+              done
+              jq -e -s '
+                def positive_count: type == "number" and . > 0 and . == floor;
+                def observations_match:
+                  .status == "succeeded" and
+                  .secret_spill == false and
+                  .hold_through_withdrawal == true and
+                  .hold_released_after_settlement == true and
+                  .target_ready_before_dns == true and
+                  .source_served_through_grace == true and
+                  .source_cleanup_verified == true and
+                  .assignment_matches == true and
+                  .neighbors_unchanged == true and
+                  .replay_same_operation == true;
+                length == 2 and
+                (.[0] | observations_match and .owner == "stock-php" and
+                  .native_job == "confirm" and .native_step == "Confirm the move" and
+                  .native_step_status == "succeeded" and
+                  .signed_orders == 0 and .signed_receipts == 0 and .signed_reads == 0) and
+                (.[1] | observations_match and .owner == "rust" and
+                  (.signed_orders | positive_count) and .signed_receipts == .signed_orders and
+                  (.signed_reads | positive_count) and
+                  .manifest_verified == true) and
+                (.[0].normalized_result | type == "object" and length > 0) and
+                .[0].normalized_result == .[1].normalized_result
+              ' "$observations/stock-php.json" "$observations/rust.json" >/dev/null 2>&1
+              printf 'paired observations verified\n'
+              PAIR
+      - name: parity-and-cleanup
+        dependsOn: [{step: run-pair, condition: {type: succeeded}}]
+        task:
+          type: assert
+          expr: 'steps["run-pair"].outputs.stdout.trim() == "paired observations verified\nboth fixtures left=0"'
+          message: Both relocation legs and their teardown must pass under the host lock.
+          severity: high

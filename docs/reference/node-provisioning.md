@@ -362,7 +362,8 @@ Each role assignment tracks `node_roles.node_untouched`: if an initial `node:rol
 Admission enforces destructive-change and Ingress placement guards before mutating state:
 
 - Destructive relocations require `--force` (otherwise refused with `destructive_consent_required`).
-- For `ingress`, admission enforces `source_serves_public_route`, `target_is_router`, and `target_serves_public_route`, and holds every Node in the Cluster against Route writes (`route.publication_held`) for the full run.
+
+For `ingress`, admission enforces `source_serves_public_route`, `target_is_router`, and `target_serves_public_route`. Orbit takes the Cluster-wide Route publication hold before rendering the publication or moving the assignment and keeps it through the run. A conflicting Route write returns `route.publication_held`.
 
 The workflow prepares the target, probes the Router hop and public HTTPS certificates (for `ingress`), publishes certificates, Caddyfiles, and private DNS, waits the DNS grace period, and runs `node-role-remove` on the source. If an `ingress` move fails before `Publish the role DNS`, the assignment returns to the source (`source_kept: true`). Relocation does not reconcile Metrics; if a `metrics` role exists, run `orbit node:role:add <metrics-node> metrics --converge` afterward.
 
