@@ -551,7 +551,7 @@
     },
     "tasks.publish": {
       "blockers": [
-        "Bind the signed object scan to the protected guest .env and Gateway-rendered environment sources checked by stock publish.",
+        "Run the additive operation-task-publish-read provider against an admitted copy, then bind its successful guard and cleanup result to the Rust publication range.",
         "Implement durable publish admission and settlement, qualify stable base and matching draft reuse, and retire the scoped push grant.",
         "Run the paired stock and Rust publish operation on disposable nested fixtures."
       ],
@@ -568,9 +568,7 @@
       "family": "tasks",
       "implementation": {
         "commit": "dd6e78fb8ea1a88f527172d1073eb5106d538187",
-        "missing_primitives": [
-          "Protected guest and Gateway environment value-source handoff for git.export.scan."
-        ],
+        "missing_primitives": [],
         "rust_modules": [
           "apps/agent/crates/git/src/bundle.rs",
           "apps/agent/crates/git/src/export.rs",
@@ -586,7 +584,7 @@
         {
           "case_id": "tasks-publish-stock-contract",
           "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/publish/evidence/stock-contract.json",
-          "notes": "Stock publish admission, draft request and projection contracts. Direct nested executor probes subsequently passed for bounded guest bundle export, authenticated leased HTTPS push bound to the scanned object-set digest, and readback-only replay. The disposable probe fixtures were removed.",
+          "notes": "Stock publish admission, draft request and projection contracts. Direct nested executor probes subsequently passed for bounded guest bundle export, authenticated leased HTTPS push bound to the scanned object-set digest, and readback-only replay. The disposable probe fixtures were removed. The additive operation-task-publish-read provider in 83da4bbefa derives its checks from stock and passed workflow validation in nested-gateway. Its runtime and Rust handoff remain unproven.",
           "php_vs_rust_parity": false,
           "run_id": "6f479e81-0be0-4325-913a-b81fe715ed42",
           "verdict": "passed",
