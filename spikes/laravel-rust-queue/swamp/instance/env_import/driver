@@ -126,7 +126,7 @@ else:
         **({"php_vs_rust_parity": False} if case == "sync_environment" else {}),
         **({"rust_source": read("rust-source").strip(),
             "rust_binary_sha256": read("rust-binary-sha256").strip()} if owner == "rust" else {}),
-        **({"executor_sha256": read("executor-sha256").strip()} if case == "env_import" and owner == "rust" else {}),
+        **({"executor_sha256": read("executor-sha256").strip()} if case in ("env_import", "sync_environment") and owner == "rust" else {}),
         "status": run["status"],
         "steps": facts(run),
         **observed,

@@ -2,5 +2,10 @@
 set -euo pipefail
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 export MIG_FIXTURE_CASE=sync_environment
-export MIG_FIXTURE_OWNER=php
+export MIG_FIXTURE_OWNER=${1:-php}
+if [[ $MIG_FIXTURE_OWNER == rust ]]; then
+    export MIG_RUST_BINARY=${2:?pass a locked build of the worker with sync registration}
+    export MIG_NATS_BINARY=${3:?pass the pinned nats-server binary}
+    export MIG_EXECUTOR_BINARY=${4:?pass the locked executor binary}
+fi
 exec "$here/../env_import/run-stock"

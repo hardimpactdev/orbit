@@ -10,3 +10,5 @@ The launcher uses the shared driver under `/home/orbit/mig-env-<fixture>/driver`
 - **cleanup** settles in-flight work, deletes only this fixture's resources and verifies zero leftovers, including staging, vault copies, credentials, workload and isolated database.
 
 On interruption the launcher stops the fixture unit and checks that its cgroup and work directory are gone. It removes the temporary egress relay. Authentication and environment values stay in the disposable fixture, and emitted evidence contains the scenario and run IDs, Operation ID, owner/build, checks, timings and cleanup verdict.
+
+`./run-pair <worker> <nats-server> <executor> <branch|overlay>` runs both owners at the same PHP revision and compares their public result. The Rust run requires the signed receipt graph, verifies the executor has no on-disk blob cache, and tears down its disposable NATS store. It uses the standalone `orbit-executor` entry point. The checked-in overlay evidence uses temporary entries in the family registry and worker capability list while the tracked branch awaits those entries.

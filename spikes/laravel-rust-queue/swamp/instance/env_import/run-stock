@@ -7,7 +7,7 @@ owner=${MIG_FIXTURE_OWNER:-php}
 case "$case_name:$owner" in
     env_import:php|env_import:rust) workflow=php-stock-env-import; proof="$here/proof.yaml" ;;
     run_steps:php|run_steps:rust) workflow=instance-empty-setup; proof="$here/../run_steps/proof-empty.yaml" ;;
-    sync_environment:php) workflow=php-stock-sync-environment; proof="$here/../sync_environment/proof.yaml" ;;
+    sync_environment:php|sync_environment:rust) workflow=php-stock-sync-environment; proof="$here/../sync_environment/proof.yaml" ;;
     *) exit 2 ;;
 esac
 revision=$(git rev-parse --verify "${MIG_GATEWAY_REVISION:-HEAD}^{commit}")
@@ -107,7 +107,7 @@ orbit bash -euo pipefail -c '
     fi
     printf "%s\n" "$revision" >"$base/source-revision"
 ' _ "$base" "$revision" "$case_name" || { echo 'Stock source staging failed' >&2; exit 1; }
-if [[ $case_name == env_import && $owner == rust ]]; then
+if [[ ( $case_name == env_import || $case_name == sync_environment ) && $owner == rust ]]; then
     orbit tee "$base/executor" <"${MIG_EXECUTOR_BINARY:?}" >/dev/null
     orbit chmod 700 "$base/executor"
     sha256sum "${MIG_EXECUTOR_BINARY:?}" | cut -d ' ' -f1 | orbit tee "$base/executor-sha256" >/dev/null

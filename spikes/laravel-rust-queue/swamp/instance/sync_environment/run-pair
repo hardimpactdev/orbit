@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+worker=${1:?pass the Rust Gateway binary}
+nats=${2:?pass the pinned NATS server binary}
+executor=${3:?pass the executor binary}
+registry=${4:?pass branch or overlay for the Rust registration source}
+[[ $registry == branch || $registry == overlay ]]
+export MIG_GATEWAY_REVISION
+MIG_GATEWAY_REVISION=$(git rev-parse --verify "${MIG_GATEWAY_REVISION:-HEAD}^{commit}")
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+
+"$here/run-stock" php >"$scratch/php.json"
+"$here/run-stock" rust "$worker" "$nats" "$executor" >"$scratch/rust.json"
+python3 - "$scratch" "$registry" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+scratch = Path(sys.argv[1])
+registry = sys.argv[2]
+php = json.loads((scratch / "php.json").read_text())
+rust = json.loads((scratch / "rust.json").read_text())
+assert php["php_build"] == rust["php_build"]
+assert php["owner"] == "php" and rust["owner"] == "rust"
+assert php["status"] == rust["status"] == "succeeded"
+assert php["scenario_id"] == rust["scenario_id"]
+assert php["http_status"] == rust["http_status"] == 202
+assert php["result"] == rust["result"]
+assert php["leftovers"] == rust["leftovers"] == 0
+assert all(php["checks"].values()) and all(rust["checks"].values())
+print(json.dumps({
+    "scenario_id": php["scenario_id"],
+    "rust_registry_source": registry,
+    "executor_entrypoint": "orbit-executor",
+    "reproducible_from_branch": registry == "branch",
+    "php_vs_rust_parity": True,
+    "php": php,
+    "rust": rust,
+}, indent=2))
+PY

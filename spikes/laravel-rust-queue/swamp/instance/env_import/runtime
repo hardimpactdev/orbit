@@ -23,8 +23,9 @@ if [[ $phase == hold ]]; then
     printf '127.0.0.1 localhost swamp.orbit\n' >hosts
     chmod 644 "$base/hosts"
     mount --bind "$base/hosts" /etc/hosts
-    if [[ $case_name == env_import && $owner == rust ]]; then
+    if [[ ( $case_name == env_import || $case_name == sync_environment ) && $owner == rust ]]; then
         unshare --mount -- "$base/rust-runtime" "$base" executor >"$base/executor.log" 2>&1 &
+        printf '%s\n' "$!" >"$base/executor.pid"
     fi
     exec runuser -u orbit -- sh -ec 'exec "$1/runtime" "$1" services >"$1/services.out" 2>"$1/services.err"' _ "$base"
 fi
@@ -34,7 +35,7 @@ export HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
 export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 SWAMP_HOME="$base/swamp-home" DENO_DIR="$base/deno"
 export SWAMP_CONFIG_DIR="$base/swamp-config"
 if [[ $phase == provision ]]; then
-    if [[ $case_name == env_import && $owner == rust ]]; then
+    if [[ ( $case_name == env_import || $case_name == sync_environment ) && $owner == rust ]]; then
         touch "$base/executor.log"
     fi
     cd "$base/source/swamp"
@@ -130,13 +131,17 @@ services)
     if [[ $owner == rust ]]; then
         key_fixture="$base/setup-fixture.php"
         if [[ $case_name == env_import ]]; then key_fixture="$base/fixture.php"; fi
+        if [[ $case_name == sync_environment ]]; then key_fixture="$base/fixture.php"; fi
         echo bus-keys >"$base/stage"
         php "$key_fixture" "$base" bus-keys
-        if [[ $case_name == env_import ]]; then
+        if [[ $case_name == env_import || $case_name == sync_environment ]]; then
             export ORBIT_EXECUTOR_SIGNING_KEY="$(cat "$base/keys/executor")"
         fi
         export ORBIT_NATS_SEED="$(cat "$base/keys/nats-account")"
         export ORBIT_RUST_ENGINE_SOCKET="$base/engine.sock" ORBIT_RUST_INSTANCE_SOCKET="$base/engine.sock"
+        if [[ $case_name == sync_environment ]]; then
+            export ORBIT_RUST_RECEIPT_PLANS=instance.sync_environment
+        fi
         export SPIKE_INSTANCE_SOCKET="$base/engine.sock"
         export SPIKE_NATS_SEED_FILE="$base/keys/nats-worker" SPIKE_NATS_URL=nats://127.0.0.1:4222
         echo broker >"$base/stage"
@@ -160,10 +165,14 @@ services)
             sleep .1
         done
         grep -Fq 'consuming receipts and engine events' "$base/consumer.log"
-        if [[ $case_name == env_import ]]; then
+        if [[ $case_name == env_import || $case_name == sync_environment ]]; then
             echo executor-capabilities >"$base/stage"
             touch "$base/bus-ready"
-            php "$base/fixture.php" "$base" capabilities
+            if [[ $case_name == sync_environment ]]; then
+                php "$base/sync-fixture.php" "$base" capabilities
+            else
+                php "$base/fixture.php" "$base" capabilities
+            fi
         fi
     else
         php artisan queue:work gateway --queue=operation-starts --sleep=1 --tries=1 --timeout=150 >"$base/queue.log" 2>&1 &
@@ -222,6 +231,13 @@ observe)
     if [[ $case_name == run_steps ]]; then
         php "$base/setup-fixture.php" "$base" observe
     elif [[ $case_name == sync_environment ]]; then
+        if [[ $owner == rust ]]; then
+            executor_pid=$(sudo -n cat "$base/executor.pid")
+            [[ $executor_pid =~ ^[1-9][0-9]*$ ]]
+            sudo -n test -f "/proc/$executor_pid/root/etc/orbit/executor/gateway.pub"
+            sudo -n test ! -d "/proc/$executor_pid/root/var/lib/orbit/executor/blobs"
+            export PROOF_PRIVATE_CONTENT_UNCACHED=1
+        fi
         php "$base/sync-fixture.php" "$base" observe
     else
         php "$base/fixture.php" "$base" observe
