@@ -8,7 +8,7 @@
         "The candidate needs protected Schedule material and immutable per-fire custody."
       ],
       "chart": {
-        "blob_sha": "dce3064c9ba5c610ec04a6c278ecbb5de16d537c",
+        "blob_sha": "98002178a6ca4e7584ebcfd50385dcfd42730472",
         "brief_path": "spikes/laravel-rust-queue/schedule-runtime-r2-4225/phase-1-brief.md",
         "path": "spikes/laravel-rust-queue/schedule-runtime-r2-4225/create.mmd",
         "scope_notes": "Fresh Node-owned native cron and exact replay only. Candidate admission requires authoritative due ownership, atomic effective trigger publication and protected per-fire custody. Chart approval only, reviewed against origin/main f9f06d2cb1.",

@@ -31,14 +31,14 @@ sequenceDiagram
   %%> Result:
   %%> - Read the same trigger predicate a due claim must pass. Report readiness from the authoritative row and fenced owner, with no second trigger store.
   alt Publication confirmed
-  R-->>GW: Commit active Schedule<br/>succeeded · ready
-  %%> Result:
-  %%> - Commit definition, effective trigger, terminal Operation and event together. A publication failure uses the stock envelope without a false success.
-  GW-->>CLI: HTTP 202<br/>terminal Operation
-  %%> Result:
-  %%> - Use ordinary replay for a lost response. No host order occurs on the clean create request.
+    R-->>GW: Commit active Schedule<br/>succeeded · ready
+    %%> Result:
+    %%> - Commit definition, effective trigger, terminal Operation and event together. A publication failure uses the stock envelope without a false success.
+    GW-->>CLI: HTTP 202<br/>terminal Operation
+    %%> Result:
+    %%> - Use ordinary replay for a lost response. No host order occurs on the clean create request.
   else Publication refused or unconfirmed
-    R--xGW: Keep failed publication visible<br/>preserve exact intent
+    R--xGW: Record publication failure<br/>preserve exact intent
     %%> Result:
     %%> - No success or duplicate definition on retry. Resolve the persisted publication under the same owner fence.
   end
