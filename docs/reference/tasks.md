@@ -2,8 +2,7 @@
 title: "Tasks"
 description: "How the optional Gateway Tasks extension runs planned coding work in container task copies: the model, deliverables, checks, agent turns, handoffs, review, pull requests, insights, and the outer loop."
 covers:
-  - spikes/laravel-rust-queue/src/families/conn_tasks/tasks*.rs
-  - "apps/gateway/{app/{Data/Tasks/**,Domain/{Tasks,Problems}/**,Infrastructure/Tasks/**,Support/Percentile.php},config/{swamp,task_pull_requests}.php}"
+  - "{spikes/laravel-rust-queue/src/families/conn_tasks/tasks*.rs,apps/gateway/{app/{Data/Tasks/**,Domain/{Tasks,Problems}/**,Infrastructure/Tasks/**,Support/Percentile.php},config/{swamp,task_pull_requests}.php}}"
   - "{apps/gateway/app/Actions/Tasks/**,.claude/skills,.agents/swamp-upstream/**}"
   - "apps/gateway/app/Http/{Requests/Tasks/**,Controllers/Api/{TasksController,TaskGroupsController,TaskPullRequestController,TaskInsightsController,TaskSwampRunsController,AgentThreadsController,TaskQuestionsController}.php}"
   - "apps/gateway/app/Console/Commands/{TaskPullRequestGateCommand,TaskPublishWhenDoneCommand,FileProblemsCommand,TaskInsightsBackfillCommand,TaskInsightsRefreshCommand}.php"

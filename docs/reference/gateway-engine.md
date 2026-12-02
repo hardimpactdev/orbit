@@ -76,7 +76,7 @@ With `ORBIT_RUST_DATABASE_IMPORT_SOCKET` set, the PHP API validates the import r
 
 ## Task pull request plans
 
-PHP authorizes and admits eligible same-repository Task pull requests and binds the Rust worker to the Operation and its group lock. Ready marks an eligible automatic draft ready after reading the admitted head. Merge sends a squash request with the exact admitted head. The worker claims the mutation once, checks the resulting pull request state, and revokes its scoped repository grant before terminal settlement.
+PHP authorizes Task pull requests that target the same repository and binds the Rust worker to the Operation and its group lock. Ready marks an eligible automatic draft ready after reading the admitted head. Merge sends a squash request with the exact admitted head. The worker claims the mutation once, checks the resulting pull request state, and revokes its scoped repository grant before terminal settlement.
 
 A changed head can produce `tasks_pr.head_moved`. A deadline before the mutation claim produces `operation.timed_out`. An accepted mutation that lacks a definitive response still needs authoritative readback.
 
