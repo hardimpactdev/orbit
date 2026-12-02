@@ -169,7 +169,7 @@ async fn disable(connection: &mut SqliteConnection) -> Result<Outcome, sqlx::Err
 
 fn timestamp() -> String {
     Timestamp::now()
-        .to_zoned(TimeZone::UTC)
+        .to_zoned_datetime(TimeZone::UTC)
         .strftime(DATE_FORMAT)
         .to_string()
 }
