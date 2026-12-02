@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+set -euo pipefail
+trap 'printf "release fixture failed at line %s\n" "$LINENO" >&2' ERR
+umask 077
+base=$1 directory=$2 fixture=$3
+origin="$directory/origin"
+mkdir "$origin"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=Process-Proof-CA \
+    -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign \
+    -keyout "$origin/ca.key" -out "$origin/ca.pem" >"$origin/tls.log" 2>&1
+openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=github.com \
+    -keyout "$origin/https.key" -out "$origin/https.csr" >>"$origin/tls.log" 2>&1
+printf '%s\n' 'subjectAltName=DNS:api.github.com,DNS:github.com' 'basicConstraints=critical,CA:FALSE' \
+    'extendedKeyUsage=serverAuth' >"$origin/tls-ext"
+openssl x509 -req -in "$origin/https.csr" -CA "$origin/ca.pem" -CAkey "$origin/ca.key" \
+    -CAcreateserial -out "$origin/https.pem" -days 1 -extfile "$origin/tls-ext" >>"$origin/tls.log" 2>&1
+rm -f -- "$origin/ca.key" "$origin/https.csr" "$origin/tls-ext"
+for version in 1.1 1.2; do
+    mkdir "$origin/tree"
+    install -m 0755 "$base/artifacts/sleeper-$version" "$origin/tree/sleeper"
+    tar -C "$origin/tree" --mtime=@0 --owner=0 --group=0 -cf - sleeper | gzip -n >"$origin/sleeper-$version.tar.gz"
+    rm -rf -- "$origin/tree"
+done
+fx() { "$base/fixture/fx" "$@"; }
+target() { fx target "$fixture" -- "$@"; }
+printf '10.231.0.1 api.github.com github.com\n' | sudo -n tee -a "$directory/hosts" >/dev/null
+sudo -n chmod 0644 "$directory/hosts"
+target sh -ec 'printf "10.231.0.1 api.github.com github.com\n" >>/etc/hosts; cat >>/etc/ssl/certs/ca-certificates.crt' <"$origin/ca.pem"
+target sed -Ei '/^[[:space:]]*(export[[:space:]]+)?(http_proxy|https_proxy|all_proxy|no_proxy)[[:space:]]*=/Id' /etc/environment
+target chmod 1777 /tmp
+target install -d -o orbit -g orbit -m 0700 /tmp/orbit-proof-ansible
+install_case() {
+    local id=$1 name=$2 folder=$3
+    target install -d -o orbit -g orbit -m 0755 "$folder" "$folder/releases" "$folder/releases/0.8" "$folder/releases/1.0"
+    for version in 0.8 1.0; do
+        target sh -ec '
+            artifact="$1/sleeper"
+            cat >"$artifact"
+            chown orbit:orbit "$artifact"
+            chmod 0755 "$artifact"
+            printf "%064d" 0 >"$1/.orbit-sha256"
+            chown orbit:orbit "$1/.orbit-sha256"
+            chmod 0644 "$1/.orbit-sha256"
+        ' _ "$folder/releases/$version" <"$base/artifacts/sleeper-1.0"
+    done
+    target ln -s releases/1.0 "$folder/current"
+    test "$(target runuser -u orbit -- "$folder/current/sleeper" --version)" == "1.0"
+    local unit="orbit-process-$id-$name.service"
+    target sh -ec 'cat >"/etc/systemd/system/$1"' _ "$unit" <<UNIT
+[Unit]
+Description=Process release proof
+[Service]
+Type=simple
+User=orbit
+WorkingDirectory=/home/orbit
+ExecStart=$folder/current/sleeper
+Restart=on-failure
+RestartSec=1
+[Install]
+WantedBy=multi-user.target
+UNIT
+    target systemctl daemon-reload
+    target systemctl enable --now "$unit"
+}
+install_case 1 upgrade-worker /opt/process-upgrade
+install_case 2 rollback-worker /opt/process-upgrade-rollback
+
+target install -m 0644 /usr/lib/systemd/system/dbus.socket /usr/lib/systemd/system/dbus.service /etc/systemd/system/
+target systemctl daemon-reload
+target systemctl start dbus.service
+target kill -USR1 1
+for attempt in {1..20}; do
+    acquired=$(target busctl --system --no-pager --acquired list)
+    if grep -q '^org\.freedesktop\.systemd1 ' <<<"$acquired"; then break; fi
+    sleep .25
+done
+grep '^org\.freedesktop\.systemd1 ' <<<"$acquired" >/dev/null
+uid=$(target id -u orbit)
+gid=$(target id -g orbit)
+checked=$(target /usr/bin/timeout --kill-after=1 14 /usr/bin/systemd-run --pipe --wait --collect --quiet \
+    "--uid=$uid" "--gid=$gid" --working-directory=/opt/process-upgrade/releases/1.0 \
+    --property=RuntimeMaxSec=10s --property=TimeoutStopSec=1s --property=NoNewPrivileges=yes \
+    --property=CapabilityBoundingSet= --property=RestrictNamespaces=yes -- /opt/process-upgrade/releases/1.0/sleeper --version)
+test "$checked" == "1.0"

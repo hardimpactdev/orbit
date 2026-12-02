@@ -6,6 +6,7 @@ base=$1
 export FX_ROOT="$base/runs" FX_ARTIFACTS="$base/artifacts"
 export FX_GATEWAY_BIN="$FX_ARTIFACTS/worker"
 cd "$base"
+proof=$(cat "$base/scenario")
 tag=$(printf '%s' "${base##*-}" | tr '[:upper:]' '[:lower:]')
 fx() { "$base/fixture/fx" "$@"; }
 cleanup() {
@@ -70,9 +71,11 @@ failure() {
         grep -E '^(AssertionError|KeyError|ValueError|TypeError|IndexError|subprocess.CalledProcessError)(: |$)' "$dir/observe.log" \
             | sed -E 's#[A-Za-z0-9_./+=-]{24,}#[redacted]#g' >>"$base/failure-$owner" || true
         sqlite3 "$dir/gateway.sqlite" \
-            "select kind,status,coalesce(error_code,'') from operations order by id;" \
+            "select kind,status,coalesce(error_code,''),coalesce(json_extract(state,'$.engine.receipt_outcome.failed_step'),'') from operations order by id;" \
             >>"$base/failure-$owner" || true
         if [[ $owner == php ]]; then
+            grep -F 'Swamp direct start refused' "$dir/queue.log" \
+                | sed -E 's#[A-Za-z0-9_./+=-]{24,}#[redacted]#g' >>"$base/failure-$owner" || true
             run=$(sqlite3 "$dir/gateway.sqlite" "select json_extract(state,'$.swamp_run_id') from operations order by id desc limit 1")
             if [[ $run =~ ^[0-9a-f-]{36}$ ]]; then
                 swamp workflow history get "$run" --repo-dir "$dir/swamp" --json 2>/dev/null |
@@ -91,6 +94,24 @@ for job in data.get("jobs", []):
                 print("native diagnostic", details[:700])
 ' >>"$base/failure-$owner" || true
             fi
+            if [[ $proof == upgrade ]]; then
+                python3 - "$dir/swamp/.swamp/data" <<'PY' >>"$base/failure-$owner"
+import json
+from pathlib import Path
+import re
+import sys
+
+for raw in sorted(Path(sys.argv[1]).glob("command/shell/*/result/*/raw")):
+    try:
+        result = json.loads(raw.read_text())
+    except (OSError, ValueError):
+        continue
+    for key in ("stderr", "stdout"):
+        for line in str(result.get(key, "")).splitlines():
+            if re.search(r"\berror\b|\bfatal\b|FAILED!|UNREACHABLE!", line, re.I):
+                print(re.sub(r"[A-Za-z0-9_./+\-=]{24,}", "[redacted]", line)[:600])
+PY
+            fi
             for issue in 'Accepted publickey' 'Connection closed' 'not allowed' 'Permission denied' 'Authentication refused'; do
                 if sudo -n grep -Fqi -- "$issue" "$dir/target/sshd.log" 2>/dev/null; then
                     printf 'fixture sshd reported %s\n' "$issue" >>"$base/failure-$owner"
@@ -102,6 +123,10 @@ for job in data.get("jobs", []):
         grep -Ei 'connection|permission denied|host key|sudo|refused|not allowed' "$dir/ssh-preflight.log" \
             | sed -E 's#[A-Za-z0-9_./+=-]{24,}#[redacted]#g' >>"$base/failure-$owner" || true
         sudo -n grep -Ei 'connection|permission denied|refused|not allowed|fatal|error' "$dir/target/sshd.log" \
+            | sed -E 's#[A-Za-z0-9_./+=-]{24,}#[redacted]#g' >>"$base/failure-$owner" || true
+    fi
+    if [[ $phase == *-release-fixture ]]; then
+        grep -Ei 'permission denied|not permitted|not found|failed|invalid|already exists|exec format' "$dir/prepare-release.log" \
             | sed -E 's#[A-Za-z0-9_./+=-]{24,}#[redacted]#g' >>"$base/failure-$owner" || true
     fi
 }
@@ -131,17 +156,29 @@ if [[ $owner == php ]]; then
     (
         cd "$D/swamp"
         cp "$base/stock/workflows"/workflow-operation-process-*.yaml workflows/
-        mkdir -p extensions/behaviors/operations
-        cp -a "$base/stock/extensions/behaviors/operations/"* extensions/behaviors/operations/
         printf 'trustedCollectives: [swamp, nckrtl]\n' >>.swamp.yaml
-        swamp extension pull @swamp/ssh@2026.10.23.1 --yes --json >"$D/ssh-pull.log" 2>&1
-        swamp extension pull @swamp/cfgmgmt@2026.11.01.1 --yes --json >"$D/cfgmgmt-pull.log" 2>&1
+        if [[ $proof == upgrade ]]; then
+            cp -a "$base/stock/"{extensions,ansible,manifest.yaml} .
+            deno_bin=$(find "$SWAMP_HOME/deno" -type f -name deno -perm /100 -print -quit)
+            "$deno_bin" bundle --platform=deno extensions/behaviors/operations/ansible-input/write.ts \
+                --output "$D/ansible-input.bundle.js" >"$D/deno-prime.log" 2>&1
+            rm "$D/ansible-input.bundle.js"
+        else
+            mkdir -p extensions/behaviors/operations
+            cp -a "$base/stock/extensions/behaviors/operations/"* extensions/behaviors/operations/
+            swamp extension pull @swamp/ssh@2026.10.23.1 --yes --json >"$D/ssh-pull.log" 2>&1
+            swamp extension pull @swamp/cfgmgmt@2026.11.01.1 --yes --json >"$D/cfgmgmt-pull.log" 2>&1
+        fi
         swamp vault create local_encryption orbit-control-inputs --json >"$D/vault.log" 2>&1
         swamp access token mint gateway --principal user:stock-proof --duration 45m --json >"$D/mint.log" 2>&1
         swamp access token reveal gateway --yes --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$D/keys/swamp-access"
         swamp worker token create process-pair --duration 20m --json |
             python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$D/keys/swamp-enroll"
     )
+fi
+if [[ $proof == upgrade ]]; then
+    phase="$owner-release-fixture"
+    bash "$base/prepare-target" "$base" "$dir" "$name" >"$dir/prepare-release.log" 2>&1
 fi
 phase="$owner-control-unit"
 fx target "$name" -- systemctl enable --now orbit-process-1-chart-worker.service

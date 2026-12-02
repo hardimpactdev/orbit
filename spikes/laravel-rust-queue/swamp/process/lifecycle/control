@@ -2,6 +2,7 @@
 set -euo pipefail
 umask 077
 D=$1 base=$2 owner=$3
+proof=$(cat "$base/scenario")
 set -E
 phase=environment
 trap 'printf "%s:%s\n" "$phase" "$LINENO" >"$D/control-failure"' ERR
@@ -36,13 +37,46 @@ sqlite3 "$DB_DATABASE" "
 php -r 'require "vendor/autoload.php"; $app=require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); echo App\Infrastructure\Engine\GatewayBus::config();' | sed "s@/var/lib/nats@$D/nats@" >"$D/nats.conf"
 printf 'http: 127.0.0.1:18222\n' >>"$D/nats.conf"
 launch() { local name=$1; shift; setsid "$@" </dev/null >"$D/$name.log" 2>&1 & }
+php_flags=()
+if [[ $proof == upgrade ]]; then
+    phase=release-origin
+    export HOME=/home/orbit ANSIBLE_HOME=/tmp/ansible ANSIBLE_LOCAL_TEMP=/tmp/ansible/tmp
+    export ANSIBLE_REMOTE_TMP=/tmp/orbit-proof-ansible
+    install -d -m 0700 /tmp/ansible /tmp/ansible/tmp
+    # The fixture CA is trusted only by the two names in this private namespace.
+    php_flags=(-d "curl.cainfo=$D/origin/ca.pem")
+    launch origin python3 "$base/origin.py" "$D/origin"
+    python3 -c 'import socket,time
+for _ in range(50):
+    try:
+        with socket.create_connection(("10.231.0.1",443),timeout=.1):
+            break
+    except OSError:
+        time.sleep(.1)
+else:
+    raise SystemExit("fixture release origin unavailable")'
+    sqlite3 "$DB_DATABASE" "
+        INSERT INTO processes (id,owner_type,owner_id,name,runtime,runtime_config,working_directory,desired_state,status,created_at,updated_at)
+        VALUES (1,'App\\Models\\Node',2,'upgrade-worker','systemd','{\"command\":[\"/opt/process-upgrade/current/sleeper\"]}',
+            '/home/orbit','running','active',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
+            (2,'App\\Models\\Node',2,'rollback-worker','systemd','{\"command\":[\"/opt/process-upgrade-rollback/current/sleeper\"]}',
+            '/home/orbit','running','active',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+        INSERT INTO process_artifacts (process_id,source,repository,asset,binary,version_args,version,created_at,updated_at)
+        VALUES (1,'github_release','example/sleeper','sleeper-{version}.tar.gz','sleeper','[\"--version\"]','1.0',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
+            (2,'github_release','example/sleeper','sleeper-{version}.tar.gz','sleeper','[\"--version\"]','1.0',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+    "
+fi
 phase=bus-ready
 launch nats "$SPIKE_NATS_BIN" -c "$D/nats.conf"
 timeout 10 bash -c 'until curl --noproxy "*" -fsS http://127.0.0.1:18222/varz >/dev/null 2>&1; do sleep .1; done'
 if [[ $owner == rust ]]; then
     phase=rust-worker
     export ORBIT_RUST_ENGINE_SOCKET="$D/private/engine.sock"
-    export ORBIT_RUST_RECEIPT_PLANS=process.create,process.update,process.destroy
+    if [[ $proof == upgrade ]]; then
+        export ORBIT_RUST_RECEIPT_PLANS=process.upgrade
+    else
+        export ORBIT_RUST_RECEIPT_PLANS=process.create,process.update,process.destroy
+    fi
     launch rust-worker "$base/artifacts/worker" engine:worker
     timeout 10 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
 fi
@@ -53,7 +87,7 @@ if [[ $owner == php ]]; then
     while IFS= read -r prefix; do
         install -d -m 0700 "/tmp/swamp-ssh/${prefix}2-1"
     done < <(sed -nE 's/.*behaviorName: .*"(process-[a-z-]+-)" \+.*/\1/p' \
-        "$base/stock/workflows"/workflow-operation-process-{create,destroy}.yaml | sort -u)
+        "$base/stock/workflows"/workflow-operation-process-*.yaml | sort -u)
     export SWAMP_HOME="$D/swamp-home" SWAMP_CONFIG_DIR=/home/orbit/.config/swamp DENO_DIR="$D/swamp-home/deno-cache"
     export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
     export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
@@ -99,7 +133,7 @@ phase=gateway-ready
 launch consumer php artisan orbit:engine-consume
 launch queue php artisan queue:work gateway --queue=operation-starts,operations --sleep=1 --tries=1 --timeout=120
 launch delivery php "$base/delivery.php" "$D"
-launch serve php -S 10.231.0.1:18431 -t public public/index.php
+launch serve php "${php_flags[@]}" -S 10.231.0.1:18431 -t public public/index.php
 if [[ $owner == php ]]; then
     launch reconcile php -r '
         require "vendor/autoload.php";
@@ -110,7 +144,7 @@ if [[ $owner == php ]]; then
         $expire = app(App\Actions\Operations\ExpireOperationAction::class);
         $until = hrtime(true) + 360_000_000_000;
         do {
-            $operations = $job::open(["process.create", "process.update", "process.destroy"]);
+            $operations = $job::open(["process.create", "process.update", "process.destroy", "process.upgrade"]);
             foreach ($operations->pluck("id") as $id) {
                 $job->settleOne($id, $step, $expire);
             }
