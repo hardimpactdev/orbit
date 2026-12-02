@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "family": "tool",
-  "status": "changes_requested",
+  "status": "approved",
   "reviewer": "claude-opus-5-5",
-  "reviewed_at": "2026-12-02T22:44:34Z",
-  "commit": "e7dcfe66343a3733d733faca3cc38f829682b203",
+  "reviewed_at": "2026-12-02T23:13:27Z",
+  "commit": "9cff8b51d7583b1ca871a5f0d9f7f8f1f90a4fce",
   "blocking_findings": [],
-  "notes": "Code reviewed at 4c44d573d5; e7dcfe6634 records the resulting Release downgrade to implemented. The Release blocker was addressed at 9197fc9feaafce9e0ee6998fe8002388eb3bb1b4. The Tool family ledger records passing before-publication and after-publication Swamp pairs with zero fixture and staging leftovers. Coordinator review is pending."
+  "notes": "Paired live I/O faults verified settled publication, lock retention and cleanup on both sides of link publication. Live cancellation, timeout and lost-receipt recovery remain unverified."
 }
