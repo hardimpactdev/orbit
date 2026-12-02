@@ -46,6 +46,13 @@ base=$1
 owner=$2
 readlink /proc/self/ns/pid | runuser -u orbit -- tee "$base/namespace" >/dev/null
 mount --make-rprivate /
+case $(cat "$base/case") in
+    tool.install|tool.remove|tool.update|tool.converge)
+        mkdir -p "$base/mounts/etc/"{upper,work}
+        mount -t overlay router-tool-proof-etc -o "lowerdir=/etc,upperdir=$base/mounts/etc/upper,workdir=$base/mounts/etc/work" /etc
+        mount -t tmpfs -o mode=1777 router-tool-var-tmp /var/tmp
+        ;;
+esac
 for path in /etc/apt /var/lib/apt /var/lib/dpkg /var/cache/apt /var/log /etc/ssl/certs /etc/ufw /etc/default /usr/local/share/ca-certificates /opt; do
     upper="$base/mounts$path/upper"
     work="$base/mounts$path/work"

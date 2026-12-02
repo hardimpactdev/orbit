@@ -69,6 +69,15 @@ def run(fixture, case, owner):
                 "Expected absent repository record and files")
         path, method = "apt-repositories", "POST"
         body = {"node_id": node, "name": config["name"], "definition": config["definition"]}
+    elif case == "tool.install":
+        path, method = "tools", "POST"
+        body = {"node_id": node, "manager": "apt", "package": "orbit-proof-fixture", "desired_version": "1.0.0"}
+    elif case == "tool.update":
+        path, method, body = "tools/1/update", "POST", {"desired_version": "2.0.0"}
+    elif case == "tool.remove":
+        path, method, body = "tools/1", "DELETE", None
+    elif case == "tool.converge":
+        path, method, body = f"nodes/{node}/tools/converge", "POST", {"tool_ids": [1, 2]}
     elif case == "tool.release":
         require(not before["link_present"], "Expected an absent release link")
         path, method = "tools", "POST"
@@ -110,6 +119,25 @@ def run(fixture, case, owner):
         require(after["router_ids"] == [node] and after["packages_at_floor"]
                 and after["artifact_digest"] == config["artifact_digest"],
                 "Unexpected Router assignment, packages or artifact")
+    elif case in ("tool.install", "tool.remove", "tool.update", "tool.converge"):
+        want = "1.0.0" if case == "tool.install" else "2.0.0"
+        require(after["held_neighbor"] and after["manager_active"] and after["staging_leftovers"] == 0,
+                "Neighbor, manager, or staging changed")
+        require(after["conffile"] == ("fixture default" if case == "tool.install" else "fixture local conffile"),
+                "Conffile behavior differed")
+        require(result.get("outcome") == "applied", "Unexpected package outcome")
+        if case == "tool.remove":
+            require(after["membership"] is None and after["package_state"] == "deinstall ok config-files 1.0.0",
+                    "Physical removal did not retain the conffile")
+        else:
+            require(after["membership"] == ["installed", want, 1]
+                    and after["package_state"] == f"install ok installed {want}", "Package or membership differed")
+        if case == "tool.converge":
+            require(result["changed"] == 1 and result["cleanup_complete"] is True
+                    and result["release_operations"] == [] and result["tools"] == [
+                        {"id": 1, "status": "installed", "installed_version": "2.0.0"},
+                        {"id": 2, "status": "installed", "installed_version": "1.0.0"},
+                    ], "Converge report differed")
     elif case == "tool.release":
         require(result.get("outcome") == "installed" and result.get("installed_version") == config["version"]
                 and result.get("error_code") is None, "Unexpected release projection")

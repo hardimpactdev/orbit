@@ -70,6 +70,10 @@ pub async fn local_plans() -> Result<Json<serde_json::Value>, StatusCode> {
         "tool.apt_repository_add.r1",
         "tool.apt_repository_remove.r1",
         "tool.release.r1",
+        "tool.install.r1",
+        "tool.remove.r1",
+        "tool.update.r1",
+        "tool.converge.r1",
         "cluster.router_set.r1",
         "conn.environment_renew.r1",
     ]

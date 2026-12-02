@@ -6,7 +6,7 @@ here=$(cd -- "$(dirname -- "$0")" && pwd -P)
 root=$(git -C "$here" rev-parse --show-toplevel)
 cd "$root"
 case ${1:-} in
-    cluster.router_set|tool.apt_repository_add|tool.apt_repository_remove|tool.release) operation=$1 ;;
+    cluster.router_set|tool.apt_repository_add|tool.apt_repository_remove|tool.release|tool.install|tool.remove|tool.update|tool.converge) operation=$1 ;;
     *) exit 2 ;;
 esac
 export CARGO_TARGET_DIR=/home/agent/cargo-target CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 PATH=/home/agent/.cargo/bin:$PATH
@@ -64,7 +64,7 @@ curl -fsSL --max-time 60 "https://github.com/nats-io/nats-server/releases/downlo
 printf '%s  %s\n' "$nats_digest" "$build/nats.tar.gz" | sha256sum --check --status
 tar -xOf "$build/nats.tar.gz" "$asset/nats-server" >"$build/nats"
 chmod 0500 "$build/nats"
-"$here/artifacts" "$build" "$root/apps/gateway/resources/machine-software/core.yaml" >&2
+"$here/artifacts" "$build" "$root/apps/gateway/resources/machine-software/core.yaml" "$operation" >&2
 mkdir -p "$build/grants/"{config,grants}
 for config in serve-grants gateway-workflow-grants; do
     git show "$stock:swamp/config/$config.json" >"$build/grants/config/$config.json"
@@ -109,7 +109,7 @@ for owner in php rust; do
     private mkdir -p "$leg/source" "$leg/product"
     git archive "$revision" apps/gateway packages/php-sdk | private tar -xf - -C "$leg/source"
     git archive "$stock" swamp/workflows swamp/extensions swamp/ansible swamp/scripts swamp/proof swamp/manifest.yaml | private tar -xf - -C "$leg/product" --strip-components=1
-    tar -C "$here" -cf - launch.sh runtime.sh bus.php seed.php fixture configure.py apt-setup diagnostics.py history.py check-wire.py select-workflows.py release-executor |
+    tar -C "$here" -cf - launch.sh runtime.sh bus.php seed.php fixture configure.py apt-setup package-setup diagnostics.py history.py check-wire.py select-workflows.py release-executor |
         private tar -xf - -C "$leg"
     private bash -ec '
         leg=$1 base=$2

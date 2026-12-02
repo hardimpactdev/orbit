@@ -16,6 +16,10 @@ pending = [{
     "cluster.router_set": "operation-cluster-router",
     "tool.apt_repository_add": "operation-tool-converge",
     "tool.apt_repository_remove": "operation-tool-converge",
+    "tool.install": "operation-tool-write-209",
+    "tool.update": "operation-tool-write-209",
+    "tool.remove": "operation-tool-remove-209",
+    "tool.converge": "operation-tool-converge",
     "tool.release": "operation-tool-release",
 }[case]]
 copied = set()

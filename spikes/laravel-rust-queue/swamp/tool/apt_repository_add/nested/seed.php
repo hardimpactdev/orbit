@@ -5,6 +5,8 @@ declare(strict_types=1);
 use App\Models\AptRepository;
 use App\Models\Cluster;
 use App\Models\Node;
+use App\Models\Tool;
+use App\Models\ToolManagerRecord;
 use Illuminate\Contracts\Console\Kernel;
 
 require 'vendor/autoload.php';
@@ -52,5 +54,18 @@ if ($config['case'] === 'tool.apt_repository_remove') {
     ]);
     if ($repository->id !== $config['repository_id']) {
         throw new RuntimeException('Unexpected fixture repository ID.');
+    }
+}
+
+if (in_array($config['case'], ['tool.install', 'tool.remove', 'tool.update', 'tool.converge'], true)) {
+    $manager = ToolManagerRecord::query()->create(['node_id' => $node->id, 'name' => 'apt', 'status' => 'active']);
+    if ($config['case'] !== 'tool.install') {
+        Tool::query()->create(['node_id' => $node->id, 'tool_manager_id' => $manager->id, 'package' => 'orbit-proof-fixture',
+            'desired_version' => $config['case'] === 'tool.converge' ? '2.0.0' : '1.0.0',
+            'installed_version' => '1.0.0', 'status' => 'installed', 'owned' => true]);
+    }
+    if ($config['case'] === 'tool.converge') {
+        Tool::query()->create(['node_id' => $node->id, 'tool_manager_id' => $manager->id, 'package' => 'orbit-proof-neighbor',
+            'desired_version' => '1.0.0', 'installed_version' => '1.0.0', 'status' => 'installed', 'owned' => true]);
     }
 }

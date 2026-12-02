@@ -6,7 +6,7 @@ cd -- "$(dirname -- "$0")"
 [[ $(id -un) == orbit && $PWD =~ ^/home/orbit/slice-a-stage[.][a-zA-Z0-9]{8}$ ]]
 [[ ${SWAMP_API_KEY_FILE:-} == /home/orbit/.config/swamp/api-key && -s $SWAMP_API_KEY_FILE ]]
 case ${1:-} in
-    cluster.router_set|tool.apt_repository_add|tool.apt_repository_remove|tool.release) case_id=$1 ;;
+    cluster.router_set|tool.apt_repository_add|tool.apt_repository_remove|tool.release|tool.install|tool.remove|tool.update|tool.converge) case_id=$1 ;;
     *) exit 2 ;;
 esac
 php_fixture=$2
@@ -86,7 +86,7 @@ for owner in ("php", "rust"):
     assert type(row["elapsed_seconds"]) in (int, float) and 0 <= row["elapsed_seconds"] < 1000
     wire = row["wire"]
     assert set(wire) == {"signed_reads", "signed_orders", "durable_receipts"}
-    assert all(type(count) is int and 0 <= count <= 12 for count in wire.values())
+    assert all(type(count) is int and 0 <= count <= 24 for count in wire.values())
     observed[owner] = {field: row[field] for field in ("http", "terminal", "replay", "effects_verified", "elapsed_seconds", "wire")}
 print(json.dumps({
     "case": case, "run_id": str(run_id), "job": "pair", "assert_step": "parity",

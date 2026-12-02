@@ -10,6 +10,7 @@ case $(cat "$base/case") in
     cluster.router_set) list=proof-system ;;
     tool.apt_repository_remove) list=orbit-proof ;;
     tool.apt_repository_add) exec apt-get -o APT::Update::Error-Mode=any update ;;
+    tool.install|tool.remove|tool.update|tool.converge) exec bash "$base/package-setup" "$base" ;;
     *) exit 0 ;;
 esac
 install -d -m 0755 /etc/apt/keyrings

@@ -19,3 +19,14 @@ The launcher archives the PHP Gateway from `STOCK_REF` (default `origin/main`) a
 The signed APT repository exposes one amd64 package over private HTTPS. The launcher destroys the OpenPGP signing key after signing the index. Router Set uses the same repository as its system source and the pinned Caddy DEB with its recipe digest intact. Release installs a small single-binary archive pinned in both staged recipes. The fixture changes the artifact URLs in the archived recipes to use its private HTTPS server. APT sources, indexes, package state, CAs, and release paths sit on private mounts. The Router fixture assigns its private Swamp worker the control Node ID required by the stock firewall workflow. The release executor sees a private filesystem root so it can resolve the full ancestor chain during archive validation.
 
 Each workflow sends keyed requests to the ordinary HTTPS API, polls the Operation, replays the request, and checks the archived Gateway's SQLite state and target files independently. The final job removes both fixture trees after confirming their PID namespaces have exited. The stage also checks the outer runner and staging directories. Successful evidence goes to standard output. Sanitized failures and outer cleanup go to standard error. Use [validate-stage](validate-stage) for the staging-only check. [Runtime preflight evidence](../evidence/runtime-preflight.json)
+
+Run the ordinary APT package comparisons with the same launcher.
+
+```bash
+export ORBIT_CHECK_PROCESSES=1
+for operation in tool.install tool.remove tool.update tool.converge; do
+    "$stage" "$operation"
+done
+```
+
+These legs use two signed versions of a disposable package and a held neighbor. The private fixture exposes its only default source through `/etc/apt/sources.list`. Removal verifies dpkg's retained conffile. Update and convergence verify preservation of a locally changed conffile. The convergence selection names an exact held Tool and a Tool that needs repair. Independent observation checks membership, ownership, package versions, the hold and staging cleanup. The pair also compares public results and keyed replay.

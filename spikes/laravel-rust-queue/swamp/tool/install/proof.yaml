@@ -1,0 +1,52 @@
+id: 77ce5831-175e-4e9f-95aa-a11afe82af84
+name: tool-install-paired
+version: 1
+description: Compare the public tool.install Operation on independent PHP and Rust fixtures.
+inputs:
+  type: object
+  properties:
+    proof_root: {type: string, pattern: '^/home/orbit/slice-a-stage[.][a-zA-Z0-9]{8}$'}
+    php_fixture: {type: string, pattern: '^slice-a-[a-z0-9][a-z0-9-]{0,32}$'}
+    rust_fixture: {type: string, pattern: '^slice-a-[a-z0-9][a-z0-9-]{0,32}$'}
+  required: [proof_root, php_fixture, rust_fixture]
+jobs:
+  - name: pair
+    steps:
+      - name: exchange
+        task:
+          <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
+          behaviorName: tool-install-paired-exchange
+          inputs:
+            timeout: 1160000
+            env: &env
+              PROOF_ROOT: '${{ inputs.proof_root }}'
+              PHP_FIXTURE: '${{ inputs.php_fixture }}'
+              RUST_FIXTURE: '${{ inputs.rust_fixture }}'
+            run: 'python3 "$PROOF_ROOT/baseline.py" run tool.install "$PHP_FIXTURE" "$RUST_FIXTURE"'
+      - name: parity
+        dependsOn: [{step: exchange, condition: &ok {type: succeeded}}]
+        task:
+          type: assert
+          expr: >-
+            steps.exchange.outputs.stdout.contains('"paired":true') &&
+            steps.exchange.outputs.stdout.contains('"owner":"php"') &&
+            steps.exchange.outputs.stdout.contains('"owner":"rust"')
+          message: Both worker owners passed the public receipt and independent effect checks.
+          severity: high
+  - name: cleanup
+    dependsOn: [{job: pair, condition: {type: always}}]
+    steps:
+      - name: retire
+        task:
+          <<: *command
+          behaviorName: tool-install-paired-retire
+          inputs:
+            env: *env
+            run: 'python3 "$PROOF_ROOT/baseline.py" cleanup tool.install "$PHP_FIXTURE" "$RUST_FIXTURE"'
+      - name: retired
+        dependsOn: [{step: retire, condition: *ok}]
+        task:
+          type: assert
+          expr: 'steps.retire.outputs.stdout.contains(''"leftovers":0'')'
+          message: Both disposable fleets and fixture directories were removed.
+          severity: high

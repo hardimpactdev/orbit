@@ -217,7 +217,11 @@ async fn read(id: i64, step: &StepRow, spec: &Value) -> laravel::Result<()> {
             if line["status"] == "output"
                 && line["stdout"].as_str().is_some_and(|s| evidence(spec, s)) =>
         {
-            receipt_bound::Receipt::Done(String::new())
+            receipt_bound::Receipt::Done(if spec["capture"] == true {
+                line["stdout"].as_str().unwrap_or_default().into()
+            } else {
+                String::new()
+            })
         }
         Ok(Some(_)) => receipt_bound::Receipt::Failed {
             code: "engine.evidence_mismatch".into(),
