@@ -1,0 +1,23 @@
+{
+  "assert_step": "baseline-and-cleanup",
+  "assert_step_status": "succeeded",
+  "duration_ms": 5139,
+  "expected": {
+    "fixture_disposed": true,
+    "stock_php": "passed"
+  },
+  "gateway_source_commit": "f9f06d2cb1917ed750371897a5805e0af5b797fe",
+  "job": "baseline",
+  "observed": {
+    "assertions": 4,
+    "fixture_disposed": true,
+    "stock_php": "passed",
+    "tests": 4,
+    "workflow_status": "succeeded"
+  },
+  "php_vs_rust_parity": false,
+  "run_id": "82f139f0-ca6d-4403-8558-711a256d13e1",
+  "runner": "nested-gateway Swamp",
+  "scenario_id": "stock-project-observe",
+  "verified_at": "2026-12-02T14:17:12.753Z"
+}
