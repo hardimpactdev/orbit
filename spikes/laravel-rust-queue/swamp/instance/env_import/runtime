@@ -19,6 +19,9 @@ if [[ $phase == hold ]]; then
     printf '127.0.0.1 localhost swamp.orbit\n' >hosts
     chmod 644 "$base/hosts"
     mount --bind "$base/hosts" /etc/hosts
+    if [[ $case_name == env_import && $owner == rust ]]; then
+        unshare --mount -- "$base/rust-runtime" "$base" executor >"$base/executor.log" 2>&1 &
+    fi
     exec runuser -u orbit -- sh -ec 'exec "$1/runtime" "$1" services >"$1/services.out" 2>"$1/services.err"' _ "$base"
 fi
 
@@ -115,7 +118,12 @@ services)
     export ORBIT_SWAMP_RUN_TOKEN="$(cat "$base/keys/api")"
     export ORBIT_SWAMP_READ_TOKEN="$ORBIT_SWAMP_RUN_TOKEN"
     if [[ $owner == rust ]]; then
-        php "$base/setup-fixture.php" "$base" bus-keys
+        key_fixture="$base/setup-fixture.php"
+        if [[ $case_name == env_import ]]; then key_fixture="$base/fixture.php"; fi
+        php "$key_fixture" "$base" bus-keys
+        if [[ $case_name == env_import ]]; then
+            export ORBIT_EXECUTOR_SIGNING_KEY="$(cat "$base/keys/executor")"
+        fi
         export ORBIT_NATS_SEED="$(cat "$base/keys/nats-account")"
         export ORBIT_RUST_ENGINE_SOCKET="$base/engine.sock" ORBIT_RUST_INSTANCE_SOCKET="$base/engine.sock"
         export SPIKE_NATS_SEED_FILE="$base/keys/nats-worker" SPIKE_NATS_URL=nats://127.0.0.1:4222
@@ -137,6 +145,10 @@ services)
             sleep .1
         done
         grep -Fq 'consuming receipts and engine events' "$base/consumer.log"
+        if [[ $case_name == env_import ]]; then
+            touch "$base/bus-ready"
+            php "$base/fixture.php" "$base" capabilities
+        fi
     else
         php artisan queue:work gateway --queue=operation-starts --sleep=1 --tries=1 --timeout=150 >"$base/queue.log" 2>&1 &
     fi
@@ -175,6 +187,9 @@ act)
         status=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["status"])' <terminal.json)
         if [[ $status == succeeded ]]; then
             date +%s%3N >terminal.ms
+            if [[ $case_name == env_import && $owner == rust ]]; then
+                api --fail -X POST -H 'Content-Type: application/json' -H "Idempotency-Key: ${base##*/}"                     --data "$data" "http://127.0.0.1:18431/api/v1/instances/1/$suffix" >replay.json
+            fi
             exit 0
         fi
         [[ $status == queued || $status == running || $status == waiting ]]

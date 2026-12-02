@@ -1,3 +1,4 @@
+mod env_import;
 mod complete;
 mod power;
 mod power_bus;
@@ -21,6 +22,7 @@ pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
     power::ENGINE_HANDLER,
     wake::ENGINE_HANDLER,
     run_steps::HANDLER,
+    env_import::HANDLER,
     super::EngineHandler {
         supports: |kind| kind == unregister::KIND,
         advance: |id, deadline| Box::pin(unregister::advance(id, deadline)),

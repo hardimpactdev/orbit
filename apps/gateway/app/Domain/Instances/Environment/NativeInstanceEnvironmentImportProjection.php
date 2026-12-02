@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Domain\Instances\Environment;
 
+use App\Domain\Executor\ExecutorOrderSigner;
 use App\Domain\Instances\Deployment\ProductionContainerRelease;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
@@ -15,7 +16,9 @@ use App\Infrastructure\Swamp\SwampVaultExecutionCopy;
 use App\Models\Instance;
 use App\Models\Operation;
 use App\Support\ValidatedData;
+use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
+use RuntimeException;
 
 /**
  * Swamp copies the Node's .env into its vault; the terminal projection reads that key once, checks its sha256,
@@ -40,6 +43,16 @@ final readonly class NativeInstanceEnvironmentImportProjection implements Direct
 
     public function input(Operation $operation): array
     {
+        [$instance, $plan, $target] = $this->inputPlacement($operation);
+
+        return ['intent' => ['base' => $plan['base'], 'user' => $plan['user'],
+            ...($target !== null ? ['production_control' => $target] : []),
+            'ssh_execution' => app(SwampSshExecutionInput::class)->forNode($instance->node)], 'execution_secrets' => []];
+    }
+
+    /** @return array{Instance, array<string,mixed>, array<string,mixed>|null} */
+    private function inputPlacement(Operation $operation): array
+    {
         $plan = ValidatedData::object($operation->input['direct_import']);
         $instance = Instance::query()->with('node')->findOrFail($operation->target_id);
         $target = $this->checkedTarget($instance, $operation);
@@ -49,9 +62,7 @@ final readonly class NativeInstanceEnvironmentImportProjection implements Direct
             throw new ResourceOperationException('operation.execution_forbidden', 'The Instance environment placement changed after admission.', 422);
         }
 
-        return ['intent' => ['base' => $plan['base'], 'user' => $plan['user'],
-            ...($target !== null ? ['production_control' => $target] : []),
-            'ssh_execution' => app(SwampSshExecutionInput::class)->forNode($instance->node)], 'execution_secrets' => []];
+        return [$instance, $plan, $target];
     }
 
     /** @return array<string,mixed>|null */
@@ -91,6 +102,86 @@ final readonly class NativeInstanceEnvironmentImportProjection implements Direct
         return DB::transaction(fn (): Operation => $this->direct->project($operation, [...$data, 'status' => $status, 'error_code' => $code], $result));
     }
 
+    /** Settle the sealed Node read once, in the same transaction that stores the imported values. */
+    public static function applyEngine(int $id): void
+    {
+        app(self::class)->settleEngine($id);
+    }
+
+    private function settleEngine(int $id): void
+    {
+        DB::transaction(function () use ($id): void {
+            $operation = Operation::query()->lockForUpdate()->findOrFail($id);
+            $state = $operation->state;
+            $engine = $state['engine'] ?? [];
+            $outcome = $engine['instance_outcome'] ?? null;
+            if ($operation->status->terminal() || $operation->kind !== 'instance.env_import'
+                || ($engine['owner'] ?? null) !== 'rust' || ($engine['instance_plan'] ?? null) !== 'instance.env_import.host'
+                || ! is_array($outcome)) {
+                return;
+            }
+
+            $status = ValidatedData::string($outcome['status']);
+            $code = ValidatedData::nullableString($outcome['error_code'] ?? null);
+            $result = [];
+            if ($status === OperationStatus::Succeeded->value) {
+                try {
+                    $this->inputPlacement($operation);
+                    $result = $this->importContents($operation, $outcome, $this->openRanges($outcome));
+                } catch (ResourceOperationException $exception) {
+                    [$status, $code] = [OperationStatus::Failed->value, $exception->errorCode];
+                }
+            }
+            if ($code !== null) {
+                $result = ['error_code' => $code];
+            }
+
+            unset($state['engine']['instance_outcome']['sealed_ranges'], $state['engine']['seal_recipient']);
+            $state['engine']['start_pending'] = false;
+            $operation->forceFill(['state' => $state])->save();
+            $finished = ValidatedData::integer($engine['finished_ms']);
+            $this->direct->project($operation, [
+                'run_id' => 'engine-'.$id,
+                'status' => $status,
+                'error_code' => $code,
+                'started_at' => CarbonImmutable::createFromTimestampMs($engine['started_ms'] ?? $finished)->toISOString(),
+                'finished_at' => CarbonImmutable::createFromTimestampMs($finished)->toISOString(),
+            ], $result);
+        }, attempts: 3);
+    }
+
+    /** @param array<string,mixed> $outcome */
+    private function openRanges(array $outcome): string
+    {
+        $ranges = $outcome['sealed_ranges'] ?? null;
+        if (! is_array($ranges) || ! array_is_list($ranges) || count($ranges) < 1 || count($ranges) > 32) {
+            throw self::unconfirmed();
+        }
+        $contents = '';
+        $signer = ExecutorOrderSigner::fromConfig();
+        foreach ($ranges as $index => $range) {
+            if (! is_string($range) || strlen($range) > 43756) {
+                throw self::unconfirmed();
+            }
+            try {
+                $bytes = $signer->open($range);
+            } catch (RuntimeException) {
+                throw self::unconfirmed();
+            }
+            if (strlen($bytes) > 32768 || ($index < count($ranges) - 1 && strlen($bytes) !== 32768)) {
+                throw self::unconfirmed();
+            }
+            $contents .= $bytes;
+        }
+
+        return $contents;
+    }
+
+    private static function unconfirmed(): ResourceOperationException
+    {
+        return new ResourceOperationException('env.import_unconfirmed', 'The imported file does not match the size and hash the run reported.', 409);
+    }
+
     /**
      * @param  array<string,mixed>  $run
      * @return array<string,mixed>
@@ -98,8 +189,15 @@ final readonly class NativeInstanceEnvironmentImportProjection implements Direct
     private function import(Operation $operation, array $run): array
     {
         $contents = app(SwampVaultExecutionCopy::class)->readSecret(self::Vault, self::key($operation));
+
+        return $this->importContents($operation, $run, $contents);
+    }
+
+    /** @param array<string,mixed> $run */
+    private function importContents(Operation $operation, array $run, #[\SensitiveParameter] string $contents): array
+    {
         if (($run['size'] ?? null) !== strlen($contents) || ! is_string($run['sha256'] ?? null) || hash('sha256', $contents) !== $run['sha256']) {
-            throw new ResourceOperationException('env.import_unconfirmed', 'The imported file does not match the size and hash the run reported.', 409);
+            throw self::unconfirmed();
         }
         $instance = Instance::query()->findOrFail($operation->target_id);
 

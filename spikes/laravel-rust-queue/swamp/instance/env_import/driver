@@ -88,7 +88,7 @@ if sys.argv[1] == "diagnostic":
                 r"failed to (?:connect|enroll|register)|unrecognized|enrollment failed|authentication failed",
                 read(name), re.IGNORECASE)))
             for name in ("services.err", "migrate.log", "sshd.log", "vault.log", "serve.log",
-                         "worker.log", "token.err", "queue.log", "act.err", "observe.err", "run.err", "ready.err")
+                         "worker.log", "token.err", "queue.log", "act.err", "observe.err", "run.err", "ready.err", "engine.log", "executor.log", "nats.log", "holder.err", "consumer.log")
         },
         "readiness_http_status": read("ready.status").strip(),
         "http_status": read("accepted.status").strip(),
@@ -115,6 +115,7 @@ else:
         "owner": owner,
         **({"rust_source": read("rust-source").strip(),
             "rust_binary_sha256": read("rust-binary-sha256").strip()} if owner == "rust" else {}),
+        **({"executor_sha256": read("executor-sha256").strip()} if case == "env_import" and owner == "rust" else {}),
         "status": run["status"],
         "steps": facts(run),
         **observed,

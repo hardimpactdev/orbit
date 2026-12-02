@@ -740,6 +740,7 @@ mod tests {
             "systemd.unit.ensure_try_restart",
             "file.read_filesystem",
             "file.read_sealed",
+            "file.read_sealed_guard",
             "file.read_entries",
             "hostname.ensure_at",
             "dotenv.ensure_at",
