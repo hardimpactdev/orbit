@@ -66,24 +66,6 @@ pub fn evidence(action: &str, stdout: &str, read: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::route_engine::Step;
-    use orbit_executor_core::action::Action;
-
-fn plan(kind: &str, node: i64, process: i64) -> Vec<Step> {
-        let mut steps = if kind == RESTART {
-            vec![
-                Step::host(READ_STEP, node, Action::SystemdUnitRead, vec![], 60_000, 15_000),
-                Step::host(RESTART_STEP, node, Action::SystemdUnitRestart, vec![READ_STEP.into()], 120_000, 15_000),
-            ]
-        } else {
-            vec![Step::host("converge", node, Action::SystemdUnitEnsure, vec![], 120_000, 15_000)]
-        };
-        for step in &mut steps {
-            step.target = format!("{node}:process-{process}");
-        }
-        steps
-    }
-
 
     #[test]
     fn strict_converge_orders_keep_the_plain_final_stop() -> laravel::Result<()> {
@@ -98,30 +80,21 @@ fn plan(kind: &str, node: i64, process: i64) -> Vec<Step> {
     #[test]
     fn restart_pins_only_the_persisted_read_and_requires_a_replacement() -> laravel::Result<()> {
         let intent = json!({"name":"orbit-process-1-chart-worker.service"});
-        let graph = plan(RESTART, 2, 1);
-        assert_eq!((graph[0].name.as_str(), graph[0].budget_ms, graph[0].resend_ms), ("read", 60_000, 15_000));
-        assert_eq!((graph[1].name.as_str(), graph[1].budget_ms, graph[1].resend_ms), ("restart", 120_000, 15_000));
-        assert_eq!(graph[1].after, ["read"]);
-        assert!(graph.iter().all(|step| step.target == "2:process-1"));
-
         let pin = r#"{"load_state":"loaded","active_state":"active","unit_file_state":"enabled","invocation_id":"old"}"#;
         assert_eq!(restart_input("read", &intent, None)?, json!({"unit":intent["name"],"budget_ms":20000,"replay":"first"}));
         assert!(restart_input("restart", &intent, None).is_err());
         assert_eq!(restart_input("restart", &intent, Some(pin))?, json!({"unit":intent["name"],"budget_ms":20000,
             "parity":true,"enabled":true,"expect_invocation":"old","call_ms":60000,"polls":30,"poll_ms":1000}));
-        let evidence = |step: &Step, output: &str, read: Option<&str>| {
-            super::evidence(&step.action, output, read)
-        };
-        assert!(evidence(&graph[0], pin, None));
-        assert!(!evidence(&graph[0], r#"{"invocation_id":"old"}"#, None));
+        assert!(evidence("systemd.unit.read", pin, None));
+        assert!(!evidence("systemd.unit.read", r#"{"invocation_id":"old"}"#, None));
         for mode in ["now", "already", "recovered"] {
             let replacement = json!({"invocation_id":"new","restarted":mode}).to_string();
-            assert!(evidence(&graph[1], &replacement, Some(pin)));
-            assert!(!evidence(&graph[1], &replacement, None));
+            assert!(evidence("systemd.unit.restart", &replacement, Some(pin)));
+            assert!(!evidence("systemd.unit.restart", &replacement, None));
         }
         for invalid in [r#"{"invocation_id":"old","restarted":"now"}"#, r#"{"invocation_id":"","restarted":"now"}"#,
             r#"{"invocation_id":"new","restarted":"skipped"}"#] {
-            assert!(!evidence(&graph[1], invalid, Some(pin)));
+            assert!(!evidence("systemd.unit.restart", invalid, Some(pin)));
         }
         Ok(())
     }
