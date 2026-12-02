@@ -481,7 +481,9 @@ fn main() -> ExitCode {
                 return;
             }
             if private_vault {
-                routing.api(|route| route.delete("/v1/vault", vault_retention::retain));
+                routing.api(|route| {
+                    route.delete("/v1/vault", vault_retention::retain);
+                });
                 return;
             }
             if private_activity {
