@@ -610,7 +610,6 @@ describe('Conn OpenAPI contract', function (): void {
         assert_response_matches_openapi($settingsPatch, 'PATCH', '/api/v1/conn/profiles/{profile}/settings', 200, $covered);
 
         $panelUpsert = openapi_http($caller, 'PUT', "/api/v1/conn/profiles/{$profileId}/panels/orbit", [
-            'id' => 'orbit',
             'name' => 'Orbit',
             'url' => 'https://orbit-panel.orbit',
         ]);

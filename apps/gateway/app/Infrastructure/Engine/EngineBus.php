@@ -45,7 +45,8 @@ final class EngineBus implements MachineBus, NodeReadBus
 
     private ?Client $realtime = null;
 
-    private float $retryRealtimeAt = 0.0;
+    /** @var array<string, float> */
+    private array $retryRealtimeAt = [];
 
     private float $usedAt = 0.0;
 
@@ -168,7 +169,7 @@ final class EngineBus implements MachineBus, NodeReadBus
         if (! GatewayBus::enabled()) {
             return false;
         }
-        if (hrtime(true) / 1e9 < $this->retryRealtimeAt) {
+        if (hrtime(true) / 1e9 < ($this->retryRealtimeAt[$stream] ?? 0.0)) {
             return false;
         }
         try {
@@ -182,8 +183,12 @@ final class EngineBus implements MachineBus, NodeReadBus
             return true;
         } catch (Throwable $exception) {
             $this->realtime = null;
-            $this->retryRealtimeAt = hrtime(true) / 1e9 + 30;
-            logger()->warning('engine.realtime_publish_failed', ['subject' => $subject, 'reason' => $exception->getMessage()]);
+            $this->retryRealtimeAt[$stream] = hrtime(true) / 1e9 + 30;
+            logger()->warning('engine.realtime_publish_failed', [
+                'stream' => $stream,
+                ...($stream === 'EVENTS' ? ['subject' => $subject] : []),
+                'reason' => $exception->getMessage(),
+            ]);
 
             return false;
         }

@@ -701,7 +701,7 @@ A kind that implements `EngineSkip` decides, from the results of the steps a Nod
 | `ENGINE` | `orbit.engine.>` | Limits, 24 h, message schedules | `gateway-engine` for start and deadline events |
 | `EVENTS` | `orbit.events.>` | Limits, 1 h | One pull consumer per Conn client connection |
 | `TARGET_NOTICES` | `orbit.conn.target.>` | Limits, 10 min | One filtered pull consumer per managed target connection |
-| `PROFILE_NOTICES` | `orbit.conn.profile.>` | Limits, 15 min | One filtered pull consumer per Conn profile binding connection |
+| `PROFILE_NOTICES` | `orbit.conn.profile.>` | Limits, 15 min | One filtered pull consumer (`conn-p-*`) per Conn profile client authenticated as `conn-profile:<key>` |
 | `KV_CONTENT` | `$KV.CONTENT.n<node>.<sha256>` | One per key, 1 h | Direct get by the Node |
 | `KV_NODES` | `$KV.NODES.n<node>` | One per key, 5 min, no rollup | Direct get by the Gateway |
 
@@ -752,13 +752,13 @@ When any other client connects, `nats-server` sends an authorization request to 
 2. Look up the active Node with that WireGuard address; refuse unknown or inactive addresses with `peer.identity_unknown`.
 3. On raw TCP, require an empty set of credentials and issue the Node's executor permissions.
 
-TLS WebSocket connections receive [replay permissions](/reference/events#jetstream-replay). WebSocket peers join RELAY_CLIENTS, which has JetStream disabled. RELAY owns the three replay streams (`EVENTS`, `TARGET_NOTICES`, and `PROFILE_NOTICES`) and exports scoped services for opening, inspecting and pulling consumers.
+TLS WebSocket connections receive [replay permissions](/reference/events#jetstream-replay). WebSocket peers join RELAY_CLIENTS, which has JetStream disabled. RELAY owns the two replay streams and exports scoped services for opening, inspecting and pulling consumers.
 
 RELAY_CLIENTS imports them as `nats.open`, `nats.INFO` and `nats.MSG.NEXT`, and again under the `relay.` prefix that `conn-server 0.6.6` uses. The Gateway drops that prefix once no Node runs `conn-server 0.6.6`. A connection may publish only its own consumer's subjects under each prefix. The open service sets the filter and pull mode from the authorized subject. A separate worker under the engine service, `orbit:engine-consume --nats-clients`, handles provisioning. The auth callout only signs or refuses the connection. Service imports keep replies in the client account. ORBIT exports no services to WebSocket clients.
 
 The engine service and its provisioning worker stay up when `nats-server` restarts. Their subscriptions reconnect and subscribe again. An open whose cached request connection the restart closed is retried once on a new connection, because creating the same consumer twice is harmless. A failure on a new connection answers `{}`.
 
-When the JWT expires, the server disconnects the client and it re-authenticates, so a removed Node loses bus access within an hour. Conn profile WebSocket connections (`conn-profile:<key>`) authorize through `NatsProfileAuthenticator` and cap JWT expiry to the binding key's remaining 15-minute lifetime. Rotating `ORBIT_NATS_SEED` requires no changes on Nodes.
+When the JWT expires, the server disconnects the client and it re-authenticates, so a removed Node loses bus access within an hour. Rotating `ORBIT_NATS_SEED` requires no changes on Nodes.
 
 Because all processes on a Node share its WireGuard address, each Node also loads an nftables table (`orbit_bus_guard`) that rejects connections to the Gateway's NATS port from any user except `root` (plus the Gateway runtime user on the Gateway Node). A Node's user JWT allows only:
 

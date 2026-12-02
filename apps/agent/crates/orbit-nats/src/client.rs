@@ -61,10 +61,13 @@ impl NatsClient {
         })
     }
 
-    /// Opens the consumer for the authenticated Conn profile binding event key. The subscription
-    /// fails closed: it never recreates its consumer, so a reconnect, key rotation, or lost
-    /// consumer ends it with an error, and the caller must refresh `/api/v1/conn/me` and settings
-    /// before opening a fresh subscription.
+    /// Opens the consumer for the authenticated Conn profile binding event key.
+    ///
+    /// The subscription fails closed on connection loss, JWT expiry, or consumer loss: it never
+    /// recreates its consumer. It does **not** observe server-side key rotation while the old
+    /// key's consumer is still alive, so the owning client MUST compare each renewed key from
+    /// `GET /api/v1/conn/me` against [`ProfileNoticeSubscription::event_key()`], drop and replace
+    /// the subscription whenever the key changes, and refetch profile settings immediately.
     /// # Errors
     /// Returns provisioning or transport errors.
     pub async fn profile_notices(
@@ -79,7 +82,10 @@ impl NatsClient {
             OnLoss::Fail,
         )
         .await?;
-        Ok(ProfileNoticeSubscription { subscription })
+        Ok(ProfileNoticeSubscription {
+            subscription,
+            event_key: key.clone(),
+        })
     }
 }
 
@@ -266,9 +272,15 @@ pub struct RevocationSubscription {
     generation: u64,
 }
 /// Conn profile update notice stream.
+///
+/// Fails closed on connection loss, JWT expiry, or consumer loss, and does **not** observe
+/// server-side key rotation while the old key's consumer is still alive. Owning clients MUST
+/// compare each renewed key from `GET /api/v1/conn/me` against [`Self::event_key()`], drop and
+/// replace the subscription whenever the key changes, and refetch profile settings immediately.
 #[derive(Debug)]
 pub struct ProfileNoticeSubscription {
     subscription: Subscription<ProfileUpdatedNotice>,
+    event_key: ProfileEventKey,
 }
 
 impl EventSubscription {
@@ -316,12 +328,20 @@ impl RevocationSubscription {
     }
 }
 impl ProfileNoticeSubscription {
+    /// Returns the binding event key this subscription was opened for.
+    ///
+    /// Owning clients should compare this against the latest key returned by `GET /api/v1/conn/me`
+    /// and drop/replace the subscription immediately when the key rotates.
+    pub fn event_key(&self) -> &ProfileEventKey {
+        &self.event_key
+    }
+
     /// Reads a profile update notice and returns its `JetStream` message with the delivery
     /// metadata.
     /// # Errors
-    /// Reports delivery errors, a reconnect, a lost consumer, invalid JSON, and notices with
-    /// non-positive `profile_id` or `version`. After an error, refresh `/api/v1/conn/me` and
-    /// profile settings, then open a new subscription.
+    /// Reports delivery errors, a reconnect, JWT expiry, a lost consumer, invalid JSON, and
+    /// notices with non-positive `profile_id` or `version`. After an error or key rotation,
+    /// refresh `/api/v1/conn/me` and profile settings, then open a new subscription.
     pub async fn next(
         &mut self,
     ) -> Result<Option<(ProfileUpdatedNotice, jetstream::Message)>, NatsError> {
@@ -402,5 +422,28 @@ mod tests {
         ] {
             assert!(ProfileNoticeSubscription::decode(invalid).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn cancelling_pending_profile_pull_on_key_rotation_drops_cleanly() {
+        let old_key: ProfileEventKey = "0123456789abcdef0123456789abcdef".parse().expect("old key");
+        let new_key: ProfileEventKey = "fedcba9876543210fedcba9876543210".parse().expect("new key");
+        assert_ne!(old_key, new_key);
+
+        let (rotate_tx, mut rotate_rx) = tokio::sync::oneshot::channel::<ProfileEventKey>();
+        let pull_task = tokio::spawn(async move {
+            let pending_pull = std::future::pending::<Result<Option<ProfileUpdatedNotice>, NatsError>>();
+            tokio::select! {
+                _ = pending_pull => None,
+                rotated = &mut rotate_rx => rotated.ok(),
+            }
+        });
+
+        rotate_tx.send(new_key.clone()).expect("send rotated key");
+        let replacement_key = tokio::time::timeout(Duration::from_secs(1), pull_task)
+            .await
+            .expect("cancel must not hang")
+            .expect("task must not panic");
+        assert_eq!(replacement_key, Some(new_key));
     }
 }

@@ -164,32 +164,32 @@ final readonly class ConnProfileEvents implements NatsProfileAuthenticator
             foreach ($audience as $captured) {
                 // A notice never fails the committed write, nor the notices of the other recipients.
                 try {
-                    // The switch is read for each recipient, so a switch-off stops every send that has not started.
-                    if (! $this->extensions->enabled('conn') || ! $this->stillCurrent($captured['id'], $captured['key'], $profileId)) {
-                        continue;
+                    if ($this->canDeliver($captured['id'], $captured['key'], $profileId)) {
+                        $this->broadcaster->deliver(
+                            new NamedBroadcast('conn-profile.'.$captured['key'], self::Event, ['profile_id' => $profileId, 'version' => $version]),
+                            ['type' => self::Event, 'id' => $profileId],
+                        );
                     }
-                } catch (Throwable $exception) {
-                    Log::warning('conn.profile_event_failed', ['profile_id' => $profileId, 'binding_id' => $captured['id'], 'exception' => $exception->getMessage()]);
-
-                    continue;
-                }
-
-                try {
-                    $this->broadcaster->deliver(
-                        new NamedBroadcast('conn-profile.'.$captured['key'], self::Event, ['profile_id' => $profileId, 'version' => $version]),
-                        ['type' => self::Event, 'id' => $profileId],
-                    );
                 } catch (Throwable $exception) {
                     Log::warning('conn.profile_event_failed', ['profile_id' => $profileId, 'binding_id' => $captured['id'], 'transport' => 'reverb', 'exception' => $exception->getMessage()]);
                 }
 
                 try {
-                    $this->bus->publishProfileUpdated($captured['key'], $profileId, $version);
+                    // Recheck after Reverb delivery in case a delay allowed key rotation or access revocation.
+                    if ($this->canDeliver($captured['id'], $captured['key'], $profileId)) {
+                        $this->bus->publishProfileUpdated($captured['key'], $profileId, $version);
+                    }
                 } catch (Throwable $exception) {
                     Log::warning('conn.profile_event_failed', ['profile_id' => $profileId, 'binding_id' => $captured['id'], 'transport' => 'nats', 'exception' => $exception->getMessage()]);
                 }
             }
         });
+    }
+
+    private function canDeliver(int $bindingId, string $key, int $profileId): bool
+    {
+        // The switch is read before each send, so a switch-off stops every send that has not started.
+        return $this->extensions->enabled('conn') && $this->stillCurrent($bindingId, $key, $profileId);
     }
 
     /**

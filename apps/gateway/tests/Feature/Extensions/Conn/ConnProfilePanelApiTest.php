@@ -7,6 +7,7 @@ use App\Domain\Engine\NatsProfileAuthenticator;
 use App\Domain\Extensions\ExtensionStore;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Engine\EngineBus;
 use App\Infrastructure\Engine\NatsCredentials;
 use App\Models\Activity;
 use App\Models\Node;
@@ -14,11 +15,13 @@ use App\Models\NodeRole;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Testing\TestResponse;
 use Orbit\Extensions\Conn\Domain\ConnProfileEvents;
 use Orbit\Extensions\Conn\Domain\ConnProfileSections;
 use Orbit\Extensions\Conn\Models\ConnProfile;
 use Orbit\Extensions\Conn\Models\ConnProfileBinding;
+use Tests\Support\NatsTestClient;
 
 uses(LazilyRefreshDatabase::class);
 
@@ -192,5 +195,98 @@ describe('ConnProfile atomic panel API and NATS profile auth', function (): void
 
         $with = panel_api_call($this->desktop, 'GET', 'realtime')->assertOk()->json('data');
         expect($with['nats_url'])->toBe('wss://10.44.0.1:4223');
+    });
+
+    it('rechecks binding currency before NATS publish if Reverb delivery rotates the key', function (): void {
+        panel_api_call($this->desktop, 'GET', 'me')->assertOk();
+        $binding = ConnProfileBinding::query()->where('node_id', $this->desktop->id)->firstOrFail();
+        $client = NatsTestClient::install();
+
+        Event::listen(NamedBroadcast::class, static function () use ($binding): void {
+            app(ConnProfileEvents::class)->replace($binding->fresh());
+        });
+
+        panel_api_call($this->beast, 'PUT', "profiles/{$this->profile->id}/panels/orbit", [
+            'name' => 'Orbit',
+            'url' => 'https://orbit-panel.orbit',
+        ])->assertOk();
+
+        $profilePublishes = array_filter(array_keys($client->requests), static fn (string $subject): bool => str_starts_with($subject, 'orbit.conn.profile.'));
+        expect($profilePublishes)->toBe([]);
+    });
+
+    it('isolates realtime publish cooldown per stream and redacts live profile event key from warning logs', function (): void {
+        config(['orbit.engine.nats.seed' => NatsCredentials::newSeed()]);
+        $eventKey = str_repeat('ef', 16);
+        $calls = 0;
+        $healthy = new NatsTestClient;
+
+        $bus = new EngineBus(static function () use (&$calls, $healthy) {
+            $calls++;
+            if ($calls === 1) {
+                $failing = new NatsTestClient;
+                $failing->unreachable = true;
+
+                return $failing;
+            }
+
+            return $healthy;
+        });
+
+        Log::spy();
+
+        expect($bus->publishProfileUpdated($eventKey, 1, 2))->toBeFalse()
+            ->and($bus->publishTargetRevocation('env-1', 1, 2, [10]))->toBeTrue()
+            ->and($healthy->requests)->toHaveCount(1);
+
+        Log::shouldHaveReceived('warning')
+            ->once()
+            ->withArgs(static fn (string $message, array $context): bool => $message === 'engine.realtime_publish_failed'
+                && ($context['stream'] ?? null) === 'PROFILE_NOTICES'
+                && ! array_key_exists('subject', $context)
+                && ! str_contains(json_encode($context, JSON_THROW_ON_ERROR), $eventKey));
+    });
+
+    it('treats numeric-looking panel ids 1 and 01 as distinct across PUT and PATCH', function (): void {
+        panel_api_call($this->beast, 'PUT', "profiles/{$this->profile->id}/panels/1", [
+            'name' => 'One',
+            'url' => 'https://one.orbit',
+        ])->assertOk();
+
+        panel_api_call($this->beast, 'PUT', "profiles/{$this->profile->id}/panels/01", [
+            'name' => 'Zero One',
+            'url' => 'https://zero-one.orbit',
+        ])->assertOk();
+
+        $settings = panel_api_call($this->beast, 'GET', "profiles/{$this->profile->id}/settings")->assertOk()->json('data');
+        $panelsVersion = (int) $settings['sections']['panels']['version'];
+
+        panel_api_call($this->beast, 'PATCH', "profiles/{$this->profile->id}/settings", [
+            'sections' => [
+                ConnProfileSections::Panels => [
+                    'version' => $panelsVersion,
+                    'value' => $settings['settings']['panels'],
+                ],
+            ],
+        ])->assertOk();
+    });
+
+    it('records only validated route panel_id in Activity and ignores query or body id', function (): void {
+        panel_api_call($this->beast, 'PUT', "profiles/{$this->profile->id}/panels/logs", [
+            'name' => 'Logs',
+            'url' => 'https://logs.orbit',
+        ])->assertOk();
+
+        panel_api_call($this->beast, 'DELETE', "profiles/{$this->profile->id}/panels/logs?id=dashboard")->assertOk();
+        $deleteActivity = Activity::query()->where('command', 'conn:profile:panel:delete')->latest('id')->firstOrFail();
+        expect($deleteActivity->properties['input'])->toBe(['panel_id' => 'logs', 'action' => 'delete']);
+
+        panel_api_call($this->beast, 'PUT', "profiles/{$this->profile->id}/panels/INVALID_ID", [
+            'id' => 'leaked-body-id',
+            'name' => 'Bad',
+            'url' => 'https://bad.orbit',
+        ])->assertUnprocessable();
+        $failedActivity = Activity::query()->where('command', 'conn:profile:panel:upsert')->latest('id')->firstOrFail();
+        expect($failedActivity->properties['input'])->toBe(['action' => 'upsert']);
     });
 });

@@ -7,6 +7,7 @@ namespace Orbit\Extensions\Conn\Infrastructure;
 use App\Domain\Activity\ActivityInputRedaction;
 use Closure;
 use Orbit\Extensions\Conn\Domain\ConnProfileSections;
+use Orbit\Extensions\Conn\Http\Requests\ConnProfileSettingsRules;
 
 /** Keeps admin sessions, APNs tokens, settings documents and thread titles out of Activity ([Activity](/cli/activity)). */
 final readonly class ConnActivityInputRedaction implements ActivityInputRedaction
@@ -55,10 +56,10 @@ final readonly class ConnActivityInputRedaction implements ActivityInputRedactio
             return array_intersect_key($values, array_flip(['key_id', 'team_id']));
         }
         if ($command === 'conn:profile:panel:upsert' || $command === 'conn:profile:panel:delete') {
-            $panelId = $values['panel_id'] ?? $values['id'] ?? request()->route('panel_id');
+            $panelId = request()->route('panel_id');
 
             return [
-                ...(is_string($panelId) ? ['panel_id' => $panelId] : []),
+                ...(is_string($panelId) && preg_match(ConnProfileSettingsRules::PanelId, $panelId) === 1 ? ['panel_id' => $panelId] : []),
                 'action' => $command === 'conn:profile:panel:upsert' ? 'upsert' : 'delete',
             ];
         }

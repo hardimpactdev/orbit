@@ -839,6 +839,7 @@ SUMMARIES = {
     'conn:realtime:show': 'Show the Reverb connection for profile events', 'conn:realtime:auth': 'Authorize the profile event channel',
     'conn:profile:list': 'List Conn profiles', 'conn:profile:create': 'Create a Conn profile',
     'conn:profile:settings:show': 'Show profile settings', 'conn:profile:settings:update': 'Replace profile settings sections', 'conn:profile:settings:patch': 'Patch profile settings sections',
+    'conn:profile:panel:upsert': 'Upsert one synced profile panel', 'conn:profile:panel:delete': 'Delete one synced profile panel',
     'conn:environment:cleanup': 'Admit stale Gateway session cleanup',
     'conn:environment:renew': "Renew the Gateway's session on an Instance's T3 server",
     'conn:environment:unregister': 'Unregister a host T3 server',
@@ -1897,24 +1898,27 @@ def conn_settings_body(name):
         }}},
     }}
     sidebar_hidden_threads = {**attached_threads, 'description': 'Serialized at most 64 KB. The whole list of threads the sidebar hides: each thread once. Only the form is checked; it attaches nothing and opens no access. Null stores an empty list. See /reference/conn#sidebar-hidden-threads.'}
+    panel_item = {'type': 'object', 'additionalProperties': False, 'required': ['id', 'name', 'url'], 'properties': {
+        'id': {'type': 'string', 'minLength': 1, 'maxLength': 48, 'pattern': '^[a-z0-9][a-z0-9-]{0,47}$(?![\\s\\S])', 'description': 'Unique panel slug in the list.'},
+        'name': {'type': 'string', 'minLength': 1, 'maxLength': 100},
+        'url': {'type': 'string', 'minLength': 1, 'maxLength': 1024, 'description': 'Canonical default HTTPS URL (or loopback http://127.0.0.1 / localhost / [::1]) without embedded credentials.'},
+        'previewUrl': {'type': ['string', 'null'], 'maxLength': 1024, 'description': 'Optional active preview/feature-instance route URL overriding `url` without losing the canonical default route. Send null to reset back to `url`.'},
+        'orbitProject': {'type': ['string', 'null'], 'maxLength': 100, 'pattern': '^[a-z0-9][a-z0-9-]{0,99}$(?![\\s\\S])', 'description': 'Optional Orbit Project slug backing this panel so clients and agents can discover or create feature Instances instead of editing `default`.'},
+        'icon': {'type': ['string', 'null'], 'maxLength': 64},
+        'needsProject': {'type': 'boolean'},
+        'platforms': {'type': 'array', 'maxItems': 4, 'items': {'type': 'string', 'enum': ['desktop', 'mobile']}, 'description': 'Optional target platforms. Omit or leave empty for all platforms.'},
+        'capabilities': {'type': 'array', 'maxItems': 8, 'items': {'type': 'string', 'enum': ['orbit.gateway']}, 'description': 'Optional client bridge capabilities. Only `orbit.gateway` (scoped strictly to https://gateway.orbit/api/v1/*) is permitted on profile panels.'},
+        'tools': {'type': 'array', 'maxItems': 32, 'items': {'type': 'object', 'additionalProperties': False, 'required': ['name'], 'properties': {
+            'name': {'type': 'string', 'minLength': 1, 'maxLength': 100, 'pattern': '^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}$(?![\\s\\S])'},
+            'description': {'type': 'string', 'maxLength': 500},
+            'inputSchema': {'type': ['object', 'array', 'null']},
+        }}},
+    }}
+    if name == 'conn:profile:panel:upsert':
+        return {**panel_item, 'required': ['name', 'url'], 'description': 'Single synced Orbit-hosted web panel descriptor. `id` is optional and defaults to the `panel_id` path parameter; if supplied it must match.'}
     panels = {'type': 'object', 'additionalProperties': False, 'required': ['schema', 'items'], 'description': 'Serialized at most 128 KB. Synced Orbit-hosted web panels shared across Conn clients bound to this profile. Null removes the section. See /reference/conn#panels.', 'properties': {
         'schema': {'type': 'integer', 'minimum': 1, 'maximum': 1000},
-        'items': {'type': 'array', 'maxItems': 32, 'items': {'type': 'object', 'additionalProperties': False, 'required': ['id', 'name', 'url'], 'properties': {
-            'id': {'type': 'string', 'minLength': 1, 'maxLength': 48, 'pattern': '^[a-z0-9][a-z0-9-]{0,47}$(?![\\s\\S])', 'description': 'Unique panel slug in the list.'},
-            'name': {'type': 'string', 'minLength': 1, 'maxLength': 100},
-            'url': {'type': 'string', 'minLength': 1, 'maxLength': 1024, 'description': 'Canonical default HTTPS URL (or loopback http://127.0.0.1 / localhost / [::1]) without embedded credentials.'},
-            'previewUrl': {'type': ['string', 'null'], 'maxLength': 1024, 'description': 'Optional active preview/feature-instance route URL overriding `url` without losing the canonical default route. Send null to reset back to `url`.'},
-            'orbitProject': {'type': ['string', 'null'], 'maxLength': 100, 'pattern': '^[a-z0-9][a-z0-9-]{0,99}$(?![\\s\\S])', 'description': 'Optional Orbit Project slug backing this panel so clients and agents can discover or create feature Instances instead of editing `default`.'},
-            'icon': {'type': ['string', 'null'], 'maxLength': 64},
-            'needsProject': {'type': 'boolean'},
-            'platforms': {'type': 'array', 'maxItems': 4, 'items': {'type': 'string', 'enum': ['desktop', 'mobile']}, 'description': 'Optional target platforms. Omit or leave empty for all platforms.'},
-            'capabilities': {'type': 'array', 'maxItems': 8, 'items': {'type': 'string', 'enum': ['orbit.gateway']}, 'description': 'Optional client bridge capabilities. Only `orbit.gateway` (scoped strictly to https://gateway.orbit/api/v1/*) is permitted on profile panels.'},
-            'tools': {'type': 'array', 'maxItems': 32, 'items': {'type': 'object', 'additionalProperties': False, 'required': ['name'], 'properties': {
-                'name': {'type': 'string', 'minLength': 1, 'maxLength': 100, 'pattern': '^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}$(?![\\s\\S])'},
-                'description': {'type': 'string', 'maxLength': 500},
-                'inputSchema': {'type': ['object', 'array', 'null']},
-            }}},
-        }}},
+        'items': {'type': 'array', 'maxItems': 32, 'items': panel_item},
     }}
     device_type = '^[a-z][a-z0-9-]{1,23}$'
     if name == 'conn:profile:settings:update':
@@ -2640,7 +2644,7 @@ for route in sorted(routes, key=lambda r: (r['uri'], r['method'])):
         body_schema, body_required = {'anyOf': [parent, child], 'description': 'The selected Task level determines allowed fields and statuses.'}, True
     if route['name'] == 'operation:direct:primitive':
         body_schema, body_required = direct_run_body(), True
-    if route['name'] in ('conn:profile:settings:update', 'conn:profile:settings:patch'):
+    if route['name'] in ('conn:profile:settings:update', 'conn:profile:settings:patch', 'conn:profile:panel:upsert'):
         body_schema, body_required = conn_settings_body(route['name']), True
     if route['name'] in ('process:create', 'process:update') and body_schema:
         props = body_schema['properties']
@@ -2886,6 +2890,7 @@ for route in sorted(routes, key=lambda r: (r['uri'], r['method'])):
         responses['200'] = envelope({'type': 'object', 'properties': {
             'url': {'type': ['string', 'null'], 'description': 'The Reverb WebSocket URL, or null without a resolved Reverb connection.'},
             'key': {'type': ['string', 'null'], 'description': 'The public Reverb app key, or null without a resolved Reverb connection.'},
+            'nats_url': {'type': ['string', 'null'], 'description': 'The NATS WebSocket URL for PROFILE_NOTICES when NATS WebSockets are enabled.'},
         }, 'required': ['url', 'key']}, 'The request succeeded.')
     elif route['name'] == 'agent:realtime:auth':
         responses['200'] = {'description': 'The Pusher channel signature.', 'content': {'application/json': {'schema': {'type': 'object', 'properties': {

@@ -175,7 +175,7 @@ final class ConnProfileSettingsRules
         $p = $prefix === '' ? '' : "{$prefix}.";
         $idRules = [$idRequired ? 'required' : 'sometimes', 'string', 'regex:'.self::PanelId];
         if ($distinctId) {
-            $idRules[] = 'distinct';
+            $idRules[] = 'distinct:strict';
         }
 
         return [
