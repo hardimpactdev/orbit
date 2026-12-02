@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 
 use super::conn_tasks::environment_restart as restart;
 use super::fleet::rollout;
+use super::gateway::release;
 
 use crate::{
     activity_http::gateway_db,
@@ -295,6 +296,7 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                         step,
                         spec,
                         conn_restart,
+                        row.kind == release::KIND,
                         plan["fence"].as_str().unwrap_or_default().to_owned(),
                     ))
                 }
@@ -323,9 +325,12 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                             .await?;
                         }
                     }
+                    let retained_refusal = row.kind == release::KIND
+                        && !stop && completed && release::refusal(&row, &steps);
                     state["engine"]["receipt_outcome"] = json!({
                         "status": if timed_out { "failed" }
-                            else if row.cancel_requested_at.is_some() { "cancelled" } else if failed.is_some() && settled.is_none() { "failed" } else { "succeeded" },
+                            else if row.cancel_requested_at.is_some() { "cancelled" } else if row.kind == release::KIND || (failed.is_some() && settled.is_none()) { "failed" } else { "succeeded" },
+                        "retained_refusal": retained_refusal,
                         "timed_out": timed_out,
                         "failed_step": failed.map(|step| step.name.as_str()),
                         "published": steps.iter().any(|step| step.first_order_expires_ms.is_some()),
@@ -344,7 +349,7 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             tx.commit().await?;
             work
         };
-        let Some((step, spec, conn_restart, fence)) = work else {
+        let Some((step, spec, conn_restart, retained_release, fence)) = work else {
             return Ok(());
         };
         if spec["expect"].is_null() {
@@ -354,14 +359,14 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                 return Ok(());
             }
         } else {
-            if !read(id, &step, &spec, conn_restart).await? {
+            if !read(id, &step, &spec, conn_restart, retained_release).await? {
                 return Ok(());
             }
         }
     }
 }
 
-async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool) -> laravel::Result<bool> {
+async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool, retained_release: bool) -> laravel::Result<bool> {
     let schedule = if conn_restart && step.name == "label" {
         "label-watchdog"
     } else {
@@ -388,7 +393,13 @@ async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool) -> lara
         match result {
             Ok(Some(line))
                 if line["status"] == "output"
-                    && line["stdout"].as_str().is_some_and(|s| evidence(spec, s)) =>
+                    && line["stdout"].as_str().is_some_and(|s| {
+                        if retained_release && spec["expect"].as_array().is_some_and(Vec::is_empty) {
+                            release::evidence(spec, s)
+                        } else {
+                            evidence(spec, s)
+                        }
+                    }) =>
             {
                 let output = if spec["capture"] == true {
                     line["stdout"].as_str().unwrap_or_default().to_owned()

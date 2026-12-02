@@ -5,8 +5,8 @@
     "gateway.release": {
       "blockers": [
         "Drain any publication that passed the legacy check-load before installing the updated dispatcher and workflow.",
-        "Public PHP admission and settlement, registered Rust worker and signed preparation evidence remain outstanding.",
-        "The paused stopped-old fixture needs an isolated adopted release layout and the installed stock protocol guard."
+        "Run the isolated host qualification and verify exact stock native failure transport.",
+        "Connect the host fixture to two private serving Gateway deployments and run the paired persistent Swamp proof."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:25:43Z",
@@ -21,16 +21,16 @@
       "family": "gateway",
       "implementation": {
         "commit": null,
-        "missing_primitives": [
-          "Signed authoritative observation of retained release preparation and switch state."
+        "missing_primitives": [],
+        "rust_modules": [
+          "src/families/gateway/release.rs"
         ],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "gateway.release",
-      "stage": "blocked",
+      "stage": "implemented",
       "swamp_proofs": [
         {
           "case_id": "retained-recovery-protocol-refusal",

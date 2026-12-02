@@ -172,11 +172,12 @@ final readonly class GatewayReleaseRunProjection implements DirectOperationProje
         }
         $sha = ValidatedData::string($operation->input['sha']);
         $status = ValidatedData::string($data['status']);
+        $timedOut = $status === 'timed_out' || ($data['error_code'] ?? null) === 'operation.timed_out';
         $phases = ['run' => ['operation_id' => $operation->id, 'status' => $status]];
         $step = NativeFailedStep::label($data, array_keys(self::Steps));
         // A run that stops at an unknown step may already have migrated. The legacy host pauses in this case.
         [$phase, $code, $mayHaveChangedState] = $status === 'succeeded' ? ['verify', null, true]
-            : ($step === null ? ['run', $status === 'timed_out' ? 'gateway.release_run_timed_out' : 'gateway.release_run_failed', true] : self::Steps[$step]);
+            : ($step === null ? ['run', $timedOut ? 'gateway.release_run_timed_out' : 'gateway.release_run_failed', true] : self::Steps[$step]);
         $reconcile = ($operation->input['reconcile'] ?? false) === true;
         $container = $reconcile || ($operation->input['target'] ?? null) === 'gateway';
         $retained = $reconcile || ($operation->input['retained'] ?? false) === true;
@@ -245,7 +246,7 @@ final readonly class GatewayReleaseRunProjection implements DirectOperationProje
             durationMs: $record->created_at === null ? 0 : (int) $record->created_at->diffInMilliseconds(now()),
             phases: $phases,
             errorCode: $code,
-            message: $code === null ? null : "Swamp run for Operation {$operation->id} ended {$status}".($step === null ? '.' : " at {$step}.").self::failureOutput($data, $phase),
+            message: $code === null ? null : (RustRetainedRelease::owns($operation) ? "Release check for Operation {$operation->id} ended {$status}" : "Swamp run for Operation {$operation->id} ended {$status}").($step === null ? '.' : " at {$step}.").self::failureOutput($data, $phase),
         ), $record);
         if ($code === null && ! $reconcile) {
             DB::afterCommit(static function () use ($sha, $record): void {

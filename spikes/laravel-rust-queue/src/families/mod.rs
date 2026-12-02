@@ -7,6 +7,7 @@ use serde_json::Value;
 pub(crate) mod core_ops;
 mod database;
 pub(crate) mod fleet;
+pub(crate) mod gateway;
 mod receipt_plan;
 mod tool;
 mod cluster;
@@ -38,6 +39,7 @@ fn handler(kind: &str) -> laravel::Result<&'static EngineHandler> {
         core_ops::ENGINE_HANDLERS,
         database::ENGINE_HANDLERS,
         fleet::ENGINE_HANDLERS,
+        gateway::ENGINE_HANDLERS,
         node_tool::ENGINE_HANDLERS,
         conn_tasks::ENGINE_HANDLERS,
         instance_fleet::ENGINE_HANDLERS,
