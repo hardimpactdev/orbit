@@ -292,11 +292,12 @@ fn wireguard_dns_hook_checks_the_live_key_and_pending_recovery_before_editing() 
     let stale = b"[Interface]\nPostUp = resolvectl dns %i 10.44.0.9; resolvectl domain %i \\~obsolete.test\nPostUp = /usr/bin/true\n";
     system.write(path, stale);
     fs::create_dir_all(system.path("/run/lock")).expect("lock directory");
+    let pending = "/etc/wireguard/.orbit.native-network-transaction";
     let input = json!({
-        "public_key": key, "from_sha256": sha256(stale),
+        "interface": "orbit", "configuration": path, "lock": "/run/lock/orbit-wireguard-peer.lock",
+        "recovery_markers": [pending], "public_key": key, "from_sha256": sha256(stale),
         "server": "10.44.0.1", "domains": ["orbit", "private.test"]
     });
-    let pending = "/etc/wireguard/.orbit.native-network-transaction";
     system.write(pending, b"pending");
     assert_eq!(
         wireguard_dns_hook_ensure(&system, &input).unwrap_err().code,

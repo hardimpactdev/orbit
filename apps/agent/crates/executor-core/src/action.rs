@@ -419,14 +419,14 @@ actions! {
     ValkeyConfigRead = "valkey.config.read", Host, Node, fenced, once_per_order;
     /// Restore and resume a sleeping Instance container.
     Wake = "wake", Power, Instance;
+    /// Replace the managed split-DNS hook of a local peer under the peer writer lock.
+    WireguardDnsHookEnsure = "wireguard.dns_hook.ensure", Host, Node, fenced;
     /// Derive the public key of one `WireGuard` private key file.
     WireguardKeyRead = "wireguard.key.read", Host, Node, read_only;
     /// Read the administrative state and public key of one live `WireGuard` interface.
     WireguardLinkRead = "wireguard.link.read", Host, Node, read_only;
     /// Converge one `WireGuard` interface public peer set.
     WireguardPeersEnsure = "wireguard.peers.ensure", Host, Node, fenced;
-    /// Replace the managed split-DNS hook of the local Orbit peer under the peer writer lock.
-    WireguardDnsHookEnsure = "wireguard.dns_hook.ensure", Host, Node, fenced;
     /// Read one `WireGuard` interface public peer set.
     WireguardPeersRead = "wireguard.peers.read", Host, Node, read_only;
 }

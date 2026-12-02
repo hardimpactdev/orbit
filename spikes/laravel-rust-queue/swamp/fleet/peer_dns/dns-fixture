@@ -35,7 +35,7 @@ prepare_peer_dns() {
         peer "$(cat "$state/keys/vpn-wg.pub")" allowed-ips 10.44.0.0/24 endpoint 192.0.2.1:51820
     peer ip link set orbit up
 
-    mkdir -p "$guest/etc/wireguard" "$guest/run/dbus" "$guest/run/systemd/resolve"
+    mkdir -p "$guest/etc/wireguard" "$guest/run/dbus" "$guest/run/systemd/resolve" "$guest/run/lock"
     chmod 0755 "$guest/run/dbus" "$guest/run/systemd" "$guest/run/systemd/resolve"
     mkdir -p "$guest/etc/systemd/resolved.conf.d"
     cat >"$guest/etc/systemd/resolved.conf.d/zz-proof.conf" <<'CONF'

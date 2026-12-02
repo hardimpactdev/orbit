@@ -77,9 +77,6 @@ status=$(public -H 'Content-Type: application/json' -H "Idempotency-Key: ${base#
 progress "http_status=$status"
 if [[ $status != 202 ]]; then
     php -r '$x=json_decode(file_get_contents($argv[1]),true); echo ($x["error"]["code"] ?? "unknown"), PHP_EOL;' "$state/data/http.json" >>"$base/progress"
-    if [[ $case_name == peer_dns-rust ]]; then
-        as_orbit php "$base/rust.php" diagnose-admission "$base" >>"$base/progress" 2>/dev/null || true
-    fi
     failure "$LINENO" 0
     exit 1
 fi
@@ -92,7 +89,12 @@ for _ in {1..75}; do
         echo $status;
     ' "$state/data/public-operation.json")
     [[ $status != succeeded ]] || break
-    [[ $status == queued || $status == running ]]
+    if [[ $status != queued && $status != running ]]; then
+        as_orbit php "$base/stock.php" diagnostic >>"$base/progress"
+        as_orbit php "$base/rust.php" steps "$base" >>"$base/progress"
+        failure "$LINENO" 0
+        exit 1
+    fi
     sleep 2
 done
 [[ $status == succeeded ]]

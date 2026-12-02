@@ -132,10 +132,10 @@ final readonly class ExecutorOrderSigner
         'valkey.acl_user.ensure',
         'valkey.config.read',
         'wake',
+        'wireguard.dns_hook.ensure',
         'wireguard.key.read',
         'wireguard.link.read',
         'wireguard.peers.ensure',
-        'wireguard.dns_hook.ensure',
         'wireguard.peers.read',
     ];
 

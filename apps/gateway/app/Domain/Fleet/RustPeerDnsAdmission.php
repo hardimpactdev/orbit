@@ -47,6 +47,9 @@ final readonly class RustPeerDnsAdmission
 
         return [
             'dns-hook' => ['action' => 'wireguard.dns_hook.ensure', 'input' => [
+                'interface' => 'orbit', 'configuration' => self::Configuration,
+                'lock' => '/run/lock/orbit-wireguard-peer.lock',
+                'recovery_markers' => ['/etc/wireguard/.orbit.peer-transaction', '/etc/wireguard/.orbit.native-network-transaction'],
                 'public_key' => $key, 'from_sha256' => $digest, 'server' => $server, 'domains' => $domains,
             ]],
             'dns-marker' => ['action' => 'file.ensure', 'input' => [
