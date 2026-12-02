@@ -138,7 +138,7 @@ final class TaskGroupsController extends Controller
 
         return response()->json([
             'data' => ($task->parent_id === null
-                ? TaskGroupData::fromModel($action->execute($task, $request->parentPayload()))
+                ? TaskGroupData::fromModel($action->execute($task, $request->parentPayload(), $request->user() instanceof Node ? $request->user() : null, $request->attributes->getString('orbit.request_id')))
                 : TaskData::fromModel($childAction->execute($task->parent()->firstOrFail(), $task, $request->childPayload(), $request->user() instanceof Node ? $request->user() : null, $request->attributes->getString('orbit.request_id'))))->toArray(),
             'meta' => $this->meta($request),
         ]);

@@ -742,6 +742,7 @@ mod tests {
             "file.read_sealed",
             "file.read_entries",
             "hostname.ensure_at",
+            "dotenv.ensure_at",
             "systemd.unit.restart_at_nested",
             "systemd.manager.ensure_files",
         ]),
@@ -757,6 +758,8 @@ mod tests {
             "docker.container.parity",
             "docker.container.restart_parity",
             "docker.container.read_replay",
+            "docker.container.create",
+            "docker.container.read_membership",
         ]),
         ("git", &[
             "git.history.ref",

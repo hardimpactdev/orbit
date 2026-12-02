@@ -31,15 +31,16 @@ final class TaskBriefContract
      * or maintenance admission). Shape checks run first so existing codes and precedence never change.
      *
      * @param  list<array<string, mixed>|TaskDeliverable>|null  $ownDeliverables  non-null for a task with no subtask
-     * @param  array<string, array{brief: string, deliverables: list<array<string, mixed>|TaskDeliverable>}>  $subtasks  keyed by display label, in position order
+     * @param  array<string, array{brief: string, deliverables: list<array<string, mixed>|TaskDeliverable>, open?: bool}>  $subtasks  keyed by display label, in position order
      */
     public static function assertLeavesBacklog(string $groupBrief, ?array $ownDeliverables, array $subtasks): void
     {
         self::assertShape($ownDeliverables, $subtasks);
 
+        $openSubtasks = self::openSubtasks($subtasks);
         $briefIssues = self::groupBriefIssues($groupBrief);
         if ($ownDeliverables === null) {
-            foreach ($subtasks as $label => $subtask) {
+            foreach ($openSubtasks as $label => $subtask) {
                 array_push($briefIssues, ...self::subtaskBriefIssues($label, $subtask['brief']));
             }
         }
@@ -60,7 +61,7 @@ final class TaskBriefContract
             }
 
             $missingCommand = [];
-            foreach ($subtasks as $label => $subtask) {
+            foreach ($openSubtasks as $label => $subtask) {
                 if (! self::hasCommandDeliverable($subtask['deliverables'])) {
                     $missingCommand[] = $label;
                 }
@@ -93,7 +94,7 @@ final class TaskBriefContract
      * Evaluates all readiness checks in deterministic order so `ready === true` guarantees `assertLeavesBacklog()` passes.
      *
      * @param  list<array<string, mixed>|TaskDeliverable>|null  $ownDeliverables
-     * @param  array<string, array{brief: string, deliverables: list<array<string, mixed>|TaskDeliverable>}>  $subtasks
+     * @param  array<string, array{brief: string, deliverables: list<array<string, mixed>|TaskDeliverable>, open?: bool}>  $subtasks
      */
     public static function readiness(string $groupBrief, ?array $ownDeliverables, array $subtasks): TaskTodoReadinessData
     {
@@ -105,9 +106,10 @@ final class TaskBriefContract
             $issues[] = new TaskTodoReadinessIssueData($exception->errorCode, self::issueMessageWithSubtasks($exception));
         }
 
+        $openSubtasks = self::openSubtasks($subtasks);
         $briefIssues = self::groupBriefIssues($groupBrief);
         if ($ownDeliverables === null && count($subtasks) >= 2) {
-            foreach ($subtasks as $label => $subtask) {
+            foreach ($openSubtasks as $label => $subtask) {
                 array_push($briefIssues, ...self::subtaskBriefIssues($label, $subtask['brief']));
             }
         }
@@ -122,7 +124,7 @@ final class TaskBriefContract
                     'Task deliverables include no command deliverable and the group brief has no Proof section with a list item.',
                 );
             } elseif ($ownDeliverables === null) {
-                foreach ($subtasks as $label => $subtask) {
+                foreach ($openSubtasks as $label => $subtask) {
                     if ($subtask['deliverables'] !== [] && ! self::hasCommandDeliverable($subtask['deliverables'])) {
                         $issues[] = new TaskTodoReadinessIssueData(
                             'tasks.command_deliverable_required',
@@ -136,6 +138,7 @@ final class TaskBriefContract
         return new TaskTodoReadinessData(
             ready: $issues === [],
             issues: $issues,
+            warnings: TaskBriefLinter::lint($groupBrief, $ownDeliverables, $openSubtasks),
         );
     }
 
@@ -198,7 +201,7 @@ final class TaskBriefContract
      * Extracts the own deliverables (or null) and ordered subtasks map from stored child rows of a task group.
      *
      * @param  Collection<int, Task>  $rows
-     * @return array{0: list<TaskDeliverable>|null, 1: array<string, array{brief: string, deliverables: list<TaskDeliverable>}>}
+     * @return array{0: list<TaskDeliverable>|null, 1: array<string, array{brief: string, deliverables: list<TaskDeliverable>, open: bool}>}
      */
     public static function fromRows(Collection $rows): array
     {
@@ -208,6 +211,7 @@ final class TaskBriefContract
             $subtasks['#'.$task->id.' "'.$task->title.'"'] = [
                 'brief' => $task->brief,
                 'deliverables' => $task->deliverableList(),
+                'open' => self::isOpenSubtaskStatus($task->status),
             ];
         }
 
@@ -216,7 +220,7 @@ final class TaskBriefContract
 
     /**
      * @param  list<array<string, mixed>|TaskDeliverable>|null  $ownDeliverables
-     * @param  array<string, array{brief: string, deliverables: list<array<string, mixed>|TaskDeliverable>}>  $subtasks
+     * @param  array<string, array{brief: string, deliverables: list<array<string, mixed>|TaskDeliverable>, open?: bool}>  $subtasks
      */
     private static function assertShape(?array $ownDeliverables, array $subtasks): void
     {
@@ -233,8 +237,16 @@ final class TaskBriefContract
         if (count($subtasks) === 1) {
             throw TaskGroupGuard::oneSubtask();
         }
+        $openSubtasks = self::openSubtasks($subtasks);
+        if ($openSubtasks === []) {
+            throw new ResourceOperationException(
+                errorCode: 'tasks.no_open_subtasks',
+                message: __('A task group needs at least one open subtask before moving to todo.'),
+                status: 422,
+            );
+        }
         $missing = [];
-        foreach ($subtasks as $label => $subtask) {
+        foreach ($openSubtasks as $label => $subtask) {
             if ($subtask['deliverables'] === []) {
                 $missing[] = (string) $label;
             }
@@ -242,6 +254,23 @@ final class TaskBriefContract
         if ($missing !== []) {
             throw TaskGroupGuard::deliverablesMissing($missing);
         }
+    }
+
+    private static function isOpenSubtaskStatus(TaskStatus|TaskGroupStatus $status): bool
+    {
+        return ! in_array($status, [TaskStatus::Completed, TaskStatus::Cancelled], true);
+    }
+
+    /**
+     * @param  array<string, array{brief: string, deliverables: list<array<string, mixed>|TaskDeliverable>, open?: bool}>  $subtasks
+     * @return array<string, array{brief: string, deliverables: list<array<string, mixed>|TaskDeliverable>, open?: bool}>
+     */
+    private static function openSubtasks(array $subtasks): array
+    {
+        return array_filter(
+            $subtasks,
+            static fn (array $subtask): bool => $subtask['open'] ?? true,
+        );
     }
 
     /** @return list<string> */

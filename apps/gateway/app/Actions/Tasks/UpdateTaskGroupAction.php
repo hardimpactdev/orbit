@@ -5,18 +5,28 @@ declare(strict_types=1);
 namespace App\Actions\Tasks;
 
 use App\Data\Tasks\UpdateTaskGroupData;
+use App\Domain\Instances\InstanceContainer;
+use App\Domain\RoutedClients\RoutedAgentClients;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskAgent;
 use App\Domain\Tasks\TaskBriefContract;
 use App\Domain\Tasks\TaskExecutionLock;
 use App\Domain\Tasks\TaskGroupGuard;
 use App\Domain\Tasks\TaskGroupStatus;
+use App\Domain\Tasks\TaskInstanceWorkspace;
 use App\Domain\Tasks\TaskPrModeChoice;
 use App\Domain\Tasks\TaskStatusMoves;
+use App\Domain\Tasks\TaskThreadRole;
+use App\Domain\Tasks\TaskType;
+use App\Models\Activity;
+use App\Models\Instance;
+use App\Models\InstanceRuntime;
+use App\Models\Node;
 use App\Models\Task;
 use Closure;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 
 final readonly class UpdateTaskGroupAction
 {
@@ -25,15 +35,18 @@ final readonly class UpdateTaskGroupAction
         private TaskExecutionLock $execution,
     ) {}
 
-    public function execute(Task $group, UpdateTaskGroupData $data): Task
+    public function execute(Task $group, UpdateTaskGroupData $data, ?Node $actor = null, ?string $requestId = null): Task
     {
         $this->requireExtension->execute();
         if ($data->status === TaskGroupStatus::Todo && $group->status === TaskGroupStatus::Backlog) {
             self::leavesBacklog($data->brief ?? $group->brief, $group->tasks()->get());
         }
+        $routedModels = $data->agents === [] ? null : app(RoutedAgentClients::class)->offeredModels();
+        $prefetchedRuntime = $data->agents === [] ? null : ($group->taskable instanceof Instance ? $group->taskable->runtime()->with('node')->first() : null);
+        $copyCatalog = $prefetchedRuntime instanceof InstanceRuntime ? InstanceContainer::copyCatalog($prefetchedRuntime) : null;
         // The row lock makes a status move and a scheduler claim exclusive: whichever commits second sees the other's status.
-        $updated = $this->execution->synchronized($group->id, fn (): Task => DB::transaction(static function () use ($group, $data): Task {
-            $locked = Task::topLevel()->with('tasks')->lockForUpdate()->findOrFail($group->id);
+        $updated = $this->execution->synchronized($group->id, fn (): Task => DB::transaction(static function () use ($group, $data, $actor, $requestId, $routedModels, $copyCatalog): Task {
+            $locked = Task::topLevel()->with(['tasks', 'project', 'taskable'])->lockForUpdate()->findOrFail($group->id);
 
             if (($data->title !== null || $data->brief !== null) && $locked->status !== TaskGroupStatus::Backlog) {
                 throw TaskGroupGuard::notInBacklog();
@@ -61,10 +74,24 @@ final readonly class UpdateTaskGroupAction
                 TaskPrModeChoice::refuseLocked($locked);
                 $locked->pr_mode = $data->prMode;
             }
+            $switched = [];
             if ($data->agents !== []) {
-                TaskAgent::assertChangeable($locked, $data->agents);
+                if (in_array($locked->status, TaskGroupStatus::endedStatuses(), true)) {
+                    throw new ResourceOperationException('tasks.group_closed', 'This task group has ended.', 409);
+                }
+                $before = [];
+                foreach (TaskThreadRole::cases() as $role) {
+                    $before[$role->value] = TaskAgent::resolve($locked, $role);
+                }
                 $locked->fill(TaskAgent::groupColumns($data->agents));
                 TaskAgent::assertGroupHonours($locked, $data->agents);
+                TaskAgent::assertGroupOffered($locked, $data->agents, TaskInstanceWorkspace::forGroup($locked)?->runtime, $routedModels, $copyCatalog);
+                foreach (TaskThreadRole::cases() as $role) {
+                    $columns = array_map(static fn (string $value): string => TaskAgent::groupColumn($role, $value), TaskAgent::Values);
+                    if ($locked->isDirty($columns)) {
+                        $switched[$role->value] = ['from' => $before[$role->value], 'to' => TaskAgent::resolve($locked, $role)];
+                    }
+                }
             }
             $locked->title = $data->title ?? $locked->title;
             $locked->brief = $data->brief ?? $locked->brief;
@@ -74,6 +101,30 @@ final readonly class UpdateTaskGroupAction
                     $locked->work()->first()?->update(['title' => $locked->title, 'brief' => $locked->brief]);
                 }
                 $locked->save();
+            }
+            if ($switched !== []) {
+                $when = now();
+                foreach ($switched as $role => $change) {
+                    Activity::query()->create([
+                        'log_name' => 'tasks',
+                        'description' => 'agent settings switched',
+                        'subject_type' => Task::class,
+                        'subject_id' => $locked->id,
+                        'properties' => [
+                            'task_group_id' => $locked->id,
+                            'role' => $role,
+                            'who' => $actor instanceof Node ? $actor->name : 'unknown',
+                            'from' => TaskAgent::switchSnapshot($change['from']),
+                            'to' => TaskAgent::switchSnapshot($change['to']),
+                            'when' => $when->toIso8601String(),
+                        ],
+                        'caller_node_id' => $actor?->id,
+                        'caller_ip' => $actor?->wireguard_ip,
+                        'request_id' => $requestId !== null && $requestId !== '' ? $requestId : (string) Str::uuid(),
+                        'command' => 'task:update',
+                        'status' => 'completed',
+                    ]);
+                }
             }
 
             return $locked;

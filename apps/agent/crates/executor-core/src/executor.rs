@@ -959,8 +959,11 @@ mod tests {
         assert!(fenced(Action::GitRefEnsure), "GitRefEnsure is fenced");
         assert!(fenced(Action::HostnameEnsure), "HostnameEnsure is fenced");
         assert!(fenced(Action::IncusAclEnsure), "IncusAclEnsure is fenced");
+        assert!(fenced(Action::IncusConfigEnsure), "IncusConfigEnsure is fenced");
         assert!(fenced(Action::IncusDeviceEnsure), "IncusDeviceEnsure is fenced");
         assert!(fenced(Action::IncusInstanceEnsure), "IncusInstanceEnsure is fenced");
+        assert!(fenced(Action::IncusNetworkEnsure), "IncusNetworkEnsure is fenced");
+        assert!(fenced(Action::IncusProfileEnsure), "IncusProfileEnsure is fenced");
         assert!(fenced(Action::IncusVolumeEnsure), "IncusVolumeEnsure is fenced");
         assert!(fenced(Action::InstanceFetchBranch), "InstanceFetchBranch is fenced");
         assert!(fenced(Action::JsonEnsure), "JsonEnsure is fenced");
@@ -979,6 +982,7 @@ mod tests {
         assert!(reads(Action::HttpProbe), "HttpProbe reads only");
         assert!(reads(Action::IncusAclRead), "IncusAclRead reads only");
         assert!(reads(Action::IncusInstanceRead), "IncusInstanceRead reads only");
+        assert!(reads(Action::IncusProfileRead), "IncusProfileRead reads only");
         assert!(reads(Action::IncusVolumeList), "IncusVolumeList reads only");
         assert!(reads(Action::IncusPoolRead), "IncusPoolRead reads only");
         assert!(reads(Action::IncusVolumeRead), "IncusVolumeRead reads only");

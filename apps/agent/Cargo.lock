@@ -1728,6 +1728,9 @@ dependencies = [
 name = "orbit-executor-docker"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "orbit-executor-core",
  "regex",
  "serde",
  "serde_json",
@@ -1764,6 +1767,7 @@ dependencies = [
  "base64 0.22.1",
  "crypto_box",
  "ed25519-dalek",
+ "flate2",
  "libc",
  "orbit-executor-core",
  "orbit-executor-incus",
@@ -1772,6 +1776,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tar",
  "tempfile",
 ]
 

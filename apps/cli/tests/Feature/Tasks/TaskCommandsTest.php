@@ -1255,3 +1255,29 @@ it('renders inline todo_readiness and preserves brief contract refusal details i
         ->and($error['details']['issues'])->toBe(['Group brief is missing required section: Problem.'])
         ->and($error['details']['required_template'])->toBe('**Problem:** - What is broken.');
 });
+
+it('renders advisory todo_readiness warnings in task:show even when ready is true and exposes them in --json', function (): void {
+    $reply = json_decode(gateway_fixture('tasks/task-show/default')['body'], true, flags: JSON_THROW_ON_ERROR);
+    $reply['data']['todo_readiness'] = [
+        'ready' => true,
+        'issues' => [],
+        'warnings' => [
+            ['code' => 'brief.vague_outcome', 'message' => 'Expected outcome contains open-ended hedging.'],
+        ],
+    ];
+    MockClient::global([ShowTaskRequest::class => MockResponse::make($reply)]);
+
+    expect(Artisan::call('task:show', ['task' => '1']))->toBe(0);
+    expect(Artisan::output())
+        ->toContain('Todo readiness')
+        ->toContain('ready')
+        ->toContain('Todo readiness warnings')
+        ->toContain('brief.vague_outcome');
+
+    MockClient::destroyGlobal();
+    MockClient::global([ShowTaskRequest::class => MockResponse::make($reply)]);
+
+    expect(Artisan::call('task:show', ['task' => '1', '--json' => true]))->toBe(0);
+    $json = json_decode(Artisan::output(), true, flags: JSON_THROW_ON_ERROR);
+    expect($json['todo_readiness'])->toBe($reply['data']['todo_readiness']);
+});

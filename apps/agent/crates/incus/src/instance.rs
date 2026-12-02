@@ -252,7 +252,7 @@ fn configure(incus: &NodeSystem, url: &str, instance: &Found, config: &BTreeMap<
 /// Whether `config` may set this instance key to this value. The keys form a closed list of resource limits, the boot flag
 /// and the proxy environment, each with its value grammar. Every other key refuses: no `security.*`, `raw.*`, `linux.*`,
 /// `user.*` or `volatile.*` key, since a privilege, an ID map, a raw LXC line or a kernel module would reach the host.
-fn admitted(key: &str, value: &str) -> bool {
+pub(crate) fn admitted(key: &str, value: &str) -> bool {
     match key {
         "limits.cpu" | "limits.processes" => count(value),
         "limits.memory" | "limits.memory.swap" => size(value),
@@ -273,7 +273,7 @@ fn size(value: &str) -> bool {
 }
 
 /// A proxy exclusion list: names, addresses and CIDRs separated by commas, none empty, without white space or control bytes.
-fn no_proxy(value: &str) -> bool {
+pub(crate) fn no_proxy(value: &str) -> bool {
     value.len() <= 4096
         && value.split(',').all(|part| {
             !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || b".:/-_*".contains(&byte))
