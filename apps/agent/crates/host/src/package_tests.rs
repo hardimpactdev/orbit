@@ -720,6 +720,7 @@ impl Archive {
             "var/lib/dpkg/updates",
             "var/cache/apt/archives/partial",
             "var/log/apt",
+            "var/tmp",
             "tmp",
         ] {
             std::fs::create_dir_all(apt.join(path)).expect("root directory");
@@ -806,6 +807,10 @@ impl Archive {
             if arg == "/usr/bin/dpkg" || arg == "/usr/bin/dpkg-query" {
                 isolated.push(format!("--admindir={}", self.admindir.display()));
             }
+            if arg == "/usr/bin/dpkg" {
+                isolated.push(format!("--instdir={}", self.path("/").display()));
+                isolated.push("--force-not-root".to_owned());
+            }
         }
         isolated
     }
@@ -832,6 +837,8 @@ fn build_deb(repo: &Path, deb: &Deb) {
     let work = tempfile::tempdir().expect("deb work directory");
     let debian = work.path().join("DEBIAN");
     std::fs::create_dir(&debian).expect("DEBIAN");
+    std::fs::set_permissions(&debian, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("Debian control directory mode");
     let depends = match deb.depends {
         Some(depends) => format!("Depends: {depends}\n"),
         None => String::new(),
@@ -1055,4 +1062,50 @@ fn apt_primitives_use_the_real_resolver_in_a_disposable_root() {
         })
     );
     assert_eq!(archive.installed(), before);
+}
+
+#[test]
+fn apt_apply_installs_and_removes_an_exact_coordinate_in_a_disposable_root() {
+    let archive = Archive::new(
+        &[("fixture-neighbor", "1.0")],
+        &[Deb {
+            package: "fixture-app",
+            version: "2:1.0-1",
+            depends: None,
+        }],
+    );
+    let install = json!({
+        "package": "fixture-app",
+        "expected": {"coordinate": null, "held": false},
+        "desired": {"state": "present", "version": "2:1.0-1"}
+    });
+    assert_eq!(
+        crate::apt_apply(&archive, &install).expect("exact install"),
+        1
+    );
+    let read = || {
+        serde_json::to_value(
+            package_read(&archive, &json!({"package": "fixture-app"})).expect("package read"),
+        )
+        .expect("package state")
+    };
+    assert_eq!(
+        read(),
+        json!({"present": true, "coordinate": "2:1.0-1", "held": false})
+    );
+
+    let remove = json!({
+        "package": "fixture-app",
+        "expected": {"coordinate": "2:1.0-1", "held": false},
+        "desired": {"state": "absent"}
+    });
+    assert_eq!(
+        crate::apt_apply(&archive, &remove).expect("exact removal"),
+        1
+    );
+    assert_eq!(
+        read(),
+        json!({"present": false, "coordinate": null, "held": false})
+    );
+    assert!(archive.installed().contains("Package: fixture-neighbor"));
 }
