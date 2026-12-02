@@ -1,0 +1,67 @@
+id: c63fc4c9-a663-4235-9e72-4eab74ec87f5
+name: phase1-database-write-stock
+version: 1
+description: Verify the stock PHP database.write operation with a disposable nested-fleet fixture.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^p1db-w-[a-f0-9]{12}$'}
+    base: {type: string, const: 'https://10.45.0.1'}
+    ca: {type: string}
+    node: {type: integer, enum: [3, 4]}
+    guest: {type: string, enum: [nested-app-dev, nested-app-prod]}
+    port: {type: integer, minimum: 1024, maximum: 65535}
+    lease: {type: string}
+    helper: {type: string}
+  required: [fixture, base, ca, node, guest, port, lease, helper]
+jobs:
+- name: setup
+  steps:
+  - name: create_fixture
+    task:
+      <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: '${{ "setup-" + inputs.fixture }}'
+      inputs:
+        env: &environment
+          BASE: '${{ inputs.base }}'
+          CA: '${{ inputs.ca }}'
+          NODE: '${{ string(inputs.node) }}'
+          GUEST: '${{ inputs.guest }}'
+          FIXTURE: '${{ inputs.fixture }}'
+          PORT: '${{ string(inputs.port) }}'
+          LEASE: '${{ inputs.lease }}'
+          HELPER: '${{ inputs.helper }}'
+        run: 'python3 "$HELPER" setup write'
+- name: stock
+  dependsOn: [{job: setup, condition: &ok {type: succeeded}}]
+  steps:
+  - name: exercise
+    task:
+      <<: *command
+      behaviorName: '${{ "exercise-" + inputs.fixture }}'
+      inputs: {env: *environment, run: 'python3 "$HELPER" observe write'}
+  - name: check_contract
+    dependsOn: [{step: exercise, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps.exercise.outputs.stdout.contains('"asserted": true') &&
+        steps.exercise.outputs.stdout.contains('"http": 202') &&
+        steps.exercise.outputs.stdout.contains('"same_value_count": 1') && steps.exercise.outputs.stdout.contains('"missing_key_count": 0') && steps.exercise.outputs.stdout.contains('"selective_effect": true')
+      message: The stock Operation and live fixture must match the Phase 1 contract.
+- name: cleanup
+  dependsOn:
+  - {job: setup, condition: &finished {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: stock, condition: *finished}
+  steps:
+  - name: teardown
+    task:
+      <<: *command
+      behaviorName: '${{ "cleanup-" + inputs.fixture }}'
+      inputs: {env: *environment, run: 'python3 "$HELPER" cleanup write'}
+  - name: check_no_leftovers
+    dependsOn: [{step: teardown, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.teardown.outputs.stdout.trim() == "left=0"'
+      message: The connection, server, container and retained Docker volume must be gone.

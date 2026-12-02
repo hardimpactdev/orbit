@@ -1,0 +1,191 @@
+#!/usr/bin/env bash
+# Run from the outer development Instance. The container scenario also takes
+# MDBD_NATS_BIN (pinned nats-server), MDBD_EXECUTOR_BIN, and MDBD_NATS_PORT.
+set -euo pipefail
+
+scenario=${1:?supply record or container}
+binary=${2:?supply the integrated Rust Gateway binary}
+stock_port=${3:?supply an unused nested Gateway port for stock PHP}
+candidate_port=${4:?supply a second unused port for PHP routing to Rust}
+case "$scenario" in record|container) ;; *) exit 2 ;; esac
+[[ -x "$binary" && "$stock_port" =~ ^[2-5][0-9]{4}$ && "$candidate_port" =~ ^[2-5][0-9]{4}$ && "$stock_port" != "$candidate_port" ]]
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+stage="/home/orbit/mdbd-$(openssl rand -hex 8)"
+stock="http://10.45.0.1:$stock_port"
+candidate="http://10.45.0.1:$candidate_port"
+workflow=migration-database-server-destroy-paired
+gateway=(sudo -n incus exec nested-gateway --)
+orbit=(runuser -u orbit -- env HOME=/home/orbit)
+target=(sudo -n incus exec nested-app-dev --)
+fixture=${stage##*/}
+target_stage="/var/lib/$fixture"
+exec_unit="$fixture-executor.service"
+remote() { "${gateway[@]}" "${orbit[@]}" "$@"; }
+
+remote mkdir -m 700 "$stage"
+finish() {
+    local status=$?
+    if ! remote test -f "$stage/cleanup.json" && remote test -f "$stage/exercised"; then
+        remote python3 "$stage/fixture.py" "$stage" "$stock" "$candidate" "$scenario" cleanup >&2 || status=1
+    fi
+    if [[ "$scenario" == container ]]; then
+        "${target[@]}" systemctl stop "$exec_unit" 2>/dev/null || true
+        "${target[@]}" rm -rf -- "$target_stage" || status=1
+    fi
+    remote bash -c '
+        for name in stock candidate rust worker nats; do
+            if [[ -s "$1/$name.pid" ]]; then
+                read -r pid < "$1/$name.pid"
+                kill "$pid" 2>/dev/null || true
+                for _ in {1..20}; do
+                    [[ -d "/proc/$pid" ]] || break
+                    sleep 0.1
+                done
+            fi
+        done
+        if [[ ! -e "$1/exercised" || -f "$1/cleanup.json" ]]; then
+            rm -r -- "$1"
+        else
+            printf "Fixture cleanup incomplete; retained %s\n" "$1" >&2
+            exit 1
+        fi
+    ' bash "$stage" || status=1
+    exit "$status"
+}
+trap finish EXIT
+remote tee "$stage/fixture.py" < "$here/fixture.py" >/dev/null
+remote tee "$stage/rust-gateway" < "$binary" >/dev/null
+remote chmod 700 "$stage/rust-gateway"
+if [[ "$scenario" == container ]]; then
+    nats_bin=${MDBD_NATS_BIN:?supply pinned nats-server}
+    exec_bin=${MDBD_EXECUTOR_BIN:?supply the built orbit-executor}
+    nats_port=${MDBD_NATS_PORT:?supply an unused nested Gateway port for NATS}
+    [[ -x "$nats_bin" && -x "$exec_bin" && "$nats_port" =~ ^[2-5][0-9]{4}$ ]]
+    [[ $("$nats_bin" --version) == "nats-server: v2.15.2" ]]
+    remote tee "$stage/nats-server" <"$nats_bin" >/dev/null
+    remote chmod 700 "$stage/nats-server"
+    remote bash -ec '
+        stage=$1
+        cd "$stage"
+        umask 077
+        openssl genpkey -algorithm ED25519 -outform DER -out key.der
+        openssl pkey -inform DER -in key.der -pubout -outform DER | tail -c 32 | base64 -w0 > gateway.pub
+        signing=$( (tail -c 32 key.der; base64 -d gateway.pub) | base64 -w0)
+        printf "host: 10.45.0.1\nport: %s\njetstream { store_dir: %s/jetstream }\n" "$2" "$stage" > nats.conf
+        printf "SPIKE_NATS_URL=nats://10.45.0.1:%s\nORBIT_EXECUTOR_SIGNING_KEY=%s\n" "$2" "$signing" > machine.env
+        printf "{\"url\":\"nats://10.45.0.1:%s\"}\n" "$2" > nats.json
+        python3 -c "
+import sqlite3
+from pathlib import Path
+db = sqlite3.connect(Path.home() / \".orbit/gateway.sqlite\")
+print(db.execute(\"select id from nodes where name=?\", (\"app-dev\",)).fetchone()[0])
+" > node
+        nohup "$stage/nats-server" -c "$stage/nats.conf" >"$stage/nats.log" 2>&1 </dev/null &
+        echo "$!" > nats.pid
+    ' bash "$stage" "$nats_port"
+    "${target[@]}" bash -ec '
+        mkdir -m 700 "$1"
+        mkdir -m 700 "$1/config" "$1/journal"
+        printf "docker\n" >"$1/config/enabled"
+        printf "16\n" >"$1/config/restore-threads"
+    ' bash "$target_stage"
+    for file in node gateway.pub nats.json; do
+        remote cat "$stage/$file" | "${target[@]}" tee "$target_stage/config/$file" >/dev/null
+    done
+    "${target[@]}" tee "$target_stage/orbit-executor" <"$exec_bin" >/dev/null
+    "${target[@]}" chmod 700 "$target_stage/orbit-executor"
+    "${target[@]}" systemd-run --quiet --unit="$exec_unit" \
+        --property="BindReadOnlyPaths=$target_stage/config:/etc/orbit/executor" \
+        --property="TemporaryFileSystem=/run /etc/orbit /var/lib/orbit" \
+        --property="BindPaths=/run/docker.sock $target_stage/journal:/var/lib/orbit/executor" \
+        "$target_stage/orbit-executor" serve
+fi
+remote bash -ec '
+    stage=$1
+    stock_port=$2
+    candidate_port=$3
+    cd "$HOME/orbit/apps/gateway"
+    umask 077
+    export DB_DATABASE="$HOME/.orbit/gateway.sqlite"
+    export SPIKE_NATIVE_DB="$stage/native.sqlite" SPIKE_FIREWALL_SOCKET="$stage/rust.sock"
+    if [[ -f "$stage/machine.env" ]]; then
+        set -a
+        source "$stage/machine.env"
+        set +a
+        nohup env RUST_LOG=info "$stage/rust-gateway" engine:consume >"$stage/worker.log" 2>&1 </dev/null &
+        echo "$!" > "$stage/worker.pid"
+        for _ in {1..100}; do
+            grep -q "engine:consume ready" "$stage/worker.log" && break
+            kill -0 "$(cat "$stage/worker.pid")" || exit 1
+            sleep 0.1
+        done
+        grep -q "engine:consume ready" "$stage/worker.log"
+    fi
+    nohup "$stage/rust-gateway" serve >"$stage/rust.log" 2>&1 </dev/null &
+    echo "$!" > "$stage/rust.pid"
+    for _ in {1..100}; do
+        [[ ! -S "$SPIKE_FIREWALL_SOCKET" ]] || break
+        kill -0 "$(cat "$stage/rust.pid")" || exit 1
+        sleep 0.1
+    done
+    test -S "$SPIKE_FIREWALL_SOCKET"
+    export ORBIT_RUST_DATABASE_SOCKET="" ORBIT_RUST_DATABASE_SERVER_SOCKET=""
+    nohup php -S "10.45.0.1:$stock_port" -t public public/index.php >"$stage/stock.log" 2>&1 </dev/null &
+    echo "$!" > "$stage/stock.pid"
+    export ORBIT_RUST_DATABASE_SOCKET="$stage/rust.sock" ORBIT_RUST_DATABASE_SERVER_SOCKET="$stage/rust.sock"
+    nohup php -S "10.45.0.1:$candidate_port" -t public public/index.php >"$stage/candidate.log" 2>&1 </dev/null &
+    echo "$!" > "$stage/candidate.pid"
+    for port in "$stock_port" "$candidate_port"; do
+        for _ in {1..50}; do
+            if curl --noproxy "*" -fsS "http://10.45.0.1:$port/api/v1/nodes" >/dev/null 2>&1; then
+                break
+            fi
+            sleep 0.1
+        done
+        curl --noproxy "*" -fsS "http://10.45.0.1:$port/api/v1/nodes" >/dev/null
+    done
+' bash "$stage" "$stock_port" "$candidate_port"
+if [[ "$scenario" == container ]]; then
+    "${target[@]}" bash -ec '
+        for _ in {1..100}; do
+            if journalctl -u "$1" --no-pager -o cat | grep -q "nats bus waits for consumer"; then exit 0; fi
+            sleep 0.1
+        done
+        echo "The disposable executor did not report Docker capabilities." >&2
+        exit 1
+    ' bash "$exec_unit"
+fi
+swamp() {
+    remote bash -ec '
+        cd "$1"; shift
+        export SWAMP_API_KEY_FILE="$HOME/.config/swamp/api-key" SWAMP_NO_UPDATE_CHECK=1
+        exec swamp "$@"
+    ' bash "$stage" "$@"
+}
+swamp repo init "$stage/repo" --tool none --no-vault --no-telemetry --quiet >/dev/null
+remote mkdir -p "$stage/repo/workflows"
+remote tee "$stage/repo/workflows/workflow-$workflow.yaml" < "$here/paired.yaml" >/dev/null
+swamp workflow validate "$workflow" --repo-dir "$stage/repo" --no-telemetry --quiet >/dev/null
+remote touch "$stage/exercised"
+result=$(mktemp)
+status=0
+swamp workflow run "$workflow" --repo-dir "$stage/repo" --no-telemetry --skip-reports --timeout 18m --json \
+    --input "{\"stage\":\"$stage\",\"stock\":\"$stock\",\"candidate\":\"$candidate\",\"scenario\":\"$scenario\"}" >"$result" || status=$?
+if [[ -s "$result" ]]; then
+    remote python3 -c '
+import json, pathlib, sys
+run = json.load(sys.stdin)
+root = pathlib.Path(sys.argv[1])
+print(json.dumps({
+    "case_id": run["workflowName"], "run_id": run["id"],
+    "fixture": root.name, "status": run["status"], "duration_ms": run["duration"],
+    "jobs": [{"name": job["name"], "status": job["status"], "steps": [
+        {"name": step["name"], "status": step["status"]} for step in job["steps"]
+    ]} for job in run["jobs"]],
+    "observations": {name: json.loads((root / (name + ".json")).read_text())
+                     for name in ("comparison", "cleanup", "stock-failure", "candidate-failure", "compare-failure", "cleanup-failure") if (root / (name + ".json")).exists()},
+}, indent=2))
+' "$stage" <"$result" || status=1
+fi
+rm -f -- "$result"
+exit "$status"

@@ -738,6 +738,10 @@ To record changes to the agent role in Rust, start the candidate with `SPIKE_NOD
 
 Set `ORBIT_RUST_ENGINE_SOCKET` to the worker's socket for Operations admitted with `state.engine.owner = rust`. The PHP consumer forwards their events and receipts to that worker and acknowledges each delivery after the worker confirms its transition. The stored owner continues to govern in-flight work after the public family switch changes. The Rust worker reads the Operation kind from its stored row and dispatches to the family’s registered handler. An unregistered Rust-owned kind returns an error so JetStream can retry the delivery. The development worker opens the existing Gateway database and connects to `SPIKE_NATS_URL` using `SPIKE_NATS_SEED_FILE` before binding its socket.
 
+When Rust removes a Database Server, it keeps the resource fence until the Rust worker settles it, including after a deadline if the Docker order may already have reached the executor.
+
+With `ORBIT_RUST_DATABASE_SOCKET` set, deleting a registered database connection without a Database Server still uses PHP. PHP checks the removal guards, deletes the connection record and returns it with HTTP 200.
+
 ### Where the consumer runs
 
 With the machine bus configured, exactly one consumer runs per Gateway: two releases must never apply the same events. Without the bus, no release starts one.

@@ -10,6 +10,7 @@ crypto_box = { version = "0.9", default-features = false, features = ["seal", "s
 zeroize = "1"
 base64 = "0.22"
 flate2 = "1"
+orbit-executor-docker = { path = "../docker" }
 orbit-executor-core = { path = "../executor-core" }
 orbit-executor-incus = { path = "../incus" }
 regex = "1"
@@ -19,6 +20,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tar = "0.4"
+tokio = { version = "1", features = ["net", "rt", "time"] }
+tokio-postgres = { version = "0.7.15", default-features = false }
 
 [dev-dependencies]
 crypto_box = { version = "0.9", default-features = false, features = ["seal", "salsa20", "getrandom", "std"] }

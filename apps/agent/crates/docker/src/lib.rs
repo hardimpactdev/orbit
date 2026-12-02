@@ -25,7 +25,8 @@ mod tests;
 
 pub use api::NodeSystem;
 pub use container::{
-    container_ensure, container_read, container_restart, Attempt, Container, Restart,
+    container_ensure, container_read, container_read_presence, container_restart, Attempt,
+    Container, Restart,
 };
 pub use image::image_ensure;
 pub use volume::volume_ensure;
@@ -67,6 +68,17 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (7, "docker.container.read", &["docker.container.read_replay"]),
         // `docker.container.ensure` takes `create`, and with it a pinned image reference, mounts and an env file.
         (7, "docker.container.ensure", &["docker.container.create"]),
+        // `docker.container.ensure` takes a full expected ID or an explicit absence assertion.
+        (
+            7,
+            "docker.container.ensure",
+            &["docker.container.expected_id"],
+        ),
+        (
+            7,
+            "docker.container.read",
+            &["docker.container.read_presence"],
+        ),
         // `docker.container.read` takes `labels`: the named labels, and the networks the container is attached to.
         (
             7,

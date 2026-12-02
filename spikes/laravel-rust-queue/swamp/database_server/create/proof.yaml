@@ -1,0 +1,43 @@
+id: 5134863a-33f3-469f-a98c-794f76aea409
+name: migration-database-server-create-php
+version: 1
+description: Exercise the ordinary PHP Gateway with a unique fixture on the disposable nested fleet.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^mddb-[a-f0-9]{16}$'}
+    adapter: {type: string, pattern: '^/home/orbit/[a-zA-Z0-9_./-]+/fixture[.]py$'}
+  required: [fixture, adapter]
+jobs:
+- name: exercise
+  steps:
+  - name: apply-and-observe
+    task:
+      <<: &cmd {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: '${{ "mddb-apply-" + inputs.fixture }}'
+      inputs:
+        env: &env {FIXTURE: '${{ inputs.fixture }}', ADAPTER: '${{ inputs.adapter }}'}
+        run: 'python3 "$ADAPTER" server-create "$FIXTURE" exercise'
+  - name: verify-effect
+    dependsOn: [{step: apply-and-observe, condition: &ok {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["apply-and-observe"].outputs.stdout.contains(''"effect_verified": true'')'
+      message: The public Operation and fixture effects must agree.
+      severity: high
+- name: cleanup
+  dependsOn:
+  - {job: exercise, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  steps:
+  - name: remove-fixture
+    task:
+      <<: *cmd
+      behaviorName: '${{ "mddb-cleanup-" + inputs.fixture }}'
+      inputs: {env: *env, run: 'python3 "$ADAPTER" server-create "$FIXTURE" cleanup'}
+  - name: verify-zero-leftovers
+    dependsOn: [{step: remove-fixture, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps["remove-fixture"].outputs.stdout.contains(''"leftovers": 0'')'
+      message: Fixture records, containers and the dedicated volume must be absent.
+      severity: high

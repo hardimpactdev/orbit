@@ -1,0 +1,83 @@
+id: 3f1b13a4-ae0a-4804-b37b-a23bd82d9cb8
+name: migration-database-server-close-pair
+version: 1
+description: Compare the stock effect with authorized Rust admission on independent nested fixtures.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^mddb-[a-f0-9]{16}$'}
+    adapter: {type: string, pattern: '^/home/orbit/[a-zA-Z0-9_./-]+/fixture[.]py$'}
+    candidate_fixture: {type: string, pattern: '^mddb-[a-f0-9]{16}$'}
+    candidate_socket: {type: string, pattern: '^/home/orbit/[a-zA-Z0-9_./-]+[.]sock$'}
+  required: [fixture, adapter, candidate_fixture, candidate_socket]
+jobs:
+- name: exercise
+  steps:
+  - name: apply-and-observe
+    task:
+      <<: &cmd {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: '${{ "mddb-apply-" + inputs.fixture }}'
+      inputs:
+        env: &env {FIXTURE: '${{ inputs.fixture }}', ADAPTER: '${{ inputs.adapter }}'}
+        run: 'python3 "$ADAPTER" server-close "$FIXTURE" exercise'
+  - name: verify-effect
+    dependsOn: [{step: apply-and-observe, condition: &ok {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["apply-and-observe"].outputs.stdout.contains(''"effect_verified": true'')'
+      message: The public Operation and fixture effects must agree.
+      severity: high
+- name: cleanup
+  dependsOn:
+  - {job: exercise, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  steps:
+  - name: remove-fixture
+    task:
+      <<: *cmd
+      behaviorName: '${{ "mddb-cleanup-" + inputs.fixture }}'
+      inputs: {env: *env, run: 'python3 "$ADAPTER" server-close "$FIXTURE" cleanup'}
+  - name: verify-zero-leftovers
+    dependsOn: [{step: remove-fixture, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps["remove-fixture"].outputs.stdout.contains(''"leftovers": 0'')'
+      message: Fixture records, containers and the dedicated volume must be absent.
+      severity: high
+- name: candidate
+  dependsOn: [{job: cleanup, condition: *ok}]
+  steps:
+  - name: admit-and-observe
+    task:
+      <<: *cmd
+      behaviorName: '${{ "mddb-candidate-" + inputs.candidate_fixture }}'
+      inputs:
+        env: &candidate_env
+          FIXTURE: '${{ inputs.candidate_fixture }}'
+          ADAPTER: '${{ inputs.adapter }}'
+          SOCKET: '${{ inputs.candidate_socket }}'
+        run: 'python3 "${ADAPTER%/*}/candidate.py" "$SOCKET" server-close "$FIXTURE" exercise'
+  - name: verify-admission
+    dependsOn: [{step: admit-and-observe, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps["admit-and-observe"].outputs.stdout.contains(''"candidate_admission_verified": true'')'
+      message: Rust must independently authorize and refuse unsupported execution before mutation.
+      severity: high
+- name: cleanup-candidate
+  dependsOn:
+  - {job: candidate, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  steps:
+  - name: remove-candidate-fixture
+    task:
+      <<: *cmd
+      behaviorName: '${{ "mddb-cleanup-candidate-" + inputs.candidate_fixture }}'
+      inputs:
+        env: *candidate_env
+        run: 'python3 "${ADAPTER%/*}/candidate.py" "$SOCKET" server-close "$FIXTURE" cleanup'
+  - name: verify-zero-leftovers
+    dependsOn: [{step: remove-candidate-fixture, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps["remove-candidate-fixture"].outputs.stdout.contains(''"leftovers": 0'')'
+      message: Candidate fixture records, containers and the dedicated volume must be absent.
+      severity: high

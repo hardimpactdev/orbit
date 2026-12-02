@@ -1,0 +1,84 @@
+{
+  "case_id": "mig-database-create-stock",
+  "run_id": "c555234c-6baa-4e25-bedf-cdd37244f9a4",
+  "fixture": "mdb-1eceb84898c4",
+  "port": "47631",
+  "status": "failed",
+  "started_at": "2026-12-02T13:27:37.885Z",
+  "duration_ms": 149198,
+  "jobs": [
+    {
+      "name": "setup",
+      "status": "failed",
+      "steps": [
+        {
+          "name": "provision",
+          "status": "failed"
+        }
+      ]
+    },
+    {
+      "name": "exercise",
+      "status": "skipped",
+      "steps": [
+        {
+          "name": "probe",
+          "status": "skipped"
+        },
+        {
+          "name": "stock-result",
+          "status": "skipped"
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove",
+          "status": "succeeded"
+        },
+        {
+          "name": "zero-leftovers",
+          "status": "succeeded"
+        }
+      ]
+    }
+  ],
+  "observations": {
+    "setup": [
+      {
+        "kind": "database_server.create",
+        "http": 202
+      },
+      {
+        "kind": "database_server.create",
+        "id": 435,
+        "status": "failed",
+        "error_code": "database.server_start_failed",
+        "elapsed_ms": 75346
+      },
+      {
+        "failed_check": "operation terminal status"
+      }
+    ],
+    "cleanup": [
+      {
+        "kind": "database_server.destroy",
+        "http": 202
+      },
+      {
+        "kind": "database_server.destroy",
+        "id": 447,
+        "status": "succeeded",
+        "error_code": null,
+        "elapsed_ms": 64490
+      },
+      {
+        "left": 0,
+        "claimed": true
+      }
+    ]
+  }
+}

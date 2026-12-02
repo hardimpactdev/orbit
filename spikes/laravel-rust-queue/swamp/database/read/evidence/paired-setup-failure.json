@@ -1,0 +1,49 @@
+{
+  "assert_step": "check_refusal",
+  "case_id": "database-read-paired-admission",
+  "cleanup": {
+    "assert_step": "check_no_leftovers",
+    "leftovers": 0,
+    "status": "succeeded"
+  },
+  "completed_at": "2026-12-02T14:01:52.421Z",
+  "duration_ms": 158245,
+  "expected": {
+    "candidate_code": "database.executor_unavailable",
+    "candidate_http": 409,
+    "idempotency_retry_refused": true,
+    "new_operations": 0,
+    "retained_fixture": true,
+    "stock_key_conflict": true,
+    "stock_replayed": true,
+    "unauthorized_http": 403
+  },
+  "failure": {
+    "error_code": "database.server_scrub_failed",
+    "kind": "database_server.create",
+    "operation_id": "507",
+    "terminal_status": "failed"
+  },
+  "fixture": "p1db-r-57e9e89daea2",
+  "guest": "nested-app-dev",
+  "job": "candidate",
+  "job_durations_ms": {
+    "candidate": null,
+    "cleanup": 11264,
+    "setup": 146858,
+    "stock": null
+  },
+  "job_statuses": {
+    "candidate": "skipped",
+    "cleanup": "succeeded",
+    "setup": "failed",
+    "stock": "skipped"
+  },
+  "observed": null,
+  "php_vs_rust_parity": false,
+  "run_id": "d44f16e1-ea68-49ef-8289-cd0cd133831d",
+  "started_at": "2026-12-02T13:59:14.176Z",
+  "stock_observed": null,
+  "verdict": "failed",
+  "workflow": "phase2-database-read-paired"
+}

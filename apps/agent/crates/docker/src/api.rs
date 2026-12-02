@@ -321,3 +321,124 @@ pub(crate) fn encode(text: &str) -> String {
     }
     out
 }
+
+impl NodeSystem {
+    /// Returns the init PID of the exact running container, without retaining its environment or other configuration.
+    ///
+    /// # Errors
+    ///
+    /// The ID is malformed, the inspect failed, or Docker reports a different run.
+    pub fn exact_running_pid(&self, id: &str, started_at: &str) -> Result<u32, Failure> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct Container {
+            id: String,
+            state: State,
+            host_config: HostConfig,
+        }
+
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct HostConfig {
+            network_mode: String,
+        }
+
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct State {
+            status: String,
+            started_at: String,
+            pid: u32,
+        }
+
+        let stale = || {
+            Failure::new(
+                "docker.run_changed",
+                "the named container run is unavailable",
+            )
+        };
+        if id.len() != 64
+            || !id
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(stale());
+        }
+        let (_, found) = self.read_fields::<Container>(&format!("/containers/{id}/json"))?;
+        let found = found.ok_or_else(stale)?;
+        if found.id != id
+            || found.state.status != "running"
+            || found.state.started_at != started_at
+            || found.state.pid == 0
+            || matches!(found.host_config.network_mode.as_str(), "host" | "")
+            || found.host_config.network_mode.starts_with("container:")
+        {
+            return Err(stale());
+        }
+        Ok(found.state.pid)
+    }
+}
+
+#[cfg(test)]
+mod exact_run_tests {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::os::unix::net::UnixListener;
+    use std::time::{Duration, Instant};
+
+    use serde_json::json;
+
+    use super::NodeSystem;
+
+    #[test]
+    fn exact_attachment_requires_the_full_running_private_network_identity() {
+        let id = "a".repeat(64);
+        let started_at = "2026-12-02T10:00:00.900Z";
+        for (returned_id, start, status, mode, accepted) in [
+            (id.as_str(), started_at, "running", "bridge", true),
+            (id.as_str(), started_at, "running", "host", false),
+            (id.as_str(), started_at, "running", "container:other", false),
+            (id.as_str(), started_at, "exited", "bridge", false),
+            (
+                id.as_str(),
+                "2026-12-02T10:00:01Z",
+                "running",
+                "bridge",
+                false,
+            ),
+            ("different", started_at, "running", "bridge", false),
+        ] {
+            let directory = tempfile::tempdir().expect("socket directory");
+            let socket = directory.path().join("docker.sock");
+            let listener = UnixListener::bind(&socket).expect("mock Docker socket");
+            let body = json!({
+                "Id": returned_id,
+                "State": {"Status": status, "StartedAt": start, "Pid": 2345},
+                "HostConfig": {"NetworkMode": mode},
+                "Config": {"Env": ["FIXTURE_SECRET=ignored"]},
+            });
+            std::thread::scope(|scope| {
+                let server = scope.spawn(|| {
+                    let (mut stream, _) = listener.accept().expect("inspect");
+                    let mut request = String::new();
+                    let mut reader = BufReader::new(&stream);
+                    reader.read_line(&mut request).expect("request line");
+                    assert_eq!(request, format!("GET /containers/{id}/json HTTP/1.0\r\n"));
+                    loop {
+                        request.clear();
+                        reader.read_line(&mut request).expect("header");
+                        if request == "\r\n" || request.is_empty() {
+                            break;
+                        }
+                    }
+                    write!(stream, "HTTP/1.0 200 OK\r\n\r\n{body}").expect("inspect response");
+                });
+                let api = NodeSystem::new(&socket, Instant::now() + Duration::from_secs(2));
+                assert_eq!(
+                    api.exact_running_pid(&id, started_at).ok(),
+                    accepted.then_some(2345)
+                );
+                server.join().expect("inspect request");
+            });
+        }
+    }
+}

@@ -1,0 +1,100 @@
+{
+  "case_id": "migration-database-server-destroy-paired",
+  "run_id": "a392729b-d49e-43bd-af5e-512956fd3606",
+  "fixture": "mdbd-2451e8103b16a960",
+  "status": "succeeded",
+  "duration_ms": 93278,
+  "jobs": [
+    {
+      "name": "stock",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "candidate",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "parity",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "compare",
+          "status": "succeeded"
+        },
+        {
+          "name": "verify-parity",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove",
+          "status": "succeeded"
+        },
+        {
+          "name": "zero-leftovers",
+          "status": "succeeded"
+        }
+      ]
+    }
+  ],
+  "observations": {
+    "comparison": {
+      "candidate": {
+        "container_absent": true,
+        "dependent_refused": true,
+        "http": 202,
+        "key_conflict": true,
+        "keyed_replay": true,
+        "kind": "database_server.destroy",
+        "process_absent": true,
+        "record_absent": true,
+        "result": {
+          "backend": "absent"
+        },
+        "status": "succeeded",
+        "volume_retained": true
+      },
+      "matched": true,
+      "receipted_actions": [
+        "docker.container.read",
+        "docker.container.ensure"
+      ],
+      "scenario": "container",
+      "stock": {
+        "container_absent": true,
+        "dependent_refused": true,
+        "http": 202,
+        "key_conflict": true,
+        "keyed_replay": true,
+        "kind": "database_server.destroy",
+        "process_absent": true,
+        "record_absent": true,
+        "result": {
+          "backend": "absent"
+        },
+        "status": "succeeded",
+        "volume_retained": true
+      }
+    },
+    "cleanup": {
+      "leftovers": 0
+    }
+  }
+}
