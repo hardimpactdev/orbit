@@ -40,7 +40,7 @@
     },
     "analytics.enable": {
       "blockers": [
-        "Shared Caddy publication hold across PHP and Rust Analytics and Route writers.",
+        "Bind the Rust Analytics enable admission to the shared Route publication hold and retain it through confirmed settlement. PHP Analytics enable now takes that hold.",
         "Authenticated Plausible and private TLS readback on the admitted Router."
       ],
       "chart": {
@@ -114,5 +114,5 @@
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T15:50:52.453Z"
+  "updated_at": "2026-12-02T17:38:36Z"
 }
