@@ -1,0 +1,74 @@
+{
+  "operation_id": 1,
+  "owner": "rust",
+  "notice_channels": {
+    "private-orbit": 2,
+    "private-operation.1": 1
+  },
+  "poll_count": 1,
+  "put_to_first_terminal_ms": 39.342,
+  "public_states": [
+    [
+      "succeeded",
+      2
+    ]
+  ],
+  "timestamps": {
+    "created_at": "2026-12-02 02:34:35",
+    "started_at": "2026-12-02 02:34:36",
+    "dispatched_at": null,
+    "finished_at": "2026-12-02 02:34:36"
+  },
+  "nats_subject_counts": {
+    "orbit.engine.start": 2
+  },
+  "stock_wire_sends": {},
+  "signed_orders": 0,
+  "receipts": 0,
+  "terminal_notice_sequence": 2,
+  "final_public_sequence": 2,
+  "native_calls": 0,
+  "engine_starts": 1,
+  "engine_publications": 1,
+  "jetstream_redeliveries": 0,
+  "jetstream_consumer_ack": {
+    "consumer_seq": 1,
+    "stream_seq": 1,
+    "last_active": "2026-12-02T02:34:36.019081Z"
+  },
+  "private_deliveries": [
+    [
+      "orbit.engine.start",
+      1,
+      204
+    ]
+  ],
+  "private_status": 204,
+  "local_plans_preflight": {
+    "observed_at_ms": 1796178875968,
+    "method": "GET",
+    "path": "/engine/local-plans",
+    "sent_at_ms": 1796178875962,
+    "http": 200,
+    "worker": {
+      "plans": [
+        "metrics.exporter_preference"
+      ],
+      "store": {
+        "device": 12583033,
+        "inode": 5834517
+      }
+    },
+    "gateway_store": {
+      "device": 12583033,
+      "inode": 5834517
+    }
+  },
+  "private_event_post": {
+    "observed_at_ms": 1796178876018,
+    "method": "POST",
+    "path": "/engine/event",
+    "sent_at_ms": 1796178876001,
+    "http": 204
+  }
+}

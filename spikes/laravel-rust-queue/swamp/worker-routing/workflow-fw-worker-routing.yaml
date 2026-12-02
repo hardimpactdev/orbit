@@ -1,0 +1,205 @@
+id: 348960f9-b62d-4c44-8052-64f14623780f
+name: fw-worker-routing
+version: 1
+description: Route real PHP and Rust Operations concurrently through a single authenticated PHP machine-bus subscriber.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^wr-[a-z0-9-]{1,14}$'}
+  required: [fixture]
+jobs:
+- name: setup
+  steps:
+  - name: launch
+    task:
+      <<: &cmd {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: '${{ "wr-launch-" + inputs.fixture }}'
+      inputs:
+        env: &env {N: '${{ inputs.fixture }}', B: /home/orbit/fw-proof/worker-routing}
+        run: |-
+          set -eu
+          "$B/fx" up "$N"
+          D=$("$B/fx" path "$N")
+          "$B/fx" in "$N" -- "$B/control" "$D" "$B" init
+          cd "$B"
+          sha256sum rust-gateway repo/workflows/workflow-fw-worker-routing.yaml prepare.py manager control probe.py fx fixture/fx fixture/holder.sh fixture/target.sh routing/start
+          cd "$B/php/apps/gateway"
+          sha256sum public/index.php config/orbit.php app/Domain/Engine/Engine.php app/Infrastructure/Engine/RustEngineWorker.php app/Jobs/Operations/ReconcileSwampOperations.php app/Jobs/Operations/StartAdmittedSwampRun.php
+          cd /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts
+          sha256sum orbit-agent nats-server gateway.sqlite
+- name: rehearsal
+  dependsOn: [{job: setup, condition: &ok {type: succeeded}}]
+  steps:
+  - name: authenticate
+    task:
+      <<: *cmd
+      behaviorName: '${{ "wr-auth-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: |-
+          set -eu
+          D=$("$B/fx" path "$N")
+          "$B/fx" target "$N" -- systemctl show -p LoadState -p ActiveState -p UnitFileState orbit-process-1-worker.service
+          "$B/fx" in "$N" -- python3 "$B/probe.py" "$D" setup
+  - name: authenticated
+    dependsOn: [{step: authenticate, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps.authenticate.outputs.stdout.contains('"one_php_subscriber": true') &&
+        steps.authenticate.outputs.stdout.contains('ActiveState=inactive') &&
+        steps.authenticate.outputs.stdout.contains('UnitFileState=disabled') &&
+        steps.authenticate.outputs.stdout.contains('"before_http": ["000", 28]')
+      message: Private auth callout, sole subscriber or initial target state differs.
+      severity: high
+  - name: stop-and-admit
+    dependsOn: [{step: authenticated, condition: *ok}]
+    task:
+      <<: *cmd
+      behaviorName: '${{ "wr-admit-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: |-
+          set -eu
+          D=$("$B/fx" path "$N")
+          "$B/fx" in "$N" -- "$B/control" "$D" "$B" stop
+          "$B/fx" in "$N" -- python3 "$B/probe.py" "$D" admit
+  - name: start-redelivered
+    dependsOn: [{step: stop-and-admit, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["stop-and-admit"].outputs.stdout.contains('"rust_owner": "rust"') &&
+        steps["stop-and-admit"].outputs.stdout.contains('"num_ack_pending": 1')
+      message: Rust admission must persist ownership and JetStream must redeliver the unsettled start.
+      severity: high
+  - name: rollback-and-run-php
+    dependsOn: [{step: start-redelivered, condition: *ok}]
+    task:
+      <<: *cmd
+      behaviorName: '${{ "wr-php-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: |-
+          set -eu
+          D=$("$B/fx" path "$N")
+          "$B/fx" in "$N" -- "$B/control" "$D" "$B" php
+          "$B/fx" in "$N" -- python3 "$B/probe.py" "$D" php
+          "$B/fx" target "$N" -- systemctl show -p ActiveState -p UnitFileState orbit-process-1-worker.service
+          test "$("$B/fx" target "$N" -- cat /run/proof-service-starts)" = running
+          echo service_starts=1
+  - name: php-independent
+    dependsOn: [{step: rollback-and-run-php, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["rollback-and-run-php"].outputs.stdout.contains('firewall_owner=php') &&
+        steps["rollback-and-run-php"].outputs.stdout.contains('"status": "queued"') &&
+        steps["rollback-and-run-php"].outputs.stdout.contains('ActiveState=active') &&
+        steps["rollback-and-run-php"].outputs.stdout.contains('UnitFileState=enabled') &&
+        steps["rollback-and-run-php"].outputs.stdout.contains('service_starts=1')
+      message: PHP must execute its signed systemd order while Rust's queued admission waits.
+      severity: high
+  - name: send-and-interrupt
+    dependsOn: [{step: php-independent, condition: *ok}]
+    task:
+      <<: *cmd
+      behaviorName: '${{ "wr-interrupt-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: |-
+          set -eu
+          D=$("$B/fx" path "$N")
+          "$B/fx" target "$N" -- pkill -STOP -x orbit-agent
+          "$B/fx" in "$N" -- "$B/control" "$D" "$B" restart
+          "$B/fx" in "$N" -- python3 "$B/probe.py" "$D" sent
+          "$B/fx" in "$N" -- "$B/control" "$D" "$B" stop
+          "$B/fx" target "$N" -- pkill -CONT -x orbit-agent
+          "$B/fx" in "$N" -- python3 "$B/probe.py" "$D" receipt
+  - name: receipt-redelivered
+    dependsOn: [{step: send-and-interrupt, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["send-and-interrupt"].outputs.stdout.contains('"receipts": 0') &&
+        steps["send-and-interrupt"].outputs.stdout.contains('"status": "running"') &&
+        steps["send-and-interrupt"].outputs.stdout.contains('"num_ack_pending": 1')
+      message: Executor effect must generate one applied receipt and the unsettled receipt must redeliver.
+      severity: high
+  - name: recover
+    dependsOn: [{step: receipt-redelivered, condition: *ok}]
+    task:
+      <<: *cmd
+      behaviorName: '${{ "wr-recover-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: |-
+          set -eu
+          D=$("$B/fx" path "$N")
+          "$B/fx" in "$N" -- "$B/control" "$D" "$B" restart
+          "$B/fx" in "$N" -- python3 "$B/probe.py" "$D" settled
+          "$B/fx" target "$N" -- ufw status numbered
+  - name: recovered
+    dependsOn: [{step: recover, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps.recover.outputs.stdout.contains('"after_http": ["200", 0]') &&
+        steps.recover.outputs.stdout.contains('"operations": 2') &&
+        steps.recover.outputs.stdout.contains('8443/tcp')
+      message: Recovery must settle the IDs, clear both ACK backlogs, and allow traffic with one executor mutation.
+      severity: high
+  - name: fresh-php-firewall
+    dependsOn: [{step: recovered, condition: *ok}]
+    task:
+      <<: *cmd
+      behaviorName: '${{ "wr-remove-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: |-
+          set -eu
+          D=$("$B/fx" path "$N")
+          "$B/fx" in "$N" -- "$B/control" "$D" "$B" stop
+          "$B/fx" in "$N" -- python3 "$B/probe.py" "$D" remove
+          rules=$("$B/fx" target "$N" -- ufw status numbered)
+          echo "$rules"
+          if echo "$rules" | grep -q 8443; then exit 1; fi
+          test "$("$B/fx" target "$N" -- cat /run/proof-service-starts)" = running
+  - name: rollback-proved
+    dependsOn: [{step: fresh-php-firewall, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["fresh-php-firewall"].outputs.stdout.contains('"owner": null') &&
+        steps["fresh-php-firewall"].outputs.stdout.contains('"after_remove_http": ["000", 28]') &&
+        steps["fresh-php-firewall"].outputs.stdout.contains('"operations": 3')
+      message: A fresh ordinary firewall request must finish on PHP with the Rust worker offline and remove both rules.
+      severity: high
+- name: cleanup
+  dependsOn:
+  - {job: setup, condition: &finished {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: rehearsal, condition: *finished}
+  steps:
+  - name: down
+    task:
+      <<: *cmd
+      behaviorName: '${{ "wr-down-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: |-
+          set -eu
+          D=$("$B/fx" path "$N")
+          test "$D" = "$B/runs/$N"
+          result=$("$B/fx" down "$N")
+          test "$result" = "down $N left=0"
+          sudo -n rm -rf --one-file-system -- "$D"
+          test ! -e "$D"
+          test ! -d "/sys/fs/cgroup/system.slice/orbit-$N.scope"
+          echo "$result"
+  - name: cleaned
+    dependsOn: [{step: down, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.down.outputs.stdout.trim() == "down " + inputs.fixture + " left=0"'
+      message: Fixture processes, scope or private files remain.
+      severity: high

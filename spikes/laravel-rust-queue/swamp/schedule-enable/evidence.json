@@ -1,0 +1,112 @@
+{
+  "approval": "4ae39e259503454248f79b51374471a2c5e543c1",
+  "design": "3db457ec571d64a62bfef1633ad29c6ab39c7905",
+  "chart_blob": "a855c9a551e3b7696992067d1e9b8080e658e5cf",
+  "brief_blob": "d1ea4ded478c5c9f0784bc2e07023ad38557c5e9",
+  "stock_php": "0517c52bf0120bfbaa7bc8259ae76aa00abf86a4",
+  "stock_fixture_blob": "34789eddaf0486e4b4a5ab567fa6352e3529cef4",
+  "matched_php": "12e31ef8ce39ace868fe9f44cd52f7fceba54c3a",
+  "candidate": "6540ad2ed8c041634fbef9d665b61e6c316b14be",
+  "candidate_tree": "215cbb23eb3bf36443d9523e5e29b77f32f98a8b",
+  "candidate_elf_sha256": "c79fa4296236c6bbcb8318758309f357f3a4c97e8f51bb02855277c24b2c3d32",
+  "executor_source": "78bce7ff12126d5fce1b2d4ff2fdbcbf836558c9",
+  "executor_elf_sha256": "6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca",
+  "poll_interval_ms": 2000,
+  "legs": {
+    "php": {
+      "fixture": "se-stock04",
+      "run_id": "f101d1bf-4f43-4fea-8ebe-5fedc093240a",
+      "jobs": {
+        "setup": "succeeded",
+        "enable": "succeeded",
+        "cleanup": "succeeded"
+      },
+      "steps_passed": 11,
+      "native_assertions_passed": 5,
+      "observation_sha256": "61ec7507f7ff0fa995ae5a72f237f2b87768dddcc3e2e95cca8a16518571717a",
+      "schedule_id": "cbc32b92-a412-4f9a-868c-1f11249f0a7c",
+      "sibling_id": "c049881a-9390-4bf2-a007-6ff78aa969d2",
+      "node_id": 2,
+      "instance_id": 1,
+      "public_status": 202,
+      "admission_ms": 125,
+      "first_terminal_ms": 4173,
+      "public_polls": 2,
+      "next_elapse": "Wed 2026-12-09 09:44:19 UTC",
+      "changes": 2,
+      "orders": 1,
+      "receipts": 1,
+      "start_deliveries": 1,
+      "deadline_deliveries": 1,
+      "duplicate_deliveries": 0,
+      "schedule_runs": 0,
+      "private_ingress": 0,
+      "private_ack_statuses": [],
+      "activity_records": 1,
+      "cleanup": "down se-stock04 left=0 units=not-found"
+    },
+    "rust": {
+      "fixture": "se-rust02",
+      "run_id": "09df2157-d6ac-4b36-a3b6-ba52f711f667",
+      "jobs": {
+        "setup": "succeeded",
+        "enable": "succeeded",
+        "cleanup": "succeeded"
+      },
+      "steps_passed": 11,
+      "native_assertions_passed": 5,
+      "observation_sha256": "52c86fa1089df034a27ca0a09004f899b6f91e154674fdf72939dea8d3cb0b67",
+      "schedule_id": "bba3bac7-0f5b-465b-9ed3-22142c4ae56a",
+      "sibling_id": "b028533d-c34e-4f21-97ba-46d6f4d81790",
+      "node_id": 2,
+      "instance_id": 1,
+      "public_status": 202,
+      "admission_ms": 270,
+      "first_terminal_ms": 6080,
+      "public_polls": 3,
+      "next_elapse": "Wed 2026-12-09 09:46:11 UTC",
+      "changes": 2,
+      "orders": 1,
+      "receipts": 1,
+      "start_deliveries": 1,
+      "deadline_deliveries": 1,
+      "duplicate_deliveries": 0,
+      "schedule_runs": 0,
+      "private_ingress": 1,
+      "private_ack_statuses": [
+        204,
+        204,
+        204
+      ],
+      "activity_records": 1,
+      "cleanup": "down se-rust02 left=0 units=not-found"
+    }
+  },
+  "failed_attempts": [
+    {
+      "fixture": "se-stock01",
+      "run_id": "5bb0b760-5a2b-4d9f-993a-2e434c467691",
+      "reason": "fixture project code omitted; no POST",
+      "cleanup": "succeeded"
+    },
+    {
+      "fixture": "se-stock02",
+      "run_id": "fbbd5672-2b36-4b07-829e-0bc1841350be",
+      "reason": "fixture project name omitted; no POST",
+      "cleanup": "succeeded"
+    },
+    {
+      "fixture": "se-stock03",
+      "run_id": "7e3614a1-2440-49cf-96cb-d2c59acdcc01",
+      "reason": "stock POST accepted and signed order reached the executor; fixture lacked sysinit.target and returned unit.apply_failed",
+      "cleanup": "succeeded"
+    },
+    {
+      "fixture": "se-rust01",
+      "run_id": "548a05bf-bc48-4994-a3ab-4e1c7cdbf096",
+      "reason": "fixture release-name guard rejected the three-component pin; neither fixture nor POST was created",
+      "cleanup": "failed"
+    }
+  ],
+  "equivalent_intent_except_fixture_uuid_checkout_calendar": true
+}

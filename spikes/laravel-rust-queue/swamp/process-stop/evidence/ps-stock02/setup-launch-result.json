@@ -1,0 +1,55 @@
+{
+  "predicate": "behavior(\"ps-launch-ps-stock02\") && name == \"result\"",
+  "results": [
+    {
+      "id": "d07e1839-eade-4160-a834-f82cc708b96a",
+      "name": "result",
+      "version": 1,
+      "isLatest": true,
+      "createdAt": "2026-12-01T22:46:59.942Z",
+      "namespace": "",
+      "tags": {
+        "type": "resource",
+        "specName": "result",
+        "modelName": "ps-launch-ps-stock02",
+        "source": "step-output",
+        "workflow": "process-stop",
+        "workflowId": "b714df3c-a59f-4323-bffd-acb95ab9a027",
+        "workflowRunId": "3a27cbad-585d-44a6-923f-ca916172b71a",
+        "job": "setup",
+        "step": "launch",
+        "initiatedBy": "user:nckrtl",
+        "_swamp.kind": "resource"
+      },
+      "modelName": "ps-launch-ps-stock02",
+      "modelId": "d8b0664d-b8ec-44e0-bc1a-2b721b079ad8",
+      "modelType": "command/shell",
+      "specName": "result",
+      "dataType": "resource",
+      "contentType": "application/json",
+      "lifetime": "infinite",
+      "garbageCollection": 10,
+      "lifecycle": "active",
+      "ownerType": "model-method",
+      "streaming": false,
+      "size": 1372,
+      "path": "",
+      "ownerRef": "d8b0664d-b8ec-44e0-bc1a-2b721b079ad8",
+      "workflowRunId": "3a27cbad-585d-44a6-923f-ca916172b71a",
+      "workflowName": "process-stop",
+      "jobName": "setup",
+      "stepName": "launch",
+      "source": "step-output",
+      "content": {
+        "exitCode": 1,
+        "executedAt": "2026-12-01T22:46:59.936Z",
+        "command": "/home/orbit/ps-stop-0454/proof/run-step \"$N\" \"$O\" \"$R\" setup",
+        "durationMs": 30139,
+        "stdout": "commit=0517c52bf0120bfbaa7bc8259ae76aa00abf86a4\ngateway_tree=aaf574d9e0e32e9f820fed0fcf29ac2ea6e135a7\nsdk_tree=91eb4cf5199ceab2c16861020f374b44fdc13827\nefb480c37b0b58df606c608bbe1c35bfee17f64a535ddb4f10fe2fb4a45534b8  ../source.sha256\nbcda9ec38b78c7f23eed674f019467e330193cafa9b7c64d48036a8b8b04496d  apps/gateway/public/index.php\n6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-agent\n33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66  /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/nats-server\nd4b2efb2a2a436a058d149c1a4e7223bfcc38b76d2328abc18915b8584ef099b  /home/orbit/ps-stop-0454/proof/stop.mmd\n45a0765c302d30bc0bf3944217c7fdd15635347e7faba8499ff00d1765d80e8a  /home/orbit/ps-stop-0454/repo/workflows/workflow-process-stop.yaml\nexecutor_artifact={\"binary_source_commit\":\"78bce7ff12126d5fce1b2d4ff2fdbcbf836558c9\",\"sha256\":\"6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca\"}\nready ps-stock02",
+        "stderr": "Created symlink '/etc/systemd/system/multi-user.target.wants/orbit-process-1-chart-worker.service' → '/etc/systemd/system/orbit-process-1-chart-worker.service'."
+      }
+    }
+  ],
+  "total": 1,
+  "limited": false
+}

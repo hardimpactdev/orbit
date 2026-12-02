@@ -1,0 +1,22 @@
+id: 83843373-c8df-4967-9533-31b7c58bbeba
+name: extension-list-r3-pair
+version: 1
+description: Compare one stock and one selected Extension List GET over the nested fleet WireGuard network.
+jobs:
+- name: comparison
+  steps:
+  - name: ordinary-get-pair
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: extension-list-r3-pair
+      methodName: execute
+      inputs:
+        run: '/home/orbit/extension-list-r3-1f7203/tools/pair'
+  - name: verified-and-disposed
+    dependsOn: [{step: ordinary-get-pair, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["ordinary-get-pair"].outputs.stdout.contains("fixture_disposed=yes listener_gone=yes")'
+      message: The two matched ordinary reads passed and the isolated Gateway stopped.
+      severity: high

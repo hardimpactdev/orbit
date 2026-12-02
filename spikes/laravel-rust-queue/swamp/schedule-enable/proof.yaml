@@ -1,0 +1,103 @@
+id: 214d1a96-1918-4ea6-9abb-b6952065f24a
+name: schedule-enable
+version: 1
+description: Compare one first activation of a future-only retained app-dev timer through the ordinary PHP Gateway.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^se-[a-z0-9-]{1,25}$'}
+    owner: {type: string, enum: [php, rust]}
+    release: {type: string, pattern: '^(stock|rust-[a-f0-9]{12}-[a-f0-9]{12}-[a-f0-9]{12})$'}
+  required: [fixture, owner, release]
+jobs:
+- name: setup
+  steps:
+  - name: launch
+    task:
+      <<: &cmd {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: '${{ "se-launch-" + inputs.fixture }}'
+      inputs:
+        env: &env {N: '${{ inputs.fixture }}', O: '${{ inputs.owner }}', R: '${{ inputs.release }}'}
+        run: '/home/orbit/schedule-enable-r1-5387844a/proof/run-step "$N" "$O" "$R" setup'
+- name: enable
+  dependsOn: [{job: setup, condition: &ok {type: succeeded}}]
+  steps:
+  - name: read-before
+    task:
+      <<: *cmd
+      behaviorName: '${{ "se-before-" + inputs.fixture }}'
+      inputs: {env: *env, run: '/home/orbit/schedule-enable-r1-5387844a/proof/run-step "$N" "$O" "$R" before'}
+  - name: eligible-first-activation
+    dependsOn: [{step: read-before, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["read-before"].outputs.stdout.contains('"public_desired": "disabled"') &&
+        steps["read-before"].outputs.stdout.contains('"phase": "before", "no_fire": true')
+      message: The installed timer must be disabled and inactive with a future first event and no pending or prior fire.
+      severity: high
+  - name: post-and-poll
+    dependsOn: [{step: eligible-first-activation, condition: *ok}]
+    task:
+      <<: *cmd
+      behaviorName: '${{ "se-public-" + inputs.fixture }}'
+      inputs: {env: *env, run: '/home/orbit/schedule-enable-r1-5387844a/proof/run-step "$N" "$O" "$R" act'}
+  - name: accepted-and-projected
+    dependsOn: [{step: post-and-poll, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["post-and-poll"].outputs.stdout.contains('"http": 202, "accepted":') &&
+        steps["post-and-poll"].outputs.stdout.contains('"kind": "schedule.enable"') &&
+        steps["post-and-poll"].outputs.stdout.contains('"ready": true') &&
+        steps["post-and-poll"].outputs.stdout.contains('"public_desired": "enabled"')
+      message: The ordinary POST must return HTTP 202 and its compact Operation GET and Schedule GET must project ready and enabled.
+      severity: high
+  - name: read-after
+    dependsOn: [{step: accepted-and-projected, condition: *ok}]
+    task:
+      <<: *cmd
+      behaviorName: '${{ "se-after-" + inputs.fixture }}'
+      inputs: {env: *env, run: '/home/orbit/schedule-enable-r1-5387844a/proof/run-step "$N" "$O" "$R" after'}
+  - name: timer-enabled-without-a-fire
+    dependsOn: [{step: read-after, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["read-after"].outputs.stdout.contains('"phase": "after", "no_fire": true, "sibling_unchanged": true')
+      message: The selected systemd timer must be enabled and active for its first calendar event and the sibling stays unchanged.
+      severity: high
+  - name: correlate
+    dependsOn: [{step: timer-enabled-without-a-fire, condition: *ok}]
+    task:
+      <<: *cmd
+      behaviorName: '${{ "se-correlate-" + inputs.fixture }}'
+      inputs: {env: *env, run: '/home/orbit/schedule-enable-r1-5387844a/proof/run-step "$N" "$O" "$R" collect'}
+  - name: signed-order-and-receipt
+    dependsOn: [{step: correlate, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps.correlate.outputs.stdout.contains('"worker_owner": "' + inputs.owner + '"') &&
+        steps.correlate.outputs.stdout.contains('"signed_orders": 1, "output_receipts": 1, "changes": 2') &&
+        steps.correlate.outputs.stdout.contains('"starts": 1, "deadlines": 1, "duplicate_deliveries": 0') &&
+        steps.correlate.outputs.stdout.contains('"schedule_runs": 0, "fence_released": true')
+      message: The verified strict order, receipt, journal, timer and Operation must correlate with one durable transfer per event.
+      severity: high
+- name: cleanup
+  dependsOn:
+  - {job: setup, condition: &finished {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: enable, condition: *finished}
+  steps:
+  - name: down
+    task:
+      <<: *cmd
+      behaviorName: '${{ "se-down-" + inputs.fixture }}'
+      inputs: {env: *env, run: '/home/orbit/schedule-enable-r1-5387844a/proof/run-step "$N" "$O" "$R" cleanup'}
+  - name: cleaned
+    dependsOn: [{step: down, condition: *ok}]
+    task:
+      type: assert
+      expr: steps.down.outputs.stdout.trim() == "down " + inputs.fixture + " left=0 units=not-found"
+      message: Both owned timer and service pairs and their disposable runtime must be gone.
+      severity: high

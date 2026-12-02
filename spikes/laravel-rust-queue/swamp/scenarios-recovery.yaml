@@ -1,0 +1,106 @@
+# The recovery group's part of the scenario map (see README.md, "Workflows"). One entry per case, D1 to D7, each proved by
+# the job of the same name in fw-proof-recovery. `baseline` lists the original `check "..."` lines of bin/firewall-netns.sh
+# that the case ports, each with the assert step that proves it and the value that step expects. The baseline's closing
+# "every recovered run: one order each" checks (S19) are not a case of their own: each case asserts them for its run.
+# `<id>` is the case's Operation id, which the job reads by Idempotency-Key. Every status stays pending until a real native
+# run proves it.
+workflow: fw-proof-recovery
+cases:
+- id: D1
+  baseline:
+  - {section: "-- D1 lost start event", check: "202 queued with the run and step committed", expectation: "202:queued:queued:engine-<id>:pending:0:0", step: D1a}
+  - {section: "-- D1 lost start event", check: "no start event was stored", expectation: "0", step: D1b}
+  - {section: "-- D1 lost start event", check: "both reconcilers read the run as stalled before either published", expectation: "ready 2", step: D1c}
+  - {section: "-- D1 lost start event", check: "both reconcilers republished start-$D1", expectation: "2", step: D1d}
+  - {section: "-- D1 lost start event", check: "JetStream stored it once; both engines took it", expectation: "1:2", step: D1e}
+  - {section: "-- D1 lost start event", check: "one transition won: succeeded, one order at sends 1, the rule in ufw", expectation: "succeeded:1:1:1", step: D1f}
+  - {section: "-- every recovered run", check: "orders per run D1..D6 (D1's digit) and no receipt terminated as malformed in any engine", expectation: "1:0", step: D1g}
+  expectation: >-
+    With the engine stopped and serve on start-publish-lost, k-d1 (9201/tcp from 10.231.0.1) is admitted 202 queued with
+    its run and pending step committed, and after 3.5 s no start event is stored. Two barrier reconcilers both read the
+    run as stalled; two engines (stall 600000 ms) start; on release both reconcilers republish, JetStream stores one
+    event and both engines take it; the run succeeds with one order at sends 1 and the rule in ufw. Then one normal
+    engine again.
+  native: {workflow: fw-proof-recovery, job: D1, steps: [D1a, D1b, D1c, D1d, D1e, D1f, D1g]}
+  status: passed  # native batch b1, fw-proof-recovery run 84e60391-76fc-4905-8cf8-b0f4302bb8ba
+- id: D2
+  baseline:
+  - {section: "-- D2 ambiguous acknowledgment", check: "202 although the acknowledgment was lost", expectation: "202 (first field of the post line)", step: D2a}
+  - {section: "-- D2 ambiguous acknowledgment", check: "succeeded on the stored event: one stored start, one order", expectation: "succeeded:1:1", step: D2b}
+  - {section: "-- D2 ambiguous acknowledgment", check: "a replay with the same id is not stored again; one with a new id is, and changes nothing", expectation: "2:1:done:1:0:4", step: D2c}
+  - {section: "-- every recovered run", check: "orders per run D1..D6 (D2's digit) and no receipt terminated as malformed in any engine", expectation: "1:0", step: D2d}
+  expectation: >-
+    Serve on start-ack-lost: k-d2 (9202) answers 202 and succeeds on the stored event with one stored start and one
+    order. start-<id> replayed is deduplicated; start-<id>-after-window is stored; after 1.5 s: 2 stored starts, still
+    one order, step done:1:0 and sequence 4.
+  native: {workflow: fw-proof-recovery, job: D2, steps: [D2a, D2b, D2c, D2d]}
+  status: passed  # native batch b1, fw-proof-recovery run 84e60391-76fc-4905-8cf8-b0f4302bb8ba
+- id: D3
+  baseline:
+  - {section: "-- D3 crash after the admission commit", check: "the caller got no answer and the Gateway died; the run is committed", expectation: "000:dead:queued:engine-<id>:pending:0:0", step: D3a}
+  - {section: "-- D3 crash after the admission commit", check: "recovered: succeeded, one order; the caller's retry replays the same Operation", expectation: "succeeded:1:1:202:<id>", step: D3b}
+  - {section: "-- every recovered run", check: "orders per run D1..D6 (D3's digit) and no receipt terminated as malformed in any engine", expectation: "1:0", step: D3c}
+  expectation: >-
+    Serve on crash-after-admission-commit: k-d3 (9203) gets no answer (000), serve is dead, and the run and pending step
+    are committed. After a normal serve, the engine's reconciler recovers it: succeeded, one order, the rule in ufw, and
+    the same-key retry answers 202 with the same id.
+  native: {workflow: fw-proof-recovery, job: D3, steps: [D3a, D3b, D3c]}
+  status: passed  # native batch b1, fw-proof-recovery run 84e60391-76fc-4905-8cf8-b0f4302bb8ba
+- id: D4
+  baseline:
+  - {section: "-- D4 crash after the start event, before the 202", check: "the caller got no answer and the Gateway died", expectation: "000:dead", step: D4a}
+  - {section: "-- D4 crash after the start event, before the 202", check: "the run went on: succeeded, one stored start, one order; the retry replays it", expectation: "succeeded:1:1:202:<id>", step: D4b}
+  - {section: "-- every recovered run", check: "orders per run D1..D6 (D4's digit) and no receipt terminated as malformed in any engine", expectation: "1:0", step: D4c}
+  expectation: >-
+    Serve on crash-after-start-publish: k-d4 (9204) gets no answer and serve is dead. After a normal serve the run goes
+    on: succeeded, one stored start, one order, and the same-key retry answers 202 with the same id.
+  native: {workflow: fw-proof-recovery, job: D4, steps: [D4a, D4b, D4c]}
+  status: passed  # native batch b1, fw-proof-recovery run 84e60391-76fc-4905-8cf8-b0f4302bb8ba
+- id: D5
+  baseline:
+  - {section: "-- D5 engine crash after the step was marked sent", check: "the engine died with the step sent and nothing published", expectation: "dead:sent:1:0:0", step: D5a}
+  - {section: "-- D5 engine crash after the step was marked sent", check: "the reconciler's nudge resent it after its resend time: succeeded with one order at sends 2", expectation: "succeeded:1:done:2:0:1", step: D5b}
+  - {section: "-- every recovered run", check: "orders per run D1..D6 (D5's digit) and no receipt terminated as malformed in any engine", expectation: "1:0", step: D5c}
+  expectation: >-
+    Engine on crash-after-send-commit: k-d5 (9205) is admitted; within 5 s the engine is dead with the step sent:1:0 and
+    no order. After a normal engine, the reconciler's nudge resends: succeeded, one order, step done:2:0, the rule in ufw.
+  native: {workflow: fw-proof-recovery, job: D5, steps: [D5a, D5b, D5c]}
+  status: passed  # native batch b1, fw-proof-recovery run 84e60391-76fc-4905-8cf8-b0f4302bb8ba
+- id: D6
+  baseline:
+  - {section: "-- D6 engine crash after recording the receipt", check: "the engine died with the step done and the run open", expectation: "dead:done:1:0:running", step: D6a}
+  - {section: "-- D6 engine crash after recording the receipt", check: "the reconciler ended it: succeeded, the rule active", expectation: "succeeded:active:1", step: D6b}
+  - {section: "-- D6 engine crash after recording the receipt", check: "the unacknowledged receipt came back after ack_wait and counted as late only", expectation: "done:1:1:succeeded:4", step: D6c}
+  - {section: "-- every recovered run", check: "orders per run D1..D6 (D6's digit) and no receipt terminated as malformed in any engine", expectation: "1:0", step: D6d}
+  expectation: >-
+    Engine on crash-after-receipt-commit: k-d6 (9206); within 10 s the engine is dead with the step done:1:0 and the
+    Operation running. After a normal engine the reconciler ends it: succeeded, rule active, in ufw. Within 45 s the
+    unacknowledged receipt is redelivered after ack_wait (about 30 s) and counted late only: step done:1:1, Operation
+    succeeded at sequence 4.
+  native: {workflow: fw-proof-recovery, job: D6, steps: [D6a, D6b, D6c, D6d]}
+  status: passed  # native batch b1, fw-proof-recovery run 84e60391-76fc-4905-8cf8-b0f4302bb8ba
+- id: D7
+  baseline:
+  - {section: "-- D7 a duplicate receipt, replayed with a new message id", check: "counted late; the Operation and rule unchanged", expectation: "done:1:<late before + 1>:<[status, sequence, result] of D1 before>:<rule status before>", step: D7a}
+  - {section: "-- every recovered run", check: "orders per run D1..D6 (D1's digit again, after the duplicate) and no receipt terminated as malformed in any engine", expectation: "1:0", step: D7b}
+  expectation: >-
+    D1's applied receipt from the tap, republished on orbit.receipts.2 as dup-<D1 id>: within 5 s D1's late count rises
+    by one; D1's [status, sequence, result] and the 9201 rule status are unchanged; D1 still has one order.
+  native: {workflow: fw-proof-recovery, job: D7, steps: [D7a, D7b]}
+  status: passed  # native batch b1, fw-proof-recovery run 84e60391-76fc-4905-8cf8-b0f4302bb8ba
+# Differences from the baseline that a reviewer should know. None changes an expected value.
+notes:
+- >-
+  S19 measured all six runs once, at the end ("111111" and one terminated count). Here each case measures its own run's
+  orders and the terminated count over engine*.log when the case ends, so D1 to D5 are measured before the later cases
+  run. D7b measures D1 again after the duplicate receipt, which is the latest point the baseline covers for D1.
+- >-
+  D6 has no per-run order check in the baseline's D6 section. Its digit of "111111" is asserted in D6d.
+- >-
+  The baseline reads each D-case's id from its 202 body (D1, D2, D5, D6) or by key (D3, D4). Here every case reads it by
+  key from the Gateway's SQLite. The id is the same.
+- >-
+  Each wait is the baseline's bound (30 s to terminal, then 0.3 s; 5 s and 10 s for an engine to die; 45 s for the late
+  receipt; 5 s for D7's late count). A wait that runs out does not stop the case: the read after it runs and the assert
+  reports what was observed.
+not_ported: []

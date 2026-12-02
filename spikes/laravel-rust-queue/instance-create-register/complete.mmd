@@ -1,0 +1,86 @@
+sequenceDiagram
+  %% status: draft
+  %% command: instance:complete
+  %% kind: instance.complete
+  %% Proposed Rust path. Existing raw inputs and stock bindings are pinned in complete-review.md.
+  autonumber
+  %% lane CL icon=terminal pill=caller tone=gray
+  %% lane P icon=workflow pill=parent tone=purple
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  %% lane C icon=server pill=copy tone=green
+  participant CL as CLI / MCP<br/>orbit · MCP tools
+  participant P as Lifecycle<br/>create · finalize
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant N as app-dev Node<br/>executor
+  participant C as Container<br/>via executor
+  alt Regular public completion
+  CL->>GW: Complete a clone<br/>instance:complete INSTANCE
+  %%> 1. Check the owning-Node grant for the bound Instance at the regular PHP route. A direct retry captures current development definitions.
+  else Conn retry
+  CL->>GW: Retry with caller key<br/>Conn · instance_id
+  %%> 2. Resolve the requested Instance. The route binds instance_id while the pinned InstanceOwning resolver looks for instance on this route. Effective enforcement on Conn completion is unverified.
+  Note over GW: Require owning-Node grant<br/>block Conn handoff without grant
+  %%> 3. PHP must positively verify the caller’s grant on this Instance’s owning Node before forwarding Conn completion. End the request here if the grant cannot be established. The caller-bound key identifies a retry.
+  else Lifecycle child
+  P->>GW: Admit the completion child<br/>actual create ID · Instance lock
+  %%> 4. The ordinary create projection hands off its lock in the transaction. Launch uses its cancel fence. A reservation hands off only after successful finalize. The child retains the create’s captured definitions and ID.
+  end
+  GW->>EN: Hand over the completion<br/>create ID · Instance ID
+  %%> 5. Bind the admitted caller or lifecycle handover to the same completion kind.
+  Note over EN: Bind the child intent<br/>Instance lock · Node work
+  %%> 6. Require clone runtime, source_resolved with starting commit, registered server and ended create with container input. Keep admitted storage plans, refresh Process units, capture an unpublished Route with prepared workloads and preserve its environment.
+  Note over EN: Check selected guest work<br/>writer and manager prerequisites
+  %%> 7. nothingLeft needs zero executor calls. For one member, require the guest writer for workspace ownership, runtime, stale inventory, unit and private files, plus guest manager reload after changed or removed units. Check the installed contracts for all selected branches before binding this worker or issuing a mutation. The spike cannot run this member plan.
+  opt No work or all required contracts supported
+  alt Direct or Conn caller
+  GW-->>CL: 202 Accepted<br/>instance.complete
+  %%> 8. Return this completion’s own Operation envelope.
+  else Lifecycle child
+  GW-->>P: Record the child ID<br/>completion_operation_id
+  %%> 9. Store the completion ID on the parent. Its admission-refusal path records a terminal failed child with recovery.
+  end
+  GW->>EN: Deliver durable start<br/>bound completion owner
+  %%> 10. Rust owns the bound version/plan, durable steps and timeout. Sign every host action on NATS ORDERS and persist its Operation/step/Node/order-correlated RECEIPTS result before proceeding.
+  alt Seed covers every effect
+  Note over EN: Finish without an order<br/>nothingLeft
+  %%> 11. Require services=seed, no admitted database/Valkey, no Route to publish, empty Process list and no inline fleet start. An open or ready background fleet can discharge the fleet check. Run the normal terminal projection.
+  else Work remains
+  par Storage and fleet when requested
+  Note over EN: Bind storage dependencies<br/>snapshot · install · check
+  %%> 12. For SQLite verify source snapshot before guest install and clean the temporary copy. For a database server create/check the owned user/database, then fill if requested; converge and verify Valkey separately. Rust must implement these typed resource paths.
+  opt Inline nested fleet needed
+  EN->>N: Bring up the inner fleet<br/>guest start · tunnel · Doctor
+  %%> 13. Reuse the fleet reads where their inputs match. A missing boot tunnel needs full inline convergence. An open/ready background wait for this create skips the inline start. Record which branch this child actually ran.
+  end
+  and Unpublished Route
+  opt Route captured at admission
+  EN->>N: Prepare publication<br/>accounts · trust · TLS CSR
+  %%> 14. Keep serving-Node holds. Account and trust reads are independent. Generate the leaf key and CSR locally. Rust Gateway signs the CSR.
+  EN->>N: Publish and observe site<br/>files · Caddy · TLS probe
+  %%> 15. Reuse the approved publisher only for matching plan rows. Apply ACL/pools if required, install the signed leaf and trust, guard Caddy by its read digest, validate/reload and probe. General Caddy validation/promotion and same-hostname target-set updates require their outstanding contracts. Collect the observed publication independently of services.
+  end
+  end
+  EN->>C: Verify the checkout mark<br/>file.read · sealed intent
+  %%> 16. The outer Node executor targets this running guest. Wait for storage/fleet dependencies. Verify the mark names this Instance before any service starts. A changed user branch after create is legitimate.
+  EN->>C: Reconcile service files<br/>gap · guest inventory and writer
+  %%> 17. Rust checks the app account, workspace rights and runtime settings, inventories owned stale units/environments and renders each captured unit and private file. Separate reads can overlap after the mark. Directory inventory, recursive ownership and runtime preparation need contracts.
+  EN->>C: Load and start units<br/>gap · changed-file guest reload
+  %%> 18. Disable/remove stale units, reload changed files, enable and start desired running units or restart affected active units. Skip starting stopped definitions. Require guest daemon-reload after a new, changed or removed unit before activation. Pinned per-unit NeedDaemonReload handling alone cannot cover fresh and removed units. Wait for applicable PHP/web settings.
+  EN->>C: Check the clone<br/>mark · Git identity · live units
+  %%> 19. Read back the Instance mark, configured Git user, PHP version when requested, and required unit states. On inactive units capture the actual diagnostic properties for the indexed failure.
+  N-->>EN: Deliver service receipts<br/>correlated with the child
+  %%> 20. The outer executor returns each guest-resource result over NATS. Rust joins the verified services and any publication before success.
+  end
+  alt All required effects succeeded
+  Note over EN: Activate the clone<br/>one result transaction
+  %%> 21. Validate ready and Instance ID. Project a Route published here first, then active, clear first setup/errors, complete captured Process outcomes and record fleet_ready only if this run started it. Release holds once.
+  else A step fails or is cancelled
+  Note over EN: Retain the running clone<br/>recovery · removal wins
+  %%> 22. Withdraw only publication this run attempted, retire run-owned private material, keep source_resolved and T3 registration for a new-key retry or destroy. A removing target supersedes changes to the clone.
+  end
+  CL->>GW: Read child and Instance<br/>operation:show · instance:show
+  %%> 23. Completion has its own status. Retrieve Process outcomes and verify the host effects independently.
+  end

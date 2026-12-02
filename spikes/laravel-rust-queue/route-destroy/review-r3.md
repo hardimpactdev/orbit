@@ -1,0 +1,43 @@
+# Route Destroy R3 review
+
+**Draft.** Pending Nick's fresh individual decision for the public static secondary-site withdrawal. Nick's run 50 approval applies to the exact R2 pins below. The R1 and R2 chart and brief remain in Git, and the R2 native evidence stays attached to R2.
+
+| Artifact | Commit | Blob |
+| --- | --- | --- |
+| R1 chart and brief | `ee1484c83b5e38334b9c7d5e334809389dddd2f8` | Chart `6ba8ef6a80762aae3e286ce19eb13d7e06d38a4e`, brief `b6ce6add671c2b08ba358287f06a3df0db53eaaa` |
+| R2 [chart](destroy.mmd) and [brief](review.md), Nick's run 50 approval | `1b722c5208cca736f087c5debd99b9423fa1c1be` | Chart `172c267871738ef82aad026335b71c05d7506879`, brief `04ede01b7c805a91cb624ec9ce14f5b0239f490b` |
+| [R3 raw chart](destroy-r3.mmd) | Same commit as this brief | `a500399bd0ac86fa0251c5084ec11e678ad51341` |
+| Stock PHP withdrawal flow and host-step graph | `1b722c5208cca736f087c5debd99b9423fa1c1be` | `RouteDestroyEngineFlow.php` `6c51139f8c0368b7d82175f8a7dc23285bad338a`, `RouteWithdrawalSteps.php` `f0ecc0ce4275ce48fb988200040b782c2a751738` |
+| Shared Gateway input and Target Set integration | `d0a2934bf28d722808c30be1155b13c3febd7812` | `route_caddy.rs` `d76fe952109355cc394690453f56d61318a2fccc`, `route_target_set.rs` `9b96ed95ea1ed75b2fca81900f65c5ae6e96e8f9` |
+| Experimental executor publisher | `a480e428beb03835de3d681f02a8a8ac810271df` | `caddy_publish.rs` `199d88644c8335aedf547222ff27e6850afe686a` |
+
+Both R2 legs passed. Stock PHP run `49499526-8627-4900-8039-13f4acc4446a` is pinned to packet blob `86ce033687738f3e4167be851cd3bf5836fe0d79`. Rust run `dc520e7e-c470-49b9-b64c-ad3c669400ea` used Gateway `50e40d378b93f172dcbde2e973e5898fa862db93`, with packet blob `829e2949dfb1bca1e46ad6ae08d213d0ca4d4ed5`. Each observed nine signed durable orders and nine receipts, plus one signed core range read. [PHP packet](evidence/php-04.json) · [Rust packet](evidence/rust-50e40d37.json) · [R2 handoff](evidence/worker.md)
+
+## Order and scope
+
+- **Rows 1–6.** Keep ordinary Laravel DELETE, MCP and public Operation reads. Guard detachability, capture the desired plan and revisions, hold the Route and participating Nodes, bind the durable Rust owner and return 202. Before binding, gate on the authenticated feature and action reports, the retained Caddyfile plan and no pool, environment, production, offline or ingress work.
+- **Rows 7–17.** Begin the serving-account and two DNS file reads independently, alongside the additional caddy service account lookup for numeric readback. The pinned PHP graph gates each conditional DNS unlink on its own read and serving identity, then gates DNS apply on both paths. R3 additionally checks the caddy identity before changes. DNS apply keeps its existing digest, lock and restart contract. Site reads start after the durable grace deadline of the final successful DNS apply's recorded completion plus 31 seconds. With no DNS apply, the identity checks release site work directly.
+- **Rows 18–20.** After grace, obtain the no-follow entry revision and fetch complete regular-file bytes over signed core NATS. Require the same digest, subtract only owned blocks and refuse drift that keeps the selected name. Dispatch the resulting file through the shared staged `config.apply` input. ORDERS and RECEIPTS keep the R2 durable transport and PHP worker delivery.
+- **Rows 21–28.** After successful reload, read the installed file and probe the live admin config in parallel. Require final digest, type and metadata and live absence before both dedicated leaf removals. Check sibling TLS, recheck detachability and retire/delete transactionally on success. A failure retains the Route row and maps the error to the existing public withdrawal phase.
+
+The selected static success path grows from 25 to 27 numbered rows, counting the poll exchange once. R3 adds the caddy account and installed-file readback and removes the out-of-scope pool row. The full draft grows from 27 to 28 rows. The Caddy reload and its in-lock verification remain in the single publication order. The independent installed-file and admin API checks observe disk and live state separately.
+
+## Publication boundary
+
+The pinned publisher requires content and a replacement mode. Guard state `absent` allows creation. It is an input precondition. A symlink guard compares the hash of the link's target spelling. It gives no revision for the target file. The host can replace that link entry atomically with a regular file. Destroy needs independently established source bytes and ownership to preserve siblings, so this slice refuses symlink and absent entries. The entry-only `link_revision` read and ranged content read are separate signed requests with separate input shapes.
+
+For this static slice, withdrawing a Route means deleting selected blocks from a document that still contains the sibling. Gateway owns that subtraction. The shared publisher installs the complete retained document. Stage beside the live file under its publication lock, set final `root:caddy 0640`, sync, validate as caddy, check the candidate and live revisions again, then rename and sync the directory. `if_different` skips rename for exact bytes and metadata but still validates and reloads. The executor checks inode, bytes and metadata after reload, and the worker requires its signed file and live-config readbacks before cleanup.
+
+Actual Caddyfile removal, unproven symlink-target composition and any plan with PHP-FPM pool changes need separate contracts. A standalone unlink followed by publish would expose a missing live path between orders. Gate that gap before admission whenever the plan requires it, and reject unexpected entry types seen after grace before issuing a Caddy write. A post-grace refusal can leave DNS withdrawn. The static path does not add a failure-only pool restoration edge.
+
+A failed validation leaves the old live entry intact. A failed reload reports `config.load_failed` and leaves the validated file installed. Live Caddy may still serve the old config, so keep leaves and the Route record. A new withdrawal must safely recompute from fresh observations, recognize an already removed block only when no live file block still serves the name, and reload before either readback and cleanup. An executor resend can replay a stored outcome. The fresh retry contract and public failure mapping need confirmation with the actual R3 worker.
+
+## Revised native proof plan
+
+The pinned release exercised the shared feature in manual Converge R1 (Rust `a2c9f5d6-47b1-48a0-bb4c-4d8b12887d7f`) and Target Set R2 (Rust `e9400410-ac7a-4d3a-8819-fc446111bbf3`). The paired results are recorded in the shared Route handoff at `0f49193e40a0b5a9290f3d2db4952a8aaca0b34b`, `spikes/laravel-rust-queue/route-create-review.md`. These exercises cover staged publication for their own inputs. The public R3 Destroy comparison awaits review and implementation.
+
+Reuse the single [withdraw-existing-secondary case](native/workflow-withdraw-existing-secondary.yaml) with equivalent disposable static fixtures for pinned stock PHP and the eventual R3 worker and matched executor. Establish both trusted HTTPS bodies, DNS, a regular live Caddyfile, the selected block and both leaves before DELETE. Use the same public acceptance, bounded poll and terminal assertions. Capture first successful DNS apply completion per VPN Node, require the post-grace entry read and Caddy write to follow the latest completion by at least 31,000 ms, and record the early independent read dispatches without imposing a fixed arrival order.
+
+For R3 require the authenticated feature report, signed staged publication, the guarded source and expected output digests, and successful post-reload file and admin receipts before leaf orders. Verify the retained sibling bytes in the file and over trusted HTTPS. Check DNS absence, live absence of the selected name, both leaf paths absent, Route show 404 and the original address still serving the sibling. Record signed durable order and receipt counts, separate core range reads, and HTTP 202 to first terminal response for each owner. Preserve exact run, job, assertion, source and binary pins and cleanup results. Report observations per run.
+
+Before claiming failure parity, exercise the scoped contracts for entry drift, an invalid staged candidate and reload failure on the matched executor. Confirm live entry preservation on validation failure, installed validated bytes with leaf retention on reload failure, and safe convergence on a new retry. Confirm unsupported removal and symlink plans cannot enter an unlink-then-publish gap. These are review and fault checks for the integration. No R3 runs have been started.

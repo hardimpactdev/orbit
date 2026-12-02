@@ -1,0 +1,42 @@
+{
+  "bus": {
+    "path": "/usr/bin/php8.5",
+    "pid_in_namespace": 66,
+    "sha256": "bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee"
+  },
+  "caddy": {
+    "path": "/usr/bin/caddy",
+    "pid_in_namespace": 77,
+    "sha256": "678ade3bfc088749c81a681adc603333ee0bb023b6a6cfe3c0f58bef8ff854e9"
+  },
+  "consumer": {
+    "path": "/usr/bin/php8.5",
+    "pid_in_namespace": 70,
+    "sha256": "bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee"
+  },
+  "fpm": {
+    "path": "/usr/sbin/php-fpm8.5",
+    "pid_in_namespace": 76,
+    "sha256": "2a36e347a080a2bd774ae499ac744e86111899b611c24aaf9e54d6c6b1addab0"
+  },
+  "nats": {
+    "path": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/nats-server",
+    "pid_in_namespace": 56,
+    "sha256": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66"
+  },
+  "queue": {
+    "path": "/usr/bin/php8.5",
+    "pid_in_namespace": 74,
+    "sha256": "bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee"
+  },
+  "rust-worker": {
+    "path": "/home/orbit/metrics-exporter-r3-disable-81337f55/rust/rust-gateway",
+    "pid_in_namespace": 67,
+    "sha256": "2fb53bbca4573dbb6d757c5cd667ca0d6956a9b1487626865aaa865bec4b8f25"
+  },
+  "scheduler": {
+    "path": "/usr/bin/php8.5",
+    "pid_in_namespace": 75,
+    "sha256": "bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee"
+  }
+}

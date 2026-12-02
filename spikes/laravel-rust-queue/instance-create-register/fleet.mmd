@@ -1,0 +1,54 @@
+sequenceDiagram
+  %% status: draft
+  %% command: none · create projection
+  %% kind: instance.fleet
+  %% Proposed Rust path. Existing raw inputs and stock bindings are pinned in fleet-review.md.
+  autonumber
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant N as app-dev Node<br/>executor
+  GW->>EN: Hand over the fleet wait<br/>create terminal projection
+  %%> 1. A successful clone reports fleet_start=background. Inside its handover transaction use the actual Instance, Node, create ID, Incus project and copy name. The ordinary create can still be PHP-owned.
+  Note over EN: Admit the child<br/>no Instance lock
+  %%> 2. Suspend the parent's idempotency key. Recheck create routing and the Node report, bind plan, worker and version to a distinct queued instance.fleet, set fleet_start_pending. On failed admission remove background from the create result so completion owns start.
+  GW->>EN: Deliver committed start<br/>stored worker owner
+  %%> 3. Receive JetStream start through the durable subscriber. Rust persists the graph, correlates Operation, step, Node and order on RECEIPTS before acknowledgment, and resumes only that owner on redelivery.
+  par Three independent guest reads
+  EN->>N: Read inner Incus guests<br/>incus.instance.read × 3
+  %%> 4. One signed ORDERS message per nested guest. Resolve the inner socket under this copy's root, wait for readiness with the remaining deadline. Separate guest targets permit overlap.
+  and Completion may run
+  Note over GW: Admit or run completion<br/>independent Instance lock
+  %%> 5. Completion checks open wait or ready_at at start. Fleet never waits for completion and never makes the clone active.
+  end
+  N-->>EN: Record guest states<br/>correlated receipts
+  %%> 6. Persist all three answers. No start can proceed until all reads finish. The subscriber routes every later receipt the same way.
+  opt Any guest stopped
+  EN->>N: Start stopped guests<br/>incus.instance.ensure
+  %%> 7. One order per guest whose own read did not return Running. Distinct targets may start together.
+  end
+  par After all starts or skips
+  EN->>N: Read tunnel enablement<br/>file.read · link
+  %%> 8. Inspect the enabled symlink inside the copy. A transient missing read is retried in the file window.
+  and Independent unit content
+  EN->>N: Read managed unit marker<br/>file.read · ranged content
+  %%> 9. Read 32 KiB at a time until the Orbit marker or EOF. Each continuation depends on the last range.
+  end
+  EN->>N: Read tunnel state<br/>systemd.unit.read
+  %%> 10. Only when link and marker identify a seeded tunnel. Poll activating or unavailable systemd within the common deadline.
+  opt Failed tunnel at boot
+  EN->>N: Restart tunnel once<br/>systemd.unit.restart
+  %%> 11. Request reset_failed in the guest. A unit error on restart leads to a separate state read. A second failed state gives seed_without_tunnel.
+  end
+  EN->>N: Wait for Doctor<br/>http.probe · POST
+  %%> 12. Through the copy's network namespace send the admitted Host and body. Accept the healthy prefix within the single 300-second readiness budget.
+  EN->>N: Read online Nodes<br/>http.probe · GET
+  %%> 13. Doctor success enables the nodes read. Return the body for the local verdict.
+  Note over EN: Decide and close<br/>runtime readiness
+  %%> 14. Require an in-time JSON data list, three named online agents and the operator public key. Under Instance then Operation locks set succeeded, fleet=ready, ready_at and clear pending. A cancel wins over a late receipt.
+  opt Wait fails or is cancelled
+  Note over EN: Settle the wait<br/>pending fleet or cancellation
+  %%> 15. Record failed_at and the mapped code on a surviving non-removing target. An owed start can be admitted once active and awake. Destroy or sleep cancels the wait and its late result changes no runtime.
+  end

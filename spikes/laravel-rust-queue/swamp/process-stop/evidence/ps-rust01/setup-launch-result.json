@@ -1,0 +1,55 @@
+{
+  "predicate": "behavior(\"ps-launch-ps-rust01\") && name == \"result\"",
+  "results": [
+    {
+      "id": "554abf28-5b46-4868-bdcf-a9943d47172b",
+      "name": "result",
+      "version": 1,
+      "isLatest": true,
+      "createdAt": "2026-12-01T23:02:47.423Z",
+      "namespace": "",
+      "tags": {
+        "type": "resource",
+        "specName": "result",
+        "modelName": "ps-launch-ps-rust01",
+        "source": "step-output",
+        "workflow": "process-stop",
+        "workflowId": "b714df3c-a59f-4323-bffd-acb95ab9a027",
+        "workflowRunId": "1cff3963-a650-43f0-b2f7-44ba857dee44",
+        "job": "setup",
+        "step": "launch",
+        "initiatedBy": "user:nckrtl",
+        "_swamp.kind": "resource"
+      },
+      "modelName": "ps-launch-ps-rust01",
+      "modelId": "22e73817-5db8-48b9-a9e2-e0136e1e2c23",
+      "modelType": "command/shell",
+      "specName": "result",
+      "dataType": "resource",
+      "contentType": "application/json",
+      "lifetime": "infinite",
+      "garbageCollection": 10,
+      "lifecycle": "active",
+      "ownerType": "model-method",
+      "streaming": false,
+      "size": 2448,
+      "path": "",
+      "ownerRef": "22e73817-5db8-48b9-a9e2-e0136e1e2c23",
+      "workflowRunId": "1cff3963-a650-43f0-b2f7-44ba857dee44",
+      "workflowName": "process-stop",
+      "jobName": "setup",
+      "stepName": "launch",
+      "source": "step-output",
+      "content": {
+        "exitCode": 0,
+        "executedAt": "2026-12-01T23:02:47.416Z",
+        "command": "/home/orbit/ps-stop-0454/proof/run-step \"$N\" \"$O\" \"$R\" setup",
+        "durationMs": 5977,
+        "stdout": "commit=093accd6eedc07bcfdb96ca63c2159851449d9c9\ngateway_tree=d7a01f8b84f882be7a9ab7b8cf90134675a51bf9\nsdk_tree=91eb4cf5199ceab2c16861020f374b44fdc13827\n95fe1fa7339ba138fbc6db97e7149e9251ec9f1c0918f7496a756b4781f99f98  ../source.sha256\nbcda9ec38b78c7f23eed674f019467e330193cafa9b7c64d48036a8b8b04496d  apps/gateway/public/index.php\n6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-agent\n33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66  /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/nats-server\nd4b2efb2a2a436a058d149c1a4e7223bfcc38b76d2328abc18915b8584ef099b  /home/orbit/ps-stop-0454/proof/stop.mmd\n8e7e4536e68d0781e358cb653e1a0b4f77e43cec64a78fadd6401902ab38ef58  /home/orbit/ps-stop-0454/repo/workflows/workflow-process-stop.yaml\nexecutor_artifact={\"binary_source_commit\":\"78bce7ff12126d5fce1b2d4ff2fdbcbf836558c9\",\"sha256\":\"6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca\"}\nready ps-rust01{\"php_consumer_count\": 1, \"executor_connection_count\": 1, \"executor_ip\": \"10.231.0.2\", \"executor_name\": null}\nphp_front_controller=/home/orbit/ps-stop-0454/rust-093accd6eedc-f94c72edcba2-e7df3cfc0c37/php/apps/gateway/public/index.php\nnats 33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66  /proc/114/exe\nfpm 2a36e347a080a2bd774ae499ac744e86111899b611c24aaf9e54d6c6b1addab0  /proc/136/exe\nconsumer bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee  /proc/130/exe\nqueue bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee  /proc/131/exe\ntap 01676ba5af0e25c0040711b827dfc0707ad00b2499658b4c007a3fcafcfdbbda  /proc/132/exe\nserver_sha256=f94c72edcba22d3e8d754d1b87312572c1c3bc457e273459b913e04f7d801985 pid=122\nworker_sha256=f94c72edcba22d3e8d754d1b87312572c1c3bc457e273459b913e04f7d801985 pid=123\n6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  /proc/13/exe\n6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  /usr/local/bin/orbit-agent",
+        "stderr": "Created symlink '/etc/systemd/system/multi-user.target.wants/orbit-process-1-chart-worker.service' → '/etc/systemd/system/orbit-process-1-chart-worker.service'.\nsh: 0: getcwd() failed: No such file or directory"
+      }
+    }
+  ],
+  "total": 1,
+  "limited": false
+}

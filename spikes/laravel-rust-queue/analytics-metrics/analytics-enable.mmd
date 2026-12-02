@@ -1,0 +1,71 @@
+sequenceDiagram
+  %% Beast 4225. Existing PHP and docs at 0517c52bf0.
+  %% status: draft
+  %% command: orbit instance:analytics:enable <instance>
+  %% kind: analytics.enable
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=ingress tone=blue
+  %% lane R icon=gateway pill=owner tone=purple
+  %% lane S icon=server pill=observed tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant C as CLI / MCP<br/>orbit · MCP tools
+  participant G as Gateway<br/>public API
+  participant R as Rust Gateway<br/>admission · worker
+  participant S as Service API<br/>Plausible CE
+  participant N as Target Node<br/>signed executor
+  C->>G: Enable analytics
+  %%> How:
+  %%> - Use orbit instance:analytics:enable with the numeric ID, default host and timezone, and no goals.
+  G->>G: Guard and select
+  %%> How:
+  %%> - Require an active Analytics assignment, authoritative private .orbit Route on one Router, zero old tracking Routes, and pinned Router and service capabilities. Select PHP for excluded scopes before admission.
+  G->>R: Admit tracking intent
+  %%> How:
+  %%> - Bind the Instance, role, Route placement, Caddy writer generation, certificate scope and Rust owner. Idempotency replay precedes new effects.
+  G-->>C: 202 with Operation
+  %%> How:
+  %%> - Follow through the ordinary authorized Operation view.
+  R->>S: Open Plausible session<br/>GET login · POST login
+  %%> How:
+  %%> - Two bounded HTTPS calls obtain an in-memory session, then GET site settings. Require the existing matching private site and timezone.
+  S-->>R: Current site settings
+  %%> How:
+  %%> - A mismatch settles in the selected owner. This scope leaves site and goals unchanged.
+  R->>S: Verify site and stats<br/>GET settings · POST query
+  %%> How:
+  %%> - Validate the expected timezone again and prove readability with the protected Stats key. GET logout closes the session.
+  R->>N: Generate one CSR
+  %%> How:
+  %%> - One signed TLS CSR order and one receipt. Keep the key on its Router and validate CSR scope and origin.
+  R->>R: Sign the admitted CSR
+  %%> How:
+  %%> - One Gateway CA call, with the same leaf name, role and generation guard as stock.
+  loop Six certificate resources
+  R->>N: Place one leaf resource
+  %%> How:
+  %%> - Use one file.ensure order and receipt per leaf file, link or folder from the Route host plan.
+  end
+  R->>N: Check trust and Caddy
+  %%> How:
+  %%> - One CA trust order and one file digest read. Require the held regular file, reject unexpected type or digest.
+  R->>N: Publish guarded Caddy
+  %%> How:
+  %%> - One config.apply order uses the live digest, stock file bytes and typed Caddy validation/reload.
+  R->>N: Read tracked host
+  %%> How:
+  %%> - One signed probe of the private tracking endpoint confirms the admitted site over TLS.
+  N-->>R: Publication receipt
+  %%> How:
+  %%> - A lost apply response needs fenced receipt recovery or current readback before another change.
+  R->>R: Project active tracking
+  %%> How:
+  %%> - Recheck the captured placement and role before marking the Route active and recording the site binding.
+  loop Until terminal
+  C->>G: Follow the Operation
+  %%> How:
+  %%> - Use the existing authorized Operation response.
+  G-->>C: Return status and result
+  %%> How:
+  %%> - On failure preserve confirmed partial effects. Cancel and expiry keep bound owner through settlement.
+  end

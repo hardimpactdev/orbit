@@ -1,0 +1,1285 @@
+id: 6b7e6340-613c-4a0d-9e5f-2c5f86712407
+name: fw-proof-recovery
+description: >-
+  firewall.allow durable start and recovery: cases D1 to D7 of the baseline bin/firewall-netns.sh ("== durable start and
+  recovery"), in its order, on one fixture. fx only enters the fixture and drives its processes. The steps make their own
+  requests, waits and reads, and each read prints the value that its baseline check compares. Every verdict is an assert.
+  Each case also asserts one order for its run and no receipt terminated in any engine log: the baseline's closing "every
+  recovered run" checks, folded into the cases.
+version: 1
+autoContinue: false
+tags: {proof: firewall.allow, group: recovery}
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^[a-z0-9][a-z0-9-]{0,40}$'}
+    fx: {type: string, default: /home/orbit/fw-proof/fixture/fx}
+  required: [fixture]
+  additionalProperties: false
+# Conventions of the steps below:
+# - A mechanic step changes the fixture. A read step changes nothing and prints one line: the value of the baseline's check,
+#   built the way the baseline builds it. The assert after it compares that line with the expected value.
+# - A wait is a bounded poll with `allowFailure: true`. The read after it runs whether the wait succeeded or failed, so a
+#   case that did not get there is reported by its assert with what was observed.
+# - Steps find an Operation by its Idempotency-Key, as the baseline's id_for_key does.
+# - Each case's restart back to a normal serve or engine runs whatever happened before it in the case.
+jobs:
+- name: fixture-up
+  steps:
+  - name: up
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-up-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: timeout 120 "$FX" up "$FIXTURE"
+        env: &fx
+          FX: '${{ inputs.fx }}'
+          FIXTURE: '${{ inputs.fixture }}'
+          PATH: '${{ inputs.fx.split("/fixture/fx")[0] + "/artifacts/bin" + ":/usr/bin:/bin:/usr/sbin:/sbin" }}'
+          LD_LIBRARY_PATH: '${{ inputs.fx.split("/fixture/fx")[0] + "/artifacts/lib" }}'
+  - name: fixture is ready
+    dependsOn: [{step: up, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps.up.outputs.stdout.trim() == "ready " + inputs.fixture', message: the fixture did not come up, severity: high}
+
+# D1 lost start event; two reconcilers at once republish it, two engines at once take it.
+- name: D1
+  dependsOn: [{job: fixture-up, condition: {type: succeeded}}]
+  steps:
+  - name: d1-stop-engine
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d1-stop-engine-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: '"$FX" proc "$FIXTURE" stop-engine'
+        env: *fx
+  - name: d1-serve-lost
+    dependsOn: [{step: d1-stop-engine, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d1-serve-lost-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: '"$FX" proc "$FIXTURE" restart-serve start-publish-lost'
+        env: *fx
+  # Prints `<http code> <compact body>`, as the baseline's status_of and body_of read it.
+  - name: d1-post
+    dependsOn: [{step: d1-serve-lost, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d1-post-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          R=$("$FX" in "$FIXTURE" -- curl -s -w '\n%{http_code}' -H 'Content-Type: application/json' -H 'Accept: application/json' \
+              -H 'Idempotency-Key: k-d1' -X POST http://127.0.0.1:18431/api/v1/nodes/2/firewall-rules/allow \
+              -d '{"port":"9201","protocol":"tcp","source":"10.231.0.1"}')
+          printf '%s %s' "$(printf '%s\n' "$R" | tail -n1)" "$(printf '%s\n' "$R" | sed '$d' | jq -c . 2>/dev/null)"
+        env: *fx
+  - name: d1-op
+    dependsOn: [{step: d1-post, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d1-op-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: sqlite3 "$("$FX" path "$FIXTURE")/gateway.sqlite" "select id from operations where idempotency_key = 'k-d1'"
+        env: *fx
+  - name: d1-committed
+    dependsOn: [{step: d1-op, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d1-committed-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          D=$("$FX" path "$FIXTURE")
+          printf '%s:%s:%s:%s' "${POST%% *}" "$(printf '%s' "${POST#* }" | jq -r .data.status)" \
+            "$(sqlite3 "$D/gateway.sqlite" "select status || ':' || ifnull(json_extract(state, '\$.swamp_run_id'), '-') from operations where id = $OP")" \
+            "$(sqlite3 "$D/gateway.sqlite" "select status || ':' || sends || ':' || late from operation_engine_steps where operation_id = $OP")"
+        env:
+          FX: '${{ inputs.fx }}'
+          FIXTURE: '${{ inputs.fixture }}'
+          PATH: '${{ inputs.fx.split("/fixture/fx")[0] + "/artifacts/bin" + ":/usr/bin:/bin:/usr/sbin:/sbin" }}'
+          LD_LIBRARY_PATH: '${{ inputs.fx.split("/fixture/fx")[0] + "/artifacts/lib" }}'
+          OP: '${{ steps["d1-op"].outputs.stdout.trim() }}'
+          POST: '${{ steps["d1-post"].outputs.stdout.trim() }}'
+  - name: D1a
+    dependsOn: [{step: d1-committed, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["d1-committed"].outputs.stdout.trim()
+        == "202:queued:queued:engine-" + steps["d1-op"].outputs.stdout.trim() + ":pending:0:0"
+      message: 'D1a 202 queued with the run and step committed: ${{ steps["d1-committed"].outputs.stdout.trim() }}'
+      severity: high
+  # The baseline's `sleep 3.5`: no engine runs, so nothing may store a start event meanwhile.
+  - name: d1-settle
+    dependsOn: [{step: d1-committed, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d1-settle-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: sleep 3.5
+        env: *fx
+  - name: d1-stored-before
+    dependsOn: [{step: d1-settle, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d1-stored-before-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          jq -s --argjson op "$OP" '[.[] | select(.via == "jetstream" and .subject == "orbit.engine.start" and .body.operation == $op)] | length' \
+            "$("$FX" path "$FIXTURE")/tap.jsonl"
+        env: &d1
+          FX: '${{ inputs.fx }}'
+          FIXTURE: '${{ inputs.fixture }}'
+          PATH: '${{ inputs.fx.split("/fixture/fx")[0] + "/artifacts/bin" + ":/usr/bin:/bin:/usr/sbin:/sbin" }}'
+          LD_LIBRARY_PATH: '${{ inputs.fx.split("/fixture/fx")[0] + "/artifacts/lib" }}'
+          OP: '${{ steps["d1-op"].outputs.stdout.trim() }}'
+  - name: D1b
+    dependsOn: [{step: d1-stored-before, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["d1-stored-before"].outputs.stdout.trim() == "0"'
+      message: 'D1b no start event was stored: ${{ steps["d1-stored-before"].outputs.stdout.trim() }}'
+      severity: high
+  # Two one-shot reconcilers read the stalled run, then wait at the barrier before they publish.
+  - name: d1-barrier-launch
+    dependsOn: [{step: d1-stored-before, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d1-barrier-launch-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: '"$FX" barrier "$FIXTURE" launch 2'
+        env: *fx
+  - name: D1c
+    dependsOn: [{step: d1-barrier-launch, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["d1-barrier-launch"].outputs.stdout.trim() == "ready 2"'
+      message: 'D1c both reconcilers read the run as stalled before either published: ${{ steps["d1-barrier-launch"].outputs.stdout.trim() }}'
+      severity: high
+  # Two engines start and subscribe, their own reconcilers held off by a stall of 600000 ms.
+  - name: d1-engine
+    dependsOn: [{step: d1-barrier-launch, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d1-engine-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: '"$FX" proc "$FIXTURE" restart-engine "" 600000'
+        env: *fx
+  - name: d1-engine2
+    dependsOn: [{step: d1-engine, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d1-engine2-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: '"$FX" proc "$FIXTURE" start-engine2 "" 600000'
+        env: *fx
+  - name: d1-barrier-release
+    dependsOn: [{step: d1-engine2, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d1-barrier-release-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: '"$FX" barrier "$FIXTURE" release'
+        env: *fx
+  # The baseline's done_case: the run ends within 30 s, then 0.3 s for the tap.
+  - name: d1-wait
+    dependsOn: [{step: d1-barrier-release, condition: {type: succeeded}}]
+    allowFailure: true
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d1-wait-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          timeout 30 sh -c 'until "$FX" in "$FIXTURE" -- curl -sf "http://127.0.0.1:18431/api/v1/operations/$OP" | jq -e ".data.status | IN(\"succeeded\",\"failed\",\"cancelled\",\"interrupted\")" >/dev/null; do sleep 0.2; done' && sleep 0.3
+        env: *d1
+  - name: d1-republished
+    dependsOn: [{step: d1-wait, condition: &ran {type: or, conditions: [{type: succeeded}, {type: failed}]}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d1-republished-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          D=$("$FX" path "$FIXTURE")
+          grep -l "reconcile: stalled run operation=$OP " "$D/reconcile-1.log" "$D/reconcile-2.log" | wc -l
+        env: *d1
+  - name: D1d
+    dependsOn: [{step: d1-republished, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["d1-republished"].outputs.stdout.trim() == "2"'
+      message: 'D1d both reconcilers republished start-<id>: ${{ steps["d1-republished"].outputs.stdout.trim() }}'
+      severity: high
+  - name: d1-taken
+    dependsOn: [{step: d1-republished, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d1-taken-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          D=$("$FX" path "$FIXTURE")
+          printf '%s:%s' \
+            "$(jq -s --argjson op "$OP" '[.[] | select(.via == "jetstream" and .subject == "orbit.engine.start" and .body.operation == $op)] | length' "$D/tap.jsonl")" \
+            "$(grep -l "engine event subject=orbit.engine.start operation=$OP\$" "$D/engine.log" "$D/engine2.log" | wc -l)"
+        env: *d1
+  - name: D1e
+    dependsOn: [{step: d1-taken, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["d1-taken"].outputs.stdout.trim() == "1:2"'
+      message: 'D1e JetStream stored it once; both engines took it (stored:engines): ${{ steps["d1-taken"].outputs.stdout.trim() }}'
+      severity: high
+  - name: d1-won
+    dependsOn: [{step: d1-taken, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d1-won-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          D=$("$FX" path "$FIXTURE")
+          printf '%s:%s:%s:%s' \
+            "$("$FX" in "$FIXTURE" -- curl -s "http://127.0.0.1:18431/api/v1/operations/$OP" | jq -r .data.status)" \
+            "$(jq -s --arg op "$OP:ensure-0" '[.[] | select(.subject == "orbit.node.2.orders" and .body.payload.operation == $op)] | length' "$D/tap.jsonl")" \
+            "$(sqlite3 "$D/gateway.sqlite" "select sends from operation_engine_steps where operation_id = $OP")" \
+            "$("$FX" target "$FIXTURE" -- ufw status numbered | grep -c '^\[.*9201/tcp *ALLOW IN *10.231.0.1')"
+        env: *d1
+  - name: D1f
+    dependsOn: [{step: d1-won, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["d1-won"].outputs.stdout.trim() == "succeeded:1:1:1"'
+      message: 'D1f one transition won: succeeded, one order at sends 1, the rule in ufw: ${{ steps["d1-won"].outputs.stdout.trim() }}'
+      severity: high
+  # Back to one normal engine.
+  - name: d1-stop-engine2
+    dependsOn: [{step: d1-won, condition: {type: always}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d1-stop-engine2-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: '"$FX" proc "$FIXTURE" stop-engine2'
+        env: *fx
+  - name: d1-engine-normal
+    dependsOn: [{step: d1-stop-engine2, condition: {type: always}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d1-engine-normal-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: '"$FX" proc "$FIXTURE" restart-engine'
+        env: *fx
+  - name: d1-one-order
+    dependsOn:
+    - {step: d1-op, condition: {type: succeeded}}
+    - {step: d1-engine-normal, condition: *ran}
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d1-one-order-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          D=$("$FX" path "$FIXTURE")
+          printf '%s:%s' \
+            "$(jq -s --arg op "$OP:ensure-0" '[.[] | select(.subject == "orbit.node.2.orders" and .body.payload.operation == $op)] | length' "$D/tap.jsonl")" \
+            "$(cat "$D"/engine*.log | grep -c 'message terminated')"
+        env: *d1
+  - name: D1g
+    dependsOn: [{step: d1-one-order, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["d1-one-order"].outputs.stdout.trim() == "1:0"'
+      message: 'D1g one order for the run, no receipt terminated in any engine (orders:terminated): ${{ steps["d1-one-order"].outputs.stdout.trim() }}'
+      severity: high
+
+# D2 ambiguous acknowledgment: stored once, replays deduplicated or harmless.
+- name: D2
+  dependsOn:
+  - {job: fixture-up, condition: {type: succeeded}}
+  - {job: D1, condition: &ended {type: or, conditions: [{type: succeeded}, {type: failed}]}}
+  steps:
+  - name: d2-serve-acklost
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d2-serve-acklost-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: '"$FX" proc "$FIXTURE" restart-serve start-ack-lost'
+        env: *fx
+  - name: d2-post
+    dependsOn: [{step: d2-serve-acklost, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d2-post-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          R=$("$FX" in "$FIXTURE" -- curl -s -w '\n%{http_code}' -H 'Content-Type: application/json' -H 'Accept: application/json' \
+              -H 'Idempotency-Key: k-d2' -X POST http://127.0.0.1:18431/api/v1/nodes/2/firewall-rules/allow \
+              -d '{"port":"9202","protocol":"tcp","source":"10.231.0.1"}')
+          printf '%s %s' "$(printf '%s\n' "$R" | tail -n1)" "$(printf '%s\n' "$R" | sed '$d' | jq -c . 2>/dev/null)"
+        env: *fx
+  - name: D2a
+    dependsOn: [{step: d2-post, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["d2-post"].outputs.stdout.trim().split(" ")[0] == "202"'
+      message: 'D2a 202 although the acknowledgment was lost: ${{ steps["d2-post"].outputs.stdout.trim() }}'
+      severity: high
+  - name: d2-op
+    dependsOn: [{step: d2-post, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d2-op-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: sqlite3 "$("$FX" path "$FIXTURE")/gateway.sqlite" "select id from operations where idempotency_key = 'k-d2'"
+        env: *fx
+  - name: d2-wait
+    dependsOn: [{step: d2-op, condition: {type: succeeded}}]
+    allowFailure: true
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d2-wait-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          timeout 30 sh -c 'until "$FX" in "$FIXTURE" -- curl -sf "http://127.0.0.1:18431/api/v1/operations/$OP" | jq -e ".data.status | IN(\"succeeded\",\"failed\",\"cancelled\",\"interrupted\")" >/dev/null; do sleep 0.2; done' && sleep 0.3
+        env: &d2
+          FX: '${{ inputs.fx }}'
+          FIXTURE: '${{ inputs.fixture }}'
+          PATH: '${{ inputs.fx.split("/fixture/fx")[0] + "/artifacts/bin" + ":/usr/bin:/bin:/usr/sbin:/sbin" }}'
+          LD_LIBRARY_PATH: '${{ inputs.fx.split("/fixture/fx")[0] + "/artifacts/lib" }}'
+          OP: '${{ steps["d2-op"].outputs.stdout.trim() }}'
+  - name: d2-stored-once
+    dependsOn: [{step: d2-wait, condition: *ran}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d2-stored-once-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          D=$("$FX" path "$FIXTURE")
+          printf '%s:%s:%s' \
+            "$("$FX" in "$FIXTURE" -- curl -s "http://127.0.0.1:18431/api/v1/operations/$OP" | jq -r .data.status)" \
+            "$(jq -s --argjson op "$OP" '[.[] | select(.via == "jetstream" and .subject == "orbit.engine.start" and .body.operation == $op)] | length' "$D/tap.jsonl")" \
+            "$(jq -s --arg op "$OP:ensure-0" '[.[] | select(.subject == "orbit.node.2.orders" and .body.payload.operation == $op)] | length' "$D/tap.jsonl")"
+        env: *d2
+  - name: D2b
+    dependsOn: [{step: d2-stored-once, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["d2-stored-once"].outputs.stdout.trim() == "succeeded:1:1"'
+      message: 'D2b succeeded on the stored event: one stored start, one order: ${{ steps["d2-stored-once"].outputs.stdout.trim() }}'
+      severity: high
+  - name: d2-replay-same
+    dependsOn: [{step: d2-stored-once, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d2-replay-same-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: '"$FX" publish "$FIXTURE" orbit.engine.start "start-$OP" "{\"operation\":$OP}"'
+        env: *d2
+  - name: d2-replay-new
+    dependsOn: [{step: d2-replay-same, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d2-replay-new-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: '"$FX" publish "$FIXTURE" orbit.engine.start "start-$OP-after-window" "{\"operation\":$OP}"'
+        env: *d2
+  # The baseline's `sleep 1.5`: time for the engine to take both replays.
+  - name: d2-settle
+    dependsOn: [{step: d2-replay-new, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d2-settle-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: sleep 1.5
+        env: *fx
+  - name: d2-replays
+    dependsOn: [{step: d2-settle, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d2-replays-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          D=$("$FX" path "$FIXTURE")
+          printf '%s:%s:%s:%s' \
+            "$(jq -s --argjson op "$OP" '[.[] | select(.via == "jetstream" and .subject == "orbit.engine.start" and .body.operation == $op)] | length' "$D/tap.jsonl")" \
+            "$(jq -s --arg op "$OP:ensure-0" '[.[] | select(.subject == "orbit.node.2.orders" and .body.payload.operation == $op)] | length' "$D/tap.jsonl")" \
+            "$(sqlite3 "$D/gateway.sqlite" "select status || ':' || sends || ':' || late from operation_engine_steps where operation_id = $OP")" \
+            "$("$FX" in "$FIXTURE" -- curl -s "http://127.0.0.1:18431/api/v1/operations/$OP" | jq -r .data.sequence)"
+        env: *d2
+  - name: D2c
+    dependsOn: [{step: d2-replays, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["d2-replays"].outputs.stdout.trim() == "2:1:done:1:0:4"'
+      message: 'D2c a replay with the same id is not stored again; one with a new id is, and changes nothing: ${{ steps["d2-replays"].outputs.stdout.trim() }}'
+      severity: high
+  - name: d2-one-order
+    dependsOn: [{step: d2-replays, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d2-one-order-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          D=$("$FX" path "$FIXTURE")
+          printf '%s:%s' \
+            "$(jq -s --arg op "$OP:ensure-0" '[.[] | select(.subject == "orbit.node.2.orders" and .body.payload.operation == $op)] | length' "$D/tap.jsonl")" \
+            "$(cat "$D"/engine*.log | grep -c 'message terminated')"
+        env: *d2
+  - name: D2d
+    dependsOn: [{step: d2-one-order, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["d2-one-order"].outputs.stdout.trim() == "1:0"'
+      message: 'D2d one order for the run, no receipt terminated in any engine (orders:terminated): ${{ steps["d2-one-order"].outputs.stdout.trim() }}'
+      severity: high
+
+# D3 crash after the admission commit, before the start event.
+- name: D3
+  dependsOn:
+  - {job: fixture-up, condition: {type: succeeded}}
+  - {job: D2, condition: *ended}
+  steps:
+  - name: d3-serve-crash
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d3-serve-crash-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: '"$FX" proc "$FIXTURE" restart-serve crash-after-admission-commit'
+        env: *fx
+  # curl gets no answer: the code is 000 and the body empty.
+  - name: d3-post
+    dependsOn: [{step: d3-serve-crash, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d3-post-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          R=$("$FX" in "$FIXTURE" -- curl -s -w '\n%{http_code}' -H 'Content-Type: application/json' -H 'Accept: application/json' \
+              -H 'Idempotency-Key: k-d3' -X POST http://127.0.0.1:18431/api/v1/nodes/2/firewall-rules/allow \
+              -d '{"port":"9203","protocol":"tcp","source":"10.231.0.1"}')
+          printf '%s %s' "$(printf '%s\n' "$R" | tail -n1)" "$(printf '%s\n' "$R" | sed '$d' | jq -c . 2>/dev/null)"
+        env: *fx
+  # The baseline's `sleep 0.3` before it reads the committed run.
+  - name: d3-settle
+    dependsOn: [{step: d3-post, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d3-settle-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: sleep 0.3
+        env: *fx
+  - name: d3-op
+    dependsOn: [{step: d3-settle, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d3-op-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: sqlite3 "$("$FX" path "$FIXTURE")/gateway.sqlite" "select id from operations where idempotency_key = 'k-d3'"
+        env: *fx
+  - name: d3-crashed
+    dependsOn: [{step: d3-op, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d3-crashed-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          D=$("$FX" path "$FIXTURE")
+          printf '%s:%s:%s:%s' "${POST%% *}" "$("$FX" proc "$FIXTURE" alive serve)" \
+            "$(sqlite3 "$D/gateway.sqlite" "select status || ':' || ifnull(json_extract(state, '\$.swamp_run_id'), '-') from operations where id = $OP")" \
+            "$(sqlite3 "$D/gateway.sqlite" "select status || ':' || sends || ':' || late from operation_engine_steps where operation_id = $OP")"
+        env:
+          FX: '${{ inputs.fx }}'
+          FIXTURE: '${{ inputs.fixture }}'
+          PATH: '${{ inputs.fx.split("/fixture/fx")[0] + "/artifacts/bin" + ":/usr/bin:/bin:/usr/sbin:/sbin" }}'
+          LD_LIBRARY_PATH: '${{ inputs.fx.split("/fixture/fx")[0] + "/artifacts/lib" }}'
+          OP: '${{ steps["d3-op"].outputs.stdout.trim() }}'
+          POST: '${{ steps["d3-post"].outputs.stdout.trim() }}'
+  - name: D3a
+    dependsOn: [{step: d3-crashed, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["d3-crashed"].outputs.stdout.trim()
+        == "000:dead:queued:engine-" + steps["d3-op"].outputs.stdout.trim() + ":pending:0:0"
+      message: 'D3a the caller got no answer and the Gateway died; the run is committed: ${{ steps["d3-crashed"].outputs.stdout.trim() }}'
+      severity: high
+  - name: d3-serve
+    dependsOn: [{step: d3-crashed, condition: {type: always}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d3-serve-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: '"$FX" proc "$FIXTURE" restart-serve'
+        env: *fx
+  - name: d3-wait
+    dependsOn:
+    - {step: d3-op, condition: {type: succeeded}}
+    - {step: d3-serve, condition: {type: succeeded}}
+    allowFailure: true
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d3-wait-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          timeout 30 sh -c 'until "$FX" in "$FIXTURE" -- curl -sf "http://127.0.0.1:18431/api/v1/operations/$OP" | jq -e ".data.status | IN(\"succeeded\",\"failed\",\"cancelled\",\"interrupted\")" >/dev/null; do sleep 0.2; done' && sleep 0.3
+        env: &d3
+          FX: '${{ inputs.fx }}'
+          FIXTURE: '${{ inputs.fixture }}'
+          PATH: '${{ inputs.fx.split("/fixture/fx")[0] + "/artifacts/bin" + ":/usr/bin:/bin:/usr/sbin:/sbin" }}'
+          LD_LIBRARY_PATH: '${{ inputs.fx.split("/fixture/fx")[0] + "/artifacts/lib" }}'
+          OP: '${{ steps["d3-op"].outputs.stdout.trim() }}'
+  - name: d3-retry
+    dependsOn: [{step: d3-wait, condition: *ran}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d3-retry-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          R=$("$FX" in "$FIXTURE" -- curl -s -w '\n%{http_code}' -H 'Content-Type: application/json' -H 'Accept: application/json' \
+              -H 'Idempotency-Key: k-d3' -X POST http://127.0.0.1:18431/api/v1/nodes/2/firewall-rules/allow \
+              -d '{"port":"9203","protocol":"tcp","source":"10.231.0.1"}')
+          printf '%s %s' "$(printf '%s\n' "$R" | tail -n1)" "$(printf '%s\n' "$R" | sed '$d' | jq -c . 2>/dev/null)"
+        env: *fx
+  - name: d3-recovered
+    dependsOn: [{step: d3-retry, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d3-recovered-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          D=$("$FX" path "$FIXTURE")
+          printf '%s:%s:%s:%s:%s' \
+            "$("$FX" in "$FIXTURE" -- curl -s "http://127.0.0.1:18431/api/v1/operations/$OP" | jq -r .data.status)" \
+            "$(jq -s --arg op "$OP:ensure-0" '[.[] | select(.subject == "orbit.node.2.orders" and .body.payload.operation == $op)] | length' "$D/tap.jsonl")" \
+            "$("$FX" target "$FIXTURE" -- ufw status numbered | grep -c '^\[.*9203/tcp *ALLOW IN *10.231.0.1')" \
+            "${RETRY%% *}" "$(printf '%s' "${RETRY#* }" | jq -r .data.id)"
+        env:
+          FX: '${{ inputs.fx }}'
+          FIXTURE: '${{ inputs.fixture }}'
+          PATH: '${{ inputs.fx.split("/fixture/fx")[0] + "/artifacts/bin" + ":/usr/bin:/bin:/usr/sbin:/sbin" }}'
+          LD_LIBRARY_PATH: '${{ inputs.fx.split("/fixture/fx")[0] + "/artifacts/lib" }}'
+          OP: '${{ steps["d3-op"].outputs.stdout.trim() }}'
+          RETRY: '${{ steps["d3-retry"].outputs.stdout.trim() }}'
+  - name: D3b
+    dependsOn: [{step: d3-recovered, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["d3-recovered"].outputs.stdout.trim() == "succeeded:1:1:202:" + steps["d3-op"].outputs.stdout.trim()'
+      message: "D3b recovered: succeeded, one order; the caller's retry replays the same Operation: ${{ steps[\"d3-recovered\"].outputs.stdout.trim() }}"
+      severity: high
+  - name: d3-one-order
+    dependsOn: [{step: d3-recovered, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d3-one-order-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          D=$("$FX" path "$FIXTURE")
+          printf '%s:%s' \
+            "$(jq -s --arg op "$OP:ensure-0" '[.[] | select(.subject == "orbit.node.2.orders" and .body.payload.operation == $op)] | length' "$D/tap.jsonl")" \
+            "$(cat "$D"/engine*.log | grep -c 'message terminated')"
+        env: *d3
+  - name: D3c
+    dependsOn: [{step: d3-one-order, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["d3-one-order"].outputs.stdout.trim() == "1:0"'
+      message: 'D3c one order for the run, no receipt terminated in any engine (orders:terminated): ${{ steps["d3-one-order"].outputs.stdout.trim() }}'
+      severity: high
+
+# D4 crash after the start event, before the 202.
+- name: D4
+  dependsOn:
+  - {job: fixture-up, condition: {type: succeeded}}
+  - {job: D3, condition: *ended}
+  steps:
+  - name: d4-serve-crash
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d4-serve-crash-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: '"$FX" proc "$FIXTURE" restart-serve crash-after-start-publish'
+        env: *fx
+  - name: d4-post
+    dependsOn: [{step: d4-serve-crash, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d4-post-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          R=$("$FX" in "$FIXTURE" -- curl -s -w '\n%{http_code}' -H 'Content-Type: application/json' -H 'Accept: application/json' \
+              -H 'Idempotency-Key: k-d4' -X POST http://127.0.0.1:18431/api/v1/nodes/2/firewall-rules/allow \
+              -d '{"port":"9204","protocol":"tcp","source":"10.231.0.1"}')
+          printf '%s %s' "$(printf '%s\n' "$R" | tail -n1)" "$(printf '%s\n' "$R" | sed '$d' | jq -c . 2>/dev/null)"
+        env: *fx
+  - name: d4-op
+    dependsOn: [{step: d4-post, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d4-op-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: sqlite3 "$("$FX" path "$FIXTURE")/gateway.sqlite" "select id from operations where idempotency_key = 'k-d4'"
+        env: *fx
+  - name: d4-crashed
+    dependsOn: [{step: d4-op, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d4-crashed-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: printf '%s:%s' "${POST%% *}" "$("$FX" proc "$FIXTURE" alive serve)"
+        env:
+          FX: '${{ inputs.fx }}'
+          FIXTURE: '${{ inputs.fixture }}'
+          PATH: '${{ inputs.fx.split("/fixture/fx")[0] + "/artifacts/bin" + ":/usr/bin:/bin:/usr/sbin:/sbin" }}'
+          LD_LIBRARY_PATH: '${{ inputs.fx.split("/fixture/fx")[0] + "/artifacts/lib" }}'
+          POST: '${{ steps["d4-post"].outputs.stdout.trim() }}'
+  - name: D4a
+    dependsOn: [{step: d4-crashed, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["d4-crashed"].outputs.stdout.trim() == "000:dead"'
+      message: 'D4a the caller got no answer and the Gateway died: ${{ steps["d4-crashed"].outputs.stdout.trim() }}'
+      severity: high
+  - name: d4-serve
+    dependsOn: [{step: d4-crashed, condition: {type: always}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d4-serve-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: '"$FX" proc "$FIXTURE" restart-serve'
+        env: *fx
+  - name: d4-wait
+    dependsOn:
+    - {step: d4-op, condition: {type: succeeded}}
+    - {step: d4-serve, condition: {type: succeeded}}
+    allowFailure: true
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d4-wait-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          timeout 30 sh -c 'until "$FX" in "$FIXTURE" -- curl -sf "http://127.0.0.1:18431/api/v1/operations/$OP" | jq -e ".data.status | IN(\"succeeded\",\"failed\",\"cancelled\",\"interrupted\")" >/dev/null; do sleep 0.2; done' && sleep 0.3
+        env: &d4
+          FX: '${{ inputs.fx }}'
+          FIXTURE: '${{ inputs.fixture }}'
+          PATH: '${{ inputs.fx.split("/fixture/fx")[0] + "/artifacts/bin" + ":/usr/bin:/bin:/usr/sbin:/sbin" }}'
+          LD_LIBRARY_PATH: '${{ inputs.fx.split("/fixture/fx")[0] + "/artifacts/lib" }}'
+          OP: '${{ steps["d4-op"].outputs.stdout.trim() }}'
+  - name: d4-retry
+    dependsOn: [{step: d4-wait, condition: *ran}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d4-retry-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          R=$("$FX" in "$FIXTURE" -- curl -s -w '\n%{http_code}' -H 'Content-Type: application/json' -H 'Accept: application/json' \
+              -H 'Idempotency-Key: k-d4' -X POST http://127.0.0.1:18431/api/v1/nodes/2/firewall-rules/allow \
+              -d '{"port":"9204","protocol":"tcp","source":"10.231.0.1"}')
+          printf '%s %s' "$(printf '%s\n' "$R" | tail -n1)" "$(printf '%s\n' "$R" | sed '$d' | jq -c . 2>/dev/null)"
+        env: *fx
+  - name: d4-went-on
+    dependsOn: [{step: d4-retry, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d4-went-on-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          D=$("$FX" path "$FIXTURE")
+          printf '%s:%s:%s:%s:%s' \
+            "$("$FX" in "$FIXTURE" -- curl -s "http://127.0.0.1:18431/api/v1/operations/$OP" | jq -r .data.status)" \
+            "$(jq -s --argjson op "$OP" '[.[] | select(.via == "jetstream" and .subject == "orbit.engine.start" and .body.operation == $op)] | length' "$D/tap.jsonl")" \
+            "$(jq -s --arg op "$OP:ensure-0" '[.[] | select(.subject == "orbit.node.2.orders" and .body.payload.operation == $op)] | length' "$D/tap.jsonl")" \
+            "${RETRY%% *}" "$(printf '%s' "${RETRY#* }" | jq -r .data.id)"
+        env:
+          FX: '${{ inputs.fx }}'
+          FIXTURE: '${{ inputs.fixture }}'
+          PATH: '${{ inputs.fx.split("/fixture/fx")[0] + "/artifacts/bin" + ":/usr/bin:/bin:/usr/sbin:/sbin" }}'
+          LD_LIBRARY_PATH: '${{ inputs.fx.split("/fixture/fx")[0] + "/artifacts/lib" }}'
+          OP: '${{ steps["d4-op"].outputs.stdout.trim() }}'
+          RETRY: '${{ steps["d4-retry"].outputs.stdout.trim() }}'
+  - name: D4b
+    dependsOn: [{step: d4-went-on, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["d4-went-on"].outputs.stdout.trim() == "succeeded:1:1:202:" + steps["d4-op"].outputs.stdout.trim()'
+      message: 'D4b the run went on: succeeded, one stored start, one order; the retry replays it: ${{ steps["d4-went-on"].outputs.stdout.trim() }}'
+      severity: high
+  - name: d4-one-order
+    dependsOn: [{step: d4-went-on, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d4-one-order-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          D=$("$FX" path "$FIXTURE")
+          printf '%s:%s' \
+            "$(jq -s --arg op "$OP:ensure-0" '[.[] | select(.subject == "orbit.node.2.orders" and .body.payload.operation == $op)] | length' "$D/tap.jsonl")" \
+            "$(cat "$D"/engine*.log | grep -c 'message terminated')"
+        env: *d4
+  - name: D4c
+    dependsOn: [{step: d4-one-order, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["d4-one-order"].outputs.stdout.trim() == "1:0"'
+      message: 'D4c one order for the run, no receipt terminated in any engine (orders:terminated): ${{ steps["d4-one-order"].outputs.stdout.trim() }}'
+      severity: high
+
+# D5 engine crash after the step was marked sent, before its deadline and order.
+- name: D5
+  dependsOn:
+  - {job: fixture-up, condition: {type: succeeded}}
+  - {job: D4, condition: *ended}
+  steps:
+  - name: d5-engine-crash
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d5-engine-crash-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: '"$FX" proc "$FIXTURE" restart-engine crash-after-send-commit'
+        env: *fx
+  - name: d5-post
+    dependsOn: [{step: d5-engine-crash, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d5-post-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          R=$("$FX" in "$FIXTURE" -- curl -s -w '\n%{http_code}' -H 'Content-Type: application/json' -H 'Accept: application/json' \
+              -H 'Idempotency-Key: k-d5' -X POST http://127.0.0.1:18431/api/v1/nodes/2/firewall-rules/allow \
+              -d '{"port":"9205","protocol":"tcp","source":"10.231.0.1"}')
+          printf '%s %s' "$(printf '%s\n' "$R" | tail -n1)" "$(printf '%s\n' "$R" | sed '$d' | jq -c . 2>/dev/null)"
+        env: *fx
+  - name: d5-op
+    dependsOn: [{step: d5-post, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d5-op-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: sqlite3 "$("$FX" path "$FIXTURE")/gateway.sqlite" "select id from operations where idempotency_key = 'k-d5'"
+        env: *fx
+  # The baseline gives the faulted engine 5 s to die.
+  - name: d5-engine-dies
+    dependsOn: [{step: d5-op, condition: {type: succeeded}}]
+    allowFailure: true
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d5-engine-dies-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: timeout 5 sh -c 'until [ "$("$FX" proc "$FIXTURE" alive engine)" = dead ]; do sleep 0.2; done'
+        env: *fx
+  - name: d5-crashed
+    dependsOn:
+    - {step: d5-op, condition: {type: succeeded}}
+    - {step: d5-engine-dies, condition: *ran}
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d5-crashed-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          D=$("$FX" path "$FIXTURE")
+          printf '%s:%s:%s' "$("$FX" proc "$FIXTURE" alive engine)" \
+            "$(sqlite3 "$D/gateway.sqlite" "select status || ':' || sends || ':' || late from operation_engine_steps where operation_id = $OP")" \
+            "$(jq -s --arg op "$OP:ensure-0" '[.[] | select(.subject == "orbit.node.2.orders" and .body.payload.operation == $op)] | length' "$D/tap.jsonl")"
+        env: &d5
+          FX: '${{ inputs.fx }}'
+          FIXTURE: '${{ inputs.fixture }}'
+          PATH: '${{ inputs.fx.split("/fixture/fx")[0] + "/artifacts/bin" + ":/usr/bin:/bin:/usr/sbin:/sbin" }}'
+          LD_LIBRARY_PATH: '${{ inputs.fx.split("/fixture/fx")[0] + "/artifacts/lib" }}'
+          OP: '${{ steps["d5-op"].outputs.stdout.trim() }}'
+  - name: D5a
+    dependsOn: [{step: d5-crashed, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["d5-crashed"].outputs.stdout.trim() == "dead:sent:1:0:0"'
+      message: 'D5a the engine died with the step sent and nothing published: ${{ steps["d5-crashed"].outputs.stdout.trim() }}'
+      severity: high
+  - name: d5-engine
+    dependsOn: [{step: d5-crashed, condition: {type: always}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d5-engine-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: '"$FX" proc "$FIXTURE" restart-engine'
+        env: *fx
+  - name: d5-wait
+    dependsOn:
+    - {step: d5-op, condition: {type: succeeded}}
+    - {step: d5-engine, condition: {type: succeeded}}
+    allowFailure: true
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d5-wait-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          timeout 30 sh -c 'until "$FX" in "$FIXTURE" -- curl -sf "http://127.0.0.1:18431/api/v1/operations/$OP" | jq -e ".data.status | IN(\"succeeded\",\"failed\",\"cancelled\",\"interrupted\")" >/dev/null; do sleep 0.2; done' && sleep 0.3
+        env: *d5
+  - name: d5-resent
+    dependsOn: [{step: d5-wait, condition: *ran}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d5-resent-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          D=$("$FX" path "$FIXTURE")
+          printf '%s:%s:%s:%s' \
+            "$("$FX" in "$FIXTURE" -- curl -s "http://127.0.0.1:18431/api/v1/operations/$OP" | jq -r .data.status)" \
+            "$(jq -s --arg op "$OP:ensure-0" '[.[] | select(.subject == "orbit.node.2.orders" and .body.payload.operation == $op)] | length' "$D/tap.jsonl")" \
+            "$(sqlite3 "$D/gateway.sqlite" "select status || ':' || sends || ':' || late from operation_engine_steps where operation_id = $OP")" \
+            "$("$FX" target "$FIXTURE" -- ufw status numbered | grep -c '^\[.*9205/tcp *ALLOW IN *10.231.0.1')"
+        env: *d5
+  - name: D5b
+    dependsOn: [{step: d5-resent, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["d5-resent"].outputs.stdout.trim() == "succeeded:1:done:2:0:1"'
+      message: "D5b the reconciler's nudge resent it after its resend time: succeeded with one order at sends 2: ${{ steps[\"d5-resent\"].outputs.stdout.trim() }}"
+      severity: high
+  - name: d5-one-order
+    dependsOn: [{step: d5-resent, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d5-one-order-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          D=$("$FX" path "$FIXTURE")
+          printf '%s:%s' \
+            "$(jq -s --arg op "$OP:ensure-0" '[.[] | select(.subject == "orbit.node.2.orders" and .body.payload.operation == $op)] | length' "$D/tap.jsonl")" \
+            "$(cat "$D"/engine*.log | grep -c 'message terminated')"
+        env: *d5
+  - name: D5c
+    dependsOn: [{step: d5-one-order, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["d5-one-order"].outputs.stdout.trim() == "1:0"'
+      message: 'D5c one order for the run, no receipt terminated in any engine (orders:terminated): ${{ steps["d5-one-order"].outputs.stdout.trim() }}'
+      severity: high
+
+# D6 engine crash after recording the receipt, before acknowledging it.
+- name: D6
+  dependsOn:
+  - {job: fixture-up, condition: {type: succeeded}}
+  - {job: D5, condition: *ended}
+  steps:
+  - name: d6-engine-crash
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d6-engine-crash-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: '"$FX" proc "$FIXTURE" restart-engine crash-after-receipt-commit'
+        env: *fx
+  - name: d6-post
+    dependsOn: [{step: d6-engine-crash, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d6-post-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          R=$("$FX" in "$FIXTURE" -- curl -s -w '\n%{http_code}' -H 'Content-Type: application/json' -H 'Accept: application/json' \
+              -H 'Idempotency-Key: k-d6' -X POST http://127.0.0.1:18431/api/v1/nodes/2/firewall-rules/allow \
+              -d '{"port":"9206","protocol":"tcp","source":"10.231.0.1"}')
+          printf '%s %s' "$(printf '%s\n' "$R" | tail -n1)" "$(printf '%s\n' "$R" | sed '$d' | jq -c . 2>/dev/null)"
+        env: *fx
+  - name: d6-op
+    dependsOn: [{step: d6-post, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d6-op-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: sqlite3 "$("$FX" path "$FIXTURE")/gateway.sqlite" "select id from operations where idempotency_key = 'k-d6'"
+        env: *fx
+  # The baseline gives the faulted engine 10 s to die.
+  - name: d6-engine-dies
+    dependsOn: [{step: d6-op, condition: {type: succeeded}}]
+    allowFailure: true
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d6-engine-dies-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: timeout 10 sh -c 'until [ "$("$FX" proc "$FIXTURE" alive engine)" = dead ]; do sleep 0.2; done'
+        env: *fx
+  - name: d6-crashed
+    dependsOn:
+    - {step: d6-op, condition: {type: succeeded}}
+    - {step: d6-engine-dies, condition: *ran}
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d6-crashed-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          D=$("$FX" path "$FIXTURE")
+          printf '%s:%s:%s' "$("$FX" proc "$FIXTURE" alive engine)" \
+            "$(sqlite3 "$D/gateway.sqlite" "select status || ':' || sends || ':' || late from operation_engine_steps where operation_id = $OP")" \
+            "$("$FX" in "$FIXTURE" -- curl -s "http://127.0.0.1:18431/api/v1/operations/$OP" | jq -r .data.status)"
+        env: &d6
+          FX: '${{ inputs.fx }}'
+          FIXTURE: '${{ inputs.fixture }}'
+          PATH: '${{ inputs.fx.split("/fixture/fx")[0] + "/artifacts/bin" + ":/usr/bin:/bin:/usr/sbin:/sbin" }}'
+          LD_LIBRARY_PATH: '${{ inputs.fx.split("/fixture/fx")[0] + "/artifacts/lib" }}'
+          OP: '${{ steps["d6-op"].outputs.stdout.trim() }}'
+  - name: D6a
+    dependsOn: [{step: d6-crashed, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["d6-crashed"].outputs.stdout.trim() == "dead:done:1:0:running"'
+      message: 'D6a the engine died with the step done and the run open: ${{ steps["d6-crashed"].outputs.stdout.trim() }}'
+      severity: high
+  - name: d6-engine
+    dependsOn: [{step: d6-crashed, condition: {type: always}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d6-engine-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: '"$FX" proc "$FIXTURE" restart-engine'
+        env: *fx
+  - name: d6-wait
+    dependsOn:
+    - {step: d6-op, condition: {type: succeeded}}
+    - {step: d6-engine, condition: {type: succeeded}}
+    allowFailure: true
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d6-wait-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          timeout 30 sh -c 'until "$FX" in "$FIXTURE" -- curl -sf "http://127.0.0.1:18431/api/v1/operations/$OP" | jq -e ".data.status | IN(\"succeeded\",\"failed\",\"cancelled\",\"interrupted\")" >/dev/null; do sleep 0.2; done' && sleep 0.3
+        env: *d6
+  - name: d6-ended
+    dependsOn: [{step: d6-wait, condition: *ran}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d6-ended-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          D=$("$FX" path "$FIXTURE")
+          printf '%s:%s:%s' \
+            "$("$FX" in "$FIXTURE" -- curl -s "http://127.0.0.1:18431/api/v1/operations/$OP" | jq -r .data.status)" \
+            "$(sqlite3 "$D/gateway.sqlite" "select status from firewall_rules where port = '9206'")" \
+            "$("$FX" target "$FIXTURE" -- ufw status numbered | grep -c '^\[.*9206/tcp *ALLOW IN *10.231.0.1')"
+        env: *d6
+  - name: D6b
+    dependsOn: [{step: d6-ended, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["d6-ended"].outputs.stdout.trim() == "succeeded:active:1"'
+      message: 'D6b the reconciler ended it: succeeded, the rule active: ${{ steps["d6-ended"].outputs.stdout.trim() }}'
+      severity: high
+  # The receipt left unacknowledged comes back after the consumer's ack_wait (about 30 s); the baseline waits up to 45 s.
+  - name: d6-redelivered
+    dependsOn: [{step: d6-ended, condition: {type: succeeded}}]
+    allowFailure: true
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d6-redelivered-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          timeout 45 sh -c 'until [ "$(sqlite3 "$0" "$1")" = done:1:1 ]; do sleep 0.2; done' "$("$FX" path "$FIXTURE")/gateway.sqlite" \
+            "select status || ':' || sends || ':' || late from operation_engine_steps where operation_id = $OP"
+        env: *d6
+  - name: d6-late
+    dependsOn: [{step: d6-redelivered, condition: *ran}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d6-late-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          D=$("$FX" path "$FIXTURE")
+          printf '%s:%s' \
+            "$(sqlite3 "$D/gateway.sqlite" "select status || ':' || sends || ':' || late from operation_engine_steps where operation_id = $OP")" \
+            "$("$FX" in "$FIXTURE" -- curl -s "http://127.0.0.1:18431/api/v1/operations/$OP" | jq -r '"\(.data.status):\(.data.sequence)"')"
+        env: *d6
+  - name: D6c
+    dependsOn: [{step: d6-late, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["d6-late"].outputs.stdout.trim() == "done:1:1:succeeded:4"'
+      message: 'D6c the unacknowledged receipt came back after ack_wait and counted as late only: ${{ steps["d6-late"].outputs.stdout.trim() }}'
+      severity: high
+  - name: d6-one-order
+    dependsOn: [{step: d6-late, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d6-one-order-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          D=$("$FX" path "$FIXTURE")
+          printf '%s:%s' \
+            "$(jq -s --arg op "$OP:ensure-0" '[.[] | select(.subject == "orbit.node.2.orders" and .body.payload.operation == $op)] | length' "$D/tap.jsonl")" \
+            "$(cat "$D"/engine*.log | grep -c 'message terminated')"
+        env: *d6
+  - name: D6d
+    dependsOn: [{step: d6-one-order, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["d6-one-order"].outputs.stdout.trim() == "1:0"'
+      message: 'D6d one order for the run, no receipt terminated in any engine (orders:terminated): ${{ steps["d6-one-order"].outputs.stdout.trim() }}'
+      severity: high
+
+# D7 a duplicate receipt, replayed with a new message id: D1's applied receipt.
+- name: D7
+  dependsOn:
+  - {job: fixture-up, condition: {type: succeeded}}
+  - {job: D1, condition: *ended}
+  - {job: D6, condition: *ended}
+  steps:
+  - name: d7-before
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d7-before-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          D=$("$FX" path "$FIXTURE")
+          printf '%s:%s' \
+            "$("$FX" in "$FIXTURE" -- curl -s "http://127.0.0.1:18431/api/v1/operations/$OP" | jq -c '[.data.status, .data.sequence, .data.result]')" \
+            "$(sqlite3 "$D/gateway.sqlite" "select status from firewall_rules where port = '9201'")"
+        env: &d7
+          FX: '${{ inputs.fx }}'
+          FIXTURE: '${{ inputs.fixture }}'
+          PATH: '${{ inputs.fx.split("/fixture/fx")[0] + "/artifacts/bin" + ":/usr/bin:/bin:/usr/sbin:/sbin" }}'
+          LD_LIBRARY_PATH: '${{ inputs.fx.split("/fixture/fx")[0] + "/artifacts/lib" }}'
+          OP: '${{ steps["d1-op"].outputs.stdout.trim() }}'
+  - name: d7-late-before
+    dependsOn: [{step: d7-before, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d7-late-before-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: sqlite3 "$("$FX" path "$FIXTURE")/gateway.sqlite" "select late from operation_engine_steps where operation_id = $OP"
+        env: *d7
+  - name: d7-publish
+    dependsOn: [{step: d7-late-before, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d7-publish-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          "$FX" publish "$FIXTURE" orbit.receipts.2 "dup-$OP" \
+            "$(jq -s -c --arg op "$OP:ensure-0" '[.[] | select(.subject == "orbit.receipts.2" and .body.line.operation == $op and .body.line.status == "applied")][0].body' "$("$FX" path "$FIXTURE")/tap.jsonl")"
+        env: *d7
+  # The baseline waits up to 5 s for D1's late count to rise by one.
+  - name: d7-counted
+    dependsOn: [{step: d7-publish, condition: {type: succeeded}}]
+    allowFailure: true
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d7-counted-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          timeout 5 sh -c 'until [ "$(sqlite3 "$0" "$1")" = "$2" ]; do sleep 0.2; done' "$("$FX" path "$FIXTURE")/gateway.sqlite" \
+            "select status || ':' || sends || ':' || late from operation_engine_steps where operation_id = $OP" "done:1:$((LATE + 1))"
+        env:
+          FX: '${{ inputs.fx }}'
+          FIXTURE: '${{ inputs.fixture }}'
+          PATH: '${{ inputs.fx.split("/fixture/fx")[0] + "/artifacts/bin" + ":/usr/bin:/bin:/usr/sbin:/sbin" }}'
+          LD_LIBRARY_PATH: '${{ inputs.fx.split("/fixture/fx")[0] + "/artifacts/lib" }}'
+          OP: '${{ steps["d1-op"].outputs.stdout.trim() }}'
+          LATE: '${{ steps["d7-late-before"].outputs.stdout.trim() }}'
+  - name: d7-after
+    dependsOn: [{step: d7-counted, condition: *ran}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d7-after-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          D=$("$FX" path "$FIXTURE")
+          printf '%s:%s:%s' \
+            "$(sqlite3 "$D/gateway.sqlite" "select status || ':' || sends || ':' || late from operation_engine_steps where operation_id = $OP")" \
+            "$("$FX" in "$FIXTURE" -- curl -s "http://127.0.0.1:18431/api/v1/operations/$OP" | jq -c '[.data.status, .data.sequence, .data.result]')" \
+            "$(sqlite3 "$D/gateway.sqlite" "select status from firewall_rules where port = '9201'")"
+        env: *d7
+  - name: D7a
+    dependsOn: [{step: d7-after, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["d7-after"].outputs.stdout.trim()
+        == "done:1:" + string(int(steps["d7-late-before"].outputs.stdout.trim()) + 1) + ":" + steps["d7-before"].outputs.stdout.trim()
+      message: >-
+        D7a counted late; the Operation and rule unchanged: ${{ steps["d7-after"].outputs.stdout.trim() }}
+        (late before ${{ steps["d7-late-before"].outputs.stdout.trim() }}; before ${{ steps["d7-before"].outputs.stdout.trim() }})
+      severity: high
+  - name: d7-one-order
+    dependsOn: [{step: d7-after, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-d7-one-order-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          D=$("$FX" path "$FIXTURE")
+          printf '%s:%s' \
+            "$(jq -s --arg op "$OP:ensure-0" '[.[] | select(.subject == "orbit.node.2.orders" and .body.payload.operation == $op)] | length' "$D/tap.jsonl")" \
+            "$(cat "$D"/engine*.log | grep -c 'message terminated')"
+        env: *d7
+  - name: D7b
+    dependsOn: [{step: d7-one-order, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["d7-one-order"].outputs.stdout.trim() == "1:0"'
+      message: 'D7b D1 still has one order, no receipt terminated in any engine (orders:terminated): ${{ steps["d7-one-order"].outputs.stdout.trim() }}'
+      severity: high
+
+- name: fixture-down
+  dependsOn:
+  - {job: fixture-up, condition: &settled {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: D1, condition: *settled}
+  - {job: D2, condition: *settled}
+  - {job: D3, condition: *settled}
+  - {job: D4, condition: *settled}
+  - {job: D5, condition: *settled}
+  - {job: D6, condition: *settled}
+  - {job: D7, condition: *settled}
+  steps:
+  - name: down
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rec-down-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: '"$FX" down "$FIXTURE"'
+        env: *fx
+  - name: nothing is left
+    dependsOn: [{step: down, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps.down.outputs.stdout.trim() == "down " + inputs.fixture + " left=0"', message: 'fx down left processes behind: ${{ steps.down.outputs.stdout.trim() }}', severity: high}

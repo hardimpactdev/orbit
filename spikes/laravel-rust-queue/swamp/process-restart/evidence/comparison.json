@@ -1,0 +1,273 @@
+{
+  "case": "control-restart-unit",
+  "instance": {
+    "name": "gateway-rust-spike",
+    "node": "beast",
+    "id": 4225
+  },
+  "approval": {
+    "parent": "552e0deed9ab11a2e8cfc378f72ad5bc0e6dab01",
+    "commit": "8fe333d415345ce061f24a4b76dbd7d0d1609a81",
+    "chart_blob": "1115cb420c0e14d10c3f6dfc72cc2c384286f992",
+    "brief_blob": "39e0c38431d04677c67e86d29976878b016b560c"
+  },
+  "reference_commit": "0517c52bf0120bfbaa7bc8259ae76aa00abf86a4",
+  "candidate": {
+    "candidate": "fc0acb75c6b833261df2324a3bb8eb6e240a01a9",
+    "gateway": "36cd69af7b7175daa47ecda1bc6073756d2665a5",
+    "sdk": "91eb4cf5199ceab2c16861020f374b44fdc13827",
+    "release": {
+      "path": "/var/tmp/process-restart-r2-build.Nsm6OWuZ/target/release/orbit-gateway-laravel-rust-queue",
+      "sha256": "ac3cb949ee5157222a42dff55af991dde7b1e93676a3f3ee3e1d16c99ccd39e6",
+      "command": "cargo build --offline --locked --release -j 1"
+    },
+    "archive": {
+      "path": "/var/tmp/process-restart-r2-build.Nsm6OWuZ/source.tar",
+      "sha256": "7495a27c708464ea4e4d9c8a516e7f6fffc9387d3b20fba71df58bb2f2f463f2"
+    }
+  },
+  "manifest_sha256": "8033fb0bcb3b7eb2903f4a923b008e971649e5702f9b39f08d649bbec3788506",
+  "executor": {
+    "commit": "78bce7ff12126d5fce1b2d4ff2fdbcbf836558c9",
+    "sha256": "6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca"
+  },
+  "poll_interval_ms": 2000,
+  "poll_limit_ms": 180000,
+  "first_partial": {
+    "fixture": "pr-stock01",
+    "run": "e293ab60-8fde-48fc-9230-64552d6318a6",
+    "verdict": "failed",
+    "classification": "broker monitoring timed out in collector",
+    "evidence_commit": "7a594324ec"
+  },
+  "legs": {
+    "php": {
+      "fixture": "pr-stock02",
+      "run": "6f1a4735-5a27-4d12-b3d2-1b149ba04d1f",
+      "workflow": "62ef7c91-d79e-49ce-bbf3-75a23ea58d91",
+      "operation": 2,
+      "request_id": "32ecdf5f-b4d6-42a6-9cf5-86b9ab9e6959",
+      "started_at": "2026-12-02 00:17:48",
+      "dispatched_at": "2026-12-02 00:17:48",
+      "finished_at": "2026-12-02 00:17:49",
+      "accepted_to_terminal_ms": 2339,
+      "polls": 1,
+      "ssh_before": {
+        "LoadState": "loaded",
+        "ActiveState": "active",
+        "UnitFileState": "enabled",
+        "InvocationID": "6048ea519f624c58983f310ea9fc55f9",
+        "MainPID": "39"
+      },
+      "ssh_after": {
+        "LoadState": "loaded",
+        "ActiveState": "active",
+        "UnitFileState": "enabled",
+        "InvocationID": "0022d03251e4403b861620ac9544f1a3",
+        "MainPID": "61"
+      },
+      "orders": 2,
+      "receipts": 2,
+      "starts": 1,
+      "deadlines": 2,
+      "redeliveries": 0,
+      "cleanup": "down pr-stock02 left=0 unit=not-found",
+      "native_assets": {
+        "launch": {
+          "id": "7e251fb8-bc89-448b-92ee-ecfdb8e9a3cd",
+          "version": 1,
+          "file": "setup-launch-result.json"
+        },
+        "read-before": {
+          "id": "329518c8-0adc-43fe-a2e8-938c74066c36",
+          "version": 1,
+          "file": "restart-read-before-result.json"
+        },
+        "post-and-poll": {
+          "id": "ea9db65e-187b-445a-b0d7-7c44042bf3c1",
+          "version": 1,
+          "file": "restart-post-and-poll-result.json"
+        },
+        "read-after": {
+          "id": "49b9ca7f-f2ec-49e8-9b99-7eaf131dfeab",
+          "version": 1,
+          "file": "restart-read-after-result.json"
+        },
+        "correlate": {
+          "id": "ae1e6f68-5021-46ec-8926-5dfbd77b8f8c",
+          "version": 1,
+          "file": "restart-correlate-result.json"
+        },
+        "down": {
+          "id": "94242061-e329-4539-9d28-857956dcda11",
+          "version": 1,
+          "file": "cleanup-down-result.json"
+        }
+      },
+      "assertions": [
+        {
+          "job": "restart",
+          "step": "eligible-running-unit",
+          "passed": true,
+          "expr": "steps[\"read-before\"].outputs.stdout.contains(\"LoadState=loaded\\n\") && steps[\"read-before\"].outputs.stdout.contains(\"ActiveState=active\\n\") && steps[\"read-before\"].outputs.stdout.contains(\"UnitFileState=enabled\\n\") && steps[\"read-before\"].outputs.stdout.matches(\"MainPID=[1-9][0-9]*\\n\") && steps[\"read-before\"].outputs.stdout.matches(\"InvocationID=[0-9a-f]+\\n\") && steps[\"read-before\"].outputs.stdout.contains('\"competing_operations\": 0, \"attached_endpoints\": 0, \"attached_routes\": 0')",
+          "message": "An eligible installed chart-worker must already be running with a main PID and invocation.",
+          "severity": "high"
+        },
+        {
+          "job": "restart",
+          "step": "accepted",
+          "passed": true,
+          "expr": "steps[\"post-and-poll\"].outputs.stdout.contains('\"http\": 202, \"accepted\":') && steps[\"post-and-poll\"].outputs.stdout.contains('\"kind\": \"process.restart\"')",
+          "message": "Ordinary public admission must accept process.restart with HTTP 202.",
+          "severity": "high"
+        },
+        {
+          "job": "restart",
+          "step": "terminal-and-listed",
+          "passed": true,
+          "expr": "steps[\"post-and-poll\"].outputs.stdout.contains('\"poll_interval_ms\": 2000, \"limit_ms\": 180000') && steps[\"post-and-poll\"].outputs.stdout.contains('\"first_terminal\": {\"http\": 200') && steps[\"post-and-poll\"].outputs.stdout.contains('\"status\": \"succeeded\"') && steps[\"post-and-poll\"].outputs.stdout.contains('\"ready\": true') && steps[\"post-and-poll\"].outputs.stdout.contains('\"state\": \"active\"') && steps[\"post-and-poll\"].outputs.stdout.contains('\"list_http\": 200, \"process\": [{\"id\": 1') && steps[\"post-and-poll\"].outputs.stdout.contains('\"desired_state\": \"running\"') && steps[\"post-and-poll\"].outputs.stdout.contains('\"status\": \"active\"')",
+          "message": "Public polling and Process list must show the completed active, ready transition.",
+          "severity": "high"
+        },
+        {
+          "job": "restart",
+          "step": "active-enabled-replacement",
+          "passed": true,
+          "expr": "steps[\"read-after\"].outputs.stdout.contains(\"LoadState=loaded\") && steps[\"read-after\"].outputs.stdout.contains(\"ActiveState=active\") && steps[\"read-after\"].outputs.stdout.contains(\"UnitFileState=enabled\") && steps[\"read-after\"].outputs.stdout.matches(\"MainPID=[1-9][0-9]*\") && steps[\"read-after\"].outputs.stdout.matches(\"InvocationID=[0-9a-f]+\")",
+          "message": "Independent SSH must observe the replacement unit loaded, active and enabled with a PID.",
+          "severity": "high"
+        },
+        {
+          "job": "restart",
+          "step": "signed-orders-and-receipts",
+          "passed": true,
+          "expr": "steps.correlate.outputs.stdout.contains('\"worker_owner\": \"' + inputs.owner + '\"') && steps.correlate.outputs.stdout.contains('\"signed_orders\": 2, \"output_receipts\": 2') && steps.correlate.outputs.stdout.contains('\"old_invocation_matches\": true, \"replacement_invocation_matches\": true') && steps.correlate.outputs.stdout.contains('\"starts\": 1, \"deadlines\": 2, \"duplicate_deliveries\": 0') && steps.correlate.outputs.stdout.contains('\"journal_records\": 7, \"fences\": 0')",
+          "message": "Two signed orders and separately verified output receipts must pin and replace the independent SSH invocation.",
+          "severity": "high"
+        },
+        {
+          "job": "cleanup",
+          "step": "cleaned",
+          "passed": true,
+          "expr": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0 unit=not-found\" || (steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0 unit=fixture-not-created\")",
+          "message": "The disposable unit, private files and namespace must be gone.",
+          "severity": "high"
+        }
+      ]
+    },
+    "rust": {
+      "fixture": "pr-rust01",
+      "run": "d935b63b-73e3-4cef-9c4a-6eb908da8c8e",
+      "workflow": "62ef7c91-d79e-49ce-bbf3-75a23ea58d91",
+      "operation": 2,
+      "request_id": "376a3084-5f07-4a8c-9d5d-abda9a57b782",
+      "started_at": "2026-12-02 00:49:05",
+      "dispatched_at": "2026-12-02 00:49:05",
+      "finished_at": "2026-12-02 00:49:09",
+      "accepted_to_terminal_ms": 6096,
+      "polls": 3,
+      "ssh_before": {
+        "LoadState": "loaded",
+        "ActiveState": "active",
+        "UnitFileState": "enabled",
+        "InvocationID": "9742faef434a45019d49d45f99d329e0",
+        "MainPID": "39"
+      },
+      "ssh_after": {
+        "LoadState": "loaded",
+        "ActiveState": "active",
+        "UnitFileState": "enabled",
+        "InvocationID": "de889bc808a04993b4e7262cf4258e7a",
+        "MainPID": "60"
+      },
+      "orders": 2,
+      "receipts": 2,
+      "starts": 1,
+      "deadlines": 2,
+      "redeliveries": 0,
+      "cleanup": "down pr-rust01 left=0 unit=not-found",
+      "native_assets": {
+        "launch": {
+          "id": "2004ce69-7461-426c-8672-3362734929ec",
+          "version": 1,
+          "file": "setup-launch-result.json"
+        },
+        "read-before": {
+          "id": "187c0b75-fa5d-4a80-b630-36070611f8b3",
+          "version": 1,
+          "file": "restart-read-before-result.json"
+        },
+        "post-and-poll": {
+          "id": "232ba84b-e6bc-4843-bb8e-403164d5f80a",
+          "version": 1,
+          "file": "restart-post-and-poll-result.json"
+        },
+        "read-after": {
+          "id": "52af6518-c128-4eec-95d7-faa879c98b2b",
+          "version": 1,
+          "file": "restart-read-after-result.json"
+        },
+        "correlate": {
+          "id": "2936e29b-3bcf-40fa-9b59-b58577555cd9",
+          "version": 1,
+          "file": "restart-correlate-result.json"
+        },
+        "down": {
+          "id": "858a560b-cd21-4c1e-9d83-399dc50f21d2",
+          "version": 1,
+          "file": "cleanup-down-result.json"
+        }
+      },
+      "assertions": [
+        {
+          "job": "restart",
+          "step": "eligible-running-unit",
+          "passed": true,
+          "expr": "steps[\"read-before\"].outputs.stdout.contains(\"LoadState=loaded\\n\") && steps[\"read-before\"].outputs.stdout.contains(\"ActiveState=active\\n\") && steps[\"read-before\"].outputs.stdout.contains(\"UnitFileState=enabled\\n\") && steps[\"read-before\"].outputs.stdout.matches(\"MainPID=[1-9][0-9]*\\n\") && steps[\"read-before\"].outputs.stdout.matches(\"InvocationID=[0-9a-f]+\\n\") && steps[\"read-before\"].outputs.stdout.contains('\"competing_operations\": 0, \"attached_endpoints\": 0, \"attached_routes\": 0')",
+          "message": "An eligible installed chart-worker must already be running with a main PID and invocation.",
+          "severity": "high"
+        },
+        {
+          "job": "restart",
+          "step": "accepted",
+          "passed": true,
+          "expr": "steps[\"post-and-poll\"].outputs.stdout.contains('\"http\": 202, \"accepted\":') && steps[\"post-and-poll\"].outputs.stdout.contains('\"kind\": \"process.restart\"')",
+          "message": "Ordinary public admission must accept process.restart with HTTP 202.",
+          "severity": "high"
+        },
+        {
+          "job": "restart",
+          "step": "terminal-and-listed",
+          "passed": true,
+          "expr": "steps[\"post-and-poll\"].outputs.stdout.contains('\"poll_interval_ms\": 2000, \"limit_ms\": 180000') && steps[\"post-and-poll\"].outputs.stdout.contains('\"first_terminal\": {\"http\": 200') && steps[\"post-and-poll\"].outputs.stdout.contains('\"status\": \"succeeded\"') && steps[\"post-and-poll\"].outputs.stdout.contains('\"ready\": true') && steps[\"post-and-poll\"].outputs.stdout.contains('\"state\": \"active\"') && steps[\"post-and-poll\"].outputs.stdout.contains('\"list_http\": 200, \"process\": [{\"id\": 1') && steps[\"post-and-poll\"].outputs.stdout.contains('\"desired_state\": \"running\"') && steps[\"post-and-poll\"].outputs.stdout.contains('\"status\": \"active\"')",
+          "message": "Public polling and Process list must show the completed active, ready transition.",
+          "severity": "high"
+        },
+        {
+          "job": "restart",
+          "step": "active-enabled-replacement",
+          "passed": true,
+          "expr": "steps[\"read-after\"].outputs.stdout.contains(\"LoadState=loaded\") && steps[\"read-after\"].outputs.stdout.contains(\"ActiveState=active\") && steps[\"read-after\"].outputs.stdout.contains(\"UnitFileState=enabled\") && steps[\"read-after\"].outputs.stdout.matches(\"MainPID=[1-9][0-9]*\") && steps[\"read-after\"].outputs.stdout.matches(\"InvocationID=[0-9a-f]+\")",
+          "message": "Independent SSH must observe the replacement unit loaded, active and enabled with a PID.",
+          "severity": "high"
+        },
+        {
+          "job": "restart",
+          "step": "signed-orders-and-receipts",
+          "passed": true,
+          "expr": "steps.correlate.outputs.stdout.contains('\"worker_owner\": \"' + inputs.owner + '\"') && steps.correlate.outputs.stdout.contains('\"signed_orders\": 2, \"output_receipts\": 2') && steps.correlate.outputs.stdout.contains('\"old_invocation_matches\": true, \"replacement_invocation_matches\": true') && steps.correlate.outputs.stdout.contains('\"starts\": 1, \"deadlines\": 2, \"duplicate_deliveries\": 0') && steps.correlate.outputs.stdout.contains('\"journal_records\": 7, \"fences\": 0')",
+          "message": "Two signed orders and separately verified output receipts must pin and replace the independent SSH invocation.",
+          "severity": "high"
+        },
+        {
+          "job": "cleanup",
+          "step": "cleaned",
+          "passed": true,
+          "expr": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0 unit=not-found\" || (steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0 unit=fixture-not-created\")",
+          "message": "The disposable unit, private files and namespace must be gone.",
+          "severity": "high"
+        }
+      ]
+    }
+  }
+}

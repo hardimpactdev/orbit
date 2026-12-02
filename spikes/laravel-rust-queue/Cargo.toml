@@ -1,0 +1,30 @@
+# Spike: SendOperationOverdueAlert on laravel-rust 0.1.1's native queue (Redis), on a dedicated queue. See README.md.
+[workspace]
+
+[package]
+name = "orbit-gateway-laravel-rust-queue"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+[dependencies]
+# The executor's own order, rule input and receipt types (the firewall.allow engine spike).
+orbit-executor-core = { path = "../../apps/agent/crates/executor-core" }
+async-nats = { version = "=0.51.0", default-features = false, features = ["ring", "jetstream", "nkeys", "nuid", "server_2_10", "server_2_11", "server_2_12", "server_2_14"] }
+base64 = "0.22"
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
+futures-util = "0.3"
+getrandom = "0.3"
+laravel-rust = { version = "=0.1.1", default-features = false, features = ["redis", "database-sqlite"] }
+libsqlite3-sys = { version = "=0.40.0", default-features = false }
+hex = "0.4"
+hmac = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+tracing = "0.1"
+tokio = { version = "1", features = ["net", "io-util", "signal", "macros", "process", "sync", "time"] }
+pcre2 = "0.2"
+uuid = { version = "1", features = ["v4"] }

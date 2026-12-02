@@ -1,0 +1,60 @@
+{
+  "build_source": "311bf3d21bdff76e2773465fed95a62a3075d29d",
+  "tree": "93b4363d9fadabe0bbd4fe437d257d6220d53020",
+  "elf_sha256": "a99f3928fca5bb8a51f54ca2801c792bbc22440b87cd81fc8ac65dc735ec8572",
+  "elf_build_id": "2a97562529423cbc16a23161eebf9272f8b58363",
+  "compiler_released_utc": "2026-12-02T12:27:23Z",
+  "reservations": [
+    {
+      "case": "disconnect",
+      "ready": true,
+      "php_wal_snapshot": true,
+      "competing_sqlite_writer_blocked": true,
+      "php_close_only_retained_flock": true,
+      "settled_rollback": true
+    },
+    {
+      "case": "timeout",
+      "ready": true,
+      "php_wal_snapshot": true,
+      "competing_sqlite_writer_blocked": true,
+      "php_close_only_retained_flock": true,
+      "settled_rollback": true
+    }
+  ],
+  "regression": {
+    "candidate_commit": true,
+    "public_payload_replay": true,
+    "key_conflict": true,
+    "stock_notices": [
+      [
+        "operation.created",
+        "orbit",
+        "queued",
+        1
+      ],
+      [
+        "operation.updated",
+        "operation.1",
+        "succeeded",
+        2
+      ],
+      [
+        "operation.updated",
+        "orbit",
+        "succeeded",
+        2
+      ]
+    ],
+    "activity_rows": 3,
+    "exact_delete": true,
+    "php_product_http_or_queue_calls": 0,
+    "observed_write_nodes": [
+      1
+    ],
+    "expected_write_nodes": [
+      1
+    ],
+    "complete_projection": true
+  }
+}

@@ -1,0 +1,81 @@
+sequenceDiagram
+  %% Proposed Rust owner for an explicit, published private Route moving from checkout A to B on one serving Node.
+  %% PHP trace at 0517c52bf0. Shared create publisher at 679fced02f. The whole-file Caddy step is blocked at these pins.
+  %% status: draft
+  %% command: route:target:set
+  %% kind: route.target_set
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=executes tone=purple
+  %% lane N icon=server pill=target tone=amber
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as PHP Gateway<br/>API · subscriber
+  participant EN as Rust Gateway<br/>handler and worker
+  participant N as Serving Node<br/>executor · Caddy
+  CLI->>GW: route:target:set<br/>ROUTE TARGET
+  %%> Command:
+  %%> - The CLI sends PUT /api/v1/routes/{route}/target with B's instance_id. MCP dispatches the same request. The explicit hostname already serves A under the Node TLD.
+  GW->>EN: Forward authorized request<br/>selected Route handler
+  %%> - PHP authenticates the peer, checks its directed grant to the Route owner and selects the private handler. Forward caller and request identity. This chart describes the proposed Rust binding.
+  Note over EN: Bind B and capture sites<br/>one admission transaction
+  %%> - Lock both environment owners and recheck the Route and target. A must be detachable, the Route mutable, and B active, on the same Project and eligible for this web root.
+  %%> - Save A's ID, bind B at position zero, reconstruct A's site in the prior catalog and render B with the existing Route publication planner. Keep unrelated sites in the whole-Node file.
+  Note over EN: Hold serving Node<br/>bind Operation and steps
+  %%> - Commit the target, admitted plan, leaf scope and version, owner and step dependencies together. An overlapping whole-file writer waits, oldest conflicting waiter first. Start only with the exclusive serving-Node hold.
+  %%> - Use publish.site_nodes for this phase. The PHP reference hold collector misses this list. Rust needs every planned host action and feature, including the missing Caddy behavior described below, to enable this path.
+  EN-->>GW: Return committed Operation<br/>route.target_set · Rust owner
+  %%> - PHP can read the stored association immediately. The Node still serves A until publication changes it.
+  GW-->>CLI: 202 Accepted<br/>Operation and request metadata
+  %%> - HTTP returns data and meta. MCP includes the Operation and operation-show poll hint. Polling can begin here.
+  GW->>EN: Deliver durable start<br/>PHP bus subscriber
+  %%> - After commit, the engine start carries the Operation ID. The subscriber routes it by stored owner across restarts or handler changes. Rust advances the bound graph.
+  %%> - Every Node action below has its own signed order. The Node verifies it and returns its outcome over its authenticated receipt subject. Rust persists the matching result before advancing dependent work.
+  par Resolve site accounts
+    EN->>N: Read site accounts<br/>account.read
+    %%> - The publisher resolves each required user, primary group and home for pool rendering and account copies.
+  and Inspect the managed root
+    EN->>N: Read trust anchor<br/>file.read
+    %%> - Read the anchor state and digest independently of the account reads. Neither read changes the Node.
+  end
+  Note over EN: Check both read results<br/>accounts · trustcheck
+  %%> - The shared graph waits for all required accounts to resolve and the anchor to be absent or match the admitted root before sending the CSR order.
+  EN->>N: Make leaf key and CSR<br/>tls.ensure_csr · tls.csr_input
+  %%> - Use the admitted version directory, root:caddy 0750, key 0640, CN=Orbit and this hostname's SAN. The RSA key and all key copies stay on this Node.
+  N-->>GW: Return public CSR<br/>NATS RECEIPTS
+  %%> - The receipt identifies the Operation and sent CSR step on this Node. Only the public request leaves it.
+  GW->>EN: Deliver matching receipt<br/>bound Rust worker
+  %%> - The subscriber acknowledges handled delivery after the worker records it. Match Node, Operation, step, action and target. Later orders use the same receipt path.
+  Note over EN: Sign admitted CSR<br/>certificate.sign · Gateway
+  %%> - Verify the CSR and admitted identity, hostname and root hash. Use the CA private key on the Gateway and persist the public signed leaf for the site steps.
+  opt Admitted URL or link rows
+    EN->>N: Apply app URL and links<br/>dotenv.ensure · file.ensure
+    %%> - Use the captured APP_URL row and account-owned link targets after signing. Instance setup already granted access to the checkouts.
+  end
+  opt Admitted shared PHP pool rows
+    EN->>N: Apply tested PHP pools<br/>read · apply · enable · reload
+    %%> - Read each pool digest, remove a reported pool symlink if needed, guard and install the rendered files with config.apply and run php-fpm -t. Then systemd.unit.ensure enables and starts the units. A guarded config.apply reloads them.
+    %%> - Account home and group come from the read receipts. Each subsequent step waits for the preceding result.
+  end
+  EN->>N: Install leaf and copies<br/>file.ensure · per path
+  %%> - Install cert.pem and the Node's current link, create the account version directory, copy the key locally with source_path, install the account certificate and set its current link.
+  EN->>N: Converge Node trust<br/>ca.trust.ensure
+  %%> - Use the admitted public root. The publisher waits for the certificate files, links and trust receipt before inspecting the live Caddyfile.
+  EN->>N: Read live Caddyfile<br/>file.read · under serving hold
+  %%> - Compare the observed file type and digest with the captured prior catalog. Preserve the live entry through candidate validation, including a symlink in its place.
+  Note over N: Caddy publication blocked<br/>validated inode required
+  %%> - Stock stages a sibling root:caddy 0640 and validates it as caddy. If bytes or metadata differ, it renames that exact inode into place. It keeps a matching live inode and reloads in either case.
+  %%> - The registered config.apply writes live before validating and restores on failure. file.ensure can copy bytes but cannot promote the validated inode. The executor has no registered action or feature for this step.
+  alt Compatible publish receipt required
+    Note over EN: Success projection blocked<br/>ready=true · original route_id
+    %%> - A matching applied receipt for the completed reload would finish the Operation and release its hold. B stays bound and the development Route retains its status. The independent HTTPS GET belongs to the proof.
+  else A dispatched step fails
+    Note over EN: Record error and step<br/>binding stays on B
+    %%> - Map CSR, sign and site failures to the stock step labels and codes. Persist the terminal failure and free the hold on settlement, respecting the timeout rule for an unconfirmed stop. An unsupported design step generates no runtime receipt.
+  end
+  loop Poll until terminal
+    CLI->>GW: operation:show OPERATION
+    %%> - Read the original Operation through the public Gateway regardless of the current Route handler selection.
+    GW-->>CLI: Return status and result<br/>same Operation ID
+    %%> - On a successful future run the Route read must still show its original ID, hostname and private publication, with B as its sole target.
+  end

@@ -1,0 +1,51 @@
+sequenceDiagram
+  %% Optimized R1. PHP and documentation source e41b21770bcdcebab1299b8476b61246484a48c5.
+  %% status: draft
+  %% command: tool:apt-repository-remove
+  %% kind: tool.apt_repository_remove
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant N as Target Node<br/>executor
+  CLI->>GW: tool:apt-repository-remove<br/>REPOSITORY
+  %%> Input:
+  %%> - DELETE /api/v1/apt-repositories/{repository} resolves the Node from the record or keyed prior receipt. The generated MCP tool and CLI use the active-peer ToolOwning boundary.
+  Note over GW: Validate name and scope
+  %%> Requirements:
+  %%> - Require Tool-managed Linux and no referencing Tool, even unowned or failed. Check owning Node and APT idle scope, and retain the prior row and deciding Operation for never-ran recovery.
+  Note over GW: Qualify before effects
+  %%> Requirements:
+  %%> - Only the named managed paths, approved APT profile and pinned read/write capabilities. Require file metadata and absence of an independent Linux Homebrew prefix with four bounded signed preflight reads. Those reads can overlap. Recheck the plan under the common APT fence.
+  %%> - Require matching ownership of the three expected files or known absence. Reject foreign path data. The deletion contract must guard the observed revision.
+  GW->>EN: Bind the repository hold
+  %%> How:
+  %%> - Claim the exact repository and APT Tool scope under the bound owner; block all overlapping Tool and Node-converge writers. Save the previous receipt state.
+  GW-->>CLI: 202 Accepted<br/>Operation data
+  %%> Result:
+  %%> - Keep the repository adding/removing until the owner projects the verified result. A keyed replay sends zero new reads and writes.
+  EN->>N: Withdraw the source<br/>ORDERS · guarded absence
+  %%> On the Node:
+  %%> - Remove only the owned deb822 source, retaining its guard to prevent deletion of a replacement.
+  EN->>N: Remove keyring and pins<br/>ORDERS · two absences
+  %%> On the Node:
+  %%> - After source retirement, remove its exact keyring and preferences. The two independent resources can proceed together, subject to Node fence serialization. Preserve the package database.
+  N-->>EN: Deliver three receipts
+  %%> Result:
+  %%> - Require all recorded steps to settle. A partial failure keeps the record and any verified partial work for recovery.
+  EN->>N: Verify all three paths<br/>ORDERS · three file reads
+  %%> Why:
+  %%> - Read paths independently after the writes. Require absence of source, keyring and preferences.
+  N-->>EN: Deliver check results
+  %%> Result:
+  %%> - The ordinary path uses four preflight reads, three writes and three end-check reads. No package or index work follows.
+  Note over EN: Project and release
+  %%> Result:
+  %%> - Delete the record only when all three absences are proved. Preserve the safe code and prior owner on proven no dispatch. Keep the saved owner and hold through ambiguous outcomes.
+  CLI->>GW: operation:show ID
+  %%> Input:
+  %%> - Read the authorized terminal result with repository name, status and safe error code.

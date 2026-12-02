@@ -1,0 +1,28 @@
+id: 17727c2b-4a46-4985-8a17-6973bfd89be3
+name: exporter-disable-stock-evidence
+version: 1
+description: Validate preserved observations from the original stock Metrics exporter case without another API request.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^md3-stock[0-9]+$'}
+  required: [fixture]
+jobs:
+- name: stock
+  steps:
+  - name: preserved-observations
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "md3-stock-evidence-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env: {FIXTURE: '${{ inputs.fixture }}'}
+        run: '/home/orbit/metrics-exporter-r3-disable-81337f55/proof/run-step "$FIXTURE" stock verify-saved'
+  - name: ordinary-delete-evidence
+    dependsOn: [{step: preserved-observations, condition: {type: succeeded}}]
+    task:
+      type: assert
+      severity: high
+      expr: 'steps["preserved-observations"].outputs.stdout.contains("original_stock_receipt=yes original_native_terminal=yes host_unchanged=yes cleanup_verified=yes")'
+      message: The original receipt, recorded stock workflow, unchanged host and cleanup agree.

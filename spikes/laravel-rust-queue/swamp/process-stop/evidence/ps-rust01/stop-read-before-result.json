@@ -1,0 +1,55 @@
+{
+  "predicate": "behavior(\"ps-before-ps-rust01\") && name == \"result\"",
+  "results": [
+    {
+      "id": "597c5865-e2a2-423d-ad05-f88b005c1a0c",
+      "name": "result",
+      "version": 1,
+      "isLatest": true,
+      "createdAt": "2026-12-01T23:02:48.292Z",
+      "namespace": "",
+      "tags": {
+        "type": "resource",
+        "specName": "result",
+        "modelName": "ps-before-ps-rust01",
+        "source": "step-output",
+        "workflow": "process-stop",
+        "workflowId": "b714df3c-a59f-4323-bffd-acb95ab9a027",
+        "workflowRunId": "1cff3963-a650-43f0-b2f7-44ba857dee44",
+        "job": "stop",
+        "step": "read-before",
+        "initiatedBy": "user:nckrtl",
+        "_swamp.kind": "resource"
+      },
+      "modelName": "ps-before-ps-rust01",
+      "modelId": "301d7e93-3bca-4e7a-909e-39c33bbddd9d",
+      "modelType": "command/shell",
+      "specName": "result",
+      "dataType": "resource",
+      "contentType": "application/json",
+      "lifetime": "infinite",
+      "garbageCollection": 10,
+      "lifecycle": "active",
+      "ownerType": "model-method",
+      "streaming": false,
+      "size": 529,
+      "path": "",
+      "ownerRef": "301d7e93-3bca-4e7a-909e-39c33bbddd9d",
+      "workflowRunId": "1cff3963-a650-43f0-b2f7-44ba857dee44",
+      "workflowName": "process-stop",
+      "jobName": "stop",
+      "stepName": "read-before",
+      "source": "step-output",
+      "content": {
+        "exitCode": 0,
+        "executedAt": "2026-12-01T23:02:48.290Z",
+        "command": "/home/orbit/ps-stop-0454/proof/run-step \"$N\" \"$O\" \"$R\" before",
+        "durationMs": 314,
+        "stdout": "LoadState=loaded\nActiveState=active\nUnitFileState=enabled\nInvocationID=b62f0a8e65c4471bba8d3462cee69a0f\nMainPID=39\n{\"process_id\": 1, \"node_id\": 2, \"process\": [\"chart-worker\", \"systemd\", \"running\", \"active\", \"app-dev\", \"linux\", \"active\", \"active\"], \"competing_operations\": 0, \"attached_endpoints\": 0, \"attached_routes\": 0}",
+        "stderr": ""
+      }
+    }
+  ],
+  "total": 1,
+  "limited": false
+}

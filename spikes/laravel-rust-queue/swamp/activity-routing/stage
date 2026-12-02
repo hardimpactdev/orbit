@@ -1,0 +1,45 @@
+#!/bin/bash
+# Stage a new private native repository on the proved development instance.
+set -euo pipefail
+source /etc/orbit/instance
+[[ $ORBIT_INSTANCE_ID == 4225 && $ORBIT_NODE == beast && $ORBIT_INSTANCE == gateway-rust-spike ]]
+base=$(git rev-parse 'cc4e222e48^{commit}')
+candidate=$(git rev-parse "${1:?candidate source revision}^{commit}")
+target=${2:?Activity-only Cargo target directory}
+[[ $target == /* && $target != *fw-routing* && $target != *firewall* ]]
+[[ $(git rev-parse HEAD) == "$candidate" ]]
+git merge-base --is-ancestor "$base" "$candidate"
+git diff --exit-code "$candidate" -- spikes/laravel-rust-queue/src spikes/laravel-rust-queue/Cargo.{lock,toml} apps/agent/crates/executor-core
+(cd spikes/laravel-rust-queue && CARGO_TARGET_DIR="$target" cargo build --release --locked --offline)
+bundle=/home/orbit/activity-proof-4225
+remote() { sudo -n incus exec nested-gateway -- runuser -u orbit -- "$@"; }
+remote mkdir -m 700 "$bundle"
+remote mkdir "$bundle/stock" "$bundle/candidate"
+# Start each PHP tree at its actual revision, including the SDK path dependency.
+git archive "$base" apps/gateway apps/cli packages/php-sdk | remote tar -xf - -C "$bundle/stock"
+git archive "$candidate" apps/gateway packages/php-sdk | remote tar -xf - -C "$bundle/candidate"
+src=spikes/laravel-rust-queue
+git archive "$candidate:$src/swamp/activity-routing" | remote tar -xf - -C "$bundle"
+git archive "$candidate:$src/http" fixtures.sql list-fixtures.sql | remote tar -xf - -C "$bundle"
+remote sh -c 'cat > "$1/rust-gateway" && chmod 700 "$1/rust-gateway"' sh "$bundle" < "$target/release/orbit-gateway-laravel-rust-queue"
+remote bash -eu -c '
+cd "$1"
+gw=/home/orbit/fw-proof/routing-normal/php/apps/gateway
+cli=/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/cli/apps/cli
+# Only copy runtime dependencies and the generated catalogue from the pinned archive.
+for release in stock candidate; do
+    dest=$release/apps/gateway
+    cmp "$dest/composer.lock" "$gw/composer.lock"
+    cp -a --reflink=auto "$gw/vendor" "$dest/"
+    mkdir -p "$dest/resources/mcp"
+    cp "$gw/resources/mcp/tools.json" "$dest/resources/mcp/"
+done
+cmp stock/apps/cli/composer.lock "$cli/composer.lock"
+cp -a --reflink=auto "$cli/vendor" stock/apps/cli/
+export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
+swamp repo init repo --tool none --no-vault --json
+cp workflow-activity-ingress.yaml repo/workflows/
+printf "%s\n%s\n" "$2" "$3" > sources
+sha256sum sources rust-gateway run probe.py stage repo/workflows/workflow-activity-ingress.yaml fixtures.sql list-fixtures.sql \
+    stock/apps/cli/{orbit,composer.lock} {stock,candidate}/apps/gateway/{public/index.php,bootstrap/app.php,composer.lock,config/orbit.php,routes/api/activity.php,app/Http/Middleware/RouteRustFamily.php,resources/mcp/tools.json} > inputs.sha256
+' bash "$bundle" "$base" "$candidate"

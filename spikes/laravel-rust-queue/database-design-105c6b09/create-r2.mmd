@@ -1,0 +1,64 @@
+sequenceDiagram
+  %% Candidate design from pinned PHP. See create-r2.md.
+  %% status: draft
+  %% command: database:create
+  %% kind: database.create
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane R icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant CLI as CLI / MCP<br/>orbit · API
+  participant GW as Gateway<br/>PHP admission
+  participant R as Rust Gateway<br/>operation worker
+  participant N as Database Node<br/>signed executor
+  CLI->>GW: database:create SLUG<br/>--server=SERVER
+  %%> Command:
+  %%> - `orbit database:create SLUG --server=SERVER`
+  %%> - syntax: `orbit database:create SLUG --server=SERVER`
+  Note over GW: Select and bind plan
+  %%> Requirements:
+  %%> - Select one fresh standalone PostgreSQL database with inherited locale and no test pool.
+  %%> - Bind the backend before reservation. Require the exact-run host session and every planned credential, identity and ACL capability.
+  GW-->>CLI: 202 Accepted<br/>OPERATION
+  %%> Result:
+  %%> - Return the committed Operation ID for ordinary polling.
+  GW->>R: Wake bound worker
+  %%> Inputs:
+  %%> - Load the persisted target, revision, capabilities and exact sequence. Sign one order per resource call.
+  R->>N: Bind Docker run and TCP<br/>read plus session guard
+  %%> How:
+  %%> - Pin full container ID and start instant. Prove the private address and port lead to that run, and hold the mapping across all client calls.
+  %%> - Stage the sealed admin credential in a protected host file under the same lease.
+  R->>N: Preflight both names<br/>separate catalog reads
+  %%> How:
+  %%> - Check role and database absence under the cluster and namespace fence. A matching name alone authorizes no adoption.
+  R->>N: Create role and set login<br/>two separate orders
+  %%> How:
+  %%> - Use role.ensure for the five unprivileged flags. Capture the exact role OID, then use a separate guarded credential order to set the sealed SCRAM verifier.
+  R->>N: Create owned database<br/>postgres.database.ensure
+  %%> How:
+  %%> - Ensure present with the admitted owner name and inherited locale. Independently confirm the database and owner OIDs while name reservations are held.
+  R->>N: Apply database and schema<br/>separate ACL orders
+  %%> How:
+  %%> - Revoke database PUBLIC rights. Separately revoke schema PUBLIC CREATE and ensure the owner has the stock public-schema rights.
+  R->>N: Attest the owner login<br/>fresh SCRAM session
+  %%> How:
+  %%> - Authenticate with the issued credential. Check the bound run, database and owner OIDs without returning authentication material.
+  alt Confirmed outcome
+  Note over GW,R: Project terminal result
+  %%> Result:
+  %%> - Commit backend active and broadcast the Connection only from correlated identity, ACL and login evidence.
+  else Refusal or uncertain effect
+  Note over GW,R: Settle failure
+  %%> Result:
+  %%> - Keep the admitted intent and exact partial evidence. Release host secrets and fences after quiescence. Leave unresolved or foreign objects untouched.
+  end
+  loop Until terminal
+  CLI->>GW: operation:show OPERATION
+  %%> How:
+  %%> - Read the authorized Operation through the normal endpoint.
+  GW-->>CLI: Status and result
+  %%> Returns:
+  %%> - Return its stock public result or bounded error.
+  end

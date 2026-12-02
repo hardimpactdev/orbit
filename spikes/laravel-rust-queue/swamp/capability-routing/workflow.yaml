@@ -1,0 +1,53 @@
+id: fff2de7e-ea4d-40c8-a508-dc5b88af5002
+name: firewall-capability-handoff
+version: 1
+description: Follow one Node as its executor gains the firewall family and two public Operations cross that boundary.
+inputs:
+  type: object
+  properties:
+    release: {type: string, enum: [stock, candidate]}
+    timing: {type: string, enum: [queued, bound]}
+    fixture: {type: string, pattern: '^wr-cap-[a-z0-9]{1,10}$'}
+  required: [release, timing, fixture]
+jobs:
+- name: handoff
+  steps:
+  - name: legacy
+    task:
+      <<: &cmd {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: '${{ "cap-admit-" + inputs.fixture }}'
+      inputs: {env: &env {N: '${{ inputs.fixture }}', R: '${{ inputs.release }}', T: '${{ inputs.timing }}'}, run: '/home/orbit/fw-capability-proof/$R/step "$N" "$T" legacy'}
+  - name: upgrade
+    dependsOn: [{step: legacy, condition: &ok {type: succeeded}}]
+    task:
+      <<: *cmd
+      behaviorName: '${{ "cap-report-" + inputs.fixture }}'
+      inputs: {env: *env, run: '/home/orbit/fw-capability-proof/$R/step "$N" "$T" upgrade'}
+  - name: fresh
+    dependsOn: [{step: upgrade, condition: *ok}]
+    task:
+      <<: *cmd
+      behaviorName: '${{ "cap-fresh-" + inputs.fixture }}'
+      inputs: {env: *env, run: '/home/orbit/fw-capability-proof/$R/step "$N" "$T" fresh'}
+  - name: checked
+    dependsOn: [{step: fresh, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.legacy.outputs.stdout.contains("host-only admission verified") && steps.upgrade.outputs.stdout.contains("report and replay verified") && steps.fresh.outputs.stdout.contains("signed removal verified")'
+      message: Expect the same Node, the retained Operation, an independently verified order, a matched applied receipt and a closed port.
+      severity: high
+- name: cleanup
+  dependsOn: [{job: handoff, condition: {type: or, conditions: [{type: succeeded}, {type: failed}]}}]
+  steps:
+  - name: down
+    task:
+      <<: *cmd
+      behaviorName: '${{ "cap-down-" + inputs.fixture }}'
+      inputs: {env: *env, run: '/home/orbit/fw-capability-proof/$R/step "$N" "$T" cleanup'}
+  - name: checked
+    dependsOn: [{step: down, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.down.outputs.stdout.contains("down " + inputs.fixture + " left=0") && steps.down.outputs.stdout.contains("host unchanged and fixture removed")'
+      message: Expect the fixture, its private queue and unit to be gone and host firewall hashes unchanged.
+      severity: high

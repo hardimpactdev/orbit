@@ -1,0 +1,145 @@
+{
+  "id": "93f4a029-233b-42af-9fe3-cc1da5d2588a",
+  "workflowId": "17727c2b-4a46-4985-8a17-6973bfd89be3",
+  "workflowName": "exporter-disable-stock-evidence",
+  "inputs": {
+    "fixture": "md3-stock05"
+  },
+  "status": "succeeded",
+  "jobs": [
+    {
+      "name": "stock",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "preserved-observations",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T02:21:03.842Z",
+          "completedAt": "2026-12-02T02:21:04.022Z",
+          "duration": 180,
+          "dataArtifacts": [
+            {
+              "dataId": "28372793-9c7f-42dd-82bd-21259765212c",
+              "name": "result",
+              "version": 1,
+              "tags": {
+                "type": "resource",
+                "specName": "result",
+                "modelName": "md3-stock-evidence-md3-stock05",
+                "source": "step-output",
+                "workflow": "exporter-disable-stock-evidence",
+                "workflowId": "17727c2b-4a46-4985-8a17-6973bfd89be3",
+                "workflowRunId": "93f4a029-233b-42af-9fe3-cc1da5d2588a",
+                "job": "stock",
+                "step": "preserved-observations",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "resource"
+              },
+              "attributes": {
+                "exitCode": 0,
+                "executedAt": "2026-12-02T02:21:03.977Z",
+                "command": "/home/orbit/metrics-exporter-r3-disable-81337f55/proof/run-step \"$FIXTURE\" stock verify-saved",
+                "durationMs": 66,
+                "stdout": "{\"host_workflow_steps\": 0, \"http_delete\": 2, \"http_get\": 18, \"notice_channels\": {\"private-operation.1\": 4, \"private-orbit\": 4}, \"notices\": 8, \"stock_native_methods\": {\"workflow.history.get\": 1, \"workflow.run\": 1, \"workflow.run.search\": 1}, \"stock_native_nested_runs\": 0, \"stock_native_root_run_id\": \"aeada143-1586-410e-a221-333910aaf37e\"}\noriginal_stock_receipt=yes original_native_terminal=yes host_unchanged=yes cleanup_verified=yes",
+                "stderr": ""
+              }
+            },
+            {
+              "dataId": "dd5a8d9f-fa9e-42f0-b73b-e7c8f8abfaeb",
+              "name": "log",
+              "version": 1,
+              "tags": {
+                "type": "file",
+                "specName": "log",
+                "modelName": "md3-stock-evidence-md3-stock05",
+                "source": "step-output",
+                "workflow": "exporter-disable-stock-evidence",
+                "workflowId": "17727c2b-4a46-4985-8a17-6973bfd89be3",
+                "workflowRunId": "93f4a029-233b-42af-9fe3-cc1da5d2588a",
+                "job": "stock",
+                "step": "preserved-observations",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "file"
+              }
+            },
+            {
+              "dataId": "cb732123-4106-4c6c-aa26-5d45e36899ad",
+              "name": "report-swamp-method-summary",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "md3-stock-evidence-md3-stock05"
+              }
+            },
+            {
+              "dataId": "0fd7e147-7ec1-4d1a-a72b-32b0c4ea1997",
+              "name": "report-swamp-method-summary-json",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "md3-stock-evidence-md3-stock05"
+              }
+            }
+          ],
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-02T02:21:03.977Z",
+            "command": "/home/orbit/metrics-exporter-r3-disable-81337f55/proof/run-step \"$FIXTURE\" stock verify-saved",
+            "durationMs": 66,
+            "stdout": "{\"host_workflow_steps\": 0, \"http_delete\": 2, \"http_get\": 18, \"notice_channels\": {\"private-operation.1\": 4, \"private-orbit\": 4}, \"notices\": 8, \"stock_native_methods\": {\"workflow.history.get\": 1, \"workflow.run\": 1, \"workflow.run.search\": 1}, \"stock_native_nested_runs\": 0, \"stock_native_root_run_id\": \"aeada143-1586-410e-a221-333910aaf37e\"}\noriginal_stock_receipt=yes original_native_terminal=yes host_unchanged=yes cleanup_verified=yes",
+            "stderr": ""
+          }
+        },
+        {
+          "name": "ordinary-delete-evidence",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T02:21:04.024Z",
+          "completedAt": "2026-12-02T02:21:04.027Z",
+          "duration": 3,
+          "assertResult": {
+            "passed": true,
+            "expr": "steps[\"preserved-observations\"].outputs.stdout.contains(\"original_stock_receipt=yes original_native_terminal=yes host_unchanged=yes cleanup_verified=yes\")",
+            "message": "The original receipt, recorded stock workflow, unchanged host and cleanup agree.",
+            "severity": "high"
+          }
+        }
+      ],
+      "startedAt": "2026-12-02T02:21:03.840Z",
+      "completedAt": "2026-12-02T02:21:04.029Z",
+      "duration": 189
+    }
+  ],
+  "startedAt": "2026-12-02T02:21:03.632Z",
+  "completedAt": "2026-12-02T02:21:04.030Z",
+  "duration": 398,
+  "path": "/home/orbit/metrics-exporter-r3-disable-81337f55/repo/.swamp/workflow-runs/17727c2b-4a46-4985-8a17-6973bfd89be3/workflow-run-93f4a029-233b-42af-9fe3-cc1da5d2588a.yaml",
+  "workflowDataArtifacts": [
+    {
+      "dataId": "457060c4-bd1f-4baf-a071-e9b1a2c9ee63",
+      "name": "report-swamp-workflow-summary",
+      "version": 1,
+      "tags": {
+        "type": "report",
+        "reportName": "@swamp/workflow-summary",
+        "reportScope": "workflow",
+        "modelName": "exporter-disable-stock-evidence"
+      }
+    },
+    {
+      "dataId": "427b7e95-b150-465e-b031-a0a4cba4427a",
+      "name": "report-swamp-workflow-summary-json",
+      "version": 1,
+      "tags": {
+        "type": "report",
+        "reportName": "@swamp/workflow-summary",
+        "reportScope": "workflow",
+        "modelName": "exporter-disable-stock-evidence"
+      }
+    }
+  ],
+  "initiatedBy": "user:nckrtl"
+}

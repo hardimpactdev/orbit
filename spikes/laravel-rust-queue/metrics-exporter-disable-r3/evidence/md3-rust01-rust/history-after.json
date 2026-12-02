@@ -1,0 +1,140 @@
+{
+  "query": "",
+  "results": [
+    {
+      "runId": "d2967294-a942-45cd-8667-8660e419f6dc",
+      "workflowId": "44b82043-97a3-429b-8842-db8a661cf770",
+      "workflowName": "exporter-disable-without-metrics-owner",
+      "status": "succeeded",
+      "startedAt": "2026-12-02T02:34:38.595Z",
+      "completedAt": "2026-12-02T02:34:44.780Z",
+      "duration": 6185,
+      "inputs": {
+        "fixture": "md3-rust01",
+        "owner": "rust"
+      },
+      "triggerSource": "manual",
+      "stepProgress": {
+        "completed": 9,
+        "total": 9
+      }
+    },
+    {
+      "runId": "93f4a029-233b-42af-9fe3-cc1da5d2588a",
+      "workflowId": "17727c2b-4a46-4985-8a17-6973bfd89be3",
+      "workflowName": "exporter-disable-stock-evidence",
+      "status": "succeeded",
+      "startedAt": "2026-12-02T02:21:03.632Z",
+      "completedAt": "2026-12-02T02:21:04.030Z",
+      "duration": 398,
+      "inputs": {
+        "fixture": "md3-stock05"
+      },
+      "triggerSource": "manual",
+      "stepProgress": {
+        "completed": 2,
+        "total": 2
+      }
+    },
+    {
+      "runId": "8d1d1eb0-5b3c-4001-bcf6-18ce035cf521",
+      "workflowId": "44b82043-97a3-429b-8842-db8a661cf770",
+      "workflowName": "exporter-disable-without-metrics-owner",
+      "status": "failed",
+      "startedAt": "2026-12-02T02:19:26.521Z",
+      "completedAt": "2026-12-02T02:19:39.269Z",
+      "duration": 12748,
+      "inputs": {
+        "fixture": "md3-stock05",
+        "owner": "stock"
+      },
+      "triggerSource": "manual",
+      "failedStep": "ordinary-delete",
+      "failureReason": "Command exited with code 1",
+      "stepProgress": {
+        "completed": 7,
+        "total": 7
+      }
+    },
+    {
+      "runId": "318ddb8e-402c-4c42-9f0d-df8c9c32dba0",
+      "workflowId": "44b82043-97a3-429b-8842-db8a661cf770",
+      "workflowName": "exporter-disable-without-metrics-owner",
+      "status": "failed",
+      "startedAt": "2026-12-02T02:18:38.483Z",
+      "completedAt": "2026-12-02T02:18:47.265Z",
+      "duration": 8782,
+      "inputs": {
+        "fixture": "md3-stock04",
+        "owner": "stock"
+      },
+      "triggerSource": "manual",
+      "failedStep": "ordinary-delete",
+      "failureReason": "Command exited with code 1",
+      "stepProgress": {
+        "completed": 7,
+        "total": 7
+      }
+    },
+    {
+      "runId": "a254518b-b1a5-44f9-a761-888aa19f502a",
+      "workflowId": "44b82043-97a3-429b-8842-db8a661cf770",
+      "workflowName": "exporter-disable-without-metrics-owner",
+      "status": "failed",
+      "startedAt": "2026-12-02T02:18:04.018Z",
+      "completedAt": "2026-12-02T02:18:24.706Z",
+      "duration": 20688,
+      "inputs": {
+        "fixture": "md3-stock03",
+        "owner": "stock"
+      },
+      "triggerSource": "manual",
+      "failedStep": "ordinary-delete",
+      "failureReason": "Command exited with code 1",
+      "stepProgress": {
+        "completed": 7,
+        "total": 7
+      }
+    },
+    {
+      "runId": "54494a48-12b1-4141-8b2d-36e85416fbdf",
+      "workflowId": "44b82043-97a3-429b-8842-db8a661cf770",
+      "workflowName": "exporter-disable-without-metrics-owner",
+      "status": "failed",
+      "startedAt": "2026-12-02T02:17:21.581Z",
+      "completedAt": "2026-12-02T02:17:26.754Z",
+      "duration": 5173,
+      "inputs": {
+        "fixture": "md3-stock02",
+        "owner": "stock"
+      },
+      "triggerSource": "manual",
+      "failedStep": "ordinary-delete",
+      "failureReason": "Command exited with code 1",
+      "stepProgress": {
+        "completed": 7,
+        "total": 7
+      }
+    },
+    {
+      "runId": "9eb02980-34fa-471a-885b-46247df5f3bd",
+      "workflowId": "44b82043-97a3-429b-8842-db8a661cf770",
+      "workflowName": "exporter-disable-without-metrics-owner",
+      "status": "failed",
+      "startedAt": "2026-12-02T02:16:32.687Z",
+      "completedAt": "2026-12-02T02:16:36.963Z",
+      "duration": 4276,
+      "inputs": {
+        "fixture": "md3-stock01",
+        "owner": "stock"
+      },
+      "triggerSource": "manual",
+      "failedStep": "ordinary-delete",
+      "failureReason": "Command exited with code 1",
+      "stepProgress": {
+        "completed": 7,
+        "total": 7
+      }
+    }
+  ]
+}

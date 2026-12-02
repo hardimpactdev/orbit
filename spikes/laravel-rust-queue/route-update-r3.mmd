@@ -1,0 +1,75 @@
+sequenceDiagram
+  %% status: draft
+  %% command: route:update
+  %% kind: route.update
+  %% R3 proposes staged Caddy publication for the private hostname change in route-update-r3-review.md.
+  %% PHP reference: docs/cli/route/update.mmd, docs/cli/route/engine/update.mmd and RouteUpdateEngineFlow.
+  %% Approved R2: 208bdc5743f1a661642b4154fa3b4159fbc22a69. R3 awaits its own decision.
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant N as Route Node<br/>executor
+
+  CLI->>GW: route:update ROUTE<br/>--domain=NEW
+  %%> The CLI sends `PATCH /api/v1/routes/{route}` with the new domain. The `route-update` MCP tool reaches the same route through the PHP kernel. The existing private app Route serves one development Instance.
+  GW->>EN: Forward authorized PATCH<br/>Route family handler
+  %%> Laravel verifies the active WireGuard peer and its access to the Route Node. The proposed family handler receives the matched request and caller identity through the private socket.
+  Note over EN: Reserve the replacement<br/>pending · same Instance
+  %%> Before reserving or starting work, require an eligible app-dev Node whose fresh report includes the required host actions, `http.probe`, `tls.csr_input` and `config.caddy_staged_publication`. Require one managed Caddyfile on one serving Node in both phases.
+  %%> Under the projection lock, check that the source is explicit, has no Route web-root override and can change domain. Reserve the available name and capture the targets, prior catalog digest, both replacement Caddyfiles and the leaf plan. The old Route stays authoritative.
+  Note over EN: Bind the Operation<br/>Node hold · Rust owner
+  %%> The plan has no URL, ACL, LAN, edge or DNS work. Hold the serving Node against competing Route writes and record the queued Operation, bound steps and `state.engine.owner = rust`.
+  %%> After commit, publish `orbit.engine.start` on the NATS ENGINE stream. The PHP reference starts the admitted Operation through its after-commit job.
+  EN-->>GW: Accepted<br/>route.update · Operation ID
+  %%> The Rust handler returns the admitted Operation to Laravel. Host execution proceeds asynchronously from the start event.
+  GW-->>CLI: 202 Accepted<br/>Operation ID
+  %%> The PATCH response identifies the Operation to poll. MCP wraps the same Operation data in its tool result.
+  GW->>EN: Dispatch the start event<br/>PHP subscriber → worker
+  %%> PHP's `orbit:engine-consume` receives the JetStream delivery, reads the stored owner and forwards starts and deadlines to `/engine/event` on the private Rust worker socket. Execution can start before the caller receives the 202.
+  Note over EN: Recheck both site plans<br/>current
+  %%> Under the hold, render both Caddyfiles again from the catalog. A mismatch with admission refuses with `route.publication_stale` before any Node order.
+  EN->>N: Read preflight inputs<br/>signed ORDERS · NATS
+  %%> Stock PHP sends the publish (`site`) and retire (`lasting`) reads separately before mutation. Proposed Rust sends one `account.read` per matching account request and one `file.read` per matching trust-anchor request across the two phases in this attempt. Reuse requires the same Node, action and full read input. Distinct inputs get distinct orders. In parallel, move the first Caddyfile revision read into preflight with `link_revision: true`, ahead of any host mutation. These are independent signed orders.
+  %%> Every host arrow groups signed primitive orders on `orbit.node.<node>.orders`. Each order identifies the Operation and step. The executor checks the signature, target and expiry before acting.
+  N-->>GW: Return each read result<br/>RECEIPTS · NATS
+  %%> The Node publishes its receipt to `orbit.receipts.<node>` and acknowledges the order after JetStream stores the receipt. Each matching shared read supplies one recorded output to both validations.
+  GW->>EN: Dispatch the receipt<br/>PHP subscriber → worker
+  %%> For each host order in this chart, PHP takes the Node ID from the authenticated receipt subject and forwards the receipt by stored Operation owner to `/engine/receipt`. The worker matches Node and step, commits the transition and returns 204 before PHP acknowledges the delivery.
+  Note over EN: Validate both phases<br/>accounts · trust · prior revision
+  %%> The publish and retire checks each consume the read outputs their plan requires. Check the resolved account and compare the trust anchor with each phase's expected root (an absent anchor is allowed). Different expectations retain separate validations even when they use the same receipt. A retry takes fresh reads. For an ordinary first attempt, require a regular Caddyfile with the admitted prior catalog digest. Refuse an absent, linked or unexpected entry before any host mutation. The publisher checks the recorded revision again under its lock.
+  EN->>N: Make the keys and CSRs<br/>tls.ensure_csr · csr-i
+  %%> After both phases pass, the Node ensures each planned leaf key and produces its CSR. Private keys stay on the Node. Each CSR returns as output through RECEIPTS and the PHP subscriber.
+  Note over EN: Sign each CSR<br/>sign-i
+  %%> For the bound Operation and leaf, check cancellation and sign the returned CSR with the Gateway's Orbit CA. The site steps use the recorded signed certificates.
+  EN->>N: Install the early leaves<br/>file.ensure · ca.trust.ensure
+  %%> Apply planned links and any PHP pool changes first. For planned pools, read and guard the pool files, validate the configuration, ensure the units run and reload. Install the early certificates, current links and account copies with `file.ensure`, then ensure the planned root with `ca.trust.ensure`.
+  EN->>N: Publish both names<br/>site · staged config.apply
+  %%> Send the single-file `caddy_publication` input with the preflight regular-file guard, `root:caddy 0640` and `if_different`. Under the publication lock the executor stages a sibling with final metadata and validates it as caddy. It rechecks candidate identity, digest and metadata and rechecks the live entry before atomic promotion. It reloads even when the desired regular file already matches, then verifies installed identity, digest and metadata.
+  Note over EN: Verify the new hostname<br/>probe-i · TLS over WireGuard
+  %%> The Gateway opens TLS to the serving address on port 443 with the new hostname as SNI. Verify the name and chain with the Orbit root, with up to three attempts. Wait for the successful publication receipt before opening TLS. A failed handshake stops cutover. The native proof checks the application bytes separately.
+  Note over EN: Commit the cutover<br/>replacement active · old retiring
+  %%> Lock the linked Route rows, make the replacement authoritative with its sites published and mark the source retiring. Both names are inside the Node's private TLD and already resolve to it, so the lasting site can follow immediately.
+  EN->>N: Prepare lasting site<br/>final · leaves, trust, file.read
+  %%> Install the late leaves for scopes the old site was using and ensure the planned trust. Read the Caddyfile afresh with link revision enabled. For the ordinary attempt require the regular side-by-side revision just published by this Operation. An unexpected entry stops the lasting write.
+  EN->>N: Publish the lasting site<br/>final · staged config.apply
+  %%> Stage and validate the new-name-only configuration with the fresh revision guard. Promote, reload and verify as in the first publication. The resulting Caddyfile preserves sibling sites and no longer names the old host.
+  %%> Validation failure leaves the prior live entry. Reload failure after promotion retains the validated file and returns `config.load_failed`. Disk verification and success require a successful reload. A failed receipt unlocks neither withdrawal nor terminal success.
+  EN->>N: Withdraw the staging leaf<br/>withdraw · guarded reload
+  %%> Reapply the exact lasting render through the same staged helper with the expected regular-file digest and `if_different`. This retains a matching inode and still reloads and verifies. An unrelated revision refuses with `owned_revision_conflict`. After the receipt, separate `file.ensure` orders remove the captured staging directory and account copy.
+  EN->>N: Check old hostname absent<br/>withdraw · http.probe
+  %%> The executor reads Caddy's live admin configuration at `http://127.0.0.1:2019/config/`. Allow up to five seconds for the old hostname to disappear. Its applied receipt returns through the subscriber before the sibling check.
+  Note over EN: Check a sibling site<br/>sibling-node · TLS
+  %%> If the Node serves another concrete hostname, the Gateway verifies its TLS handshake over WireGuard with the Orbit root. With no such sibling, the step completes locally.
+  Note over EN: Settle the Operation<br/>delete old Route · release hold
+  %%> After verification, retain the active private replacement and its original Instance target, delete the retiring Route and record success. On failure before cutover the source stays authoritative. A failed initial plan recheck leaves Route rows as they stood at admission. A failure after cutover keeps the replacement authoritative and the old Route retiring. A forward retry needs the durable phase and revision evidence described in the brief.
+  loop poll until terminal
+    CLI->>GW: operation:show OPERATION<br/>GET /api/v1/operations/{id}
+    %%> The caller can poll as soon as it receives the Operation ID. The ordinary PHP read returns the status while the worker advances.
+    GW-->>CLI: Operation status + result<br/>succeeded · ready · route_id
+    %%> On success, `result.ready` is true and `result.route_id` identifies the replacement. The single native case then fetches the known file through private DNS at the new hostname, verifies TLS and requires HTTP 200 without redirects and the expected SHA-256.
+  end

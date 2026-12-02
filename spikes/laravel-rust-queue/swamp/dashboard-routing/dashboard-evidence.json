@@ -1,0 +1,2741 @@
+{
+  "instance": {
+    "instance": 4225,
+    "node": "beast",
+    "name": "gateway-rust-spike",
+    "nested": "nested-gateway",
+    "native_repository": "/home/orbit/fw-proof/dashboard-4225/repo"
+  },
+  "runtime_source": "46688d5f36a575a6aef37711a60bdb46fd0b048a",
+  "harness_commit": "4915e703d136de156a67e2fc25771a3926b0865e",
+  "stock_contract": {
+    "fixture_fields": "All event fields, record and operation IDs, both channels and frame order are exact. Every envelope time must be timezone aware; each raw timestamp is retained below.",
+    "origin_php": "78bce7ff12126d5fce1b2d4ff2fdbcbf836558c9",
+    "file": "stock-contract.json",
+    "sha256": "f04dc8fe993573ec337058b73df43c89ec7338a329adde041611ecde3cadb039",
+    "run": "0e357673-c266-4d68-a1bc-2ab5872a5e3c"
+  },
+  "workflow": {
+    "id": "55e187b6-9c98-4eff-ab13-da20faed1ca4",
+    "file": "workflow-dashboard-routing.yaml",
+    "sha256": "06c0405757df364f503ab973314a7a4baf6abe2c4ba3fc09d649dba9f4471062",
+    "validation": {
+      "workflowId": "55e187b6-9c98-4eff-ab13-da20faed1ca4",
+      "workflowName": "dashboard-routing",
+      "validations": [
+        {
+          "name": "Schema validation",
+          "passed": true
+        },
+        {
+          "name": "Unique job names",
+          "passed": true
+        },
+        {
+          "name": "Unique step names in job 'setup'",
+          "passed": true
+        },
+        {
+          "name": "Unique step names in job 'observe'",
+          "passed": true
+        },
+        {
+          "name": "Unique step names in job 'cleanup'",
+          "passed": true
+        },
+        {
+          "name": "Valid job dependency references",
+          "passed": true
+        },
+        {
+          "name": "Valid step dependency references in job 'setup'",
+          "passed": true
+        },
+        {
+          "name": "Valid step dependency references in job 'observe'",
+          "passed": true
+        },
+        {
+          "name": "Valid step dependency references in job 'cleanup'",
+          "passed": true
+        },
+        {
+          "name": "No cyclic job dependencies",
+          "passed": true
+        },
+        {
+          "name": "No cyclic step dependencies in job 'setup'",
+          "passed": true
+        },
+        {
+          "name": "No cyclic step dependencies in job 'observe'",
+          "passed": true
+        },
+        {
+          "name": "No cyclic step dependencies in job 'cleanup'",
+          "passed": true
+        },
+        {
+          "name": "Step inputs for 'launch' in job 'setup' (${{ \"dash-launch-\" + inputs.fixture }}.execute)",
+          "passed": true
+        },
+        {
+          "name": "Step inputs for 'allow' in job 'observe' (${{ \"dash-allow-\" + inputs.fixture }}.execute)",
+          "passed": true
+        },
+        {
+          "name": "Step inputs for 'remove' in job 'observe' (${{ \"dash-remove-\" + inputs.fixture }}.execute)",
+          "passed": true
+        },
+        {
+          "name": "Step inputs for 'down' in job 'cleanup' (${{ \"dash-down-\" + inputs.fixture }}.execute)",
+          "passed": true
+        },
+        {
+          "name": "Tags",
+          "passed": true
+        }
+      ],
+      "totalWarnings": 0,
+      "passed": true
+    }
+  },
+  "harness_files": {
+    "fx": "f4125338dd99fe75b2d064653849f78e24a896ea867ce7be8337a1cc5097f1a6",
+    "prepare-dashboard.py": "ee6dcdf57f2258418acfa7d4e337d199907e6cd1840adf84197fe423decbcfed",
+    "probe.py": "c2a21550cc338d9962909b5f5f170ab853de1be816d66049f230877bf10f198b",
+    "realtime": "076a13a06cfca80d7768a1d0d3a0ac7b622b4ada8341a071c8d4178b34ccd3b7",
+    "run": "dfaf4f1b8094676b10f52f8b0be4989b7c30736c59808df3b208a11be3a25b9c",
+    "setup.php": "676a447e7c864d6b57d30ee7f0962391cd618113343aee89e8be249efca363a0",
+    "stage-dashboard": "71a05aad73ad7e19f38bfcfb354c2e62513b60533b323a7bf971b0f1144b340e",
+    "stage-reverb": "2e0cec0138724dda4b69feefb84b5d25e13d081c91d6e18b82773733273cf8ee",
+    "subscriber.php": "8abfcea45b6835437fd019a02b3a92a2ad2f353d7c2afb06db720313deca55c3",
+    "swamp": "f26ff56c4d84e06da56e045e123b0890c25cfe6b673250f2ecfce6349e6cec78",
+    "workflow-dashboard-routing.yaml": "06c0405757df364f503ab973314a7a4baf6abe2c4ba3fc09d649dba9f4471062"
+  },
+  "preflight": [
+    {
+      "run": "0e357673-c266-4d68-a1bc-2ab5872a5e3c",
+      "status": "succeeded",
+      "fixture": "wr-dash-s01",
+      "release": "stock"
+    },
+    {
+      "run": "0be3f906-10e6-46b7-9155-886c8e120fe8",
+      "status": "succeeded",
+      "fixture": "wr-dash-s02",
+      "release": "stock"
+    },
+    {
+      "run": "a4018ed5-88cb-4742-8414-3bfb77d723e9",
+      "status": "succeeded",
+      "fixture": "wr-dash-s03",
+      "release": "stock"
+    },
+    {
+      "run": "e0c22a01-4e66-4773-bf6a-28befa5e1770",
+      "status": "succeeded",
+      "fixture": "wr-dash-p01",
+      "release": "php"
+    },
+    {
+      "run": "eb4b8468-b5ba-497e-9704-03fa3df23b85",
+      "status": "failed",
+      "fixture": "wr-dash-r01",
+      "release": "rust",
+      "failed_step": "observe/allow",
+      "observed": "RuntimeError: [['POST', '/api/v1/nodes/2/firewall-rules/allow', '10.231.0.1', 202], ['POST', '/api/v1/nodes/2/firewall-rules/allow', '10.231.0.1', 202], ['POST', '/api/v1/nodes/2/firewall-rules/allow', '10.231.0.1', 202]]",
+      "disposition": "The check expected one Rust ingress for a new request and two same-key replays. The tap showed one order/receipt, and the subscriber recorded ten frames. Corrected the expected ingress count to three for this proof."
+    }
+  ],
+  "runs": {
+    "stock": {
+      "run": "d0e40ae8-1195-4ec0-9519-5e26dda73ef5",
+      "source": "78bce7ff12126d5fce1b2d4ff2fdbcbf836558c9",
+      "inputs": {
+        "release": "stock",
+        "fixture": "wr-dash-stockf"
+      },
+      "started": "2026-12-01T19:03:33.517Z",
+      "finished": "2026-12-01T19:03:50.737Z",
+      "setup": [
+        "ready wr-dash-stockfphp_entry=/home/orbit/fw-proof/dashboard-4225/stock/php/apps/gateway/public/index.php firewall_owner=php"
+      ],
+      "staged_sha256": {
+        "rust-gateway": "dde3d7a33d2b54fa80f4303586df6d86b01d932c26da4758caba38f9d4d20bc0",
+        "../repo/workflows/workflow-dashboard-routing.yaml": "06c0405757df364f503ab973314a7a4baf6abe2c4ba3fc09d649dba9f4471062",
+        "control": "686515579c3f9251401d34a4a37c21acb8c8d7e90a11aaaaf67f46b80a3e9563",
+        "run": "dfaf4f1b8094676b10f52f8b0be4989b7c30736c59808df3b208a11be3a25b9c",
+        "probe.py": "c2a21550cc338d9962909b5f5f170ab853de1be816d66049f230877bf10f198b",
+        "realtime": "076a13a06cfca80d7768a1d0d3a0ac7b622b4ada8341a071c8d4178b34ccd3b7",
+        "subscriber.php": "8abfcea45b6835437fd019a02b3a92a2ad2f353d7c2afb06db720313deca55c3",
+        "setup.php": "676a447e7c864d6b57d30ee7f0962391cd618113343aee89e8be249efca363a0",
+        "stock-contract.json": "f04dc8fe993573ec337058b73df43c89ec7338a329adde041611ecde3cadb039",
+        "../reverb/composer.lock": "66f9e9e32f967257fa48075e1ff56d030863e9ddc9d386e8aad8f53ae2ada6d9",
+        "../reverb/config/reverb.php": "95d96dc07f81e299722322c3bf7bc5952ae2f23df8121a310defb0414e468611",
+        "php/apps/gateway/public/index.php": "bcda9ec38b78c7f23eed674f019467e330193cafa9b7c64d48036a8b8b04496d",
+        "php/apps/gateway/bootstrap/app.php": "6f039c4fed8bee9520281563a47f4357e05d684f374940f977fa3e61829c47c1",
+        "php/apps/gateway/composer.lock": "42095b0882766f171beca7d0c5f7eeb30496a5294bb260fbd80a3202aa937b95",
+        "php/apps/gateway/routes/api/firewall.php": "08176d57415b8b4841cab3a29297d2f14303b2a9a890e2c78e686d61b0576a39",
+        "php/apps/gateway/app/Domain/Firewall/FirewallIntentProjection.php": "683cd6ab89c0eb84d9ffd0d7221c17c7f2bea97e1ae98c385275c43e0fe2ddfd",
+        "php/apps/gateway/app/Domain/Operations/OperationBroadcaster.php": "84980fa1e790d9898cdba156407b6f305db91452a9029fef43f913ce5f4d9558",
+        "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-agent": "6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca",
+        "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/nats-server": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66",
+        "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/gateway.sqlite": "d028653c1cc116eba612989f533d9afc2df1aca9b6e085e26101a4ef09bf448d"
+      },
+      "steps": {
+        "setup/launch": {
+          "status": "succeeded",
+          "result": {
+            "dataId": "d0306032-9df0-4820-bb14-ace61f2a4899",
+            "name": "result",
+            "version": 1
+          }
+        },
+        "observe/allow": {
+          "status": "succeeded",
+          "result": {
+            "dataId": "126b7e55-9a95-4c7e-956d-973f1f47c027",
+            "name": "result",
+            "version": 1
+          }
+        },
+        "observe/allow-verified": {
+          "status": "succeeded",
+          "assert": {
+            "passed": true,
+            "expr": "steps.allow.outputs.stdout.contains(\"allow subscriber/poll/replay verified\") && steps.allow.outputs.stdout.contains(\"8443/tcp\")",
+            "message": "Expect an allow admission, websocket and polling evidence, and live target rules.",
+            "severity": "high"
+          }
+        },
+        "observe/remove": {
+          "status": "succeeded",
+          "result": {
+            "dataId": "fd6b6665-8a84-4340-b8df-ccf4214b68fa",
+            "name": "result",
+            "version": 1
+          }
+        },
+        "observe/remove-verified": {
+          "status": "succeeded",
+          "assert": {
+            "passed": true,
+            "expr": "steps.remove.outputs.stdout.contains(\"remove subscriber/poll/replay verified\") && steps.remove.outputs.stdout.contains(\"target_rule_absent=true\")",
+            "message": "Expect a remove admission, websocket and polling evidence, and closed target port.",
+            "severity": "high"
+          }
+        },
+        "cleanup/down": {
+          "status": "succeeded",
+          "result": {
+            "dataId": "d5200669-8073-492a-bcd3-078fc293670b",
+            "name": "result",
+            "version": 1
+          }
+        },
+        "cleanup/cleaned": {
+          "status": "succeeded",
+          "assert": {
+            "passed": true,
+            "expr": "steps.down.outputs.stdout.contains(\"down \" + inputs.fixture + \" left=0\") && steps.down.outputs.stdout.contains(\"scope_and_files_removed=true\") && steps.down.outputs.stdout.contains(\"host_firewall_unchanged=true\")",
+            "message": "Expect no private fixture files, delegated scope or live processes.",
+            "severity": "high"
+          }
+        }
+      },
+      "operations": {
+        "allow": {
+          "action": "allow",
+          "admission": {
+            "http": 202,
+            "id": 2,
+            "kind": "firewall.allow",
+            "poll_after_seconds": 2,
+            "sequence": 1,
+            "status": "queued"
+          },
+          "after_http": [
+            "200",
+            0
+          ],
+          "after_sequence_poll": {
+            "current_step": null,
+            "id": 2,
+            "kind": "firewall.allow",
+            "poll_after_seconds": null,
+            "result": {
+              "backend": "active"
+            },
+            "sequence": 7,
+            "status": "succeeded"
+          },
+          "authorizations": [
+            {
+              "channel": "orbit",
+              "error_code": null,
+              "http": 200,
+              "path": "realtime"
+            },
+            {
+              "channel": "private-operation.999999",
+              "error_code": "broadcast.channel_forbidden",
+              "http": 403,
+              "path": "broadcasting/auth"
+            },
+            {
+              "channel": "private-orbit",
+              "error_code": null,
+              "http": 200,
+              "path": "broadcasting/auth"
+            },
+            {
+              "channel": "private-orbit",
+              "event": "pusher_internal:subscription_succeeded"
+            },
+            {
+              "channel": "private-operation.2",
+              "error_code": null,
+              "http": 200,
+              "path": "broadcasting/auth"
+            },
+            {
+              "channel": "private-operation.2",
+              "event": "pusher_internal:subscription_succeeded"
+            }
+          ],
+          "before_http": [
+            "000",
+            28
+          ],
+          "frame_offset": 0,
+          "frames": [
+            {
+              "channel": "private-orbit",
+              "event": "operation.created",
+              "payload": {
+                "at": "2026-12-01T19:03:41+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 2,
+                  "kind": "firewall.allow",
+                  "sequence": 1,
+                  "status": "queued",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 2,
+                "type": "operation.created"
+              }
+            },
+            {
+              "channel": "private-operation.2",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:03:42+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 2,
+                  "kind": "firewall.allow",
+                  "sequence": 2,
+                  "status": "running",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 2,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-orbit",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:03:42+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 2,
+                  "kind": "firewall.allow",
+                  "sequence": 2,
+                  "status": "running",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 2,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-operation.2",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:03:42+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 2,
+                  "kind": "firewall.allow",
+                  "sequence": 3,
+                  "status": "running",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 2,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-operation.2",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:03:42+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 2,
+                  "kind": "firewall.allow",
+                  "sequence": 4,
+                  "status": "running",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 2,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-operation.2",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:03:42+00:00",
+                "data": {
+                  "current_step": "ensure-0",
+                  "id": 2,
+                  "kind": "firewall.allow",
+                  "sequence": 5,
+                  "status": "running",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 2,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-operation.2",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:03:44+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 2,
+                  "kind": "firewall.allow",
+                  "sequence": 6,
+                  "status": "running",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 2,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-operation.2",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:03:44+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 2,
+                  "kind": "firewall.allow",
+                  "sequence": 7,
+                  "status": "succeeded",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 2,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-orbit",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:03:44+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 2,
+                  "kind": "firewall.allow",
+                  "sequence": 7,
+                  "status": "succeeded",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 2,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-orbit",
+              "event": "firewall.created",
+              "payload": {
+                "at": "2026-12-01T19:03:44+00:00",
+                "data": {
+                  "action": "allow",
+                  "backend_status": "active",
+                  "error_code": null,
+                  "failed_step": null,
+                  "id": 3,
+                  "label": null,
+                  "node": "spike-fw-target",
+                  "node_id": 2,
+                  "port": "8443",
+                  "protocol": "tcp",
+                  "source": "any",
+                  "status": "active"
+                },
+                "id": 3,
+                "type": "firewall.created"
+              }
+            }
+          ],
+          "ingress": [],
+          "operation_id": 2,
+          "operations": 1,
+          "orders": [
+            {
+              "action": "ufw.ensure_rule",
+              "operation": "2:ensure-0",
+              "target": "2"
+            }
+          ],
+          "owner": null,
+          "queued_poll": {
+            "current_step": null,
+            "id": 2,
+            "kind": "firewall.allow",
+            "poll_after_seconds": 2,
+            "result": null,
+            "sequence": 1,
+            "status": "queued"
+          },
+          "queued_replay": {
+            "frames_after": 1,
+            "frames_before": 1,
+            "response": {
+              "http": 202,
+              "id": 2,
+              "kind": "firewall.allow",
+              "poll_after_seconds": 2,
+              "sequence": 1,
+              "status": "queued"
+            }
+          },
+          "receipts": [
+            {
+              "action": "ufw.ensure_rule",
+              "changes": 2,
+              "operation": "2:ensure-0",
+              "status": "applied",
+              "target": "2"
+            }
+          ],
+          "release": "stock",
+          "rows_after": [
+            [
+              3,
+              "active"
+            ]
+          ],
+          "rows_before": [],
+          "rule_id": 3,
+          "settled_engine": {
+            "ack_floor": {
+              "consumer_seq": 1,
+              "last_active": "2026-12-01T19:03:42.558307363Z",
+              "stream_seq": 1
+            },
+            "delivered": {
+              "consumer_seq": 1,
+              "last_active": "2026-12-01T19:03:42.470186197Z",
+              "stream_seq": 1
+            },
+            "num_ack_pending": 0,
+            "num_redelivered": 0
+          },
+          "stock_contract_run": "0e357673-c266-4d68-a1bc-2ab5872a5e3c",
+          "subscriptions": [
+            "private-operation.2",
+            "private-orbit"
+          ],
+          "terminal_poll": {
+            "current_step": null,
+            "id": 2,
+            "kind": "firewall.allow",
+            "poll_after_seconds": null,
+            "result": {
+              "backend": "active"
+            },
+            "sequence": 7,
+            "status": "succeeded"
+          },
+          "terminal_replay": {
+            "frames_after": 10,
+            "frames_before": 10,
+            "response": {
+              "http": 202,
+              "id": 2,
+              "kind": "firewall.allow",
+              "poll_after_seconds": null,
+              "sequence": 7,
+              "status": "succeeded"
+            }
+          },
+          "target_and_ingress": [
+            "fpm_public_entry=/home/orbit/fw-proof/dashboard-4225/stock/php/apps/gateway/public/index.php requests=25",
+            "Status: active",
+            "",
+            "     To                         Action      From",
+            "     --                         ------      ----",
+            "[ 1] 22/tcp                     ALLOW IN    Anywhere                  ",
+            "[ 2] 8443/tcp                   ALLOW IN    Anywhere                   # orbit",
+            "[ 3] 22/tcp (v6)                ALLOW IN    Anywhere (v6)             ",
+            "[ 4] 8443/tcp (v6)              ALLOW IN    Anywhere (v6)              # orbit"
+          ]
+        },
+        "remove": {
+          "action": "remove",
+          "admission": {
+            "http": 202,
+            "id": 3,
+            "kind": "firewall.remove",
+            "poll_after_seconds": 2,
+            "sequence": 1,
+            "status": "queued"
+          },
+          "after_http": [
+            "000",
+            28
+          ],
+          "after_sequence_poll": {
+            "current_step": null,
+            "id": 3,
+            "kind": "firewall.remove",
+            "poll_after_seconds": null,
+            "result": {
+              "backend": "absent"
+            },
+            "sequence": 7,
+            "status": "succeeded"
+          },
+          "authorizations": [
+            {
+              "channel": "orbit",
+              "error_code": null,
+              "http": 200,
+              "path": "realtime"
+            },
+            {
+              "channel": "private-operation.999999",
+              "error_code": "broadcast.channel_forbidden",
+              "http": 403,
+              "path": "broadcasting/auth"
+            },
+            {
+              "channel": "private-orbit",
+              "error_code": null,
+              "http": 200,
+              "path": "broadcasting/auth"
+            },
+            {
+              "channel": "private-orbit",
+              "event": "pusher_internal:subscription_succeeded"
+            },
+            {
+              "channel": "private-operation.2",
+              "error_code": null,
+              "http": 200,
+              "path": "broadcasting/auth"
+            },
+            {
+              "channel": "private-operation.2",
+              "event": "pusher_internal:subscription_succeeded"
+            },
+            {
+              "channel": "private-operation.3",
+              "error_code": null,
+              "http": 200,
+              "path": "broadcasting/auth"
+            },
+            {
+              "channel": "private-operation.3",
+              "event": "pusher_internal:subscription_succeeded"
+            }
+          ],
+          "before_http": [
+            "200",
+            0
+          ],
+          "frame_offset": 10,
+          "frames": [
+            {
+              "channel": "private-orbit",
+              "event": "operation.created",
+              "payload": {
+                "at": "2026-12-01T19:03:46+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 3,
+                  "kind": "firewall.remove",
+                  "sequence": 1,
+                  "status": "queued",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 3,
+                "type": "operation.created"
+              }
+            },
+            {
+              "channel": "private-operation.3",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:03:47+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 3,
+                  "kind": "firewall.remove",
+                  "sequence": 2,
+                  "status": "running",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 3,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-orbit",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:03:47+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 3,
+                  "kind": "firewall.remove",
+                  "sequence": 2,
+                  "status": "running",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 3,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-operation.3",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:03:47+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 3,
+                  "kind": "firewall.remove",
+                  "sequence": 3,
+                  "status": "running",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 3,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-operation.3",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:03:47+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 3,
+                  "kind": "firewall.remove",
+                  "sequence": 4,
+                  "status": "running",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 3,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-operation.3",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:03:47+00:00",
+                "data": {
+                  "current_step": "ensure-0",
+                  "id": 3,
+                  "kind": "firewall.remove",
+                  "sequence": 5,
+                  "status": "running",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 3,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-operation.3",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:03:47+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 3,
+                  "kind": "firewall.remove",
+                  "sequence": 6,
+                  "status": "running",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 3,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-operation.3",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:03:47+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 3,
+                  "kind": "firewall.remove",
+                  "sequence": 7,
+                  "status": "succeeded",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 3,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-orbit",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:03:47+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 3,
+                  "kind": "firewall.remove",
+                  "sequence": 7,
+                  "status": "succeeded",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 3,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-orbit",
+              "event": "firewall.deleted",
+              "payload": {
+                "at": "2026-12-01T19:03:47+00:00",
+                "data": {
+                  "id": 3,
+                  "port": "8443",
+                  "protocol": "tcp",
+                  "source": "any"
+                },
+                "id": 3,
+                "type": "firewall.deleted"
+              }
+            }
+          ],
+          "ingress": [],
+          "operation_id": 3,
+          "operations": 1,
+          "orders": [
+            {
+              "action": "ufw.ensure_rule",
+              "operation": "3:ensure-0",
+              "target": "2"
+            }
+          ],
+          "owner": null,
+          "queued_poll": {
+            "current_step": null,
+            "id": 3,
+            "kind": "firewall.remove",
+            "poll_after_seconds": 2,
+            "result": null,
+            "sequence": 1,
+            "status": "queued"
+          },
+          "queued_replay": {
+            "frames_after": 11,
+            "frames_before": 11,
+            "response": {
+              "http": 202,
+              "id": 3,
+              "kind": "firewall.remove",
+              "poll_after_seconds": 2,
+              "sequence": 1,
+              "status": "queued"
+            }
+          },
+          "receipts": [
+            {
+              "action": "ufw.ensure_rule",
+              "changes": 2,
+              "operation": "3:ensure-0",
+              "status": "applied",
+              "target": "2"
+            }
+          ],
+          "release": "stock",
+          "rows_after": [],
+          "rows_before": [
+            [
+              3,
+              "active"
+            ]
+          ],
+          "rule_id": 3,
+          "settled_engine": {
+            "ack_floor": {
+              "consumer_seq": 2,
+              "last_active": "2026-12-01T19:03:47.531284441Z",
+              "stream_seq": 3
+            },
+            "delivered": {
+              "consumer_seq": 2,
+              "last_active": "2026-12-01T19:03:47.520540425Z",
+              "stream_seq": 3
+            },
+            "num_ack_pending": 0,
+            "num_redelivered": 0
+          },
+          "stock_contract_run": "0e357673-c266-4d68-a1bc-2ab5872a5e3c",
+          "subscriptions": [
+            "private-operation.2",
+            "private-operation.3",
+            "private-orbit"
+          ],
+          "terminal_poll": {
+            "current_step": null,
+            "id": 3,
+            "kind": "firewall.remove",
+            "poll_after_seconds": null,
+            "result": {
+              "backend": "absent"
+            },
+            "sequence": 7,
+            "status": "succeeded"
+          },
+          "terminal_replay": {
+            "frames_after": 20,
+            "frames_before": 20,
+            "response": {
+              "http": 202,
+              "id": 3,
+              "kind": "firewall.remove",
+              "poll_after_seconds": null,
+              "sequence": 7,
+              "status": "succeeded"
+            }
+          },
+          "target_and_ingress": [
+            "fpm_public_entry=/home/orbit/fw-proof/dashboard-4225/stock/php/apps/gateway/public/index.php requests=34",
+            "Status: active",
+            "",
+            "     To                         Action      From",
+            "     --                         ------      ----",
+            "[ 1] 22/tcp                     ALLOW IN    Anywhere                  ",
+            "[ 2] 22/tcp (v6)                ALLOW IN    Anywhere (v6)             ",
+            "target_rule_absent=true"
+          ]
+        }
+      },
+      "websocket_frames_sha256": "a12cda9993e2f6d392b06d126c7fdf1d349617c2b9a889df667f918d089c6508",
+      "authorization_observations_sha256": "041355c7a53d91de7b89c7fc7cacf7168f2bd86e33406aa5bb75736e535f6e69",
+      "cleanup": [
+        "iptables-save 4eb7333cff6ea3095920bc2d188d7a4e14850a5518e20e011641f51bb6b4e7ed",
+        "ip6tables-save d9d1791300ba2edf4665f6c7353425c164f7ce456529621f45e86cda66c2fd6d",
+        "bace999b7c519b61513f906ebf50fc037695079ac7fb77ccdc181041ed85e9ff  -",
+        "host_firewall_unchanged=true",
+        "down wr-dash-stockf left=0",
+        "scope_and_files_removed=true"
+      ],
+      "native_history_sha256": "5bdff5243b2e3017f376fbce714cd7b704d3ecfafbdca70d0e9f2e0022d9c543"
+    },
+    "php": {
+      "run": "7a062233-b645-4c58-8949-91eebc3f5a0e",
+      "source": "46688d5f36a575a6aef37711a60bdb46fd0b048a",
+      "inputs": {
+        "release": "php",
+        "fixture": "wr-dash-phpf"
+      },
+      "started": "2026-12-01T19:03:51.199Z",
+      "finished": "2026-12-01T19:04:08.338Z",
+      "setup": [
+        "ready wr-dash-phpfphp_entry=/home/orbit/fw-proof/dashboard-4225/php/php/apps/gateway/public/index.php firewall_owner=php",
+        "",
+        "   INFO  Running migrations.  ",
+        "",
+        "  2027_04_02_000000_create_rust_firewall_notices ................ 16.41ms DONE",
+        ""
+      ],
+      "staged_sha256": {
+        "rust-gateway": "dde3d7a33d2b54fa80f4303586df6d86b01d932c26da4758caba38f9d4d20bc0",
+        "../repo/workflows/workflow-dashboard-routing.yaml": "06c0405757df364f503ab973314a7a4baf6abe2c4ba3fc09d649dba9f4471062",
+        "control": "cdede010948ecaf0fec0396038266ff0f54be1a6d2084d48bb8a088008c1afbc",
+        "run": "dfaf4f1b8094676b10f52f8b0be4989b7c30736c59808df3b208a11be3a25b9c",
+        "probe.py": "c2a21550cc338d9962909b5f5f170ab853de1be816d66049f230877bf10f198b",
+        "realtime": "076a13a06cfca80d7768a1d0d3a0ac7b622b4ada8341a071c8d4178b34ccd3b7",
+        "subscriber.php": "8abfcea45b6835437fd019a02b3a92a2ad2f353d7c2afb06db720313deca55c3",
+        "setup.php": "676a447e7c864d6b57d30ee7f0962391cd618113343aee89e8be249efca363a0",
+        "stock-contract.json": "f04dc8fe993573ec337058b73df43c89ec7338a329adde041611ecde3cadb039",
+        "../reverb/composer.lock": "66f9e9e32f967257fa48075e1ff56d030863e9ddc9d386e8aad8f53ae2ada6d9",
+        "../reverb/config/reverb.php": "95d96dc07f81e299722322c3bf7bc5952ae2f23df8121a310defb0414e468611",
+        "php/apps/gateway/public/index.php": "bcda9ec38b78c7f23eed674f019467e330193cafa9b7c64d48036a8b8b04496d",
+        "php/apps/gateway/bootstrap/app.php": "ad7c56a7e7367c0bde4158ec01f217c74394a43933b7717aa995e2ca437b3f60",
+        "php/apps/gateway/composer.lock": "42095b0882766f171beca7d0c5f7eeb30496a5294bb260fbd80a3202aa937b95",
+        "php/apps/gateway/routes/api/firewall.php": "cb8b37eba75332db8fb6a3db608fd8532f51cb5d8f1602acb465089572f12460",
+        "php/apps/gateway/app/Domain/Firewall/FirewallIntentProjection.php": "683cd6ab89c0eb84d9ffd0d7221c17c7f2bea97e1ae98c385275c43e0fe2ddfd",
+        "php/apps/gateway/app/Domain/Operations/OperationBroadcaster.php": "84980fa1e790d9898cdba156407b6f305db91452a9029fef43f913ce5f4d9558",
+        "php/apps/gateway/app/Infrastructure/Engine/RustFirewallNotices.php": "f20705f4858e37ac1f73311ee2bba63558a0b8dc994f5ea4fed2b97d0f434e6a",
+        "php/apps/gateway/app/Console/Commands/EngineConsumeCommand.php": "19d8d048392a204da15c9ba915e0d9d7a44ed1293a6067326ea95f9c65f21dd7",
+        "php/apps/gateway/database/migrations/2027_04_02_000000_create_rust_firewall_notices.php": "f9c67fd01143954362e925d4be49cfb31df41f6a1b5dfed2771342efc7bbfead",
+        "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-agent": "6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca",
+        "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/nats-server": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66",
+        "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/gateway.sqlite": "d028653c1cc116eba612989f533d9afc2df1aca9b6e085e26101a4ef09bf448d"
+      },
+      "steps": {
+        "setup/launch": {
+          "status": "succeeded",
+          "result": {
+            "dataId": "fe12cf58-7223-4551-a2d2-047f05ae1594",
+            "name": "result",
+            "version": 1
+          }
+        },
+        "observe/allow": {
+          "status": "succeeded",
+          "result": {
+            "dataId": "74953773-f1a4-4a13-aedf-2d9ad054c52b",
+            "name": "result",
+            "version": 1
+          }
+        },
+        "observe/allow-verified": {
+          "status": "succeeded",
+          "assert": {
+            "passed": true,
+            "expr": "steps.allow.outputs.stdout.contains(\"allow subscriber/poll/replay verified\") && steps.allow.outputs.stdout.contains(\"8443/tcp\")",
+            "message": "Expect an allow admission, websocket and polling evidence, and live target rules.",
+            "severity": "high"
+          }
+        },
+        "observe/remove": {
+          "status": "succeeded",
+          "result": {
+            "dataId": "40254d72-1d8c-4240-966d-67fa9d7e8214",
+            "name": "result",
+            "version": 1
+          }
+        },
+        "observe/remove-verified": {
+          "status": "succeeded",
+          "assert": {
+            "passed": true,
+            "expr": "steps.remove.outputs.stdout.contains(\"remove subscriber/poll/replay verified\") && steps.remove.outputs.stdout.contains(\"target_rule_absent=true\")",
+            "message": "Expect a remove admission, websocket and polling evidence, and closed target port.",
+            "severity": "high"
+          }
+        },
+        "cleanup/down": {
+          "status": "succeeded",
+          "result": {
+            "dataId": "df410f24-4686-49eb-ade7-cf452d80016f",
+            "name": "result",
+            "version": 1
+          }
+        },
+        "cleanup/cleaned": {
+          "status": "succeeded",
+          "assert": {
+            "passed": true,
+            "expr": "steps.down.outputs.stdout.contains(\"down \" + inputs.fixture + \" left=0\") && steps.down.outputs.stdout.contains(\"scope_and_files_removed=true\") && steps.down.outputs.stdout.contains(\"host_firewall_unchanged=true\")",
+            "message": "Expect no private fixture files, delegated scope or live processes.",
+            "severity": "high"
+          }
+        }
+      },
+      "operations": {
+        "allow": {
+          "action": "allow",
+          "admission": {
+            "http": 202,
+            "id": 2,
+            "kind": "firewall.allow",
+            "poll_after_seconds": 2,
+            "sequence": 1,
+            "status": "queued"
+          },
+          "after_http": [
+            "200",
+            0
+          ],
+          "after_sequence_poll": {
+            "current_step": null,
+            "id": 2,
+            "kind": "firewall.allow",
+            "poll_after_seconds": null,
+            "result": {
+              "backend": "active"
+            },
+            "sequence": 7,
+            "status": "succeeded"
+          },
+          "authorizations": [
+            {
+              "channel": "orbit",
+              "error_code": null,
+              "http": 200,
+              "path": "realtime"
+            },
+            {
+              "channel": "private-operation.999999",
+              "error_code": "broadcast.channel_forbidden",
+              "http": 403,
+              "path": "broadcasting/auth"
+            },
+            {
+              "channel": "private-orbit",
+              "error_code": null,
+              "http": 200,
+              "path": "broadcasting/auth"
+            },
+            {
+              "channel": "private-orbit",
+              "event": "pusher_internal:subscription_succeeded"
+            },
+            {
+              "channel": "private-operation.2",
+              "error_code": null,
+              "http": 200,
+              "path": "broadcasting/auth"
+            },
+            {
+              "channel": "private-operation.2",
+              "event": "pusher_internal:subscription_succeeded"
+            }
+          ],
+          "before_http": [
+            "000",
+            28
+          ],
+          "frame_offset": 0,
+          "frames": [
+            {
+              "channel": "private-orbit",
+              "event": "operation.created",
+              "payload": {
+                "at": "2026-12-01T19:03:58+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 2,
+                  "kind": "firewall.allow",
+                  "sequence": 1,
+                  "status": "queued",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 2,
+                "type": "operation.created"
+              }
+            },
+            {
+              "channel": "private-operation.2",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:04:00+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 2,
+                  "kind": "firewall.allow",
+                  "sequence": 2,
+                  "status": "running",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 2,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-orbit",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:04:00+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 2,
+                  "kind": "firewall.allow",
+                  "sequence": 2,
+                  "status": "running",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 2,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-operation.2",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:04:00+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 2,
+                  "kind": "firewall.allow",
+                  "sequence": 3,
+                  "status": "running",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 2,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-operation.2",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:04:00+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 2,
+                  "kind": "firewall.allow",
+                  "sequence": 4,
+                  "status": "running",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 2,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-operation.2",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:04:00+00:00",
+                "data": {
+                  "current_step": "ensure-0",
+                  "id": 2,
+                  "kind": "firewall.allow",
+                  "sequence": 5,
+                  "status": "running",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 2,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-operation.2",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:04:02+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 2,
+                  "kind": "firewall.allow",
+                  "sequence": 6,
+                  "status": "running",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 2,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-operation.2",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:04:02+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 2,
+                  "kind": "firewall.allow",
+                  "sequence": 7,
+                  "status": "succeeded",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 2,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-orbit",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:04:02+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 2,
+                  "kind": "firewall.allow",
+                  "sequence": 7,
+                  "status": "succeeded",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 2,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-orbit",
+              "event": "firewall.created",
+              "payload": {
+                "at": "2026-12-01T19:04:02+00:00",
+                "data": {
+                  "action": "allow",
+                  "backend_status": "active",
+                  "error_code": null,
+                  "failed_step": null,
+                  "id": 3,
+                  "label": null,
+                  "node": "spike-fw-target",
+                  "node_id": 2,
+                  "port": "8443",
+                  "protocol": "tcp",
+                  "source": "any",
+                  "status": "active"
+                },
+                "id": 3,
+                "type": "firewall.created"
+              }
+            }
+          ],
+          "ingress": [],
+          "notices_pending": 0,
+          "operation_id": 2,
+          "operations": 1,
+          "orders": [
+            {
+              "action": "ufw.ensure_rule",
+              "operation": "2:ensure-0",
+              "target": "2"
+            }
+          ],
+          "owner": null,
+          "queued_poll": {
+            "current_step": null,
+            "id": 2,
+            "kind": "firewall.allow",
+            "poll_after_seconds": 2,
+            "result": null,
+            "sequence": 1,
+            "status": "queued"
+          },
+          "queued_replay": {
+            "frames_after": 1,
+            "frames_before": 1,
+            "response": {
+              "http": 202,
+              "id": 2,
+              "kind": "firewall.allow",
+              "poll_after_seconds": 2,
+              "sequence": 1,
+              "status": "queued"
+            }
+          },
+          "receipts": [
+            {
+              "action": "ufw.ensure_rule",
+              "changes": 2,
+              "operation": "2:ensure-0",
+              "status": "applied",
+              "target": "2"
+            }
+          ],
+          "release": "php",
+          "rows_after": [
+            [
+              3,
+              "active"
+            ]
+          ],
+          "rows_before": [],
+          "rule_id": 3,
+          "settled_engine": {
+            "ack_floor": {
+              "consumer_seq": 1,
+              "last_active": "2026-12-01T19:04:00.403708199Z",
+              "stream_seq": 1
+            },
+            "delivered": {
+              "consumer_seq": 1,
+              "last_active": "2026-12-01T19:04:00.289051158Z",
+              "stream_seq": 1
+            },
+            "num_ack_pending": 0,
+            "num_redelivered": 0
+          },
+          "stock_contract_run": "0e357673-c266-4d68-a1bc-2ab5872a5e3c",
+          "subscriptions": [
+            "private-operation.2",
+            "private-orbit"
+          ],
+          "terminal_poll": {
+            "current_step": null,
+            "id": 2,
+            "kind": "firewall.allow",
+            "poll_after_seconds": null,
+            "result": {
+              "backend": "active"
+            },
+            "sequence": 7,
+            "status": "succeeded"
+          },
+          "terminal_replay": {
+            "frames_after": 10,
+            "frames_before": 10,
+            "response": {
+              "http": 202,
+              "id": 2,
+              "kind": "firewall.allow",
+              "poll_after_seconds": null,
+              "sequence": 7,
+              "status": "succeeded"
+            }
+          },
+          "target_and_ingress": [
+            "fpm_public_entry=/home/orbit/fw-proof/dashboard-4225/php/php/apps/gateway/public/index.php requests=24",
+            "Status: active",
+            "",
+            "     To                         Action      From",
+            "     --                         ------      ----",
+            "[ 1] 22/tcp                     ALLOW IN    Anywhere                  ",
+            "[ 2] 8443/tcp                   ALLOW IN    Anywhere                   # orbit",
+            "[ 3] 22/tcp (v6)                ALLOW IN    Anywhere (v6)             ",
+            "[ 4] 8443/tcp (v6)              ALLOW IN    Anywhere (v6)              # orbit"
+          ]
+        },
+        "remove": {
+          "action": "remove",
+          "admission": {
+            "http": 202,
+            "id": 3,
+            "kind": "firewall.remove",
+            "poll_after_seconds": 2,
+            "sequence": 1,
+            "status": "queued"
+          },
+          "after_http": [
+            "000",
+            28
+          ],
+          "after_sequence_poll": {
+            "current_step": null,
+            "id": 3,
+            "kind": "firewall.remove",
+            "poll_after_seconds": null,
+            "result": {
+              "backend": "absent"
+            },
+            "sequence": 7,
+            "status": "succeeded"
+          },
+          "authorizations": [
+            {
+              "channel": "orbit",
+              "error_code": null,
+              "http": 200,
+              "path": "realtime"
+            },
+            {
+              "channel": "private-operation.999999",
+              "error_code": "broadcast.channel_forbidden",
+              "http": 403,
+              "path": "broadcasting/auth"
+            },
+            {
+              "channel": "private-orbit",
+              "error_code": null,
+              "http": 200,
+              "path": "broadcasting/auth"
+            },
+            {
+              "channel": "private-orbit",
+              "event": "pusher_internal:subscription_succeeded"
+            },
+            {
+              "channel": "private-operation.2",
+              "error_code": null,
+              "http": 200,
+              "path": "broadcasting/auth"
+            },
+            {
+              "channel": "private-operation.2",
+              "event": "pusher_internal:subscription_succeeded"
+            },
+            {
+              "channel": "private-operation.3",
+              "error_code": null,
+              "http": 200,
+              "path": "broadcasting/auth"
+            },
+            {
+              "channel": "private-operation.3",
+              "event": "pusher_internal:subscription_succeeded"
+            }
+          ],
+          "before_http": [
+            "200",
+            0
+          ],
+          "frame_offset": 10,
+          "frames": [
+            {
+              "channel": "private-orbit",
+              "event": "operation.created",
+              "payload": {
+                "at": "2026-12-01T19:04:04+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 3,
+                  "kind": "firewall.remove",
+                  "sequence": 1,
+                  "status": "queued",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 3,
+                "type": "operation.created"
+              }
+            },
+            {
+              "channel": "private-operation.3",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:04:05+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 3,
+                  "kind": "firewall.remove",
+                  "sequence": 2,
+                  "status": "running",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 3,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-orbit",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:04:05+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 3,
+                  "kind": "firewall.remove",
+                  "sequence": 2,
+                  "status": "running",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 3,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-operation.3",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:04:05+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 3,
+                  "kind": "firewall.remove",
+                  "sequence": 3,
+                  "status": "running",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 3,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-operation.3",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:04:05+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 3,
+                  "kind": "firewall.remove",
+                  "sequence": 4,
+                  "status": "running",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 3,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-operation.3",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:04:05+00:00",
+                "data": {
+                  "current_step": "ensure-0",
+                  "id": 3,
+                  "kind": "firewall.remove",
+                  "sequence": 5,
+                  "status": "running",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 3,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-operation.3",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:04:05+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 3,
+                  "kind": "firewall.remove",
+                  "sequence": 6,
+                  "status": "running",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 3,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-operation.3",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:04:05+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 3,
+                  "kind": "firewall.remove",
+                  "sequence": 7,
+                  "status": "succeeded",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 3,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-orbit",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:04:05+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 3,
+                  "kind": "firewall.remove",
+                  "sequence": 7,
+                  "status": "succeeded",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 3,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-orbit",
+              "event": "firewall.deleted",
+              "payload": {
+                "at": "2026-12-01T19:04:05+00:00",
+                "data": {
+                  "id": 3,
+                  "port": "8443",
+                  "protocol": "tcp",
+                  "source": "any"
+                },
+                "id": 3,
+                "type": "firewall.deleted"
+              }
+            }
+          ],
+          "ingress": [],
+          "notices_pending": 0,
+          "operation_id": 3,
+          "operations": 1,
+          "orders": [
+            {
+              "action": "ufw.ensure_rule",
+              "operation": "3:ensure-0",
+              "target": "2"
+            }
+          ],
+          "owner": null,
+          "queued_poll": {
+            "current_step": null,
+            "id": 3,
+            "kind": "firewall.remove",
+            "poll_after_seconds": 2,
+            "result": null,
+            "sequence": 1,
+            "status": "queued"
+          },
+          "queued_replay": {
+            "frames_after": 11,
+            "frames_before": 11,
+            "response": {
+              "http": 202,
+              "id": 3,
+              "kind": "firewall.remove",
+              "poll_after_seconds": 2,
+              "sequence": 1,
+              "status": "queued"
+            }
+          },
+          "receipts": [
+            {
+              "action": "ufw.ensure_rule",
+              "changes": 2,
+              "operation": "3:ensure-0",
+              "status": "applied",
+              "target": "2"
+            }
+          ],
+          "release": "php",
+          "rows_after": [],
+          "rows_before": [
+            [
+              3,
+              "active"
+            ]
+          ],
+          "rule_id": 3,
+          "settled_engine": {
+            "ack_floor": {
+              "consumer_seq": 2,
+              "last_active": "2026-12-01T19:04:05.239390955Z",
+              "stream_seq": 3
+            },
+            "delivered": {
+              "consumer_seq": 2,
+              "last_active": "2026-12-01T19:04:05.232457355Z",
+              "stream_seq": 3
+            },
+            "num_ack_pending": 0,
+            "num_redelivered": 0
+          },
+          "stock_contract_run": "0e357673-c266-4d68-a1bc-2ab5872a5e3c",
+          "subscriptions": [
+            "private-operation.2",
+            "private-operation.3",
+            "private-orbit"
+          ],
+          "terminal_poll": {
+            "current_step": null,
+            "id": 3,
+            "kind": "firewall.remove",
+            "poll_after_seconds": null,
+            "result": {
+              "backend": "absent"
+            },
+            "sequence": 7,
+            "status": "succeeded"
+          },
+          "terminal_replay": {
+            "frames_after": 20,
+            "frames_before": 20,
+            "response": {
+              "http": 202,
+              "id": 3,
+              "kind": "firewall.remove",
+              "poll_after_seconds": null,
+              "sequence": 7,
+              "status": "succeeded"
+            }
+          },
+          "target_and_ingress": [
+            "fpm_public_entry=/home/orbit/fw-proof/dashboard-4225/php/php/apps/gateway/public/index.php requests=33",
+            "Status: active",
+            "",
+            "     To                         Action      From",
+            "     --                         ------      ----",
+            "[ 1] 22/tcp                     ALLOW IN    Anywhere                  ",
+            "[ 2] 22/tcp (v6)                ALLOW IN    Anywhere (v6)             ",
+            "target_rule_absent=true"
+          ]
+        }
+      },
+      "websocket_frames_sha256": "49ce98d458dc5d31d8e523d563d7e5c96c96e1ceb16d9df1c89f2affc9809585",
+      "authorization_observations_sha256": "041355c7a53d91de7b89c7fc7cacf7168f2bd86e33406aa5bb75736e535f6e69",
+      "cleanup": [
+        "iptables-save 4eb7333cff6ea3095920bc2d188d7a4e14850a5518e20e011641f51bb6b4e7ed",
+        "ip6tables-save d9d1791300ba2edf4665f6c7353425c164f7ce456529621f45e86cda66c2fd6d",
+        "bace999b7c519b61513f906ebf50fc037695079ac7fb77ccdc181041ed85e9ff  -",
+        "host_firewall_unchanged=true",
+        "down wr-dash-phpf left=0",
+        "scope_and_files_removed=true"
+      ],
+      "native_history_sha256": "a07ef8662660b05f4d812d92b8dd172a24001f09ff38e49dc580325d3543e0a6"
+    },
+    "rust": {
+      "run": "446a3568-764b-4120-8a0a-d0baf53d8fb3",
+      "source": "46688d5f36a575a6aef37711a60bdb46fd0b048a",
+      "inputs": {
+        "release": "rust",
+        "fixture": "wr-dash-rustf"
+      },
+      "started": "2026-12-01T19:04:08.887Z",
+      "finished": "2026-12-01T19:04:29.190Z",
+      "setup": [
+        "ready wr-dash-rustfphp_entry=/home/orbit/fw-proof/dashboard-4225/rust/php/apps/gateway/public/index.php firewall_owner=rust",
+        "",
+        "   INFO  Running migrations.  ",
+        "",
+        "  2027_04_02_000000_create_rust_firewall_notices ................ 58.70ms DONE",
+        ""
+      ],
+      "staged_sha256": {
+        "rust-gateway": "dde3d7a33d2b54fa80f4303586df6d86b01d932c26da4758caba38f9d4d20bc0",
+        "../repo/workflows/workflow-dashboard-routing.yaml": "06c0405757df364f503ab973314a7a4baf6abe2c4ba3fc09d649dba9f4471062",
+        "control": "cdede010948ecaf0fec0396038266ff0f54be1a6d2084d48bb8a088008c1afbc",
+        "run": "dfaf4f1b8094676b10f52f8b0be4989b7c30736c59808df3b208a11be3a25b9c",
+        "probe.py": "c2a21550cc338d9962909b5f5f170ab853de1be816d66049f230877bf10f198b",
+        "realtime": "076a13a06cfca80d7768a1d0d3a0ac7b622b4ada8341a071c8d4178b34ccd3b7",
+        "subscriber.php": "8abfcea45b6835437fd019a02b3a92a2ad2f353d7c2afb06db720313deca55c3",
+        "setup.php": "676a447e7c864d6b57d30ee7f0962391cd618113343aee89e8be249efca363a0",
+        "stock-contract.json": "f04dc8fe993573ec337058b73df43c89ec7338a329adde041611ecde3cadb039",
+        "../reverb/composer.lock": "66f9e9e32f967257fa48075e1ff56d030863e9ddc9d386e8aad8f53ae2ada6d9",
+        "../reverb/config/reverb.php": "95d96dc07f81e299722322c3bf7bc5952ae2f23df8121a310defb0414e468611",
+        "php/apps/gateway/public/index.php": "bcda9ec38b78c7f23eed674f019467e330193cafa9b7c64d48036a8b8b04496d",
+        "php/apps/gateway/bootstrap/app.php": "ad7c56a7e7367c0bde4158ec01f217c74394a43933b7717aa995e2ca437b3f60",
+        "php/apps/gateway/composer.lock": "42095b0882766f171beca7d0c5f7eeb30496a5294bb260fbd80a3202aa937b95",
+        "php/apps/gateway/routes/api/firewall.php": "cb8b37eba75332db8fb6a3db608fd8532f51cb5d8f1602acb465089572f12460",
+        "php/apps/gateway/app/Domain/Firewall/FirewallIntentProjection.php": "683cd6ab89c0eb84d9ffd0d7221c17c7f2bea97e1ae98c385275c43e0fe2ddfd",
+        "php/apps/gateway/app/Domain/Operations/OperationBroadcaster.php": "84980fa1e790d9898cdba156407b6f305db91452a9029fef43f913ce5f4d9558",
+        "php/apps/gateway/app/Infrastructure/Engine/RustFirewallNotices.php": "f20705f4858e37ac1f73311ee2bba63558a0b8dc994f5ea4fed2b97d0f434e6a",
+        "php/apps/gateway/app/Console/Commands/EngineConsumeCommand.php": "19d8d048392a204da15c9ba915e0d9d7a44ed1293a6067326ea95f9c65f21dd7",
+        "php/apps/gateway/database/migrations/2027_04_02_000000_create_rust_firewall_notices.php": "f9c67fd01143954362e925d4be49cfb31df41f6a1b5dfed2771342efc7bbfead",
+        "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-agent": "6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca",
+        "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/nats-server": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66",
+        "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/gateway.sqlite": "d028653c1cc116eba612989f533d9afc2df1aca9b6e085e26101a4ef09bf448d"
+      },
+      "steps": {
+        "setup/launch": {
+          "status": "succeeded",
+          "result": {
+            "dataId": "a488ef91-fdec-4cf2-9b2d-33dc80fc5100",
+            "name": "result",
+            "version": 1
+          }
+        },
+        "observe/allow": {
+          "status": "succeeded",
+          "result": {
+            "dataId": "0bb17be4-9fa6-47dc-818a-aabb210a9dda",
+            "name": "result",
+            "version": 1
+          }
+        },
+        "observe/allow-verified": {
+          "status": "succeeded",
+          "assert": {
+            "passed": true,
+            "expr": "steps.allow.outputs.stdout.contains(\"allow subscriber/poll/replay verified\") && steps.allow.outputs.stdout.contains(\"8443/tcp\")",
+            "message": "Expect an allow admission, websocket and polling evidence, and live target rules.",
+            "severity": "high"
+          }
+        },
+        "observe/remove": {
+          "status": "succeeded",
+          "result": {
+            "dataId": "c401f10b-a308-4dd4-90ca-7dbfdaf308ad",
+            "name": "result",
+            "version": 1
+          }
+        },
+        "observe/remove-verified": {
+          "status": "succeeded",
+          "assert": {
+            "passed": true,
+            "expr": "steps.remove.outputs.stdout.contains(\"remove subscriber/poll/replay verified\") && steps.remove.outputs.stdout.contains(\"target_rule_absent=true\")",
+            "message": "Expect a remove admission, websocket and polling evidence, and closed target port.",
+            "severity": "high"
+          }
+        },
+        "cleanup/down": {
+          "status": "succeeded",
+          "result": {
+            "dataId": "ec5e0241-4a29-4870-ab9a-5f573e777ce0",
+            "name": "result",
+            "version": 1
+          }
+        },
+        "cleanup/cleaned": {
+          "status": "succeeded",
+          "assert": {
+            "passed": true,
+            "expr": "steps.down.outputs.stdout.contains(\"down \" + inputs.fixture + \" left=0\") && steps.down.outputs.stdout.contains(\"scope_and_files_removed=true\") && steps.down.outputs.stdout.contains(\"host_firewall_unchanged=true\")",
+            "message": "Expect no private fixture files, delegated scope or live processes.",
+            "severity": "high"
+          }
+        }
+      },
+      "operations": {
+        "allow": {
+          "action": "allow",
+          "admission": {
+            "http": 202,
+            "id": 2,
+            "kind": "firewall.allow",
+            "poll_after_seconds": 2,
+            "sequence": 1,
+            "status": "queued"
+          },
+          "after_http": [
+            "200",
+            0
+          ],
+          "after_sequence_poll": {
+            "current_step": null,
+            "id": 2,
+            "kind": "firewall.allow",
+            "poll_after_seconds": null,
+            "result": {
+              "backend": "active"
+            },
+            "sequence": 7,
+            "status": "succeeded"
+          },
+          "authorizations": [
+            {
+              "channel": "orbit",
+              "error_code": null,
+              "http": 200,
+              "path": "realtime"
+            },
+            {
+              "channel": "private-operation.999999",
+              "error_code": "broadcast.channel_forbidden",
+              "http": 403,
+              "path": "broadcasting/auth"
+            },
+            {
+              "channel": "private-orbit",
+              "error_code": null,
+              "http": 200,
+              "path": "broadcasting/auth"
+            },
+            {
+              "channel": "private-orbit",
+              "event": "pusher_internal:subscription_succeeded"
+            },
+            {
+              "channel": "private-operation.2",
+              "error_code": null,
+              "http": 200,
+              "path": "broadcasting/auth"
+            },
+            {
+              "channel": "private-operation.2",
+              "event": "pusher_internal:subscription_succeeded"
+            }
+          ],
+          "before_http": [
+            "000",
+            28
+          ],
+          "frame_offset": 0,
+          "frames": [
+            {
+              "channel": "private-orbit",
+              "event": "operation.created",
+              "payload": {
+                "at": "2026-12-01T19:04:16+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 2,
+                  "kind": "firewall.allow",
+                  "sequence": 1,
+                  "status": "queued",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 2,
+                "type": "operation.created"
+              }
+            },
+            {
+              "channel": "private-operation.2",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:04:19+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 2,
+                  "kind": "firewall.allow",
+                  "sequence": 2,
+                  "status": "running",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 2,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-orbit",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:04:19+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 2,
+                  "kind": "firewall.allow",
+                  "sequence": 2,
+                  "status": "running",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 2,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-operation.2",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:04:19+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 2,
+                  "kind": "firewall.allow",
+                  "sequence": 3,
+                  "status": "running",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 2,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-operation.2",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:04:19+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 2,
+                  "kind": "firewall.allow",
+                  "sequence": 4,
+                  "status": "running",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 2,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-operation.2",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:04:19+00:00",
+                "data": {
+                  "current_step": "ensure-0",
+                  "id": 2,
+                  "kind": "firewall.allow",
+                  "sequence": 5,
+                  "status": "running",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 2,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-operation.2",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:04:22+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 2,
+                  "kind": "firewall.allow",
+                  "sequence": 6,
+                  "status": "running",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 2,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-operation.2",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:04:22+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 2,
+                  "kind": "firewall.allow",
+                  "sequence": 7,
+                  "status": "succeeded",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 2,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-orbit",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:04:22+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 2,
+                  "kind": "firewall.allow",
+                  "sequence": 7,
+                  "status": "succeeded",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 2,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-orbit",
+              "event": "firewall.created",
+              "payload": {
+                "at": "2026-12-01T19:04:22+00:00",
+                "data": {
+                  "action": "allow",
+                  "backend_status": "active",
+                  "error_code": null,
+                  "failed_step": null,
+                  "id": 3,
+                  "label": null,
+                  "node": "spike-fw-target",
+                  "node_id": 2,
+                  "port": "8443",
+                  "protocol": "tcp",
+                  "source": "any",
+                  "status": "active"
+                },
+                "id": 3,
+                "type": "firewall.created"
+              }
+            }
+          ],
+          "ingress": [
+            [
+              "POST",
+              "/api/v1/nodes/2/firewall-rules/allow",
+              "10.231.0.1",
+              202
+            ],
+            [
+              "POST",
+              "/api/v1/nodes/2/firewall-rules/allow",
+              "10.231.0.1",
+              202
+            ],
+            [
+              "POST",
+              "/api/v1/nodes/2/firewall-rules/allow",
+              "10.231.0.1",
+              202
+            ]
+          ],
+          "notices_pending": 0,
+          "operation_id": 2,
+          "operations": 1,
+          "orders": [
+            {
+              "action": "ufw.ensure_rule",
+              "operation": "2:ensure-0",
+              "target": "2"
+            }
+          ],
+          "owner": "rust",
+          "pre_recovery_poll": {
+            "current_step": "ensure-0",
+            "id": 2,
+            "kind": "firewall.allow",
+            "poll_after_seconds": 2,
+            "result": null,
+            "sequence": 5,
+            "status": "running"
+          },
+          "queued_poll": {
+            "current_step": null,
+            "id": 2,
+            "kind": "firewall.allow",
+            "poll_after_seconds": 2,
+            "result": null,
+            "sequence": 1,
+            "status": "queued"
+          },
+          "queued_replay": {
+            "frames_after": 1,
+            "frames_before": 1,
+            "response": {
+              "http": 202,
+              "id": 2,
+              "kind": "firewall.allow",
+              "poll_after_seconds": 2,
+              "sequence": 1,
+              "status": "queued"
+            }
+          },
+          "receipts": [
+            {
+              "action": "ufw.ensure_rule",
+              "changes": 2,
+              "operation": "2:ensure-0",
+              "status": "applied",
+              "target": "2"
+            }
+          ],
+          "release": "rust",
+          "rows_after": [
+            [
+              3,
+              "active"
+            ]
+          ],
+          "rows_before": [],
+          "rule_id": 3,
+          "settled_engine": {
+            "ack_floor": {
+              "consumer_seq": 4,
+              "last_active": "2026-12-01T19:04:19.855984513Z",
+              "stream_seq": 1
+            },
+            "delivered": {
+              "consumer_seq": 4,
+              "last_active": "2026-12-01T19:04:19.829733243Z",
+              "stream_seq": 1
+            },
+            "num_ack_pending": 0,
+            "num_redelivered": 0
+          },
+          "stock_contract_run": "0e357673-c266-4d68-a1bc-2ab5872a5e3c",
+          "subscriptions": [
+            "private-operation.2",
+            "private-orbit"
+          ],
+          "terminal_poll": {
+            "current_step": null,
+            "id": 2,
+            "kind": "firewall.allow",
+            "poll_after_seconds": null,
+            "result": {
+              "backend": "active"
+            },
+            "sequence": 7,
+            "status": "succeeded"
+          },
+          "terminal_replay": {
+            "frames_after": 10,
+            "frames_before": 10,
+            "response": {
+              "http": 202,
+              "id": 2,
+              "kind": "firewall.allow",
+              "poll_after_seconds": null,
+              "sequence": 7,
+              "status": "succeeded"
+            }
+          },
+          "unsettled_receipt": {
+            "ack_floor": {
+              "consumer_seq": 0,
+              "stream_seq": 0
+            },
+            "delivered": {
+              "consumer_seq": 2,
+              "last_active": "2026-12-01T19:04:21.415798216Z",
+              "stream_seq": 1
+            },
+            "num_ack_pending": 1,
+            "num_redelivered": 1
+          },
+          "unsettled_start": {
+            "ack_floor": {
+              "consumer_seq": 0,
+              "stream_seq": 0
+            },
+            "delivered": {
+              "consumer_seq": 2,
+              "last_active": "2026-12-01T19:04:17.827456747Z",
+              "stream_seq": 1
+            },
+            "num_ack_pending": 1,
+            "num_redelivered": 1
+          },
+          "target_and_ingress": [
+            "fpm_public_entry=/home/orbit/fw-proof/dashboard-4225/rust/php/apps/gateway/public/index.php requests=17",
+            "Status: active",
+            "",
+            "     To                         Action      From",
+            "     --                         ------      ----",
+            "[ 1] 22/tcp                     ALLOW IN    Anywhere                  ",
+            "[ 2] 8443/tcp                   ALLOW IN    Anywhere                   # orbit",
+            "[ 3] 22/tcp (v6)                ALLOW IN    Anywhere (v6)             ",
+            "[ 4] 8443/tcp (v6)              ALLOW IN    Anywhere (v6)              # orbit"
+          ]
+        },
+        "remove": {
+          "action": "remove",
+          "admission": {
+            "http": 202,
+            "id": 3,
+            "kind": "firewall.remove",
+            "poll_after_seconds": 2,
+            "sequence": 1,
+            "status": "queued"
+          },
+          "after_http": [
+            "000",
+            28
+          ],
+          "after_sequence_poll": {
+            "current_step": null,
+            "id": 3,
+            "kind": "firewall.remove",
+            "poll_after_seconds": null,
+            "result": {
+              "backend": "absent"
+            },
+            "sequence": 7,
+            "status": "succeeded"
+          },
+          "authorizations": [
+            {
+              "channel": "orbit",
+              "error_code": null,
+              "http": 200,
+              "path": "realtime"
+            },
+            {
+              "channel": "private-operation.999999",
+              "error_code": "broadcast.channel_forbidden",
+              "http": 403,
+              "path": "broadcasting/auth"
+            },
+            {
+              "channel": "private-orbit",
+              "error_code": null,
+              "http": 200,
+              "path": "broadcasting/auth"
+            },
+            {
+              "channel": "private-orbit",
+              "event": "pusher_internal:subscription_succeeded"
+            },
+            {
+              "channel": "private-operation.2",
+              "error_code": null,
+              "http": 200,
+              "path": "broadcasting/auth"
+            },
+            {
+              "channel": "private-operation.2",
+              "event": "pusher_internal:subscription_succeeded"
+            },
+            {
+              "channel": "private-operation.3",
+              "error_code": null,
+              "http": 200,
+              "path": "broadcasting/auth"
+            },
+            {
+              "channel": "private-operation.3",
+              "event": "pusher_internal:subscription_succeeded"
+            }
+          ],
+          "before_http": [
+            "200",
+            0
+          ],
+          "frame_offset": 10,
+          "frames": [
+            {
+              "channel": "private-orbit",
+              "event": "operation.created",
+              "payload": {
+                "at": "2026-12-01T19:04:23+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 3,
+                  "kind": "firewall.remove",
+                  "sequence": 1,
+                  "status": "queued",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 3,
+                "type": "operation.created"
+              }
+            },
+            {
+              "channel": "private-operation.3",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:04:25+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 3,
+                  "kind": "firewall.remove",
+                  "sequence": 2,
+                  "status": "running",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 3,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-orbit",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:04:25+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 3,
+                  "kind": "firewall.remove",
+                  "sequence": 2,
+                  "status": "running",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 3,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-operation.3",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:04:25+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 3,
+                  "kind": "firewall.remove",
+                  "sequence": 3,
+                  "status": "running",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 3,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-operation.3",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:04:25+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 3,
+                  "kind": "firewall.remove",
+                  "sequence": 4,
+                  "status": "running",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 3,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-operation.3",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:04:25+00:00",
+                "data": {
+                  "current_step": "ensure-0",
+                  "id": 3,
+                  "kind": "firewall.remove",
+                  "sequence": 5,
+                  "status": "running",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 3,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-operation.3",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:04:26+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 3,
+                  "kind": "firewall.remove",
+                  "sequence": 6,
+                  "status": "running",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 3,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-operation.3",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:04:26+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 3,
+                  "kind": "firewall.remove",
+                  "sequence": 7,
+                  "status": "succeeded",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 3,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-orbit",
+              "event": "operation.updated",
+              "payload": {
+                "at": "2026-12-01T19:04:26+00:00",
+                "data": {
+                  "current_step": null,
+                  "id": 3,
+                  "kind": "firewall.remove",
+                  "sequence": 7,
+                  "status": "succeeded",
+                  "target_id": 2,
+                  "target_type": "node_firewall"
+                },
+                "id": 3,
+                "type": "operation.updated"
+              }
+            },
+            {
+              "channel": "private-orbit",
+              "event": "firewall.deleted",
+              "payload": {
+                "at": "2026-12-01T19:04:26+00:00",
+                "data": {
+                  "id": 3,
+                  "port": "8443",
+                  "protocol": "tcp",
+                  "source": "any"
+                },
+                "id": 3,
+                "type": "firewall.deleted"
+              }
+            }
+          ],
+          "ingress": [
+            [
+              "POST",
+              "/api/v1/nodes/2/firewall-rules/allow",
+              "10.231.0.1",
+              202
+            ],
+            [
+              "POST",
+              "/api/v1/nodes/2/firewall-rules/allow",
+              "10.231.0.1",
+              202
+            ],
+            [
+              "POST",
+              "/api/v1/nodes/2/firewall-rules/allow",
+              "10.231.0.1",
+              202
+            ],
+            [
+              "POST",
+              "/api/v1/nodes/2/firewall-rules/remove",
+              "10.231.0.1",
+              202
+            ],
+            [
+              "POST",
+              "/api/v1/nodes/2/firewall-rules/remove",
+              "10.231.0.1",
+              202
+            ],
+            [
+              "POST",
+              "/api/v1/nodes/2/firewall-rules/remove",
+              "10.231.0.1",
+              202
+            ]
+          ],
+          "notices_pending": 0,
+          "operation_id": 3,
+          "operations": 1,
+          "orders": [
+            {
+              "action": "ufw.ensure_rule",
+              "operation": "3:ensure-0",
+              "target": "2"
+            }
+          ],
+          "owner": "rust",
+          "queued_poll": {
+            "current_step": null,
+            "id": 3,
+            "kind": "firewall.remove",
+            "poll_after_seconds": 2,
+            "result": null,
+            "sequence": 1,
+            "status": "queued"
+          },
+          "queued_replay": {
+            "frames_after": 11,
+            "frames_before": 11,
+            "response": {
+              "http": 202,
+              "id": 3,
+              "kind": "firewall.remove",
+              "poll_after_seconds": 2,
+              "sequence": 1,
+              "status": "queued"
+            }
+          },
+          "receipts": [
+            {
+              "action": "ufw.ensure_rule",
+              "changes": 2,
+              "operation": "3:ensure-0",
+              "status": "applied",
+              "target": "2"
+            }
+          ],
+          "release": "rust",
+          "rows_after": [],
+          "rows_before": [
+            [
+              3,
+              "active"
+            ]
+          ],
+          "rule_id": 3,
+          "settled_engine": {
+            "ack_floor": {
+              "consumer_seq": 7,
+              "last_active": "2026-12-01T19:04:25.912291113Z",
+              "stream_seq": 3
+            },
+            "delivered": {
+              "consumer_seq": 7,
+              "last_active": "2026-12-01T19:04:25.887340499Z",
+              "stream_seq": 3
+            },
+            "num_ack_pending": 0,
+            "num_redelivered": 0
+          },
+          "stock_contract_run": "0e357673-c266-4d68-a1bc-2ab5872a5e3c",
+          "subscriptions": [
+            "private-operation.2",
+            "private-operation.3",
+            "private-orbit"
+          ],
+          "terminal_poll": {
+            "current_step": null,
+            "id": 3,
+            "kind": "firewall.remove",
+            "poll_after_seconds": null,
+            "result": {
+              "backend": "absent"
+            },
+            "sequence": 7,
+            "status": "succeeded"
+          },
+          "terminal_replay": {
+            "frames_after": 20,
+            "frames_before": 20,
+            "response": {
+              "http": 202,
+              "id": 3,
+              "kind": "firewall.remove",
+              "poll_after_seconds": null,
+              "sequence": 7,
+              "status": "succeeded"
+            }
+          },
+          "unsettled_start": {
+            "ack_floor": {
+              "consumer_seq": 4,
+              "last_active": "2026-12-01T19:04:19.855984513Z",
+              "stream_seq": 1
+            },
+            "delivered": {
+              "consumer_seq": 6,
+              "last_active": "2026-12-01T19:04:24.886615212Z",
+              "stream_seq": 3
+            },
+            "num_ack_pending": 1,
+            "num_redelivered": 1
+          },
+          "target_and_ingress": [
+            "fpm_public_entry=/home/orbit/fw-proof/dashboard-4225/rust/php/apps/gateway/public/index.php requests=26",
+            "Status: active",
+            "",
+            "     To                         Action      From",
+            "     --                         ------      ----",
+            "[ 1] 22/tcp                     ALLOW IN    Anywhere                  ",
+            "[ 2] 22/tcp (v6)                ALLOW IN    Anywhere (v6)             ",
+            "target_rule_absent=true"
+          ]
+        }
+      },
+      "websocket_frames_sha256": "a92cf1896d27ccf5cc49b3ccb3c89ca5779a41c7a32bcc2831aa34d2c41cd371",
+      "authorization_observations_sha256": "041355c7a53d91de7b89c7fc7cacf7168f2bd86e33406aa5bb75736e535f6e69",
+      "cleanup": [
+        "iptables-save 4eb7333cff6ea3095920bc2d188d7a4e14850a5518e20e011641f51bb6b4e7ed",
+        "ip6tables-save d9d1791300ba2edf4665f6c7353425c164f7ce456529621f45e86cda66c2fd6d",
+        "bace999b7c519b61513f906ebf50fc037695079ac7fb77ccdc181041ed85e9ff  -",
+        "host_firewall_unchanged=true",
+        "down wr-dash-rustf left=0",
+        "scope_and_files_removed=true"
+      ],
+      "native_history_sha256": "1817d3ff3d1b3711c1b008699f3e53d82493210460be4b849849103ecae1fca2"
+    }
+  }
+}

@@ -1,0 +1,22 @@
+sequenceDiagram
+  %% Design reference e41b21770bcdcebab1299b8476b61246484a48c5. See the paired brief for exact source blobs.
+  %% status: draft
+  %% command: task:cancel
+  %% kind: tasks.cancel
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  participant CLI as Caller<br/>HTTP / MCP
+  participant GW as Gateway<br/>Laravel API
+  CLI->>GW: task:cancel GROUP
+  %%> Command:
+  %%> - POST /api/v1/tasks/{task}/cancel with the existing key and discard semantics. Subtask cancellation follows its own controller branch.
+  Note over GW: Qualify record-only end
+  %%> Requirements:
+  %%> - Select a standalone workspace-free group with no open work, no unproved terminal holder and no approved commit requiring an origin check. Recheck under the execution lock.
+  Note over GW: Record result and settle
+  %%> How:
+  %%> - Reject stale workspace ownership, competing cancellation and uncancellable state. Atomically record terminal tasks.cancel and settle the group. PHP retains the existing cancellation and completion projection.
+  GW-->>CLI: 202 · Ending summary
+  %%> Result:
+  %%> - released=true and instance_id=null. Copy-backed cancellation instead reads its work, protects approved and unpublished content, forwards open cancel, then admits the Instance destroy and waits.

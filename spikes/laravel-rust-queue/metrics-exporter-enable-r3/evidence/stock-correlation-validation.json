@@ -1,0 +1,44 @@
+{
+  "workflowId": "20a1b47d-2b9e-4d15-acdc-dc8319a08cae",
+  "workflowName": "metrics-exporter-enable-r3-correlation",
+  "validations": [
+    {
+      "name": "Schema validation",
+      "passed": true
+    },
+    {
+      "name": "Unique job names",
+      "passed": true
+    },
+    {
+      "name": "Unique step names in job 'stock'",
+      "passed": true
+    },
+    {
+      "name": "Valid job dependency references",
+      "passed": true
+    },
+    {
+      "name": "Valid step dependency references in job 'stock'",
+      "passed": true
+    },
+    {
+      "name": "No cyclic job dependencies",
+      "passed": true
+    },
+    {
+      "name": "No cyclic step dependencies in job 'stock'",
+      "passed": true
+    },
+    {
+      "name": "Step inputs for 'retained-evidence' in job 'stock' (me3-stock02-retained.execute)",
+      "passed": true
+    },
+    {
+      "name": "Tags",
+      "passed": true
+    }
+  ],
+  "totalWarnings": 0,
+  "passed": true
+}

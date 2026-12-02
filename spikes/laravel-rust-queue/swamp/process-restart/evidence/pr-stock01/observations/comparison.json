@@ -1,0 +1,114 @@
+{
+  "operation": {
+    "id": 2,
+    "kind": "process.restart",
+    "target_type": "process",
+    "target_id": 1,
+    "node_id": 2,
+    "request_id": "db6ecede-4754-4d48-8ead-61b5c9cac82b",
+    "status": "succeeded",
+    "triggered_by": "operator",
+    "input": {
+      "process_id": 1,
+      "node_id": 2,
+      "name": "orbit-process-1-chart-worker.service",
+      "runtime": "systemd",
+      "variant": "systemd",
+      "desired": "running",
+      "on_demand": false,
+      "created": false,
+      "preserve_record": false,
+      "caller_node_id": 1,
+      "vite": null
+    },
+    "state": {
+      "swamp_start": {
+        "key": "operation:2",
+        "workflow": "operation-process-control"
+      },
+      "swamp_run_id": "engine-2",
+      "engine": {
+        "started_ms": 1796169956137,
+        "finished_ms": 1796169958572
+      },
+      "native_progress": {
+        "run": "engine-2",
+        "seq": 2,
+        "active": [],
+        "steps": {
+          "read": {
+            "name": "read",
+            "job": "engine",
+            "status": "succeeded",
+            "started_at": "2026-12-02T00:05:56.256Z",
+            "finished_at": "2026-12-02T00:05:58.482Z"
+          },
+          "restart": {
+            "name": "restart",
+            "job": "engine",
+            "status": "succeeded",
+            "started_at": "2026-12-02T00:05:58.485Z",
+            "finished_at": "2026-12-02T00:05:58.571Z"
+          }
+        }
+      },
+      "native_failure": null
+    },
+    "started_at": "2026-12-02 00:05:55",
+    "dispatched_at": "2026-12-02 00:05:56",
+    "finished_at": "2026-12-02 00:05:58"
+  },
+  "steps": [
+    {
+      "id": 1,
+      "operation_id": 2,
+      "name": "read",
+      "node_id": 2,
+      "action": "systemd.unit.read",
+      "target": "2:process-1",
+      "status": "done",
+      "sends": 1,
+      "budget_ms": 60000,
+      "resend_ms": 15000,
+      "first_sent_ms": 1796169956256,
+      "first_order_expires_ms": 1796169964549,
+      "resend_at_ms": 1796169971256,
+      "done_ms": 1796169958482,
+      "late": 0,
+      "output": "{\"load_state\":\"loaded\",\"active_state\":\"active\",\"unit_file_state\":\"enabled\",\"invocation_id\":\"ccf14e030adf4e63a08b8ec8759169fe\"}"
+    },
+    {
+      "id": 2,
+      "operation_id": 2,
+      "name": "restart",
+      "node_id": 2,
+      "action": "systemd.unit.restart",
+      "target": "2:process-1",
+      "status": "done",
+      "sends": 1,
+      "budget_ms": 120000,
+      "resend_ms": 15000,
+      "first_sent_ms": 1796169958485,
+      "first_order_expires_ms": 1796169966490,
+      "resend_at_ms": 1796169973485,
+      "done_ms": 1796169958571,
+      "late": 0,
+      "output": "{\"invocation_id\":\"dc0f8fef8d384073a6b90dee8d57f3fb\",\"restarted\":\"now\"}"
+    }
+  ],
+  "fences": 0,
+  "ssh_before": {
+    "LoadState": "loaded",
+    "ActiveState": "active",
+    "UnitFileState": "enabled",
+    "InvocationID": "ccf14e030adf4e63a08b8ec8759169fe",
+    "MainPID": "39"
+  },
+  "ssh_after": {
+    "LoadState": "loaded",
+    "ActiveState": "active",
+    "UnitFileState": "enabled",
+    "InvocationID": "dc0f8fef8d384073a6b90dee8d57f3fb",
+    "MainPID": "60"
+  }
+}

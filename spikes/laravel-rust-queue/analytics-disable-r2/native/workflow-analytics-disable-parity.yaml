@@ -1,0 +1,31 @@
+id: 5f95297a-e0d1-4fdc-93e6-a22addbfec4e
+name: analytics-disable-native-parity
+version: 1
+description: Verify the frozen native Analytics Disable observations without another admission.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^ar2-[a-z0-9]{1,14}$'}
+    run: {type: string, pattern: '^[a-f0-9-]{36}$'}
+  required: [fixture, run]
+jobs:
+- name: parity
+  steps:
+  - name: compare
+    task:
+      type: behavior
+      behaviorType: command/shell
+      methodName: execute
+      behaviorName: '${{ "ar2-frozen-parity-" + inputs.fixture }}'
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+          NATIVE_RUN: '${{ inputs.run }}'
+        run: 'cd /home/orbit/ar2-fb8506af-native && sha256sum --quiet -c parity.sha256 && python3 -B native/verify-parity.py "$FIXTURE" "$NATIVE_RUN"'
+  - name: frozen-parity-and-owner
+    dependsOn: [{step: compare, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.compare.outputs.stdout.contains("full_202_parity=yes authorized_compact_parity=yes notices_parity=yes independent_sqlite_parity=yes exact_execution_owners=yes separate_fixture_lifetimes=yes no_additional_requests=yes")'
+      message: The original native legs prove receipt and state parity with pinned owners and distinct fixture lifetimes.
+      severity: high

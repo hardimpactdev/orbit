@@ -1,0 +1,2 @@
+{"observed_at_ms":1796178875986,"subject":"orbit.engine.start","reply":null,"header":"NATS\/1.0\r\nNats-Msg-Id: start-1","body":{"operation":1}}
+{"observed_at_ms":1796178875986,"subject":"orbit.engine.start","reply":"$JS.ACK.ENGINE.gateway-engine.1.1.1.1796178875986291825.0","header":"NATS\/1.0\r\nNats-Msg-Id: start-1","body":{"operation":1}}

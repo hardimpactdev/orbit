@@ -1,0 +1,13 @@
+#!/bin/bash
+# Called as orbit on nested-gateway. Stage only code/dependencies for this proof.
+set -euo pipefail
+dst=${1:?private proof bundle}/reverb
+p=$(readlink -f /opt/orbit/websocket)
+mkdir -m700 "$dst"
+cp -a --reflink=auto "$p"/{vendor,artisan,app,config,composer.json,composer.lock,routes} "$dst/"
+mkdir -p "$dst/bootstrap/cache"
+cp "$p/bootstrap/app.php" "$dst/bootstrap/"
+# The stock Reverb config provider reads fresh credentials from the fixture's private environment.
+echo '<?php return [];' > "$dst/bootstrap/providers.php"
+cp "$dst/vendor/laravel/reverb/config/reverb.php" "$dst/config/reverb.php"
+sha256sum "$dst/composer.lock" "$dst/config/reverb.php"

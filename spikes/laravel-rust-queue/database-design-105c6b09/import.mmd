@@ -1,0 +1,57 @@
+sequenceDiagram
+  %% Candidate design from pinned PHP. See import.md.
+  %% status: draft
+  %% command: database:import
+  %% kind: database.import
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane R icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant CLI as CLI / MCP<br/>orbit · API
+  participant GW as Gateway<br/>PHP admission
+  participant R as Rust Gateway<br/>operation worker
+  participant N as Database Node<br/>signed executor
+  CLI->>GW: database:import SLUG<br/>--file=DUMP.sql
+  %%> Command:
+  %%> - `orbit database:import SLUG --file=DUMP.sql`
+  %%> - syntax: `orbit database:import SLUG --file=DUMP.sql`
+  Note over GW: Select and bind plan
+  %%> Requirements:
+  %%> - Select an isolated managed PostgreSQL database and one plain dump on its server Node.
+  %%> - Pin Connection, Server, Process, owner login, file path and unprivileged opener UID.
+  GW-->>CLI: 202 Accepted<br/>OPERATION
+  %%> Result:
+  %%> - Return the committed Operation ID for ordinary polling.
+  GW->>R: Wake bound worker
+  %%> Inputs:
+  %%> - Load the persisted target, revision, capabilities and exact sequence. Sign one order per resource call.
+  R->>N: Read exact container<br/>docker.container.read
+  %%> How:
+  %%> - Sign the exact name and validate the first Docker ID, start instant and image.
+  N-->>R: Bound container run
+  %%> Returns:
+  %%> - Keep the run fingerprint for owner authentication and restore.
+  R->>N: Restore one database<br/>postgres.database.restore
+  %%> How:
+  %%> - Open one owned regular file, authenticate to the exact database, check emptiness, restore in one transaction and read back the table count.
+  N-->>R: Restore receipt
+  %%> Returns:
+  %%> - Return outcome, bytes and table count with the bound resource identity. Keep dump contents and diagnostics private.
+  alt Confirmed outcome
+  Note over GW,R: Project terminal result
+  %%> Result:
+  %%> - Match the exact receipt and publish the stock database_state, bytes_read and tables where present.
+  else Refusal or uncertain effect
+  Note over GW,R: Settle failure
+  %%> Result:
+  %%> - Keep confirmed unchanged, empty, partial or unknown state distinct. Resolve ambiguous dispatch through the journal without rerunning the restore.
+  end
+  loop Until terminal
+  CLI->>GW: operation:show OPERATION
+  %%> How:
+  %%> - Read the authorized Operation through the normal endpoint.
+  GW-->>CLI: Status and result
+  %%> Returns:
+  %%> - Return its stock public result or bounded error.
+  end

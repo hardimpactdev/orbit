@@ -1,0 +1,2 @@
+{"observed_at_ms":1796178875968,"method":"GET","path":"\/engine\/local-plans","sent_at_ms":1796178875962,"http":200,"worker":{"plans":["metrics.exporter_preference"],"store":{"device":12583033,"inode":5834517}},"gateway_store":{"device":12583033,"inode":5834517}}
+{"observed_at_ms":1796178876018,"method":"POST","path":"\/engine\/event","sent_at_ms":1796178876001,"http":204}

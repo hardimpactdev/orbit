@@ -1,0 +1,32 @@
+sequenceDiagram
+  %% Design reference e41b21770bcdcebab1299b8476b61246484a48c5. See the paired brief for exact source blobs.
+  %% status: draft
+  %% command: POST conn pairing
+  %% kind: conn.pairing_create
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=executes tone=purple
+  %% lane T3 icon=server pill=target tone=amber
+  participant CLI as Caller<br/>HTTP / MCP
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>Durable worker
+  participant T3 as T3 server<br/>Scoped API
+  CLI->>GW: Request a pairing
+  %%> Command:
+  %%> - POST /api/v1/conn/environments/{environment}/pairings with the normal caller Node identity.
+  Note over GW: Fence the environment
+  %%> Requirements:
+  %%> - Require Conn, authorized Node access and an unexpired admin session. Pin environment, request policy, node and pairing row under the current environment fence. Decide before creating the row or copying a secret.
+  GW-->>CLI: 202 · Operation
+  %%> Returns:
+  %%> - Follow the Conn Operation and then the one-time pairing reveal route.
+  EN->>T3: Issue one pairing link
+  %%> How:
+  %%> - Bound authenticated POST /api/auth/pairing-token uses only this lease. Encrypt the reply directly, retaining public issue metadata and expiry.
+  Note over GW: Confirm issue and reveal
+  %%> Result:
+  %%> - Project only from a bound receipt. GET pairing consumes the reveal under the existing caller check. Never expose the link via Operation poll, receipt or log.
+  Note over EN: Settle a lost issue reply
+  %%> Retry:
+  %%> - Without an authoritative per-request lookup or replay contract, an uncertain issue stays with its original owner. Candidate issuance requires that provider capability before admission.

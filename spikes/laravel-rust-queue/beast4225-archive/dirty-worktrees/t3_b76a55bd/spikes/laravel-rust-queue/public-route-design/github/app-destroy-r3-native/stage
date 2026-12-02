@@ -1,0 +1,80 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd "$(git rev-parse --show-toplevel)"
+matched=$(git rev-parse "${1:?Matched release tree}^{tree}")
+binary=$(realpath "${2:?Pinned ELF from the matched tree}")
+fixture=$(git rev-parse "${3:?Pinned fixture commit}^{commit}")
+stock=12e31ef8ce39ace868fe9f44cd52f7fceba54c3a
+approval=35adda7d930a41965bc3d1434cf5f7da525f4ff2
+chart=c5b5810483f577831a3f017d0ab67b751d35950a
+review=8b62f2d0b041b2e48c78510e9c54de09886648c3
+path=spikes/laravel-rust-queue/public-route-design/github
+[[ -x $binary && $binary == /srv/inner-pool/* ]]
+[[ $(git rev-parse "$chart:$path/app-destroy-r3.mmd") == e3a5257c8853ac928e3e89ff2632044784b1a4f0 ]]
+[[ $(git rev-parse "$chart:$path/app-destroy-r3.md") == ef11cf4e773beae58a5353a6c3f9a0147a11f6c3 ]]
+git cat-file -e "$approval^{commit}"
+git cat-file -e "$review^{commit}"
+git show "$matched:spikes/laravel-rust-queue/src/main.rs" | grep -q '^mod github_app_destroy;'
+build_source="$(dirname "$(dirname "$binary")")/build-source"
+grep -Fxq "matched_tree=$matched" "$build_source"
+sha=$(sha256sum "$binary" | cut -d' ' -f1)
+base=/home/orbit/github-app-destroy-r3-c5b581
+gateway() { sudo -n incus exec nested-gateway --cwd /home/orbit -- runuser -u orbit -- "$@"; }
+caller() { sudo -n incus exec nested-app-dev --cwd /home/orbit -- runuser -u orbit -- "$@"; }
+
+gateway mkdir -m700 "$base/stock" "$base/rust"
+caller mkdir -m700 "$base"
+caller mkdir -m700 "$base/release"
+git archive "$stock" apps/gateway packages/php-sdk | gateway tar -xf - -C "$base/stock"
+git archive "$matched" apps/gateway packages/php-sdk | gateway tar -xf - -C "$base/rust"
+git archive "$stock" apps/cli packages/php-sdk | caller tar -xf - -C "$base/release"
+gateway sh -euc 'umask 077; test ! -e "$1/rust-gateway"; cat >"$1/rust-gateway"; chmod 500 "$1/rust-gateway"' sh "$base" <"$binary"
+caller bash -euc '
+    base=$1
+    cli=$base/release/apps/cli
+    reference=/home/orbit/orbit/apps/cli
+    cmp "$cli/composer.lock" "$reference/composer.lock"
+    mkdir "$cli/vendor"
+    for entry in "$reference"/vendor/*; do
+      case "${entry##*/}" in
+        composer|autoload.php) cp -a "$entry" "$cli/vendor/" ;;
+        nckrtl) mkdir "$cli/vendor/nckrtl"; ln -s "$base/release/packages/php-sdk" "$cli/vendor/nckrtl/orbit-php-sdk" ;;
+        *) ln -s "$entry" "$cli/vendor/" ;;
+      esac
+    done
+    cd "$base/release"
+    sha256sum apps/cli/{orbit,composer.lock,app/Commands/GitHub/DestroyGitHubAppCommand.php} \
+      packages/php-sdk/src/{Requests/GitHub/DestroyGitHubAppRequest.php,Responses/GitHub/GitHubAppResponse.php} > "$base/cli.sha256"
+' bash "$base"
+gateway bash -euc '
+    umask 077
+    base=$1
+    shift
+    cd "$base"
+    cmp tools/workflow.yaml repo/workflows/workflow-github-app-destroy-r3-pair.yaml
+    cmp tools/fixture-commit <(printf "%s\n" "$6")
+    reference=/home/orbit/orbit/apps/gateway
+    for owner in stock rust; do
+      dir=$base/$owner/apps/gateway
+      cmp "$dir/composer.lock" "$reference/composer.lock"
+      mkdir "$dir/vendor"
+      for entry in "$reference"/vendor/*; do
+        case "${entry##*/}" in
+          composer|autoload.php) cp -a "$entry" "$dir/vendor/" ;;
+          *) ln -s "$entry" "$dir/vendor/" ;;
+        esac
+      done
+    done
+    python3 - "$@" <<\PY >sources.json
+import json
+import sys
+fields = ("stock_php_and_cli", "approval", "chart_commit", "review", "matched_tree", "fixture_commit", "elf_sha256")
+print(json.dumps(dict(zip(fields, sys.argv[1:], strict=True)), indent=2))
+PY
+    printf "%s  rust-gateway\n" "$7" >executable.sha256
+    sha256sum --quiet -c executable.sha256
+    sha256sum sources.json tools/{pair,observe.php,snapshot.py,compare.py,workflow.yaml} \
+      {stock,rust}/apps/gateway/{public/index.php,app/Actions/GitHub/DestroyGitHubAppAction.php,app/Domain/GitHub/GitHubAppStore.php} \
+      rust/apps/gateway/app/Infrastructure/GitHub/RustGitHubAppDestroy.php >sources.sha256
+' bash "$base" "$stock" "$approval" "$chart" "$review" "$matched" "$fixture" "$sha"

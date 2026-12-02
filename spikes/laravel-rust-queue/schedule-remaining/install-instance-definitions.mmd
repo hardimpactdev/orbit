@@ -1,0 +1,52 @@
+sequenceDiagram
+  %% Optimized draft from PHP/docs 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4. The wrapper and its clone consumer have distinct ownership.
+  %% status: draft
+  %% command: internal Schedule definition installation
+  %% kind: schedule.install_instance_definitions
+  autonumber
+  %% lane P icon=gateway pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane R icon=gateway pill=handler tone=purple
+  %% lane SW icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant P as Instance owner<br/>internal PHP entry
+  participant GW as Gateway<br/>admit and project
+  participant R as Rust Gateway<br/>candidate scope
+  participant SW as Swamp<br/>root and children
+  participant N as Target Node<br/>retained units
+  P->>GW: Capture Schedule members<br/>locked Instance
+  %%> Requirements:
+  %%> - Capture eligible AppProd Project definitions once on the Instance. Reject owner-name collisions. Copies start desired disabled. Cron copies are active without a workflow ID. Retained timer copies start provisioning.
+  Note over GW: Build admitted member list<br/>stable order · bound of 4096
+  %%> Requirements:
+  %%> - Select owned definition rows outside active and removing, ordered by UUID. Resolve creation placement, verify the host and omit command references from members. Recheck membership and live placement before materializing workflow inputs.
+  alt Loaded internal wrapper
+    Note over R: Block member installation<br/>host resources and receipts
+    %%> Open:
+    %%> - Gate the entire member set before capture writes or order delivery. A nonempty host list requires the exact unit, reload and verification contracts and wrapper-level completion of the ordered members. An empty set needs the same terminal result and entry ownership.
+    Note over R: Block live release member<br/>protected child plan
+    %%> Open:
+    %%> - A production member can materialize a control copy at the parent Operation ID. The loaded child is fixed to the host workflow and receives empty execution secrets. Live placement needs an explicit correct member contract.
+    GW->>SW: Start registered wrapper<br/>stock internal entry
+    %%> When:
+    %%> - ScheduleInstanceOperation::execute is the registered PHP path. No ordinary caller was found at the pin. It queues one root after commit.
+    SW->>N: Install eligible members<br/>one native child per member
+    %%> How:
+    %%> - The wrapper uses serial child concurrency and a final native assertion. No member gets a separate Gateway Operation. An empty list skips machine work.
+    SW-->>GW: Project wrapper terminal<br/>ready or parent error
+    %%> Result:
+    %%> - Project the parent once and use its terminal outcome for each captured member. Previously acknowledged files may survive a later member failure.
+  else Ordinary Instance clone
+    Note over R: Block clone handoff<br/>parent owns child and terminal
+    %%> Open:
+    %%> - Clone captures and materializes members itself. Selecting this wrapper cannot replace the clone's nested workflow, vault copies, or terminal fan-out. The clone owner needs an audited member boundary.
+    GW->>SW: Run clone runtime phase<br/>stock Instance clone
+    %%> How:
+    %%> - The clone root calls instance-clone-runtime, which calls the host create workflow per member. Clone's terminal result applies to its members under the clone identity.
+    SW-->>GW: Project clone outcome<br/>clone and member state
+    %%> Result:
+    %%> - A failed parent can leave a partially installed member. An active native copy remains outside installation, and later enable may publish its workflow and trigger.
+  end
+  Note over GW,N: Later Schedule effects<br/>enable · release · calendar
+  %%> When:
+  %%> - A retained host timer submits a public run when enabled. A guest timer fires locally. A native copy needs workflow and trigger publication before its first Swamp calendar fire.

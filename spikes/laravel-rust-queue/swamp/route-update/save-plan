@@ -1,0 +1,38 @@
+import json
+from pathlib import Path
+import sqlite3
+import sys
+d, dest = map(Path, sys.argv[1:])
+db = sqlite3.connect(d/'gateway.sqlite')
+for id_, raw in db.execute("select id,input from operations where kind='route.update'"):
+    # Retain only the admitted route intent, excluding the operation's execution secrets.
+    (dest / f'route-update-{id_}.json').write_text(json.dumps(json.loads(raw)['route_update'],indent=2))
+    # Data for the focused host-input comparison. Signed payloads contain public
+    # paths, guards and blob digests. The signer outputs below are public leaves.
+    if not (d/'tap.log').is_file():
+        continue
+    intent = json.loads(raw)['route_update']
+    plan = intent['plan']
+    orders = {}
+    for line in (d/'tap.log').read_text().splitlines():
+        if line.startswith('{'):
+            event = json.loads(line)
+            if event.get('via') == 'core' and event['subject'] == 'orbit.node.2.orders':
+                payload = event['body']['payload']
+                op, _, step = payload['operation'].partition(':')
+                if op == str(id_):
+                    orders[step] = {k:payload[k] for k in ('action','node','target','input')}
+    if not orders:
+        continue
+    outputs = {name:output for name,output in db.execute('select name,output from operation_engine_steps where operation_id=?',(id_,))
+               if name.startswith('sign-') or '-account-' in name or '-read-' in name}
+    # The worker does not use Swamp SSH descriptors. Keep only the account on
+    # each node and omit redundant phase copies of the shared fields in this file.
+    plan.pop('probe_ssh',None)
+    plan['nodes'] = {key:{'account':node['account']} for key,node in plan['nodes'].items()}
+    root = plan['publish']['root_certificate']
+    for name in ['publish','retire','app_url']:
+        phase = plan[name]
+        assert phase.pop('root_certificate') == root and phase.pop('leaves') == plan['leaves']
+        phase.pop('nodes')
+    (dest/'worker-inputs.json').write_text(json.dumps(dict(plan=plan,root_certificate=root,orders=orders,outputs=outputs),indent=2)+'\n')

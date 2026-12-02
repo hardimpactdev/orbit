@@ -1,0 +1,79 @@
+sequenceDiagram
+  %% Optimized draft for parent review. Ordinary Instance-owned retained app-dev host timer.
+  %% PHP and Existing charts: 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4.
+  %% Existing public blob: a065238b5751152d4f6ff749c7b280374a4f3e57. Existing engine blob: 404de9f6f05f839fa6ba7dd27094c821be42a0d0.
+  %% Delegated base: 3536909146aa5c05b7e9fef284a51913906acf3d. Spike and executor reference: 2a8fecfcc3090e996cd60df88af48b29e6522399.
+  %% status: draft
+  %% command: schedule:enable
+  %% kind: schedule.enable
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=ingress tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  %% lane SW icon=workflow pill=control tone=green
+  participant CLI as Caller<br/>CLI · MCP · API
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant N as Schedule Node<br/>executor
+  participant SW as Swamp<br/>stock serve
+  CLI->>GW: schedule:enable<br/>Schedule UUID
+  %%> The ordinary route is POST /api/v1/schedules/{schedule}/activate. The CLI and the generated schedule-enable MCP tool use this route. Enable takes an installed Schedule UUID and an empty request body.
+  Note over GW: Authorize Schedule<br/>peer · owning Node grant
+  %%> Keep PHP's UUID binding, active WireGuard peer and directed ScheduleOwning access checks, empty-body validation, request correlation, command activity and keyed replay semantics. Refusals at this boundary end the request.
+  Note over GW: Select the writer<br/>before admission effects
+  %%> Classify from the saved trigger and target placement. Only the opted-in, active, Instance-owned retained Node timer on an active Linux app-dev Node placed in development qualifies. The active, settled Instance must still be on that Node, placed on app-dev, with host runtime intent free of production_control and container.
+  %%> Require systemd.unit.ensure and both systemd.unit.strict and systemd.unit.strict_parity in the Node report. Unavailable capability data, an excluded shape or stock selection goes to the existing PHP contract before a vault call, workflow call, Operation bind or timer mutation. Public domain refusals retain their stock status and code.
+  alt retained host timer selected for Rust
+    GW->>EN: Forward enable<br/>private admission socket
+    %%> Carry the matched Schedule UUID and trusted caller, request and idempotency identity from PHP. Rust rechecks the admitted Schedule, owner, Node and eligible shape under admission. A changed target refuses before effects. Once forwarded, an unconfirmed reply can still belong to a committed Rust Operation.
+    Note over EN: Admit and bind one step<br/>schedule UUID fence
+    %%> Preserve the Instance lock and placement/migration checks, the stored Accounts fact and Node liveness read, account/path rules and Node work admission. Capture the stock input with command hash and secret reference. The account check reads Gateway state.
+    %%> Refuse another open writer for this Schedule with operation.target_busy. Bind one timer step and the schedule:<uuid> fence, Operation and Rust worker owner in one transaction. Keep the integer Instance ID as target_id under instance_schedules and the UUID in input.id. Use the existing Operation version and request identity.
+    EN-->>GW: Return Operation<br/>committed Rust owner
+    %%> Publish the Operation ID on orbit.engine.start after commit through the shared durable start contract. Recovery and retries follow the recorded owner. A private admission round trip is separate from signed orders.
+    GW-->>CLI: 202 Accepted<br/>Operation and request ID
+    %%> Keep the public data and meta envelope. MCP returns the same Operation with its operation-show poll hint. Durable work can begin while the response is in transit.
+    GW->>EN: Deliver start event<br/>PHP durable subscriber
+    %%> The subscriber follows the recorded owner to the private worker socket. Start, deadline and receipt deliveries to Rust are acknowledged after the owning worker confirms durable handling.
+    EN->>N: Enable the host timer<br/>timer · systemd.unit.ensure
+    %%> One signed ORDERS message for <node>:schedule-<uuid>. Rust derives orbit-schedule-<uuid>.timer and sends enabled=true, state=running, budget_ms=20000, strict=true, report=true. The step budget is 60000 ms and the resend interval is 10000 ms.
+    Note over N: Converge and read back<br/>loaded · enabled · active
+    %%> Strict systemd reads, enables and starts only on drift, then reads back. A fresh disabled/inactive timer takes two shows, one enable and one start in this one order. The report adds next_elapse from an answered NextElapseUSecRealtime, which may be empty when the calendar has no further date.
+    N-->>GW: Report timer outcome<br/>NATS RECEIPTS
+    %%> The executor journals the result and publishes the receipt on its authenticated Node subject. The success evidence is output with changes, load_state, unit_file_state, active_state and next_elapse. Match Node, Operation, step, action and target. The executor checks loaded; PHP's evidence rule checks enabled, active, integer changes and a string next_elapse.
+    GW->>EN: Deliver bound receipt<br/>private worker socket
+    %%> On lost evidence the existing receipt-bound replay keeps the UUID fenced and resends the same step identity with a fresh nonce within the replay window. A completed journal result is returned again. Count every send, received receipt and duplicate delivery independently.
+    Note over EN: Project and release fence<br/>ready · desired enabled
+    %%> The durable owner projects succeeded with ready=true, leaves the Schedule active, sets desired_timer_state=enabled, clears failure fields and emits the Schedule update before the fence releases. A terminal timer failure keeps the prior desired state and maps to operation.native_failed with the stock phase detail. Cancellation keeps its stock result and a published step remains fenced while its terminal evidence is outstanding.
+  else stock PHP owns enable
+    alt retained Node timer qualifies for PHP engine
+      Note over GW: Bind stock PHP engine<br/>one signed timer order
+      %%> PHP applies its stock kind, shape and capability checks, binds its own receipt-bound timer step and finishes through its existing Schedule projection.
+    else Node timer uses stock host workflow
+      GW->>SW: Start one host run<br/>operation-schedule-control
+      %%> Without a production_control plan, the stock Swamp choice is one workflow.run. It dispatches timer apply and check_timer through official cfgmgmt/systemd, then the native Check the timer assertion. PHP projects the existing terminal result.
+    else verified live AppProd release timer
+      GW->>SW: Start one release run<br/>production-schedule-control
+      %%> PHP binds the confirmed release and its operation-scoped vault control plan. One workflow.run carries the owner assertion and pinned SSH call. The release helper holds the switch lock across selection and identity checks, guest timer enable/start and guest manager reload, then publishes the updated host release record. PHP projects Apply the live Schedule. Generic guest unit ensure covers only unit convergence.
+    else active Swamp cron Schedule
+      opt copied definition without workflow ID
+        GW->>SW: Publish command copy<br/>vault.put on digest miss
+        %%> Resolve the saved placement before publishing the private command to its Schedule key. A cached confirmed digest skips the vault frame.
+        GW->>SW: Publish fixed workflow<br/>workflow.create · workflow.edit
+        %%> Create and edit schedule-UUID with its fixed target intent and vault reference. PHP records the workflow ID before setting the trigger. These are separate native control requests.
+      end
+      GW->>SW: Set its cron trigger<br/>workflow.trigger.set
+      %%> PHP checks placement and matches the reply name and calendar. An existing workflow is reused unchanged. After confirmation PHP records a succeeded Operation with ready=true and desired_timer_state=enabled. A trigger refusal can leave the published copy and workflow ID with the prior desired state. The HTTP success still returns the Operation envelope with status 202.
+      %%> Swamp serve owns future fires and task-command-run. Trigger publication starts zero command runs and issues zero executor orders. The native control contract is required for this branch.
+    else PHP refuses public enable
+      Note over GW: Keep the stock error<br/>target · state · placement
+      %%> The non-Swamp branch requires an Instance owner and an active Schedule. A migrated container-triggered row refuses schedule.target_unsupported. Preserve the stock refusal ordering and status codes.
+    end
+    GW-->>CLI: Return stock response<br/>Operation or public error
+    %%> The controller returns 202 on acceptance, including an already-succeeded native trigger Operation. Validation, authority and control errors follow their existing envelopes.
+  end
+  opt accepted asynchronous Operation
+    CLI->>GW: Read Operation status<br/>ordinary operation:show
+    %%> Use the ID from the public 202 and poll the shared Operation read until terminal. A separate public Schedule read can observe the saved desired state. Host read-back remains in the engine evidence.
+  end

@@ -1,0 +1,34 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+here=$(cd "$(dirname "$0")" && pwd)
+name=$1 owner=$2 release=$3 evidence=$4
+[[ $name =~ ^se-[a-z0-9-]{1,25}$ ]]
+out="$evidence/$name"
+mkdir -p "$evidence"
+mkdir -m700 "$out"
+cp "$here/proof.yaml" "$out/workflow.yaml"
+(
+    cd "$here"
+    sha256sum proof.yaml run-step prepare.py seed.php install.py probe.py collect.py stage
+) > "$out/tools.sha256"
+exit_code=0
+"$here/swamp" workflow run schedule-enable --input fixture="$name" --input owner="$owner" --input release="$release" --json >"$out/run.json" 2>"$out/run.stderr" || exit_code=$?
+printf '%s\n' "$exit_code" >"$out/exit-code"
+if ! id=$(jq -er .id "$out/run.json"); then
+    echo "collector: native command returned no run ID for $name" >&2
+    exit 2
+fi
+printf '%s %s exit=%s\n' "$name" "$id" "$exit_code"
+"$here/swamp" workflow history get "$id" --json >"$out/history.json"
+mkdir "$out/observations"
+sudo -n incus exec nested-gateway -- runuser -u orbit -- tar -C "/home/orbit/schedule-enable-r1-5387844a/attempts/$name" -cf - . |
+    tar xf - -C "$out/observations"
+while IFS=$'\t' read -r job step behavior id version; do
+    "$here/swamp" data query "behavior(\"$behavior\") && name == \"result\"" --json </dev/null >"$out/$job-$step-result.json"
+    jq -e --arg id "$id" --argjson version "$version" '
+        .results[] | select(.id == $id and .version == $version)' "$out/$job-$step-result.json" >/dev/null
+done < <(jq -r '.jobs[] | .name as $job | .steps[] | .name as $step |
+    .dataArtifacts[]? | select(.name=="result") |
+    [$job,$step,.tags.modelName,.dataId,.version] | @tsv' "$out/history.json")
+exit "$exit_code"

@@ -1,0 +1,17 @@
+#!/bin/bash
+set -euo pipefail
+B=${ROUTE_UPDATE_FIXTURE_ROOT:-/home/orbit/ru-ad0d0fd9}
+S=spikes/laravel-rust-queue/swamp
+run() { incus exec nested-gateway -- runuser -u orbit -- "$@"; }
+run mkdir -p "$B/fixture" "$B/php" "$B/runs" "$B/history" "$B/repo/workflows"
+run bash -ec 'test -d "$1/php/apps/gateway/vendor" || { mkdir -p "$1/php/apps/gateway"; cp -a --reflink=auto /home/orbit/fw-proof/routing-normal/php/apps/gateway/vendor "$1/php/apps/gateway/"; }' _ "$B"
+# Exact tracked Gateway and SDK at the selected revision. Only the installed dependencies come from the reference bundle.
+git archive "${1:-208bdc5743f1a661642b4154fa3b4159fbc22a69}" apps/gateway packages/php-sdk | run tar -C "$B/php" -xf -
+tar -C "$S" -cf - fixture/fx fixture/lib.sh | run tar -C "$B" -xf -
+tar -C "$S/route-update" --exclude=evidence -cf - . | run tar -C "$B" -xf -
+run cp "$B/holder" "$B/fixture/holder.sh"
+run cp "$B/target" "$B/fixture/target.sh"
+run cp "$B/seed.sql" "$B/fixture/fixtures.sql"
+run sed -i 's/sudo -n setsid unshare/sudo -n setsid systemd-run --quiet --scope --unit="orbit-$NAME" -p Delegate=yes unshare/;s/--net --mount chroot "$(cat "$0\/target\/root")"/--net --mount --pid --cgroup --root --wd=\/ --/;s/cat "$0\/target\/pid"/cat "$0\/target\/manager.pid"/' "$B/fixture/fx"
+run bash -ec 'sed "s@/home/orbit/ru-ad0d0fd9@$1@g" "$1/workflow-route-update-private-hostname-serves-app.yaml" >"$1/repo/workflows/workflow-route-update-private-hostname-serves-app.yaml"' _ "$B"
+git rev-parse "${1:-208bdc5743f1a661642b4154fa3b4159fbc22a69}" | run tee "$B/source.rev"

@@ -1,0 +1,34 @@
+sequenceDiagram
+  %% R2 revises chart 91a4d3d64184b22e9977787c16ccb70e66033e7d. Matched PHP 12e31ef8ce39ace868fe9f44cd52f7fceba54c3a.
+  %% status: draft
+  %% command: task:cancel
+  %% kind: tasks.cancel
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=admission tone=blue
+  %% lane RW icon=server pill=writer tone=amber
+  participant CLI as Caller<br/>Keyed HTTP
+  participant GW as Gateway<br/>Laravel API
+  participant RW as Rust Gateway<br/>Shared SQLite
+  CLI->>GW: task:cancel GROUP
+  %%> - Keep public peer and Gateway access, target binding, request Activity, the key and its PHP fingerprint, and the controller's discard validation on an admission miss. A receipt can replay at the public middleware or intent lookup before any lock or Rust exchange.
+  Note over GW: Check group under lock<br/>TaskExecutionLock · wait=false
+  %%> - Discover copy ownership as stock does. Under the existing execution lock, recheck replay, the ending owner, group eligibility and workspace, approved review evidence, open operations, timed-out or unproved runs and the target fence. Qualify the ordinary todo shape and exact model-hook predicates from the brief before cancelOpen can forward anything.
+  %%> - Qualify the actual writable PHP SQLite main file. Keep the unselected branches in PHP with their own copy, approval, cancellation and reconciliation rules.
+  alt Qualified fresh record
+    GW->>RW: Record keyed cancellation<br/>One private Unix exchange
+    %%> - Pass the trusted file pin, task and project identity, original key and fingerprint, admitted version and Swamp Node, caller and request ID. Keep the existing group execution lock effective throughout the write, including a slow or disconnected exchange. Release requires a verified lock-lifetime mechanism as described in the brief.
+    Note over RW: Recheck and settle<br/>One SQLite writer transaction
+    %%> - Match the opened writable handle before SQL. Take SQLite's writer before authoritative replay and rechecks. Recheck the target, approval, work and fence exclusions, and group save predicates against current local records. A replay, conflict or guard refusal reaches no settlement or notice write.
+    %%> - Take the Operation target fence with queued sequence 1 and snapshot creation. Write succeeded sequence 2 and snapshot both terminal channels. Settle the group and only its nonterminal children. Commit the receipt, rows, snapshots and one group post-commit effect together.
+    RW-->>GW: Committed receipt<br/>Or replay or refusal
+    %%> - Return a typed receipt identity after commit. PHP keeps its authorized summary projection. An unknown outcome stops that request. A later keyed POST resolves through the ordinary key, including a commit whose reply was lost.
+    Note over GW: Apply committed effects<br/>Insights and shared notices
+    %%> - For a new commit, use the PHP insight recorder from committed rows and the normal Task board notice coalescer. Use the existing notice relay and broadcaster for the redacted creation and terminal Operation snapshots. Share the claim with recovery so a replay cannot publish or record twice.
+    %%> - Stock insight handling runs before the successful response and is best effort. Normal HTTP notice delivery follows the response. A lost reply can leave committed effects for the common relay, with the same best-effort delivery rules.
+  else Stock branch selected in PHP
+    Note over GW: Run stock cancellation
+    %%> - Keep copy destroy, approval and prior-operation handling on the existing path. A held execution lock or stock refusal keeps its stock response. Maintenance finish, synchronous subtask cancel, board-only generated-group cancellation and historical native runs have their own ownership.
+  end
+  GW-->>CLI: 202 · Ending summary<br/>For the selected success
+  %%> - The initial 202 includes succeeded, group_id, instance_id=null, released=true and poll_after_seconds=null. An independent group read immediately sees the settled group and children. A keyed retry keeps the original Operation and settlement timestamps.

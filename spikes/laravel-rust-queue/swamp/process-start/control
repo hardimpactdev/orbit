@@ -1,0 +1,59 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+D=$1
+release=$2
+leg=$3
+cd "$release/php/apps/gateway"
+source "$D/env.sh"
+R="$D/routing"
+export ORBIT_ENGINE_KINDS=process.start,process.stop
+if [[ $leg == rust ]]; then
+    mkdir -m700 "$D/private"
+    export ORBIT_RUST_PROCESS_SOCKET="$D/private/process.sock" ORBIT_RUST_ENGINE_SOCKET="$D/private/engine.sock"
+fi
+ssh-keygen -q -t ed25519 -N '' -f "$D/keys/fixture-ssh"
+ssh-keygen -q -t ed25519 -N '' -f "$D/keys/host-ssh"
+printf '10.231.0.2 %s\n' "$(cut -d' ' -f1,2 "$D/keys/host-ssh.pub")" > "$D/keys/known_hosts"
+php -r 'require "vendor/autoload.php"; use App\Infrastructure\Engine\NatsCredentials as N; $a=N::newSeed(); file_put_contents($argv[1],$a); file_put_contents($argv[2],N::userSeed($a,"gateway"));' "$D/keys/account" "$D/keys/user"
+cat >"$D/worker-env" <<ENV
+export ORBIT_NATS_SEED=\$(cat "$D/keys/account") ORBIT_NATS_PORT=14222 SPIKE_NATS_SEED_FILE="$D/keys/user"
+export ORBIT_ENGINE_KINDS=process.start,process.stop
+ENV
+source "$D/worker-env"
+"$release/routing/start" "$D" "$release" start
+export HOME=$R APP_ENV=testing APP_DEBUG=false DB_CONNECTION=sqlite DB_DATABASE="$D/gateway.sqlite"
+export APP_KEY="base64:$(cat "$R/app-key")" LARAVEL_STORAGE_PATH="$R/storage" APP_CONFIG_CACHE="$R/cache/config.php" APP_PACKAGES_CACHE="$R/cache/packages.php" APP_SERVICES_CACHE="$R/cache/services.php" APP_ROUTES_CACHE="$R/cache/routes.php" APP_EVENTS_CACHE="$R/cache/events.php"
+export LOG_CHANNEL=stderr CACHE_STORE=file ORBIT_GATEWAY_QUEUE_DRIVER=database ORBIT_DOCUMENT_CLEANUP_RUNTIME="$R/documents" APP_URL=https://10.231.0.1:18443
+launch() { local name=$1; shift; setsid "$@" </dev/null >>"$D/$name.log" 2>&1 & echo $! >"$D/$name.pid"; }
+php artisan migrate --force --no-ansi >/dev/null
+python3 - "$D" <<'PY'
+import pathlib, sqlite3, sys
+root = pathlib.Path(sys.argv[1])
+with sqlite3.connect(root / 'gateway.sqlite') as db:
+    db.execute("update nodes set wireguard_ip='10.231.0.1' where id=1")
+    db.execute("update nodes set user='root', public_ssh_host='10.231.0.2', public_ssh_port=22, ssh_host_key_type=?, ssh_host_key=? where id=2",
+               (root / 'keys/host-ssh.pub').read_text().split()[:2])
+    db.execute("insert into node_roles (node_id,role,status,created_at,updated_at) values (2,'app-dev','active',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)")
+    db.execute(r"""insert into processes (id,owner_type,owner_id,name,runtime,runtime_config,desired_state,status,created_at,updated_at)
+        values (1,'App\Models\Node',2,'chart-worker','systemd','{"command":["/usr/bin/sleep","infinity"]}','stopped','active',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)""")
+PY
+php -r 'require "vendor/autoload.php"; $app=require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); echo App\Infrastructure\Engine\GatewayBus::config();' | sed "s@/var/lib/nats@$D/nats@" >"$D/nats.conf"
+echo 'http: 127.0.0.1:18222' >>"$D/nats.conf"
+launch nats "$SPIKE_NATS_BIN" -c "$D/nats.conf"
+for _ in {1..100}; do curl --noproxy '*' -fsS http://127.0.0.1:18222/varz >/dev/null 2>&1 && break; sleep .1; done
+launch consumer php artisan orbit:engine-consume
+launch queue php artisan queue:work database --queue=operation-starts --sleep=1 --tries=1 --timeout=120
+launch tap "$release/gateway" bus:tap
+launch delivery php /home/orbit/pcs/proof/delivery.php "$D"
+if [[ $leg == rust ]]; then launch worker env SPIKE_TRACE_ENGINE_DELIVERIES=1 "$release/gateway" engine:worker; fi
+for _ in {1..150}; do
+    if grep -qx ready "$D/delivery.log" && grep -q 'consuming receipts' "$D/consumer.log" && grep -q 'nats bus waits for consumer node-2' "$D/target/executor.log" &&
+        { [[ $leg == php ]] || [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; }; then
+        printf 'ready=%s\n' "$leg"
+        exit 0
+    fi
+    sleep .2
+done
+tail -n 12 "$D/consumer.log" "$D/target/executor.log" "$D/tap.log"
+exit 1

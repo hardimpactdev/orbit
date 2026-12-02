@@ -1,0 +1,63 @@
+sequenceDiagram
+  %% Candidate design from pinned PHP. See user-create.md.
+  %% status: draft
+  %% command: database:user:create
+  %% kind: database_user.create
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane R icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant CLI as CLI / MCP<br/>orbit · API
+  participant GW as Gateway<br/>PHP admission
+  participant R as Rust Gateway<br/>operation worker
+  participant N as Database Node<br/>signed executor
+  CLI->>GW: database:user:create SLUG<br/>--username=USER --read-only
+  %%> Command:
+  %%> - `orbit database:user:create SLUG --username=USER --read-only`
+  %%> - syntax: `orbit database:user:create SLUG --username=USER --read-only`
+  Note over GW: Select and bind plan
+  %%> Requirements:
+  %%> - Require a standalone managed PostgreSQL database and a fresh non-replication reader login.
+  %%> - Pin Node, Server, Process, Connection, owner and new username. Bind the plan and hold out competing ownership and grant changes.
+  GW-->>CLI: 202 Accepted<br/>OPERATION
+  %%> Result:
+  %%> - Return the committed Operation ID for ordinary polling.
+  GW->>R: Wake bound worker
+  %%> Inputs:
+  %%> - Load the persisted target, revision, capabilities and exact sequence. Sign one order per resource call.
+  R->>N: Read exact container<br/>docker.container.read
+  %%> How:
+  %%> - Pin the first signed image, full Docker ID and start instant.
+  R->>N: Read role and namespace<br/>separate signed reads
+  %%> How:
+  %%> - Prove fresh role absence and bind the database owner, public schema and grantable relations.
+  R->>N: Ensure reader role<br/>postgres.role.ensure
+  %%> How:
+  %%> - Create one restricted login and read back its OID and flags. Supply the verifier only in the sealed order.
+  R->>N: Apply admitted grants<br/>orders per resource
+  %%> How:
+  %%> - Ensure database CONNECT, schema USAGE, each current table or sequence grant and each owner default ACL entry separately.
+  R->>N: Check reader login<br/>postgres.login.read
+  %%> How:
+  %%> - Authenticate with the new login and verify its identity, role flags and the proved grant receipts.
+  N-->>R: Reader checks receipt
+  %%> Returns:
+  %%> - Return the stock check facts and completion of the planned grant set, without login data.
+  alt Confirmed outcome
+  Note over GW,R: Project terminal result
+  %%> Result:
+  %%> - Upsert only the admitted DatabaseUser and broadcast the stock terminal result once role, grants and login are verified.
+  else Refusal or uncertain effect
+  Note over GW,R: Settle failure
+  %%> Result:
+  %%> - Keep the existing user records intact. Reconcile only the original role and grant orders and preserve the stock failure outcome.
+  end
+  loop Until terminal
+  CLI->>GW: operation:show OPERATION
+  %%> How:
+  %%> - Read the authorized Operation through the normal endpoint.
+  GW-->>CLI: Status and result
+  %%> Returns:
+  %%> - Return its stock public result or bounded error.
+  end

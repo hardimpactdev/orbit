@@ -1,0 +1,249 @@
+{
+  "format": 1,
+  "status": "ready",
+  "published_at_utc": "2026-12-02T02:32:51Z",
+  "instance": {
+    "id": 4225,
+    "node": "beast",
+    "name": "gateway-rust-spike"
+  },
+  "implementation_runtime": {
+    "provider": "Codex",
+    "model": "gpt-6.2-sol",
+    "reasoning_effort": "high"
+  },
+  "source": {
+    "branch": "t3/f6115967",
+    "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-f6115967-11046a5f1a70bdbd",
+    "head": "f7e12ba3cb4752a4b12c0f154821a8088d3289a1",
+    "approval_base": "76dad1b7c42fd96f64e02cc528176ea753e5c2e8",
+    "stock_commit": "0517c52bf0120bfbaa7bc8259ae76aa00abf86a4",
+    "php_commit": "12e31ef8ce39ace868fe9f44cd52f7fceba54c3a",
+    "rust_build_commit": "14c3cb29ca0b9101d8733bc1a7384fc4470b145e",
+    "rust_inputs_match_php_pin": "git diff --exit-code 14c3cb29ca 12e31ef8ce -- spikes/laravel-rust-queue apps/agent",
+    "incremental_pins": [
+      {
+        "commit": "14c3cb29ca0b9101d8733bc1a7384fc4470b145e",
+        "change": "PHP admission and lifecycle plus shared Rust worker"
+      },
+      {
+        "commit": "999f9ec99eebefff89ce6d08f5b85a089901c81b",
+        "change": "unlocked worker/store preflight and locked requalification"
+      },
+      {
+        "commit": "84c638d796c828974b88e12c7041b234fe1be75f",
+        "change": "locked Disable target-role refusal"
+      },
+      {
+        "commit": "f6c76ba9d5db546e0980c902cd8ded2eed6aad5b",
+        "change": "typed, validated PHP binding"
+      },
+      {
+        "commit": "12e31ef8ce39ace868fe9f44cd52f7fceba54c3a",
+        "change": "full PHP candidate with qualified tests"
+      }
+    ],
+    "codex_process_reuse": {
+      "binding_reference": "093accd6eedc07bcfdb96ca63c2159851449d9c9",
+      "type_fix_reference": "277d766d19c37c4e5ff51cd1bb1f6bdce34c636f",
+      "shared_components": [
+        "RustEngineWorker",
+        "engine:worker",
+        "MachineBus",
+        "orbit:engine-consume",
+        "firewall_notices::operation",
+        "RustFirewallNotices"
+      ]
+    }
+  },
+  "release": {
+    "executable": "/home/agent/metrics-exporter-r3-handoff/orbit-gateway-laravel-rust-queue-2fb53bbca4573dbb6d757c5cd667ca0d6956a9b1487626865aaa865bec4b8f25",
+    "sha256": "2fb53bbca4573dbb6d757c5cd667ca0d6956a9b1487626865aaa865bec4b8f25",
+    "size_bytes": 55233944,
+    "arch": "x86_64-unknown-linux-gnu",
+    "build_completed_at_utc": "2026-12-02T02:23:21Z",
+    "build_owner": "t3/f6115967",
+    "release_count": 1
+  },
+  "php": {
+    "archive": "/home/agent/metrics-exporter-r3-handoff/php-12e31ef8ce39ace868fe9f44cd52f7fceba54c3a.tar.gz",
+    "archive_sha256": "c6aec9c6fd19087d0510e690362c1513e40a0441780d98f63dcdc2aab64cdab8",
+    "tree_scope": [
+      "apps/gateway",
+      "packages/php-sdk"
+    ],
+    "gateway_tree": "8b12ef457a5b657ad9747a12e5ab849895041c0d",
+    "php_sdk_tree": "91eb4cf5199ceab2c16861020f374b44fdc13827",
+    "gateway_composer_lock_sha256": "42095b0882766f171beca7d0c5f7eeb30496a5294bb260fbd80a3202aa937b95",
+    "runtime": "PHP 8.5.13 on Beast",
+    "stage": "Extract the archive into the candidate lane. Stage the complete apps/gateway and packages/php-sdk trees. Supply installed Composer dependencies only from a matching Gateway composer.lock. Use the existing disposable fixture environment for configuration and credentials."
+  },
+  "build": {
+    "command": "cargo build --release --offline --locked --jobs 1 --manifest-path spikes/laravel-rust-queue/Cargo.toml",
+    "environment": {
+      "CARGO_TARGET_DIR": "/home/agent/metrics-exporter-r3-build/target",
+      "TMPDIR": "/home/agent/metrics-exporter-r3-build/tmp",
+      "XDG_CACHE_HOME": "/home/agent/metrics-exporter-r3-build/cache",
+      "XDG_CONFIG_HOME": "/home/agent/metrics-exporter-r3-build/config",
+      "XDG_DATA_HOME": "/home/agent/metrics-exporter-r3-build/data",
+      "CARGO_INCREMENTAL": "0",
+      "CARGO_PROFILE_RELEASE_DEBUG": "0"
+    },
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+    "cargo_lock_sha256": "8c970f1f83a2ee505fee8d416a9a44cc4a2a079cb74f9a23c46923cca55d1ccf",
+    "free_disk_bytes_at_publish": 1171259392,
+    "target": "Fresh sole-owner disk target. Prior build targets lacked active compatible dependency caches. Use the shared published executable for both proofs."
+  },
+  "runtime": {
+    "shared": {
+      "DB_DATABASE": "<lane absolute Gateway SQLite file>",
+      "ORBIT_RUST_ENGINE_SOCKET": "<lane private engine socket pathname>"
+    },
+    "php": {
+      "ORBIT_RUST_METRICS_EXPORTER_PREFERENCE": "1",
+      "subscriber": "php artisan orbit:engine-consume",
+      "reconciler": "Existing PHP scheduler and operations queue run ReconcileSwampOperations.",
+      "migrations": "Apply the pinned Gateway migrations to the lane database before startup, including rust_firewall_notices.",
+      "nats": "Use the existing PHP engine bus setup and fixture NATS configuration. Load fresh Laravel configuration for the candidate lane."
+    },
+    "rust": {
+      "args": [
+        "engine:worker"
+      ],
+      "SPIKE_NATIVE_DB": "<lane scratch SQLite file>",
+      "SPIKE_NATS_URL": "<same fixture NATS broker URL>",
+      "SPIKE_NATS_SEED_FILE": "<existing private Gateway NKey file path supplied by the lane>",
+      "SPIKE_TRACE_ENGINE_DELIVERIES": "1"
+    },
+    "startup": "Migrate the lane Gateway database, start the private worker, and use the ordinary PHP Gateway with its JetStream subscriber and scheduler. Keep the socket directory private and both processes on the same file. The worker contract GET reports metrics.exporter_preference and the file device/inode. No family ingress socket or Metrics entries in ORBIT_ENGINE_KINDS are needed.",
+    "stock": "Use the preserved stock reference commit and original proof pins. Stock does not use this release or the candidate preference opt-in.",
+    "proof_counts": {
+      "private_compatibility_get": 1,
+      "logical_jetstream_start": 1,
+      "ordinary_start_private_event_post": 1,
+      "host_capability_reads": 0,
+      "executor_orders": 0,
+      "executor_receipts": 0,
+      "runtime_swamp_calls": 0,
+      "notice_channels": {
+        "creation": [
+          "orbit"
+        ],
+        "terminal": [
+          "operation.<id>",
+          "orbit"
+        ]
+      },
+      "count_rule": "Record GET /engine/local-plans separately from JetStream start publication, consumer delivery/ACK, and POST /engine/event. Record deadline nudges, redeliveries and PHP notices separately. Replay adds no compatibility GET or start."
+    }
+  },
+  "proof_lanes": {
+    "exporter-enable-without-metrics-owner": {
+      "branch": "t3/20dc5e3e",
+      "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-20dc5e3e-98598b14cad04e64",
+      "fixture_prefix": "me3-",
+      "method": "PUT",
+      "prior_preference": "disabled",
+      "result_preference": "enabled",
+      "clock": {
+        "independent_sample": "Use the actual request and notice timestamps from this fixture only. Record stock and candidate legs separately.",
+        "stock": "Admission is created_at + 600 seconds until native binding. After binding, use the actual native started_at and stock history-derived run budget. Record native workflow, history and public timestamps as observed.",
+        "candidate": "The admitted state.engine.deadline_ms is the exact UTC epoch millisecond for created_at + 600 seconds. state.engine.started_ms and finished_ms are actual local writer times. Record fresh 202 receipt time, public created_at/started_at/finished_at and notice at values separately from broker and socket delivery times.",
+        "run_status": "Candidate proof clock starts with this lane’s first ordinary candidate request. This release timestamp is metadata."
+      },
+      "approval": {
+        "commit": "eb19583e53343a75fbbb68c50bf758ae60691bfd",
+        "chart": "382e6aa8afc1627a2f7eac84e8f4f266c284a45e",
+        "brief": "01aeb0ba25d3d9809bbc5af11a9f137974479701"
+      }
+    },
+    "exporter-disable-without-metrics-owner": {
+      "branch": "t3/81337f55",
+      "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-81337f55-6bba08b6a0f72ffb",
+      "fixture_prefix": "md3-",
+      "method": "DELETE",
+      "prior_preference": "enabled",
+      "result_preference": "disabled",
+      "clock": {
+        "independent_sample": "Use the actual request and notice timestamps from this fixture only. Record stock and candidate legs separately.",
+        "stock": "Admission is created_at + 600 seconds until native binding. After binding, use the actual native started_at and stock history-derived run budget. Record native workflow, history and public timestamps as observed.",
+        "candidate": "The admitted state.engine.deadline_ms is the exact UTC epoch millisecond for created_at + 600 seconds. state.engine.started_ms and finished_ms are actual local writer times. Record fresh 202 receipt time, public created_at/started_at/finished_at and notice at values separately from broker and socket delivery times.",
+        "run_status": "Candidate proof clock starts with this lane’s first ordinary candidate request. This release timestamp is metadata."
+      },
+      "approval": {
+        "commit": "253e8f08a1d399e4e112eaa5d37db016bba01647",
+        "chart": "e24db30af4e5a210075b047968e085afa6eaf8e6",
+        "brief": "6687e4e705956b239163f580c639add5a1a69a60"
+      }
+    }
+  },
+  "qualification": {
+    "pest": {
+      "path": "/home/agent/metrics-exporter-r3-handoff/qualification/php-focused-12e31ef.log",
+      "sha256": "3808a31e01248d892c93d1c1fc58ad87d23f1589ad754d526d12e0f86d4319ff",
+      "tests": 72,
+      "assertions": 356
+    },
+    "real_worker": {
+      "path": "/home/agent/metrics-exporter-r3-handoff/qualification/real-worker-check-final.log",
+      "sha256": "730778c039c34bea039e6544e84ae0aca087df66f7fb8608726a22f917c1e58e"
+    },
+    "worker_deliveries": {
+      "path": "/home/agent/metrics-exporter-r3-handoff/qualification/worker-deliveries.log",
+      "sha256": "ec0bd0a471e1ec707e137bb04f04e92f14448617a46d107ed53b70ae8042cb43"
+    },
+    "worker_check_script": {
+      "path": "/home/agent/metrics-exporter-r3-handoff/qualification/check-local-worker.py",
+      "sha256": "534c1da3cb59045959697c02fe1fc8cc8895cf3a6af9860b510d5b7a217bacc0"
+    },
+    "cargo": {
+      "path": "/home/agent/metrics-exporter-r3-handoff/qualification/cargo-release.log",
+      "sha256": "0e078e0b3aa4a806ac1537ed0b890eec03c42f2b767cd7f79d4f06311204b300"
+    },
+    "phpstan": {
+      "path": "/home/agent/metrics-exporter-r3-handoff/qualification/phpstan-focused.log",
+      "sha256": "c10f74fb840de989bba7e9c2dfee7f8419b5d2ac0cc0daf18a4a187f6530aa43"
+    },
+    "pint": {
+      "path": "/home/agent/metrics-exporter-r3-handoff/qualification/pint-12e31ef.log",
+      "sha256": "cd1a94fc2cf6a965b86e1a4809d6c7fb9148b1ee374e1010ed2ac96ff4876ec2"
+    },
+    "docs_build": {
+      "path": "/home/agent/metrics-exporter-r3-handoff/qualification/docs-build-final.log",
+      "sha256": "5a7e3c7c6f2b395f495b5da8bb536e8a41df6fc28913309df64312927264b983"
+    },
+    "docs_lint": {
+      "path": "/home/agent/metrics-exporter-r3-handoff/qualification/docs-lint-final.log",
+      "sha256": "8605b08ccc6455882ca727ee5bce94b08d41b5caaf83c63ad67eb0b265c2fc7e"
+    },
+    "docs_impact": {
+      "path": "/home/agent/metrics-exporter-r3-handoff/qualification/docs-impact-final.log",
+      "sha256": "58c20e07192a4497f0f96076969b147e1135f437b96b099e0806403d7d8fb4c1"
+    },
+    "docs_impact_exception": {
+      "path": "/home/agent/metrics-exporter-r3-handoff/qualification/docs-unaffected.txt",
+      "sha256": "613e18466a7cc2e0777bbcb15287ad06fe68a42d6097a98b90a2b49eefc23593"
+    },
+    "task_check": {
+      "path": "/home/agent/metrics-exporter-r3-handoff/qualification/task-check.log",
+      "sha256": "9e8aef1c20b70e5bbf03604815d9d1f78e8020621b49972ec92b9a9fca0dd586",
+      "status": "blocked at CI planning",
+      "reason": "The existing CI registry has no spikes/ source root."
+    },
+    "earlier_checks": [
+      {
+        "path": "/home/agent/metrics-exporter-r3-handoff/qualification/php-focused.log",
+        "sha256": "6bbd3ab25c82ac93a514254f6e69f3dae45f6294b8daa062d30e8a86bf4e24ff"
+      },
+      {
+        "path": "/home/agent/metrics-exporter-r3-handoff/qualification/real-worker-check.log",
+        "sha256": "5f7b7e3aa11f174b5cb1e56b263f20794d9964279f5dd550f19d658ae286f80a"
+      },
+      {
+        "path": "/home/agent/metrics-exporter-r3-handoff/qualification/worker-deliveries-first.log",
+        "sha256": "ec0bd0a471e1ec707e137bb04f04e92f14448617a46d107ed53b70ae8042cb43"
+      }
+    ]
+  }
+}

@@ -1,0 +1,3 @@
+  2026-12-01 22:48:53 App\Jobs\Operations\StartAdmittedSwampRun ...... RUNNING
+[2026-12-01 22:48:53] testing.INFO: Swamp direct start {"operation_id":2,"outcome":"started","duration_ms":38,"kind":"process.stop","queue_wait_ms":336}
+  2026-12-01 22:48:53 App\Jobs\Operations\StartAdmittedSwampRun  106.88ms DONE

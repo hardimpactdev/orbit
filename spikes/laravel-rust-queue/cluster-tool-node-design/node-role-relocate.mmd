@@ -1,0 +1,52 @@
+sequenceDiagram
+  %% Optimized R1. PHP and documentation source e41b21770bcdcebab1299b8476b61246484a48c5.
+  %% status: draft
+  %% command: node:role:relocate
+  %% kind: node.role_relocate
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  %% lane X icon=server pill=executor tone=purple
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant N as Target Node<br/>role executor
+  participant X as Other Nodes<br/>source and DNS
+  CLI->>GW: node:role:relocate NODE<br/>ROLE · --force
+  %%> Input:
+  %%> - POST /api/v1/nodes/{node}/roles/{role}/relocate and MCP check active WireGuard and Gateway grant. Require explicit destructive consent.
+  Note over GW: Qualify before effects
+  %%> Requirements:
+  %%> - Require active pinned source and target, role and source ownership, same-Cluster dedicated Ingress, no prohibited live dependencies and no stale or held transition. Swamp relocation stays held. A retry binds the original source.
+  GW->>EN: Bind both Nodes and role
+  %%> How:
+  %%> - Bind one role generation, former source, target, DNS/render snapshots, Node and existing Route publisher holds before assignment move, credentials or runtime prep. Source continues serving until target proof and DNS cutover.
+  GW-->>CLI: 202 Accepted<br/>Operation data
+  %%> Result:
+  %%> - Return the ordinary queued envelope. Preserve keyed replay and an explicit current owner for every later effect.
+  EN->>N: Read Process backends<br/>one admitted probe per edge
+  %%> Why:
+  %%> - Verify admitted upstream address/port and Host header where present. Require the exact existing listener and firewall; an HTTP answer is enough at this stage.
+  EN->>N: Prepare target role<br/>typed resource manifest
+  %%> On the Node:
+  %%> - Inline only the selected Ingress convergence phase, with no child DNS or source retirement. Use pinned Caddy/package, managed trust, exact role firewall and target publication contracts.
+  EN->>N: Verify serving target<br/>Router hop · public TLS
+  %%> Why:
+  %%> - Probe each admitted Router hop separately with expected SNI and public roots. Verify each public hostname on the target itself, reject 5xx and bound wait. Some DNS/certificate predicates require separate eligibility.
+  EN->>X: Publish changed role DNS<br/>fenced shared publisher
+  %%> How:
+  %%> - Keep DNS and its bounded TTL grace with the current publisher. Gate on every target check. Publish only bound record/catalog revisions and verify independently.
+  EN->>X: Retire source role<br/>scoped cleanup · checks
+  %%> On the Node:
+  %%> - Apply the existing source-removal child plan under the parent. Withdraw guarded Caddy and owned rules, services and files only as scoped to the source role. Independently verify removal before success.
+  X-->>EN: Deliver source evidence
+  %%> Result:
+  %%> - Assert complete source cleanup. Record every physical order and receipt separately, including children. Without a fully enumerated bind manifest the candidate remains ineligible.
+  Note over EN: Project and release
+  %%> Result:
+  %%> - On fresh Ingress preselection failure restore the source assignment. After DNS may have switched or on a retry, keep proved target ownership and unfinished source work. Never release an ambiguous published hold.
+  CLI->>GW: operation:show ID
+  %%> Input:
+  %%> - Return relocated/source/target/role, follow-up, or the safe phase failure and source status.

@@ -1,0 +1,55 @@
+{
+  "predicate": "behavior(\"pr-correlate-pr-rust01\") && name == \"result\"",
+  "results": [
+    {
+      "id": "2936e29b-3bcf-40fa-9b59-b58577555cd9",
+      "name": "result",
+      "version": 1,
+      "isLatest": true,
+      "createdAt": "2026-12-02T00:49:25.175Z",
+      "namespace": "",
+      "tags": {
+        "type": "resource",
+        "specName": "result",
+        "modelName": "pr-correlate-pr-rust01",
+        "source": "step-output",
+        "workflow": "process-restart",
+        "workflowId": "62ef7c91-d79e-49ce-bbf3-75a23ea58d91",
+        "workflowRunId": "d935b63b-73e3-4cef-9c4a-6eb908da8c8e",
+        "job": "restart",
+        "step": "correlate",
+        "initiatedBy": "user:nckrtl",
+        "_swamp.kind": "resource"
+      },
+      "modelName": "pr-correlate-pr-rust01",
+      "modelId": "7f9af783-7f09-4b32-8243-db3a8c0273cc",
+      "modelType": "command/shell",
+      "specName": "result",
+      "dataType": "resource",
+      "contentType": "application/json",
+      "lifetime": "infinite",
+      "garbageCollection": 10,
+      "lifecycle": "active",
+      "ownerType": "model-method",
+      "streaming": false,
+      "size": 445,
+      "path": "",
+      "ownerRef": "7f9af783-7f09-4b32-8243-db3a8c0273cc",
+      "workflowRunId": "d935b63b-73e3-4cef-9c4a-6eb908da8c8e",
+      "workflowName": "process-restart",
+      "jobName": "restart",
+      "stepName": "correlate",
+      "source": "step-output",
+      "content": {
+        "exitCode": 0,
+        "executedAt": "2026-12-02T00:49:25.174Z",
+        "command": "/home/orbit/pr-r2-1b44/proof/run-step \"$N\" \"$O\" \"$R\" collect",
+        "durationMs": 12693,
+        "stdout": "{\"worker_owner\": \"rust\", \"operation\": 2, \"signed_orders\": 2, \"output_receipts\": 2, \"old_invocation_matches\": true, \"replacement_invocation_matches\": true, \"starts\": 1, \"deadlines\": 2, \"duplicate_deliveries\": 0, \"journal_records\": 7, \"fences\": 0}",
+        "stderr": ""
+      }
+    }
+  ],
+  "total": 1,
+  "limited": false
+}

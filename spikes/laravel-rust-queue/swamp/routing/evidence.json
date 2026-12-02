@@ -1,0 +1,378 @@
+{
+  "instance": 4225,
+  "base": "9bbc6f4b54d273c5dca9e7fcaeb064687b66f2e7",
+  "tested_source": "699ade2e3aa2feab22235788b6d980ba845399ea",
+  "binary_sha256": "d1462bf65a66fa92b60d81b01ab1fd0360ba32f6a45f8e29c6c1bc77510da878",
+  "staged_files_sha256": {
+    "index.php": "a9edaaab583ba8cc9d2ae53031751b56b29c1099986e966cdae70110148049a1",
+    "probe.py": "d3e6c174cca8c5158bbef1840d79ed6dc8ca62c1bd137beb4156ada1bb254437",
+    "start": "f8270d80454c8311c426cda399066cf6548636624a3929fe8921b93175dbd1c8",
+    "workflow-fw-family-ingress.yaml": "893a0e4ce833a38d5d154666faf3ca208b931cc7bdffd02fc279af90c64c1a6c"
+  },
+  "php_archive_commit": "78bce7ff12126d5fce1b2d4ff2fdbcbf836558c9",
+  "native": {
+    "id": "43f3bbb9-4cd2-4138-94a2-28a5b4efd1dd",
+    "workflowId": "55ea4c3b-0323-4ad9-b675-c84cebcaf11c",
+    "workflowName": "fw-family-ingress",
+    "inputs": {
+      "fixture": "fw-routing-verified"
+    },
+    "status": "succeeded",
+    "startedAt": "2026-12-01T16:02:34.169Z",
+    "completedAt": "2026-12-01T16:02:54.290Z"
+  },
+  "validation": {
+    "passed": 21,
+    "warnings": 0
+  },
+  "history_sha256": "bde2da56471a935b7212155badc5d945b8ebba9dc2d49d3223b001b784f787bc",
+  "jobs": [
+    {
+      "job": "setup",
+      "steps": [
+        {
+          "step": "up",
+          "status": "succeeded",
+          "result_id": "22b2d061-32b4-4da1-827c-51c970c48e6e",
+          "version": 1,
+          "command": "set -eu\n\"$FX\" up \"$N\"\n\"$FX\" proc \"$N\" stop-serve\nD=$(\"$FX\" path \"$N\")\n\"$FX\" in \"$N\" -- \"$B/start\" \"$D\" \"$B\"\nsha256sum \"$B/rust-gateway\" \"$A/orbit-agent\" \"$B/php/apps/gateway/resources/mcp/tools.json\"",
+          "exit": 0,
+          "observed": "ready fw-routing-verifiedok stop-served1462bf65a66fa92b60d81b01ab1fd0360ba32f6a45f8e29c6c1bc77510da878  /home/orbit/fw-proof/routing-test/rust-gateway\n6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-agent\n1041ac350e95a9300f95780e62f04fa683c5ace02825659148b87854fdf16b39  /home/orbit/fw-proof/routing-test/php/apps/gateway/resources/mcp/tools.json"
+        }
+      ]
+    },
+    {
+      "job": "routing",
+      "steps": [
+        {
+          "step": "http",
+          "status": "succeeded",
+          "result_id": "5d97c1a4-a747-42f9-b623-5c4677af2020",
+          "version": 1,
+          "command": "set -eu\nD=$(\"$FX\" path \"$N\")\n\"$FX\" in \"$N\" -- python3 \"$B/probe.py\" \"$D\" \"$A/cli/apps/cli/orbit\" http",
+          "exit": 0,
+          "observed": {
+            "surface": "http",
+            "passed": 4,
+            "evidence": [
+              {
+                "verb": "allow",
+                "operation": 2,
+                "rust_trace": [
+                  "firewall:allow",
+                  "127.0.0.1",
+                  202
+                ],
+                "operation_delta": 1
+              },
+              {
+                "verb": "deny",
+                "operation": 3,
+                "rust_trace": [
+                  "firewall:deny",
+                  "127.0.0.1",
+                  202
+                ],
+                "operation_delta": 1
+              },
+              {
+                "verb": "list",
+                "operation": null,
+                "rust_trace": [
+                  "firewall:list",
+                  "127.0.0.1",
+                  200
+                ],
+                "operation_delta": 0
+              },
+              {
+                "verb": "remove",
+                "operation": 4,
+                "rust_trace": [
+                  "firewall:remove",
+                  "127.0.0.1",
+                  202
+                ],
+                "operation_delta": 1
+              }
+            ]
+          }
+        },
+        {
+          "step": "http-verdict",
+          "status": "succeeded",
+          "assert": {
+            "passed": true,
+            "expr": "steps[\"http\"].outputs.stdout.contains('\"surface\": \"http\", \"passed\": 4')",
+            "message": "http routing assertions failed",
+            "severity": "high"
+          }
+        },
+        {
+          "step": "mcp",
+          "status": "succeeded",
+          "result_id": "9612f74f-0559-4790-b3c9-e338a614989a",
+          "version": 1,
+          "command": "set -eu\nD=$(\"$FX\" path \"$N\")\n\"$FX\" in \"$N\" -- python3 \"$B/probe.py\" \"$D\" \"$A/cli/apps/cli/orbit\" mcp",
+          "exit": 0,
+          "observed": {
+            "surface": "mcp",
+            "passed": 4,
+            "evidence": [
+              {
+                "verb": "allow",
+                "operation": 5,
+                "rust_trace": [
+                  "firewall:allow",
+                  "127.0.0.1",
+                  202
+                ],
+                "operation_delta": 1
+              },
+              {
+                "verb": "deny",
+                "operation": 6,
+                "rust_trace": [
+                  "firewall:deny",
+                  "127.0.0.1",
+                  202
+                ],
+                "operation_delta": 1
+              },
+              {
+                "verb": "list",
+                "operation": null,
+                "rust_trace": [
+                  "firewall:list",
+                  "127.0.0.1",
+                  200
+                ],
+                "operation_delta": 0
+              },
+              {
+                "verb": "remove",
+                "operation": 7,
+                "rust_trace": [
+                  "firewall:remove",
+                  "127.0.0.1",
+                  202
+                ],
+                "operation_delta": 1
+              }
+            ]
+          }
+        },
+        {
+          "step": "mcp-verdict",
+          "status": "succeeded",
+          "assert": {
+            "passed": true,
+            "expr": "steps[\"mcp\"].outputs.stdout.contains('\"surface\": \"mcp\", \"passed\": 4')",
+            "message": "mcp routing assertions failed",
+            "severity": "high"
+          }
+        },
+        {
+          "step": "search",
+          "status": "succeeded",
+          "result_id": "d8da7cf7-9d18-4071-bd65-e7eb01cfd793",
+          "version": 1,
+          "command": "set -eu\nD=$(\"$FX\" path \"$N\")\n\"$FX\" in \"$N\" -- python3 \"$B/probe.py\" \"$D\" \"$A/cli/apps/cli/orbit\" search",
+          "exit": 0,
+          "observed": {
+            "surface": "search",
+            "passed": 4,
+            "evidence": [
+              {
+                "verb": "allow",
+                "operation": 8,
+                "rust_trace": [
+                  "firewall:allow",
+                  "127.0.0.1",
+                  202
+                ],
+                "operation_delta": 1
+              },
+              {
+                "verb": "deny",
+                "operation": 9,
+                "rust_trace": [
+                  "firewall:deny",
+                  "127.0.0.1",
+                  202
+                ],
+                "operation_delta": 1
+              },
+              {
+                "verb": "list",
+                "operation": null,
+                "rust_trace": [
+                  "firewall:list",
+                  "127.0.0.1",
+                  200
+                ],
+                "operation_delta": 0
+              },
+              {
+                "verb": "remove",
+                "operation": 10,
+                "rust_trace": [
+                  "firewall:remove",
+                  "127.0.0.1",
+                  202
+                ],
+                "operation_delta": 1
+              }
+            ]
+          }
+        },
+        {
+          "step": "search-verdict",
+          "status": "succeeded",
+          "assert": {
+            "passed": true,
+            "expr": "steps[\"search\"].outputs.stdout.contains('\"surface\": \"search\", \"passed\": 4')",
+            "message": "search routing assertions failed",
+            "severity": "high"
+          }
+        },
+        {
+          "step": "cli",
+          "status": "succeeded",
+          "result_id": "aadcd392-0d9e-4ab7-951d-29bbdf208687",
+          "version": 1,
+          "command": "set -eu\nD=$(\"$FX\" path \"$N\")\n\"$FX\" in \"$N\" -- python3 \"$B/probe.py\" \"$D\" \"$A/cli/apps/cli/orbit\" cli",
+          "exit": 0,
+          "observed": {
+            "surface": "cli",
+            "passed": 4,
+            "evidence": [
+              {
+                "verb": "allow",
+                "operation": 11,
+                "rust_trace": [
+                  "firewall:allow",
+                  "127.0.0.1",
+                  202
+                ],
+                "operation_delta": 1
+              },
+              {
+                "verb": "deny",
+                "operation": 12,
+                "rust_trace": [
+                  "firewall:deny",
+                  "127.0.0.1",
+                  202
+                ],
+                "operation_delta": 1
+              },
+              {
+                "verb": "list",
+                "operation": null,
+                "rust_trace": [
+                  "firewall:list",
+                  "127.0.0.1",
+                  200
+                ],
+                "operation_delta": 0
+              },
+              {
+                "verb": "remove",
+                "operation": 13,
+                "rust_trace": [
+                  "firewall:remove",
+                  "127.0.0.1",
+                  202
+                ],
+                "operation_delta": 1
+              }
+            ]
+          }
+        },
+        {
+          "step": "cli-verdict",
+          "status": "succeeded",
+          "assert": {
+            "passed": true,
+            "expr": "steps[\"cli\"].outputs.stdout.contains('\"surface\": \"cli\", \"passed\": 4')",
+            "message": "cli routing assertions failed",
+            "severity": "high"
+          }
+        },
+        {
+          "step": "controls",
+          "status": "succeeded",
+          "result_id": "e59faa14-c9b3-4c4a-849c-5770a23bf359",
+          "version": 1,
+          "command": "set -eu\nD=$(\"$FX\" path \"$N\")\n\"$FX\" in \"$N\" -- python3 \"$B/probe.py\" \"$D\" \"$A/cli/apps/cli/orbit\" controls",
+          "exit": 0,
+          "observed": {
+            "surface": "controls",
+            "passed": 7,
+            "replay_id": 2,
+            "php_then_rust_list_equal": true,
+            "access": [
+              [
+                "firewall:list",
+                "127.0.0.2",
+                403
+              ],
+              [
+                "firewall:list",
+                "127.0.0.9",
+                403
+              ]
+            ],
+            "mixed_search": [
+              "firewall-list",
+              "operation-show"
+            ],
+            "rust_unavailable": 503,
+            "php_operation_available": 2,
+            "operation_delta": 0
+          }
+        },
+        {
+          "step": "controls-verdict",
+          "status": "succeeded",
+          "assert": {
+            "passed": true,
+            "expr": "steps[\"controls\"].outputs.stdout.contains('\"surface\": \"controls\", \"passed\": 7')",
+            "message": "controls routing assertions failed",
+            "severity": "high"
+          }
+        }
+      ]
+    },
+    {
+      "job": "cleanup",
+      "steps": [
+        {
+          "step": "down",
+          "status": "succeeded",
+          "result_id": "c9b951c1-8b1a-439c-8316-48401a3188e2",
+          "version": 1,
+          "command": "set -eu\nresult=$(\"$FX\" down \"$N\")\ntest \"$result\" = \"down $N left=0\"\nD=$(\"$FX\" path \"$N\")\ntest \"$D\" = \"/tmp/fw-proof/$N\"\nsudo -n rm -rf --one-file-system -- \"$D\"\ntest ! -e \"$D\"\necho \"$result\"",
+          "exit": 0,
+          "observed": "down fw-routing-verified left=0"
+        },
+        {
+          "step": "cleaned",
+          "status": "succeeded",
+          "assert": {
+            "passed": true,
+            "expr": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\"",
+            "message": "fixture processes or files remain",
+            "severity": "high"
+          }
+        }
+      ]
+    }
+  ],
+  "checks": {
+    "firewall_endpoint_cases": 16,
+    "control_groups": 7,
+    "rust_tests": 56
+  }
+}

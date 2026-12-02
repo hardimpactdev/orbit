@@ -1,0 +1,78 @@
+{
+  "build_source": "0a2d107848e993de2f07e78a31e652f60499c95b",
+  "release_sha256": "16d1a8b07479273cf6e217dc97a6b08db5e327950d18946e72ae2c7cf0157d47",
+  "compiler_released_utc": "2026-12-02T12:07:06Z",
+  "reservations": [
+    {
+      "case": "disconnect",
+      "ready": true,
+      "php_wal_snapshot": true,
+      "competing_sqlite_writer_blocked": true,
+      "php_close_only_retained_flock": true,
+      "settled_rollback": true
+    },
+    {
+      "case": "timeout",
+      "ready": true,
+      "php_wal_snapshot": true,
+      "competing_sqlite_writer_blocked": true,
+      "php_close_only_retained_flock": true,
+      "settled_rollback": true
+    }
+  ],
+  "local_gateway": {
+    "candidate_commit": true,
+    "public_payload_replay": true,
+    "key_conflict": true,
+    "stock_notices": [
+      [
+        "operation.created",
+        "orbit",
+        "queued",
+        1
+      ],
+      [
+        "operation.updated",
+        "operation.1",
+        "succeeded",
+        2
+      ],
+      [
+        "operation.updated",
+        "orbit",
+        "succeeded",
+        2
+      ]
+    ],
+    "activity_rows": 3,
+    "exact_delete": true,
+    "php_product_http_or_queue_calls": 0,
+    "observed_write_nodes": null,
+    "expected_write_nodes": [
+      1
+    ],
+    "complete_projection": false
+  },
+  "corrected_source": "311bf3d21bdff76e2773465fed95a62a3075d29d",
+  "corrected_source_checks": {
+    "operation_insert_explain": true,
+    "operation_insert_bindings": 9,
+    "stock_write_nodes_helper": [
+      1
+    ],
+    "pest_tests": 25,
+    "pest_assertions": 135,
+    "scoped_phpstan_errors": 0
+  },
+  "native": {
+    "status": "unrun",
+    "blocker": "A release ELF built from the corrected write_nodes apply contract is required before either leg can qualify.",
+    "existing_managed_swamp_private_repo_init": "passed",
+    "fixture_rootfs_sha256": "a9cf321066daf98850b3e48546302d135855b6d222228df0216c967322b5c71a",
+    "fixture_projects_created": 0,
+    "delete_requests": 0,
+    "private_repo_removed": true,
+    "rootfs_staging_removed": true,
+    "released_utc": "2026-12-02T12:12:51Z"
+  }
+}

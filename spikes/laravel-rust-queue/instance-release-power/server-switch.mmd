@@ -1,0 +1,79 @@
+sequenceDiagram
+  %% Proposed Rust operation. Stock PHP/docs 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4; spike 2a8fecfcc3090e996cd60df88af48b29e6522399.
+  %% Existing (draft): docs/cli/instance/server-switch.mmd @ 19774b9a7d137cccd791abab8960b72802ad8e02
+  %% Review and proposed native case: server-switch-review.md
+  %% R1 chart: 06c0aeee8e5b908a40d5d462c80acdc324e312f0 at b64c68b925ea30c79ccc077ac10574b775e4820a
+  %% status: draft
+  %% command: instance:server:switch
+  %% kind: instance.server_switch
+  autonumber
+  %% lane CL icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  participant CL as Caller<br/>CLI · MCP
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant N as Target Node<br/>executor
+  CL->>GW: Switch the server
+  %%> 1. POST /api/v1/instances/{id}/server-switch. Require active WireGuard peer and Instance-owning Node access. One direction from recorded t3 to conn.
+  GW->>EN: Forward authorized switch
+  %%> 2. Replay by kind and fingerprint. Require a recorded container server, pinned Conn recipe, active Instance, no unfinished Process Operation or active task. Refuse already-Conn and serverless targets.
+  Note over EN: Read agent activity
+  %%> 3. Only for a running runtime, read contributed agent state outside the Instance lock. An unreadable provider, turn, pending request or held activity refuses. Recheck switchability under locked Instance and runtime.
+  alt recorded stopped
+  Note over EN: Record deferred switch
+  %%> 4. Under instance:<id> create the versioned Operation with start=false. Record conn and switch=deferred, finish and clear lock in one transaction. Zero orders. Wake compares this switch ID to last succeeded wake/start.
+  else recorded running
+  Note over EN: Admit the live switch
+  %%> 5. Hold instance:<id>, bind Node, Incus project/name, server binary, version regex, t3_port, 0644 drop-in and 600 s import bound. Commit worker and work admission before dispatch.
+  end
+  EN-->>GW: Return Operation
+  %%> 6. Both paths return the Operation and request metadata. A stopped admission is already terminal.
+  GW-->>CL: 202 Accepted
+  %%> 7. Running path continues under the recorded owner. No durable wake, start or Process child.
+  opt admitted live
+  GW->>EN: Deliver durable start
+  %%> 8. Rust claims the switch step. Refuse an unavailable guest observation/reload capability before issuing any mutation.
+  EN->>N: Read container state
+  %%> 9. One incus.instance.read on the admitted Node, Incus project and guest name. Bind the read receipt before selecting the execution branch.
+  alt now stopped
+  Note over EN: Use the stopped file path
+  %%> 10. Gate the guest directory/file operations, create a missing parent, then ensure the admitted drop-in through Incus file. Its receipt settles switch=deferred without starting the guest.
+  else now running
+  Note over EN: Gate live preflight<br/>Running case blocked at pin
+  %%> 11. After the state read, require both guest observations, directory/file scope, guest manager reload, guest restart and guest HTTP body read before any write. The pin can describe the state read. It cannot dispatch the live sequence.
+  Note over EN,N: Blocked at pin<br/>Classify guest service processes
+  %%> 12. Required read 1. Observe t3.service MainPID, child cgroups and each member’s PID, PPID, SID, TTY and command inside the guest. Apply stock terminal/command rules. A normal server has members. Unreadable or busy refuses before writing.
+  Note over EN,N: Blocked at pin<br/>Read pinned binary version
+  %%> 13. Required read 2. Run only the admitted conn-server --version as agent in this guest, bounded. Parse its T3 contract version with the admitted pattern and require a nonempty result. The currently served descriptor answers a different question.
+  opt only with all live contracts and both preflight results
+  opt missing drop-in directory
+  EN->>N: Ensure guest directory
+  %%> 14. One file.ensure directory for the admitted guest parent. The proposed case already has this directory.
+  end
+  EN->>N: Ensure the Conn drop-in
+  %%> 15. One guest file.ensure with the admitted content, uid/gid 0:0 and mode 0644.
+  N-->>GW: Store the file receipt
+  %%> 16. Bind the receipt to this switch, Node, target and step. Preserve this evidence through reload, restart and import. A directory receipt alone cannot establish the server selection.
+  Note over EN,N: Blocked at pin<br/>Reload the guest systemd manager
+  %%> 17. A distinct daemon-reload inside this guest must acknowledge the new drop-in before restart. Host manager reload and guest unit restart cannot perform this step.
+  EN->>N: Restart t3.service
+  %%> 18. One guest systemd.unit.restart after manager reload. The restart journals its original InvocationID and verifies a new active run. The server imports T3 threads before listening.
+  EN->>N: Read serving descriptor
+  %%> 19. One guest HTTP GET of /.well-known/t3/environment per attempt, bounded by the 600 s import deadline. Compare serverVersion to the pinned contract version.
+  alt descriptor confirms imported server
+  Note over EN: Record conn and version
+  %%> 20. Set switch=switched, update the t3 runtime to conn, project the matching nonempty version and release the hold.
+  else reload, restart or import fails after file receipt
+  Note over EN: Keep the drop-in receipt
+  %%> 21. Fail with the sanitized cause. Project container_server=conn from the proved file, without a successful switch or verified version. A timeout is instance.t3_unready, a mismatch is instance.container_server_version_mismatch.
+  end
+  end
+  else other Incus state
+  Note over EN: Refuse the switch
+  %%> 22. The container is neither Running nor Stopped. Fail without changing the configured server.
+  end
+  end
+  CL->>GW: Read the switched Instance
+  %%> 23. Poll Operation, inspect runtime and Conn Environment, and independently read the descriptor on the same server.

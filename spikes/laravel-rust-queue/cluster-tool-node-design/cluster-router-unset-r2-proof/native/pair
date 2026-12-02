@@ -1,0 +1,62 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+native=$(realpath "${1:?private native comparison directory}")
+fixture=$native/harness/native/fixture
+test "$(stat -c '%u:%a' "$native")" = "$(id -u):700"
+test "$(<"$native/local-regression-verified")" = passed
+export TMPDIR="$native/tmp" XDG_CACHE_HOME="$native/cache" PYTHONDONTWRITEBYTECODE=1
+mkdir "$TMPDIR" "$XDG_CACHE_HOME"
+cleanup() {
+    local rc=$?
+    trap - EXIT
+    set +e
+    for leg in php rust; do
+        mkdir -p "$native/$leg"
+        if ! "$fixture" "$native" "$leg" cleanup >"$native/$leg/final-cleanup.json" 2>"$native/$leg/final-cleanup.stderr"; then rc=1; fi
+    done
+    rm -rf --one-file-system -- "$native/tmp" "$native/cache"
+    rm -f -- "$native/rootfs.tar.xz"
+    incus list --all-projects --format json | jq '[.[]|{name,project,status}]' >"$native/guests-after.json"
+    incus project list --format json | jq '[.[].name]' >"$native/projects-after.json"
+    for leg in php rust; do
+        incus exec nested-gateway --force-noninteractive -- runuser -u orbit -- test ! -e "/home/orbit/cluster-unset-r2-4225-$leg" || rc=1
+    done
+    jq -e 'map(.name) | sort | . == ["nested-app-dev","nested-app-prod","nested-gateway"]' "$native/guests-after.json" >/dev/null || rc=1
+    jq -e '. == ["default"]' "$native/projects-after.json" >/dev/null || rc=1
+    df -B1 "$native" / >"$native/space-after"
+    date -u +%FT%TZ >"$native/slot-released"
+    printf '%s\n' "$rc" >"$native/pair.exit"
+    printf 'native_released=%s result=%s\n' "$(cat "$native/slot-released")" "$rc"
+    exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+for leg in php rust; do
+    mkdir "$native/$leg"
+    df -B1 "$native" /
+    printf 'provisioning %s\n' "$leg"
+    if ! "$fixture" "$native" "$leg" provision >"$native/$leg/provision.log" 2>&1; then
+        project=cluster-unset-r2-4225-$leg
+        if [[ -f $native/$leg/project-created ]]; then
+            incus --project "$project" exec "$project-gateway" -- journalctl -u cu-gateway-web -u cu-rust-writer --no-pager -n 40 >"$native/$leg/provision-journal.log" 2>&1 || true
+        fi
+        tail -20 "$native/$leg/provision.log"
+        for stream in migrations.log provision-journal.log; do
+            if [[ -s $native/$leg/$stream ]]; then tail -10 "$native/$leg/$stream"; fi
+        done
+        exit 1
+    fi
+    printf 'qualifying and relaying %s\n' "$leg"
+    if ! python3 -B "$native/harness/native/relay.py" "$native" "$leg" >"$native/$leg/relay.log" 2>&1; then
+        tail -25 "$native/$leg/relay.log"
+        for stream in qualification.stderr round-trip.stderr native-validation.stderr; do
+            if [[ -s $native/$leg/$stream ]]; then tail -16 "$native/$leg/$stream"; fi
+        done
+        exit 1
+    fi
+    jq -e '{id,status,steps:[.jobs[].steps[]|{name,status}]} | select(.status=="succeeded")' "$native/$leg/native-run.json"
+    cat "$native/$leg/round-trip.json"
+done
+python3 -B "$native/harness/native/check.py" "$native" compare | tee "$native/comparison.json"

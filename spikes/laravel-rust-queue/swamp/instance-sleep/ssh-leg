@@ -1,0 +1,5 @@
+#!/bin/bash
+set -euo pipefail
+base=/home/orbit/sleep-r1-f5cbe
+exec ssh -F /dev/null -i "$base/ssh/client" -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=3 \
+    -o UserKnownHostsFile="$base/ssh/known-hosts" -o StrictHostKeyChecking=yes -p 42337 orbit@10.45.0.2 "$@"

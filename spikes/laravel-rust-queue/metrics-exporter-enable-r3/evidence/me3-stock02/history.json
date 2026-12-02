@@ -1,0 +1,624 @@
+{
+  "id": "e03edf4f-918c-42b1-8f50-e0fe8af8be4c",
+  "workflowId": "24c89c18-c4d0-41d8-9ac6-cdc7b381b160",
+  "workflowName": "metrics-exporter-enable-r3",
+  "inputs": {
+    "fixture": "me3-stock02",
+    "owner": "stock"
+  },
+  "status": "failed",
+  "jobs": [
+    {
+      "name": "setup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "launch",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T02:17:08.029Z",
+          "completedAt": "2026-12-02T02:17:15.885Z",
+          "duration": 7856,
+          "dataArtifacts": [
+            {
+              "dataId": "2d83462e-6d8f-4940-bbe0-d0b01a5aa369",
+              "name": "result",
+              "version": 1,
+              "tags": {
+                "type": "resource",
+                "specName": "result",
+                "modelName": "me3-setup-me3-stock02",
+                "source": "step-output",
+                "workflow": "metrics-exporter-enable-r3",
+                "workflowId": "24c89c18-c4d0-41d8-9ac6-cdc7b381b160",
+                "workflowRunId": "e03edf4f-918c-42b1-8f50-e0fe8af8be4c",
+                "job": "setup",
+                "step": "launch",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "resource"
+              },
+              "attributes": {
+                "exitCode": 0,
+                "executedAt": "2026-12-02T02:17:15.780Z",
+                "command": "/home/orbit/metrics-exporter-r3-enable-20dc5e3e/tools/run-step \"$FIXTURE\" \"$OWNER\" setup",
+                "durationMs": 7706,
+                "stdout": "{\n  \"commit\": \"0517c52bf0120bfbaa7bc8259ae76aa00abf86a4\",\n  \"gateway_tree\": \"aaf574d9e0e32e9f820fed0fcf29ac2ea6e135a7\",\n  \"sdk_tree\": \"91eb4cf5199ceab2c16861020f374b44fdc13827\",\n  \"approval\": \"76dad1b7c42fd96f64e02cc528176ea753e5c2e8\",\n  \"proposal\": \"eb19583e53343a75fbbb68c50bf758ae60691bfd\",\n  \"chart\": \"382e6aa8afc1627a2f7eac84e8f4f266c284a45e\",\n  \"brief\": \"01aeb0ba25d3d9809bbc5af11a9f137974479701\",\n  \"workflow_blob\": \"9ca0d5cb694b6795c23d4821483477853a614d4d\"\n}\n85cd4402a10b12465be87b004b312ab2b06036d9a4e4e9dc6759487d10990fbc  source.sha256\nbcda9ec38b78c7f23eed674f019467e330193cafa9b7c64d48036a8b8b04496d  apps/gateway/public/index.php\nserve pid_in_namespace=51 0171346a3588019a73a0e9d28e64447688ad87261e6eceb49b3febf6bd603da3  /proc/51/exe\nnats pid_in_namespace=37 33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66  /proc/37/exe\nbus pid_in_namespace=46 bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee  /proc/46/exe\nconsumer pid_in_namespace=88 bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee  /proc/88/exe\nqueue pid_in_namespace=98 bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee  /proc/98/exe\nphp pid_in_namespace=99 bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee  /proc/99/exe\nfixture_releases_verified=yes gateway_ready=yes",
+                "stderr": ""
+              }
+            },
+            {
+              "dataId": "313d00a8-38cf-4f65-873e-8a8c143c9979",
+              "name": "log",
+              "version": 1,
+              "tags": {
+                "type": "file",
+                "specName": "log",
+                "modelName": "me3-setup-me3-stock02",
+                "source": "step-output",
+                "workflow": "metrics-exporter-enable-r3",
+                "workflowId": "24c89c18-c4d0-41d8-9ac6-cdc7b381b160",
+                "workflowRunId": "e03edf4f-918c-42b1-8f50-e0fe8af8be4c",
+                "job": "setup",
+                "step": "launch",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "file"
+              }
+            },
+            {
+              "dataId": "171004ec-6689-4498-a286-c22484783eda",
+              "name": "report-swamp-method-summary",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "me3-setup-me3-stock02"
+              }
+            },
+            {
+              "dataId": "39d088c7-66dd-465b-9e30-afca21863f86",
+              "name": "report-swamp-method-summary-json",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "me3-setup-me3-stock02"
+              }
+            }
+          ],
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-02T02:17:15.780Z",
+            "command": "/home/orbit/metrics-exporter-r3-enable-20dc5e3e/tools/run-step \"$FIXTURE\" \"$OWNER\" setup",
+            "durationMs": 7706,
+            "stdout": "{\n  \"commit\": \"0517c52bf0120bfbaa7bc8259ae76aa00abf86a4\",\n  \"gateway_tree\": \"aaf574d9e0e32e9f820fed0fcf29ac2ea6e135a7\",\n  \"sdk_tree\": \"91eb4cf5199ceab2c16861020f374b44fdc13827\",\n  \"approval\": \"76dad1b7c42fd96f64e02cc528176ea753e5c2e8\",\n  \"proposal\": \"eb19583e53343a75fbbb68c50bf758ae60691bfd\",\n  \"chart\": \"382e6aa8afc1627a2f7eac84e8f4f266c284a45e\",\n  \"brief\": \"01aeb0ba25d3d9809bbc5af11a9f137974479701\",\n  \"workflow_blob\": \"9ca0d5cb694b6795c23d4821483477853a614d4d\"\n}\n85cd4402a10b12465be87b004b312ab2b06036d9a4e4e9dc6759487d10990fbc  source.sha256\nbcda9ec38b78c7f23eed674f019467e330193cafa9b7c64d48036a8b8b04496d  apps/gateway/public/index.php\nserve pid_in_namespace=51 0171346a3588019a73a0e9d28e64447688ad87261e6eceb49b3febf6bd603da3  /proc/51/exe\nnats pid_in_namespace=37 33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66  /proc/37/exe\nbus pid_in_namespace=46 bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee  /proc/46/exe\nconsumer pid_in_namespace=88 bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee  /proc/88/exe\nqueue pid_in_namespace=98 bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee  /proc/98/exe\nphp pid_in_namespace=99 bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee  /proc/99/exe\nfixture_releases_verified=yes gateway_ready=yes",
+            "stderr": ""
+          }
+        },
+        {
+          "name": "verified-gateway",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T02:17:15.887Z",
+          "completedAt": "2026-12-02T02:17:15.890Z",
+          "duration": 3,
+          "assertResult": {
+            "passed": true,
+            "expr": "steps.launch.outputs.stdout.contains(\"fixture_releases_verified=yes gateway_ready=yes\")",
+            "message": "The isolated Gateway, queue and observers must use the recorded releases.",
+            "severity": "high"
+          }
+        }
+      ],
+      "startedAt": "2026-12-02T02:17:08.027Z",
+      "completedAt": "2026-12-02T02:17:15.892Z",
+      "duration": 7865
+    },
+    {
+      "name": "exporter",
+      "status": "failed",
+      "steps": [
+        {
+          "name": "before",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T02:17:15.893Z",
+          "completedAt": "2026-12-02T02:17:16.500Z",
+          "duration": 607,
+          "dataArtifacts": [
+            {
+              "dataId": "fb4d10e4-a731-40a9-b936-1bbbe899236b",
+              "name": "result",
+              "version": 1,
+              "tags": {
+                "type": "resource",
+                "specName": "result",
+                "modelName": "me3-before-me3-stock02",
+                "source": "step-output",
+                "workflow": "metrics-exporter-enable-r3",
+                "workflowId": "24c89c18-c4d0-41d8-9ac6-cdc7b381b160",
+                "workflowRunId": "e03edf4f-918c-42b1-8f50-e0fe8af8be4c",
+                "job": "exporter",
+                "step": "before",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "resource"
+              },
+              "attributes": {
+                "exitCode": 0,
+                "executedAt": "2026-12-02T02:17:16.385Z",
+                "command": "/home/orbit/metrics-exporter-r3-enable-20dc5e3e/tools/run-step \"$FIXTURE\" \"$OWNER\" before",
+                "durationMs": 444,
+                "stdout": "preference=disabled managed=yes metrics_assignments=0 role_transitions=0 host_read=yes",
+                "stderr": ""
+              }
+            },
+            {
+              "dataId": "6bfd47cb-29ab-4dd8-9a55-c50c4c546fa8",
+              "name": "log",
+              "version": 1,
+              "tags": {
+                "type": "file",
+                "specName": "log",
+                "modelName": "me3-before-me3-stock02",
+                "source": "step-output",
+                "workflow": "metrics-exporter-enable-r3",
+                "workflowId": "24c89c18-c4d0-41d8-9ac6-cdc7b381b160",
+                "workflowRunId": "e03edf4f-918c-42b1-8f50-e0fe8af8be4c",
+                "job": "exporter",
+                "step": "before",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "file"
+              }
+            },
+            {
+              "dataId": "fb583e1f-95bc-4e29-b2cb-a9f8d4bee5c8",
+              "name": "report-swamp-method-summary",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "me3-before-me3-stock02"
+              }
+            },
+            {
+              "dataId": "ea19e9d5-69be-4bd1-a824-d4f305680fbb",
+              "name": "report-swamp-method-summary-json",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "me3-before-me3-stock02"
+              }
+            }
+          ],
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-02T02:17:16.385Z",
+            "command": "/home/orbit/metrics-exporter-r3-enable-20dc5e3e/tools/run-step \"$FIXTURE\" \"$OWNER\" before",
+            "durationMs": 444,
+            "stdout": "preference=disabled managed=yes metrics_assignments=0 role_transitions=0 host_read=yes",
+            "stderr": ""
+          }
+        },
+        {
+          "name": "eligible-no-metrics-owner",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T02:17:16.504Z",
+          "completedAt": "2026-12-02T02:17:16.512Z",
+          "duration": 8,
+          "assertResult": {
+            "passed": true,
+            "expr": "steps.before.outputs.stdout.contains(\"preference=disabled managed=yes metrics_assignments=0 role_transitions=0 host_read=yes\")",
+            "message": "The managed Linux target must have an explicit disabled preference and no Metrics assignment or transition.",
+            "severity": "high"
+          }
+        },
+        {
+          "name": "put-poll-replay",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T02:17:16.514Z",
+          "completedAt": "2026-12-02T02:17:19.182Z",
+          "duration": 2668,
+          "dataArtifacts": [
+            {
+              "dataId": "d4bee273-5e71-4161-9168-db081c567af6",
+              "name": "result",
+              "version": 1,
+              "tags": {
+                "type": "resource",
+                "specName": "result",
+                "modelName": "me3-act-me3-stock02",
+                "source": "step-output",
+                "workflow": "metrics-exporter-enable-r3",
+                "workflowId": "24c89c18-c4d0-41d8-9ac6-cdc7b381b160",
+                "workflowRunId": "e03edf4f-918c-42b1-8f50-e0fe8af8be4c",
+                "job": "exporter",
+                "step": "put-poll-replay",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "resource"
+              },
+              "attributes": {
+                "exitCode": 0,
+                "executedAt": "2026-12-02T02:17:19.029Z",
+                "command": "/home/orbit/metrics-exporter-r3-enable-20dc5e3e/tools/run-step \"$FIXTURE\" \"$OWNER\" act",
+                "durationMs": 2495,
+                "stdout": "fresh_202=queued full_input=yes authorized_compact=yes terminal=enabled preference_only=yes stable_target=yes keyed_replay=yes",
+                "stderr": ""
+              }
+            },
+            {
+              "dataId": "18f343fc-6f5c-4c5e-86c2-52e238abbd19",
+              "name": "log",
+              "version": 1,
+              "tags": {
+                "type": "file",
+                "specName": "log",
+                "modelName": "me3-act-me3-stock02",
+                "source": "step-output",
+                "workflow": "metrics-exporter-enable-r3",
+                "workflowId": "24c89c18-c4d0-41d8-9ac6-cdc7b381b160",
+                "workflowRunId": "e03edf4f-918c-42b1-8f50-e0fe8af8be4c",
+                "job": "exporter",
+                "step": "put-poll-replay",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "file"
+              }
+            },
+            {
+              "dataId": "a11e7002-80e8-4c58-b02f-768ef67a0c02",
+              "name": "report-swamp-method-summary",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "me3-act-me3-stock02"
+              }
+            },
+            {
+              "dataId": "e39fde2f-bb23-4976-a930-42d5e21862a0",
+              "name": "report-swamp-method-summary-json",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "me3-act-me3-stock02"
+              }
+            }
+          ],
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-02T02:17:19.029Z",
+            "command": "/home/orbit/metrics-exporter-r3-enable-20dc5e3e/tools/run-step \"$FIXTURE\" \"$OWNER\" act",
+            "durationMs": 2495,
+            "stdout": "fresh_202=queued full_input=yes authorized_compact=yes terminal=enabled preference_only=yes stable_target=yes keyed_replay=yes",
+            "stderr": ""
+          }
+        },
+        {
+          "name": "accepted-and-succeeded",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T02:17:19.186Z",
+          "completedAt": "2026-12-02T02:17:19.187Z",
+          "duration": 1,
+          "assertResult": {
+            "passed": true,
+            "expr": "steps[\"put-poll-replay\"].outputs.stdout.contains(\"fresh_202=queued full_input=yes authorized_compact=yes terminal=enabled preference_only=yes stable_target=yes keyed_replay=yes\")",
+            "message": "The fresh open receipt, authorized reads and keyed replay retain the same target and settle to the preference-only result.",
+            "severity": "high"
+          }
+        },
+        {
+          "name": "after",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T02:17:19.192Z",
+          "completedAt": "2026-12-02T02:17:19.977Z",
+          "duration": 785,
+          "dataArtifacts": [
+            {
+              "dataId": "597ca8d5-16de-4f6b-9b96-e703fdf56da7",
+              "name": "result",
+              "version": 1,
+              "tags": {
+                "type": "resource",
+                "specName": "result",
+                "modelName": "me3-after-me3-stock02",
+                "source": "step-output",
+                "workflow": "metrics-exporter-enable-r3",
+                "workflowId": "24c89c18-c4d0-41d8-9ac6-cdc7b381b160",
+                "workflowRunId": "e03edf4f-918c-42b1-8f50-e0fe8af8be4c",
+                "job": "exporter",
+                "step": "after",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "resource"
+              },
+              "attributes": {
+                "exitCode": 0,
+                "executedAt": "2026-12-02T02:17:19.921Z",
+                "command": "/home/orbit/metrics-exporter-r3-enable-20dc5e3e/tools/run-step \"$FIXTURE\" \"$OWNER\" after",
+                "durationMs": 700,
+                "stdout": "preference=enabled metrics_assignments=0 role_transitions=0 host_unchanged=yes",
+                "stderr": ""
+              }
+            },
+            {
+              "dataId": "a49d136e-86ec-4e44-a8ed-0be0665165a2",
+              "name": "log",
+              "version": 1,
+              "tags": {
+                "type": "file",
+                "specName": "log",
+                "modelName": "me3-after-me3-stock02",
+                "source": "step-output",
+                "workflow": "metrics-exporter-enable-r3",
+                "workflowId": "24c89c18-c4d0-41d8-9ac6-cdc7b381b160",
+                "workflowRunId": "e03edf4f-918c-42b1-8f50-e0fe8af8be4c",
+                "job": "exporter",
+                "step": "after",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "file"
+              }
+            },
+            {
+              "dataId": "a5f274ec-c191-4fe0-bfc0-af834a72a451",
+              "name": "report-swamp-method-summary",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "me3-after-me3-stock02"
+              }
+            },
+            {
+              "dataId": "c49fd9bd-cd5c-4f82-8467-eaaf3eb15993",
+              "name": "report-swamp-method-summary-json",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "me3-after-me3-stock02"
+              }
+            }
+          ],
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-02T02:17:19.921Z",
+            "command": "/home/orbit/metrics-exporter-r3-enable-20dc5e3e/tools/run-step \"$FIXTURE\" \"$OWNER\" after",
+            "durationMs": 700,
+            "stdout": "preference=enabled metrics_assignments=0 role_transitions=0 host_unchanged=yes",
+            "stderr": ""
+          }
+        },
+        {
+          "name": "only-preference-changed",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T02:17:19.980Z",
+          "completedAt": "2026-12-02T02:17:19.986Z",
+          "duration": 6,
+          "assertResult": {
+            "passed": true,
+            "expr": "steps.after.outputs.stdout.contains(\"preference=enabled metrics_assignments=0 role_transitions=0 host_unchanged=yes\")",
+            "message": "The independently read preference changes and the independently read exporter host state stays identical.",
+            "severity": "high"
+          }
+        },
+        {
+          "name": "correlate",
+          "status": "failed",
+          "error": "Command exited with code 1",
+          "startedAt": "2026-12-02T02:17:19.991Z",
+          "completedAt": "2026-12-02T02:17:20.415Z",
+          "duration": 424,
+          "dataArtifacts": [
+            {
+              "dataId": "9618e76f-737c-4dec-bf0c-7e36cb41ca6e",
+              "name": "result",
+              "version": 1,
+              "tags": {
+                "type": "resource",
+                "specName": "result",
+                "modelName": "me3-correlate-me3-stock02",
+                "source": "step-output",
+                "workflow": "metrics-exporter-enable-r3",
+                "workflowId": "24c89c18-c4d0-41d8-9ac6-cdc7b381b160",
+                "workflowRunId": "e03edf4f-918c-42b1-8f50-e0fe8af8be4c",
+                "job": "exporter",
+                "step": "correlate",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "resource"
+              }
+            },
+            {
+              "dataId": "639da539-66e7-480d-bc18-8abd7fe88fa2",
+              "name": "log",
+              "version": 1,
+              "tags": {
+                "type": "file",
+                "specName": "log",
+                "modelName": "me3-correlate-me3-stock02",
+                "source": "step-output",
+                "workflow": "metrics-exporter-enable-r3",
+                "workflowId": "24c89c18-c4d0-41d8-9ac6-cdc7b381b160",
+                "workflowRunId": "e03edf4f-918c-42b1-8f50-e0fe8af8be4c",
+                "job": "exporter",
+                "step": "correlate",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "file"
+              }
+            },
+            {
+              "dataId": "41e628a7-a2a0-4595-82d1-7d2b92336695",
+              "name": "report-swamp-method-summary",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "me3-correlate-me3-stock02"
+              }
+            },
+            {
+              "dataId": "d374074a-8238-40e0-8a01-5a07cac85c2b",
+              "name": "report-swamp-method-summary-json",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "me3-correlate-me3-stock02"
+              }
+            }
+          ]
+        },
+        {
+          "name": "notices-and-runtime",
+          "status": "skipped",
+          "completedAt": "2026-12-02T02:17:20.418Z",
+          "skipReason": {
+            "kind": "dependency"
+          }
+        }
+      ],
+      "startedAt": "2026-12-02T02:17:15.893Z",
+      "completedAt": "2026-12-02T02:17:20.420Z",
+      "duration": 4527
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "dispose",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T02:17:20.424Z",
+          "completedAt": "2026-12-02T02:17:22.088Z",
+          "duration": 1664,
+          "dataArtifacts": [
+            {
+              "dataId": "1152cea7-51a2-4ca0-b130-2fe83bbf065a",
+              "name": "result",
+              "version": 1,
+              "tags": {
+                "type": "resource",
+                "specName": "result",
+                "modelName": "me3-cleanup-me3-stock02",
+                "source": "step-output",
+                "workflow": "metrics-exporter-enable-r3",
+                "workflowId": "24c89c18-c4d0-41d8-9ac6-cdc7b381b160",
+                "workflowRunId": "e03edf4f-918c-42b1-8f50-e0fe8af8be4c",
+                "job": "cleanup",
+                "step": "dispose",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "resource"
+              },
+              "attributes": {
+                "exitCode": 0,
+                "executedAt": "2026-12-02T02:17:21.947Z",
+                "command": "/home/orbit/metrics-exporter-r3-enable-20dc5e3e/tools/run-step \"$FIXTURE\" \"$OWNER\" cleanup",
+                "durationMs": 1505,
+                "stdout": "fixture_disposed=yes scope_absent=yes namespace_absent=yes preference_restore=disabled",
+                "stderr": ""
+              }
+            },
+            {
+              "dataId": "872f23de-b5dd-4d76-bb17-2adb3c0dc20f",
+              "name": "log",
+              "version": 1,
+              "tags": {
+                "type": "file",
+                "specName": "log",
+                "modelName": "me3-cleanup-me3-stock02",
+                "source": "step-output",
+                "workflow": "metrics-exporter-enable-r3",
+                "workflowId": "24c89c18-c4d0-41d8-9ac6-cdc7b381b160",
+                "workflowRunId": "e03edf4f-918c-42b1-8f50-e0fe8af8be4c",
+                "job": "cleanup",
+                "step": "dispose",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "file"
+              }
+            },
+            {
+              "dataId": "2df920ed-f662-4ec1-a1ca-d6aaff6e0d0a",
+              "name": "report-swamp-method-summary",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "me3-cleanup-me3-stock02"
+              }
+            },
+            {
+              "dataId": "986671a9-adbb-454b-9df0-2909e78dbf02",
+              "name": "report-swamp-method-summary-json",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "me3-cleanup-me3-stock02"
+              }
+            }
+          ],
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-02T02:17:21.947Z",
+            "command": "/home/orbit/metrics-exporter-r3-enable-20dc5e3e/tools/run-step \"$FIXTURE\" \"$OWNER\" cleanup",
+            "durationMs": 1505,
+            "stdout": "fixture_disposed=yes scope_absent=yes namespace_absent=yes preference_restore=disabled",
+            "stderr": ""
+          }
+        },
+        {
+          "name": "disposed",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T02:17:22.092Z",
+          "completedAt": "2026-12-02T02:17:22.096Z",
+          "duration": 4,
+          "assertResult": {
+            "passed": true,
+            "expr": "steps.dispose.outputs.stdout.contains(\"fixture_disposed=yes scope_absent=yes namespace_absent=yes\")",
+            "message": "Close the case subscribers and remove the owned scope, network namespace and runtime data.",
+            "severity": "high"
+          }
+        }
+      ],
+      "startedAt": "2026-12-02T02:17:20.424Z",
+      "completedAt": "2026-12-02T02:17:22.100Z",
+      "duration": 1676
+    }
+  ],
+  "startedAt": "2026-12-02T02:17:08.007Z",
+  "completedAt": "2026-12-02T02:17:22.105Z",
+  "duration": 14098,
+  "path": "/home/orbit/metrics-exporter-r3-enable-20dc5e3e/repo/.swamp/workflow-runs/24c89c18-c4d0-41d8-9ac6-cdc7b381b160/workflow-run-e03edf4f-918c-42b1-8f50-e0fe8af8be4c.yaml",
+  "workflowDataArtifacts": [
+    {
+      "dataId": "e7154d7f-86ec-4e3d-a3ad-bb32e9cd5980",
+      "name": "report-swamp-workflow-summary",
+      "version": 2,
+      "tags": {
+        "type": "report",
+        "reportName": "@swamp/workflow-summary",
+        "reportScope": "workflow",
+        "modelName": "metrics-exporter-enable-r3"
+      }
+    },
+    {
+      "dataId": "3d152eb7-b29c-4587-be29-8ea00289a942",
+      "name": "report-swamp-workflow-summary-json",
+      "version": 2,
+      "tags": {
+        "type": "report",
+        "reportName": "@swamp/workflow-summary",
+        "reportScope": "workflow",
+        "modelName": "metrics-exporter-enable-r3"
+      }
+    }
+  ],
+  "initiatedBy": "user:nckrtl"
+}

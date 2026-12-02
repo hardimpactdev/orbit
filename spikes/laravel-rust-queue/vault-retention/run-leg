@@ -1,0 +1,57 @@
+#!/bin/bash
+# Stage and run one leg on the existing Beast spike Instance.
+set -euo pipefail
+umask 077
+source /etc/orbit/instance
+[[ $ORBIT_INSTANCE_ID == 4225 && $ORBIT_NODE == beast ]]
+
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(git -C "$here" rev-parse --show-toplevel)
+owner=$1 revision=$(git -C "$root" rev-parse "${2}^{commit}")
+scratch=$(realpath "$3")
+output=$(realpath -m "$4")
+shift 4
+[[ $scratch == /home/agent/* && ! -e $output ]]
+[[ ( $owner == php && $# == 0 ) || ( $owner == rust && $# == 1 && -x $1 ) ]]
+if [[ $owner == rust ]]; then
+    set -- "$(realpath "$1")"
+fi
+
+stage=$(mktemp -d "$scratch/$owner.XXXXXXXX")
+cleanup() {
+    local result=$?
+    if ((result != 0)); then
+        for log in consumer php rust vaultwarden; do
+            if [[ -f $stage/run/$log.log ]]; then
+                tail -6 "$stage/run/$log.log" >&2
+            fi
+        done
+    fi
+    rm -rf -- "$stage"
+    test ! -e "$stage"
+    if ((result == 0)); then
+        printf 'namespace exited and disposable files removed\n' >"$output.cleanup"
+    fi
+}
+trap cleanup EXIT
+
+mkdir "$stage/source" "$stage/run"
+git -C "$root" archive "$revision" apps/gateway packages/php-sdk | tar -x -C "$stage/source"
+gateway=$stage/source/apps/gateway
+cmp "$gateway/composer.lock" "$root/apps/gateway/composer.lock"
+cp -al "$root/apps/gateway/vendor" "$gateway/vendor"
+timeout --signal=TERM --kill-after=7s 100s sudo -n unshare --net --pid --fork --mount-proc --kill-child -- \
+    sh -ec 'ip link set lo up; exec runuser -u agent -- python3 "$@"' _ \
+    "$here/probe.py" "$owner" "$stage/run" "$gateway" "$scratch/artifact" "$@" >"$stage/result.json"
+
+python3 - "$stage/result.json" "$output" "$root" "$revision" "$here" <<'PY'
+import hashlib,json,pathlib,subprocess,sys
+result, output, root, revision, here = sys.argv[1:]
+data = json.loads(pathlib.Path(result).read_text())
+data['source_commit'] = revision
+data['source_trees'] = {path: subprocess.check_output(['git', '-C', root, 'rev-parse', f'{revision}:{path}'], text=True).strip()
+                        for path in ('apps/gateway', 'packages/php-sdk', 'spikes/laravel-rust-queue')}
+data['fixture_sha256'] = {name: hashlib.sha256((pathlib.Path(here) / name).read_bytes()).hexdigest()
+                          for name in ('run-leg', 'probe.py', 'seed.php', 'notice-observer.php')}
+pathlib.Path(output).write_text(json.dumps(data, indent=2, sort_keys=True) + '\n')
+PY

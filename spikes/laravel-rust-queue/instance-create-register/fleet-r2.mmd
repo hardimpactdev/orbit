@@ -1,0 +1,74 @@
+sequenceDiagram
+  %% Instance Fleet R2. Stock instance/fleet and the source audit are pinned in fleet-r2-review.md.
+  %% status: draft
+  %% command: none · create projection
+  %% kind: instance.fleet
+  autonumber
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=executes tone=purple
+  %% lane N icon=server pill=target tone=amber
+  %% lane SW icon=workflow pill=executes tone=green
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>bound Fleet worker
+  participant N as app-dev Node<br/>executor
+  participant SW as Swamp<br/>Instance Start
+  Note over GW: Record the create handover<br/>one PHP writer
+  %%> Finish the real create and admit its ordinary Complete where due. In the Fleet admission savepoint, store one queued child and its composed plan, Rust owner, version and pending start, and set fleet_start_pending. Keep the create linkage, creator and request ID. Fleet takes no Instance hold.
+  opt Candidate eligibility or Fleet admission fails
+    Note over GW: Preserve stock selection<br/>before binding
+    %%> Ineligible Rust uses stock Fleet admission. An actual Fleet admission refusal removes the background promise and leaves the stock Complete start decision in place. A rolled-back savepoint leaves neither a child nor a start.
+  end
+  GW->>EN: Deliver committed start<br/>ENGINE · start-ID
+  %%> Publish after the outer commit. The PHP durable subscriber follows stored ownership. The Fleet sweep republishes the same start after 60 seconds when it is still queued and nudges stalled work and unsettled outcomes.
+  Note over EN: Claim the child and graph<br/>under the shared writer
+  %%> Check the stored binding and current cancel and expiry state. A single claim binds engine-ID, graph, start time and 300-second readiness clock. A repeated delivery resumes the same state and leaves the clocks intact.
+  par Three independent guest reads
+    EN->>N: Read inner Incus guests<br/>incus.instance.read × 3
+    %%> Wait for inner Incus through this copy's root-confined socket. Give each guest its own order target, the same readiness deadline and at most 90 seconds per read.
+  and The sibling runs independently
+    Note over GW: Run the admitted Complete<br/>its own Instance hold
+    %%> Stock Complete checks for the open Fleet child or a ready runtime at start. The present Fleet flow never makes the clone active.
+  end
+  N-->>EN: Persist guest answers<br/>RECEIPTS · all-reads barrier
+  %%> Verify the Node subject, step, action, target and signed send identity. Commit each accepted answer before acknowledging it. All three reads must finish before any starts.
+  opt A guest read says it is stopped
+    EN->>N: Start stopped guests<br/>incus.instance.ensure
+    %%> Start each guest whose own status differs from Running, with at most 120 seconds left for its call. Distinct guest targets may proceed independently.
+  end
+  par After the starts or skips
+    EN->>N: Read tunnel enablement<br/>file.read · wants link
+    %%> Read inside the copy. A transient missing link can be polled within the 30-second file window.
+  and Read the unit file
+    EN->>N: Read the managed marker<br/>file.read · 32 KiB ranges
+    %%> Check each range of the unit and overlap successive ranges so a marker crossing their boundaries is found.
+  end
+  EN->>N: Read tunnel state<br/>systemd.unit.read
+  %%> The wants link and unit marker gate this read. Poll unanswered, inactive or activating state every 250 ms within the shared readiness budget.
+  opt The tunnel reports failed
+    EN->>N: Restart the tunnel once<br/>systemd.unit.restart
+    %%> Request reset_failed in the outer copy. Only a unit error on the optional restart gates a separate retunnel read, which keeps the same polling rules.
+    opt The restart gives a unit error
+      EN->>N: Check the tunnel again<br/>systemd.unit.read
+      %%> A second failed state gives seed_without_tunnel. The worker keeps a terminal executor or engine refusal.
+    end
+  end
+  EN->>N: Wait for Doctor<br/>http.probe · POST
+  %%> Use the copy's network namespace and the nested Gateway Host header. Use the stock active or successfully restarted condition and exact healthy response prefix.
+  EN->>N: Read online Nodes<br/>http.probe · GET
+  %%> Doctor's success enables a single Nodes step. Return the response body and record the time the receipt settled.
+  Note over EN: Record the Fleet verdict<br/>replay from durable answers
+  %%> Require an in-time JSON data list, the three named online agents and the operator's non-null public key field. Preserve stock failure codes and the failed-step mapping.
+  EN-->>GW: Settle the bound child<br/>PHP Fleet coordinator
+  %%> Check the bound outcome under the same writer. Lock Instance then Fleet. A cancel wins over a late result. Success sets fleet=ready and pays the fleet debt. Failure records pending recovery and the runtime failure. Removal and cancellation guard runtime writes.
+  opt The Fleet wait failed
+    Note over GW: Recheck recovery<br/>immediate or next sweep
+    %%> Use the durable pending decision. Drop for a missing or removing Instance, failed completion as defined by stock, or unsupported Start. Wait for active, awake and free. New Create or a Wake that admits Start supersedes pending recovery.
+    opt Recovery can admit or join Instance Start
+      GW->>SW: Run the stock fallback<br/>separate Instance Start
+      %%> Record the real Start ID with the decision. Stock Start holds the Instance and queues its workflow after commit for a new admission. Its normal Club key and SSH contract and terminal runtime projection apply. This branch requires real product Swamp.
+    end
+  end
+  opt Sleep, destroy or expiry arrives
+    Note over GW: End or wake the bound wait<br/>existing Fleet sweep
+    %%> Send a bound cancellation nudge after commit. Expire the open row at its queued or started deadline under the same writer. Cancellation writes no readiness and preserves the debt for Wake. Timeout uses the same failed-wait recovery.
+  end

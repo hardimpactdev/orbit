@@ -1,0 +1,59 @@
+sequenceDiagram
+  %% Optimized R1. PHP and documentation source e41b21770bcdcebab1299b8476b61246484a48c5.
+  %% status: draft
+  %% command: internal release Tool verb
+  %% kind: tool.release
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant N as Target Node<br/>executor
+  CLI->>GW: Request a release Tool
+  %%> Input:
+  %%> - Install/update/remove uses its ordinary ToolOwning API and generated MCP route. Valid Tool converge can also admit a separate release retry/update and report its Operation ID.
+  Note over GW: Resolve pinned release
+  %%> Requirements:
+  %%> - Resolve the recipe's exact version, archive digest and executable path. Exclude active Conn Server ownership. Require Linux x86_64, fresh install, trusted established parents and the full capability set before selecting.
+  GW->>EN: Bind release and hold
+  %%> How:
+  %%> - Persist original request key alias to tool.release, immutable artifact and link plan, release Tool scope and bound owner before publishing. Preserve queued/late terminal ownership.
+  GW-->>CLI: 202 Accepted<br/>tool.release Operation
+  %%> Result:
+  %%> - Return the ordinary Operation. The Tool converge caller can also expose release IDs separately.
+  EN->>N: Check destination link<br/>ORDERS · link observation
+  %%> Requirements:
+  %%> - One read must report absent for this first-install slice. Existing destinations take the ownership/marker checks on their bound path. An unmanaged destination refuses without touching it.
+  Note over EN: Verify pinned tarball
+  %%> How:
+  %%> - Use a bounded artifact owner to fetch and verify the recipe's exact SHA-256 or SHA-512. Transfer the verified archive reference only; the staging object is Operation-owned and retired at terminal state.
+  EN->>N: Prepare version folder<br/>ORDERS · file.ensure
+  %%> On the Node:
+  %%> - Create one fresh operation-specific version folder in the admitted root. Existing tool, bin and scratch parents are prequalified.
+  EN->>N: Extract the archive<br/>ORDERS · bounded extract
+  %%> On the Node:
+  %%> - Apply one verified archive tree to its dedicated version folder. Proposed one-resource primitive rejects escapes and preserves the admitted layout and modes.
+  EN->>N: Read the binary metadata<br/>ORDERS · file.read
+  %%> Why:
+  %%> - Before publishing, independently require the exact regular executable inside the admitted version tree.
+  EN->>N: Write two version markers<br/>ORDERS · two file ensures
+  %%> On the Node:
+  %%> - Set .orbit-version and .orbit-binary. The two marker writes are independent of each other and must both succeed before publication.
+  EN->>N: Switch executable link<br/>ORDERS · guarded link
+  %%> On the Node:
+  %%> - One atomic no-clobber publication against the earlier absent predecessor. No mutable staging link outside the bound resource.
+  EN->>N: Read the published link<br/>ORDERS · link observation
+  %%> Why:
+  %%> - Independently verify the exact target. The successful first install uses eight signed exchanges: three reads and five writes.
+  N-->>EN: Deliver final evidence
+  %%> Result:
+  %%> - Correlate each of the eight step results. If publication fails after a switch, repair only while the link still points to this Operation's path.
+  Note over EN: Project and retire stage
+  %%> Result:
+  %%> - On success record the installed version and activate manager state. On failure retain the Tool and safe phase error. Remove only proved-unreachable owned staging material and keep pending outcome holds.
+  CLI->>GW: operation:show ID
+  %%> Input:
+  %%> - The authorized poll returns installed, unchanged, removed or failed under the original protocol.

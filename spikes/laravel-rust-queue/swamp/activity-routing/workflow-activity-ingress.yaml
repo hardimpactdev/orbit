@@ -1,0 +1,23 @@
+id: 1921ed14-cc58-4e49-988c-4c944b65b00b
+name: activity-family-ingress
+version: 1
+description: Compare both Activity reads with stock PHP, switch the ordinary Gateway and roll it back.
+jobs:
+- name: activity
+  steps:
+  - name: compare
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: activity-family-compare
+      methodName: execute
+      inputs:
+        run: |-
+          exec env -i PATH="$PATH" HOME="$HOME" /home/orbit/activity-proof-4225/run
+  - name: verified
+    dependsOn: [{step: compare, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.compare.outputs.stdout.contains("stock parity and rollback passed") && steps.compare.outputs.stdout.contains("4 mixed family configurations passed") && steps.compare.outputs.stdout.contains("fixture removed; processes=0")'
+      message: Activity routing parity or fixture cleanup failed
+      severity: high

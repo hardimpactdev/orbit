@@ -1,0 +1,44 @@
+{
+  "workflowId": "17727c2b-4a46-4985-8a17-6973bfd89be3",
+  "workflowName": "exporter-disable-stock-evidence",
+  "validations": [
+    {
+      "name": "Schema validation",
+      "passed": true
+    },
+    {
+      "name": "Unique job names",
+      "passed": true
+    },
+    {
+      "name": "Unique step names in job 'stock'",
+      "passed": true
+    },
+    {
+      "name": "Valid job dependency references",
+      "passed": true
+    },
+    {
+      "name": "Valid step dependency references in job 'stock'",
+      "passed": true
+    },
+    {
+      "name": "No cyclic job dependencies",
+      "passed": true
+    },
+    {
+      "name": "No cyclic step dependencies in job 'stock'",
+      "passed": true
+    },
+    {
+      "name": "Step inputs for 'preserved-observations' in job 'stock' (${{ \"md3-stock-evidence-\" + inputs.fixture }}.execute)",
+      "passed": true
+    },
+    {
+      "name": "Tags",
+      "passed": true
+    }
+  ],
+  "totalWarnings": 0,
+  "passed": true
+}

@@ -1,0 +1,14 @@
+
+{"record":"seen","nonce":"760ec30f36f30b64bbc5d397fd96076c","operation":"2:read","action":"systemd.unit.read","target":"2:process-1","expires_ms":1796170676476}
+
+{"record":"open","nonce":"760ec30f36f30b64bbc5d397fd96076c","operation":"2:read","action":"systemd.unit.read","target":"2:process-1","expires_ms":1796170676476,"power_check":"default","input":{"unit":"orbit-process-1-chart-worker.service","budget_ms":20000,"replay":"first"}}
+
+{"record":"done","nonce":"760ec30f36f30b64bbc5d397fd96076c","operation":"2:read","action":"systemd.unit.read","target":"2:process-1","outcome":{"status":"output","stdout":"{\"load_state\":\"loaded\",\"active_state\":\"active\",\"unit_file_state\":\"enabled\",\"invocation_id\":\"6048ea519f624c58983f310ea9fc55f9\"}"},"at_ms":1796170669056}
+
+{"record":"seen","nonce":"a648017ff9e27f977b22e1c149afa8b8","operation":"2:restart","action":"systemd.unit.restart","target":"2:process-1","expires_ms":1796170677145}
+
+{"record":"open","nonce":"a648017ff9e27f977b22e1c149afa8b8","operation":"2:restart","action":"systemd.unit.restart","target":"2:process-1","expires_ms":1796170677145,"power_check":"default","input":{"unit":"orbit-process-1-chart-worker.service","budget_ms":20000,"parity":true,"enabled":true,"expect_invocation":"6048ea519f624c58983f310ea9fc55f9","call_ms":60000,"polls":30,"poll_ms":1000}}
+
+{"record":"note","nonce":"a648017ff9e27f977b22e1c149afa8b8","operation":"2:restart","action":"systemd.unit.restart","target":"2:process-1","note":{"unit":"orbit-process-1-chart-worker.service","invocation_id":"6048ea519f624c58983f310ea9fc55f9"}}
+
+{"record":"done","nonce":"a648017ff9e27f977b22e1c149afa8b8","operation":"2:restart","action":"systemd.unit.restart","target":"2:process-1","outcome":{"status":"output","stdout":"{\"invocation_id\":\"0022d03251e4403b861620ac9544f1a3\",\"restarted\":\"now\"}"},"at_ms":1796170669154}

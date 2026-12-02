@@ -1,0 +1,55 @@
+{
+  "predicate": "behavior(\"pr-down-pr-rust01\") && name == \"result\"",
+  "results": [
+    {
+      "id": "858a560b-cd21-4c1e-9d83-399dc50f21d2",
+      "name": "result",
+      "version": 1,
+      "isLatest": true,
+      "createdAt": "2026-12-02T00:49:26.164Z",
+      "namespace": "",
+      "tags": {
+        "type": "resource",
+        "specName": "result",
+        "modelName": "pr-down-pr-rust01",
+        "source": "step-output",
+        "workflow": "process-restart",
+        "workflowId": "62ef7c91-d79e-49ce-bbf3-75a23ea58d91",
+        "workflowRunId": "d935b63b-73e3-4cef-9c4a-6eb908da8c8e",
+        "job": "cleanup",
+        "step": "down",
+        "initiatedBy": "user:nckrtl",
+        "_swamp.kind": "resource"
+      },
+      "modelName": "pr-down-pr-rust01",
+      "modelId": "080e03c1-b10a-436e-9d43-bdbbf4261f10",
+      "modelType": "command/shell",
+      "specName": "result",
+      "dataType": "resource",
+      "contentType": "application/json",
+      "lifetime": "infinite",
+      "garbageCollection": 10,
+      "lifecycle": "active",
+      "ownerType": "model-method",
+      "streaming": false,
+      "size": 210,
+      "path": "",
+      "ownerRef": "080e03c1-b10a-436e-9d43-bdbbf4261f10",
+      "workflowRunId": "d935b63b-73e3-4cef-9c4a-6eb908da8c8e",
+      "workflowName": "process-restart",
+      "jobName": "cleanup",
+      "stepName": "down",
+      "source": "step-output",
+      "content": {
+        "exitCode": 0,
+        "executedAt": "2026-12-02T00:49:26.163Z",
+        "command": "/home/orbit/pr-r2-1b44/proof/run-step \"$N\" \"$O\" \"$R\" cleanup",
+        "durationMs": 842,
+        "stdout": "down pr-rust01 left=0 unit=not-found",
+        "stderr": ""
+      }
+    }
+  ],
+  "total": 1,
+  "limited": false
+}

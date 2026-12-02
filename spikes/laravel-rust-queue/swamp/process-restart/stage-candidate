@@ -1,0 +1,49 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+here=$(cd "$(dirname "$0")" && pwd)
+base=/home/orbit/pr-r2-1b44
+build=$1
+commit=$(git rev-parse "${2:?candidate}^{commit}")
+parent=552e0deed9ab11a2e8cfc378f72ad5bc0e6dab01
+binary="$build/target/release/orbit-gateway-laravel-rust-queue"
+remote() { sudo -n incus exec nested-gateway -- runuser -u orbit -- "$@"; }
+
+[[ $(cat "$build/release.exit") == 0 ]]
+git merge-base --is-ancestor "$parent" "$commit"
+git archive "$commit" apps/agent apps/gateway packages/php-sdk spikes/laravel-rust-queue | cmp - "$build/source.tar"
+gateway=$(git rev-parse "$commit:apps/gateway")
+sdk=$(git rev-parse "$commit:packages/php-sdk")
+binary_sha=$(sha256sum "$binary" | cut -d' ' -f1)
+archive_sha=$(sha256sum "$build/source.tar" | cut -d' ' -f1)
+manifest=$(mktemp)
+trap 'rm -f -- "$manifest"' EXIT
+jq -n --arg candidate "$commit" --arg gateway "$gateway" --arg sdk "$sdk" --arg binary "$binary" --arg binary_sha "$binary_sha" \
+    --arg archive "$build/source.tar" --arg archive_sha "$archive_sha" '
+        {$candidate, $gateway, $sdk, release: {path:$binary, sha256:$binary_sha, command:"cargo build --offline --locked --release -j 1"},
+         archive: {path:$archive, sha256:$archive_sha}}' >"$manifest"
+manifest_sha=$(sha256sum "$manifest" | cut -d' ' -f1)
+name="rust-${commit:0:12}-${binary_sha:0:12}-${manifest_sha:0:12}"
+evidence="$here/evidence/builds/$name"
+mkdir -p "$evidence"
+cp "$manifest" "$evidence/ready.json"
+cp "$build"/{toolchain.log,release.log} "$evidence/"
+release="$base/$name"
+{
+    remote mkdir -m700 "$release"
+    "$here/stage" source "$commit" "$name"
+    remote sh -c 'cat >"$1/gateway" && chmod 500 "$1/gateway"' _ "$release" <"$binary"
+    remote sh -c 'printf "%s  %s\n" "$2" "$1/gateway" | sha256sum -c' _ "$release" "$binary_sha"
+    {
+        printf 'server_sha=%s\nworker_sha=%s\n' "$binary_sha" "$binary_sha"
+        cat <<'LAUNCH'
+export ORBIT_ENGINE_KINDS=process.restart
+export ORBIT_RUST_PROCESS_SOCKET="$D/private/process.sock" ORBIT_RUST_ENGINE_SOCKET="$D/private/engine.sock"
+handler_socket=$ORBIT_RUST_PROCESS_SOCKET
+server=(env SPIKE_PROCESS_SOCKET="$handler_socket" SPIKE_TRACE_FAMILY_INGRESS=1 "$release/gateway" serve)
+worker=(env SPIKE_TRACE_ENGINE_DELIVERIES=1 "$release/gateway" engine:worker)
+LAUNCH
+    } | tee "$evidence/launch.sh" | remote sh -c 'cat >"$1/launch"' _ "$release"
+    remote sha256sum "$release/source.sha256" "$release/launch"
+} >"$evidence/stage.log" 2>&1
+printf '%s\n' "$name"

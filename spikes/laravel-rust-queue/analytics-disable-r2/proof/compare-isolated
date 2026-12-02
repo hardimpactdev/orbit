@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+driver="$(dirname "$(realpath "$0")")/pair.py"
+sudo -n unshare --net -- sh -ec '
+    ip link set lo up
+    account=$1
+    shift
+    exec runuser -u "$account" -- env "$@"
+' ar2 "$(id -un)" "PATH=$PATH" "AR2_STOCK=$AR2_STOCK" "AR2_RUST=$AR2_RUST" "AR2_BINARY=$AR2_BINARY" "AR2_BUILD=$AR2_BUILD"     python3 "$driver" compare "$1"

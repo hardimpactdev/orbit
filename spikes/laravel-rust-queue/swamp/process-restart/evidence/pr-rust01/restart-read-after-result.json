@@ -1,0 +1,55 @@
+{
+  "predicate": "behavior(\"pr-after-pr-rust01\") && name == \"result\"",
+  "results": [
+    {
+      "id": "52af6518-c128-4eec-95d7-faa879c98b2b",
+      "name": "result",
+      "version": 1,
+      "isLatest": true,
+      "createdAt": "2026-12-02T00:49:12.257Z",
+      "namespace": "",
+      "tags": {
+        "type": "resource",
+        "specName": "result",
+        "modelName": "pr-after-pr-rust01",
+        "source": "step-output",
+        "workflow": "process-restart",
+        "workflowId": "62ef7c91-d79e-49ce-bbf3-75a23ea58d91",
+        "workflowRunId": "d935b63b-73e3-4cef-9c4a-6eb908da8c8e",
+        "job": "restart",
+        "step": "read-after",
+        "initiatedBy": "user:nckrtl",
+        "_swamp.kind": "resource"
+      },
+      "modelName": "pr-after-pr-rust01",
+      "modelId": "a338cf25-ebf7-4039-be6f-c90492de5829",
+      "modelType": "command/shell",
+      "specName": "result",
+      "dataType": "resource",
+      "contentType": "application/json",
+      "lifetime": "infinite",
+      "garbageCollection": 10,
+      "lifecycle": "active",
+      "ownerType": "model-method",
+      "streaming": false,
+      "size": 290,
+      "path": "",
+      "ownerRef": "a338cf25-ebf7-4039-be6f-c90492de5829",
+      "workflowRunId": "d935b63b-73e3-4cef-9c4a-6eb908da8c8e",
+      "workflowName": "process-restart",
+      "jobName": "restart",
+      "stepName": "read-after",
+      "source": "step-output",
+      "content": {
+        "exitCode": 0,
+        "executedAt": "2026-12-02T00:49:12.256Z",
+        "command": "/home/orbit/pr-r2-1b44/proof/run-step \"$N\" \"$O\" \"$R\" after",
+        "durationMs": 197,
+        "stdout": "LoadState=loaded\nActiveState=active\nUnitFileState=enabled\nInvocationID=de889bc808a04993b4e7262cf4258e7a\nMainPID=60",
+        "stderr": ""
+      }
+    }
+  ],
+  "total": 1,
+  "limited": false
+}

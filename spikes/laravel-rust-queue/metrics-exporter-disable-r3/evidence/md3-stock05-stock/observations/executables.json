@@ -1,0 +1,37 @@
+{
+  "bus": {
+    "path": "/usr/bin/php8.5",
+    "pid_in_namespace": 92,
+    "sha256": "bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee"
+  },
+  "caddy": {
+    "path": "/usr/bin/caddy",
+    "pid_in_namespace": 96,
+    "sha256": "678ade3bfc088749c81a681adc603333ee0bb023b6a6cfe3c0f58bef8ff854e9"
+  },
+  "fpm": {
+    "path": "/usr/sbin/php-fpm8.5",
+    "pid_in_namespace": 95,
+    "sha256": "2a36e347a080a2bd774ae499ac744e86111899b611c24aaf9e54d6c6b1addab0"
+  },
+  "nats": {
+    "path": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/nats-server",
+    "pid_in_namespace": 86,
+    "sha256": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66"
+  },
+  "observer": {
+    "path": "/usr/bin/php8.5",
+    "pid_in_namespace": 94,
+    "sha256": "bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee"
+  },
+  "queue": {
+    "path": "/usr/bin/php8.5",
+    "pid_in_namespace": 93,
+    "sha256": "bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee"
+  },
+  "swamp": {
+    "path": "/usr/local/lib/orbit-swamp/0171346a3588019a73a0e9d28e64447688ad87261e6eceb49b3febf6bd603da3/swamp",
+    "pid_in_namespace": 60,
+    "sha256": "0171346a3588019a73a0e9d28e64447688ad87261e6eceb49b3febf6bd603da3"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "commit": "0517c52bf0120bfbaa7bc8259ae76aa00abf86a4",
+  "gateway_tree": "aaf574d9e0e32e9f820fed0fcf29ac2ea6e135a7",
+  "sdk_tree": "91eb4cf5199ceab2c16861020f374b44fdc13827",
+  "approval": "76dad1b7c42fd96f64e02cc528176ea753e5c2e8",
+  "proposal": "eb19583e53343a75fbbb68c50bf758ae60691bfd",
+  "chart": "382e6aa8afc1627a2f7eac84e8f4f266c284a45e",
+  "brief": "01aeb0ba25d3d9809bbc5af11a9f137974479701",
+  "workflow_blob": "9ca0d5cb694b6795c23d4821483477853a614d4d"
+}
+85cd4402a10b12465be87b004b312ab2b06036d9a4e4e9dc6759487d10990fbc  source.sha256
+bcda9ec38b78c7f23eed674f019467e330193cafa9b7c64d48036a8b8b04496d  apps/gateway/public/index.php

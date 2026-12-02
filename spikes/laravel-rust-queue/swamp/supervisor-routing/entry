@@ -1,0 +1,16 @@
+#!/bin/bash
+# systemd provides service identity, restart policy and the consumer's NOTIFY_SOCKET.
+set -euo pipefail
+D=$1
+source "$D/env.sh"
+source "$D/worker-env"
+B=$2 R=$D/routing
+export HOME=$R APP_ENV=testing APP_DEBUG=false DB_CONNECTION=sqlite DB_DATABASE="$D/gateway.sqlite"
+export APP_KEY="base64:$(cat "$R/app-key")" LARAVEL_STORAGE_PATH="$R/storage" APP_CONFIG_CACHE="$R/cache/config.php" APP_PACKAGES_CACHE="$R/cache/packages.php" APP_SERVICES_CACHE="$R/cache/services.php" APP_ROUTES_CACHE="$R/cache/routes.php" APP_EVENTS_CACHE="$R/cache/events.php"
+export LOG_CHANNEL=stderr CACHE_STORE=file ORBIT_GATEWAY_QUEUE_DRIVER=redis ORBIT_GATEWAY_QUEUE_CONNECTION=supervisor-local APP_URL=https://127.0.0.1:18443
+case $3 in
+    engine) exec php artisan orbit:engine-consume;;
+    horizon) exec php artisan horizon;;
+    worker) exec "$B/rust-gateway" engine:worker;;
+    *) exit 2;;
+esac

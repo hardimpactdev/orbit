@@ -1,0 +1,32 @@
+sequenceDiagram
+  %% Design reference e41b21770bcdcebab1299b8476b61246484a48c5. See the paired brief for exact source blobs.
+  %% status: draft
+  %% command: POST conn pairing revoke
+  %% kind: conn.pairing_revoke
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=executes tone=purple
+  %% lane T3 icon=server pill=target tone=amber
+  participant CLI as Caller<br/>HTTP / MCP
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>Durable worker
+  participant T3 as T3 server<br/>Scoped API
+  CLI->>GW: Revoke one pairing
+  %%> Command:
+  %%> - POST /api/v1/conn/environments/{environment}/pairings/revoke. Select one owned non-held pairing.
+  Note over GW: Pin exact revocation IDs
+  %%> Requirements:
+  %%> - Check environment session, ownership, replacement label rules and in-flight held sessions under the environment fence. Authorize before any local revoke marker.
+  GW-->>CLI: 202 · Operation
+  %%> Returns:
+  %%> - The Conn Operation remains caller-bound.
+  EN->>T3: Read and revoke matches
+  %%> How:
+  %%> - List authorized sessions, protect current admin and active replacement as PHP does, revoke each admitted eligible ID, then revoke the admitted pairing link when applicable.
+  T3-->>EN: Return typed outcomes
+  %%> Retry:
+  %%> - An already absent ID counts as settled. Read exact state after an uncertain request. Never repeat a changed selector on recovery.
+  Note over GW: Project revocation counts
+  %%> Result:
+  %%> - Apply only correlated session and link receipts. Advance owed work by the existing completion hook after settlement.

@@ -1,0 +1,55 @@
+{
+  "predicate": "behavior(\"pr-before-pr-rust01\") && name == \"result\"",
+  "results": [
+    {
+      "id": "187c0b75-fa5d-4a80-b630-36070611f8b3",
+      "name": "result",
+      "version": 1,
+      "isLatest": true,
+      "createdAt": "2026-12-02T00:49:04.022Z",
+      "namespace": "",
+      "tags": {
+        "type": "resource",
+        "specName": "result",
+        "modelName": "pr-before-pr-rust01",
+        "source": "step-output",
+        "workflow": "process-restart",
+        "workflowId": "62ef7c91-d79e-49ce-bbf3-75a23ea58d91",
+        "workflowRunId": "d935b63b-73e3-4cef-9c4a-6eb908da8c8e",
+        "job": "restart",
+        "step": "read-before",
+        "initiatedBy": "user:nckrtl",
+        "_swamp.kind": "resource"
+      },
+      "modelName": "pr-before-pr-rust01",
+      "modelId": "0e2ee10b-a814-4a24-b685-24fd2055f594",
+      "modelType": "command/shell",
+      "specName": "result",
+      "dataType": "resource",
+      "contentType": "application/json",
+      "lifetime": "infinite",
+      "garbageCollection": 10,
+      "lifecycle": "active",
+      "ownerType": "model-method",
+      "streaming": false,
+      "size": 528,
+      "path": "",
+      "ownerRef": "0e2ee10b-a814-4a24-b685-24fd2055f594",
+      "workflowRunId": "d935b63b-73e3-4cef-9c4a-6eb908da8c8e",
+      "workflowName": "process-restart",
+      "jobName": "restart",
+      "stepName": "read-before",
+      "source": "step-output",
+      "content": {
+        "exitCode": 0,
+        "executedAt": "2026-12-02T00:49:04.017Z",
+        "command": "/home/orbit/pr-r2-1b44/proof/run-step \"$N\" \"$O\" \"$R\" before",
+        "durationMs": 1136,
+        "stdout": "LoadState=loaded\nActiveState=active\nUnitFileState=enabled\nInvocationID=9742faef434a45019d49d45f99d329e0\nMainPID=39\n{\"process_id\": 1, \"node_id\": 2, \"process\": [\"chart-worker\", \"systemd\", \"running\", \"active\", \"app-dev\", \"linux\", \"active\", \"active\"], \"competing_operations\": 0, \"attached_endpoints\": 0, \"attached_routes\": 0}",
+        "stderr": ""
+      }
+    }
+  ],
+  "total": 1,
+  "limited": false
+}

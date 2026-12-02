@@ -1,0 +1,7 @@
+# GitHub App Show R3 native comparison
+
+Use one ordinary WireGuard GET per leg on the existing authenticated nested Swamp runner. Both legs store the same synthetic App and an encrypted synthetic key. PHP observes `2026-12-02T12:05:00.123000Z` and reads the literal observation `2026-12-02T12:00:00.123Z`. Require `stale` at equality, the original timestamp, the ordinary Activity, and preserved settings. The observer retains only an approved redacted private payload. Settings SELECT and key decryption counts remain projected until the native jobs record them.
+
+When the parent reserves Cargo and native execution, build the exact matched candidate commit and pin the executable before staging. The `stage` arguments are the matched source commit, local fixture commit, executable path and SHA-256. It stages the stock PHP commit `12e31ef8ce39ace868fe9f44cd52f7fceba54c3a` and the candidate on `nested-gateway` at `/home/orbit/github-app-show-r3-b25a62`. Use the fixture's existing Swamp identity and keep its credential file in place.
+
+In that scope's `repo`, run `swamp workflow validate github-app-show-r3-pair --json` and one `swamp workflow run github-app-show-r3-pair --json`. Save the run history, assertion and the reported evidence directory. The cleanup trap owns and removes the per-run databases, sockets and processes. The evidence records each GET and Rust ingress separately. The test case has zero provider exchanges and durable dispatches.

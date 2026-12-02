@@ -1,0 +1,17 @@
+{
+  "path": "/home/orbit/metrics-exporter-r3-enable-20dc5e3e/runs/me3-stock01/product-repo",
+  "version": "20261114.210101.0",
+  "initializedAt": "2026-12-02T02:16:13.107Z",
+  "skillsCopied": [],
+  "instructionsFileCreated": false,
+  "settingsCreated": false,
+  "gitignoreAction": "created",
+  "tools": [],
+  "removedTools": [],
+  "prunableSettings": [],
+  "vault": null,
+  "tool": "none",
+  "nextSteps": [
+    "Run `swamp --help` to see available commands"
+  ]
+}

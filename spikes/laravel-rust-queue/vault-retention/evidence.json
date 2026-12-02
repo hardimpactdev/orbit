@@ -1,0 +1,504 @@
+{
+  "approval_commit": "ef29a3012ea70e875e04401604d8a5a2eab45796",
+  "build": {
+    "binary_sha256": "163ad51ea898ee042ea87226d06f9c61d1708cb4ada4d3e65e6956ada9c4ca36",
+    "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+    "cargo_lock_sha256": "8c970f1f83a2ee505fee8d416a9a44cc4a2a079cb74f9a23c46923cca55d1ccf",
+    "command": "cargo build --offline --locked --jobs 1",
+    "profile": "dev, debug info and incremental disabled",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "source_commit": "af927a7b686d6c4ea130398b3432e08fc1b03589"
+  },
+  "comparison": {
+    "evidence": "ordinary isolated HTTP pair",
+    "independent_retention_observations_match_per_leg": true,
+    "notice_sequence_matches": true,
+    "public_operation_fields_match_excluding_timestamps": true,
+    "settings_cleanup_matches": true
+  },
+  "design": {
+    "brief_blob": "671264163d0ccb4c0f6b467dbdff15f9e239047a",
+    "chart_blob": "ea814c588b80f445321cdf1011de9b8e041deb1a",
+    "commit": "35d5f5eb84d7ee7a4dd52020535f64494cf7dbbd"
+  },
+  "fixture": {
+    "gateway_composer_lock_sha256": "42095b0882766f171beca7d0c5f7eeb30496a5294bb260fbd80a3202aa937b95",
+    "image_index": "sha256:84fd8a47f58d79a1ad824c27be0a9492750c0fa5216b35c749863093bfa3c3d7",
+    "image_linux_amd64": "sha256:369a2a3bbfa0d8ac50da7db42f4beab10501fcc5fe155bc56497cec4339556a8",
+    "nats_server_sha256": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66",
+    "observer": "Read-only SQL connection to the separately running Vaultwarden SQLite store",
+    "request": {
+      "body": {
+        "keep_items": true
+      },
+      "idempotency_key": "retain-published-vault-items",
+      "method": "DELETE",
+      "path": "/api/v1/vault"
+    },
+    "strace_sha256": "f47342683309e807bca57d6d89b82f94a9b39aa614e9c28c2b67cefbc35eee58",
+    "vaultwarden_layer": "sha256:aa7aba5b8287d35d3629610e1ca4a9664804467a48cecf4ffd46f9e83fddd963",
+    "vaultwarden_sha256": "664a2c43e63aa90327221de959ecd6bf8adf7fab9f9291e532161976c912fe9a",
+    "vaultwarden_version": "1.34.3"
+  },
+  "instance": 4225,
+  "legs": [
+    {
+      "actor_nodes": {
+        "caller": 2,
+        "gateway": 1,
+        "pending_snapshot": 2
+      },
+      "after": [
+        [
+          "f28c4765-3a69-467e-90ff-a1ef7de68478",
+          "2026-01-02 03:04:05.123456",
+          "c80ce704-de51-46da-8955-e7822a8afd61",
+          "6a9fb6a1-01db-4ff3-b582-b307d79d72ee",
+          null
+        ]
+      ],
+      "audit": [
+        [
+          "9838062e-9fc0-447e-bf0d-16fe8ec44abf",
+          "vault:destroy",
+          2,
+          null,
+          "succeeded",
+          null
+        ],
+        [
+          "79444c4f-2d81-4320-82ce-2c700f46cf3e",
+          "vault:destroy",
+          2,
+          null,
+          "succeeded",
+          null
+        ]
+      ],
+      "before": [
+        [
+          "f28c4765-3a69-467e-90ff-a1ef7de68478",
+          "2026-01-02 03:04:05.123456",
+          "c80ce704-de51-46da-8955-e7822a8afd61",
+          "6a9fb6a1-01db-4ff3-b582-b307d79d72ee",
+          null
+        ]
+      ],
+      "cleanup": "namespace exited and disposable files removed",
+      "fixture_sha256": {
+        "notice-observer.php": "88309aaf532cc69271a72135852f8d3b0665dd3b003389fc57b3c4eeec844310",
+        "probe.py": "dc0a18b2bb7345e4933f544effde86e65df82f7c43dcb06f2de5a783587b0c28",
+        "run-leg": "50f530d9b7c13a728fbd920b2d5702d2b2f748603519e6d63b309054052792f2",
+        "seed.php": "1b970eea348bf66b25c01b97557c49f1d22f4485b69327db2f85ab6cf4106873"
+      },
+      "ingress": [],
+      "local_end": {
+        "configured": false,
+        "items": 0,
+        "remaining_settings": [
+          [
+            "gateway",
+            0,
+            "vault.operation.2"
+          ],
+          [
+            "node",
+            2,
+            "vault.operation.99999"
+          ]
+        ]
+      },
+      "local_start": {
+        "configured": true,
+        "items": 1
+      },
+      "machine_stream_messages": {
+        "ENGINE": 0,
+        "KV_CONTENT": 0,
+        "KV_NODES": 0,
+        "ORDERS": 0,
+        "RECEIPTS": 0
+      },
+      "network_connects": 0,
+      "notices": [
+        {
+          "channel": "orbit",
+          "data": {
+            "current_step": null,
+            "id": 3,
+            "kind": "vault.teardown",
+            "sequence": 1,
+            "status": "queued",
+            "target_id": 1,
+            "target_type": "vault"
+          },
+          "type": "operation.created"
+        },
+        {
+          "channel": "operation.3",
+          "data": {
+            "current_step": null,
+            "id": 3,
+            "kind": "vault.teardown",
+            "sequence": 2,
+            "status": "succeeded",
+            "target_id": 1,
+            "target_type": "vault"
+          },
+          "type": "operation.updated"
+        },
+        {
+          "channel": "orbit",
+          "data": {
+            "current_step": null,
+            "id": 3,
+            "kind": "vault.teardown",
+            "sequence": 2,
+            "status": "succeeded",
+            "target_id": 1,
+            "target_type": "vault"
+          },
+          "type": "operation.updated"
+        }
+      ],
+      "operation_id": 3,
+      "owner": "php",
+      "php_sha256": "4ddef1d76ccc0a080558a2d18cff6d5241eb07c6007ec1e7602bfe3818c0f94f",
+      "replies": [
+        {
+          "data": {
+            "assistance": null,
+            "attempts": 0,
+            "caller_node_id": null,
+            "caller_node_name": null,
+            "cancel_requested": false,
+            "created_at": "2026-12-02T01:09:35+00:00",
+            "current_step": null,
+            "current_step_observed_at": null,
+            "current_step_started_at": null,
+            "error": null,
+            "error_code": null,
+            "failed_step": null,
+            "finished_at": "2026-12-02T01:09:35+00:00",
+            "hold_wait_reason": null,
+            "id": 3,
+            "input": {
+              "intent": {
+                "keep_items": true
+              }
+            },
+            "kind": "vault.teardown",
+            "overdue_since": null,
+            "poll_after_seconds": null,
+            "ready_at": null,
+            "result": {
+              "data": {
+                "backend": "absent"
+              },
+              "outcome": "succeeded"
+            },
+            "sequence": 2,
+            "started_at": "2026-12-02T01:09:35+00:00",
+            "status": "succeeded",
+            "target_id": 1,
+            "target_type": "vault",
+            "triggered_by": "operator"
+          },
+          "milliseconds": 203.99,
+          "status": 202
+        },
+        {
+          "data": {
+            "assistance": null,
+            "attempts": 0,
+            "caller_node_id": null,
+            "caller_node_name": null,
+            "cancel_requested": false,
+            "created_at": "2026-12-02T01:09:35+00:00",
+            "current_step": null,
+            "current_step_observed_at": null,
+            "current_step_started_at": null,
+            "error": null,
+            "error_code": null,
+            "failed_step": null,
+            "finished_at": "2026-12-02T01:09:35+00:00",
+            "hold_wait_reason": null,
+            "id": 3,
+            "input": {
+              "intent": {
+                "keep_items": true
+              }
+            },
+            "kind": "vault.teardown",
+            "overdue_since": null,
+            "poll_after_seconds": null,
+            "ready_at": null,
+            "result": {
+              "data": {
+                "backend": "absent"
+              },
+              "outcome": "succeeded"
+            },
+            "sequence": 2,
+            "started_at": "2026-12-02T01:09:35+00:00",
+            "status": "succeeded",
+            "target_id": 1,
+            "target_type": "vault",
+            "triggered_by": "operator"
+          },
+          "milliseconds": 36.05,
+          "status": 202
+        }
+      ],
+      "request_ids": [
+        "9838062e-9fc0-447e-bf0d-16fe8ec44abf",
+        "79444c4f-2d81-4320-82ce-2c700f46cf3e"
+      ],
+      "rust_sha256": null,
+      "scenario": "retain-published-vault-items",
+      "source_commit": "e41b21770bcdcebab1299b8476b61246484a48c5",
+      "source_trees": {
+        "apps/gateway": "9eff45ab63e840896b7750125e58d598664ba0de",
+        "packages/php-sdk": "91eb4cf5199ceab2c16861020f374b44fdc13827",
+        "spikes/laravel-rust-queue": "72fa1fc041c8bfc108d39f80578660086c61422f"
+      },
+      "vaultwarden_sha256": "664a2c43e63aa90327221de959ecd6bf8adf7fab9f9291e532161976c912fe9a"
+    },
+    {
+      "actor_nodes": {
+        "caller": 2,
+        "gateway": 1,
+        "pending_snapshot": 2
+      },
+      "after": [
+        [
+          "0df93f44-4668-4f57-be8c-dd8ea22be9e2",
+          "2026-01-02 03:04:05.123456",
+          "7c3de8aa-a8ca-4b39-a604-aae08130ac39",
+          "7b202a5c-8834-4fcd-81d5-c1934751c7c0",
+          null
+        ]
+      ],
+      "audit": [
+        [
+          "c530eabc-706a-45ba-810c-5eb82c854a99",
+          "vault:destroy",
+          2,
+          null,
+          "succeeded",
+          null
+        ],
+        [
+          "54ea8c0d-dc6e-4222-8224-c324f4c98aaa",
+          "vault:destroy",
+          2,
+          null,
+          "succeeded",
+          null
+        ]
+      ],
+      "before": [
+        [
+          "0df93f44-4668-4f57-be8c-dd8ea22be9e2",
+          "2026-01-02 03:04:05.123456",
+          "7c3de8aa-a8ca-4b39-a604-aae08130ac39",
+          "7b202a5c-8834-4fcd-81d5-c1934751c7c0",
+          null
+        ]
+      ],
+      "cleanup": "namespace exited and disposable files removed",
+      "fixture_sha256": {
+        "notice-observer.php": "88309aaf532cc69271a72135852f8d3b0665dd3b003389fc57b3c4eeec844310",
+        "probe.py": "dc0a18b2bb7345e4933f544effde86e65df82f7c43dcb06f2de5a783587b0c28",
+        "run-leg": "50f530d9b7c13a728fbd920b2d5702d2b2f748603519e6d63b309054052792f2",
+        "seed.php": "1b970eea348bf66b25c01b97557c49f1d22f4485b69327db2f85ab6cf4106873"
+      },
+      "ingress": [
+        [
+          "DELETE",
+          "/api/v1/vault",
+          "127.0.0.2",
+          202
+        ]
+      ],
+      "local_end": {
+        "configured": false,
+        "items": 0,
+        "remaining_settings": [
+          [
+            "gateway",
+            0,
+            "vault.operation.2"
+          ],
+          [
+            "node",
+            2,
+            "vault.operation.99999"
+          ]
+        ]
+      },
+      "local_start": {
+        "configured": true,
+        "items": 1
+      },
+      "machine_stream_messages": {
+        "ENGINE": 0,
+        "KV_CONTENT": 0,
+        "KV_NODES": 0,
+        "ORDERS": 0,
+        "RECEIPTS": 0
+      },
+      "network_connects": 0,
+      "notices": [
+        {
+          "channel": "orbit",
+          "data": {
+            "current_step": null,
+            "id": 3,
+            "kind": "vault.teardown",
+            "sequence": 1,
+            "status": "queued",
+            "target_id": 1,
+            "target_type": "vault"
+          },
+          "type": "operation.created"
+        },
+        {
+          "channel": "operation.3",
+          "data": {
+            "current_step": null,
+            "id": 3,
+            "kind": "vault.teardown",
+            "sequence": 2,
+            "status": "succeeded",
+            "target_id": 1,
+            "target_type": "vault"
+          },
+          "type": "operation.updated"
+        },
+        {
+          "channel": "orbit",
+          "data": {
+            "current_step": null,
+            "id": 3,
+            "kind": "vault.teardown",
+            "sequence": 2,
+            "status": "succeeded",
+            "target_id": 1,
+            "target_type": "vault"
+          },
+          "type": "operation.updated"
+        }
+      ],
+      "operation_id": 3,
+      "owner": "rust",
+      "php_sha256": "4ddef1d76ccc0a080558a2d18cff6d5241eb07c6007ec1e7602bfe3818c0f94f",
+      "replies": [
+        {
+          "data": {
+            "assistance": null,
+            "attempts": 0,
+            "caller_node_id": null,
+            "caller_node_name": null,
+            "cancel_requested": false,
+            "created_at": "2026-12-02T01:09:44+00:00",
+            "current_step": null,
+            "current_step_observed_at": null,
+            "current_step_started_at": null,
+            "error": null,
+            "error_code": null,
+            "failed_step": null,
+            "finished_at": "2026-12-02T01:09:44+00:00",
+            "hold_wait_reason": null,
+            "id": 3,
+            "input": {
+              "intent": {
+                "keep_items": true
+              }
+            },
+            "kind": "vault.teardown",
+            "overdue_since": null,
+            "poll_after_seconds": null,
+            "ready_at": null,
+            "result": {
+              "data": {
+                "backend": "absent"
+              },
+              "outcome": "succeeded"
+            },
+            "sequence": 2,
+            "started_at": "2026-12-02T01:09:44+00:00",
+            "status": "succeeded",
+            "target_id": 1,
+            "target_type": "vault",
+            "triggered_by": "operator"
+          },
+          "milliseconds": 358.02,
+          "status": 202
+        },
+        {
+          "data": {
+            "assistance": null,
+            "attempts": 0,
+            "caller_node_id": null,
+            "caller_node_name": null,
+            "cancel_requested": false,
+            "created_at": "2026-12-02T01:09:44+00:00",
+            "current_step": null,
+            "current_step_observed_at": null,
+            "current_step_started_at": null,
+            "error": null,
+            "error_code": null,
+            "failed_step": null,
+            "finished_at": "2026-12-02T01:09:44+00:00",
+            "hold_wait_reason": null,
+            "id": 3,
+            "input": {
+              "intent": {
+                "keep_items": true
+              }
+            },
+            "kind": "vault.teardown",
+            "overdue_since": null,
+            "poll_after_seconds": null,
+            "ready_at": null,
+            "result": {
+              "data": {
+                "backend": "absent"
+              },
+              "outcome": "succeeded"
+            },
+            "sequence": 2,
+            "started_at": "2026-12-02T01:09:44+00:00",
+            "status": "succeeded",
+            "target_id": 1,
+            "target_type": "vault",
+            "triggered_by": "operator"
+          },
+          "milliseconds": 128.73,
+          "status": 202
+        }
+      ],
+      "request_ids": [
+        "c530eabc-706a-45ba-810c-5eb82c854a99",
+        "54ea8c0d-dc6e-4222-8224-c324f4c98aaa"
+      ],
+      "rust_sha256": "163ad51ea898ee042ea87226d06f9c61d1708cb4ada4d3e65e6956ada9c4ca36",
+      "scenario": "retain-published-vault-items",
+      "source_commit": "af927a7b686d6c4ea130398b3432e08fc1b03589",
+      "source_trees": {
+        "apps/gateway": "4adc809207b1cba3ca4b3a3cfd98747e13370944",
+        "packages/php-sdk": "91eb4cf5199ceab2c16861020f374b44fdc13827",
+        "spikes/laravel-rust-queue": "6378dfdd6dc57682c8cb6e7f44a72326dedd36ac"
+      },
+      "vaultwarden_sha256": "664a2c43e63aa90327221de959ecd6bf8adf7fab9f9291e532161976c912fe9a"
+    }
+  ],
+  "node": "beast",
+  "runtime": {
+    "branch": "t3/ac54ec81",
+    "model": "gpt-6.2-sol",
+    "reasoning_effort": "high"
+  },
+  "scenario": "retain-published-vault-items"
+}

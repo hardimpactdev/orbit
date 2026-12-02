@@ -1,0 +1,6 @@
+
+{"record":"seen","nonce":"e00c6d71bc0901f54b0bbba165f642ab","operation":"2:converge","action":"systemd.unit.ensure","target":"2:process-1","expires_ms":1796165454883}
+
+{"record":"open","nonce":"e00c6d71bc0901f54b0bbba165f642ab","operation":"2:converge","action":"systemd.unit.ensure","target":"2:process-1","expires_ms":1796165454883,"power_check":"default","input":{"unit":"orbit-process-1-chart-worker.service","enabled":false,"budget_ms":20000,"strict":true,"state":"stopped","final_stop":true}}
+
+{"record":"done","nonce":"e00c6d71bc0901f54b0bbba165f642ab","operation":"2:converge","action":"systemd.unit.ensure","target":"2:process-1","outcome":{"status":"applied","changes":2},"at_ms":1796165450138}

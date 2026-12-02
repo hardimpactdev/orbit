@@ -1,0 +1,66 @@
+#!/bin/bash
+# Stage the two pinned PHP trees and the already qualified Rust binary in one private native repository.
+set -euo pipefail
+
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+implementation=$(git rev-parse "${1:?Extension implementation commit}^{commit}")
+binary=$(realpath "${2:?binary built from the matched source tree}")
+[[ -x $binary && $binary == /home/agent/* ]]
+approval=57e8fdd5ffe8927e71e5ff5d3cf1744402d1f1a1
+chart=1f7203ebe1cb97d8283bc66718bfe2f5b5fe0eb0
+php=12e31ef8ce39ace868fe9f44cd52f7fceba54c3a
+rust=14c3cb29ca0b9101d8733bc1a7384fc4470b145e
+path=spikes/laravel-rust-queue/public-route-design/extension
+[[ $(git rev-parse "$chart:$path/list-r3.mmd") == 264c13c5df0fe0f0052c2d6ba935c477e09e3f9f ]]
+[[ $(git rev-parse "$chart:$path/list-r3.md") == 592ec1332ad7ce9fbc9e4d36e48f1a048a0ea245 ]]
+git cat-file -e "$approval^{commit}"
+git merge-base --is-ancestor "$chart" "$implementation"
+git diff --exit-code "$rust" "$php" -- apps/agent spikes/laravel-rust-queue
+matched=$(git merge-tree --write-tree "$php" "$implementation")
+
+base=/home/orbit/extension-list-r3-1f7203
+remote() { sudo -n incus exec nested-gateway -- runuser -u orbit -- "$@"; }
+remote mkdir -m700 "$base"
+remote mkdir "$base"/{stock,rust,tools}
+git archive "$php" apps/gateway packages/php-sdk | remote tar -xf - -C "$base/stock"
+git archive "$matched" apps/gateway packages/php-sdk | remote tar -xf - -C "$base/rust"
+git archive "$implementation:$path/list-native" | remote tar -xf - -C "$base/tools"
+remote sh -c 'umask 077; cat >"$1/rust-gateway"; chmod 700 "$1/rust-gateway"' sh "$base" <"$binary"
+binary_sha=$(sha256sum "$binary" | cut -d' ' -f1)
+
+remote bash -euc '
+    base=$1
+    shift
+    cd "$base"
+    command -v swamp
+    test -r /home/orbit/.config/swamp/api-key
+    test -r /home/orbit/.orbit/ssh/id_ed25519
+    dependency=/home/orbit/orbit/apps/gateway
+    for owner in stock rust; do
+        gw=$base/$owner/apps/gateway
+        cmp "$gw/composer.lock" "$dependency/composer.lock"
+        mkdir "$gw/vendor"
+        for entry in "$dependency"/vendor/*; do
+            case "${entry##*/}" in
+                composer|autoload.php) cp -a "$entry" "$gw/vendor/" ;;
+                *) ln -s "$entry" "$gw/vendor/" ;;
+            esac
+        done
+    done
+    python3 - "$@" <<'"'"'PY'"'"' >sources.json
+import json
+import sys
+fields = ["approval", "chart_commit", "stock_php", "rust_precedent", "implementation", "matched_tree", "rust_sha256"]
+print(json.dumps(dict(zip(fields, sys.argv[1:], strict=True)), indent=2))
+PY
+    printf "%s  rust-gateway\n" "$7" | sha256sum --quiet -c -
+    sha256sum sources.json rust-gateway tools/{pair,observe.php,compare.py,workflow.yaml} \
+        {stock,rust}/apps/gateway/{public/index.php,bootstrap/app.php,config/orbit.php,routes/api/extension.php,app/Http/Controllers/Api/ExtensionsController.php} \
+        rust/apps/gateway/app/Infrastructure/Extensions/RustExtensionList.php >sources.sha256
+
+    export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
+    export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
+    swamp repo init repo --tool none --no-vault --json
+    cp tools/workflow.yaml repo/workflows/workflow-extension-list-r3-pair.yaml
+' bash "$base" "$approval" "$chart" "$php" "$rust" "$implementation" "$matched" "$binary_sha"

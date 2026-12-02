@@ -1,0 +1,218 @@
+{
+  "id": "c46d56c7-2577-4409-bcee-38100129e80e",
+  "workflowId": "83866ddd-7a8a-41f3-935e-fc78e38b781d",
+  "workflowName": "withdraw-existing-secondary",
+  "inputs": {
+    "fixture": "rd-php-02",
+    "owner": "php",
+    "route": 2,
+    "instance": 1,
+    "selected": "secondary.withdraw.test",
+    "sibling": "sibling.withdraw.test",
+    "address": "10.231.0.2",
+    "marker": "/marker.txt",
+    "selectedBytes": "secondary-content",
+    "siblingBytes": "sibling-content"
+  },
+  "status": "succeeded",
+  "source": "1b722c5208cca736f087c5debd99b9423fa1c1be",
+  "executor_source": "78bce7ff12126d5fce1b2d4ff2fdbcbf836558c9",
+  "sha256": {
+    "orbit-agent": "6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca",
+    "nats-server": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66",
+    "php8.5": "bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee",
+    "caddy": "678ade3bfc088749c81a681adc603333ee0bb023b6a6cfe3c0f58bef8ff854e9",
+    "swamp": "0171346a3588019a73a0e9d28e64447688ad87261e6eceb49b3febf6bd603da3",
+    "dnsmasq": "e39a5fa229a8268a6ae5a9564028a6c6510e523197b654cf9a6f698f7c2c331b",
+    "serve.php": "0f531507e1e1f84193c43f5af5a2e443364a0612d0d1a82e682401099d63f47a"
+  },
+  "jobs": [
+    {
+      "name": "setup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "provision",
+          "status": "succeeded",
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-01T20:07:36.796Z",
+            "command": "set -eu\nD=$(\"$B/fx\" path \"$N\")\ntest ! -e \"$D\"\n\"$B/fx\" up \"$N\"\n\"$B/fx\" in \"$N\" -- \"$B/start\" \"$D\" \"$OWNER\"\n\"$B/fx\" target \"$N\" -- \"$B/publish-fixture\" \"$D\"",
+            "durationMs": 3810,
+            "stdout": "ready rd-php-02",
+            "stderr": "shell-init: error retrieving current directory: getcwd: cannot access parent directories: No such file or directory"
+          },
+          "startedAt": "2026-12-01T20:07:32.929Z",
+          "completedAt": "2026-12-01T20:07:36.899Z",
+          "artifacts": [
+            {
+              "dataId": "b32df7ea-095b-44b0-bf45-63559579213b",
+              "version": 1,
+              "name": "result"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "before",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "observe",
+          "status": "succeeded",
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-01T20:07:37.871Z",
+            "command": "set -eu\nD=$(\"$B/fx\" path \"$N\")\ninside() { \"$B/fx\" in \"$N\" -- \"$@\"; }\ntarget() { \"$B/fx\" target \"$N\" -- \"$@\"; }\nartifacts=/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts\nexport PATH=\"$artifacts/bin:$PATH\" LD_LIBRARY_PATH=\"$artifacts/lib\"\napi=http://10.231.0.1:18431/api/v1\ninside curl --noproxy '*' -fsS -H 'Accept: application/json' \"$api/routes/$RID\" | jq -r '.data| \"route=\\(.id)|\\(.domain)|\\(.node_id)|\\(.target.instance_id)|\\(.publication)|\\(.status)\"'\nfor site in \"$HOST\" \"$SIB\"; do\n  code=0\n  response=$(inside curl --noproxy '*' -vsS --max-time 5 --resolve \"$site:443:$IP\" --cacert \"$D/ca/root.pem\" -w '|%{http_code}|%{remote_ip}' \"https://$site$MARKER\" 2>\"$D/tls-$site\") || code=$?\n  if test \"$code\" -ne 0; then cat \"$D/tls-$site\"; fi\n  echo \"$site=$response|exit=$code\"\ndone\nquery=$(inside dig @\"$IP\" \"$HOST\" A +tries=1 +time=2 +noall +comments +answer)\necho \"$query\"\nlive=$(target curl --noproxy '*' -fsS http://127.0.0.1:2019/config/)\necho \"live=$(echo \"$live\" | jq --arg h \"$HOST\" '[..|objects|.host? // empty|arrays|.[]|select(.==$h)]|length')\"\nfor dir in \"/etc/caddy/orbit-certificates/route-$RID\" \"/home/orbit/.orbit/certificates/route-$RID\"; do\n  target sh -c 'if test -f \"$1/current/cert.pem\"; then echo \"$1=present\"; elif test ! -e \"$1\"; then echo \"$1=absent\"; else exit 1; fi' sh \"$dir\"\ndone",
+            "durationMs": 943,
+            "stdout": "route=2|secondary.withdraw.test|2|1|private|active\nsecondary.withdraw.test=secondary-content|200|10.231.0.2|exit=0\nsibling.withdraw.test=sibling-content|200|10.231.0.2|exit=0\n;; Got answer:\n;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 39518\n;; flags: qr aa rd; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 0\n;; WARNING: recursion requested but not available\n\n;; ANSWER SECTION:\nsecondary.withdraw.test. 30\tIN\tA\t10.231.0.2\nlive=1\n/etc/caddy/orbit-certificates/route-2=present\n/home/orbit/.orbit/certificates/route-2=present",
+            "stderr": "sh: 0: getcwd() failed: No such file or directory\nsh: 0: getcwd() failed: No such file or directory"
+          },
+          "startedAt": "2026-12-01T20:07:36.905Z",
+          "completedAt": "2026-12-01T20:07:37.932Z",
+          "artifacts": [
+            {
+              "dataId": "69eaed10-fb65-4101-8018-66c438ce109e",
+              "version": 1,
+              "name": "result"
+            }
+          ]
+        },
+        {
+          "name": "selected-site-serves",
+          "status": "succeeded",
+          "startedAt": "2026-12-01T20:07:37.934Z",
+          "completedAt": "2026-12-01T20:07:37.941Z",
+          "artifacts": [],
+          "assertResult": {
+            "passed": true,
+            "expr": "steps.observe.outputs.stdout.contains(\"route=\" + string(inputs.route) + \"|\" + inputs.selected + \"|2|\" + string(inputs.instance) + \"|private|active\") && steps.observe.outputs.stdout.contains(inputs.selected + \"=\" + inputs.selectedBytes + \"|200|\" + inputs.address + \"|exit=0\") && steps.observe.outputs.stdout.contains(inputs.sibling + \"=\" + inputs.siblingBytes + \"|200|\" + inputs.address + \"|exit=0\") && steps.observe.outputs.stdout.contains(\"status: NOERROR\") && steps.observe.outputs.stdout.contains(inputs.selected + \".\") && steps.observe.outputs.stdout.contains(\"A\\t\" + inputs.address) && steps.observe.outputs.stdout.contains(\"live=1\") && steps.observe.outputs.stdout.contains(\"/etc/caddy/orbit-certificates/route-\" + string(inputs.route) + \"=present\") && steps.observe.outputs.stdout.contains(\"/home/orbit/.orbit/certificates/route-\" + string(inputs.route) + \"=present\")",
+            "message": "selected-site-serves did not match the reserved withdrawal case.",
+            "severity": "high"
+          }
+        }
+      ]
+    },
+    {
+      "name": "destroy",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "request",
+          "status": "succeeded",
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-01T20:08:14.549Z",
+            "command": "set -eu\nD=$(\"$B/fx\" path \"$N\")\ninside() { \"$B/fx\" in \"$N\" -- \"$@\"; }\ntarget() { \"$B/fx\" target \"$N\" -- \"$@\"; }\nartifacts=/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts\nexport PATH=\"$artifacts/bin:$PATH\" LD_LIBRARY_PATH=\"$artifacts/lib\"\napi=http://10.231.0.1:18431/api/v1\ncode=$(inside curl --noproxy '*' -sS --max-time 30 -X DELETE -H 'Accept: application/json' -H \"Idempotency-Key: $N-destroy\" -o \"$D/admission\" -w '%{http_code}' \"$api/routes/$RID\")\ndate +%s%3N >\"$D/accepted-ms\"\nid=$(jq -er '.data.id|numbers' \"$D/admission\")\necho \"$id\" >\"$D/operation-id\"\njq -c --arg code \"$code\" '.data|{http:$code,id,kind,target_type,target_id}' \"$D/admission\"\ntest \"$code\" = 202\nuntil_ms=$(($(date +%s)+240))\nwhile test \"$(date +%s)\" -lt \"$until_ms\"; do\n  inside curl --noproxy '*' -fsS --max-time 8 -H 'Accept: application/json' \"$api/operations/$id\" >\"$D/poll\"\n  status=$(jq -r '.data.status' \"$D/poll\")\n  case \"$status\" in succeeded|failed|cancelled|timed_out) break;; esac\n  sleep 2\ndone\njq -c '.data|{id,kind,status,target_id,result}' \"$D/poll\"\npython3 \"$B/metrics.py\" \"$D\" \"$id\" \"$OWNER\"",
+            "durationMs": 36583,
+            "stdout": "{\"http\":\"202\",\"id\":2,\"kind\":\"route.destroy\",\"target_type\":\"route\",\"target_id\":2}\n{\"id\":2,\"kind\":\"route.destroy\",\"status\":\"succeeded\",\"target_id\":2,\"result\":{\"ready\":true,\"route_id\":2,\"retained_on_nodes\":[]}}\n{\"operation\":2,\"owner\":\"php\",\"run\":\"engine-2\",\"accepted_ms\":1796155658385,\"finished_ms\":1796155693334,\"elapsed_ms\":34949,\"dns_to_withdraw_ms\":31708,\"orders\":[{\"channel\":\"orders\",\"subject\":\"orbit.node.2.orders\",\"signed\":true,\"action\":\"account.read\",\"operation\":\"2:account-2\",\"node\":\"2\",\"range\":null,\"at_ms\":1796155658855},{\"channel\":\"orders\",\"subject\":\"orbit.node.2.orders\",\"signed\":true,\"action\":\"file.read\",\"operation\":\"2:dnsread-0-records\",\"node\":\"2\",\"range\":null,\"at_ms\":1796155658857},{\"channel\":\"orders\",\"subject\":\"orbit.node.2.orders\",\"signed\":true,\"action\":\"file.read\",\"operation\":\"2:dnsread-0-catalog\",\"node\":\"2\",\"range\":null,\"at_ms\":1796155658858},{\"channel\":\"orders\",\"subject\":\"orbit.node.2.orders\",\"signed\":true,\"action\":\"config.apply\",\"operation\":\"2:dns-0\",\"node\":\"2\",\"range\":null,\"at_ms\":1796155661437},{\"channel\":\"orders\",\"subject\":\"orbit.node.2.orders\",\"signed\":true,\"action\":\"file.read\",\"operation\":\"2:caddyread-2\",\"node\":\"2\",\"range\":null,\"at_ms\":1796155693014},{\"channel\":\"orders\",\"subject\":\"orbit.node.2.orders\",\"signed\":true,\"action\":\"config.apply\",\"operation\":\"2:withdraw-2\",\"node\":\"2\",\"range\":null,\"at_ms\":1796155693199},{\"channel\":\"orders\",\"subject\":\"orbit.node.2.orders\",\"signed\":true,\"action\":\"http.probe\",\"operation\":\"2:poll-2\",\"node\":\"2\",\"range\":null,\"at_ms\":1796155693282},{\"channel\":\"orders\",\"subject\":\"orbit.node.2.orders\",\"signed\":true,\"action\":\"file.ensure\",\"operation\":\"2:leaf-2-0\",\"node\":\"2\",\"range\":null,\"at_ms\":1796155693302},{\"channel\":\"orders\",\"subject\":\"orbit.node.2.orders\",\"signed\":true,\"action\":\"file.ensure\",\"operation\":\"2:leafhome-2-0\",\"node\":\"2\",\"range\":null,\"at_ms\":1796155693304}],\"signed_order_count\":9,\"signed_core_reads\":[{\"channel\":\"reads\",\"subject\":\"orbit.node.2.reads\",\"signed\":true,\"action\":\"file.read\",\"operation\":\"read:2\",\"node\":\"2\",\"range\":null,\"at_ms\":1796155693106}],\"steps\":[{\"name\":\"account-2\",\"node_id\":2,\"action\":\"account.read\",\"sends\":1,\"first_sent_ms\":1796155658768,\"done_ms\":1796155661380,\"status\":\"done\"},{\"name\":\"identity-2\",\"node_id\":0,\"action\":\"route.guard\",\"sends\":1,\"first_sent_ms\":1796155661381,\"done_ms\":1796155661387,\"status\":\"done\"},{\"name\":\"dnsread-0-records\",\"node_id\":2,\"action\":\"file.read\",\"sends\":1,\"first_sent_ms\":1796155658768,\"done_ms\":1796155661370,\"status\":\"done\"},{\"name\":\"dnsunlink-0-records\",\"node_id\":2,\"action\":\"file.ensure\",\"sends\":0,\"first_sent_ms\":null,\"done_ms\":1796155661388,\"status\":\"done\"},{\"name\":\"dnsread-0-catalog\",\"node_id\":2,\"action\":\"file.read\",\"sends\":1,\"first_sent_ms\":1796155658768,\"done_ms\":1796155661375,\"status\":\"done\"},{\"name\":\"dnsunlink-0-catalog\",\"node_id\":2,\"action\":\"file.ensure\",\"sends\":0,\"first_sent_ms\":null,\"done_ms\":1796155661388,\"status\":\"done\"},{\"name\":\"dns-0\",\"node_id\":2,\"action\":\"config.apply\",\"sends\":1,\"first_sent_ms\":1796155661388,\"done_ms\":1796155661491,\"status\":\"done\"},{\"name\":\"grace\",\"node_id\":0,\"action\":\"route.dns_grace\",\"sends\":2,\"first_sent_ms\":1796155661492,\"done_ms\":1796155693007,\"status\":\"done\"},{\"name\":\"caddyread-2\",\"node_id\":2,\"action\":\"file.read\",\"sends\":1,\"first_sent_ms\":1796155693007,\"done_ms\":1796155693017,\"status\":\"done\"},{\"name\":\"guard-2\",\"node_id\":0,\"action\":\"route.guard\",\"sends\":1,\"first_sent_ms\":1796155693018,\"done_ms\":1796155693108,\"status\":\"done\"},{\"name\":\"caddyunlink-2\",\"node_id\":2,\"action\":\"file.ensure\",\"sends\":0,\"first_sent_ms\":null,\"done_ms\":1796155693109,\"status\":\"done\"},{\"name\":\"withdraw-2\",\"node_id\":2,\"action\":\"config.apply\",\"sends\":1,\"first_sent_ms\":1796155693109,\"done_ms\":1796155693275,\"status\":\"done\"},{\"name\":\"poll-2\",\"node_id\":2,\"action\":\"http.probe\",\"sends\":1,\"first_sent_ms\":1796155693276,\"done_ms\":1796155693293,\"status\":\"done\"},{\"name\":\"leaf-2-0\",\"node_id\":2,\"action\":\"file.ensure\",\"sends\":1,\"first_sent_ms\":1796155693294,\"done_ms\":1796155693305,\"status\":\"done\"},{\"name\":\"leafhome-2-0\",\"node_id\":2,\"action\":\"file.ensure\",\"sends\":1,\"first_sent_ms\":1796155693294,\"done_ms\":1796155693311,\"status\":\"done\"},{\"name\":\"sibling-2\",\"node_id\":0,\"action\":\"route.probe\",\"sends\":1,\"first_sent_ms\":1796155693312,\"done_ms\":1796155693333,\"status\":\"done\"}]}\nmeasurement_verified=true",
+            "stderr": ""
+          },
+          "startedAt": "2026-12-01T20:07:37.945Z",
+          "completedAt": "2026-12-01T20:08:14.584Z",
+          "artifacts": [
+            {
+              "dataId": "e136288c-51f8-4eda-b9b7-b88e8021da64",
+              "version": 1,
+              "name": "result"
+            }
+          ]
+        },
+        {
+          "name": "same-operation",
+          "status": "succeeded",
+          "startedAt": "2026-12-01T20:08:14.586Z",
+          "completedAt": "2026-12-01T20:08:14.588Z",
+          "artifacts": [],
+          "assertResult": {
+            "passed": true,
+            "expr": "steps.request.outputs.stdout.contains('\"http\":\"202\"') && steps.request.outputs.stdout.contains('\"kind\":\"route.destroy\"') && steps.request.outputs.stdout.contains('\"target_type\":\"route\",\"target_id\":' + string(inputs.route) + '}') && steps.request.outputs.stdout.contains('\"status\":\"succeeded\"') && steps.request.outputs.stdout.contains('\"ready\":true') && steps.request.outputs.stdout.contains('\"route_id\":' + string(inputs.route) + ',\"retained_on_nodes\":[]') && steps.request.outputs.stdout.contains('measurement_verified=true')",
+            "message": "same-operation did not match the reserved withdrawal case.",
+            "severity": "high"
+          }
+        }
+      ]
+    },
+    {
+      "name": "after",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "observe",
+          "status": "succeeded",
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-01T20:08:15.120Z",
+            "command": "set -eu\nD=$(\"$B/fx\" path \"$N\")\ninside() { \"$B/fx\" in \"$N\" -- \"$@\"; }\ntarget() { \"$B/fx\" target \"$N\" -- \"$@\"; }\nartifacts=/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts\nexport PATH=\"$artifacts/bin:$PATH\" LD_LIBRARY_PATH=\"$artifacts/lib\"\napi=http://10.231.0.1:18431/api/v1\necho \"route_http=$(inside curl --noproxy '*' -sS -H 'Accept: application/json' -o /dev/null -w '%{http_code}' \"$api/routes/$RID\")\"\nfor site in \"$HOST\" \"$SIB\"; do\n  code=0\n  response=$(inside curl --noproxy '*' -vsS --max-time 5 --resolve \"$site:443:$IP\" --cacert \"$D/ca/root.pem\" -w '|%{http_code}|%{remote_ip}' \"https://$site$MARKER\" 2>\"$D/tls-$site\") || code=$?\n  if test \"$code\" -ne 0; then cat \"$D/tls-$site\"; fi\n  echo \"$site=$response|exit=$code\"\ndone\nquery=$(inside dig @\"$IP\" \"$HOST\" A +tries=1 +time=2 +noall +comments +answer)\necho \"$query\"\nlive=$(target curl --noproxy '*' -fsS http://127.0.0.1:2019/config/)\necho \"live=$(echo \"$live\" | jq --arg h \"$HOST\" '[..|objects|.host? // empty|arrays|.[]|select(.==$h)]|length')\"\nfor dir in \"/etc/caddy/orbit-certificates/route-$RID\" \"/home/orbit/.orbit/certificates/route-$RID\"; do\n  target sh -c 'if test -f \"$1/current/cert.pem\"; then echo \"$1=present\"; elif test ! -e \"$1\"; then echo \"$1=absent\"; else exit 1; fi' sh \"$dir\"\ndone",
+            "durationMs": 512,
+            "stdout": "route_http=404\n* Added secondary.withdraw.test:443:10.231.0.2 to DNS cache\n* Hostname secondary.withdraw.test was found in DNS cache\n*   Trying 10.231.0.2:443...\n* ALPN: curl offers h2,http/1.1\n} [5 bytes data]\n* TLSv1.3 (OUT), TLS handshake, Client hello (1):\n} [1578 bytes data]\n* SSL Trust Anchors:\n*   CAfile: /home/orbit/rd-ef6e/runs/rd-php-02/ca/root.pem\n*   CApath: /etc/ssl/certs\n{ [5 bytes data]\n* TLSv1.3 (IN), TLS alert, internal error (592):\n{ [2 bytes data]\n* TLS connect error: error:0A000438:SSL routines::tlsv1 alert internal error\n* closing connection #0\ncurl: (35) TLS connect error: error:0A000438:SSL routines::tlsv1 alert internal error\nsecondary.withdraw.test=|000||exit=35\nsibling.withdraw.test=sibling-content|200|10.231.0.2|exit=0\n;; Got answer:\n;; ->>HEADER<<- opcode: QUERY, status: NXDOMAIN, id: 16034\n;; flags: qr rd ra; QUERY: 1, ANSWER: 0, AUTHORITY: 0, ADDITIONAL: 1\n\n;; OPT PSEUDOSECTION:\n; EDNS: version: 0, flags:; udp: 1232\nlive=0\n/etc/caddy/orbit-certificates/route-2=absent\n/home/orbit/.orbit/certificates/route-2=absent",
+            "stderr": "sh: 0: getcwd() failed: No such file or directory\nsh: 0: getcwd() failed: No such file or directory"
+          },
+          "startedAt": "2026-12-01T20:08:14.592Z",
+          "completedAt": "2026-12-01T20:08:15.153Z",
+          "artifacts": [
+            {
+              "dataId": "e6507f90-deeb-4cd9-ba3a-99bd172b6013",
+              "version": 2,
+              "name": "result"
+            }
+          ]
+        },
+        {
+          "name": "selected-site-withdrawn",
+          "status": "succeeded",
+          "startedAt": "2026-12-01T20:08:15.154Z",
+          "completedAt": "2026-12-01T20:08:15.156Z",
+          "artifacts": [],
+          "assertResult": {
+            "passed": true,
+            "expr": "steps.observe.outputs.stdout.contains(\"route_http=404\") && steps.observe.outputs.stdout.contains(\"live=0\") && (steps.observe.outputs.stdout.contains(\"status: NXDOMAIN\") || steps.observe.outputs.stdout.contains(\"status: NOERROR\")) && steps.observe.outputs.stdout.contains(\"ANSWER: 0\") && steps.observe.outputs.stdout.contains(inputs.selected + \"=|000||exit=35\") && steps.observe.outputs.stdout.contains(\"alert internal error\") && steps.observe.outputs.stdout.contains(inputs.sibling + \"=\" + inputs.siblingBytes + \"|200|\" + inputs.address + \"|exit=0\") && steps.observe.outputs.stdout.contains(\"/etc/caddy/orbit-certificates/route-\" + string(inputs.route) + \"=absent\") && steps.observe.outputs.stdout.contains(\"/home/orbit/.orbit/certificates/route-\" + string(inputs.route) + \"=absent\")",
+            "message": "selected-site-withdrawn did not match the reserved withdrawal case.",
+            "severity": "high"
+          }
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "release",
+          "status": "succeeded",
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-01T20:08:15.681Z",
+            "command": "set -eu\nD=$(\"$B/fx\" path \"$N\")\ntest \"$D\" = \"$B/runs/$N\"\n\"$B/fx\" down \"$N\"\nsudo -n rm -rf --one-file-system -- \"$D\"\ntest ! -e \"$D\"\ntest ! -d \"/sys/fs/cgroup/system.slice/orbit-$N.scope\"",
+            "durationMs": 501,
+            "stdout": "down rd-php-02 left=0",
+            "stderr": ""
+          },
+          "startedAt": "2026-12-01T20:08:15.160Z",
+          "completedAt": "2026-12-01T20:08:15.713Z",
+          "artifacts": [
+            {
+              "dataId": "13c50a28-17b7-4501-8e39-4f9151a1e442",
+              "version": 1,
+              "name": "result"
+            }
+          ]
+        },
+        {
+          "name": "fixture-released",
+          "status": "succeeded",
+          "startedAt": "2026-12-01T20:08:15.715Z",
+          "completedAt": "2026-12-01T20:08:15.718Z",
+          "artifacts": [],
+          "assertResult": {
+            "passed": true,
+            "expr": "steps.release.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\"",
+            "message": "fixture-released did not match the reserved withdrawal case.",
+            "severity": "high"
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,133 @@
+{
+  "workflow_id": "62ef7c91-d79e-49ce-bbf3-75a23ea58d91",
+  "native_run_id": "6f1a4735-5a27-4d12-b3d2-1b149ba04d1f",
+  "status": "succeeded",
+  "steps": [
+    {
+      "job": "setup",
+      "step": "launch",
+      "status": "succeeded",
+      "artifact": {
+        "id": "7e251fb8-bc89-448b-92ee-ecfdb8e9a3cd",
+        "version": 1,
+        "file": "setup-launch-result.json"
+      }
+    },
+    {
+      "job": "restart",
+      "step": "read-before",
+      "status": "succeeded",
+      "artifact": {
+        "id": "329518c8-0adc-43fe-a2e8-938c74066c36",
+        "version": 1,
+        "file": "restart-read-before-result.json"
+      }
+    },
+    {
+      "job": "restart",
+      "step": "eligible-running-unit",
+      "status": "succeeded",
+      "assertion": {
+        "passed": true,
+        "expr": "steps[\"read-before\"].outputs.stdout.contains(\"LoadState=loaded\\n\") && steps[\"read-before\"].outputs.stdout.contains(\"ActiveState=active\\n\") && steps[\"read-before\"].outputs.stdout.contains(\"UnitFileState=enabled\\n\") && steps[\"read-before\"].outputs.stdout.matches(\"MainPID=[1-9][0-9]*\\n\") && steps[\"read-before\"].outputs.stdout.matches(\"InvocationID=[0-9a-f]+\\n\") && steps[\"read-before\"].outputs.stdout.contains('\"competing_operations\": 0, \"attached_endpoints\": 0, \"attached_routes\": 0')",
+        "message": "An eligible installed chart-worker must already be running with a main PID and invocation.",
+        "severity": "high"
+      }
+    },
+    {
+      "job": "restart",
+      "step": "post-and-poll",
+      "status": "succeeded",
+      "artifact": {
+        "id": "ea9db65e-187b-445a-b0d7-7c44042bf3c1",
+        "version": 1,
+        "file": "restart-post-and-poll-result.json"
+      }
+    },
+    {
+      "job": "restart",
+      "step": "accepted",
+      "status": "succeeded",
+      "assertion": {
+        "passed": true,
+        "expr": "steps[\"post-and-poll\"].outputs.stdout.contains('\"http\": 202, \"accepted\":') && steps[\"post-and-poll\"].outputs.stdout.contains('\"kind\": \"process.restart\"')",
+        "message": "Ordinary public admission must accept process.restart with HTTP 202.",
+        "severity": "high"
+      }
+    },
+    {
+      "job": "restart",
+      "step": "terminal-and-listed",
+      "status": "succeeded",
+      "assertion": {
+        "passed": true,
+        "expr": "steps[\"post-and-poll\"].outputs.stdout.contains('\"poll_interval_ms\": 2000, \"limit_ms\": 180000') && steps[\"post-and-poll\"].outputs.stdout.contains('\"first_terminal\": {\"http\": 200') && steps[\"post-and-poll\"].outputs.stdout.contains('\"status\": \"succeeded\"') && steps[\"post-and-poll\"].outputs.stdout.contains('\"ready\": true') && steps[\"post-and-poll\"].outputs.stdout.contains('\"state\": \"active\"') && steps[\"post-and-poll\"].outputs.stdout.contains('\"list_http\": 200, \"process\": [{\"id\": 1') && steps[\"post-and-poll\"].outputs.stdout.contains('\"desired_state\": \"running\"') && steps[\"post-and-poll\"].outputs.stdout.contains('\"status\": \"active\"')",
+        "message": "Public polling and Process list must show the completed active, ready transition.",
+        "severity": "high"
+      }
+    },
+    {
+      "job": "restart",
+      "step": "read-after",
+      "status": "succeeded",
+      "artifact": {
+        "id": "49b9ca7f-f2ec-49e8-9b99-7eaf131dfeab",
+        "version": 1,
+        "file": "restart-read-after-result.json"
+      }
+    },
+    {
+      "job": "restart",
+      "step": "active-enabled-replacement",
+      "status": "succeeded",
+      "assertion": {
+        "passed": true,
+        "expr": "steps[\"read-after\"].outputs.stdout.contains(\"LoadState=loaded\") && steps[\"read-after\"].outputs.stdout.contains(\"ActiveState=active\") && steps[\"read-after\"].outputs.stdout.contains(\"UnitFileState=enabled\") && steps[\"read-after\"].outputs.stdout.matches(\"MainPID=[1-9][0-9]*\") && steps[\"read-after\"].outputs.stdout.matches(\"InvocationID=[0-9a-f]+\")",
+        "message": "Independent SSH must observe the replacement unit loaded, active and enabled with a PID.",
+        "severity": "high"
+      }
+    },
+    {
+      "job": "restart",
+      "step": "correlate",
+      "status": "succeeded",
+      "artifact": {
+        "id": "ae1e6f68-5021-46ec-8926-5dfbd77b8f8c",
+        "version": 1,
+        "file": "restart-correlate-result.json"
+      }
+    },
+    {
+      "job": "restart",
+      "step": "signed-orders-and-receipts",
+      "status": "succeeded",
+      "assertion": {
+        "passed": true,
+        "expr": "steps.correlate.outputs.stdout.contains('\"worker_owner\": \"' + inputs.owner + '\"') && steps.correlate.outputs.stdout.contains('\"signed_orders\": 2, \"output_receipts\": 2') && steps.correlate.outputs.stdout.contains('\"old_invocation_matches\": true, \"replacement_invocation_matches\": true') && steps.correlate.outputs.stdout.contains('\"starts\": 1, \"deadlines\": 2, \"duplicate_deliveries\": 0') && steps.correlate.outputs.stdout.contains('\"journal_records\": 7, \"fences\": 0')",
+        "message": "Two signed orders and separately verified output receipts must pin and replace the independent SSH invocation.",
+        "severity": "high"
+      }
+    },
+    {
+      "job": "cleanup",
+      "step": "down",
+      "status": "succeeded",
+      "artifact": {
+        "id": "94242061-e329-4539-9d28-857956dcda11",
+        "version": 1,
+        "file": "cleanup-down-result.json"
+      }
+    },
+    {
+      "job": "cleanup",
+      "step": "cleaned",
+      "status": "succeeded",
+      "assertion": {
+        "passed": true,
+        "expr": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0 unit=not-found\" || (steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0 unit=fixture-not-created\")",
+        "message": "The disposable unit, private files and namespace must be gone.",
+        "severity": "high"
+      }
+    }
+  ]
+}

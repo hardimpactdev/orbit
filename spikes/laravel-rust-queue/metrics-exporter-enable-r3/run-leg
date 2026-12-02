@@ -1,0 +1,30 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")"
+name=$1 owner=$2
+[[ $name =~ ^me3-[a-z0-9-]{1,23}$ && ( $owner == stock || $owner == rust ) ]]
+base=/home/orbit/metrics-exporter-r3-enable-20dc5e3e
+out="/home/agent/metrics-exporter-r3-enable/$name"
+mkdir -m700 "$out"
+sha256sum stage namespace run-step runtime probe.py observe.php native.yaml swamp >"$out/tools.sha256"
+cp native.yaml "$out/workflow.yaml"
+./swamp workflow history list --json >"$out/history-before.json"
+code=0
+./swamp workflow run metrics-exporter-enable-r3 --input fixture="$name" --input owner="$owner" --timeout 5m --json     >"$out/run.json" 2>"$out/run.stderr" || code=$?
+printf '%s\n' "$code" >"$out/exit-code"
+if id=$(jq -er .id "$out/run.json"); then
+    ./swamp workflow history get "$id" --json >"$out/history.json"
+    mkdir "$out/artifacts"
+    while IFS=$'\t' read -r job step behavior artifact version; do
+        ./swamp data query "behavior(\"$behavior\") && name == \"result\"" --json </dev/null |
+            jq --arg id "$artifact" --argjson version "$version" -e                 '.results[] | select(.id == $id and .version == $version)' >"$out/artifacts/$job-$step.json"
+    done < <(jq -r '.jobs[] | .name as $job | .steps[] | .name as $step |
+        .dataArtifacts[]? | select(.name=="result") |
+        [$job,$step,.tags.modelName,.dataId,.version] | @tsv' "$out/history.json")
+fi
+mkdir "$out/observations"
+sudo -n incus exec nested-gateway -- runuser -u orbit -- tar -C "$base/attempts/$name" -cf - . |
+    tar -xf - -C "$out/observations"
+./swamp workflow history list --json >"$out/history-after.json"
+exit "$code"

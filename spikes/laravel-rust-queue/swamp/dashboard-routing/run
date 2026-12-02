@@ -1,0 +1,96 @@
+#!/bin/bash
+set -euo pipefail
+B=$(cd "$(dirname "$0")" && pwd)
+release=$(basename "$B")
+N=$1 action=$2
+[[ $N =~ ^wr-dash-[a-z0-9]{1,6}$ && ( $release == stock || $release == php || $release == rust ) ]]
+D=$("$B/fx" path "$N")
+[[ $D == "$B/runs/$N" ]]
+out=$B/results/$N
+inside() { "$B/fx" in "$N" -- "$@"; }
+control() { inside "$B/control" "$D" "$B" "$1"; }
+probe() { inside python3 "$B/probe.py" "$D" "$release" "$action" "$1"; }
+host_firewall() {
+    for command in iptables-save ip6tables-save; do
+        digest=$(sudo -n "$command" | sed -E '/^#/d; s/\[[0-9]+:[0-9]+\]//g' | sha256sum)
+        echo "$command ${digest%% *}"
+    done
+    sudo -n find /etc/ufw /usr/sbin/ufw -type f -exec sha256sum {} + | LC_ALL=C sort | sha256sum
+}
+case $action in
+    setup)
+        mkdir -p "$B/results"
+        mkdir -m700 "$out"
+        host_firewall > "$out/host-before"
+        "$B/fx" up "$N"
+        control init
+        inside test -f "$D/subscribed-private-orbit"
+        cd "$B"
+        cat source
+        sha256sum rust-gateway ../repo/workflows/workflow-dashboard-routing.yaml control run probe.py realtime subscriber.php setup.php stock-contract.json ../reverb/{composer.lock,config/reverb.php} \
+            php/apps/gateway/{public/index.php,bootstrap/app.php,composer.lock,routes/api/firewall.php,app/Domain/{Firewall/FirewallIntentProjection,Operations/OperationBroadcaster}.php}
+        if [[ $release != stock ]]; then
+            sha256sum php/apps/gateway/{app/Infrastructure/Engine/RustFirewallNotices.php,app/Console/Commands/EngineConsumeCommand.php,database/migrations/2027_04_02_000000_create_rust_firewall_notices.php}
+        fi
+        sha256sum /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/{orbit-agent,nats-server,gateway.sqlite}
+        ;;
+    allow|remove)
+        if [[ $release != rust ]]; then
+            inside bash -ec 'kill -STOP "$(cat "$1/queue.pid")"' _ "$D"
+        else
+            control stop
+        fi
+        probe admission
+        if [[ $release != rust ]]; then
+            inside bash -ec 'kill -CONT "$(cat "$1/queue.pid")"' _ "$D"
+        elif [[ $action == allow ]]; then
+            # Hold the real executor until the single order is in flight, then interrupt the transition worker.
+            "$B/fx" target "$N" -- pkill -STOP -x orbit-agent
+            control restart
+            probe published
+            control stop
+            "$B/fx" target "$N" -- pkill -CONT -x orbit-agent
+            probe receipt
+            control restart
+        else
+            control restart
+        fi
+        probe settled
+        awk -v entry="$B/php/apps/gateway/public/index.php" '
+            $1 != entry { bad++ }
+            { count++ }
+            END { print "fpm_public_entry=" entry, "requests=" count; exit !count || bad }
+        ' "$D/routing/fpm-access.log"
+        rules=$("$B/fx" target "$N" -- ufw status numbered)
+        echo "$rules"
+        if [[ $action == allow ]]; then
+            [[ $rules == *8443/tcp* ]]
+        else
+            [[ $rules != *8443* ]]
+            echo target_rule_absent=true
+        fi
+        cp "$D/$action.json" "$out/"
+        ;;
+    cleanup)
+        if [[ -d $D ]]; then
+            for file in authorizations.jsonl frames.jsonl allow.json remove.json; do
+                [[ ! -e $D/$file ]] || cp "$D/$file" "$out/"
+            done
+            [[ ! -f $D/subscriber.log || ! -s $D/subscriber.log ]] || tail -c 1400 "$D/subscriber.log"
+            result=$("$B/fx" down "$N")
+            [[ $result == "down $N left=0" ]]
+            sudo -n rm -rf --one-file-system -- "$D"
+            test ! -e "$D"
+            test ! -d "/sys/fs/cgroup/system.slice/orbit-$N.scope"
+            host_firewall > "$out/host-after"
+            cmp "$out/host-before" "$out/host-after"
+            cat "$out/host-after"
+            echo host_firewall_unchanged=true
+            echo "$result"
+            echo scope_and_files_removed=true
+        else
+            exit 1
+        fi
+        ;;
+    *) exit 2;;
+esac

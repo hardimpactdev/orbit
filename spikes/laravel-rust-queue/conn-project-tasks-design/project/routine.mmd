@@ -1,0 +1,27 @@
+sequenceDiagram
+  %% Design reference e41b21770bcdcebab1299b8476b61246484a48c5. See the paired brief for exact source blobs.
+  %% status: draft
+  %% command: project:maintenance:routine
+  %% kind: project.routine
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=executes tone=purple
+  participant CLI as Caller<br/>HTTP / MCP
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>Durable worker
+  CLI->>GW: maintenance:routine ID
+  %%> Command:
+  %%> - POST /api/v1/projects/{project}/maintenance/routine with Idempotency-Key. The scheduled minute also admits the kind using the existing dedupe key.
+  Note over GW: Fence project maintenance
+  %%> Requirements:
+  %%> - Check Tasks, opted-in App repository, default branch and configured check. Capture the groups and policy inputs under the project fence.
+  GW-->>CLI: 202 · Operation
+  %%> Returns:
+  %%> - The PHP response keeps the current envelope.
+  Note over EN: Select the weekly slot
+  %%> How:
+  %%> - Evaluate the pinned routine selector under the durable owner without a provider credential. Recheck captured Project identity before projecting any follow-up group admission.
+  Note over GW: Project the decision
+  %%> Result:
+  %%> - Use the same result schema. Candidate first scope accepts the deterministic no-op only. Group creation and provisioning require an approved child plan before routing.

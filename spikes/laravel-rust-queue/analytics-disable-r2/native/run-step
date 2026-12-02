@@ -1,0 +1,81 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+base=$(cd "$(dirname "$0")/.." && pwd)
+[[ $base == /home/orbit/ar2-fb8506af-native && $(id -un) == orbit ]]
+fixture=$1
+action=$2
+[[ $fixture =~ ^ar2-[a-z0-9]{1,14}$ ]]
+attempt="$base/attempts/$fixture"
+scope() { printf 'orbit-ar2-fb8506af-%s-%s.scope' "$fixture" "$1"; }
+live() {
+    local unit
+    unit=$(scope "$1")
+    systemctl is-active --quiet "$unit" || [[ -d /sys/fs/cgroup/system.slice/$unit ]]
+}
+
+case $action in
+    verify)
+        for owner in stock rust; do
+            if live "$owner"; then
+                echo "Fixture scope already active for $owner." >&2
+                exit 1
+            fi
+            (
+                cd "$base/releases/$owner"
+                sha256sum --quiet -c source.sha256
+                cat source.json
+                sha256sum source.sha256 apps/gateway/public/index.php apps/gateway/composer.lock
+            )
+        done
+        (cd "$base"; sha256sum --quiet -c tools.sha256; sha256sum tools.sha256)
+        sha256sum /usr/local/bin/swamp
+        mkdir -m700 "$attempt"
+        mkdir -m700 "$attempt/stock" "$attempt/rust"
+        printf 'fixture_pins_verified=yes separate_fixtures=yes\n'
+        ;;
+    stock|rust)
+        [[ -d $attempt/$action && ! -e $attempt/$action/runtime ]]
+        if live "$action"; then
+            echo "Fixture scope already active for $action." >&2
+            exit 1
+        fi
+        if [[ $action == rust ]]; then
+            if live stock; then
+                echo "Stock fixture is still active." >&2
+                exit 1
+            fi
+        fi
+        status=0
+        timeout --signal=TERM --kill-after=8s 100s sudo -n systemd-run --quiet --scope --collect --unit="$(scope "$action")" \
+            unshare --net --pid --fork --mount-proc --kill-child -- sh -ec \
+            'ip link set lo up
+             exec runuser -u orbit -- env -i PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin PYTHONDONTWRITEBYTECODE=1 python3 "$@"' _ \
+            "$base/native/native-probe.py" run "$action" "$attempt/$action" || status=$?
+        if ((status != 0)); then
+            for log in migrate php rust; do
+                path="$attempt/$action/runtime/$log.log"
+                if [[ -f $path ]]; then tail -n 25 "$path" >&2; fi
+            done
+        fi
+        exit "$status"
+        ;;
+    compare)
+        python3 -B "$base/native/native-probe.py" compare "$attempt"
+        ;;
+    cleanup)
+        for owner in stock rust; do
+            if live "$owner"; then
+                sudo -n systemctl stop "$(scope "$owner")"
+            fi
+            if live "$owner"; then exit 1; fi
+            sudo -n python3 -B "$base/native/native-probe.py" namespace-gone "$attempt/$owner/namespace"
+            rm -rf -- "$attempt/$owner/runtime"
+            rm -f -- "$attempt/$owner/key"
+            [[ ! -e $attempt/$owner/runtime && ! -e $attempt/$owner/key ]]
+        done
+        mkdir -p "$attempt"
+        printf 'cleanup=%s runtime_absent=yes scopes_absent=yes namespaces_absent=yes\n' "$fixture" | tee "$attempt/cleanup"
+        ;;
+    *) exit 2 ;;
+esac

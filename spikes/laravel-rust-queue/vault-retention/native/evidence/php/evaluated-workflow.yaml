@@ -1,0 +1,215 @@
+id: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+name: vault-retention-native
+description: >-
+  Prove the ordinary retain-published-vault-items case through the authenticated
+  PHP Gateway.
+tags: {}
+inputs:
+  type: object
+  properties:
+    fixture:
+      type: string
+      pattern: '^v[a-z0-9]{3,18}$'
+    owner:
+      type: string
+      enum:
+        - php
+        - rust
+  required:
+    - fixture
+    - owner
+jobs:
+  - name: setup
+    steps:
+      - name: verify-fixture
+        task:
+          type: model_method
+          modelType: command/shell
+          modelName: vrt-pins-vphp01
+          methodName: execute
+          inputs:
+            env:
+              'N': vphp01
+              O: php
+            run: /home/orbit/vrt-ac54-6b0f2cdd/tools/run-step "$N" "$O" verify
+        dependsOn: []
+        weight: 0
+        allowFailure: false
+      - name: source-and-tools-pinned
+        task:
+          type: assert
+          expr: >-
+            steps["verify-fixture"].outputs.stdout.contains("fixture_pins_verified=yes
+            owner=" + inputs.owner) && ((inputs.owner == "php" &&
+              steps["verify-fixture"].outputs.stdout.contains("e41b21770bcdcebab1299b8476b61246484a48c5\n9eff45ab63e840896b7750125e58d598664ba0de")) ||
+             (inputs.owner == "rust" &&
+              steps["verify-fixture"].outputs.stdout.contains("af927a7b686d6c4ea130398b3432e08fc1b03589\n4adc809207b1cba3ca4b3a3cfd98747e13370944")))
+          message: >-
+            The staged Gateway must match the pinned commit and tree for this
+            leg.
+          severity: high
+        dependsOn:
+          - step: verify-fixture
+            condition:
+              type: succeeded
+        weight: 0
+        allowFailure: false
+    dependsOn: []
+    weight: 0
+  - name: retention
+    steps:
+      - name: observe-and-delete
+        task:
+          type: model_method
+          modelType: command/shell
+          modelName: vrt-delete-vphp01
+          methodName: execute
+          inputs:
+            env:
+              'N': vphp01
+              O: php
+            run: /home/orbit/vrt-ac54-6b0f2cdd/tools/run-step "$N" "$O" run
+        dependsOn: []
+        weight: 0
+        allowFailure: false
+      - name: compare-observations
+        task:
+          type: model_method
+          modelType: command/shell
+          modelName: vrt-compare-vphp01
+          methodName: execute
+          inputs:
+            env:
+              'N': vphp01
+              O: php
+            run: /home/orbit/vrt-ac54-6b0f2cdd/tools/run-step "$N" "$O" correlate
+        dependsOn:
+          - step: observe-and-delete
+            condition:
+              type: succeeded
+        weight: 0
+        allowFailure: false
+      - name: terminal-202-and-keyed-replay
+        task:
+          type: assert
+          expr: >-
+            steps["compare-observations"].outputs.stdout.contains('"http": 202')
+            && steps["compare-observations"].outputs.stdout.contains('"status":
+            "succeeded"') &&
+            steps["compare-observations"].outputs.stdout.contains('"backend":
+            "absent"') &&
+            steps["compare-observations"].outputs.stdout.contains('"same_key_same_id":
+            true')
+          message: >-
+            The ordinary authenticated DELETE must return a succeeded 202 and
+            replay the same Operation ID.
+          severity: high
+        dependsOn:
+          - step: compare-observations
+            condition:
+              type: succeeded
+        weight: 0
+        allowFailure: false
+      - name: item-retained-and-local-state-cleared
+        task:
+          type: assert
+          expr: >-
+            steps["compare-observations"].outputs.stdout.contains('"retained_item_revision":
+            true') &&
+            steps["compare-observations"].outputs.stdout.contains('"local_state_cleared":
+            true')
+          message: >-
+            The independent Vaultwarden observer must see the same item and
+            revision after Gateway cleanup.
+          severity: high
+        dependsOn:
+          - step: compare-observations
+            condition:
+              type: succeeded
+        weight: 0
+        allowFailure: false
+      - name: owner-notices-and-no-remote-work
+        task:
+          type: assert
+          expr: >-
+            steps["compare-observations"].outputs.stdout.contains('"owner": "' +
+            inputs.owner + '"') &&
+            steps["compare-observations"].outputs.stdout.contains('"notice_count":
+            3') &&
+            steps["compare-observations"].outputs.stdout.contains('"activity_count":
+            2') &&
+            steps["compare-observations"].outputs.stdout.contains('"network_connects":
+            0') &&
+            steps["compare-observations"].outputs.stdout.contains('"machine_orders":
+            0') && ((inputs.owner == "php" &&
+              steps["compare-observations"].outputs.stdout.contains('"private_admissions": 0') &&
+              steps["compare-observations"].outputs.stdout.contains('"running_rust_sha256": null')) ||
+             (inputs.owner == "rust" &&
+              steps["compare-observations"].outputs.stdout.contains('"private_admissions": 1') &&
+              steps["compare-observations"].outputs.stdout.contains('"running_rust_sha256": "163ad51ea898ee042ea87226d06f9c61d1708cb4ada4d3e65e6956ada9c4ca36"')))
+          message: >-
+            The selected owner must emit the redacted notice sequence and admit
+            without Gateway network calls or machine orders.
+          severity: high
+        dependsOn:
+          - step: compare-observations
+            condition:
+              type: succeeded
+        weight: 0
+        allowFailure: false
+    dependsOn:
+      - job: setup
+        condition:
+          type: succeeded
+    weight: 0
+  - name: cleanup
+    steps:
+      - name: dispose-fixture
+        task:
+          type: model_method
+          modelType: command/shell
+          modelName: vrt-cleanup-vphp01
+          methodName: execute
+          inputs:
+            env:
+              'N': vphp01
+              O: php
+            run: /home/orbit/vrt-ac54-6b0f2cdd/tools/run-step "$N" "$O" cleanup
+        dependsOn: []
+        weight: 0
+        allowFailure: false
+      - name: fixture-gone
+        task:
+          type: assert
+          expr: >-
+            steps["dispose-fixture"].outputs.stdout.trim() == "cleanup=" +
+            inputs.fixture + " runtime_absent=yes scope_absent=yes
+            namespace_absent=yes"
+          message: >-
+            The disposable runtime, systemd scope and network namespace must be
+            gone.
+          severity: high
+        dependsOn:
+          - step: dispose-fixture
+            condition:
+              type: succeeded
+        weight: 0
+        allowFailure: false
+    dependsOn:
+      - job: setup
+        condition:
+          type: or
+          conditions:
+            - type: succeeded
+            - type: failed
+            - type: skipped
+      - job: retention
+        condition:
+          type: or
+          conditions:
+            - type: succeeded
+            - type: failed
+            - type: skipped
+    weight: 0
+version: 1
+sensitiveFormat: 3

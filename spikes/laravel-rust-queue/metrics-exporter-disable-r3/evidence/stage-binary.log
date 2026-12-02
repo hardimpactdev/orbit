@@ -1,0 +1,9 @@
+/home/agent/metrics-exporter-r3-handoff/orbit-gateway-laravel-rust-queue-2fb53bbca4573dbb6d757c5cd667ca0d6956a9b1487626865aaa865bec4b8f25: OK
+/home/orbit/metrics-exporter-r3-disable-81337f55/rust/rust-gateway: OK
+{
+  "php_source_commit": "12e31ef8ce39ace868fe9f44cd52f7fceba54c3a",
+  "rust_source_commit": "14c3cb29ca0b9101d8733bc1a7384fc4470b145e",
+  "binary_sha256": "2fb53bbca4573dbb6d757c5cd667ca0d6956a9b1487626865aaa865bec4b8f25"
+}
+cfc02cc58f5b61d0f5a2f6aae8b2e804ed2f4e831ef19ea8dd5b7eb8cd0ef712  /home/orbit/metrics-exporter-r3-disable-81337f55/rust/release.json
+b818da40af3596d406ddd72d739e553a084850cdb817fad0c4c6a19061da4c61  /home/orbit/metrics-exporter-r3-disable-81337f55/rust/runtime-pin.json

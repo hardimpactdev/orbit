@@ -1,0 +1,27 @@
+sequenceDiagram
+  %% Design reference e41b21770bcdcebab1299b8476b61246484a48c5. See the paired brief for exact source blobs.
+  %% status: draft
+  %% command: internal · Conn launch dispatch
+  %% kind: conn.launch_dispatch
+  autonumber
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=executes tone=purple
+  %% lane T3 icon=server pill=target tone=amber
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>Durable worker
+  participant T3 as T3 server<br/>Scoped API
+  Note over GW: Commit dispatch once
+  %%> Requirements:
+  %%> - Under the parent lock, either cancellation or the immutable first-message handoff wins. Freeze exact server incarnation, project, thread, message and model under the attempt key.
+  GW->>EN: Bind the dispatch child
+  %%> How:
+  %%> - Use the persisted owner and parent relationship. Lease only the frozen scoped/private envelope to the typed worker.
+  EN->>T3: Send the frozen message
+  %%> How:
+  %%> - Provider-side correlation must pin message ID, thread and incarnation. Record the claim before dispatch. Bound candidate support requires accepted or authoritative unaccepted semantics.
+  EN->>T3: Read exact message on loss
+  %%> Retry:
+  %%> - Settlement queries the same server and thread. Incomplete or wrong incarnation stays unconfirmed. Neither cancellation nor a route switch may start another send.
+  Note over GW: Record acceptance
+  %%> Result:
+  %%> - Validate the bound receipt, erase the private copy and publish once from the accepted state. Late provider completion cannot replace a different attempt.

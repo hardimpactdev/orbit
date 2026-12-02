@@ -1,0 +1,1098 @@
+[
+  {
+    "body": {
+      "data": {
+        "assistance": null,
+        "attempts": 0,
+        "caller_node_id": null,
+        "caller_node_name": null,
+        "cancel_requested": false,
+        "created_at": "2026-12-02T02:19:34+00:00",
+        "current_step": null,
+        "current_step_observed_at": null,
+        "current_step_started_at": null,
+        "error": null,
+        "error_code": null,
+        "failed_step": null,
+        "finished_at": null,
+        "hold_wait_reason": null,
+        "id": 1,
+        "input": {
+          "enabled": false,
+          "exporter_address": "10.231.0.2",
+          "exporter_node_id": 2,
+          "metrics_address": null,
+          "runtime": null,
+          "scrape_wait": [
+            "timeout",
+            "60",
+            "sh",
+            "-c",
+            "until body=$(curl -fs \"$1\") && ! printf %s \"$body\" | grep -qF -- \"$2\"; do sleep 1; done; printf %s \"$body\"",
+            "scrape-wait",
+            "http://127.0.0.1:9090/api/v1/targets?state=active",
+            "\"10.231.0.2:9100\""
+          ],
+          "service": null,
+          "ssh_execution": {
+            "control_node_id": 1,
+            "identity_file": "/etc/orbit/swamp-role-worker/ssh-identity",
+            "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAf8haGPYEHLhjDiz6oa2VaknR7BoxZQD7jWD4DZsxOP md3-fixture-worker",
+            "target": {
+              "host": "10.231.0.2",
+              "host_keys": [
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJQCA9SO3f0fVoN4pgRk7HUzuFZ9b68nFo8fpLxXgb8T"
+              ],
+              "name": "target",
+              "node_id": 2,
+              "port": 22,
+              "user": "root"
+            }
+          }
+        },
+        "kind": "metrics.exporter_disable",
+        "overdue_since": null,
+        "poll_after_seconds": 2,
+        "ready_at": null,
+        "result": null,
+        "sequence": 1,
+        "started_at": null,
+        "status": "queued",
+        "target_id": 2,
+        "target_type": "metrics",
+        "triggered_by": "operator"
+      },
+      "meta": {
+        "request_id": "9f392d54-092c-4505-b368-76da7ca1bda3"
+      }
+    },
+    "key": "md3-stock05-stock-exporter-disable",
+    "method": "DELETE",
+    "path": "/api/v1/metrics/exporters/2",
+    "received_ns": 1951452209512826,
+    "request_id": "9f392d54-092c-4505-b368-76da7ca1bda3",
+    "response_request_id": "9f392d54-092c-4505-b368-76da7ca1bda3",
+    "started_ns": 1951451798893700,
+    "status": 202
+  },
+  {
+    "body": {
+      "data": {
+        "assistance": null,
+        "attempts": 0,
+        "caller_node_id": null,
+        "caller_node_name": null,
+        "cancel_requested": false,
+        "created_at": "2026-12-02T02:19:34+00:00",
+        "current_step": null,
+        "current_step_observed_at": null,
+        "current_step_started_at": null,
+        "error": null,
+        "error_code": null,
+        "failed_step": null,
+        "finished_at": null,
+        "hold_wait_reason": null,
+        "id": 1,
+        "input": {
+          "enabled": false,
+          "exporter_address": "10.231.0.2",
+          "exporter_node_id": 2,
+          "metrics_address": null,
+          "runtime": null,
+          "service": null
+        },
+        "kind": "metrics.exporter_disable",
+        "overdue_since": null,
+        "poll_after_seconds": 2,
+        "ready_at": null,
+        "result": null,
+        "sequence": 1,
+        "started_at": null,
+        "status": "queued",
+        "steps": [],
+        "target_id": 2,
+        "target_type": "metrics",
+        "triggered_by": "operator"
+      },
+      "meta": {
+        "request_id": "fc5a77f7-5d7a-422d-8762-b50bc7363eb2"
+      }
+    },
+    "key": null,
+    "method": "GET",
+    "path": "/api/v1/operations/1",
+    "received_ns": 1951452328739091,
+    "request_id": "fc5a77f7-5d7a-422d-8762-b50bc7363eb2",
+    "response_request_id": "fc5a77f7-5d7a-422d-8762-b50bc7363eb2",
+    "started_ns": 1951452209755012,
+    "status": 200
+  },
+  {
+    "body": {
+      "data": {
+        "assistance": null,
+        "attempts": 0,
+        "caller_node_id": null,
+        "caller_node_name": null,
+        "cancel_requested": false,
+        "created_at": "2026-12-02T02:19:34+00:00",
+        "current_step": null,
+        "current_step_observed_at": null,
+        "current_step_started_at": null,
+        "error": null,
+        "error_code": null,
+        "failed_step": null,
+        "finished_at": null,
+        "hold_wait_reason": null,
+        "id": 1,
+        "input": {
+          "enabled": false,
+          "exporter_address": "10.231.0.2",
+          "exporter_node_id": 2,
+          "metrics_address": null,
+          "runtime": null,
+          "service": null
+        },
+        "kind": "metrics.exporter_disable",
+        "overdue_since": null,
+        "poll_after_seconds": 2,
+        "ready_at": null,
+        "result": null,
+        "sequence": 1,
+        "started_at": null,
+        "status": "queued",
+        "steps": [],
+        "target_id": 2,
+        "target_type": "metrics",
+        "triggered_by": "operator"
+      },
+      "meta": {
+        "request_id": "0be1402a-4863-455a-a75e-bcbf9a33892b"
+      }
+    },
+    "key": null,
+    "method": "GET",
+    "path": "/api/v1/operations/1",
+    "received_ns": 1951452412806735,
+    "request_id": "0be1402a-4863-455a-a75e-bcbf9a33892b",
+    "response_request_id": "0be1402a-4863-455a-a75e-bcbf9a33892b",
+    "started_ns": 1951452379033555,
+    "status": 200
+  },
+  {
+    "body": {
+      "data": {
+        "assistance": null,
+        "attempts": 0,
+        "caller_node_id": null,
+        "caller_node_name": null,
+        "cancel_requested": false,
+        "created_at": "2026-12-02T02:19:34+00:00",
+        "current_step": null,
+        "current_step_observed_at": null,
+        "current_step_started_at": null,
+        "error": null,
+        "error_code": null,
+        "failed_step": null,
+        "finished_at": null,
+        "hold_wait_reason": null,
+        "id": 1,
+        "input": {
+          "enabled": false,
+          "exporter_address": "10.231.0.2",
+          "exporter_node_id": 2,
+          "metrics_address": null,
+          "runtime": null,
+          "service": null
+        },
+        "kind": "metrics.exporter_disable",
+        "overdue_since": null,
+        "poll_after_seconds": 2,
+        "ready_at": null,
+        "result": null,
+        "sequence": 1,
+        "started_at": null,
+        "status": "queued",
+        "steps": [],
+        "target_id": 2,
+        "target_type": "metrics",
+        "triggered_by": "operator"
+      },
+      "meta": {
+        "request_id": "fe094374-81ee-482f-b984-ecfbeabe4407"
+      }
+    },
+    "key": null,
+    "method": "GET",
+    "path": "/api/v1/operations/1",
+    "received_ns": 1951452495531759,
+    "request_id": "fe094374-81ee-482f-b984-ecfbeabe4407",
+    "response_request_id": "fe094374-81ee-482f-b984-ecfbeabe4407",
+    "started_ns": 1951452465052876,
+    "status": 200
+  },
+  {
+    "body": {
+      "data": {
+        "assistance": null,
+        "attempts": 0,
+        "caller_node_id": null,
+        "caller_node_name": null,
+        "cancel_requested": false,
+        "created_at": "2026-12-02T02:19:34+00:00",
+        "current_step": null,
+        "current_step_observed_at": null,
+        "current_step_started_at": null,
+        "error": null,
+        "error_code": null,
+        "failed_step": null,
+        "finished_at": null,
+        "hold_wait_reason": null,
+        "id": 1,
+        "input": {
+          "enabled": false,
+          "exporter_address": "10.231.0.2",
+          "exporter_node_id": 2,
+          "metrics_address": null,
+          "runtime": null,
+          "service": null
+        },
+        "kind": "metrics.exporter_disable",
+        "overdue_since": null,
+        "poll_after_seconds": 2,
+        "ready_at": null,
+        "result": null,
+        "sequence": 1,
+        "started_at": null,
+        "status": "queued",
+        "steps": [],
+        "target_id": 2,
+        "target_type": "metrics",
+        "triggered_by": "operator"
+      },
+      "meta": {
+        "request_id": "f38919a4-adaf-4f27-9beb-52037f788ff1"
+      }
+    },
+    "key": null,
+    "method": "GET",
+    "path": "/api/v1/operations/1",
+    "received_ns": 1951452595254704,
+    "request_id": "f38919a4-adaf-4f27-9beb-52037f788ff1",
+    "response_request_id": "f38919a4-adaf-4f27-9beb-52037f788ff1",
+    "started_ns": 1951452545858734,
+    "status": 200
+  },
+  {
+    "body": {
+      "data": {
+        "assistance": null,
+        "attempts": 0,
+        "caller_node_id": null,
+        "caller_node_name": null,
+        "cancel_requested": false,
+        "created_at": "2026-12-02T02:19:34+00:00",
+        "current_step": null,
+        "current_step_observed_at": null,
+        "current_step_started_at": null,
+        "error": null,
+        "error_code": null,
+        "failed_step": null,
+        "finished_at": null,
+        "hold_wait_reason": null,
+        "id": 1,
+        "input": {
+          "enabled": false,
+          "exporter_address": "10.231.0.2",
+          "exporter_node_id": 2,
+          "metrics_address": null,
+          "runtime": null,
+          "service": null
+        },
+        "kind": "metrics.exporter_disable",
+        "overdue_since": null,
+        "poll_after_seconds": 2,
+        "ready_at": null,
+        "result": null,
+        "sequence": 2,
+        "started_at": "2026-12-02T02:19:34+00:00",
+        "status": "running",
+        "steps": [],
+        "target_id": 2,
+        "target_type": "metrics",
+        "triggered_by": "operator"
+      },
+      "meta": {
+        "request_id": "22604bbc-196e-4375-99b5-4f933e38bd5d"
+      }
+    },
+    "key": null,
+    "method": "GET",
+    "path": "/api/v1/operations/1",
+    "received_ns": 1951452714782918,
+    "request_id": "22604bbc-196e-4375-99b5-4f933e38bd5d",
+    "response_request_id": "22604bbc-196e-4375-99b5-4f933e38bd5d",
+    "started_ns": 1951452647052730,
+    "status": 200
+  },
+  {
+    "body": {
+      "data": {
+        "assistance": null,
+        "attempts": 0,
+        "caller_node_id": null,
+        "caller_node_name": null,
+        "cancel_requested": false,
+        "created_at": "2026-12-02T02:19:34+00:00",
+        "current_step": null,
+        "current_step_observed_at": null,
+        "current_step_started_at": null,
+        "error": null,
+        "error_code": null,
+        "failed_step": null,
+        "finished_at": null,
+        "hold_wait_reason": null,
+        "id": 1,
+        "input": {
+          "enabled": false,
+          "exporter_address": "10.231.0.2",
+          "exporter_node_id": 2,
+          "metrics_address": null,
+          "runtime": null,
+          "service": null
+        },
+        "kind": "metrics.exporter_disable",
+        "overdue_since": null,
+        "poll_after_seconds": 2,
+        "ready_at": null,
+        "result": null,
+        "sequence": 3,
+        "started_at": "2026-12-02T02:19:34+00:00",
+        "status": "running",
+        "steps": [],
+        "target_id": 2,
+        "target_type": "metrics",
+        "triggered_by": "operator"
+      },
+      "meta": {
+        "request_id": "0c9feb5a-2d41-4e97-b1d2-226ed1b57b57"
+      }
+    },
+    "key": null,
+    "method": "GET",
+    "path": "/api/v1/operations/1",
+    "received_ns": 1951452827520717,
+    "request_id": "0c9feb5a-2d41-4e97-b1d2-226ed1b57b57",
+    "response_request_id": "0c9feb5a-2d41-4e97-b1d2-226ed1b57b57",
+    "started_ns": 1951452766327907,
+    "status": 200
+  },
+  {
+    "body": {
+      "data": {
+        "assistance": null,
+        "attempts": 0,
+        "caller_node_id": null,
+        "caller_node_name": null,
+        "cancel_requested": false,
+        "created_at": "2026-12-02T02:19:34+00:00",
+        "current_step": null,
+        "current_step_observed_at": null,
+        "current_step_started_at": null,
+        "error": null,
+        "error_code": null,
+        "failed_step": null,
+        "finished_at": null,
+        "hold_wait_reason": null,
+        "id": 1,
+        "input": {
+          "enabled": false,
+          "exporter_address": "10.231.0.2",
+          "exporter_node_id": 2,
+          "metrics_address": null,
+          "runtime": null,
+          "service": null
+        },
+        "kind": "metrics.exporter_disable",
+        "overdue_since": null,
+        "poll_after_seconds": 2,
+        "ready_at": null,
+        "result": null,
+        "sequence": 3,
+        "started_at": "2026-12-02T02:19:34+00:00",
+        "status": "running",
+        "steps": [],
+        "target_id": 2,
+        "target_type": "metrics",
+        "triggered_by": "operator"
+      },
+      "meta": {
+        "request_id": "d4f1a647-a1de-4739-a71d-5e2d39f77742"
+      }
+    },
+    "key": null,
+    "method": "GET",
+    "path": "/api/v1/operations/1",
+    "received_ns": 1951452920363185,
+    "request_id": "d4f1a647-a1de-4739-a71d-5e2d39f77742",
+    "response_request_id": "d4f1a647-a1de-4739-a71d-5e2d39f77742",
+    "started_ns": 1951452879889448,
+    "status": 200
+  },
+  {
+    "body": {
+      "data": {
+        "assistance": null,
+        "attempts": 0,
+        "caller_node_id": null,
+        "caller_node_name": null,
+        "cancel_requested": false,
+        "created_at": "2026-12-02T02:19:34+00:00",
+        "current_step": null,
+        "current_step_observed_at": null,
+        "current_step_started_at": null,
+        "error": null,
+        "error_code": null,
+        "failed_step": null,
+        "finished_at": null,
+        "hold_wait_reason": null,
+        "id": 1,
+        "input": {
+          "enabled": false,
+          "exporter_address": "10.231.0.2",
+          "exporter_node_id": 2,
+          "metrics_address": null,
+          "runtime": null,
+          "service": null
+        },
+        "kind": "metrics.exporter_disable",
+        "overdue_since": null,
+        "poll_after_seconds": 2,
+        "ready_at": null,
+        "result": null,
+        "sequence": 3,
+        "started_at": "2026-12-02T02:19:34+00:00",
+        "status": "running",
+        "steps": [],
+        "target_id": 2,
+        "target_type": "metrics",
+        "triggered_by": "operator"
+      },
+      "meta": {
+        "request_id": "ffb9cafd-51f4-4c48-afeb-899515095345"
+      }
+    },
+    "key": null,
+    "method": "GET",
+    "path": "/api/v1/operations/1",
+    "received_ns": 1951453015475220,
+    "request_id": "ffb9cafd-51f4-4c48-afeb-899515095345",
+    "response_request_id": "ffb9cafd-51f4-4c48-afeb-899515095345",
+    "started_ns": 1951452970746305,
+    "status": 200
+  },
+  {
+    "body": {
+      "data": {
+        "assistance": null,
+        "attempts": 0,
+        "caller_node_id": null,
+        "caller_node_name": null,
+        "cancel_requested": false,
+        "created_at": "2026-12-02T02:19:34+00:00",
+        "current_step": null,
+        "current_step_observed_at": null,
+        "current_step_started_at": null,
+        "error": null,
+        "error_code": null,
+        "failed_step": null,
+        "finished_at": null,
+        "hold_wait_reason": null,
+        "id": 1,
+        "input": {
+          "enabled": false,
+          "exporter_address": "10.231.0.2",
+          "exporter_node_id": 2,
+          "metrics_address": null,
+          "runtime": null,
+          "service": null
+        },
+        "kind": "metrics.exporter_disable",
+        "overdue_since": null,
+        "poll_after_seconds": 2,
+        "ready_at": null,
+        "result": null,
+        "sequence": 3,
+        "started_at": "2026-12-02T02:19:34+00:00",
+        "status": "running",
+        "steps": [],
+        "target_id": 2,
+        "target_type": "metrics",
+        "triggered_by": "operator"
+      },
+      "meta": {
+        "request_id": "15bd64ce-c3d5-4f88-8345-c6c9c6440089"
+      }
+    },
+    "key": null,
+    "method": "GET",
+    "path": "/api/v1/operations/1",
+    "received_ns": 1951453120679804,
+    "request_id": "15bd64ce-c3d5-4f88-8345-c6c9c6440089",
+    "response_request_id": "15bd64ce-c3d5-4f88-8345-c6c9c6440089",
+    "started_ns": 1951453065936568,
+    "status": 200
+  },
+  {
+    "body": {
+      "data": {
+        "assistance": null,
+        "attempts": 0,
+        "caller_node_id": null,
+        "caller_node_name": null,
+        "cancel_requested": false,
+        "created_at": "2026-12-02T02:19:34+00:00",
+        "current_step": null,
+        "current_step_observed_at": null,
+        "current_step_started_at": null,
+        "error": null,
+        "error_code": null,
+        "failed_step": null,
+        "finished_at": null,
+        "hold_wait_reason": null,
+        "id": 1,
+        "input": {
+          "enabled": false,
+          "exporter_address": "10.231.0.2",
+          "exporter_node_id": 2,
+          "metrics_address": null,
+          "runtime": null,
+          "service": null
+        },
+        "kind": "metrics.exporter_disable",
+        "overdue_since": null,
+        "poll_after_seconds": 2,
+        "ready_at": null,
+        "result": null,
+        "sequence": 3,
+        "started_at": "2026-12-02T02:19:34+00:00",
+        "status": "running",
+        "steps": [],
+        "target_id": 2,
+        "target_type": "metrics",
+        "triggered_by": "operator"
+      },
+      "meta": {
+        "request_id": "a943d168-a2e1-4c2c-b53c-c739aa4d0b8c"
+      }
+    },
+    "key": null,
+    "method": "GET",
+    "path": "/api/v1/operations/1",
+    "received_ns": 1951453206446339,
+    "request_id": "a943d168-a2e1-4c2c-b53c-c739aa4d0b8c",
+    "response_request_id": "a943d168-a2e1-4c2c-b53c-c739aa4d0b8c",
+    "started_ns": 1951453172058940,
+    "status": 200
+  },
+  {
+    "body": {
+      "data": {
+        "assistance": null,
+        "attempts": 0,
+        "caller_node_id": null,
+        "caller_node_name": null,
+        "cancel_requested": false,
+        "created_at": "2026-12-02T02:19:34+00:00",
+        "current_step": null,
+        "current_step_observed_at": null,
+        "current_step_started_at": null,
+        "error": null,
+        "error_code": null,
+        "failed_step": null,
+        "finished_at": null,
+        "hold_wait_reason": null,
+        "id": 1,
+        "input": {
+          "enabled": false,
+          "exporter_address": "10.231.0.2",
+          "exporter_node_id": 2,
+          "metrics_address": null,
+          "runtime": null,
+          "service": null
+        },
+        "kind": "metrics.exporter_disable",
+        "overdue_since": null,
+        "poll_after_seconds": 2,
+        "ready_at": null,
+        "result": null,
+        "sequence": 3,
+        "started_at": "2026-12-02T02:19:34+00:00",
+        "status": "running",
+        "steps": [],
+        "target_id": 2,
+        "target_type": "metrics",
+        "triggered_by": "operator"
+      },
+      "meta": {
+        "request_id": "5560958e-e742-4586-b7fc-93b9cf21ddcc"
+      }
+    },
+    "key": null,
+    "method": "GET",
+    "path": "/api/v1/operations/1",
+    "received_ns": 1951453295615455,
+    "request_id": "5560958e-e742-4586-b7fc-93b9cf21ddcc",
+    "response_request_id": "5560958e-e742-4586-b7fc-93b9cf21ddcc",
+    "started_ns": 1951453256823708,
+    "status": 200
+  },
+  {
+    "body": {
+      "data": {
+        "assistance": null,
+        "attempts": 0,
+        "caller_node_id": null,
+        "caller_node_name": null,
+        "cancel_requested": false,
+        "created_at": "2026-12-02T02:19:34+00:00",
+        "current_step": null,
+        "current_step_observed_at": null,
+        "current_step_started_at": null,
+        "error": null,
+        "error_code": null,
+        "failed_step": null,
+        "finished_at": null,
+        "hold_wait_reason": null,
+        "id": 1,
+        "input": {
+          "enabled": false,
+          "exporter_address": "10.231.0.2",
+          "exporter_node_id": 2,
+          "metrics_address": null,
+          "runtime": null,
+          "service": null
+        },
+        "kind": "metrics.exporter_disable",
+        "overdue_since": null,
+        "poll_after_seconds": 2,
+        "ready_at": null,
+        "result": null,
+        "sequence": 3,
+        "started_at": "2026-12-02T02:19:34+00:00",
+        "status": "running",
+        "steps": [],
+        "target_id": 2,
+        "target_type": "metrics",
+        "triggered_by": "operator"
+      },
+      "meta": {
+        "request_id": "cb8f05b8-2360-4bd1-b09f-2ab831b85bba"
+      }
+    },
+    "key": null,
+    "method": "GET",
+    "path": "/api/v1/operations/1",
+    "received_ns": 1951453379044005,
+    "request_id": "cb8f05b8-2360-4bd1-b09f-2ab831b85bba",
+    "response_request_id": "cb8f05b8-2360-4bd1-b09f-2ab831b85bba",
+    "started_ns": 1951453349344660,
+    "status": 200
+  },
+  {
+    "body": {
+      "data": {
+        "assistance": null,
+        "attempts": 0,
+        "caller_node_id": null,
+        "caller_node_name": null,
+        "cancel_requested": false,
+        "created_at": "2026-12-02T02:19:34+00:00",
+        "current_step": null,
+        "current_step_observed_at": null,
+        "current_step_started_at": null,
+        "error": null,
+        "error_code": null,
+        "failed_step": null,
+        "finished_at": null,
+        "hold_wait_reason": null,
+        "id": 1,
+        "input": {
+          "enabled": false,
+          "exporter_address": "10.231.0.2",
+          "exporter_node_id": 2,
+          "metrics_address": null,
+          "runtime": null,
+          "service": null
+        },
+        "kind": "metrics.exporter_disable",
+        "overdue_since": null,
+        "poll_after_seconds": 2,
+        "ready_at": null,
+        "result": null,
+        "sequence": 3,
+        "started_at": "2026-12-02T02:19:34+00:00",
+        "status": "running",
+        "steps": [],
+        "target_id": 2,
+        "target_type": "metrics",
+        "triggered_by": "operator"
+      },
+      "meta": {
+        "request_id": "822555a9-8ce7-405d-b3c0-6154de7327ff"
+      }
+    },
+    "key": null,
+    "method": "GET",
+    "path": "/api/v1/operations/1",
+    "received_ns": 1951453469855877,
+    "request_id": "822555a9-8ce7-405d-b3c0-6154de7327ff",
+    "response_request_id": "822555a9-8ce7-405d-b3c0-6154de7327ff",
+    "started_ns": 1951453429442033,
+    "status": 200
+  },
+  {
+    "body": {
+      "data": {
+        "assistance": null,
+        "attempts": 0,
+        "caller_node_id": null,
+        "caller_node_name": null,
+        "cancel_requested": false,
+        "created_at": "2026-12-02T02:19:34+00:00",
+        "current_step": null,
+        "current_step_observed_at": null,
+        "current_step_started_at": null,
+        "error": null,
+        "error_code": null,
+        "failed_step": null,
+        "finished_at": null,
+        "hold_wait_reason": null,
+        "id": 1,
+        "input": {
+          "enabled": false,
+          "exporter_address": "10.231.0.2",
+          "exporter_node_id": 2,
+          "metrics_address": null,
+          "runtime": null,
+          "service": null
+        },
+        "kind": "metrics.exporter_disable",
+        "overdue_since": null,
+        "poll_after_seconds": 2,
+        "ready_at": null,
+        "result": null,
+        "sequence": 3,
+        "started_at": "2026-12-02T02:19:34+00:00",
+        "status": "running",
+        "steps": [],
+        "target_id": 2,
+        "target_type": "metrics",
+        "triggered_by": "operator"
+      },
+      "meta": {
+        "request_id": "51ca3b31-ad4b-4a66-82d1-ff89039dd03d"
+      }
+    },
+    "key": null,
+    "method": "GET",
+    "path": "/api/v1/operations/1",
+    "received_ns": 1951453550097020,
+    "request_id": "51ca3b31-ad4b-4a66-82d1-ff89039dd03d",
+    "response_request_id": "51ca3b31-ad4b-4a66-82d1-ff89039dd03d",
+    "started_ns": 1951453520267861,
+    "status": 200
+  },
+  {
+    "body": {
+      "data": {
+        "assistance": null,
+        "attempts": 0,
+        "caller_node_id": null,
+        "caller_node_name": null,
+        "cancel_requested": false,
+        "created_at": "2026-12-02T02:19:34+00:00",
+        "current_step": null,
+        "current_step_observed_at": null,
+        "current_step_started_at": null,
+        "error": null,
+        "error_code": null,
+        "failed_step": null,
+        "finished_at": null,
+        "hold_wait_reason": null,
+        "id": 1,
+        "input": {
+          "enabled": false,
+          "exporter_address": "10.231.0.2",
+          "exporter_node_id": 2,
+          "metrics_address": null,
+          "runtime": null,
+          "service": null
+        },
+        "kind": "metrics.exporter_disable",
+        "overdue_since": null,
+        "poll_after_seconds": 2,
+        "ready_at": null,
+        "result": null,
+        "sequence": 3,
+        "started_at": "2026-12-02T02:19:34+00:00",
+        "status": "running",
+        "steps": [],
+        "target_id": 2,
+        "target_type": "metrics",
+        "triggered_by": "operator"
+      },
+      "meta": {
+        "request_id": "f5999965-1d17-4f4d-8a95-844e22b0dafe"
+      }
+    },
+    "key": null,
+    "method": "GET",
+    "path": "/api/v1/operations/1",
+    "received_ns": 1951453626639033,
+    "request_id": "f5999965-1d17-4f4d-8a95-844e22b0dafe",
+    "response_request_id": "f5999965-1d17-4f4d-8a95-844e22b0dafe",
+    "started_ns": 1951453600521327,
+    "status": 200
+  },
+  {
+    "body": {
+      "data": {
+        "assistance": null,
+        "attempts": 0,
+        "caller_node_id": null,
+        "caller_node_name": null,
+        "cancel_requested": false,
+        "created_at": "2026-12-02T02:19:34+00:00",
+        "current_step": null,
+        "current_step_observed_at": null,
+        "current_step_started_at": null,
+        "error": null,
+        "error_code": null,
+        "failed_step": null,
+        "finished_at": null,
+        "hold_wait_reason": null,
+        "id": 1,
+        "input": {
+          "enabled": false,
+          "exporter_address": "10.231.0.2",
+          "exporter_node_id": 2,
+          "metrics_address": null,
+          "runtime": null,
+          "service": null
+        },
+        "kind": "metrics.exporter_disable",
+        "overdue_since": null,
+        "poll_after_seconds": 2,
+        "ready_at": null,
+        "result": null,
+        "sequence": 3,
+        "started_at": "2026-12-02T02:19:34+00:00",
+        "status": "running",
+        "steps": [],
+        "target_id": 2,
+        "target_type": "metrics",
+        "triggered_by": "operator"
+      },
+      "meta": {
+        "request_id": "7c6a8046-8a83-419c-b76f-d2518d86a19a"
+      }
+    },
+    "key": null,
+    "method": "GET",
+    "path": "/api/v1/operations/1",
+    "received_ns": 1951453712045599,
+    "request_id": "7c6a8046-8a83-419c-b76f-d2518d86a19a",
+    "response_request_id": "7c6a8046-8a83-419c-b76f-d2518d86a19a",
+    "started_ns": 1951453677466890,
+    "status": 200
+  },
+  {
+    "body": {
+      "data": {
+        "assistance": null,
+        "attempts": 0,
+        "caller_node_id": null,
+        "caller_node_name": null,
+        "cancel_requested": false,
+        "created_at": "2026-12-02T02:19:34+00:00",
+        "current_step": null,
+        "current_step_observed_at": null,
+        "current_step_started_at": null,
+        "error": null,
+        "error_code": null,
+        "failed_step": null,
+        "finished_at": null,
+        "hold_wait_reason": null,
+        "id": 1,
+        "input": {
+          "enabled": false,
+          "exporter_address": "10.231.0.2",
+          "exporter_node_id": 2,
+          "metrics_address": null,
+          "runtime": null,
+          "service": null
+        },
+        "kind": "metrics.exporter_disable",
+        "overdue_since": null,
+        "poll_after_seconds": 2,
+        "ready_at": null,
+        "result": null,
+        "sequence": 3,
+        "started_at": "2026-12-02T02:19:34+00:00",
+        "status": "running",
+        "steps": [],
+        "target_id": 2,
+        "target_type": "metrics",
+        "triggered_by": "operator"
+      },
+      "meta": {
+        "request_id": "5fe267a2-5659-4e40-b558-ba485bfca9f5"
+      }
+    },
+    "key": null,
+    "method": "GET",
+    "path": "/api/v1/operations/1",
+    "received_ns": 1951453796949288,
+    "request_id": "5fe267a2-5659-4e40-b558-ba485bfca9f5",
+    "response_request_id": "5fe267a2-5659-4e40-b558-ba485bfca9f5",
+    "started_ns": 1951453762491848,
+    "status": 200
+  },
+  {
+    "body": {
+      "data": {
+        "assistance": null,
+        "attempts": 0,
+        "caller_node_id": null,
+        "caller_node_name": null,
+        "cancel_requested": false,
+        "created_at": "2026-12-02T02:19:34+00:00",
+        "current_step": null,
+        "current_step_observed_at": null,
+        "current_step_started_at": null,
+        "error": null,
+        "error_code": null,
+        "failed_step": null,
+        "finished_at": "2026-12-02T02:19:35+00:00",
+        "hold_wait_reason": null,
+        "id": 1,
+        "input": {
+          "enabled": false,
+          "exporter_address": "10.231.0.2",
+          "exporter_node_id": 2,
+          "metrics_address": null,
+          "runtime": null,
+          "service": null
+        },
+        "kind": "metrics.exporter_disable",
+        "overdue_since": null,
+        "poll_after_seconds": null,
+        "ready_at": null,
+        "result": {
+          "node_id": 2,
+          "preference_only": true,
+          "status": "disabled"
+        },
+        "sequence": 4,
+        "started_at": "2026-12-02T02:19:34+00:00",
+        "status": "succeeded",
+        "steps": [],
+        "target_id": 2,
+        "target_type": "metrics",
+        "triggered_by": "operator"
+      },
+      "meta": {
+        "request_id": "f6ba2a03-62f6-476d-b84e-1a478724754b"
+      }
+    },
+    "key": null,
+    "method": "GET",
+    "path": "/api/v1/operations/1",
+    "received_ns": 1951453886838391,
+    "request_id": "f6ba2a03-62f6-476d-b84e-1a478724754b",
+    "response_request_id": "f6ba2a03-62f6-476d-b84e-1a478724754b",
+    "started_ns": 1951453848144488,
+    "status": 200
+  },
+  {
+    "body": {
+      "data": {
+        "assistance": null,
+        "attempts": 0,
+        "caller_node_id": null,
+        "caller_node_name": null,
+        "cancel_requested": false,
+        "created_at": "2026-12-02T02:19:34+00:00",
+        "current_step": null,
+        "current_step_observed_at": null,
+        "current_step_started_at": null,
+        "error": null,
+        "error_code": null,
+        "failed_step": null,
+        "finished_at": "2026-12-02T02:19:35+00:00",
+        "hold_wait_reason": null,
+        "id": 1,
+        "input": {
+          "enabled": false,
+          "exporter_address": "10.231.0.2",
+          "exporter_node_id": 2,
+          "metrics_address": null,
+          "runtime": null,
+          "scrape_wait": [
+            "timeout",
+            "60",
+            "sh",
+            "-c",
+            "until body=$(curl -fs \"$1\") && ! printf %s \"$body\" | grep -qF -- \"$2\"; do sleep 1; done; printf %s \"$body\"",
+            "scrape-wait",
+            "http://127.0.0.1:9090/api/v1/targets?state=active",
+            "\"10.231.0.2:9100\""
+          ],
+          "service": null,
+          "ssh_execution": {
+            "control_node_id": 1,
+            "identity_file": "/etc/orbit/swamp-role-worker/ssh-identity",
+            "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAf8haGPYEHLhjDiz6oa2VaknR7BoxZQD7jWD4DZsxOP md3-fixture-worker",
+            "target": {
+              "host": "10.231.0.2",
+              "host_keys": [
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJQCA9SO3f0fVoN4pgRk7HUzuFZ9b68nFo8fpLxXgb8T"
+              ],
+              "name": "target",
+              "node_id": 2,
+              "port": 22,
+              "user": "root"
+            }
+          }
+        },
+        "kind": "metrics.exporter_disable",
+        "overdue_since": null,
+        "poll_after_seconds": null,
+        "ready_at": null,
+        "result": {
+          "node_id": 2,
+          "preference_only": true,
+          "status": "disabled"
+        },
+        "sequence": 4,
+        "started_at": "2026-12-02T02:19:34+00:00",
+        "status": "succeeded",
+        "target_id": 2,
+        "target_type": "metrics",
+        "triggered_by": "operator"
+      },
+      "meta": {
+        "request_id": "217fdacb-e2bc-4160-abe1-1ff9dc6cca92"
+      }
+    },
+    "key": "md3-stock05-stock-exporter-disable",
+    "method": "DELETE",
+    "path": "/api/v1/metrics/exporters/2",
+    "received_ns": 1951453918184478,
+    "request_id": "217fdacb-e2bc-4160-abe1-1ff9dc6cca92",
+    "response_request_id": "217fdacb-e2bc-4160-abe1-1ff9dc6cca92",
+    "started_ns": 1951453887211854,
+    "status": 202
+  }
+]

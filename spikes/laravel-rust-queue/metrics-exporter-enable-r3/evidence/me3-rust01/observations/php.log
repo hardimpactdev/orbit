@@ -1,0 +1,13 @@
+[Wed Dec  2 02:34:34 2026] PHP 8.5.13 Development Server (http://127.0.0.1:18443) started
+[Wed Dec  2 02:34:34 2026] 127.0.0.1:46700 Accepted
+[Wed Dec  2 02:34:34 2026] 127.0.0.1:46700 [200]: GET /up
+[Wed Dec  2 02:34:34 2026] 127.0.0.1:46700 Closing
+[Wed Dec  2 02:34:35 2026] 127.0.0.1:57106 Accepted
+[Wed Dec  2 02:34:36 2026] 127.0.0.1:57106 [202]: PUT /api/v1/metrics/exporters/2
+[Wed Dec  2 02:34:36 2026] 127.0.0.1:57106 Closing
+[Wed Dec  2 02:34:36 2026] 127.0.0.1:57118 Accepted
+[Wed Dec  2 02:34:36 2026] 127.0.0.1:57118 [200]: GET /api/v1/operations/1
+[Wed Dec  2 02:34:36 2026] 127.0.0.1:57118 Closing
+[Wed Dec  2 02:34:36 2026] 127.0.0.1:57124 Accepted
+[Wed Dec  2 02:34:36 2026] 127.0.0.1:57124 [202]: PUT /api/v1/metrics/exporters/2
+[Wed Dec  2 02:34:36 2026] 127.0.0.1:57124 Closing

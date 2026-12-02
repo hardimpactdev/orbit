@@ -1,0 +1,1082 @@
+id: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+workflowName: vault-retention-native
+status: succeeded
+startedAt: "2026-12-02T01:26:09.121Z"
+completedAt: "2026-12-02T01:26:16.003Z"
+jobs:
+- jobName: setup
+  status: succeeded
+  startedAt: "2026-12-02T01:26:09.146Z"
+  completedAt: "2026-12-02T01:26:09.739Z"
+  steps:
+  - stepName: verify-fixture
+    status: succeeded
+    startedAt: "2026-12-02T01:26:09.148Z"
+    completedAt: "2026-12-02T01:26:09.702Z"
+    output:
+      type: model_method
+      model: vrt-pins-vrust01
+      method: execute
+      resources:
+        result:
+          result:
+            id: 164ccb2e-801d-4c89-83cb-8e3d8a0bdf87
+            name: result
+            version: 1
+            isLatest: true
+            createdAt: "2026-12-02T01:26:09.685Z"
+            namespace: ""
+            attributes: null
+            tags:
+              type: resource
+              specName: result
+              modelName: vrt-pins-vrust01
+              source: step-output
+              workflow: vault-retention-native
+              workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+              workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+              job: setup
+              step: verify-fixture
+              initiatedBy: "user:nckrtl"
+              _swamp.kind: resource
+            modelName: vrt-pins-vrust01
+            modelId: a7234172-1d23-49a3-aa02-f550f3f6fccd
+            modelType: command/shell
+            specName: result
+            dataType: resource
+            contentType: application/json
+            lifetime: infinite
+            garbageCollection: 10
+            lifecycle: active
+            ownerType: model-method
+            streaming: false
+            size: 1046
+            content: null
+            path: ""
+            ownerRef: a7234172-1d23-49a3-aa02-f550f3f6fccd
+            workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+            workflowName: vault-retention-native
+            jobName: setup
+            stepName: verify-fixture
+            source: step-output
+      files:
+        log:
+          log:
+            id: 7973b385-ee7e-469b-9592-1c3d71b1e14f
+            version: 1
+            createdAt: "2026-12-02T01:26:09.685Z"
+            path: /home/orbit/vrt-ac54-6b0f2cdd/repo/.swamp/data/command/shell/a7234172-1d23-49a3-aa02-f550f3f6fccd/log/1/raw
+            size: 864
+            contentType: text/plain
+      dataArtifacts:
+      - dataId: 164ccb2e-801d-4c89-83cb-8e3d8a0bdf87
+        name: result
+        version: 1
+        tags:
+          type: resource
+          specName: result
+          modelName: vrt-pins-vrust01
+          source: step-output
+          workflow: vault-retention-native
+          workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+          workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+          job: setup
+          step: verify-fixture
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: resource
+      - dataId: 7973b385-ee7e-469b-9592-1c3d71b1e14f
+        name: log
+        version: 1
+        tags:
+          type: file
+          specName: log
+          modelName: vrt-pins-vrust01
+          source: step-output
+          workflow: vault-retention-native
+          workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+          workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+          job: setup
+          step: verify-fixture
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: file
+      - dataId: 05ad0ce1-4b7d-425c-8188-20392e4eafb3
+        name: report-swamp-method-summary
+        version: 1
+        tags:
+          type: report
+          reportName: "@swamp/method-summary"
+          reportScope: method
+          modelName: vrt-pins-vrust01
+      - dataId: 04c11f91-fac6-4ecd-bb6a-dcb56f569126
+        name: report-swamp-method-summary-json
+        version: 1
+        tags:
+          type: report
+          reportName: "@swamp/method-summary"
+          reportScope: method
+          modelName: vrt-pins-vrust01
+      dataHandles:
+      - name: result
+        specName: result
+        kind: resource
+        dataId: 164ccb2e-801d-4c89-83cb-8e3d8a0bdf87
+        version: 1
+        size: 1046
+        tags:
+          type: resource
+          specName: result
+          modelName: vrt-pins-vrust01
+          source: step-output
+          workflow: vault-retention-native
+          workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+          workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+          job: setup
+          step: verify-fixture
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: resource
+        metadata:
+          contentType: application/json
+          lifetime: infinite
+          garbageCollection: 10
+          streaming: false
+          tags:
+            type: resource
+            specName: result
+            modelName: vrt-pins-vrust01
+            source: step-output
+            workflow: vault-retention-native
+            workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+            workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+            job: setup
+            step: verify-fixture
+            initiatedBy: "user:nckrtl"
+            _swamp.kind: resource
+          ownerDefinition:
+            ownerType: model-method
+            ownerRef: a7234172-1d23-49a3-aa02-f550f3f6fccd
+            workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+            workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+            workflowName: vault-retention-native
+            jobName: setup
+            stepName: verify-fixture
+            source: step-output
+        attributes: null
+      - name: log
+        specName: log
+        kind: file
+        dataId: 7973b385-ee7e-469b-9592-1c3d71b1e14f
+        version: 1
+        size: 864
+        tags:
+          type: file
+          specName: log
+          modelName: vrt-pins-vrust01
+          source: step-output
+          workflow: vault-retention-native
+          workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+          workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+          job: setup
+          step: verify-fixture
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: file
+        metadata:
+          contentType: text/plain
+          lifetime: infinite
+          garbageCollection: 10
+          streaming: true
+          tags:
+            type: file
+            specName: log
+            modelName: vrt-pins-vrust01
+            source: step-output
+            workflow: vault-retention-native
+            workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+            workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+            job: setup
+            step: verify-fixture
+            initiatedBy: "user:nckrtl"
+            _swamp.kind: file
+          ownerDefinition:
+            ownerType: model-method
+            ownerRef: a7234172-1d23-49a3-aa02-f550f3f6fccd
+            workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+            workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+            workflowName: vault-retention-native
+            jobName: setup
+            stepName: verify-fixture
+            source: step-output
+    dataArtifacts:
+    - dataId: 164ccb2e-801d-4c89-83cb-8e3d8a0bdf87
+      name: result
+      version: 1
+      tags:
+        type: resource
+        specName: result
+        modelName: vrt-pins-vrust01
+        source: step-output
+        workflow: vault-retention-native
+        workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+        workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+        job: setup
+        step: verify-fixture
+        initiatedBy: "user:nckrtl"
+        _swamp.kind: resource
+    - dataId: 7973b385-ee7e-469b-9592-1c3d71b1e14f
+      name: log
+      version: 1
+      tags:
+        type: file
+        specName: log
+        modelName: vrt-pins-vrust01
+        source: step-output
+        workflow: vault-retention-native
+        workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+        workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+        job: setup
+        step: verify-fixture
+        initiatedBy: "user:nckrtl"
+        _swamp.kind: file
+    - dataId: 05ad0ce1-4b7d-425c-8188-20392e4eafb3
+      name: report-swamp-method-summary
+      version: 1
+      tags:
+        type: report
+        reportName: "@swamp/method-summary"
+        reportScope: method
+        modelName: vrt-pins-vrust01
+    - dataId: 04c11f91-fac6-4ecd-bb6a-dcb56f569126
+      name: report-swamp-method-summary-json
+      version: 1
+      tags:
+        type: report
+        reportName: "@swamp/method-summary"
+        reportScope: method
+        modelName: vrt-pins-vrust01
+  - stepName: source-and-tools-pinned
+    status: succeeded
+    startedAt: "2026-12-02T01:26:09.704Z"
+    completedAt: "2026-12-02T01:26:09.738Z"
+    assertResult:
+      passed: true
+      expr: "steps[\"verify-fixture\"].outputs.stdout.contains(\"fixture_pins_verified=yes owner=\" + inputs.owner) && ((inputs.owner == \"php\" &&\n  steps[\"verify-fixture\"].outputs.stdout.contains(\"e41b21770bcdcebab1299b8476b61246484a48c5\\n9eff45ab63e840896b7750125e58d598664ba0de\")) ||\n (inputs.owner == \"rust\" &&\n  steps[\"verify-fixture\"].outputs.stdout.contains(\"af927a7b686d6c4ea130398b3432e08fc1b03589\\n4adc809207b1cba3ca4b3a3cfd98747e13370944\")))"
+      message: "The staged Gateway must match the pinned commit and tree for this leg."
+      severity: high
+- jobName: retention
+  status: succeeded
+  startedAt: "2026-12-02T01:26:09.741Z"
+  completedAt: "2026-12-02T01:26:15.823Z"
+  steps:
+  - stepName: observe-and-delete
+    status: succeeded
+    startedAt: "2026-12-02T01:26:09.741Z"
+    completedAt: "2026-12-02T01:26:15.702Z"
+    output:
+      type: model_method
+      model: vrt-delete-vrust01
+      method: execute
+      resources:
+        result:
+          result:
+            id: 77e4795f-f60e-418e-a3b6-ac66a1cf49aa
+            name: result
+            version: 1
+            isLatest: true
+            createdAt: "2026-12-02T01:26:15.688Z"
+            namespace: ""
+            attributes: null
+            tags:
+              type: resource
+              specName: result
+              modelName: vrt-delete-vrust01
+              source: step-output
+              workflow: vault-retention-native
+              workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+              workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+              job: retention
+              step: observe-and-delete
+              initiatedBy: "user:nckrtl"
+              _swamp.kind: resource
+            modelName: vrt-delete-vrust01
+            modelId: e1fb11fe-ceae-46d1-939d-90b59cf7c315
+            modelType: command/shell
+            specName: result
+            dataType: resource
+            contentType: application/json
+            lifetime: infinite
+            garbageCollection: 10
+            lifecycle: active
+            ownerType: model-method
+            streaming: false
+            size: 5614
+            content: null
+            path: ""
+            ownerRef: e1fb11fe-ceae-46d1-939d-90b59cf7c315
+            workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+            workflowName: vault-retention-native
+            jobName: retention
+            stepName: observe-and-delete
+            source: step-output
+      files:
+        log:
+          log:
+            id: 3bab47c5-ac98-4e15-a699-0f02a1b2125c
+            version: 1
+            createdAt: "2026-12-02T01:26:15.688Z"
+            path: /home/orbit/vrt-ac54-6b0f2cdd/repo/.swamp/data/command/shell/e1fb11fe-ceae-46d1-939d-90b59cf7c315/log/1/raw
+            size: 4982
+            contentType: text/plain
+      dataArtifacts:
+      - dataId: 77e4795f-f60e-418e-a3b6-ac66a1cf49aa
+        name: result
+        version: 1
+        tags:
+          type: resource
+          specName: result
+          modelName: vrt-delete-vrust01
+          source: step-output
+          workflow: vault-retention-native
+          workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+          workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+          job: retention
+          step: observe-and-delete
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: resource
+      - dataId: 3bab47c5-ac98-4e15-a699-0f02a1b2125c
+        name: log
+        version: 1
+        tags:
+          type: file
+          specName: log
+          modelName: vrt-delete-vrust01
+          source: step-output
+          workflow: vault-retention-native
+          workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+          workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+          job: retention
+          step: observe-and-delete
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: file
+      - dataId: 10a2433b-3751-4204-a877-e180256cda6f
+        name: report-swamp-method-summary
+        version: 1
+        tags:
+          type: report
+          reportName: "@swamp/method-summary"
+          reportScope: method
+          modelName: vrt-delete-vrust01
+      - dataId: 6a2e331b-e2a6-42ad-b650-3371c6a8611a
+        name: report-swamp-method-summary-json
+        version: 1
+        tags:
+          type: report
+          reportName: "@swamp/method-summary"
+          reportScope: method
+          modelName: vrt-delete-vrust01
+      dataHandles:
+      - name: result
+        specName: result
+        kind: resource
+        dataId: 77e4795f-f60e-418e-a3b6-ac66a1cf49aa
+        version: 1
+        size: 5614
+        tags:
+          type: resource
+          specName: result
+          modelName: vrt-delete-vrust01
+          source: step-output
+          workflow: vault-retention-native
+          workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+          workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+          job: retention
+          step: observe-and-delete
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: resource
+        metadata:
+          contentType: application/json
+          lifetime: infinite
+          garbageCollection: 10
+          streaming: false
+          tags:
+            type: resource
+            specName: result
+            modelName: vrt-delete-vrust01
+            source: step-output
+            workflow: vault-retention-native
+            workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+            workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+            job: retention
+            step: observe-and-delete
+            initiatedBy: "user:nckrtl"
+            _swamp.kind: resource
+          ownerDefinition:
+            ownerType: model-method
+            ownerRef: e1fb11fe-ceae-46d1-939d-90b59cf7c315
+            workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+            workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+            workflowName: vault-retention-native
+            jobName: retention
+            stepName: observe-and-delete
+            source: step-output
+        attributes: null
+      - name: log
+        specName: log
+        kind: file
+        dataId: 3bab47c5-ac98-4e15-a699-0f02a1b2125c
+        version: 1
+        size: 4982
+        tags:
+          type: file
+          specName: log
+          modelName: vrt-delete-vrust01
+          source: step-output
+          workflow: vault-retention-native
+          workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+          workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+          job: retention
+          step: observe-and-delete
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: file
+        metadata:
+          contentType: text/plain
+          lifetime: infinite
+          garbageCollection: 10
+          streaming: true
+          tags:
+            type: file
+            specName: log
+            modelName: vrt-delete-vrust01
+            source: step-output
+            workflow: vault-retention-native
+            workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+            workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+            job: retention
+            step: observe-and-delete
+            initiatedBy: "user:nckrtl"
+            _swamp.kind: file
+          ownerDefinition:
+            ownerType: model-method
+            ownerRef: e1fb11fe-ceae-46d1-939d-90b59cf7c315
+            workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+            workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+            workflowName: vault-retention-native
+            jobName: retention
+            stepName: observe-and-delete
+            source: step-output
+    dataArtifacts:
+    - dataId: 77e4795f-f60e-418e-a3b6-ac66a1cf49aa
+      name: result
+      version: 1
+      tags:
+        type: resource
+        specName: result
+        modelName: vrt-delete-vrust01
+        source: step-output
+        workflow: vault-retention-native
+        workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+        workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+        job: retention
+        step: observe-and-delete
+        initiatedBy: "user:nckrtl"
+        _swamp.kind: resource
+    - dataId: 3bab47c5-ac98-4e15-a699-0f02a1b2125c
+      name: log
+      version: 1
+      tags:
+        type: file
+        specName: log
+        modelName: vrt-delete-vrust01
+        source: step-output
+        workflow: vault-retention-native
+        workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+        workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+        job: retention
+        step: observe-and-delete
+        initiatedBy: "user:nckrtl"
+        _swamp.kind: file
+    - dataId: 10a2433b-3751-4204-a877-e180256cda6f
+      name: report-swamp-method-summary
+      version: 1
+      tags:
+        type: report
+        reportName: "@swamp/method-summary"
+        reportScope: method
+        modelName: vrt-delete-vrust01
+    - dataId: 6a2e331b-e2a6-42ad-b650-3371c6a8611a
+      name: report-swamp-method-summary-json
+      version: 1
+      tags:
+        type: report
+        reportName: "@swamp/method-summary"
+        reportScope: method
+        modelName: vrt-delete-vrust01
+  - stepName: compare-observations
+    status: succeeded
+    startedAt: "2026-12-02T01:26:15.704Z"
+    completedAt: "2026-12-02T01:26:15.816Z"
+    output:
+      type: model_method
+      model: vrt-compare-vrust01
+      method: execute
+      resources:
+        result:
+          result:
+            id: d9cbc052-7c57-4450-b371-c8facfae08c4
+            name: result
+            version: 1
+            isLatest: true
+            createdAt: "2026-12-02T01:26:15.802Z"
+            namespace: ""
+            attributes: null
+            tags:
+              type: resource
+              specName: result
+              modelName: vrt-compare-vrust01
+              source: step-output
+              workflow: vault-retention-native
+              workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+              workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+              job: retention
+              step: compare-observations
+              initiatedBy: "user:nckrtl"
+              _swamp.kind: resource
+            modelName: vrt-compare-vrust01
+            modelId: a8f6d6c3-14ca-4317-ad0b-ed6d25204a9d
+            modelType: command/shell
+            specName: result
+            dataType: resource
+            contentType: application/json
+            lifetime: infinite
+            garbageCollection: 10
+            lifecycle: active
+            ownerType: model-method
+            streaming: false
+            size: 570
+            content: null
+            path: ""
+            ownerRef: a8f6d6c3-14ca-4317-ad0b-ed6d25204a9d
+            workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+            workflowName: vault-retention-native
+            jobName: retention
+            stepName: compare-observations
+            source: step-output
+      files:
+        log:
+          log:
+            id: dcd79f87-41b9-44cf-98b7-6844d0282888
+            version: 1
+            createdAt: "2026-12-02T01:26:15.802Z"
+            path: /home/orbit/vrt-ac54-6b0f2cdd/repo/.swamp/data/command/shell/a8f6d6c3-14ca-4317-ad0b-ed6d25204a9d/log/1/raw
+            size: 370
+            contentType: text/plain
+      dataArtifacts:
+      - dataId: d9cbc052-7c57-4450-b371-c8facfae08c4
+        name: result
+        version: 1
+        tags:
+          type: resource
+          specName: result
+          modelName: vrt-compare-vrust01
+          source: step-output
+          workflow: vault-retention-native
+          workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+          workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+          job: retention
+          step: compare-observations
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: resource
+      - dataId: dcd79f87-41b9-44cf-98b7-6844d0282888
+        name: log
+        version: 1
+        tags:
+          type: file
+          specName: log
+          modelName: vrt-compare-vrust01
+          source: step-output
+          workflow: vault-retention-native
+          workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+          workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+          job: retention
+          step: compare-observations
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: file
+      - dataId: fb684c9c-0d8b-4dca-b899-3be308cecde8
+        name: report-swamp-method-summary
+        version: 1
+        tags:
+          type: report
+          reportName: "@swamp/method-summary"
+          reportScope: method
+          modelName: vrt-compare-vrust01
+      - dataId: 920a9337-e6cf-4e68-acd1-34c0a7cce31b
+        name: report-swamp-method-summary-json
+        version: 1
+        tags:
+          type: report
+          reportName: "@swamp/method-summary"
+          reportScope: method
+          modelName: vrt-compare-vrust01
+      dataHandles:
+      - name: result
+        specName: result
+        kind: resource
+        dataId: d9cbc052-7c57-4450-b371-c8facfae08c4
+        version: 1
+        size: 570
+        tags:
+          type: resource
+          specName: result
+          modelName: vrt-compare-vrust01
+          source: step-output
+          workflow: vault-retention-native
+          workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+          workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+          job: retention
+          step: compare-observations
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: resource
+        metadata:
+          contentType: application/json
+          lifetime: infinite
+          garbageCollection: 10
+          streaming: false
+          tags:
+            type: resource
+            specName: result
+            modelName: vrt-compare-vrust01
+            source: step-output
+            workflow: vault-retention-native
+            workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+            workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+            job: retention
+            step: compare-observations
+            initiatedBy: "user:nckrtl"
+            _swamp.kind: resource
+          ownerDefinition:
+            ownerType: model-method
+            ownerRef: a8f6d6c3-14ca-4317-ad0b-ed6d25204a9d
+            workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+            workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+            workflowName: vault-retention-native
+            jobName: retention
+            stepName: compare-observations
+            source: step-output
+        attributes: null
+      - name: log
+        specName: log
+        kind: file
+        dataId: dcd79f87-41b9-44cf-98b7-6844d0282888
+        version: 1
+        size: 370
+        tags:
+          type: file
+          specName: log
+          modelName: vrt-compare-vrust01
+          source: step-output
+          workflow: vault-retention-native
+          workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+          workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+          job: retention
+          step: compare-observations
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: file
+        metadata:
+          contentType: text/plain
+          lifetime: infinite
+          garbageCollection: 10
+          streaming: true
+          tags:
+            type: file
+            specName: log
+            modelName: vrt-compare-vrust01
+            source: step-output
+            workflow: vault-retention-native
+            workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+            workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+            job: retention
+            step: compare-observations
+            initiatedBy: "user:nckrtl"
+            _swamp.kind: file
+          ownerDefinition:
+            ownerType: model-method
+            ownerRef: a8f6d6c3-14ca-4317-ad0b-ed6d25204a9d
+            workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+            workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+            workflowName: vault-retention-native
+            jobName: retention
+            stepName: compare-observations
+            source: step-output
+    dataArtifacts:
+    - dataId: d9cbc052-7c57-4450-b371-c8facfae08c4
+      name: result
+      version: 1
+      tags:
+        type: resource
+        specName: result
+        modelName: vrt-compare-vrust01
+        source: step-output
+        workflow: vault-retention-native
+        workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+        workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+        job: retention
+        step: compare-observations
+        initiatedBy: "user:nckrtl"
+        _swamp.kind: resource
+    - dataId: dcd79f87-41b9-44cf-98b7-6844d0282888
+      name: log
+      version: 1
+      tags:
+        type: file
+        specName: log
+        modelName: vrt-compare-vrust01
+        source: step-output
+        workflow: vault-retention-native
+        workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+        workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+        job: retention
+        step: compare-observations
+        initiatedBy: "user:nckrtl"
+        _swamp.kind: file
+    - dataId: fb684c9c-0d8b-4dca-b899-3be308cecde8
+      name: report-swamp-method-summary
+      version: 1
+      tags:
+        type: report
+        reportName: "@swamp/method-summary"
+        reportScope: method
+        modelName: vrt-compare-vrust01
+    - dataId: 920a9337-e6cf-4e68-acd1-34c0a7cce31b
+      name: report-swamp-method-summary-json
+      version: 1
+      tags:
+        type: report
+        reportName: "@swamp/method-summary"
+        reportScope: method
+        modelName: vrt-compare-vrust01
+  - stepName: terminal-202-and-keyed-replay
+    status: succeeded
+    startedAt: "2026-12-02T01:26:15.818Z"
+    completedAt: "2026-12-02T01:26:15.822Z"
+    assertResult:
+      passed: true
+      expr: "steps[\"compare-observations\"].outputs.stdout.contains('\"http\": 202') && steps[\"compare-observations\"].outputs.stdout.contains('\"status\": \"succeeded\"') && steps[\"compare-observations\"].outputs.stdout.contains('\"backend\": \"absent\"') && steps[\"compare-observations\"].outputs.stdout.contains('\"same_key_same_id\": true')"
+      message: "The ordinary authenticated DELETE must return a succeeded 202 and replay the same Operation ID."
+      severity: high
+  - stepName: item-retained-and-local-state-cleared
+    status: succeeded
+    startedAt: "2026-12-02T01:26:15.818Z"
+    completedAt: "2026-12-02T01:26:15.820Z"
+    assertResult:
+      passed: true
+      expr: "steps[\"compare-observations\"].outputs.stdout.contains('\"retained_item_revision\": true') && steps[\"compare-observations\"].outputs.stdout.contains('\"local_state_cleared\": true')"
+      message: "The independent Vaultwarden observer must see the same item and revision after Gateway cleanup."
+      severity: high
+  - stepName: owner-notices-and-no-remote-work
+    status: succeeded
+    startedAt: "2026-12-02T01:26:15.818Z"
+    completedAt: "2026-12-02T01:26:15.821Z"
+    assertResult:
+      passed: true
+      expr: "steps[\"compare-observations\"].outputs.stdout.contains('\"owner\": \"' + inputs.owner + '\"') && steps[\"compare-observations\"].outputs.stdout.contains('\"notice_count\": 3') && steps[\"compare-observations\"].outputs.stdout.contains('\"activity_count\": 2') && steps[\"compare-observations\"].outputs.stdout.contains('\"network_connects\": 0') && steps[\"compare-observations\"].outputs.stdout.contains('\"machine_orders\": 0') && ((inputs.owner == \"php\" &&\n  steps[\"compare-observations\"].outputs.stdout.contains('\"private_admissions\": 0') &&\n  steps[\"compare-observations\"].outputs.stdout.contains('\"running_rust_sha256\": null')) ||\n (inputs.owner == \"rust\" &&\n  steps[\"compare-observations\"].outputs.stdout.contains('\"private_admissions\": 1') &&\n  steps[\"compare-observations\"].outputs.stdout.contains('\"running_rust_sha256\": \"163ad51ea898ee042ea87226d06f9c61d1708cb4ada4d3e65e6956ada9c4ca36\"')))"
+      message: "The selected owner must emit the redacted notice sequence and admit without Gateway network calls or machine orders."
+      severity: high
+- jobName: cleanup
+  status: succeeded
+  startedAt: "2026-12-02T01:26:15.825Z"
+  completedAt: "2026-12-02T01:26:16.001Z"
+  steps:
+  - stepName: dispose-fixture
+    status: succeeded
+    startedAt: "2026-12-02T01:26:15.825Z"
+    completedAt: "2026-12-02T01:26:15.995Z"
+    output:
+      type: model_method
+      model: vrt-cleanup-vrust01
+      method: execute
+      resources:
+        result:
+          result:
+            id: 82e70040-48fc-4ebc-88e3-e48d6539142a
+            name: result
+            version: 1
+            isLatest: true
+            createdAt: "2026-12-02T01:26:15.950Z"
+            namespace: ""
+            attributes: null
+            tags:
+              type: resource
+              specName: result
+              modelName: vrt-cleanup-vrust01
+              source: step-output
+              workflow: vault-retention-native
+              workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+              workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+              job: cleanup
+              step: dispose-fixture
+              initiatedBy: "user:nckrtl"
+              _swamp.kind: resource
+            modelName: vrt-cleanup-vrust01
+            modelId: 6dea60f5-9f70-4973-9bbc-6b28ad3ead68
+            modelType: command/shell
+            specName: result
+            dataType: resource
+            contentType: application/json
+            lifetime: infinite
+            garbageCollection: 10
+            lifecycle: active
+            ownerType: model-method
+            streaming: false
+            size: 245
+            content: null
+            path: ""
+            ownerRef: 6dea60f5-9f70-4973-9bbc-6b28ad3ead68
+            workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+            workflowName: vault-retention-native
+            jobName: cleanup
+            stepName: dispose-fixture
+            source: step-output
+      files:
+        log:
+          log:
+            id: 0cc13597-7cda-4c01-aa71-fe36cb5297cc
+            version: 1
+            createdAt: "2026-12-02T01:26:15.950Z"
+            path: /home/orbit/vrt-ac54-6b0f2cdd/repo/.swamp/data/command/shell/6dea60f5-9f70-4973-9bbc-6b28ad3ead68/log/1/raw
+            size: 81
+            contentType: text/plain
+      dataArtifacts:
+      - dataId: 82e70040-48fc-4ebc-88e3-e48d6539142a
+        name: result
+        version: 1
+        tags:
+          type: resource
+          specName: result
+          modelName: vrt-cleanup-vrust01
+          source: step-output
+          workflow: vault-retention-native
+          workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+          workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+          job: cleanup
+          step: dispose-fixture
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: resource
+      - dataId: 0cc13597-7cda-4c01-aa71-fe36cb5297cc
+        name: log
+        version: 1
+        tags:
+          type: file
+          specName: log
+          modelName: vrt-cleanup-vrust01
+          source: step-output
+          workflow: vault-retention-native
+          workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+          workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+          job: cleanup
+          step: dispose-fixture
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: file
+      - dataId: 635018f9-4626-4cc2-b4fa-be43b3a65b0a
+        name: report-swamp-method-summary
+        version: 1
+        tags:
+          type: report
+          reportName: "@swamp/method-summary"
+          reportScope: method
+          modelName: vrt-cleanup-vrust01
+      - dataId: 8d1d1dcd-b167-4fbd-80c7-85a92e62ba54
+        name: report-swamp-method-summary-json
+        version: 1
+        tags:
+          type: report
+          reportName: "@swamp/method-summary"
+          reportScope: method
+          modelName: vrt-cleanup-vrust01
+      dataHandles:
+      - name: result
+        specName: result
+        kind: resource
+        dataId: 82e70040-48fc-4ebc-88e3-e48d6539142a
+        version: 1
+        size: 245
+        tags:
+          type: resource
+          specName: result
+          modelName: vrt-cleanup-vrust01
+          source: step-output
+          workflow: vault-retention-native
+          workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+          workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+          job: cleanup
+          step: dispose-fixture
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: resource
+        metadata:
+          contentType: application/json
+          lifetime: infinite
+          garbageCollection: 10
+          streaming: false
+          tags:
+            type: resource
+            specName: result
+            modelName: vrt-cleanup-vrust01
+            source: step-output
+            workflow: vault-retention-native
+            workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+            workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+            job: cleanup
+            step: dispose-fixture
+            initiatedBy: "user:nckrtl"
+            _swamp.kind: resource
+          ownerDefinition:
+            ownerType: model-method
+            ownerRef: 6dea60f5-9f70-4973-9bbc-6b28ad3ead68
+            workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+            workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+            workflowName: vault-retention-native
+            jobName: cleanup
+            stepName: dispose-fixture
+            source: step-output
+        attributes: null
+      - name: log
+        specName: log
+        kind: file
+        dataId: 0cc13597-7cda-4c01-aa71-fe36cb5297cc
+        version: 1
+        size: 81
+        tags:
+          type: file
+          specName: log
+          modelName: vrt-cleanup-vrust01
+          source: step-output
+          workflow: vault-retention-native
+          workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+          workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+          job: cleanup
+          step: dispose-fixture
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: file
+        metadata:
+          contentType: text/plain
+          lifetime: infinite
+          garbageCollection: 10
+          streaming: true
+          tags:
+            type: file
+            specName: log
+            modelName: vrt-cleanup-vrust01
+            source: step-output
+            workflow: vault-retention-native
+            workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+            workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+            job: cleanup
+            step: dispose-fixture
+            initiatedBy: "user:nckrtl"
+            _swamp.kind: file
+          ownerDefinition:
+            ownerType: model-method
+            ownerRef: 6dea60f5-9f70-4973-9bbc-6b28ad3ead68
+            workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+            workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+            workflowName: vault-retention-native
+            jobName: cleanup
+            stepName: dispose-fixture
+            source: step-output
+    dataArtifacts:
+    - dataId: 82e70040-48fc-4ebc-88e3-e48d6539142a
+      name: result
+      version: 1
+      tags:
+        type: resource
+        specName: result
+        modelName: vrt-cleanup-vrust01
+        source: step-output
+        workflow: vault-retention-native
+        workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+        workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+        job: cleanup
+        step: dispose-fixture
+        initiatedBy: "user:nckrtl"
+        _swamp.kind: resource
+    - dataId: 0cc13597-7cda-4c01-aa71-fe36cb5297cc
+      name: log
+      version: 1
+      tags:
+        type: file
+        specName: log
+        modelName: vrt-cleanup-vrust01
+        source: step-output
+        workflow: vault-retention-native
+        workflowId: 2a0d8c6b-5db0-4dcf-b24a-11900c6edc81
+        workflowRunId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+        job: cleanup
+        step: dispose-fixture
+        initiatedBy: "user:nckrtl"
+        _swamp.kind: file
+    - dataId: 635018f9-4626-4cc2-b4fa-be43b3a65b0a
+      name: report-swamp-method-summary
+      version: 1
+      tags:
+        type: report
+        reportName: "@swamp/method-summary"
+        reportScope: method
+        modelName: vrt-cleanup-vrust01
+    - dataId: 8d1d1dcd-b167-4fbd-80c7-85a92e62ba54
+      name: report-swamp-method-summary-json
+      version: 1
+      tags:
+        type: report
+        reportName: "@swamp/method-summary"
+        reportScope: method
+        modelName: vrt-cleanup-vrust01
+  - stepName: fixture-gone
+    status: succeeded
+    startedAt: "2026-12-02T01:26:15.997Z"
+    completedAt: "2026-12-02T01:26:16.000Z"
+    assertResult:
+      passed: true
+      expr: "steps[\"dispose-fixture\"].outputs.stdout.trim() == \"cleanup=\" + inputs.fixture + \" runtime_absent=yes scope_absent=yes namespace_absent=yes\""
+      message: "The disposable runtime, systemd scope and network namespace must be gone."
+      severity: high
+tags: {}
+pid: 724049
+logFile: ".swamp/workflow-runs/2a0d8c6b-5db0-4dcf-b24a-11900c6edc81/workflow-run-9fc394ba-1b0a-47f5-a7ce-cb7d35085e54.log"
+workflowDataArtifacts:
+- dataId: e9abaee7-941f-4a65-9d01-3c61409e2442
+  name: report-swamp-workflow-summary
+  version: 2
+  tags:
+    type: report
+    reportName: "@swamp/workflow-summary"
+    reportScope: workflow
+    modelName: vault-retention-native
+- dataId: 93f73135-1590-4b11-97a1-1acb5b04ef09
+  name: report-swamp-workflow-summary-json
+  version: 2
+  tags:
+    type: report
+    reportName: "@swamp/workflow-summary"
+    reportScope: workflow
+    modelName: vault-retention-native
+inputs:
+  fixture: vrust01
+  owner: rust
+inputsProvenance:
+  whole:
+  - fixture
+  - owner
+  ranges: {}
+initiatedBy: "user:nckrtl"
+triggerSource: manual
+stepProgress:
+  completed: 9
+  total: 9
+runPlan:
+  fingerprint: "13ab5154d5bfbc8da4d01d423434b696cd7a524efb187785030ced9fe230a7b6"
+  evaluatedWorkflowId: 9fc394ba-1b0a-47f5-a7ce-cb7d35085e54
+  definitionFingerprint: "1868a4bbe0cc180e30474396cf6085fc54f5a858830f90650ed199aabde4d0c8"
+persistedInputsProvenance:
+  whole:
+  - fixture
+  - owner
+  ranges: {}
+sensitiveFormat: 3

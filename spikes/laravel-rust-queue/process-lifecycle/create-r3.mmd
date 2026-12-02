@@ -1,0 +1,58 @@
+sequenceDiagram
+  %% status: draft
+  %% command: process:create
+  %% kind: process.create
+  %% PHP and stock workflow: 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4
+  %% Prior candidate: 4c2353143018f4282a7cc146582f7cd31b37433a, chart 56b8d02680791476ed72528b0bf0fba8e4ab99da, brief 7d125a8d17f25b8e0a033664afd5c482df9ccaff
+  %% Manager: a5ae47041137f8d3e7a2d90f8aae5e0e6fe1a5e0 and 6b96305b02febc1a2d80ccb7034b77935360588b
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=ingress tone=blue
+  %% lane R icon=workflow pill=worker tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  participant C as Caller<br/>CLI / MCP / HTTP
+  participant G as PHP Gateway<br/>ingress and result
+  participant R as Rust Gateway<br/>handler and worker
+  participant N as Target Node<br/>signed executor
+  C->>G: Request a stopped Process<br/>POST /api/v1/processes
+  %%> New Node-owned name and absent systemd unit, default account and desired stopped. The request supplies command argv and no private environment, required mounts or certificate material.
+  Note over G: Check worker eligibility<br/>exact post-apply reload required
+  %%> Check peer and directed Node access. Before reservation or host mutation, select a single owner for this request. A matched signer and executor with #4451 and #4463 cover publication, stop and observation. The explicit pending-activation reload still lacks a signed contract. At these pins the reference stays on PHP/Swamp.
+  opt Candidate design after the pending reload can be satisfied
+    G->>R: Forward authorized create<br/>caller and request identity
+    %%> The private handler receives the authorized request once. Preserve the request's idempotency key and replay the recorded admission on a matched retry.
+    Note over R: Reserve the Process<br/>owner lock and immutable intent
+    %%> Resolve the active Linux Node, validate options and start eligibility, lock the owner, check the name/spec and upgrade/engine fences. Reserve the fresh ID for orbit-process-<id>-<name>.service. Capture created=true, stopped desire, rendered content hash and activation_pending=true because the applied hash differs.
+    Note over R: Bind the worker version<br/>Operation and durable start
+    %%> Commit the provisioning Process, queued Operation, versioned Rust owner and step identities before releasing its durable start. Replays, retries, expiry and receipts follow the recorded owner through a selector change. PHP's stock Swamp worker must never execute this Operation.
+    R-->>G: Return the Operation ID<br/>committed admission
+    %%> The private response identifies the same Process-targeted Operation that will own the signed steps.
+    G-->>C: Accept the request<br/>202 · data.id · meta.request_id
+    %%> Return the ordinary PHP Operation envelope while execution proceeds.
+    G->>R: Deliver the bound start<br/>PHP durable subscriber
+    %%> Deliver only to the recorded worker version. For every Node arrow persist its signed step reference, target Node, action and exact input. Route the corresponding receipt back to that worker before advancing the dependency.
+    Note over R: Render the admitted unit<br/>verify digest and stage blob
+    %%> Re-render against the frozen Process and Node. Match the admitted content hash, then stage the public unit bytes under that digest. The default stopped path skips account, environment and mount steps.
+    R->>N: Publish the new unit<br/>file.ensure
+    %%> Place content.blob.sha256 at /etc/systemd/system/<unit>, state=file, root:root, 0644. The selected absent file changes. Persist its original receipt so redelivery of this step cannot erase the publication dependency.
+    R->>N: Load changed unit files<br/>systemd.manager.ensure
+    %%> For that publication send reloaded=true, budget_ms=20000, files={nonce,marker,units:[unit]}. Use one persisted 32-lowercase-hex change nonce and a reserved absolute marker. The signed envelope has its own nonce.
+    %%> A dirty wildcard listing or an omitted named unit with an unrecorded change nonce runs daemon-reload. The second listing must be all no. Record the change nonce even if the first listing already held a clean unit and zero commands ran. A marker match suppresses the omission trigger only.
+    R->>N: Converge the loaded unit<br/>systemd.unit.ensure
+    %%> Under a distinct step reference require strict=true, enabled=false, state=stopped and budget_ms=20000. Set boot policy and active state if needed. The stock apply ends here.
+    par After apply, activation pending
+      Note over R: Missing post-apply reload<br/>explicit host daemon-reload
+      %%> Stock always issues this command for the captured pending flag. If the real unit is now listed and all units are clean, a second manager ensure returns zero even with a distinct change nonce and unused marker. Exact replay of the publication receipt attests only its original step. This branch has no qualifying receipt at #4463.
+    and After apply, desired stopped
+      R->>N: Stop pending activation<br/>systemd.unit.ensure
+      %%> Send a separate strict stopped/disabled order with final_stop=true. It performs the final blocking stop even for an already-inactive unit and checks the result. A zero change count can include this stop.
+    end
+    R->>N: Read the final unit<br/>systemd.unit.read
+    %%> Join the explicit reload and final-stop evidence before issuing a fresh signed read of this unit. Require output.load_state=loaded, unit_file_state=disabled and active_state=inactive. The wildcard manager read cannot supply this observation.
+    R->>G: Submit the bound outcome<br/>PHP terminal projection
+    %%> Only after every required step settles, deliver success once for this owner and Operation. Match duplicate receipts to the original step. A missing post-apply reload cannot authorize success.
+    Note over G: Complete creation<br/>ready=true · state=inactive
+    %%> Apply the normal ProcessControlProjection and ProcessOperationCompletion contract. Mark the Process active with desired stopped, commit its activation hash, clear pending state, remember inactive and emit ProcessCreated. On failure retain the failed Process and its error.
+    C->>G: Read the Operation<br/>GET /api/v1/operations/{id}
+    %%> The original Operation ID yields the terminal PHP envelope. Check the installed unit independently in the single planned comparison.
+  end

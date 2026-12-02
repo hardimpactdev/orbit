@@ -1,0 +1,88 @@
+{
+  "workflowId": "b714df3c-a59f-4323-bffd-acb95ab9a027",
+  "workflowName": "process-stop",
+  "validations": [
+    {
+      "name": "Schema validation",
+      "passed": true
+    },
+    {
+      "name": "Unique job names",
+      "passed": true
+    },
+    {
+      "name": "Unique step names in job 'setup'",
+      "passed": true
+    },
+    {
+      "name": "Unique step names in job 'stop'",
+      "passed": true
+    },
+    {
+      "name": "Unique step names in job 'cleanup'",
+      "passed": true
+    },
+    {
+      "name": "Valid job dependency references",
+      "passed": true
+    },
+    {
+      "name": "Valid step dependency references in job 'setup'",
+      "passed": true
+    },
+    {
+      "name": "Valid step dependency references in job 'stop'",
+      "passed": true
+    },
+    {
+      "name": "Valid step dependency references in job 'cleanup'",
+      "passed": true
+    },
+    {
+      "name": "No cyclic job dependencies",
+      "passed": true
+    },
+    {
+      "name": "No cyclic step dependencies in job 'setup'",
+      "passed": true
+    },
+    {
+      "name": "No cyclic step dependencies in job 'stop'",
+      "passed": true
+    },
+    {
+      "name": "No cyclic step dependencies in job 'cleanup'",
+      "passed": true
+    },
+    {
+      "name": "Step inputs for 'launch' in job 'setup' (${{ \"ps-launch-\" + inputs.fixture }}.execute)",
+      "passed": true
+    },
+    {
+      "name": "Step inputs for 'read-before' in job 'stop' (${{ \"ps-before-\" + inputs.fixture }}.execute)",
+      "passed": true
+    },
+    {
+      "name": "Step inputs for 'post-and-poll' in job 'stop' (${{ \"ps-public-\" + inputs.fixture }}.execute)",
+      "passed": true
+    },
+    {
+      "name": "Step inputs for 'read-after' in job 'stop' (${{ \"ps-after-\" + inputs.fixture }}.execute)",
+      "passed": true
+    },
+    {
+      "name": "Step inputs for 'correlate' in job 'stop' (${{ \"ps-correlate-\" + inputs.fixture }}.execute)",
+      "passed": true
+    },
+    {
+      "name": "Step inputs for 'down' in job 'cleanup' (${{ \"ps-down-\" + inputs.fixture }}.execute)",
+      "passed": true
+    },
+    {
+      "name": "Tags",
+      "passed": true
+    }
+  ],
+  "totalWarnings": 0,
+  "passed": true
+}

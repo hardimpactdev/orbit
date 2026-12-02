@@ -1,0 +1,123 @@
+{
+  "completedAt": "2026-12-02T02:19:35.180Z",
+  "duration": 80,
+  "id": "aeada143-1586-410e-a221-333910aaf37e",
+  "initiatedBy": "ghost",
+  "inputs": {
+    "execution_secrets": {},
+    "intent": {
+      "enabled": false,
+      "exporter_address": "10.231.0.2",
+      "exporter_node_id": 2,
+      "metrics_address": null,
+      "runtime": null,
+      "scrape_wait": [
+        "timeout",
+        "60",
+        "sh",
+        "-c",
+        "until body=$(curl -fs \"$1\") && ! printf %s \"$body\" | grep -qF -- \"$2\"; do sleep 1; done; printf %s \"$body\"",
+        "scrape-wait",
+        "http://127.0.0.1:9090/api/v1/targets?state=active",
+        "\"10.231.0.2:9100\""
+      ],
+      "service": null,
+      "ssh_execution": {
+        "control_node_id": 1,
+        "identity_file": "/etc/orbit/swamp-role-worker/ssh-identity",
+        "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAf8haGPYEHLhjDiz6oa2VaknR7BoxZQD7jWD4DZsxOP md3-fixture-worker",
+        "target": {
+          "host": "10.231.0.2",
+          "host_keys": [
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJQCA9SO3f0fVoN4pgRk7HUzuFZ9b68nFo8fpLxXgb8T"
+          ],
+          "name": "target",
+          "node_id": 2,
+          "port": 22,
+          "user": "root"
+        }
+      }
+    },
+    "kind": "metrics.exporter_disable",
+    "node_id": 2,
+    "operation_id": 1
+  },
+  "jobs": [
+    {
+      "completedAt": "2026-12-02T02:19:35.178Z",
+      "duration": 52,
+      "name": "exporter",
+      "startedAt": "2026-12-02T02:19:35.126Z",
+      "status": "succeeded",
+      "steps": [
+        {
+          "completedAt": "2026-12-02T02:19:35.132Z",
+          "name": "Publish the config",
+          "skipReason": {
+            "expression": "inputs.intent.runtime == null",
+            "kind": "guarded"
+          },
+          "status": "skipped"
+        },
+        {
+          "completedAt": "2026-12-02T02:19:35.157Z",
+          "name": "Stop, remove exporters",
+          "skipReason": {
+            "kind": "dependency"
+          },
+          "status": "skipped"
+        },
+        {
+          "completedAt": "2026-12-02T02:19:35.161Z",
+          "name": "Remove the allows",
+          "skipReason": {
+            "kind": "dependency"
+          },
+          "status": "skipped"
+        },
+        {
+          "assertResult": {
+            "expr": "inputs.intent.runtime == null || (\"Stop, remove exporters\" in steps && steps[\"Stop, remove exporters\"].status == \"succeeded\" && !steps.exists(k, steps[k].status in [\"failed\", \"cancelled\"]))",
+            "message": "The exporter Node still has exporters or is still published.",
+            "passed": true,
+            "severity": "high"
+          },
+          "completedAt": "2026-12-02T02:19:35.172Z",
+          "duration": 7,
+          "name": "Prove the exporter state",
+          "startedAt": "2026-12-02T02:19:35.165Z",
+          "status": "succeeded"
+        }
+      ]
+    }
+  ],
+  "path": "/home/orbit/metrics-exporter-r3-disable-81337f55/attempts/md3-stock05/stock/runtime/native/.swamp/workflow-runs/2b47dd2e-5dde-4d21-94ed-365d1932d06d/workflow-run-aeada143-1586-410e-a221-333910aaf37e.yaml",
+  "startedAt": "2026-12-02T02:19:35.100Z",
+  "status": "succeeded",
+  "workflowDataArtifacts": [
+    {
+      "dataId": "5883c43e-65cf-4a1b-8102-fb32ddc7b6ac",
+      "name": "report-swamp-workflow-summary",
+      "tags": {
+        "modelName": "operation-metrics-exporter-disable",
+        "reportName": "@swamp/workflow-summary",
+        "reportScope": "workflow",
+        "type": "report"
+      },
+      "version": 1
+    },
+    {
+      "dataId": "f6ac7405-5cc2-4dfe-b363-fae6cd1780b4",
+      "name": "report-swamp-workflow-summary-json",
+      "tags": {
+        "modelName": "operation-metrics-exporter-disable",
+        "reportName": "@swamp/workflow-summary",
+        "reportScope": "workflow",
+        "type": "report"
+      },
+      "version": 1
+    }
+  ],
+  "workflowId": "2b47dd2e-5dde-4d21-94ed-365d1932d06d",
+  "workflowName": "operation-metrics-exporter-disable"
+}

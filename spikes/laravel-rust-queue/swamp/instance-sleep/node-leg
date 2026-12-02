@@ -1,0 +1,106 @@
+#!/bin/bash
+# The bounded SSH command adapter runs only this fixture's operations.
+set -euo pipefail
+umask 077
+base=$(cd "$(dirname "$0")"/.. && pwd)
+[[ $base == /home/orbit/sleep-r1-f5cbe ]]
+[[ $# == 4 && $1 =~ ^sr1-[a-z0-9]{1,14}$ && $2 =~ ^(php|rust)$ && $3 =~ ^(stock|rust-[a-f0-9]{12})$ ]]
+fixture=$1 owner=$2 release=$3 step=$4
+[[ $owner == php ]] && [[ $release == stock ]] || [[ $owner == rust && $release != stock ]]
+D=$base/runs/$fixture-$owner
+id=$(( 920000000 + $(printf '%s' "$fixture-$owner" | cksum | cut -d' ' -f1) % 50000000 ))
+name=instance-$id
+project=orbit-instances
+image=0b121a91976b4101a5dabf56cf8198d19fa119e617f235fec562f84e56b55155
+instance() { incus "$@" --project "$project"; }
+inside() {
+    local pid
+    pid=$(cat "$D/services.pid")
+    test "$(readlink "/proc/$pid/ns/net")" = "$(cat "$D/net")"
+    test "$(readlink "/proc/$pid/ns/mnt")" = "$(cat "$D/mount")"
+    nsenter -t "$pid" -m -n "$@"
+}
+case "$step" in
+    setup)
+        [[ ! -e $D && -d $base/$release ]]
+        ! instance info "$name" >/dev/null 2>&1
+        mkdir "$D"
+        mkdir -p "$D"/{ca,cache,home/ca,run,markers,orbit-data/executor,orbit-etc/executor,storage/framework/cache/data,storage/framework/sessions,storage/framework/views,storage/logs}
+        chmod 755 "$D/run"
+        cp /etc/passwd "$D/passwd"
+        printf 'orbit-executor-relay:x:61890:61890::/nonexistent:/usr/sbin/nologin\n' >>"$D/passwd"
+        stat -Lc "%d:%i" /var/lib/incus/unix.socket >"$D/incus-socket"
+        if ! instance init "$image" "$name" --no-profiles --storage orbit-instances \
+            -c security.idmap.isolated=true -c limits.memory=128MiB \
+            -c user.orbit.sleep-proof="$fixture-$owner" >"$D/incus.log" 2>&1 ||
+            ! instance start "$name" >>"$D/incus.log" 2>&1; then
+            cat "$D/incus.log" >&2
+            exit 1
+        fi
+        # Let both fresh guests settle their init jobs before measuring a running container.
+        deadline=$((SECONDS + 75))
+        while (( SECONDS < deadline )); do
+            ready=$(timeout 2 incus exec --project "$project" "$name" -- systemctl is-system-running || true)
+            if [[ $ready == running || $ready == degraded ]]; then break; fi
+            sleep .5
+        done
+        printf 'guest_init=%s\n' "$ready" >>"$D/incus.log"
+        if [[ $ready != running && $ready != degraded ]]; then
+            timeout 3 incus exec --project "$project" "$name" -- systemctl list-jobs >>"$D/incus.log" 2>&1 || true
+            cat "$D/incus.log" >&2
+            exit 1
+        fi
+        # The guest uses no NIC. The service processes below use a separate loopback.
+        setsid unshare --net --mount --fork --kill-child "$base/proof/node-services" "$D" "$base/$release" "$owner" "$id" \
+            </dev/null >"$D/launcher.log" 2>&1 &
+        echo "$!" >"$D/launcher.pid"
+        for _ in {1..140}; do
+            test -f "$D/ready" && break
+            kill -0 "$(cat "$D/launcher.pid")" 2>/dev/null || break
+            sleep .25
+        done
+        if [[ ! -f $D/ready ]]; then
+            for log in launcher incus migrate nats worker consumer wiretap executor fpm caddy reverb valkey subscriber peer queue; do
+                if [[ -f $D/$log.log ]]; then tail -12 "$D/$log.log" >&2; fi
+            done
+            exit 1
+        fi
+        cat "$D/artifact-identities"
+        printf 'net=%s mount=%s\n' "$(cat "$D/net")" "$(cat "$D/mount")"
+        if [[ -f $D/capability.json ]]; then cat "$D/capability.json"; fi
+        ;;
+    before|after)
+        inside python3 "$base/proof/observe.py" "$D" "$owner" "$id" "$step"
+        ;;
+    act|correlate)
+        inside python3 "$base/proof/observe.py" "$D" "$owner" "$id" "$step"
+        ;;
+    cleanup)
+        if [[ -e $D ]]; then
+            if [[ -f $D/launcher.pid ]]; then
+                pid=$(cat "$D/launcher.pid")
+                if [[ -e /proc/$pid/cmdline ]] && tr '\0' '\n' <"/proc/$pid/cmdline" | grep -Fxq -- "$D"; then
+                    kill -TERM -- "-$pid" 2>/dev/null || true
+                    for _ in {1..20}; do kill -0 -- "-$pid" 2>/dev/null || break; sleep .1; done
+                    kill -KILL -- "-$pid" 2>/dev/null || true
+                fi
+            fi
+            if instance info "$name" >/dev/null 2>&1; then
+                [[ $(instance config get "$name" user.orbit.sleep-proof) == "$fixture-$owner" ]]
+                instance delete "$name" --force >/dev/null
+            fi
+            # Keep only explicitly observed data and fixture logs for the native result export.
+            end=$base/evidence/$fixture-$owner
+            mkdir "$end"
+            for file in before.json after.json polls.json accepted.json correlation.json capability.json artifact-identities \
+                launcher.log incus.log migrate.log executor.log caddy.log consumer.log worker.log peer.log subscriber.log reverb.log \
+                fpm.log valkey.log queue.log access.jsonl wiretap.log stock-orders.jsonl stock-results.jsonl; do
+                if [[ -f $D/$file ]]; then cp "$D/$file" "$end/$file"; fi
+            done
+            rm -rf -- "$D"
+        fi
+        ! instance info "$name" >/dev/null 2>&1
+        printf 'cleaned %s-%s guest=absent files=absent\n' "$fixture" "$owner"
+        ;;
+    *) exit 2 ;;
+esac

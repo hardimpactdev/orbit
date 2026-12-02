@@ -1,0 +1,88 @@
+{
+  "workflowId": "24c89c18-c4d0-41d8-9ac6-cdc7b381b160",
+  "workflowName": "metrics-exporter-enable-r3",
+  "validations": [
+    {
+      "name": "Schema validation",
+      "passed": true
+    },
+    {
+      "name": "Unique job names",
+      "passed": true
+    },
+    {
+      "name": "Unique step names in job 'setup'",
+      "passed": true
+    },
+    {
+      "name": "Unique step names in job 'exporter'",
+      "passed": true
+    },
+    {
+      "name": "Unique step names in job 'cleanup'",
+      "passed": true
+    },
+    {
+      "name": "Valid job dependency references",
+      "passed": true
+    },
+    {
+      "name": "Valid step dependency references in job 'setup'",
+      "passed": true
+    },
+    {
+      "name": "Valid step dependency references in job 'exporter'",
+      "passed": true
+    },
+    {
+      "name": "Valid step dependency references in job 'cleanup'",
+      "passed": true
+    },
+    {
+      "name": "No cyclic job dependencies",
+      "passed": true
+    },
+    {
+      "name": "No cyclic step dependencies in job 'setup'",
+      "passed": true
+    },
+    {
+      "name": "No cyclic step dependencies in job 'exporter'",
+      "passed": true
+    },
+    {
+      "name": "No cyclic step dependencies in job 'cleanup'",
+      "passed": true
+    },
+    {
+      "name": "Step inputs for 'launch' in job 'setup' (${{ \"me3-setup-\" + inputs.fixture }}.execute)",
+      "passed": true
+    },
+    {
+      "name": "Step inputs for 'before' in job 'exporter' (${{ \"me3-before-\" + inputs.fixture }}.execute)",
+      "passed": true
+    },
+    {
+      "name": "Step inputs for 'put-poll-replay' in job 'exporter' (${{ \"me3-act-\" + inputs.fixture }}.execute)",
+      "passed": true
+    },
+    {
+      "name": "Step inputs for 'after' in job 'exporter' (${{ \"me3-after-\" + inputs.fixture }}.execute)",
+      "passed": true
+    },
+    {
+      "name": "Step inputs for 'correlate' in job 'exporter' (${{ \"me3-correlate-\" + inputs.fixture }}.execute)",
+      "passed": true
+    },
+    {
+      "name": "Step inputs for 'dispose' in job 'cleanup' (${{ \"me3-cleanup-\" + inputs.fixture }}.execute)",
+      "passed": true
+    },
+    {
+      "name": "Tags",
+      "passed": true
+    }
+  ],
+  "totalWarnings": 0,
+  "passed": true
+}

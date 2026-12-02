@@ -1,0 +1,52 @@
+{
+  "id": "0f23da9b-229d-49d4-b630-c3d5e9b1d4f9",
+  "name": "result",
+  "modelId": "27aa4c6b-3378-4d22-9a58-9e4078fd51b9",
+  "modelName": "ps-wire-wr-ps-php-01",
+  "modelType": "command/shell",
+  "version": 1,
+  "contentType": "application/json",
+  "lifetime": "infinite",
+  "garbageCollection": 10,
+  "streaming": false,
+  "tags": {
+    "type": "resource",
+    "specName": "result",
+    "modelName": "ps-wire-wr-ps-php-01",
+    "source": "step-output",
+    "workflow": "process-start-r1",
+    "workflowId": "c52a13bd-c7ef-484d-b54e-b632690804c1",
+    "workflowRunId": "2faa09e4-a7c1-4d72-b642-7850949f02e7",
+    "job": "wire",
+    "step": "collect",
+    "initiatedBy": "user:nckrtl",
+    "_swamp.kind": "resource"
+  },
+  "ownerDefinition": {
+    "ownerType": "model-method",
+    "ownerRef": "27aa4c6b-3378-4d22-9a58-9e4078fd51b9",
+    "workflowId": "c52a13bd-c7ef-484d-b54e-b632690804c1",
+    "workflowRunId": "2faa09e4-a7c1-4d72-b642-7850949f02e7",
+    "workflowName": "process-start-r1",
+    "jobName": "wire",
+    "stepName": "collect",
+    "source": "step-output"
+  },
+  "createdAt": "2026-12-01T22:52:22.418Z",
+  "size": 1196,
+  "checksum": "eda697f58afd3d00121d22c067f58261dd8c8060281b4f60d45ed731c4cd6e45",
+  "contentPath": ".swamp/data/command/shell/27aa4c6b-3378-4d22-9a58-9e4078fd51b9/result/1/raw",
+  "content": {
+    "exitCode": 1,
+    "executedAt": "2026-12-01T22:52:22.417Z",
+    "command": "/home/orbit/pcs/proof/run-step \"$N\" \"$OWNER\" deliveries",
+    "durationMs": 201,
+    "stdout": "",
+    "stderr": "Traceback (most recent call last):\n  File \"/home/orbit/pcs/proof/observe.py\", line 183, in <module>\n    {'auth': auth, 'before': host, 'after': host, 'act': act, 'deliveries': deliveries}[phase]()\n    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^\n  File \"/home/orbit/pcs/proof/observe.py\", line 137, in deliveries\n    operation = int((D / 'operation').read_text())\n                    ~~~~~~~~~~~~~~~~~~~~~~~~~~~^^\n  File \"/usr/lib/python3.14/pathlib/__init__.py\", line 788, in read_text\n    with self.open(mode='r', encoding=encoding, errors=errors, newline=newline) as f:\n         ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/lib/python3.14/pathlib/__init__.py\", line 772, in open\n    return io.open(self, mode, buffering, encoding, errors, newline)\n           ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nFileNotFoundError: [Errno 2] No such file or directory: '/home/orbit/pcs/runs/wr-ps-php-01/operation'"
+  },
+  "contentEncoding": "utf-8",
+  "replacementQuery": "swamp data query 'modelType == \"command/shell\" && modelId == \"27aa4c6b-3378-4d22-9a58-9e4078fd51b9\" && name == \"result\" && version == 1' --select content",
+  "warnings": [
+    "swamp data get is deprecated and will be removed in a future release. Read this item with: swamp data query 'modelType == \"command/shell\" && modelId == \"27aa4c6b-3378-4d22-9a58-9e4078fd51b9\" && name == \"result\" && version == 1' --select content"
+  ]
+}

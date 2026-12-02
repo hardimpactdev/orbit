@@ -1,0 +1,51 @@
+sequenceDiagram
+  %% Target design: Extension Enable R2. Show the Documents writer and stock Tasks notice.
+  %% status: draft
+  %% command: extension:enable
+  %% kind: extension.enable
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane PHP icon=gateway pill=intent tone=blue
+  %% lane R icon=server pill=executes tone=green
+  %% lane RE icon=server pill=target tone=purple
+  participant CLI as CLI / API<br/>orbit · clients
+  participant PHP as PHP Gateway<br/>extension settings
+  participant R as Rust Gateway<br/>private writer
+  participant RE as Reverb<br/>record notice
+  CLI->>PHP: extension:enable EXTENSION
+  %%> Command:
+  %%> - orbit extension:enable EXTENSION
+  %%> - syntax: extension:enable <extension> [--json]
+  Note over PHP: Check slug and needs
+  %%> Requirements:
+  %%> - Gateway access, a registered slug and every declared dependency enabled.
+  alt Admission and setup succeed
+    alt Selected Documents provider
+      PHP->>R: Enable Documents<br/>admitted switch identity
+      %%> Requirements:
+      %%> - The running provider has the pinned empty hook and dependency contract.
+      Note over R: Commit enabled switch
+      %%> How:
+      %%> - Write the plain Gateway setting with the stock key and value.
+      R-->>PHP: Acknowledge commit
+      %%> Result:
+      %%> - An existing enabled setting has the same logical outcome.
+    else Stock provider path
+      Note over PHP: Run hook then write
+      %%> How:
+      %%> - The Tasks hook reads guard readiness and stages a Tasks notice before the switch write.
+      %%> - A failed enable hook leaves the previous switch.
+    end
+    PHP-->>CLI: Return enabled state
+    %%> Result:
+    %%> - Return name, enabled true and the request ID.
+  else Access or enable fails
+    PHP--xCLI: Return the enable error
+    %%> Result:
+    %%> - Storage or writer failure fails the request. An ambiguous exchange requires settlement of the same write.
+  end
+  opt Stock Tasks notice and Reverb configured
+    PHP->>RE: Send Tasks notice<br/>after the response
+    %%> How:
+    %%> - The existing termination hook flushes the notice via the shared broadcaster.
+  end

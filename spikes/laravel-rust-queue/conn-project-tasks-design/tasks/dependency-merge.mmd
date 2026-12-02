@@ -1,0 +1,35 @@
+sequenceDiagram
+  %% Design reference e41b21770bcdcebab1299b8476b61246484a48c5. See the paired brief for exact source blobs.
+  %% status: draft
+  %% command: task:dependency-merge
+  %% kind: tasks.dependency_merge
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=executes tone=purple
+  %% lane GH icon=server pill=target tone=amber
+  participant CLI as Caller<br/>HTTP / MCP
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>Durable worker
+  participant GH as GitHub<br/>App installation
+  CLI->>GW: Merge dependency batch
+  %%> Command:
+  %%> - POST /api/v1/tasks/{task}/dependency-merge with publish Operation, exact head and key.
+  Note over GW: Fence published batch
+  %%> Requirements:
+  %%> - Require the allowed maintenance group and exact successful publication, stable repository and configured dependency policy. Pin the group lock and immutable expected SHA.
+  GW-->>CLI: 202 · Operation
+  %%> Returns:
+  %%> - The loaded caller is the public controller. Later evidence still binds the exact admitted publish and head.
+  EN->>GH: Read exact provider facts
+  %%> How:
+  %%> - Use scoped read lease for PR, repository policy, changed files, definitions and head workflow/check evidence. Read exact admitted blob/registry versions before deciding.
+  Note over EN: Validate dependency diff
+  %%> How:
+  %%> - Evaluate the current protected-file and dependency graph predicates at the Gateway. Require the exact new versions in typed registry evidence. Refuse missing evidence before acquiring write authority.
+  EN->>GH: Squash on expected head
+  %%> How:
+  %%> - One conditional squash and authoritative exact PR readback after an unknown response. Read and write leases remain separately scoped and must settle.
+  Note over GW: Project the merge receipt
+  %%> Result:
+  %%> - Tie merge and commit to the original publish and result. Revoke both credentials and retire owned scratch. A delayed or mismatched observation cannot advance another batch.
