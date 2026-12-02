@@ -1,0 +1,72 @@
+sequenceDiagram
+  %% Target design: GitHub App Destroy R3. Keep PHP custody and commit one guarded set deletion on the bound store.
+  %% status: draft
+  %% command: github:app:destroy
+  %% kind: github.app_destroy
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane PHP icon=gateway pill=intent tone=blue
+  %% lane R icon=server pill=executes tone=green
+  participant CLI as CLI / API<br/>orbit · clients
+  participant PHP as PHP Gateway<br/>App custody
+  participant R as Rust Gateway<br/>private writer
+  CLI->>PHP: github:app:destroy<br/>--yes --json
+  %%> Command:
+  %%> - orbit github:app:destroy --yes --json
+  %%> - syntax: github:app:destroy [--yes] [--json]
+  %%> Requirements:
+  %%> - Confirm locally before DELETE /api/v1/github/app. JSON and noninteractive calls require --yes. Cancellation reaches no HTTP request.
+  Note over PHP: Admit through PHP<br/>request ID · Activity · Gateway
+  %%> How:
+  %%> - Start the ordinary DELETE Activity. RequireActiveWireGuardPeer resolves the active peer from REMOTE_ADDR, then RequireNodeAccess applies ServingNode::Gateway.
+  opt Authorized request
+    Note over PHP: Read App credentials<br/>metadata then key · 2 SELECTs
+    %%> How:
+    %%> - Keep stock decoding and error order. A null metadata decode still reaches the key read. The usual protected key decrypts once in PHP.
+    %%> - For selection, capture plain metadata storage and shape from the same first row. Keep the former redacted identity in PHP.
+    alt Valid registered credentials
+      alt Enabled and supported plain metadata
+        Note over PHP: Verify the write PDO file<br/>main path · device · inode
+        %%> Requirements:
+        %%> - Probe the effective Setting write PDO with PRAGMA database_list. Qualify its opened main file using the proposed Documents binding. A failed check exits in PHP before dispatch.
+        opt PHP file qualified
+          PHP->>R: Send bound Destroy request<br/>one trusted Unix exchange
+          %%> Input:
+          %%> - Send only file device and inode, admitted integer App ID, and server-observed peer and request ID. Keep credentials and raw rows in PHP.
+          Note over R: Compare the file identity<br/>retained writable gateway handle
+          %%> Requirements:
+          %%> - Match the supplied pin to the actually opened main file on the retained named Gateway handle. Rejection precedes BEGIN and all settings SQL.
+          opt Store identity matches
+            Note over R: Acquire the SQLite writer<br/>BEGIN IMMEDIATE
+            %%> How:
+            %%> - Start on the single idle qualified handle. Keep exclusive use of it through transaction completion.
+            Note over R: Read and compare App ID<br/>one plain metadata SELECT
+            %%> How:
+            %%> - Filter the exact App key to plain SQLite text before projecting its value. Decode supported metadata and compare exact integers. Missing, protected, unsupported or changed metadata rolls back before any DELETE.
+            opt Admitted App ID matches
+              Note over R: Delete the exact four keys<br/>one set DELETE · COMMIT
+              %%> How:
+              %%> - Complete one parameter-bound DELETE and commit on the same handle. The registration and observation rows are optional. Roll back an active failed transaction.
+            end
+          end
+          R-->>PHP: Acknowledge writer outcome<br/>typed reply · commit or error
+          %%> Result:
+          %%> - Success requires a committed acknowledgment for the same request and App ID. Failure or ambiguity takes the PHP error path. A separate ordinary invocation returns 404 if the App is gone.
+        end
+      else Stock PHP selection
+        Note over PHP: Delete through PHP<br/>4 exact DELETEs · 1 transaction
+        %%> How:
+        %%> - Disabled selection or valid but unsupported metadata uses the existing store transaction with the admitted credentials and no private request.
+      end
+    else Missing or invalid credentials
+      Note over PHP: Return missing App error<br/>github.app_missing · HTTP 404
+      %%> Result:
+      %%> - Includes pending-only state. No registration lookup, observation read, private exchange or deletion.
+    end
+  end
+  Note over PHP: Finish DELETE Activity<br/>terminal success or failure
+  %%> How:
+  %%> - Keep the ordinary PHP Activity update and configured after-response notices outside settings and private transport counts.
+  PHP-->>CLI: Send public response<br/>HTTP · X-Orbit-Request-Id
+  %%> Result:
+  %%> - After commit, return HTTP 200 with the former redacted App, encoded settings URL, empty installations, unknown observation and matching request-ID metadata. PHP renders ordinary refusals and failures.
