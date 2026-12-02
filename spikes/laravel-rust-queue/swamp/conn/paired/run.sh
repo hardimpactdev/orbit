@@ -44,6 +44,8 @@ PY
 
 if ! timeout -k 5s 45s "$bundle/conn-tests" --exact families::conn_tasks::conn::http::tests::conn_provider_boundary > "$fixture/http.log" 2>&1 ||
    ! timeout -k 5s 45s "$bundle/conn-tests" --exact families::conn_tasks::conn::launch::tests::exact_attempt_and_retired_copy_are_required_for_publication > "$fixture/launch.log" 2>&1 ||
+   ! timeout -k 5s 45s "$bundle/conn-tests" --exact families::conn_tasks::conn::attempt::tests::attempt_replays_recovers_and_retires_only_under_its_owner > "$fixture/attempt.log" 2>&1 ||
+   ! grep -q '1 passed' "$fixture/attempt.log" ||
    ! grep -q '1 passed' "$fixture/http.log" ||
    ! grep -q '1 passed' "$fixture/launch.log"; then
     printf 'rust_contracts=failed\n'
@@ -52,4 +54,4 @@ fi
 
 cleanup
 trap - EXIT
-printf 'rust_contracts=2\nleftovers=0\n'
+printf 'rust_contracts=3\nleftovers=0\n'

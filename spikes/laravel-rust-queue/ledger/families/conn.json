@@ -86,7 +86,8 @@
     },
     "conn.gateway_sessions_revoke": {
       "blockers": [
-        "Bind the stock admission and credential snapshot to a durable Rust effect attempt, project completion, and verify live paired parity."
+        "Register the private Conn Unix routes in the parent-owned module and dispatch the admitted Rust attempt with the frozen credential and run.",
+        "Wire the private terminal receipt into the stock projection and verify public RouteRustFamily parity on nested-gateway."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:50Z",
@@ -106,7 +107,8 @@
           "spikes/laravel-rust-queue/src/families/conn_tasks/conn.rs",
           "spikes/laravel-rust-queue/src/families/conn_tasks/conn/gateway.rs",
           "spikes/laravel-rust-queue/src/families/conn_tasks/conn/http.rs",
-          "spikes/laravel-rust-queue/src/families/conn_tasks/conn/selection.rs"
+          "spikes/laravel-rust-queue/src/families/conn_tasks/conn/selection.rs",
+          "spikes/laravel-rust-queue/src/families/conn_tasks/conn/attempt.rs"
         ],
         "status": "in_progress",
         "uses_laravel_rust_012": true,
@@ -143,6 +145,16 @@
           "run_id": "22ad4f92-677e-4988-9ce6-144a52a63214",
           "verdict": "passed",
           "verified_at": "2026-12-02T14:29:10.810Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/paired/proof.yaml"
+        },
+        {
+          "case_id": "conn-admission-bound-attempts-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/paired/evidence/admission-bound-attempts.json",
+          "notes": "Stock PHP feature fixtures and Rust contracts in the same Swamp run. The candidate effect journal uses fixture Operations. Public mutation routing, live provider parity and stock projection of the candidate receipt remain open.",
+          "php_vs_rust_parity": false,
+          "run_id": "55594948-2788-499c-a8cb-f5d36d13cb9c",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:48:36.149Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/paired/proof.yaml"
         }
       ]
@@ -283,7 +295,8 @@
     },
     "conn.pairing_create": {
       "blockers": [
-        "Bind the stock admission and credential snapshot to a durable Rust effect attempt, project completion, and verify live paired parity."
+        "Register the private Conn Unix routes in the parent-owned module and dispatch the admitted Rust attempt with the frozen credential and run.",
+        "Wire the private terminal receipt into the stock projection and verify public RouteRustFamily parity on nested-gateway."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:50Z",
@@ -302,7 +315,8 @@
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/conn_tasks/conn.rs",
           "spikes/laravel-rust-queue/src/families/conn_tasks/conn/gateway.rs",
-          "spikes/laravel-rust-queue/src/families/conn_tasks/conn/http.rs"
+          "spikes/laravel-rust-queue/src/families/conn_tasks/conn/http.rs",
+          "spikes/laravel-rust-queue/src/families/conn_tasks/conn/attempt.rs"
         ],
         "status": "in_progress",
         "uses_laravel_rust_012": true,
@@ -330,12 +344,23 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:29:10.810Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/paired/proof.yaml"
+        },
+        {
+          "case_id": "conn-admission-bound-attempts-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/paired/evidence/admission-bound-attempts.json",
+          "notes": "Stock PHP feature fixtures and Rust contracts in the same Swamp run. The candidate effect journal uses fixture Operations. Public mutation routing, live provider parity and stock projection of the candidate receipt remain open.",
+          "php_vs_rust_parity": false,
+          "run_id": "55594948-2788-499c-a8cb-f5d36d13cb9c",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:48:36.149Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/paired/proof.yaml"
         }
       ]
     },
     "conn.pairing_revoke": {
       "blockers": [
-        "Bind the stock admission and credential snapshot to a durable Rust effect attempt, project completion, and verify live paired parity."
+        "Register the private Conn Unix routes in the parent-owned module and dispatch the admitted Rust attempt with the frozen credential and run.",
+        "Wire the private terminal receipt into the stock projection and verify public RouteRustFamily parity on nested-gateway."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:50Z",
@@ -355,7 +380,8 @@
           "spikes/laravel-rust-queue/src/families/conn_tasks/conn.rs",
           "spikes/laravel-rust-queue/src/families/conn_tasks/conn/gateway.rs",
           "spikes/laravel-rust-queue/src/families/conn_tasks/conn/http.rs",
-          "spikes/laravel-rust-queue/src/families/conn_tasks/conn/selection.rs"
+          "spikes/laravel-rust-queue/src/families/conn_tasks/conn/selection.rs",
+          "spikes/laravel-rust-queue/src/families/conn_tasks/conn/attempt.rs"
         ],
         "status": "in_progress",
         "uses_laravel_rust_012": true,
@@ -393,12 +419,23 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:29:10.810Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/paired/proof.yaml"
+        },
+        {
+          "case_id": "conn-admission-bound-attempts-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/paired/evidence/admission-bound-attempts.json",
+          "notes": "Stock PHP feature fixtures and Rust contracts in the same Swamp run. The candidate effect journal uses fixture Operations. Public mutation routing, live provider parity and stock projection of the candidate receipt remain open.",
+          "php_vs_rust_parity": false,
+          "run_id": "55594948-2788-499c-a8cb-f5d36d13cb9c",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:48:36.149Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/paired/proof.yaml"
         }
       ]
     },
     "conn.session_hold": {
       "blockers": [
-        "Bind the stock admission and credential snapshot to a durable Rust effect attempt, project completion, and verify live paired parity."
+        "Register the private Conn Unix routes in the parent-owned module and dispatch the admitted Rust attempt with the frozen credential and run.",
+        "Wire the private terminal receipt into the stock projection and verify public RouteRustFamily parity on nested-gateway."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:50Z",
@@ -417,7 +454,8 @@
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/conn_tasks/conn.rs",
           "spikes/laravel-rust-queue/src/families/conn_tasks/conn/gateway.rs",
-          "spikes/laravel-rust-queue/src/families/conn_tasks/conn/http.rs"
+          "spikes/laravel-rust-queue/src/families/conn_tasks/conn/http.rs",
+          "spikes/laravel-rust-queue/src/families/conn_tasks/conn/attempt.rs"
         ],
         "status": "in_progress",
         "uses_laravel_rust_012": true,
@@ -445,11 +483,21 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:29:10.810Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/paired/proof.yaml"
+        },
+        {
+          "case_id": "conn-admission-bound-attempts-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/paired/evidence/admission-bound-attempts.json",
+          "notes": "Stock PHP feature fixtures and Rust contracts in the same Swamp run. The candidate effect journal uses fixture Operations. Public mutation routing, live provider parity and stock projection of the candidate receipt remain open.",
+          "php_vs_rust_parity": false,
+          "run_id": "55594948-2788-499c-a8cb-f5d36d13cb9c",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:48:36.149Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/paired/proof.yaml"
         }
       ]
     }
   },
   "owner_instance": "mig-conn-tasks",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:58:11.168Z"
+  "updated_at": "2026-12-02T14:48:36.149Z"
 }
