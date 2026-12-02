@@ -190,10 +190,7 @@
       ]
     },
     "tasks.dependency_merge": {
-      "blockers": [
-        "Typed repository, registry and provenance adapters and ambiguous write reconciliation.",
-        "The Rust handler registry in src/families/conn_tasks/mod.rs and the local-plan capability response in src/engine_worker.rs must expose this operation before the PHP bridge can route it."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:38:17Z",
         "approved_by": "delegated-parent",
@@ -206,15 +203,17 @@
       },
       "family": "tasks",
       "implementation": {
-        "commit": null,
+        "commit": "bb57932c869851b4d3a522e340508dc940bdc9bd",
         "missing_primitives": [],
-        "rust_modules": [],
-        "status": "not_started",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/conn_tasks/tasks_pull_request.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "tasks.dependency_merge",
-      "stage": "approved",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "tasks-dependency-merge-stock-contract",
@@ -235,6 +234,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:15:29.642Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/dependency_merge/proof.yaml"
+        },
+        {
+          "case_id": "tasks-dependency-merge-sabre-composer-patch",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/dependency_merge/evidence/sabre-live-pair.json",
+          "notes": "One composer.lock patch, acme/library 1.0.0 to 1.0.1, with exact head and base, green CI, active smoke, and a private registry. Matched stock terminal and observed base state. Candidate retired the read grant before its single write grant, squash and revoke. Clean teardown.",
+          "php_vs_rust_parity": true,
+          "run_id": "97e025f8-7e33-49f4-97f6-8b661280bd9b",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T22:52:09.373Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/dependency_merge/live/proof.yaml"
         }
       ]
     },
@@ -682,5 +691,5 @@
   },
   "owner_instance": "mig-tasks-sabre",
   "schema_version": 1,
-  "updated_at": "2026-12-02T22:45:36Z"
+  "updated_at": "2026-12-02T22:52:09.373Z"
 }

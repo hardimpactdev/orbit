@@ -11,7 +11,14 @@ for owner in stock rust; do
         cd "$base/repo"
         swamp repo init . --tool none --no-vault --no-telemetry >"$base/init.log" 2>&1
         cp -a "$bundle/swamp/extensions" "$bundle/swamp/models" .
-        for workflow in operation-task-pr-ready operation-task-pr-merge task-github-mint task-github-cleanup; do
+        workflows=(task-github-mint task-github-cleanup)
+        if [[ $2 == dependency ]]; then
+            workflows+=(operation-dependency-merge)
+            cp "$bundle/dependency-provider.yaml" workflows/workflow-operation-dependency-merge-read.yaml
+        else
+            workflows+=(operation-task-pr-ready operation-task-pr-merge)
+        fi
+        for workflow in "${workflows[@]}"; do
             cp "$bundle/swamp/workflows/workflow-$workflow.yaml" workflows/
         done
         cp "$bundle/proof.yaml" workflows/workflow-tasks-pr-live.yaml

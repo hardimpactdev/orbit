@@ -9,6 +9,12 @@ nats=$(realpath "${3:?Pass the NATS binary}")
 gh=$(realpath "${4:?Pass the GitHub CLI binary}")
 mode=${5:-pair}
 [[ $mode == pair || $mode == stock ]]
+fixture=${ORBIT_TASKS_FORGE_FIXTURE:-pull-request}
+case "$fixture" in
+    pull-request) profile=$here ;;
+    dependency) profile="$here/../../dependency_merge/live" ;;
+    *) exit 2 ;;
+esac
 for volume in / /srv/inner-pool; do
     [[ $(df --output=pcent "$volume" | tail -1 | tr -dc 0-9) -lt 75 ]]
 done
@@ -50,11 +56,17 @@ managed bash -ec '
 stage "$here/../../../project/forge-fixture.py" forge_fixture.py 600
 stage "$here/runtime" runtime 700
 stage "$here/prepare" prepare 700
-stage "$here/forge.py" forge.py 600
-stage "$here/proof.yaml" proof.yaml 600
-stage "$here/summary.py" summary.py 600
-stage "$here/scenario.php" scenario.php 600
-stage "$here/observe.py" observe.py 600
+if [[ $fixture == dependency ]]; then
+    stage "$profile/../provider.yaml" dependency-provider.yaml 600
+    stage "$profile/dependency-config.php" dependency-config.php 600
+    managed cp "$base/dependency-config.php" "$base/apps/gateway/config/dependency_merge.php"
+fi
+stage "$here/forge.py" pr_forge.py 600
+stage "$profile/forge.py" forge.py 600
+stage "$profile/proof.yaml" proof.yaml 600
+stage "$profile/summary.py" summary.py 600
+stage "$profile/scenario.php" scenario.php 600
+stage "$profile/observe.py" observe.py 600
 stage "$here/../../../fixture/tls-front.php" tls-front.php 600
 # Both socket peers can be returned by one select call. One can close the other before its turn.
 managed sed -i '/        \$data = fread/i\        if (! is_resource($socket)) { continue; }' "$base/tls-front.php"
@@ -74,11 +86,15 @@ managed bash -ec '
     mkdir cache
     cp -a /home/orbit/.swamp/deno-cache cache/deno
     openssl req -new -newkey rsa:2048 -nodes -subj /CN=api.github.com -keyout forge.key -out forge.csr
-    printf "subjectAltName=DNS:api.github.com\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n" > forge.ext
+    printf "subjectAltName=DNS:api.github.com,DNS:repo.packagist.org\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n" > forge.ext
     openssl x509 -req -in forge.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 1 -extfile forge.ext -out forge.crt
     rm ca.key
 ' _ "$base" >/dev/null 2>&1
-if ! managed bash "$base/prepare" "$base"; then
+if [[ $fixture == dependency ]]; then
+    managed env "DENO_DIR=$base/cache/deno" deno cache \
+        "$base/swamp/extensions/behaviors/operations/dependency-merge/mod.ts" 2>/dev/null
+fi
+if ! managed bash "$base/prepare" "$base" "$fixture"; then
     managed python3 - "$base" <<'PYTHON_DIAGNOSTIC'
 import json
 from pathlib import Path
@@ -125,8 +141,8 @@ incus exec nested-gateway --cwd /home/orbit -- timeout -k 5 400 unshare --net --
     mount --bind "$base/hosts" /etc/hosts
     setpriv --reuid=orbit --regid=orbit --init-groups --inh-caps=+net_bind_service --ambient-caps=+net_bind_service \
         env HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 \
-        bash "$base/runtime" "$base" "$2"
-' _ "$base" "$mode"
+        bash "$base/runtime" "$base" "$2" "$3"
+' _ "$base" "$mode" "$fixture"
 
 managed python3 - "$base" "$mode" <<'PYTHON'
 import json
