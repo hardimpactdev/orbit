@@ -4,7 +4,12 @@ declare(strict_types=1);
 
 namespace App\Infrastructure\Engine;
 
+use App\Domain\Engine\Engine;
+use App\Domain\Engine\MachineBus;
 use App\Domain\Engine\RustLocalOperation;
+use App\Domain\Tasks\TaskSyncEngineFlow;
+use App\Infrastructure\Swamp\NativeStepFailure;
+use App\Support\ValidatedData;
 use App\Models\Operation;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\PendingRequest;
@@ -65,6 +70,17 @@ final readonly class RustEngineWorker
         if ($socket === '') {
             throw new RuntimeException('engine.rust_worker_unavailable');
         }
+        if ($operation->kind === TaskSyncEngineFlow::Kind) {
+            if ($endpoint === 'event') {
+                app(TaskSyncEngineFlow::class)->refreshRustCredential($operation, app(MachineBus::class), Engine::nowMs());
+            } elseif (is_array($payload['line'] ?? null)) {
+                $line = &$payload['line'];
+                if (is_array($line['first'] ?? null)) {
+                    $this->redactSyncReceipt($operation, $line['first']);
+                }
+                $this->redactSyncReceipt($operation, $line);
+            }
+        }
         try {
             $reply = $this->client($socket)->timeout(10)
                 ->post('http://127.0.0.1/engine/'.$endpoint, $payload);
@@ -79,6 +95,16 @@ final readonly class RustEngineWorker
         }
 
         return true;
+    }
+
+    /** @param array<string, mixed> $line */
+    private function redactSyncReceipt(Operation $operation, array &$line): void
+    {
+        $detail = $line['detail'] ?? null;
+        if (is_string($detail) && $detail !== '') {
+            $step = explode(':', ValidatedData::string($line['operation'] ?? ''), 2)[1] ?? '';
+            $line['detail'] = app(NativeStepFailure::class)->written($step, $detail, $operation)['detail'];
+        }
     }
 
     private function client(string $socket): PendingRequest

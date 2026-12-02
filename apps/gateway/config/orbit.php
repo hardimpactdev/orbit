@@ -32,6 +32,7 @@ return [
     ],
     // Keep serving persisted Rust-owned Operations while public admission is switched back to PHP.
     'rust_engine_socket' => env('ORBIT_RUST_ENGINE_SOCKET', ''),
+    'rust_task_sync' => (bool) env('ORBIT_RUST_TASK_SYNC', false),
     'rust_metrics_exporter_preference' => (bool) env('ORBIT_RUST_METRICS_EXPORTER_PREFERENCE', false),
     'recipe_snapshot_cache' => env('ORBIT_RECIPE_SNAPSHOT_CACHE'),
     'ssh_mux_directory' => env('ORBIT_GATEWAY_SSH_MUX'),

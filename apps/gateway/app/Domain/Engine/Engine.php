@@ -52,11 +52,11 @@ final readonly class Engine
      * Records the Operation's steps and publishes its start event. A receipt-bound run binds with the steps and its reconciler
      * retries an uncertain publish; other runs throw to the caller on a failed start.
      */
-    public function start(Operation $operation, ?Closure $bind = null): void
+    public function start(Operation $operation, ?Closure $bind = null, ?int $rustSyncCredentialAt = null): void
     {
         $definition = $this->kinds->definition($operation->kind);
         $specs = $definition->steps($operation);
-        DB::transaction(function () use ($operation, $specs, $bind): void {
+        DB::transaction(function () use ($operation, $specs, $bind, $definition, $rustSyncCredentialAt): void {
             $bind?->__invoke();
             foreach ($specs as $spec) {
                 OperationEngineStep::query()->firstOrCreate(['operation_id' => $operation->id, 'name' => $spec->name], [
@@ -67,6 +67,9 @@ final readonly class Engine
             }
             $state = $operation->refresh()->state ?? [];
             $state['engine'] = ['started_ms' => self::nowMs(), 'finished_ms' => null];
+            if ($rustSyncCredentialAt !== null && $definition instanceof TaskSyncEngineFlow && $definition->rustScope($operation)) {
+                $state['engine'] += ['owner' => 'rust', 'credential_uploaded_ms' => $rustSyncCredentialAt];
+            }
             $this->operations->change($operation, ['state' => $state]);
         });
         try {
@@ -89,6 +92,8 @@ final readonly class Engine
         $operation = $event['operation'] ?? null;
         if (is_int($operation) && $operation > 0) {
             if ($this->rustWorker->deliverIfOwned($operation, 'event', ['subject' => $subject, 'operation' => $operation])) {
+                $this->finishRustSync($operation);
+
                 return;
             }
             $this->advance($operation, $subject === 'orbit.engine.deadline');
@@ -109,6 +114,8 @@ final readonly class Engine
         }
         $operationId = (int) $match[1];
         if ($this->rustWorker->deliverIfOwned($operationId, 'receipt', ['node' => $node, 'line' => $line])) {
+            $this->finishRustSync($operationId);
+
             return;
         }
         $repeat = null;
@@ -137,6 +144,15 @@ final readonly class Engine
             }
         }
         $this->advance($operationId);
+    }
+
+    private function finishRustSync(int $id): void
+    {
+        $operation = Operation::query()->whereKey($id)->where('kind', TaskSyncEngineFlow::Kind)->first();
+        if ($operation !== null && RustEngineWorker::owns($operation) && ! $operation->status->terminal()
+            && is_int($operation->state['engine']['finished_ms'] ?? null)) {
+            $this->finish($operation, $this->kinds->definition(TaskSyncEngineFlow::Kind));
+        }
     }
 
     /**

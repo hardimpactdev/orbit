@@ -11,17 +11,21 @@ use App\Domain\Engine\EngineRun;
 use App\Domain\Engine\EngineSkip;
 use App\Domain\Engine\EngineStepRefusal;
 use App\Domain\Engine\EngineUnsupported;
+use App\Domain\Engine\MachineBus;
 use App\Domain\Engine\StepSpec;
 use App\Domain\GitHub\GitHubRepository;
 use App\Domain\GitHub\RepositoryReadAccess;
 use App\Domain\Instances\InstanceDestroyKind;
 use App\Domain\Instances\InstanceHostIntent;
 use App\Domain\Instances\InstancePlacement;
+use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Instances\InstanceState;
+use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationKinds;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Projects\ProjectSourceAccess;
+use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\SourceControl\GitBranchName;
 use App\Infrastructure\Executor\ExecutorJournalLookup;
@@ -227,6 +231,67 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
         if (! Cache::has(self::credentialKey($operation))) {
             $this->mint($operation, $instance->project->source_access);
         }
+    }
+
+    public const string RustPlan = 'tasks.sync.signed-v1';
+
+    /** Narrow candidate selection. The stock signed flow still supports every other admitted shape. */
+    public function rustScope(Operation $operation): bool
+    {
+        $intent = self::intent($operation);
+        $instance = Instance::query()->with('runtime', 'project', 'node.roles')->find($intent['instance_id']);
+        $node = $instance?->node;
+        $runtime = $intent['copy']['runtime'];
+        $repository = $instance === null ? null : GitHubRepository::fromOrigin($instance->project->repositoryUrl());
+
+        return $instance !== null && $node !== null && $instance->status === InstanceState::Active
+            && $instance->task_workspace_owner_id === $operation->target_id && $node->id === $operation->node_id
+            && $instance->runtime?->power_state === InstanceRuntimePowerState::Running
+            && $instance->runtime->node_id === $node->id
+            && $instance->runtime->incus_project === InstanceHostIntent::Project
+            && $instance->runtime->incus_project === $runtime['project'] && $instance->runtime->container_name === $runtime['name']
+            && $instance->branch === $intent['copy']['branch']
+            && $repository !== null && $intent['workspace']['repository'] === 'https://github.com/'.$repository->owner.'/'.$repository->name.'.git'
+            && $instance->project->source_access === ProjectSourceAccess::GitHubApp
+            && $node->status === LifecycleStatus::Active && $node->platform === 'linux'
+            && is_string($node->wireguard_ip) && $node->wireguard_ip !== ''
+            && $node->placementEnvironment() === 'development'
+            && $node->roles->contains(fn ($role): bool => $role->role === RoleName::AppDev && $role->status === LifecycleStatus::Active);
+    }
+
+    /** PHP alone uploads credential bytes. A bound Rust worker can only name the digest. */
+    public function uploadRustCredential(Operation $operation, MachineBus $bus, bool $beforeBind): bool
+    {
+        $credential = $beforeBind ? $this->credential($operation) : [];
+        if (! $beforeBind && is_string($kept = Cache::get(self::credentialKey($operation)))) {
+            $credential = ['content' => Crypt::decryptString($kept)];
+        }
+        if (($credential['content'] ?? '') === '') {
+            return false;
+        }
+
+        $digest = $operation->refresh()->state['engine_credential']['sha256'] ?? null;
+        if ($digest !== hash('sha256', $credential['content'])) {
+            throw new LogicException('The admitted credential does not match the saved digest.');
+        }
+        $stored = $bus->putContent((int) $operation->node_id, $credential['content']);
+
+        return ($stored['sha256'] ?? null) === $digest;
+    }
+
+    /** A due fetch may run again after the content stream has aged out. Re-upload only the same cached credential. */
+    public function refreshRustCredential(Operation $operation, MachineBus $bus, int $now): void
+    {
+        $fetch = OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', self::Fetch)->first();
+        $uploaded = $operation->state['engine']['credential_uploaded_ms'] ?? null;
+        if (! is_int($uploaded) || $now < $uploaded + 3_300_000 || $operation->status->terminal()
+            || $fetch === null || ! in_array($fetch->status, ['pending', 'sent'], true)
+            || ($fetch->status === 'sent' && ($fetch->resend_at_ms === null || $now < $fetch->resend_at_ms))
+            || ($operation->cancel_requested_at !== null && $fetch->first_order_expires_ms === null)) {
+            return;
+        }
+
+        $this->uploadRustCredential($operation, $bus, beforeBind: false);
     }
 
     /**

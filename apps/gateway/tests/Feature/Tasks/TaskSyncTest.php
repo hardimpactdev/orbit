@@ -38,7 +38,9 @@ use App\Support\ValidatedData;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Tests\Support\SwampNodeFixture;
 use Tests\Support\WorkflowStartIntents;
@@ -1189,4 +1191,83 @@ it('starts the Swamp sync beside a removal exactly as before while the kind is o
     }
 
     expect(syncSwampRuns($socket))->toHaveCount(1);
+});
+
+it('binds signed copy sync atomically to the selected worker and keeps the ordinary API replay and projection', function (): void {
+    [$group, $copy] = syncCopyWorld();
+    $bus = syncEngineBus(SyncEngineActions);
+    $gateway = SwampNodeFixture::ensure();
+    $gateway->roles()->create(['role' => 'gateway', 'status' => 'active']);
+    $copy->node->roles()->create(['role' => 'app-dev', 'status' => 'active']);
+    $this->withServerVariables(['REMOTE_ADDR' => $gateway->wireguard_ip]);
+    config(['orbit.rust_task_sync' => true, 'orbit.rust_engine_socket' => '/test/sync-worker.sock']);
+
+    // The test database stays in memory. Give the worker identity probe a distinct fixture inode.
+    $identity = tempnam(sys_get_temp_dir(), 'sync-worker-id-');
+    $connection = DB::connection();
+    $database = $connection->getDatabaseName();
+    $connection->setDatabaseName($identity);
+    $this->beforeApplicationDestroyed(static function () use ($identity, $connection, $database): void {
+        $connection->setDatabaseName($database);
+        unlink($identity);
+    });
+    $store = stat($identity);
+    Http::preventStrayRequests();
+    Http::fake([
+        '*/engine/local-plans' => Http::response([
+            'plans' => [TaskSyncEngineFlow::RustPlan], 'store' => ['device' => $store['dev'], 'inode' => $store['ino']],
+        ]),
+        '*/engine/event' => Http::response(status: 204),
+    ]);
+
+    $path = "/api/v1/tasks/{$group->id}/sync";
+    $first = $this->postJson($path, headers: ['Idempotency-Key' => 'sync-rust-owner'])->assertAccepted();
+    $operation = Operation::query()->findOrFail($first->json('data.id'));
+    expect($operation->status)->toBe(OperationStatus::Queued);
+    $key = 'tasks.sync.credential.'.$operation->id;
+    $credential = "https://x-access-token:fixture-only@github.com\n";
+    $digest = hash('sha256', $credential);
+    Cache::put($key, Crypt::encryptString($credential));
+    $operation->forceFill(['state' => [...$operation->state, 'engine_credential' => ['sha256' => $digest, 'source_access' => 'github_app']]])->save();
+
+    app(StartSwampRun::class)->start($operation);
+    $operation->refresh();
+    expect($operation->lock_key)->toBe('instance:'.$copy->id)
+        ->and($operation->state['engine']['owner'])->toBe('rust')
+        ->and($bus->content)->toBe([$digest => $credential])
+        ->and($bus->orders)->toBe([]);
+    $fetch = OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'fetch')->firstOrFail();
+    $fetch->update(['status' => 'sent', 'sends' => 1, 'first_order_expires_ms' => Engine::nowMs(), 'resend_at_ms' => Engine::nowMs()]);
+    Cache::forget($key);
+    config(['orbit.rust_task_sync' => false]);
+    $this->travel(61)->minutes();
+    app(Engine::class)->onEvent('orbit.engine.deadline', ['operation' => $operation->id]);
+    expect(Cache::has($key))->toBeFalse()
+        ->and($operation->refresh()->state['engine_credential']['sha256'])->toBe($digest)
+        ->and($bus->content)->toBe([$digest => $credential])
+        ->and($bus->orders)->toBe([]);
+
+    // A real worker supplies the durable evidence before returning 204. Exercise the PHP side of that handoff.
+    $steps = OperationEngineStep::query()->where('operation_id', $operation->id);
+    (clone $steps)->where('on_failure', false)->update(['status' => 'done']);
+    $head = str_repeat('c', 40);
+    $branchCommit = str_repeat('a', 40);
+    $evidence = ['default_branch' => 'main', 'default_commit' => $head, 'branch' => 'task-'.$group->id,
+        'branch_commit' => $branchCommit, 'behind_by' => 2, 'start' => $branchCommit,
+        'work' => ['state' => 'clean'], 'bundled' => false, 'changed' => true];
+    (clone $steps)->where('name', 'sync')->firstOrFail()->update(['output' => json_encode($evidence, JSON_THROW_ON_ERROR)]);
+    $operation->forceFill(['state' => [...$operation->state, 'engine' => [...$operation->state['engine'], 'finished_ms' => Engine::nowMs()]]])->save();
+    app(Engine::class)->onEvent('orbit.engine.deadline', ['operation' => $operation->id]);
+
+    $read = $this->getJson('/api/v1/operations/'.$operation->id)->assertOk()
+        ->assertJsonPath('data.status', 'succeeded');
+    expect($read->json('data.result'))->toBe(Arr::except($evidence, ['bundled', 'changed']))
+        ->and($operation->refresh()->lock_key)->toBeNull();
+    $this->postJson($path, headers: ['Idempotency-Key' => 'sync-rust-owner'])->assertAccepted()
+        ->assertJsonPath('data.id', $operation->id);
+    expect(Operation::query()->where('kind', OperationKinds::TasksSync)->count())->toBe(1);
+
+    Http::assertSentCount(3);
+    Http::assertSent(fn ($request) => str_ends_with($request->url(), '/engine/event')
+        && $request->data() === ['subject' => 'orbit.engine.deadline', 'operation' => $operation->id]);
 });

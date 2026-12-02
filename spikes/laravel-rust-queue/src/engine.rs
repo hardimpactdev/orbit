@@ -34,6 +34,15 @@ use crate::route_engine::{self, Outputs, Step, StepOutput};
 
 use crate::activity_http::gateway_db;
 
+#[path = "engine_receipt_bound.rs"]
+mod receipt_bound;
+#[path = "task_sync.rs"]
+mod task_sync;
+#[path = "task_sync_runtime.rs"]
+mod task_sync_runtime;
+
+pub(crate) const TASK_SYNC_PLAN: &str = task_sync::PLAN;
+
 /// One writer at a time: PHP's `lockForUpdate` under SQLite's single writer.
 pub static WRITER: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
 
@@ -192,6 +201,7 @@ struct OpRow {
     state: Option<String>,
     status: String,
     current_step: Option<String>,
+    lock_key: Option<String>,
     cancel_requested_at: Option<String>,
 }
 
@@ -208,6 +218,10 @@ struct StepRow {
     budget_ms: i64,
     resend_ms: i64,
     first_sent_ms: Option<i64>,
+    first_order_expires_ms: Option<i64>,
+    on_failure: i64,
+    optional: i64,
+    success: Option<String>,
     resend_at_ms: Option<i64>,
     done_ms: Option<i64>,
     output: Option<String>,
@@ -217,11 +231,11 @@ struct StepRow {
 const TERMINAL: &[&str] = &["succeeded", "failed", "cancelled", "interrupted"];
 
 async fn operation(tx: &mut laravel::db::AnyTransaction<'_>, id: i64) -> laravel::Result<Option<OpRow>> {
-    tx.query("select id, kind, input, state, status, current_step, cancel_requested_at from operations where id = ?").bind(id).select_one_as::<OpRow>().await
+    tx.query("select id, kind, input, state, status, current_step, lock_key, cancel_requested_at from operations where id = ?").bind(id).select_one_as::<OpRow>().await
 }
 
 async fn steps(tx: &mut laravel::db::AnyTransaction<'_>, id: i64) -> laravel::Result<Vec<StepRow>> {
-    tx.query("select id, name, node_id, action, target, after, status, sends, budget_ms, resend_ms, first_sent_ms, resend_at_ms, done_ms, output,
+    tx.query("select id, name, node_id, action, target, after, status, sends, budget_ms, resend_ms, first_sent_ms, first_order_expires_ms, on_failure, optional, success, resend_at_ms, done_ms, output,
               error_code from operation_engine_steps where operation_id = ? order by id")
         .bind(id)
         .select_as::<StepRow>()
@@ -235,7 +249,7 @@ fn state_of(row: &OpRow) -> Value {
 /// Engine::owns: the run this engine bound.
 fn owns(row: &OpRow) -> bool {
     let state = state_of(row);
-    (matches!(row.kind.as_str(), "firewall.allow" | "firewall.deny" | "firewall.remove") || route_engine::for_kind(&row.kind))
+    (matches!(row.kind.as_str(), "firewall.allow" | "firewall.deny" | "firewall.remove" | task_sync::KIND) || route_engine::for_kind(&row.kind))
         && state["engine"]["owner"] == "rust"
         && state["swamp_run_id"] == format!("engine-{}", row.id)
 }
@@ -427,6 +441,13 @@ pub async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
         let mut tx = db.begin().await?;
         claim(&mut tx, id).await?;
         let Some(row) = operation(&mut tx, id).await? else { return Ok(()) };
+        if row.kind == task_sync::KIND {
+            let batch = task_sync_runtime::reserve(&mut tx, &row, deadline).await?;
+            tx.commit().await?;
+            drop(_writer);
+
+            return task_sync_runtime::dispatch(id, batch).await;
+        }
         if crate::local_operation::for_kind(&row.kind) {
             crate::local_operation::settle(&mut tx, id, deadline).await?;
             tx.commit().await?;
@@ -646,6 +667,13 @@ fn rule_input(input: &Value) -> laravel::Result<RuleInput> {
 
 /// ExecutorOrderSigner::signStep with the executor's own payload type: `<id>:<step>`, a fresh nonce, an 8 s expiry.
 fn sign(id: i64, step: &StepRow, input: impl serde::Serialize) -> laravel::Result<(String, String, u64)> {
+    prepare_signed(id, step, input)?.map_err(fail)
+}
+
+type SignedStep = (String, String, u64);
+
+fn prepare_signed(id: i64, step: &StepRow, input: impl serde::Serialize)
+    -> laravel::Result<Result<SignedStep, orbit_executor_core::order::SignError>> {
     let mut nonce = [0_u8; 16];
     getrandom::fill(&mut nonce).map_err(fail)?;
     let expires_ms = u64::try_from(now_ms()).map_err(fail)? + EXPIRES_AFTER_MS;
@@ -659,8 +687,7 @@ fn sign(id: i64, step: &StepRow, input: impl serde::Serialize) -> laravel::Resul
         power_check: PowerCheck::Default,
         input,
     };
-    let wire = payload.sign(&signing_key()?).map_err(fail)?;
-    Ok((wire, payload.nonce.to_string(), expires_ms))
+    Ok(payload.sign(&signing_key()?).map(|wire| (wire, payload.nonce.to_string(), expires_ms)))
 }
 
 /// Signed point read on the Node's authenticated core NATS read subject, separate from ORDERS.
@@ -668,7 +695,8 @@ pub(crate) async fn request_file(operation: i64, node: i64, input: Value) -> lar
     let step = StepRow {
         id: 0, name: "guard-read".into(), node_id: node, action: "file.read".into(), target: node.to_string(),
         after: "[]".into(), status: "sent".into(), sends: 1, budget_ms: 4_000, resend_ms: 4_000,
-        first_sent_ms: None, resend_at_ms: None, done_ms: None, output: None, error_code: None,
+        first_sent_ms: None, first_order_expires_ms: None, on_failure: 0, optional: 0, success: None,
+        resend_at_ms: None, done_ms: None, output: None, error_code: None,
     };
     let (wire, _, _) = sign(operation, &step, input)?;
     let (client, _) = bus().await?;
@@ -719,7 +747,14 @@ pub async fn on_receipt(node: i64, line: Line) -> laravel::Result<()> {
                 return Ok(());
             }
         }
-        record(&mut tx, &step, &line).await?;
+        if row.kind == task_sync::KIND {
+            let success = step.success.as_deref().unwrap_or(if step.action == "file.ensure" { "applied" } else { "output" });
+            if let Some(result) = receipt_bound::result(&step, &line, &operation_step, success, |value| task_sync::output_valid(&step, value)) {
+                receipt_bound::record(&mut tx, &step, result).await?;
+            }
+        } else {
+            record(&mut tx, &step, &line).await?;
+        }
         tx.commit().await?;
     }
     crash("crash-after-receipt-commit");
@@ -1124,7 +1159,7 @@ mod tests {
     #[test]
     fn only_a_marked_firewall_operation_bound_to_its_own_run_can_advance() {
         let mut row = OpRow { id: 8, kind: "firewall.allow".into(), input: "{}".into(), state: None,
-            status: "running".into(), current_step: None, cancel_requested_at: None };
+            status: "running".into(), current_step: None, lock_key: None, cancel_requested_at: None };
         assert!(!owns(&row));
         row.state = Some(json!({"swamp_run_id": "engine-8", "engine":{"started_ms":1}}).to_string());
         assert!(!owns(&row), "legacy PHP run");
@@ -1148,7 +1183,8 @@ mod tests {
             let mut tx = db.begin().await?;
             tx.query("create table operation_engine_steps (id integer primary key, operation_id integer,
                 name text, node_id integer, action text, target text, after text, status text, sends integer,
-                budget_ms integer, resend_ms integer, first_sent_ms integer, resend_at_ms integer,
+                budget_ms integer, resend_ms integer, first_sent_ms integer, first_order_expires_ms integer,
+                on_failure integer not null default 0, optional integer not null default 0, success text, resend_at_ms integer,
                 done_ms integer, output text, error_code text, updated_at text)").statement().await?;
             for (name, action, after, status, sends, output) in [
                 ("site-2-read-caddy", "file.read", json!([]), "done", 1, Some(json!({"state":"present", "type":file_type}).to_string())),
@@ -1160,7 +1196,7 @@ mod tests {
                     .bind(name).bind(action).bind(after.to_string()).bind(status).bind(sends).bind(output).statement().await?;
             }
             let op = OpRow { id: 8, kind: "route.update".into(), input: json!({"route_update":{"plan":{"retire_nodes":[2]}}}).to_string(),
-                state: None, status: "running".into(), current_step: None, cancel_requested_at: None };
+                state: None, status: "running".into(), current_step: None, lock_key: None, cancel_requested_at: None };
             let dispatches = reserve_ready_steps(&mut tx, &op, false, 1_000).await?;
             let rows = steps(&mut tx, op.id).await?;
             assert_eq!(dispatches.len(), 1);

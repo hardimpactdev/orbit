@@ -8,6 +8,7 @@ use App\Domain\Engine\Engine;
 use App\Domain\Engine\EngineKinds;
 use App\Domain\Engine\EngineRun;
 use App\Domain\Engine\EngineTargetFence;
+use App\Domain\Engine\MachineBus;
 use App\Domain\InstanceMigration\InstanceMigration;
 use App\Domain\Instances\Power\ExecutorFence;
 use App\Domain\Logs\LogRedactor;
@@ -24,6 +25,7 @@ use App\Domain\Tasks\TaskSyncEngineFlow;
 use App\Infrastructure\AgentView\WebSocketClient;
 use App\Infrastructure\AgentView\WebSocketEndpoint;
 use App\Infrastructure\AgentView\WebSocketException;
+use App\Infrastructure\Engine\RustEngineWorker;
 use App\Jobs\Operations\StartAdmittedSwampRun;
 use App\Models\Operation;
 use Closure;
@@ -99,6 +101,7 @@ final readonly class StartSwampRun
                 $runId = EngineRun::runIdOf($operation->id);
                 if (Engine::receiptBound($operation->kind)) {
                     $lock = Engine::fenceKey($operation);
+                    $rustSyncCredentialAt = $this->prepareRustSync($operation);
                     try {
                         app(Engine::class)->start($operation, function () use ($operation, $runId, $lock): void {
                             // In the bind's transaction: a removal of the copy admitted since routing refuses the sync's start.
@@ -109,7 +112,7 @@ final readonly class StartSwampRun
                             // Only the hold: the update's Caddyfile recheck is its first step, outside this write transaction.
                             RouteUpdateEngineFlow::holdNodes($operation);
                             RouteDestroyEngineFlow::holdNodes($operation);
-                        });
+                        }, rustSyncCredentialAt: $rustSyncCredentialAt);
                     } catch (UniqueConstraintViolationException $exception) {
                         throw new ResourceOperationException('operation.target_busy', 'Another Operation owns the target lock.', 409, previous: $exception);
                     }
@@ -225,6 +228,23 @@ final readonly class StartSwampRun
         }
 
         return new WebSocketEndpoint($address, 443, 'swamp.orbit', '/', $caPath, $token);
+    }
+
+    private function prepareRustSync(Operation $operation): ?int
+    {
+        if ($operation->kind !== TaskSyncEngineFlow::Kind || ! config()->boolean('orbit.rust_task_sync')
+            || ! app(TaskSyncEngineFlow::class)->rustScope($operation)
+            || ! app(RustEngineWorker::class)->supportsLocalPlan(TaskSyncEngineFlow::RustPlan)) {
+            return null;
+        }
+        try {
+            return app(TaskSyncEngineFlow::class)->uploadRustCredential($operation, app(MachineBus::class), beforeBind: true)
+                ? Engine::nowMs() : null;
+        } catch (Throwable $exception) {
+            Log::warning('Could not prepare the signed sync credential.', ['operation_id' => $operation->id, 'exception_type' => $exception::class]);
+
+            return null;
+        }
     }
 
     private function bind(Operation $operation, string $runId, ?string $lockKey = null): void
