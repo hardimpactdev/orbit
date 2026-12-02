@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 CASES = {
+    "destroy": ("instance.destroy", "instance.destroy"),
     "create": ("instance.create", "instance.create"),
     "complete-no-work": ("instance.complete", "instance.complete"),
     "complete-composed": ("instance.create", "instance.complete"),
@@ -62,6 +63,7 @@ def main():
         require(driver("prepare", budget=420) == {"isolated_fixture": True})
     elif phase == "submit":
         route = {
+            "destroy": r"/api/v1/instances/[1-9][0-9]*",
             "create": r"/api/v1/instances",
             "complete-no-work": r"/api/v1/instances/[1-9][0-9]*/complete",
             "complete-composed": r"/api/v1/instances",
@@ -72,8 +74,11 @@ def main():
         }[case]
         path = driver("route")
         require(re.fullmatch(route, path))
-        op = operation(driver("post", path), 202, admitted_kind)
+        method = "delete" if case == "destroy" else "post"
+        op = operation(driver(method, path), 202, admitted_kind)
         require(op["status"] in {"queued", "running"})
+        if case == "destroy":
+            require(op["target_id"] == int(path.rsplit("/", 1)[-1]))
         if case in {"complete-no-work", "unregister"}:
             require(op["target_id"] == int(path.split("/")[-2]))
         save(root / "accepted.json", {"id": op["id"], "target": op["target_id"], "started": time.monotonic()})
@@ -89,6 +94,8 @@ def main():
             observed_id = driver("fleet-operation-id", parent_id, target)
         require(type(observed_id) is int and observed_id > 0)
         settled = accepted if observed_kind == admitted_kind else poll(observed_id, observed_kind, target, deadline)
+        if observed_kind == "instance.destroy":
+            require(settled["result"]["removed"] is True)
         if observed_kind == "instance.complete":
             require(settled["result"]["ready"] is True and settled["result"]["instance_id"] == target)
         if observed_kind == "instance.fleet":

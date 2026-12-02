@@ -230,6 +230,8 @@ actions! {
     FileRead = "file.read", Host, Node, read_only;
     /// Ensure one private file from a sealed order.
     FileSealedEnsure = "file.sealed.ensure", Host, Node, fenced;
+    /// Read one regular file’s modification time or authoritative absence.
+    FileStat = "file.stat", Host, Node, read_only;
     /// Read one regular text blob at a full commit ID in a local repository. Its target is the Node.
     GitBlobRead = "git.blob.read", Git, Node, read_only;
     /// Write one bundle file of one ref from one repository, renamed into place only when its bytes differ (ADR 0271 N3).
@@ -406,6 +408,8 @@ actions! {
     SystemdManagerEnsure = "systemd.manager.ensure", Host, Node, fenced;
     /// Converge one systemd unit to enabled or disabled, running or stopped (ADR 0271 N3). Its target is the Node.
     SystemdUnitEnsure = "systemd.unit.ensure", Host, Node, fenced;
+    /// List failed units from the local system manager within a time and size budget.
+    SystemdUnitFailedList = "systemd.unit.failed_list", Host, Node, read_only;
     /// Read one systemd unit's load, active and boot state and its run's `InvocationID` (ADR 0271 N3). Read-only. Its target
     /// is the Node.
     SystemdUnitRead = "systemd.unit.read", Host, Node, read_only;

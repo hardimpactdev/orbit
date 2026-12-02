@@ -9,12 +9,7 @@ workflow_name="instance-$scenario-stock"
 case $scenario in
   complete-no-work) workflow="$here/proof.yaml" ;;
   complete-composed) workflow="$here/proof-composed.yaml" ;;
-  create|finalize|fleet|register|unregister) workflow="$here/../$1/proof.yaml" ;;
-  destroy)
-    [[ $driver == --validate ]]
-    workflow="$here/../destroy/proof.yaml"
-    workflow_name=php-stock-destroy
-    ;;
+  create|destroy|finalize|fleet|register|unregister) workflow="$here/../$scenario/proof.yaml" ;;
   *) exit 2 ;;
 esac
 [[ $driver == --validate || -f $driver ]]
