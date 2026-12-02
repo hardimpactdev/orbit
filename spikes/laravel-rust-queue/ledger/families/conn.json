@@ -2,6 +2,125 @@
   "branch": "migration/conn-tasks",
   "family": "conn",
   "operations": {
+    "conn.environment_renew": {
+      "blockers": [
+        "Live Conn 0.7.0 provider effects and PHP\u2013Rust parity remain unverified."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:38:50Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "04d2a7aca7b9f14c1548f062c0fe714479655d4d",
+        "brief_path": "spikes/laravel-rust-queue/conn-project-tasks-design/conn/environment-renew.md",
+        "path": "spikes/laravel-rust-queue/conn-project-tasks-design/conn/environment-renew.mmd",
+        "revision": "R1",
+        "scope_notes": "Public container renewal, due sweep and wake, with the recorded T3/Conn Server program and private vault result. Host servers renew themselves.",
+        "status": "approved"
+      },
+      "family": "conn",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Typed guest-scoped provider admin-session issuance with a recipient-bound private result and uncertain-issue recovery."
+        ],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "conn.environment_renew",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "conn-environment-renew-php-baseline",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/environment_renew/evidence/php-feature-baseline.json",
+          "notes": "Nested Swamp executed the stock PHP feature suite with fake provider or Swamp boundaries.",
+          "php_vs_rust_parity": false,
+          "run_id": "38ddd504-53c8-4a93-aa4b-1c540cdbaca8",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:37:34.125Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/environment_renew/proof.yaml"
+        }
+      ]
+    },
+    "conn.environment_restart": {
+      "blockers": [
+        "Live Conn 0.7.0 provider effects and PHP\u2013Rust parity remain unverified."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:38:50Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "b2eeb12f1c50c2a866301365c7cf26a98b95ffff",
+        "brief_path": "spikes/laravel-rust-queue/conn-project-tasks-design/conn/environment-restart.md",
+        "path": "spikes/laravel-rust-queue/conn-project-tasks-design/conn/environment-restart.mmd",
+        "revision": "R1",
+        "scope_notes": "Instance and Node restart admissions plus guest guard, readiness and PHP projection. Preserve the active-Instance lock and stock decision vocabulary.",
+        "status": "approved"
+      },
+      "family": "conn",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Typed guest machine-info read and guest-scoped systemd restart guarded by the unit invocation and safe process membership, with a journaled attempt."
+        ],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "conn.environment_restart",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "conn-environment-restart-php-baseline",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/environment_restart/evidence/php-feature-baseline.json",
+          "notes": "Nested Swamp executed the stock PHP feature suite with fake provider or Swamp boundaries.",
+          "php_vs_rust_parity": false,
+          "run_id": "95798405-20a5-4e0e-9b1e-de6aba3c45c3",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:38:11.807Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/environment_restart/proof.yaml"
+        }
+      ]
+    },
+    "conn.gateway_sessions_revoke": {
+      "blockers": [
+        "Trusted bounded Conn session-list and revoke transport with exact cleanup revision settlement.",
+        "Live Conn 0.7.0 provider effects and PHP\u2013Rust parity remain unverified."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:38:50Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "3468e5c647d9707287fb502835395ff968065457",
+        "brief_path": "spikes/laravel-rust-queue/conn-project-tasks-design/conn/gateway-sessions-revoke.md",
+        "path": "spikes/laravel-rust-queue/conn-project-tasks-design/conn/gateway-sessions-revoke.mmd",
+        "revision": "R1",
+        "scope_notes": "Public host cleanup and internal container admissions share the revision and blocking rules. Scope includes current-admin preservation and owed work. Managed target notices are outside this cleanup.",
+        "status": "approved"
+      },
+      "family": "conn",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "conn.gateway_sessions_revoke",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "conn-gateway-sessions-revoke-php-baseline",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/gateway_sessions_revoke/evidence/php-feature-baseline.json",
+          "notes": "Nested Swamp executed the stock PHP feature suite with fake provider or Swamp boundaries.",
+          "php_vs_rust_parity": false,
+          "run_id": "6553a1c0-9ed5-49a6-9292-3d9ddce9017c",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:38:06.195Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/gateway_sessions_revoke/proof.yaml"
+        }
+      ]
+    },
     "conn.launch": {
       "blockers": [],
       "chart": {
@@ -117,9 +236,126 @@
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/launch_inspect/proof.yaml"
         }
       ]
+    },
+    "conn.pairing_create": {
+      "blockers": [
+        "Provider issuance correlation/replay after a lost response and private vault custody.",
+        "Live Conn 0.7.0 provider effects and PHP\u2013Rust parity remain unverified."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:38:50Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "6efcd75455b9e0fecd709eba9cf5089daeb94dd0",
+        "brief_path": "spikes/laravel-rust-queue/conn-project-tasks-design/conn/pairing-create.md",
+        "path": "spikes/laravel-rust-queue/conn-project-tasks-design/conn/pairing-create.mmd",
+        "revision": "R1",
+        "scope_notes": "A caller-owned pairing on a registered server and its optional renewal. Explicit pairing remains available after revocation. Include admission, one-time reveal, owner-bound projection and answered versus unknown failures.",
+        "status": "approved"
+      },
+      "family": "conn",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "conn.pairing_create",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "conn-pairing-create-php-baseline",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/pairing_create/evidence/php-feature-baseline.json",
+          "notes": "Nested Swamp executed the stock PHP feature suite with fake provider or Swamp boundaries.",
+          "php_vs_rust_parity": false,
+          "run_id": "475ee20f-6bf9-47ca-89b0-002289b83dc6",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:36:26.253Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/pairing_create/proof.yaml"
+        }
+      ]
+    },
+    "conn.pairing_revoke": {
+      "blockers": [
+        "Trusted bounded Conn session-list and revoke transport with PHP selection and result classification.",
+        "Live Conn 0.7.0 provider effects and PHP\u2013Rust parity remain unverified."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:38:50Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "f484b41eee863ff1eaa8359636e12802b8c97599",
+        "brief_path": "spikes/laravel-rust-queue/conn-project-tasks-design/conn/pairing-revoke.md",
+        "path": "spikes/laravel-rust-queue/conn-project-tasks-design/conn/pairing-revoke.mmd",
+        "revision": "R1",
+        "scope_notes": "Explicit and implicit selection, held withdrawal, exact session/link receipt validation, and PHP completion effects. Managed-grant revocation is a separate API and state machine.",
+        "status": "approved"
+      },
+      "family": "conn",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "conn.pairing_revoke",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "conn-pairing-revoke-php-baseline",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/pairing_revoke/evidence/php-feature-baseline.json",
+          "notes": "Nested Swamp executed the stock PHP feature suite with fake provider or Swamp boundaries.",
+          "php_vs_rust_parity": false,
+          "run_id": "8fa3ba52-b28e-46b3-9985-237a28bec6d8",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:35:13.591Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/pairing_revoke/proof.yaml"
+        }
+      ]
+    },
+    "conn.session_hold": {
+      "blockers": [
+        "Provider correlation for lost issuance and redemption responses, plus private credential custody.",
+        "Live Conn 0.7.0 provider effects and PHP\u2013Rust parity remain unverified."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:38:50Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "75ec48d1186da3e6c5100919705024b57432963f",
+        "brief_path": "spikes/laravel-rust-queue/conn-project-tasks-design/conn/session-hold.md",
+        "path": "spikes/laravel-rust-queue/conn-project-tasks-design/conn/session-hold.mmd",
+        "revision": "R1",
+        "scope_notes": "Caller-bound GET miss and hit, open hold deduplication, sweeper renewal and withdrawal/owed revoke, including races with explicit revoke.",
+        "status": "approved"
+      },
+      "family": "conn",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "conn.session_hold",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "conn-session-hold-php-baseline",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/session_hold/evidence/php-feature-baseline.json",
+          "notes": "Nested Swamp executed the stock PHP feature suite with fake provider or Swamp boundaries.",
+          "php_vs_rust_parity": false,
+          "run_id": "d5261db4-8c97-4d3e-86df-30c4f869c761",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:38:06.457Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/session_hold/proof.yaml"
+        }
+      ]
     }
   },
   "owner_instance": "mig-conn-tasks",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:38:56Z"
+  "updated_at": "2026-12-02T13:39:29Z"
 }
