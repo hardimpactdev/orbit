@@ -800,7 +800,7 @@ The worker verifies the current link and reads the service twice at least ten se
 
 #### Development container Schedules
 
-With `schedule.container` in `ORBIT_RUST_RECEIPT_PLANS`, the worker accepts development container Schedule plans on a Node with the required Incus and host actions. The Gateway fences the Schedule UUID and binds the written unit paths to its recorded Incus project and instance. The worker first reads the guest's power state and then applies file or timer changes. Manual Run settles once the local one-shot timer is armed.
+With `schedule.container` in `ORBIT_RUST_RECEIPT_PLANS`, the worker accepts development container Schedule plans on a Node with the required Incus and host actions. The Gateway fences the Schedule UUID and binds the written unit paths to its recorded Incus project and instance. The worker first reads the guest's power state and then applies file or timer changes. Manual Run settles once the local one-shot timer is armed. The worker dispatches each bound container Schedule plan through the receipt graph using its stored kind, Schedule fence, and container admission marker.
 
 #### Schedule definition installation
 
