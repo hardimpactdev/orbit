@@ -4,8 +4,7 @@
   "operations": {
     "node.add": {
       "blockers": [
-        "The Rust transport is fixture-qualified. Gateway admission, worker ownership and terminal projection remain unbound.",
-        "The nested Gateway registry has zero active macOS Nodes. A disposable, already-authorized macOS WireGuard peer with the same bootstrap and managed account, approved host pin and existing tunnel keys is required for the live Operation pair."
+        "Approved live parity requires equivalent disposable physical macOS peers, or one reset between legs, on preconfigured reachable WireGuard addresses. Both endpoints must present the approved ED25519 SSH host key, with the same existing roleless account already authorizing the Swamp and Gateway public keys. Verify account, tunnel configuration and WireGuard keys independently before and after each leg."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:22:03Z",
@@ -19,14 +18,14 @@
       },
       "family": "node",
       "implementation": {
-        "commit": "60841b7bf58f46ae449ec72870f0ebdb3317d1e0",
+        "commit": "d6b074d6dbfdd2aac28c412b798367dc436b770c",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/node_tool/add.rs",
           "spikes/laravel-rust-queue/src/families/node_tool/control_ssh.rs"
         ],
-        "status": "in_progress",
-        "uses_laravel_rust_012": false,
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
         "uses_orbit_nats": false
       },
       "kind": "node.add",
@@ -41,6 +40,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:38:43Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/node/base_inventory/transport-proof.yaml"
+        },
+        {
+          "case_id": "node-add-synthetic-darwin",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/node/add/evidence/nested-gateway-synthetic-pair.json",
+          "notes": "Synthetic Operation parity includes keyed enrollment, wrong pin, architecture mismatch, prior identity preservation, separate known-hosts publication, zero signed orders and receipts, and zero fixture leftovers. The approved hardware case remains open.",
+          "php_vs_rust_parity": false,
+          "run_id": "2ab3483d-5fc5-423f-a770-6f99543a451d",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:49:26Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/node/add/paired.yaml"
         }
       ]
     },
@@ -710,5 +719,5 @@
   },
   "owner_instance": "mig-node-tool",
   "schema_version": 1,
-  "updated_at": "2026-12-02T20:59:46Z"
+  "updated_at": "2026-12-02T23:49:26Z"
 }

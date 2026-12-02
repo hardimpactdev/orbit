@@ -1,0 +1,93 @@
+{
+  "approved_live_parity": false,
+  "case_id": "node-add-synthetic-darwin",
+  "cleanup": {
+    "assert_step": "zero leftovers",
+    "fixture_leftovers": 0,
+    "job": "cleanup",
+    "outer_repo_removed": true,
+    "status": "succeeded"
+  },
+  "comparison": {
+    "assert_step": "parity",
+    "job": "compare",
+    "status": "succeeded"
+  },
+  "environment": "disposable nested Gateway with private network, PID and mount namespaces",
+  "expected": {
+    "architecture": "arm64",
+    "host_key_algorithm": "ssh-ed25519",
+    "separate_known_hosts_publications_per_leg": 1,
+    "signed_orders_per_leg": 0,
+    "signed_receipts_per_leg": 0,
+    "terminal_status": "succeeded",
+    "wrong_architecture": "node.architecture_mismatch",
+    "wrong_pin": "node.ssh_host_key_mismatch"
+  },
+  "observed": [
+    {
+      "automatic_publication_count": 1,
+      "observations": {
+        "architecture": "arm64",
+        "failed_new_node_recorded": true,
+        "host_pin_matches": true,
+        "prior_identity_preserved": true,
+        "reads": [
+          "bootstrap-uname",
+          "managed-uname",
+          "managed-ifconfig"
+        ],
+        "replay_same_operation": true,
+        "result": {
+          "enrolled": true
+        },
+        "root_hold_released": true,
+        "synthetic_peer_files_unchanged": true,
+        "wrong_architecture": "node.architecture_mismatch",
+        "wrong_pin": "node.ssh_host_key_mismatch"
+      },
+      "owner": "stock-php",
+      "physical_macos": false,
+      "run_id": "689dae73-eb63-4a5e-ab0d-ed15bdfa8d9f",
+      "signed_orders": 0,
+      "signed_receipts": 0,
+      "status": "succeeded",
+      "terminal_ms": 7319
+    },
+    {
+      "automatic_publication_count": 1,
+      "observations": {
+        "architecture": "arm64",
+        "failed_new_node_recorded": true,
+        "host_pin_matches": true,
+        "prior_identity_preserved": true,
+        "reads": [
+          "bootstrap-uname",
+          "managed-uname",
+          "managed-ifconfig"
+        ],
+        "replay_same_operation": true,
+        "result": {
+          "enrolled": true
+        },
+        "root_hold_released": true,
+        "synthetic_peer_files_unchanged": true,
+        "wrong_architecture": "node.architecture_mismatch",
+        "wrong_pin": "node.ssh_host_key_mismatch"
+      },
+      "owner": "rust",
+      "physical_macos": false,
+      "run_id": "engine-2",
+      "signed_orders": 0,
+      "signed_receipts": 0,
+      "status": "succeeded",
+      "terminal_ms": 1949
+    }
+  ],
+  "physical_macos": false,
+  "source": "d6b074d6dbfdd2aac28c412b798367dc436b770c",
+  "swamp_run_id": "2ab3483d-5fc5-423f-a770-6f99543a451d",
+  "synthetic_operation_parity": true,
+  "target": "Linux OpenSSH with synthetic Darwin commands and tunnel data",
+  "verified_at": "2026-12-02T23:49:26Z"
+}
