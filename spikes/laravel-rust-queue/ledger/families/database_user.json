@@ -23,7 +23,7 @@
         "commit": "21db4b17ea",
         "missing_primitives": [
           "Exact-run and OID-bound PostgreSQL sessions and receipts",
-          "PostgreSQL role and ACL preflight reads",
+          "PostgreSQL ACL preflight reads",
           "Sealed SCRAM assignment",
           "PostgreSQL schema, relation and default ACL actions",
           "Fresh PostgreSQL login attestation"
@@ -83,5 +83,5 @@
   },
   "owner_instance": "mig-database",
   "schema_version": 1,
-  "updated_at": "2026-12-02T16:20:40Z"
+  "updated_at": "2026-12-02T20:15:34Z"
 }

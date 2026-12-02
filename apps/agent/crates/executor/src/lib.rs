@@ -175,6 +175,7 @@ impl Run for Families {
             Action::PostgresRestore => host(order, orbit_executor_host::postgres_restore, applied),
             Action::PostgresRoleDrop => database(order, |key| orbit_executor_host::postgres_role_drop(order, key, &|_| Err("no journal".to_owned()))),
             Action::PostgresRoleEnsure => host(order, orbit_executor_host::postgres_role_ensure, applied),
+            Action::PostgresRoleRead => database(order, |key| orbit_executor_host::postgres_role_read(order, key)),
             Action::PostgresRowUpdate => database(order, |key| orbit_executor_host::postgres_row_update(order, key, &|_| Err("no journal".to_owned()))),
             Action::ProofNoop => Outcome::Done,
             Action::ResolvedQueryRead => host(order, orbit_executor_host::resolved_query_read, json),

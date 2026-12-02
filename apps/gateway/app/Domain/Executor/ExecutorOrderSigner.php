@@ -116,6 +116,7 @@ final readonly class ExecutorOrderSigner
         'postgres.restore',
         'postgres.role.drop',
         'postgres.role.ensure',
+        'postgres.role.read',
         'postgres.row.update',
         'proof.noop',
         'resolved.link.ensure',
