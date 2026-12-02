@@ -1,0 +1,137 @@
+{
+  "case_id": "tasks-sync-sabre-signed-object-present",
+  "disposable_fixtures_removed": true,
+  "independent_readback": {
+    "copy_branch_and_head_unchanged": true,
+    "copy_clean_and_unstashed": true,
+    "scratch_pin_staging_and_credential_file_absent": true,
+    "tracking_ref_and_mirror_updated": true
+  },
+  "instance": "mig-tasks-sabre",
+  "php_vs_rust_parity": true,
+  "proof_pins": {
+    "executor_sha256": "678d77093e318ebd41f1593c84afce47249385666ff32882228d9f83e8f2a47b",
+    "nats_sha256": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66",
+    "source": "260e1ca4dbdaf425f90b0f65ad665ee922fc4f29",
+    "worker_sha256": "8c686b1819776197bfc5c422b406bb102fd82ea4ccfbb19a806e73f29db7675c"
+  },
+  "rust": {
+    "assert_step": "public-result-and-signed-effects",
+    "completed_at": "2026-12-02T21:47:15.086Z",
+    "forge_requests": [
+      "api_get_200",
+      "read_issue",
+      "api_post_201",
+      "git_auth_challenge",
+      "git_refs",
+      "git_upload_pack",
+      "git_auth_challenge",
+      "git_refs",
+      "git_upload_pack",
+      "git_upload_pack",
+      "git_pack_fetch"
+    ],
+    "job": "sync",
+    "operation_id": 1,
+    "owner": "rust",
+    "public_polls": 13,
+    "request_through_keyed_replay_ms": 6808,
+    "result": {
+      "behind_by": 1,
+      "branch": "task-1",
+      "branch_commit": "573842b592fd57181a80ddb876683beafb5f6bdc",
+      "default_branch": "main",
+      "default_commit": "c72adff9131bfd5761c0b4c5ebbec01941755789",
+      "start": "573842b592fd57181a80ddb876683beafb5f6bdc",
+      "work": {
+        "approved_held": null,
+        "default_commit": "c72adff9131bfd5761c0b4c5ebbec01941755789",
+        "empty": true,
+        "head": "573842b592fd57181a80ddb876683beafb5f6bdc",
+        "paths": {
+          "count": 0,
+          "names": []
+        },
+        "stashes": 0,
+        "state": "clean",
+        "uncommitted": 0,
+        "untracked": 0
+      }
+    },
+    "run_id": "0aca9963-8732-4ac9-ba8c-f1de1025ae82",
+    "signed_steps": [
+      "clear-guest",
+      "clear-mirror",
+      "clear-pin-read",
+      "clear-scratch",
+      "clear-staging",
+      "facts",
+      "fetch",
+      "kept",
+      "kept-after",
+      "move",
+      "paths",
+      "read-ref"
+    ]
+  },
+  "scope": "Ordinary object-present success. Live cancellation and delivery retries are outside this run.",
+  "stock": {
+    "assert_step": "public-result-and-signed-effects",
+    "completed_at": "2026-12-02T21:46:54.030Z",
+    "forge_requests": [
+      "api_get_200",
+      "read_issue",
+      "api_post_201",
+      "git_auth_challenge",
+      "git_refs",
+      "git_upload_pack",
+      "git_auth_challenge",
+      "git_refs",
+      "git_upload_pack",
+      "git_upload_pack",
+      "git_pack_fetch"
+    ],
+    "job": "sync",
+    "operation_id": 1,
+    "owner": "stock",
+    "public_polls": 13,
+    "request_through_keyed_replay_ms": 7084,
+    "result": {
+      "behind_by": 1,
+      "branch": "task-1",
+      "branch_commit": "573842b592fd57181a80ddb876683beafb5f6bdc",
+      "default_branch": "main",
+      "default_commit": "c72adff9131bfd5761c0b4c5ebbec01941755789",
+      "start": "573842b592fd57181a80ddb876683beafb5f6bdc",
+      "work": {
+        "approved_held": null,
+        "default_commit": "c72adff9131bfd5761c0b4c5ebbec01941755789",
+        "empty": true,
+        "head": "573842b592fd57181a80ddb876683beafb5f6bdc",
+        "paths": {
+          "count": 0,
+          "names": []
+        },
+        "stashes": 0,
+        "state": "clean",
+        "uncommitted": 0,
+        "untracked": 0
+      }
+    },
+    "run_id": "e3d10619-a87e-4f0a-a1be-568bb5e34312",
+    "signed_steps": [
+      "clear-guest",
+      "clear-mirror",
+      "clear-pin-read",
+      "clear-scratch",
+      "clear-staging",
+      "facts",
+      "fetch",
+      "kept",
+      "kept-after",
+      "move",
+      "paths",
+      "read-ref"
+    ]
+  }
+}

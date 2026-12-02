@@ -1,0 +1,31 @@
+id: c04cdbf8-4496-428c-9fe5-20eb19afc3fa
+name: tasks-sync-live
+version: 1
+description: Admit and observe live executor-backed task sync through the ordinary Gateway API.
+inputs:
+  type: object
+  properties:
+    proof_root: {type: string, pattern: '^/home/orbit/tasks-sync-live\.[a-zA-Z0-9]+/(stock|rust)$'}
+  required: [proof_root]
+jobs:
+- name: sync
+  steps:
+  - name: ordinary-sync
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: tasks-sync-live-request
+      methodName: execute
+      inputs:
+        env:
+          PROOF_ROOT: '${{ inputs.proof_root }}'
+        timeout: 100000
+        run: 'python3 "${PROOF_ROOT%/*}/observe.py" "$PROOF_ROOT" 2>"$PROOF_ROOT/observe.log"'
+  - name: public-result-and-signed-effects
+    dependsOn:
+    - {step: ordinary-sync, condition: {type: succeeded}}
+    task:
+      type: assert
+      expr: 'steps["ordinary-sync"].outputs.stdout.contains("sync_live=passed")'
+      message: The API settled the same pre-existing clean copy with twelve signed executor steps.
+      severity: high

@@ -17,6 +17,7 @@
 //! holds no other path.
 
 mod api;
+mod configured;
 mod container;
 mod create;
 mod image;
@@ -27,13 +28,14 @@ mod volume;
 mod tests;
 
 pub use api::NodeSystem;
+pub use configured::{container_configured_create, container_configured_health};
 pub use container::{
     container_ensure, container_read, container_read_presence, container_restart, Attempt,
     Container, Restart,
 };
 pub use image::image_ensure;
 pub use promtool::promtool_validate;
-pub use volume::{volume_ensure, volume_read};
+pub use volume::{volume_dedicated, volume_ensure, volume_read, DedicatedVolume};
 
 /// Why a primitive failed: a stable code, and a detail for the executor's log only.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+base=$(cd "$(dirname "$0")" && pwd)
+tag=${base##*/}
+[[ $base =~ ^/var/lib/wave8b-[a-f0-9]+$ ]]
+inc() { incus "$@" --project orbit-instances </dev/null; }
+cleanup() {
+    local name
+    for name in "$tag-php" "$tag-rust"; do
+        if inc info "$name" >/dev/null 2>&1; then
+            [[ $(inc config get "$name" user.orbit.wave8b) == "$tag" ]] || return 1
+            inc delete "$name" --force || return 1
+        fi
+        ! inc info "$name" >/dev/null 2>&1 || return 1
+    done
+    printf 'guest_leftovers=0\n'
+}
+case ${SSH_ORIGINAL_COMMAND:-${1:-}} in
+    ping) echo ready ;;
+    cleanup) cleanup ;;
+    pair)
+        for owner in php rust; do
+            name="$tag-$owner"
+            inc init orbit-instance "$name" --no-profiles --storage orbit-instances \
+                -c security.idmap.isolated=true -c limits.memory=256MiB -c "user.orbit.wave8b=$tag" >&2
+            printf '%s: starting guest\n' "$owner" >>"$base/phase"
+            inc start "$name"
+            printf '%s: qualifying guest state\n' "$owner" >>"$base/phase"
+            qualified=false
+            for ((attempt=0; attempt<12; attempt++)); do
+                state=$(timeout 8 incus query "/1.0/instances/$name/state?project=orbit-instances" </dev/null) || exit 1
+                verdict=$(python3 -c 'import json, sys
+state = json.load(sys.stdin)
+interfaces = sorted(state.get("network") or {})
+if interfaces and interfaces != ["lo"]:
+    print("unexpected-interfaces")
+elif interfaces == ["lo"] and state["status"] == "Running" and state["pid"] > 0:
+    print("ready")
+else:
+    print("starting")' <<<"$state")
+                case "$verdict" in
+                    unexpected-interfaces)
+                        printf '%s: unexpected guest interfaces\n' "$owner" >>"$base/phase"
+                        exit 1
+                        ;;
+                    ready) qualified=true; break ;;
+                esac
+                sleep .5
+            done
+            if ! "$qualified"; then
+                printf '%s: guest did not reach running loopback-only state\n' "$owner" >>"$base/phase"
+                exit 1
+            fi
+            printf '%s: guest running with loopback only; starting executor lease\n' "$owner" >>"$base/phase"
+            printf 'guest=%s boot=running network=loopback\n' "$name"
+            timeout -k 5 95 unshare --net --mount --pid --fork --mount-proc --kill-child \
+                bash "$base/live-runtime" "$base" "$owner"
+        done
+        echo executor_live_pair=passed
+        ;;
+    *) exit 2 ;;
+esac

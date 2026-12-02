@@ -4,11 +4,13 @@ declare(strict_types=1);
 
 namespace App\Infrastructure\Engine;
 
+use App\Data\DatabaseConnections\DatabaseConnectionData;
 use App\Data\Nodes\NodeData;
 use App\Domain\Broadcasting\RecordBroadcast;
 use App\Domain\Broadcasting\RecordEventBroadcaster;
 use App\Domain\Broadcasting\RecordEventType;
 use App\Domain\Operations\OperationBroadcaster;
+use App\Models\DatabaseConnection;
 use App\Models\Node;
 use App\Models\NodeRole;
 use App\Support\ValidatedData;
@@ -41,6 +43,13 @@ final readonly class RustFirewallNotices
         $notice = ValidatedData::object(json_decode($payload, true, flags: JSON_THROW_ON_ERROR));
         $id = ValidatedData::integer($notice['id']);
         $at = Carbon::parse($createdAt, 'UTC');
+        if ($type === RecordEventType::DatabaseCreated) {
+            $connection = DatabaseConnection::query()->find($id);
+            if ($connection === null) {
+                return;
+            }
+            $notice = DatabaseConnectionData::fromModel($connection)->toArray();
+        }
         if ($type === RecordEventType::NodeUpdated) {
             $node = Node::query()->find($id);
             if ($node === null) {

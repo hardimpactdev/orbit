@@ -34,6 +34,7 @@ pub(super) struct Definition {
     pub project_failure: Option<FailureProjector>,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct StepDefinition {
     pub name: &'static str,
     pub action: Action,
@@ -143,17 +144,7 @@ pub(super) async fn record_start(
     if !state.is_object() {
         return Err(invalid("engine.intent_invalid"));
     }
-    let at = bus::now();
-    let mut after = json!([]);
-    for step in def.steps {
-        tx.query("insert into operation_engine_steps
-            (operation_id,name,node_id,action,target,after,status,sends,budget_ms,resend_ms,created_at,updated_at)
-            values (?,?,?,?,?,?,'pending',0,?,?,?,?)")
-            .bind(id).bind(step.name).bind(op.node_id).bind(step.action.name()).bind(node.as_str())
-            .bind(after.to_string()).bind(step.budget_ms).bind(step.resend_ms).bind(&at).bind(&at)
-            .statement().await?;
-        after = json!([step.name]);
-    }
+    record_steps(tx, id, op.node_id, node.as_str(), None, def.steps).await?;
     state["swamp_run_id"] = json!(format!("engine-{id}"));
     state["engine"] = json!({"owner":"rust","admitted_ms":bus::now_ms()});
     tx.query("update operations set state=? where id=?")
@@ -164,13 +155,36 @@ pub(super) async fn record_start(
     Ok(())
 }
 
+async fn record_steps(
+    tx: &mut AnyTransaction<'_>,
+    id: i64,
+    node: i64,
+    target: &str,
+    predecessor: Option<&str>,
+    steps: &[StepDefinition],
+) -> laravel::Result<()> {
+    let at = bus::now();
+    let mut after = predecessor.map_or_else(|| json!([]), |name| json!([name]));
+    for step in steps {
+        tx.query("insert into operation_engine_steps
+            (operation_id,name,node_id,action,target,after,status,sends,budget_ms,resend_ms,created_at,updated_at)
+            values (?,?,?,?,?,?,'pending',0,?,?,?,?)")
+            .bind(id).bind(step.name).bind(node).bind(step.action.name()).bind(target)
+            .bind(after.to_string()).bind(step.budget_ms).bind(step.resend_ms).bind(&at).bind(&at)
+            .statement().await?;
+        after = json!([step.name]);
+    }
+    Ok(())
+}
+
 struct Run {
     op: Operation,
     intent: Value,
     state: Value,
     fence: String,
     step: Step,
-    spec: &'static StepDefinition,
+    spec: StepDefinition,
+    final_step: bool,
     previous: Option<Value>,
     ready_ms: i64,
 }
@@ -206,7 +220,20 @@ async fn load(
     let mut ready_ms = state["engine"]["admitted_ms"]
         .as_i64()
         .ok_or_else(|| invalid("engine.intent_invalid"))?;
-    for spec in def.steps {
+    let mut plan = def.steps.to_vec();
+    if def.kind == super::user_create::KIND {
+        let inventory = step(tx, id, super::user_create::INVENTORY).await?;
+        if inventory.status == "done" {
+            let proof = decode(
+                inventory
+                    .output
+                    .as_deref()
+                    .ok_or_else(|| invalid("engine.evidence_missing"))?,
+            )?;
+            plan.extend(super::user_create::after_inventory(&proof)?);
+        }
+    }
+    for (index, spec) in plan.iter().enumerate() {
         let step = step(tx, id, spec.name).await?;
         if step.node_id != op.node_id
             || step.action != spec.action.name()
@@ -221,7 +248,10 @@ async fn load(
                 state,
                 fence,
                 step,
-                spec,
+                spec: *spec,
+                final_step: index + 1 == plan.len()
+                    && !(def.kind == super::user_create::KIND
+                        && spec.name == super::user_create::INVENTORY),
                 previous,
                 ready_ms,
             }));
@@ -338,13 +368,22 @@ pub(super) async fn advance(def: &Definition, id: i64, deadline: bool) -> larave
     bus::schedule_deadline(id, run.spec.name, sends, resend).await?;
     bus::ensure_node(run.op.node_id).await?;
     let credential = match run.spec.action {
-        Action::PostgresDatabaseGuard | Action::PostgresDatabaseDrop | Action::PostgresRoleDrop =>
-            Some(super::credentials::admin(run.op.node_id, &run.intent).await?),
-        Action::PostgresPlainLoad =>
-            Some(super::credentials::load(run.op.node_id, &run.intent).await?),
+        Action::PostgresDatabaseGuard | Action::PostgresDatabaseDrop | Action::PostgresRoleDrop => {
+            Some(super::credentials::admin(run.op.node_id, &run.intent).await?)
+        }
+        Action::PostgresPlainLoad => {
+            Some(super::credentials::load(run.op.node_id, &run.intent).await?)
+        }
         _ => None,
     };
     let secret = match run.spec.action {
+        _ if def.kind == super::create::worker::KIND => {
+            super::create::worker::order_secret(run.spec.action, &run.intent).await?
+        }
+        _ if def.kind == super::user_create::KIND => {
+            super::user_create::order_secret(run.spec.action, &run.intent).await?
+        }
+        Action::ValkeyAclFileCreate | Action::ValkeyEndpointAuthenticate => super::server_create::order_secret(&run.intent).await?,
         Action::ValkeyAclUserEnsure => super::server_close::order_secret(run.spec.action, &run.intent).await?,
         _ if credential.is_none() => super::read::order_secret(run.spec.action, &run.intent).await?,
         _ => None,
@@ -355,7 +394,7 @@ pub(super) async fn advance(def: &Definition, id: i64, deadline: bool) -> larave
         run.op.node_id,
         run.spec.action.name(),
         &run.step.target,
-        order_input(run.spec, &run.intent, run.previous.as_ref())?,
+        order_input(&run.spec, &run.intent, run.previous.as_ref())?,
         |payload| {
             if let Some(credential) = credential {
                 return credential.seal(payload);
@@ -365,8 +404,10 @@ pub(super) async fn advance(def: &Definition, id: i64, deadline: bool) -> larave
                     "action":payload.action, "operation":payload.operation.as_str(),
                     "node":payload.node.as_str(), "nonce":payload.nonce.to_string(), "input":payload.input,
                 },"secret":secret});
-                payload.input["sealed"] = json!(orbit_executor_core::seal::seal(&recipient, envelope.to_string().as_bytes())
-                    .map_err(|_| invalid("database.credentials_unavailable"))?);
+                payload.input["sealed"] = json!(
+                    orbit_executor_core::seal::seal(&recipient, envelope.to_string().as_bytes())
+                        .map_err(|_| invalid("database.credentials_unavailable"))?
+                );
             }
             Ok(())
         },
@@ -423,9 +464,10 @@ async fn finish(
         Value::Null,
         |step| json!({"failed_step":step,"stderr_recorded":false}),
     );
+    let lock = (run.state["engine"]["hold_resource"] == true).then_some(run.fence.as_str());
     bus::change(tx, id, false,
-        "status=?,finished_at=?,lock_key=null,current_step=null,failed_step=?,error_code=?,result=?,state=?",
-        vec![json!(status),json!(bus::now()),json!(failed),json!(code),result,run.state.clone()]).await
+        "status=?,finished_at=?,lock_key=?,current_step=null,failed_step=?,error_code=?,result=?,state=?",
+        vec![json!(status),json!(bus::now()),json!(lock),json!(failed),json!(code),result,run.state.clone()]).await
 }
 
 async fn fail_run(
@@ -441,6 +483,14 @@ async fn fail_run(
         Some(project) => project(tx, &run.intent, status, run.spec.name, code).await?,
         None => run.spec.name,
     };
+    if matches!(def.kind, super::user_create::KIND | super::create::worker::KIND)
+        && run
+            .previous
+            .as_ref()
+            .is_some_and(|proof| proof["role_oid"].is_u64())
+    {
+        run.state["engine"]["hold_resource"] = json!(true);
+    }
     let failed = (status == "failed").then_some(public_step);
     let result = failed.map_or_else(|| json!([]), |_| json!({"error_code":code}));
     finish(tx, id, run, status, Some(code), failed, result).await
@@ -492,6 +542,13 @@ pub(super) async fn on_receipt(def: &Definition, node: i64, line: Value) -> lara
         };
         let proof = match outcome {
             orbit_nats::machine::Outcome::Failed { code, .. } => {
+                if matches!(def.kind, super::user_create::KIND | super::create::worker::KIND)
+                    && code == "postgres.write_outcome_unknown"
+                    || def.kind == super::create::worker::KIND
+                        && run.spec.action == Action::PostgresRoleCreate
+                {
+                    run.state["engine"]["hold_resource"] = json!(true);
+                }
                 let code = (run.spec.failure_code)(Some(&code));
                 fail_run(&mut tx, id, def, &mut run, "failed", code).await?;
                 return tx.commit().await;
@@ -499,16 +556,49 @@ pub(super) async fn on_receipt(def: &Definition, node: i64, line: Value) -> lara
             outcome => (run.spec.evidence)(&run.intent, run.previous.as_ref(), outcome),
         };
         let Some(proof) = proof else {
+            if matches!(def.kind, super::user_create::KIND | super::create::worker::KIND)
+                && run.spec.action == Action::PostgresRoleCreate
+            {
+                run.state["engine"]["hold_resource"] = json!(true);
+            }
             let code = (run.spec.failure_code)(None);
             fail_run(&mut tx, id, def, &mut run, "failed", code).await?;
             return tx.commit().await;
         };
+        if proof["name_taken"] == true
+            && (def.kind == super::user_create::KIND && name == super::user_create::ROLE_ABSENCE
+                || def.kind == super::create::worker::KIND
+                    && matches!(name.as_str(), super::create::worker::ROLE_ABSENCE | super::create::worker::DATABASE_ABSENCE))
+        {
+            fail_run(
+                &mut tx,
+                id,
+                def,
+                &mut run,
+                "failed",
+                "database.name_conflict",
+            )
+            .await?;
+            return tx.commit().await;
+        }
         if run.spec.action == Action::ValkeyConfigRead && proof["index_valid"] == false {
-            fail_run(&mut tx, id, def, &mut run, "failed", "database.index_invalid").await?;
+            fail_run(
+                &mut tx,
+                id,
+                def,
+                &mut run,
+                "failed",
+                "database.index_invalid",
+            )
+            .await?;
             return tx.commit().await;
         }
         settle_step(&mut tx, &run, Some(&proof), None).await?;
-        if def.steps.last().is_some_and(|step| step.name == name) {
+        if def.kind == super::user_create::KIND && name == super::user_create::INVENTORY {
+            let suffix = super::user_create::after_inventory(&proof)?;
+            record_steps(&mut tx, id, node, &run.step.target, Some(&name), &suffix).await?;
+        }
+        if run.final_step {
             let result = (def.project)(&mut tx, &run.intent, &proof).await?;
             finish(&mut tx, id, &mut run, "succeeded", None, None, result).await?;
             return tx.commit().await;

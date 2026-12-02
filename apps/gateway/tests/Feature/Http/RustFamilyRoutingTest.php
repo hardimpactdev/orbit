@@ -2,12 +2,11 @@
 
 declare(strict_types=1);
 
+use App\Domain\DatabaseServers\DatabaseDestroySafety;
 use App\Domain\Engine\Engine;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationRequestFingerprint;
-use App\Http\Middleware\RequireActiveWireGuardPeer;
-use App\Http\Middleware\RequireNodeAccess;
-use App\Http\Middleware\RouteRustFamily;
+use App\Domain\Shared\ResourceOperationException;
 use App\Http\Requests\Operations\StartsOperation;
 use App\Infrastructure\AgentCommands\AgentDelivery;
 use App\Infrastructure\Engine\RustFirewallStarts;
@@ -15,6 +14,7 @@ use App\Jobs\Operations\StartAdmittedSwampRun;
 use App\Models\Activity;
 use App\Models\Cluster;
 use App\Models\DatabaseConnection;
+use App\Models\DatabaseServer;
 use App\Models\FirewallRule;
 use App\Models\Node;
 use App\Models\Operation;
@@ -217,22 +217,46 @@ it('keeps the receipt fence for Rust-owned database mutations', function (string
 
     $removal->forceFill(['state' => []]);
     expect(Engine::requiresReceipt($removal))->toBeFalse();
-})->with(['database.destroy', 'database.import', 'database_server.destroy']);
+})->with(['database.create', 'database.destroy', 'database.import', 'database_server.destroy', 'database_server.create', 'database_user.create']);
 
-it('binds database mutations with PHP domain ownership directly to their controllers', function (string $name): void {
-    $route = app('router')->getRoutes()->getByName($name);
-    $middleware = $route->gatherMiddleware();
+it('routes standalone creation only on the selected PostgreSQL server', function (): void {
+    config([
+        'orbit.rust_family_sockets.database_create' => '/test/database.sock',
+        'orbit.rust_database_create_server' => 'isolated',
+    ]);
+    $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
+    DatabaseServer::query()->create([
+        'slug' => 'isolated', 'driver' => 'pgsql', 'node_id' => $this->target->id,
+        'tag' => '17', 'status' => 'active', 'port' => 5432, 'root_password' => 'test-credential',
+    ]);
+    Http::fake(fn () => Http::response(['data' => ['kind' => 'database.create']], 202));
+    $url = '/api/v1/database-connections';
+    $body = ['slug' => 'sample', 'server' => 'isolated'];
+    $this->postJson($url, $body, ['Idempotency-Key' => 'create-pg'])
+        ->assertAccepted()->assertJsonPath('data.kind', 'database.create');
+    Http::assertSent(fn (Request $request): bool => $request->url() === 'http://127.0.0.1'.$url
+        && $request->data() === $body && $request->hasHeader('Idempotency-Key', 'create-pg'));
 
-    expect($middleware)->toContain(
-        RequireActiveWireGuardPeer::class,
-        RequireNodeAccess::class,
-    );
-    expect(array_filter($middleware, fn (string $entry): bool => str_starts_with($entry, RouteRustFamily::class)))->toBe([]);
-})->with([
-    'database:create',
-    'database:server:create',
-    'database:user:create',
-]);
+    $this->postJson($url, [...$body, 'server' => 'other'])->assertNotFound();
+    $this->postJson($url, [...$body, 'locale' => []])->assertUnprocessable();
+    config(['orbit.rust_family_sockets.database_create' => '']);
+    $this->postJson($url, $body)->assertServiceUnavailable();
+    Http::assertSentCount(1);
+    Http::assertSentCount(1);
+});
+
+it('preserves a database creation hold after an ambiguous terminal result', function (): void {
+    $operation = Operation::query()->create([
+        'kind' => 'database.create', 'target_type' => 'database_server', 'target_id' => 72,
+        'node_id' => $this->target->id, 'status' => 'failed', 'lock_key' => 'database_server:72',
+        'triggered_by' => 'operator', 'input' => [],
+        'state' => ['engine' => ['owner' => 'rust', 'hold_resource' => true]],
+    ]);
+    $safety = app(DatabaseDestroySafety::class);
+    expect(fn () => $safety->assertNoRustMutation(72))->toThrow(ResourceOperationException::class, 'Another Operation owns this target.');
+    $operation->update(['lock_key' => null]);
+    $safety->assertNoRustMutation(72);
+});
 
 it('sends an enabled database import through the authenticated family ingress', function (): void {
     config(['orbit.rust_family_sockets.database_import' => '/test/database.sock']);
@@ -246,4 +270,35 @@ it('sends an enabled database import through the authenticated family ingress', 
     $this->postJson('/api/v1/database-connections/sample/import', ['file' => '/home/orbit/sample.sql'])
         ->assertAccepted()->assertJsonPath('data.kind', 'database.import');
     Http::assertSent(fn (Request $request): bool => $request->url() === 'http://127.0.0.1/api/v1/database-connections/sample/import');
+});
+
+it('routes only fresh Valkey on the approved Node to the server creation worker', function (): void {
+    config([
+        'orbit.rust_family_sockets.database_server_create' => '/test/valkey.sock',
+        'orbit.rust_database_server_create_node' => (string) $this->target->id,
+    ]);
+    $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
+    Http::fake(fn () => Http::response(['data' => ['id' => 138]], 202));
+    $route = '/api/v1/database-servers';
+    $body = ['slug' => 'cache-new', 'node_id' => $this->target->id, 'driver' => 'redis'];
+    $this->postJson($route, $body, ['Idempotency-Key' => 'fresh-valkey'])
+        ->assertAccepted()->assertJsonPath('data.id', 138);
+    Http::assertSent(fn (Request $request): bool => $request->url() === 'http://127.0.0.1'.$route
+        && $request->data() === $body
+        && $request->hasHeader('Idempotency-Key', 'fresh-valkey')
+        && $request->hasHeader('X-Orbit-Ingress-Peer', $this->caller->wireguard_ip));
+
+    $this->postJson($route, [...$body, 'tag' => null])->assertUnprocessable();
+    $this->postJson($route, [...$body, 'driver' => 'unknown'])->assertUnprocessable();
+    $this->postJson($route, [...$body, 'driver' => 'pgsql'])->assertServiceUnavailable()
+        ->assertJsonPath('error.code', 'swamp.ssh_target_unavailable');
+    $this->postJson($route, [...$body, 'tag' => '8.1.3'])->assertServiceUnavailable()
+        ->assertJsonPath('error.code', 'swamp.ssh_target_unavailable');
+
+    DatabaseServer::query()->create([
+        ...$body, 'tag' => '8.1', 'status' => 'active', 'port' => 6379, 'root_password' => 'test-credential',
+    ]);
+    $this->postJson($route, $body)->assertServiceUnavailable()
+        ->assertJsonPath('error.code', 'swamp.ssh_target_unavailable');
+    Http::assertSentCount(1);
 });

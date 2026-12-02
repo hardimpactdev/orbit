@@ -102,7 +102,8 @@
     },
     "tasks.check": {
       "blockers": [
-        "Qualify signed snapshot evidence and keep hosted CI settlement on its stock owner."
+        "Qualify signed snapshot evidence and keep hosted CI settlement on its stock owner.",
+        "The bounded guest service start, read and stop passed a direct nested guest probe. Qualify signed transport, capture command outcome and any required sanitized output, and prove Gateway admission, cancellation and result parity."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:17Z",
@@ -116,11 +117,13 @@
       },
       "family": "tasks",
       "implementation": {
-        "commit": null,
+        "commit": "a722ac9ab910ab2c221dd3681fb087d13f899dff",
         "missing_primitives": [
-          "Declared bounded guest-process start, observation and stop with invocation-bound output receipt."
+          "Invocation-bound output evidence for the declared bounded guest check."
         ],
-        "rust_modules": [],
+        "rust_modules": [
+          "apps/agent/crates/instance/src/guest_process.rs"
+        ],
         "status": "blocked",
         "uses_laravel_rust_012": false,
         "uses_orbit_nats": false
@@ -180,7 +183,8 @@
     },
     "tasks.dependency_merge": {
       "blockers": [
-        "Typed repository, registry and provenance adapters and ambiguous write reconciliation."
+        "Typed repository, registry and provenance adapters and ambiguous write reconciliation.",
+        "The Rust handler registry in src/families/conn_tasks/mod.rs and the local-plan capability response in src/engine_worker.rs must expose this operation before the PHP bridge can route it."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:17Z",
@@ -228,7 +232,7 @@
     },
     "tasks.maintenance_finish": {
       "blockers": [
-        "A Rust writer requires ownership of the enclosing observe transaction."
+        "The stock Project observe transaction admits and settles the finish row atomically with the group update. The Rust Project observe writer explicitly rejects groups with maintenance state. A candidate needs that writer to settle the finish in its transaction."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:17Z",
@@ -296,7 +300,8 @@
     },
     "tasks.pr_merge": {
       "blockers": [
-        "Typed GitHub adapter and authoritative readback after an uncertain SHA-guarded merge."
+        "Typed GitHub adapter and authoritative readback after an uncertain SHA-guarded merge.",
+        "The Rust handler registry in src/families/conn_tasks/mod.rs and the local-plan capability response in src/engine_worker.rs must expose this operation before the PHP bridge can route it."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:17Z",
@@ -344,7 +349,8 @@
     },
     "tasks.pr_ready": {
       "blockers": [
-        "Typed GitHub adapter. PR-ID ready mutation lacks expected-head CAS."
+        "Typed GitHub adapter. PR-ID ready mutation lacks expected-head CAS.",
+        "The Rust handler registry in src/families/conn_tasks/mod.rs and the local-plan capability response in src/engine_worker.rs must expose this operation before the PHP bridge can route it."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:17Z",
@@ -391,9 +397,7 @@
       ]
     },
     "tasks.provision": {
-      "blockers": [
-        "Approved scope retains PHP request admission and delegates successful creation to instance.create. There is no independent Tasks writer to register."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:38:17Z",
         "approved_by": "delegated-parent",
@@ -406,15 +410,15 @@
       },
       "family": "tasks",
       "implementation": {
-        "commit": null,
+        "commit": "a61b1f00b0535876a718eb49b2d298ba9e0f420c",
         "missing_primitives": [],
         "rust_modules": [],
-        "status": "not_started",
+        "status": "implemented",
         "uses_laravel_rust_012": false,
         "uses_orbit_nats": false
       },
       "kind": "tasks.provision",
-      "stage": "approved",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "tasks-provision-stock-contract",
@@ -465,6 +469,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T15:08:19.872Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/provision/routing-control.yaml"
+        },
+        {
+          "case_id": "tasks-provision-routing-control",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/provision/evidence/sabre-routing-control.json",
+          "notes": "Approved routing control: PHP admission returned the same placement refusal with the Tasks socket unset and configured. No Tasks or Instance Operations, queued jobs, or residual fixtures. The approved scope keeps PHP admission and delegates successful creation to instance.create.",
+          "php_vs_rust_parity": false,
+          "run_id": "77c2d48a-428f-4e83-932f-fbb108a0050c",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T21:38:28.903Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/provision/routing-control.yaml"
         }
       ]
     },
@@ -509,10 +523,7 @@
       ]
     },
     "tasks.sync": {
-      "blockers": [
-        "A live paired Swamp run needs a reserved disposable app-dev copy, authenticated NATS and executor, and a trusted HTTPS fixture origin.",
-        "Qualify cancellation and retry against delivered Node receipts. Rust retains the bounded error code and omits the stock diagnostic detail."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:38:17Z",
         "approved_by": "delegated-parent",
@@ -536,7 +547,7 @@
         "uses_orbit_nats": true
       },
       "kind": "tasks.sync",
-      "stage": "implemented",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "tasks-sync-stock-contract",
@@ -617,11 +628,21 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T19:28:44.936Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/sync/contract-pair.yaml"
+        },
+        {
+          "case_id": "tasks-sync-sabre-signed-object-present",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/sync/evidence/sabre-signed-pair.json",
+          "notes": "Separate external app-dev copies, authenticated machine bus, credentialed smart HTTPS origin, identical public result and twelve signed Node steps per leg. Checked independent Git effects and disposal. Live cancellation and delivery retries are outside this comparison.",
+          "php_vs_rust_parity": true,
+          "run_id": "0aca9963-8732-4ac9-ba8c-f1de1025ae82",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T21:47:15.086Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/sync/live/proof.yaml"
         }
       ]
     }
   },
-  "owner_instance": "mig-conn-tasks",
+  "owner_instance": "mig-tasks-sabre",
   "schema_version": 1,
-  "updated_at": "2026-12-02T18:30:12Z"
+  "updated_at": "2026-12-02T21:52:08Z"
 }

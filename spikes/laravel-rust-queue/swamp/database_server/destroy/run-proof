@@ -3,11 +3,11 @@
 # MDBD_NATS_BIN (pinned nats-server), MDBD_EXECUTOR_BIN, and MDBD_NATS_PORT.
 set -euo pipefail
 
-scenario=${1:?supply record, container, close, read, write, update, managed or import}
+scenario=${1:?supply record, container, close, create, read, write, update, managed, import or user}
 binary=${2:?supply the integrated Rust Gateway binary}
 stock_port=${3:?supply an unused nested Gateway port for stock PHP}
 candidate_port=${4:?supply a second unused port for PHP routing to Rust}
-case "$scenario" in record|container|close|read|write|update|managed|import) ;; *) exit 2 ;; esac
+case "$scenario" in record|container|close|create|read|write|update|managed|import|user) ;; *) exit 2 ;; esac
 [[ -x "$binary" && "$stock_port" =~ ^[2-5][0-9]{4}$ && "$candidate_port" =~ ^[2-5][0-9]{4}$ && "$stock_port" != "$candidate_port" ]]
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 stage="/home/orbit/mdbd-$(openssl rand -hex 8)"
@@ -17,6 +17,8 @@ workflow=migration-database-server-destroy-paired
 proof="$here"
 if [[ "$scenario" == close ]]; then
     workflow=migration-database-server-close-signed
+elif [[ "$scenario" == create ]]; then
+    workflow=migration-database-server-create-signed
 elif [[ "$scenario" =~ ^(read|write|update)$ ]]; then
     workflow=migration-database-connection-signed
 elif [[ "$scenario" == managed ]]; then
@@ -25,6 +27,9 @@ elif [[ "$scenario" == managed ]]; then
 elif [[ "$scenario" == import ]]; then
     proof="$here/../../database/import"
     workflow=migration-managed-database-import-paired
+elif [[ "$scenario" == user ]]; then
+    proof="$here/../../database_user/create"
+    workflow=migration-database-user-create-signed
 fi
 gateway=(sudo -n incus exec nested-gateway --)
 orbit=(runuser -u orbit -- env HOME=/home/orbit)
@@ -67,18 +72,34 @@ finish() {
     exit "$status"
 }
 trap finish EXIT
-if [[ "$scenario" == managed || "$scenario" == import ]]; then
+remote bash -ec '
+    for port in "$@"; do
+        if ss -H -ltn "sport = :$port" | grep -q .; then
+            printf "Nested Gateway port is already in use: %s\n" "$port" >&2
+            exit 1
+        fi
+    done
+' bash "$stock_port" "$candidate_port" ${MDBD_NATS_PORT:+"$MDBD_NATS_PORT"}
+if [[ "$scenario" == user ]]; then
+    remote tee "$stage/fixture.py" < "$proof/signed.py" >/dev/null
+    remote tee "$stage/stock.py" < "$here/../../database/create/stock.py" >/dev/null
+    remote tee "$stage/encryption.php" < "$here/../../database/destroy/encryption.php" >/dev/null
+elif [[ "$scenario" == managed || "$scenario" == import ]]; then
     remote tee "$stage/fixture.py" < "$proof/../destroy/fixture.py" >/dev/null
     remote tee "$stage/stock.py" < "$proof/../create/stock.py" >/dev/null
     remote tee "$stage/encryption.php" < "$proof/../destroy/encryption.php" >/dev/null
 else
     remote tee "$stage/fixture.py" < "$here/fixture.py" >/dev/null
 fi
-if [[ "$scenario" == import ]]; then
+if [[ "$scenario" == import || "$scenario" == create || "$scenario" == user ]]; then
     root=$(git -C "$here" rev-parse --show-toplevel)
     remote tee "$stage/database.php" < "$root/apps/gateway/routes/api/database.php" >/dev/null
     remote tee "$stage/orbit.php" < "$root/apps/gateway/config/orbit.php" >/dev/null
     remote tee "$stage/RouteRustFamily.php" < "$root/apps/gateway/app/Http/Middleware/RouteRustFamily.php" >/dev/null
+    if [[ "$scenario" == create ]]; then
+        remote tee "$stage/Engine.php" < "$root/apps/gateway/app/Domain/Engine/Engine.php" >/dev/null
+        remote tee "$stage/CreateDatabaseServerAction.php" < "$root/apps/gateway/app/Actions/DatabaseServers/CreateDatabaseServerAction.php" >/dev/null
+    fi
     remote bash -ec '
         stage=$1
         source=$HOME/orbit/apps/gateway
@@ -90,6 +111,9 @@ if [[ "$scenario" == import ]]; then
         cp "$source/bootstrap/app.php" "$source/bootstrap/providers.php" "$stage/gateway/bootstrap/"
         cp "$source/public/index.php" "$stage/gateway/public/"
         sed -i "/^\/\/ Bootstrap Laravel/i require __DIR__.\x27/../../RouteRustFamily.php\x27;" "$stage/gateway/public/index.php"
+        if [[ -f "$stage/Engine.php" ]]; then
+            sed -i "/^\/\/ Bootstrap Laravel/i require __DIR__.\x27/../../Engine.php\x27; require __DIR__.\x27/../../CreateDatabaseServerAction.php\x27;" "$stage/gateway/public/index.php"
+        fi
         cp -R "$source/routes/." "$stage/gateway/routes/"
         cp -R "$source/config" "$stage/gateway/config"
         cp "$stage/orbit.php" "$stage/gateway/config/orbit.php"
@@ -150,6 +174,11 @@ print(db.execute(\"select id from nodes where name=?\", (\"app-dev\",)).fetchone
             printf "SPIKE_DATABASE_RECIPIENT_%s=%s\n" "$(cat node)" "$key" >> machine.env
         ' bash "$stage"
     fi
+    if [[ "$scenario" == create ]]; then
+        digest=${MDBD_VALKEY_DIGEST:?supply the approved Valkey 8.1 image digest}
+        [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+        remote bash -ec 'printf "SPIKE_VALKEY_81_DIGEST_%s=%s\n" "$(cat "$1/node")" "$2" >> "$1/machine.env"' bash "$stage" "$digest"
+    fi
     for file in node gateway.pub nats.json; do
         remote cat "$stage/$file" | "${target[@]}" tee "$target_stage/config/$file" >/dev/null
     done
@@ -172,15 +201,15 @@ remote bash -ec '
     if [[ -d "$stage/gateway" ]]; then cd "$stage/gateway"; fi
     umask 077
     export DB_DATABASE="$HOME/.orbit/gateway.sqlite"
-    if [[ "$4" == managed || "$4" == import ]]; then
+    if [[ "$4" == managed || "$4" == import || "$4" == user ]]; then
         php "$stage/encryption.php" >"$stage/encryption.env"
         source "$stage/encryption.env"
         rm "$stage/encryption.env"
+        ORBIT_DATABASE_RECIPIENTS="$(python3 "$stage/fixture.py" "$stage" - - "$4" recipient)"
         export ORBIT_DATABASE_RECIPIENTS
-        export ORBIT_DATABASE_RECIPIENTS="$(python3 "$stage/fixture.py" "$stage" - - managed recipient)"
     fi
     export SPIKE_NATIVE_DB="$stage/native.sqlite" SPIKE_FIREWALL_SOCKET="$stage/rust.sock"
-    if [[ "$4" =~ ^(close|read|write|update)$ ]]; then
+    if [[ "$4" =~ ^(close|create|read|write|update)$ ]]; then
         APP_KEY=$(php -r '\''require "vendor/autoload.php"; $app = require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); echo config("app.key");'\'')
         [[ -n "$APP_KEY" ]]
         export APP_KEY
@@ -213,10 +242,17 @@ remote bash -ec '
         sleep 0.1
     done
     test -S "$SPIKE_FIREWALL_SOCKET"
-    export ORBIT_RUST_DATABASE_SOCKET="" ORBIT_RUST_DATABASE_SERVER_SOCKET="" ORBIT_RUST_DATABASE_IMPORT_SOCKET=""
+    export ORBIT_RUST_DATABASE_SERVER_CREATE_SOCKET="" ORBIT_RUST_DATABASE_SOCKET="" ORBIT_RUST_DATABASE_SERVER_SOCKET="" ORBIT_RUST_DATABASE_IMPORT_SOCKET="" ORBIT_RUST_DATABASE_USER_CREATE_SOCKET=""
     nohup php -S "10.45.0.1:$stock_port" -t public public/index.php >"$stage/stock.log" 2>&1 </dev/null &
     echo "$!" > "$stage/stock.pid"
     export ORBIT_RUST_DATABASE_SOCKET="$stage/rust.sock" ORBIT_RUST_DATABASE_SERVER_SOCKET="$stage/rust.sock" ORBIT_RUST_DATABASE_IMPORT_SOCKET="$stage/rust.sock"
+    if [[ "$4" == create ]]; then
+        export ORBIT_RUST_DATABASE_SERVER_CREATE_SOCKET="$stage/rust.sock"
+        ORBIT_RUST_DATABASE_SERVER_CREATE_NODE=$(cat "$stage/node")
+        export ORBIT_RUST_DATABASE_SERVER_CREATE_NODE
+    elif [[ "$4" == user ]]; then
+        export ORBIT_RUST_DATABASE_USER_CREATE_SOCKET="$stage/rust.sock"
+    fi
     if [[ "$4" == close ]]; then
         source_app=$PWD
         selected_app="$stage/selected-app"
@@ -265,13 +301,17 @@ swamp() {
 }
 swamp repo init "$stage/repo" --tool none --no-vault --no-telemetry --quiet >/dev/null
 remote mkdir -p "$stage/repo/workflows"
-if [[ "$scenario" == managed || "$scenario" == import ]]; then
+if [[ "$scenario" == user ]]; then
+    proof="$proof/signed.yaml"
+elif [[ "$scenario" == managed || "$scenario" == import ]]; then
     proof="$proof/paired.yaml"
 else
     proof="$here/paired.yaml"
 fi
 if [[ "$scenario" == close ]]; then
     proof="$here/../close/signed.yaml"
+elif [[ "$scenario" == create ]]; then
+    proof="$here/../create/signed.yaml"
 elif [[ "$workflow" == migration-database-connection-signed ]]; then
     proof="$here/../../database/read/signed.yaml"
 fi

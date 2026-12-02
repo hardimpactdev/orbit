@@ -1,0 +1,16 @@
+{
+  "kind": "tasks.sync",
+  "source_commit": "665356872eb04c431510e28ee5f149a565748406",
+  "observed_at": "2026-12-02T20:37:08Z",
+  "verdict": "blocked_before_admission",
+  "php_vs_rust_parity": false,
+  "swamp_workflow_run": false,
+  "created_fixtures": 0,
+  "observations": {
+    "task_owned_instances": 0,
+    "running_inner_instances": 1,
+    "qualified_app_dev_copies": 0,
+    "app_dev_executor_active": false
+  },
+  "remaining": "Qualify two disposable external task copies and provide authenticated NATS, a live executor, and an isolated TLS Git origin."
+}

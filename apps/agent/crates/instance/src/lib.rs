@@ -27,6 +27,7 @@ mod club;
 mod env;
 mod fetch;
 mod fleet;
+mod guest_process;
 mod names;
 mod prepare;
 mod shift;
@@ -41,6 +42,9 @@ pub use checkout::checkout;
 pub use club::club_key;
 pub use fetch::fetch_branch;
 pub use fleet::fleet_ready;
+pub use guest_process::{
+    read as guest_process_read, start as guest_process_start, stop as guest_process_stop,
+};
 pub use names::names;
 pub use prepare::prepare;
 pub use start::start;

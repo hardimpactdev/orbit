@@ -3,11 +3,7 @@
   "family": "database",
   "operations": {
     "database.create": {
-      "blockers": [
-        "Durable worker fencing and database operation dispatch and receipt integration",
-        "Executor capabilities listed in implementation.missing_primitives",
-        "Public route uses the PHP domain action even with a Rust family socket configured"
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:36:13Z",
         "approved_by": "delegated-parent",
@@ -20,25 +16,19 @@
       },
       "family": "database",
       "implementation": {
-        "commit": "494ba27409",
-        "missing_primitives": [
-          "Exact Docker-run and PostgreSQL cluster binding",
-          "Sealed PostgreSQL credential custody",
-          "Typed PostgreSQL catalog and OID reads",
-          "Database and role creation provenance",
-          "SCRAM credential assignment",
-          "PUBLIC and schema ACL actions",
-          "Fresh owner login attestation"
-        ],
+        "commit": "07884055863972ff4982232d8988162e6783ec86",
+        "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/families/database/create.rs"
+          "spikes/laravel-rust-queue/src/families/database/create.rs",
+          "spikes/laravel-rust-queue/src/families/database/create/worker.rs",
+          "spikes/laravel-rust-queue/src/families/database/engine.rs"
         ],
-        "status": "in_progress",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": true
       },
       "kind": "database.create",
-      "stage": "in_progress",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "mig-database-create-stock",
@@ -79,6 +69,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T16:13:02.652Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database/create/public-pair.yaml"
+        },
+        {
+          "case_id": "migration-database-create-signed",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database/create/evidence/signed-pair.json",
+          "notes": "Public PHP and Rust admissions, signed Rust receipts, idempotency, SQL ownership and ACLs, owner login and sibling preservation matched. Verified zero disposable fixture leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "79642eaa-5343-4d7d-9518-b0983058141c",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T21:36:51Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database/create/signed.yaml"
         }
       ]
     },
@@ -450,7 +450,7 @@
       ]
     }
   },
-  "owner_instance": "mig-database",
+  "owner_instance": "mig-tasks-sabre",
   "schema_version": 1,
-  "updated_at": "2026-12-02T19:20:54Z"
+  "updated_at": "2026-12-02T21:37:48Z"
 }

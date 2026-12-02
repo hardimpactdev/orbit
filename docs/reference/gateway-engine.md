@@ -54,6 +54,12 @@ The Node must report journaled Docker inspection and the operation's database ac
 
 The worker starts with a journaled Docker inspection and binds the remaining steps to the returned container ID and start time. Closing the Valkey default user additionally requires a fresh PING on that run's published endpoint to return NOAUTH before the Gateway records the server as closed. [Database executor contracts](/reference/executor#database-actions-bound-to-a-container-run)
 
+## Fresh Valkey provisioning in the development spike
+
+Set `ORBIT_RUST_DATABASE_SERVER_CREATE_SOCKET` and `ORBIT_RUST_DATABASE_SERVER_CREATE_NODE` in PHP to select fresh private Valkey 8.1 creation on one Node. Set `SPIKE_VALKEY_81_DIGEST_<node-id>` in Rust to the approved image digest and enroll the executor's recipient key. Existing servers, other image tags and SQL servers use their stock PHP admission.
+
+The selected handler reserves the Server and Process and holds the Process fence until the signed receipts settle. The worker provisions the dedicated local volume and ACL, starts the configured container, and checks its exact run for health, NOAUTH on a fresh socket and authenticated PONG. The Gateway marks both records active after these receipts. [Configured Docker containers and dedicated volumes](/reference/executor#configured-docker-containers-and-dedicated-volumes)
+
 ## Managed PostgreSQL removal in the development spike
 
 `ORBIT_RUST_DATABASE_SOCKET` selects the private database handler behind the PHP API. A standalone managed PostgreSQL removal holds the server and binds an ordered Docker inspection, PostgreSQL identity and blocker read, database drop, and role drop. The worker completes role cleanup after receiving the database drop receipt, even if cancellation arrives. The Gateway deletes the connection record and publishes its deletion after both absence receipts.
@@ -67,6 +73,12 @@ With `ORBIT_RUST_DATABASE_IMPORT_SOCKET` set, the PHP API validates the import r
 ## Conn environment restart
 
 The development receipt plan for `conn.environment_restart` binds to the admitted Instance lock. It reads the container state, machine-info digest and invocation-bound service membership before publishing the guarded restart. A missing receipt keeps the order identity and lock for recovery. After a confirmed replacement invocation, the engine schedules up to 21 signed label reads and PHP projects the terminal result through the existing Conn contract. [Conn restart](/reference/conn#restart-for-the-machine-name)
+
+## PostgreSQL reader creation in the development spike
+
+`ORBIT_RUST_DATABASE_USER_CREATE_SOCKET` selects Rust admission for a fresh read-only, non-replication PostgreSQL user. PHP validates the request and runs stock admission when the candidate declines eligibility. The worker keeps the Server's user-creation hold and binds the Connection, Process, Docker run, and PostgreSQL resource identities. It records one signed order per role, credential, and ACL effect. It checks the table and sequence inventory again and projects the user and successful Operation in one transaction after a fresh SCRAM login attests the result.
+
+The reader plan requires a standalone database, quiescent DDL, exclusive administrative writers, and an enrolled Node recipient. A partial failure after role creation retains the Server's user-creation hold. Keep receipt delivery available for admitted work when changing the socket setting. [PostgreSQL executor actions](/reference/executor#database-actions-bound-to-a-container-run)
 
 ## Which kinds run on the engine
 

@@ -100,6 +100,98 @@ pub fn volume_read(input: &Value) -> Result<Value, Failure> {
     Ok(json!({"name": found.name, "labels": input.labels}))
 }
 
+/// Creates or confirms one operation-owned local volume with the default driver options.
+///
+/// # Errors
+///
+/// The volume is in use, its provenance differs, or Docker rejects the request.
+pub fn volume_dedicated(input: &Value) -> Result<Value, Failure> {
+    let identity: DedicatedVolume = serde_json::from_value(input.clone())
+        .map_err(|_| invalid("invalid dedicated volume identity"))?;
+    identity.check()?;
+    let docker = system(None, 30);
+    let name = &identity.name;
+    let url = format!("/volumes/{name}");
+    if docker.request("GET", &url)?.status == 404 {
+        let body = json!({"Name":name,"Driver":"local","Labels":identity.labels});
+        let answer = docker.request_json("POST", "/volumes/create", body.to_string().as_bytes())?;
+        if answer.status != 201 {
+            return Err(unexpected("/volumes/create", &answer));
+        }
+    }
+    identity.unmounted_path(&docker)?;
+    Ok(json!({"name":name}))
+}
+
+/// The exact labels and name of a dedicated Docker volume.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DedicatedVolume {
+    pub(crate) name: String,
+    labels: BTreeMap<String, String>,
+}
+
+impl DedicatedVolume {
+    fn check(&self) -> Result<(), Failure> {
+        target(None, &self.name, 30)?;
+        if !labels_valid(&self.labels) {
+            return Err(invalid("labels"));
+        }
+        Ok(())
+    }
+
+    /// Resolves an unused default local volume to its canonical path within Docker's data root.
+    ///
+    /// # Errors
+    ///
+    /// Docker cannot establish the exact provenance or reports a mounted volume.
+    pub fn unmounted_path(&self, docker: &NodeSystem) -> Result<std::path::PathBuf, Failure> {
+        let path = self.local_path(docker)?;
+        if mounted(docker, &self.name)? {
+            return Err(Failure::new(
+                "docker.volume_in_use",
+                "the dedicated volume is mounted",
+            ));
+        }
+        Ok(path)
+    }
+
+    pub(crate) fn local_path(&self, docker: &NodeSystem) -> Result<std::path::PathBuf, Failure> {
+        self.check()?;
+        let refused = || {
+            Failure::new(
+                "docker.volume_provenance",
+                "dedicated volume provenance differs",
+            )
+        };
+        let info = docker.request("GET", "/info")?;
+        let root = info.body["DockerRootDir"]
+            .as_str()
+            .filter(|root| info.status == 200 && root.starts_with('/'))
+            .ok_or_else(refused)?;
+        let path = std::path::Path::new(root)
+            .join("volumes")
+            .join(&self.name)
+            .join("_data");
+        let answer = docker.request("GET", &format!("/volumes/{}", self.name))?;
+        let body = answer.body;
+        if answer.status != 200
+            || body["Name"] != self.name
+            || body["Driver"] != "local"
+            || body["Scope"] != "local"
+            || (!body["Options"].is_null()
+                && body["Options"]
+                    .as_object()
+                    .is_none_or(|options| !options.is_empty()))
+            || path.to_str() != body["Mountpoint"].as_str()
+            || read_labels(&body).ok().as_ref() != Some(&self.labels)
+        {
+            return Err(refused());
+        }
+        Ok(path)
+    }
+}
+
 /// One to [`MAX_LABELS`] entries. Each key and value is non-empty, at most [`MAX_LABEL_BYTES`] bytes, and holds no space
 /// or control character.
 fn labels_valid(labels: &BTreeMap<String, String>) -> bool {

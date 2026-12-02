@@ -28,20 +28,21 @@ sequenceDiagram
   %%> - Load the persisted worker owner, target, revision, capabilities and sequence. Use orbit-nats machine types and subject builders.
   R->>N: Ensure image present<br/>docker.image.ensure
   %%> How:
-  %%> - Resolve and verify the admitted image by digest. Record the image ID.
-  R->>N: Ensure dedicated volume<br/>docker.volume.ensure
+  %%> - Resolve and verify the admitted image by digest. Verify the digest in Docker before creation.
+  R->>N: Ensure dedicated volume<br/>docker.volume.dedicated
   %%> How:
   %%> - Use a named local volume with a stock ACL path. Require new or same-attempt ownership labels and attest its mount root.
-  R->>N: Install initial ACL file<br/>file.ensure sealed create
+  R->>N: Install initial ACL file<br/>valkey.acl_file.create
   %%> How:
-  %%> - Use the exact volume file, private mode and sealed hash-only contents. Read back the digest before container start.
-  R->>N: Provision the container<br/>docker.container.ensure
+  %%> - Use the exact volume file, private mode and the sealed default-user credential. Verify the hash-only file before publishing it.
+  R->>N: Provision the container<br/>docker.container.configured.create
   %%> How:
-  %%> - Use the extended create profile for Valkey, pinned image, mount, ownership and private ports. Start and read back the exact run.
-  R->>N: Read container health<br/>exact run within 60 seconds
+  %%> - Use the typed create profile for Valkey, pinned image, mount, ownership and private ports. Start and read back the exact run.
+  R->>N: Read container health<br/>docker.container.configured.health
   %%> How:
-  %%> - Require the stock healthy observation for this run with the pinned mount, spec and ports.
-  R->>N: Check Valkey admin login<br/>valkey.endpoint.read
+  %%> - Require the stock healthy observation within 60 seconds for this run with the pinned mount, spec and ports.
+  R->>N: Refuse passwordless access<br/>valkey.endpoint.read
+  R->>N: Check Valkey admin login<br/>valkey.endpoint.authenticate
   %%> How:
   %%> - Authenticate with the sealed default credential and require PONG from the bound endpoint. Confirm fresh unauthenticated access is denied.
   alt Confirmed outcome

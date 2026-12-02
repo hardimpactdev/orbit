@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+base=$1
+owner=$2
+state=$base/$owner
+mkdir -p "$state"/{run,etc/executor,data/executor,home/ca,storage/framework/{cache/data,sessions,views},storage/logs,cache,reverb-cache}
+trap 'printf "%s runtime failed at line %s\n" "$owner" "$LINENO" >>"$base/phase"' ERR
+chmod 755 "$state/run"
+cp /etc/passwd "$state/passwd"
+printf 'orbit-executor-relay:x:61890:61890::/nonexistent:/usr/sbin/nologin\n' >>"$state/passwd"
+mount --make-rprivate /
+mount --bind "$state/run" /run
+mount --bind "$state/etc" /etc/orbit
+mount --bind "$state/data" /var/lib/orbit
+mount --bind "$state/passwd" /etc/passwd
+ip link set lo up
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+
+cd "$base/source/apps/gateway"
+export APP_ENV=testing APP_DEBUG=false APP_URL=https://reverb.orbit
+export HOME="$state/home" ORBIT_HOME="$state/home" DB_CONNECTION=sqlite DB_DATABASE="$state/gateway.sqlite"
+export LARAVEL_STORAGE_PATH="$state/storage" APP_CONFIG_CACHE="$state/cache/config.php"
+export APP_PACKAGES_CACHE="$state/cache/packages.php" APP_SERVICES_CACHE="$state/cache/services.php"
+export APP_ROUTES_CACHE="$state/cache/routes.php" APP_EVENTS_CACHE="$state/cache/events.php"
+export CACHE_STORE=file ORBIT_GATEWAY_QUEUE_DRIVER=database ORBIT_GATEWAY_QUEUE_CONNECTION=power-valkey LOG_CHANNEL=stderr
+export REDIS_HOST=127.0.0.1 REDIS_PORT=16379 REDIS_URL=redis://127.0.0.1:16379
+export ORBIT_EXECUTOR_WAIT_MS=5000 SPIKE_NATIVE_DB="$state/native.sqlite" SPIKE_EXECUTOR_PROOF_SOCKET="$state/rust.sock"
+export APP_KEY="base64:$(openssl rand -base64 32)"
+touch "$DB_DATABASE"
+php artisan migrate --force --no-interaction >"$state/migrate.log" 2>&1
+php "$base/live-case.php" seed "$base/ssh-host.pub"
+php "$base/seed.php" keys "$state" 2
+php "$base/seed.php" websocket "$state" 2
+export ORBIT_EXECUTOR_SIGNING_KEY="$(cat "$state/signing")"
+cp "$state/public" /etc/orbit/executor/gateway.pub
+printf 'proof\n' >/etc/orbit/executor/enabled
+printf '2\n' >/etc/orbit/executor/node
+printf '16\n' >/etc/orbit/executor/restore-threads
+
+mkdir "$state/ca"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+    -subj /CN=reverb.orbit -addext 'subjectAltName=DNS:reverb.orbit' \
+    -keyout "$state/site.key" -out "$state/ca/root.pem" >"$state/tls.log" 2>&1
+cp "$state/ca/root.pem" "$state/home/ca/root.pem"
+cp /etc/hosts "$state/hosts"
+printf '\n127.0.0.1 reverb.orbit\n' >>"$state/hosts"
+mount --bind "$state/hosts" /etc/hosts
+cat >"$state/Caddyfile" <<CONFIG
+{
+    admin off
+    persist_config off
+    auto_https disable_redirects
+}
+https://reverb.orbit {
+    tls $state/ca/root.pem $state/site.key
+    reverse_proxy 127.0.0.1:18080
+}
+CONFIG
+launch() {
+    local service=$1
+    shift
+    "$@" </dev/null >"$state/$service.log" 2>&1 &
+}
+ready() {
+    for ((attempt=0; attempt<200; attempt++)); do
+        if "$@" >/dev/null 2>&1; then return; fi
+        sleep .1
+    done
+    printf '%s: readiness failed for %s %s\n' "$owner" "$1" "$2" >>"$base/phase"
+    return 1
+}
+(
+    cd "$base/reverb"
+    export APP_CONFIG_CACHE="$state/reverb-cache/config.php" APP_PACKAGES_CACHE="$state/reverb-cache/packages.php"
+    export APP_SERVICES_CACHE="$state/reverb-cache/services.php" APP_ROUTES_CACHE="$state/reverb-cache/routes.php"
+    export APP_EVENTS_CACHE="$state/reverb-cache/events.php"
+    exec php "$base/reverb.php" "$state/websocket.json"
+) \
+    </dev/null >"$state/reverb.log" 2>&1 &
+launch caddy caddy run --config "$state/Caddyfile" --adapter caddyfile
+launch valkey env LD_LIBRARY_PATH="$base/lib" "$base/valkey-server" --bind 127.0.0.1 --port 16379 --save '' --appendonly no
+ready bash -c 'exec 3<>/dev/tcp/127.0.0.1/16379'
+install -m755 "$base/executor" /run/fixture-executor
+launch executor /run/fixture-executor serve
+ready test -S /run/orbit-executor.sock
+launch subscriber php artisan orbit:agent-view
+ready bash -c 'exec 3<>/dev/tcp/127.0.0.1/18080'
+launch peer php "$base/stock-peer.php" "$state" /run/fixture-executor
+ready test -f "$state/stock-peer.ready"
+ready grep -qi 'connected to Reverb' "$state/subscriber.log"
+if [[ $owner == rust ]]; then
+    launch worker "$base/worker" serve
+    ready test -S "$SPIKE_EXECUTOR_PROOF_SOCKET"
+fi
+php "$base/live-case.php" "$owner" "$SPIKE_EXECUTOR_PROOF_SOCKET" 2>"$state/case.log" | tee "$state/observed.json"

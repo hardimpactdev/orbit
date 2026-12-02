@@ -16,9 +16,22 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     activity_http::{Answer, active_peer, error, gateway_access, gateway_db, request_id, respond},
-    engine,
+    engine as bus,
     firewall_ingress::PhpIngress,
 };
+
+pub(super) mod worker;
+
+const REQUIRED: &[Action] = &[
+    Action::DockerContainerRead,
+    Action::PostgresRoleRead,
+    Action::PostgresDatabaseRead,
+    Action::PostgresRoleCreate,
+    Action::PostgresRoleCredentialEnsure,
+    Action::PostgresDatabaseCreate,
+    Action::PostgresAclRestrict,
+    Action::PostgresLoginRead,
+];
 
 pub(super) fn register(routing: &mut Routing) {
     routing.api(|route| {
@@ -34,7 +47,8 @@ async fn create(
 ) -> Response {
     let request = request_id(&headers);
     let result = async {
-        let mut tx = match admission(peer, &ingress, &headers, "database.create", &request).await? {
+        let writer = bus::WRITER.lock().await;
+        let mut tx = match admission(peer, &ingress, &headers, worker::KIND, &request).await? {
             Ok(tx) => tx,
             Err(answer) => return Ok(answer),
         };
@@ -55,8 +69,12 @@ async fn create(
         if input.keys().any(|key| !matches!(key.as_str(), "slug" | "server")) {
             return Ok(outside_scope());
         }
-        let Some(target) = tx.query("select s.id, s.node_id, s.driver, s.status, p.runtime as process_runtime
-            from database_servers s left join processes p on p.id=s.process_id where s.slug=?")
+        let Some(target) = tx.query("select s.id, s.node_id, s.driver, s.status, s.port, s.root_password, s.updated_at as server_revision,
+            n.wireguard_ip as host,p.id as process_id,p.name as process_name,p.updated_at as process_revision,
+            p.runtime as process_runtime, p.status as process_status,p.desired_state
+            from database_servers s join nodes n on n.id=s.node_id
+            left join processes p on p.id=s.process_id and p.owner_id=s.node_id and p.owner_type='App\\Models\\Node'
+            where s.slug=?")
             .bind(server).select_one_as::<Server>().await? else {
             return Ok(problem(StatusCode::NOT_FOUND, "database.server_missing",
                 &format!("Database server [{server}] does not exist.")));
@@ -65,7 +83,9 @@ async fn create(
             return Ok(problem(StatusCode::CONFLICT, "database.server_inactive",
                 &format!("Database server [{server}] is not active. Run database:server:create again to finish it.")));
         }
-        if target.driver != "pgsql" || target.process_runtime.as_deref() != Some("docker") {
+        if target.driver != "pgsql" || target.process_runtime.as_deref() != Some("docker")
+            || target.process_status.as_deref() != Some("active")
+            || target.desired_state.as_deref() != Some("running") {
             return Ok(outside_scope());
         }
         if tx.query("select id from operations where status not in ('succeeded','failed','cancelled','interrupted')
@@ -105,9 +125,44 @@ async fn create(
             .bind(target.id).bind(&owner).bind(&owner).scalar::<i64>().await?.is_some() {
             return Ok(name_conflict(server, &owner));
         }
-        drop(tx);
-        Ok(executor_unavailable(target.node_id, &[Action::DockerContainerRead, Action::PostgresRoleEnsure,
-            Action::PostgresDatabaseEnsure], "PostgreSQL create").await)
+        let Some(process) = target.process_id else { return Ok(outside_scope()) };
+        let Some(name) = target.process_name.as_deref().filter(|name| valid_slug(name)) else { return Ok(outside_scope()) };
+        let Some(recipient) = super::read::recipient(target.node_id) else {
+            return Ok(executor_unavailable());
+        };
+        if !laravel::crypt::decrypt_string(&target.root_password).is_ok_and(|password|
+            !password.is_empty() && password.len() <= 1024 && !password.contains('\0'))
+        {
+            return Ok(executor_unavailable());
+        }
+        let report = tokio::time::timeout(std::time::Duration::from_secs(2), bus::node_report(target.node_id)).await
+            .ok().and_then(Result::ok).and_then(|report| serde_json::from_value::<NodeCapabilities>(report).ok());
+        if !reports_actions(report.as_ref(), REQUIRED) || !report.is_some_and(|report|
+            ["docker.container.read_membership", "docker.container.read_replay"].iter()
+                .all(|feature| report.features.iter().any(|entry| entry == feature)))
+        {
+            return Ok(executor_unavailable());
+        }
+        let fence = format!("database_server:{}", target.id);
+        if tx.query("select id from operations where lock_key=? or (status in ('queued','running','waiting')
+            and (lock_key in (?,?) or (target_type='database_server' and target_id=?))) limit 1")
+            .bind(&fence).bind(format!("database_user:{}", target.id)).bind(format!("process:{process}"))
+            .bind(target.id).scalar::<i64>().await?.is_some() {
+            return Ok(problem(StatusCode::CONFLICT, "operation.target_busy", "Another Operation owns this target."));
+        }
+        let caller = match active_peer(peer).await? {
+            Ok(caller) => caller,
+            Err(answer) => return Ok(answer),
+        };
+        let (id, data) = reserve(&mut tx, &target, &Reservation {
+            slug, database: &database, owner: &owner, caller: &caller.name, request: &request,
+            fence: &fence, recipient: &recipient, container: &format!("orbit-process-{process}-{name}"),
+            key: super::server_create::key(&headers, &ingress),
+        }).await?;
+        tx.commit().await?;
+        drop(writer);
+        worker::publish(id).await;
+        Ok(super::server_create::accepted(data, &request))
     }.await;
     finish("database.create", &request, result)
 }
@@ -118,7 +173,123 @@ struct Server {
     node_id: i64,
     driver: String,
     status: String,
+    port: i64,
+    root_password: String,
+    host: Option<String>,
+    process_id: Option<i64>,
+    process_name: Option<String>,
+    server_revision: Option<String>,
+    process_revision: Option<String>,
     process_runtime: Option<String>,
+    process_status: Option<String>,
+    desired_state: Option<String>,
+}
+
+struct Reservation<'a> {
+    slug: &'a str,
+    database: &'a str,
+    owner: &'a str,
+    caller: &'a str,
+    request: &'a str,
+    fence: &'a str,
+    recipient: &'a str,
+    container: &'a str,
+    key: Option<(&'a str, &'a str)>,
+}
+
+async fn reserve(
+    tx: &mut AnyTransaction<'_>,
+    target: &Server,
+    reservation: &Reservation<'_>,
+) -> laravel::Result<(i64, Value)> {
+    use super::read::intent_invalid;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let Reservation {
+        slug,
+        database,
+        owner,
+        caller,
+        request,
+        fence,
+        recipient,
+        container,
+        key,
+    } = reservation;
+    let now = bus::now();
+    let host = target.host.as_deref().ok_or_else(intent_invalid)?;
+    let mut random = [0; 46];
+    getrandom::fill(&mut random).map_err(|_| intent_invalid())?;
+    let password = STANDARD.encode(&random[..30]);
+    let salt = STANDARD.encode(&random[30..]);
+    let ciphertext = laravel::crypt::encrypt_string(&password).map_err(|_| intent_invalid())?;
+    let connection = tx.query(r#"insert into database_connections
+        (slug,driver,node_id,database_server_id,host,port,"database",username,password,created_at,updated_at)
+        values (?,'pgsql',?,?,?,?,?,?,?,?,?) returning id"#)
+        .bind(*slug).bind(target.node_id).bind(target.id).bind(host).bind(target.port)
+        .bind(*database).bind(*owner).bind(ciphertext).bind(&now).bind(&now)
+        .insert_returning_id().await?.ok_or_else(intent_invalid)?;
+    tx.query(
+        "insert into database_users
+        (database_connection_id,username,privileges,created_by,created_at,updated_at)
+        values (?,?,?,?,?,?)",
+    )
+    .bind(connection)
+    .bind(*owner)
+    .bind(format!("DATA WRITE ON \"{database}\""))
+    .bind(*caller)
+    .bind(&now)
+    .bind(&now)
+    .statement()
+    .await?;
+    let admission = json!({"connection_id":connection,"server_id":target.id,"driver":"pgsql"});
+    let payload = json!({
+        "commands":{"database-apply":{
+            "name":worker::KIND,
+            "input":{
+                "repair":false,"driver":"pgsql","username":owner,"databases":[database],
+                "test_prefix":null,"locale":null,"host":host,"port":target.port,
+                "container":container,"index":null,"patterns":[],"allow":[],
+                "payload":{"password":password,"salt":salt}
+            },
+            "protected":["payload"],"redactions":[password]
+        }},
+        "projection":{"created_connection":connection,"attach_instance":null},
+        "admission":{"kind":worker::KIND,"input":admission}
+    });
+    let payload =
+        laravel::crypt::encrypt_string(&payload.to_string()).map_err(|_| intent_invalid())?;
+    let intent = tx
+        .query(
+            "insert into database_execution_intents
+        (target_type,target_id,node_id,payload,created_at,updated_at)
+        values ('database_server',?,?,?,?,?) returning id",
+        )
+        .bind(target.id)
+        .bind(target.node_id)
+        .bind(payload)
+        .bind(&now)
+        .bind(&now)
+        .insert_returning_id()
+        .await?
+        .ok_or_else(intent_invalid)?;
+    let input = json!({
+        "connection_id":connection,"server_id":target.id,"driver":"pgsql","intent_id":intent,
+        "node_id":target.node_id,"process_id":target.process_id,"container":container,
+        "connection_revision":now,"server_revision":target.server_revision,
+        "process_revision":target.process_revision,"database":database,"owner":owner,
+        "user":"postgres","recipient":recipient
+    });
+    let id = tx.query("insert into operations
+        (operation_version,kind,target_type,target_id,node_id,input,state,status,sequence,attempts,
+         triggered_by,request_id,idempotency_key,idempotency_fingerprint,lock_key,created_at,updated_at)
+        values (1,?,'database_server',?,?,?,'[]','queued',1,0,'operator',?,?,?,?,?,?) returning id")
+        .bind(worker::KIND).bind(target.id).bind(target.node_id).bind(input.to_string()).bind(*request)
+        .bind(key.map(|(key,_)| key)).bind(key.map(|(_,fingerprint)| fingerprint))
+        .bind(*fence).bind(&now).bind(&now).insert_returning_id().await?.ok_or_else(intent_invalid)?;
+    worker::admit(tx, id).await?;
+    let data = crate::firewall::operation_data(tx, id, false).await?;
+    Ok((id, data))
 }
 
 #[derive(laravel::db::FromRow)]
@@ -144,6 +315,11 @@ pub(super) async fn admission(
         return Ok(Err(answer));
     }
     let mut tx = gateway_db()?.begin().await?;
+    if kind == worker::KIND {
+        tx.query("update database_connections set id=id where 0")
+            .statement()
+            .await?;
+    }
     if headers.contains_key("idempotency-key") {
         let key = headers
             .get("idempotency-key")
@@ -226,22 +402,39 @@ pub(super) fn object(body: &[u8], allowed: &[&str]) -> Result<Map<String, Value>
 
 // Match PHP MysqlNames for the database and owner collision checks.
 fn managed_name(name: &str, max: usize, escape_grant: bool) -> String {
-    let extra = if escape_grant { name.bytes().filter(|&b| b == b'_').count() } else { 0 };
+    let extra = if escape_grant {
+        name.bytes().filter(|&b| b == b'_').count()
+    } else {
+        0
+    };
     if name.len() + extra <= max {
         return name.to_owned();
     }
     let digest = hex::encode(sha1(name.as_bytes()));
     let mut prefix = max - 9;
     if escape_grant {
-        while prefix + 10 + name.as_bytes()[..prefix].iter().filter(|&&b| b == b'_').count() > max {
+        while prefix
+            + 10
+            + name.as_bytes()[..prefix]
+                .iter()
+                .filter(|&&b| b == b'_')
+                .count()
+            > max
+        {
             prefix -= 1;
         }
     }
     format!("{}_{}", &name[..prefix], &digest[..8])
 }
 
-fn sha1(message:&[u8]) -> [u8; 20] {
-    let mut h: [u32; 5] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
+fn sha1(message: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
     let mut data = message.to_vec();
     let bits = (message.len() as u64).wrapping_mul(8);
     data.push(0x80);
@@ -265,7 +458,12 @@ fn sha1(message:&[u8]) -> [u8; 20] {
                 40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
                 _ => (b ^ c ^ d, 0xCA62_C1D6),
             };
-            let t = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(*word);
+            let t = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(*word);
             (e, d, c, b, a) = (d, c, b.rotate_left(30), a, t);
         }
         for (slot, v) in h.iter_mut().zip([a, b, c, d, e]) {
@@ -370,24 +568,11 @@ pub(super) fn finish(kind: &str, request: &str, result: laravel::Result<Answer>)
     respond(status, request, body)
 }
 
-/// ADR 0275 capability lookup uses the shared engine's NATS subject contract.
-/// Even a complete report of landed actions cannot attest the missing guards.
-pub(super) async fn executor_unavailable(node: i64, actions: &[Action], operation: &str) -> Answer {
-    let report =
-        tokio::time::timeout(std::time::Duration::from_secs(2), engine::node_report(node)).await;
-    let report = report
-        .ok()
-        .and_then(Result::ok)
-        .and_then(|value| serde_json::from_value::<NodeCapabilities>(value).ok());
-    let reason = if reports_actions(report.as_ref(), actions) {
-        "The guarded executor contract is unavailable."
-    } else {
-        "The required Node executor capabilities are unavailable."
-    };
+fn executor_unavailable() -> Answer {
     problem(
         StatusCode::CONFLICT,
         "database.executor_unavailable",
-        &format!("{operation}: {reason}"),
+        "The Node does not have a supported PostgreSQL creation contract.",
     )
 }
 
@@ -427,9 +612,15 @@ mod tests {
 
     #[test]
     fn managed_names_match_php_for_hashed_owners_and_escaped_grants() {
-        assert_eq!(managed_name(&"a".repeat(40), 32, false), "aaaaaaaaaaaaaaaaaaaaaaa_a5655941");
+        assert_eq!(
+            managed_name(&"a".repeat(40), 32, false),
+            "aaaaaaaaaaaaaaaaaaaaaaa_a5655941"
+        );
         let escaped = format!("{}a", "a_".repeat(31));
-        assert_eq!(managed_name(&escaped, 64, true), format!("{}_0687b1f4", "a_".repeat(18)));
+        assert_eq!(
+            managed_name(&escaped, 64, true),
+            format!("{}_0687b1f4", "a_".repeat(18))
+        );
         assert_eq!(managed_name("short_name", 32, false), "short_name");
     }
 

@@ -92,6 +92,9 @@ mod postgres;
 mod postgres_load;
 mod postgres_managed;
 mod postgres_plain;
+mod postgres_acl;
+mod postgres_create;
+mod postgres_login;
 mod postgres_removal;
 mod valkey;
 mod snapshot;
@@ -179,10 +182,18 @@ pub use unit_executable::unit_executable_read;
 pub use unit_parity::{unit_read, Attempt};
 pub use unit_transient::{transient_exec_read, transient_exec_stop};
 pub use unit_transient_launch::{transient_exec_available, transient_exec_start};
+pub use postgres_acl::{
+    postgres_acl_ensure, postgres_acl_read, postgres_acl_restrict, postgres_schema_acl_read,
+};
+pub use postgres_login::postgres_login_read;
+pub use postgres_create::{
+    postgres_database_create, postgres_database_read, postgres_role_create,
+    postgres_role_credential_ensure,
+};
 pub use postgres_load::postgres_plain_load;
 pub use postgres_managed::{postgres_catalog_read, postgres_row_update};
 pub use postgres_removal::{postgres_database_drop, postgres_database_guard, postgres_role_drop, postgres_role_read};
-pub use valkey::{valkey_acl_user_ensure, valkey_config_read, valkey_endpoint_read};
+pub use valkey::{valkey_acl_file_create, valkey_acl_user_ensure, valkey_config_read, valkey_endpoint_authenticate, valkey_endpoint_read};
 pub use postgres::{postgres_database_ensure, postgres_dump, postgres_grant_ensure, postgres_restore, postgres_role_ensure};
 
 const TIMEOUT: &str = "/usr/bin/timeout";

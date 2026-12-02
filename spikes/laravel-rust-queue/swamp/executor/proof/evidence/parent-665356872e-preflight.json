@@ -1,0 +1,15 @@
+{
+  "kind": "executor.proof",
+  "source_commit": "665356872eb04c431510e28ee5f149a565748406",
+  "observed_at": "2026-12-02T20:37:08Z",
+  "verdict": "blocked_before_admission",
+  "php_vs_rust_parity": false,
+  "swamp_workflow_run": false,
+  "created_fixtures": 0,
+  "observations": {
+    "dedicated_incus_guests": 0,
+    "app_dev_executor_active": false,
+    "qualified_executor_leases": 0
+  },
+  "remaining": "Provision two enrolled executor leases with a serving Reverb, authorized result listener, and dedicated Valkey."
+}

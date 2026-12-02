@@ -199,6 +199,10 @@ actions! {
     Discard = "discard", Power, Instance, fenced;
     /// Check one A or AAAA answer from an explicit private resolver.
     DnsPrivateQuery = "dns.private.query", Host, Node, read_only;
+    /// Create a configured container at a vacant name.
+    DockerContainerConfiguredCreate = "docker.container.configured.create", Docker, Node, fenced, once_per_order;
+    /// Wait for health of an exact configured container run.
+    DockerContainerConfiguredHealth = "docker.container.configured.health", Docker, Node, fenced, once_per_order;
     /// Converge one existing Docker container: running, stopped or absent, through the Docker Engine API over its unix socket
     /// (ADR 0271 N3). Its target is the Node, because `absent` leaves no container.
     DockerContainerEnsure = "docker.container.ensure", Docker, Node, fenced;
@@ -211,6 +215,8 @@ actions! {
     DockerImageEnsure = "docker.image.ensure", Docker, Node, fenced;
     /// Validate one staged Prometheus configuration in a container from a pinned image. Its target is the Node.
     DockerPromtoolValidate = "docker.promtool.validate", Docker, Node, fenced;
+    /// Ensure one dedicated unused local Docker volume with exact ownership labels.
+    DockerVolumeDedicated = "docker.volume.dedicated", Docker, Node, fenced;
     /// Converge one named Docker volume: present, or absent when it is unused (ADR 0271 N3). Its target is the Node.
     DockerVolumeEnsure = "docker.volume.ensure", Docker, Node, fenced;
     /// Observe one named Docker volume and verify its ownership labels. Read-only. Its target is the Node.
@@ -370,22 +376,38 @@ actions! {
     PlatformRead = "platform.read", Host, Node, read_only;
     /// Converge one entry of the access list of one path (ADR 0271 N3). Its target is the Node.
     PosixAclEnsure = "posix.acl.ensure", Host, Node, fenced;
+    /// Direct privilege of one identified PostgreSQL resource.
+    PostgresAclEnsure = "postgres.acl.ensure", Host, Node, fenced, once_per_order;
+    /// Direct privilege read of one identified PostgreSQL resource.
+    PostgresAclRead = "postgres.acl.read", Host, Node, fenced, once_per_order;
+    /// Converge one typed PUBLIC or owner privilege on an identified PostgreSQL resource.
+    PostgresAclRestrict = "postgres.acl.restrict", Host, Node, fenced, once_per_order;
     /// Read the fixed current-schema catalogue of one exact PostgreSQL run.
     PostgresCatalogRead = "postgres.catalog.read", Host, Node, fenced, once_per_order;
+    /// Create a fresh database for the identified PostgreSQL owner.
+    PostgresDatabaseCreate = "postgres.database.create", Host, Node, fenced, at_most_once;
     /// Drop one PostgreSQL database with a previously attested identity.
     PostgresDatabaseDrop = "postgres.database.drop", Host, Node, fenced, once_per_order;
     /// Converge one `PostgreSQL` database to present or absent. Its target is the Node.
     PostgresDatabaseEnsure = "postgres.database.ensure", Host, Node, fenced;
     /// Read live identity and blockers for one PostgreSQL database and its owner.
     PostgresDatabaseGuard = "postgres.database.guard", Host, Node, fenced, once_per_order;
+    /// Read a named PostgreSQL database's OID or verify its absence.
+    PostgresDatabaseRead = "postgres.database.read", Host, Node, fenced, once_per_order;
     /// Write one snapshot file of one `PostgreSQL` database. Its target is the Node.
     PostgresDump = "postgres.dump", Host, Node, fenced;
     /// Converge one privilege set of one `PostgreSQL` role on one database to present or absent. Its target is the Node.
     PostgresGrantEnsure = "postgres.grant.ensure", Host, Node, fenced;
+    /// Fresh SCRAM login on one identified PostgreSQL database.
+    PostgresLoginRead = "postgres.login.read", Host, Node, fenced, once_per_order;
     /// Load a guarded plain dump into one empty PostgreSQL database.
     PostgresPlainLoad = "postgres.plain.load", Host, Node, fenced, once_per_order;
     /// Replace one `PostgreSQL` database with a snapshot file. Its target is the Node.
     PostgresRestore = "postgres.restore", Host, Node, fenced;
+    /// Guards the fresh role and its issued OID in one PostgreSQL cluster.
+    PostgresRoleCreate = "postgres.role.create", Host, Node, fenced, once_per_order;
+    /// Guards the SCRAM credential of one identified role in one PostgreSQL cluster.
+    PostgresRoleCredentialEnsure = "postgres.role.credential.ensure", Host, Node, fenced, once_per_order;
     /// Drop one PostgreSQL role with a previously attested identity.
     PostgresRoleDrop = "postgres.role.drop", Host, Node, fenced, once_per_order;
     /// Converge one `PostgreSQL` role to present or absent. Its target is the Node.
@@ -394,6 +416,8 @@ actions! {
     PostgresRoleRead = "postgres.role.read", Host, Node, fenced, once_per_order;
     /// Assign one integer column of one PostgreSQL row with durable commit evidence.
     PostgresRowUpdate = "postgres.row.update", Host, Node, fenced, once_per_order;
+    /// One PostgreSQL schema and its bounded relation inventory.
+    PostgresSchemaAclRead = "postgres.schema_acl.read", Host, Node, fenced, once_per_order;
     /// Does nothing and reports `done`. Its target is the Node itself.
     ProofNoop = "proof.noop", Proof, Node;
     /// Converge the DNS servers, routing domains and default-route flag of one link (ADR 0271 N3). Its target is the Node.
@@ -408,6 +432,12 @@ actions! {
     SymlinkDigestRead = "symlink.digest.read", Host, Node, read_only;
     /// Publish one symlink at a vacant name. Its target is the Node.
     SymlinkPublishIfAbsent = "symlink.publish_if_absent", Host, Node, fenced;
+    /// Read the exit facts of one transient guest service.
+    SystemdGuestServiceRead = "systemd.guest_service.read", Incus, Node, fenced, once_per_order;
+    /// Start one bounded transient guest service as a non-privileged user.
+    SystemdGuestServiceStart = "systemd.guest_service.start", Incus, Node, fenced, at_most_once;
+    /// Stop the identified invocation of one transient guest service.
+    SystemdGuestServiceStop = "systemd.guest_service.stop", Incus, Node, fenced, once_per_order;
     /// Converge the systemd manager so it has loaded its unit files (ADR 0271 N3). Its target is the Node.
     SystemdManagerEnsure = "systemd.manager.ensure", Host, Node, fenced;
     /// Read one exact transient service, including its main process result from the manager.
@@ -443,10 +473,14 @@ actions! {
     UfwRuleList = "ufw.rule.list", Firewall, Node, read_only;
     /// Read whether one session or one tty is active (ADR 0271 N3). Read-only. Its target is the Node.
     UserTtyRead = "user.tty.read", Host, Node, read_only;
+    /// Exclusively publish a sealed initial Valkey ACL in one dedicated volume.
+    ValkeyAclFileCreate = "valkey.acl_file.create", Host, Node, fenced, once_per_order;
     /// Close and verify passwordless login for the default ACL user of one exact Valkey run.
     ValkeyAclUserEnsure = "valkey.acl_user.ensure", Host, Node, fenced, once_per_order;
     /// Read the database count of one exact Valkey run.
     ValkeyConfigRead = "valkey.config.read", Host, Node, fenced, once_per_order;
+    /// Attest authenticated PING on one exact published Valkey endpoint.
+    ValkeyEndpointAuthenticate = "valkey.endpoint.authenticate", Host, Node, fenced, once_per_order;
     /// Probe passwordless access to one exact run on its published Valkey endpoint.
     ValkeyEndpointRead = "valkey.endpoint.read", Host, Node, fenced, once_per_order;
     /// Restore and resume a sleeping Instance container.
@@ -594,13 +628,21 @@ mod tests {
     fn managed_database_actions_take_the_durable_order_stream() {
         let input = serde_json::json!({});
         for action in [
+            Action::PostgresAclEnsure,
+            Action::PostgresAclRead,
+            Action::PostgresAclRestrict,
             Action::PostgresCatalogRead,
             Action::PostgresDatabaseDrop,
             Action::PostgresDatabaseGuard,
+            Action::PostgresDatabaseRead,
+            Action::PostgresLoginRead,
             Action::PostgresPlainLoad,
+            Action::PostgresRoleCreate,
+            Action::PostgresRoleCredentialEnsure,
             Action::PostgresRoleDrop,
             Action::PostgresRoleRead,
             Action::PostgresRowUpdate,
+            Action::PostgresSchemaAclRead,
             Action::ValkeyAclUserEnsure,
             Action::ValkeyConfigRead,
             Action::ValkeyEndpointRead,
@@ -608,6 +650,8 @@ mod tests {
             assert_eq!(action.replay(&input), Replay::OncePerOrder, "{action}");
             assert!(!action.outside_journal(&input), "{action}");
         }
+        assert_eq!(Action::PostgresDatabaseCreate.replay(&input), Replay::AtMostOnce);
+        assert!(!Action::PostgresDatabaseCreate.outside_journal(&input));
     }
 
     #[test]

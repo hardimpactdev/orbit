@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(git -C "$here" rev-parse --show-toplevel)
+source=$(git -C "$repo" rev-parse "${1:?Pass the tested commit}^{commit}")
+worker=$(realpath "${2:?Pass the Rust Gateway binary}")
+executor=$(realpath "${3:?Pass the orbit-executor binary}")
+for volume in / /srv/inner-pool; do
+    usage=$(df --output=pcent "$volume" | tail -1 | tr -dc '0-9')
+    (( usage < 75 )) || { echo "Disk usage reached 75% on $volume" >&2; exit 1; }
+done
+tag=wave8b-$(openssl rand -hex 5)
+port=$((35000 + 16#${tag: -4} % 20000))
+unit="$tag-ssh.service"
+remote="/var/lib/$tag"
+gateway="/home/orbit/$tag"
+scratch=$(mktemp -d)
+node_created=false
+gateway_created=false
+unit_started=false
+node() { sudo -n incus exec nested-app-dev -- "$@"; }
+gw() { sudo -n incus exec nested-gateway -- "$@"; }
+managed() {
+    sudo -n incus exec nested-gateway --cwd /home/orbit -- runuser -u orbit -- env HOME=/home/orbit \
+        SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 "$@"
+}
+cleanup() {
+    local status=$?
+    trap - EXIT
+    set +e
+    if "$unit_started"; then
+        node systemctl stop "$unit" >/dev/null 2>&1 || status=1
+        node systemctl reset-failed "$unit" >/dev/null 2>&1
+        [[ $(node systemctl show "$unit" -p LoadState --value) == not-found ]] || status=1
+    fi
+    if "$node_created"; then
+        if node test -x "$remote/live-node"; then
+            node "$remote/live-node" cleanup >&2 || status=1
+        fi
+        node rm -rf -- "$remote" && node test ! -e "$remote" || status=1
+    fi
+    if "$gateway_created"; then
+        managed rm -rf -- "$gateway" && managed test ! -e "$gateway" || status=1
+    fi
+    if (( status == 0 )); then
+        jq '. + {fixture_leftovers:0}' "$scratch/evidence"
+        status=$?
+    fi
+    rm -rf -- "$scratch"
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
+node mkdir -m 711 "$remote"
+node_created=true
+managed mkdir -m 700 "$gateway"
+gateway_created=true
+stage_node() {
+    node sh -ec 'umask 077; cat >"$1/$2"; chmod "$3" "$1/$2"' _ "$remote" "$2" "$3" <"$1"
+}
+for file in live-node live-runtime live-case.php; do stage_node "$here/$file" "$file" 700; done
+for file in reverb.php seed.php stock-peer.php; do stage_node "$here/../../instance/sleep/$file" "$file" 600; done
+strip --strip-debug -o "$scratch/executor" "$executor"
+strip --strip-debug -o "$scratch/worker" "$worker"
+stage_node "$scratch/executor" executor 755
+stage_node "$scratch/worker" worker 700
+node mkdir "$remote/source" "$remote/reverb" "$remote/lib"
+git -C "$repo" archive "$source" apps/gateway packages/php-sdk | node tar -xf - -C "$remote/source"
+node bash -ec '
+    dst=$1/source/apps/gateway
+    src=/home/orbit/orbit/apps/gateway
+    cmp "$dst/composer.lock" "$src/composer.lock"
+    cp -a --reflink=auto "$src/vendor" "$dst/"
+' _ "$remote"
+gw tar -cf - -C /opt/orbit/websocket app artisan bootstrap/app.php bootstrap/providers.php composer.json composer.lock config routes vendor |
+    node tar -xf - -C "$remote/reverb"
+node mkdir -p "$remote/reverb/bootstrap/cache"
+gw cat /usr/bin/valkey-server | node sh -ec 'cat >"$1/valkey-server"; chmod 700 "$1/valkey-server"' _ "$remote"
+gw cat /usr/lib/x86_64-linux-gnu/libjemalloc.so.2 | node sh -ec 'cat >"$1/lib/libjemalloc.so.2"' _ "$remote"
+node ssh-keygen -q -t ed25519 -N '' -f "$remote/ssh-host"
+managed ssh-keygen -q -t ed25519 -N '' -f "$gateway/client"
+managed cat "$gateway/client.pub" | node sh -ec 'umask 077; { printf "restrict "; cat; } >"$1/authorized_keys"' _ "$remote"
+{ printf '[10.45.0.2]:%s ' "$port"; node cat "$remote/ssh-host.pub"; } |
+    managed sh -ec 'umask 077; cat >"$1/known_hosts"' _ "$gateway"
+printf '%s\n' "$port" | managed sh -ec 'umask 077; cat >"$1/port"' _ "$gateway"
+managed sh -ec 'umask 077; cat >"$1/invoke"' _ "$gateway" <<'INVOKE'
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+exec ssh -F /dev/null -i "$here/client" -o BatchMode=yes -o IdentitiesOnly=yes \
+    -o "UserKnownHostsFile=$here/known_hosts" -o StrictHostKeyChecking=yes -o ConnectTimeout=3 \
+    -p "$(cat "$here/port")" root@10.45.0.2 "$1"
+INVOKE
+node sh -ec 'umask 077; cat >"$1/sshd.conf"' _ "$remote" <<CONFIG
+Port $port
+ListenAddress 10.45.0.2
+HostKey $remote/ssh-host
+PidFile $remote/sshd.pid
+AuthorizedKeysFile $remote/authorized_keys
+PubkeyAuthentication yes
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AllowUsers root@10.45.0.1
+ForceCommand $remote/live-node
+CONFIG
+node /usr/sbin/sshd -t -f "$remote/sshd.conf"
+node systemd-run --quiet --unit="$unit" --property=RuntimeMaxSec=8min /usr/sbin/sshd -D -f "$remote/sshd.conf" -E "$remote/sshd.log"
+unit_started=true
+for _ in {1..20}; do
+    if managed bash "$gateway/invoke" ping >"$scratch/hello" 2>"$scratch/ssh-error"; then break; fi
+    sleep .25
+done
+grep -Fxq ready "$scratch/hello"
+managed swamp repo init "$gateway/repo" --tool none --no-vault --json >"$scratch/init"
+managed sh -ec 'umask 077; cat >"$1/repo/workflows/workflow-live.yaml"' _ "$gateway" <"$here/live-pair.yaml"
+swamp() { managed swamp "$@" --repo-dir "$gateway/repo"; }
+swamp workflow validate executor-proof-live-pair --json >"$scratch/validate"
+status=0
+swamp workflow run executor-proof-live-pair --input "bundle=$gateway" --timeout 360s --skip-reports --json >"$scratch/results" || status=$?
+run_id=$(jq -er '.id // .runId' "$scratch/results")
+for stream in stdout stderr; do
+    swamp data query "workflowRunId == \"$run_id\" && name == \"result\"" --select content --json |
+        jq -r --arg stream "$stream" '.results[]?.content[$stream] // empty' |
+        grep -E '^(guest=wave8b-|guest_leftovers=|Executor proof |Operation status=|Readiness failed |Guest readiness failed |(php|rust) runtime failed |\{"owner")' >"$scratch/$stream" || true
+done
+if (( status != 0 )); then
+    cat "$scratch/stdout" "$scratch/stderr" >&2
+    node bash -ec '
+        if [[ -f $1/phase ]]; then grep -E "^(php|rust)[ :]" "$1/phase" || true; fi
+        for file in "$1"/{php,rust}/case.log; do
+            if [[ -f $file ]]; then grep -E "^(Executor proof [a-z]+ failed: [a-zA-Z]+ at [a-zA-Z]+[.]php:[0-9]+|Operation status=[a-z]+ error=[a-z_.]+)$" "$file" || true; fi
+        done
+        for file in "$1"/{php,rust}/*.log; do
+            if [[ -f $file ]]; then
+                printf "%s " "${file#"$1/"}"
+                grep -oE "Permission denied|Operation not permitted|No such file or directory|Connection refused|SQLSTATE\[[A-Z0-9]+\]|[A-Za-z]+Exception|certificate verify failed|command not found|Could not open input file|Call to undefined function|not writable|not found" "$file" | sort -u | paste -sd, -
+            fi
+        done
+    ' _ "$remote" >&2
+fi
+node bash -ec '
+    for owner in php rust; do
+        file="$1/$owner/observed.json"
+        if [[ -f $file ]]; then cat "$file"; fi
+    done
+' _ "$remote" >"$scratch/observed"
+jq --arg source "$source" --slurpfile observations "$scratch/observed" '
+    {scenario_id:.workflowName,source_commit:$source,run_id:(.id // .runId),status,verified_at:.completedAt,duration_ms:.duration,
+     jobs:[.jobs[]?|{name,status,steps:[.steps[]|{name,status,duration}]}],
+     observed:$observations}' "$scratch/results" >"$scratch/evidence"
+if (( status != 0 )); then cat "$scratch/evidence"; fi
+exit "$status"
