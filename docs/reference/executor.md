@@ -751,6 +751,8 @@ So `account.ensure` meets the [five conditions](#what-a-primitive-may-be). It is
 | `file.stat` | `path`, an absolute path of at most 4096 bytes with components of at most 255 bytes | `{"status":"present","mtime_unix_seconds":1750000000}` for a regular file. Returns `{"status":"absent"}` only when the opened parent has no entry at that name. An unavailable parent, a final symlink or a special file fails with `file.stat_failed`. |
 | `systemd.unit.failed_list` | `timeout_seconds`, an integer from 1 to 10 | `{"units":[]}` with the failed unit names in manager order. The read fails with `systemd.unit_failed_list_failed` on timeout, command failure, malformed output, or a listing above 64 KiB or 128 units. |
 
+With `file.stat.guest_permissions`, send `at`, `revision: true`, and `permissions: true` to read one guest file or directory. The result adds `permissions` with the guest UID, GID, mode and booleans for access and default ACL presence. Final symlinks and special files are refused.
+
 #### The machine boot id
 
 `machine.boot.read` reads the kernel boot id and changes nothing. Its input is `{}`. It opens `/proc/sys/kernel/random/boot_id` without following a link and answers `{"boot_id"}`, the UUID on that one line. A missing file, a link, a folder, or any other bytes fail `machine.boot_read_failed`. It runs no command, writes no journal record, and takes no target lock.

@@ -104,6 +104,8 @@ The host executor advertises `file.stat` for a file’s modification time and `s
 
 Check for `phpactor.index.ensure` to build an index under a non-root account in a local guest. The `file.read.guest_entries` feature lists a single guest directory or returns a symlink target for the named path. See [executor action contracts](/reference/executor#primitives).
 
+Check for `file.stat.guest_permissions` to observe ownership, mode and ACL presence for a guest path. The `git.worktree.index_flags` feature reports whether Git index flags can hide tracked changes. See [bounded host reads](/reference/executor#bounded-host-reads) and [Git worktree counts](/reference/executor#the-git-family).
+
 The executor can issue a local guest server session with a recipient-bound receipt, including from the read-only agent folder of an unshifted guest. With `systemd.unit.read_guest_processes`, it reports the active invocation and process membership of a local guest unit. A guarded restart can require that invocation and the exact membership the Gateway observed. The host family reports these through its [action and feature lists](/reference/executor#the-host-family).
 
 ## Where it runs
