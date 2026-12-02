@@ -96,6 +96,12 @@ run_owner() {
             done
             orbit grep -E '^(gateway (launch|runtime) error line [0-9]+|artifact readiness: (Caddy|curl) exit [0-9]+)$' "$base/launch.err" >&2 || true
         fi
+        if [[ $scenario == conn_server_rollout ]] && (( original != 0 && owns_base )); then
+            for phase in create before request terminal observe cleanup; do
+                orbit grep -E '^Conn Server fixture [a-z]+ failed at line [0-9]+$' "$base/$phase.log" >&2 2>/dev/null || true
+                orbit grep -Eio 'permission denied|no such file or directory|command not found|connection refused|host key verification failed|SQLSTATE|RuntimeException|TypeError|AssertionError|undefined (method|property|variable)' "$base/$phase.log" >&2 2>/dev/null || true
+            done
+        fi
         if [[ $scenario == conn_server_rollout ]] && (( original != 0 && owns_unit )); then
             # The normal workflow removes the service via SSH. If interrupted,
             # the enclosing disposable guest is removed by the outer teardown.
