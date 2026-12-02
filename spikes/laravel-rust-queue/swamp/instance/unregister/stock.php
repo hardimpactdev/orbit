@@ -115,7 +115,7 @@ if ($argv[1] === 'diagnostic') {
         'stock_run_id' => $operation->state['swamp_run_id'] ?? null], JSON_THROW_ON_ERROR)."\n";
     exit;
 }
-requireFact(in_array($argv[1], ['observe', 'replay'], true), 'unknown observation');
+requireFact(in_array($argv[1], ['observe', 'observe-rust', 'replay'], true), 'unknown observation');
 $kind = $scenario === 'peer_dns' ? 'fleet.peer_dns' : 'instance.'.$scenario;
 requireFact($operation->kind === $kind && $operation->target_id === 1, 'wrong Operation');
 requireFact(Operation::query()->count() === 1, 'expected one Operation');
@@ -137,7 +137,7 @@ if (getenv('PROOF_REGISTER_RUST') === '1') {
     $observed['protect_step_applied'] = $step?->status === 'done';
     $observed['protect_step_sends'] = $step?->sends;
     $observed['worker_elapsed_ms'] = $operation->state['engine']['finished_ms'] - $operation->state['engine']['started_ms'];
-} elseif (getenv('PROOF_UNREGISTER_RUST') === '1') {
+} elseif ($argv[1] === 'observe-rust') {
     $engine = $operation->state['engine'] ?? [];
     requireFact(($engine['owner'] ?? null) === 'rust' && ($engine['instance_plan'] ?? null) === 'instance.unregister.host'
         && $observed['stock_run_id'] === 'engine-'.$operation->id, 'public admission did not bind Rust');

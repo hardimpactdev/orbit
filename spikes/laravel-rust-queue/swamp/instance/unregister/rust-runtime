@@ -3,7 +3,7 @@ cd "$base/source/apps/gateway"
 export APP_ENV=testing APP_DEBUG=false APP_KEY="base64:$(openssl rand -base64 32)" LOG_CHANNEL=stderr CACHE_STORE=array
 export DB_CONNECTION=sqlite DB_DATABASE=$state/data/gateway.sqlite ORBIT_HOME=$state/data ORBIT_GATEWAY_QUEUE_DRIVER=database
 export ORBIT_SWAMP_SSH_PUBLIC_KEY="$(cat "$state/keys/worker.pub")"
-export PROOF_BASE=$base PROOF_CHECKOUT=$checkout PROOF_SCENARIO=unregister PROOF_UNREGISTER_RUST=1
+export PROOF_BASE=$base PROOF_CHECKOUT=$checkout PROOF_SCENARIO=unregister
 export SPIKE_NATIVE_DB=$state/data/native.sqlite SPIKE_NATS_SEED_FILE=$state/keys/nats-user
 export SPIKE_NATS_URL=nats://127.0.0.4:14222 ORBIT_NATS_PORT=14222
 export ORBIT_RUST_ENGINE_SOCKET=$state/data/engine.sock ORBIT_RUST_INSTANCE_SOCKET=$state/data/instance.sock
@@ -76,5 +76,5 @@ for path in dev/shm/orbit/hibernation/app-instance-1.awake data/caddy/orbit/hibe
 done
 sha256sum --quiet -c "$state/data/checkout.sha256"
 [[ $(guest_orbit git -C "$checkout" rev-parse HEAD) == "$(cat "$state/data/head")" ]]
-as_orbit php "$base/stock.php" observe >"$base/observed.json"
+as_orbit php "$base/stock.php" observe-rust >"$base/observed.json"
 chmod 0644 "$base/observed.json"
