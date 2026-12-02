@@ -149,7 +149,8 @@ C
         incus config device add "$name" offline nic nictype=bridged parent="$bridge" name=eth0 >/dev/null
         root="/srv/inner-pool/pool/containers/$name/rootfs"
         sudo -n bash -s "$root" "$source_root" "$name" <"$here/../../reboot/nested/rootfs"
-        sudo -n install -D -m 0755 "$private/$suffix" "$root/usr/local/bin/orbit-agent"
+        sudo -n install -d -m 0755 "$root/usr/local" "$root/usr/local/bin"
+        sudo -n install -m 0755 "$private/$suffix" "$root/usr/local/bin/orbit-agent"
         if [[ $scenario == cli_converge ]]; then
             version=9001
             if [[ $suffix == stale ]]; then version=9000; fi
