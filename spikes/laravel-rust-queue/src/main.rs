@@ -466,7 +466,7 @@ fn main() -> ExitCode {
             let gateway = if private_extension {
                 use laravel::db::sqlx::sqlite::SqliteConnectOptions;
                 DatabaseConnection::sqlite(SqliteConnectOptions::new().filename(&gateway_db).read_only(true))
-            } else if private_write {
+            } else if private_write || worker {
                 use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous};
                 DatabaseConnection::sqlite(SqliteConnectOptions::new().filename(&gateway_db)
                     .read_only(false).create_if_missing(false).journal_mode(SqliteJournalMode::Wal)
@@ -512,6 +512,9 @@ fn main() -> ExitCode {
             }
         })
         .booted(move |app| async move {
+            if worker {
+                engine::check_worker_dependencies().await?;
+            }
             if private_extension {
                 app.resolve::<extension_read::Reader>().await?;
             }
