@@ -124,14 +124,12 @@
       ]
     },
     "schedule.install_instance_definitions": {
-      "blockers": [
-        "The first retained AppProd slice is wired through the registered wrapper. The paired live proof is pending. Replacement and obsolete cleanup require a persisted ownership witness and are outside the current slice."
-      ],
+      "blockers": [],
       "chart": {
         "blob_sha": "a344a5cc7eaa0f177ac0d3b4df896384c5e63a30",
         "brief_path": "spikes/laravel-rust-queue/schedule-runtime-r2-4225/phase-1-brief.md",
         "path": "spikes/laravel-rust-queue/schedule-runtime-r2-4225/install-instance-definitions-r3.mmd",
-        "scope_notes": "Registered internal wrapper on a qualified non-container AppProd plan. Clone owns its own capture and projection. Non-empty admission requires expected-absent creation and revision-guarded unlink. Chart approval only, reviewed against origin/main f9f06d2cb1.",
+        "scope_notes": "Registered internal wrapper on a qualified non-container AppProd plan. Live parity covers first installation of one retained disabled timer with absent obsolete paths. Replacement and obsolete cleanup require a persisted ownership witness. Clone owns its own capture and projection.",
         "status": "approved",
         "approved_by": "delegated-parent"
       },
@@ -143,11 +141,23 @@
         ],
         "status": "implemented",
         "uses_laravel_rust_012": true,
-        "uses_orbit_nats": true
+        "uses_orbit_nats": true,
+        "commit": "95768dfb6e17a452c96b6d101b943669d7185793"
       },
       "kind": "schedule.install_instance_definitions",
-      "stage": "implemented",
-      "swamp_proofs": []
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "install-one-retained-instance-definition",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/schedule/install_instance_definitions/evidence/nested-gateway-pair.json",
+          "notes": "Both legs invoked the registered wrapper and settled the same public result. Independent reads matched unit bytes and ownership, loaded inactive disabled timer state, missing obsolete paths and no automatic run. Teardown verified zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "a466a7ba-70c5-439d-bc3c-25372155f971",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T20:54:31Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/schedule/install_instance_definitions/proof.yaml"
+        }
+      ]
     },
     "schedule.run": {
       "blockers": [
@@ -176,5 +186,5 @@
   },
   "owner_instance": "mig-process-schedule",
   "schema_version": 1,
-  "updated_at": "2026-12-02T17:36:40.047Z"
+  "updated_at": "2026-12-02T20:54:31Z"
 }
