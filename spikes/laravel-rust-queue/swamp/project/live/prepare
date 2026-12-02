@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+bundle=$1
+export DENO_DIR="$bundle/cache/deno"
+trap 'printf "preparation failed at line %s\n" "$LINENO" >&2' ERR
+for owner in stock rust; do
+    (
+        base="$bundle/$owner"
+        mkdir -p "$base"/{repo,config,private}
+        export SWAMP_HOME="$base/swamp-home" SWAMP_CONFIG_DIR="$base/config"
+        cd "$base/repo"
+        swamp repo init . --tool none --no-vault --no-telemetry >"$base/init.log" 2>&1
+        cp -a "$bundle/swamp/extensions" "$bundle/swamp/models" .
+        for workflow in project-maintenance-inspect project-observe project-dependency-evidence operation-task-pr-merge task-github-mint task-github-cleanup; do
+            cp "$bundle/swamp/workflows/workflow-$workflow.yaml" workflows/
+        done
+        # Add a fixture setup method to the disposable model definition.
+        python3 - "$bundle" "$base" <<'PYTHON'
+import json
+from pathlib import Path
+import sys
+
+bundle, base = map(Path, sys.argv[1:])
+model = base / "repo/extensions/behaviors/orbit_gateway.ts"
+source = model.read_text()
+source = 'import { proofSeed } from "./proof-seed.ts";\n' + source
+model.write_text(source.replace("    methods: {", "    methods: {\n        proof_seed: proofSeed,"))
+index = json.loads((bundle / "swamp/tests/fixtures/dependency-read-token-v1/failed-scan-index.json").read_text())
+index.update(project_id=32, repository="github.com/nckrtl/launch")
+(base / "index.json").write_text(json.dumps(index))
+PYTHON
+        cp "$bundle/proof-seed.ts" extensions/behaviors/
+        swamp behavior run orbit-gateway proof_seed --input-file "$base/index.json" --skip-reports --json >"$base/index.log" 2>&1
+        swamp vault create local_encryption orbit-control-inputs --config '{"auto_generate":true}' --json >"$base/vault.log" 2>&1
+        swamp access token mint proof --principal user:fixture --duration 10m --json >"$base/token.log" 2>&1
+        swamp access token reveal proof --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])'  >"$base/user.token"
+        swamp worker token create proof-worker --duration 10m --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])'  >"$base/enrollment.token"
+    )
+done

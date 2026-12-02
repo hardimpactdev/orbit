@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+bundle=$1
+export PATH="$bundle:$PATH" DENO_DIR="$bundle/cache/deno"
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
+export NO_PROXY=127.0.0.1,127.0.0.2,gateway.orbit,swamp.orbit no_proxy=127.0.0.1,127.0.0.2,gateway.orbit,swamp.orbit
+export APP_ENV=local APP_DEBUG=false DB_CONNECTION=sqlite DB_URL= QUEUE_CONNECTION=gateway
+export ORBIT_GATEWAY_QUEUE_DRIVER=database BROADCAST_CONNECTION=null CACHE_STORE=file SESSION_DRIVER=array LOG_CHANNEL=stderr
+export ORBIT_SWAMP_ADDRESS=127.0.0.1
+
+for owner in stock rust; do
+    (
+        base="$bundle/$owner"
+        mkdir -p "$base"/{repo,config,private}
+        pids=()
+        cleanup() {
+            local status=$?
+            trap - EXIT
+            if ((status != 0)); then
+                printf 'leg=%s\n' "$owner" >&2
+                for file in "$base"/*.log; do
+                    printf '%s\n' "${file##*/}" >&2
+                    grep -oE 'swamp\.[a-z_]+|project\.[a-z_]+|engine\.[a-z_]+|remote_code[^,}]{1,60}|remote_message[^,}]{1,120}|RuntimeException|TypeError|Permission denied|Connection refused|No such file or directory|Certificate problem|Error: [a-zA-Z ]+' "$file" | sort -u >&2 || true
+                done
+            fi
+            for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+            for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || true; done
+            exit "$status"
+        }
+        trap cleanup EXIT
+        trap 'printf "runtime line=%s\n" "$LINENO" >&2' ERR
+        export SWAMP_HOME="$base/swamp-home" SWAMP_CONFIG_DIR="$base/config"
+        export APP_KEY="base64:$(openssl rand -base64 32)" ORBIT_HOME="$base/private" DB_DATABASE="$base/gateway.sqlite"
+        export APP_CONFIG_CACHE="$base/config.php" APP_PACKAGES_CACHE="$base/packages.php" APP_SERVICES_CACHE="$base/services.php"
+        cd "$base/repo"
+        export ORBIT_SWAMP_RUN_TOKEN ORBIT_SWAMP_READ_TOKEN SWAMP_SERVER_TOKEN_FILE="$base/user.token"
+        ORBIT_SWAMP_RUN_TOKEN=$(<"$base/user.token")
+        ORBIT_SWAMP_READ_TOKEN=$ORBIT_SWAMP_RUN_TOKEN
+        export ORBIT_SWAMP_CA_PATH="$bundle/ca.pem"
+        swamp serve --repo-dir "$base/repo" --host 127.0.0.1 --port 443 --trusted-hosts swamp.orbit \
+            --cert-file "$bundle/cert.pem" --key-file "$bundle/tls.key" --auth-mode token --admins user:fixture \
+            --club-api-key-file "$SWAMP_API_KEY_FILE" --no-schedule --remote-only >"$base/serve.log" 2>&1 &
+        pids+=("$!")
+        timeout 25 bash -c 'until curl -sf --cacert "$ORBIT_SWAMP_CA_PATH" https://127.0.0.1/ready; do sleep .2; done' >/dev/null
+        openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=api.github.com \
+            -addext subjectAltName=DNS:api.github.com -keyout "$base/forge.key" -out "$base/forge.crt" >"$base/openssl.log" 2>&1
+        python3 "$bundle/forge-fixture.py" "$base/forge.port" --cert "$base/forge.crt" --key "$base/forge.key" >"$base/forge.log" 2>&1 &
+        pids+=("$!")
+        timeout 5 bash -c 'until test -s "$1"; do sleep .1; done' _ "$base/forge.port"
+        export HTTPS_PROXY="http://127.0.0.1:$(<"$base/forge.port")"
+        export https_proxy="$HTTPS_PROXY" SSL_CERT_FILE="$base/trust.pem" CURL_CA_BUNDLE="$base/trust.pem"
+        cat "$bundle/ca.pem" "$base/forge.crt" >"$base/trust.pem"
+        php=(php -d "curl.cainfo=$SSL_CERT_FILE" -d "openssl.cafile=$SSL_CERT_FILE")
+        swamp worker connect wss://127.0.0.1 --ca-cert "$bundle/ca.pem" --token-file "$base/enrollment.token" \
+            --server-token-file "$SWAMP_SERVER_TOKEN_FILE" --label role=swamp --label node=209 --cache-dir "$base/worker-cache" \
+            >"$base/worker.log" 2>&1 &
+        pids+=("$!")
+        timeout 15 bash -c 'until swamp worker list --server wss://127.0.0.1 --ca-cert "$ORBIT_SWAMP_CA_PATH" --token-file "$SWAMP_SERVER_TOKEN_FILE" --json | grep -q ""swamp""; do sleep .25; done' >/dev/null 2>"$base/workers.log"
+        cd "$bundle/apps/gateway"
+        touch "$DB_DATABASE"
+        "${php[@]}" artisan migrate --force --no-interaction >"$base/migrate.log" 2>&1
+        "${php[@]}" -d zend.exception_ignore_args=1 "$bundle/scenario.php" seed "$base" >"$base/seed.log" 2>&1
+        export ORBIT_NATS_PORT=14222 ORBIT_NATS_SEED
+        ORBIT_NATS_SEED=$(<"$base/nats.seed")
+        "${php[@]}" "$bundle/scenario.php" bus "$base" >"$base/bus.log" 2>&1
+        "$bundle/nats" -c "$base/nats.conf" >"$base/nats.log" 2>&1 &
+        pids+=("$!")
+        timeout 10 bash -c 'until (exec 3<>/dev/tcp/127.0.0.1/14222) 2>/dev/null; do sleep .1; done'
+        if [[ $owner == rust ]]; then
+            export ORBIT_RUST_ENGINE_SOCKET="$base/private/engine.sock" ORBIT_RUST_PROJECT_SOCKET="$base/private/engine.sock"
+            export ORBIT_ENGINE_KINDS=project.detect,project.observe,project.pr_merge
+            export SPIKE_NATS_URL=nats://127.0.0.1:14222 SPIKE_NATS_SEED_FILE="$base/worker.seed" SPIKE_NATIVE_DB="$base/native.sqlite"
+            "$bundle/worker" engine:worker >"$base/rust.log" 2>&1 &
+            pids+=("$!")
+            timeout 10 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
+        fi
+        "${php[@]}" artisan orbit:engine-consume >"$base/engine.log" 2>&1 &
+        pids+=("$!")
+        "${php[@]}" "$bundle/scenario.php" subscribe "$base" >"$base/subscriber.log" 2>&1 &
+        pids+=("$!")
+        "${php[@]}" artisan queue:work gateway --queue=operation-starts,operations --sleep=1 >"$base/queue.log" 2>&1 &
+        pids+=("$!")
+        "${php[@]}" -S 127.0.0.1:18431 -t public public/index.php >"$base/http.log" 2>&1 &
+        pids+=("$!")
+        "${php[@]}" "$bundle/tls-front.php" 127.0.0.2:443 127.0.0.1:18431 "$bundle/cert.pem" "$bundle/tls.key" >"$base/gateway-tls.log" 2>&1 &
+        pids+=("$!")
+        timeout 15 bash -c 'until curl -sf --cacert "$ORBIT_SWAMP_CA_PATH" https://gateway.orbit/up; do sleep .2; done' >/dev/null
+        python3 "$bundle/observe.py" "$base" "$owner" >"$base/verdict.json"
+    )
+done
+python3 - "$bundle" <<'PYTHON'
+import json
+from pathlib import Path
+import sys
+
+bundle = Path(sys.argv[1])
+stock, rust = [json.loads((bundle / name / "verdict.json").read_text()) for name in ("stock", "rust")]
+assert stock.pop("public") == rust.pop("public")
+assert stock["findings_refreshed"] and rust["findings_refreshed"]
+print(json.dumps([stock, rust]))
+PYTHON
