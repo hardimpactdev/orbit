@@ -450,7 +450,7 @@
       ]
     }
   },
-  "owner_instance": "mig-database",
+  "owner_instance": "mig-tasks-sabre",
   "schema_version": 1,
-  "updated_at": "2026-12-02T19:20:54Z"
+  "updated_at": "2026-12-02T21:37:48Z"
 }
