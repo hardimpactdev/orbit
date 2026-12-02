@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "family": "database_user",
+  "status": "changes_requested",
+  "reviewer": "claude-opus-5-5",
+  "reviewed_at": "2026-12-02T23:23:03Z",
+  "commit": "ec57f3e0191ba53e436003747147d732421711b9",
+  "blocking_findings": [
+    "A failed or cancelled reader create can terminalize while holding the server user fence without a release path.",
+    "Rust admits valid reader requests whose catalog exceeds the executor's schema restrictions, then fails them instead of selecting the ordinary PHP admission."
+  ],
+  "notes": "Read-only review inspected existing happy-path evidence without replay. Both blockers affect the opt-in Rust route."
+}
