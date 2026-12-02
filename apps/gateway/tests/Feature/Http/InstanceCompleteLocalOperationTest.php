@@ -14,7 +14,6 @@ use App\Infrastructure\Swamp\SwampCommandStep;
 use App\Jobs\Operations\ReconcileSwampOperations;
 use App\Jobs\Operations\StartAdmittedSwampRun;
 use App\Models\Instance;
-use App\Models\InstanceRemoval;
 use App\Models\InstanceRuntime;
 use App\Models\Node;
 use App\Models\Operation;
@@ -24,7 +23,6 @@ use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
-use Illuminate\Support\Str;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
 
 beforeEach(function (): void {
@@ -56,7 +54,7 @@ beforeEach(function (): void {
     $default = Instance::query()->create(['project_id' => $project->id, 'node_id' => $this->owner->id, 'name' => 'default',
         'checkout_path' => '/srv/tool/default', 'status' => 'active']);
     $this->clone = Instance::query()->create(['project_id' => $project->id, 'node_id' => $this->owner->id, 'name' => 'prepared',
-        'checkout_path' => '/srv/tool/prepared', 'status' => 'source_resolved', 'starting_commit' => str_repeat('a', 40),
+        'checkout_path' => '/srv/tool/prepared', 'status' => 'source_resolved', 'branch' => 'main', 'root' => '.', 'starting_commit' => str_repeat('a', 40),
         'first_setup_pending' => true, 'failed_step' => 'complete', 'error_code' => 'instance.previous_failure']);
     foreach ([$default, $this->clone] as $instance) {
         InstanceRuntime::query()->create(['instance_id' => $instance->id, 'node_id' => $this->owner->id,
@@ -186,15 +184,8 @@ it('uses stock pre-claim versus post-claim cancellation and protects a removing 
         $bus->shouldReceive('nudge')->once()->with($operation->id, Mockery::pattern('/^cancel-\\d+$/'));
     }
     if ($removing) {
-        $removal = InstanceRemoval::query()->create(['id' => Str::uuid()->toString(), 'requested_instance_id' => $this->clone->id,
-            'requested_name' => $this->clone->name, 'force' => true, 'inventory_digest' => str_repeat('f', 64), 'total' => 1,
-            'status' => 'removing', 'current_step' => 'source_preparation']);
-        $removal->members()->create(['position' => 0, 'instance_id' => $this->clone->id, 'project_id' => $this->clone->project_id,
-            'node_id' => $this->owner->id, 'name' => $this->clone->name, 'environment' => 'development', 'source_layout' => $this->clone->source_layout,
-            'checkout_path' => $this->clone->checkout_path, 'root' => $this->clone->root ?? $this->clone->project->root, 'branch' => $this->clone->branch,
-            'starting_commit' => $this->clone->starting_commit, 'repository_identity' => $this->clone->project->repository_identity, 'runtime_published' => false,
-            'common_repository_path' => $this->clone->checkout_path.'/.git', 'source_identity' => 'fixture-checkout',
-            'source_digest' => str_repeat('e', 64), 'linked_worktree_paths' => []]);
+        // Model the state after a removal takes ownership in this disposable database.
+        DB::unprepared('DROP TRIGGER instances_removal_status_update');
         $this->clone->update(['status' => 'removing']);
     }
     $cancelled = app(CancelOperationAction::class)->execute($operation);
