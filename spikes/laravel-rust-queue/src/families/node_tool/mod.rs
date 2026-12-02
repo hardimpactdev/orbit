@@ -12,6 +12,14 @@ use sha2::{Digest, Sha256};
 
 use crate::route_engine::Step;
 
+#[allow(dead_code, reason = "private candidate transport pending Operation qualification")]
+mod add;
+#[allow(dead_code, reason = "private candidate transport pending Operation qualification")]
+mod base_inventory;
+#[allow(dead_code, reason = "private candidate transport pending Operation qualification")]
+mod control_ssh;
+#[cfg(test)]
+mod ssh_fixture_tests;
 mod roles;
 mod scope;
 mod update;
