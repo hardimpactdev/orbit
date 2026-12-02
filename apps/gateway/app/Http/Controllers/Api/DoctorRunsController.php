@@ -36,7 +36,7 @@ final class DoctorRunsController extends Controller
         }
 
         return response()->json([
-            'data' => $action->execute($consumer, $nodeId, $request->families())->toArray(),
+            'data' => $action->execute($consumer, $nodeId, $request->families(), $request)->toArray(),
             'meta' => ['request_id' => $request->attributes->getString('orbit.request_id')],
         ]);
     }

@@ -22,14 +22,18 @@ use App\Domain\NodeFacts\NodeAgentLiveness;
 use App\Domain\NodeFacts\NodeAgentState;
 use App\Domain\NodeFacts\NodeFactKind;
 use App\Domain\Nodes\ManagedNodeEligibility;
+use App\Domain\Nodes\RoleName;
 use App\Domain\Shared\LifecycleStatus;
+use App\Infrastructure\Doctor\RustDoctorRoleReader;
 use App\Infrastructure\Nodes\NodeRoleServiceCatalog;
 use App\Models\Instance;
 use App\Models\InstanceRemoval;
 use App\Models\Node;
 use App\Models\NodeFact;
+use App\Models\NodeRole;
 use App\Models\ProcessArtifact;
 use Carbon\CarbonImmutable;
+use Illuminate\Http\Request;
 use UnexpectedValueException;
 
 /**
@@ -59,26 +63,27 @@ final readonly class FactDoctor
         private FirewallInspectionInput $firewall,
         private MachineBus $bus,
         private ToolDoctor $tools,
+        private RustDoctorRoleReader $roleReader,
     ) {}
 
     /**
      * @param  list<Node>  $nodes
      * @param  list<DoctorFamily>  $families  all families when empty
      */
-    public function report(array $nodes, array $families): DoctorReportData
+    public function report(array $nodes, array $families, ?Request $roleRequest = null): DoctorReportData
     {
         $selected = array_values(array_filter(DoctorFamily::cases(), static fn (DoctorFamily $family): bool => $families === [] || in_array($family, $families, true)));
 
         $instances = in_array(DoctorFamily::Instance, $selected, true) ? self::instancesWithRemovals($nodes) : [];
 
-        return DoctorReportData::fromNodes(array_map(fn (Node $node): DoctorNodeReportData => $this->node($node, $selected, $instances[$node->id] ?? []), $nodes));
+        return DoctorReportData::fromNodes(array_map(fn (Node $node): DoctorNodeReportData => $this->node($node, $selected, $instances[$node->id] ?? [], $roleRequest), $nodes));
     }
 
     /**
      * @param  list<DoctorFamily>  $families
      * @param  list<array{0:Instance,1:?InstanceRemoval}>  $instances
      */
-    private function node(Node $node, array $families, array $instances): DoctorNodeReportData
+    private function node(Node $node, array $families, array $instances, ?Request $roleRequest): DoctorNodeReportData
     {
         $agent = $this->liveness->for($node);
         $facts = $agent === null ? [] : NodeFact::query()->where('node_id', $node->id)
@@ -89,7 +94,7 @@ final readonly class FactDoctor
 
         return DoctorNodeReportData::fromFamilies($node->id, $node->name, array_map(fn (DoctorFamily $family): DoctorFamilyReportData => match ($family) {
             DoctorFamily::Node => $this->nodeFamily($inspect($family)),
-            DoctorFamily::Role => $this->roleFamily($inspect($family)),
+            DoctorFamily::Role => $this->roleFamily($inspect($family), $roleRequest),
             DoctorFamily::Process => $this->processFamily($inspect($family)),
             DoctorFamily::Firewall => $this->firewallFamily($inspect($family)),
             DoctorFamily::Instance => $this->instanceFamily($inspect($family), $instances),
@@ -202,13 +207,18 @@ final readonly class FactDoctor
         $check->observed($node->id, 'node.id_ranges_low');
     }
 
-    private function roleFamily(DoctorFamilyInspection $check): DoctorFamilyReportData
+    private function roleFamily(DoctorFamilyInspection $check, ?Request $request): DoctorFamilyReportData
     {
         $node = $check->node;
         if (! $check->managed) {
             return $check->report();
         }
         $roles = $node->roles()->orderBy('id')->get();
+        if ($request !== null && $check->agent !== null && $node->platform === 'linux'
+            && $this->roleReader->enabled()
+            && ! $roles->contains(static fn (NodeRole $role): bool => $role->getRawOriginal('role') === RoleName::Gateway->value)) {
+            return $this->roleReader->read($request, $check, $roles);
+        }
         foreach ($roles as $role) {
             if ($role->status !== LifecycleStatus::Active) {
                 $check->issue('role.lifecycle_not_active', $role->id, $role->role->value, 'Role lifecycle is not active.', 'active', $role->status->value);

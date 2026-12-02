@@ -12,6 +12,7 @@ use App\Domain\Problems\ProblemCollector;
 use App\Models\Node;
 use App\Models\ProblemCollectorState;
 use Illuminate\Auth\Access\AuthorizationException;
+use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
@@ -28,14 +29,17 @@ final readonly class RunDoctorAction
      *
      * @param  list<DoctorFamily>  $families  all families when empty
      */
-    public function execute(Node $consumer, ?int $nodeId, array $families): DoctorReportData
+    public function execute(Node $consumer, ?int $nodeId, array $families, ?Request $request = null): DoctorReportData
     {
         if ($nodeId !== null && ! $this->access->allows($consumer, Node::query()->findOrFail($nodeId))) {
             throw new AuthorizationException;
         }
         $nodes = Node::query()->whereIn('id', $nodeId === null ? $this->access->accessibleNodeIds($consumer) : [$nodeId])->orderBy('name')->orderBy('id')->get();
 
-        return $this->doctor->report(array_values($nodes->all()), $families);
+        $roleRequest = $nodeId !== null && $nodes->count() === 1 && $families === [DoctorFamily::Role]
+            && $request?->header('X-Orbit-Client') !== 'mcp' ? $request : null;
+
+        return $this->doctor->report(array_values($nodes->all()), $families, $roleRequest);
     }
 
     /**
