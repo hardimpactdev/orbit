@@ -1,3 +1,5 @@
+# database_user.create
+
 R1 remains at `f516f14eee3bb2a7f4177dbfec31086ec86d08bf`, chart blob `9226b414438897b822fc4cc463a3db7d8eb1198c`, brief blob `73a0eac79991759a6e727c80704b041b7affa6d2`. Stock behavior is pinned at `e41b21770bcdcebab1299b8476b61246484a48c5`. POST to the Connection's users route and generated MCP use `CreateDatabaseUserAction`; the CLI reads the password privately. The 202 Operation targets the Server with a user-per-Server lock. Replication, known-user updates and MySQL stay stock at admission. Valkey users use database create. [R1 chart](user-create.mmd) · [R1 brief](user-create.md) · [Stock action](../../../apps/gateway/app/Actions/DatabaseConnections/CreateDatabaseUserAction.php) · [Stock workflow](../../../swamp/workflows/workflow-operation-database-user-create.yaml)
 
 ## Landed contract
