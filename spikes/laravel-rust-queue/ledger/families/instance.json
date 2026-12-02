@@ -3,7 +3,7 @@
   "family": "instance",
   "branch": "feat/gateway-rust-migration",
   "owner_instance": "mig-instance-shark+deploy+provision",
-  "updated_at": "2026-12-02T22:30:56Z",
+  "updated_at": "2026-12-02T22:50:46Z",
   "operations": {
     "instance.clone": {
       "blockers": [
@@ -914,9 +914,9 @@
     },
     "instance.start": {
       "blockers": [
-        "The disposable fixture driver must be implemented and staged under the shared fleet lock.",
-        "Stock proof needs a disposable tunnel-ready kept-fleet seed and nested-fleet Incus project on nested-app-dev.",
-        "Phase 2 contract and runtime audit: spikes/laravel-rust-queue/instance-create-register/phase-2-audit.md"
+        "Rust admission stays disabled until ordinary stopped-boot postboot convergence and Fleet Start parity are verified.",
+        "The nested fleet has no tunnel-ready kept-fleet seed, nested Incus project, or inner volume fixture. The running proof requires a disposable seed and an implemented driver within the shared disk and memory limits.",
+        "No paired Swamp run has executed. The checked-in proof remains a scaffold."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:23:06Z",
@@ -932,20 +932,30 @@
       "implementation": {
         "commit": null,
         "missing_primitives": [
-          "Guarded stopped-guest server drop-in install before boot, conditional root growth and effective egress-device checks. Bounded guest enumeration of installed Process boot links. Same-read systemd `ActiveState=active` and empty `Job` on each applicable unit."
+          "Run the nested app-account reconciliation on the current nftables guard and supplemental groups, with the old-image behavior accounted for before activation.",
+          "Wire guest PHP link/settings and private names, changed PHP unit restart, and composed manager proxy environment into the start plan.",
+          "Verify fleet proxy/T3 restart and Doctor readiness against the stock start fixtures and project bound lifecycle receipts."
         ],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/instance/start.rs"
+        ],
+        "status": "in_progress",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true,
+        "verification": [
+          "Focused start planner tests passed for conditional root sizing, effective configuration and NIC refusals, and stock machine-name rendering.",
+          "Focused host tests passed for guarded stopped guest writes, bounded guest boot directory enumeration, and same-read ActiveState plus Job.",
+          "Focused Incus test passed for grow-only root convergence and the refusal to alter incompatible or larger roots.",
+          "The broader host at_tests run passed 69 tests and failed the pre-existing line/json device fixture because this outer container denied mknod."
+        ]
       },
       "kind": "instance.start",
-      "stage": "approved",
+      "stage": "in_progress",
       "swamp_proofs": [
         {
           "case_id": "instance-start-php-conn-owned-stopped-clone",
           "evidence_path": null,
-          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
+          "notes": "Workflow validation was previously recorded. No paired execution on this slice. Native proof requires a disposable tunnel-ready stopped kept-fleet clone and an implementation of the fixture driver.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",

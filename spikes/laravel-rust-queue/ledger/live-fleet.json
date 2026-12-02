@@ -1,25 +1,25 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-02T22:41:30Z",
+  "updated_at": "2026-12-02T22:50:46Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
     "approved_operations": 129,
-    "implemented_operations": 93,
-    "proven_operations": 86,
-    "passed_swamp_baselines": 100,
+    "implemented_operations": 96,
+    "proven_operations": 91,
+    "passed_swamp_baselines": 102,
     "active_instances": 8,
-    "running_subagents": 5,
-    "in_progress_families_count": 4,
-    "in_progress_operations_count": 13,
-    "reviewed_families_approved": 1
+    "running_subagents": 7,
+    "in_progress_families_count": 6,
+    "in_progress_operations_count": 14,
+    "reviewed_families_approved": 4
   },
   "instances": [
     {
       "name": "mig-core-ops-sabre",
       "instance_id": 4262,
       "branch": "migration/core-ops",
-      "head_sha": "05fe50119c",
+      "head_sha": "d2442bc5f6",
       "env_id": "c094e895-c59e-4ec0-bf85-76e9dccc4470",
       "thread_id": "orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
@@ -40,20 +40,20 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 0,
-      "summary": "ected Plausible v3.2.1 while preserving the running container\u2019s ID and start time. Health, keyed replay, fence release, and cleanup all passed. I committed the evidence and marked the operation proven. Analytics enable is now running in the heavy fixture slot."
+      "summary": "2/3. The remaining Metrics lifecycle and Analytics enable proofs have hit SSH preauthentication failures in their isolated systemd fixtures. The Metrics retry now captures the server-side failure reason. The fixture runs have stayed below the 75% disk ceiling."
     },
     {
       "name": "mig-tasks-sabre",
       "instance_id": 4273,
       "branch": "migration/tasks",
-      "head_sha": "8ea284b451",
+      "head_sha": "c300eabdbb",
       "env_id": "b18a7665-0877-44da-9b37-571b11ab2b8e",
       "thread_id": "orch-3ca3678f-01a9-43fe-a611-5df0653c06a7",
       "thread_url": "conn://thread/b18a7665-0877-44da-9b37-571b11ab2b8e/orch-3ca3678f-01a9-43fe-a611-5df0653c06a7",
       "status": "running",
       "coordinator_run_status": "queued",
-      "root_disk_pct": "16%",
-      "inner_pool_pct": "58%",
+      "root_disk_pct": "17%",
+      "inner_pool_pct": "57%",
       "owned_families": [
         "tasks",
         "project",
@@ -65,7 +65,7 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 2,
-      "summary": "intenance finish pair passed and is committed. PHP and Rust each completed the same settling group, kept one finish row on replay, and dispatched zero Node orders. I\u2019m now testing the pinned T3 guest transport for `copy_turn` while the PR and check proofs run."
+      "summary": "mentation impact, flow and catalogue validation, and strict docs lint. Dependency merge is in its paired live proof. The stock check replay still stops inside its native child before producing a result, so the signed Rust arm alone has not advanced the ledger."
     },
     {
       "name": "mig-process-schedule",
@@ -76,7 +76,7 @@
       "thread_id": "orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
       "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
       "status": "idle",
-      "coordinator_run_status": "waiting",
+      "coordinator_run_status": "completed",
       "root_disk_pct": "22%",
       "inner_pool_pct": "57%",
       "owned_families": [
@@ -93,13 +93,13 @@
       "name": "mig-instance-shark",
       "instance_id": 4272,
       "branch": "migration/instance",
-      "head_sha": "aa727370c2",
+      "head_sha": "13521ab4d4",
       "env_id": "7eb34c66-16a6-44c9-bee0-a888987c42f9",
       "thread_id": "orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "status": "running",
       "coordinator_run_status": "queued",
-      "root_disk_pct": "23%",
+      "root_disk_pct": "24%",
       "inner_pool_pct": "59%",
       "owned_families": [
         "instance"
@@ -129,13 +129,13 @@
       "name": "mig-instance-deploy",
       "instance_id": 4278,
       "branch": "migration/instance-deploy",
-      "head_sha": "845c1e18a2",
+      "head_sha": "e72318228a",
       "env_id": "0da49e17-4911-4976-93da-f64b31de99c8",
       "thread_id": "orch-2acb09de-10c0-461a-9f3f-30ed78b5653a",
       "thread_url": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/orch-2acb09de-10c0-461a-9f3f-30ed78b5653a",
       "status": "running",
       "coordinator_run_status": "running",
-      "root_disk_pct": "13%",
+      "root_disk_pct": "20%",
       "inner_pool_pct": "56%",
       "owned_families": [
         "instance"
@@ -146,7 +146,7 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 0,
-      "summary": "The shared receipt runner now supports planning the next step from verified results, and its three focused tests passed. The 71 Gateway regression tests also passed. Start\u2019s admission remains disabled while the agent closes parity gaps in the boot path."
+      "summary": "d a credential in its error output during the scoped task check. I removed the local log and will rerun the documentation checks without loading Composer authentication. The check also flagged catalogue ordering and PHP formatting, which the agents are fixing."
     },
     {
       "name": "mig-instance-provision",
@@ -158,8 +158,8 @@
       "thread_url": "conn://thread/470f4f89-22f1-4e7f-a596-5dc5adb1d69e/orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
       "status": "running",
       "coordinator_run_status": "running",
-      "root_disk_pct": "12%",
-      "inner_pool_pct": "58%",
+      "root_disk_pct": "17%",
+      "inner_pool_pct": "59%",
       "owned_families": [
         "instance"
       ],
@@ -169,69 +169,91 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 0,
-      "summary": "e existing test ignored. I tested fixture setup and teardown for both nested Nodes. The destination needed an explicit Btrfs storage path because its default loop-backed pool could not start. The rerun created and removed the disposable resources successfully."
+      "summary": "h the nested Nodes, including both snapshot halves, a stopped destination guest, device remapping, and cleanup. The focused Gateway suite passed 104 tests. I\u2019m still debugging the Swamp launcher, so the transport result does not advance the ledger to `proven`."
     },
     {
       "name": "mig-conn-shark",
       "instance_id": 4271,
       "branch": "migration/conn-proof",
-      "head_sha": "a89085731e",
+      "head_sha": "4d5ce07596",
       "env_id": "3f394d82-20f6-4047-b75e-c085fe542ca0",
       "thread_id": "orch-8fac396c-a766-43e4-82b9-cfca2e4eecea",
       "thread_url": "conn://thread/3f394d82-20f6-4047-b75e-c085fe542ca0/orch-8fac396c-a766-43e4-82b9-cfca2e4eecea",
       "status": "running",
-      "coordinator_run_status": "queued",
-      "root_disk_pct": "17%",
-      "inner_pool_pct": "59%",
+      "coordinator_run_status": "running",
+      "root_disk_pct": "18%",
+      "inner_pool_pct": "57%",
       "owned_families": [
         "conn",
         "proof",
         "executor"
       ],
-      "active_families": [],
+      "active_families": [
+        "conn"
+      ],
       "active_operations": [],
-      "running_subagents": [],
+      "running_subagents": [
+        {
+          "id": "node:delegated-task:command:mcp:5c0688cf-80d2-4d01-91ea-1a2320cec9a3:delegate-task:1d743765-9c7c-4fe4-870f-005f1b4f29e9",
+          "title": "Conn family read-only review",
+          "status": "running",
+          "families": [
+            "conn"
+          ],
+          "operations": []
+        }
+      ],
       "completed_subagents_count": 2,
-      "summary": "e isolated subsequent checks from that Composer configuration and won\u2019t quote the value. The stock launch reached `ready` and passed idempotent replay. The harness is now verifying the persisted first message against Conn 0.7.0\u2019s supported projection endpoint."
+      "summary": "The last verified ledger had Conn at 9/9. I\u2019ll confirm that against the current branch and use the reviewing-pull-requests skill to scope the read-only Claude review."
     },
     {
       "name": "mig-node-tool",
       "instance_id": 4255,
       "branch": "migration/node-tool",
-      "head_sha": "e7dcfe6634",
+      "head_sha": "6a1b122f1a",
       "env_id": "01643a52-b386-49b0-a4bb-34353be4f5fc",
       "thread_id": "orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "status": "running",
       "coordinator_run_status": "completed",
-      "root_disk_pct": "62%",
-      "inner_pool_pct": "59%",
+      "root_disk_pct": "63%",
+      "inner_pool_pct": "57%",
       "owned_families": [
         "cluster",
         "tool",
         "node"
       ],
       "active_families": [
-        "node"
+        "cluster",
+        "tool"
       ],
       "active_operations": [
-        "node.converge"
+        "tool.release"
       ],
       "running_subagents": [
         {
-          "id": "node:delegated-task:command:mcp:8cbc29da-8986-40e4-adb2-ef2656329a9d:delegate-task:41fd4bb2-3bd1-4a63-8abb-42e27032a87b",
-          "title": "Wave 10 \u2014 Live Node Rekey and Converge proofs",
+          "id": "node:delegated-task:command:mcp:8cbc29da-8986-40e4-adb2-ef2656329a9d:delegate-task:cd427ae9-ac8c-4cf4-97f1-2ac5246d584a",
+          "title": "Wave 11 \u2014 Close Cluster review blockers",
           "status": "running",
           "families": [
-            "node"
+            "cluster"
+          ],
+          "operations": []
+        },
+        {
+          "id": "node:delegated-task:command:mcp:8cbc29da-8986-40e4-adb2-ef2656329a9d:delegate-task:145f7b9d-46d1-473e-8de9-fa015d2136c0",
+          "title": "Wave 11 \u2014 Tool Release interruption parity",
+          "status": "running",
+          "families": [
+            "tool"
           ],
           "operations": [
-            "node.converge"
+            "tool.release"
           ]
         }
       ],
-      "completed_subagents_count": 33,
-      "summary": "her six Tool operations, whose live evidence comes from earlier revisions. No approval record was written.  `git diff --check` passed, the working tree is clean, and the completed review worktree was removed. The Rekey and Converge slice remains uninterrupted."
+      "completed_subagents_count": 34,
+      "summary": "ead/01643a52-b386-49b0-a4bb-34353be4f5fc/thread:delegated-task:command:mcp:8cbc29da-8986-40e4-adb2-ef2656329a9d:delegate-task:145f7b9d-46d1-473e-8de9-fa015d2136c0) is running in the freed Codex slot alongside Cluster remediation. Both approvals remain pending."
     },
     {
       "name": "mig-instance-fleet",
@@ -243,7 +265,7 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "status": "running",
       "coordinator_run_status": "running",
-      "root_disk_pct": "42%",
+      "root_disk_pct": "47%",
       "inner_pool_pct": "59%",
       "owned_families": [
         "fleet",
@@ -282,17 +304,33 @@
         }
       ],
       "completed_subagents_count": 28,
-      "summary": "I\u2019ll remove the named Rollout fixtures under the shared lock, restart the paired proof at `dc08612b6e`, and use the migration skill to brief the two Wave 10 worktrees."
+      "summary": "I traced `agent.download_failed` to the stock fetch model\u2019s SSH host-key cache. Each fixture generates new keys but reuses the same private IPs. I\u2019ll mount a fixture-private `known_hosts` file inside the namespace so the stock model uses the enrolled keys."
     }
   ],
   "in_progress_families": {
+    "cluster": {
+      "instance": "mig-node-tool",
+      "branch": "migration/node-tool",
+      "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
+      "activity": "Wave 11 \u2014 Close Cluster review blockers",
+      "status": "running",
+      "updated_at": "2026-12-02T22:50:46Z"
+    },
+    "conn": {
+      "instance": "mig-conn-shark",
+      "branch": "migration/conn-proof",
+      "thread_url": "conn://thread/3f394d82-20f6-4047-b75e-c085fe542ca0/orch-8fac396c-a766-43e4-82b9-cfca2e4eecea",
+      "activity": "Conn family read-only review",
+      "status": "running",
+      "updated_at": "2026-12-02T22:50:46Z"
+    },
     "fleet": {
       "instance": "mig-instance-fleet",
       "branch": "migration/instance-fleet",
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Wave 10 \u2014 Fleet CLI Converge implementation",
       "status": "running",
-      "updated_at": "2026-12-02T22:41:30Z"
+      "updated_at": "2026-12-02T22:50:46Z"
     },
     "gateway": {
       "instance": "mig-instance-fleet",
@@ -300,7 +338,7 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Wave 10 \u2014 Gateway retained release implementation",
       "status": "running",
-      "updated_at": "2026-12-02T22:41:30Z"
+      "updated_at": "2026-12-02T22:50:46Z"
     },
     "instance": {
       "instance": "mig-instance-deploy",
@@ -308,15 +346,15 @@
       "thread_url": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/orch-2acb09de-10c0-461a-9f3f-30ed78b5653a",
       "activity": "Coordinator active on migration/instance-deploy",
       "status": "running",
-      "updated_at": "2026-12-02T22:41:30Z"
+      "updated_at": "2026-12-02T22:50:46Z"
     },
-    "node": {
+    "tool": {
       "instance": "mig-node-tool",
       "branch": "migration/node-tool",
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
-      "activity": "Wave 10 \u2014 Live Node Rekey and Converge proofs",
+      "activity": "Wave 11 \u2014 Tool Release interruption parity",
       "status": "running",
-      "updated_at": "2026-12-02T22:41:30Z"
+      "updated_at": "2026-12-02T22:50:46Z"
     }
   },
   "in_progress_operations": {
@@ -348,7 +386,7 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Wave 10 \u2014 Fleet CLI Converge implementation",
       "status": "running",
-      "updated_at": "2026-12-02T22:41:30Z"
+      "updated_at": "2026-12-02T22:50:46Z"
     },
     "gateway.release": {
       "instance": "mig-instance-fleet",
@@ -357,7 +395,7 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Wave 10 \u2014 Gateway retained release implementation",
       "status": "running",
-      "updated_at": "2026-12-02T22:41:30Z"
+      "updated_at": "2026-12-02T22:50:46Z"
     },
     "instance.complete": {
       "instance": "mig-instance-shark",
@@ -380,6 +418,13 @@
       "activity": "Active in ledger",
       "status": "in_progress"
     },
+    "instance.start": {
+      "instance": "mig-instance-deploy",
+      "family": "instance",
+      "branch": "migration/instance-deploy",
+      "activity": "Active in ledger",
+      "status": "in_progress"
+    },
     "instance.sync_environment": {
       "instance": "mig-instance-shark",
       "family": "instance",
@@ -394,15 +439,6 @@
       "activity": "Active in ledger",
       "status": "in_progress"
     },
-    "node.converge": {
-      "instance": "mig-node-tool",
-      "family": "node",
-      "branch": "migration/node-tool",
-      "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
-      "activity": "Wave 10 \u2014 Live Node Rekey and Converge proofs",
-      "status": "running",
-      "updated_at": "2026-12-02T22:41:30Z"
-    },
     "proof.command": {
       "instance": "mig-conn-shark",
       "family": "proof",
@@ -416,9 +452,140 @@
       "branch": "migration/conn-proof",
       "activity": "Active in ledger",
       "status": "in_progress"
+    },
+    "tool.release": {
+      "instance": "mig-node-tool",
+      "family": "tool",
+      "branch": "migration/node-tool",
+      "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
+      "activity": "Wave 11 \u2014 Tool Release interruption parity",
+      "status": "running",
+      "updated_at": "2026-12-02T22:50:46Z"
     }
   },
   "family_reviews": {
+    "cluster": {
+      "schema_version": 1,
+      "family": "cluster",
+      "status": "changes_requested",
+      "reviewer": "claude-opus-5-5",
+      "reviewed_at": "2026-12-02T22:44:34Z",
+      "commit": "4c44d573d5a32c770df7dc4f4fcb512c51ea2574",
+      "blocking_findings": [
+        "Router Set verifies installed prerequisites even when stock APT would upgrade them after refreshing indexes.",
+        "Router Set live evidence predates material shared worker changes.",
+        "Router Unset admission, descriptor handoff, migration and notice recovery are limited to staged proof code or absent.",
+        "Focused Router Set admission, hold, replay and settlement tests are missing."
+      ],
+      "notes": "Cross-provider review requested changes. Re-run both live pairs after remediation.",
+      "branch": "migration/node-tool"
+    },
+    "database": {
+      "schema_version": 1,
+      "family": "database",
+      "status": "changes_requested",
+      "reviewer": "claude-opus-5-5",
+      "reviewed_at": "2026-12-02T22:40:09Z",
+      "commit": "d1bb99ec43ee78d3cf0b652c92faf0e747082041",
+      "blocking_findings": [
+        {
+          "id": "database-route-fallback",
+          "operations": [
+            "database.read",
+            "database.update",
+            "database.write",
+            "database.destroy",
+            "database.import"
+          ],
+          "path": "apps/gateway/app/Http/Middleware/RouteRustFamily.php",
+          "symbol": "RouteRustFamily::handle (lines 73, 136); apps/gateway/routes/api/database.php",
+          "defect": "With ORBIT_RUST_DATABASE_SOCKET or ORBIT_RUST_DATABASE_IMPORT_SOCKET set, every database-connection route is forwarded to Rust with no fallback. Unregistered routes (list/show/schema/describe), out-of-scope drivers or SQL (422 database.candidate_scope_unsupported), non-index PATCH (422 validation.failed via IndexPatch deny_unknown_fields before the scope check), and an unreachable socket (503) all diverge from stock PHP, contradicting the chart scope that other drivers and free-form SQL stay on PHP. Unproven: public-ingress covers rejection only.",
+          "required_fix": "Pre-select the backend in PHP to mirror Rust scope, or fall back to $next on database.candidate_scope_unsupported (always returned before any write); move the PATCH shape check after the scope check; remove the family middleware from routes Rust does not serve; add a routed-listener proof that out-of-scope requests match stock PHP."
+        },
+        {
+          "id": "database-create-permanent-hold",
+          "operations": [
+            "database.create",
+            "database.destroy",
+            "database.import"
+          ],
+          "path": "spikes/laravel-rust-queue/src/families/database/engine.rs",
+          "symbol": "finish (line 467), fail_run (line 492), on_receipt (lines 550-562); DatabaseDestroySafety::assertNoRustMutation",
+          "defect": "Any database.create failure after create-role (including deterministic owner-login or ACL failure, timeout or cancel) leaves a terminal Operation holding lock_key database_server:{id}. With operations_lock_key_unique and assertNoRustMutation's hold_resource clause, every later create, import, destroy, owner write and server removal on that server is refused, and no code path clears hold_resource or resumes the run as chart create-r2 requires. Stock PHP releases the lock on failure.",
+          "required_fix": "Hold only on genuinely ambiguous outcomes; release on definitive failures; implement same-attempt resume or a receipt-reconciled compensation/release path; prove a failed create leaves the server usable or recoverable."
+        }
+      ],
+      "notes": [
+        "Read/update/write (19:08Z) and destroy/import (19:20Z) signed evidence predates shared engine.rs changes in 50bcc6019f and 0788405586 and records no binary hash; re-run all six paired proofs after the fixes.",
+        "Three signed-public.json files share case_id migration-database-connection-signed while the ledger lists distinct case IDs.",
+        "read/signed.yaml runs $STAGE/connection.py, which is not committed under that name.",
+        "No secret or token exposure found in code paths, error responses, logs or committed evidence.",
+        "database.create PHP-side backend pre-selection is correct; signed create evidence matches 0788405586."
+      ],
+      "branch": "feat/gateway-rust-migration"
+    },
+    "database_server": {
+      "schema_version": 1,
+      "family": "database_server",
+      "status": "changes_requested",
+      "reviewer": "claude-opus-5-5",
+      "reviewed_at": "2026-12-02T22:47:54Z",
+      "commit": "d1bb99ec43ee78d3cf0b652c92faf0e747082041",
+      "blocking_findings": [
+        "database_server.close: RouteRustFamily forwards every PATCH database-servers/{slug} to Rust with no fallback. server_close.rs returns 409 database.candidate_scope_unavailable for known-closed, adopted or non-Docker servers and 409 database.executor_unavailable when the executor or recipient is missing, where stock PHP returns 202 (ready/close). Fall back to $next on these declines and add a test plus a candidate proof for a closed server.",
+        "database_server family routing: routes/api/database.php puts database:server:list and database:server:show on RouteRustFamily:database_server, but the Rust app registers no GET /v1/database-servers routes and has no fallback. With ORBIT_RUST_DATABASE_SERVER_SOCKET set, list and show return 404/405 with an empty body. Forward only database:server:update and database:server:destroy and keep the reads on PHP.",
+        "database_server.create/destroy: requests that Rust declines (missing SPIKE_VALKEY_81_DIGEST_<node>, executor or recipient not ready) get 409 database.candidate_scope_unavailable or database.executor_unavailable with no stock PHP fallback, where PHP returns 202. Fall back to $next in the database_server_create and database_server branches."
+      ],
+      "notes": [
+        "Close signed proof enabled the server socket for the candidate but only exercised an open server, and the fixtures only GET stock, so these routing regressions were not caught.",
+        "Create, destroy and record-only evidence have no php_checkout or binary-hash provenance. The destroy proofs came before later engine.rs refactors, which are kind-scoped and behavior-equivalent by inspection.",
+        "Secret custody is clean: sealed per-order secrets, no credentials in the evidence, and logs carry only Operation IDs.",
+        "Locking is sound: published orders hold their fence past the budget and past cancel, and the PHP guards for Rust-owned creates are present."
+      ],
+      "branch": "feat/gateway-rust-migration"
+    },
+    "database_user": {
+      "schema_version": 1,
+      "family": "database_user",
+      "status": "approved",
+      "reviewer": "claude-opus-5-5",
+      "reviewed_at": "2026-12-02T22:47:54Z",
+      "commit": "d1bb99ec43ee78d3cf0b652c92faf0e747082041",
+      "blocking_findings": [],
+      "notes": [
+        "The PHP middleware validates with StoreDatabaseUserRequest (boolean:strict), forwards only read-only, non-replication requests, and falls back to stock on database.candidate_scope_unavailable. Status codes, error codes and the stored privilege text match PHP.",
+        "After a partial failure the held database_user:{server} fence is enforced only by Rust admission. PHP DatabaseDestroySafety::assertNoRustMutation does not check it, nothing releases it, and later read-only creates on that server get a permanent 409 operation.target_busy. This is documented as intentional; consider a release or reconcile path and PHP enforcement.",
+        "Only the SCRAM verifier reaches PostgreSQL, with statement logging suppressed. Admin and user secrets are sealed per order, and the committed evidence has no credentials.",
+        "The signed reader-pair proof (13 signed steps, zero leftovers) ran on code that differs from HEAD only by a pub(super) visibility change. The evidence has no build-hash provenance."
+      ],
+      "branch": "feat/gateway-rust-migration"
+    },
+    "firewall": {
+      "schema_version": 1,
+      "family": "firewall",
+      "status": "changes_requested",
+      "reviewer": "claude-opus-5-5",
+      "reviewed_at": "2026-12-02T22:41:03Z",
+      "commit": "5f67d6b8cd83463beb531e522fc75de0b6ab0ae2",
+      "blocking_findings": [
+        {
+          "operation": "firewall.allow, firewall.deny, firewall.remove",
+          "path": "spikes/laravel-rust-queue/swamp/firewall/{allow,deny,remove}/evidence/paired.json; spikes/laravel-rust-queue/ledger/families/firewall.json",
+          "defect": "Paired evidence is stale: base_commit 89ae3aace3 (recorded in 5447457a24) is 561 commits behind the reviewed head. Since then the firewall execution path has changed: engine.rs (+290: on_receipt/rust_kind routing, sign_order refactor, send, terminal), firewall_notices.rs snapshot writes, RouteRustFamily.php, EngineBus::receipt intake, RustFirewallNotices relay, RustEngineWorker, the OperationStore::create PHP baseline, and the ufw executor primitive owned.rs. The bundle's executor is the host /usr/local/bin/orbit-agent, not a branch build.",
+          "required_fix": "Stage a new bundle from 5f67d6b8 or later with the Rust Gateway binary and orbit-agent both built from that commit, re-run all three paired workflows, commit new evidence with base_commit set to that commit and both binary hashes recorded, and update run_id and verified_at in the ledger."
+        }
+      ],
+      "notes": [
+        "No code defect found: allow, deny and remove match origin/main PHP on order of checks, status codes, error codes and messages, validation, idempotency fingerprint and replay, R1 skip, protected-port guard, conflict/overlap, remove matching (not_found/ambiguous), retain, and Swamp fallback rollback.",
+        "No secrets in code, logs or committed evidence; X-Orbit-Firewall-Swamp carries only public SSH material, and only the Unix-socket listener can set the ingress fingerprint.",
+        "Each op has only one happy-path paired case, and admission is compared as [status, data.status, kind] only; add live paired cases for Idempotency-Key replay and one error per op.",
+        "The proof's PHP baseline is the branch's PHP (git archive HEAD), not origin/main.",
+        "Admission transactions in store_rule and remove read before their first write on a deferred SQLite transaction; a concurrent PHP commit can cause BUSY and a 500. Consider a claim-first write or BEGIN IMMEDIATE, as advance_core does with claim.",
+        "RouteRustFamily:firewall also forwards GET firewall-rules (firewall:list) to Rust, but firewall.list is not in this family's ledger; add it with its chart and proof, or limit forwarding to the three write routes.",
+        "firewall.rs lines 19-20 say managed and role protected entries are not reproduced, but protected_entries includes them."
+      ],
+      "branch": "feat/gateway-rust-migration"
+    },
     "process": {
       "schema_version": 1,
       "family": "process",
@@ -429,6 +596,133 @@
       "blocking_findings": [],
       "notes": "Recheck cleared typed version probe and receipt parity coverage blockers. Fresh paired Upgrade proof passed with zero leftovers.",
       "branch": "migration/process-schedule"
+    },
+    "project": {
+      "schema_version": 1,
+      "family": "project",
+      "status": "approved",
+      "reviewer": "claude-opus-5-5",
+      "reviewed_at": "2026-12-02T22:40:21Z",
+      "commit": "d1bb99ec43ee78d3cf0b652c92faf0e747082041",
+      "blocking_findings": [],
+      "notes": [
+        "implementation.commit (ca3955c0bb..., abbreviated 4510badcb4) and evidence source_commit (ca3955c0bb..., 8f1848f475...) are not reachable in the repository; point them at reachable migration/tasks commits.",
+        "project.observe Rust modules changed in 7c7628022c (22:18Z) after its last Project proof (20:03Z); covered by tasks.maintenance_finish chart R2 and the tasks-maintenance-finish-live pair (22:20Z). Add that proof as a cross-reference on project.observe.",
+        "project.routine has no native-Swamp pair; its newest pair hands the JetStream start to PHP by hand. Acceptable because Routine has no provider or forge effects.",
+        "project-native-forge-pair-* entries use the production workflow YAML as workflow_path and native run IDs; the real runner is swamp/project/live/run.",
+        "uses_orbit_nats is false, but settlement depends on the MachineBus JetStream start.",
+        "ProjectPullRequestMergeProjection now turns a confirmed merge after a squash timeout into success even with Rust disabled. This is in the chart's readback scope but changes stock behaviour from origin/main."
+      ],
+      "branch": "feat/gateway-rust-migration"
+    },
+    "route": {
+      "schema_version": 1,
+      "family": "route",
+      "status": "changes_requested",
+      "reviewer": "claude-opus-5-5",
+      "reviewed_at": "2026-12-02T22:47:54Z",
+      "commit": "5f67d6b8cd83463beb531e522fc75de0b6ab0ae2",
+      "blocking_findings": [
+        {
+          "operations": [
+            "route.update",
+            "route.destroy",
+            "route.create"
+          ],
+          "file": "apps/gateway/app/Http/Middleware/RouteRustFamily.php",
+          "symbol": "RouteRustFamily::handle / forward (route family)",
+          "defect": "RouteRustFamily runs before HandleOperationIdempotency (bootstrap/app.php:134), and only route:target:set is wrapped for PHP replay. Keyed retries of create/update/destroy run the PHP plan capture first, which rejects them before Rust's replay check: update returns 409 route.update_engine_chain while running (reserve sets replaced_by_route_id) and 404 after cutover; destroy returns 404 after withdrawal (route row deleted) or 422 route.rust_scope_unsupported. Stock PHP replays the original 202 Operation, and the CLI documents --idempotency-key as the retry contract. No create/update/destroy proof exercises a replay.",
+          "required_fix": "Wrap route:create, route:update and route:destroy in HandleOperationIdempotency::handle(...) as route:target:set already is, and add a same-key replay assertion (running and after terminal) to the create/update/destroy paired Swamp proofs, then re-run them."
+        }
+      ],
+      "notes": [
+        "Locking/holds, signed receipts, and caddy_converge guarded replacement look correct; PHP caddy_converge also takes no publication hold.",
+        "No credential exposure: execution_secrets must be empty, fixture NATS seeds are generated at runtime and not committed, only the public root certificate is forwarded.",
+        "Same-instance target set differs: Rust returns 409 reconciliation_required (active Route) or 422 engine_plan_unavailable (non-effectful plan). The PHP response for the same request was not confirmed; verify.",
+        "With the route socket set, out-of-scope mutations return 422 instead of falling back to PHP (documented dev behavior); the RustRouteUpdatePlan docblock 'Null leaves selection with PHP' is misleading.",
+        "Wave-4 evidence (wave4cc03, wave4ts11) lacks binary/commit/workflow hash pins, though each was committed with its code.",
+        "create/update/destroy evidence predates the commit (base 89ae3aac), but later Rust changes on those paths are a refactor and the workflow hashes match the current proof.yaml files."
+      ],
+      "branch": "feat/gateway-rust-migration"
+    },
+    "tool": {
+      "schema_version": 1,
+      "family": "tool",
+      "status": "changes_requested",
+      "reviewer": "claude-opus-5-5",
+      "reviewed_at": "2026-12-02T22:44:34Z",
+      "commit": "e7dcfe66343a3733d733faca3cc38f829682b203",
+      "blocking_findings": [
+        "Tool Release needs paired live interruption cleanup and recovery on both sides of link publication."
+      ],
+      "notes": "Code reviewed at 4c44d573d5; e7dcfe6634 records the resulting Release downgrade to implemented.",
+      "branch": "migration/node-tool"
+    },
+    "vault": {
+      "schema_version": 1,
+      "family": "vault",
+      "status": "changes_requested",
+      "reviewer": "claude-opus-5-5",
+      "reviewed_at": "2026-12-02T22:38:36Z",
+      "commit": "5f67d6b8cd83463beb531e522fc75de0b6ab0ae2",
+      "blocking_findings": [
+        {
+          "id": "vault-unsettleable-issued-effect",
+          "operations": [
+            "vault.setup",
+            "vault.sync"
+          ],
+          "path": "spikes/laravel-rust-queue/src/families/core_ops/vault_worker.rs",
+          "symbols": [
+            "setup",
+            "sync",
+            "sync_edit",
+            "sync_delete",
+            "Run::finish",
+            "advance_one"
+          ],
+          "defect": "A write issued to Vaultwarden that fails (5xx, or the 8s CLI timeout before send) stays 'issued' forever: readback shows no change, every redelivery returns Pending without re-running or failing it, and finish/cancel/deadline refuse to settle while any write is unconfirmed. The Operation never finishes and holds vault:{gateway}, so all later setup/sync/teardown requests return 409 vault.sync_busy. Stock PHP fails and releases the lock.",
+          "required_fix": "Settle a write as not applied when a fresh scoped readback proves it (create marker absent, or item still at the recorded revision), then retry once or fail with a typed code. After the deadline or a cancel request, return the stock timeout/cancel outcome once every issued write is proven applied or not applied. Add unit tests and a Swamp failure case."
+        },
+        {
+          "id": "vault-sync-adoption-and-recreate-parity",
+          "operations": [
+            "vault.sync"
+          ],
+          "path": "spikes/laravel-rust-queue/src/families/core_ops/vault_worker.rs",
+          "symbols": [
+            "sync_edit",
+            "sync_record"
+          ],
+          "defect": "Breaks the approved R1 chart and stock planSync: a ledger item trashed or purged while still wanted fails with vault.cipher_missing every run, where stock deletes the trashed copy and creates it again; a marker match with no ledger row and different content (keep-items teardown, new setup, credential change), or a trashed marker match, fails with vault.effect_ambiguous, where stock adopts and edits or creates. SyncVaultAction sends these shapes to Rust with no PHP fallback.",
+          "required_fix": "Copy the stock delete-then-create, create-when-missing and unique in-scope marker adoption behaviour, or send these inventory shapes to PHP; add paired Swamp cases for both."
+        }
+      ],
+      "notes": [
+        "Paired setup/sync evidence pins candidate 3d603887; the later 167f707359 SyncVaultAction ledger mapping is harmless (VaultItem has no casts) but the evidence should be re-pinned.",
+        "Teardown evidence (15:28Z) predates later merges into shared Rust routing and notice modules; re-run at the current head.",
+        "Per-command CLI timeout is 8s against 60s per stock step; slow bw sync/login fails more often than in stock.",
+        "LedgerItem::find refuses shared or moved items on the edit path too, where stock refuses only on delete and creates a new item when the cipher left the collection; rare edge case.",
+        "Secrets: no credential, session or token exposure found in code, error responses or committed evidence; keep-items retention admission matches stock status codes, error codes and replay."
+      ],
+      "branch": "feat/gateway-rust-migration"
+    },
+    "websocket": {
+      "schema_version": 1,
+      "family": "websocket",
+      "status": "approved",
+      "reviewer": "claude-opus-5-5",
+      "reviewed_at": "2026-12-02T22:47:54Z",
+      "commit": "5f67d6b8cd83463beb531e522fc75de0b6ab0ae2",
+      "blocking_findings": [],
+      "notes": [
+        "websocket.sync: Rust checks operation-level replay before the active-Gateway check, so a keyed replay after the Gateway node disappears returns 202 where PHP returns websocket.gateway_missing 409. Very unlikely to happen.",
+        "Named ops: Rust replay fills in caller_node_name (operation_data named=true); PHP OperationData::fromModel returns null on first response and on replay.",
+        "Ledger uses_orbit_nats=true is crate-level only; websocket_admission.rs does not use orbit-nats. The PHP Gateway closes these operations when Reverb reports the applied revision.",
+        "Swamp evidence JSON does not record the tested commit or binary hash; currency was checked by timeline (Rust module 14:29, PHP bridge 15:27, runs 15:30-15:53, later shared-file changes only add other families).",
+        "Refusal paths are covered by tests/websocket-*-admission.py and RustWebSocketRotateAdmissionTest.php rather than paired Swamp runs; Swamp covers success, replay, Reverb apply, signed events, socket close codes and teardown."
+      ],
+      "branch": "feat/gateway-rust-migration"
     }
   }
 }
