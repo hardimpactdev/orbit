@@ -4,7 +4,7 @@
   "operations": {
     "cluster.router_set": {
       "blockers": [
-        "Run the paired proof on independent disposable Gateway stores and executor-enabled targets with live resource observers. The available nested guests have no active executor service."
+        "Provision isolated PHP and Rust Gateway legs with a qualified Router target, private Caddy DEB and APT source, then run the paired proof."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:26:57Z",
@@ -34,7 +34,7 @@
         {
           "case_id": "cluster-router-set-first-empty-cluster",
           "evidence_path": null,
-          "notes": "Validated the paired workflow schema on nested-gateway as orbit with the managed key file and removed the private validation repository. Live fixture provisioning and PHP/Rust execution are pending.",
+          "notes": "Validated the Swamp workflow as orbit with the managed key file. Both private Gateway runtimes started, the candidate verified the advertised worker plan on its SQLite store, and staging cleanup passed. The stock Swamp service and Operation fixture provisioning are pending.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",

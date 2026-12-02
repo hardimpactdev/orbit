@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Adapter for a private fx instance. Each leg owns its fx data beneath its own directory.
+set -euo pipefail
+umask 077
+here=$(cd -- "$(dirname -- "$0")" && pwd -P)
+[[ $here =~ ^(/home/orbit/slice-a-stage[.][a-zA-Z0-9]{8})/fixtures/(slice-a-[a-z0-9][a-z0-9-]{0,32})$ ]]
+base=${BASH_REMATCH[1]}
+name=${BASH_REMATCH[2]}
+export FX_ROOT="$here/runs" FX_ARTIFACTS="$here/artifacts"
+fx="$here/harness/fixture/fx"
+case ${1:-} in
+    request)
+        # caller.pid is relative to the fixture's private PID namespace. Preserve the
+        # invoking uid and the fixture-specific CA path across the namespace hop.
+        id=$(id -u)
+        gid=$(id -g)
+        bash "$fx" in "$name" -- bash -ec '
+            cd -- "$1"
+            read -r peer <caller.pid
+            [[ $peer =~ ^[1-9][0-9]*$ ]]
+            exec sudo -n nsenter --target "$peer" --net -- "$PWD/fixture" peer "$2" "$3"
+        ' _ "$here" "$id" "$gid"
+        ;;
+    peer)
+        [[ $(id -u) == 0 ]]
+        test -z "$(ip -4 route show default)"
+        test -z "$(ip -6 route show default)"
+        test -n "$(wg show interfaces)"
+        cd -- "$here"
+        exec setpriv --reuid="$2" --regid="$3" --init-groups \
+            env SSL_CERT_FILE="$here/ca.pem" python3 "$base/baseline.py" request
+        ;;
+    observe)
+        bash "$fx" in "$name" -- bash -ec '
+            read -r peer <"$2/target/pid"
+            read -r root <"$2/target/root"
+            [[ $peer =~ ^[1-9][0-9]*$ && $root == "$2/target/fs/root" ]]
+            exec sudo -n nsenter --target "$peer" --net --mount -- \
+                python3 "$3/observe.py" "$1/config.json" "$root" "$2/gateway.sqlite"
+        ' _ "$here" "$FX_ROOT/$name" "$base"
+        ;;
+    cleanup)
+        if [[ -d $FX_ROOT/$name ]]; then
+            [[ $(bash "$fx" down "$name") == "down $name left=0" ]]
+        fi
+        cd /
+        sudo -n rm -rf -- "$here"
+        [[ ! -e $here && ! -L $here ]]
+        printf '%s\n' '{"leftovers":0}'
+        ;;
+    *) exit 2 ;;
+esac

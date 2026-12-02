@@ -20,10 +20,11 @@ def require(condition, message):
         raise BaselineError(message)
 
 
-def adapter(fixture, action):
+def adapter(fixture, action, payload=None):
     result = subprocess.run(
         [str(fixture / "fixture"), action],
         cwd=fixture, capture_output=True, timeout=90, check=True,
+        input=None if payload is None else json.dumps(payload).encode(),
     )
     return json.loads(result.stdout)
 
@@ -39,7 +40,8 @@ def request(base, path, expected, method="GET", body=None, key=None):
         data=None if body is None else json.dumps(body).encode(),
         headers=headers, method=method,
     )
-    with urllib.request.urlopen(req, timeout=12) as response:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=12) as response:
         require(response.status == expected, "Unexpected HTTP status")
         return json.load(response)["data"]
 
@@ -50,7 +52,12 @@ def run(fixture, case, owner):
     require(config["case"] == case, "Fixture case mismatch")
     before = adapter(fixture, "observe")
     require(before["qualified"] is True, "Fixture qualification failed")
-    base = config["url"]
+
+    def api(path, expected, method="GET", body=None, key=None):
+        response = adapter(fixture, "request", [path, expected, method, body, key])
+        require("http_error" not in response, f"Gateway HTTP status {response.get('http_error')}")
+        return response
+
     key = str(uuid.uuid4())
     node = int(config["node_id"])
     if case == "cluster.router_set":
@@ -74,12 +81,12 @@ def run(fixture, case, owner):
         method, body = "DELETE", None
 
     started = time.monotonic()
-    admitted = request(base, path, 202, method, body, key)
+    admitted = api(path, 202, method, body, key)
     identifier = int(admitted["id"])
     require(admitted["kind"] == case, "Unexpected Operation kind")
     deadline = started + 300
     while time.monotonic() < deadline:
-        operation = request(base, f"operations/{identifier}", 200)
+        operation = api(f"operations/{identifier}", 200)
         require(operation["status"] not in {"failed", "cancelled", "interrupted"},
                 "Operation reached a failing terminal state")
         if operation["status"] == "succeeded":
@@ -88,7 +95,7 @@ def run(fixture, case, owner):
     else:
         raise BaselineError("Operation polling deadline elapsed")
 
-    replay = request(base, path, 202, method, body, key)
+    replay = api(path, 202, method, body, key)
     require(replay["id"] == identifier and replay["kind"] == case,
             "Keyed replay selected a different Operation")
     after = adapter(fixture, "observe")
@@ -126,13 +133,20 @@ def run(fixture, case, owner):
 
 
 def fixture_path(name):
-    require(re.fullmatch(r"slice-a-[a-z0-9][a-z0-9-]{0,40}", name), "Invalid fixture name")
-    fixture = Path("/home/orbit/slice-a-fixtures") / name
+    require(re.fullmatch(r"slice-a-[a-z0-9][a-z0-9-]{0,32}", name), "Invalid fixture name")
+    fixture = Path(__file__).resolve().parent / "fixtures" / name
     require(fixture.is_dir() and not fixture.is_symlink(), "Missing fixture directory")
     return fixture
 
 
 def main():
+    if sys.argv[1:] == ["request"]:
+        config = json.loads(Path("config.json").read_text())
+        try:
+            print(json.dumps(request(config["url"], *json.load(sys.stdin))))
+        except urllib.error.HTTPError as error:
+            print(json.dumps({"http_error": error.code}))
+        return
     action, case, first, second = sys.argv[1:]
     require(first != second, "PHP and Rust require independent fixtures")
     if action == "cleanup":

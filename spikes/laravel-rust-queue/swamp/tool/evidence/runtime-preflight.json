@@ -1,0 +1,27 @@
+{
+  "scope": "Disposable Gateway and worker startup preflight",
+  "stock_php_commit": "3c2770a9d8422540e6dfd48c8af2491ee4e4cd96",
+  "candidate_commit": "583e98713036fd58d8d999f0d699a3a32fc8e690",
+  "staged_sha256": {
+    "orbit-agent": "9dab8d594955992d0201211dd246c817af5a49b0f56debf767557e22819cd3c6",
+    "orbit-gateway-laravel-rust-queue": "fe85206b53e3641d7080b582f46ab9e4408c871b1a175399cea3b74da82d183a"
+  },
+  "php_health_http_status": 200,
+  "candidate_health_http_status": 200,
+  "local_plans_verified_by_gateway": [
+    "cluster.router_set.r1",
+    "tool.apt_repository_add.r1",
+    "tool.apt_repository_remove.r1",
+    "tool.release.r1"
+  ],
+  "swamp_workflow_schemas_validated": [
+    "cluster-router-set-paired",
+    "tool-apt-repository-add-paired",
+    "tool-apt-repository-remove-paired",
+    "tool-release-paired"
+  ],
+  "staging_leftovers": 0,
+  "namespace_cleanup_smoke_leftovers": 0,
+  "swamp_failure_cleanup_smoke_leftovers": 0,
+  "php_vs_rust_parity": false
+}

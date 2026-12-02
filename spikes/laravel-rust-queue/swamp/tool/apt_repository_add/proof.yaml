@@ -5,9 +5,10 @@ description: Compare the public tool.apt_repository_add Operation on independent
 inputs:
   type: object
   properties:
-    php_fixture: {type: string, pattern: '^slice-a-[a-z0-9][a-z0-9-]{0,40}$'}
-    rust_fixture: {type: string, pattern: '^slice-a-[a-z0-9][a-z0-9-]{0,40}$'}
-  required: [php_fixture, rust_fixture]
+    proof_root: {type: string, pattern: '^/home/orbit/slice-a-stage[.][a-zA-Z0-9]{8}$'}
+    php_fixture: {type: string, pattern: '^slice-a-[a-z0-9][a-z0-9-]{0,32}$'}
+    rust_fixture: {type: string, pattern: '^slice-a-[a-z0-9][a-z0-9-]{0,32}$'}
+  required: [proof_root, php_fixture, rust_fixture]
 jobs:
   - name: pair
     steps:
@@ -17,9 +18,10 @@ jobs:
           behaviorName: tool-apt-repository-add-paired-exchange
           inputs:
             env: &env
+              PROOF_ROOT: '${{ inputs.proof_root }}'
               PHP_FIXTURE: '${{ inputs.php_fixture }}'
               RUST_FIXTURE: '${{ inputs.rust_fixture }}'
-            run: 'python3 /home/orbit/slice-a-proofs/baseline.py run tool.apt_repository_add "$PHP_FIXTURE" "$RUST_FIXTURE"'
+            run: 'python3 "$PROOF_ROOT/baseline.py" run tool.apt_repository_add "$PHP_FIXTURE" "$RUST_FIXTURE"'
       - name: parity
         dependsOn: [{step: exchange, condition: &ok {type: succeeded}}]
         task:
@@ -39,7 +41,7 @@ jobs:
           behaviorName: tool-apt-repository-add-paired-retire
           inputs:
             env: *env
-            run: 'python3 /home/orbit/slice-a-proofs/baseline.py cleanup tool.apt_repository_add "$PHP_FIXTURE" "$RUST_FIXTURE"'
+            run: 'python3 "$PROOF_ROOT/baseline.py" cleanup tool.apt_repository_add "$PHP_FIXTURE" "$RUST_FIXTURE"'
       - name: retired
         dependsOn: [{step: retire, condition: *ok}]
         task:
