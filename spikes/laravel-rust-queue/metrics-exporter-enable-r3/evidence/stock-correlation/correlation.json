@@ -1,0 +1,76 @@
+{
+  "operation_id": 1,
+  "owner": "stock",
+  "notice_channels": {
+    "private-orbit": 4,
+    "private-operation.1": 11
+  },
+  "poll_count": 8,
+  "put_to_first_terminal_ms": 2097.467,
+  "public_states": [
+    [
+      "queued",
+      1
+    ],
+    [
+      "queued",
+      1
+    ],
+    [
+      "queued",
+      1
+    ],
+    [
+      "running",
+      2
+    ],
+    [
+      "running",
+      9
+    ],
+    [
+      "running",
+      9
+    ],
+    [
+      "running",
+      9
+    ],
+    [
+      "succeeded",
+      11
+    ]
+  ],
+  "timestamps": {
+    "created_at": "2026-12-02 02:17:16",
+    "started_at": "2026-12-02 02:17:17",
+    "dispatched_at": "2026-12-02 02:17:17",
+    "finished_at": "2026-12-02 02:17:17"
+  },
+  "nats_subject_counts": {},
+  "stock_wire_sends": {
+    "workflow.run": 1,
+    "workflow.history.get": 1,
+    "workflow.run.search": 1
+  },
+  "signed_orders": 0,
+  "receipts": 0,
+  "terminal_notice_sequence": 10,
+  "final_public_sequence": 11,
+  "host_ssh_sessions": 2,
+  "native_run": "5c873667-d282-4b5d-9d32-077e07ee83e7",
+  "native_workflow": "operation-metrics-exporter-enable",
+  "native_assertion": "exporter/Prove the exporter state",
+  "native_step_statuses": {
+    "Check the endpoints": "skipped",
+    "Publish the config": "skipped",
+    "Allow the Metrics Node": "skipped",
+    "Install the exporters": "skipped",
+    "Prove the exporter state": "succeeded"
+  },
+  "raw_product_history_exported": false,
+  "native_host_steps": 0,
+  "native_starts": 1,
+  "engine_starts": 0,
+  "private_deliveries": 0
+}

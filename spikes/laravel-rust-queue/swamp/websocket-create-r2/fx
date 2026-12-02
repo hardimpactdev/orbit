@@ -1,0 +1,62 @@
+#!/bin/bash
+# Namespace entry for a native Swamp comparison on Beast 4225.
+set -euo pipefail
+umask 077
+B=$(cd "$(dirname "$0")" && pwd)
+N=$1 OWNER=$2
+[[ $N =~ ^ws-create-[a-z0-9]{1,6}$ && ( $OWNER == stock || $OWNER == rust ) ]]
+D=$B/runs/$N
+scope="orbit-$N.scope"
+
+holder() { sudo -n pgrep -f "^bash $B/network $D\$"; }
+enter() {
+    local pid
+    pid=$(holder)
+    sudo -n nsenter -t "$pid" --net --mount --pid -- "$@"
+}
+gateway() { enter runuser -u orbit -- "$B/services" "$D" "$OWNER" "$@"; }
+peer() {
+    enter nsenter -t "$(cat "$D/peer.pid")" --net -- runuser -u orbit -- "$B/services" "$D" "$OWNER" "$@"
+}
+case $3 in
+    setup)
+        mkdir -p "$B/runs"
+        mkdir "$D"
+        sudo -n setsid systemd-run --quiet --scope --unit="$scope" -p Delegate=yes \
+            unshare --net --mount --pid --fork --mount-proc bash "$B/network" "$D" </dev/null >"$D/network.log" 2>&1 &
+        for _ in {1..100}; do test ! -f "$D/network-ready" || break; sleep .1; done
+        if [[ ! -f $D/network-ready ]]; then cat "$D/network.log"; exit 1; fi
+        gateway setup
+        peer reverb
+        peer ready
+        enter wg show orbit-test latest-handshakes | awk 'NF == 2 && $2 > 0 { ready=1 } END { exit !ready }'
+        echo wireguard_handshake=true
+        printf 'gateway_source=%s\nreverb_source=%s\n' "$(cat "$B/$OWNER/source")" "$(cat "$B/reverb/source")"
+        /usr/local/bin/swamp --version
+        php -r 'printf("php=%s\n", PHP_VERSION);'
+        sha256sum /usr/local/bin/swamp "$B/$OWNER/php/apps/gateway/composer.lock" "$B/reverb/composer.lock" \
+            /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/nats-server \
+            "$B/workflow-app-create-serves-key.yaml" "$B"/{fx,network,services,seed.php,probe.php,query-audit.php,TargetSocket.php}
+        if [[ $OWNER == rust ]]; then sha256sum "$B/rust/rust-gateway"; fi
+        ;;
+    observe) peer observe ;;
+    cleanup)
+        restored=0
+        if [[ -f $D/app.json ]]; then
+            gateway remove && restored=1
+        elif [[ -d $D ]]; then
+            restored=1
+        fi
+        if [[ -d $D ]]; then
+            sudo -n systemctl stop "$scope" || ! holder
+            ! holder
+            ! sudo -n systemctl --quiet is-active "$scope"
+            rm -rf --one-file-system -- "$D"
+            test ! -e "$D"
+        fi
+        echo scope_and_files_removed=true
+        (( restored ))
+        echo fixture_app_removed=true
+        ;;
+    *) exit 2 ;;
+esac

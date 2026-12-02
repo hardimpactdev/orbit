@@ -1,0 +1,14 @@
+{
+  "candidate": "fc0acb75c6b833261df2324a3bb8eb6e240a01a9",
+  "gateway": "36cd69af7b7175daa47ecda1bc6073756d2665a5",
+  "sdk": "91eb4cf5199ceab2c16861020f374b44fdc13827",
+  "release": {
+    "path": "/var/tmp/process-restart-r2-build.Nsm6OWuZ/target/release/orbit-gateway-laravel-rust-queue",
+    "sha256": "ac3cb949ee5157222a42dff55af991dde7b1e93676a3f3ee3e1d16c99ccd39e6",
+    "command": "cargo build --offline --locked --release -j 1"
+  },
+  "archive": {
+    "path": "/var/tmp/process-restart-r2-build.Nsm6OWuZ/source.tar",
+    "sha256": "7495a27c708464ea4e4d9c8a516e7f6fffc9387d3b20fba71df58bb2f2f463f2"
+  }
+}

@@ -1,0 +1,27 @@
+#!/bin/bash
+set -euo pipefail
+source /etc/orbit/instance
+[[ $ORBIT_INSTANCE_ID == 4225 && $ORBIT_NODE == beast ]]
+B=/home/orbit/route-caddy-4225.I7mw73gg
+R=0517c52bf0120bfbaa7bc8259ae76aa00abf86a4
+here=$(dirname "$(realpath "$0")")
+remote() { incus exec nested-gateway -- runuser -u orbit -- "$@"; }
+remote install -d -m700 "$B" "$B/stock"
+git archive "$R" apps/gateway packages/php-sdk swamp/workflows/workflow-operation-route-caddy.yaml \
+    swamp/extensions/behaviors/operations/routes/caddy-input.ts |
+    remote tar -xf - -C "$B/stock" --exclude='apps/gateway/tests' --exclude='*.env*'
+tar -C "$here" --exclude=evidence -cf - . | remote tar -xf - -C "$B"
+remote bash -ec '
+    cd "$1/stock/apps/gateway"
+    dependency_source=/home/orbit/fw-proof/routing-normal/php/apps/gateway
+    cmp composer.lock "$dependency_source/composer.lock"
+    if [[ ! -d vendor ]]; then cp -a --reflink=auto "$dependency_source/vendor" .; fi
+    mkdir -p bootstrap/cache
+    cd "$1"
+    export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
+    export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 SWAMP_NO_INBOX_NOTICE=1
+    for repo in stock-repo rust-repo; do
+        if [[ ! -d $repo ]]; then swamp repo init "$repo" --no-vault --tool none --json; fi
+        cp proof.yaml "$repo/workflows/workflow-route-caddy-converge-publish.yaml"
+    done
+' _ "$B"

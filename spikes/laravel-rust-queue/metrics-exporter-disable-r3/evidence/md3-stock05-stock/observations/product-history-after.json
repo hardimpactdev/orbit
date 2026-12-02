@@ -1,0 +1,62 @@
+{
+  "query": "",
+  "results": [
+    {
+      "completedAt": "2026-12-02T02:19:35.180Z",
+      "duration": 80,
+      "inputs": {
+        "execution_secrets": {},
+        "intent": {
+          "enabled": false,
+          "exporter_address": "10.231.0.2",
+          "exporter_node_id": 2,
+          "metrics_address": null,
+          "runtime": null,
+          "scrape_wait": [
+            "timeout",
+            "60",
+            "sh",
+            "-c",
+            "until body=$(curl -fs \"$1\") && ! printf %s \"$body\" | grep -qF -- \"$2\"; do sleep 1; done; printf %s \"$body\"",
+            "scrape-wait",
+            "http://127.0.0.1:9090/api/v1/targets?state=active",
+            "\"10.231.0.2:9100\""
+          ],
+          "service": null,
+          "ssh_execution": {
+            "control_node_id": 1,
+            "identity_file": "/etc/orbit/swamp-role-worker/ssh-identity",
+            "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAf8haGPYEHLhjDiz6oa2VaknR7BoxZQD7jWD4DZsxOP md3-fixture-worker",
+            "target": {
+              "host": "10.231.0.2",
+              "host_keys": [
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJQCA9SO3f0fVoN4pgRk7HUzuFZ9b68nFo8fpLxXgb8T"
+              ],
+              "name": "target",
+              "node_id": 2,
+              "port": 22,
+              "user": "root"
+            }
+          }
+        },
+        "kind": "metrics.exporter_disable",
+        "node_id": 2,
+        "operation_id": 1
+      },
+      "instanceId": "6d0cd22f-8acc-42f5-9ceb-42bf9038dd6d",
+      "runId": "aeada143-1586-410e-a221-333910aaf37e",
+      "startedAt": "2026-12-02T02:19:35.100Z",
+      "status": "succeeded",
+      "stepProgress": {
+        "completed": 4,
+        "total": 4
+      },
+      "tags": {
+        "orbit_start_key": "operation:1"
+      },
+      "triggerSource": "api",
+      "workflowId": "2b47dd2e-5dde-4d21-94ed-365d1932d06d",
+      "workflowName": "operation-metrics-exporter-disable"
+    }
+  ]
+}

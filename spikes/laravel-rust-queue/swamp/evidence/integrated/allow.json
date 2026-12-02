@@ -1,0 +1,1556 @@
+{
+ "operation": "allow",
+ "source": "78bce7ff12126d5fce1b2d4ff2fdbcbf836558c9",
+ "gateway_sha256": "eaab4e44c998684ee830602ca77cd6b53433e7e5d689daa1f77bac8fd191235f",
+ "expected_values": "Verbatim native CEL expressions. Step names refer to observed stdout in that job or its recorded setup/cleanup.",
+ "runs": [
+  {
+   "workflow": "fw-proof-reference",
+   "workflow_id": "b1f11290-376d-42cd-a6bc-83c9cb46741b",
+   "workflow_blob": "6cec4654d7efbffb207fe79f81519ed694abaa27",
+   "workflow_sha256": "5cd6830820a85a9465aa862c704fb5e7759b211de28767c611e927224951d050",
+   "native_run": "cb955102-24ea-49b0-99d2-0f6554b27f0c",
+   "started": "2026-12-01T14:34:05.757Z",
+   "finished": "2026-12-01T14:34:31.162Z",
+   "inputs": {
+    "fixture": "int-final-reference",
+    "fx": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/fixture/fx",
+    "artifacts": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts",
+    "expect_gateway_code": "200:0"
+   },
+   "native_history": "/home/orbit/fw-proof/repo/.swamp/workflow-runs/b1f11290-376d-42cd-a6bc-83c9cb46741b/workflow-run-cb955102-24ea-49b0-99d2-0f6554b27f0c.yaml",
+   "history_export": "/tmp/spike/fw/integrated/final/reference.history",
+   "history_sha256": "6b6902b9047f81cae686d4399711f339b675405283c113ba678223ab24fb924c",
+   "validations": 30,
+   "validation_warnings": 0,
+   "setup_cleanup": [
+    {
+     "job": "fixture-up",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "fixture is ready",
+       "pass": true,
+       "expected": "steps.up.outputs.stdout.trim() == \"ready \" + inputs.fixture"
+      },
+      {
+       "step": "the fixture is isolated",
+       "pass": true,
+       "expected": "steps.isolation.outputs.stdout.trim() == \"harness_private=true target_private=true target_links=lo,vt target_root=overlay\""
+      }
+     ],
+     "observed": {
+      "host firewall before": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "f02c557e-9dee-416a-a982-b39cadb1a457",
+       "version": 1
+      },
+      "up": {
+       "stdout": "ready int-final-reference",
+       "data_id": "0c8205fd-e32e-4dca-8cf0-32e780d6dcea",
+       "version": 1
+      },
+      "isolation": {
+       "stdout": "harness_private=true target_private=true target_links=lo,vt target_root=overlay",
+       "data_id": "f6f07d8e-ddf3-489f-a45c-cac91018d76c",
+       "version": 1
+      }
+     }
+    },
+    {
+     "job": "fixture-down",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "nothing of the fixture is left",
+       "pass": true,
+       "expected": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\""
+      },
+      {
+       "step": "the host firewall is unchanged",
+       "pass": true,
+       "expected": "steps[\"host firewall after\"].outputs.stdout.trim() == steps[\"host firewall before\"].outputs.stdout.trim()"
+      }
+     ],
+     "observed": {
+      "down": {
+       "stdout": "down int-final-reference left=0",
+       "data_id": "0c8b1f89-c255-44fb-b2cf-685b4c7f4771",
+       "version": 1
+      },
+      "host firewall after": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "be9e36f3-1a5d-4df7-b40c-f6f0cda380c1",
+       "version": 1
+      }
+     }
+    }
+   ]
+  },
+  {
+   "workflow": "fw-proof-admission",
+   "workflow_id": "efaf0ae3-b135-4446-83ec-5ba471b6ccaf",
+   "workflow_blob": "96abe2bbd21f5d3383c6469dc6214edfcb33c38a",
+   "workflow_sha256": "571edf3ab8c63834eaa9a95e4dad5be1e7097aa4928fa2c9418654099b52f277",
+   "native_run": "a4bca859-f7ef-41a2-9a08-2489300415be",
+   "started": "2026-12-01T14:34:32.864Z",
+   "finished": "2026-12-01T14:35:11.933Z",
+   "inputs": {
+    "fixture": "int-final-admission",
+    "fx": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/fixture/fx"
+   },
+   "native_history": "/home/orbit/fw-proof/repo/.swamp/workflow-runs/efaf0ae3-b135-4446-83ec-5ba471b6ccaf/workflow-run-a4bca859-f7ef-41a2-9a08-2489300415be.yaml",
+   "history_export": "/tmp/spike/fw/integrated/final/admission.history",
+   "history_sha256": "4566038480246e18b3ef6cda96276ccc1d67a0913e5ab1f552072a73c80edeaa",
+   "validations": 102,
+   "validation_warnings": 0,
+   "setup_cleanup": [
+    {
+     "job": "fixture-up",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "up-ready",
+       "pass": true,
+       "expected": "steps[\"up\"].outputs.stdout.trim() == \"ready \" + inputs.fixture"
+      }
+     ],
+     "observed": {
+      "up": {
+       "stdout": "ready int-final-admission",
+       "data_id": "c31b0dcb-6c83-4190-a463-e8c5b0377bcb",
+       "version": 1
+      }
+     }
+    },
+    {
+     "job": "fixture-down",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "nothing-left",
+       "pass": true,
+       "expected": "steps[\"down\"].outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\""
+      }
+     ],
+     "observed": {
+      "down": {
+       "stdout": "down int-final-admission left=0",
+       "data_id": "b7076e6d-10e1-4f3d-87f1-9cddb16093eb",
+       "version": 1
+      }
+     }
+    }
+   ]
+  },
+  {
+   "workflow": "fw-proof-node",
+   "workflow_id": "25e43758-867c-46ed-9468-8c2e97493c8c",
+   "workflow_blob": "af933ddfd041168eeea383746fa8fc990e08f2f5",
+   "workflow_sha256": "1b026f5227848b495d21c8cc2bbd1c1e2173e99e47787bab663e3a62fbbde89c",
+   "native_run": "1507d45e-ef6b-47b9-8caf-94721aa66573",
+   "started": "2026-12-01T14:35:13.288Z",
+   "finished": "2026-12-01T14:35:35.015Z",
+   "inputs": {
+    "fixture": "int-final-node",
+    "fx": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/fixture/fx",
+    "artifacts": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts"
+   },
+   "native_history": "/home/orbit/fw-proof/repo/.swamp/workflow-runs/25e43758-867c-46ed-9468-8c2e97493c8c/workflow-run-1507d45e-ef6b-47b9-8caf-94721aa66573.yaml",
+   "history_export": "/tmp/spike/fw/integrated/final/node.history",
+   "history_sha256": "dbda498d77e8de90b40955a9d186bc478f020b844135b7cc59d08c94d413a54e",
+   "validations": 30,
+   "validation_warnings": 0,
+   "setup_cleanup": [
+    {
+     "job": "fixture-up",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "fixture is ready",
+       "pass": true,
+       "expected": "steps.up.outputs.stdout.trim() == \"ready \" + inputs.fixture"
+      }
+     ],
+     "observed": {
+      "up": {
+       "stdout": "ready int-final-node",
+       "data_id": "a7302fbc-0fb7-48e6-b989-258c44addc65",
+       "version": 1
+      }
+     }
+    },
+    {
+     "job": "fixture-down",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "nothing of the fixture is left",
+       "pass": true,
+       "expected": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\""
+      }
+     ],
+     "observed": {
+      "down": {
+       "stdout": "down int-final-node left=0",
+       "data_id": "af312310-6996-4e87-8363-3a87c67854de",
+       "version": 1
+      }
+     }
+    }
+   ]
+  },
+  {
+   "workflow": "fw-proof-recovery",
+   "workflow_id": "6b7e6340-613c-4a0d-9e5f-2c5f86712407",
+   "workflow_blob": "a0630adf024c1699d562731ee3eaa272e914b0e3",
+   "workflow_sha256": "d75fb6ad89607c67f0cec4a01f00113c89a1fc9ad0edb6588a00957d7a267df9",
+   "native_run": "06420bf8-61a8-4271-8f1c-2737d758bd27",
+   "started": "2026-12-01T14:35:36.531Z",
+   "finished": "2026-12-01T14:36:55.889Z",
+   "inputs": {
+    "fixture": "int-final-recovery",
+    "fx": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/fixture/fx"
+   },
+   "native_history": "/home/orbit/fw-proof/repo/.swamp/workflow-runs/6b7e6340-613c-4a0d-9e5f-2c5f86712407/workflow-run-06420bf8-61a8-4271-8f1c-2737d758bd27.yaml",
+   "history_export": "/tmp/spike/fw/integrated/final/recovery.history",
+   "history_sha256": "befd1aa407c54829b501877c0592b40da504da50cd8be3a53ba16aaafc07e99f",
+   "validations": 107,
+   "validation_warnings": 0,
+   "setup_cleanup": [
+    {
+     "job": "fixture-up",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "fixture is ready",
+       "pass": true,
+       "expected": "steps.up.outputs.stdout.trim() == \"ready \" + inputs.fixture"
+      }
+     ],
+     "observed": {
+      "up": {
+       "stdout": "ready int-final-recovery",
+       "data_id": "611508c7-fea5-44b9-81a8-1c4ad4f712bd",
+       "version": 1
+      }
+     }
+    },
+    {
+     "job": "fixture-down",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "nothing is left",
+       "pass": true,
+       "expected": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\""
+      }
+     ],
+     "observed": {
+      "down": {
+       "stdout": "down int-final-recovery left=0",
+       "data_id": "bc9cef4f-6a4a-41a2-a653-aea35e2872e7",
+       "version": 1
+      }
+     }
+    }
+   ]
+  }
+ ],
+ "cases": [
+  {
+   "case": "allow-http",
+   "native_run": "cb955102-24ea-49b0-99d2-0f6554b27f0c",
+   "catalog": {
+    "reference": "firewall.allow revision 2, native allow-http reference assertions"
+   },
+   "job": "allow-http",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "the port is blocked and the control port reachable",
+     "pass": true,
+     "expected": "steps[\"probes-before\"].outputs.stdout.trim() == \"control_gateway=200:0 control_app_prod=200:0 port_gateway=000:28 port_app_prod=000:28\""
+    },
+    {
+     "step": "202 with a queued Operation",
+     "pass": true,
+     "expected": "steps.allow.outputs.stdout.trim().matches(\"^202 [0-9]+ queued firewall\\\\.allow$\")"
+    },
+    {
+     "step": "operation:show is succeeded with the engine step",
+     "pass": true,
+     "expected": "steps.terminal.outputs.stdout.trim() == \"succeeded {\\\"backend\\\":\\\"active\\\"} null ensure-0:succeeded\""
+    },
+    {
+     "step": "only the allowed source connects",
+     "pass": true,
+     "expected": "steps[\"probes-after\"].outputs.stdout.trim() == \"control_gateway=200:0 control_app_prod=200:0 port_gateway=\" + inputs.expect_gateway_code + \" port_app_prod=000:28\""
+    },
+    {
+     "step": "the allow row sits above the deny",
+     "pass": true,
+     "expected": "steps[\"ufw-after\"].outputs.stdout.trim().matches(\"(^|\\\\|)8443/tcp ALLOW IN 10\\\\.231\\\\.0\\\\.1 # orbit proof\\\\|(.*\\\\|)?8443/tcp DENY IN Anywhere(\\\\||$)\")"
+    },
+    {
+     "step": "nothing but the port changed",
+     "pass": true,
+     "expected": "steps[\"ufw-after\"].outputs.stdout.trim().split(\"|\").filter(r, !r.startsWith(\"8443/tcp ALLOW\")) == steps[\"ufw-before\"].outputs.stdout.trim().split(\"|\")"
+    },
+    {
+     "step": "one active rule record",
+     "pass": true,
+     "expected": "steps.record.outputs.stdout.trim() == \"1\""
+    },
+    {
+     "step": "one signed order and one applied receipt",
+     "pass": true,
+     "expected": "steps.bus.outputs.stdout.trim() == \"orders=1 action=ufw.ensure_rule input={\\\"action\\\":\\\"allow\\\",\\\"port\\\":\\\"8443\\\",\\\"protocol\\\":\\\"tcp\\\",\\\"source\\\":\\\"10.231.0.1\\\",\\\"comment\\\":\\\"orbit proof\\\",\\\"ensure\\\":\\\"present\\\",\\\"retain\\\":false} receipts=1 status=applied changes=1 receipt_id_is_nonce=true\""
+    },
+    {
+     "step": "the deadline after the run sends nothing",
+     "pass": true,
+     "expected": "steps[\"after the run\"].outputs.stdout.trim() == \"deadlines=1 orders=1 terminated=0\""
+    },
+    {
+     "step": "without the row the source is blocked",
+     "pass": true,
+     "expected": "steps.negative.outputs.stdout.trim() == \"port_gateway=000:28\""
+    }
+   ],
+   "observed": {
+    "blocked-port": {
+     "stdout": "ok",
+     "data_id": "5a2669b6-5b6d-43d8-babd-c42fe2f2033e",
+     "version": 1
+    },
+    "probes-before": {
+     "stdout": "control_gateway=200:0 control_app_prod=200:0 port_gateway=000:28 port_app_prod=000:28",
+     "data_id": "e2d6af38-a203-4d1a-8ca1-1eaeb6322025",
+     "version": 1
+    },
+    "ufw-before": {
+     "stdout": "8443/tcp DENY IN Anywhere|22/tcp ALLOW IN Anywhere|8080/tcp ALLOW IN Anywhere|8443/tcp (v6) DENY IN Anywhere (v6)|22/tcp (v6) ALLOW IN Anywhere (v6)|8080/tcp (v6) ALLOW IN Anywhere (v6)",
+     "data_id": "b0bfb1a4-05a6-45f1-b937-8c522a082bde",
+     "version": 1
+    },
+    "allow": {
+     "stdout": "202 2 queued firewall.allow",
+     "data_id": "2469e32a-cc1f-49ad-8242-a69f4082fd8c",
+     "version": 1
+    },
+    "terminal": {
+     "stdout": "succeeded {\"backend\":\"active\"} null ensure-0:succeeded",
+     "data_id": "bd4239aa-60b0-4556-8d5e-a41447e1649d",
+     "version": 1
+    },
+    "probes-after": {
+     "stdout": "control_gateway=200:0 control_app_prod=200:0 port_gateway=200:0 port_app_prod=000:28",
+     "data_id": "a2445bbe-1e46-4332-8776-7a82c5088e1f",
+     "version": 2
+    },
+    "ufw-after": {
+     "stdout": "8443/tcp ALLOW IN 10.231.0.1 # orbit proof|8443/tcp DENY IN Anywhere|22/tcp ALLOW IN Anywhere|8080/tcp ALLOW IN Anywhere|8443/tcp (v6) DENY IN Anywhere (v6)|22/tcp (v6) ALLOW IN Anywhere (v6)|8080/tcp (v6) ALLOW IN Anywhere (v6)",
+     "data_id": "a3a8328e-c8fd-4b53-8920-75f6d61a708e",
+     "version": 2
+    },
+    "record": {
+     "stdout": "1",
+     "data_id": "b31fde1f-ae48-4595-a563-60d40396fa9b",
+     "version": 1
+    },
+    "bus": {
+     "stdout": "orders=1 action=ufw.ensure_rule input={\"action\":\"allow\",\"port\":\"8443\",\"protocol\":\"tcp\",\"source\":\"10.231.0.1\",\"comment\":\"orbit proof\",\"ensure\":\"present\",\"retain\":false} receipts=1 status=applied changes=1 receipt_id_is_nonce=true",
+     "data_id": "0ec9c6b3-0930-4fd8-97b1-acd0b9c87195",
+     "version": 1
+    },
+    "after the run": {
+     "stdout": "deadlines=1 orders=1 terminated=0",
+     "data_id": "edfc3bb4-15c8-4319-bead-349090c842ba",
+     "version": 1
+    },
+    "negative": {
+     "stdout": "port_gateway=000:28",
+     "data_id": "b9c1d69d-ea0d-4dc9-b052-203426df564f",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "retry-key",
+   "native_run": "a4bca859-f7ef-41a2-9a08-2489300415be",
+   "catalog": {
+    "expectation": "After the job's own k-success allow (8443/tcp from 10.231.0.1, label web) has succeeded: the HTTP retry answers 202 with the first Operation's id, status succeeded; the MCP retry is not an error and has the same id; ops, rules, steps and orders are unchanged after a 1 s settle; the first Operation still has exactly one order."
+   },
+   "job": "retry-key",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "retry-key-success-accepted",
+     "pass": true,
+     "expected": "steps[\"retry-key-success-post\"].outputs.stdout.trim().endsWith(\"\\n202\") && steps[\"retry-key-success-post\"].outputs.stdout.trim().split('\"id\":')[1].split(\",\")[0].matches(\"^[0-9]+$\")"
+    },
+    {
+     "step": "retry-key-success-done",
+     "pass": true,
+     "expected": "steps[\"retry-key-success-wait\"].outputs.stdout.trim().split('\"status\":')[1].startsWith('\"succeeded\"')"
+    },
+    {
+     "step": "retry-key",
+     "pass": true,
+     "expected": "steps[\"retry-key-http\"].outputs.stdout.trim().endsWith(\"\\n202\") && steps[\"retry-key-http\"].outputs.stdout.trim().startsWith('{\"data\":{\"id\":' + steps[\"retry-key-success-post\"].outputs.stdout.trim().split('\"id\":')[1].split(\",\")[0] + \",\") && steps[\"retry-key-http\"].outputs.stdout.trim().split('\"status\":')[1].startsWith('\"succeeded\"') && steps[\"retry-key-mcp\"].outputs.stdout.trim().startsWith('false {\"data\":{\"id\":' + steps[\"retry-key-success-post\"].outputs.stdout.trim().split('\"id\":')[1].split(\",\")[0] + \",\") && steps[\"retry-key-after\"].outputs.stdout.trim() == steps[\"retry-key-before\"].outputs.stdout.trim() && steps[\"retry-key-op-orders\"].outputs.stdout.trim() == \"1\""
+    }
+   ],
+   "observed": {
+    "retry-key-success-post": {
+     "stdout": "{\"data\":{\"id\":2,\"kind\":\"firewall.allow\",\"target_type\":\"node_firewall\",\"target_id\":2,\"input\":{\"rule_id\":3,\"label\":\"web\",\"action\":\"allow\",\"source\":\"10.231.0.1\",\"protocol\":\"tcp\",\"port\":\"8443\",\"node_id\":2,\"caller_node_id\":1,\"firewall\":{\"rule\":{\"node_id\":2,\"action\":\"allow\",\"port\":\"8443\",\"protocol\":\"tcp\",\"source\":\"10.231.0.1\",\"comment\":\"orbit web\",\"retain\":false},\"ensure\":\"present\"}},\"status\":\"queued\",\"sequence\":1,\"current_step\":null,\"failed_step\":null,\"error_code\":null,\"result\":null,\"cancel_requested\":false,\"attempts\":0,\"triggered_by\":\"operator\",\"caller_node_id\":1,\"caller_node_name\":null,\"created_at\":\"2026-12-01T14:34:35+00:00\",\"started_at\":null,\"finished_at\":null,\"poll_after_seconds\":2,\"assistance\":null,\"error\":null,\"current_step_started_at\":null,\"current_step_observed_at\":null,\"ready_at\":null,\"overdue_since\":null,\"hold_wait_reason\":null},\"meta\":{\"request_id\":\"b975185e-38a3-4fb0-81d5-3d5397050228\"}}\n202",
+     "data_id": "3037acb6-0b88-4811-8a62-7aa3125e6434",
+     "version": 1
+    },
+    "retry-key-success-wait": {
+     "stdout": "{\"data\":{\"id\":2,\"kind\":\"firewall.allow\",\"target_type\":\"node_firewall\",\"target_id\":2,\"input\":{\"rule_id\":3,\"label\":\"web\",\"action\":\"allow\",\"source\":\"10.231.0.1\",\"protocol\":\"tcp\",\"port\":\"8443\",\"node_id\":2,\"caller_node_id\":1},\"status\":\"succeeded\",\"sequence\":4,\"current_step\":null,\"failed_step\":null,\"error_code\":null,\"result\":{\"backend\":\"active\"},\"cancel_requested\":false,\"attempts\":0,\"triggered_by\":\"operator\",\"caller_node_id\":1,\"caller_node_name\":\"spike-gateway\",\"created_at\":\"2026-12-01T14:34:35+00:00\",\"started_at\":\"2026-12-01T14:34:35+00:00\",\"finished_at\":\"2026-12-01T14:34:40+00:00\",\"poll_after_seconds\":null,\"assistance\":null,\"error\":null,\"current_step_started_at\":null,\"current_step_observed_at\":null,\"steps\":[{\"name\":\"ensure-0\",\"job\":\"engine\",\"status\":\"succeeded\",\"started_at\":\"2026-12-01T14:34:35.455Z\",\"finished_at\":\"2026-12-01T14:34:40.034Z\"}],\"overdue_since\":null,\"hold_wait_reason\":null,\"ready_at\":null},\"meta\":{\"request_id\":\"b0bc8455-c9db-4ab5-9a53-06eb45485df0\"}}",
+     "data_id": "b4bce0d9-f23c-4b9d-b39f-e7b65b9fd4c8",
+     "version": 1
+    },
+    "retry-key-before": {
+     "stdout": "ops=2 rules=3 steps=1\norders=1",
+     "data_id": "40658328-b9f5-42db-8499-e7f2f4d25b4a",
+     "version": 1
+    },
+    "retry-key-http": {
+     "stdout": "{\"data\":{\"id\":2,\"kind\":\"firewall.allow\",\"target_type\":\"node_firewall\",\"target_id\":2,\"input\":{\"rule_id\":3,\"label\":\"web\",\"action\":\"allow\",\"source\":\"10.231.0.1\",\"protocol\":\"tcp\",\"port\":\"8443\",\"node_id\":2,\"caller_node_id\":1,\"firewall\":{\"rule\":{\"node_id\":2,\"action\":\"allow\",\"port\":\"8443\",\"protocol\":\"tcp\",\"source\":\"10.231.0.1\",\"comment\":\"orbit web\",\"retain\":false},\"ensure\":\"present\"}},\"status\":\"succeeded\",\"sequence\":4,\"current_step\":null,\"failed_step\":null,\"error_code\":null,\"result\":{\"backend\":\"active\"},\"cancel_requested\":false,\"attempts\":0,\"triggered_by\":\"operator\",\"caller_node_id\":1,\"caller_node_name\":\"spike-gateway\",\"created_at\":\"2026-12-01T14:34:35+00:00\",\"started_at\":\"2026-12-01T14:34:35+00:00\",\"finished_at\":\"2026-12-01T14:34:40+00:00\",\"poll_after_seconds\":null,\"assistance\":null,\"error\":null,\"current_step_started_at\":null,\"current_step_observed_at\":null,\"ready_at\":null,\"overdue_since\":null,\"hold_wait_reason\":null},\"meta\":{\"request_id\":\"05df88cd-dae0-4da5-a2a0-3baf545129d9\"}}\n202",
+     "data_id": "a749c5f5-96a5-41a1-a2e5-a32b164fd985",
+     "version": 1
+    },
+    "retry-key-mcp": {
+     "stdout": "false {\"data\":{\"id\":2,\"kind\":\"firewall.allow\",\"target_type\":\"node_firewall\",\"target_id\":2,\"input\":{\"rule_id\":3,\"label\":\"web\",\"action\":\"allow\",\"source\":\"10.231.0.1\",\"protocol\":\"tcp\",\"port\":\"8443\",\"node_id\":2,\"caller_node_id\":1,\"firewall\":{\"rule\":{\"node_id\":2,\"action\":\"allow\",\"port\":\"8443\",\"protocol\":\"tcp\",\"source\":\"10.231.0.1\",\"comment\":\"orbit web\",\"retain\":false},\"ensure\":\"present\"}},\"status\":\"succeeded\",\"sequence\":4,\"current_step\":null,\"failed_step\":null,\"error_code\":null,\"result\":{\"backend\":\"active\"},\"cancel_requested\":false,\"attempts\":0,\"triggered_by\":\"operator\",\"caller_node_id\":1,\"caller_node_name\":\"spike-gateway\",\"created_at\":\"2026-12-01T14:34:35+00:00\",\"started_at\":\"2026-12-01T14:34:35+00:00\",\"finished_at\":\"2026-12-01T14:34:40+00:00\",\"poll_after_seconds\":null,\"assistance\":null,\"error\":null,\"current_step_started_at\":null,\"current_step_observed_at\":null,\"ready_at\":null,\"overdue_since\":null,\"hold_wait_reason\":null},\"meta\":{\"request_id\":\"e30fac25-afb8-49b4-a61f-5070a1d30c4e\"}}",
+     "data_id": "74bac13c-a63c-458c-b9d8-0e121ac846a3",
+     "version": 1
+    },
+    "retry-key-after": {
+     "stdout": "ops=2 rules=3 steps=1\norders=1",
+     "data_id": "f4293bbd-ab96-43a5-a910-4b3fe74086cf",
+     "version": 1
+    },
+    "retry-key-op-orders": {
+     "stdout": "1",
+     "data_id": "7bcd0db1-bf6c-4460-b239-23a092bc06d8",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "changed-input",
+   "native_run": "a4bca859-f7ef-41a2-9a08-2489300415be",
+   "catalog": {
+    "expectation": "k-success with source 10.231.0.2: HTTP 409 with error.code operation.idempotency_conflict; nothing new. The native case also sends the same call over MCP and expects the error result {\"status\":409,\"error\":{\"code\":\"operation.idempotency_conflict\"}} (not in the baseline)."
+   },
+   "job": "changed-input",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "changed-input",
+     "pass": true,
+     "expected": "steps[\"changed-input-http\"].outputs.stdout.trim().endsWith(\"\\n409\") && steps[\"changed-input-http\"].outputs.stdout.trim().startsWith('{\"error\":{\"code\":\"operation.idempotency_conflict\"') && steps[\"changed-input-mcp\"].outputs.stdout.trim().startsWith('true {\"status\":409,\"error\":{\"code\":\"operation.idempotency_conflict\"') && steps[\"changed-input-after\"].outputs.stdout.trim() == steps[\"changed-input-before\"].outputs.stdout.trim()"
+    }
+   ],
+   "observed": {
+    "changed-input-before": {
+     "stdout": "ops=2 rules=3 steps=1\norders=1",
+     "data_id": "153ee96c-6e6e-4c82-8e70-3cf4ddaf303b",
+     "version": 1
+    },
+    "changed-input-http": {
+     "stdout": "{\"error\":{\"code\":\"operation.idempotency_conflict\",\"message\":\"This operation kind already has the Idempotency-Key with another target or input.\",\"details\":{}}}\n409",
+     "data_id": "b7db39dc-cec2-484d-b7eb-d7cff054ebd1",
+     "version": 1
+    },
+    "changed-input-mcp": {
+     "stdout": "true {\"status\":409,\"error\":{\"code\":\"operation.idempotency_conflict\",\"message\":\"This operation kind already has the Idempotency-Key with another target or input.\",\"details\":{}}}",
+     "data_id": "459414d9-132b-4277-bafc-3b09e14bc30e",
+     "version": 1
+    },
+    "changed-input-after": {
+     "stdout": "ops=2 rules=3 steps=1\norders=1",
+     "data_id": "a43df008-7508-410f-82b3-8fb05859add8",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "repeat-rule",
+   "native_run": "a4bca859-f7ef-41a2-9a08-2489300415be",
+   "catalog": {
+    "expectation": "MCP k-repeat is not an error and returns a new queued Operation (id other than k-success's); it ends succeeded with result {\"backend\":\"active\",\"skipped\":\"firewall.rule_exists\"}; the 8443 rule row is the same single active row before and after; the tap holds one order and one receipt for it, {\"orders\":1,\"receipts\":[[\"applied\",0]]}; `ufw status numbered` and the ufw-user-input iptables chain are the same as before."
+   },
+   "job": "repeat-rule",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "repeat-rule-accepted",
+     "pass": true,
+     "expected": "steps[\"repeat-rule-mcp\"].outputs.stdout.trim().startsWith('false {\"data\":{\"id\":') && steps[\"repeat-rule-mcp\"].outputs.stdout.trim().split('\"id\":')[1].split(\",\")[0].matches(\"^[0-9]+$\") && steps[\"repeat-rule-mcp\"].outputs.stdout.trim().split('\"id\":')[1].split(\",\")[0] != steps[\"repeat-rule-first\"].outputs.stdout.trim() && steps[\"repeat-rule-mcp\"].outputs.stdout.trim().split('\"status\":')[1].startsWith('\"queued\"')"
+    },
+    {
+     "step": "repeat-rule",
+     "pass": true,
+     "expected": "steps[\"repeat-rule-wait\"].outputs.stdout.trim().split('\"status\":')[1].startsWith('\"succeeded\"') && steps[\"repeat-rule-wait\"].outputs.stdout.trim().contains('\"result\":{\"backend\":\"active\",\"skipped\":\"firewall.rule_exists\"}') && steps[\"repeat-rule-rule-before\"].outputs.stdout.trim().startsWith(\"1:\") && steps[\"repeat-rule-rule-before\"].outputs.stdout.trim().endsWith(\":active\") && steps[\"repeat-rule-rule-after\"].outputs.stdout.trim() == steps[\"repeat-rule-rule-before\"].outputs.stdout.trim() && steps[\"repeat-rule-bus\"].outputs.stdout.trim() == '{\"orders\":1,\"receipts\":[[\"applied\",0]]}' && steps[\"repeat-rule-ufw-after\"].outputs.stdout.trim() == steps[\"repeat-rule-ufw-before\"].outputs.stdout.trim()"
+    }
+   ],
+   "observed": {
+    "repeat-rule-first": {
+     "stdout": "2",
+     "data_id": "191e72fd-4bbd-4d15-ab10-08101ef6ad32",
+     "version": 1
+    },
+    "repeat-rule-rule-before": {
+     "stdout": "1:3:active",
+     "data_id": "58c0f9b7-6278-44cf-b91c-c4fb9c98026d",
+     "version": 1
+    },
+    "repeat-rule-ufw-before": {
+     "stdout": "Status: active\n\n     To                         Action      From\n     --                         ------      ----\n[ 1] 22/tcp                     ALLOW IN    Anywhere                  \n[ 2] 8443/tcp                   ALLOW IN    10.231.0.1                 # orbit web\n[ 3] 22/tcp (v6)                ALLOW IN    Anywhere (v6)             \n\n:ufw-user-input - [0:0]\n-A ufw-user-input -p tcp -m tcp --dport 22 -j ACCEPT\n-A ufw-user-input -s 10.231.0.1/32 -p tcp -m tcp --dport 8443 -j ACCEPT",
+     "data_id": "15bb56b0-0776-4608-8b65-14f3254db04e",
+     "version": 1
+    },
+    "repeat-rule-mcp": {
+     "stdout": "false {\"data\":{\"id\":3,\"kind\":\"firewall.allow\",\"target_type\":\"node_firewall\",\"target_id\":2,\"input\":{\"rule_id\":3,\"label\":\"web\",\"action\":\"allow\",\"source\":\"10.231.0.1\",\"protocol\":\"tcp\",\"port\":\"8443\",\"node_id\":2,\"caller_node_id\":1,\"firewall\":{\"rule\":{\"node_id\":2,\"action\":\"allow\",\"port\":\"8443\",\"protocol\":\"tcp\",\"source\":\"10.231.0.1\",\"comment\":\"orbit web\",\"retain\":false},\"ensure\":\"present\"}},\"status\":\"queued\",\"sequence\":1,\"current_step\":null,\"failed_step\":null,\"error_code\":null,\"result\":null,\"cancel_requested\":false,\"attempts\":0,\"triggered_by\":\"operator\",\"caller_node_id\":1,\"caller_node_name\":null,\"created_at\":\"2026-12-01T14:34:47+00:00\",\"started_at\":null,\"finished_at\":null,\"poll_after_seconds\":2,\"assistance\":null,\"error\":null,\"current_step_started_at\":null,\"current_step_observed_at\":null,\"ready_at\":null,\"overdue_since\":null,\"hold_wait_reason\":null},\"meta\":{\"request_id\":\"8c7894e0-765d-43b1-912f-bd2645945b88\"}}",
+     "data_id": "4218ccb9-0514-4c91-95e0-4e09345b047f",
+     "version": 1
+    },
+    "repeat-rule-wait": {
+     "stdout": "{\"data\":{\"id\":3,\"kind\":\"firewall.allow\",\"target_type\":\"node_firewall\",\"target_id\":2,\"input\":{\"rule_id\":3,\"label\":\"web\",\"action\":\"allow\",\"source\":\"10.231.0.1\",\"protocol\":\"tcp\",\"port\":\"8443\",\"node_id\":2,\"caller_node_id\":1},\"status\":\"succeeded\",\"sequence\":4,\"current_step\":null,\"failed_step\":null,\"error_code\":null,\"result\":{\"backend\":\"active\",\"skipped\":\"firewall.rule_exists\"},\"cancel_requested\":false,\"attempts\":0,\"triggered_by\":\"operator\",\"caller_node_id\":1,\"caller_node_name\":\"spike-gateway\",\"created_at\":\"2026-12-01T14:34:47+00:00\",\"started_at\":\"2026-12-01T14:34:47+00:00\",\"finished_at\":\"2026-12-01T14:34:47+00:00\",\"poll_after_seconds\":null,\"assistance\":null,\"error\":null,\"current_step_started_at\":null,\"current_step_observed_at\":null,\"steps\":[{\"name\":\"ensure-0\",\"job\":\"engine\",\"status\":\"succeeded\",\"started_at\":\"2026-12-01T14:34:47.212Z\",\"finished_at\":\"2026-12-01T14:34:47.258Z\"}],\"overdue_since\":null,\"hold_wait_reason\":null,\"ready_at\":null},\"meta\":{\"request_id\":\"098a32ac-8b42-483c-8378-3a02c680691f\"}}",
+     "data_id": "5e6e01b0-a892-479f-a703-ae9c778f6ebc",
+     "version": 1
+    },
+    "repeat-rule-bus": {
+     "stdout": "{\"orders\":1,\"receipts\":[[\"applied\",0]]}",
+     "data_id": "4bf0c2c8-d36e-46cb-8d98-0d62331bc6ee",
+     "version": 1
+    },
+    "repeat-rule-rule-after": {
+     "stdout": "1:3:active",
+     "data_id": "117e31ce-c726-4a9f-be33-15e074181d1a",
+     "version": 1
+    },
+    "repeat-rule-ufw-after": {
+     "stdout": "Status: active\n\n     To                         Action      From\n     --                         ------      ----\n[ 1] 22/tcp                     ALLOW IN    Anywhere                  \n[ 2] 8443/tcp                   ALLOW IN    10.231.0.1                 # orbit web\n[ 3] 22/tcp (v6)                ALLOW IN    Anywhere (v6)             \n\n:ufw-user-input - [0:0]\n-A ufw-user-input -p tcp -m tcp --dport 22 -j ACCEPT\n-A ufw-user-input -s 10.231.0.1/32 -p tcp -m tcp --dport 8443 -j ACCEPT",
+     "data_id": "e0b5c38d-8f09-4e96-8a17-28ed6937b7ee",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "protected-ssh",
+   "native_run": "a4bca859-f7ef-41a2-9a08-2489300415be",
+   "catalog": {
+    "expectation": "HTTP port 22 without a key: 202, status succeeded, sequence 2, result {\"backend\":\"active\",\"skipped\":\"firewall.rule_exists\"}. MCP k-ssh 2222/tcp: not an error, succeeded, skipped firewall.rule_exists; its same-key call returns the same id. After a 1 s settle: no rule for 22 or 2222, no engine step for either Operation, both with lock_key null (0:0:2), and no new order."
+   },
+   "job": "protected-ssh",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "protected-ssh-ids",
+     "pass": true,
+     "expected": "steps[\"protected-ssh-http\"].outputs.stdout.trim().split('\"id\":')[1].split(\",\")[0].matches(\"^[0-9]+$\") && steps[\"protected-ssh-mcp\"].outputs.stdout.trim().split('\"id\":')[1].split(\",\")[0].matches(\"^[0-9]+$\")"
+    },
+    {
+     "step": "protected-ssh",
+     "pass": true,
+     "expected": "steps[\"protected-ssh-http\"].outputs.stdout.trim().endsWith(\"\\n202\") && steps[\"protected-ssh-http\"].outputs.stdout.trim().contains('\"status\":\"succeeded\",\"sequence\":2,') && steps[\"protected-ssh-http\"].outputs.stdout.trim().contains('\"result\":{\"backend\":\"active\",\"skipped\":\"firewall.rule_exists\"}') && steps[\"protected-ssh-mcp\"].outputs.stdout.trim().startsWith('false {\"data\":{\"id\":') && steps[\"protected-ssh-mcp\"].outputs.stdout.trim().split('\"status\":')[1].startsWith('\"succeeded\"') && steps[\"protected-ssh-mcp\"].outputs.stdout.trim().contains('\"skipped\":\"firewall.rule_exists\"') && steps[\"protected-ssh-replay\"].outputs.stdout.trim().startsWith('false {\"data\":{\"id\":' + steps[\"protected-ssh-mcp\"].outputs.stdout.trim().split('\"id\":')[1].split(\",\")[0] + \",\") && steps[\"protected-ssh-after\"].outputs.stdout.trim() == \"0:0:2\\n\" + steps[\"protected-ssh-before\"].outputs.stdout.trim()"
+    }
+   ],
+   "observed": {
+    "protected-ssh-before": {
+     "stdout": "orders=2",
+     "data_id": "4de47c17-e60e-42a6-8615-50c73d352f90",
+     "version": 1
+    },
+    "protected-ssh-http": {
+     "stdout": "{\"data\":{\"id\":4,\"kind\":\"firewall.allow\",\"target_type\":\"node_firewall\",\"target_id\":2,\"input\":{\"action\":\"allow\",\"source\":\"any\",\"protocol\":\"any\",\"port\":\"22\",\"node_id\":2,\"caller_node_id\":1},\"status\":\"succeeded\",\"sequence\":2,\"current_step\":null,\"failed_step\":null,\"error_code\":null,\"result\":{\"backend\":\"active\",\"skipped\":\"firewall.rule_exists\"},\"cancel_requested\":false,\"attempts\":0,\"triggered_by\":\"operator\",\"caller_node_id\":1,\"caller_node_name\":null,\"created_at\":\"2026-12-01T14:34:49+00:00\",\"started_at\":\"2026-12-01T14:34:49+00:00\",\"finished_at\":\"2026-12-01T14:34:49+00:00\",\"poll_after_seconds\":null,\"assistance\":null,\"error\":null,\"current_step_started_at\":null,\"current_step_observed_at\":null,\"ready_at\":null,\"overdue_since\":null,\"hold_wait_reason\":null},\"meta\":{\"request_id\":\"738d17fa-4ba5-4aa1-acc9-1b8349f72540\"}}\n202",
+     "data_id": "befb1bde-19e4-40e7-91fe-134b2715f8f9",
+     "version": 1
+    },
+    "protected-ssh-mcp": {
+     "stdout": "false {\"data\":{\"id\":5,\"kind\":\"firewall.allow\",\"target_type\":\"node_firewall\",\"target_id\":2,\"input\":{\"action\":\"allow\",\"source\":\"any\",\"protocol\":\"tcp\",\"port\":\"2222\",\"node_id\":2,\"caller_node_id\":1},\"status\":\"succeeded\",\"sequence\":2,\"current_step\":null,\"failed_step\":null,\"error_code\":null,\"result\":{\"backend\":\"active\",\"skipped\":\"firewall.rule_exists\"},\"cancel_requested\":false,\"attempts\":0,\"triggered_by\":\"operator\",\"caller_node_id\":1,\"caller_node_name\":null,\"created_at\":\"2026-12-01T14:34:49+00:00\",\"started_at\":\"2026-12-01T14:34:49+00:00\",\"finished_at\":\"2026-12-01T14:34:49+00:00\",\"poll_after_seconds\":null,\"assistance\":null,\"error\":null,\"current_step_started_at\":null,\"current_step_observed_at\":null,\"ready_at\":null,\"overdue_since\":null,\"hold_wait_reason\":null},\"meta\":{\"request_id\":\"17043767-95d4-48ab-b67e-e99a96379e52\"}}",
+     "data_id": "c9a97b72-9b0b-429a-b3da-88329f1a5c89",
+     "version": 1
+    },
+    "protected-ssh-replay": {
+     "stdout": "false {\"data\":{\"id\":5,\"kind\":\"firewall.allow\",\"target_type\":\"node_firewall\",\"target_id\":2,\"input\":{\"action\":\"allow\",\"source\":\"any\",\"protocol\":\"tcp\",\"port\":\"2222\",\"node_id\":2,\"caller_node_id\":1},\"status\":\"succeeded\",\"sequence\":2,\"current_step\":null,\"failed_step\":null,\"error_code\":null,\"result\":{\"backend\":\"active\",\"skipped\":\"firewall.rule_exists\"},\"cancel_requested\":false,\"attempts\":0,\"triggered_by\":\"operator\",\"caller_node_id\":1,\"caller_node_name\":\"spike-gateway\",\"created_at\":\"2026-12-01T14:34:49+00:00\",\"started_at\":\"2026-12-01T14:34:49+00:00\",\"finished_at\":\"2026-12-01T14:34:49+00:00\",\"poll_after_seconds\":null,\"assistance\":null,\"error\":null,\"current_step_started_at\":null,\"current_step_observed_at\":null,\"ready_at\":null,\"overdue_since\":null,\"hold_wait_reason\":null},\"meta\":{\"request_id\":\"ea0e3b92-79df-48c6-90f0-e3f5c8452232\"}}",
+     "data_id": "a8be1efd-1513-43ff-b74d-d00985d163b4",
+     "version": 1
+    },
+    "protected-ssh-after": {
+     "stdout": "0:0:2\norders=2",
+     "data_id": "60372583-fa39-4d7b-8ad5-151f1d72305d",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "invalid-input",
+   "native_run": "a4bca859-f7ef-41a2-9a08-2489300415be",
+   "catalog": {
+    "expectation": "422 validation.failed with details {\"protocol\":[\"The selected protocol is invalid.\"],\"port\":[\"The port must be from 1 to 65535 or an ordered bounded range.\"]}, over HTTP and as an MCP error result; nothing recorded or sent."
+   },
+   "job": "invalid-input",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "invalid-input",
+     "pass": true,
+     "expected": "steps[\"invalid-input-http\"].outputs.stdout.trim().endsWith(\"\\n422\") && steps[\"invalid-input-http\"].outputs.stdout.trim().startsWith('{\"error\":{\"code\":\"validation.failed\"') && steps[\"invalid-input-http\"].outputs.stdout.trim().contains('\"details\":{\"protocol\":[\"The selected protocol is invalid.\"],\"port\":[\"The port must be from 1 to 65535 or an ordered bounded range.\"]}') && steps[\"invalid-input-mcp\"].outputs.stdout.trim().startsWith('true {\"status\":422,\"error\":{\"code\":\"validation.failed\"') && steps[\"invalid-input-mcp\"].outputs.stdout.trim().contains('\"details\":{\"protocol\":[\"The selected protocol is invalid.\"],\"port\":[\"The port must be from 1 to 65535 or an ordered bounded range.\"]}') && steps[\"invalid-input-after\"].outputs.stdout.trim() == steps[\"invalid-input-before\"].outputs.stdout.trim()"
+    }
+   ],
+   "observed": {
+    "invalid-input-before": {
+     "stdout": "ops=5 rules=3 steps=2\norders=2",
+     "data_id": "5334f882-26c7-4107-9984-b0feaa0e2dc2",
+     "version": 1
+    },
+    "invalid-input-http": {
+     "stdout": "{\"error\":{\"code\":\"validation.failed\",\"message\":\"The request data is invalid.\",\"details\":{\"protocol\":[\"The selected protocol is invalid.\"],\"port\":[\"The port must be from 1 to 65535 or an ordered bounded range.\"]}}}\n422",
+     "data_id": "e1e02eae-f4bd-4e93-976d-2855b3a560f2",
+     "version": 1
+    },
+    "invalid-input-mcp": {
+     "stdout": "true {\"status\":422,\"error\":{\"code\":\"validation.failed\",\"message\":\"The request data is invalid.\",\"details\":{\"protocol\":[\"The selected protocol is invalid.\"],\"port\":[\"The port must be from 1 to 65535 or an ordered bounded range.\"]}}}",
+     "data_id": "53f35c8c-4b7f-44e8-8ed5-c27cbeab2377",
+     "version": 1
+    },
+    "invalid-input-after": {
+     "stdout": "ops=5 rules=3 steps=2\norders=2",
+     "data_id": "df7e8ba5-ab88-4c10-a673-54a481ecbfd8",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "malformed-key",
+   "native_run": "a4bca859-f7ef-41a2-9a08-2489300415be",
+   "catalog": {
+    "expectation": "Idempotency-Key \"bad key!\": 422 validation.failed with details on Idempotency-Key, over HTTP and as an MCP error result; nothing recorded or sent."
+   },
+   "job": "malformed-key",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "malformed-key",
+     "pass": true,
+     "expected": "steps[\"malformed-key-http\"].outputs.stdout.trim().endsWith(\"\\n422\") && steps[\"malformed-key-http\"].outputs.stdout.trim().startsWith('{\"error\":{\"code\":\"validation.failed\"') && steps[\"malformed-key-http\"].outputs.stdout.trim().contains('\"details\":{\"Idempotency-Key\":[') && steps[\"malformed-key-mcp\"].outputs.stdout.trim().startsWith('true {\"status\":422,\"error\":{\"code\":\"validation.failed\"') && steps[\"malformed-key-mcp\"].outputs.stdout.trim().contains('\"details\":{\"Idempotency-Key\":[') && steps[\"malformed-key-after\"].outputs.stdout.trim() == steps[\"malformed-key-before\"].outputs.stdout.trim()"
+    }
+   ],
+   "observed": {
+    "malformed-key-before": {
+     "stdout": "ops=5 rules=3 steps=2\norders=2",
+     "data_id": "12ad7bd0-0828-4d23-9b23-c15e29f26b58",
+     "version": 1
+    },
+    "malformed-key-http": {
+     "stdout": "{\"error\":{\"code\":\"validation.failed\",\"message\":\"The request data is invalid.\",\"details\":{\"Idempotency-Key\":[\"The Idempotency-Key header must have 1 to 128 characters from A-Z a-z 0-9 . _ : -.\"]}}}\n422",
+     "data_id": "cfcbad86-83fc-44bb-9af5-c92ea4d4d755",
+     "version": 1
+    },
+    "malformed-key-mcp": {
+     "stdout": "true {\"status\":422,\"error\":{\"code\":\"validation.failed\",\"message\":\"The request data is invalid.\",\"details\":{\"Idempotency-Key\":[\"The Idempotency-Key header must have 1 to 128 characters from A-Z a-z 0-9 . _ : -.\"]}}}",
+     "data_id": "ff31e2d0-84d2-49c6-a861-58ca43ba41a4",
+     "version": 1
+    },
+    "malformed-key-after": {
+     "stdout": "ops=5 rules=3 steps=2\norders=2",
+     "data_id": "8a8876de-0561-4a79-b41f-2400e75ab596",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "unsupported-node",
+   "native_run": "a4bca859-f7ef-41a2-9a08-2489300415be",
+   "catalog": {
+    "expectation": "Node 3 (darwin), 422 firewall.platform_unsupported over HTTP and MCP; nothing recorded or sent."
+   },
+   "job": "unsupported-node",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "unsupported-node",
+     "pass": true,
+     "expected": "steps[\"unsupported-node-http\"].outputs.stdout.trim().endsWith(\"\\n422\") && steps[\"unsupported-node-http\"].outputs.stdout.trim().startsWith('{\"error\":{\"code\":\"firewall.platform_unsupported\"') && steps[\"unsupported-node-mcp\"].outputs.stdout.trim().startsWith('true {\"status\":422,\"error\":{\"code\":\"firewall.platform_unsupported\"') && steps[\"unsupported-node-after\"].outputs.stdout.trim() == steps[\"unsupported-node-before\"].outputs.stdout.trim()"
+    }
+   ],
+   "observed": {
+    "unsupported-node-before": {
+     "stdout": "ops=5 rules=3 steps=2\norders=2",
+     "data_id": "f09deffd-69b3-454c-9523-16a3c06222af",
+     "version": 1
+    },
+    "unsupported-node-http": {
+     "stdout": "{\"error\":{\"code\":\"firewall.platform_unsupported\",\"message\":\"Firewall rules require a Linux node.\",\"details\":{\"step\":\"platform\"}}}\n422",
+     "data_id": "07c0ce97-753f-4365-a557-9230bf355fb6",
+     "version": 1
+    },
+    "unsupported-node-mcp": {
+     "stdout": "true {\"status\":422,\"error\":{\"code\":\"firewall.platform_unsupported\",\"message\":\"Firewall rules require a Linux node.\",\"details\":{\"step\":\"platform\"}}}",
+     "data_id": "fde9e182-d632-4412-aa7a-3b5c5d3b67e4",
+     "version": 1
+    },
+    "unsupported-node-after": {
+     "stdout": "ops=5 rules=3 steps=2\norders=2",
+     "data_id": "85e9fb59-11c8-43ff-a149-6aa88eb77c3e",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "missing-grant",
+   "native_run": "a4bca859-f7ef-41a2-9a08-2489300415be",
+   "catalog": {
+    "expectation": "From 127.0.0.2 (Node 4, no access edge): 403 node_access.required over HTTP and over MCP from the same address; nothing recorded or sent."
+   },
+   "job": "missing-grant",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "missing-grant",
+     "pass": true,
+     "expected": "steps[\"missing-grant-http\"].outputs.stdout.trim().endsWith(\"\\n403\") && steps[\"missing-grant-http\"].outputs.stdout.trim().startsWith('{\"error\":{\"code\":\"node_access.required\"') && steps[\"missing-grant-mcp\"].outputs.stdout.trim().startsWith('true {\"status\":403,\"error\":{\"code\":\"node_access.required\"') && steps[\"missing-grant-after\"].outputs.stdout.trim() == steps[\"missing-grant-before\"].outputs.stdout.trim()"
+    }
+   ],
+   "observed": {
+    "missing-grant-before": {
+     "stdout": "ops=5 rules=3 steps=2\norders=2",
+     "data_id": "4eb8ea17-0346-4655-ad69-74783826349b",
+     "version": 1
+    },
+    "missing-grant-http": {
+     "stdout": "{\"error\":{\"code\":\"node_access.required\",\"message\":\"Node access is required.\",\"details\":{\"consumer_node\":{\"id\":4,\"name\":\"spike-outsider\"},\"serving_node\":{\"id\":2,\"name\":\"spike-fw-target\"}}}}\n403",
+     "data_id": "4ac5de73-da59-4fde-9e7a-880995535d45",
+     "version": 1
+    },
+    "missing-grant-mcp": {
+     "stdout": "true {\"status\":403,\"error\":{\"code\":\"node_access.required\",\"message\":\"Node access is required.\",\"details\":{\"consumer_node\":{\"id\":4,\"name\":\"spike-outsider\"},\"serving_node\":{\"id\":2,\"name\":\"spike-fw-target\"}}}}",
+     "data_id": "7cbe52d9-7043-41c4-a983-3cff27f8d49f",
+     "version": 1
+    },
+    "missing-grant-after": {
+     "stdout": "ops=5 rules=3 steps=2\norders=2",
+     "data_id": "fe1e6f90-c25d-4f9c-b408-21cf1ca32c37",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "conflicting-rule",
+   "native_run": "a4bca859-f7ef-41a2-9a08-2489300415be",
+   "catalog": {
+    "expectation": "9000/tcp from any, 409 firewall.rule_conflict over HTTP and as the MCP error result `true {\"status\":409,...}`; nothing recorded or sent."
+   },
+   "job": "conflicting-rule",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "conflicting-rule",
+     "pass": true,
+     "expected": "steps[\"conflicting-rule-http\"].outputs.stdout.trim().endsWith(\"\\n409\") && steps[\"conflicting-rule-http\"].outputs.stdout.trim().startsWith('{\"error\":{\"code\":\"firewall.rule_conflict\"') && steps[\"conflicting-rule-mcp\"].outputs.stdout.trim().startsWith('true {\"status\":409,\"error\":{\"code\":\"firewall.rule_conflict\"') && steps[\"conflicting-rule-after\"].outputs.stdout.trim() == steps[\"conflicting-rule-before\"].outputs.stdout.trim()"
+    }
+   ],
+   "observed": {
+    "conflicting-rule-before": {
+     "stdout": "ops=5 rules=3 steps=2\norders=2",
+     "data_id": "135ae84f-8995-4b8f-b998-0623621587c7",
+     "version": 1
+    },
+    "conflicting-rule-http": {
+     "stdout": "{\"error\":{\"code\":\"firewall.rule_conflict\",\"message\":\"Node [spike-fw-target] already has a deny rule for 9000/tcp from any.\",\"details\":{}}}\n409",
+     "data_id": "079e72a1-ee1a-41e4-b01a-4ff75311d5dd",
+     "version": 1
+    },
+    "conflicting-rule-mcp": {
+     "stdout": "true {\"status\":409,\"error\":{\"code\":\"firewall.rule_conflict\",\"message\":\"Node [spike-fw-target] already has a deny rule for 9000/tcp from any.\",\"details\":{}}}",
+     "data_id": "9b5d5c9c-184a-4608-8c7a-ed532c2a5cd1",
+     "version": 1
+    },
+    "conflicting-rule-after": {
+     "stdout": "ops=5 rules=3 steps=2\norders=2",
+     "data_id": "cd77c34e-ca67-4278-b48c-8ff9bf7d6873",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "overlapping-rule",
+   "native_run": "a4bca859-f7ef-41a2-9a08-2489300415be",
+   "catalog": {
+    "expectation": "8443 from 10.231.0.1 (no protocol), 409 firewall.rule_overlap over HTTP and MCP; nothing recorded or sent."
+   },
+   "job": "overlapping-rule",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "overlapping-rule",
+     "pass": true,
+     "expected": "steps[\"overlapping-rule-http\"].outputs.stdout.trim().endsWith(\"\\n409\") && steps[\"overlapping-rule-http\"].outputs.stdout.trim().startsWith('{\"error\":{\"code\":\"firewall.rule_overlap\"') && steps[\"overlapping-rule-mcp\"].outputs.stdout.trim().startsWith('true {\"status\":409,\"error\":{\"code\":\"firewall.rule_overlap\"') && steps[\"overlapping-rule-after\"].outputs.stdout.trim() == steps[\"overlapping-rule-before\"].outputs.stdout.trim()"
+    }
+   ],
+   "observed": {
+    "overlapping-rule-before": {
+     "stdout": "ops=5 rules=3 steps=2\norders=2",
+     "data_id": "616d8daa-9f44-4d7e-9ea2-aa0571f14072",
+     "version": 1
+    },
+    "overlapping-rule-http": {
+     "stdout": "{\"error\":{\"code\":\"firewall.rule_overlap\",\"message\":\"Firewall rule 8443/tcp from 10.231.0.1 overlaps 8443/any from 10.231.0.1.\",\"details\":{}}}\n409",
+     "data_id": "417db778-0140-43c1-9406-6b6df10409ba",
+     "version": 1
+    },
+    "overlapping-rule-mcp": {
+     "stdout": "true {\"status\":409,\"error\":{\"code\":\"firewall.rule_overlap\",\"message\":\"Firewall rule 8443/tcp from 10.231.0.1 overlaps 8443/any from 10.231.0.1.\",\"details\":{}}}",
+     "data_id": "a36c8dfd-5b8a-4dce-9531-61edcd679a0e",
+     "version": 1
+    },
+    "overlapping-rule-after": {
+     "stdout": "ops=5 rules=3 steps=2\norders=2",
+     "data_id": "a9fdfc69-b215-44e4-84f9-17dab384acc8",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "busy-node",
+   "native_run": "a4bca859-f7ef-41a2-9a08-2489300415be",
+   "catalog": {
+    "expectation": "Node 5, whose lock the fixture's open Operation holds, 409 operation.target_busy over HTTP and MCP; nothing recorded or sent."
+   },
+   "job": "busy-node",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "busy-node",
+     "pass": true,
+     "expected": "steps[\"busy-node-http\"].outputs.stdout.trim().endsWith(\"\\n409\") && steps[\"busy-node-http\"].outputs.stdout.trim().startsWith('{\"error\":{\"code\":\"operation.target_busy\"') && steps[\"busy-node-mcp\"].outputs.stdout.trim().startsWith('true {\"status\":409,\"error\":{\"code\":\"operation.target_busy\"') && steps[\"busy-node-after\"].outputs.stdout.trim() == steps[\"busy-node-before\"].outputs.stdout.trim()"
+    }
+   ],
+   "observed": {
+    "busy-node-before": {
+     "stdout": "ops=5 rules=3 steps=2\norders=2",
+     "data_id": "31d7ec78-e8e2-43b9-8242-2d5438ea7547",
+     "version": 1
+    },
+    "busy-node-http": {
+     "stdout": "{\"error\":{\"code\":\"operation.target_busy\",\"message\":\"Another Operation owns this target.\",\"details\":{}}}\n409",
+     "data_id": "8e28f700-ca41-4fbd-94ed-6d57472debf5",
+     "version": 1
+    },
+    "busy-node-mcp": {
+     "stdout": "true {\"status\":409,\"error\":{\"code\":\"operation.target_busy\",\"message\":\"Another Operation owns this target.\",\"details\":{}}}",
+     "data_id": "dd4cf456-0094-4c05-ab2b-b8d6c60770d5",
+     "version": 1
+    },
+    "busy-node-after": {
+     "stdout": "ops=5 rules=3 steps=2\norders=2",
+     "data_id": "dfd7dc1f-2cad-43fa-9318-1e75852ee48c",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "executor-offline",
+   "native_run": "1507d45e-ef6b-47b9-8caf-94721aa66573",
+   "catalog": {
+    "reference": "allow node workflow: durable pending order while offline, one applied receipt after restart"
+   },
+   "job": "executor-offline",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "the executor is offline and the port blocked",
+     "pass": true,
+     "expected": "steps.offline.outputs.stdout.trim() == \"executor=dead port=000:28\""
+    },
+    {
+     "step": "202 queued while offline",
+     "pass": true,
+     "expected": "steps[\"allow while offline\"].outputs.stdout.trim().matches(\"^202 [0-9]+ queued$\")"
+    },
+    {
+     "step": "the deadline sent a fresh order and the run waits",
+     "pass": true,
+     "expected": "steps[\"deadline resend\"].outputs.stdout.trim() == \"receipts=0 deadlines=1 orders=2 new_nonce=true at_deadline=true gap_ms_ok=true first_expired=true status=running sends=2\""
+    },
+    {
+     "step": "executor-offline",
+     "pass": true,
+     "expected": "steps.restored.outputs.stdout.trim() == \"[\\\"succeeded\\\",{\\\"backend\\\":\\\"active\\\"}] rule=active receipts={\\\"refused\\\":[\\\"expired\\\"],\\\"second_order\\\":[\\\"applied\\\"],\\\"changed_once\\\":1} ufw=1 port=200:0\""
+    }
+   ],
+   "observed": {
+    "offline": {
+     "stdout": "executor=dead port=000:28",
+     "data_id": "a246a37f-66be-4626-ac98-6d86a2cfcdd8",
+     "version": 1
+    },
+    "allow while offline": {
+     "stdout": "202 2 queued",
+     "data_id": "bc6b71d7-e5d3-40af-80e6-a7285a482610",
+     "version": 1
+    },
+    "deadline resend": {
+     "stdout": "receipts=0 deadlines=1 orders=2 new_nonce=true at_deadline=true gap_ms_ok=true first_expired=true status=running sends=2",
+     "data_id": "2396d1f9-92b5-4125-88a8-08628586ccca",
+     "version": 1
+    },
+    "restored": {
+     "stdout": "[\"succeeded\",{\"backend\":\"active\"}] rule=active receipts={\"refused\":[\"expired\"],\"second_order\":[\"applied\"],\"changed_once\":1} ufw=1 port=200:0",
+     "data_id": "2d8c406c-058d-47f9-b497-254e9e762930",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "inactive-firewall",
+   "native_run": "1507d45e-ef6b-47b9-8caf-94721aa66573",
+   "catalog": {
+    "reference": "allow node workflow: inactive UFW refusal, terminal error, UFW and records"
+   },
+   "job": "inactive-firewall",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "inactive-firewall",
+     "pass": true,
+     "expected": "steps[\"allow on an inactive firewall\"].outputs.stdout.trim() == \"202 [\\\"failed\\\",\\\"firewall.backend_inactive\\\",\\\"ensure-0\\\",{\\\"error_code\\\":\\\"firewall.backend_inactive\\\"},[\\\"failed\\\"]] rule=failed|ensure-0|firewall.backend_inactive bus=[1,1,[\\\"failed\\\",\\\"firewall.backend_inactive\\\"]] lock=0\""
+    },
+    {
+     "step": "nothing changed and ufw stays inactive",
+     "pass": true,
+     "expected": "steps.after.outputs.stdout.trim() == steps.inactive.outputs.stdout.trim() + \" Status: inactive\" && !steps.inactive.outputs.stdout.startsWith(\"rules=0 \")"
+    }
+   ],
+   "observed": {
+    "inactive": {
+     "stdout": "rules=82 sha=a20f906ab89005b9",
+     "data_id": "55a69c6b-ecc9-4c28-b29b-74eb3d4102a9",
+     "version": 1
+    },
+    "allow on an inactive firewall": {
+     "stdout": "202 [\"failed\",\"firewall.backend_inactive\",\"ensure-0\",{\"error_code\":\"firewall.backend_inactive\"},[\"failed\"]] rule=failed|ensure-0|firewall.backend_inactive bus=[1,1,[\"failed\",\"firewall.backend_inactive\"]] lock=0",
+     "data_id": "fe876348-3ab7-43c0-b9e2-6bacdc1c72c0",
+     "version": 1
+    },
+    "after": {
+     "stdout": "rules=82 sha=a20f906ab89005b9 Status: inactive",
+     "data_id": "58646f4f-19e5-4883-a072-58bd803660ae",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "D1",
+   "native_run": "06420bf8-61a8-4271-8f1c-2737d758bd27",
+   "catalog": {
+    "expectation": "With the engine stopped and serve on start-publish-lost, k-d1 (9201/tcp from 10.231.0.1) is admitted 202 queued with its run and pending step committed, and after 3.5 s no start event is stored. Two barrier reconcilers both read the run as stalled; two engines (stall 600000 ms) start; on release both reconcilers republish, JetStream stores one event and both engines take it; the run succeeds with one order at sends 1 and the rule in ufw. Then one normal engine again."
+   },
+   "job": "D1",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "D1a",
+     "pass": true,
+     "expected": "steps[\"d1-committed\"].outputs.stdout.trim() == \"202:queued:queued:engine-\" + steps[\"d1-op\"].outputs.stdout.trim() + \":pending:0:0\""
+    },
+    {
+     "step": "D1b",
+     "pass": true,
+     "expected": "steps[\"d1-stored-before\"].outputs.stdout.trim() == \"0\""
+    },
+    {
+     "step": "D1c",
+     "pass": true,
+     "expected": "steps[\"d1-barrier-launch\"].outputs.stdout.trim() == \"ready 2\""
+    },
+    {
+     "step": "D1d",
+     "pass": true,
+     "expected": "steps[\"d1-republished\"].outputs.stdout.trim() == \"2\""
+    },
+    {
+     "step": "D1e",
+     "pass": true,
+     "expected": "steps[\"d1-taken\"].outputs.stdout.trim() == \"1:2\""
+    },
+    {
+     "step": "D1f",
+     "pass": true,
+     "expected": "steps[\"d1-won\"].outputs.stdout.trim() == \"succeeded:1:1:1\""
+    },
+    {
+     "step": "D1g",
+     "pass": true,
+     "expected": "steps[\"d1-one-order\"].outputs.stdout.trim() == \"1:0\""
+    }
+   ],
+   "observed": {
+    "d1-stop-engine": {
+     "stdout": "ok stop-engine",
+     "data_id": "e202402a-ff6f-4cd7-a745-0610b70be4eb",
+     "version": 1
+    },
+    "d1-serve-lost": {
+     "stdout": "ok restart-serve",
+     "data_id": "f023f231-477e-4c72-aa35-dafff9b96d88",
+     "version": 1
+    },
+    "d1-post": {
+     "stdout": "202 {\"data\":{\"id\":2,\"kind\":\"firewall.allow\",\"target_type\":\"node_firewall\",\"target_id\":2,\"input\":{\"rule_id\":3,\"label\":null,\"action\":\"allow\",\"source\":\"10.231.0.1\",\"protocol\":\"tcp\",\"port\":\"9201\",\"node_id\":2,\"caller_node_id\":1,\"firewall\":{\"rule\":{\"node_id\":2,\"action\":\"allow\",\"port\":\"9201\",\"protocol\":\"tcp\",\"source\":\"10.231.0.1\",\"comment\":\"orbit\",\"retain\":false},\"ensure\":\"present\"}},\"status\":\"queued\",\"sequence\":1,\"current_step\":null,\"failed_step\":null,\"error_code\":null,\"result\":null,\"cancel_requested\":false,\"attempts\":0,\"triggered_by\":\"operator\",\"caller_node_id\":1,\"caller_node_name\":null,\"created_at\":\"2026-12-01T14:35:39+00:00\",\"started_at\":null,\"finished_at\":null,\"poll_after_seconds\":2,\"assistance\":null,\"error\":null,\"current_step_started_at\":null,\"current_step_observed_at\":null,\"ready_at\":null,\"overdue_since\":null,\"hold_wait_reason\":null},\"meta\":{\"request_id\":\"c3f49b72-4e50-4403-8f52-3c955d5ec3b7\"}}",
+     "data_id": "92255156-dae5-40f3-90be-2583bbc32b2d",
+     "version": 1
+    },
+    "d1-op": {
+     "stdout": "2",
+     "data_id": "437e39d9-ca49-412c-b09d-fa97f6f83448",
+     "version": 1
+    },
+    "d1-committed": {
+     "stdout": "202:queued:queued:engine-2:pending:0:0",
+     "data_id": "d48c407a-3d06-4494-b878-adf16501c03f",
+     "version": 1
+    },
+    "d1-settle": {
+     "stdout": "",
+     "data_id": "03deb840-3306-43ba-a830-acc2fe9b0158",
+     "version": 1
+    },
+    "d1-stored-before": {
+     "stdout": "0",
+     "data_id": "40b0eb8e-d12a-4455-89b2-1f8cc9c7d7e3",
+     "version": 1
+    },
+    "d1-barrier-launch": {
+     "stdout": "ready 2",
+     "data_id": "05b389b0-1c4c-4e86-a8b9-2c56c74fdfe9",
+     "version": 1
+    },
+    "d1-engine": {
+     "stdout": "ok restart-engine",
+     "data_id": "92268364-1be6-451c-8510-a0e2cd355cc1",
+     "version": 1
+    },
+    "d1-engine2": {
+     "stdout": "ok start-engine2",
+     "data_id": "59faadd4-7bd7-42aa-b68f-cb1b7cbb2bf2",
+     "version": 1
+    },
+    "d1-barrier-release": {
+     "stdout": "done 0 0",
+     "data_id": "b8141577-954f-40e8-9eba-7827510e5f69",
+     "version": 1
+    },
+    "d1-wait": {
+     "stdout": "",
+     "data_id": "18bdbf28-a018-4658-892f-5085eff4570a",
+     "version": 1
+    },
+    "d1-republished": {
+     "stdout": "2",
+     "data_id": "db40223f-8375-48bf-9ad7-605568322cd9",
+     "version": 1
+    },
+    "d1-taken": {
+     "stdout": "1:2",
+     "data_id": "b8f696d8-04bf-4cd0-aca4-d73a30615eab",
+     "version": 1
+    },
+    "d1-won": {
+     "stdout": "succeeded:1:1:1",
+     "data_id": "df8d0f7d-c22b-40c1-9240-079d25342722",
+     "version": 1
+    },
+    "d1-stop-engine2": {
+     "stdout": "ok stop-engine2",
+     "data_id": "b1bfdf05-d9de-4d30-9589-c19dad1aa5ba",
+     "version": 1
+    },
+    "d1-engine-normal": {
+     "stdout": "ok restart-engine",
+     "data_id": "0d34a3a9-5104-462a-ad75-5b7a16199615",
+     "version": 1
+    },
+    "d1-one-order": {
+     "stdout": "1:0",
+     "data_id": "9944ae16-52da-4870-aa29-7e9868a0e874",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "D2",
+   "native_run": "06420bf8-61a8-4271-8f1c-2737d758bd27",
+   "catalog": {
+    "expectation": "Serve on start-ack-lost: k-d2 (9202) answers 202 and succeeds on the stored event with one stored start and one order. start-<id> replayed is deduplicated; start-<id>-after-window is stored; after 1.5 s: 2 stored starts, still one order, step done:1:0 and sequence 4."
+   },
+   "job": "D2",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "D2a",
+     "pass": true,
+     "expected": "steps[\"d2-post\"].outputs.stdout.trim().split(\" \")[0] == \"202\""
+    },
+    {
+     "step": "D2b",
+     "pass": true,
+     "expected": "steps[\"d2-stored-once\"].outputs.stdout.trim() == \"succeeded:1:1\""
+    },
+    {
+     "step": "D2c",
+     "pass": true,
+     "expected": "steps[\"d2-replays\"].outputs.stdout.trim() == \"2:1:done:1:0:4\""
+    },
+    {
+     "step": "D2d",
+     "pass": true,
+     "expected": "steps[\"d2-one-order\"].outputs.stdout.trim() == \"1:0\""
+    }
+   ],
+   "observed": {
+    "d2-serve-acklost": {
+     "stdout": "ok restart-serve",
+     "data_id": "07c7099b-8c74-4461-9b23-8cc56ac21479",
+     "version": 1
+    },
+    "d2-post": {
+     "stdout": "202 {\"data\":{\"id\":3,\"kind\":\"firewall.allow\",\"target_type\":\"node_firewall\",\"target_id\":2,\"input\":{\"rule_id\":4,\"label\":null,\"action\":\"allow\",\"source\":\"10.231.0.1\",\"protocol\":\"tcp\",\"port\":\"9202\",\"node_id\":2,\"caller_node_id\":1,\"firewall\":{\"rule\":{\"node_id\":2,\"action\":\"allow\",\"port\":\"9202\",\"protocol\":\"tcp\",\"source\":\"10.231.0.1\",\"comment\":\"orbit\",\"retain\":false},\"ensure\":\"present\"}},\"status\":\"queued\",\"sequence\":1,\"current_step\":null,\"failed_step\":null,\"error_code\":null,\"result\":null,\"cancel_requested\":false,\"attempts\":0,\"triggered_by\":\"operator\",\"caller_node_id\":1,\"caller_node_name\":null,\"created_at\":\"2026-12-01T14:35:51+00:00\",\"started_at\":null,\"finished_at\":null,\"poll_after_seconds\":2,\"assistance\":null,\"error\":null,\"current_step_started_at\":null,\"current_step_observed_at\":null,\"ready_at\":null,\"overdue_since\":null,\"hold_wait_reason\":null},\"meta\":{\"request_id\":\"94086165-99da-4fb2-a507-62b11bc50ba5\"}}",
+     "data_id": "ea0a26d9-ab0b-4997-848b-a38bf32a2900",
+     "version": 1
+    },
+    "d2-op": {
+     "stdout": "3",
+     "data_id": "671f7fa3-5329-4814-b775-890872bc7fab",
+     "version": 1
+    },
+    "d2-wait": {
+     "stdout": "",
+     "data_id": "93b6b70f-5cd9-419a-abaf-4039acfa68a1",
+     "version": 1
+    },
+    "d2-stored-once": {
+     "stdout": "succeeded:1:1",
+     "data_id": "13aede55-d34f-47bb-b269-939fc848893b",
+     "version": 1
+    },
+    "d2-replay-same": {
+     "stdout": "ok",
+     "data_id": "61cc02d0-9c6b-485f-930b-31f7dda95547",
+     "version": 1
+    },
+    "d2-replay-new": {
+     "stdout": "ok",
+     "data_id": "03185de9-2087-4d13-bf9d-0af9efcc26e3",
+     "version": 1
+    },
+    "d2-settle": {
+     "stdout": "",
+     "data_id": "664e2f9c-0adf-4713-b758-0672365fc2cb",
+     "version": 1
+    },
+    "d2-replays": {
+     "stdout": "2:1:done:1:0:4",
+     "data_id": "ce78801d-a643-4a31-b38d-b74ad5c5ec6c",
+     "version": 1
+    },
+    "d2-one-order": {
+     "stdout": "1:0",
+     "data_id": "91b3724f-46be-4a86-bc04-64be78cc9b17",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "D3",
+   "native_run": "06420bf8-61a8-4271-8f1c-2737d758bd27",
+   "catalog": {
+    "expectation": "Serve on crash-after-admission-commit: k-d3 (9203) gets no answer (000), serve is dead, and the run and pending step are committed. After a normal serve, the engine's reconciler recovers it: succeeded, one order, the rule in ufw, and the same-key retry answers 202 with the same id."
+   },
+   "job": "D3",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "D3a",
+     "pass": true,
+     "expected": "steps[\"d3-crashed\"].outputs.stdout.trim() == \"000:dead:queued:engine-\" + steps[\"d3-op\"].outputs.stdout.trim() + \":pending:0:0\""
+    },
+    {
+     "step": "D3b",
+     "pass": true,
+     "expected": "steps[\"d3-recovered\"].outputs.stdout.trim() == \"succeeded:1:1:202:\" + steps[\"d3-op\"].outputs.stdout.trim()"
+    },
+    {
+     "step": "D3c",
+     "pass": true,
+     "expected": "steps[\"d3-one-order\"].outputs.stdout.trim() == \"1:0\""
+    }
+   ],
+   "observed": {
+    "d3-serve-crash": {
+     "stdout": "ok restart-serve",
+     "data_id": "4e69a76c-3d43-4b98-bc38-31f0412bbfe8",
+     "version": 1
+    },
+    "d3-post": {
+     "stdout": "000 ",
+     "data_id": "e3f60763-2c8e-49ee-86bc-6cab8b980076",
+     "version": 1
+    },
+    "d3-settle": {
+     "stdout": "",
+     "data_id": "1bc2b50e-06c4-47bb-95c2-d0416cc9a263",
+     "version": 1
+    },
+    "d3-op": {
+     "stdout": "4",
+     "data_id": "c82d1d55-2368-4d78-b251-9f3d6151bd77",
+     "version": 1
+    },
+    "d3-crashed": {
+     "stdout": "000:dead:queued:engine-4:pending:0:0",
+     "data_id": "0b0ac855-ea9f-4269-9786-eaee656c81cb",
+     "version": 1
+    },
+    "d3-serve": {
+     "stdout": "ok restart-serve",
+     "data_id": "f2c2697b-92c4-48f6-8809-453a351d97b9",
+     "version": 1
+    },
+    "d3-wait": {
+     "stdout": "",
+     "data_id": "21698c63-eb61-4a00-8685-633ec7be04f2",
+     "version": 1
+    },
+    "d3-retry": {
+     "stdout": "202 {\"data\":{\"id\":4,\"kind\":\"firewall.allow\",\"target_type\":\"node_firewall\",\"target_id\":2,\"input\":{\"rule_id\":5,\"label\":null,\"action\":\"allow\",\"source\":\"10.231.0.1\",\"protocol\":\"tcp\",\"port\":\"9203\",\"node_id\":2,\"caller_node_id\":1,\"firewall\":{\"rule\":{\"node_id\":2,\"action\":\"allow\",\"port\":\"9203\",\"protocol\":\"tcp\",\"source\":\"10.231.0.1\",\"comment\":\"orbit\",\"retain\":false},\"ensure\":\"present\"}},\"status\":\"succeeded\",\"sequence\":4,\"current_step\":null,\"failed_step\":null,\"error_code\":null,\"result\":{\"backend\":\"active\"},\"cancel_requested\":false,\"attempts\":0,\"triggered_by\":\"operator\",\"caller_node_id\":1,\"caller_node_name\":\"spike-gateway\",\"created_at\":\"2026-12-01T14:35:57+00:00\",\"started_at\":\"2026-12-01T14:36:00+00:00\",\"finished_at\":\"2026-12-01T14:36:01+00:00\",\"poll_after_seconds\":null,\"assistance\":null,\"error\":null,\"current_step_started_at\":null,\"current_step_observed_at\":null,\"ready_at\":null,\"overdue_since\":null,\"hold_wait_reason\":null},\"meta\":{\"request_id\":\"37e2e3d2-e6c7-4b32-97fc-e15cc8900160\"}}",
+     "data_id": "6a7feaff-a591-4511-84f4-118b37e765e7",
+     "version": 1
+    },
+    "d3-recovered": {
+     "stdout": "succeeded:1:1:202:4",
+     "data_id": "369f5ad9-d9d4-4a9d-855f-9d3a68dc4878",
+     "version": 1
+    },
+    "d3-one-order": {
+     "stdout": "1:0",
+     "data_id": "3bf6912b-182a-4c95-84c9-5f9526afd636",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "D4",
+   "native_run": "06420bf8-61a8-4271-8f1c-2737d758bd27",
+   "catalog": {
+    "expectation": "Serve on crash-after-start-publish: k-d4 (9204) gets no answer and serve is dead. After a normal serve the run goes on: succeeded, one stored start, one order, and the same-key retry answers 202 with the same id."
+   },
+   "job": "D4",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "D4a",
+     "pass": true,
+     "expected": "steps[\"d4-crashed\"].outputs.stdout.trim() == \"000:dead\""
+    },
+    {
+     "step": "D4b",
+     "pass": true,
+     "expected": "steps[\"d4-went-on\"].outputs.stdout.trim() == \"succeeded:1:1:202:\" + steps[\"d4-op\"].outputs.stdout.trim()"
+    },
+    {
+     "step": "D4c",
+     "pass": true,
+     "expected": "steps[\"d4-one-order\"].outputs.stdout.trim() == \"1:0\""
+    }
+   ],
+   "observed": {
+    "d4-serve-crash": {
+     "stdout": "ok restart-serve",
+     "data_id": "9e4cf275-6940-436e-a7a8-8121481e587b",
+     "version": 1
+    },
+    "d4-post": {
+     "stdout": "000 ",
+     "data_id": "80828171-eabb-43f7-8ec0-86594743bcb4",
+     "version": 1
+    },
+    "d4-op": {
+     "stdout": "5",
+     "data_id": "8e3444b8-6181-4972-a9e2-8f278edc4f0d",
+     "version": 1
+    },
+    "d4-crashed": {
+     "stdout": "000:dead",
+     "data_id": "f2223d10-d53c-4f5f-ac7f-c4b59e1a5878",
+     "version": 1
+    },
+    "d4-serve": {
+     "stdout": "ok restart-serve",
+     "data_id": "91fe2d64-bedd-4aae-88b4-91f83db57e87",
+     "version": 1
+    },
+    "d4-wait": {
+     "stdout": "",
+     "data_id": "1f580c5c-7cf5-4403-a4f8-fba2f4091808",
+     "version": 1
+    },
+    "d4-retry": {
+     "stdout": "202 {\"data\":{\"id\":5,\"kind\":\"firewall.allow\",\"target_type\":\"node_firewall\",\"target_id\":2,\"input\":{\"rule_id\":6,\"label\":null,\"action\":\"allow\",\"source\":\"10.231.0.1\",\"protocol\":\"tcp\",\"port\":\"9204\",\"node_id\":2,\"caller_node_id\":1,\"firewall\":{\"rule\":{\"node_id\":2,\"action\":\"allow\",\"port\":\"9204\",\"protocol\":\"tcp\",\"source\":\"10.231.0.1\",\"comment\":\"orbit\",\"retain\":false},\"ensure\":\"present\"}},\"status\":\"succeeded\",\"sequence\":4,\"current_step\":null,\"failed_step\":null,\"error_code\":null,\"result\":{\"backend\":\"active\"},\"cancel_requested\":false,\"attempts\":0,\"triggered_by\":\"operator\",\"caller_node_id\":1,\"caller_node_name\":\"spike-gateway\",\"created_at\":\"2026-12-01T14:36:03+00:00\",\"started_at\":\"2026-12-01T14:36:03+00:00\",\"finished_at\":\"2026-12-01T14:36:03+00:00\",\"poll_after_seconds\":null,\"assistance\":null,\"error\":null,\"current_step_started_at\":null,\"current_step_observed_at\":null,\"ready_at\":null,\"overdue_since\":null,\"hold_wait_reason\":null},\"meta\":{\"request_id\":\"ef225e62-c4fa-4b25-a2ae-b7ccce3a1354\"}}",
+     "data_id": "05429290-af21-4927-b338-ba26e8d50b8b",
+     "version": 1
+    },
+    "d4-went-on": {
+     "stdout": "succeeded:1:1:202:5",
+     "data_id": "72d59609-b6f2-49c9-b473-1be26294996c",
+     "version": 1
+    },
+    "d4-one-order": {
+     "stdout": "1:0",
+     "data_id": "e78d170a-a302-41df-bdca-da41c5f53f82",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "D5",
+   "native_run": "06420bf8-61a8-4271-8f1c-2737d758bd27",
+   "catalog": {
+    "expectation": "Engine on crash-after-send-commit: k-d5 (9205) is admitted; within 5 s the engine is dead with the step sent:1:0 and no order. After a normal engine, the reconciler's nudge resends: succeeded, one order, step done:2:0, the rule in ufw."
+   },
+   "job": "D5",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "D5a",
+     "pass": true,
+     "expected": "steps[\"d5-crashed\"].outputs.stdout.trim() == \"dead:sent:1:0:0\""
+    },
+    {
+     "step": "D5b",
+     "pass": true,
+     "expected": "steps[\"d5-resent\"].outputs.stdout.trim() == \"succeeded:1:done:2:0:1\""
+    },
+    {
+     "step": "D5c",
+     "pass": true,
+     "expected": "steps[\"d5-one-order\"].outputs.stdout.trim() == \"1:0\""
+    }
+   ],
+   "observed": {
+    "d5-engine-crash": {
+     "stdout": "ok restart-engine",
+     "data_id": "2e1369ea-ffc9-4e72-9c3b-5d27624230f4",
+     "version": 1
+    },
+    "d5-post": {
+     "stdout": "202 {\"data\":{\"id\":6,\"kind\":\"firewall.allow\",\"target_type\":\"node_firewall\",\"target_id\":2,\"input\":{\"rule_id\":7,\"label\":null,\"action\":\"allow\",\"source\":\"10.231.0.1\",\"protocol\":\"tcp\",\"port\":\"9205\",\"node_id\":2,\"caller_node_id\":1,\"firewall\":{\"rule\":{\"node_id\":2,\"action\":\"allow\",\"port\":\"9205\",\"protocol\":\"tcp\",\"source\":\"10.231.0.1\",\"comment\":\"orbit\",\"retain\":false},\"ensure\":\"present\"}},\"status\":\"queued\",\"sequence\":1,\"current_step\":null,\"failed_step\":null,\"error_code\":null,\"result\":null,\"cancel_requested\":false,\"attempts\":0,\"triggered_by\":\"operator\",\"caller_node_id\":1,\"caller_node_name\":null,\"created_at\":\"2026-12-01T14:36:06+00:00\",\"started_at\":null,\"finished_at\":null,\"poll_after_seconds\":2,\"assistance\":null,\"error\":null,\"current_step_started_at\":null,\"current_step_observed_at\":null,\"ready_at\":null,\"overdue_since\":null,\"hold_wait_reason\":null},\"meta\":{\"request_id\":\"0e7ccdf6-5e71-4c40-a17a-1fb2ba6ec6bc\"}}",
+     "data_id": "610a2e83-533a-499e-887d-0a6b05f1b912",
+     "version": 1
+    },
+    "d5-op": {
+     "stdout": "6",
+     "data_id": "b115020c-0863-4f84-80b2-73242cc59bdd",
+     "version": 1
+    },
+    "d5-engine-dies": {
+     "stdout": "",
+     "data_id": "6d08a0eb-f953-4851-853f-17dbe2913c5b",
+     "version": 1
+    },
+    "d5-crashed": {
+     "stdout": "dead:sent:1:0:0",
+     "data_id": "73d90606-3c79-4e94-a122-f5c9f49f78eb",
+     "version": 1
+    },
+    "d5-engine": {
+     "stdout": "ok restart-engine",
+     "data_id": "c39ff6ba-ab02-4bc6-bc21-dfa4de334be0",
+     "version": 1
+    },
+    "d5-wait": {
+     "stdout": "",
+     "data_id": "a1699f43-63d0-41ad-b4ba-cb853364be49",
+     "version": 1
+    },
+    "d5-resent": {
+     "stdout": "succeeded:1:done:2:0:1",
+     "data_id": "70dab572-cf7d-4148-9b69-002e785b1838",
+     "version": 1
+    },
+    "d5-one-order": {
+     "stdout": "1:0",
+     "data_id": "592ab217-4c15-4fa3-bf91-6cae55ab779b",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "D6",
+   "native_run": "06420bf8-61a8-4271-8f1c-2737d758bd27",
+   "catalog": {
+    "expectation": "Engine on crash-after-receipt-commit: k-d6 (9206); within 10 s the engine is dead with the step done:1:0 and the Operation running. After a normal engine the reconciler ends it: succeeded, rule active, in ufw. Within 45 s the unacknowledged receipt is redelivered after ack_wait (about 30 s) and counted late only: step done:1:1, Operation succeeded at sequence 4."
+   },
+   "job": "D6",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "D6a",
+     "pass": true,
+     "expected": "steps[\"d6-crashed\"].outputs.stdout.trim() == \"dead:done:1:0:running\""
+    },
+    {
+     "step": "D6b",
+     "pass": true,
+     "expected": "steps[\"d6-ended\"].outputs.stdout.trim() == \"succeeded:active:1\""
+    },
+    {
+     "step": "D6c",
+     "pass": true,
+     "expected": "steps[\"d6-late\"].outputs.stdout.trim() == \"done:1:1:succeeded:4\""
+    },
+    {
+     "step": "D6d",
+     "pass": true,
+     "expected": "steps[\"d6-one-order\"].outputs.stdout.trim() == \"1:0\""
+    }
+   ],
+   "observed": {
+    "d6-engine-crash": {
+     "stdout": "ok restart-engine",
+     "data_id": "6a2ac427-9df5-424f-a44f-184c916c0f00",
+     "version": 1
+    },
+    "d6-post": {
+     "stdout": "202 {\"data\":{\"id\":7,\"kind\":\"firewall.allow\",\"target_type\":\"node_firewall\",\"target_id\":2,\"input\":{\"rule_id\":8,\"label\":null,\"action\":\"allow\",\"source\":\"10.231.0.1\",\"protocol\":\"tcp\",\"port\":\"9206\",\"node_id\":2,\"caller_node_id\":1,\"firewall\":{\"rule\":{\"node_id\":2,\"action\":\"allow\",\"port\":\"9206\",\"protocol\":\"tcp\",\"source\":\"10.231.0.1\",\"comment\":\"orbit\",\"retain\":false},\"ensure\":\"present\"}},\"status\":\"queued\",\"sequence\":1,\"current_step\":null,\"failed_step\":null,\"error_code\":null,\"result\":null,\"cancel_requested\":false,\"attempts\":0,\"triggered_by\":\"operator\",\"caller_node_id\":1,\"caller_node_name\":null,\"created_at\":\"2026-12-01T14:36:21+00:00\",\"started_at\":null,\"finished_at\":null,\"poll_after_seconds\":2,\"assistance\":null,\"error\":null,\"current_step_started_at\":null,\"current_step_observed_at\":null,\"ready_at\":null,\"overdue_since\":null,\"hold_wait_reason\":null},\"meta\":{\"request_id\":\"11d1b2c9-49dc-4d61-8400-87c52f755915\"}}",
+     "data_id": "dd33a0c3-3b7c-486b-afdd-6cc93a1dbbc5",
+     "version": 1
+    },
+    "d6-op": {
+     "stdout": "7",
+     "data_id": "e28afa90-4858-47bb-b320-537ebea3e616",
+     "version": 1
+    },
+    "d6-engine-dies": {
+     "stdout": "",
+     "data_id": "33fa6f9c-82b2-4069-90fe-652820382501",
+     "version": 1
+    },
+    "d6-crashed": {
+     "stdout": "dead:done:1:0:running",
+     "data_id": "598104b8-d787-4df2-889d-bbaf5c4d4441",
+     "version": 1
+    },
+    "d6-engine": {
+     "stdout": "ok restart-engine",
+     "data_id": "75fd9c7e-584a-4f66-8209-3b1673714784",
+     "version": 1
+    },
+    "d6-wait": {
+     "stdout": "",
+     "data_id": "88756388-964f-47f0-8eb0-6c19ab9492d8",
+     "version": 1
+    },
+    "d6-ended": {
+     "stdout": "succeeded:active:1",
+     "data_id": "7d9b6a1a-fe2a-4f19-95a3-d6a12332ff2d",
+     "version": 1
+    },
+    "d6-redelivered": {
+     "stdout": "",
+     "data_id": "e7f1c076-fcac-4480-bd0b-f0caecfeba66",
+     "version": 1
+    },
+    "d6-late": {
+     "stdout": "done:1:1:succeeded:4",
+     "data_id": "d084043e-a729-4257-90d7-63f5c62259e6",
+     "version": 1
+    },
+    "d6-one-order": {
+     "stdout": "1:0",
+     "data_id": "cd052dbf-711d-45c5-b300-b4ba8921528f",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "D7",
+   "native_run": "06420bf8-61a8-4271-8f1c-2737d758bd27",
+   "catalog": {
+    "expectation": "D1's applied receipt from the tap, republished on orbit.receipts.2 as dup-<D1 id>: within 5 s D1's late count rises by one; D1's [status, sequence, result] and the 9201 rule status are unchanged; D1 still has one order."
+   },
+   "job": "D7",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "D7a",
+     "pass": true,
+     "expected": "steps[\"d7-after\"].outputs.stdout.trim() == \"done:1:\" + string(int(steps[\"d7-late-before\"].outputs.stdout.trim()) + 1) + \":\" + steps[\"d7-before\"].outputs.stdout.trim()"
+    },
+    {
+     "step": "D7b",
+     "pass": true,
+     "expected": "steps[\"d7-one-order\"].outputs.stdout.trim() == \"1:0\""
+    }
+   ],
+   "observed": {
+    "d7-before": {
+     "stdout": "[\"succeeded\",5,{\"backend\":\"active\"}]:active",
+     "data_id": "483c4066-c6b8-4e06-bdb8-705a42c09554",
+     "version": 1
+    },
+    "d7-late-before": {
+     "stdout": "1",
+     "data_id": "bb6c4651-f944-4f08-b233-8fa47d049f2f",
+     "version": 1
+    },
+    "d7-publish": {
+     "stdout": "ok",
+     "data_id": "573deb42-01c1-47ba-98a9-69e48e85bca5",
+     "version": 1
+    },
+    "d7-counted": {
+     "stdout": "",
+     "data_id": "7f763d76-31ac-4d53-97a1-9e44086e0074",
+     "version": 1
+    },
+    "d7-after": {
+     "stdout": "done:1:2:[\"succeeded\",5,{\"backend\":\"active\"}]:active",
+     "data_id": "80d6aaa2-2572-4f12-b55f-271a8ac9fdfd",
+     "version": 1
+    },
+    "d7-one-order": {
+     "stdout": "1:0",
+     "data_id": "e11c85fb-f7c2-47b4-b4ee-d9ccc66ba770",
+     "version": 1
+    }
+   },
+   "accepted": true
+  }
+ ]
+}

@@ -1,0 +1,2 @@
+2026-12-01T22:47:18.546850Z  INFO command{command=bus:tap}: async_nats::connector: connected successfully server=14222 max_payload=1048576
+2026-12-01T22:47:18.546971Z  INFO async_nats: event: connected

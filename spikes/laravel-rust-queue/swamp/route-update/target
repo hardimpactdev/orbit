@@ -1,0 +1,87 @@
+#!/bin/bash
+set -euo pipefail
+D=$1 T=$1/target
+. "$D/env.sh"
+echo $$ > "$T/pid"
+until test -e "$T/go"; do sleep .05; done
+ip link set lo up
+ip addr add 10.232.0.2/30 dev vt
+ip link set vt up
+mkdir "$T/fs"
+mount -t tmpfs -o mode=0700 ru-target "$T/fs"
+mkdir "$T/fs"/{upper,work,root}
+M="$T/fs/root"
+mount -t overlay ru-target -o "lowerdir=/,upperdir=$T/fs/upper,workdir=$T/fs/work" "$M"
+mount --rbind /dev "$M/dev"
+mount -t tmpfs -o mode=1777 ru-shm "$M/dev/shm"
+mkdir -p "$M/dev/shm/orbit/hibernation" "$M/data/caddy/orbit/hibernation"
+touch "$M/dev/shm/orbit/hibernation/app-instance-1.awake"
+chown caddy:caddy "$M/data/caddy/orbit/hibernation"
+for dir in run tmp etc/orbit etc/caddy var/lib/orbit var/lib/caddy home/orbit etc/ssl/certs usr/local/share/ca-certificates; do
+    mount -t tmpfs -o mode=0755 ru-target "$M/$dir"
+done
+mkdir -p "$M/etc/orbit/executor" "$M/var/lib/orbit/executor" "$M/srv/ru-app/public"
+release=$(dirname "$(realpath "$0")")/../r3-agent
+if [[ -f $release ]]; then SPIKE_AGENT_BIN=$release; fi
+install -m755 "$SPIKE_AGENT_BIN" "$M/usr/local/bin/orbit-agent"
+install -m644 "$D/keys/gateway.pub" "$M/etc/orbit/executor/gateway.pub"
+printf 'host\nroute\n' >"$M/etc/orbit/executor/enabled"
+echo 2 >"$M/etc/orbit/executor/node"
+echo 16 >"$M/etc/orbit/executor/restore-threads"
+echo '{"url":"nats://10.232.0.1:14222"}' >"$M/etc/orbit/executor/nats.json"
+# Seed the original application and old leaf. Only the Gateway reads the fixture CA key.
+leaf="$M/etc/caddy/orbit-certificates/app-instance-1"
+mkdir -p "$leaf/versions/0000000000000001"
+ln -s versions/0000000000000001 "$leaf/current"
+openssl req -new -nodes -newkey rsa:2048 -subj /CN=old.ru.test -keyout "$leaf/current/key.pem" -out "$T/old.csr" 2>/dev/null
+openssl x509 -req -in "$T/old.csr" -CA "$D/ca/root.pem" -CAkey "$D/ca/root.key" -set_serial 1 -days 3 -extfile <(echo subjectAltName=DNS:old.ru.test) -out "$leaf/current/cert.pem"
+chgrp caddy "$leaf/current/key.pem"; chmod 0640 "$leaf/current/key.pem"
+chown orbit:orbit "$M/home/orbit"; chown caddy:caddy "$M/var/lib/caddy"
+install -m644 "$D/ca/root.pem" "$M/usr/local/share/ca-certificates/orbit-managed-root-ca.crt"
+chroot "$M" /usr/sbin/update-ca-certificates
+printf 'Route update proof\n\000Instance 1\r\n' >"$M/srv/ru-app/public/known.bin"
+cp "$M/srv/ru-app/public/known.bin" "$D/known.bin"
+cat >"$M/etc/caddy/Caddyfile" <<'CADDY'
+old.ru.test {
+    bind 10.232.0.2
+    tls /etc/caddy/orbit-certificates/app-instance-1/current/cert.pem /etc/caddy/orbit-certificates/app-instance-1/current/key.pem
+    root * /srv/ru-app/public
+    file_server
+}
+CADDY
+cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)
+[[ $cg == "/sys/fs/cgroup/system.slice/orbit-$(basename "$D").scope" ]]
+mkdir "$cg/node" "$M/etc/orbit/units"
+cat >"$M/etc/orbit/units/proof.target" <<'UNIT'
+[Unit]
+Description=Route target manager
+DefaultDependencies=no
+UNIT
+cat >"$M/etc/orbit/units/caddy.service" <<'UNIT'
+[Unit]
+Description=Caddy on the Route fixture
+DefaultDependencies=no
+[Service]
+User=caddy
+Group=caddy
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+ExecStart=/usr/bin/caddy run --config /etc/caddy/Caddyfile
+ExecReload=/usr/bin/caddy reload --config /etc/caddy/Caddyfile --force
+UNIT
+(
+    echo "$BASHPID" >"$cg/node/cgroup.procs"
+    exec unshare --mount --pid --fork --cgroup --kill-child -- bash -ec '
+        mount --make-rprivate /
+        mount -t proc proc "$1/proc"
+        mount -t sysfs -o ro sysfs "$1/sys"
+        mount -t cgroup2 cgroup2 "$1/sys/fs/cgroup"
+        export container=other SYSTEMD_UNIT_PATH=/etc/orbit/units SYSTEMD_GENERATOR_PATH=/dev/null SYSTEMD_LOG_TARGET=console
+        exec chroot "$1" /lib/systemd/systemd --system --unit=proof.target --show-status=no' _ "$M"
+) >"$T/manager.log" 2>&1 &
+launcher=$!
+for _ in {1..100}; do test -S "$M/run/systemd/private" && break; sleep .1; done
+pgrep -P "$launcher" -x systemd > "$T/manager.pid"
+enter=(nsenter --target "$(cat "$T/manager.pid")" --mount --pid --cgroup --root --wd=/ --)
+"${enter[@]}" systemctl start caddy.service
+"${enter[@]}" /usr/local/bin/orbit-agent execute serve >"$T/executor.log" 2>&1 &
+touch "$T/ready"; wait

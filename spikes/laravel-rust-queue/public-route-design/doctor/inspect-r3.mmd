@@ -1,0 +1,101 @@
+sequenceDiagram
+  %% Target design: Doctor R3. PHP captures role inputs and projects the public report.
+  %% status: draft
+  %% command: doctor
+  %% kind: doctor.inspect
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane PHP icon=gateway pill=intent tone=blue
+  %% lane R icon=server pill=executes tone=green
+  %% lane BUS icon=server pill=target tone=purple
+  %% lane RT icon=server pill=observer tone=amber
+  participant CLI as CLI / API<br/>orbit · clients
+  participant PHP as PHP Gateway<br/>Doctor · Activity
+  participant R as Rust Gateway<br/>role evaluator
+  participant BUS as Machine bus<br/>executor clock
+  participant RT as Reverb<br/>configured notices
+  CLI->>PHP: Inspect Nodes<br/>POST /api/v1/doctor
+  %%> Command:
+  %%> - orbit doctor --node=ID --family=role --json
+  Note over PHP: Start POST Activity
+  %%> How:
+  %%> - Assign the request ID. The ordinary Activity middleware resolves the caller for the Activity and inserts its running row.
+  Note over PHP: Authenticate and validate<br/>WireGuard · Collection · JSON
+  %%> How:
+  %%> - Resolve the active WireGuard peer from REMOTE_ADDR. Require Collection access and run the stock request validator.
+  alt Public request admitted
+    opt Explicit Node
+      Note over PHP: Controller admission<br/>target Node SELECT 1
+      %%> Result:
+      %%> - Find the target or return 404. A directed access refusal returns node_access.required with both Node identities.
+      Note over PHP: Action target admission<br/>target Node SELECT 2
+      %%> Result:
+      %%> - Find the target or return 404. Repeat the directed check and preserve the action's ordinary authorization exception.
+    end
+    Note over PHP: Observe the report Nodes<br/>explicit target Node SELECT 3
+    %%> Result:
+    %%> - Read the report Nodes for the selected IDs, ordered by name then ID. An explicit target omitted by this last read produces the ordinary healthy empty report.
+    alt Selected explicit managed Linux Node and role only
+      Note over PHP: Capture liveness once<br/>subscriber · Node · last seen
+      %%> How:
+      %%> - Use the stock agent-view helper and its freshness, cache failure and UTC since behavior.
+      Note over PHP: Read and map stored facts<br/>one Host / Units / Ufw SELECT
+      %%> Result:
+      %%> - Query facts only with a non-null agent marker. Complete stock Eloquent fact mapping before roles and keep the relevant stored Units observation.
+      Note over PHP: Read ordered roles<br/>one SELECT ordered by ID
+      %%> How:
+      %%> - Preserve the lifecycle pass's field access and cast order before starting the service pass.
+      loop Eligible active roles in ID order
+        Note over PHP: Derive role services<br/>stock catalog · Gateway inventory
+        %%> How:
+        %%> - Only a non-null agent marker enables services on the selected Linux Node. Use the stock catalog for each active role in order.
+        opt First service reached
+          Note over PHP: Validate Units object<br/>at first service after catalog
+          %%> Result:
+          %%> - Preserve the stock object check's fatal error and lazy timing. Absent or unusable evidence follows the stock per-service missing-evidence rule.
+        end
+      end
+      alt Stock observation and capture succeeded
+        PHP->>R: Evaluate captured roles<br/>single trusted Unix request
+        %%> Input:
+        %%> - Send final Node context, liveness, ordered roles and their service lists, and the relevant stored Units observation.
+        Note over R: Compare roles and services<br/>lifecycle first · copied inputs
+        %%> How:
+        %%> - Count each service attempt. Find the first valid exact systemd unit, preserve order, and emit the missing-evidence finding only at its first occurrence.
+        R-->>PHP: Return ordered findings<br/>checked count or typed error
+        %%> Result:
+        %%> - Reject malformed private input. PHP handles transport and reply failures as selected request errors.
+      else Stock observation or capture failed
+        Note over PHP: Render stock exception<br/>zero private requests
+        %%> Result:
+        %%> - Fact mapping, role casts, catalog work and Units object errors fail at their stock positions.
+      end
+    else Stock Doctor scope or empty report
+      opt Stock Node family on a managed Node
+        PHP->>BUS: Read executor clock fact<br/>JetStream direct KV GET
+        %%> Result:
+        %%> - Read the stored NODES entry. A missing or failed read yields no clock finding.
+      end
+      Note over PHP: Evaluate stock families<br/>or project the empty report
+      %%> Result:
+      %%> - Default, multi-Node, mixed-family and unsupported observations use the stock path.
+    end
+  else Public request refused
+    Note over PHP: Preserve stock refusal<br/>peer · access · validation · 404
+    %%> Result:
+    %%> - Keep the distinction between the controller's detailed 403 and the action's exception response. Refused requests enter no private evaluator.
+  end
+  Note over PHP: Project the PHP response<br/>report DTOs or error envelope
+  %%> Result:
+  %%> - Findings return HTTP 200. PHP projects the summary, liveness and request-ID body/header. Errors retain their own ordinary envelope and request-ID header.
+  Note over PHP: Finalize POST Activity<br/>target lookup · terminal update
+  %%> How:
+  %%> - Account for the Activity target lookup separately from Doctor's three target Node SELECTs.
+  PHP-->>CLI: Send public response<br/>CLI exit from health or failure
+  %%> Result:
+  %%> - Healthy reports exit 0. Drift, unverifiable reports and request failures exit 1.
+  opt Configured Activity notice delivery
+    PHP->>RT: Deliver Activity notices<br/>after response
+    %%> How:
+    %%> - Keep ordinary created and changed notice handling separate from the report evaluator, Problems collection and Node clock reads.
+  end

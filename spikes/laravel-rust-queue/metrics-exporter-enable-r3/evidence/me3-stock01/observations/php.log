@@ -1,0 +1,12 @@
+[Wed Dec  2 02:16:18 2026] PHP 8.5.13 Development Server (http://127.0.0.1:18443) started
+[Wed Dec  2 02:16:18 2026] 127.0.0.1:44468 Accepted
+[Wed Dec  2 02:16:18 2026] PHP Warning:  require_once(/home/orbit/metrics-exporter-r3-enable-20dc5e3e/stock/apps/gateway/public/vendor/autoload.php): Failed to open stream: No such file or directory in /home/orbit/metrics-exporter-r3-enable-20dc5e3e/tools/observe.php on line 18
+[Wed Dec  2 02:16:18 2026] PHP Fatal error:  Uncaught Error: Failed opening required '/home/orbit/metrics-exporter-r3-enable-20dc5e3e/stock/apps/gateway/public/vendor/autoload.php' (include_path='.:/usr/share/php') in /home/orbit/metrics-exporter-r3-enable-20dc5e3e/tools/observe.php:18
+Stack trace:
+#0 {main}
+  thrown in /home/orbit/metrics-exporter-r3-enable-20dc5e3e/tools/observe.php on line 18
+[Wed Dec  2 02:16:18 2026] 127.0.0.1:44468 [500]: GET /api/v1/operations/2147483647 - Uncaught Error: Failed opening required '/home/orbit/metrics-exporter-r3-enable-20dc5e3e/stock/apps/gateway/public/vendor/autoload.php' (include_path='.:/usr/share/php') in /home/orbit/metrics-exporter-r3-enable-20dc5e3e/tools/observe.php:18
+Stack trace:
+#0 {main}
+  thrown in /home/orbit/metrics-exporter-r3-enable-20dc5e3e/tools/observe.php on line 18
+[Wed Dec  2 02:16:18 2026] 127.0.0.1:44468 Closing

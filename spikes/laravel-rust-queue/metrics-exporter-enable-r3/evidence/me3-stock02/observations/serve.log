@@ -1,0 +1,40 @@
+ system │ "The TLS certificate has basicConstraints CA:TRUE, which Deno's TLS validator rejects for server (end-entity) use. WebSocket clients — including swamp — will fail to connect. Regenerate with CA:FALSE:\n" +
+  "\n" +
+  "  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 \\\n" +
+  "    -keyout server.key -out server.crt -days 365 -nodes \\\n" +
+  '    -subj "/CN=$(hostname)" \\\n' +
+  '    -addext "subjectAltName=IP:<your-ip>" \\\n' +
+  '    -addext "basicConstraints=critical,CA:FALSE"'
+ system │ auth-mode is 'none' — this mode is deprecated and will be removed in a future release. Use --auth-mode token for authenticated access. See https://swamp-club.com/manual/how-to/swamp-serve/set-up-token-auth
+ system │ raised open-file limit from 1024 to 8192
+ system │ Initializing repository at "/home/orbit/metrics-exporter-r3-enable-20dc5e3e/runs/me3-stock02/product-repo"
+ system │ Datastore: filesystem
+ system │ Mode: local — runs survive process restart
+ system │ HA: detached runs, pending-run durability (no remote control-plane — heartbeat and reconciliation disabled)
+ system │ Control-plane store: local filesystem fallback
+ system │ Generated new token encryption key
+ system │ Initialized "_token-secrets" vault ("local" control plane)
+ system │ Loaded policy snapshot: 0 active grant(s), 0 group(s)
+ system │ Policy snapshot loaded (reload mode: "manual")
+ system │ Approval policy: a run grant also permits deciding approval gates
+ system │ Signal policy: a run grant also permits delivering signals
+ system │ Tag policy: a write grant also permits changing tags
+ system │ Access data poller for the "policy snapshot" started (filesystem datastore, interval: 30s)
+ system │ Access data poller for the "integration directory" started (filesystem datastore, interval: 30s)
+ system │ Access data poller for the "delegation directory" started (filesystem datastore, interval: 30s)
+ system │ Boot: reaping stale runs via tracker
+ system │ Boot: reconciling workflow run state
+ system │ Boot: sweeping stale records
+ system │ Boot: starting scheduler
+ system │ Starting worker token revalidation (interval: 30000ms)
+ system │ WebSocket API server listening on "wss://127.0.0.1:443"
+ system │ SIGHUP reloads this serve, PID file written to "/home/orbit/metrics-exporter-r3-enable-20dc5e3e/runs/me3-stock02/product-repo/.swamp/serve.pid"
+ system │ Telemetry: disabled for this process
+ system │ Starting worker GC service (first sweep in: 300000ms, interval: 3600000ms, grace period: 86400000ms)
+ system │ Starting retention service (interval: 3600000ms)
+ system │ Starting server token GC service (interval: 3600000ms, grace period: 3600000ms)
+ system │ Starting continuation sweep (interval: 30s)
+ system │ Startup complete — /ready is now serving 200
+ system │ Run index warm-up read 4 workflows in 61 ms
+ system │ WebSocket error: "Unexpected EOF"
+ system │ WebSocket error: "Unexpected EOF"

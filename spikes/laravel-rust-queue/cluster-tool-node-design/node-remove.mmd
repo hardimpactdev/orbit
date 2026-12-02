@@ -1,0 +1,54 @@
+sequenceDiagram
+  %% Optimized R1. PHP and documentation source e41b21770bcdcebab1299b8476b61246484a48c5.
+  %% status: draft
+  %% command: node:remove
+  %% kind: node.remove
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  %% lane X icon=server pill=executor tone=purple
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant N as Peer Nodes<br/>Hub and DNS owners
+  participant X as Departing Node<br/>managed resources
+  CLI->>GW: node:remove NODE<br/>--offline · --force
+  %%> Input:
+  %%> - DELETE /api/v1/nodes/{node} and generated MCP use active peer and target grant, with explicit confirmed offline intent. Preserve replay after the Node record is gone.
+  Note over GW: Validate removal guards
+  %%> Requirements:
+  %%> - Refuse the caller's own Node, Gateway/VPN/Swamp ownership, schedules, Instances, databases, Routes, firewall and protected dependencies. Confirm explicit force for offline or role shedding.
+  Note over GW: Qualify before effects
+  %%> Requirements:
+  %%> - Compute before membership without claiming roles or changing status. Scope to roleless no-pin offline departure with stable Hub key, one DNS owner, no Metrics/peer-DNS/router delta and no other descendant. Require all Hub/DNS capabilities.
+  GW->>EN: Bind retirement and holds
+  %%> How:
+  %%> - Freeze exact departing Node, Hub peer file, DNS revisions, request identity and target owner. Coordinate shared Hub, Node/name and DNS fences. Stock admission row-locks and marks removing while capturing but passes no explicit lock_key.
+  GW-->>CLI: 202 Accepted<br/>Operation data
+  %%> Result:
+  %%> - Return the ordinary Operation envelope after bind, including offline intent and request metadata.
+  opt Departing Node reached
+    EN->>X: Withdraw managed runtime<br/>owned resource orders
+    %%> On the Node:
+    %%> - Gate on a fresh pinned login. Preserve public recovery access, then withdraw authorized role/runtime and host-input work. Keep role, Compose/container and data owners in the manifest.
+    EN->>X: Check cleanup and keys
+    %%> Why:
+    %%> - Before removing the last identity, verify the admitted footprint, then remove only exact managed public keys. This branch is outside the offline proposal.
+  end
+  EN->>N: Withdraw the Hub peer<br/>ORDERS · seven exchanges
+  %%> On the Node:
+  %%> - Read key readiness without exposing key material. Ensure the admitted Hub interface file, safely remove the single peer file, reload admitted peers using the Hub key locally, then independently read service state, live peer state and file absence.
+  EN->>N: Refresh private DNS<br/>ORDERS · eight exchanges
+  %%> On the Node:
+  %%> - Two parallel before reads, one guarded config apply with backend validation/restart, one listener ensure, two after reads, one listener state read and one independent DNS answer. Verify unrelated names.
+  N-->>EN: Deliver terminal evidence
+  %%> Result:
+  %%> - The scoped path plans fifteen signed exchanges: ten read replies and five durable mutation receipts. No departing Node host action or signed call is asserted.
+  Note over EN: Settle Node removal
+  %%> Result:
+  %%> - On verified withdrawal, complete exact record removal, events and retained-on-Node follow-up. A failed stage keeps Node and claimed roles as failed records. Hold unresolved resources for the bound worker and resume only from proven effects.
+  CLI->>GW: operation:show ID
+  %%> Input:
+  %%> - The authorized read carries the supported schema version, offline status, roles shed, residue and safe errors.

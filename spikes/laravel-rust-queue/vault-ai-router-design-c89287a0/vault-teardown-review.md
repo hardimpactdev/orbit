@@ -1,0 +1,30 @@
+# Vault Teardown R1
+
+First review slice is explicit retention via `vault:destroy --keep-items`. The same chart specifies the separate permanent-deletion contract for design review. The only planned comparison in this brief is retention. [Optimized chart](vault-teardown.mmd) · [Shared custody and recovery contract](README.md)
+
+## Stock reference
+
+| Source at `e41b21770bcdcebab1299b8476b61246484a48c5` | Git blob |
+| --- | --- |
+| [Existing chart](../../../docs/cli/vault/destroy.mmd) | `761bb74718160ffc405b41373486d0a91340246f` |
+| [Command page](../../../docs/cli/vault/destroy.mdx) | `125bfcbe3827a0817969ed6c973228d7a6bc6411` |
+| [Vaultwarden reference](../../../docs/reference/vaultwarden.md) | `246b2887b56137a1c45c3e7708e75ce354a85585` |
+| [Starter](../../../apps/gateway/extensions/vault/src/Actions/StartVaultOperationAction.php) | `d91afb8f773e9dae0d855787b110b3a91944501e` |
+| [Stock workflow](../../../swamp/workflows/workflow-operation-vault-teardown.yaml) | `89cf0c6b8df7eba515fbf61efb2ae56418da0843` |
+
+The CLI confirms, then uses the shared Vault Operation follower. HTTP and MCP enter the Gateway-protected DELETE route. The action requires configuration before the starter checks the active Gateway and loaded kind. The `record` branch replays eligible request identities, takes the family lock and marks the Operation succeeded, then runs the local completion hook inside the same transaction. The exact authorized HTTP replay is handled by middleware before the action checks the configuration that retention already cleared. The first HTTP response is 202 with already-succeeded Operation data. The local hook clears settings, ledger and obsolete encrypted operation snapshots. The scheduler sees the cleared configuration and skips future candidates. [CLI](../../../apps/cli/app/Commands/Vault/DestroyVaultCommand.php) · [Route](../../../apps/gateway/extensions/vault/routes/api.php) · [Action](../../../apps/gateway/extensions/vault/src/Actions/TeardownVaultAction.php) · [Completion](../../../apps/gateway/extensions/vault/src/Domain/VaultOperationCompletion.php)
+
+The default branch stores the admitted ledger and a configuration descriptor, does authenticated post-commit `vault.put`, and starts `operation-vault-teardown` on the Swamp worker. The workflow places private CLI input, session files and CLI calls on that worker. It syncs, checks organization membership, reads live and trashed inventory, and matches exact ledger ID, source marker and collection. A shared item refusal precedes the delete fan-out. The worker logs out, removes the workspace and runs `cleanup / Confirm teardown`. The Gateway reads native terminal history and maps failures. On failed terminal runs only individual `Delete the items-<index>` successes remove matching ledger rows. There is no family result callback. [Stock workflow](../../../swamp/workflows/workflow-operation-vault-teardown.yaml) · [Teardown projection](../../../apps/gateway/extensions/vault/src/Domain/VaultTeardownResultProjection.php)
+
+## Optimized steps
+
+1. Steps 1–3 preserve the same two public shapes and the first slice's single local transaction. Use a typed `RetainPublishedItems { gateway_id, request_identity }` branch in the Gateway; its terminal record is its readback. Count zero worker starts, signed orders, Vaultwarden calls and Swamp calls in both owners.
+2. Steps 4–7 describe the proposed deletion branch. The Vault worker resolves `VaultCredentialHandle` against the exact Operation, branch, Gateway, and snapshot. Its private `TeardownInventory` is live plus trash keyed by ID; `DeleteMatch` contains only the admitted collection, ledger source and cipher ID. One preflight aborts the plan on any shared exact match before a deletion is allowed.
+3. Steps 8–11 replace fan-out and native step status with typed per-item effect records and fresh live/trash absence checks. Journal before an effect, verify absence by ID under the admitted scope, preserve completed deletions across uncertain responses, and apply the terminal ledger delta once under the same lock. Already-absent and mismatched entries never authorize a deletion. Failed cleanup preserves confirmed deletions and produces a failure. The default branch needs the shared Vault worker, recovery journal and independent readback contract; no existing executor primitive is claimed. [Matcher](../../../swamp/extensions/behaviors/operations/vault-sync/cli-data.ts)
+4. Steps 12–13 preserve the generic terminal read. The retention result is available immediately, so no worker timeout, cancel forwarding, result history, retry or callback runs. The remote branch uses the bound worker's cancel and reconciliation policy. Public refusal parity includes `vault.sync_busy`, `vault.item_shared`, `vault.organization_missing`, `vault.login_failed` and `vault.unreachable` where stock projects them.
+
+Existing has 33 numbered rows across both branches. The retention success path is four rendered rows through the Existing terminal response and four through the Optimized 202. The Optimized default groups the remote session, inventory and cleanup; readback adds independent live/trash reads and does not imply fewer backend calls.
+
+## Planned ordinary comparison
+
+`retain-published-vault-items` uses equivalent already-provisioned disposable Gateways with one synthetic owned collection, one published ledger entry, and no competing operation. Independently read the configured state and the item's opaque ID/revision before each leg. Send one ordinary authorized keyed DELETE through stock PHP and then the candidate, using independent fixtures and the same request shape. Require a succeeded 202, the same ID on exact replay, no Swamp start or Vaultwarden calls from the admission, and absent local setup, ledger and verification state. The independent Vaultwarden observer must still see the same item ID and revision. Record the selected owner, request/Operation IDs, HTTP-to-terminal latency, and observed external call counts. Fixture cleanup is separately authorized in the eventual proof. Execution status is planned.

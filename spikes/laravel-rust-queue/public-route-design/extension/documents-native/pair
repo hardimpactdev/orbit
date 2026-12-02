@@ -1,0 +1,192 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+action=$1
+case "$action" in
+    enable) port=18467 ;;
+    disable) port=18468 ;;
+    *) exit 2 ;;
+esac
+base=$(cd "$(dirname "$0")/.." && pwd)
+[[ $base == "/home/orbit/documents-$action-r3" && $(id -un) == orbit ]]
+url="https://10.45.0.1:$port"
+[[ -z $(ss -H -ltn "sport = :$port") ]]
+cd "$base"
+sha256sum --quiet -c sources.sha256
+
+case_dir=$(mktemp -d "$base/run.XXXXXXXX")
+evidence=$(mktemp -d "$base/evidence.XXXXXXXX")
+pids=()
+
+caller() {
+    ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=3 -o IdentitiesOnly=yes \
+        -o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o UserKnownHostsFile=/home/orbit/.orbit/ssh/known_hosts \
+        -i /home/orbit/.orbit/ssh/id_ed25519 orbit@10.45.0.2 "$@"
+}
+
+stop_leg() {
+    local pid
+    for pid in "${pids[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
+    for pid in "${pids[@]}"; do wait "$pid" || true; done
+    pids=()
+}
+
+cleanup() {
+    local result=$?
+    trap - EXIT
+    stop_leg
+    if [[ -n $(ss -H -ltn "sport = :$port") ]]; then result=1; fi
+    if ! rm -rf --one-file-system -- "$case_dir" || [[ -e $case_dir ]]; then result=1; fi
+    if ! caller "rm -f -- '$base/profile/config.json' '$base/profile/fixture-ca.pem'; test ! -e '$base/profile/config.json' && test ! -e '$base/profile/fixture-ca.pem'"; then result=1; fi
+    if [[ $result == 0 ]]; then
+        printf 'fixture_disposed=yes listener_gone=yes caller_profile_removed=yes\n' | tee "$evidence/cleanup"
+        cat "$evidence/comparison.json"
+    fi
+    printf 'evidence_dir=%s\n' "$evidence"
+    exit "$result"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+cp "$base/sources.json" "$base/sources.sha256" "$evidence/"
+caller "cd '$base/release' && sha256sum --quiet -c '$base/cli.sha256' && cat '$base/cli.sha256'" >"$evidence/cli.sha256"
+caller 'ip -4 route get 10.45.0.1' >"$evidence/peer-route"
+grep -Eq 'dev orbit src 10\.45\.0\.2\b' "$evidence/peer-route"
+
+export DOCUMENTS_FIXTURE_ACTION="$action" APP_ENV=testing APP_DEBUG=false APP_URL="$url" TZ=UTC
+export DB_CONNECTION=sqlite DB_URL= CACHE_STORE=file ORBIT_GATEWAY_QUEUE_DRIVER=database
+export LOG_CHANNEL=stderr BROADCAST_CONNECTION=null ORBIT_ENGINE_KINDS= ORBIT_RUST_ENGINE_SOCKET=
+export ORBIT_SWAMP_RUN_TOKEN= ORBIT_SWAMP_READ_TOKEN=
+export ORBIT_RUST_ACTIVITY_SOCKET= ORBIT_RUST_FIREWALL_SOCKET= ORBIT_RUST_ROUTE_SOCKET= ORBIT_RUST_EXTENSION_READ_SOCKET=
+export ORBIT_RUST_CI_RUNNERS_SOCKET= ORBIT_RUST_DOCTOR_ROLE_SOCKET=
+unset SPIKE_ACTIVITY_SOCKET SPIKE_FIREWALL_SOCKET SPIKE_ROUTE_SOCKET SPIKE_EXTENSION_READ_SOCKET
+unset SPIKE_DOCTOR_ROLE_SOCKET SPIKE_CI_RUNNERS_SOCKET SPIKE_EXTENSION_WRITE_SOCKET
+
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+    -subj "/CN=documents-$action-r3" -addext subjectAltName=IP:10.45.0.1 \
+    -keyout "$case_dir/key" -out "$case_dir/cert" 2>"$evidence/tls.log"
+caller "umask 077; cat >'$base/profile/fixture-ca.pem'" <"$case_dir/cert"
+caller "umask 077; cat >'$base/profile/config.json'" <<JSON
+{"active_gateway":"documents-fixture","gateways":{"documents-fixture":{"url":"$url","ca_path":"$base/profile/fixture-ca.pem"}}}
+JSON
+
+observe() { php "$base/tools/observe.php" "$@"; }
+
+for owner in stock rust; do
+    leg="$case_dir/$owner"
+    cache="$leg/cache"
+    mkdir -p "$leg"/{home,writer,cache} "$leg"/storage/{logs,framework/{views,cache/data,sessions}}
+    export APP_KEY="base64:$(openssl rand -base64 32)" ORBIT_HOME="$leg/home"
+    export DB_DATABASE="$leg/gateway.sqlite" LARAVEL_STORAGE_PATH="$leg/storage"
+    touch "$DB_DATABASE"
+    export DOCUMENTS_FIXTURE_CLOCK="$leg/clock"
+    printf '1767225600\n' >"$DOCUMENTS_FIXTURE_CLOCK"
+    export DOCUMENTS_FIXTURE_GATEWAY="$base/$owner/apps/gateway"
+    export DOCUMENTS_FIXTURE_LOGS="$evidence/$owner"
+    mkdir "$DOCUMENTS_FIXTURE_LOGS"
+
+    export APP_CONFIG_CACHE="$cache/config.php" APP_PACKAGES_CACHE="$cache/packages.php"
+    export APP_SERVICES_CACHE="$cache/services.php" APP_ROUTES_CACHE="$cache/routes.php" APP_EVENTS_CACHE="$cache/events.php"
+    export ORBIT_RUST_EXTENSION_ENABLE_SOCKET= ORBIT_RUST_EXTENSION_DISABLE_SOCKET= ORBIT_RUST_EXTENSION_WRITE_STORE=
+    cd "$DOCUMENTS_FIXTURE_GATEWAY"
+    php artisan package:discover --quiet
+    mv "$cache/packages.php" "$cache/original-packages.php"
+    cat > "$cache/packages.php" <<'PHP'
+<?php
+$packages = require __DIR__.'/original-packages.php';
+if (class_exists(DocumentsWriteObserver::class, false)) {
+    $packages['fixture/documents-write-r3'] = ['providers' => [DocumentsWriteObserver::class]];
+}
+return $packages;
+PHP
+
+    php artisan migrate --force >"$DOCUMENTS_FIXTURE_LOGS/migrate.log"
+    observe seed
+    observe snapshot >"$DOCUMENTS_FIXTURE_LOGS/before.json"
+    if [[ $owner == rust ]]; then
+        writer="$leg/writer/documents.sock"
+        if [[ $action == enable ]]; then
+            export ORBIT_RUST_EXTENSION_ENABLE_SOCKET="$writer"
+        else
+            export ORBIT_RUST_EXTENSION_DISABLE_SOCKET="$writer"
+        fi
+        ORBIT_RUST_EXTENSION_WRITE_STORE=$(stat -Lc '%d:%i' "$DB_DATABASE")
+        SPIKE_EXTENSION_WRITE_SOCKET="$writer" SPIKE_TRACE_EXTENSION_WRITE=1 TOKIO_WORKER_THREADS=2 \
+            SPIKE_NATIVE_DB="$leg/writer/unopened-native.sqlite" LD_PRELOAD="$base/fixture-clock.so" \
+            "$base/rust-gateway" serve >"$DOCUMENTS_FIXTURE_LOGS/rust.log" 2>&1 &
+        pids+=("$!")
+        for _ in {1..100}; do
+            if [[ -S $writer ]]; then break; fi
+            sleep .1
+        done
+        [[ $(stat -c '%a' "$leg/writer") == 700 ]]
+        [[ -S $writer && $(stat -c '%a' "$writer") == 600 ]]
+    fi
+
+    cat >"$leg/fpm.conf" <<FPM
+[global]
+pid=$leg/fpm.pid
+error_log=$DOCUMENTS_FIXTURE_LOGS/fpm.log
+[documents]
+listen=$leg/fpm.sock
+pm=static
+pm.max_children=1
+clear_env=no
+catch_workers_output=yes
+php_admin_value[auto_prepend_file]=$base/tools/observe.php
+FPM
+    cat >"$leg/Caddyfile" <<CADDY
+{
+    admin off
+    auto_https disable_redirects
+}
+$url {
+    bind 10.45.0.1
+    tls $case_dir/cert $case_dir/key
+    root * $DOCUMENTS_FIXTURE_GATEWAY/public
+    php_fastcgi unix/$leg/fpm.sock
+    log {
+        output file $DOCUMENTS_FIXTURE_LOGS/public.jsonl
+        format json
+    }
+}
+CADDY
+    export DOCUMENTS_FIXTURE_PDO_LOG="$leg/pdo.trace"
+    LD_PRELOAD="$base/fixture-clock.so" php-fpm8.5 -F -y "$leg/fpm.conf" >"$DOCUMENTS_FIXTURE_LOGS/fpm.out" 2>&1 &
+    pids+=("$!")
+    caddy run --config "$leg/Caddyfile" >"$DOCUMENTS_FIXTURE_LOGS/caddy.log" 2>&1 &
+    pids+=("$!")
+    for _ in {1..100}; do
+        if curl --noproxy '*' --cacert "$case_dir/cert" -fsS --max-time 1 "$url/up" >/dev/null 2>&1; then break; fi
+        sleep .1
+    done
+    [[ -s $DOCUMENTS_FIXTURE_LOGS/opened-php.jsonl ]]
+    grep -Fxq identity "$DOCUMENTS_FIXTURE_PDO_LOG"
+
+    for phase in first repeat; do
+        if [[ $phase == repeat ]]; then
+            printf '1767225660\n' >"$leg/clock.next"
+            mv "$leg/clock.next" "$DOCUMENTS_FIXTURE_CLOCK"
+        fi
+        : >"$DOCUMENTS_FIXTURE_PDO_LOG"
+        cli_exit=0
+        caller "cd '$base/release/apps/cli' && ORBIT_HOME='$base/profile' NO_PROXY='*' no_proxy='*' php ./orbit extension:$action documents --json" \
+            >"$DOCUMENTS_FIXTURE_LOGS/$phase.cli.json" 2>"$DOCUMENTS_FIXTURE_LOGS/$phase.cli.stderr" || cli_exit=$?
+        printf '%s\n' "$cli_exit" >"$DOCUMENTS_FIXTURE_LOGS/$phase.cli.exit"
+        cp "$DOCUMENTS_FIXTURE_PDO_LOG" "$DOCUMENTS_FIXTURE_LOGS/$phase.pdo"
+        observe snapshot >"$DOCUMENTS_FIXTURE_LOGS/$phase.json"
+        [[ $cli_exit == 0 ]]
+    done
+
+    caller "curl --noproxy '*' --interface orbit --http1.1 -sS --max-time 10 --cacert '$base/profile/fixture-ca.pem' -D - '$url/api/v1/extensions'" \
+        >"$DOCUMENTS_FIXTURE_LOGS/list.http"
+    observe snapshot >"$DOCUMENTS_FIXTURE_LOGS/after-list.json"
+    [[ ! -e $leg/writer/unopened-native.sqlite ]]
+    stop_leg
+    [[ ! -S $leg/fpm.sock ]]
+    printf 'listener_gone=yes\n' >"$DOCUMENTS_FIXTURE_LOGS/cleanup"
+done
+
+python3 "$base/tools/compare.py" "$action" "$evidence" >"$evidence/comparison.json"

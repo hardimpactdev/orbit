@@ -1,0 +1,2808 @@
+{
+ "operation": "list",
+ "source": "78bce7ff12126d5fce1b2d4ff2fdbcbf836558c9",
+ "gateway_sha256": "eaab4e44c998684ee830602ca77cd6b53433e7e5d689daa1f77bac8fd191235f",
+ "expected_values": "Verbatim native CEL expressions. Step names refer to observed stdout in that job or its recorded setup/cleanup.",
+ "runs": [
+  {
+   "workflow": "fw-proof-list",
+   "workflow_id": "98b021e7-9db4-474d-89b8-29bea786017c",
+   "workflow_blob": "69dc08cad85638b1565da5ebcc40c634af961607",
+   "workflow_sha256": "42cf435d27e179cb5309b0b2aee944adca6ccdebfee89f3fe53dabcc25052678",
+   "native_run": "81080822-e798-4098-a203-c1816afb1665",
+   "started": "2026-12-01T14:33:20.595Z",
+   "finished": "2026-12-01T14:33:26.125Z",
+   "inputs": {
+    "fixture": "list-int-final-1",
+    "fx": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/fixture/fx",
+    "artifacts": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts",
+    "gateway_bin": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-gateway-laravel-rust-queue",
+    "scenario": "list-granted-default",
+    "fx_root": "/tmp/fw-proof-list"
+   },
+   "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-81080822-e798-4098-a203-c1816afb1665.yaml",
+   "history_export": "/tmp/spike/fw/integrated/final/list-granted-default.history",
+   "history_sha256": "9faf52abcae1841aa3f174f4ba20f14a20ff585fa603e29a2e5a8b7d8886a1a3",
+   "validations": 105,
+   "validation_warnings": 0,
+   "setup_cleanup": [
+    {
+     "job": "fixture-up",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "fixture is ready",
+       "pass": true,
+       "expected": "steps.up.outputs.stdout.trim() == \"ready \" + inputs.fixture"
+      }
+     ],
+     "observed": {
+      "host firewall before": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "cc728434-b07f-4245-b9f5-17e08d49f156",
+       "version": 1
+      },
+      "up": {
+       "stdout": "ready list-int-final-1",
+       "data_id": "42048bde-c907-49c8-96e0-95899f226367",
+       "version": 1
+      }
+     }
+    },
+    {
+     "job": "fixture-down",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "every observed request preserved the read boundary",
+       "pass": true,
+       "expected": "steps[\"read boundary\"].outputs.stdout.trim().split(\"\\n\").map(line, line.split(\" \")).all(r,\n  r.size() == 7 && r[1].matches(\"^[0-9a-f]{64}$\") && r[1] == r[2] && r[3] == \"1\" && r[4] == \"0\" &&\n  (r[5] == \"sampled\" ? r[6] in [\"none\", \"succeeded\"] : r[5] == r[6]))"
+      },
+      {
+       "step": "nothing of the fixture is left",
+       "pass": true,
+       "expected": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\""
+      },
+      {
+       "step": "the host firewall is unchanged",
+       "pass": true,
+       "expected": "steps[\"host firewall after\"].outputs.stdout.trim() == steps[\"host firewall before\"].outputs.stdout.trim()"
+      }
+     ],
+     "observed": {
+      "read boundary": {
+       "stdout": "http 7959ba187c5e00b841ebba0c77c414a76b2f17432c43b994b023c07d04d3fc96 7959ba187c5e00b841ebba0c77c414a76b2f17432c43b994b023c07d04d3fc96 1 0 sampled succeeded\nmcp 7959ba187c5e00b841ebba0c77c414a76b2f17432c43b994b023c07d04d3fc96 7959ba187c5e00b841ebba0c77c414a76b2f17432c43b994b023c07d04d3fc96 1 0 sampled none",
+       "data_id": "76be3ed4-b94d-4ea1-889e-76856e280dc8",
+       "version": 1
+      },
+      "down": {
+       "stdout": "down list-int-final-1 left=0",
+       "data_id": "2620e700-0f3d-4ddd-b541-86a27bb7e47b",
+       "version": 1
+      },
+      "remove stopped fixture files": {
+       "stdout": "removed list-int-final-1",
+       "data_id": "b7f2f648-c072-45f3-ae8f-44c17607f7de",
+       "version": 1
+      },
+      "host firewall after": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "299a83f2-ed72-4533-a7d0-5eeb93989880",
+       "version": 1
+      }
+     }
+    }
+   ]
+  },
+  {
+   "workflow": "fw-proof-list",
+   "workflow_id": "98b021e7-9db4-474d-89b8-29bea786017c",
+   "workflow_blob": "69dc08cad85638b1565da5ebcc40c634af961607",
+   "workflow_sha256": "42cf435d27e179cb5309b0b2aee944adca6ccdebfee89f3fe53dabcc25052678",
+   "native_run": "edf803a7-6b61-4a9d-b641-3f03b7facdbc",
+   "started": "2026-12-01T14:33:27.644Z",
+   "finished": "2026-12-01T14:33:34.089Z",
+   "inputs": {
+    "fixture": "list-int-final-2",
+    "fx": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/fixture/fx",
+    "artifacts": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts",
+    "gateway_bin": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-gateway-laravel-rust-queue",
+    "scenario": "list-all-gateway-authority",
+    "fx_root": "/tmp/fw-proof-list"
+   },
+   "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-edf803a7-6b61-4a9d-b641-3f03b7facdbc.yaml",
+   "history_export": "/tmp/spike/fw/integrated/final/list-all-gateway-authority.history",
+   "history_sha256": "501bcaa3b7b78e824760c69165c9059b52c26cd2b2ec7128ba39cfd35c36b034",
+   "validations": 105,
+   "validation_warnings": 0,
+   "setup_cleanup": [
+    {
+     "job": "fixture-up",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "fixture is ready",
+       "pass": true,
+       "expected": "steps.up.outputs.stdout.trim() == \"ready \" + inputs.fixture"
+      }
+     ],
+     "observed": {
+      "host firewall before": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "aa5d121a-42a3-4959-af2f-a3f749e0481f",
+       "version": 1
+      },
+      "up": {
+       "stdout": "ready list-int-final-2",
+       "data_id": "2a1bdf8e-7f45-403c-8d07-1fc517289433",
+       "version": 1
+      }
+     }
+    },
+    {
+     "job": "fixture-down",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "every observed request preserved the read boundary",
+       "pass": true,
+       "expected": "steps[\"read boundary\"].outputs.stdout.trim().split(\"\\n\").map(line, line.split(\" \")).all(r,\n  r.size() == 7 && r[1].matches(\"^[0-9a-f]{64}$\") && r[1] == r[2] && r[3] == \"1\" && r[4] == \"0\" &&\n  (r[5] == \"sampled\" ? r[6] in [\"none\", \"succeeded\"] : r[5] == r[6]))"
+      },
+      {
+       "step": "nothing of the fixture is left",
+       "pass": true,
+       "expected": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\""
+      },
+      {
+       "step": "the host firewall is unchanged",
+       "pass": true,
+       "expected": "steps[\"host firewall after\"].outputs.stdout.trim() == steps[\"host firewall before\"].outputs.stdout.trim()"
+      }
+     ],
+     "observed": {
+      "read boundary": {
+       "stdout": "http 5f4adaae738b4d3924a1930034de107c1a92e575d4a7a28cbe1948b53137029f 5f4adaae738b4d3924a1930034de107c1a92e575d4a7a28cbe1948b53137029f 1 0 sampled succeeded\nmcp 5f4adaae738b4d3924a1930034de107c1a92e575d4a7a28cbe1948b53137029f 5f4adaae738b4d3924a1930034de107c1a92e575d4a7a28cbe1948b53137029f 1 0 sampled none\nhttp 5f4adaae738b4d3924a1930034de107c1a92e575d4a7a28cbe1948b53137029f 5f4adaae738b4d3924a1930034de107c1a92e575d4a7a28cbe1948b53137029f 1 0 sampled succeeded",
+       "data_id": "e2c2d5e7-1b8c-442b-8732-d99029290612",
+       "version": 1
+      },
+      "down": {
+       "stdout": "down list-int-final-2 left=0",
+       "data_id": "f494f696-97eb-46e4-86a5-6331e694435b",
+       "version": 1
+      },
+      "remove stopped fixture files": {
+       "stdout": "removed list-int-final-2",
+       "data_id": "78b8acf9-4802-435a-912b-150395097efc",
+       "version": 1
+      },
+      "host firewall after": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "e2b76ac4-bc66-46d2-824f-5e9795a2ffea",
+       "version": 1
+      }
+     }
+    }
+   ]
+  },
+  {
+   "workflow": "fw-proof-list",
+   "workflow_id": "98b021e7-9db4-474d-89b8-29bea786017c",
+   "workflow_blob": "69dc08cad85638b1565da5ebcc40c634af961607",
+   "workflow_sha256": "42cf435d27e179cb5309b0b2aee944adca6ccdebfee89f3fe53dabcc25052678",
+   "native_run": "119e83ac-6df5-43f7-9ea2-4bc87e72ec2e",
+   "started": "2026-12-01T14:33:35.591Z",
+   "finished": "2026-12-01T14:33:41.142Z",
+   "inputs": {
+    "fixture": "list-int-final-3",
+    "fx": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/fixture/fx",
+    "artifacts": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts",
+    "gateway_bin": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-gateway-laravel-rust-queue",
+    "scenario": "list-one-node",
+    "fx_root": "/tmp/fw-proof-list"
+   },
+   "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-119e83ac-6df5-43f7-9ea2-4bc87e72ec2e.yaml",
+   "history_export": "/tmp/spike/fw/integrated/final/list-one-node.history",
+   "history_sha256": "153f9fe724aa221e57e4f3488d86187b87bf73cbc223766927df85de113d4c20",
+   "validations": 105,
+   "validation_warnings": 0,
+   "setup_cleanup": [
+    {
+     "job": "fixture-up",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "fixture is ready",
+       "pass": true,
+       "expected": "steps.up.outputs.stdout.trim() == \"ready \" + inputs.fixture"
+      }
+     ],
+     "observed": {
+      "host firewall before": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "34899a7f-e4ee-4c06-a3d1-9a68cb35a215",
+       "version": 1
+      },
+      "up": {
+       "stdout": "ready list-int-final-3",
+       "data_id": "98024e49-e323-4933-b17e-19f0c94fd2b7",
+       "version": 1
+      }
+     }
+    },
+    {
+     "job": "fixture-down",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "every observed request preserved the read boundary",
+       "pass": true,
+       "expected": "steps[\"read boundary\"].outputs.stdout.trim().split(\"\\n\").map(line, line.split(\" \")).all(r,\n  r.size() == 7 && r[1].matches(\"^[0-9a-f]{64}$\") && r[1] == r[2] && r[3] == \"1\" && r[4] == \"0\" &&\n  (r[5] == \"sampled\" ? r[6] in [\"none\", \"succeeded\"] : r[5] == r[6]))"
+      },
+      {
+       "step": "nothing of the fixture is left",
+       "pass": true,
+       "expected": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\""
+      },
+      {
+       "step": "the host firewall is unchanged",
+       "pass": true,
+       "expected": "steps[\"host firewall after\"].outputs.stdout.trim() == steps[\"host firewall before\"].outputs.stdout.trim()"
+      }
+     ],
+     "observed": {
+      "read boundary": {
+       "stdout": "http fd9523a308454fbe839af53075559f96b459e8fc2871f7b016ca1d89bbdb089b fd9523a308454fbe839af53075559f96b459e8fc2871f7b016ca1d89bbdb089b 1 0 sampled succeeded\nmcp fd9523a308454fbe839af53075559f96b459e8fc2871f7b016ca1d89bbdb089b fd9523a308454fbe839af53075559f96b459e8fc2871f7b016ca1d89bbdb089b 1 0 sampled none",
+       "data_id": "c849d170-f996-4fdd-89c2-87ebdd65b484",
+       "version": 1
+      },
+      "down": {
+       "stdout": "down list-int-final-3 left=0",
+       "data_id": "b03a173a-62b1-4873-a5b2-48cd6f9b18c5",
+       "version": 1
+      },
+      "remove stopped fixture files": {
+       "stdout": "removed list-int-final-3",
+       "data_id": "ce0ab548-f802-49c1-b19c-8dc0b44b7177",
+       "version": 1
+      },
+      "host firewall after": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "96f0badf-f524-4c6c-9f62-65e951b0e4a2",
+       "version": 1
+      }
+     }
+    }
+   ]
+  },
+  {
+   "workflow": "fw-proof-list",
+   "workflow_id": "98b021e7-9db4-474d-89b8-29bea786017c",
+   "workflow_blob": "69dc08cad85638b1565da5ebcc40c634af961607",
+   "workflow_sha256": "42cf435d27e179cb5309b0b2aee944adca6ccdebfee89f3fe53dabcc25052678",
+   "native_run": "263dd34f-ea7e-4865-b11e-46a51539c0cd",
+   "started": "2026-12-01T14:33:42.457Z",
+   "finished": "2026-12-01T14:33:47.830Z",
+   "inputs": {
+    "fixture": "list-int-final-4",
+    "fx": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/fixture/fx",
+    "artifacts": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts",
+    "gateway_bin": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-gateway-laravel-rust-queue",
+    "scenario": "list-node-denied",
+    "fx_root": "/tmp/fw-proof-list"
+   },
+   "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-263dd34f-ea7e-4865-b11e-46a51539c0cd.yaml",
+   "history_export": "/tmp/spike/fw/integrated/final/list-node-denied.history",
+   "history_sha256": "810b1fb9d1d403ad4c0dacf360ab11b4be8f1d19cabc6aaaedd5d8d33bc99196",
+   "validations": 105,
+   "validation_warnings": 0,
+   "setup_cleanup": [
+    {
+     "job": "fixture-up",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "fixture is ready",
+       "pass": true,
+       "expected": "steps.up.outputs.stdout.trim() == \"ready \" + inputs.fixture"
+      }
+     ],
+     "observed": {
+      "host firewall before": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "64ed61c9-0f23-4fdb-bb22-67137ad1023b",
+       "version": 1
+      },
+      "up": {
+       "stdout": "ready list-int-final-4",
+       "data_id": "d3a62a97-6bfc-4050-b01a-0db42c49fd1d",
+       "version": 1
+      }
+     }
+    },
+    {
+     "job": "fixture-down",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "every observed request preserved the read boundary",
+       "pass": true,
+       "expected": "steps[\"read boundary\"].outputs.stdout.trim().split(\"\\n\").map(line, line.split(\" \")).all(r,\n  r.size() == 7 && r[1].matches(\"^[0-9a-f]{64}$\") && r[1] == r[2] && r[3] == \"1\" && r[4] == \"0\" &&\n  (r[5] == \"sampled\" ? r[6] in [\"none\", \"succeeded\"] : r[5] == r[6]))"
+      },
+      {
+       "step": "nothing of the fixture is left",
+       "pass": true,
+       "expected": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\""
+      },
+      {
+       "step": "the host firewall is unchanged",
+       "pass": true,
+       "expected": "steps[\"host firewall after\"].outputs.stdout.trim() == steps[\"host firewall before\"].outputs.stdout.trim()"
+      }
+     ],
+     "observed": {
+      "read boundary": {
+       "stdout": "http 34970a0acb321f4d5b09ddabee9ef2b80e9579ac3f4b7a2f18bca0bb41f23a24 34970a0acb321f4d5b09ddabee9ef2b80e9579ac3f4b7a2f18bca0bb41f23a24 1 0 failed:node_access.required failed:node_access.required\nmcp 34970a0acb321f4d5b09ddabee9ef2b80e9579ac3f4b7a2f18bca0bb41f23a24 34970a0acb321f4d5b09ddabee9ef2b80e9579ac3f4b7a2f18bca0bb41f23a24 1 0 failed:node_access.required failed:node_access.required",
+       "data_id": "63bc8611-5004-4605-962b-bd393b9504b3",
+       "version": 1
+      },
+      "down": {
+       "stdout": "down list-int-final-4 left=0",
+       "data_id": "3c7028b7-8a7c-4c41-9f20-bd4c07c2833c",
+       "version": 1
+      },
+      "remove stopped fixture files": {
+       "stdout": "removed list-int-final-4",
+       "data_id": "4a4fb12f-c947-4707-a7d1-8743ce008548",
+       "version": 1
+      },
+      "host firewall after": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "d7dadd3c-b946-456f-8e47-639528ac5d8d",
+       "version": 1
+      }
+     }
+    }
+   ]
+  },
+  {
+   "workflow": "fw-proof-list",
+   "workflow_id": "98b021e7-9db4-474d-89b8-29bea786017c",
+   "workflow_blob": "69dc08cad85638b1565da5ebcc40c634af961607",
+   "workflow_sha256": "42cf435d27e179cb5309b0b2aee944adca6ccdebfee89f3fe53dabcc25052678",
+   "native_run": "996da7a6-6628-42f4-a7d5-2407e10cfe00",
+   "started": "2026-12-01T14:33:49.233Z",
+   "finished": "2026-12-01T14:33:54.787Z",
+   "inputs": {
+    "fixture": "list-int-final-5",
+    "fx": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/fixture/fx",
+    "artifacts": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts",
+    "gateway_bin": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-gateway-laravel-rust-queue",
+    "scenario": "list-no-grant",
+    "fx_root": "/tmp/fw-proof-list"
+   },
+   "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-996da7a6-6628-42f4-a7d5-2407e10cfe00.yaml",
+   "history_export": "/tmp/spike/fw/integrated/final/list-no-grant.history",
+   "history_sha256": "78d094cfebab238a6c2bf8dcb243cb589d8d72aa0132b512335c082b20914a15",
+   "validations": 105,
+   "validation_warnings": 0,
+   "setup_cleanup": [
+    {
+     "job": "fixture-up",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "fixture is ready",
+       "pass": true,
+       "expected": "steps.up.outputs.stdout.trim() == \"ready \" + inputs.fixture"
+      }
+     ],
+     "observed": {
+      "host firewall before": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "a1bfb1a1-8cf2-4715-9468-1e9950a9ddf8",
+       "version": 1
+      },
+      "up": {
+       "stdout": "ready list-int-final-5",
+       "data_id": "2a3dcc09-fbb8-4188-9211-38d37b2e6337",
+       "version": 1
+      }
+     }
+    },
+    {
+     "job": "fixture-down",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "every observed request preserved the read boundary",
+       "pass": true,
+       "expected": "steps[\"read boundary\"].outputs.stdout.trim().split(\"\\n\").map(line, line.split(\" \")).all(r,\n  r.size() == 7 && r[1].matches(\"^[0-9a-f]{64}$\") && r[1] == r[2] && r[3] == \"1\" && r[4] == \"0\" &&\n  (r[5] == \"sampled\" ? r[6] in [\"none\", \"succeeded\"] : r[5] == r[6]))"
+      },
+      {
+       "step": "nothing of the fixture is left",
+       "pass": true,
+       "expected": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\""
+      },
+      {
+       "step": "the host firewall is unchanged",
+       "pass": true,
+       "expected": "steps[\"host firewall after\"].outputs.stdout.trim() == steps[\"host firewall before\"].outputs.stdout.trim()"
+      }
+     ],
+     "observed": {
+      "read boundary": {
+       "stdout": "http 0570605f8e98ac638c5ae467161028637023a4b48b71e784d0a77dd7c6f8dc9b 0570605f8e98ac638c5ae467161028637023a4b48b71e784d0a77dd7c6f8dc9b 1 0 failed:node_access.required failed:node_access.required\nmcp 0570605f8e98ac638c5ae467161028637023a4b48b71e784d0a77dd7c6f8dc9b 0570605f8e98ac638c5ae467161028637023a4b48b71e784d0a77dd7c6f8dc9b 1 0 failed:node_access.required failed:node_access.required",
+       "data_id": "46081c75-8445-427f-9bae-e8d8fd5c358e",
+       "version": 1
+      },
+      "down": {
+       "stdout": "down list-int-final-5 left=0",
+       "data_id": "f813927b-61ea-4441-84b9-6009d0fab759",
+       "version": 1
+      },
+      "remove stopped fixture files": {
+       "stdout": "removed list-int-final-5",
+       "data_id": "b61574c5-8d3d-432d-9e94-cdee6c047343",
+       "version": 1
+      },
+      "host firewall after": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "4a77ca2b-66ef-4d24-8847-7157a2894ce4",
+       "version": 1
+      }
+     }
+    }
+   ]
+  },
+  {
+   "workflow": "fw-proof-list",
+   "workflow_id": "98b021e7-9db4-474d-89b8-29bea786017c",
+   "workflow_blob": "69dc08cad85638b1565da5ebcc40c634af961607",
+   "workflow_sha256": "42cf435d27e179cb5309b0b2aee944adca6ccdebfee89f3fe53dabcc25052678",
+   "native_run": "149e06e9-7146-4884-9b16-a829bf68c7ad",
+   "started": "2026-12-01T14:33:56.377Z",
+   "finished": "2026-12-01T14:34:02.738Z",
+   "inputs": {
+    "fixture": "list-int-final-6",
+    "fx": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/fixture/fx",
+    "artifacts": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts",
+    "gateway_bin": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-gateway-laravel-rust-queue",
+    "scenario": "list-peer-unknown",
+    "fx_root": "/tmp/fw-proof-list"
+   },
+   "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-149e06e9-7146-4884-9b16-a829bf68c7ad.yaml",
+   "history_export": "/tmp/spike/fw/integrated/final/list-peer-unknown.history",
+   "history_sha256": "2ffd9b39fd85b76c6c7d6af76ddf16c41b04fb676512c4d98f48fb832cc448e6",
+   "validations": 105,
+   "validation_warnings": 0,
+   "setup_cleanup": [
+    {
+     "job": "fixture-up",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "fixture is ready",
+       "pass": true,
+       "expected": "steps.up.outputs.stdout.trim() == \"ready \" + inputs.fixture"
+      }
+     ],
+     "observed": {
+      "host firewall before": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "f1e930d8-cdd9-45ac-889b-dda9ba8ebc7b",
+       "version": 1
+      },
+      "up": {
+       "stdout": "ready list-int-final-6",
+       "data_id": "829f3067-9546-46bb-815a-06d423e19564",
+       "version": 1
+      }
+     }
+    },
+    {
+     "job": "fixture-down",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "every observed request preserved the read boundary",
+       "pass": true,
+       "expected": "steps[\"read boundary\"].outputs.stdout.trim().split(\"\\n\").map(line, line.split(\" \")).all(r,\n  r.size() == 7 && r[1].matches(\"^[0-9a-f]{64}$\") && r[1] == r[2] && r[3] == \"1\" && r[4] == \"0\" &&\n  (r[5] == \"sampled\" ? r[6] in [\"none\", \"succeeded\"] : r[5] == r[6]))"
+      },
+      {
+       "step": "nothing of the fixture is left",
+       "pass": true,
+       "expected": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\""
+      },
+      {
+       "step": "the host firewall is unchanged",
+       "pass": true,
+       "expected": "steps[\"host firewall after\"].outputs.stdout.trim() == steps[\"host firewall before\"].outputs.stdout.trim()"
+      }
+     ],
+     "observed": {
+      "read boundary": {
+       "stdout": "http e93fb4b75fd6e45b3e50f0ae0a9642f9c85abf39e9506ddedf00adf0e0b446be e93fb4b75fd6e45b3e50f0ae0a9642f9c85abf39e9506ddedf00adf0e0b446be 1 0 failed:peer.identity_unknown failed:peer.identity_unknown\nouter e93fb4b75fd6e45b3e50f0ae0a9642f9c85abf39e9506ddedf00adf0e0b446be e93fb4b75fd6e45b3e50f0ae0a9642f9c85abf39e9506ddedf00adf0e0b446be 1 0 none none",
+       "data_id": "0e65f344-e529-4a97-90d9-9843cb934ab2",
+       "version": 1
+      },
+      "down": {
+       "stdout": "down list-int-final-6 left=0",
+       "data_id": "7880982c-d70c-446d-b64c-bb708f1589fd",
+       "version": 1
+      },
+      "remove stopped fixture files": {
+       "stdout": "removed list-int-final-6",
+       "data_id": "fc5d9c2e-8977-40a3-b9e6-552e4bfc5a86",
+       "version": 1
+      },
+      "host firewall after": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "ea8983be-45d3-4436-825a-a9a9a10c8b68",
+       "version": 1
+      }
+     }
+    }
+   ]
+  },
+  {
+   "workflow": "fw-proof-list",
+   "workflow_id": "98b021e7-9db4-474d-89b8-29bea786017c",
+   "workflow_blob": "69dc08cad85638b1565da5ebcc40c634af961607",
+   "workflow_sha256": "42cf435d27e179cb5309b0b2aee944adca6ccdebfee89f3fe53dabcc25052678",
+   "native_run": "2d90e3e1-6a82-4854-a0cf-8621ab883c4d",
+   "started": "2026-12-01T14:34:04.579Z",
+   "finished": "2026-12-01T14:34:11.723Z",
+   "inputs": {
+    "fixture": "list-int-final-7",
+    "fx": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/fixture/fx",
+    "artifacts": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts",
+    "gateway_bin": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-gateway-laravel-rust-queue",
+    "scenario": "list-node-invalid",
+    "fx_root": "/tmp/fw-proof-list"
+   },
+   "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-2d90e3e1-6a82-4854-a0cf-8621ab883c4d.yaml",
+   "history_export": "/tmp/spike/fw/integrated/final/list-node-invalid.history",
+   "history_sha256": "f59d27971e6da2126ccd004972fe08fa65c3382cccdd64d0802c2ae6115ec6c9",
+   "validations": 105,
+   "validation_warnings": 0,
+   "setup_cleanup": [
+    {
+     "job": "fixture-up",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "fixture is ready",
+       "pass": true,
+       "expected": "steps.up.outputs.stdout.trim() == \"ready \" + inputs.fixture"
+      }
+     ],
+     "observed": {
+      "host firewall before": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "c8fc53b2-fc91-4832-915f-fea4876624b5",
+       "version": 1
+      },
+      "up": {
+       "stdout": "ready list-int-final-7",
+       "data_id": "6284346c-2e3f-4f5a-96be-2bb3339e0782",
+       "version": 1
+      }
+     }
+    },
+    {
+     "job": "fixture-down",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "every observed request preserved the read boundary",
+       "pass": true,
+       "expected": "steps[\"read boundary\"].outputs.stdout.trim().split(\"\\n\").map(line, line.split(\" \")).all(r,\n  r.size() == 7 && r[1].matches(\"^[0-9a-f]{64}$\") && r[1] == r[2] && r[3] == \"1\" && r[4] == \"0\" &&\n  (r[5] == \"sampled\" ? r[6] in [\"none\", \"succeeded\"] : r[5] == r[6]))"
+      },
+      {
+       "step": "nothing of the fixture is left",
+       "pass": true,
+       "expected": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\""
+      },
+      {
+       "step": "the host firewall is unchanged",
+       "pass": true,
+       "expected": "steps[\"host firewall after\"].outputs.stdout.trim() == steps[\"host firewall before\"].outputs.stdout.trim()"
+      }
+     ],
+     "observed": {
+      "read boundary": {
+       "stdout": "schema 65a577bb0c6421238638ccf7f604ba71ed0127817317bcfde2ef033285eb92ce 65a577bb0c6421238638ccf7f604ba71ed0127817317bcfde2ef033285eb92ce 1 0 none none\nhttp 65a577bb0c6421238638ccf7f604ba71ed0127817317bcfde2ef033285eb92ce 65a577bb0c6421238638ccf7f604ba71ed0127817317bcfde2ef033285eb92ce 1 0 failed:firewall.node_id_invalid failed:firewall.node_id_invalid\nhttp 65a577bb0c6421238638ccf7f604ba71ed0127817317bcfde2ef033285eb92ce 65a577bb0c6421238638ccf7f604ba71ed0127817317bcfde2ef033285eb92ce 1 0 failed:firewall.node_id_invalid failed:firewall.node_id_invalid\nhttp 65a577bb0c6421238638ccf7f604ba71ed0127817317bcfde2ef033285eb92ce 65a577bb0c6421238638ccf7f604ba71ed0127817317bcfde2ef033285eb92ce 1 0 failed:firewall.node_id_invalid failed:firewall.node_id_invalid\nmcp 65a577bb0c6421238638ccf7f604ba71ed0127817317bcfde2ef033285eb92ce 65a577bb0c6421238638ccf7f604ba71ed0127817317bcfde2ef033285eb92ce 1 0 failed:firewall.node_id_invalid failed:firewall.node_id_invalid\nmcp 65a577bb0c6421238638ccf7f604ba71ed0127817317bcfde2ef033285eb92ce 65a577bb0c6421238638ccf7f604ba71ed0127817317bcfde2ef033285eb92ce 1 0 failed:firewall.node_id_invalid failed:firewall.node_id_invalid",
+       "data_id": "be3f8823-d1ce-492d-8ac8-3d38d69cf0b3",
+       "version": 1
+      },
+      "down": {
+       "stdout": "down list-int-final-7 left=0",
+       "data_id": "229a5eeb-f439-4039-a6ae-8df9d3fa93d0",
+       "version": 1
+      },
+      "remove stopped fixture files": {
+       "stdout": "removed list-int-final-7",
+       "data_id": "919b24e8-0c99-4748-b92f-64aacda1f244",
+       "version": 1
+      },
+      "host firewall after": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "097c07a6-1f2f-4cd6-8a5c-682ce7f96b40",
+       "version": 1
+      }
+     }
+    }
+   ]
+  },
+  {
+   "workflow": "fw-proof-list",
+   "workflow_id": "98b021e7-9db4-474d-89b8-29bea786017c",
+   "workflow_blob": "69dc08cad85638b1565da5ebcc40c634af961607",
+   "workflow_sha256": "42cf435d27e179cb5309b0b2aee944adca6ccdebfee89f3fe53dabcc25052678",
+   "native_run": "5acc5ce4-b18d-4948-8fe7-216bb2d53263",
+   "started": "2026-12-01T14:34:13.060Z",
+   "finished": "2026-12-01T14:34:18.625Z",
+   "inputs": {
+    "fixture": "list-int-final-8",
+    "fx": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/fixture/fx",
+    "artifacts": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts",
+    "gateway_bin": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-gateway-laravel-rust-queue",
+    "scenario": "list-node-unknown",
+    "fx_root": "/tmp/fw-proof-list"
+   },
+   "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-5acc5ce4-b18d-4948-8fe7-216bb2d53263.yaml",
+   "history_export": "/tmp/spike/fw/integrated/final/list-node-unknown.history",
+   "history_sha256": "5b5217a9084ba9650d19472fdcd4084f71d9cffe259e298c168266346216bfed",
+   "validations": 105,
+   "validation_warnings": 0,
+   "setup_cleanup": [
+    {
+     "job": "fixture-up",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "fixture is ready",
+       "pass": true,
+       "expected": "steps.up.outputs.stdout.trim() == \"ready \" + inputs.fixture"
+      }
+     ],
+     "observed": {
+      "host firewall before": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "941ebcbf-37a6-4013-96ae-29faca6dca90",
+       "version": 1
+      },
+      "up": {
+       "stdout": "ready list-int-final-8",
+       "data_id": "b35ce430-c731-4156-a3bd-87a30c4f9f94",
+       "version": 1
+      }
+     }
+    },
+    {
+     "job": "fixture-down",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "every observed request preserved the read boundary",
+       "pass": true,
+       "expected": "steps[\"read boundary\"].outputs.stdout.trim().split(\"\\n\").map(line, line.split(\" \")).all(r,\n  r.size() == 7 && r[1].matches(\"^[0-9a-f]{64}$\") && r[1] == r[2] && r[3] == \"1\" && r[4] == \"0\" &&\n  (r[5] == \"sampled\" ? r[6] in [\"none\", \"succeeded\"] : r[5] == r[6]))"
+      },
+      {
+       "step": "nothing of the fixture is left",
+       "pass": true,
+       "expected": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\""
+      },
+      {
+       "step": "the host firewall is unchanged",
+       "pass": true,
+       "expected": "steps[\"host firewall after\"].outputs.stdout.trim() == steps[\"host firewall before\"].outputs.stdout.trim()"
+      }
+     ],
+     "observed": {
+      "read boundary": {
+       "stdout": "http 19535226e8b103e1656c25197c8ecbb3355f133d53d4bc7c6ba69530c5d60b9f 19535226e8b103e1656c25197c8ecbb3355f133d53d4bc7c6ba69530c5d60b9f 1 0 failed:http.404 failed:http.404\nmcp 19535226e8b103e1656c25197c8ecbb3355f133d53d4bc7c6ba69530c5d60b9f 19535226e8b103e1656c25197c8ecbb3355f133d53d4bc7c6ba69530c5d60b9f 1 0 failed:http.404 failed:http.404",
+       "data_id": "7e70f497-4ca1-43a3-90a7-e9ffa2d29469",
+       "version": 1
+      },
+      "down": {
+       "stdout": "down list-int-final-8 left=0",
+       "data_id": "6ae37727-95f5-42b3-814a-df4e193a0ce8",
+       "version": 1
+      },
+      "remove stopped fixture files": {
+       "stdout": "removed list-int-final-8",
+       "data_id": "7063d168-7af9-4426-9409-9f8e8bb9a6bc",
+       "version": 1
+      },
+      "host firewall after": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "eea361ae-369c-448d-a9cd-1c1446059e18",
+       "version": 1
+      }
+     }
+    }
+   ]
+  },
+  {
+   "workflow": "fw-proof-list",
+   "workflow_id": "98b021e7-9db4-474d-89b8-29bea786017c",
+   "workflow_blob": "69dc08cad85638b1565da5ebcc40c634af961607",
+   "workflow_sha256": "42cf435d27e179cb5309b0b2aee944adca6ccdebfee89f3fe53dabcc25052678",
+   "native_run": "38b42e2d-2e83-49db-946b-cfd4912699b3",
+   "started": "2026-12-01T14:34:20.126Z",
+   "finished": "2026-12-01T14:34:25.807Z",
+   "inputs": {
+    "fixture": "list-int-final-9",
+    "fx": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/fixture/fx",
+    "artifacts": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts",
+    "gateway_bin": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-gateway-laravel-rust-queue",
+    "scenario": "list-flag-invalid",
+    "fx_root": "/tmp/fw-proof-list"
+   },
+   "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-38b42e2d-2e83-49db-946b-cfd4912699b3.yaml",
+   "history_export": "/tmp/spike/fw/integrated/final/list-flag-invalid.history",
+   "history_sha256": "68725e89a7c1f416c4d589f18f72a79c96fd0723a08f7f6bdd6e146343edc58d",
+   "validations": 105,
+   "validation_warnings": 0,
+   "setup_cleanup": [
+    {
+     "job": "fixture-up",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "fixture is ready",
+       "pass": true,
+       "expected": "steps.up.outputs.stdout.trim() == \"ready \" + inputs.fixture"
+      }
+     ],
+     "observed": {
+      "host firewall before": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "297b5f17-6394-495e-8738-1c0de9c18287",
+       "version": 1
+      },
+      "up": {
+       "stdout": "ready list-int-final-9",
+       "data_id": "a1da0b45-eef2-495b-b348-774084630955",
+       "version": 1
+      }
+     }
+    },
+    {
+     "job": "fixture-down",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "every observed request preserved the read boundary",
+       "pass": true,
+       "expected": "steps[\"read boundary\"].outputs.stdout.trim().split(\"\\n\").map(line, line.split(\" \")).all(r,\n  r.size() == 7 && r[1].matches(\"^[0-9a-f]{64}$\") && r[1] == r[2] && r[3] == \"1\" && r[4] == \"0\" &&\n  (r[5] == \"sampled\" ? r[6] in [\"none\", \"succeeded\"] : r[5] == r[6]))"
+      },
+      {
+       "step": "nothing of the fixture is left",
+       "pass": true,
+       "expected": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\""
+      },
+      {
+       "step": "the host firewall is unchanged",
+       "pass": true,
+       "expected": "steps[\"host firewall after\"].outputs.stdout.trim() == steps[\"host firewall before\"].outputs.stdout.trim()"
+      }
+     ],
+     "observed": {
+      "read boundary": {
+       "stdout": "schema b2d11638182e852bf8751adcb55f554d8a9c639001262302903b963750de0e80 b2d11638182e852bf8751adcb55f554d8a9c639001262302903b963750de0e80 1 0 none none\nhttp b2d11638182e852bf8751adcb55f554d8a9c639001262302903b963750de0e80 b2d11638182e852bf8751adcb55f554d8a9c639001262302903b963750de0e80 1 0 failed:validation.failed failed:validation.failed\nhttp b2d11638182e852bf8751adcb55f554d8a9c639001262302903b963750de0e80 b2d11638182e852bf8751adcb55f554d8a9c639001262302903b963750de0e80 1 0 failed:validation.failed failed:validation.failed\nmcp b2d11638182e852bf8751adcb55f554d8a9c639001262302903b963750de0e80 b2d11638182e852bf8751adcb55f554d8a9c639001262302903b963750de0e80 1 0 failed:validation.failed failed:validation.failed",
+       "data_id": "424af2d6-d1c3-4069-bb14-8f5e693947a7",
+       "version": 1
+      },
+      "down": {
+       "stdout": "down list-int-final-9 left=0",
+       "data_id": "db7ec11a-afa7-44b8-a8cb-fcdc75ebaef2",
+       "version": 1
+      },
+      "remove stopped fixture files": {
+       "stdout": "removed list-int-final-9",
+       "data_id": "a3ac84da-3bf8-4522-a008-9d93b5f7cb38",
+       "version": 1
+      },
+      "host firewall after": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "af59860c-ef82-4478-99bd-211f2eb4d2da",
+       "version": 1
+      }
+     }
+    }
+   ]
+  },
+  {
+   "workflow": "fw-proof-list",
+   "workflow_id": "98b021e7-9db4-474d-89b8-29bea786017c",
+   "workflow_blob": "69dc08cad85638b1565da5ebcc40c634af961607",
+   "workflow_sha256": "42cf435d27e179cb5309b0b2aee944adca6ccdebfee89f3fe53dabcc25052678",
+   "native_run": "3d33f0a9-ab3f-41ff-9502-176ac293a01f",
+   "started": "2026-12-01T14:34:27.153Z",
+   "finished": "2026-12-01T14:34:32.638Z",
+   "inputs": {
+    "fixture": "list-int-final-10",
+    "fx": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/fixture/fx",
+    "artifacts": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts",
+    "gateway_bin": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-gateway-laravel-rust-queue",
+    "scenario": "list-empty",
+    "fx_root": "/tmp/fw-proof-list"
+   },
+   "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-3d33f0a9-ab3f-41ff-9502-176ac293a01f.yaml",
+   "history_export": "/tmp/spike/fw/integrated/final/list-empty.history",
+   "history_sha256": "62a72bb09b7268dc5f657edf5471b9b64d0fdc071e2647b94d9c870199a55bde",
+   "validations": 105,
+   "validation_warnings": 0,
+   "setup_cleanup": [
+    {
+     "job": "fixture-up",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "fixture is ready",
+       "pass": true,
+       "expected": "steps.up.outputs.stdout.trim() == \"ready \" + inputs.fixture"
+      }
+     ],
+     "observed": {
+      "host firewall before": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "9a9ef631-da8a-493c-b392-5c5f97fa4d88",
+       "version": 1
+      },
+      "up": {
+       "stdout": "ready list-int-final-10",
+       "data_id": "e1cd3b3b-bb5c-4ad9-8586-d19429eaa212",
+       "version": 1
+      }
+     }
+    },
+    {
+     "job": "fixture-down",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "every observed request preserved the read boundary",
+       "pass": true,
+       "expected": "steps[\"read boundary\"].outputs.stdout.trim().split(\"\\n\").map(line, line.split(\" \")).all(r,\n  r.size() == 7 && r[1].matches(\"^[0-9a-f]{64}$\") && r[1] == r[2] && r[3] == \"1\" && r[4] == \"0\" &&\n  (r[5] == \"sampled\" ? r[6] in [\"none\", \"succeeded\"] : r[5] == r[6]))"
+      },
+      {
+       "step": "nothing of the fixture is left",
+       "pass": true,
+       "expected": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\""
+      },
+      {
+       "step": "the host firewall is unchanged",
+       "pass": true,
+       "expected": "steps[\"host firewall after\"].outputs.stdout.trim() == steps[\"host firewall before\"].outputs.stdout.trim()"
+      }
+     ],
+     "observed": {
+      "read boundary": {
+       "stdout": "http ea2de69fd6d125862f6c32adcd5a94a7108f5f793f84b2266505ffd90f1db5ff ea2de69fd6d125862f6c32adcd5a94a7108f5f793f84b2266505ffd90f1db5ff 1 0 sampled succeeded\nmcp ea2de69fd6d125862f6c32adcd5a94a7108f5f793f84b2266505ffd90f1db5ff ea2de69fd6d125862f6c32adcd5a94a7108f5f793f84b2266505ffd90f1db5ff 1 0 sampled none",
+       "data_id": "9f199566-5e70-46a8-aa47-b85e6ea7ec53",
+       "version": 1
+      },
+      "down": {
+       "stdout": "down list-int-final-10 left=0",
+       "data_id": "eae86bb5-c90a-42cb-b5c7-063ea4efe715",
+       "version": 1
+      },
+      "remove stopped fixture files": {
+       "stdout": "removed list-int-final-10",
+       "data_id": "e9de5353-52dc-4af2-bec5-d4e1c110ee8f",
+       "version": 1
+      },
+      "host firewall after": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "9605f717-5f71-407c-9d72-29618db7cbf9",
+       "version": 1
+      }
+     }
+    }
+   ]
+  },
+  {
+   "workflow": "fw-proof-list",
+   "workflow_id": "98b021e7-9db4-474d-89b8-29bea786017c",
+   "workflow_blob": "69dc08cad85638b1565da5ebcc40c634af961607",
+   "workflow_sha256": "42cf435d27e179cb5309b0b2aee944adca6ccdebfee89f3fe53dabcc25052678",
+   "native_run": "c591cf61-72af-4ca0-989b-9425715638ba",
+   "started": "2026-12-01T14:34:33.958Z",
+   "finished": "2026-12-01T14:34:38.826Z",
+   "inputs": {
+    "fixture": "list-int-final-11",
+    "fx": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/fixture/fx",
+    "artifacts": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts",
+    "gateway_bin": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-gateway-laravel-rust-queue",
+    "scenario": "list-ufw-order",
+    "fx_root": "/tmp/fw-proof-list"
+   },
+   "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-c591cf61-72af-4ca0-989b-9425715638ba.yaml",
+   "history_export": "/tmp/spike/fw/integrated/final/list-ufw-order.history",
+   "history_sha256": "043d697d7dbad2bcdd061597f89e8859ec2dd91a9ddba0db3b94275f828ca384",
+   "validations": 105,
+   "validation_warnings": 0,
+   "setup_cleanup": [
+    {
+     "job": "fixture-up",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "fixture is ready",
+       "pass": true,
+       "expected": "steps.up.outputs.stdout.trim() == \"ready \" + inputs.fixture"
+      }
+     ],
+     "observed": {
+      "host firewall before": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "6ff54491-4d1e-4471-95f2-c3b9e7355097",
+       "version": 1
+      },
+      "up": {
+       "stdout": "ready list-int-final-11",
+       "data_id": "d1698ff1-4abf-46be-b655-8e7930c8ac57",
+       "version": 1
+      }
+     }
+    },
+    {
+     "job": "fixture-down",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "every observed request preserved the read boundary",
+       "pass": true,
+       "expected": "steps[\"read boundary\"].outputs.stdout.trim().split(\"\\n\").map(line, line.split(\" \")).all(r,\n  r.size() == 7 && r[1].matches(\"^[0-9a-f]{64}$\") && r[1] == r[2] && r[3] == \"1\" && r[4] == \"0\" &&\n  (r[5] == \"sampled\" ? r[6] in [\"none\", \"succeeded\"] : r[5] == r[6]))"
+      },
+      {
+       "step": "nothing of the fixture is left",
+       "pass": true,
+       "expected": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\""
+      },
+      {
+       "step": "the host firewall is unchanged",
+       "pass": true,
+       "expected": "steps[\"host firewall after\"].outputs.stdout.trim() == steps[\"host firewall before\"].outputs.stdout.trim()"
+      }
+     ],
+     "observed": {
+      "read boundary": {
+       "stdout": "http 9ce02d9c585b87243c82f6f8a34f4ad4e0cf69b29b1ed748634246413105ca85 9ce02d9c585b87243c82f6f8a34f4ad4e0cf69b29b1ed748634246413105ca85 1 0 sampled succeeded\nmcp 9ce02d9c585b87243c82f6f8a34f4ad4e0cf69b29b1ed748634246413105ca85 9ce02d9c585b87243c82f6f8a34f4ad4e0cf69b29b1ed748634246413105ca85 1 0 sampled none",
+       "data_id": "2bb09fd3-378e-4434-81f2-b5d69ca0ee4c",
+       "version": 1
+      },
+      "down": {
+       "stdout": "down list-int-final-11 left=0",
+       "data_id": "37b27002-0bba-45b3-99ab-058beb93971a",
+       "version": 1
+      },
+      "remove stopped fixture files": {
+       "stdout": "removed list-int-final-11",
+       "data_id": "83f09fb5-81d6-4478-8620-d9e4ff7e7755",
+       "version": 1
+      },
+      "host firewall after": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "30be8dd2-2c39-4c21-b5cd-a3cbc727638f",
+       "version": 1
+      }
+     }
+    }
+   ]
+  },
+  {
+   "workflow": "fw-proof-list",
+   "workflow_id": "98b021e7-9db4-474d-89b8-29bea786017c",
+   "workflow_blob": "69dc08cad85638b1565da5ebcc40c634af961607",
+   "workflow_sha256": "42cf435d27e179cb5309b0b2aee944adca6ccdebfee89f3fe53dabcc25052678",
+   "native_run": "ad5b69ec-1bbb-4a21-9f72-ef06f37c57e7",
+   "started": "2026-12-01T14:34:40.217Z",
+   "finished": "2026-12-01T14:34:45.510Z",
+   "inputs": {
+    "fixture": "list-int-final-12",
+    "fx": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/fixture/fx",
+    "artifacts": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts",
+    "gateway_bin": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-gateway-laravel-rust-queue",
+    "scenario": "list-row-fields",
+    "fx_root": "/tmp/fw-proof-list"
+   },
+   "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-ad5b69ec-1bbb-4a21-9f72-ef06f37c57e7.yaml",
+   "history_export": "/tmp/spike/fw/integrated/final/list-row-fields.history",
+   "history_sha256": "1b638f9f45fb84f398b6da1b4b08aec04b2dde9643c8fd22af22a9d5ef512d41",
+   "validations": 105,
+   "validation_warnings": 0,
+   "setup_cleanup": [
+    {
+     "job": "fixture-up",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "fixture is ready",
+       "pass": true,
+       "expected": "steps.up.outputs.stdout.trim() == \"ready \" + inputs.fixture"
+      }
+     ],
+     "observed": {
+      "host firewall before": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "475cfc4e-7b53-4382-a540-bce99a59d100",
+       "version": 1
+      },
+      "up": {
+       "stdout": "ready list-int-final-12",
+       "data_id": "f2652f29-798b-42d5-a518-f68b95a9b641",
+       "version": 1
+      }
+     }
+    },
+    {
+     "job": "fixture-down",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "every observed request preserved the read boundary",
+       "pass": true,
+       "expected": "steps[\"read boundary\"].outputs.stdout.trim().split(\"\\n\").map(line, line.split(\" \")).all(r,\n  r.size() == 7 && r[1].matches(\"^[0-9a-f]{64}$\") && r[1] == r[2] && r[3] == \"1\" && r[4] == \"0\" &&\n  (r[5] == \"sampled\" ? r[6] in [\"none\", \"succeeded\"] : r[5] == r[6]))"
+      },
+      {
+       "step": "nothing of the fixture is left",
+       "pass": true,
+       "expected": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\""
+      },
+      {
+       "step": "the host firewall is unchanged",
+       "pass": true,
+       "expected": "steps[\"host firewall after\"].outputs.stdout.trim() == steps[\"host firewall before\"].outputs.stdout.trim()"
+      }
+     ],
+     "observed": {
+      "read boundary": {
+       "stdout": "http aebb543bc5fafe1d469601b54d44652769a94fd617ec26a994528b48feced07c aebb543bc5fafe1d469601b54d44652769a94fd617ec26a994528b48feced07c 1 0 sampled succeeded\nmcp aebb543bc5fafe1d469601b54d44652769a94fd617ec26a994528b48feced07c aebb543bc5fafe1d469601b54d44652769a94fd617ec26a994528b48feced07c 1 0 sampled none",
+       "data_id": "d8d12994-5e56-47b2-becd-64600f855e64",
+       "version": 1
+      },
+      "down": {
+       "stdout": "down list-int-final-12 left=0",
+       "data_id": "df0d90f8-a065-43d0-bd10-2914e2529c26",
+       "version": 1
+      },
+      "remove stopped fixture files": {
+       "stdout": "removed list-int-final-12",
+       "data_id": "e3df355d-f45a-40d0-a743-603a626a3228",
+       "version": 1
+      },
+      "host firewall after": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "d16abdda-9a3b-47de-aa25-5d6e7c3a1cc8",
+       "version": 1
+      }
+     }
+    }
+   ]
+  },
+  {
+   "workflow": "fw-proof-list",
+   "workflow_id": "98b021e7-9db4-474d-89b8-29bea786017c",
+   "workflow_blob": "69dc08cad85638b1565da5ebcc40c634af961607",
+   "workflow_sha256": "42cf435d27e179cb5309b0b2aee944adca6ccdebfee89f3fe53dabcc25052678",
+   "native_run": "2b09dad3-c556-4f6b-bdb1-7eebb10cd8d6",
+   "started": "2026-12-01T14:34:46.873Z",
+   "finished": "2026-12-01T14:34:52.038Z",
+   "inputs": {
+    "fixture": "list-int-final-13",
+    "fx": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/fixture/fx",
+    "artifacts": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts",
+    "gateway_bin": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-gateway-laravel-rust-queue",
+    "scenario": "list-managed",
+    "fx_root": "/tmp/fw-proof-list"
+   },
+   "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-2b09dad3-c556-4f6b-bdb1-7eebb10cd8d6.yaml",
+   "history_export": "/tmp/spike/fw/integrated/final/list-managed.history",
+   "history_sha256": "8fac2a244428e10fa6f0314631b458ac25d95b76452b78210a119c3bac943116",
+   "validations": 105,
+   "validation_warnings": 0,
+   "setup_cleanup": [
+    {
+     "job": "fixture-up",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "fixture is ready",
+       "pass": true,
+       "expected": "steps.up.outputs.stdout.trim() == \"ready \" + inputs.fixture"
+      }
+     ],
+     "observed": {
+      "host firewall before": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "730b328c-3719-4b93-9835-f3ace705f64d",
+       "version": 1
+      },
+      "up": {
+       "stdout": "ready list-int-final-13",
+       "data_id": "5d3b7c1c-eee3-4a79-82c6-7cd0709ec838",
+       "version": 1
+      }
+     }
+    },
+    {
+     "job": "fixture-down",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "every observed request preserved the read boundary",
+       "pass": true,
+       "expected": "steps[\"read boundary\"].outputs.stdout.trim().split(\"\\n\").map(line, line.split(\" \")).all(r,\n  r.size() == 7 && r[1].matches(\"^[0-9a-f]{64}$\") && r[1] == r[2] && r[3] == \"1\" && r[4] == \"0\" &&\n  (r[5] == \"sampled\" ? r[6] in [\"none\", \"succeeded\"] : r[5] == r[6]))"
+      },
+      {
+       "step": "nothing of the fixture is left",
+       "pass": true,
+       "expected": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\""
+      },
+      {
+       "step": "the host firewall is unchanged",
+       "pass": true,
+       "expected": "steps[\"host firewall after\"].outputs.stdout.trim() == steps[\"host firewall before\"].outputs.stdout.trim()"
+      }
+     ],
+     "observed": {
+      "read boundary": {
+       "stdout": "http 1b33888ae32606adf4befc5f5ef17ea8e0f23e7b16fae2aabd492ff3df0e48ce 1b33888ae32606adf4befc5f5ef17ea8e0f23e7b16fae2aabd492ff3df0e48ce 1 0 sampled succeeded\nmcp 1b33888ae32606adf4befc5f5ef17ea8e0f23e7b16fae2aabd492ff3df0e48ce 1b33888ae32606adf4befc5f5ef17ea8e0f23e7b16fae2aabd492ff3df0e48ce 1 0 sampled none",
+       "data_id": "6336abd1-47f8-4ea6-895b-0f9b5c088a31",
+       "version": 1
+      },
+      "down": {
+       "stdout": "down list-int-final-13 left=0",
+       "data_id": "28f083f1-73f3-455a-bade-b9a171d09fea",
+       "version": 1
+      },
+      "remove stopped fixture files": {
+       "stdout": "removed list-int-final-13",
+       "data_id": "016283fa-b7c7-4c8f-a7e2-77f9509edb90",
+       "version": 1
+      },
+      "host firewall after": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "2ee35359-1ab6-4330-8a6d-816c77d865aa",
+       "version": 1
+      }
+     }
+    }
+   ]
+  },
+  {
+   "workflow": "fw-proof-list",
+   "workflow_id": "98b021e7-9db4-474d-89b8-29bea786017c",
+   "workflow_blob": "69dc08cad85638b1565da5ebcc40c634af961607",
+   "workflow_sha256": "42cf435d27e179cb5309b0b2aee944adca6ccdebfee89f3fe53dabcc25052678",
+   "native_run": "2008eb60-f234-47da-bdaf-9b99e97edb7a",
+   "started": "2026-12-01T14:34:53.450Z",
+   "finished": "2026-12-01T14:34:58.403Z",
+   "inputs": {
+    "fixture": "list-int-final-14",
+    "fx": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/fixture/fx",
+    "artifacts": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts",
+    "gateway_bin": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-gateway-laravel-rust-queue",
+    "scenario": "list-live-unverifiable",
+    "fx_root": "/tmp/fw-proof-list"
+   },
+   "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-2008eb60-f234-47da-bdaf-9b99e97edb7a.yaml",
+   "history_export": "/tmp/spike/fw/integrated/final/list-live-unverifiable.history",
+   "history_sha256": "74ac9812417f191dd95236e04c76d4e099e34ed4bfe1df7372ad42726f90d787",
+   "validations": 105,
+   "validation_warnings": 0,
+   "setup_cleanup": [
+    {
+     "job": "fixture-up",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "fixture is ready",
+       "pass": true,
+       "expected": "steps.up.outputs.stdout.trim() == \"ready \" + inputs.fixture"
+      }
+     ],
+     "observed": {
+      "host firewall before": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "ef276474-91ca-40e7-9489-9384ad5467df",
+       "version": 1
+      },
+      "up": {
+       "stdout": "ready list-int-final-14",
+       "data_id": "eccc5989-5601-4b8b-b83f-fa896125a386",
+       "version": 1
+      }
+     }
+    },
+    {
+     "job": "fixture-down",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "every observed request preserved the read boundary",
+       "pass": true,
+       "expected": "steps[\"read boundary\"].outputs.stdout.trim().split(\"\\n\").map(line, line.split(\" \")).all(r,\n  r.size() == 7 && r[1].matches(\"^[0-9a-f]{64}$\") && r[1] == r[2] && r[3] == \"1\" && r[4] == \"0\" &&\n  (r[5] == \"sampled\" ? r[6] in [\"none\", \"succeeded\"] : r[5] == r[6]))"
+      },
+      {
+       "step": "nothing of the fixture is left",
+       "pass": true,
+       "expected": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\""
+      },
+      {
+       "step": "the host firewall is unchanged",
+       "pass": true,
+       "expected": "steps[\"host firewall after\"].outputs.stdout.trim() == steps[\"host firewall before\"].outputs.stdout.trim()"
+      }
+     ],
+     "observed": {
+      "read boundary": {
+       "stdout": "http d042ab93e7850a49ca013feacdda4237ba5c43332107552ef9800829edf0be70 d042ab93e7850a49ca013feacdda4237ba5c43332107552ef9800829edf0be70 1 0 sampled succeeded\nmcp d042ab93e7850a49ca013feacdda4237ba5c43332107552ef9800829edf0be70 d042ab93e7850a49ca013feacdda4237ba5c43332107552ef9800829edf0be70 1 0 sampled none",
+       "data_id": "33785eaa-715b-4e92-97e1-9571f3c5f443",
+       "version": 1
+      },
+      "down": {
+       "stdout": "down list-int-final-14 left=0",
+       "data_id": "f92c94ec-553c-49b4-a51c-5486d0a4a773",
+       "version": 1
+      },
+      "remove stopped fixture files": {
+       "stdout": "removed list-int-final-14",
+       "data_id": "e6bd0230-cd08-4125-995f-49d664e5edf9",
+       "version": 1
+      },
+      "host firewall after": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "3f105c96-e28c-4df8-9e58-1cf34959d86f",
+       "version": 1
+      }
+     }
+    }
+   ]
+  },
+  {
+   "workflow": "fw-proof-list",
+   "workflow_id": "98b021e7-9db4-474d-89b8-29bea786017c",
+   "workflow_blob": "69dc08cad85638b1565da5ebcc40c634af961607",
+   "workflow_sha256": "42cf435d27e179cb5309b0b2aee944adca6ccdebfee89f3fe53dabcc25052678",
+   "native_run": "bcd12dd4-0980-4127-8c55-081a82d1385a",
+   "started": "2026-12-01T14:34:59.718Z",
+   "finished": "2026-12-01T14:35:07.031Z",
+   "inputs": {
+    "fixture": "list-int-final-15",
+    "fx": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/fixture/fx",
+    "artifacts": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts",
+    "gateway_bin": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-gateway-laravel-rust-queue",
+    "scenario": "list-live-exact-missing-unmanaged",
+    "fx_root": "/tmp/fw-proof-list"
+   },
+   "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-bcd12dd4-0980-4127-8c55-081a82d1385a.yaml",
+   "history_export": "/tmp/spike/fw/integrated/final/list-live-exact-missing-unmanaged.history",
+   "history_sha256": "08f60c3566cddbf64de836eb63dcc0ade2c7fe51fac37de853c010f4837f2060",
+   "validations": 105,
+   "validation_warnings": 0,
+   "setup_cleanup": [
+    {
+     "job": "fixture-up",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "fixture is ready",
+       "pass": true,
+       "expected": "steps.up.outputs.stdout.trim() == \"ready \" + inputs.fixture"
+      }
+     ],
+     "observed": {
+      "host firewall before": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "8b1c21cb-e835-47b8-8fed-0de3dd8570a5",
+       "version": 1
+      },
+      "up": {
+       "stdout": "ready list-int-final-15",
+       "data_id": "eec1ab9d-2363-4434-8ead-3c926b8f40fc",
+       "version": 1
+      }
+     }
+    },
+    {
+     "job": "fixture-down",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "every observed request preserved the read boundary",
+       "pass": true,
+       "expected": "steps[\"read boundary\"].outputs.stdout.trim().split(\"\\n\").map(line, line.split(\" \")).all(r,\n  r.size() == 7 && r[1].matches(\"^[0-9a-f]{64}$\") && r[1] == r[2] && r[3] == \"1\" && r[4] == \"0\" &&\n  (r[5] == \"sampled\" ? r[6] in [\"none\", \"succeeded\"] : r[5] == r[6]))"
+      },
+      {
+       "step": "nothing of the fixture is left",
+       "pass": true,
+       "expected": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\""
+      },
+      {
+       "step": "the host firewall is unchanged",
+       "pass": true,
+       "expected": "steps[\"host firewall after\"].outputs.stdout.trim() == steps[\"host firewall before\"].outputs.stdout.trim()"
+      }
+     ],
+     "observed": {
+      "read boundary": {
+       "stdout": "http d1f8594367a7f215583689d004cabd9e51931cda2b972261c5c731db32afe1de d1f8594367a7f215583689d004cabd9e51931cda2b972261c5c731db32afe1de 1 0 sampled succeeded\nmcp d1f8594367a7f215583689d004cabd9e51931cda2b972261c5c731db32afe1de d1f8594367a7f215583689d004cabd9e51931cda2b972261c5c731db32afe1de 1 0 sampled none",
+       "data_id": "ddc2e530-3ccc-4ac6-af0a-59f9cf186bb2",
+       "version": 1
+      },
+      "down": {
+       "stdout": "down list-int-final-15 left=0",
+       "data_id": "73813c7f-52d3-4c46-8b99-585be4beae1e",
+       "version": 1
+      },
+      "remove stopped fixture files": {
+       "stdout": "removed list-int-final-15",
+       "data_id": "5a699e8c-a5bd-4faf-b4ee-86833afa88c9",
+       "version": 1
+      },
+      "host firewall after": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "996a2805-82a3-4992-b800-a458da660155",
+       "version": 1
+      }
+     }
+    }
+   ]
+  },
+  {
+   "workflow": "fw-proof-list",
+   "workflow_id": "98b021e7-9db4-474d-89b8-29bea786017c",
+   "workflow_blob": "69dc08cad85638b1565da5ebcc40c634af961607",
+   "workflow_sha256": "42cf435d27e179cb5309b0b2aee944adca6ccdebfee89f3fe53dabcc25052678",
+   "native_run": "5eff7342-0216-4377-99d2-60d48daa3ca5",
+   "started": "2026-12-01T14:35:08.405Z",
+   "finished": "2026-12-01T14:35:14.455Z",
+   "inputs": {
+    "fixture": "list-int-final-16",
+    "fx": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/fixture/fx",
+    "artifacts": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts",
+    "gateway_bin": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-gateway-laravel-rust-queue",
+    "scenario": "list-live-label-drift",
+    "fx_root": "/tmp/fw-proof-list"
+   },
+   "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-5eff7342-0216-4377-99d2-60d48daa3ca5.yaml",
+   "history_export": "/tmp/spike/fw/integrated/final/list-live-label-drift.history",
+   "history_sha256": "bb1247d32a33feeb74302dc4c4fdd5c6db134a90d2a7e29e99d88dc922c6b935",
+   "validations": 105,
+   "validation_warnings": 0,
+   "setup_cleanup": [
+    {
+     "job": "fixture-up",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "fixture is ready",
+       "pass": true,
+       "expected": "steps.up.outputs.stdout.trim() == \"ready \" + inputs.fixture"
+      }
+     ],
+     "observed": {
+      "host firewall before": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "212b3e15-2faa-46a6-bf7e-7b402ea18c22",
+       "version": 1
+      },
+      "up": {
+       "stdout": "ready list-int-final-16",
+       "data_id": "f563d013-b755-468c-a785-c5b1d7c65db8",
+       "version": 1
+      }
+     }
+    },
+    {
+     "job": "fixture-down",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "every observed request preserved the read boundary",
+       "pass": true,
+       "expected": "steps[\"read boundary\"].outputs.stdout.trim().split(\"\\n\").map(line, line.split(\" \")).all(r,\n  r.size() == 7 && r[1].matches(\"^[0-9a-f]{64}$\") && r[1] == r[2] && r[3] == \"1\" && r[4] == \"0\" &&\n  (r[5] == \"sampled\" ? r[6] in [\"none\", \"succeeded\"] : r[5] == r[6]))"
+      },
+      {
+       "step": "nothing of the fixture is left",
+       "pass": true,
+       "expected": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\""
+      },
+      {
+       "step": "the host firewall is unchanged",
+       "pass": true,
+       "expected": "steps[\"host firewall after\"].outputs.stdout.trim() == steps[\"host firewall before\"].outputs.stdout.trim()"
+      }
+     ],
+     "observed": {
+      "read boundary": {
+       "stdout": "http 20190a9b70dff63130da90f376eec34246d0b01df82e2d498a9eb9616a001c85 20190a9b70dff63130da90f376eec34246d0b01df82e2d498a9eb9616a001c85 1 0 sampled succeeded\nmcp 20190a9b70dff63130da90f376eec34246d0b01df82e2d498a9eb9616a001c85 20190a9b70dff63130da90f376eec34246d0b01df82e2d498a9eb9616a001c85 1 0 sampled none\nhttp c60e080c66f7268998bba74e9230ddd0040f7e5a3989b0ebce8bc7d134d7762a c60e080c66f7268998bba74e9230ddd0040f7e5a3989b0ebce8bc7d134d7762a 1 0 sampled none\nmcp c60e080c66f7268998bba74e9230ddd0040f7e5a3989b0ebce8bc7d134d7762a c60e080c66f7268998bba74e9230ddd0040f7e5a3989b0ebce8bc7d134d7762a 1 0 sampled none",
+       "data_id": "ec5cbd3d-0dca-47fc-b838-53d84003ded3",
+       "version": 1
+      },
+      "down": {
+       "stdout": "down list-int-final-16 left=0",
+       "data_id": "62de8012-5074-4edc-84c8-917a1c4036a5",
+       "version": 1
+      },
+      "remove stopped fixture files": {
+       "stdout": "removed list-int-final-16",
+       "data_id": "11c5e456-1979-4a24-a13a-a9c0b91be6e4",
+       "version": 1
+      },
+      "host firewall after": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "abafce4a-40b0-426c-8a68-af718373b06c",
+       "version": 1
+      }
+     }
+    }
+   ]
+  },
+  {
+   "workflow": "fw-proof-list",
+   "workflow_id": "98b021e7-9db4-474d-89b8-29bea786017c",
+   "workflow_blob": "69dc08cad85638b1565da5ebcc40c634af961607",
+   "workflow_sha256": "42cf435d27e179cb5309b0b2aee944adca6ccdebfee89f3fe53dabcc25052678",
+   "native_run": "dc8fd559-8569-4e2c-91e1-d3430f1f7b76",
+   "started": "2026-12-01T14:35:16.076Z",
+   "finished": "2026-12-01T14:35:21.785Z",
+   "inputs": {
+    "fixture": "list-int-final-17",
+    "fx": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/fixture/fx",
+    "artifacts": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts",
+    "gateway_bin": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-gateway-laravel-rust-queue",
+    "scenario": "list-live-inactive-absent",
+    "fx_root": "/tmp/fw-proof-list"
+   },
+   "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-dc8fd559-8569-4e2c-91e1-d3430f1f7b76.yaml",
+   "history_export": "/tmp/spike/fw/integrated/final/list-live-inactive-absent.history",
+   "history_sha256": "8e059b1f0a4b2328d164cef3415720440136a1893a0e429862831fe7d4236e83",
+   "validations": 105,
+   "validation_warnings": 0,
+   "setup_cleanup": [
+    {
+     "job": "fixture-up",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "fixture is ready",
+       "pass": true,
+       "expected": "steps.up.outputs.stdout.trim() == \"ready \" + inputs.fixture"
+      }
+     ],
+     "observed": {
+      "host firewall before": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "a6491977-e205-4d87-b6cd-b2cd43a49f46",
+       "version": 1
+      },
+      "up": {
+       "stdout": "ready list-int-final-17",
+       "data_id": "3bc9d522-d5d2-40af-b24f-6fd838351919",
+       "version": 1
+      }
+     }
+    },
+    {
+     "job": "fixture-down",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "every observed request preserved the read boundary",
+       "pass": true,
+       "expected": "steps[\"read boundary\"].outputs.stdout.trim().split(\"\\n\").map(line, line.split(\" \")).all(r,\n  r.size() == 7 && r[1].matches(\"^[0-9a-f]{64}$\") && r[1] == r[2] && r[3] == \"1\" && r[4] == \"0\" &&\n  (r[5] == \"sampled\" ? r[6] in [\"none\", \"succeeded\"] : r[5] == r[6]))"
+      },
+      {
+       "step": "nothing of the fixture is left",
+       "pass": true,
+       "expected": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\""
+      },
+      {
+       "step": "the host firewall is unchanged",
+       "pass": true,
+       "expected": "steps[\"host firewall after\"].outputs.stdout.trim() == steps[\"host firewall before\"].outputs.stdout.trim()"
+      }
+     ],
+     "observed": {
+      "read boundary": {
+       "stdout": "http c6df7807f05f2f7897bb30f2bfab9f9e7877cc843734207552f965751b7aff9f c6df7807f05f2f7897bb30f2bfab9f9e7877cc843734207552f965751b7aff9f 1 0 sampled succeeded\nmcp c6df7807f05f2f7897bb30f2bfab9f9e7877cc843734207552f965751b7aff9f c6df7807f05f2f7897bb30f2bfab9f9e7877cc843734207552f965751b7aff9f 1 0 sampled none\nhttp f35ff8d4ed92e7645859bf44a788503257233cfa85969416ebd55eef290af5a9 f35ff8d4ed92e7645859bf44a788503257233cfa85969416ebd55eef290af5a9 1 0 sampled none\nmcp f35ff8d4ed92e7645859bf44a788503257233cfa85969416ebd55eef290af5a9 f35ff8d4ed92e7645859bf44a788503257233cfa85969416ebd55eef290af5a9 1 0 sampled none",
+       "data_id": "1634ef67-f588-42d5-9f68-cf1de9f3b1e5",
+       "version": 1
+      },
+      "down": {
+       "stdout": "down list-int-final-17 left=0",
+       "data_id": "a9d9f5d8-22c5-4b18-83f6-65ab7485c86f",
+       "version": 1
+      },
+      "remove stopped fixture files": {
+       "stdout": "removed list-int-final-17",
+       "data_id": "f3066a0c-4ee5-43ae-a73a-060309b5a60d",
+       "version": 1
+      },
+      "host firewall after": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "c4ab05f8-9d56-4c60-b11d-432145b9f896",
+       "version": 1
+      }
+     }
+    }
+   ]
+  },
+  {
+   "workflow": "fw-proof-list",
+   "workflow_id": "98b021e7-9db4-474d-89b8-29bea786017c",
+   "workflow_blob": "69dc08cad85638b1565da5ebcc40c634af961607",
+   "workflow_sha256": "42cf435d27e179cb5309b0b2aee944adca6ccdebfee89f3fe53dabcc25052678",
+   "native_run": "5b9d29db-f51a-41a3-92d5-63f955be7ec1",
+   "started": "2026-12-01T14:35:23.061Z",
+   "finished": "2026-12-01T14:35:28.132Z",
+   "inputs": {
+    "fixture": "list-int-final-18",
+    "fx": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/fixture/fx",
+    "artifacts": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts",
+    "gateway_bin": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-gateway-laravel-rust-queue",
+    "scenario": "list-live-non-linux",
+    "fx_root": "/tmp/fw-proof-list"
+   },
+   "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-5b9d29db-f51a-41a3-92d5-63f955be7ec1.yaml",
+   "history_export": "/tmp/spike/fw/integrated/final/list-live-non-linux.history",
+   "history_sha256": "6e1fa9176f0f66af52c27dd63db0aa4ab499399b0ee48ae5c1aa41c80084b9bc",
+   "validations": 105,
+   "validation_warnings": 0,
+   "setup_cleanup": [
+    {
+     "job": "fixture-up",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "fixture is ready",
+       "pass": true,
+       "expected": "steps.up.outputs.stdout.trim() == \"ready \" + inputs.fixture"
+      }
+     ],
+     "observed": {
+      "host firewall before": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "b3b6fb27-bea3-4dc9-b6f4-e8e773e896f7",
+       "version": 1
+      },
+      "up": {
+       "stdout": "ready list-int-final-18",
+       "data_id": "f79bac64-63b5-41b0-842e-395fb2c6d047",
+       "version": 1
+      }
+     }
+    },
+    {
+     "job": "fixture-down",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "every observed request preserved the read boundary",
+       "pass": true,
+       "expected": "steps[\"read boundary\"].outputs.stdout.trim().split(\"\\n\").map(line, line.split(\" \")).all(r,\n  r.size() == 7 && r[1].matches(\"^[0-9a-f]{64}$\") && r[1] == r[2] && r[3] == \"1\" && r[4] == \"0\" &&\n  (r[5] == \"sampled\" ? r[6] in [\"none\", \"succeeded\"] : r[5] == r[6]))"
+      },
+      {
+       "step": "nothing of the fixture is left",
+       "pass": true,
+       "expected": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\""
+      },
+      {
+       "step": "the host firewall is unchanged",
+       "pass": true,
+       "expected": "steps[\"host firewall after\"].outputs.stdout.trim() == steps[\"host firewall before\"].outputs.stdout.trim()"
+      }
+     ],
+     "observed": {
+      "read boundary": {
+       "stdout": "http f202c356fd8209d3fe56b564e25cf9ed3e422e40d573f60d9dcfd3330bf20d33 f202c356fd8209d3fe56b564e25cf9ed3e422e40d573f60d9dcfd3330bf20d33 1 0 sampled succeeded\nmcp f202c356fd8209d3fe56b564e25cf9ed3e422e40d573f60d9dcfd3330bf20d33 f202c356fd8209d3fe56b564e25cf9ed3e422e40d573f60d9dcfd3330bf20d33 1 0 sampled none",
+       "data_id": "8e2f8935-f837-4bed-85a8-c03419c5bc48",
+       "version": 1
+      },
+      "down": {
+       "stdout": "down list-int-final-18 left=0",
+       "data_id": "aaad1c0e-67f7-49ed-a46a-f58dcd9e1e0b",
+       "version": 1
+      },
+      "remove stopped fixture files": {
+       "stdout": "removed list-int-final-18",
+       "data_id": "1ab3a6f5-76b1-48ca-9f0e-6109e7bdd7c5",
+       "version": 1
+      },
+      "host firewall after": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "9c8a55ff-a073-496c-a85d-5d0faf540f2c",
+       "version": 1
+      }
+     }
+    }
+   ]
+  },
+  {
+   "workflow": "fw-proof-list",
+   "workflow_id": "98b021e7-9db4-474d-89b8-29bea786017c",
+   "workflow_blob": "69dc08cad85638b1565da5ebcc40c634af961607",
+   "workflow_sha256": "42cf435d27e179cb5309b0b2aee944adca6ccdebfee89f3fe53dabcc25052678",
+   "native_run": "12c1c2e9-0001-4fd9-b533-2ddb67c34a13",
+   "started": "2026-12-01T14:35:29.443Z",
+   "finished": "2026-12-01T14:35:34.805Z",
+   "inputs": {
+    "fixture": "list-int-final-19",
+    "fx": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/fixture/fx",
+    "artifacts": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts",
+    "gateway_bin": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-gateway-laravel-rust-queue",
+    "scenario": "list-live-agent-offline",
+    "fx_root": "/tmp/fw-proof-list"
+   },
+   "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-12c1c2e9-0001-4fd9-b533-2ddb67c34a13.yaml",
+   "history_export": "/tmp/spike/fw/integrated/final/list-live-agent-offline.history",
+   "history_sha256": "7b62777d8596810a2f36b1aa7ddb11083e7780d2f4b0d31163f3dc2e3da1e976",
+   "validations": 105,
+   "validation_warnings": 0,
+   "setup_cleanup": [
+    {
+     "job": "fixture-up",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "fixture is ready",
+       "pass": true,
+       "expected": "steps.up.outputs.stdout.trim() == \"ready \" + inputs.fixture"
+      }
+     ],
+     "observed": {
+      "host firewall before": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "54339c17-e629-40d0-a9b6-f083e01867bd",
+       "version": 1
+      },
+      "up": {
+       "stdout": "ready list-int-final-19",
+       "data_id": "b85d698e-e749-4a65-a56e-5f8b975e33a3",
+       "version": 1
+      }
+     }
+    },
+    {
+     "job": "fixture-down",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "every observed request preserved the read boundary",
+       "pass": true,
+       "expected": "steps[\"read boundary\"].outputs.stdout.trim().split(\"\\n\").map(line, line.split(\" \")).all(r,\n  r.size() == 7 && r[1].matches(\"^[0-9a-f]{64}$\") && r[1] == r[2] && r[3] == \"1\" && r[4] == \"0\" &&\n  (r[5] == \"sampled\" ? r[6] in [\"none\", \"succeeded\"] : r[5] == r[6]))"
+      },
+      {
+       "step": "nothing of the fixture is left",
+       "pass": true,
+       "expected": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\""
+      },
+      {
+       "step": "the host firewall is unchanged",
+       "pass": true,
+       "expected": "steps[\"host firewall after\"].outputs.stdout.trim() == steps[\"host firewall before\"].outputs.stdout.trim()"
+      }
+     ],
+     "observed": {
+      "read boundary": {
+       "stdout": "http 2c4d25f19b06911dfea61445d963ec2a7b524752814d64451101651f724bfaeb 2c4d25f19b06911dfea61445d963ec2a7b524752814d64451101651f724bfaeb 1 0 sampled succeeded\nmcp 2c4d25f19b06911dfea61445d963ec2a7b524752814d64451101651f724bfaeb 2c4d25f19b06911dfea61445d963ec2a7b524752814d64451101651f724bfaeb 1 0 sampled none",
+       "data_id": "f424fa20-0261-4f49-9f48-e4787f351ad4",
+       "version": 1
+      },
+      "down": {
+       "stdout": "down list-int-final-19 left=0",
+       "data_id": "7042fa15-9ece-469f-b055-c50d8b7ee4c7",
+       "version": 1
+      },
+      "remove stopped fixture files": {
+       "stdout": "removed list-int-final-19",
+       "data_id": "d692cfea-a1b1-4593-a86f-52cbca50b2c7",
+       "version": 1
+      },
+      "host firewall after": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "809764fd-4320-4de6-94aa-7d8984f0c9d8",
+       "version": 1
+      }
+     }
+    }
+   ]
+  },
+  {
+   "workflow": "fw-proof-list",
+   "workflow_id": "98b021e7-9db4-474d-89b8-29bea786017c",
+   "workflow_blob": "69dc08cad85638b1565da5ebcc40c634af961607",
+   "workflow_sha256": "42cf435d27e179cb5309b0b2aee944adca6ccdebfee89f3fe53dabcc25052678",
+   "native_run": "67b0047e-0997-4472-81e9-6a82f32a95fb",
+   "started": "2026-12-01T14:35:36.371Z",
+   "finished": "2026-12-01T14:35:41.896Z",
+   "inputs": {
+    "fixture": "list-int-final-20",
+    "fx": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/fixture/fx",
+    "artifacts": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts",
+    "gateway_bin": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-gateway-laravel-rust-queue",
+    "scenario": "list-managed-live-combined",
+    "fx_root": "/tmp/fw-proof-list"
+   },
+   "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-67b0047e-0997-4472-81e9-6a82f32a95fb.yaml",
+   "history_export": "/tmp/spike/fw/integrated/final/list-managed-live-combined.history",
+   "history_sha256": "110d6c6fb68ad05540b972559345a7c2f85735d4f54a4a76874a2a5c351c41f2",
+   "validations": 105,
+   "validation_warnings": 0,
+   "setup_cleanup": [
+    {
+     "job": "fixture-up",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "fixture is ready",
+       "pass": true,
+       "expected": "steps.up.outputs.stdout.trim() == \"ready \" + inputs.fixture"
+      }
+     ],
+     "observed": {
+      "host firewall before": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "03c5b38d-9d59-4739-be9f-6eed59655634",
+       "version": 1
+      },
+      "up": {
+       "stdout": "ready list-int-final-20",
+       "data_id": "4418811b-0e47-4d77-b287-8f61a5928747",
+       "version": 1
+      }
+     }
+    },
+    {
+     "job": "fixture-down",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "every observed request preserved the read boundary",
+       "pass": true,
+       "expected": "steps[\"read boundary\"].outputs.stdout.trim().split(\"\\n\").map(line, line.split(\" \")).all(r,\n  r.size() == 7 && r[1].matches(\"^[0-9a-f]{64}$\") && r[1] == r[2] && r[3] == \"1\" && r[4] == \"0\" &&\n  (r[5] == \"sampled\" ? r[6] in [\"none\", \"succeeded\"] : r[5] == r[6]))"
+      },
+      {
+       "step": "nothing of the fixture is left",
+       "pass": true,
+       "expected": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\""
+      },
+      {
+       "step": "the host firewall is unchanged",
+       "pass": true,
+       "expected": "steps[\"host firewall after\"].outputs.stdout.trim() == steps[\"host firewall before\"].outputs.stdout.trim()"
+      }
+     ],
+     "observed": {
+      "read boundary": {
+       "stdout": "http 0d5b9e6c36212ca74f8938973155f0fbc15b8527473b7c4ab60130df659962b8 0d5b9e6c36212ca74f8938973155f0fbc15b8527473b7c4ab60130df659962b8 1 0 sampled succeeded\nhttp 0d5b9e6c36212ca74f8938973155f0fbc15b8527473b7c4ab60130df659962b8 0d5b9e6c36212ca74f8938973155f0fbc15b8527473b7c4ab60130df659962b8 1 0 sampled none\nmcp 0d5b9e6c36212ca74f8938973155f0fbc15b8527473b7c4ab60130df659962b8 0d5b9e6c36212ca74f8938973155f0fbc15b8527473b7c4ab60130df659962b8 1 0 sampled none\nmcp 0d5b9e6c36212ca74f8938973155f0fbc15b8527473b7c4ab60130df659962b8 0d5b9e6c36212ca74f8938973155f0fbc15b8527473b7c4ab60130df659962b8 1 0 sampled none",
+       "data_id": "6a9b2cd1-676c-4c56-950c-adc6505d36dc",
+       "version": 1
+      },
+      "down": {
+       "stdout": "down list-int-final-20 left=0",
+       "data_id": "89ec39a8-ec17-47e9-8f4e-35d14d04f3dc",
+       "version": 1
+      },
+      "remove stopped fixture files": {
+       "stdout": "removed list-int-final-20",
+       "data_id": "5230c741-14c1-490e-ae44-593666827fff",
+       "version": 1
+      },
+      "host firewall after": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "39fccb8c-f4c6-4ae1-b920-143f81709b14",
+       "version": 1
+      }
+     }
+    }
+   ]
+  },
+  {
+   "workflow": "fw-proof-list",
+   "workflow_id": "98b021e7-9db4-474d-89b8-29bea786017c",
+   "workflow_blob": "69dc08cad85638b1565da5ebcc40c634af961607",
+   "workflow_sha256": "42cf435d27e179cb5309b0b2aee944adca6ccdebfee89f3fe53dabcc25052678",
+   "native_run": "2abadac2-19d5-4c68-8c97-1fd6138e568d",
+   "started": "2026-12-01T14:35:43.235Z",
+   "finished": "2026-12-01T14:35:52.637Z",
+   "inputs": {
+    "fixture": "list-int-final-21",
+    "fx": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/fixture/fx",
+    "artifacts": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts",
+    "gateway_bin": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-gateway-laravel-rust-queue",
+    "scenario": "list-read-only",
+    "fx_root": "/tmp/fw-proof-list"
+   },
+   "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-2abadac2-19d5-4c68-8c97-1fd6138e568d.yaml",
+   "history_export": "/tmp/spike/fw/integrated/final/list-read-only.history",
+   "history_sha256": "4b219458d749909425da70fe20121c6fef4817e2c99fe80642d96e19985dd666",
+   "validations": 105,
+   "validation_warnings": 0,
+   "setup_cleanup": [
+    {
+     "job": "fixture-up",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "fixture is ready",
+       "pass": true,
+       "expected": "steps.up.outputs.stdout.trim() == \"ready \" + inputs.fixture"
+      }
+     ],
+     "observed": {
+      "host firewall before": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "5bff283f-74d5-4b38-99c5-b53202493ab0",
+       "version": 1
+      },
+      "up": {
+       "stdout": "ready list-int-final-21",
+       "data_id": "007c4946-bac3-4828-84e9-58b42363abd1",
+       "version": 1
+      }
+     }
+    },
+    {
+     "job": "fixture-down",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "every observed request preserved the read boundary",
+       "pass": true,
+       "expected": "steps[\"read boundary\"].outputs.stdout.trim().split(\"\\n\").map(line, line.split(\" \")).all(r,\n  r.size() == 7 && r[1].matches(\"^[0-9a-f]{64}$\") && r[1] == r[2] && r[3] == \"1\" && r[4] == \"0\" &&\n  (r[5] == \"sampled\" ? r[6] in [\"none\", \"succeeded\"] : r[5] == r[6]))"
+      },
+      {
+       "step": "nothing of the fixture is left",
+       "pass": true,
+       "expected": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\""
+      },
+      {
+       "step": "the host firewall is unchanged",
+       "pass": true,
+       "expected": "steps[\"host firewall after\"].outputs.stdout.trim() == steps[\"host firewall before\"].outputs.stdout.trim()"
+      }
+     ],
+     "observed": {
+      "read boundary": {
+       "stdout": "http 94ace1a6d3af7af3ebde4e4ba04ee25057a70dd80d0db3ef027b93a0f4d6b8da 94ace1a6d3af7af3ebde4e4ba04ee25057a70dd80d0db3ef027b93a0f4d6b8da 1 0 sampled succeeded\nhttp 94ace1a6d3af7af3ebde4e4ba04ee25057a70dd80d0db3ef027b93a0f4d6b8da 94ace1a6d3af7af3ebde4e4ba04ee25057a70dd80d0db3ef027b93a0f4d6b8da 1 0 sampled none\nhttp 94ace1a6d3af7af3ebde4e4ba04ee25057a70dd80d0db3ef027b93a0f4d6b8da 94ace1a6d3af7af3ebde4e4ba04ee25057a70dd80d0db3ef027b93a0f4d6b8da 1 0 sampled none\nhttp 94ace1a6d3af7af3ebde4e4ba04ee25057a70dd80d0db3ef027b93a0f4d6b8da 94ace1a6d3af7af3ebde4e4ba04ee25057a70dd80d0db3ef027b93a0f4d6b8da 1 0 sampled none\nhttp 94ace1a6d3af7af3ebde4e4ba04ee25057a70dd80d0db3ef027b93a0f4d6b8da 94ace1a6d3af7af3ebde4e4ba04ee25057a70dd80d0db3ef027b93a0f4d6b8da 1 0 sampled none\nhttp 94ace1a6d3af7af3ebde4e4ba04ee25057a70dd80d0db3ef027b93a0f4d6b8da 94ace1a6d3af7af3ebde4e4ba04ee25057a70dd80d0db3ef027b93a0f4d6b8da 1 0 sampled none\nhttp 94ace1a6d3af7af3ebde4e4ba04ee25057a70dd80d0db3ef027b93a0f4d6b8da 94ace1a6d3af7af3ebde4e4ba04ee25057a70dd80d0db3ef027b93a0f4d6b8da 1 0 sampled none\nhttp 94ace1a6d3af7af3ebde4e4ba04ee25057a70dd80d0db3ef027b93a0f4d6b8da 94ace1a6d3af7af3ebde4e4ba04ee25057a70dd80d0db3ef027b93a0f4d6b8da 1 0 sampled none\nmcp 94ace1a6d3af7af3ebde4e4ba04ee25057a70dd80d0db3ef027b93a0f4d6b8da 94ace1a6d3af7af3ebde4e4ba04ee25057a70dd80d0db3ef027b93a0f4d6b8da 1 0 sampled none\nhttp 94ace1a6d3af7af3ebde4e4ba04ee25057a70dd80d0db3ef027b93a0f4d6b8da 94ace1a6d3af7af3ebde4e4ba04ee25057a70dd80d0db3ef027b93a0f4d6b8da 1 0 failed:firewall.node_id_invalid failed:firewall.node_id_invalid",
+       "data_id": "0f1d0977-12fb-45ac-9735-b927d9a57459",
+       "version": 1
+      },
+      "down": {
+       "stdout": "down list-int-final-21 left=0",
+       "data_id": "4521aee6-63eb-48ff-9ec0-aa3e31755953",
+       "version": 1
+      },
+      "remove stopped fixture files": {
+       "stdout": "removed list-int-final-21",
+       "data_id": "598081b2-1d04-441d-bc7c-915faf6cd96c",
+       "version": 1
+      },
+      "host firewall after": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "5c88edc1-75c5-4309-acbe-73307e5a5660",
+       "version": 1
+      }
+     }
+    }
+   ]
+  },
+  {
+   "workflow": "fw-proof-list",
+   "workflow_id": "98b021e7-9db4-474d-89b8-29bea786017c",
+   "workflow_blob": "69dc08cad85638b1565da5ebcc40c634af961607",
+   "workflow_sha256": "42cf435d27e179cb5309b0b2aee944adca6ccdebfee89f3fe53dabcc25052678",
+   "native_run": "ac9caf90-53d4-4c45-a15c-4567d01e0b08",
+   "started": "2026-12-01T14:35:53.918Z",
+   "finished": "2026-12-01T14:35:59.776Z",
+   "inputs": {
+    "fixture": "list-int-final-22",
+    "fx": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/fixture/fx",
+    "artifacts": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts",
+    "gateway_bin": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-gateway-laravel-rust-queue",
+    "scenario": "list-http-mcp-parity",
+    "fx_root": "/tmp/fw-proof-list"
+   },
+   "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-ac9caf90-53d4-4c45-a15c-4567d01e0b08.yaml",
+   "history_export": "/tmp/spike/fw/integrated/final/list-http-mcp-parity.history",
+   "history_sha256": "05db21d3319e465b156ba78ab1b1250e1d62eab74c5b0aa75b7a215c1aff47fd",
+   "validations": 105,
+   "validation_warnings": 0,
+   "setup_cleanup": [
+    {
+     "job": "fixture-up",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "fixture is ready",
+       "pass": true,
+       "expected": "steps.up.outputs.stdout.trim() == \"ready \" + inputs.fixture"
+      }
+     ],
+     "observed": {
+      "host firewall before": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "496fb681-7466-46fa-b21b-7c727c3ff159",
+       "version": 1
+      },
+      "up": {
+       "stdout": "ready list-int-final-22",
+       "data_id": "397110d8-9b62-44f0-a9e6-8ae4344a2e2a",
+       "version": 1
+      }
+     }
+    },
+    {
+     "job": "fixture-down",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "every observed request preserved the read boundary",
+       "pass": true,
+       "expected": "steps[\"read boundary\"].outputs.stdout.trim().split(\"\\n\").map(line, line.split(\" \")).all(r,\n  r.size() == 7 && r[1].matches(\"^[0-9a-f]{64}$\") && r[1] == r[2] && r[3] == \"1\" && r[4] == \"0\" &&\n  (r[5] == \"sampled\" ? r[6] in [\"none\", \"succeeded\"] : r[5] == r[6]))"
+      },
+      {
+       "step": "nothing of the fixture is left",
+       "pass": true,
+       "expected": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\""
+      },
+      {
+       "step": "the host firewall is unchanged",
+       "pass": true,
+       "expected": "steps[\"host firewall after\"].outputs.stdout.trim() == steps[\"host firewall before\"].outputs.stdout.trim()"
+      }
+     ],
+     "observed": {
+      "read boundary": {
+       "stdout": "http d0a2364c15e151122a6fa84174ca2f7e7e7b418369f5697f2213147cc003a3a4 d0a2364c15e151122a6fa84174ca2f7e7e7b418369f5697f2213147cc003a3a4 1 0 sampled succeeded\nmcp d0a2364c15e151122a6fa84174ca2f7e7e7b418369f5697f2213147cc003a3a4 d0a2364c15e151122a6fa84174ca2f7e7e7b418369f5697f2213147cc003a3a4 1 0 sampled none\nhttp d0a2364c15e151122a6fa84174ca2f7e7e7b418369f5697f2213147cc003a3a4 d0a2364c15e151122a6fa84174ca2f7e7e7b418369f5697f2213147cc003a3a4 1 0 failed:firewall.node_id_invalid failed:firewall.node_id_invalid\nmcp d0a2364c15e151122a6fa84174ca2f7e7e7b418369f5697f2213147cc003a3a4 d0a2364c15e151122a6fa84174ca2f7e7e7b418369f5697f2213147cc003a3a4 1 0 failed:firewall.node_id_invalid failed:firewall.node_id_invalid",
+       "data_id": "56a093d1-f0cf-4da7-9d78-84c500b97181",
+       "version": 1
+      },
+      "down": {
+       "stdout": "down list-int-final-22 left=0",
+       "data_id": "af4ac102-8cc4-4ffd-841f-ffa07be8ea47",
+       "version": 1
+      },
+      "remove stopped fixture files": {
+       "stdout": "removed list-int-final-22",
+       "data_id": "43333180-1263-4f0f-b100-f08f87f24bc5",
+       "version": 1
+      },
+      "host firewall after": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "4a85a4f3-d0a1-40fb-ba3d-99991e8289a2",
+       "version": 1
+      }
+     }
+    }
+   ]
+  },
+  {
+   "workflow": "fw-proof-family",
+   "workflow_id": "41cb160e-8d62-4060-ba49-45f4bce90f11",
+   "workflow_blob": "1f0225ad520fe0f143deb214624dbf96d47e3d1f",
+   "workflow_sha256": "05834f38dd8b99c3c619489e88727c98473db674e02fb8dfac82e37216a02ea5",
+   "native_run": "34efe7fb-f6ab-458f-9a48-622adf7e3aa3",
+   "started": "2026-12-01T14:33:20.698Z",
+   "finished": "2026-12-01T14:34:04.195Z",
+   "inputs": {
+    "fixture": "int-final-family",
+    "fx": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/fixture/fx",
+    "artifacts": "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts"
+   },
+   "native_history": "/home/orbit/fw-proof/repo/.swamp/workflow-runs/41cb160e-8d62-4060-ba49-45f4bce90f11/workflow-run-34efe7fb-f6ab-458f-9a48-622adf7e3aa3.yaml",
+   "history_export": "/tmp/spike/fw/integrated/final/family.history",
+   "history_sha256": "a8b131d076ab18d5c28b162edf5456d0dd7c29d2757b8183fd3b597f2898a1e4",
+   "validations": 33,
+   "validation_warnings": 0,
+   "setup_cleanup": [
+    {
+     "job": "fixture-up",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "fixture is ready",
+       "pass": true,
+       "expected": "steps.up.outputs.stdout.trim() == \"ready \" + inputs.fixture"
+      }
+     ],
+     "observed": {
+      "host firewall before": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "8cc7b7b1-8798-40db-9b01-b9d8302a9d1b",
+       "version": 1
+      },
+      "up": {
+       "stdout": "ready int-final-family",
+       "data_id": "08ee8e29-5265-498c-bca1-85b6717aee77",
+       "version": 1
+      }
+     }
+    },
+    {
+     "job": "fixture-down",
+     "status": "succeeded",
+     "assertions": [
+      {
+       "step": "nothing of the fixture is left",
+       "pass": true,
+       "expected": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\""
+      },
+      {
+       "step": "the host firewall is unchanged",
+       "pass": true,
+       "expected": "steps[\"host firewall after\"].outputs.stdout.trim() == steps[\"host firewall before\"].outputs.stdout.trim()"
+      }
+     ],
+     "observed": {
+      "down": {
+       "stdout": "down int-final-family left=0",
+       "data_id": "9581d376-55d4-40c6-8a44-549c0e5aa317",
+       "version": 1
+      },
+      "host firewall after": {
+       "stdout": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+       "data_id": "78c5508a-c88b-4839-97b1-d3934b07854e",
+       "version": 1
+      }
+     }
+    }
+   ]
+  }
+ ],
+ "cases": [
+  {
+   "case": "list-granted-default",
+   "native_run": "81080822-e798-4098-a203-c1816afb1665",
+   "catalog": {
+    "expect": "Without node, the response lists exactly the Nodes the caller has grants to, ordered by Node ID. Each has node_id, node and rules; there is no managed or live key.",
+    "fixture": "caller Node 1 without the gateway role and with grants to 2 and 5; rules on 2, 5 and 4",
+    "http": "200; data[*].node_id == [2, 5]; data[0] has no managed or live key",
+    "mcp": "false; the tool text's data equals the HTTP data"
+   },
+   "job": "list-granted-default",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "exactly the granted Nodes by id without managed or live and MCP the same data",
+     "pass": true,
+     "expected": "steps.read.outputs.stdout.trim().matches(\"^http=200 ids=\\\\[2,5\\\\] keys=node_id,node,rules rules=2:9000,5:5432 mcp_error=false [0-9a-f]{16} [0-9a-f]{16}$\") && steps.read.outputs.stdout.trim().split(\" \")[5] == steps.read.outputs.stdout.trim().split(\" \")[6]"
+    }
+   ],
+   "observed": {
+    "read": {
+     "stdout": "http=200 ids=[2,5] keys=node_id,node,rules rules=2:9000,5:5432 mcp_error=false 178acf0965bdbba9 178acf0965bdbba9",
+     "data_id": "5e4d669b-1242-4ed7-921c-3eb4207625d6",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "list-all-gateway-authority",
+   "native_run": "edf803a7-6b61-4a9d-b641-3f03b7facdbc",
+   "catalog": {
+    "expect": "The Gateway's own Node, or the remembered serving host, lists every Node.",
+    "fixture": "caller Node 1 with the gateway role (as in fixtures.sql)",
+    "http": "200; data[*].node_id == [1, 2, 3, 4, 5]",
+    "mcp": "false; the same node_ids"
+   },
+   "job": "list-all-gateway-authority",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "every Node for the Gateway and for the serving host",
+     "pass": true,
+     "expected": "steps.read.outputs.stdout.trim() == \"http=200 ids=[1,2,3,4,5] mcp_error=false mcp_ids=[1,2,3,4,5] host=200 host_ids=[1,2,3,4,5]\""
+    }
+   ],
+   "observed": {
+    "read": {
+     "stdout": "http=200 ids=[1,2,3,4,5] mcp_error=false mcp_ids=[1,2,3,4,5] host=200 host_ids=[1,2,3,4,5]",
+     "data_id": "2d1674d8-b7e0-4d14-a906-7abfe43034fd",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "list-one-node",
+   "native_run": "119e83ac-6df5-43f7-9ea2-4bc87e72ec2e",
+   "catalog": {
+    "expect": "node=N limits the read to that one Node.",
+    "fixture": "grant to 2",
+    "http": "GET ?node=2 → 200; one entry, node_id 2",
+    "mcp": "arguments {node: 2} → the same single entry"
+   },
+   "job": "list-one-node",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "one entry for Node 2 over HTTP and MCP",
+     "pass": true,
+     "expected": "steps.read.outputs.stdout.trim().matches(\"^http=200 entries=1 node_id=2 node=spike-fw-target mcp_error=false mcp_entries=1 [0-9a-f]{16} [0-9a-f]{16}$\") && steps.read.outputs.stdout.trim().split(\" \")[6] == steps.read.outputs.stdout.trim().split(\" \")[7]"
+    }
+   ],
+   "observed": {
+    "read": {
+     "stdout": "http=200 entries=1 node_id=2 node=spike-fw-target mcp_error=false mcp_entries=1 bb59641a440a5406 bb59641a440a5406",
+     "data_id": "68615d76-5151-4f78-b103-8f8b9683726e",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "list-node-denied",
+   "native_run": "263dd34f-ea7e-4865-b11e-46a51539c0cd",
+   "catalog": {
+    "expect": "A Node without a grant is refused before any row is read.",
+    "fixture": "caller 4 (127.0.0.2) with a grant to 3 only",
+    "http": "GET ?node=2 → 403 node_access.required; details.serving_node {id 2, name}",
+    "mcp": "true; {\"status\":403,\"error\":{\"code\":\"node_access.required\"…}}"
+   },
+   "job": "list-node-denied",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "403 nodeaccessrequired naming the serving Node over HTTP and MCP",
+     "pass": true,
+     "expected": "steps.read.outputs.stdout.trim() == \"http=403 [\\\"node_access.required\\\",{\\\"serving_node\\\":{\\\"id\\\":2,\\\"name\\\":\\\"spike-fw-target\\\"}}] mcp_error=true [403,\\\"node_access.required\\\",2]\""
+    }
+   ],
+   "observed": {
+    "read": {
+     "stdout": "http=403 [\"node_access.required\",{\"serving_node\":{\"id\":2,\"name\":\"spike-fw-target\"}}] mcp_error=true [403,\"node_access.required\",2]",
+     "data_id": "758b7679-73c1-41ad-b778-7db3c6d68c4b",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "list-no-grant",
+   "native_run": "996da7a6-6628-42f4-a7d5-2407e10cfe00",
+   "catalog": {
+    "expect": "A caller with no grant at all is refused by the collection access check.",
+    "fixture": "caller 4 without grants (as in fixtures.sql)",
+    "http": "403 node_access.required, serving_node null",
+    "mcp": "true; status 403"
+   },
+   "job": "list-no-grant",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "403 nodeaccessrequired with no serving Node over HTTP and MCP",
+     "pass": true,
+     "expected": "steps.read.outputs.stdout.trim() == \"http=403 [\\\"node_access.required\\\",{\\\"consumer_node\\\":{\\\"id\\\":4,\\\"name\\\":\\\"spike-outsider\\\"},\\\"serving_node\\\":null}] mcp_error=true [403,\\\"node_access.required\\\"]\""
+    }
+   ],
+   "observed": {
+    "read": {
+     "stdout": "http=403 [\"node_access.required\",{\"consumer_node\":{\"id\":4,\"name\":\"spike-outsider\"},\"serving_node\":null}] mcp_error=true [403,\"node_access.required\"]",
+     "data_id": "180936ff-a2a5-4c2f-b8c0-56ab4eddc83c",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "list-peer-unknown",
+   "native_run": "149e06e9-7146-4884-9b16-a829bf68c7ad",
+   "catalog": {
+    "expect": "A source that is not an active Node is refused.",
+    "fixture": "a request from an address no Node has",
+    "http": "403 peer.identity_unknown",
+    "mcp": "the MCP endpoint refuses before JSON-RPC with HTTP 403, as the spike's MCP does for every tool"
+   },
+   "job": "list-peer-unknown",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "403 peeridentityunknown over HTTP and before JSON-RPC",
+     "pass": true,
+     "expected": "steps.read.outputs.stdout.trim() == \"http=403 peer.identity_unknown mcp_http=403 peer.identity_unknown\""
+    }
+   ],
+   "observed": {
+    "read": {
+     "stdout": "http=403 peer.identity_unknown mcp_http=403 peer.identity_unknown",
+     "data_id": "3692dbed-f79a-439e-9160-eda76750bb1f",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "list-node-invalid",
+   "native_run": "2d90e3e1-6a82-4854-a0cf-8621ab883c4d",
+   "catalog": {
+    "expect": "A node that is not a positive integer is refused.",
+    "fixture": "none",
+    "http": "?node=abc, ?node=0 and ?node= → 422 firewall.node_id_invalid",
+    "mcp": "the input schema says integer ≥ 1. A string reaching the API gets the same 422 as an error result"
+   },
+   "job": "list-node-invalid",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "422 firewallnodeidinvalid for text zero and empty over HTTP and MCP",
+     "pass": true,
+     "expected": "steps.read.outputs.stdout.trim() == \"schema=integer:1 abc=422:firewall.node_id_invalid 0=422:firewall.node_id_invalid empty=422:firewall.node_id_invalid mcpabc=true:422:firewall.node_id_invalid mcp0=true:422:firewall.node_id_invalid\""
+    }
+   ],
+   "observed": {
+    "read": {
+     "stdout": "schema=integer:1 abc=422:firewall.node_id_invalid 0=422:firewall.node_id_invalid empty=422:firewall.node_id_invalid mcpabc=true:422:firewall.node_id_invalid mcp0=true:422:firewall.node_id_invalid ",
+     "data_id": "f2d81375-014c-4c0f-bba2-21310912ce3e",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "list-node-unknown",
+   "native_run": "5acc5ce4-b18d-4948-8fe7-216bb2d53263",
+   "catalog": {
+    "expect": "A node ID that no Node has is a 404.",
+    "fixture": "none",
+    "http": "?node=999 → 404 http.404",
+    "mcp": "true; status 404"
+   },
+   "job": "list-node-unknown",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "404 http404 over HTTP and MCP",
+     "pass": true,
+     "expected": "steps.read.outputs.stdout.trim() == \"http=404 http.404 mcp_error=true 404:http.404\""
+    }
+   ],
+   "observed": {
+    "read": {
+     "stdout": "http=404 http.404 mcp_error=true 404:http.404",
+     "data_id": "c3130e98-c04c-4299-a231-31893eea12cc",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "list-flag-invalid",
+   "native_run": "38b42e2d-2e83-49db-946b-cfd4912699b3",
+   "catalog": {
+    "expect": "managed or live that is not a boolean fails validation.",
+    "fixture": "none",
+    "http": "?managed=maybe → 422 validation.failed, details.managed",
+    "mcp": "the input schema says boolean"
+   },
+   "job": "list-flag-invalid",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "422 validationfailed naming the flag over HTTP and MCP",
+     "pass": true,
+     "expected": "steps.read.outputs.stdout.trim() == \"schema=boolean,boolean managed=422:[\\\"validation.failed\\\",{\\\"managed\\\":[\\\"The managed field must be true or false.\\\"]}] live=422:[\\\"validation.failed\\\",[\\\"live\\\"]] mcp=true:[422,\\\"validation.failed\\\",[\\\"managed\\\"]]\""
+    }
+   ],
+   "observed": {
+    "read": {
+     "stdout": "schema=boolean,boolean managed=422:[\"validation.failed\",{\"managed\":[\"The managed field must be true or false.\"]}] live=422:[\"validation.failed\",[\"live\"]] mcp=true:[422,\"validation.failed\",[\"managed\"]]",
+     "data_id": "edb4bc59-bb7f-436b-80d4-5e04b1c26919",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "list-empty",
+   "native_run": "3d33f0a9-ab3f-41ff-9502-176ac293a01f",
+   "catalog": {
+    "expect": "A granted Node with no recorded rule is listed with rules [].",
+    "fixture": "grant to 3 (darwin, no rules)",
+    "http": "?node=3 → 200; data[0].rules == []",
+    "mcp": "false; the same"
+   },
+   "job": "list-empty",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "the rule-less Node with rules  over HTTP and MCP",
+     "pass": true,
+     "expected": "steps.read.outputs.stdout.trim() == \"http=200 [{\\\"node_id\\\":3,\\\"node\\\":\\\"spike-mac\\\",\\\"rules\\\":[]}] mcp_error=false [{\\\"node_id\\\":3,\\\"node\\\":\\\"spike-mac\\\",\\\"rules\\\":[]}]\""
+    }
+   ],
+   "observed": {
+    "read": {
+     "stdout": "http=200 [{\"node_id\":3,\"node\":\"spike-mac\",\"rules\":[]}] mcp_error=false [{\"node_id\":3,\"node\":\"spike-mac\",\"rules\":[]}]",
+     "data_id": "b4050e16-6234-44f2-acbe-6346a875ac00",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "list-ufw-order",
+   "native_run": "c591cf61-72af-4ca0-989b-9425715638ba",
+   "catalog": {
+    "expect": "Rules are in the order UFW checks them. A narrower overlapping rule sits above a broader one; the others stay in creation order.",
+    "fixture": "on Node 2, created in order 8443/tcp any, 8443/tcp 10.231.0.0/24, 8443/tcp 10.231.0.1, then 9000/tcp any",
+    "http": "data[0].rules[*].source for port 8443 == [10.231.0.1, 10.231.0.0/24, any]; 9000 keeps its place",
+    "mcp": "the same order"
+   },
+   "job": "list-ufw-order",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "one address above the CIDR above anywhere on 8443 the others in creation order",
+     "pass": true,
+     "expected": "steps.read.outputs.stdout.trim() == \"http=200 8443:10.231.0.1,8443:10.231.0.0/24,8443:any,9000:any mcp=8443:10.231.0.1,8443:10.231.0.0/24,8443:any,9000:any\""
+    }
+   ],
+   "observed": {
+    "read": {
+     "stdout": "http=200 8443:10.231.0.1,8443:10.231.0.0/24,8443:any,9000:any mcp=8443:10.231.0.1,8443:10.231.0.0/24,8443:any,9000:any",
+     "data_id": "004a7c53-e55c-4b26-abbe-0b3c5785e277",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "list-row-fields",
+   "native_run": "ad5b69ec-1bbb-4a21-9f72-ef06f37c57e7",
+   "catalog": {
+    "expect": "Each row has id, node_id, node, label (null shown as null), action, source, protocol (any for both), port, status, failed_step and error_code, and no backend_status.",
+    "fixture": "a failed rule with failed_step ensure-0 and error_code firewall.backend_inactive; a removing rule; an unlabeled any-protocol rule",
+    "http": "the failed row carries both failure fields; the removing row has status removing; no row has backend_status",
+    "mcp": "the same rows"
+   },
+   "job": "list-row-fields",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "every field the failure fields removing null label any protocol and no backendstatus",
+     "pass": true,
+     "expected": "steps.read.outputs.stdout.trim() == \"http=200 id,node_id,node,label,action,source,protocol,port,status,failed_step,error_code spike-busy ls failed allow any tcp 7001 failed ensure-0 firewall.backend_inactive|id,node_id,node,label,action,source,protocol,port,status,failed_step,error_code spike-busy ls removing allow 10.0.0.1 tcp 7002 removing null null|id,node_id,node,label,action,source,protocol,port,status,failed_step,error_code spike-busy null deny any any 7003 active null null mcp_same=yes\""
+    }
+   ],
+   "observed": {
+    "read": {
+     "stdout": "http=200 id,node_id,node,label,action,source,protocol,port,status,failed_step,error_code spike-busy ls failed allow any tcp 7001 failed ensure-0 firewall.backend_inactive|id,node_id,node,label,action,source,protocol,port,status,failed_step,error_code spike-busy ls removing allow 10.0.0.1 tcp 7002 removing null null|id,node_id,node,label,action,source,protocol,port,status,failed_step,error_code spike-busy null deny any any 7003 active null null mcp_same=yes",
+     "data_id": "61efa1f8-db5f-4ad9-b494-7f964cd488ff",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "list-managed",
+   "native_run": "2b09dad3-c556-4f6b-bdb1-7eebb10cd8d6",
+   "catalog": {
+    "expect": "managed=1 adds the `orbit:` rows from the desired catalog, each with name, role, action, source, destination, port, protocol and interface. There is no match without live.",
+    "fixture": "Node 2 with an active role",
+    "http": "data[0].managed[*].name contains orbit:wireguard-members; no managed row has a match",
+    "mcp": "false; the same managed names"
+   },
+   "job": "list-managed",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "the orbit rules with their roles and no match",
+     "pass": true,
+     "expected": "steps.read.outputs.stdout.trim() == \"same=yes fields=[[\\\"action\\\",\\\"destination\\\",\\\"interface\\\",\\\"name\\\",\\\"port\\\",\\\"protocol\\\",\\\"role\\\",\\\"source\\\"]] http=200 n1=orbit:wireguard-members:-:any/any,orbit:gateway-https:gateway:443/tcp,orbit:gateway-nats:gateway:4222/tcp n2=orbit:wireguard-members:-:any/any,orbit:vpn-lan-ssh:vpn:22/tcp,orbit:vpn-peer-forwarding:vpn:any/any n5=orbit:instances-dhcp:-:67/udp,orbit:instances-egress:-:3128/tcp,orbit:instances-own-site:-:443/tcp,orbit:instances-own-dev:-:444/tcp,orbit:wireguard-members:-:any/any match_fields=0 mcp_error=false mcp_n2=orbit:wireguard-members:-:any/any,orbit:vpn-lan-ssh:vpn:22/tcp,orbit:vpn-peer-forwarding:vpn:any/any\""
+    }
+   ],
+   "observed": {
+    "read": {
+     "stdout": "same=yes fields=[[\"action\",\"destination\",\"interface\",\"name\",\"port\",\"protocol\",\"role\",\"source\"]] http=200 n1=orbit:wireguard-members:-:any/any,orbit:gateway-https:gateway:443/tcp,orbit:gateway-nats:gateway:4222/tcp n2=orbit:wireguard-members:-:any/any,orbit:vpn-lan-ssh:vpn:22/tcp,orbit:vpn-peer-forwarding:vpn:any/any n5=orbit:instances-dhcp:-:67/udp,orbit:instances-egress:-:3128/tcp,orbit:instances-own-site:-:443/tcp,orbit:instances-own-dev:-:444/tcp,orbit:wireguard-members:-:any/any match_fields=0 mcp_error=false mcp_n2=orbit:wireguard-members:-:any/any,orbit:vpn-lan-ssh:vpn:22/tcp,orbit:vpn-peer-forwarding:vpn:any/any",
+     "data_id": "5526f6fd-cdca-4d01-80bc-28018519e515",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "list-live-unverifiable",
+   "native_run": "2008eb60-f234-47da-bdaf-9b99e97edb7a",
+   "catalog": {
+    "expect": "live=1 without a ufw fact marks every rule unverifiable. live has backend_status unverifiable and observed_at null.",
+    "fixture": "Node 2 with rules and no node_facts row of kind ufw",
+    "http": "rules[*].match all unverifiable; live.backend_status unverifiable",
+    "mcp": "the same"
+   },
+   "job": "list-live-unverifiable",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "every rule unverifiable without a ufw report",
+     "pass": true,
+     "expected": "steps.read.outputs.stdout.trim() == \"http=200 keys=node_id,node,agent,rules,live matches=unverifiable,unverifiable backend=unverifiable observed=null unmatched=[] mcp=keys=node_id,node,agent,rules,live matches=unverifiable,unverifiable backend=unverifiable observed=null unmatched=[]\""
+    }
+   ],
+   "observed": {
+    "read": {
+     "stdout": "http=200 keys=node_id,node,agent,rules,live matches=unverifiable,unverifiable backend=unverifiable observed=null unmatched=[] mcp=keys=node_id,node,agent,rules,live matches=unverifiable,unverifiable backend=unverifiable observed=null unmatched=[]",
+     "data_id": "e9dbef10-6e1a-40af-a80f-a166e72763a9",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "list-live-exact-missing-unmanaged",
+   "native_run": "bcd12dd4-0980-4127-8c55-081a82d1385a",
+   "catalog": {
+    "expect": "Against an active ufw fact, a recorded rule is exact or missing. A live line nothing explains is in live.unmatched as unmanaged.",
+    "fixture": "a ufw fact (installed and enabled) with one line matching rule A, no line for rule B, and one line added by hand",
+    "http": "A exact; B missing; live.unmatched has one unmanaged row; observed_at equals the seeded time",
+    "mcp": "the same"
+   },
+   "job": "list-live-exact-missing-unmanaged",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "A exact B missing the hand line unmanaged observedat the seeded time",
+     "pass": true,
+     "expected": "steps.read.outputs.stdout.trim() == \"http=200 rules=9000:missing,8443:exact backend=active observed=2026-12-01T10:00:00Z unmatched=7000:unmanaged:unmanaged mcp=rules=9000:missing,8443:exact backend=active observed=2026-12-01T10:00:00Z unmatched=7000:unmanaged:unmanaged\""
+    }
+   ],
+   "observed": {
+    "read": {
+     "stdout": "http=200 rules=9000:missing,8443:exact backend=active observed=2026-12-01T10:00:00Z unmatched=7000:unmanaged:unmanaged mcp=rules=9000:missing,8443:exact backend=active observed=2026-12-01T10:00:00Z unmatched=7000:unmanaged:unmanaged",
+     "data_id": "c1a8d007-0e29-4ec0-b8cd-ec70de6333f6",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "list-live-label-drift",
+   "native_run": "5eff7342-0216-4377-99d2-60d48daa3ca5",
+   "catalog": {
+    "expect": "Exact tuples win before labels. A same-label line with another source makes the rule drift; a label reused on another port leaves exact rules exact.",
+    "fixture": "two ufw facts, one per variant",
+    "http": "case a, both recorded rules exact; case b, the recorded rule drift and not missing",
+    "mcp": "the same"
+   },
+   "job": "list-live-label-drift",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "exact tuples win and a same-label line with another source is drift",
+     "pass": true,
+     "expected": "steps.read.outputs.stdout.trim() == \"a=47869:exact,47870:exact unmatched= b=5432:drift unmatched=10.98.0.9:drift mcp_a=47869:exact,47870:exact unmatched= mcp_b=5432:drift unmatched=10.98.0.9:drift\""
+    }
+   ],
+   "observed": {
+    "read": {
+     "stdout": "a=47869:exact,47870:exact unmatched= b=5432:drift unmatched=10.98.0.9:drift mcp_a=47869:exact,47870:exact unmatched= mcp_b=5432:drift unmatched=10.98.0.9:drift",
+     "data_id": "dcd3e1cc-2973-4873-88e0-3d8167af6776",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "list-live-inactive-absent",
+   "native_run": "dc8fd559-8569-4e2c-91e1-d3430f1f7b76",
+   "catalog": {
+    "expect": "A fact with enabled false gives backend inactive, and installed false gives absent. Either way every rule is missing.",
+    "fixture": "the two facts in turn",
+    "http": "live.backend_status inactive, then absent; every rules[*].match missing",
+    "mcp": "the same"
+   },
+   "job": "list-live-inactive-absent",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "inactive and absent count every rule missing",
+     "pass": true,
+     "expected": "steps.read.outputs.stdout.trim() == \"inactive=inactive:missing:missing:2026-12-01T10:00:00Z absent=absent:missing:missing:2026-12-01T10:00:00Z mcp_inactive=inactive:missing:missing:2026-12-01T10:00:00Z mcp_absent=absent:missing:missing:2026-12-01T10:00:00Z\""
+    }
+   ],
+   "observed": {
+    "read": {
+     "stdout": "inactive=inactive:missing:missing:2026-12-01T10:00:00Z absent=absent:missing:missing:2026-12-01T10:00:00Z mcp_inactive=inactive:missing:missing:2026-12-01T10:00:00Z mcp_absent=absent:missing:missing:2026-12-01T10:00:00Z",
+     "data_id": "1c513ecf-7f41-4fba-85c4-f09d2ff007cf",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "list-live-non-linux",
+   "native_run": "5b9d29db-f51a-41a3-92d5-63f955be7ec1",
+   "catalog": {
+    "expect": "A non-Linux Node is unverifiable whatever its facts are.",
+    "fixture": "Node 3 (darwin) with a rule",
+    "http": "live.backend_status unverifiable; its rules unverifiable",
+    "mcp": "the same"
+   },
+   "job": "list-live-non-linux",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "a darwin Node is unverifiable whatever its facts",
+     "pass": true,
+     "expected": "steps.read.outputs.stdout.trim() == \"http=200 agent=null rules=8080:unverifiable backend=unverifiable observed=null mcp=agent=null rules=8080:unverifiable backend=unverifiable observed=null\""
+    }
+   ],
+   "observed": {
+    "read": {
+     "stdout": "http=200 agent=null rules=8080:unverifiable backend=unverifiable observed=null mcp=agent=null rules=8080:unverifiable backend=unverifiable observed=null",
+     "data_id": "494a772c-ec0b-468b-be20-10a8d5d9f866",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "list-live-agent-offline",
+   "native_run": "12c1c2e9-0001-4fd9-b533-2ddb67c34a13",
+   "catalog": {
+    "expect": "An agent last seen past the fresh window is offline since a time. Its Node has live.possibly_outdated true; the other Nodes do not. The exit is still 200.",
+    "fixture": "agent state seeds of Node 2 offline and Node 5 online",
+    "http": "Node 2 agent {state offline, since …} and possibly_outdated true; Node 5 false",
+    "mcp": "the same"
+   },
+   "job": "list-live-agent-offline",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "Node 2 offline since its last event and Node 5 online",
+     "pass": true,
+     "expected": "steps.read.outputs.stdout.trim() == \"http=200 n1=null:-:false n2=offline:\" + steps.read.outputs.stdout.trim().split(\" \")[6].split(\"=\")[1] + \":true n3=null:-:false n4=null:-:false n5=online:-:false expected_since=\" + steps.read.outputs.stdout.trim().split(\" \")[6].split(\"=\")[1] + \" mcp_same=yes\""
+    }
+   ],
+   "observed": {
+    "read": {
+     "stdout": "http=200 n1=null:-:false n2=offline:2026-12-01T14:33:32Z:true n3=null:-:false n4=null:-:false n5=online:-:false expected_since=2026-12-01T14:33:32Z mcp_same=yes",
+     "data_id": "c4a89fbf-f664-45c5-850b-25d01cce03c9",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "list-managed-live-combined",
+   "native_run": "67b0047e-0997-4472-81e9-6a82f32a95fb",
+   "catalog": {
+    "expect": "With managed=1 and live=1, managed rows get a match, and an `orbit:` live line nothing explains appears in unmatched. Without managed, orbit: lines are left out of unmatched.",
+    "fixture": "a ufw fact with an orbit:wireguard-members line, a stray orbit: line and an operator line",
+    "http": "managed[*].match present; the stray orbit: line is in unmatched only with managed=1",
+    "mcp": "the same"
+   },
+   "job": "list-managed-live-combined",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "managed rows get a match and the stray orbit line shows only with managed",
+     "pass": true,
+     "expected": "steps.read.outputs.stdout.trim() == \"both={managed=orbit:public-ssh-recovery:missing,orbit:wireguard-members:exact rules=9000:exact unmatched=orbit:stray} live_only={managed= rules=9000:exact unmatched=} mcp={managed=orbit:public-ssh-recovery:missing,orbit:wireguard-members:exact rules=9000:exact unmatched=orbit:stray} mcp_live_only={managed= rules=9000:exact unmatched=}\""
+    }
+   ],
+   "observed": {
+    "read": {
+     "stdout": "both={managed=orbit:public-ssh-recovery:missing,orbit:wireguard-members:exact rules=9000:exact unmatched=orbit:stray} live_only={managed= rules=9000:exact unmatched=} mcp={managed=orbit:public-ssh-recovery:missing,orbit:wireguard-members:exact rules=9000:exact unmatched=orbit:stray} mcp_live_only={managed= rules=9000:exact unmatched=}",
+     "data_id": "fdc6ec92-7e6b-48ec-a83b-0fe025444f62",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "list-read-only",
+   "native_run": "2abadac2-19d5-4c68-8c97-1fd6138e568d",
+   "catalog": {
+    "expect": "A list of every flag combination changes no Gateway state, sends nothing on the bus and does not touch the target.",
+    "fixture": "any state from the cases above",
+    "http": "before and after, the counts and digests of operations, firewall_rules, operation_engine_steps and node_facts are equal; the tap has no new order, receipt or engine event; the target's ufw rows are equal; activity_log has at most one row per read",
+    "mcp": "the same, for one tools/call"
+   },
+   "job": "list-read-only",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "no table bus or target change and at most one activity row per read with the failed read recorded",
+     "pass": true,
+     "expected": "steps.read.outputs.stdout.trim().matches(\"^before=[0-9a-f]{48}:0:[0-9a-f]{12} after=[0-9a-f]{48}:0:[0-9a-f]{12} reads=10 new_rows=2 commands=firewall:list failed_read=1:failed:firewall.node_id_invalid$\") && steps.read.outputs.stdout.trim().split(\" \")[0].split(\"=\")[1] == steps.read.outputs.stdout.trim().split(\" \")[1].split(\"=\")[1]"
+    }
+   ],
+   "observed": {
+    "read": {
+     "stdout": "before=d8290d40ba2fb7c02fa4e187e3b0c44298fc4dcbce17b445:0:18d299a0fe40 after=d8290d40ba2fb7c02fa4e187e3b0c44298fc4dcbce17b445:0:18d299a0fe40 reads=10 new_rows=2 commands=firewall:list failed_read=1:failed:firewall.node_id_invalid",
+     "data_id": "6097d903-a8ba-433b-b85b-1615284a820f",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "list-http-mcp-parity",
+   "native_run": "ac9caf90-53d4-4c45-a15c-4567d01e0b08",
+   "catalog": {
+    "expect": "The MCP firewall-list tool sends the same query as the API and returns its JSON. An error comes back as an isError result with {\"status\", ...envelope}.",
+    "fixture": "any",
+    "http": "GET ?node=2&managed=1&live=1",
+    "mcp": "tools/call {node: 2, managed: true, live: true}; the text's data equals the HTTP data (meta.request_id differs). A refusal is isError true with the same error code"
+   },
+   "job": "list-http-mcp-parity",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "the MCP data equals the HTTP data and a refusal carries the same code",
+     "pass": true,
+     "expected": "steps.read.outputs.stdout.trim().matches(\"^http=200 mcp_error=false data=[0-9a-f]{16} mcp_data=[0-9a-f]{16} rid_differs=yes refusal=422:firewall.node_id_invalid mcp_refusal=true:422:firewall.node_id_invalid$\") && steps.read.outputs.stdout.trim().split(\" \")[2].split(\"=\")[1] == steps.read.outputs.stdout.trim().split(\" \")[3].split(\"=\")[1]"
+    }
+   ],
+   "observed": {
+    "read": {
+     "stdout": "http=200 mcp_error=false data=712827d42487d9c1 mcp_data=712827d42487d9c1 rid_differs=yes refusal=422:firewall.node_id_invalid mcp_refusal=true:422:firewall.node_id_invalid",
+     "data_id": "bd38fb02-16bc-4153-9f0d-d826f39618ca",
+     "version": 1
+    }
+   },
+   "accepted": true
+  },
+  {
+   "case": "family-allow-deny-remove-list",
+   "native_run": "34efe7fb-f6ab-458f-9a48-622adf7e3aa3",
+   "catalog": {
+    "expect": "Through the public API on one isolated fixture, each list reflects the step before it. allow 8443/tcp from 10.231.0.1 → list has it, status active. deny 9000/tcp any → list has both, the deny with action deny and status active. remove 8443/tcp from 10.231.0.1 → list has only the deny. With live=1 after each step, the agent's next ufw report decides the match.",
+    "fixture": "a fresh fixture; the target's real ufw; a ufw fact produced by the real agent's UFW reader after each change",
+    "http": "each Operation reaches its terminal state; the list after each step has the expected rows and statuses; with live=1 each listed rule is exact once a fresh report is in",
+    "mcp": "firewall-list after each step equals the HTTP list"
+   },
+   "job": "family",
+   "status": "succeeded",
+   "assertions": [
+    {
+     "step": "fresh-target",
+     "pass": true,
+     "expected": "steps.setup.outputs.stdout.trim() == \"ok tls-front rules=0\""
+    },
+    {
+     "step": "initial-traffic",
+     "pass": true,
+     "expected": "steps[\"traffic-before\"].outputs.stdout.trim() == \"8443=000:28,000:28 9000=200:0,200:0\""
+    },
+    {
+     "step": "allow-terminal",
+     "pass": true,
+     "expected": "steps[\"allow-http\"].outputs.stdout.trim().matches(\"^202 [0-9]+ firewall\\\\.allow succeeded \\\\{\\\"backend\\\":\\\"active\\\"\\\\} null$\")"
+    },
+    {
+     "step": "allow-list-verdict",
+     "pass": true,
+     "expected": "steps[\"allow-list\"].outputs.stdout.trim() == \"normal=8443/tcp/10.231.0.1/allow/active/- mcp=equal cli=equal live=8443/tcp/10.231.0.1/allow/active/exact mcp=equal cli=equal backend=active fresh=true\\noperations=1 unchanged=yes\""
+    },
+    {
+     "step": "allow-traffic-verdict",
+     "pass": true,
+     "expected": "steps[\"allow-traffic\"].outputs.stdout.trim() == \"8443=200:0,000:28 9000=200:0,200:0\""
+    },
+    {
+     "step": "deny-terminal",
+     "pass": true,
+     "expected": "steps[\"deny-mcp\"].outputs.stdout.trim().matches(\"^false [0-9]+ firewall\\\\.deny succeeded \\\\{\\\"backend\\\":\\\"active\\\"\\\\} null$\")"
+    },
+    {
+     "step": "deny-list-verdict",
+     "pass": true,
+     "expected": "steps[\"deny-list\"].outputs.stdout.trim() == \"normal=8443/tcp/10.231.0.1/allow/active/-,9000/tcp/any/deny/active/- mcp=equal cli=equal live=8443/tcp/10.231.0.1/allow/active/exact,9000/tcp/any/deny/active/exact mcp=equal cli=equal backend=active fresh=true\\noperations=2 unchanged=yes\""
+    },
+    {
+     "step": "deny-traffic-verdict",
+     "pass": true,
+     "expected": "steps[\"deny-traffic\"].outputs.stdout.trim() == \"8443=200:0,000:28 9000=000:28,000:28\""
+    },
+    {
+     "step": "remove-terminal",
+     "pass": true,
+     "expected": "steps[\"remove-cli\"].outputs.stdout.trim().matches(\"^exit=0 [0-9]+ firewall\\\\.remove succeeded \\\\{\\\"backend\\\":\\\"absent\\\"\\\\} null$\")"
+    },
+    {
+     "step": "remove-list-verdict",
+     "pass": true,
+     "expected": "steps[\"remove-list\"].outputs.stdout.trim() == \"normal=9000/tcp/any/deny/active/- mcp=equal cli=equal live=9000/tcp/any/deny/active/exact mcp=equal cli=equal backend=active fresh=true\\noperations=3 unchanged=yes\""
+    },
+    {
+     "step": "remove-traffic-verdict",
+     "pass": true,
+     "expected": "steps[\"remove-traffic\"].outputs.stdout.trim() == \"8443=000:28,000:28 9000=000:28,000:28\""
+    },
+    {
+     "step": "family-allow-deny-remove-list",
+     "pass": true,
+     "expected": "steps[\"operations and bus\"].outputs.stdout.trim().matches(\"^firewall.allow succeeded orders=1 allow/8443 ensure=present receipts=1 applied changes=1\\\\|firewall.deny succeeded orders=1 deny/9000 ensure=present receipts=1 applied changes=2\\\\|firewall.remove succeeded orders=1 allow/8443 ensure=absent receipts=1 applied changes=1$\")"
+    }
+   ],
+   "observed": {
+    "setup": {
+     "stdout": "ok tls-front rules=0",
+     "data_id": "8b7a187f-d75c-42f6-b868-2a1791213324",
+     "version": 1
+    },
+    "traffic-before": {
+     "stdout": "8443=000:28,000:28 9000=200:0,200:0 ",
+     "data_id": "e18b2cbd-2036-44c2-b926-749a5d198449",
+     "version": 1
+    },
+    "allow-http": {
+     "stdout": "202 2 firewall.allow succeeded {\"backend\":\"active\"} null",
+     "data_id": "6e3f8de0-d9a8-4b45-952d-2114f1d9baa0",
+     "version": 1
+    },
+    "allow-fact": {
+     "stdout": "{\"digest\": \"d79a60cc49e97243626c32a569eb8a530a6d52fdc990e752ac3cc17cac6977c6\", \"observed_at\": \"2026-12-01T14:33:34Z\", \"rows\": 5}",
+     "data_id": "9d99bacf-b112-4459-9f38-c816a57148de",
+     "version": 1
+    },
+    "allow-list": {
+     "stdout": "normal=8443/tcp/10.231.0.1/allow/active/- mcp=equal cli=equal live=8443/tcp/10.231.0.1/allow/active/exact mcp=equal cli=equal backend=active fresh=true\noperations=1 unchanged=yes",
+     "data_id": "171b6c13-b4f9-494e-8f4b-e116ebe2355d",
+     "version": 1
+    },
+    "allow-traffic": {
+     "stdout": "8443=200:0,000:28 9000=200:0,200:0 ",
+     "data_id": "81a249bd-0612-48c1-bdd6-90574bd1bc37",
+     "version": 1
+    },
+    "deny-mcp": {
+     "stdout": "false 3 firewall.deny succeeded {\"backend\":\"active\"} null",
+     "data_id": "94853b54-27ff-493d-9486-cccf70e4b08d",
+     "version": 1
+    },
+    "deny-fact": {
+     "stdout": "{\"digest\": \"5bf92c9d9ec2a81aab58c9867445d2897588495173c48ed52158a27f5e514630\", \"observed_at\": \"2026-12-01T14:33:39Z\", \"rows\": 5}",
+     "data_id": "c0c33443-cc56-46a1-848c-8a3255a6882a",
+     "version": 1
+    },
+    "deny-list": {
+     "stdout": "normal=8443/tcp/10.231.0.1/allow/active/-,9000/tcp/any/deny/active/- mcp=equal cli=equal live=8443/tcp/10.231.0.1/allow/active/exact,9000/tcp/any/deny/active/exact mcp=equal cli=equal backend=active fresh=true\noperations=2 unchanged=yes",
+     "data_id": "e9c70202-6544-43f6-ad1d-eb97d4e8f7ed",
+     "version": 1
+    },
+    "deny-traffic": {
+     "stdout": "8443=200:0,000:28 9000=000:28,000:28 ",
+     "data_id": "b200e6ab-a7b4-4572-8ad4-fb70582315cb",
+     "version": 1
+    },
+    "remove-cli": {
+     "stdout": "exit=0 4 firewall.remove succeeded {\"backend\":\"absent\"} null",
+     "data_id": "22b5985c-0126-4459-afbf-965ca6fb91bd",
+     "version": 1
+    },
+    "remove-fact": {
+     "stdout": "{\"digest\": \"b89c44b9a94bbdd05d778d9db379da50eb41147f2017e59a36094ad4cccd2fd7\", \"observed_at\": \"2026-12-01T14:33:50Z\", \"rows\": 4}",
+     "data_id": "8c4c9e48-9756-4328-8223-b668da042456",
+     "version": 1
+    },
+    "remove-list": {
+     "stdout": "normal=9000/tcp/any/deny/active/- mcp=equal cli=equal live=9000/tcp/any/deny/active/exact mcp=equal cli=equal backend=active fresh=true\noperations=3 unchanged=yes",
+     "data_id": "e15e6a16-c7da-4bbd-915b-3da9be113909",
+     "version": 1
+    },
+    "remove-traffic": {
+     "stdout": "8443=000:28,000:28 9000=000:28,000:28 ",
+     "data_id": "19fc8f46-29ec-4e33-8102-6b83b5c4e855",
+     "version": 1
+    },
+    "operations and bus": {
+     "stdout": "firewall.allow succeeded orders=1 allow/8443 ensure=present receipts=1 applied changes=1|firewall.deny succeeded orders=1 deny/9000 ensure=present receipts=1 applied changes=2|firewall.remove succeeded orders=1 allow/8443 ensure=absent receipts=1 applied changes=1",
+     "data_id": "0c5a89c9-b38d-4930-9c46-76379a0ad9f3",
+     "version": 1
+    }
+   },
+   "accepted": true
+  }
+ ]
+}

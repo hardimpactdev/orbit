@@ -1,0 +1,242 @@
+id: 62ae8f64-f65e-425a-86c6-816c74f6547a
+name: instance-sleep-r1
+version: 1
+description: Compare one signed manual Instance Sleep on each approved owner.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^sr1-[a-z0-9]{1,14}$'}
+    candidate: {type: string, pattern: '^rust-[a-f0-9]{12}$'}
+  required: [fixture, candidate]
+jobs:
+- name: php
+  steps:
+  - name: launch
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "php-sleep-setup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+          RELEASE: 'stock'
+        run: '/home/orbit/sleep-r1-f5cbe/ssh-leg "$FIXTURE" php "$RELEASE" setup'
+  - name: read-before
+    dependsOn: [{step: launch, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "php-sleep-before-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+          RELEASE: 'stock'
+        run: '/home/orbit/sleep-r1-f5cbe/ssh-leg "$FIXTURE" php "$RELEASE" before'
+  - name: eligible
+    dependsOn: [{step: read-before, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["read-before"].outputs.stdout.contains('"incus": "running"') && steps["read-before"].outputs.stdout.contains('"marker": false') && steps["read-before"].outputs.stdout.contains('"loaded_matcher": true')
+      message: Incus must be running with a loaded asleep matcher and no marker.
+      severity: high
+  - name: post-and-poll
+    dependsOn: [{step: eligible, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "php-sleep-act-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+          RELEASE: 'stock'
+        run: '/home/orbit/sleep-r1-f5cbe/ssh-leg "$FIXTURE" php "$RELEASE" act'
+  - name: projected
+    dependsOn: [{step: post-and-poll, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["post-and-poll"].outputs.stdout.contains('"http": 202') && steps["post-and-poll"].outputs.stdout.contains('"status": "succeeded"') && steps["post-and-poll"].outputs.stdout.contains('"sleep": "frozen"')
+      message: The public route must admit one Operation and project measured frozen sleep.
+      severity: high
+  - name: read-after
+    dependsOn: [{step: projected, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "php-sleep-after-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+          RELEASE: 'stock'
+        run: '/home/orbit/sleep-r1-f5cbe/ssh-leg "$FIXTURE" php "$RELEASE" after'
+  - name: frozen
+    dependsOn: [{step: read-after, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["read-after"].outputs.stdout.contains('"incus": "frozen"') && steps["read-after"].outputs.stdout.contains('"marker": true') && steps["read-after"].outputs.stdout.contains('"loaded_matcher": true')
+      message: The Node must independently show the marker, loaded matcher and frozen Incus guest.
+      severity: high
+  - name: correlate
+    dependsOn: [{step: frozen, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "php-sleep-correlate-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+          RELEASE: 'stock'
+        run: '/home/orbit/sleep-r1-f5cbe/ssh-leg "$FIXTURE" php "$RELEASE" correlate'
+  - name: correlated
+    dependsOn: [{step: correlate, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps.correlate.outputs.stdout.contains('"owner": "php"') && steps.correlate.outputs.stdout.contains('"signed_orders": 1, "terminal_receipts": 1') && steps.correlate.outputs.stdout.contains('"same_init": true, "residual_within_bound": true, "fence_released": true')
+      message: Match worker, signature, result, same init, residual RAM and released fence.
+      severity: high
+- name: php-cleanup
+  dependsOn: [{job: php, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}]
+  steps:
+  - name: down
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "php-sleep-cleanup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+          RELEASE: 'stock'
+        run: '/home/orbit/sleep-r1-f5cbe/ssh-leg "$FIXTURE" php "$RELEASE" cleanup'
+  - name: cleaned
+    dependsOn: [{step: down, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps.down.outputs.stdout.contains("guest=absent files=absent")
+      message: The disposable guest and fixture files must be gone.
+      severity: high
+- name: rust
+  dependsOn: [{job: php-cleanup, condition: {type: succeeded}}]
+  steps:
+  - name: launch
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "rust-sleep-setup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+          RELEASE: '${{ inputs.candidate }}'
+        run: '/home/orbit/sleep-r1-f5cbe/ssh-leg "$FIXTURE" rust "$RELEASE" setup'
+  - name: read-before
+    dependsOn: [{step: launch, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "rust-sleep-before-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+          RELEASE: '${{ inputs.candidate }}'
+        run: '/home/orbit/sleep-r1-f5cbe/ssh-leg "$FIXTURE" rust "$RELEASE" before'
+  - name: eligible
+    dependsOn: [{step: read-before, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["read-before"].outputs.stdout.contains('"incus": "running"') && steps["read-before"].outputs.stdout.contains('"marker": false') && steps["read-before"].outputs.stdout.contains('"loaded_matcher": true')
+      message: Incus must be running with a loaded asleep matcher and no marker.
+      severity: high
+  - name: post-and-poll
+    dependsOn: [{step: eligible, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "rust-sleep-act-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+          RELEASE: '${{ inputs.candidate }}'
+        run: '/home/orbit/sleep-r1-f5cbe/ssh-leg "$FIXTURE" rust "$RELEASE" act'
+  - name: projected
+    dependsOn: [{step: post-and-poll, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["post-and-poll"].outputs.stdout.contains('"http": 202') && steps["post-and-poll"].outputs.stdout.contains('"status": "succeeded"') && steps["post-and-poll"].outputs.stdout.contains('"sleep": "frozen"')
+      message: The public route must admit one Operation and project measured frozen sleep.
+      severity: high
+  - name: read-after
+    dependsOn: [{step: projected, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "rust-sleep-after-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+          RELEASE: '${{ inputs.candidate }}'
+        run: '/home/orbit/sleep-r1-f5cbe/ssh-leg "$FIXTURE" rust "$RELEASE" after'
+  - name: frozen
+    dependsOn: [{step: read-after, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["read-after"].outputs.stdout.contains('"incus": "frozen"') && steps["read-after"].outputs.stdout.contains('"marker": true') && steps["read-after"].outputs.stdout.contains('"loaded_matcher": true')
+      message: The Node must independently show the marker, loaded matcher and frozen Incus guest.
+      severity: high
+  - name: correlate
+    dependsOn: [{step: frozen, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "rust-sleep-correlate-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+          RELEASE: '${{ inputs.candidate }}'
+        run: '/home/orbit/sleep-r1-f5cbe/ssh-leg "$FIXTURE" rust "$RELEASE" correlate'
+  - name: correlated
+    dependsOn: [{step: correlate, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps.correlate.outputs.stdout.contains('"owner": "rust"') && steps.correlate.outputs.stdout.contains('"signed_orders": 1, "terminal_receipts": 1') && steps.correlate.outputs.stdout.contains('"same_init": true, "residual_within_bound": true, "fence_released": true')
+      message: Match worker, signature, result, same init, residual RAM and released fence.
+      severity: high
+- name: rust-cleanup
+  dependsOn: [{job: rust, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}]
+  steps:
+  - name: down
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "rust-sleep-cleanup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+          RELEASE: '${{ inputs.candidate }}'
+        run: '/home/orbit/sleep-r1-f5cbe/ssh-leg "$FIXTURE" rust "$RELEASE" cleanup'
+  - name: cleaned
+    dependsOn: [{step: down, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps.down.outputs.stdout.contains("guest=absent files=absent")
+      message: The disposable guest and fixture files must be gone.
+      severity: high

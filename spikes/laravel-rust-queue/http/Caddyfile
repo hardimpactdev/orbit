@@ -1,0 +1,31 @@
+# The PHP reference server for the probe: the gateway_worker block of swamp/ansible/files/gateway-web/Caddyfile
+# (Octane's FrankenPHP worker, the same php_ini), bound to loopback only, with no admin endpoint and no trusted proxy,
+# so REMOTE_ADDR is the connecting loopback alias.
+{
+	admin off
+	persist_config off
+	auto_https off
+	frankenphp {
+		php_ini memory_limit 128M
+		php_ini max_execution_time 600
+		php_ini opcache.enable 1
+		php_ini opcache.validate_timestamps 0
+	}
+}
+
+http://127.0.0.1:{$SPIKE_PHP_PORT} {
+	bind 127.0.0.1
+	root * {$GATEWAY}/public
+	php_server {
+		worker {
+			name api
+			file {$GATEWAY}/vendor/laravel/octane/bin/frankenphp-worker.php
+			num {$SPIKE_PHP_WORKERS}
+			match *
+			env APP_BASE_PATH {$GATEWAY}
+			env LARAVEL_STORAGE_PATH {$LARAVEL_STORAGE_PATH:/srv/workspace/apps/gateway/storage}
+			env MAX_REQUESTS 500
+			env REQUEST_MAX_EXECUTION_TIME 600
+		}
+	}
+}

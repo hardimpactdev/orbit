@@ -1,0 +1,22 @@
+id: 6c9701cb-5063-4213-911d-1ee68ca813d8
+name: github-app-destroy-r3-pair
+version: 1
+description: Compare the stock and selected GitHub App Destroy on separate synthetic registered fixtures.
+jobs:
+  - name: comparison
+    steps:
+      - name: ordinary-destroy-pair
+        task:
+          type: behavior
+          behaviorType: command/shell
+          behaviorName: github-app-destroy-r3-pair
+          methodName: execute
+          inputs:
+            run: /home/orbit/github-app-destroy-r3-c5b581/tools/pair
+      - name: verify-removal-and-cleanup
+        dependsOn: [{step: ordinary-destroy-pair, condition: {type: succeeded}}]
+        task:
+          type: assert
+          expr: 'steps["ordinary-destroy-pair"].outputs.stdout.contains("matched_destroy_show_404=yes fixture_disposed=yes")'
+          message: Matched CLI and HTTP results agree, each exact deletion is visible to an independent Show, and both fixtures are disposed.
+          severity: high

@@ -1,0 +1,1898 @@
+{
+  "scenario": "withdraw-existing-secondary",
+  "instance": "Beast gateway-rust-spike 4225",
+  "proof_base": "1727442b17a2a812c9485cd2822533f8bf85b450",
+  "branch": "t3/ef6e61eb",
+  "source": "50e40d378b93f172dcbde2e973e5898fa862db93",
+  "archive_sha256": "c55d5dab0bdeafdae049b930a6025c20cf53339c3be8839c5986cb963eb0fb0d",
+  "release_sha256": "cb24577e8301149634c81afe08013d3af863254d9efffc7fb0856f8e7ef0facc",
+  "release_path": "/home/orbit/rd-ef6e/bridge-50e40d378b93f172dcbde2e973e5898fa862db93",
+  "staged_git_trees": {
+    "apps/gateway": "9eff45ab63e840896b7750125e58d598664ba0de",
+    "packages/php-sdk": "91eb4cf5199ceab2c16861020f374b44fdc13827"
+  },
+  "approved_chart_blob": "172c267871738ef82aad026335b71c05d7506879",
+  "stock_input_blob": "9e01db985f1409a4451264a1df33be75921360f3",
+  "executor_source": "78bce7ff12126d5fce1b2d4ff2fdbcbf836558c9",
+  "fixture_sha256": {
+    "start": "234f28927b60fb52274d30d329f34a74d24cf610f349cf6ccb188fe846bd3f50",
+    "fx": "88a01e81cb461c211841e93fa3403aa2b8861b64cf47a35fdd602664851ac96f",
+    "manager": "ffe29ba1dbf5a616c5326e4af315e964e863d6152b486720038647796e0245e6",
+    "metrics.py": "384fee5f2498c79303565cc10e1b1ac3d3629ee1c9f5760f07019201ac819df4",
+    "seed.php": "87a00f481e05c305cd39fb7d0d42b46cbac8ed4d0b102a26247443c5c5626ae4",
+    "observe-bus.php": "b8e783bd2cf21194ade764efadb64c501785ab48747c1916ee6fd92da72aafc6",
+    "publish-fixture": "47cf1363a8d72ccb0f39574d647224b6a80b20f8558e5678204108ffafab2062",
+    "fixture/fx": "5f183ec5721876f12b4b64a3577c348e3b85989c630bece895a53ff330bd9eec",
+    "fixture/holder.sh": "fb56722b40aac57d5789ec67ddf23bc6de77126bcb57262d0b9cf7068a2e13d3",
+    "fixture/target.sh": "ac5e8bb16e0d986944409193e6b4e4b96f5c1444005c68c13ac325e6ca5c5dd5",
+    "fixture/fixtures.sql": "096a30474214048ad4358e4418e3c49d63633df6090a0d1d7500d4f3ffa69250",
+    "fixture/ctl.sh": "3dd33941caf9a60e29cc24b894972d65e447d70d70f6d61ed0f42e8810292fba",
+    "fixture/lib.sh": "4610b16f6de1d98d892ce8f78005c299ffa9da46faf21b29c1b5afee5243ad03",
+    "repo/workflows/workflow-withdraw-existing-secondary.yaml": "164ff8c2b667f605bf6b23a68bf8521d63e419772a37b2211e13351209af297a",
+    "bridge-50e40d378b93f172dcbde2e973e5898fa862db93/gateway": "cb24577e8301149634c81afe08013d3af863254d9efffc7fb0856f8e7ef0facc",
+    "bridge-50e40d378b93f172dcbde2e973e5898fa862db93/apps/gateway/public/index.php": "bcda9ec38b78c7f23eed674f019467e330193cafa9b7c64d48036a8b8b04496d",
+    "bridge-50e40d378b93f172dcbde2e973e5898fa862db93/apps/gateway/composer.lock": "42095b0882766f171beca7d0c5f7eeb30496a5294bb260fbd80a3202aa937b95",
+    "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-agent": "6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca",
+    "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/nats-server": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66",
+    "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/gateway.sqlite": "d028653c1cc116eba612989f533d9afc2df1aca9b6e085e26101a4ef09bf448d",
+    "/usr/bin/php8.5": "bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee",
+    "/usr/bin/caddy": "678ade3bfc088749c81a681adc603333ee0bb023b6a6cfe3c0f58bef8ff854e9",
+    "/usr/local/bin/swamp": "0171346a3588019a73a0e9d28e64447688ad87261e6eceb49b3febf6bd603da3",
+    "/usr/sbin/dnsmasq": "e39a5fa229a8268a6ae5a9564028a6c6510e523197b654cf9a6f698f7c2c331b",
+    "/var/lib/orbit/private-dns/releases/2b67399d032be594/serve.php": "0f531507e1e1f84193c43f5af5a2e443364a0612d0d1a82e682401099d63f47a"
+  },
+  "workflow_validation": {
+    "workflowId": "83866ddd-7a8a-41f3-935e-fc78e38b781d",
+    "workflowName": "withdraw-existing-secondary",
+    "validations": [
+      {
+        "name": "Schema validation",
+        "passed": true
+      },
+      {
+        "name": "Unique job names",
+        "passed": true
+      },
+      {
+        "name": "Unique step names in job 'setup'",
+        "passed": true
+      },
+      {
+        "name": "Unique step names in job 'before'",
+        "passed": true
+      },
+      {
+        "name": "Unique step names in job 'destroy'",
+        "passed": true
+      },
+      {
+        "name": "Unique step names in job 'after'",
+        "passed": true
+      },
+      {
+        "name": "Unique step names in job 'cleanup'",
+        "passed": true
+      },
+      {
+        "name": "Valid job dependency references",
+        "passed": true
+      },
+      {
+        "name": "Valid step dependency references in job 'setup'",
+        "passed": true
+      },
+      {
+        "name": "Valid step dependency references in job 'before'",
+        "passed": true
+      },
+      {
+        "name": "Valid step dependency references in job 'destroy'",
+        "passed": true
+      },
+      {
+        "name": "Valid step dependency references in job 'after'",
+        "passed": true
+      },
+      {
+        "name": "Valid step dependency references in job 'cleanup'",
+        "passed": true
+      },
+      {
+        "name": "No cyclic job dependencies",
+        "passed": true
+      },
+      {
+        "name": "No cyclic step dependencies in job 'setup'",
+        "passed": true
+      },
+      {
+        "name": "No cyclic step dependencies in job 'before'",
+        "passed": true
+      },
+      {
+        "name": "No cyclic step dependencies in job 'destroy'",
+        "passed": true
+      },
+      {
+        "name": "No cyclic step dependencies in job 'after'",
+        "passed": true
+      },
+      {
+        "name": "No cyclic step dependencies in job 'cleanup'",
+        "passed": true
+      },
+      {
+        "name": "Step inputs for 'provision' in job 'setup' (${{ \"rd-provision-\" + inputs.fixture }}.execute)",
+        "passed": true
+      },
+      {
+        "name": "Step inputs for 'observe' in job 'before' (${{ \"rd-observe-\" + inputs.fixture }}.execute)",
+        "passed": true
+      },
+      {
+        "name": "Step inputs for 'request' in job 'destroy' (${{ \"rd-request-\" + inputs.fixture }}.execute)",
+        "passed": true
+      },
+      {
+        "name": "Step inputs for 'observe' in job 'after' (${{ \"rd-observe-\" + inputs.fixture }}.execute)",
+        "passed": true
+      },
+      {
+        "name": "Step inputs for 'release' in job 'cleanup' (${{ \"rd-release-\" + inputs.fixture }}.execute)",
+        "passed": true
+      },
+      {
+        "name": "Tags",
+        "passed": true
+      }
+    ],
+    "totalWarnings": 0,
+    "passed": true
+  },
+  "timing_method": "The workflow timestamps acceptance after receiving HTTP 202. The first terminal public response is the mtime of its poll body, truncated to milliseconds. A read-only observer sampled the completed poll file every 25 ms. Each nonterminal response is followed by a two-second sleep before the next request.",
+  "stock_reference": {
+    "id": "49499526-8627-4900-8039-13f4acc4446a",
+    "status": "succeeded",
+    "source": "1b722c5208cca736f087c5debd99b9423fa1c1be",
+    "fixture_commit": "889cba56043d13d4b60ffa78968752b486a57b5f",
+    "evidence": "php-04.json",
+    "sha256": "78ed645058af252875cf332cbad4aeb18d972871bdd36ab1046b6cc4b5b21c14",
+    "accepted_to_engine_finish_ms": 34084,
+    "signed_durable_orders": 9,
+    "durable_receipts": 9,
+    "separate_signed_core_reads": 1,
+    "dns_journal_done_to_withdraw_order_ms": 31481
+  },
+  "earlier_failures": {
+    "evidence": "rust-e5c76859.json",
+    "sha256": "a3ae4f7d071fd6ee392c126ea3832ea2dca4d04688698add35148096397a7fa8",
+    "runs": [
+      {
+        "id": "dba3bf36-c0aa-466a-9bf7-80c0a6c378bf",
+        "status": "failed"
+      },
+      {
+        "id": "422e6d8d-75c4-4336-8ea2-17bce7c5bdb1",
+        "status": "failed"
+      }
+    ]
+  },
+  "runs": [
+    {
+      "id": "4b21d625-4b98-4c0e-94a9-a901797b455e",
+      "workflowId": "83866ddd-7a8a-41f3-935e-fc78e38b781d",
+      "workflowName": "withdraw-existing-secondary",
+      "inputs": {
+        "fixture": "rd-rust-repeat",
+        "owner": "rust",
+        "route": 2,
+        "instance": 1,
+        "selected": "secondary.withdraw.test",
+        "sibling": "sibling.withdraw.test",
+        "address": "10.231.0.2",
+        "marker": "/marker.txt",
+        "selectedBytes": "secondary-content",
+        "siblingBytes": "sibling-content"
+      },
+      "status": "succeeded",
+      "startedAt": "2026-12-01T21:08:19.821Z",
+      "completedAt": "2026-12-01T21:09:05.182Z",
+      "native_summary": {
+        "totalSteps": 9,
+        "succeeded": 9,
+        "failed": 0,
+        "skipped": 0,
+        "failures": []
+      },
+      "public_admission": {
+        "http": "202",
+        "id": 2,
+        "kind": "route.destroy",
+        "target_type": "route",
+        "target_id": 2
+      },
+      "public_terminal": {
+        "id": 2,
+        "kind": "route.destroy",
+        "status": "succeeded",
+        "target_id": 2,
+        "result": {
+          "ready": true,
+          "route_id": 2,
+          "retained_on_nodes": []
+        }
+      },
+      "durable_run": "engine-2",
+      "engine": {
+        "owner": "rust",
+        "started_ms": 1796159305175,
+        "finished_ms": 1796159341617
+      },
+      "processes": [
+        {
+          "pid": 580248,
+          "exe": "/home/orbit/rd-ef6e/bridge-50e40d378b93f172dcbde2e973e5898fa862db93/gateway",
+          "argv": [
+            "/home/orbit/rd-ef6e/bridge-50e40d378b93f172dcbde2e973e5898fa862db93/gateway",
+            "serve"
+          ],
+          "cwd": "/home/orbit/rd-ef6e/bridge-50e40d378b93f172dcbde2e973e5898fa862db93/apps/gateway"
+        },
+        {
+          "pid": 580249,
+          "exe": "/home/orbit/rd-ef6e/bridge-50e40d378b93f172dcbde2e973e5898fa862db93/gateway",
+          "argv": [
+            "/home/orbit/rd-ef6e/bridge-50e40d378b93f172dcbde2e973e5898fa862db93/gateway",
+            "engine:worker"
+          ],
+          "cwd": "/home/orbit/rd-ef6e/bridge-50e40d378b93f172dcbde2e973e5898fa862db93/apps/gateway"
+        },
+        {
+          "pid": 580266,
+          "exe": "/usr/bin/php8.5",
+          "argv": [
+            "php",
+            "artisan",
+            "orbit:engine-consume"
+          ],
+          "cwd": "/home/orbit/rd-ef6e/bridge-50e40d378b93f172dcbde2e973e5898fa862db93/apps/gateway"
+        }
+      ],
+      "ingress": [
+        "family-ingress [\"DELETE\",\"/api/v1/routes/2\",\"10.231.0.1\",202]"
+      ],
+      "php_subscriber": [
+        "orbit:engine-consume: consuming receipts and engine events"
+      ],
+      "timing": {
+        "accepted_ms": 1796159305179,
+        "engine_finished_ms": 1796159341617,
+        "accepted_to_engine_finish_ms": 36438,
+        "first_public_terminal_ms": 1796159343364,
+        "accepted_to_first_public_terminal_ms": 38185,
+        "terminal_visible_after_engine_finish_ms": 1747,
+        "poll_sleep_ms": 2000,
+        "observed_poll_intervals_ms": {
+          "min": 2083,
+          "max": 2374
+        },
+        "polls": [
+          {
+            "file_mtime_ns": 1796159305275680422,
+            "status": "running"
+          },
+          {
+            "file_mtime_ns": 1796159307370681666,
+            "status": "running"
+          },
+          {
+            "file_mtime_ns": 1796159309456682963,
+            "status": "running"
+          },
+          {
+            "file_mtime_ns": 1796159311562684332,
+            "status": "running"
+          },
+          {
+            "file_mtime_ns": 1796159313743685813,
+            "status": "running"
+          },
+          {
+            "file_mtime_ns": 1796159315847687301,
+            "status": "running"
+          },
+          {
+            "file_mtime_ns": 1796159317934688836,
+            "status": "running"
+          },
+          {
+            "file_mtime_ns": 1796159320059690459,
+            "status": "running"
+          },
+          {
+            "file_mtime_ns": 1796159322142692107,
+            "status": "running"
+          },
+          {
+            "file_mtime_ns": 1796159324230693818,
+            "status": "running"
+          },
+          {
+            "file_mtime_ns": 1796159326315695583,
+            "status": "running"
+          },
+          {
+            "file_mtime_ns": 1796159328402697405,
+            "status": "running"
+          },
+          {
+            "file_mtime_ns": 1796159330488699284,
+            "status": "running"
+          },
+          {
+            "file_mtime_ns": 1796159332578701223,
+            "status": "running"
+          },
+          {
+            "file_mtime_ns": 1796159334686703236,
+            "status": "running"
+          },
+          {
+            "file_mtime_ns": 1796159336797705308,
+            "status": "running"
+          },
+          {
+            "file_mtime_ns": 1796159338881707410,
+            "status": "running"
+          },
+          {
+            "file_mtime_ns": 1796159341255709873,
+            "status": "running"
+          },
+          {
+            "file_mtime_ns": 1796159343364712120,
+            "status": "succeeded"
+          }
+        ],
+        "grace_step_elapsed_ms": 31472,
+        "dns_journal_done_to_withdraw_order_ms": 31748,
+        "dns_wire_receipt_to_withdraw_order_ms": 31750
+      },
+      "signed_durable_orders": 9,
+      "matched_durable_receipts": 9,
+      "journal_and_wire": [
+        {
+          "name": "account-2",
+          "node_id": 2,
+          "action": "account.read",
+          "sends": 1,
+          "first_sent_ms": 1796159305175,
+          "done_ms": 1796159308410,
+          "status": "done",
+          "orders": [
+            {
+              "channel": "orders",
+              "subject": "orbit.node.2.orders",
+              "signed": true,
+              "action": "account.read",
+              "operation": "2:account-2",
+              "node": "2",
+              "path": null,
+              "range": null,
+              "at_ms": 1796159305235
+            }
+          ],
+          "receipts": [
+            {
+              "channel": "receipts",
+              "subject": "orbit.receipts.2",
+              "operation": "2:account-2",
+              "action": "account.read",
+              "status": "output",
+              "at_ms": 1796159308220
+            }
+          ]
+        },
+        {
+          "name": "identity-2",
+          "node_id": 0,
+          "action": "route.guard",
+          "sends": 1,
+          "first_sent_ms": 1796159308416,
+          "done_ms": 1796159308440,
+          "status": "done",
+          "orders": [],
+          "receipts": []
+        },
+        {
+          "name": "dnsread-0-records",
+          "node_id": 2,
+          "action": "file.read",
+          "sends": 1,
+          "first_sent_ms": 1796159305175,
+          "done_ms": 1796159308214,
+          "status": "done",
+          "orders": [
+            {
+              "channel": "orders",
+              "subject": "orbit.node.2.orders",
+              "signed": true,
+              "action": "file.read",
+              "operation": "2:dnsread-0-records",
+              "node": "2",
+              "path": "/etc/dnsmasq.d/orbit-records.conf",
+              "range": null,
+              "at_ms": 1796159305236
+            }
+          ],
+          "receipts": [
+            {
+              "channel": "receipts",
+              "subject": "orbit.receipts.2",
+              "operation": "2:dnsread-0-records",
+              "action": "file.read",
+              "status": "output",
+              "at_ms": 1796159308210
+            }
+          ]
+        },
+        {
+          "name": "dnsunlink-0-records",
+          "node_id": 2,
+          "action": "file.ensure",
+          "sends": 0,
+          "first_sent_ms": null,
+          "done_ms": 1796159308466,
+          "status": "done",
+          "orders": [],
+          "receipts": [],
+          "output": "not needed"
+        },
+        {
+          "name": "dnsread-0-catalog",
+          "node_id": 2,
+          "action": "file.read",
+          "sends": 1,
+          "first_sent_ms": 1796159305175,
+          "done_ms": 1796159308349,
+          "status": "done",
+          "orders": [
+            {
+              "channel": "orders",
+              "subject": "orbit.node.2.orders",
+              "signed": true,
+              "action": "file.read",
+              "operation": "2:dnsread-0-catalog",
+              "node": "2",
+              "path": "/var/lib/orbit/private-dns/catalog.json",
+              "range": null,
+              "at_ms": 1796159305237
+            }
+          ],
+          "receipts": [
+            {
+              "channel": "receipts",
+              "subject": "orbit.receipts.2",
+              "operation": "2:dnsread-0-catalog",
+              "action": "file.read",
+              "status": "output",
+              "at_ms": 1796159308212
+            }
+          ]
+        },
+        {
+          "name": "dnsunlink-0-catalog",
+          "node_id": 2,
+          "action": "file.ensure",
+          "sends": 0,
+          "first_sent_ms": null,
+          "done_ms": 1796159308466,
+          "status": "done",
+          "orders": [],
+          "receipts": [],
+          "output": "not needed"
+        },
+        {
+          "name": "dns-0",
+          "node_id": 2,
+          "action": "config.apply",
+          "sends": 1,
+          "first_sent_ms": 1796159308466,
+          "done_ms": 1796159308625,
+          "status": "done",
+          "orders": [
+            {
+              "channel": "orders",
+              "subject": "orbit.node.2.orders",
+              "signed": true,
+              "action": "config.apply",
+              "operation": "2:dns-0",
+              "node": "2",
+              "path": null,
+              "range": null,
+              "at_ms": 1796159308481
+            }
+          ],
+          "receipts": [
+            {
+              "channel": "receipts",
+              "subject": "orbit.receipts.2",
+              "operation": "2:dns-0",
+              "action": "config.apply",
+              "status": "applied",
+              "changes": 2,
+              "at_ms": 1796159308623
+            }
+          ]
+        },
+        {
+          "name": "grace",
+          "node_id": 0,
+          "action": "route.dns_grace",
+          "sends": 2,
+          "first_sent_ms": 1796159308636,
+          "done_ms": 1796159340108,
+          "status": "done",
+          "orders": [],
+          "receipts": []
+        },
+        {
+          "name": "caddyread-2",
+          "node_id": 2,
+          "action": "file.read",
+          "sends": 1,
+          "first_sent_ms": 1796159340135,
+          "done_ms": 1796159340208,
+          "status": "done",
+          "orders": [
+            {
+              "channel": "orders",
+              "subject": "orbit.node.2.orders",
+              "signed": true,
+              "action": "file.read",
+              "operation": "2:caddyread-2",
+              "node": "2",
+              "path": "/etc/caddy/Caddyfile",
+              "range": null,
+              "at_ms": 1796159340167
+            }
+          ],
+          "receipts": [
+            {
+              "channel": "receipts",
+              "subject": "orbit.receipts.2",
+              "operation": "2:caddyread-2",
+              "action": "file.read",
+              "status": "output",
+              "at_ms": 1796159340196
+            }
+          ]
+        },
+        {
+          "name": "guard-2",
+          "node_id": 0,
+          "action": "route.guard",
+          "sends": 1,
+          "first_sent_ms": 1796159340221,
+          "done_ms": 1796159340253,
+          "status": "done",
+          "orders": [],
+          "receipts": []
+        },
+        {
+          "name": "caddyunlink-2",
+          "node_id": 2,
+          "action": "file.ensure",
+          "sends": 0,
+          "first_sent_ms": null,
+          "done_ms": 1796159340285,
+          "status": "done",
+          "orders": [],
+          "receipts": [],
+          "output": "not needed"
+        },
+        {
+          "name": "withdraw-2",
+          "node_id": 2,
+          "action": "config.apply",
+          "sends": 1,
+          "first_sent_ms": 1796159340285,
+          "done_ms": 1796159341061,
+          "status": "done",
+          "orders": [
+            {
+              "channel": "orders",
+              "subject": "orbit.node.2.orders",
+              "signed": true,
+              "action": "config.apply",
+              "operation": "2:withdraw-2",
+              "node": "2",
+              "path": null,
+              "range": null,
+              "at_ms": 1796159340373
+            }
+          ],
+          "receipts": [
+            {
+              "channel": "receipts",
+              "subject": "orbit.receipts.2",
+              "operation": "2:withdraw-2",
+              "action": "config.apply",
+              "status": "applied",
+              "changes": 1,
+              "at_ms": 1796159341049
+            }
+          ]
+        },
+        {
+          "name": "poll-2",
+          "node_id": 2,
+          "action": "http.probe",
+          "sends": 1,
+          "first_sent_ms": 1796159341076,
+          "done_ms": 1796159341286,
+          "status": "done",
+          "orders": [
+            {
+              "channel": "orders",
+              "subject": "orbit.node.2.orders",
+              "signed": true,
+              "action": "http.probe",
+              "operation": "2:poll-2",
+              "node": "2",
+              "path": null,
+              "range": null,
+              "at_ms": 1796159341101
+            }
+          ],
+          "receipts": [
+            {
+              "channel": "receipts",
+              "subject": "orbit.receipts.2",
+              "operation": "2:poll-2",
+              "action": "http.probe",
+              "status": "applied",
+              "changes": 0,
+              "at_ms": 1796159341265
+            }
+          ]
+        },
+        {
+          "name": "leaf-2-0",
+          "node_id": 2,
+          "action": "file.ensure",
+          "sends": 1,
+          "first_sent_ms": 1796159341315,
+          "done_ms": 1796159341392,
+          "status": "done",
+          "orders": [
+            {
+              "channel": "orders",
+              "subject": "orbit.node.2.orders",
+              "signed": true,
+              "action": "file.ensure",
+              "operation": "2:leaf-2-0",
+              "node": "2",
+              "path": "/etc/caddy/orbit-certificates/route-2",
+              "range": null,
+              "at_ms": 1796159341355
+            }
+          ],
+          "receipts": [
+            {
+              "channel": "receipts",
+              "subject": "orbit.receipts.2",
+              "operation": "2:leaf-2-0",
+              "action": "file.ensure",
+              "status": "applied",
+              "changes": 1,
+              "at_ms": 1796159341389
+            }
+          ]
+        },
+        {
+          "name": "leafhome-2-0",
+          "node_id": 2,
+          "action": "file.ensure",
+          "sends": 1,
+          "first_sent_ms": 1796159341315,
+          "done_ms": 1796159341460,
+          "status": "done",
+          "orders": [
+            {
+              "channel": "orders",
+              "subject": "orbit.node.2.orders",
+              "signed": true,
+              "action": "file.ensure",
+              "operation": "2:leafhome-2-0",
+              "node": "2",
+              "path": "/home/orbit/.orbit/certificates/route-2",
+              "range": null,
+              "at_ms": 1796159341364
+            }
+          ],
+          "receipts": [
+            {
+              "channel": "receipts",
+              "subject": "orbit.receipts.2",
+              "operation": "2:leafhome-2-0",
+              "action": "file.ensure",
+              "status": "applied",
+              "changes": 1,
+              "at_ms": 1796159341395
+            }
+          ]
+        },
+        {
+          "name": "sibling-2",
+          "node_id": 0,
+          "action": "route.probe",
+          "sends": 1,
+          "first_sent_ms": 1796159341490,
+          "done_ms": 1796159341590,
+          "status": "done",
+          "orders": [],
+          "receipts": []
+        }
+      ],
+      "signed_core_reads": [
+        {
+          "channel": "reads",
+          "subject": "orbit.node.2.reads",
+          "signed": true,
+          "action": "file.read",
+          "operation": "2:guard-read",
+          "node": "2",
+          "path": "/etc/caddy/Caddyfile",
+          "range": {
+            "offset": 0,
+            "length": 32768
+          },
+          "at_ms": 1796159340246
+        }
+      ],
+      "jobs": [
+        {
+          "name": "setup",
+          "status": "succeeded",
+          "startedAt": "2026-12-01T21:08:19.879Z",
+          "completedAt": "2026-12-01T21:08:23.688Z",
+          "steps": [
+            {
+              "name": "provision",
+              "status": "succeeded",
+              "startedAt": "2026-12-01T21:08:19.880Z",
+              "completedAt": "2026-12-01T21:08:23.684Z",
+              "outputs": {
+                "exitCode": 0,
+                "durationMs": 3577,
+                "stdout": "ready rd-4b21d625-4b98-4c0e-94a9-a901797b455e",
+                "stderr": "shell-init: error retrieving current directory: getcwd: cannot access parent directories: No such file or directory"
+              },
+              "artifacts": [
+                {
+                  "name": "result",
+                  "dataId": "a1e8b240-69da-4c5c-b425-869ecade679e",
+                  "version": 2
+                },
+                {
+                  "name": "log",
+                  "dataId": "cca447a4-f81f-4ef1-aa35-ab16d34484ed",
+                  "version": 2
+                },
+                {
+                  "name": "report-swamp-method-summary",
+                  "dataId": "4f9a6b7e-7aba-47e2-9073-eecc693dd8f6",
+                  "version": 2
+                },
+                {
+                  "name": "report-swamp-method-summary-json",
+                  "dataId": "6b2fafb8-417a-482f-bbe0-dc476fe8bde7",
+                  "version": 2
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "before",
+          "status": "succeeded",
+          "startedAt": "2026-12-01T21:08:23.690Z",
+          "completedAt": "2026-12-01T21:08:24.641Z",
+          "steps": [
+            {
+              "name": "observe",
+              "status": "succeeded",
+              "startedAt": "2026-12-01T21:08:23.690Z",
+              "completedAt": "2026-12-01T21:08:24.624Z",
+              "outputs": {
+                "exitCode": 0,
+                "durationMs": 759,
+                "stdout": "route=2|secondary.withdraw.test|2|1|private|active\nsecondary.withdraw.test=secondary-content|200|10.231.0.2|exit=0\nsibling.withdraw.test=sibling-content|200|10.231.0.2|exit=0\n;; Got answer:\n;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 37380\n;; flags: qr aa rd; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 0\n;; WARNING: recursion requested but not available\n\n;; ANSWER SECTION:\nsecondary.withdraw.test. 30\tIN\tA\t10.231.0.2\nlive=1\n/etc/caddy/orbit-certificates/route-2=present\n/home/orbit/.orbit/certificates/route-2=present",
+                "stderr": "sh: 0: getcwd() failed: No such file or directory\nsh: 0: getcwd() failed: No such file or directory"
+              },
+              "artifacts": [
+                {
+                  "name": "result",
+                  "dataId": "079576dd-fce0-4863-ae52-bd85dc26c639",
+                  "version": 2
+                },
+                {
+                  "name": "log",
+                  "dataId": "c9d37588-e313-4328-88b1-86a66cddc882",
+                  "version": 2
+                },
+                {
+                  "name": "report-swamp-method-summary",
+                  "dataId": "6c0c436f-956c-42f3-86c3-919ba10ac431",
+                  "version": 2
+                },
+                {
+                  "name": "report-swamp-method-summary-json",
+                  "dataId": "50a54848-e38d-4bec-84bd-eb123ed048c3",
+                  "version": 2
+                }
+              ]
+            },
+            {
+              "name": "selected-site-serves",
+              "status": "succeeded",
+              "startedAt": "2026-12-01T21:08:24.629Z",
+              "completedAt": "2026-12-01T21:08:24.634Z",
+              "assertResult": {
+                "passed": true,
+                "expr": "steps.observe.outputs.stdout.contains(\"route=\" + string(inputs.route) + \"|\" + inputs.selected + \"|2|\" + string(inputs.instance) + \"|private|active\") && steps.observe.outputs.stdout.contains(inputs.selected + \"=\" + inputs.selectedBytes + \"|200|\" + inputs.address + \"|exit=0\") && steps.observe.outputs.stdout.contains(inputs.sibling + \"=\" + inputs.siblingBytes + \"|200|\" + inputs.address + \"|exit=0\") && steps.observe.outputs.stdout.contains(\"status: NOERROR\") && steps.observe.outputs.stdout.contains(inputs.selected + \".\") && steps.observe.outputs.stdout.contains(\"A\\t\" + inputs.address) && steps.observe.outputs.stdout.contains(\"live=1\") && steps.observe.outputs.stdout.contains(\"/etc/caddy/orbit-certificates/route-\" + string(inputs.route) + \"=present\") && steps.observe.outputs.stdout.contains(\"/home/orbit/.orbit/certificates/route-\" + string(inputs.route) + \"=present\")",
+                "message": "selected-site-serves did not match the reserved withdrawal case.",
+                "severity": "high"
+              },
+              "artifacts": []
+            }
+          ]
+        },
+        {
+          "name": "destroy",
+          "status": "succeeded",
+          "startedAt": "2026-12-01T21:08:24.642Z",
+          "completedAt": "2026-12-01T21:09:03.793Z",
+          "steps": [
+            {
+              "name": "request",
+              "status": "succeeded",
+              "startedAt": "2026-12-01T21:08:24.643Z",
+              "completedAt": "2026-12-01T21:09:03.787Z",
+              "outputs": {
+                "exitCode": 0,
+                "durationMs": 38701,
+                "stderr": "",
+                "measurement_verified": true
+              },
+              "artifacts": [
+                {
+                  "name": "result",
+                  "dataId": "006d262e-f9c0-4a70-ae2b-bb8c99fb951e",
+                  "version": 2
+                },
+                {
+                  "name": "log",
+                  "dataId": "75b5debd-59ec-4dcf-a054-e185e393fe54",
+                  "version": 2
+                },
+                {
+                  "name": "report-swamp-method-summary",
+                  "dataId": "1e003978-ac0d-47c3-ad98-37d7e82a960f",
+                  "version": 2
+                },
+                {
+                  "name": "report-swamp-method-summary-json",
+                  "dataId": "34e06180-c3f4-489f-b785-549dd0cf4d89",
+                  "version": 2
+                }
+              ]
+            },
+            {
+              "name": "same-operation",
+              "status": "succeeded",
+              "startedAt": "2026-12-01T21:09:03.790Z",
+              "completedAt": "2026-12-01T21:09:03.792Z",
+              "assertResult": {
+                "passed": true,
+                "expr": "steps.request.outputs.stdout.contains('\"http\":\"202\"') && steps.request.outputs.stdout.contains('\"kind\":\"route.destroy\"') && steps.request.outputs.stdout.contains('\"target_type\":\"route\",\"target_id\":' + string(inputs.route) + '}') && steps.request.outputs.stdout.contains('\"status\":\"succeeded\"') && steps.request.outputs.stdout.contains('\"ready\":true') && steps.request.outputs.stdout.contains('\"route_id\":' + string(inputs.route) + ',\"retained_on_nodes\":[]') && steps.request.outputs.stdout.contains('measurement_verified=true')",
+                "message": "same-operation did not match the reserved withdrawal case.",
+                "severity": "high"
+              },
+              "artifacts": []
+            }
+          ]
+        },
+        {
+          "name": "after",
+          "status": "succeeded",
+          "startedAt": "2026-12-01T21:09:03.794Z",
+          "completedAt": "2026-12-01T21:09:04.380Z",
+          "steps": [
+            {
+              "name": "observe",
+              "status": "succeeded",
+              "startedAt": "2026-12-01T21:09:03.794Z",
+              "completedAt": "2026-12-01T21:09:04.373Z",
+              "outputs": {
+                "exitCode": 0,
+                "durationMs": 433,
+                "stdout": "route_http=404\n* Added secondary.withdraw.test:443:10.231.0.2 to DNS cache\n* Hostname secondary.withdraw.test was found in DNS cache\n*   Trying 10.231.0.2:443...\n* ALPN: curl offers h2,http/1.1\n} [5 bytes data]\n* TLSv1.3 (OUT), TLS handshake, Client hello (1):\n} [1578 bytes data]\n* SSL Trust Anchors:\n*   CAfile: /home/orbit/rd-ef6e/runs/rd-4b21d625-4b98-4c0e-94a9-a901797b455e/ca/root.pem\n*   CApath: /etc/ssl/certs\n{ [5 bytes data]\n* TLSv1.3 (IN), TLS alert, internal error (592):\n{ [2 bytes data]\n* TLS connect error: error:0A000438:SSL routines::tlsv1 alert internal error\n* closing connection #0\ncurl: (35) TLS connect error: error:0A000438:SSL routines::tlsv1 alert internal error\nsecondary.withdraw.test=|000||exit=35\nsibling.withdraw.test=sibling-content|200|10.231.0.2|exit=0\n;; Got answer:\n;; ->>HEADER<<- opcode: QUERY, status: NXDOMAIN, id: 40002\n;; flags: qr rd ra; QUERY: 1, ANSWER: 0, AUTHORITY: 0, ADDITIONAL: 1\n\n;; OPT PSEUDOSECTION:\n; EDNS: version: 0, flags:; udp: 1232\nlive=0\n/etc/caddy/orbit-certificates/route-2=absent\n/home/orbit/.orbit/certificates/route-2=absent",
+                "stderr": "sh: 0: getcwd() failed: No such file or directory\nsh: 0: getcwd() failed: No such file or directory"
+              },
+              "artifacts": [
+                {
+                  "name": "result",
+                  "dataId": "6648f41d-ce14-4ea2-8c19-680d3b8bd513",
+                  "version": 3
+                },
+                {
+                  "name": "log",
+                  "dataId": "82e850c7-58ce-4fe1-b463-8ff244ab92c2",
+                  "version": 3
+                },
+                {
+                  "name": "report-swamp-method-summary",
+                  "dataId": "ae831e0c-6a5f-46b6-87df-7800331dc138",
+                  "version": 3
+                },
+                {
+                  "name": "report-swamp-method-summary-json",
+                  "dataId": "b85bf1b2-7dc2-494e-b3bc-225acef40896",
+                  "version": 3
+                }
+              ]
+            },
+            {
+              "name": "selected-site-withdrawn",
+              "status": "succeeded",
+              "startedAt": "2026-12-01T21:09:04.375Z",
+              "completedAt": "2026-12-01T21:09:04.377Z",
+              "assertResult": {
+                "passed": true,
+                "expr": "steps.observe.outputs.stdout.contains(\"route_http=404\") && steps.observe.outputs.stdout.contains(\"live=0\") && (steps.observe.outputs.stdout.contains(\"status: NXDOMAIN\") || steps.observe.outputs.stdout.contains(\"status: NOERROR\")) && steps.observe.outputs.stdout.contains(\"ANSWER: 0\") && steps.observe.outputs.stdout.contains(inputs.selected + \"=|000||exit=35\") && steps.observe.outputs.stdout.contains(\"alert internal error\") && steps.observe.outputs.stdout.contains(inputs.sibling + \"=\" + inputs.siblingBytes + \"|200|\" + inputs.address + \"|exit=0\") && steps.observe.outputs.stdout.contains(\"/etc/caddy/orbit-certificates/route-\" + string(inputs.route) + \"=absent\") && steps.observe.outputs.stdout.contains(\"/home/orbit/.orbit/certificates/route-\" + string(inputs.route) + \"=absent\")",
+                "message": "selected-site-withdrawn did not match the reserved withdrawal case.",
+                "severity": "high"
+              },
+              "artifacts": []
+            }
+          ]
+        },
+        {
+          "name": "cleanup",
+          "status": "succeeded",
+          "startedAt": "2026-12-01T21:09:04.381Z",
+          "completedAt": "2026-12-01T21:09:05.181Z",
+          "steps": [
+            {
+              "name": "release",
+              "status": "succeeded",
+              "startedAt": "2026-12-01T21:09:04.381Z",
+              "completedAt": "2026-12-01T21:09:05.175Z",
+              "outputs": {
+                "exitCode": 0,
+                "durationMs": 640,
+                "stdout": "down rd-4b21d625-4b98-4c0e-94a9-a901797b455e left=0",
+                "stderr": ""
+              },
+              "artifacts": [
+                {
+                  "name": "result",
+                  "dataId": "afe0ec95-b21b-44e7-920c-b136b07d64ff",
+                  "version": 2
+                },
+                {
+                  "name": "log",
+                  "dataId": "2ee82442-3775-42df-8ed3-69f54d68d1ed",
+                  "version": 2
+                },
+                {
+                  "name": "report-swamp-method-summary",
+                  "dataId": "77e8e8e0-c41e-4699-b07a-11f699ca3f9d",
+                  "version": 2
+                },
+                {
+                  "name": "report-swamp-method-summary-json",
+                  "dataId": "af9ea1fa-09df-473b-a236-f44a84c8eeed",
+                  "version": 2
+                }
+              ]
+            },
+            {
+              "name": "fixture-released",
+              "status": "succeeded",
+              "startedAt": "2026-12-01T21:09:05.177Z",
+              "completedAt": "2026-12-01T21:09:05.179Z",
+              "assertResult": {
+                "passed": true,
+                "expr": "steps.release.outputs.stdout.trim() == \"down rd-\" + run.id + \" left=0\"",
+                "message": "fixture-released did not match the reserved withdrawal case.",
+                "severity": "high"
+              },
+              "artifacts": []
+            }
+          ]
+        }
+      ],
+      "workflow_artifacts": [
+        {
+          "name": "report-swamp-workflow-summary",
+          "dataId": "08ecbe52-9971-406e-8d4e-e57ba83f5a8f",
+          "version": 7
+        },
+        {
+          "name": "report-swamp-workflow-summary-json",
+          "dataId": "55df0b6d-2aff-441e-8c34-a41d5e3f6cb6",
+          "version": 7
+        }
+      ],
+      "native_history_file": "/home/orbit/rd-ef6e/repo/.swamp/workflow-runs/83866ddd-7a8a-41f3-935e-fc78e38b781d/workflow-run-4b21d625-4b98-4c0e-94a9-a901797b455e.yaml",
+      "history_export_sha256": "47dce5057d23fc2db822b0d572cd4032df1382204690c13e32e16c16316e9475",
+      "run_export_sha256": "ab8310fdfaf7857d550ec8a4d5e5124e098e276b15787d89c9224e98b8e18a9f",
+      "launcher": {
+        "outer_exit": 1,
+        "stderr": "",
+        "history_get_exit": 0
+      }
+    },
+    {
+      "id": "dc520e7e-c470-49b9-b64c-ad3c669400ea",
+      "workflowId": "83866ddd-7a8a-41f3-935e-fc78e38b781d",
+      "workflowName": "withdraw-existing-secondary",
+      "inputs": {
+        "fixture": "rd-rust-repeat",
+        "owner": "rust",
+        "route": 2,
+        "instance": 1,
+        "selected": "secondary.withdraw.test",
+        "sibling": "sibling.withdraw.test",
+        "address": "10.231.0.2",
+        "marker": "/marker.txt",
+        "selectedBytes": "secondary-content",
+        "siblingBytes": "sibling-content"
+      },
+      "status": "succeeded",
+      "startedAt": "2026-12-01T21:10:35.555Z",
+      "completedAt": "2026-12-01T21:11:19.652Z",
+      "native_summary": {
+        "totalSteps": 9,
+        "succeeded": 9,
+        "failed": 0,
+        "skipped": 0,
+        "failures": []
+      },
+      "public_admission": {
+        "http": "202",
+        "id": 2,
+        "kind": "route.destroy",
+        "target_type": "route",
+        "target_id": 2
+      },
+      "public_terminal": {
+        "id": 2,
+        "kind": "route.destroy",
+        "status": "succeeded",
+        "target_id": 2,
+        "result": {
+          "ready": true,
+          "route_id": 2,
+          "retained_on_nodes": []
+        }
+      },
+      "durable_run": "engine-2",
+      "engine": {
+        "owner": "rust",
+        "started_ms": 1796159440492,
+        "finished_ms": 1796159476341
+      },
+      "processes": [
+        {
+          "pid": 585809,
+          "exe": "/home/orbit/rd-ef6e/bridge-50e40d378b93f172dcbde2e973e5898fa862db93/gateway",
+          "argv": [
+            "/home/orbit/rd-ef6e/bridge-50e40d378b93f172dcbde2e973e5898fa862db93/gateway",
+            "serve"
+          ],
+          "cwd": "/home/orbit/rd-ef6e/bridge-50e40d378b93f172dcbde2e973e5898fa862db93/apps/gateway"
+        },
+        {
+          "pid": 585810,
+          "exe": "/home/orbit/rd-ef6e/bridge-50e40d378b93f172dcbde2e973e5898fa862db93/gateway",
+          "argv": [
+            "/home/orbit/rd-ef6e/bridge-50e40d378b93f172dcbde2e973e5898fa862db93/gateway",
+            "engine:worker"
+          ],
+          "cwd": "/home/orbit/rd-ef6e/bridge-50e40d378b93f172dcbde2e973e5898fa862db93/apps/gateway"
+        },
+        {
+          "pid": 585824,
+          "exe": "/usr/bin/php8.5",
+          "argv": [
+            "php",
+            "artisan",
+            "orbit:engine-consume"
+          ],
+          "cwd": "/home/orbit/rd-ef6e/bridge-50e40d378b93f172dcbde2e973e5898fa862db93/apps/gateway"
+        }
+      ],
+      "ingress": [
+        "family-ingress [\"DELETE\",\"/api/v1/routes/2\",\"10.231.0.1\",202]"
+      ],
+      "php_subscriber": [
+        "orbit:engine-consume: consuming receipts and engine events"
+      ],
+      "timing": {
+        "accepted_ms": 1796159440486,
+        "engine_finished_ms": 1796159476341,
+        "accepted_to_engine_finish_ms": 35855,
+        "first_public_terminal_ms": 1796159478380,
+        "accepted_to_first_public_terminal_ms": 37894,
+        "terminal_visible_after_engine_finish_ms": 2039,
+        "poll_sleep_ms": 2000,
+        "observed_poll_intervals_ms": {
+          "min": 2088,
+          "max": 2177
+        },
+        "polls": [
+          {
+            "file_mtime_ns": 1796159440573873104,
+            "status": "running"
+          },
+          {
+            "file_mtime_ns": 1796159442682877762,
+            "status": "running"
+          },
+          {
+            "file_mtime_ns": 1796159444788882460,
+            "status": "running"
+          },
+          {
+            "file_mtime_ns": 1796159446882887176,
+            "status": "running"
+          },
+          {
+            "file_mtime_ns": 1796159448977891940,
+            "status": "running"
+          },
+          {
+            "file_mtime_ns": 1796159451071896747,
+            "status": "running"
+          },
+          {
+            "file_mtime_ns": 1796159453166901601,
+            "status": "running"
+          },
+          {
+            "file_mtime_ns": 1796159455272906526,
+            "status": "running"
+          },
+          {
+            "file_mtime_ns": 1796159457361541855,
+            "status": "running"
+          },
+          {
+            "file_mtime_ns": 1796159459455916442,
+            "status": "running"
+          },
+          {
+            "file_mtime_ns": 1796159461632921672,
+            "status": "running"
+          },
+          {
+            "file_mtime_ns": 1796159463725926745,
+            "status": "running"
+          },
+          {
+            "file_mtime_ns": 1796159465813931849,
+            "status": "running"
+          },
+          {
+            "file_mtime_ns": 1796159467910937019,
+            "status": "running"
+          },
+          {
+            "file_mtime_ns": 1796159470001942217,
+            "status": "running"
+          },
+          {
+            "file_mtime_ns": 1796159472099947477,
+            "status": "running"
+          },
+          {
+            "file_mtime_ns": 1796159474190952762,
+            "status": "running"
+          },
+          {
+            "file_mtime_ns": 1796159476290958113,
+            "status": "running"
+          },
+          {
+            "file_mtime_ns": 1796159478380963481,
+            "status": "succeeded"
+          }
+        ],
+        "grace_step_elapsed_ms": 31938,
+        "dns_journal_done_to_withdraw_order_ms": 32010,
+        "dns_wire_receipt_to_withdraw_order_ms": 32012
+      },
+      "signed_durable_orders": 9,
+      "matched_durable_receipts": 9,
+      "journal_and_wire": [
+        {
+          "name": "account-2",
+          "node_id": 2,
+          "action": "account.read",
+          "sends": 1,
+          "first_sent_ms": 1796159440492,
+          "done_ms": 1796159443993,
+          "status": "done",
+          "orders": [
+            {
+              "channel": "orders",
+              "subject": "orbit.node.2.orders",
+              "signed": true,
+              "action": "account.read",
+              "operation": "2:account-2",
+              "node": "2",
+              "path": null,
+              "range": null,
+              "at_ms": 1796159440506
+            }
+          ],
+          "receipts": [
+            {
+              "channel": "receipts",
+              "subject": "orbit.receipts.2",
+              "operation": "2:account-2",
+              "action": "account.read",
+              "status": "output",
+              "at_ms": 1796159443941
+            }
+          ]
+        },
+        {
+          "name": "identity-2",
+          "node_id": 0,
+          "action": "route.guard",
+          "sends": 1,
+          "first_sent_ms": 1796159443998,
+          "done_ms": 1796159444004,
+          "status": "done",
+          "orders": [],
+          "receipts": []
+        },
+        {
+          "name": "dnsread-0-records",
+          "node_id": 2,
+          "action": "file.read",
+          "sends": 1,
+          "first_sent_ms": 1796159440492,
+          "done_ms": 1796159443936,
+          "status": "done",
+          "orders": [
+            {
+              "channel": "orders",
+              "subject": "orbit.node.2.orders",
+              "signed": true,
+              "action": "file.read",
+              "operation": "2:dnsread-0-records",
+              "node": "2",
+              "path": "/etc/dnsmasq.d/orbit-records.conf",
+              "range": null,
+              "at_ms": 1796159440506
+            }
+          ],
+          "receipts": [
+            {
+              "channel": "receipts",
+              "subject": "orbit.receipts.2",
+              "operation": "2:dnsread-0-records",
+              "action": "file.read",
+              "status": "output",
+              "at_ms": 1796159443935
+            }
+          ]
+        },
+        {
+          "name": "dnsunlink-0-records",
+          "node_id": 2,
+          "action": "file.ensure",
+          "sends": 0,
+          "first_sent_ms": null,
+          "done_ms": 1796159444008,
+          "status": "done",
+          "orders": [],
+          "receipts": [],
+          "output": "not needed"
+        },
+        {
+          "name": "dnsread-0-catalog",
+          "node_id": 2,
+          "action": "file.read",
+          "sends": 1,
+          "first_sent_ms": 1796159440492,
+          "done_ms": 1796159443981,
+          "status": "done",
+          "orders": [
+            {
+              "channel": "orders",
+              "subject": "orbit.node.2.orders",
+              "signed": true,
+              "action": "file.read",
+              "operation": "2:dnsread-0-catalog",
+              "node": "2",
+              "path": "/var/lib/orbit/private-dns/catalog.json",
+              "range": null,
+              "at_ms": 1796159440507
+            }
+          ],
+          "receipts": [
+            {
+              "channel": "receipts",
+              "subject": "orbit.receipts.2",
+              "operation": "2:dnsread-0-catalog",
+              "action": "file.read",
+              "status": "output",
+              "at_ms": 1796159443935
+            }
+          ]
+        },
+        {
+          "name": "dnsunlink-0-catalog",
+          "node_id": 2,
+          "action": "file.ensure",
+          "sends": 0,
+          "first_sent_ms": null,
+          "done_ms": 1796159444008,
+          "status": "done",
+          "orders": [],
+          "receipts": [],
+          "output": "not needed"
+        },
+        {
+          "name": "dns-0",
+          "node_id": 2,
+          "action": "config.apply",
+          "sends": 1,
+          "first_sent_ms": 1796159444008,
+          "done_ms": 1796159444071,
+          "status": "done",
+          "orders": [
+            {
+              "channel": "orders",
+              "subject": "orbit.node.2.orders",
+              "signed": true,
+              "action": "config.apply",
+              "operation": "2:dns-0",
+              "node": "2",
+              "path": null,
+              "range": null,
+              "at_ms": 1796159444019
+            }
+          ],
+          "receipts": [
+            {
+              "channel": "receipts",
+              "subject": "orbit.receipts.2",
+              "operation": "2:dns-0",
+              "action": "config.apply",
+              "status": "applied",
+              "changes": 2,
+              "at_ms": 1796159444069
+            }
+          ]
+        },
+        {
+          "name": "grace",
+          "node_id": 0,
+          "action": "route.dns_grace",
+          "sends": 2,
+          "first_sent_ms": 1796159444077,
+          "done_ms": 1796159476015,
+          "status": "done",
+          "orders": [],
+          "receipts": []
+        },
+        {
+          "name": "caddyread-2",
+          "node_id": 2,
+          "action": "file.read",
+          "sends": 1,
+          "first_sent_ms": 1796159476035,
+          "done_ms": 1796159476044,
+          "status": "done",
+          "orders": [
+            {
+              "channel": "orders",
+              "subject": "orbit.node.2.orders",
+              "signed": true,
+              "action": "file.read",
+              "operation": "2:caddyread-2",
+              "node": "2",
+              "path": "/etc/caddy/Caddyfile",
+              "range": null,
+              "at_ms": 1796159476042
+            }
+          ],
+          "receipts": [
+            {
+              "channel": "receipts",
+              "subject": "orbit.receipts.2",
+              "operation": "2:caddyread-2",
+              "action": "file.read",
+              "status": "output",
+              "at_ms": 1796159476043
+            }
+          ]
+        },
+        {
+          "name": "guard-2",
+          "node_id": 0,
+          "action": "route.guard",
+          "sends": 1,
+          "first_sent_ms": 1796159476063,
+          "done_ms": 1796159476070,
+          "status": "done",
+          "orders": [],
+          "receipts": []
+        },
+        {
+          "name": "caddyunlink-2",
+          "node_id": 2,
+          "action": "file.ensure",
+          "sends": 0,
+          "first_sent_ms": null,
+          "done_ms": 1796159476074,
+          "status": "done",
+          "orders": [],
+          "receipts": [],
+          "output": "not needed"
+        },
+        {
+          "name": "withdraw-2",
+          "node_id": 2,
+          "action": "config.apply",
+          "sends": 1,
+          "first_sent_ms": 1796159476074,
+          "done_ms": 1796159476154,
+          "status": "done",
+          "orders": [
+            {
+              "channel": "orders",
+              "subject": "orbit.node.2.orders",
+              "signed": true,
+              "action": "config.apply",
+              "operation": "2:withdraw-2",
+              "node": "2",
+              "path": null,
+              "range": null,
+              "at_ms": 1796159476081
+            }
+          ],
+          "receipts": [
+            {
+              "channel": "receipts",
+              "subject": "orbit.receipts.2",
+              "operation": "2:withdraw-2",
+              "action": "config.apply",
+              "status": "applied",
+              "changes": 1,
+              "at_ms": 1796159476152
+            }
+          ]
+        },
+        {
+          "name": "poll-2",
+          "node_id": 2,
+          "action": "http.probe",
+          "sends": 1,
+          "first_sent_ms": 1796159476191,
+          "done_ms": 1796159476258,
+          "status": "done",
+          "orders": [
+            {
+              "channel": "orders",
+              "subject": "orbit.node.2.orders",
+              "signed": true,
+              "action": "http.probe",
+              "operation": "2:poll-2",
+              "node": "2",
+              "path": null,
+              "range": null,
+              "at_ms": 1796159476248
+            }
+          ],
+          "receipts": [
+            {
+              "channel": "receipts",
+              "subject": "orbit.receipts.2",
+              "operation": "2:poll-2",
+              "action": "http.probe",
+              "status": "applied",
+              "changes": 0,
+              "at_ms": 1796159476256
+            }
+          ]
+        },
+        {
+          "name": "leaf-2-0",
+          "node_id": 2,
+          "action": "file.ensure",
+          "sends": 1,
+          "first_sent_ms": 1796159476274,
+          "done_ms": 1796159476283,
+          "status": "done",
+          "orders": [
+            {
+              "channel": "orders",
+              "subject": "orbit.node.2.orders",
+              "signed": true,
+              "action": "file.ensure",
+              "operation": "2:leaf-2-0",
+              "node": "2",
+              "path": "/etc/caddy/orbit-certificates/route-2",
+              "range": null,
+              "at_ms": 1796159476281
+            }
+          ],
+          "receipts": [
+            {
+              "channel": "receipts",
+              "subject": "orbit.receipts.2",
+              "operation": "2:leaf-2-0",
+              "action": "file.ensure",
+              "status": "applied",
+              "changes": 1,
+              "at_ms": 1796159476281
+            }
+          ]
+        },
+        {
+          "name": "leafhome-2-0",
+          "node_id": 2,
+          "action": "file.ensure",
+          "sends": 1,
+          "first_sent_ms": 1796159476274,
+          "done_ms": 1796159476316,
+          "status": "done",
+          "orders": [
+            {
+              "channel": "orders",
+              "subject": "orbit.node.2.orders",
+              "signed": true,
+              "action": "file.ensure",
+              "operation": "2:leafhome-2-0",
+              "node": "2",
+              "path": "/home/orbit/.orbit/certificates/route-2",
+              "range": null,
+              "at_ms": 1796159476281
+            }
+          ],
+          "receipts": [
+            {
+              "channel": "receipts",
+              "subject": "orbit.receipts.2",
+              "operation": "2:leafhome-2-0",
+              "action": "file.ensure",
+              "status": "applied",
+              "changes": 1,
+              "at_ms": 1796159476282
+            }
+          ]
+        },
+        {
+          "name": "sibling-2",
+          "node_id": 0,
+          "action": "route.probe",
+          "sends": 1,
+          "first_sent_ms": 1796159476321,
+          "done_ms": 1796159476337,
+          "status": "done",
+          "orders": [],
+          "receipts": []
+        }
+      ],
+      "signed_core_reads": [
+        {
+          "channel": "reads",
+          "subject": "orbit.node.2.reads",
+          "signed": true,
+          "action": "file.read",
+          "operation": "2:guard-read",
+          "node": "2",
+          "path": "/etc/caddy/Caddyfile",
+          "range": {
+            "offset": 0,
+            "length": 32768
+          },
+          "at_ms": 1796159476069
+        }
+      ],
+      "jobs": [
+        {
+          "name": "setup",
+          "status": "succeeded",
+          "startedAt": "2026-12-01T21:10:35.577Z",
+          "completedAt": "2026-12-01T21:10:39.365Z",
+          "steps": [
+            {
+              "name": "provision",
+              "status": "succeeded",
+              "startedAt": "2026-12-01T21:10:35.578Z",
+              "completedAt": "2026-12-01T21:10:39.364Z",
+              "outputs": {
+                "exitCode": 0,
+                "durationMs": 3631,
+                "stdout": "ready rd-dc520e7e-c470-49b9-b64c-ad3c669400ea",
+                "stderr": "shell-init: error retrieving current directory: getcwd: cannot access parent directories: No such file or directory"
+              },
+              "artifacts": [
+                {
+                  "name": "result",
+                  "dataId": "e338ead1-35bd-471b-a020-55bc11e779c4",
+                  "version": 3
+                },
+                {
+                  "name": "log",
+                  "dataId": "6e357f5f-bbef-49c4-8ac1-594a79d0e587",
+                  "version": 3
+                },
+                {
+                  "name": "report-swamp-method-summary",
+                  "dataId": "84b8ed95-6abb-4a18-9781-5cc74e883d68",
+                  "version": 3
+                },
+                {
+                  "name": "report-swamp-method-summary-json",
+                  "dataId": "b73a0af1-999f-4778-9b32-62fd30f63781",
+                  "version": 3
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "before",
+          "status": "succeeded",
+          "startedAt": "2026-12-01T21:10:39.367Z",
+          "completedAt": "2026-12-01T21:10:40.163Z",
+          "steps": [
+            {
+              "name": "observe",
+              "status": "succeeded",
+              "startedAt": "2026-12-01T21:10:39.367Z",
+              "completedAt": "2026-12-01T21:10:40.158Z",
+              "outputs": {
+                "exitCode": 0,
+                "durationMs": 656,
+                "stdout": "route=2|secondary.withdraw.test|2|1|private|active\nsecondary.withdraw.test=secondary-content|200|10.231.0.2|exit=0\nsibling.withdraw.test=sibling-content|200|10.231.0.2|exit=0\n;; Got answer:\n;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 64044\n;; flags: qr aa rd; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 0\n;; WARNING: recursion requested but not available\n\n;; ANSWER SECTION:\nsecondary.withdraw.test. 30\tIN\tA\t10.231.0.2\nlive=1\n/etc/caddy/orbit-certificates/route-2=present\n/home/orbit/.orbit/certificates/route-2=present",
+                "stderr": "sh: 0: getcwd() failed: No such file or directory\nsh: 0: getcwd() failed: No such file or directory"
+              },
+              "artifacts": [
+                {
+                  "name": "result",
+                  "dataId": "de4c092e-40c0-43c1-a2fc-db8d5e3cfc2f",
+                  "version": 4
+                },
+                {
+                  "name": "log",
+                  "dataId": "dfb99b1e-2d44-4c2b-8d8b-f657ca3ec2d0",
+                  "version": 4
+                },
+                {
+                  "name": "report-swamp-method-summary",
+                  "dataId": "5a084fe9-c886-4cfa-88d7-0f9497f493ef",
+                  "version": 4
+                },
+                {
+                  "name": "report-swamp-method-summary-json",
+                  "dataId": "b395607c-6b70-418b-8f3a-b6ce680938bc",
+                  "version": 4
+                }
+              ]
+            },
+            {
+              "name": "selected-site-serves",
+              "status": "succeeded",
+              "startedAt": "2026-12-01T21:10:40.159Z",
+              "completedAt": "2026-12-01T21:10:40.162Z",
+              "assertResult": {
+                "passed": true,
+                "expr": "steps.observe.outputs.stdout.contains(\"route=\" + string(inputs.route) + \"|\" + inputs.selected + \"|2|\" + string(inputs.instance) + \"|private|active\") && steps.observe.outputs.stdout.contains(inputs.selected + \"=\" + inputs.selectedBytes + \"|200|\" + inputs.address + \"|exit=0\") && steps.observe.outputs.stdout.contains(inputs.sibling + \"=\" + inputs.siblingBytes + \"|200|\" + inputs.address + \"|exit=0\") && steps.observe.outputs.stdout.contains(\"status: NOERROR\") && steps.observe.outputs.stdout.contains(inputs.selected + \".\") && steps.observe.outputs.stdout.contains(\"A\\t\" + inputs.address) && steps.observe.outputs.stdout.contains(\"live=1\") && steps.observe.outputs.stdout.contains(\"/etc/caddy/orbit-certificates/route-\" + string(inputs.route) + \"=present\") && steps.observe.outputs.stdout.contains(\"/home/orbit/.orbit/certificates/route-\" + string(inputs.route) + \"=present\")",
+                "message": "selected-site-serves did not match the reserved withdrawal case.",
+                "severity": "high"
+              },
+              "artifacts": []
+            }
+          ]
+        },
+        {
+          "name": "destroy",
+          "status": "succeeded",
+          "startedAt": "2026-12-01T21:10:40.165Z",
+          "completedAt": "2026-12-01T21:11:18.473Z",
+          "steps": [
+            {
+              "name": "request",
+              "status": "succeeded",
+              "startedAt": "2026-12-01T21:10:40.165Z",
+              "completedAt": "2026-12-01T21:11:18.467Z",
+              "outputs": {
+                "exitCode": 0,
+                "durationMs": 38227,
+                "stderr": "",
+                "measurement_verified": true
+              },
+              "artifacts": [
+                {
+                  "name": "result",
+                  "dataId": "d353c256-4470-40bb-8fbb-4c9cb6f47ff3",
+                  "version": 3
+                },
+                {
+                  "name": "log",
+                  "dataId": "4ce336ff-d076-4449-b371-39c584c93062",
+                  "version": 3
+                },
+                {
+                  "name": "report-swamp-method-summary",
+                  "dataId": "60df6bab-43e3-49d1-ab5e-5430dd3099dc",
+                  "version": 3
+                },
+                {
+                  "name": "report-swamp-method-summary-json",
+                  "dataId": "4cc61647-0079-437a-b834-d5020bc8afe1",
+                  "version": 3
+                }
+              ]
+            },
+            {
+              "name": "same-operation",
+              "status": "succeeded",
+              "startedAt": "2026-12-01T21:11:18.469Z",
+              "completedAt": "2026-12-01T21:11:18.472Z",
+              "assertResult": {
+                "passed": true,
+                "expr": "steps.request.outputs.stdout.contains('\"http\":\"202\"') && steps.request.outputs.stdout.contains('\"kind\":\"route.destroy\"') && steps.request.outputs.stdout.contains('\"target_type\":\"route\",\"target_id\":' + string(inputs.route) + '}') && steps.request.outputs.stdout.contains('\"status\":\"succeeded\"') && steps.request.outputs.stdout.contains('\"ready\":true') && steps.request.outputs.stdout.contains('\"route_id\":' + string(inputs.route) + ',\"retained_on_nodes\":[]') && steps.request.outputs.stdout.contains('measurement_verified=true')",
+                "message": "same-operation did not match the reserved withdrawal case.",
+                "severity": "high"
+              },
+              "artifacts": []
+            }
+          ]
+        },
+        {
+          "name": "after",
+          "status": "succeeded",
+          "startedAt": "2026-12-01T21:11:18.474Z",
+          "completedAt": "2026-12-01T21:11:18.974Z",
+          "steps": [
+            {
+              "name": "observe",
+              "status": "succeeded",
+              "startedAt": "2026-12-01T21:11:18.475Z",
+              "completedAt": "2026-12-01T21:11:18.968Z",
+              "outputs": {
+                "exitCode": 0,
+                "durationMs": 425,
+                "stdout": "route_http=404\n* Added secondary.withdraw.test:443:10.231.0.2 to DNS cache\n* Hostname secondary.withdraw.test was found in DNS cache\n*   Trying 10.231.0.2:443...\n* ALPN: curl offers h2,http/1.1\n} [5 bytes data]\n* TLSv1.3 (OUT), TLS handshake, Client hello (1):\n} [1578 bytes data]\n* SSL Trust Anchors:\n*   CAfile: /home/orbit/rd-ef6e/runs/rd-dc520e7e-c470-49b9-b64c-ad3c669400ea/ca/root.pem\n*   CApath: /etc/ssl/certs\n{ [5 bytes data]\n* TLSv1.3 (IN), TLS alert, internal error (592):\n{ [2 bytes data]\n* TLS connect error: error:0A000438:SSL routines::tlsv1 alert internal error\n* closing connection #0\ncurl: (35) TLS connect error: error:0A000438:SSL routines::tlsv1 alert internal error\nsecondary.withdraw.test=|000||exit=35\nsibling.withdraw.test=sibling-content|200|10.231.0.2|exit=0\n;; Got answer:\n;; ->>HEADER<<- opcode: QUERY, status: NXDOMAIN, id: 27\n;; flags: qr rd ra; QUERY: 1, ANSWER: 0, AUTHORITY: 0, ADDITIONAL: 1\n\n;; OPT PSEUDOSECTION:\n; EDNS: version: 0, flags:; udp: 1232\nlive=0\n/etc/caddy/orbit-certificates/route-2=absent\n/home/orbit/.orbit/certificates/route-2=absent",
+                "stderr": "sh: 0: getcwd() failed: No such file or directory\nsh: 0: getcwd() failed: No such file or directory"
+              },
+              "artifacts": [
+                {
+                  "name": "result",
+                  "dataId": "abe5f949-ecfa-42a7-988a-e5012a7c1f41",
+                  "version": 5
+                },
+                {
+                  "name": "log",
+                  "dataId": "23b0cc08-63b2-40b4-9d42-bdd8e55df35e",
+                  "version": 5
+                },
+                {
+                  "name": "report-swamp-method-summary",
+                  "dataId": "853d8960-2f61-4770-bf96-2e728c3ac7c7",
+                  "version": 5
+                },
+                {
+                  "name": "report-swamp-method-summary-json",
+                  "dataId": "237e53e5-1083-4fb2-b9dd-ba4018747628",
+                  "version": 5
+                }
+              ]
+            },
+            {
+              "name": "selected-site-withdrawn",
+              "status": "succeeded",
+              "startedAt": "2026-12-01T21:11:18.970Z",
+              "completedAt": "2026-12-01T21:11:18.972Z",
+              "assertResult": {
+                "passed": true,
+                "expr": "steps.observe.outputs.stdout.contains(\"route_http=404\") && steps.observe.outputs.stdout.contains(\"live=0\") && (steps.observe.outputs.stdout.contains(\"status: NXDOMAIN\") || steps.observe.outputs.stdout.contains(\"status: NOERROR\")) && steps.observe.outputs.stdout.contains(\"ANSWER: 0\") && steps.observe.outputs.stdout.contains(inputs.selected + \"=|000||exit=35\") && steps.observe.outputs.stdout.contains(\"alert internal error\") && steps.observe.outputs.stdout.contains(inputs.sibling + \"=\" + inputs.siblingBytes + \"|200|\" + inputs.address + \"|exit=0\") && steps.observe.outputs.stdout.contains(\"/etc/caddy/orbit-certificates/route-\" + string(inputs.route) + \"=absent\") && steps.observe.outputs.stdout.contains(\"/home/orbit/.orbit/certificates/route-\" + string(inputs.route) + \"=absent\")",
+                "message": "selected-site-withdrawn did not match the reserved withdrawal case.",
+                "severity": "high"
+              },
+              "artifacts": []
+            }
+          ]
+        },
+        {
+          "name": "cleanup",
+          "status": "succeeded",
+          "startedAt": "2026-12-01T21:11:18.975Z",
+          "completedAt": "2026-12-01T21:11:19.650Z",
+          "steps": [
+            {
+              "name": "release",
+              "status": "succeeded",
+              "startedAt": "2026-12-01T21:11:18.975Z",
+              "completedAt": "2026-12-01T21:11:19.644Z",
+              "outputs": {
+                "exitCode": 0,
+                "durationMs": 596,
+                "stdout": "down rd-dc520e7e-c470-49b9-b64c-ad3c669400ea left=0",
+                "stderr": ""
+              },
+              "artifacts": [
+                {
+                  "name": "result",
+                  "dataId": "e587d7f3-7a60-4db7-97bd-f2f9b2fdf59c",
+                  "version": 3
+                },
+                {
+                  "name": "log",
+                  "dataId": "e792a7e3-afdd-4e11-949a-59757512132a",
+                  "version": 3
+                },
+                {
+                  "name": "report-swamp-method-summary",
+                  "dataId": "f7657374-3d5e-42a0-b401-c11eb4e790c5",
+                  "version": 3
+                },
+                {
+                  "name": "report-swamp-method-summary-json",
+                  "dataId": "3e875b88-a722-4a95-8cb9-444b05978066",
+                  "version": 3
+                }
+              ]
+            },
+            {
+              "name": "fixture-released",
+              "status": "succeeded",
+              "startedAt": "2026-12-01T21:11:19.646Z",
+              "completedAt": "2026-12-01T21:11:19.648Z",
+              "assertResult": {
+                "passed": true,
+                "expr": "steps.release.outputs.stdout.trim() == \"down rd-\" + run.id + \" left=0\"",
+                "message": "fixture-released did not match the reserved withdrawal case.",
+                "severity": "high"
+              },
+              "artifacts": []
+            }
+          ]
+        }
+      ],
+      "workflow_artifacts": [
+        {
+          "name": "report-swamp-workflow-summary",
+          "dataId": "a517cf5f-054d-46a2-a243-548eb161ae83",
+          "version": 8
+        },
+        {
+          "name": "report-swamp-workflow-summary-json",
+          "dataId": "e27aeed2-98f1-45e2-a425-77a3b955415a",
+          "version": 8
+        }
+      ],
+      "native_history_file": "/home/orbit/rd-ef6e/repo/.swamp/workflow-runs/83866ddd-7a8a-41f3-935e-fc78e38b781d/workflow-run-dc520e7e-c470-49b9-b64c-ad3c669400ea.yaml",
+      "history_export_sha256": "1cc40ffcfd9da2c70278bf782249b03eb4dff23be9bd1c27b4e9a2baeb9e16fb",
+      "run_export_sha256": "03d51b888cde2378ce1488c46bb7c7893c7dde3e8234a1b3473dbc979f4f5fe3",
+      "launcher": {
+        "swamp_exit": 0,
+        "incus_exit": 0,
+        "history_get_exit": 0
+      }
+    }
+  ]
+}

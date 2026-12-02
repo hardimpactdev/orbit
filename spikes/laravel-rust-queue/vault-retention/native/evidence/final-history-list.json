@@ -1,0 +1,41 @@
+{
+  "query": "",
+  "results": [
+    {
+      "runId": "9fc394ba-1b0a-47f5-a7ce-cb7d35085e54",
+      "workflowId": "2a0d8c6b-5db0-4dcf-b24a-11900c6edc81",
+      "workflowName": "vault-retention-native",
+      "status": "succeeded",
+      "startedAt": "2026-12-02T01:26:09.121Z",
+      "completedAt": "2026-12-02T01:26:16.003Z",
+      "duration": 6882,
+      "inputs": {
+        "fixture": "vrust01",
+        "owner": "rust"
+      },
+      "triggerSource": "manual",
+      "stepProgress": {
+        "completed": 9,
+        "total": 9
+      }
+    },
+    {
+      "runId": "86e9a089-d914-4a5e-b9d4-6a04480c645f",
+      "workflowId": "2a0d8c6b-5db0-4dcf-b24a-11900c6edc81",
+      "workflowName": "vault-retention-native",
+      "status": "succeeded",
+      "startedAt": "2026-12-02T01:25:39.052Z",
+      "completedAt": "2026-12-02T01:25:43.776Z",
+      "duration": 4724,
+      "inputs": {
+        "fixture": "vphp01",
+        "owner": "php"
+      },
+      "triggerSource": "manual",
+      "stepProgress": {
+        "completed": 9,
+        "total": 9
+      }
+    }
+  ]
+}

@@ -1,0 +1,195 @@
+{
+  "source": "311bf3d21bdff76e2773465fed95a62a3075d29d",
+  "harness": "101fa53625b063950b731bcdf1cd11c4d5e63fca",
+  "release_sha256": "a99f3928fca5bb8a51f54ca2801c792bbc22440b87cd81fc8ac65dc735ec8572",
+  "artifact_directory": "/srv/inner-pool/orbit-4225-complete-build.qkrHKx/cluster-unset-native-4225.3MJgQxFn",
+  "artifact_manifest_sha256": "a8fbb16d3e3d44e1dcf577e5cc6caef9676ce04bad451fa26a298e093b3dbedd",
+  "prior_incomplete_run": "eff96711-0308-4ad3-b601-1eef85263316",
+  "php": {
+    "workflow": {
+      "id": "f6ace5b9-d84a-413f-8ae1-521ff4770c6b",
+      "workflowId": "09a308fb-aa8f-46a1-b8d9-78efc300d2bc",
+      "workflowName": "cluster-router-unset-no-residue",
+      "status": "succeeded",
+      "jobs": [
+        {
+          "name": "router-unset",
+          "status": "succeeded",
+          "steps": [
+            {
+              "name": "qualify",
+              "status": "succeeded",
+              "assertResult": null,
+              "result_artifact": {
+                "dataId": "8eead886-9aad-4336-9a86-768fcea7f550",
+                "version": 1
+              }
+            },
+            {
+              "name": "eligible",
+              "status": "succeeded",
+              "assertResult": {
+                "passed": true,
+                "expr": "steps.qualify.outputs.stdout.contains('\"ready\": true') && steps.qualify.outputs.stdout.contains('\"managed_resources_clean\": true') && steps.qualify.outputs.stdout.contains('\"private_wireguard\": true') && steps.qualify.outputs.stdout.contains('\"wire_capture_status\": 200')",
+                "message": "The fixture independently qualified the dormant Router and private WireGuard peer.",
+                "severity": "high"
+              },
+              "result_artifact": null
+            },
+            {
+              "name": "delete-and-replay",
+              "status": "succeeded",
+              "assertResult": null,
+              "result_artifact": {
+                "dataId": "405bb5d7-03df-4db3-93e7-618fb1e48bdb",
+                "version": 1
+              }
+            },
+            {
+              "name": "durable-result",
+              "status": "succeeded",
+              "assertResult": {
+                "passed": true,
+                "expr": "steps[\"delete-and-replay\"].outputs.stdout.contains('\"owner\":\"' + inputs.leg + '\"') && steps[\"delete-and-replay\"].outputs.stdout.contains('\"operation_count\":1') && steps[\"delete-and-replay\"].outputs.stdout.contains('\"write_nodes\":[1]') && steps[\"delete-and-replay\"].outputs.stdout.contains('\"replay\":true') && steps[\"delete-and-replay\"].outputs.stdout.contains('\"exact_delete\":true') && steps[\"delete-and-replay\"].outputs.stdout.contains('\"activity_count\":2') && steps[\"delete-and-replay\"].outputs.stdout.contains('\"notices\":[[\"operation.created\",\"orbit\",\"queued\",1],[\"operation.updated\",\"operation.1\",\"succeeded\",2],[\"operation.updated\",\"orbit\",\"succeeded\",2]]')",
+                "message": "One versioned terminal Operation retired the exact assignment and replayed the full response.",
+                "severity": "high"
+              },
+              "result_artifact": null
+            },
+            {
+              "name": "no-host-effects",
+              "status": "succeeded",
+              "assertResult": {
+                "passed": true,
+                "expr": "steps[\"delete-and-replay\"].outputs.stdout.contains('\"unchanged_host\":true') && steps[\"delete-and-replay\"].outputs.stdout.contains('\"product_http_or_queue_calls\":0') && steps[\"delete-and-replay\"].outputs.stdout.contains('\"executor_receipts\":0') && steps[\"delete-and-replay\"].outputs.stdout.contains('\"fixture_guests_left\":0') && steps[\"delete-and-replay\"].outputs.stdout.contains('\"fixture_project_left\":false') && steps[\"delete-and-replay\"].outputs.stdout.contains('\"fixture_bridge_left\":false')",
+                "message": "The record-only admission left the observed resources unchanged and the fixture was removed.",
+                "severity": "high"
+              },
+              "result_artifact": null
+            }
+          ]
+        }
+      ]
+    },
+    "qualification": {
+      "ready": true,
+      "private_wireguard": true,
+      "wire_capture_status": 200,
+      "managed_resources_clean": true,
+      "assignment_id": 4
+    },
+    "http": {
+      "up": 200,
+      "delete": 202,
+      "replay": 202
+    },
+    "observation": {
+      "owner": "php",
+      "operation_count": 1,
+      "write_nodes": [
+        1
+      ],
+      "replay": true,
+      "notices": [
+        [
+          "operation.created",
+          "orbit",
+          "queued",
+          1
+        ],
+        [
+          "operation.updated",
+          "operation.1",
+          "succeeded",
+          2
+        ],
+        [
+          "operation.updated",
+          "orbit",
+          "succeeded",
+          2
+        ]
+      ],
+      "activity_count": 2,
+      "exact_delete": true,
+      "unchanged_host": true,
+      "product_http_or_queue_calls": 0,
+      "executor_receipts": 0
+    },
+    "before_role_ids": [
+      1,
+      2,
+      3,
+      4,
+      5
+    ],
+    "replayed_role_ids": [
+      1,
+      2,
+      3,
+      5
+    ],
+    "activity": [
+      {
+        "request_id": "f36336a8-2e96-41da-be23-7ad0114b59f6",
+        "command": "cluster:router:unset",
+        "caller_node_id": 2,
+        "caller_ip": "10.247.45.2",
+        "status": "succeeded",
+        "error_code": null
+      },
+      {
+        "request_id": "15fd2b73-2ef2-4880-94c7-8fd99ea98443",
+        "command": "cluster:router:unset",
+        "caller_node_id": 2,
+        "caller_ip": "10.247.45.2",
+        "status": "succeeded",
+        "error_code": null
+      }
+    ],
+    "replayed_counts": {
+      "routes": 0,
+      "jobs": 0,
+      "route_publication_holds": 0,
+      "route_withdrawal_holds": 0,
+      "rust_firewall_notices": 0,
+      "rust_cluster_router_unset_notices": 0
+    }
+  },
+  "rust": {
+    "status": "unrun",
+    "btrfs_available_bytes_at_gate": 654745600,
+    "btrfs_gate_bytes": 1450000000,
+    "btrfs_available_bytes_after_reclaim": 2011598848,
+    "fixture_materialized": false,
+    "delete_attempts": 0,
+    "replay_attempts": 0
+  },
+  "cleanup": {
+    "native_released_utc": "2026-12-02T12:37:21Z",
+    "remaining_guests": [
+      {
+        "name": "nested-app-dev",
+        "project": "default",
+        "status": "Running"
+      },
+      {
+        "name": "nested-app-prod",
+        "project": "default",
+        "status": "Running"
+      },
+      {
+        "name": "nested-gateway",
+        "project": "default",
+        "status": "Running"
+      }
+    ],
+    "remaining_projects": [
+      "default"
+    ],
+    "bridges_absent": true,
+    "runner_dirs_absent": true,
+    "rootfs_staging_removed": true
+  },
+  "comparison": "incomplete"
+}

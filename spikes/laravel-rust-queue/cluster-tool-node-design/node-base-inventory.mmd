@@ -1,0 +1,46 @@
+sequenceDiagram
+  %% Optimized R1. PHP and documentation source e41b21770bcdcebab1299b8476b61246484a48c5.
+  %% status: draft
+  %% command: node:base-inventory
+  %% kind: node.base_inventory
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane W icon=server pill=target tone=purple
+  %% lane N icon=server pill=target tone=amber
+  participant CLI as API / MCP<br/>operator request
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant W as Swamp Node<br/>SSH identity
+  participant N as Target Node<br/>fixed collector
+  CLI->>GW: Request Node inventory<br/>POST · NODE
+  %%> Input:
+  %%> - The public active-peer target POST binds caller for replay and accepts only the URL Node ID. No query or body.
+  Note over GW: Qualify pinned services<br/>before private capture
+  %%> Requirements:
+  %%> - Preserve the exact stock ID/profile allowlist, managed Linux eligibility, recorded host pin and verifier, and bounds on the observed names and port. Select only when a narrow authenticated collector read transport is deployed.
+  GW->>EN: Bind inventory and owner
+  %%> How:
+  %%> - Freeze the Node, profile, expected public digests, backing names, port, verifier reference and source hash. Keep the verifier private and target-bound. No host write hold is taken.
+  GW-->>CLI: 202 Accepted<br/>Operation summary
+  %%> Result:
+  %%> - Preserve request metadata and caller-bound idempotency. A replay starts no second collector.
+  EN->>W: Request pinned collector
+  %%> How:
+  %%> - Replace vault read and collector load with admitted private material and pinned immutable source bound by Operation, Node and profile. Present the verifier only on private stdin. The request names a fixed collector with no caller argv.
+  W->>N: Read one fixed inventory<br/>host-key-pinned SSH
+  %%> On the Node:
+  %%> - Run the same bounded input/output collector. Keep per-observation missing and read_error results, secret match as a boolean, and private path metadata only. The target receives no writes.
+  N-->>W: Return observations
+  %%> Result:
+  %%> - Files, units, OS, effective policy, packages, CLI and running identities, with services-only containers, accounts, readiness and discovery.
+  W-->>EN: Return collector stdout
+  %%> Requirements:
+  %%> - Authenticate the response against the bound request. This path has zero signed executor orders and receipts and one fixed SSH collection.
+  Note over EN: Validate and project<br/>inventory · Doctor evidence
+  %%> Result:
+  %%> - Replace Publish the inventory with the pinned parser and matching profile/Node checks. Attach Gateway Doctor freshness from independently ingested facts. Remove private input at terminal state and retain only bounded public evidence.
+  CLI->>GW: operation:show ID
+  %%> Result:
+  %%> - Return the authorized status and bounded inventory. A wholesale collection or schema failure projects the safe failure only.

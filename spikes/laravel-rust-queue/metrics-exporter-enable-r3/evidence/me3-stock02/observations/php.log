@@ -1,0 +1,34 @@
+[Wed Dec  2 02:17:15 2026] PHP 8.5.13 Development Server (http://127.0.0.1:18443) started
+[Wed Dec  2 02:17:15 2026] 127.0.0.1:48380 Accepted
+[Wed Dec  2 02:17:15 2026] 127.0.0.1:48380 [200]: GET /up
+[Wed Dec  2 02:17:15 2026] 127.0.0.1:48380 Closing
+[Wed Dec  2 02:17:16 2026] 127.0.0.1:48396 Accepted
+[Wed Dec  2 02:17:16 2026] 127.0.0.1:48396 [202]: PUT /api/v1/metrics/exporters/2
+[Wed Dec  2 02:17:16 2026] 127.0.0.1:48396 Closing
+[Wed Dec  2 02:17:16 2026] 127.0.0.1:48404 Accepted
+[Wed Dec  2 02:17:16 2026] 127.0.0.1:48404 [200]: GET /api/v1/operations/1
+[Wed Dec  2 02:17:16 2026] 127.0.0.1:48404 Closing
+[Wed Dec  2 02:17:17 2026] 127.0.0.1:48406 Accepted
+[Wed Dec  2 02:17:17 2026] 127.0.0.1:48406 [200]: GET /api/v1/operations/1
+[Wed Dec  2 02:17:17 2026] 127.0.0.1:48406 Closing
+[Wed Dec  2 02:17:17 2026] 127.0.0.1:48408 Accepted
+[Wed Dec  2 02:17:17 2026] 127.0.0.1:48408 [200]: GET /api/v1/operations/1
+[Wed Dec  2 02:17:17 2026] 127.0.0.1:48408 Closing
+[Wed Dec  2 02:17:17 2026] 127.0.0.1:48414 Accepted
+[Wed Dec  2 02:17:17 2026] 127.0.0.1:48414 [200]: GET /api/v1/operations/1
+[Wed Dec  2 02:17:17 2026] 127.0.0.1:48414 Closing
+[Wed Dec  2 02:17:18 2026] 127.0.0.1:48428 Accepted
+[Wed Dec  2 02:17:18 2026] 127.0.0.1:48428 [200]: GET /api/v1/operations/1
+[Wed Dec  2 02:17:18 2026] 127.0.0.1:48428 Closing
+[Wed Dec  2 02:17:18 2026] 127.0.0.1:48434 Accepted
+[Wed Dec  2 02:17:18 2026] 127.0.0.1:48434 [200]: GET /api/v1/operations/1
+[Wed Dec  2 02:17:18 2026] 127.0.0.1:48434 Closing
+[Wed Dec  2 02:17:18 2026] 127.0.0.1:48436 Accepted
+[Wed Dec  2 02:17:18 2026] 127.0.0.1:48436 [200]: GET /api/v1/operations/1
+[Wed Dec  2 02:17:18 2026] 127.0.0.1:48436 Closing
+[Wed Dec  2 02:17:18 2026] 127.0.0.1:48444 Accepted
+[Wed Dec  2 02:17:18 2026] 127.0.0.1:48444 [200]: GET /api/v1/operations/1
+[Wed Dec  2 02:17:18 2026] 127.0.0.1:48444 Closing
+[Wed Dec  2 02:17:18 2026] 127.0.0.1:48458 Accepted
+[Wed Dec  2 02:17:19 2026] 127.0.0.1:48458 [202]: PUT /api/v1/metrics/exporters/2
+[Wed Dec  2 02:17:19 2026] 127.0.0.1:48458 Closing

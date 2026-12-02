@@ -1,0 +1,1263 @@
+{
+  "operation": "firewall:list",
+  "standalone_cases": 22,
+  "passed": 22,
+  "family_case_owner": "lead",
+  "public_surfaces": [
+    "GET /api/v1/firewall-rules",
+    "POST /mcp, tools/call firewall-list"
+  ],
+  "source": {
+    "commit": "11a0fd60a9351a043165eea03f9555626223a15e",
+    "catalog_implementation": "44e8d1eb4705b9b20f5a1530f7f3aa02fd5a6982",
+    "desired_catalog_unchanged": true,
+    "gateway_sha256": "e308ae139151f717f12e3c02de47b01c45e130e8a53d3a1f51c6b16c241ee866",
+    "dirty_during_final_runs": false,
+    "build": "cargo build --release --locked --offline; identical SHA-256 after cleaning and recompiling the spike package from the clean commit.",
+    "initial_build_dirty": "Only src/firewall_list.rs among Rust sources and the untracked proof workflow before the implementation commit."
+  },
+  "suite": {
+    "catalog_path": "spikes/laravel-rust-queue/swamp/scenarios-list.yaml",
+    "catalog_blob_at_execution": "5988afb994bfef47a63654a22b0dd5cdc202cb0a",
+    "php_reference": "d6351f88a2763491e96999043ffe971983e2f827",
+    "reviewed_chart_blob_from_catalog": "f6abb00e09effe92314ebc088b567eb9a5e4cf3d",
+    "checkout_chart_blob": "8c94925e558599c49e0f9a990b452c8cf7d10597",
+    "scope": "Only the 22 standalone R1 cases. The CLI and the cross-family case are outside these runs."
+  },
+  "workflow": {
+    "id": "98b021e7-9db4-474d-89b8-29bea786017c",
+    "name": "fw-proof-list",
+    "path": "spikes/laravel-rust-queue/swamp/workflows/workflow-fw-proof-list.yaml",
+    "sha256": "42cf435d27e179cb5309b0b2aee944adca6ccdebfee89f3fe53dabcc25052678",
+    "validator": {
+      "checks": 105,
+      "passed": true,
+      "warnings": 0
+    },
+    "swamp_version": "20261114.210101.0-sha.537e03d1",
+    "instance": 4225,
+    "host": "nested-gateway",
+    "user": "orbit",
+    "repository": "/home/orbit/fw-proof-list/repo",
+    "run": "swamp workflow run fw-proof-list --input scenario=CASE --input fixture=FIXTURE --json",
+    "native_history": "swamp workflow history get RUN --json",
+    "inputs_common": {
+      "fx": "/home/orbit/fw-proof/bundles/94fee4e681/fixture/fx",
+      "artifacts": "/home/orbit/fw-proof/bundles/94fee4e681/artifacts",
+      "fx_root": "/tmp/fw-proof-list",
+      "gateway_bin": "/home/orbit/fw-proof/owners/list/orbit-gateway-laravel-rust-queue"
+    }
+  },
+  "fixture": {
+    "bundle_commit": "94fee4e68187f7ae518de1b9f3ab4b8acb686d8d",
+    "fx_and_support_sha256": {
+      "fx": "408f0a7793086996e6e9c6b748e5a9e0fdb549018f134c2e45a436beb7defa23",
+      "fixtures.sql": "096a30474214048ad4358e4418e3c49d63633df6090a0d1d7500d4f3ffa69250",
+      "holder.sh": "279661d3ce37e69c10d154131642714813b15de84423ec82dbde58fd6dc6a415",
+      "lib.sh": "4610b16f6de1d98d892ce8f78005c299ffa9da46faf21b29c1b5afee5243ad03",
+      "target.sh": "3241d353d38b4e2a6906b71b01d84b22bb6068b9a3c991fff8ec023813ce58d6"
+    },
+    "base_schema_sha256": "1ce2b34985a95cc66dc2e3fe53780bd149980a7b91ddba49aeeb57ff4d2c7f6c",
+    "mcp_manifest_sha256": "1041ac350e95a9300f95780e62f04fa683c5ace02825659148b87854fdf16b39",
+    "agent_sha256": "6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca",
+    "nats_server_sha256": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66",
+    "gateway": "The owner binary in workflow inputs overrides the older Gateway in the artifact bundle.",
+    "inputs": "Fresh private namespaces and SQLite per case. The workflow removes the remove-only Node 6. Live cases seed node_facts and the offline case writes private Laravel FileStore entries."
+  },
+  "verification": {
+    "rust_tests_passed": 48,
+    "clippy": "release, all targets, -D warnings passed",
+    "task_check": "CI plan rejects the unregistered spikes source root in .github/ci/checks.toml."
+  },
+  "read_boundary": {
+    "requests": {
+      "http": 38,
+      "mcp": 26,
+      "outer": 1,
+      "schema": 2
+    },
+    "total_requests": 67,
+    "columns": [
+      "surface",
+      "before_sha256",
+      "after_sha256",
+      "tcp_active_open_delta",
+      "udp_out_datagram_delta",
+      "expected_audit",
+      "observed_audit"
+    ],
+    "digest": "SHA-256 of table count and row digests (operations, firewall_rules, operation_engine_steps, node_facts, jobs), bus tap digest, target UFW status digest, and names of native run files in the private proof datastore.",
+    "traffic": "Each HTTP or MCP request accounts for one TCP open by curl in the private harness network. The workflow also reads the fixture bus tap and Swamp datastore.",
+    "audit": "sampled accepts zero or one succeeded firewall:list row for the caller. A failed list must leave one failed row with its exact error. Schema discovery and the pre-RPC unknown peer do not invoke the list.",
+    "native_asserts": {
+      "fixture-up": [
+        {
+          "name": "fixture is ready",
+          "status": "succeeded",
+          "assertResult": {
+            "passed": true,
+            "expr": "steps.up.outputs.stdout.trim() == \"ready \" + inputs.fixture",
+            "message": "the fixture did not come up",
+            "severity": "high"
+          }
+        }
+      ],
+      "fixture-down": [
+        {
+          "name": "every observed request preserved the read boundary",
+          "status": "succeeded",
+          "assertResult": {
+            "passed": true,
+            "expr": "steps[\"read boundary\"].outputs.stdout.trim().split(\"\\n\").map(line, line.split(\" \")).all(r,\n  r.size() == 7 && r[1].matches(\"^[0-9a-f]{64}$\") && r[1] == r[2] && r[3] == \"1\" && r[4] == \"0\" &&\n  (r[5] == \"sampled\" ? r[6] in [\"none\", \"succeeded\"] : r[5] == r[6]))",
+            "message": "a request changed state or started other traffic or left an unexpected activity",
+            "severity": "high"
+          }
+        },
+        {
+          "name": "nothing of the fixture is left",
+          "status": "succeeded",
+          "assertResult": {
+            "passed": true,
+            "expr": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\"",
+            "message": "processes of the fixture are left",
+            "severity": "high"
+          }
+        },
+        {
+          "name": "the host firewall is unchanged",
+          "status": "succeeded",
+          "assertResult": {
+            "passed": true,
+            "expr": "steps[\"host firewall after\"].outputs.stdout.trim() == steps[\"host firewall before\"].outputs.stdout.trim()",
+            "message": "the host's firewall tables or ufw files changed while the fixture existed",
+            "severity": "high"
+          }
+        }
+      ]
+    }
+  },
+  "discrepancies": [
+    "The checkout chart (8c94925e) and the PHP ListManagedFirewallRulesAction docblock name task VM image peers. The older reviewed chart (f6abb00e) does not name them. NodeFirewallDesiredRules has no image-peer rule, and the sole production ContributedNodeFirewallRules binding is AiRouterTaskGuardFirewall. Rust preserves PHP. The native list-managed assertion covers the approved role fixture, managed fields and names; image-peer behavior is unproved and no substitute contribution is counted.",
+    "The reference command page and the older reviewed chart enumerate three backend statuses and two refusal codes. PHP and the Rust retest also return backend_status unverifiable, and refusals peer.identity_unknown, http.404 and validation.failed. The checkout spike chart includes these outcomes.",
+    "The staged PHP MCP manifest is used for discovery. The native requests execute the Rust Gateway. These runs did not execute PHP side-by-side."
+  ],
+  "cleanup": {
+    "manual_fixture": "down list-dev left=0",
+    "manual_fixture_files": "removed",
+    "first_pass_fixtures": "22 stopped and removed",
+    "retest_fixtures": "22 stopped and removed by the workflow",
+    "remaining_list_fixture_directories": 0,
+    "remaining_list_fixture_holders": 0
+  },
+  "first_pass": {
+    "source_commit": "44e8d1eb4705b9b20f5a1530f7f3aa02fd5a6982",
+    "gateway_sha256": "dfe02aafd166a9a57089b9b5e9950b705e3ff2dba34f4db48599dced98091736",
+    "rust_source_dirty": false,
+    "workflow_dirty": true,
+    "note": "The first pass used the uncommitted list workflow before the SQLite scope change and the additional boundary observations. These runs are historical and add no cases to the final count.",
+    "runs": [
+      {
+        "case": "list-granted-default",
+        "run": "af353c6c-7699-41cf-8515-ec14a606cea5",
+        "fixture": "list-r1-c01"
+      },
+      {
+        "case": "list-all-gateway-authority",
+        "run": "c72e72ff-ddaa-4b22-825d-dd9e1d77784c",
+        "fixture": "list-r1-c02"
+      },
+      {
+        "case": "list-one-node",
+        "run": "2bfa19c5-3ecd-469f-9541-60c24c8b4e8d",
+        "fixture": "list-r1-c03"
+      },
+      {
+        "case": "list-node-denied",
+        "run": "24e33ff4-ae24-4e46-a2c1-8fe1d2207a79",
+        "fixture": "list-r1-c04"
+      },
+      {
+        "case": "list-no-grant",
+        "run": "7f994f61-6c5f-4692-901b-3a9a578ec696",
+        "fixture": "list-r1-c05"
+      },
+      {
+        "case": "list-peer-unknown",
+        "run": "44a9fb11-f025-4918-b5f3-8dd9115ea44e",
+        "fixture": "list-r1-c06"
+      },
+      {
+        "case": "list-node-invalid",
+        "run": "37cdea22-a7c2-4fec-a442-07ce2cca2302",
+        "fixture": "list-r1-c07"
+      },
+      {
+        "case": "list-node-unknown",
+        "run": "1ee66d74-e65e-4e2b-8127-985c93843d3d",
+        "fixture": "list-r1-c08"
+      },
+      {
+        "case": "list-flag-invalid",
+        "run": "4142f09b-e902-4e95-8967-feac880444e5",
+        "fixture": "list-r1-c09"
+      },
+      {
+        "case": "list-empty",
+        "run": "5029083f-d0e2-49f0-b8d6-ccd2293121ef",
+        "fixture": "list-r1-c10"
+      },
+      {
+        "case": "list-ufw-order",
+        "run": "27ae468b-d3b9-46bd-b695-4789311d4372",
+        "fixture": "list-r1-c11"
+      },
+      {
+        "case": "list-row-fields",
+        "run": "6dd7e2b8-9665-423a-8fb1-2728a28e9b47",
+        "fixture": "list-r1-c12"
+      },
+      {
+        "case": "list-managed",
+        "run": "1aae0bb1-ccf8-4283-bb5c-184c1f6f0160",
+        "fixture": "list-r1-c13"
+      },
+      {
+        "case": "list-live-unverifiable",
+        "run": "22370c8e-eee6-4b46-861e-6e10eadafe13",
+        "fixture": "list-r1-c14"
+      },
+      {
+        "case": "list-live-exact-missing-unmanaged",
+        "run": "8ed160a7-bb85-4e01-8ca4-693b59414908",
+        "fixture": "list-r1-c15"
+      },
+      {
+        "case": "list-live-label-drift",
+        "run": "4f375ca0-d3ee-41a8-aeda-cdc8acccd628",
+        "fixture": "list-r1-c16"
+      },
+      {
+        "case": "list-live-inactive-absent",
+        "run": "cebeae5e-a332-45aa-aa77-2ceffdc67e96",
+        "fixture": "list-r1-c17"
+      },
+      {
+        "case": "list-live-non-linux",
+        "run": "a7ead04b-37be-411f-8071-3c1090483178",
+        "fixture": "list-r1-c18"
+      },
+      {
+        "case": "list-live-agent-offline",
+        "run": "48254e4d-097f-419a-a97e-b47be0adb8a8",
+        "fixture": "list-r1-c19"
+      },
+      {
+        "case": "list-managed-live-combined",
+        "run": "2a77d0cc-edbd-454c-b8d7-a21194cd4fec",
+        "fixture": "list-r1-c20"
+      },
+      {
+        "case": "list-read-only",
+        "run": "daf007bb-423c-4579-ac77-e19239ca1bb1",
+        "fixture": "list-r1-c21"
+      },
+      {
+        "case": "list-http-mcp-parity",
+        "run": "b3c7f06d-71eb-4748-bf6e-5b7cfc10b690",
+        "fixture": "list-r1-c22"
+      }
+    ]
+  },
+  "cases": [
+    {
+      "case": "list-granted-default",
+      "expected": {
+        "fixture": "caller Node 1 without the gateway role and with grants to 2 and 5; rules on 2, 5 and 4",
+        "expect": "Without node, the response lists exactly the Nodes the caller has grants to, ordered by Node ID. Each has node_id, node and rules; there is no managed or live key.",
+        "http": "200; data[*].node_id == [2, 5]; data[0] has no managed or live key",
+        "mcp": "false; the tool text's data equals the HTTP data"
+      },
+      "run": "f0e00a94-d2f0-47df-8e19-4ab12de82e38",
+      "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-f0e00a94-d2f0-47df-8e19-4ab12de82e38.yaml",
+      "started_at": "2026-12-01T14:22:41.235Z",
+      "completed_at": "2026-12-01T14:22:47.789Z",
+      "fixture": "list-r2-c01",
+      "job": "list-granted-default",
+      "verdict": "succeeded",
+      "read_step": "read",
+      "observed": {
+        "name": "result",
+        "dataId": "b2e7c493-a6f1-478d-bdb5-7bfa11f6a8ea",
+        "version": 1,
+        "stdout": "http=200 ids=[2,5] keys=node_id,node,rules rules=2:9000,5:5432 mcp_error=false 178acf0965bdbba9 178acf0965bdbba9"
+      },
+      "assert_step": {
+        "name": "exactly the granted Nodes by id without managed or live and MCP the same data",
+        "status": "succeeded",
+        "assertResult": {
+          "passed": true,
+          "expr": "steps.read.outputs.stdout.trim().matches(\"^http=200 ids=\\\\[2,5\\\\] keys=node_id,node,rules rules=2:9000,5:5432 mcp_error=false [0-9a-f]{16} [0-9a-f]{16}$\") && steps.read.outputs.stdout.trim().split(\" \")[5] == steps.read.outputs.stdout.trim().split(\" \")[6]",
+          "message": "the default scope is not the granted Nodes",
+          "severity": "high"
+        }
+      },
+      "boundary_step": "fixture-down / read boundary",
+      "boundary": {
+        "name": "result",
+        "dataId": "2ee95556-1a41-4586-bccc-9d45f5a1c7ec",
+        "version": 1,
+        "stdout": "http 295af7a2ee4a283ddc58a417fd68fd00bf4949dc05f15d445938be79b402cc97 295af7a2ee4a283ddc58a417fd68fd00bf4949dc05f15d445938be79b402cc97 1 0 sampled succeeded\nmcp 295af7a2ee4a283ddc58a417fd68fd00bf4949dc05f15d445938be79b402cc97 295af7a2ee4a283ddc58a417fd68fd00bf4949dc05f15d445938be79b402cc97 1 0 sampled none"
+      },
+      "fixture_setup": "ready list-r2-c01",
+      "fixture_teardown": "down list-r2-c01 left=0",
+      "fixture_files": "removed list-r2-c01",
+      "host_firewall_before": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+      "host_firewall_after": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2"
+    },
+    {
+      "case": "list-all-gateway-authority",
+      "expected": {
+        "fixture": "caller Node 1 with the gateway role (as in fixtures.sql)",
+        "expect": "The Gateway's own Node, or the remembered serving host, lists every Node.",
+        "http": "200; data[*].node_id == [1, 2, 3, 4, 5]",
+        "mcp": "false; the same node_ids"
+      },
+      "run": "897cb7ba-4d50-405d-9438-3d100ed1164f",
+      "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-897cb7ba-4d50-405d-9438-3d100ed1164f.yaml",
+      "started_at": "2026-12-01T14:22:49.021Z",
+      "completed_at": "2026-12-01T14:22:54.856Z",
+      "fixture": "list-r2-c02",
+      "job": "list-all-gateway-authority",
+      "verdict": "succeeded",
+      "read_step": "read",
+      "observed": {
+        "name": "result",
+        "dataId": "97375d8f-2ec3-4e42-8716-07b44990063b",
+        "version": 1,
+        "stdout": "http=200 ids=[1,2,3,4,5] mcp_error=false mcp_ids=[1,2,3,4,5] host=200 host_ids=[1,2,3,4,5]"
+      },
+      "assert_step": {
+        "name": "every Node for the Gateway and for the serving host",
+        "status": "succeeded",
+        "assertResult": {
+          "passed": true,
+          "expr": "steps.read.outputs.stdout.trim() == \"http=200 ids=[1,2,3,4,5] mcp_error=false mcp_ids=[1,2,3,4,5] host=200 host_ids=[1,2,3,4,5]\"",
+          "message": "the Gateway does not list every Node",
+          "severity": "high"
+        }
+      },
+      "boundary_step": "fixture-down / read boundary",
+      "boundary": {
+        "name": "result",
+        "dataId": "3e064dba-a61e-4c93-8bdd-f76cbf65a56c",
+        "version": 1,
+        "stdout": "http 315f850e0628037de37430bf6f23e4aa54512258c5257584e2b1b5f907ee8a18 315f850e0628037de37430bf6f23e4aa54512258c5257584e2b1b5f907ee8a18 1 0 sampled succeeded\nmcp 315f850e0628037de37430bf6f23e4aa54512258c5257584e2b1b5f907ee8a18 315f850e0628037de37430bf6f23e4aa54512258c5257584e2b1b5f907ee8a18 1 0 sampled none\nhttp 315f850e0628037de37430bf6f23e4aa54512258c5257584e2b1b5f907ee8a18 315f850e0628037de37430bf6f23e4aa54512258c5257584e2b1b5f907ee8a18 1 0 sampled succeeded"
+      },
+      "fixture_setup": "ready list-r2-c02",
+      "fixture_teardown": "down list-r2-c02 left=0",
+      "fixture_files": "removed list-r2-c02",
+      "host_firewall_before": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+      "host_firewall_after": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2"
+    },
+    {
+      "case": "list-one-node",
+      "expected": {
+        "fixture": "grant to 2",
+        "expect": "node=N limits the read to that one Node.",
+        "http": "GET ?node=2 → 200; one entry, node_id 2",
+        "mcp": "arguments {node: 2} → the same single entry"
+      },
+      "run": "ecaa8904-1691-4f17-843e-44fa6cd471c9",
+      "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-ecaa8904-1691-4f17-843e-44fa6cd471c9.yaml",
+      "started_at": "2026-12-01T14:22:56.206Z",
+      "completed_at": "2026-12-01T14:23:02.053Z",
+      "fixture": "list-r2-c03",
+      "job": "list-one-node",
+      "verdict": "succeeded",
+      "read_step": "read",
+      "observed": {
+        "name": "result",
+        "dataId": "d5efde87-c93f-4d44-acf3-9d876e296b4d",
+        "version": 1,
+        "stdout": "http=200 entries=1 node_id=2 node=spike-fw-target mcp_error=false mcp_entries=1 bb59641a440a5406 bb59641a440a5406"
+      },
+      "assert_step": {
+        "name": "one entry for Node 2 over HTTP and MCP",
+        "status": "succeeded",
+        "assertResult": {
+          "passed": true,
+          "expr": "steps.read.outputs.stdout.trim().matches(\"^http=200 entries=1 node_id=2 node=spike-fw-target mcp_error=false mcp_entries=1 [0-9a-f]{16} [0-9a-f]{16}$\") && steps.read.outputs.stdout.trim().split(\" \")[6] == steps.read.outputs.stdout.trim().split(\" \")[7]",
+          "message": "node=2 is not limited to Node 2",
+          "severity": "high"
+        }
+      },
+      "boundary_step": "fixture-down / read boundary",
+      "boundary": {
+        "name": "result",
+        "dataId": "2e556c31-9faa-42b0-a763-24aa60c57dad",
+        "version": 1,
+        "stdout": "http 17bdefff3af00d741a95f75224c8bd3340d3da99ad78536bee02dd5007a86042 17bdefff3af00d741a95f75224c8bd3340d3da99ad78536bee02dd5007a86042 1 0 sampled succeeded\nmcp 17bdefff3af00d741a95f75224c8bd3340d3da99ad78536bee02dd5007a86042 17bdefff3af00d741a95f75224c8bd3340d3da99ad78536bee02dd5007a86042 1 0 sampled none"
+      },
+      "fixture_setup": "ready list-r2-c03",
+      "fixture_teardown": "down list-r2-c03 left=0",
+      "fixture_files": "removed list-r2-c03",
+      "host_firewall_before": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+      "host_firewall_after": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2"
+    },
+    {
+      "case": "list-node-denied",
+      "expected": {
+        "fixture": "caller 4 (127.0.0.2) with a grant to 3 only",
+        "expect": "A Node without a grant is refused before any row is read.",
+        "http": "GET ?node=2 → 403 node_access.required; details.serving_node {id 2, name}",
+        "mcp": "true; {\"status\":403,\"error\":{\"code\":\"node_access.required\"…}}"
+      },
+      "run": "233424e2-0a04-4b8f-bc21-8ccecc04fad8",
+      "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-233424e2-0a04-4b8f-bc21-8ccecc04fad8.yaml",
+      "started_at": "2026-12-01T14:23:03.506Z",
+      "completed_at": "2026-12-01T14:23:09.030Z",
+      "fixture": "list-r2-c04",
+      "job": "list-node-denied",
+      "verdict": "succeeded",
+      "read_step": "read",
+      "observed": {
+        "name": "result",
+        "dataId": "e8727c51-0881-4c65-b37c-5e1a9b01d2c2",
+        "version": 1,
+        "stdout": "http=403 [\"node_access.required\",{\"serving_node\":{\"id\":2,\"name\":\"spike-fw-target\"}}] mcp_error=true [403,\"node_access.required\",2]"
+      },
+      "assert_step": {
+        "name": "403 nodeaccessrequired naming the serving Node over HTTP and MCP",
+        "status": "succeeded",
+        "assertResult": {
+          "passed": true,
+          "expr": "steps.read.outputs.stdout.trim() == \"http=403 [\\\"node_access.required\\\",{\\\"serving_node\\\":{\\\"id\\\":2,\\\"name\\\":\\\"spike-fw-target\\\"}}] mcp_error=true [403,\\\"node_access.required\\\",2]\"",
+          "message": "a Node without a grant was not refused",
+          "severity": "high"
+        }
+      },
+      "boundary_step": "fixture-down / read boundary",
+      "boundary": {
+        "name": "result",
+        "dataId": "203aa9d2-36e1-48be-8c45-1259742bd1c9",
+        "version": 1,
+        "stdout": "http 74b3fbba53c590c777034d1dd7f5f73f4480ba71f7838b214d724d55aee18118 74b3fbba53c590c777034d1dd7f5f73f4480ba71f7838b214d724d55aee18118 1 0 failed:node_access.required failed:node_access.required\nmcp 74b3fbba53c590c777034d1dd7f5f73f4480ba71f7838b214d724d55aee18118 74b3fbba53c590c777034d1dd7f5f73f4480ba71f7838b214d724d55aee18118 1 0 failed:node_access.required failed:node_access.required"
+      },
+      "fixture_setup": "ready list-r2-c04",
+      "fixture_teardown": "down list-r2-c04 left=0",
+      "fixture_files": "removed list-r2-c04",
+      "host_firewall_before": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+      "host_firewall_after": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2"
+    },
+    {
+      "case": "list-no-grant",
+      "expected": {
+        "fixture": "caller 4 without grants (as in fixtures.sql)",
+        "expect": "A caller with no grant at all is refused by the collection access check.",
+        "http": "403 node_access.required, serving_node null",
+        "mcp": "true; status 403"
+      },
+      "run": "d13a400b-7c86-4409-8b07-14e953902db9",
+      "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-d13a400b-7c86-4409-8b07-14e953902db9.yaml",
+      "started_at": "2026-12-01T14:23:10.340Z",
+      "completed_at": "2026-12-01T14:23:16.057Z",
+      "fixture": "list-r2-c05",
+      "job": "list-no-grant",
+      "verdict": "succeeded",
+      "read_step": "read",
+      "observed": {
+        "name": "result",
+        "dataId": "515482d7-20b5-4824-9f0e-05d246af72f0",
+        "version": 1,
+        "stdout": "http=403 [\"node_access.required\",{\"consumer_node\":{\"id\":4,\"name\":\"spike-outsider\"},\"serving_node\":null}] mcp_error=true [403,\"node_access.required\"]"
+      },
+      "assert_step": {
+        "name": "403 nodeaccessrequired with no serving Node over HTTP and MCP",
+        "status": "succeeded",
+        "assertResult": {
+          "passed": true,
+          "expr": "steps.read.outputs.stdout.trim() == \"http=403 [\\\"node_access.required\\\",{\\\"consumer_node\\\":{\\\"id\\\":4,\\\"name\\\":\\\"spike-outsider\\\"},\\\"serving_node\\\":null}] mcp_error=true [403,\\\"node_access.required\\\"]\"",
+          "message": "a caller without grants was not refused",
+          "severity": "high"
+        }
+      },
+      "boundary_step": "fixture-down / read boundary",
+      "boundary": {
+        "name": "result",
+        "dataId": "fe541191-bd63-436f-9dd7-e14b485c694e",
+        "version": 1,
+        "stdout": "http eb96a489fee03a9c994e4addbd9e7ad204355e63fc474ccd7fc9949d8f209464 eb96a489fee03a9c994e4addbd9e7ad204355e63fc474ccd7fc9949d8f209464 1 0 failed:node_access.required failed:node_access.required\nmcp eb96a489fee03a9c994e4addbd9e7ad204355e63fc474ccd7fc9949d8f209464 eb96a489fee03a9c994e4addbd9e7ad204355e63fc474ccd7fc9949d8f209464 1 0 failed:node_access.required failed:node_access.required"
+      },
+      "fixture_setup": "ready list-r2-c05",
+      "fixture_teardown": "down list-r2-c05 left=0",
+      "fixture_files": "removed list-r2-c05",
+      "host_firewall_before": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+      "host_firewall_after": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2"
+    },
+    {
+      "case": "list-peer-unknown",
+      "expected": {
+        "fixture": "a request from an address no Node has",
+        "expect": "A source that is not an active Node is refused.",
+        "http": "403 peer.identity_unknown",
+        "mcp": "the MCP endpoint refuses before JSON-RPC with HTTP 403, as the spike's MCP does for every tool"
+      },
+      "run": "d2d376f6-c792-489d-9def-d2b11e35bfd5",
+      "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-d2d376f6-c792-489d-9def-d2b11e35bfd5.yaml",
+      "started_at": "2026-12-01T14:23:17.449Z",
+      "completed_at": "2026-12-01T14:23:22.809Z",
+      "fixture": "list-r2-c06",
+      "job": "list-peer-unknown",
+      "verdict": "succeeded",
+      "read_step": "read",
+      "observed": {
+        "name": "result",
+        "dataId": "486d0340-13a4-46c1-847f-7b1b95347ad1",
+        "version": 1,
+        "stdout": "http=403 peer.identity_unknown mcp_http=403 peer.identity_unknown"
+      },
+      "assert_step": {
+        "name": "403 peeridentityunknown over HTTP and before JSON-RPC",
+        "status": "succeeded",
+        "assertResult": {
+          "passed": true,
+          "expr": "steps.read.outputs.stdout.trim() == \"http=403 peer.identity_unknown mcp_http=403 peer.identity_unknown\"",
+          "message": "an unknown source was not refused",
+          "severity": "high"
+        }
+      },
+      "boundary_step": "fixture-down / read boundary",
+      "boundary": {
+        "name": "result",
+        "dataId": "72a64382-958a-4de5-a0a6-2ccd00b1baf8",
+        "version": 1,
+        "stdout": "http 43a6a0b5b4aa562adae8f9ad84eb3be893eb833d164b2bab4aeb7822f8cdd9c3 43a6a0b5b4aa562adae8f9ad84eb3be893eb833d164b2bab4aeb7822f8cdd9c3 1 0 failed:peer.identity_unknown failed:peer.identity_unknown\nouter 43a6a0b5b4aa562adae8f9ad84eb3be893eb833d164b2bab4aeb7822f8cdd9c3 43a6a0b5b4aa562adae8f9ad84eb3be893eb833d164b2bab4aeb7822f8cdd9c3 1 0 none none"
+      },
+      "fixture_setup": "ready list-r2-c06",
+      "fixture_teardown": "down list-r2-c06 left=0",
+      "fixture_files": "removed list-r2-c06",
+      "host_firewall_before": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+      "host_firewall_after": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2"
+    },
+    {
+      "case": "list-node-invalid",
+      "expected": {
+        "fixture": "none",
+        "expect": "A node that is not a positive integer is refused.",
+        "http": "?node=abc, ?node=0 and ?node= → 422 firewall.node_id_invalid",
+        "mcp": "the input schema says integer ≥ 1. A string reaching the API gets the same 422 as an error result"
+      },
+      "run": "a1c7a628-89f0-49d5-a538-714691057fed",
+      "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-a1c7a628-89f0-49d5-a538-714691057fed.yaml",
+      "started_at": "2026-12-01T14:23:24.044Z",
+      "completed_at": "2026-12-01T14:23:31.625Z",
+      "fixture": "list-r2-c07",
+      "job": "list-node-invalid",
+      "verdict": "succeeded",
+      "read_step": "read",
+      "observed": {
+        "name": "result",
+        "dataId": "6a76d1ed-52e1-4472-9fee-94fffdfdf170",
+        "version": 1,
+        "stdout": "schema=integer:1 abc=422:firewall.node_id_invalid 0=422:firewall.node_id_invalid empty=422:firewall.node_id_invalid mcpabc=true:422:firewall.node_id_invalid mcp0=true:422:firewall.node_id_invalid "
+      },
+      "assert_step": {
+        "name": "422 firewallnodeidinvalid for text zero and empty over HTTP and MCP",
+        "status": "succeeded",
+        "assertResult": {
+          "passed": true,
+          "expr": "steps.read.outputs.stdout.trim() == \"schema=integer:1 abc=422:firewall.node_id_invalid 0=422:firewall.node_id_invalid empty=422:firewall.node_id_invalid mcpabc=true:422:firewall.node_id_invalid mcp0=true:422:firewall.node_id_invalid\"",
+          "message": "an invalid node was not refused",
+          "severity": "high"
+        }
+      },
+      "boundary_step": "fixture-down / read boundary",
+      "boundary": {
+        "name": "result",
+        "dataId": "34abfec3-6e0d-46d7-bb95-953adb2ded85",
+        "version": 1,
+        "stdout": "schema 86dc136a9c0b4e589659025a480438dd67194d14c5273b307e254cb18624dddf 86dc136a9c0b4e589659025a480438dd67194d14c5273b307e254cb18624dddf 1 0 none none\nhttp 86dc136a9c0b4e589659025a480438dd67194d14c5273b307e254cb18624dddf 86dc136a9c0b4e589659025a480438dd67194d14c5273b307e254cb18624dddf 1 0 failed:firewall.node_id_invalid failed:firewall.node_id_invalid\nhttp 86dc136a9c0b4e589659025a480438dd67194d14c5273b307e254cb18624dddf 86dc136a9c0b4e589659025a480438dd67194d14c5273b307e254cb18624dddf 1 0 failed:firewall.node_id_invalid failed:firewall.node_id_invalid\nhttp 86dc136a9c0b4e589659025a480438dd67194d14c5273b307e254cb18624dddf 86dc136a9c0b4e589659025a480438dd67194d14c5273b307e254cb18624dddf 1 0 failed:firewall.node_id_invalid failed:firewall.node_id_invalid\nmcp 86dc136a9c0b4e589659025a480438dd67194d14c5273b307e254cb18624dddf 86dc136a9c0b4e589659025a480438dd67194d14c5273b307e254cb18624dddf 1 0 failed:firewall.node_id_invalid failed:firewall.node_id_invalid\nmcp 86dc136a9c0b4e589659025a480438dd67194d14c5273b307e254cb18624dddf 86dc136a9c0b4e589659025a480438dd67194d14c5273b307e254cb18624dddf 1 0 failed:firewall.node_id_invalid failed:firewall.node_id_invalid"
+      },
+      "fixture_setup": "ready list-r2-c07",
+      "fixture_teardown": "down list-r2-c07 left=0",
+      "fixture_files": "removed list-r2-c07",
+      "host_firewall_before": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+      "host_firewall_after": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2"
+    },
+    {
+      "case": "list-node-unknown",
+      "expected": {
+        "fixture": "none",
+        "expect": "A node ID that no Node has is a 404.",
+        "http": "?node=999 → 404 http.404",
+        "mcp": "true; status 404"
+      },
+      "run": "2b4a3bbb-bb37-4909-9fe6-09e09b678532",
+      "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-2b4a3bbb-bb37-4909-9fe6-09e09b678532.yaml",
+      "started_at": "2026-12-01T14:23:32.795Z",
+      "completed_at": "2026-12-01T14:23:37.334Z",
+      "fixture": "list-r2-c08",
+      "job": "list-node-unknown",
+      "verdict": "succeeded",
+      "read_step": "read",
+      "observed": {
+        "name": "result",
+        "dataId": "c232635c-f0c4-45e4-b7cf-fdfec337c7d9",
+        "version": 1,
+        "stdout": "http=404 http.404 mcp_error=true 404:http.404"
+      },
+      "assert_step": {
+        "name": "404 http404 over HTTP and MCP",
+        "status": "succeeded",
+        "assertResult": {
+          "passed": true,
+          "expr": "steps.read.outputs.stdout.trim() == \"http=404 http.404 mcp_error=true 404:http.404\"",
+          "message": "an unknown Node is not a 404",
+          "severity": "high"
+        }
+      },
+      "boundary_step": "fixture-down / read boundary",
+      "boundary": {
+        "name": "result",
+        "dataId": "53fbb95d-0b9c-4a32-abdc-ad623e603395",
+        "version": 1,
+        "stdout": "http 6ee1ce3eacee7edf29f2af123600e6bc00f6cc15963f246b39886eb0cce2f7d3 6ee1ce3eacee7edf29f2af123600e6bc00f6cc15963f246b39886eb0cce2f7d3 1 0 failed:http.404 failed:http.404\nmcp 6ee1ce3eacee7edf29f2af123600e6bc00f6cc15963f246b39886eb0cce2f7d3 6ee1ce3eacee7edf29f2af123600e6bc00f6cc15963f246b39886eb0cce2f7d3 1 0 failed:http.404 failed:http.404"
+      },
+      "fixture_setup": "ready list-r2-c08",
+      "fixture_teardown": "down list-r2-c08 left=0",
+      "fixture_files": "removed list-r2-c08",
+      "host_firewall_before": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+      "host_firewall_after": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2"
+    },
+    {
+      "case": "list-flag-invalid",
+      "expected": {
+        "fixture": "none",
+        "expect": "managed or live that is not a boolean fails validation.",
+        "http": "?managed=maybe → 422 validation.failed, details.managed",
+        "mcp": "the input schema says boolean"
+      },
+      "run": "493d006e-1f75-47b0-9fa1-1a0ae1bf0465",
+      "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-493d006e-1f75-47b0-9fa1-1a0ae1bf0465.yaml",
+      "started_at": "2026-12-01T14:23:38.332Z",
+      "completed_at": "2026-12-01T14:23:43.459Z",
+      "fixture": "list-r2-c09",
+      "job": "list-flag-invalid",
+      "verdict": "succeeded",
+      "read_step": "read",
+      "observed": {
+        "name": "result",
+        "dataId": "61cdec56-1064-41c2-9437-18fd9437c371",
+        "version": 1,
+        "stdout": "schema=boolean,boolean managed=422:[\"validation.failed\",{\"managed\":[\"The managed field must be true or false.\"]}] live=422:[\"validation.failed\",[\"live\"]] mcp=true:[422,\"validation.failed\",[\"managed\"]]"
+      },
+      "assert_step": {
+        "name": "422 validationfailed naming the flag over HTTP and MCP",
+        "status": "succeeded",
+        "assertResult": {
+          "passed": true,
+          "expr": "steps.read.outputs.stdout.trim() == \"schema=boolean,boolean managed=422:[\\\"validation.failed\\\",{\\\"managed\\\":[\\\"The managed field must be true or false.\\\"]}] live=422:[\\\"validation.failed\\\",[\\\"live\\\"]] mcp=true:[422,\\\"validation.failed\\\",[\\\"managed\\\"]]\"",
+          "message": "a non-boolean flag was not refused",
+          "severity": "high"
+        }
+      },
+      "boundary_step": "fixture-down / read boundary",
+      "boundary": {
+        "name": "result",
+        "dataId": "48b5e4c6-6c3f-410d-a8de-52f4988506b4",
+        "version": 1,
+        "stdout": "schema 9553c2fe5b03a3b6e994b588896fa604a5e75d12da90e39eec8d443ad63295d6 9553c2fe5b03a3b6e994b588896fa604a5e75d12da90e39eec8d443ad63295d6 1 0 none none\nhttp 9553c2fe5b03a3b6e994b588896fa604a5e75d12da90e39eec8d443ad63295d6 9553c2fe5b03a3b6e994b588896fa604a5e75d12da90e39eec8d443ad63295d6 1 0 failed:validation.failed failed:validation.failed\nhttp 9553c2fe5b03a3b6e994b588896fa604a5e75d12da90e39eec8d443ad63295d6 9553c2fe5b03a3b6e994b588896fa604a5e75d12da90e39eec8d443ad63295d6 1 0 failed:validation.failed failed:validation.failed\nmcp 9553c2fe5b03a3b6e994b588896fa604a5e75d12da90e39eec8d443ad63295d6 9553c2fe5b03a3b6e994b588896fa604a5e75d12da90e39eec8d443ad63295d6 1 0 failed:validation.failed failed:validation.failed"
+      },
+      "fixture_setup": "ready list-r2-c09",
+      "fixture_teardown": "down list-r2-c09 left=0",
+      "fixture_files": "removed list-r2-c09",
+      "host_firewall_before": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+      "host_firewall_after": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2"
+    },
+    {
+      "case": "list-empty",
+      "expected": {
+        "fixture": "grant to 3 (darwin, no rules)",
+        "expect": "A granted Node with no recorded rule is listed with rules [].",
+        "http": "?node=3 → 200; data[0].rules == []",
+        "mcp": "false; the same"
+      },
+      "run": "92db7f1c-eb56-41d8-9233-b5a2d50e88dd",
+      "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-92db7f1c-eb56-41d8-9233-b5a2d50e88dd.yaml",
+      "started_at": "2026-12-01T14:23:44.640Z",
+      "completed_at": "2026-12-01T14:23:49.152Z",
+      "fixture": "list-r2-c10",
+      "job": "list-empty",
+      "verdict": "succeeded",
+      "read_step": "read",
+      "observed": {
+        "name": "result",
+        "dataId": "2a2c8abd-2337-4d9a-b183-7f0d9f25afea",
+        "version": 1,
+        "stdout": "http=200 [{\"node_id\":3,\"node\":\"spike-mac\",\"rules\":[]}] mcp_error=false [{\"node_id\":3,\"node\":\"spike-mac\",\"rules\":[]}]"
+      },
+      "assert_step": {
+        "name": "the rule-less Node with rules  over HTTP and MCP",
+        "status": "succeeded",
+        "assertResult": {
+          "passed": true,
+          "expr": "steps.read.outputs.stdout.trim() == \"http=200 [{\\\"node_id\\\":3,\\\"node\\\":\\\"spike-mac\\\",\\\"rules\\\":[]}] mcp_error=false [{\\\"node_id\\\":3,\\\"node\\\":\\\"spike-mac\\\",\\\"rules\\\":[]}]\"",
+          "message": "the empty Node is not listed with no rules",
+          "severity": "high"
+        }
+      },
+      "boundary_step": "fixture-down / read boundary",
+      "boundary": {
+        "name": "result",
+        "dataId": "71a43b9f-3791-4229-bb67-e22b0431e9cd",
+        "version": 1,
+        "stdout": "http 48c3f2eb78e7148faf68dc6efb41c89d88ab293da99f39332f9d045d4748d9c3 48c3f2eb78e7148faf68dc6efb41c89d88ab293da99f39332f9d045d4748d9c3 1 0 sampled succeeded\nmcp 48c3f2eb78e7148faf68dc6efb41c89d88ab293da99f39332f9d045d4748d9c3 48c3f2eb78e7148faf68dc6efb41c89d88ab293da99f39332f9d045d4748d9c3 1 0 sampled none"
+      },
+      "fixture_setup": "ready list-r2-c10",
+      "fixture_teardown": "down list-r2-c10 left=0",
+      "fixture_files": "removed list-r2-c10",
+      "host_firewall_before": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+      "host_firewall_after": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2"
+    },
+    {
+      "case": "list-ufw-order",
+      "expected": {
+        "fixture": "on Node 2, created in order 8443/tcp any, 8443/tcp 10.231.0.0/24, 8443/tcp 10.231.0.1, then 9000/tcp any",
+        "expect": "Rules are in the order UFW checks them. A narrower overlapping rule sits above a broader one; the others stay in creation order.",
+        "http": "data[0].rules[*].source for port 8443 == [10.231.0.1, 10.231.0.0/24, any]; 9000 keeps its place",
+        "mcp": "the same order"
+      },
+      "run": "b6d7a941-6e06-4d28-bb6e-378f910045e2",
+      "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-b6d7a941-6e06-4d28-bb6e-378f910045e2.yaml",
+      "started_at": "2026-12-01T14:23:50.276Z",
+      "completed_at": "2026-12-01T14:23:54.756Z",
+      "fixture": "list-r2-c11",
+      "job": "list-ufw-order",
+      "verdict": "succeeded",
+      "read_step": "read",
+      "observed": {
+        "name": "result",
+        "dataId": "4bce9579-45c2-48e0-9472-7a15129f1a4e",
+        "version": 1,
+        "stdout": "http=200 8443:10.231.0.1,8443:10.231.0.0/24,8443:any,9000:any mcp=8443:10.231.0.1,8443:10.231.0.0/24,8443:any,9000:any"
+      },
+      "assert_step": {
+        "name": "one address above the CIDR above anywhere on 8443 the others in creation order",
+        "status": "succeeded",
+        "assertResult": {
+          "passed": true,
+          "expr": "steps.read.outputs.stdout.trim() == \"http=200 8443:10.231.0.1,8443:10.231.0.0/24,8443:any,9000:any mcp=8443:10.231.0.1,8443:10.231.0.0/24,8443:any,9000:any\"",
+          "message": "the rules are not in UFW order",
+          "severity": "high"
+        }
+      },
+      "boundary_step": "fixture-down / read boundary",
+      "boundary": {
+        "name": "result",
+        "dataId": "207ef249-f872-42e1-8db6-82f91e5cb30a",
+        "version": 1,
+        "stdout": "http 48d4bad5bba6255bf971901bce6ff55ed25ee297de3b8e9900bf2ee0f4d18ada 48d4bad5bba6255bf971901bce6ff55ed25ee297de3b8e9900bf2ee0f4d18ada 1 0 sampled succeeded\nmcp 48d4bad5bba6255bf971901bce6ff55ed25ee297de3b8e9900bf2ee0f4d18ada 48d4bad5bba6255bf971901bce6ff55ed25ee297de3b8e9900bf2ee0f4d18ada 1 0 sampled none"
+      },
+      "fixture_setup": "ready list-r2-c11",
+      "fixture_teardown": "down list-r2-c11 left=0",
+      "fixture_files": "removed list-r2-c11",
+      "host_firewall_before": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+      "host_firewall_after": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2"
+    },
+    {
+      "case": "list-row-fields",
+      "expected": {
+        "fixture": "a failed rule with failed_step ensure-0 and error_code firewall.backend_inactive; a removing rule; an unlabeled any-protocol rule",
+        "expect": "Each row has id, node_id, node, label (null shown as null), action, source, protocol (any for both), port, status, failed_step and error_code, and no backend_status.",
+        "http": "the failed row carries both failure fields; the removing row has status removing; no row has backend_status",
+        "mcp": "the same rows"
+      },
+      "run": "8e7b82d6-09e9-4023-93f8-515b97844d6f",
+      "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-8e7b82d6-09e9-4023-93f8-515b97844d6f.yaml",
+      "started_at": "2026-12-01T14:23:56.056Z",
+      "completed_at": "2026-12-01T14:24:00.928Z",
+      "fixture": "list-r2-c12",
+      "job": "list-row-fields",
+      "verdict": "succeeded",
+      "read_step": "read",
+      "observed": {
+        "name": "result",
+        "dataId": "15e58a79-df11-47c1-922a-71e038b3dfcb",
+        "version": 1,
+        "stdout": "http=200 id,node_id,node,label,action,source,protocol,port,status,failed_step,error_code spike-busy ls failed allow any tcp 7001 failed ensure-0 firewall.backend_inactive|id,node_id,node,label,action,source,protocol,port,status,failed_step,error_code spike-busy ls removing allow 10.0.0.1 tcp 7002 removing null null|id,node_id,node,label,action,source,protocol,port,status,failed_step,error_code spike-busy null deny any any 7003 active null null mcp_same=yes"
+      },
+      "assert_step": {
+        "name": "every field the failure fields removing null label any protocol and no backendstatus",
+        "status": "succeeded",
+        "assertResult": {
+          "passed": true,
+          "expr": "steps.read.outputs.stdout.trim() == \"http=200 id,node_id,node,label,action,source,protocol,port,status,failed_step,error_code spike-busy ls failed allow any tcp 7001 failed ensure-0 firewall.backend_inactive|id,node_id,node,label,action,source,protocol,port,status,failed_step,error_code spike-busy ls removing allow 10.0.0.1 tcp 7002 removing null null|id,node_id,node,label,action,source,protocol,port,status,failed_step,error_code spike-busy null deny any any 7003 active null null mcp_same=yes\"",
+          "message": "the rows are not FirewallRuleData without backend_status",
+          "severity": "high"
+        }
+      },
+      "boundary_step": "fixture-down / read boundary",
+      "boundary": {
+        "name": "result",
+        "dataId": "13f196ea-d6dd-4dee-97d5-1d9548310808",
+        "version": 1,
+        "stdout": "http 7e594be54425d6d83840e77e434cde9dc6cc1b0eeb9b4970eefa1e1c5fd50824 7e594be54425d6d83840e77e434cde9dc6cc1b0eeb9b4970eefa1e1c5fd50824 1 0 sampled succeeded\nmcp 7e594be54425d6d83840e77e434cde9dc6cc1b0eeb9b4970eefa1e1c5fd50824 7e594be54425d6d83840e77e434cde9dc6cc1b0eeb9b4970eefa1e1c5fd50824 1 0 sampled none"
+      },
+      "fixture_setup": "ready list-r2-c12",
+      "fixture_teardown": "down list-r2-c12 left=0",
+      "fixture_files": "removed list-r2-c12",
+      "host_firewall_before": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+      "host_firewall_after": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2"
+    },
+    {
+      "case": "list-managed",
+      "expected": {
+        "fixture": "Node 2 with an active role",
+        "expect": "managed=1 adds the `orbit:` rows from the desired catalog, each with name, role, action, source, destination, port, protocol and interface. There is no match without live.",
+        "http": "data[0].managed[*].name contains orbit:wireguard-members; no managed row has a match",
+        "mcp": "false; the same managed names"
+      },
+      "run": "7b47f97c-ad44-4f87-81bd-abee7418c199",
+      "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-7b47f97c-ad44-4f87-81bd-abee7418c199.yaml",
+      "started_at": "2026-12-01T14:24:02.128Z",
+      "completed_at": "2026-12-01T14:24:06.552Z",
+      "fixture": "list-r2-c13",
+      "job": "list-managed",
+      "verdict": "succeeded",
+      "read_step": "read",
+      "observed": {
+        "name": "result",
+        "dataId": "a24c26bd-d7a0-4b70-9d78-8b7af68f9402",
+        "version": 1,
+        "stdout": "same=yes fields=[[\"action\",\"destination\",\"interface\",\"name\",\"port\",\"protocol\",\"role\",\"source\"]] http=200 n1=orbit:wireguard-members:-:any/any,orbit:gateway-https:gateway:443/tcp,orbit:gateway-nats:gateway:4222/tcp n2=orbit:wireguard-members:-:any/any,orbit:vpn-lan-ssh:vpn:22/tcp,orbit:vpn-peer-forwarding:vpn:any/any n5=orbit:instances-dhcp:-:67/udp,orbit:instances-egress:-:3128/tcp,orbit:instances-own-site:-:443/tcp,orbit:instances-own-dev:-:444/tcp,orbit:wireguard-members:-:any/any match_fields=0 mcp_error=false mcp_n2=orbit:wireguard-members:-:any/any,orbit:vpn-lan-ssh:vpn:22/tcp,orbit:vpn-peer-forwarding:vpn:any/any"
+      },
+      "assert_step": {
+        "name": "the orbit rules with their roles and no match",
+        "status": "succeeded",
+        "assertResult": {
+          "passed": true,
+          "expr": "steps.read.outputs.stdout.trim() == \"same=yes fields=[[\\\"action\\\",\\\"destination\\\",\\\"interface\\\",\\\"name\\\",\\\"port\\\",\\\"protocol\\\",\\\"role\\\",\\\"source\\\"]] http=200 n1=orbit:wireguard-members:-:any/any,orbit:gateway-https:gateway:443/tcp,orbit:gateway-nats:gateway:4222/tcp n2=orbit:wireguard-members:-:any/any,orbit:vpn-lan-ssh:vpn:22/tcp,orbit:vpn-peer-forwarding:vpn:any/any n5=orbit:instances-dhcp:-:67/udp,orbit:instances-egress:-:3128/tcp,orbit:instances-own-site:-:443/tcp,orbit:instances-own-dev:-:444/tcp,orbit:wireguard-members:-:any/any match_fields=0 mcp_error=false mcp_n2=orbit:wireguard-members:-:any/any,orbit:vpn-lan-ssh:vpn:22/tcp,orbit:vpn-peer-forwarding:vpn:any/any\"",
+          "message": "the managed rows are not the desired catalog",
+          "severity": "high"
+        }
+      },
+      "boundary_step": "fixture-down / read boundary",
+      "boundary": {
+        "name": "result",
+        "dataId": "5b220f16-5c1b-4a84-a696-1e919ba6fbc4",
+        "version": 1,
+        "stdout": "http 03c19afa64b8ec9baa9eaf44696b592a468b6732d5f7389e4bd23089ef8242ec 03c19afa64b8ec9baa9eaf44696b592a468b6732d5f7389e4bd23089ef8242ec 1 0 sampled succeeded\nmcp 03c19afa64b8ec9baa9eaf44696b592a468b6732d5f7389e4bd23089ef8242ec 03c19afa64b8ec9baa9eaf44696b592a468b6732d5f7389e4bd23089ef8242ec 1 0 sampled none"
+      },
+      "fixture_setup": "ready list-r2-c13",
+      "fixture_teardown": "down list-r2-c13 left=0",
+      "fixture_files": "removed list-r2-c13",
+      "host_firewall_before": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+      "host_firewall_after": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2"
+    },
+    {
+      "case": "list-live-unverifiable",
+      "expected": {
+        "fixture": "Node 2 with rules and no node_facts row of kind ufw",
+        "expect": "live=1 without a ufw fact marks every rule unverifiable. live has backend_status unverifiable and observed_at null.",
+        "http": "rules[*].match all unverifiable; live.backend_status unverifiable",
+        "mcp": "the same"
+      },
+      "run": "8a5cebb7-e5ea-43b2-8b88-79752d9d1b89",
+      "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-8a5cebb7-e5ea-43b2-8b88-79752d9d1b89.yaml",
+      "started_at": "2026-12-01T14:24:07.481Z",
+      "completed_at": "2026-12-01T14:24:11.927Z",
+      "fixture": "list-r2-c14",
+      "job": "list-live-unverifiable",
+      "verdict": "succeeded",
+      "read_step": "read",
+      "observed": {
+        "name": "result",
+        "dataId": "6c95dfe1-2b46-408a-8da6-5414738d19e2",
+        "version": 1,
+        "stdout": "http=200 keys=node_id,node,agent,rules,live matches=unverifiable,unverifiable backend=unverifiable observed=null unmatched=[] mcp=keys=node_id,node,agent,rules,live matches=unverifiable,unverifiable backend=unverifiable observed=null unmatched=[]"
+      },
+      "assert_step": {
+        "name": "every rule unverifiable without a ufw report",
+        "status": "succeeded",
+        "assertResult": {
+          "passed": true,
+          "expr": "steps.read.outputs.stdout.trim() == \"http=200 keys=node_id,node,agent,rules,live matches=unverifiable,unverifiable backend=unverifiable observed=null unmatched=[] mcp=keys=node_id,node,agent,rules,live matches=unverifiable,unverifiable backend=unverifiable observed=null unmatched=[]\"",
+          "message": "the rules are not unverifiable without a report",
+          "severity": "high"
+        }
+      },
+      "boundary_step": "fixture-down / read boundary",
+      "boundary": {
+        "name": "result",
+        "dataId": "ad1fb87d-8bad-43f9-afac-1f38a8d4119f",
+        "version": 1,
+        "stdout": "http f4e74521729a7e6fa4030129ef6cc39142b2d93f2ddbce81b315092387c99a44 f4e74521729a7e6fa4030129ef6cc39142b2d93f2ddbce81b315092387c99a44 1 0 sampled succeeded\nmcp f4e74521729a7e6fa4030129ef6cc39142b2d93f2ddbce81b315092387c99a44 f4e74521729a7e6fa4030129ef6cc39142b2d93f2ddbce81b315092387c99a44 1 0 sampled none"
+      },
+      "fixture_setup": "ready list-r2-c14",
+      "fixture_teardown": "down list-r2-c14 left=0",
+      "fixture_files": "removed list-r2-c14",
+      "host_firewall_before": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+      "host_firewall_after": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2"
+    },
+    {
+      "case": "list-live-exact-missing-unmanaged",
+      "expected": {
+        "fixture": "a ufw fact (installed and enabled) with one line matching rule A, no line for rule B, and one line added by hand",
+        "expect": "Against an active ufw fact, a recorded rule is exact or missing. A live line nothing explains is in live.unmatched as unmanaged.",
+        "http": "A exact; B missing; live.unmatched has one unmanaged row; observed_at equals the seeded time",
+        "mcp": "the same"
+      },
+      "run": "c79d7e8a-ed53-4df1-b5c4-f6f8af40d02c",
+      "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-c79d7e8a-ed53-4df1-b5c4-f6f8af40d02c.yaml",
+      "started_at": "2026-12-01T14:24:13.163Z",
+      "completed_at": "2026-12-01T14:24:17.669Z",
+      "fixture": "list-r2-c15",
+      "job": "list-live-exact-missing-unmanaged",
+      "verdict": "succeeded",
+      "read_step": "read",
+      "observed": {
+        "name": "result",
+        "dataId": "476d7f61-24fa-4176-bb50-0700ce1d127d",
+        "version": 1,
+        "stdout": "http=200 rules=9000:missing,8443:exact backend=active observed=2026-12-01T10:00:00Z unmatched=7000:unmanaged:unmanaged mcp=rules=9000:missing,8443:exact backend=active observed=2026-12-01T10:00:00Z unmatched=7000:unmanaged:unmanaged"
+      },
+      "assert_step": {
+        "name": "A exact B missing the hand line unmanaged observedat the seeded time",
+        "status": "succeeded",
+        "assertResult": {
+          "passed": true,
+          "expr": "steps.read.outputs.stdout.trim() == \"http=200 rules=9000:missing,8443:exact backend=active observed=2026-12-01T10:00:00Z unmatched=7000:unmanaged:unmanaged mcp=rules=9000:missing,8443:exact backend=active observed=2026-12-01T10:00:00Z unmatched=7000:unmanaged:unmanaged\"",
+          "message": "the live comparison is not exact, missing and unmanaged",
+          "severity": "high"
+        }
+      },
+      "boundary_step": "fixture-down / read boundary",
+      "boundary": {
+        "name": "result",
+        "dataId": "2c4f329f-9aa4-47d7-8971-ca30a24d9cc9",
+        "version": 1,
+        "stdout": "http b527d71aa9de68897b9defa90aeb4fc5898aa06a766f5adcb4dbcb2b26e24ac0 b527d71aa9de68897b9defa90aeb4fc5898aa06a766f5adcb4dbcb2b26e24ac0 1 0 sampled succeeded\nmcp b527d71aa9de68897b9defa90aeb4fc5898aa06a766f5adcb4dbcb2b26e24ac0 b527d71aa9de68897b9defa90aeb4fc5898aa06a766f5adcb4dbcb2b26e24ac0 1 0 sampled none"
+      },
+      "fixture_setup": "ready list-r2-c15",
+      "fixture_teardown": "down list-r2-c15 left=0",
+      "fixture_files": "removed list-r2-c15",
+      "host_firewall_before": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+      "host_firewall_after": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2"
+    },
+    {
+      "case": "list-live-label-drift",
+      "expected": {
+        "fixture": "two ufw facts, one per variant",
+        "expect": "Exact tuples win before labels. A same-label line with another source makes the rule drift; a label reused on another port leaves exact rules exact.",
+        "http": "case a, both recorded rules exact; case b, the recorded rule drift and not missing",
+        "mcp": "the same"
+      },
+      "run": "61ac0d00-3720-451b-b811-5452039616bf",
+      "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-61ac0d00-3720-451b-b811-5452039616bf.yaml",
+      "started_at": "2026-12-01T14:24:18.877Z",
+      "completed_at": "2026-12-01T14:24:24.421Z",
+      "fixture": "list-r2-c16",
+      "job": "list-live-label-drift",
+      "verdict": "succeeded",
+      "read_step": "read",
+      "observed": {
+        "name": "result",
+        "dataId": "364811f5-07ad-4671-a2bf-1bae973a7ec4",
+        "version": 1,
+        "stdout": "a=47869:exact,47870:exact unmatched= b=5432:drift unmatched=10.98.0.9:drift mcp_a=47869:exact,47870:exact unmatched= mcp_b=5432:drift unmatched=10.98.0.9:drift"
+      },
+      "assert_step": {
+        "name": "exact tuples win and a same-label line with another source is drift",
+        "status": "succeeded",
+        "assertResult": {
+          "passed": true,
+          "expr": "steps.read.outputs.stdout.trim() == \"a=47869:exact,47870:exact unmatched= b=5432:drift unmatched=10.98.0.9:drift mcp_a=47869:exact,47870:exact unmatched= mcp_b=5432:drift unmatched=10.98.0.9:drift\"",
+          "message": "the label comparison is not tuple-first",
+          "severity": "high"
+        }
+      },
+      "boundary_step": "fixture-down / read boundary",
+      "boundary": {
+        "name": "result",
+        "dataId": "1ed782e3-dfe7-40f0-bea3-752f13c202b7",
+        "version": 1,
+        "stdout": "http 5568fbe7d04d2b0f12fd336ce43db6fb04d54c5a65e8b82c7c718dc443f9da20 5568fbe7d04d2b0f12fd336ce43db6fb04d54c5a65e8b82c7c718dc443f9da20 1 0 sampled succeeded\nmcp 5568fbe7d04d2b0f12fd336ce43db6fb04d54c5a65e8b82c7c718dc443f9da20 5568fbe7d04d2b0f12fd336ce43db6fb04d54c5a65e8b82c7c718dc443f9da20 1 0 sampled none\nhttp c3d886da06cb8f50e79c466255f1bb0dd4e0034229c289c4b5677238e6e77e21 c3d886da06cb8f50e79c466255f1bb0dd4e0034229c289c4b5677238e6e77e21 1 0 sampled none\nmcp c3d886da06cb8f50e79c466255f1bb0dd4e0034229c289c4b5677238e6e77e21 c3d886da06cb8f50e79c466255f1bb0dd4e0034229c289c4b5677238e6e77e21 1 0 sampled none"
+      },
+      "fixture_setup": "ready list-r2-c16",
+      "fixture_teardown": "down list-r2-c16 left=0",
+      "fixture_files": "removed list-r2-c16",
+      "host_firewall_before": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+      "host_firewall_after": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2"
+    },
+    {
+      "case": "list-live-inactive-absent",
+      "expected": {
+        "fixture": "the two facts in turn",
+        "expect": "A fact with enabled false gives backend inactive, and installed false gives absent. Either way every rule is missing.",
+        "http": "live.backend_status inactive, then absent; every rules[*].match missing",
+        "mcp": "the same"
+      },
+      "run": "70fb771d-9026-4ac7-a147-ecec41591be6",
+      "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-70fb771d-9026-4ac7-a147-ecec41591be6.yaml",
+      "started_at": "2026-12-01T14:24:25.568Z",
+      "completed_at": "2026-12-01T14:24:31.003Z",
+      "fixture": "list-r2-c17",
+      "job": "list-live-inactive-absent",
+      "verdict": "succeeded",
+      "read_step": "read",
+      "observed": {
+        "name": "result",
+        "dataId": "0df81d87-3cb2-46ff-89a3-6c94eb36d4e7",
+        "version": 1,
+        "stdout": "inactive=inactive:missing:missing:2026-12-01T10:00:00Z absent=absent:missing:missing:2026-12-01T10:00:00Z mcp_inactive=inactive:missing:missing:2026-12-01T10:00:00Z mcp_absent=absent:missing:missing:2026-12-01T10:00:00Z"
+      },
+      "assert_step": {
+        "name": "inactive and absent count every rule missing",
+        "status": "succeeded",
+        "assertResult": {
+          "passed": true,
+          "expr": "steps.read.outputs.stdout.trim() == \"inactive=inactive:missing:missing:2026-12-01T10:00:00Z absent=absent:missing:missing:2026-12-01T10:00:00Z mcp_inactive=inactive:missing:missing:2026-12-01T10:00:00Z mcp_absent=absent:missing:missing:2026-12-01T10:00:00Z\"",
+          "message": "an inactive or absent UFW does not count rules missing",
+          "severity": "high"
+        }
+      },
+      "boundary_step": "fixture-down / read boundary",
+      "boundary": {
+        "name": "result",
+        "dataId": "7620d75b-6039-4c69-9686-12a53a2b68a4",
+        "version": 1,
+        "stdout": "http 6a2b5548e4a4a161249b51c117e6e7f11128c0f99ddd0cbd80871c9d3ec0c77f 6a2b5548e4a4a161249b51c117e6e7f11128c0f99ddd0cbd80871c9d3ec0c77f 1 0 sampled succeeded\nmcp 6a2b5548e4a4a161249b51c117e6e7f11128c0f99ddd0cbd80871c9d3ec0c77f 6a2b5548e4a4a161249b51c117e6e7f11128c0f99ddd0cbd80871c9d3ec0c77f 1 0 sampled none\nhttp 1cc5c9f83619a5a21a4bb5d19af33d1b909efd13ebda66000c05dd5a47016f9c 1cc5c9f83619a5a21a4bb5d19af33d1b909efd13ebda66000c05dd5a47016f9c 1 0 sampled none\nmcp 1cc5c9f83619a5a21a4bb5d19af33d1b909efd13ebda66000c05dd5a47016f9c 1cc5c9f83619a5a21a4bb5d19af33d1b909efd13ebda66000c05dd5a47016f9c 1 0 sampled none"
+      },
+      "fixture_setup": "ready list-r2-c17",
+      "fixture_teardown": "down list-r2-c17 left=0",
+      "fixture_files": "removed list-r2-c17",
+      "host_firewall_before": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+      "host_firewall_after": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2"
+    },
+    {
+      "case": "list-live-non-linux",
+      "expected": {
+        "fixture": "Node 3 (darwin) with a rule",
+        "expect": "A non-Linux Node is unverifiable whatever its facts are.",
+        "http": "live.backend_status unverifiable; its rules unverifiable",
+        "mcp": "the same"
+      },
+      "run": "e862dce2-4a10-49b1-9814-e2718bbfb35f",
+      "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-e862dce2-4a10-49b1-9814-e2718bbfb35f.yaml",
+      "started_at": "2026-12-01T14:24:31.963Z",
+      "completed_at": "2026-12-01T14:24:36.390Z",
+      "fixture": "list-r2-c18",
+      "job": "list-live-non-linux",
+      "verdict": "succeeded",
+      "read_step": "read",
+      "observed": {
+        "name": "result",
+        "dataId": "254fdd56-524d-465a-a25c-55afb36b7413",
+        "version": 1,
+        "stdout": "http=200 agent=null rules=8080:unverifiable backend=unverifiable observed=null mcp=agent=null rules=8080:unverifiable backend=unverifiable observed=null"
+      },
+      "assert_step": {
+        "name": "a darwin Node is unverifiable whatever its facts",
+        "status": "succeeded",
+        "assertResult": {
+          "passed": true,
+          "expr": "steps.read.outputs.stdout.trim() == \"http=200 agent=null rules=8080:unverifiable backend=unverifiable observed=null mcp=agent=null rules=8080:unverifiable backend=unverifiable observed=null\"",
+          "message": "a non-Linux Node is not unverifiable",
+          "severity": "high"
+        }
+      },
+      "boundary_step": "fixture-down / read boundary",
+      "boundary": {
+        "name": "result",
+        "dataId": "2d742a15-5d65-47a1-a746-d34a3d3c15d6",
+        "version": 1,
+        "stdout": "http cc0200b0f3ea8597430e71a52472259a23b1bb42c7a32df7c38169a166881225 cc0200b0f3ea8597430e71a52472259a23b1bb42c7a32df7c38169a166881225 1 0 sampled succeeded\nmcp cc0200b0f3ea8597430e71a52472259a23b1bb42c7a32df7c38169a166881225 cc0200b0f3ea8597430e71a52472259a23b1bb42c7a32df7c38169a166881225 1 0 sampled none"
+      },
+      "fixture_setup": "ready list-r2-c18",
+      "fixture_teardown": "down list-r2-c18 left=0",
+      "fixture_files": "removed list-r2-c18",
+      "host_firewall_before": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+      "host_firewall_after": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2"
+    },
+    {
+      "case": "list-live-agent-offline",
+      "expected": {
+        "fixture": "agent state seeds of Node 2 offline and Node 5 online",
+        "expect": "An agent last seen past the fresh window is offline since a time. Its Node has live.possibly_outdated true; the other Nodes do not. The exit is still 200.",
+        "http": "Node 2 agent {state offline, since …} and possibly_outdated true; Node 5 false",
+        "mcp": "the same"
+      },
+      "run": "d379ce25-20b5-4004-abc4-a730726818e2",
+      "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-d379ce25-20b5-4004-abc4-a730726818e2.yaml",
+      "started_at": "2026-12-01T14:24:37.427Z",
+      "completed_at": "2026-12-01T14:24:41.756Z",
+      "fixture": "list-r2-c19",
+      "job": "list-live-agent-offline",
+      "verdict": "succeeded",
+      "read_step": "read",
+      "observed": {
+        "name": "result",
+        "dataId": "6175b54c-a445-4274-abd6-a3e8278062ad",
+        "version": 1,
+        "stdout": "http=200 n1=null:-:false n2=offline:2026-12-01T14:22:39Z:true n3=null:-:false n4=null:-:false n5=online:-:false expected_since=2026-12-01T14:22:39Z mcp_same=yes"
+      },
+      "assert_step": {
+        "name": "Node 2 offline since its last event and Node 5 online",
+        "status": "succeeded",
+        "assertResult": {
+          "passed": true,
+          "expr": "steps.read.outputs.stdout.trim() == \"http=200 n1=null:-:false n2=offline:\" + steps.read.outputs.stdout.trim().split(\" \")[6].split(\"=\")[1] + \":true n3=null:-:false n4=null:-:false n5=online:-:false expected_since=\" + steps.read.outputs.stdout.trim().split(\" \")[6].split(\"=\")[1] + \" mcp_same=yes\"",
+          "message": "the agent liveness is not offline for Node 2 and online for Node 5",
+          "severity": "high"
+        }
+      },
+      "boundary_step": "fixture-down / read boundary",
+      "boundary": {
+        "name": "result",
+        "dataId": "f4ebc025-1d7c-49a9-8587-4d74842ebbf6",
+        "version": 1,
+        "stdout": "http 5d535a255bdd45709426c258fa068e7d5dfa4cd43b41399cb605ce50e37fcd4e 5d535a255bdd45709426c258fa068e7d5dfa4cd43b41399cb605ce50e37fcd4e 1 0 sampled succeeded\nmcp 5d535a255bdd45709426c258fa068e7d5dfa4cd43b41399cb605ce50e37fcd4e 5d535a255bdd45709426c258fa068e7d5dfa4cd43b41399cb605ce50e37fcd4e 1 0 sampled none"
+      },
+      "fixture_setup": "ready list-r2-c19",
+      "fixture_teardown": "down list-r2-c19 left=0",
+      "fixture_files": "removed list-r2-c19",
+      "host_firewall_before": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+      "host_firewall_after": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2"
+    },
+    {
+      "case": "list-managed-live-combined",
+      "expected": {
+        "fixture": "a ufw fact with an orbit:wireguard-members line, a stray orbit: line and an operator line",
+        "expect": "With managed=1 and live=1, managed rows get a match, and an `orbit:` live line nothing explains appears in unmatched. Without managed, orbit: lines are left out of unmatched.",
+        "http": "managed[*].match present; the stray orbit: line is in unmatched only with managed=1",
+        "mcp": "the same"
+      },
+      "run": "a88b9b85-347e-4384-9785-906d4a441871",
+      "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-a88b9b85-347e-4384-9785-906d4a441871.yaml",
+      "started_at": "2026-12-01T14:24:42.622Z",
+      "completed_at": "2026-12-01T14:24:47.841Z",
+      "fixture": "list-r2-c20",
+      "job": "list-managed-live-combined",
+      "verdict": "succeeded",
+      "read_step": "read",
+      "observed": {
+        "name": "result",
+        "dataId": "979e3590-9e87-4fb1-bfff-ee353777b6de",
+        "version": 1,
+        "stdout": "both={managed=orbit:public-ssh-recovery:missing,orbit:wireguard-members:exact rules=9000:exact unmatched=orbit:stray} live_only={managed= rules=9000:exact unmatched=} mcp={managed=orbit:public-ssh-recovery:missing,orbit:wireguard-members:exact rules=9000:exact unmatched=orbit:stray} mcp_live_only={managed= rules=9000:exact unmatched=}"
+      },
+      "assert_step": {
+        "name": "managed rows get a match and the stray orbit line shows only with managed",
+        "status": "succeeded",
+        "assertResult": {
+          "passed": true,
+          "expr": "steps.read.outputs.stdout.trim() == \"both={managed=orbit:public-ssh-recovery:missing,orbit:wireguard-members:exact rules=9000:exact unmatched=orbit:stray} live_only={managed= rules=9000:exact unmatched=} mcp={managed=orbit:public-ssh-recovery:missing,orbit:wireguard-members:exact rules=9000:exact unmatched=orbit:stray} mcp_live_only={managed= rules=9000:exact unmatched=}\"",
+          "message": "managed and live do not combine as PHP does",
+          "severity": "high"
+        }
+      },
+      "boundary_step": "fixture-down / read boundary",
+      "boundary": {
+        "name": "result",
+        "dataId": "8472021c-be8d-4e72-be6f-57f84d784656",
+        "version": 1,
+        "stdout": "http a9f3eac1c65eae801ff08ea5f8b99ecf2e3706c9fa0cbb57f384dd12ba33b8b6 a9f3eac1c65eae801ff08ea5f8b99ecf2e3706c9fa0cbb57f384dd12ba33b8b6 1 0 sampled succeeded\nhttp a9f3eac1c65eae801ff08ea5f8b99ecf2e3706c9fa0cbb57f384dd12ba33b8b6 a9f3eac1c65eae801ff08ea5f8b99ecf2e3706c9fa0cbb57f384dd12ba33b8b6 1 0 sampled none\nmcp a9f3eac1c65eae801ff08ea5f8b99ecf2e3706c9fa0cbb57f384dd12ba33b8b6 a9f3eac1c65eae801ff08ea5f8b99ecf2e3706c9fa0cbb57f384dd12ba33b8b6 1 0 sampled none\nmcp a9f3eac1c65eae801ff08ea5f8b99ecf2e3706c9fa0cbb57f384dd12ba33b8b6 a9f3eac1c65eae801ff08ea5f8b99ecf2e3706c9fa0cbb57f384dd12ba33b8b6 1 0 sampled none"
+      },
+      "fixture_setup": "ready list-r2-c20",
+      "fixture_teardown": "down list-r2-c20 left=0",
+      "fixture_files": "removed list-r2-c20",
+      "host_firewall_before": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+      "host_firewall_after": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2"
+    },
+    {
+      "case": "list-read-only",
+      "expected": {
+        "fixture": "any state from the cases above",
+        "expect": "A list of every flag combination changes no Gateway state, sends nothing on the bus and does not touch the target.",
+        "http": "before and after, the counts and digests of operations, firewall_rules, operation_engine_steps and node_facts are equal; the tap has no new order, receipt or engine event; the target's ufw rows are equal; activity_log has at most one row per read",
+        "mcp": "the same, for one tools/call"
+      },
+      "run": "7478fb38-ba19-4ee6-b261-aa27b6e8045a",
+      "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-7478fb38-ba19-4ee6-b261-aa27b6e8045a.yaml",
+      "started_at": "2026-12-01T14:24:48.734Z",
+      "completed_at": "2026-12-01T14:24:57.210Z",
+      "fixture": "list-r2-c21",
+      "job": "list-read-only",
+      "verdict": "succeeded",
+      "read_step": "read",
+      "observed": {
+        "name": "result",
+        "dataId": "6748305a-3424-48e7-bd17-ff2a5d0e79b3",
+        "version": 1,
+        "stdout": "before=d8290d40ba2fb7c02fa4e187e3b0c44298fc4dcbce17b445:0:18d299a0fe40 after=d8290d40ba2fb7c02fa4e187e3b0c44298fc4dcbce17b445:0:18d299a0fe40 reads=10 new_rows=2 commands=firewall:list failed_read=1:failed:firewall.node_id_invalid"
+      },
+      "assert_step": {
+        "name": "no table bus or target change and at most one activity row per read with the failed read recorded",
+        "status": "succeeded",
+        "assertResult": {
+          "passed": true,
+          "expr": "steps.read.outputs.stdout.trim().matches(\"^before=[0-9a-f]{48}:0:[0-9a-f]{12} after=[0-9a-f]{48}:0:[0-9a-f]{12} reads=10 new_rows=2 commands=firewall:list failed_read=1:failed:firewall.node_id_invalid$\") && steps.read.outputs.stdout.trim().split(\" \")[0].split(\"=\")[1] == steps.read.outputs.stdout.trim().split(\" \")[1].split(\"=\")[1]",
+          "message": "a list changed state or left more than its own activity rows",
+          "severity": "high"
+        }
+      },
+      "boundary_step": "fixture-down / read boundary",
+      "boundary": {
+        "name": "result",
+        "dataId": "4a0afbb1-984b-4bdb-99c2-8e609ff186a1",
+        "version": 1,
+        "stdout": "http bdb8d514b8941e26f70045f2df1793707d3914ca98edd2305550523c862dff5d bdb8d514b8941e26f70045f2df1793707d3914ca98edd2305550523c862dff5d 1 0 sampled succeeded\nhttp bdb8d514b8941e26f70045f2df1793707d3914ca98edd2305550523c862dff5d bdb8d514b8941e26f70045f2df1793707d3914ca98edd2305550523c862dff5d 1 0 sampled none\nhttp bdb8d514b8941e26f70045f2df1793707d3914ca98edd2305550523c862dff5d bdb8d514b8941e26f70045f2df1793707d3914ca98edd2305550523c862dff5d 1 0 sampled none\nhttp bdb8d514b8941e26f70045f2df1793707d3914ca98edd2305550523c862dff5d bdb8d514b8941e26f70045f2df1793707d3914ca98edd2305550523c862dff5d 1 0 sampled none\nhttp bdb8d514b8941e26f70045f2df1793707d3914ca98edd2305550523c862dff5d bdb8d514b8941e26f70045f2df1793707d3914ca98edd2305550523c862dff5d 1 0 sampled none\nhttp bdb8d514b8941e26f70045f2df1793707d3914ca98edd2305550523c862dff5d bdb8d514b8941e26f70045f2df1793707d3914ca98edd2305550523c862dff5d 1 0 sampled none\nhttp bdb8d514b8941e26f70045f2df1793707d3914ca98edd2305550523c862dff5d bdb8d514b8941e26f70045f2df1793707d3914ca98edd2305550523c862dff5d 1 0 sampled none\nhttp bdb8d514b8941e26f70045f2df1793707d3914ca98edd2305550523c862dff5d bdb8d514b8941e26f70045f2df1793707d3914ca98edd2305550523c862dff5d 1 0 sampled none\nmcp bdb8d514b8941e26f70045f2df1793707d3914ca98edd2305550523c862dff5d bdb8d514b8941e26f70045f2df1793707d3914ca98edd2305550523c862dff5d 1 0 sampled none\nhttp bdb8d514b8941e26f70045f2df1793707d3914ca98edd2305550523c862dff5d bdb8d514b8941e26f70045f2df1793707d3914ca98edd2305550523c862dff5d 1 0 failed:firewall.node_id_invalid failed:firewall.node_id_invalid"
+      },
+      "fixture_setup": "ready list-r2-c21",
+      "fixture_teardown": "down list-r2-c21 left=0",
+      "fixture_files": "removed list-r2-c21",
+      "host_firewall_before": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+      "host_firewall_after": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2"
+    },
+    {
+      "case": "list-http-mcp-parity",
+      "expected": {
+        "fixture": "any",
+        "expect": "The MCP firewall-list tool sends the same query as the API and returns its JSON. An error comes back as an isError result with {\"status\", ...envelope}.",
+        "http": "GET ?node=2&managed=1&live=1",
+        "mcp": "tools/call {node: 2, managed: true, live: true}; the text's data equals the HTTP data (meta.request_id differs). A refusal is isError true with the same error code"
+      },
+      "run": "eb115f7f-4a03-445e-a706-1a199669a31d",
+      "native_history": "/home/orbit/fw-proof-list/repo/.swamp/workflow-runs/98b021e7-9db4-474d-89b8-29bea786017c/workflow-run-eb115f7f-4a03-445e-a706-1a199669a31d.yaml",
+      "started_at": "2026-12-01T14:24:58.093Z",
+      "completed_at": "2026-12-01T14:25:04.300Z",
+      "fixture": "list-r2-c22",
+      "job": "list-http-mcp-parity",
+      "verdict": "succeeded",
+      "read_step": "read",
+      "observed": {
+        "name": "result",
+        "dataId": "56851f5e-868b-4a47-a04d-2eddcfb60bfe",
+        "version": 1,
+        "stdout": "http=200 mcp_error=false data=712827d42487d9c1 mcp_data=712827d42487d9c1 rid_differs=yes refusal=422:firewall.node_id_invalid mcp_refusal=true:422:firewall.node_id_invalid"
+      },
+      "assert_step": {
+        "name": "the MCP data equals the HTTP data and a refusal carries the same code",
+        "status": "succeeded",
+        "assertResult": {
+          "passed": true,
+          "expr": "steps.read.outputs.stdout.trim().matches(\"^http=200 mcp_error=false data=[0-9a-f]{16} mcp_data=[0-9a-f]{16} rid_differs=yes refusal=422:firewall.node_id_invalid mcp_refusal=true:422:firewall.node_id_invalid$\") && steps.read.outputs.stdout.trim().split(\" \")[2].split(\"=\")[1] == steps.read.outputs.stdout.trim().split(\" \")[3].split(\"=\")[1]",
+          "message": "the MCP tool does not return the API's answer",
+          "severity": "high"
+        }
+      },
+      "boundary_step": "fixture-down / read boundary",
+      "boundary": {
+        "name": "result",
+        "dataId": "80ac3ccc-5981-4032-8d0b-f425e55fb548",
+        "version": 1,
+        "stdout": "http 692aad7ceb7a110880c27f2bb9709bb7f63e49cf349d1cf78eba0205df2fa746 692aad7ceb7a110880c27f2bb9709bb7f63e49cf349d1cf78eba0205df2fa746 1 0 sampled succeeded\nmcp 692aad7ceb7a110880c27f2bb9709bb7f63e49cf349d1cf78eba0205df2fa746 692aad7ceb7a110880c27f2bb9709bb7f63e49cf349d1cf78eba0205df2fa746 1 0 sampled none\nhttp 692aad7ceb7a110880c27f2bb9709bb7f63e49cf349d1cf78eba0205df2fa746 692aad7ceb7a110880c27f2bb9709bb7f63e49cf349d1cf78eba0205df2fa746 1 0 failed:firewall.node_id_invalid failed:firewall.node_id_invalid\nmcp 692aad7ceb7a110880c27f2bb9709bb7f63e49cf349d1cf78eba0205df2fa746 692aad7ceb7a110880c27f2bb9709bb7f63e49cf349d1cf78eba0205df2fa746 1 0 failed:firewall.node_id_invalid failed:firewall.node_id_invalid"
+      },
+      "fixture_setup": "ready list-r2-c22",
+      "fixture_teardown": "down list-r2-c22 left=0",
+      "fixture_files": "removed list-r2-c22",
+      "host_firewall_before": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2",
+      "host_firewall_after": "tables=1bbfdec03c11eb3c etc_ufw=cb5c05f82b2e534d usr_sbin_ufw=fd2b83d912ebaff2"
+    }
+  ]
+}

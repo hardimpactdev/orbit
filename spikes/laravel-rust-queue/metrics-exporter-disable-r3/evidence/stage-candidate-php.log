@@ -1,0 +1,7 @@
+/home/agent/metrics-exporter-r3-handoff/php-999f9ec99eebefff89ce6d08f5b85a089901c81b.tar.gz: OK
+commit=999f9ec99eebefff89ce6d08f5b85a089901c81b
+gateway_tree=4cfbe0b14d144654cd4e850a4d1d61418e92ae81
+sdk_tree=91eb4cf5199ceab2c16861020f374b44fdc13827
+f67b1b30a08444f209994f801ece0f65b8144c3ba117bf48f8f0eaa16f31599d  source.sha256
+bcda9ec38b78c7f23eed674f019467e330193cafa9b7c64d48036a8b8b04496d  apps/gateway/public/index.php
+42095b0882766f171beca7d0c5f7eeb30496a5294bb260fbd80a3202aa937b95  apps/gateway/composer.lock

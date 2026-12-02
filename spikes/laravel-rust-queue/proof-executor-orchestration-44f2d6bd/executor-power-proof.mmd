@@ -1,0 +1,32 @@
+sequenceDiagram
+  %% Proposed R1 scope. Stock PHP reference 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4.
+  %% status: draft
+  %% command: executor_power
+  %% kind: executor.power_proof
+  autonumber
+  %% lane RN icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane OB icon=server pill=target tone=amber
+  %% lane EX icon=server pill=executes tone=green
+  participant RN as Proof runner<br/>native case
+  participant GW as Gateway<br/>managed helper
+  participant OB as Observer<br/>Node presence
+  participant EX as Executor<br/>fixture Node
+  RN->>GW: Ask for one fixture sleep
+  %%> The native executor_power step calls the nested Gateway's PHP helper, which resolves the Node and its Instance. Use an already-owned, swap-backed disposable clone running T3 and Vite. Built-in helper checks cover action and Node ownership. The fixture gate supplies the stronger placement and ownership rule.
+  Note over GW: Record running proof<br/>Instance target · sleep
+  %%> One v1 executor.power_proof row through NodeWorkAdmission. There is no Operation lock, signed product power fence, Instance state projection, managed wake completion or child admission. The Node executor lock still protects work on the target.
+  GW->>OB: Publish one signed order<br/>Reverb · Node channel
+  %%> Use the stock short order with the Operation, Node, numeric Instance target, action, fresh nonce and 5 s expiry. The power proof supplies no product power check and no engine step input.
+  OB->>EX: Relay to executor socket
+  %%> Retain the real peer, pinned key, expiry, Node, target and enabled family checks. The action runs under its target lock and records the result once.
+  Note over EX: Hibernate the fixture<br/>limits · freeze · plan · marker
+  %%> The existing Rust action owns Incus and cgroup changes. It saves swap limits, freezes, captures the subtree while skipping guard pages, publishes the plan, reclaims and writes the marker last. The 2 s reclaim policy and 32 MiB residual apply. Failure can leave recovery state. Discard and wake are accepted by the helper and remain outside the selected sleep comparison.
+  EX-->>OB: Return journalled reply<br/>accepted and terminal
+  %%> An acknowledged outcome must match the Operation, action and Instance. A repeat can yield the first journal result. Success in the selected native case requires done.
+  OB->>GW: Record and queue reply
+  %%> The authenticated listener records the first matched reply before its Valkey hand-off. A late reply can add receipt evidence without reopening the Operation. The list expires after 60 s.
+  Note over GW: Close proof within bound<br/>9 s waiter
+  %%> The bound begins at wait, after publish. Stock proof close accepts done or partial for power and fails other statuses. A caught helper throw aborts still-open rows. A prior cancel wins without undoing host work. Report the difference between helper close and native case verdict.
+  GW-->>RN: Return result and timings
+  %%> The native runner independently verifies the journal, plan, limits and marker and owns fixture-specific cleanup. A timed-out or failed Operation is insufficient evidence of host state. Restore or remove only the owned fixture, then assert residual state.

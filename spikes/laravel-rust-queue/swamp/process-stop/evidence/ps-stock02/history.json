@@ -1,0 +1,303 @@
+{
+  "id": "3a27cbad-585d-44a6-923f-ca916172b71a",
+  "workflowId": "b714df3c-a59f-4323-bffd-acb95ab9a027",
+  "workflowName": "process-stop",
+  "inputs": {
+    "fixture": "ps-stock02",
+    "owner": "php",
+    "release": "stock"
+  },
+  "status": "failed",
+  "jobs": [
+    {
+      "name": "setup",
+      "status": "failed",
+      "steps": [
+        {
+          "name": "launch",
+          "status": "failed",
+          "error": "Command exited with code 1",
+          "startedAt": "2026-12-01T22:46:29.714Z",
+          "completedAt": "2026-12-01T22:47:00.109Z",
+          "duration": 30395,
+          "dataArtifacts": [
+            {
+              "dataId": "d07e1839-eade-4160-a834-f82cc708b96a",
+              "name": "result",
+              "version": 1,
+              "tags": {
+                "type": "resource",
+                "specName": "result",
+                "modelName": "ps-launch-ps-stock02",
+                "source": "step-output",
+                "workflow": "process-stop",
+                "workflowId": "b714df3c-a59f-4323-bffd-acb95ab9a027",
+                "workflowRunId": "3a27cbad-585d-44a6-923f-ca916172b71a",
+                "job": "setup",
+                "step": "launch",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "resource"
+              }
+            },
+            {
+              "dataId": "71806093-84fa-47e1-ba2b-c5fb8c680643",
+              "name": "log",
+              "version": 1,
+              "tags": {
+                "type": "file",
+                "specName": "log",
+                "modelName": "ps-launch-ps-stock02",
+                "source": "step-output",
+                "workflow": "process-stop",
+                "workflowId": "b714df3c-a59f-4323-bffd-acb95ab9a027",
+                "workflowRunId": "3a27cbad-585d-44a6-923f-ca916172b71a",
+                "job": "setup",
+                "step": "launch",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "file"
+              }
+            },
+            {
+              "dataId": "0379ab74-0769-4565-9d4f-ef4561ae90fe",
+              "name": "report-swamp-method-summary",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "ps-launch-ps-stock02"
+              }
+            },
+            {
+              "dataId": "d211944c-0a4c-43a7-965c-ee24d940645b",
+              "name": "report-swamp-method-summary-json",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "ps-launch-ps-stock02"
+              }
+            }
+          ]
+        }
+      ],
+      "startedAt": "2026-12-01T22:46:29.713Z",
+      "completedAt": "2026-12-01T22:47:00.125Z",
+      "duration": 30412
+    },
+    {
+      "name": "stop",
+      "status": "skipped",
+      "steps": [
+        {
+          "name": "read-before",
+          "status": "skipped",
+          "completedAt": "2026-12-01T22:47:00.135Z",
+          "skipReason": {
+            "kind": "job_skipped"
+          }
+        },
+        {
+          "name": "eligible-running-unit",
+          "status": "skipped",
+          "completedAt": "2026-12-01T22:47:00.135Z",
+          "skipReason": {
+            "kind": "job_skipped"
+          }
+        },
+        {
+          "name": "post-and-poll",
+          "status": "skipped",
+          "completedAt": "2026-12-01T22:47:00.135Z",
+          "skipReason": {
+            "kind": "job_skipped"
+          }
+        },
+        {
+          "name": "accepted",
+          "status": "skipped",
+          "completedAt": "2026-12-01T22:47:00.135Z",
+          "skipReason": {
+            "kind": "job_skipped"
+          }
+        },
+        {
+          "name": "terminal-and-listed",
+          "status": "skipped",
+          "completedAt": "2026-12-01T22:47:00.135Z",
+          "skipReason": {
+            "kind": "job_skipped"
+          }
+        },
+        {
+          "name": "read-after",
+          "status": "skipped",
+          "completedAt": "2026-12-01T22:47:00.135Z",
+          "skipReason": {
+            "kind": "job_skipped"
+          }
+        },
+        {
+          "name": "inactive-disabled-unit",
+          "status": "skipped",
+          "completedAt": "2026-12-01T22:47:00.135Z",
+          "skipReason": {
+            "kind": "job_skipped"
+          }
+        },
+        {
+          "name": "correlate",
+          "status": "skipped",
+          "completedAt": "2026-12-01T22:47:00.135Z",
+          "skipReason": {
+            "kind": "job_skipped"
+          }
+        },
+        {
+          "name": "signed-order-and-receipt",
+          "status": "skipped",
+          "completedAt": "2026-12-01T22:47:00.135Z",
+          "skipReason": {
+            "kind": "job_skipped"
+          }
+        }
+      ],
+      "completedAt": "2026-12-01T22:47:00.135Z"
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "down",
+          "status": "succeeded",
+          "startedAt": "2026-12-01T22:47:00.146Z",
+          "completedAt": "2026-12-01T22:47:02.633Z",
+          "duration": 2487,
+          "dataArtifacts": [
+            {
+              "dataId": "89371345-c2a1-4956-8ef1-480d63b996aa",
+              "name": "result",
+              "version": 1,
+              "tags": {
+                "type": "resource",
+                "specName": "result",
+                "modelName": "ps-down-ps-stock02",
+                "source": "step-output",
+                "workflow": "process-stop",
+                "workflowId": "b714df3c-a59f-4323-bffd-acb95ab9a027",
+                "workflowRunId": "3a27cbad-585d-44a6-923f-ca916172b71a",
+                "job": "cleanup",
+                "step": "down",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "resource"
+              },
+              "attributes": {
+                "exitCode": 0,
+                "executedAt": "2026-12-01T22:47:02.365Z",
+                "command": "/home/orbit/ps-stop-0454/proof/run-step \"$N\" \"$O\" \"$R\" cleanup",
+                "durationMs": 2101,
+                "stdout": "down ps-stock02 left=0 unit=not-found",
+                "stderr": ""
+              }
+            },
+            {
+              "dataId": "57250f1e-df6c-4c8d-b175-b7efad67e3cf",
+              "name": "log",
+              "version": 1,
+              "tags": {
+                "type": "file",
+                "specName": "log",
+                "modelName": "ps-down-ps-stock02",
+                "source": "step-output",
+                "workflow": "process-stop",
+                "workflowId": "b714df3c-a59f-4323-bffd-acb95ab9a027",
+                "workflowRunId": "3a27cbad-585d-44a6-923f-ca916172b71a",
+                "job": "cleanup",
+                "step": "down",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "file"
+              }
+            },
+            {
+              "dataId": "4397ec99-3622-45bf-828d-9c134904e153",
+              "name": "report-swamp-method-summary",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "ps-down-ps-stock02"
+              }
+            },
+            {
+              "dataId": "6d01da0e-4a66-4e69-9402-b0c07f07e00b",
+              "name": "report-swamp-method-summary-json",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "ps-down-ps-stock02"
+              }
+            }
+          ],
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-01T22:47:02.365Z",
+            "command": "/home/orbit/ps-stop-0454/proof/run-step \"$N\" \"$O\" \"$R\" cleanup",
+            "durationMs": 2101,
+            "stdout": "down ps-stock02 left=0 unit=not-found",
+            "stderr": ""
+          }
+        },
+        {
+          "name": "cleaned",
+          "status": "succeeded",
+          "startedAt": "2026-12-01T22:47:02.665Z",
+          "completedAt": "2026-12-01T22:47:02.690Z",
+          "duration": 25,
+          "assertResult": {
+            "passed": true,
+            "expr": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0 unit=not-found\" || (steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0 unit=fixture-not-created\")",
+            "message": "The disposable unit, private files and namespace must be gone.",
+            "severity": "high"
+          }
+        }
+      ],
+      "startedAt": "2026-12-01T22:47:00.145Z",
+      "completedAt": "2026-12-01T22:47:02.718Z",
+      "duration": 2573
+    }
+  ],
+  "startedAt": "2026-12-01T22:46:29.669Z",
+  "completedAt": "2026-12-01T22:47:02.737Z",
+  "duration": 33068,
+  "path": "/home/orbit/ps-stop-0454/repo/.swamp/workflow-runs/b714df3c-a59f-4323-bffd-acb95ab9a027/workflow-run-3a27cbad-585d-44a6-923f-ca916172b71a.yaml",
+  "workflowDataArtifacts": [
+    {
+      "dataId": "948ef29a-bd8d-43d5-9553-4d5df145b272",
+      "name": "report-swamp-workflow-summary",
+      "version": 2,
+      "tags": {
+        "type": "report",
+        "reportName": "@swamp/workflow-summary",
+        "reportScope": "workflow",
+        "modelName": "process-stop"
+      }
+    },
+    {
+      "dataId": "ea187dbe-8dae-4aaf-a6de-265ff5fc364d",
+      "name": "report-swamp-workflow-summary-json",
+      "version": 2,
+      "tags": {
+        "type": "report",
+        "reportName": "@swamp/workflow-summary",
+        "reportScope": "workflow",
+        "modelName": "process-stop"
+      }
+    }
+  ],
+  "initiatedBy": "user:nckrtl"
+}

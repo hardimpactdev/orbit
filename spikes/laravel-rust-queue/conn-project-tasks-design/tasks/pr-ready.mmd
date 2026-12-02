@@ -1,0 +1,32 @@
+sequenceDiagram
+  %% Design reference e41b21770bcdcebab1299b8476b61246484a48c5. See the paired brief for exact source blobs.
+  %% status: draft
+  %% command: task:pr-ready
+  %% kind: tasks.pr_ready
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=executes tone=purple
+  %% lane GH icon=server pill=target tone=amber
+  participant CLI as Caller<br/>HTTP / MCP
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>Durable worker
+  participant GH as GitHub<br/>App installation
+  CLI->>GW: Ready the Task PR
+  %%> Command:
+  %%> - POST /api/v1/tasks/{task}/pr-ready with exact head, mode=automatic and key.
+  GW->>GH: Read the candidate gate
+  %%> Requirements:
+  %%> - Under TaskExecutionLock, reject competing group work. Require open external group, matching watched PR and the head/check conditions for this mode.
+  Note over GW: Bind the provider step
+  %%> How:
+  %%> - Pin repo, number, SHA and mode with the task_group fence. Select eligibility before write token mint or native enqueue.
+  EN->>GH: Read then ready the PR
+  %%> How:
+  %%> - Use one scoped lease, repeat the open/draft/head check, then issue the typed mark-ready mutation for the exact PR identity.
+  EN->>GH: Read back and revoke
+  %%> Retry:
+  %%> - Read draft, SHA, number and reviewers. Revoke the lease after settlement. An uncertain mutation must be read back before retry.
+  GW-->>CLI: Project the ready result
+  %%> Result:
+  %%> - Expose the same 202 and terminal receipt. Reject reviewer-required mode from this first candidate scope.

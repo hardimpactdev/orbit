@@ -1,0 +1,465 @@
+{
+  "id": "86e9a089-d914-4a5e-b9d4-6a04480c645f",
+  "workflowId": "2a0d8c6b-5db0-4dcf-b24a-11900c6edc81",
+  "workflowName": "vault-retention-native",
+  "inputs": {
+    "fixture": "vphp01",
+    "owner": "php"
+  },
+  "status": "succeeded",
+  "jobs": [
+    {
+      "name": "setup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "verify-fixture",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T01:25:39.065Z",
+          "completedAt": "2026-12-02T01:25:39.496Z",
+          "duration": 431,
+          "dataArtifacts": [
+            {
+              "dataId": "48068be3-02b0-41e7-9742-fe79b80497dd",
+              "name": "result",
+              "version": 1,
+              "tags": {
+                "type": "resource",
+                "specName": "result",
+                "modelName": "vrt-pins-vphp01",
+                "source": "step-output",
+                "workflow": "vault-retention-native",
+                "workflowId": "2a0d8c6b-5db0-4dcf-b24a-11900c6edc81",
+                "workflowRunId": "86e9a089-d914-4a5e-b9d4-6a04480c645f",
+                "job": "setup",
+                "step": "verify-fixture",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "resource"
+              },
+              "attributes": {
+                "exitCode": 0,
+                "executedAt": "2026-12-02T01:25:39.432Z",
+                "command": "/home/orbit/vrt-ac54-6b0f2cdd/tools/run-step \"$N\" \"$O\" verify",
+                "durationMs": 339,
+                "stdout": "e41b21770bcdcebab1299b8476b61246484a48c5\n9eff45ab63e840896b7750125e58d598664ba0de\n91eb4cf5199ceab2c16861020f374b44fdc13827\n960b38d8f0649af3a97988a0917677b51ae0f70edd138dda5551521925e11cf0  source.sha256\nbcda9ec38b78c7f23eed674f019467e330193cafa9b7c64d48036a8b8b04496d  apps/gateway/public/index.php\n42095b0882766f171beca7d0c5f7eeb30496a5294bb260fbd80a3202aa937b95  apps/gateway/composer.lock\nrust-gateway-af927a7b68: OK\nvaultwarden: OK\nnats-server: OK\nstrace-package/usr/bin/strace: OK\nprobe.py: OK\nseed.php: OK\nnotice-observer.php: OK\nnative-probe.py: OK\nrun-step: OK\nproof.yaml: OK\n06669805f8acf990881413c63cbe3604d8af278197f47a4530afe9254e2933b9  /home/orbit/vrt-ac54-6b0f2cdd/repo/workflows/workflow-vault-retention-native.yaml\n0171346a3588019a73a0e9d28e64447688ad87261e6eceb49b3febf6bd603da3  /usr/local/bin/swamp\nfixture_pins_verified=yes owner=php",
+                "stderr": ""
+              }
+            },
+            {
+              "dataId": "53fe2e6e-ee44-46fa-abd7-fac8d2c7bdf3",
+              "name": "log",
+              "version": 1,
+              "tags": {
+                "type": "file",
+                "specName": "log",
+                "modelName": "vrt-pins-vphp01",
+                "source": "step-output",
+                "workflow": "vault-retention-native",
+                "workflowId": "2a0d8c6b-5db0-4dcf-b24a-11900c6edc81",
+                "workflowRunId": "86e9a089-d914-4a5e-b9d4-6a04480c645f",
+                "job": "setup",
+                "step": "verify-fixture",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "file"
+              }
+            },
+            {
+              "dataId": "cadeaf2e-aa5c-4441-81d2-b68571babef6",
+              "name": "report-swamp-method-summary",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "vrt-pins-vphp01"
+              }
+            },
+            {
+              "dataId": "1d515b41-b217-4e57-a7d6-fea42b1c7106",
+              "name": "report-swamp-method-summary-json",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "vrt-pins-vphp01"
+              }
+            }
+          ],
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-02T01:25:39.432Z",
+            "command": "/home/orbit/vrt-ac54-6b0f2cdd/tools/run-step \"$N\" \"$O\" verify",
+            "durationMs": 339,
+            "stdout": "e41b21770bcdcebab1299b8476b61246484a48c5\n9eff45ab63e840896b7750125e58d598664ba0de\n91eb4cf5199ceab2c16861020f374b44fdc13827\n960b38d8f0649af3a97988a0917677b51ae0f70edd138dda5551521925e11cf0  source.sha256\nbcda9ec38b78c7f23eed674f019467e330193cafa9b7c64d48036a8b8b04496d  apps/gateway/public/index.php\n42095b0882766f171beca7d0c5f7eeb30496a5294bb260fbd80a3202aa937b95  apps/gateway/composer.lock\nrust-gateway-af927a7b68: OK\nvaultwarden: OK\nnats-server: OK\nstrace-package/usr/bin/strace: OK\nprobe.py: OK\nseed.php: OK\nnotice-observer.php: OK\nnative-probe.py: OK\nrun-step: OK\nproof.yaml: OK\n06669805f8acf990881413c63cbe3604d8af278197f47a4530afe9254e2933b9  /home/orbit/vrt-ac54-6b0f2cdd/repo/workflows/workflow-vault-retention-native.yaml\n0171346a3588019a73a0e9d28e64447688ad87261e6eceb49b3febf6bd603da3  /usr/local/bin/swamp\nfixture_pins_verified=yes owner=php",
+            "stderr": ""
+          }
+        },
+        {
+          "name": "source-and-tools-pinned",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T01:25:39.498Z",
+          "completedAt": "2026-12-02T01:25:39.515Z",
+          "duration": 17,
+          "assertResult": {
+            "passed": true,
+            "expr": "steps[\"verify-fixture\"].outputs.stdout.contains(\"fixture_pins_verified=yes owner=\" + inputs.owner) && ((inputs.owner == \"php\" &&\n  steps[\"verify-fixture\"].outputs.stdout.contains(\"e41b21770bcdcebab1299b8476b61246484a48c5\\n9eff45ab63e840896b7750125e58d598664ba0de\")) ||\n (inputs.owner == \"rust\" &&\n  steps[\"verify-fixture\"].outputs.stdout.contains(\"af927a7b686d6c4ea130398b3432e08fc1b03589\\n4adc809207b1cba3ca4b3a3cfd98747e13370944\")))",
+            "message": "The staged Gateway must match the pinned commit and tree for this leg.",
+            "severity": "high"
+          }
+        }
+      ],
+      "startedAt": "2026-12-02T01:25:39.063Z",
+      "completedAt": "2026-12-02T01:25:39.517Z",
+      "duration": 454
+    },
+    {
+      "name": "retention",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "observe-and-delete",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T01:25:39.518Z",
+          "completedAt": "2026-12-02T01:25:43.423Z",
+          "duration": 3905,
+          "dataArtifacts": [
+            {
+              "dataId": "6ee740c4-08b0-4711-94f7-d30d0e20e37d",
+              "name": "result",
+              "version": 1,
+              "tags": {
+                "type": "resource",
+                "specName": "result",
+                "modelName": "vrt-delete-vphp01",
+                "source": "step-output",
+                "workflow": "vault-retention-native",
+                "workflowId": "2a0d8c6b-5db0-4dcf-b24a-11900c6edc81",
+                "workflowRunId": "86e9a089-d914-4a5e-b9d4-6a04480c645f",
+                "job": "retention",
+                "step": "observe-and-delete",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "resource"
+              },
+              "attributes": {
+                "exitCode": 0,
+                "executedAt": "2026-12-02T01:25:43.368Z",
+                "command": "/home/orbit/vrt-ac54-6b0f2cdd/tools/run-step \"$N\" \"$O\" run",
+                "durationMs": 3834,
+                "stdout": "{\"actor_nodes\": {\"caller\": 2, \"gateway\": 1, \"pending_snapshot\": 2}, \"after\": [[\"ac0279cc-dff0-4880-b199-b06fa3bb59be\", \"2026-01-02 03:04:05.123456\", \"75694b05-cf1e-42ae-bb6f-243eddb2e61e\", \"a1a3ac7e-0bd8-404d-8f8c-eaa680ed175d\", null]], \"audit\": [[\"156d304d-3cc3-4e26-9974-89b3db26fe75\", \"vault:destroy\", 2, null, \"succeeded\", null], [\"8c727cf7-43b4-4afa-91d1-43f7f735657a\", \"vault:destroy\", 2, null, \"succeeded\", null]], \"before\": [[\"ac0279cc-dff0-4880-b199-b06fa3bb59be\", \"2026-01-02 03:04:05.123456\", \"75694b05-cf1e-42ae-bb6f-243eddb2e61e\", \"a1a3ac7e-0bd8-404d-8f8c-eaa680ed175d\", null]], \"composer_lock_sha256\": \"42095b0882766f171beca7d0c5f7eeb30496a5294bb260fbd80a3202aa937b95\", \"front_controller_sha256\": \"bcda9ec38b78c7f23eed674f019467e330193cafa9b7c64d48036a8b8b04496d\", \"gateway_tree\": \"9eff45ab63e840896b7750125e58d598664ba0de\", \"ingress\": [], \"local_end\": {\"configured\": false, \"items\": 0, \"remaining_settings\": [[\"gateway\", 0, \"vault.operation.2\"], [\"node\", 2, \"vault.operation.99999\"]]}, \"local_start\": {\"configured\": true, \"items\": 1}, \"machine_stream_messages\": {\"ENGINE\": 0, \"KV_CONTENT\": 0, \"KV_NODES\": 0, \"ORDERS\": 0, \"RECEIPTS\": 0}, \"namespace\": \"net:[4026535603]\", \"namespace_interfaces\": [\"lo\"], \"network_connects\": 0, \"notices\": [{\"channel\": \"orbit\", \"data\": {\"current_step\": null, \"id\": 3, \"kind\": \"vault.teardown\", \"sequence\": 1, \"status\": \"queued\", \"target_id\": 1, \"target_type\": \"vault\"}, \"type\": \"operation.created\"}, {\"channel\": \"operation.3\", \"data\": {\"current_step\": null, \"id\": 3, \"kind\": \"vault.teardown\", \"sequence\": 2, \"status\": \"succeeded\", \"target_id\": 1, \"target_type\": \"vault\"}, \"type\": \"operation.updated\"}, {\"channel\": \"orbit\", \"data\": {\"current_step\": null, \"id\": 3, \"kind\": \"vault.teardown\", \"sequence\": 2, \"status\": \"succeeded\", \"target_id\": 1, \"target_type\": \"vault\"}, \"type\": \"operation.updated\"}], \"operation_id\": 3, \"owner\": \"php\", \"php_sha256\": \"bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee\", \"replies\": [{\"data\": {\"assistance\": null, \"attempts\": 0, \"caller_node_id\": null, \"caller_node_name\": null, \"cancel_requested\": false, \"created_at\": \"2026-12-02T01:25:43+00:00\", \"current_step\": null, \"current_step_observed_at\": null, \"current_step_started_at\": null, \"error\": null, \"error_code\": null, \"failed_step\": null, \"finished_at\": \"2026-12-02T01:25:43+00:00\", \"hold_wait_reason\": null, \"id\": 3, \"input\": {\"intent\": {\"keep_items\": true}}, \"kind\": \"vault.teardown\", \"overdue_since\": null, \"poll_after_seconds\": null, \"ready_at\": null, \"result\": {\"data\": {\"backend\": \"absent\"}, \"outcome\": \"succeeded\"}, \"sequence\": 2, \"started_at\": \"2026-12-02T01:25:43+00:00\", \"status\": \"succeeded\", \"target_id\": 1, \"target_type\": \"vault\", \"triggered_by\": \"operator\"}, \"milliseconds\": 163.45, \"status\": 202}, {\"data\": {\"assistance\": null, \"attempts\": 0, \"caller_node_id\": null, \"caller_node_name\": null, \"cancel_requested\": false, \"created_at\": \"2026-12-02T01:25:43+00:00\", \"current_step\": null, \"current_step_observed_at\": null, \"current_step_started_at\": null, \"error\": null, \"error_code\": null, \"failed_step\": null, \"finished_at\": \"2026-12-02T01:25:43+00:00\", \"hold_wait_reason\": null, \"id\": 3, \"input\": {\"intent\": {\"keep_items\": true}}, \"kind\": \"vault.teardown\", \"overdue_since\": null, \"poll_after_seconds\": null, \"ready_at\": null, \"result\": {\"data\": {\"backend\": \"absent\"}, \"outcome\": \"succeeded\"}, \"sequence\": 2, \"started_at\": \"2026-12-02T01:25:43+00:00\", \"status\": \"succeeded\", \"target_id\": 1, \"target_type\": \"vault\", \"triggered_by\": \"operator\"}, \"milliseconds\": 43.98, \"status\": 202}], \"request_ids\": [\"156d304d-3cc3-4e26-9974-89b3db26fe75\", \"8c727cf7-43b4-4afa-91d1-43f7f735657a\"], \"runner_user\": \"orbit\", \"running_executables\": {\"nats\": {\"namespace_pid\": 30, \"running_sha256\": \"33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66\", \"staged_sha256\": \"33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66\"}, \"php\": {\"namespace_pid\": 45, \"running_sha256\": \"bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee\", \"staged_sha256\": \"bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee\"}, \"vaultwarden\": {\"namespace_pid\": 4, \"running_sha256\": \"664a2c43e63aa90327221de959ecd6bf8adf7fab9f9291e532161976c912fe9a\", \"staged_sha256\": \"664a2c43e63aa90327221de959ecd6bf8adf7fab9f9291e532161976c912fe9a\"}}, \"rust_sha256\": null, \"scenario\": \"retain-published-vault-items\", \"sdk_tree\": \"91eb4cf5199ceab2c16861020f374b44fdc13827\", \"source_commit\": \"e41b21770bcdcebab1299b8476b61246484a48c5\", \"source_manifest_sha256\": \"960b38d8f0649af3a97988a0917677b51ae0f70edd138dda5551521925e11cf0\", \"vaultwarden_sha256\": \"664a2c43e63aa90327221de959ecd6bf8adf7fab9f9291e532161976c912fe9a\"}",
+                "stderr": ""
+              }
+            },
+            {
+              "dataId": "418e7522-a80d-4e40-917a-ed21bac82485",
+              "name": "log",
+              "version": 1,
+              "tags": {
+                "type": "file",
+                "specName": "log",
+                "modelName": "vrt-delete-vphp01",
+                "source": "step-output",
+                "workflow": "vault-retention-native",
+                "workflowId": "2a0d8c6b-5db0-4dcf-b24a-11900c6edc81",
+                "workflowRunId": "86e9a089-d914-4a5e-b9d4-6a04480c645f",
+                "job": "retention",
+                "step": "observe-and-delete",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "file"
+              }
+            },
+            {
+              "dataId": "6bc2fba8-b0cf-45f8-ab3c-b26e1421f157",
+              "name": "report-swamp-method-summary",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "vrt-delete-vphp01"
+              }
+            },
+            {
+              "dataId": "66643c85-297a-477d-bb95-bb3c95a18236",
+              "name": "report-swamp-method-summary-json",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "vrt-delete-vphp01"
+              }
+            }
+          ],
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-02T01:25:43.368Z",
+            "command": "/home/orbit/vrt-ac54-6b0f2cdd/tools/run-step \"$N\" \"$O\" run",
+            "durationMs": 3834,
+            "stdout": "{\"actor_nodes\": {\"caller\": 2, \"gateway\": 1, \"pending_snapshot\": 2}, \"after\": [[\"ac0279cc-dff0-4880-b199-b06fa3bb59be\", \"2026-01-02 03:04:05.123456\", \"75694b05-cf1e-42ae-bb6f-243eddb2e61e\", \"a1a3ac7e-0bd8-404d-8f8c-eaa680ed175d\", null]], \"audit\": [[\"156d304d-3cc3-4e26-9974-89b3db26fe75\", \"vault:destroy\", 2, null, \"succeeded\", null], [\"8c727cf7-43b4-4afa-91d1-43f7f735657a\", \"vault:destroy\", 2, null, \"succeeded\", null]], \"before\": [[\"ac0279cc-dff0-4880-b199-b06fa3bb59be\", \"2026-01-02 03:04:05.123456\", \"75694b05-cf1e-42ae-bb6f-243eddb2e61e\", \"a1a3ac7e-0bd8-404d-8f8c-eaa680ed175d\", null]], \"composer_lock_sha256\": \"42095b0882766f171beca7d0c5f7eeb30496a5294bb260fbd80a3202aa937b95\", \"front_controller_sha256\": \"bcda9ec38b78c7f23eed674f019467e330193cafa9b7c64d48036a8b8b04496d\", \"gateway_tree\": \"9eff45ab63e840896b7750125e58d598664ba0de\", \"ingress\": [], \"local_end\": {\"configured\": false, \"items\": 0, \"remaining_settings\": [[\"gateway\", 0, \"vault.operation.2\"], [\"node\", 2, \"vault.operation.99999\"]]}, \"local_start\": {\"configured\": true, \"items\": 1}, \"machine_stream_messages\": {\"ENGINE\": 0, \"KV_CONTENT\": 0, \"KV_NODES\": 0, \"ORDERS\": 0, \"RECEIPTS\": 0}, \"namespace\": \"net:[4026535603]\", \"namespace_interfaces\": [\"lo\"], \"network_connects\": 0, \"notices\": [{\"channel\": \"orbit\", \"data\": {\"current_step\": null, \"id\": 3, \"kind\": \"vault.teardown\", \"sequence\": 1, \"status\": \"queued\", \"target_id\": 1, \"target_type\": \"vault\"}, \"type\": \"operation.created\"}, {\"channel\": \"operation.3\", \"data\": {\"current_step\": null, \"id\": 3, \"kind\": \"vault.teardown\", \"sequence\": 2, \"status\": \"succeeded\", \"target_id\": 1, \"target_type\": \"vault\"}, \"type\": \"operation.updated\"}, {\"channel\": \"orbit\", \"data\": {\"current_step\": null, \"id\": 3, \"kind\": \"vault.teardown\", \"sequence\": 2, \"status\": \"succeeded\", \"target_id\": 1, \"target_type\": \"vault\"}, \"type\": \"operation.updated\"}], \"operation_id\": 3, \"owner\": \"php\", \"php_sha256\": \"bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee\", \"replies\": [{\"data\": {\"assistance\": null, \"attempts\": 0, \"caller_node_id\": null, \"caller_node_name\": null, \"cancel_requested\": false, \"created_at\": \"2026-12-02T01:25:43+00:00\", \"current_step\": null, \"current_step_observed_at\": null, \"current_step_started_at\": null, \"error\": null, \"error_code\": null, \"failed_step\": null, \"finished_at\": \"2026-12-02T01:25:43+00:00\", \"hold_wait_reason\": null, \"id\": 3, \"input\": {\"intent\": {\"keep_items\": true}}, \"kind\": \"vault.teardown\", \"overdue_since\": null, \"poll_after_seconds\": null, \"ready_at\": null, \"result\": {\"data\": {\"backend\": \"absent\"}, \"outcome\": \"succeeded\"}, \"sequence\": 2, \"started_at\": \"2026-12-02T01:25:43+00:00\", \"status\": \"succeeded\", \"target_id\": 1, \"target_type\": \"vault\", \"triggered_by\": \"operator\"}, \"milliseconds\": 163.45, \"status\": 202}, {\"data\": {\"assistance\": null, \"attempts\": 0, \"caller_node_id\": null, \"caller_node_name\": null, \"cancel_requested\": false, \"created_at\": \"2026-12-02T01:25:43+00:00\", \"current_step\": null, \"current_step_observed_at\": null, \"current_step_started_at\": null, \"error\": null, \"error_code\": null, \"failed_step\": null, \"finished_at\": \"2026-12-02T01:25:43+00:00\", \"hold_wait_reason\": null, \"id\": 3, \"input\": {\"intent\": {\"keep_items\": true}}, \"kind\": \"vault.teardown\", \"overdue_since\": null, \"poll_after_seconds\": null, \"ready_at\": null, \"result\": {\"data\": {\"backend\": \"absent\"}, \"outcome\": \"succeeded\"}, \"sequence\": 2, \"started_at\": \"2026-12-02T01:25:43+00:00\", \"status\": \"succeeded\", \"target_id\": 1, \"target_type\": \"vault\", \"triggered_by\": \"operator\"}, \"milliseconds\": 43.98, \"status\": 202}], \"request_ids\": [\"156d304d-3cc3-4e26-9974-89b3db26fe75\", \"8c727cf7-43b4-4afa-91d1-43f7f735657a\"], \"runner_user\": \"orbit\", \"running_executables\": {\"nats\": {\"namespace_pid\": 30, \"running_sha256\": \"33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66\", \"staged_sha256\": \"33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66\"}, \"php\": {\"namespace_pid\": 45, \"running_sha256\": \"bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee\", \"staged_sha256\": \"bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee\"}, \"vaultwarden\": {\"namespace_pid\": 4, \"running_sha256\": \"664a2c43e63aa90327221de959ecd6bf8adf7fab9f9291e532161976c912fe9a\", \"staged_sha256\": \"664a2c43e63aa90327221de959ecd6bf8adf7fab9f9291e532161976c912fe9a\"}}, \"rust_sha256\": null, \"scenario\": \"retain-published-vault-items\", \"sdk_tree\": \"91eb4cf5199ceab2c16861020f374b44fdc13827\", \"source_commit\": \"e41b21770bcdcebab1299b8476b61246484a48c5\", \"source_manifest_sha256\": \"960b38d8f0649af3a97988a0917677b51ae0f70edd138dda5551521925e11cf0\", \"vaultwarden_sha256\": \"664a2c43e63aa90327221de959ecd6bf8adf7fab9f9291e532161976c912fe9a\"}",
+            "stderr": ""
+          }
+        },
+        {
+          "name": "compare-observations",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T01:25:43.424Z",
+          "completedAt": "2026-12-02T01:25:43.535Z",
+          "duration": 111,
+          "dataArtifacts": [
+            {
+              "dataId": "0755da2a-45a7-4215-aa76-a5e580baf6f9",
+              "name": "result",
+              "version": 1,
+              "tags": {
+                "type": "resource",
+                "specName": "result",
+                "modelName": "vrt-compare-vphp01",
+                "source": "step-output",
+                "workflow": "vault-retention-native",
+                "workflowId": "2a0d8c6b-5db0-4dcf-b24a-11900c6edc81",
+                "workflowRunId": "86e9a089-d914-4a5e-b9d4-6a04480c645f",
+                "job": "retention",
+                "step": "compare-observations",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "resource"
+              },
+              "attributes": {
+                "exitCode": 0,
+                "executedAt": "2026-12-02T01:25:43.487Z",
+                "command": "/home/orbit/vrt-ac54-6b0f2cdd/tools/run-step \"$N\" \"$O\" correlate",
+                "durationMs": 49,
+                "stdout": "{\"activity_count\": 2, \"backend\": \"absent\", \"http\": 202, \"local_state_cleared\": true, \"machine_orders\": 0, \"network_connects\": 0, \"notice_count\": 3, \"owner\": \"php\", \"private_admissions\": 0, \"retained_item_revision\": true, \"running_rust_sha256\": null, \"same_key_same_id\": true, \"status\": \"succeeded\"}",
+                "stderr": ""
+              }
+            },
+            {
+              "dataId": "56e31aa1-96c6-4d80-8475-75cdef517274",
+              "name": "log",
+              "version": 1,
+              "tags": {
+                "type": "file",
+                "specName": "log",
+                "modelName": "vrt-compare-vphp01",
+                "source": "step-output",
+                "workflow": "vault-retention-native",
+                "workflowId": "2a0d8c6b-5db0-4dcf-b24a-11900c6edc81",
+                "workflowRunId": "86e9a089-d914-4a5e-b9d4-6a04480c645f",
+                "job": "retention",
+                "step": "compare-observations",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "file"
+              }
+            },
+            {
+              "dataId": "45a7a5d4-b49f-4419-ac9a-0e463e7b6d47",
+              "name": "report-swamp-method-summary",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "vrt-compare-vphp01"
+              }
+            },
+            {
+              "dataId": "c178e3b8-20ed-4516-90f2-750534488530",
+              "name": "report-swamp-method-summary-json",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "vrt-compare-vphp01"
+              }
+            }
+          ],
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-02T01:25:43.487Z",
+            "command": "/home/orbit/vrt-ac54-6b0f2cdd/tools/run-step \"$N\" \"$O\" correlate",
+            "durationMs": 49,
+            "stdout": "{\"activity_count\": 2, \"backend\": \"absent\", \"http\": 202, \"local_state_cleared\": true, \"machine_orders\": 0, \"network_connects\": 0, \"notice_count\": 3, \"owner\": \"php\", \"private_admissions\": 0, \"retained_item_revision\": true, \"running_rust_sha256\": null, \"same_key_same_id\": true, \"status\": \"succeeded\"}",
+            "stderr": ""
+          }
+        },
+        {
+          "name": "terminal-202-and-keyed-replay",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T01:25:43.537Z",
+          "completedAt": "2026-12-02T01:25:43.540Z",
+          "duration": 3,
+          "assertResult": {
+            "passed": true,
+            "expr": "steps[\"compare-observations\"].outputs.stdout.contains('\"http\": 202') && steps[\"compare-observations\"].outputs.stdout.contains('\"status\": \"succeeded\"') && steps[\"compare-observations\"].outputs.stdout.contains('\"backend\": \"absent\"') && steps[\"compare-observations\"].outputs.stdout.contains('\"same_key_same_id\": true')",
+            "message": "The ordinary authenticated DELETE must return a succeeded 202 and replay the same Operation ID.",
+            "severity": "high"
+          }
+        },
+        {
+          "name": "item-retained-and-local-state-cleared",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T01:25:43.537Z",
+          "completedAt": "2026-12-02T01:25:43.539Z",
+          "duration": 2,
+          "assertResult": {
+            "passed": true,
+            "expr": "steps[\"compare-observations\"].outputs.stdout.contains('\"retained_item_revision\": true') && steps[\"compare-observations\"].outputs.stdout.contains('\"local_state_cleared\": true')",
+            "message": "The independent Vaultwarden observer must see the same item and revision after Gateway cleanup.",
+            "severity": "high"
+          }
+        },
+        {
+          "name": "owner-notices-and-no-remote-work",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T01:25:43.537Z",
+          "completedAt": "2026-12-02T01:25:43.540Z",
+          "duration": 3,
+          "assertResult": {
+            "passed": true,
+            "expr": "steps[\"compare-observations\"].outputs.stdout.contains('\"owner\": \"' + inputs.owner + '\"') && steps[\"compare-observations\"].outputs.stdout.contains('\"notice_count\": 3') && steps[\"compare-observations\"].outputs.stdout.contains('\"activity_count\": 2') && steps[\"compare-observations\"].outputs.stdout.contains('\"network_connects\": 0') && steps[\"compare-observations\"].outputs.stdout.contains('\"machine_orders\": 0') && ((inputs.owner == \"php\" &&\n  steps[\"compare-observations\"].outputs.stdout.contains('\"private_admissions\": 0') &&\n  steps[\"compare-observations\"].outputs.stdout.contains('\"running_rust_sha256\": null')) ||\n (inputs.owner == \"rust\" &&\n  steps[\"compare-observations\"].outputs.stdout.contains('\"private_admissions\": 1') &&\n  steps[\"compare-observations\"].outputs.stdout.contains('\"running_rust_sha256\": \"163ad51ea898ee042ea87226d06f9c61d1708cb4ada4d3e65e6956ada9c4ca36\"')))",
+            "message": "The selected owner must emit the redacted notice sequence and admit without Gateway network calls or machine orders.",
+            "severity": "high"
+          }
+        }
+      ],
+      "startedAt": "2026-12-02T01:25:39.518Z",
+      "completedAt": "2026-12-02T01:25:43.542Z",
+      "duration": 4024
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "dispose-fixture",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T01:25:43.543Z",
+          "completedAt": "2026-12-02T01:25:43.767Z",
+          "duration": 224,
+          "dataArtifacts": [
+            {
+              "dataId": "acccfafc-1cd1-49a6-9a55-e0b62f9dd4f5",
+              "name": "result",
+              "version": 1,
+              "tags": {
+                "type": "resource",
+                "specName": "result",
+                "modelName": "vrt-cleanup-vphp01",
+                "source": "step-output",
+                "workflow": "vault-retention-native",
+                "workflowId": "2a0d8c6b-5db0-4dcf-b24a-11900c6edc81",
+                "workflowRunId": "86e9a089-d914-4a5e-b9d4-6a04480c645f",
+                "job": "cleanup",
+                "step": "dispose-fixture",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "resource"
+              },
+              "attributes": {
+                "exitCode": 0,
+                "executedAt": "2026-12-02T01:25:43.617Z",
+                "command": "/home/orbit/vrt-ac54-6b0f2cdd/tools/run-step \"$N\" \"$O\" cleanup",
+                "durationMs": 59,
+                "stdout": "cleanup=vphp01 runtime_absent=yes scope_absent=yes namespace_absent=yes",
+                "stderr": ""
+              }
+            },
+            {
+              "dataId": "8c21b2b0-af30-4821-ae29-ee589b0de3df",
+              "name": "log",
+              "version": 1,
+              "tags": {
+                "type": "file",
+                "specName": "log",
+                "modelName": "vrt-cleanup-vphp01",
+                "source": "step-output",
+                "workflow": "vault-retention-native",
+                "workflowId": "2a0d8c6b-5db0-4dcf-b24a-11900c6edc81",
+                "workflowRunId": "86e9a089-d914-4a5e-b9d4-6a04480c645f",
+                "job": "cleanup",
+                "step": "dispose-fixture",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "file"
+              }
+            },
+            {
+              "dataId": "a8c68c54-69d6-45cb-866c-052d1d5dc71d",
+              "name": "report-swamp-method-summary",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "vrt-cleanup-vphp01"
+              }
+            },
+            {
+              "dataId": "501fd271-f42f-4d52-b7f7-61be23566cae",
+              "name": "report-swamp-method-summary-json",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "vrt-cleanup-vphp01"
+              }
+            }
+          ],
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-02T01:25:43.617Z",
+            "command": "/home/orbit/vrt-ac54-6b0f2cdd/tools/run-step \"$N\" \"$O\" cleanup",
+            "durationMs": 59,
+            "stdout": "cleanup=vphp01 runtime_absent=yes scope_absent=yes namespace_absent=yes",
+            "stderr": ""
+          }
+        },
+        {
+          "name": "fixture-gone",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T01:25:43.769Z",
+          "completedAt": "2026-12-02T01:25:43.773Z",
+          "duration": 4,
+          "assertResult": {
+            "passed": true,
+            "expr": "steps[\"dispose-fixture\"].outputs.stdout.trim() == \"cleanup=\" + inputs.fixture + \" runtime_absent=yes scope_absent=yes namespace_absent=yes\"",
+            "message": "The disposable runtime, systemd scope and network namespace must be gone.",
+            "severity": "high"
+          }
+        }
+      ],
+      "startedAt": "2026-12-02T01:25:43.543Z",
+      "completedAt": "2026-12-02T01:25:43.775Z",
+      "duration": 232
+    }
+  ],
+  "startedAt": "2026-12-02T01:25:39.052Z",
+  "completedAt": "2026-12-02T01:25:43.776Z",
+  "duration": 4724,
+  "path": "/home/orbit/vrt-ac54-6b0f2cdd/repo/.swamp/workflow-runs/2a0d8c6b-5db0-4dcf-b24a-11900c6edc81/workflow-run-86e9a089-d914-4a5e-b9d4-6a04480c645f.yaml",
+  "workflowDataArtifacts": [
+    {
+      "dataId": "90967f36-0b5c-4765-acda-8c7782dc0d51",
+      "name": "report-swamp-workflow-summary",
+      "version": 1,
+      "tags": {
+        "type": "report",
+        "reportName": "@swamp/workflow-summary",
+        "reportScope": "workflow",
+        "modelName": "vault-retention-native"
+      }
+    },
+    {
+      "dataId": "e0064a31-3e3f-49f7-94d0-55e2d1eadbda",
+      "name": "report-swamp-workflow-summary-json",
+      "version": 1,
+      "tags": {
+        "type": "report",
+        "reportName": "@swamp/workflow-summary",
+        "reportScope": "workflow",
+        "modelName": "vault-retention-native"
+      }
+    }
+  ],
+  "initiatedBy": "user:nckrtl"
+}

@@ -1,0 +1,7 @@
+# Doctor Inspect R3 native comparison
+
+Run the approved [chart](../inspect-r3.mmd) and [brief](../inspect-r3.md) through one ordinary `orbit doctor --node=3 --family=role --json` per backend. The existing nested WireGuard caller uses the CLI and SDK from the pinned stock source. The isolated Gateway serves the stock and matched PHP releases in sequence on the same address against the same disposable observed state.
+
+Stage from this isolated checkout with `stage IMPLEMENTATION ELF FIXTURE_COMMIT`. `stage` verifies the chart and ELF pins and copies the two releases, the CLI and the native tools into private fixture paths. Validate the existing authenticated Swamp workflow with `swamp workflow validate doctor-inspect-r3-pair --json`, then run `swamp workflow run doctor-inspect-r3-pair --json` from the staged repository as `orbit`.
+
+The fixture grants the caller directed access to the observed Linux Node. It captures the actual HTTP status and header, CLI JSON and exit, scoped SQL, matching private ingress and reply, and the Activity row and notice events. Reverb is unconfigured in this isolated case. The fixture machine-bus guard records and fails if invoked, and the comparison checks there was no queued job, Operation or product Swamp path. The before/after snapshots compare facts and Problem state. The runner removes its listeners, fixture database and CLI profile. Export the Swamp and fixture evidence before removing the two staged release directories.

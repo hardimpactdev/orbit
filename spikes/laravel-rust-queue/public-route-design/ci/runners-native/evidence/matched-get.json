@@ -1,0 +1,594 @@
+{
+  "case": "GET /api/v1/ci/runners once per matched backend",
+  "scope": "authorized nested WireGuard caller on Beast 4225, ordinary synchronous public GET",
+  "durable_calls_denominator": 132,
+  "public_only_outside_denominator": true,
+  "approval": {
+    "decision_commit": "8e280b57e04af71f0ba0bb61a29a8a82f9b05b2a",
+    "ledger_blob": "5813f101041033413a9c7e4a71f3a8e93fbfd852",
+    "chart_commit": "8d011a6ba07c2e9ef9a181870b00dea13703a36a",
+    "chart_blob": "ce1fd4d2052537f8890c18ed33f6ecbca6508960",
+    "brief_blob": "5ff1322fe8d0f2ab9805e72044ec64982e763899",
+    "r2_commit": "b67ebf7edbfbc0c04aa0f16502a93d4babdc5042",
+    "r2_chart_blob": "da238b5becf227fa280ef6d491369d9477ddb299",
+    "r2_brief_blob": "922036e83edc9e5f8d7e85bb9fff79072c34c6d9"
+  },
+  "source": {
+    "approval": "8e280b57e04af71f0ba0bb61a29a8a82f9b05b2a",
+    "chart_commit": "8d011a6ba07c2e9ef9a181870b00dea13703a36a",
+    "stock_php": "12e31ef8ce39ace868fe9f44cd52f7fceba54c3a",
+    "rust_precedent": "14c3cb29ca0b9101d8733bc1a7384fc4470b145e",
+    "implementation": "fb12552304feef058f5728ceb247ab7f7a216234",
+    "matched_tree": "dc8b32944bb9fc23278afaf29851a0bbe61a6f72",
+    "fixture_commit": "12380322847aac7ee86aea104b1214065d09b63c",
+    "rust_sha256": "9ec679d67754a414c46eaa0391ed4053ff28a0444fda7c0117a1287f8a8380d1",
+    "stock_php_gateway_tree": "8b12ef457a5b657ad9747a12e5ab849895041c0d",
+    "selected_php_gateway_tree": "ee32ffe497353cd65f02d9a9e1f2a3a484ae239e",
+    "selected_rust_spike_tree": "06a20143d0ef2e141c649276b694a3851fa853cb"
+  },
+  "build": {
+    "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "command": "cargo build --release --locked --offline --jobs 1",
+    "cargo_incremental": 0,
+    "cargo_profile_release_debug": 0,
+    "warm_target_staging": [
+      "build staged",
+      "deps absent",
+      ".fingerprint absent"
+    ],
+    "shared_lock": "/srv/inner-pool/orbit-4225-complete-build.qkrHKx/complete-build.lock",
+    "temp": "/srv/inner-pool/orbit-4225-complete-build.qkrHKx/ci-runners-tmp",
+    "elapsed_seconds": 58.75,
+    "elf": {
+      "path": "/home/agent/orbit-ci-runners-r3-local/release-fb12552304/orbit-gateway-laravel-rust-queue",
+      "sha256": "9ec679d67754a414c46eaa0391ed4053ff28a0444fda7c0117a1287f8a8380d1"
+    },
+    "elf_size_bytes": 55788256,
+    "elf_build_id": "5ae3ca018d1ddcf70afab40eea0abc6f235c3484",
+    "reserved_utc": "2026-12-02T05:06:02Z",
+    "released_utc": "2026-12-02T05:10:39Z",
+    "log": {
+      "path": "/home/agent/orbit-ci-runners-r3-local/cargo-release.log",
+      "sha256": "11e0545314a341832098c4f24f87bb67ac134a2c6f5ba3279eeff8337c0214c0"
+    },
+    "source_target_receipt": {
+      "path": "/home/agent/orbit-ci-runners-r3-local/build-source",
+      "sha256": "d06d69586615576a01e963eed43ed42e9884e13b8142f459f3bc6419253199c6"
+    },
+    "offline_resolver_receipt": {
+      "path": "/home/agent/orbit-ci-runners-r3-local/offline-metadata.json",
+      "sha256": "764aa2b4e25fab21c54d549bc42c99f2e6c3e26e6987189ab54bf4dc0b0c8352"
+    },
+    "space_before": {
+      "path": "/home/agent/orbit-ci-runners-r3-local/space-before-build",
+      "sha256": "7962db47f84e00730374164612d1ed8e3a9de0db91773410e8e6de9645d38a53"
+    },
+    "space_after": {
+      "path": "/home/agent/orbit-ci-runners-r3-local/space-after-build",
+      "sha256": "faba252a5ee63a5b836ba20044e56c3bc699ddedc67f50d38bb93852219a9416"
+    }
+  },
+  "launch_contract": {
+    "command": "orbit-gateway-laravel-rust-queue serve",
+    "private_method_path": "POST /api/v1/private/ci/runners",
+    "rust_socket_env": "SPIKE_CI_RUNNERS_SOCKET",
+    "php_socket_env": "ORBIT_RUST_CI_RUNNERS_SOCKET",
+    "private_directory_mode": "0700",
+    "private_socket_mode": "0600",
+    "trusted_ingress": "firewall_ingress::serve with original peer forwarding and PhpIngress",
+    "fixture_trace_env": "SPIKE_TRACE_CI_RUNNERS=1",
+    "public_fixture_url": "https://10.45.0.1:18465/api/v1/ci/runners",
+    "wireguard_peer": "10.45.0.2",
+    "fixture_staging_directory": "/home/orbit/ci-runners-r3-8d011a"
+  },
+  "swamp": {
+    "workflow": "ci-runners-r3-pair",
+    "workflow_id": "64b7292c-606c-4c36-ab59-6a7692442320",
+    "run_id": "f1ffbc6e-1bc2-46b0-8608-1f1d988a7939",
+    "job": "comparison",
+    "job_started_at": "2026-12-02T05:21:48.941Z",
+    "job_completed_at": "2026-12-02T05:21:56.131Z",
+    "command_shell_model_id": "afb35855-092a-44a6-9479-644c8a47857f",
+    "started_at": "2026-12-02T05:21:48.929Z",
+    "completed_at": "2026-12-02T05:21:56.132Z",
+    "verdict": "succeeded",
+    "steps": [
+      {
+        "name": "ordinary-get-pair",
+        "status": "succeeded",
+        "artifacts": [
+          {
+            "name": "result",
+            "dataId": "6c52fb2a-49f2-4fcd-a7bb-806e8deaaa91",
+            "version": 1
+          },
+          {
+            "name": "log",
+            "dataId": "d1b2ca10-6a6c-4625-b36e-84eecfbdf556",
+            "version": 1
+          },
+          {
+            "name": "report-swamp-method-summary",
+            "dataId": "8de66dfb-d76f-42eb-8044-8bd58667086e",
+            "version": 1
+          },
+          {
+            "name": "report-swamp-method-summary-json",
+            "dataId": "7081259f-4a6b-43f9-ba79-14dd1dcc253f",
+            "version": 1
+          }
+        ]
+      },
+      {
+        "name": "verified-and-disposed",
+        "status": "succeeded",
+        "artifacts": []
+      }
+    ],
+    "run_artifacts": [
+      {
+        "name": "report-swamp-workflow-summary",
+        "dataId": "b695b875-f7e4-43b7-af9b-36a476ad0d8b",
+        "version": 1
+      },
+      {
+        "name": "report-swamp-workflow-summary-json",
+        "dataId": "ae42a696-068e-4417-84f0-e3b58aa5e190",
+        "version": 1
+      }
+    ]
+  },
+  "actual": {
+    "stock": {
+      "public_status": 200,
+      "request_id": "c3d99e99-23bc-4b6c-88bc-a26c2b2c1b23",
+      "stock_cache_control": "no-store, private",
+      "jobs": 6,
+      "runners": 2,
+      "distinct_runner_names": 2,
+      "local_job_visits": 12,
+      "private_exchanges": 0,
+      "github_http": 12,
+      "grafana_http": 2,
+      "sql_by_scope": {
+        "activity_caller": 1,
+        "authority": 8,
+        "bulk_nodes": 1,
+        "github_credentials": 8,
+        "github_projects": 1,
+        "grafana_resolution": 5,
+        "bulk_copies": 1,
+        "bulk_facts": 1,
+        "places_eligibility": 3,
+        "activity_row": 1,
+        "notice_discovery": 1
+      },
+      "sql_total": 31,
+      "duration_seconds": 0.272262,
+      "activity_rows": 1,
+      "activity_notice_events": 1,
+      "reverb_configured": false,
+      "durable_state_unchanged": true,
+      "operations": 0,
+      "jobs_dispatched": 0,
+      "signed_orders": 0,
+      "runtime_swamp_calls": 0,
+      "leg_removed": true
+    },
+    "rust": {
+      "public_status": 200,
+      "request_id": "8ab024d6-4055-4cd9-8d6b-189a32d2bfb5",
+      "stock_cache_control": "no-store, private",
+      "jobs": 6,
+      "runners": 2,
+      "distinct_runner_names": 2,
+      "local_job_visits": 6,
+      "private_exchanges": 1,
+      "github_http": 12,
+      "grafana_http": 2,
+      "sql_by_scope": {
+        "activity_caller": 1,
+        "authority": 8,
+        "bulk_nodes": 1,
+        "github_credentials": 8,
+        "github_projects": 1,
+        "grafana_resolution": 5,
+        "bulk_copies": 1,
+        "bulk_facts": 1,
+        "places_eligibility": 3,
+        "activity_row": 1,
+        "notice_discovery": 1
+      },
+      "sql_total": 31,
+      "duration_seconds": 0.216415,
+      "activity_rows": 1,
+      "activity_notice_events": 1,
+      "reverb_configured": false,
+      "durable_state_unchanged": true,
+      "operations": 0,
+      "jobs_dispatched": 0,
+      "signed_orders": 0,
+      "runtime_swamp_calls": 0,
+      "leg_removed": true
+    }
+  },
+  "cache_events_each_leg": [
+    {
+      "event": "miss",
+      "key": "orbit:ci-runners:jobs"
+    },
+    {
+      "event": "miss",
+      "key": "orbit:ci-runners:next"
+    },
+    {
+      "event": "miss",
+      "key": "orbit:ci-runners:workflows:acme/alpha"
+    },
+    {
+      "event": "miss",
+      "key": "orbit:ci-runners:workflows:acme/alpha:11"
+    },
+    {
+      "event": "write",
+      "key": "orbit:ci-runners:workflows:acme/alpha:11"
+    },
+    {
+      "event": "write",
+      "key": "orbit:ci-runners:workflows:acme/alpha:11:once"
+    },
+    {
+      "event": "write",
+      "key": "orbit:ci-runners:workflows:acme/alpha"
+    },
+    {
+      "event": "hit",
+      "key": "orbit:ci-runners:run-jobs:acme/alpha:80:2"
+    },
+    {
+      "event": "hit",
+      "key": "orbit:ci-runners:workflows:acme/beta"
+    },
+    {
+      "event": "write",
+      "key": "orbit:ci-runners:next"
+    },
+    {
+      "event": "write",
+      "key": "orbit:ci-runners:jobs"
+    },
+    {
+      "event": "miss",
+      "key": "orbit:ci-runners:states"
+    },
+    {
+      "event": "write",
+      "key": "orbit:ci-runners:states"
+    }
+  ],
+  "wire_projection_each_leg": {
+    "generated_at": "2026-11-16T12:00:00Z",
+    "window_hours": 48,
+    "nodes": [
+      {
+        "node_id": 3,
+        "node_name": "ci-a",
+        "places": {
+          "total": 3,
+          "proof_only": false,
+          "runner_jobs": 1,
+          "proof_copies": 1,
+          "free": 1
+        },
+        "proof_copies": [
+          {
+            "instance_id": 31,
+            "instance_name": "fixture-warm-copy",
+            "task_group_id": 21
+          }
+        ],
+        "resources": {
+          "observed_at": "2026-11-16T11:59:30Z",
+          "possibly_outdated": true,
+          "cpu_pressure": 12.5,
+          "memory_pressure": 0.5,
+          "memory": {
+            "used_bytes": 4000,
+            "total_bytes": 16000
+          },
+          "disk": {
+            "used_bytes": 300,
+            "total_bytes": 1000
+          }
+        },
+        "runner_state": {
+          "observed_at": "2026-11-16T11:58:59Z",
+          "stale": true,
+          "error_code": null
+        },
+        "runners": [
+          {
+            "name": "ci-a-1",
+            "state": "running",
+            "service": "active",
+            "busy": false,
+            "version": "2.330.0",
+            "current_job": {
+              "job_id": 905,
+              "repository": "acme/alpha",
+              "workflow": "CI",
+              "job": "job-905",
+              "started_at": "2026-11-16T11:59:30Z",
+              "url": "https://github.com/acme/alpha/actions/runs/90/job/905"
+            },
+            "stats": {
+              "jobs": 2,
+              "failed": 1,
+              "queue_wait_seconds_median": 12,
+              "run_seconds_median": 45,
+              "busy_seconds": 91
+            }
+          },
+          {
+            "name": "ci-a-2",
+            "state": "running",
+            "service": "active",
+            "busy": true,
+            "version": null,
+            "current_job": null,
+            "stats": {
+              "jobs": 0,
+              "failed": 0,
+              "queue_wait_seconds_median": null,
+              "run_seconds_median": null,
+              "busy_seconds": 0
+            }
+          }
+        ]
+      }
+    ],
+    "repositories": [
+      {
+        "repository": "acme/alpha",
+        "error_code": null,
+        "truncated": false
+      },
+      {
+        "repository": "acme/beta",
+        "error_code": null,
+        "truncated": true
+      }
+    ],
+    "github_error_code": null,
+    "jobs": [
+      {
+        "job_id": 905,
+        "run_id": 90,
+        "repository": "acme/alpha",
+        "workflow": "CI",
+        "job": "job-905",
+        "runner_name": "ci-a-1",
+        "status": "in_progress",
+        "conclusion": null,
+        "created_at": "2026-11-16T11:59:00Z",
+        "started_at": "2026-11-16T11:59:30Z",
+        "completed_at": null,
+        "queue_wait_seconds": 30,
+        "run_seconds": null,
+        "url": "https://github.com/acme/alpha/actions/runs/90/job/905"
+      },
+      {
+        "job_id": 904,
+        "run_id": 90,
+        "repository": "acme/alpha",
+        "workflow": "CI",
+        "job": "job-904",
+        "runner_name": "ci-a-1",
+        "status": "in_progress",
+        "conclusion": null,
+        "created_at": "2026-11-16T11:59:00Z",
+        "started_at": "2026-11-16T11:59:30Z",
+        "completed_at": null,
+        "queue_wait_seconds": 30,
+        "run_seconds": null,
+        "url": "https://github.com/acme/alpha/actions/runs/90/job/904"
+      },
+      {
+        "job_id": 906,
+        "run_id": 90,
+        "repository": "acme/alpha",
+        "workflow": "CI",
+        "job": "job-906",
+        "runner_name": "CI-A-1",
+        "status": "in_progress",
+        "conclusion": null,
+        "created_at": "2026-11-16T11:58:30Z",
+        "started_at": "2026-11-16T11:59:30Z",
+        "completed_at": null,
+        "queue_wait_seconds": 60,
+        "run_seconds": null,
+        "url": "https://github.com/acme/alpha/actions/runs/90/job/906"
+      },
+      {
+        "job_id": 903,
+        "run_id": 90,
+        "repository": "acme/alpha",
+        "workflow": "CI",
+        "job": "job-903",
+        "runner_name": null,
+        "status": "queued",
+        "conclusion": null,
+        "created_at": "2026-11-16T11:58:00Z",
+        "started_at": null,
+        "completed_at": null,
+        "queue_wait_seconds": null,
+        "run_seconds": null,
+        "url": "https://github.com/acme/alpha/actions/runs/90/job/903"
+      },
+      {
+        "job_id": 801,
+        "run_id": 80,
+        "repository": "acme/alpha",
+        "workflow": "CI",
+        "job": "job-801",
+        "runner_name": "ci-a-1",
+        "status": "completed",
+        "conclusion": "failure",
+        "created_at": "2026-11-16T11:00:00Z",
+        "started_at": "2026-11-16T11:00:10Z",
+        "completed_at": "2026-11-16T11:00:50Z",
+        "queue_wait_seconds": 10,
+        "run_seconds": 40,
+        "url": null
+      },
+      {
+        "job_id": 802,
+        "run_id": 80,
+        "repository": "acme/alpha",
+        "workflow": "CI",
+        "job": "job-802",
+        "runner_name": "ci-a-1",
+        "status": "completed",
+        "conclusion": "success",
+        "created_at": "2026-11-16T10:00:00Z",
+        "started_at": "2026-11-16T10:00:15Z",
+        "completed_at": "2026-11-16T10:01:06Z",
+        "queue_wait_seconds": 15,
+        "run_seconds": 51,
+        "url": null
+      }
+    ]
+  },
+  "leg_receipts": {
+    "stock": {
+      "stage": {
+        "path": "/home/agent/orbit-ci-runners-r3-local/native-f1ffbc6e-1bc2-46b0-8608-1f1d988a7939/stock/stage",
+        "sha256": "de20e02d955eb76665c9acf56b2bc1b7a1d9367a0efd5ec92f4b107d89b261eb"
+      },
+      "cleanup": {
+        "path": "/home/agent/orbit-ci-runners-r3-local/native-f1ffbc6e-1bc2-46b0-8608-1f1d988a7939/stock/cleanup",
+        "sha256": "a61b95d006a415a6f2eab933e18ee893161ec3bf8116668fdf63680971fb9a65"
+      },
+      "wire": {
+        "path": "/home/agent/orbit-ci-runners-r3-local/native-f1ffbc6e-1bc2-46b0-8608-1f1d988a7939/stock/response.http",
+        "sha256": "b1a41870788d5e3dba63da003215fa4667f50bfa7a36dc1832f26d7c20a6c795"
+      },
+      "scoped_sql": {
+        "path": "/home/agent/orbit-ci-runners-r3-local/native-f1ffbc6e-1bc2-46b0-8608-1f1d988a7939/stock/sql.jsonl",
+        "sha256": "ddfabb271608d9818d370350275d1f7657fe839f9ae4ae29d8bbe3521a0715ae"
+      },
+      "adapter_calls": {
+        "path": "/home/agent/orbit-ci-runners-r3-local/native-f1ffbc6e-1bc2-46b0-8608-1f1d988a7939/stock/adapters.jsonl",
+        "sha256": "16fc594275c76dab8bf2049fe6929c8f862af71c780cae0386ab91b49e310478"
+      },
+      "cache_events": {
+        "path": "/home/agent/orbit-ci-runners-r3-local/native-f1ffbc6e-1bc2-46b0-8608-1f1d988a7939/stock/cache.jsonl",
+        "sha256": "a0b3d2e0c14036c421563bfe07578242320e80e0cadc0b0473fb245792b606ed"
+      },
+      "before": {
+        "path": "/home/agent/orbit-ci-runners-r3-local/native-f1ffbc6e-1bc2-46b0-8608-1f1d988a7939/stock/before.json",
+        "sha256": "cbd3b1058343a6dd2da5053fa3ea5f9e4ad7ec0b33c1b10c56245ab33ce8d79d"
+      },
+      "after": {
+        "path": "/home/agent/orbit-ci-runners-r3-local/native-f1ffbc6e-1bc2-46b0-8608-1f1d988a7939/stock/after.json",
+        "sha256": "09834d675408168efbd88648ef6f6c55bb31da600b48b2e4abdf07249123fd64"
+      }
+    },
+    "rust": {
+      "stage": {
+        "path": "/home/agent/orbit-ci-runners-r3-local/native-f1ffbc6e-1bc2-46b0-8608-1f1d988a7939/rust/stage",
+        "sha256": "4a337ed39685cf810d9cd296e97790b4d30633482bd9a5785c7ae545a7f1e877"
+      },
+      "cleanup": {
+        "path": "/home/agent/orbit-ci-runners-r3-local/native-f1ffbc6e-1bc2-46b0-8608-1f1d988a7939/rust/cleanup",
+        "sha256": "a61b95d006a415a6f2eab933e18ee893161ec3bf8116668fdf63680971fb9a65"
+      },
+      "wire": {
+        "path": "/home/agent/orbit-ci-runners-r3-local/native-f1ffbc6e-1bc2-46b0-8608-1f1d988a7939/rust/response.http",
+        "sha256": "73de7f963aa659ff481d8beb557015f62bfb5e460cc0d5e33998305829301101"
+      },
+      "scoped_sql": {
+        "path": "/home/agent/orbit-ci-runners-r3-local/native-f1ffbc6e-1bc2-46b0-8608-1f1d988a7939/rust/sql.jsonl",
+        "sha256": "ddfabb271608d9818d370350275d1f7657fe839f9ae4ae29d8bbe3521a0715ae"
+      },
+      "adapter_calls": {
+        "path": "/home/agent/orbit-ci-runners-r3-local/native-f1ffbc6e-1bc2-46b0-8608-1f1d988a7939/rust/adapters.jsonl",
+        "sha256": "16fc594275c76dab8bf2049fe6929c8f862af71c780cae0386ab91b49e310478"
+      },
+      "cache_events": {
+        "path": "/home/agent/orbit-ci-runners-r3-local/native-f1ffbc6e-1bc2-46b0-8608-1f1d988a7939/rust/cache.jsonl",
+        "sha256": "a0b3d2e0c14036c421563bfe07578242320e80e0cadc0b0473fb245792b606ed"
+      },
+      "before": {
+        "path": "/home/agent/orbit-ci-runners-r3-local/native-f1ffbc6e-1bc2-46b0-8608-1f1d988a7939/rust/before.json",
+        "sha256": "3ca430e6daa638da9bc6652088038cf1c197651c13b85e4949c46c8d95851ee8"
+      },
+      "after": {
+        "path": "/home/agent/orbit-ci-runners-r3-local/native-f1ffbc6e-1bc2-46b0-8608-1f1d988a7939/rust/after.json",
+        "sha256": "f900d1f59dca68517863cabcd455668ec2aa5427594cefab8c4adf8af94bc8ad"
+      }
+    }
+  },
+  "cleanup": "both_legs_removed=yes runtime_dir_gone=yes listener_gone=yes staged_releases_removed=yes staged_elf_removed=yes retained_history_and_artifacts=yes immutable_elf_retained=yes",
+  "scope_limits": [
+    "Provider counts are actual Laravel adapter attempts against the pinned script, with zero live external traffic.",
+    "The one observed Node has six jobs and two runners. The shared-name cross-Node check is a separate focused private-socket check.",
+    "The proof covers latest-attempt job pagination and the budget cutoff, inside the ordinary GET. The 1,000-run split lies beyond this fixture.",
+    "Durations are single instrumented requests. Reverb is unconfigured and Activity preparation and realtime discovery are counted independently."
+  ],
+  "prior_evidence": {
+    "extension_commit": "818c87c8a6f906049ca791921170b580f9ed2c1d",
+    "doctor_commit": "8eba6e986a363656033b280c61657b845323ce71"
+  },
+  "retained_evidence": {
+    "history": {
+      "path": "/home/agent/orbit-ci-runners-r3-local/native-f1ffbc6e-1bc2-46b0-8608-1f1d988a7939/history.yaml",
+      "sha256": "6b2d5fbe03f5dfcf474e38314b0e9386d2ad9336c3b0611be9d527a3fe6f9873"
+    },
+    "comparison": {
+      "path": "/home/agent/orbit-ci-runners-r3-local/native-f1ffbc6e-1bc2-46b0-8608-1f1d988a7939/comparison.json",
+      "sha256": "847753b12f690409bfa124eda31347df18168bf18d9d5a3b8c86766ab1573857"
+    },
+    "observations_manifest": {
+      "path": "/home/agent/orbit-ci-runners-r3-local/native-f1ffbc6e-1bc2-46b0-8608-1f1d988a7939/observations.sha256",
+      "sha256": "320f82bcf5fc7e9638195fdc2da0a40499b75b7a69e4e14e78cc8078a2152532"
+    },
+    "verified_cleanup": {
+      "path": "/home/agent/orbit-ci-runners-r3-local/native-f1ffbc6e-1bc2-46b0-8608-1f1d988a7939/verified-cleanup",
+      "sha256": "7d35124cbbc3fe07b144dc37e86c97151d9aa488d280020b91a0208b92472da9"
+    },
+    "native_validation": {
+      "path": "/home/agent/orbit-ci-runners-r3-local/native-f1ffbc6e-1bc2-46b0-8608-1f1d988a7939/native-validation.json",
+      "sha256": "f296ce0d4ceec91efca364f6f690bab6db870815012718a9e874ab597dbfd27c"
+    },
+    "native_stage": {
+      "path": "/home/agent/orbit-ci-runners-r3-local/native-f1ffbc6e-1bc2-46b0-8608-1f1d988a7939/native-stage.log",
+      "sha256": "0d7043b3907de40ee3cf509bb12be66acd63de4b399e58971f8eb9ed75a4f84a"
+    },
+    "pest": {
+      "path": "/home/agent/orbit-ci-runners-r3-local/pest-ci-runners.log",
+      "sha256": "7144cca6805baeac14b6dffd743488cfca043756bb65063fa4fc9d067dc91b2c"
+    },
+    "pint": {
+      "path": "/home/agent/orbit-ci-runners-r3-local/pint.log",
+      "sha256": "cd1a94fc2cf6a965b86e1a4809d6c7fb9148b1ee374e1010ed2ac96ff4876ec2"
+    },
+    "focused_php_stock": {
+      "path": "/home/agent/orbit-ci-runners-r3-local/local-php-check.log",
+      "sha256": "a3d57ff72ef1a9c6bb1ef02e9da6fe490a98ca9425ec6fe90110b2ec69a850a2"
+    },
+    "focused_php_selected": {
+      "path": "/home/agent/orbit-ci-runners-r3-local/local-selected-check.log",
+      "sha256": "68f17c0236bad1cf5e81267b95a32b5d5545ef6773180c491bd4c7284bd5bf4d"
+    },
+    "focused_unix_listener": {
+      "path": "/home/agent/orbit-ci-runners-r3-local/local-reader-check.log",
+      "sha256": "c94eb0d50ae458d54096bcbc6b06f8d488114551351e1546ff4ae67270dd8b62"
+    },
+    "task_ci_plan_only": {
+      "path": "/home/agent/orbit-ci-runners-r3-local/task-check-ci-plan.log",
+      "sha256": "5f0075ae233b8c113dbbf3e57a480e521370588ded69d83f763899df75d23388"
+    }
+  }
+}

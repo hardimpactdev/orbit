@@ -1,0 +1,768 @@
+{
+  "instance": {
+    "id": 4225,
+    "name": "gateway-rust-spike",
+    "node": "beast",
+    "nested": "nested-gateway",
+    "swamp_repository": "/home/orbit/fw-proof/routing-normal/repo",
+    "repo_id": "a19343d4-107a-44c3-bf56-44b7f5d79100"
+  },
+  "source_commit": "c0743db2e8c1e055a2dd732d1f9b1a10cbf01c50",
+  "php_archive_base": "78bce7ff12126d5fce1b2d4ff2fdbcbf836558c9",
+  "proof_source_blobs": {
+    "spikes/laravel-rust-queue/swamp/routing/start": "56beff4602dcd9e276c0a8951f131954ac24a0a0",
+    "spikes/laravel-rust-queue/swamp/routing/probe.py": "a249614faa6e7686abc2532eaca354d3c2e12c5b",
+    "spikes/laravel-rust-queue/swamp/routing/workflow-fw-family-ingress.yaml": "5b4dc913ca8755a9c6025599f1a2d80a14d0020a",
+    "apps/gateway/public/index.php": "6aa752c8031ee5f4690b42038e42c4ef1e92bad4",
+    "apps/gateway/bootstrap/app.php": "d5c5c368689132b9dc2e5c1bfd6baeebedf12bde",
+    "apps/gateway/config/orbit.php": "22edbc7bfc8805b7dbef69a4f2f46f8644aaa4b5",
+    "apps/gateway/routes/api/firewall.php": "5c47659276f954cd7ee23ac7a756186ed0acb582",
+    "apps/gateway/app/Http/Middleware/RouteRustFamily.php": "a83daaa00379ac3e29699336e80f255f0c5b3035",
+    "apps/gateway/app/Http/Middleware/HandleOperationIdempotency.php": "8eeb0af8bc7fe0a0ba4db2a3b636cc19a308ba05",
+    "apps/gateway/composer.lock": "96b371bdba731d8f4192dd43984a08cbdebadd17"
+  },
+  "rust_source_tree": "1c2d9f7069cdf56a36204952432cd4fe913ede38",
+  "staged_sha256": {
+    "rust-gateway": "ca73625d4696d405cc33d03ffa10540d2298b3cdaa8c409ffe34826e41a1d2bd",
+    "start": "6e11c44220a374561190f0eb417b9489151b45b7db49c195fddc9346aa6b1e28",
+    "probe.py": "34548e5d3e68f07326a77e6f8fb5edefd316982ff83f810d85cdf1a9fcda8943",
+    "repo/workflows/workflow-fw-family-ingress.yaml": "32148d722f1425c8ba71f905165795e5d0f79cab153e7fc527b8507f6df30f79",
+    "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-agent": "6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca",
+    "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/cli/apps/cli/orbit": "cb8c4c14b55201ef19a0c5db61aa1a1035c746c22ebeb318443b3fd326220b3c",
+    "/home/orbit/fw-proof/bundles/int-78bce7ff1212/fixture/fx": "0d1a2fe21f8ecd20c5fecdb4e69f713faaecc4fbd34dadd1795c2a3eee53d763",
+    "public/index.php": "bcda9ec38b78c7f23eed674f019467e330193cafa9b7c64d48036a8b8b04496d",
+    "bootstrap/app.php": "ad7c56a7e7367c0bde4158ec01f217c74394a43933b7717aa995e2ca437b3f60",
+    "config/orbit.php": "0c219c562b2e8d2adda746e849dfb8d4eae99a950d2d888357706b4b36f381cf",
+    "routes/api/firewall.php": "cb8b37eba75332db8fb6a3db608fd8532f51cb5d8f1602acb465089572f12460",
+    "app/Http/Middleware/RouteRustFamily.php": "67f6d1749e5fb9d31c65226073186a0fd4c38d1b5fa55f4d75268be43a47594c",
+    "app/Http/Middleware/HandleOperationIdempotency.php": "506275bcc04480883a2a5710fe73045d136b0dd7bc6a43dd368c25a12bfb6dee",
+    "resources/mcp/tools.json": "1041ac350e95a9300f95780e62f04fa683c5ace02825659148b87854fdf16b39",
+    "composer.lock": "42095b0882766f171beca7d0c5f7eeb30496a5294bb260fbd80a3202aa937b95",
+    "staged-php-with-vendor": "3ad2ebe0faeed32d450dd204fdd8325384d797a2cd92c30ab44056c67cc04f74",
+    "gateway.sqlite": "d028653c1cc116eba612989f533d9afc2df1aca9b6e085e26101a4ef09bf448d",
+    "tools.json": "1041ac350e95a9300f95780e62f04fa683c5ace02825659148b87854fdf16b39",
+    "orbit-agent": "6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca",
+    "nats-server": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66",
+    "cli/apps/cli/composer.lock": "9395cad916b363018d71f891c39ec4cda3352550da87b9107d668205b6bbc41a",
+    "fixture-scripts": "f2f446c53092fe94cbb5058050162eb5a3fcb442566a8990cac40048600fb3be"
+  },
+  "runtime": [
+    "PHP 8.5.13 (cli) (built: Nov 18 2026 12:39:09) (NTS)",
+    "PHP 8.5.13 (fpm-fcgi) (built: Nov 18 2026 12:39:09) (NTS)",
+    "v2.11.7",
+    "swamp 20261114.210101.0-sha.537e03d1"
+  ],
+  "native": {
+    "id": "25467aad-646e-4547-ab35-8ade21721d37",
+    "workflowId": "55ea4c3b-0323-4ad9-b675-c84cebcaf11c",
+    "workflowName": "fw-family-ingress",
+    "inputs": {
+      "fixture": "fw-routing-final-ordinary"
+    },
+    "status": "succeeded",
+    "startedAt": "2026-12-01T16:33:15.050Z",
+    "completedAt": "2026-12-01T16:33:37.245Z"
+  },
+  "history_export_sha256": "6c82efa28237b84890a9ce298fb9f28674b4164110b75736a2c91573aa9dd26e",
+  "validation": {
+    "checks": 22,
+    "passed": true,
+    "warnings": 0
+  },
+  "expectations": {
+    "matrix": "For each of http, mcp, search and cli, all four requests reach exactly the expected Rust handler and peer. Each write creates one Activity and one Operation, reaches public terminal success and produces one applied real executor receipt. Each list returns the expected rules and enqueues no work. PHP samples successful read Activities.",
+    "controls": [
+      "MCP discovery advertises exactly the four firewall tools",
+      "directed-access refusal",
+      "unknown peer with spoofed headers is refused",
+      "one mixed search batch reaches Rust and PHP",
+      "offline handler returns 503 without mutating",
+      "PHP Operations remain readable during outage",
+      "MCP replays a removed HTTP-admitted rule without restoring it"
+    ],
+    "rollback": [
+      "queued Rust admission survives config reloading and remains visible in PHP",
+      "PHP replays the original queued Operation without an order",
+      "Rust engine drains its Operation with one applied receipt",
+      "PHP admits a fresh synchronous protected skip",
+      "restored Rust list equals PHP and the FPM log contains only ordinary public/index.php",
+      "Rust replays the PHP-owned Operation without executing it",
+      "form body overrides query while query supplies missing port",
+      "changing form byte order causes the PHP fingerprint conflict",
+      "text/plain JSON is rejected equally by both owners"
+    ]
+  },
+  "jobs": [
+    {
+      "job": "setup",
+      "steps": [
+        {
+          "step": "up",
+          "status": "succeeded",
+          "exit_code": 0,
+          "observed": "ready fw-routing-final-ordinaryok stop-servephp_entry=/home/orbit/fw-proof/routing-normal/php/apps/gateway/public/index.php firewall_owner=rust\nca73625d4696d405cc33d03ffa10540d2298b3cdaa8c409ffe34826e41a1d2bd  rust-gateway\n6e11c44220a374561190f0eb417b9489151b45b7db49c195fddc9346aa6b1e28  start\n34548e5d3e68f07326a77e6f8fb5edefd316982ff83f810d85cdf1a9fcda8943  probe.py\n32148d722f1425c8ba71f905165795e5d0f79cab153e7fc527b8507f6df30f79  repo/workflows/workflow-fw-family-ingress.yaml\n6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-agent\ncb8c4c14b55201ef19a0c5db61aa1a1035c746c22ebeb318443b3fd326220b3c  /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/cli/apps/cli/orbit\n0d1a2fe21f8ecd20c5fecdb4e69f713faaecc4fbd34dadd1795c2a3eee53d763  /home/orbit/fw-proof/bundles/int-78bce7ff1212/fixture/fx\nbcda9ec38b78c7f23eed674f019467e330193cafa9b7c64d48036a8b8b04496d  public/index.php\nad7c56a7e7367c0bde4158ec01f217c74394a43933b7717aa995e2ca437b3f60  bootstrap/app.php\n0c219c562b2e8d2adda746e849dfb8d4eae99a950d2d888357706b4b36f381cf  config/orbit.php\ncb8b37eba75332db8fb6a3db608fd8532f51cb5d8f1602acb465089572f12460  routes/api/firewall.php\n67f6d1749e5fb9d31c65226073186a0fd4c38d1b5fa55f4d75268be43a47594c  app/Http/Middleware/RouteRustFamily.php\n506275bcc04480883a2a5710fe73045d136b0dd7bc6a43dd368c25a12bfb6dee  app/Http/Middleware/HandleOperationIdempotency.php\n1041ac350e95a9300f95780e62f04fa683c5ace02825659148b87854fdf16b39  resources/mcp/tools.json\n42095b0882766f171beca7d0c5f7eeb30496a5294bb260fbd80a3202aa937b95  composer.lock",
+          "artifact": [
+            {
+              "name": "result",
+              "dataId": "a75e40e3-e1b4-48b0-843a-03c9197f4945",
+              "version": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "job": "routing",
+      "steps": [
+        {
+          "step": "http",
+          "status": "succeeded",
+          "exit_code": 0,
+          "observed": {
+            "surface": "http",
+            "passed": 4,
+            "evidence": [
+              {
+                "verb": "allow",
+                "operation": 2,
+                "rust_trace": [
+                  "POST",
+                  "/api/v1/nodes/2/firewall-rules/allow",
+                  "127.0.0.1",
+                  202
+                ],
+                "operation_delta": 1,
+                "audit_delta": 1,
+                "execution": {
+                  "status": "succeeded",
+                  "step": "2:ensure-0",
+                  "orders": 1,
+                  "action": "ufw.ensure_rule",
+                  "receipts": 1,
+                  "receipt_status": "applied",
+                  "changes": 2
+                }
+              },
+              {
+                "verb": "deny",
+                "operation": 3,
+                "rust_trace": [
+                  "POST",
+                  "/api/v1/nodes/2/firewall-rules/deny",
+                  "127.0.0.1",
+                  202
+                ],
+                "operation_delta": 1,
+                "audit_delta": 1,
+                "execution": {
+                  "status": "succeeded",
+                  "step": "3:ensure-0",
+                  "orders": 1,
+                  "action": "ufw.ensure_rule",
+                  "receipts": 1,
+                  "receipt_status": "applied",
+                  "changes": 2
+                }
+              },
+              {
+                "verb": "list",
+                "operation": null,
+                "rust_trace": [
+                  "GET",
+                  "/api/v1/firewall-rules",
+                  "127.0.0.1",
+                  200
+                ],
+                "operation_delta": 0,
+                "audit_delta": 1,
+                "execution": null
+              },
+              {
+                "verb": "remove",
+                "operation": 4,
+                "rust_trace": [
+                  "POST",
+                  "/api/v1/nodes/2/firewall-rules/remove",
+                  "127.0.0.1",
+                  202
+                ],
+                "operation_delta": 1,
+                "audit_delta": 1,
+                "execution": {
+                  "status": "succeeded",
+                  "step": "4:ensure-0",
+                  "orders": 1,
+                  "action": "ufw.ensure_rule",
+                  "receipts": 1,
+                  "receipt_status": "applied",
+                  "changes": 2
+                }
+              }
+            ]
+          },
+          "artifact": [
+            {
+              "name": "result",
+              "dataId": "294a4c7e-b1bb-4807-92bd-1ddbe5677ab3",
+              "version": 1
+            }
+          ]
+        },
+        {
+          "step": "http-verdict",
+          "status": "succeeded",
+          "assertion": {
+            "passed": true,
+            "expr": "steps[\"http\"].outputs.stdout.contains('\"surface\": \"http\", \"passed\": 4')",
+            "message": "http routing assertions failed",
+            "severity": "high"
+          }
+        },
+        {
+          "step": "mcp",
+          "status": "succeeded",
+          "exit_code": 0,
+          "observed": {
+            "surface": "mcp",
+            "passed": 4,
+            "evidence": [
+              {
+                "verb": "allow",
+                "operation": 5,
+                "rust_trace": [
+                  "POST",
+                  "/api/v1/nodes/2/firewall-rules/allow",
+                  "127.0.0.1",
+                  202
+                ],
+                "operation_delta": 1,
+                "audit_delta": 1,
+                "execution": {
+                  "status": "succeeded",
+                  "step": "5:ensure-0",
+                  "orders": 1,
+                  "action": "ufw.ensure_rule",
+                  "receipts": 1,
+                  "receipt_status": "applied",
+                  "changes": 2
+                }
+              },
+              {
+                "verb": "deny",
+                "operation": 6,
+                "rust_trace": [
+                  "POST",
+                  "/api/v1/nodes/2/firewall-rules/deny",
+                  "127.0.0.1",
+                  202
+                ],
+                "operation_delta": 1,
+                "audit_delta": 1,
+                "execution": {
+                  "status": "succeeded",
+                  "step": "6:ensure-0",
+                  "orders": 1,
+                  "action": "ufw.ensure_rule",
+                  "receipts": 1,
+                  "receipt_status": "applied",
+                  "changes": 2
+                }
+              },
+              {
+                "verb": "list",
+                "operation": null,
+                "rust_trace": [
+                  "GET",
+                  "/api/v1/firewall-rules",
+                  "127.0.0.1",
+                  200
+                ],
+                "operation_delta": 0,
+                "audit_delta": 0,
+                "execution": null
+              },
+              {
+                "verb": "remove",
+                "operation": 7,
+                "rust_trace": [
+                  "POST",
+                  "/api/v1/nodes/2/firewall-rules/remove",
+                  "127.0.0.1",
+                  202
+                ],
+                "operation_delta": 1,
+                "audit_delta": 1,
+                "execution": {
+                  "status": "succeeded",
+                  "step": "7:ensure-0",
+                  "orders": 1,
+                  "action": "ufw.ensure_rule",
+                  "receipts": 1,
+                  "receipt_status": "applied",
+                  "changes": 2
+                }
+              }
+            ]
+          },
+          "artifact": [
+            {
+              "name": "result",
+              "dataId": "3f8fd554-452f-49a2-98af-fffda7b4f781",
+              "version": 1
+            }
+          ]
+        },
+        {
+          "step": "mcp-verdict",
+          "status": "succeeded",
+          "assertion": {
+            "passed": true,
+            "expr": "steps[\"mcp\"].outputs.stdout.contains('\"surface\": \"mcp\", \"passed\": 4')",
+            "message": "mcp routing assertions failed",
+            "severity": "high"
+          }
+        },
+        {
+          "step": "search",
+          "status": "succeeded",
+          "exit_code": 0,
+          "observed": {
+            "surface": "search",
+            "passed": 4,
+            "evidence": [
+              {
+                "verb": "allow",
+                "operation": 8,
+                "rust_trace": [
+                  "POST",
+                  "/api/v1/nodes/2/firewall-rules/allow",
+                  "127.0.0.1",
+                  202
+                ],
+                "operation_delta": 1,
+                "audit_delta": 1,
+                "execution": {
+                  "status": "succeeded",
+                  "step": "8:ensure-0",
+                  "orders": 1,
+                  "action": "ufw.ensure_rule",
+                  "receipts": 1,
+                  "receipt_status": "applied",
+                  "changes": 2
+                }
+              },
+              {
+                "verb": "deny",
+                "operation": 9,
+                "rust_trace": [
+                  "POST",
+                  "/api/v1/nodes/2/firewall-rules/deny",
+                  "127.0.0.1",
+                  202
+                ],
+                "operation_delta": 1,
+                "audit_delta": 1,
+                "execution": {
+                  "status": "succeeded",
+                  "step": "9:ensure-0",
+                  "orders": 1,
+                  "action": "ufw.ensure_rule",
+                  "receipts": 1,
+                  "receipt_status": "applied",
+                  "changes": 2
+                }
+              },
+              {
+                "verb": "list",
+                "operation": null,
+                "rust_trace": [
+                  "GET",
+                  "/api/v1/firewall-rules",
+                  "127.0.0.1",
+                  200
+                ],
+                "operation_delta": 0,
+                "audit_delta": 0,
+                "execution": null
+              },
+              {
+                "verb": "remove",
+                "operation": 10,
+                "rust_trace": [
+                  "POST",
+                  "/api/v1/nodes/2/firewall-rules/remove",
+                  "127.0.0.1",
+                  202
+                ],
+                "operation_delta": 1,
+                "audit_delta": 1,
+                "execution": {
+                  "status": "succeeded",
+                  "step": "10:ensure-0",
+                  "orders": 1,
+                  "action": "ufw.ensure_rule",
+                  "receipts": 1,
+                  "receipt_status": "applied",
+                  "changes": 2
+                }
+              }
+            ]
+          },
+          "artifact": [
+            {
+              "name": "result",
+              "dataId": "b71cf96f-744b-417c-b03f-fa1416bb7f2f",
+              "version": 1
+            }
+          ]
+        },
+        {
+          "step": "search-verdict",
+          "status": "succeeded",
+          "assertion": {
+            "passed": true,
+            "expr": "steps[\"search\"].outputs.stdout.contains('\"surface\": \"search\", \"passed\": 4')",
+            "message": "search routing assertions failed",
+            "severity": "high"
+          }
+        },
+        {
+          "step": "cli",
+          "status": "succeeded",
+          "exit_code": 0,
+          "observed": {
+            "surface": "cli",
+            "passed": 4,
+            "evidence": [
+              {
+                "verb": "allow",
+                "operation": 11,
+                "rust_trace": [
+                  "POST",
+                  "/api/v1/nodes/2/firewall-rules/allow",
+                  "127.0.0.1",
+                  202
+                ],
+                "operation_delta": 1,
+                "audit_delta": 1,
+                "execution": {
+                  "status": "succeeded",
+                  "step": "11:ensure-0",
+                  "orders": 1,
+                  "action": "ufw.ensure_rule",
+                  "receipts": 1,
+                  "receipt_status": "applied",
+                  "changes": 2
+                }
+              },
+              {
+                "verb": "deny",
+                "operation": 12,
+                "rust_trace": [
+                  "POST",
+                  "/api/v1/nodes/2/firewall-rules/deny",
+                  "127.0.0.1",
+                  202
+                ],
+                "operation_delta": 1,
+                "audit_delta": 1,
+                "execution": {
+                  "status": "succeeded",
+                  "step": "12:ensure-0",
+                  "orders": 1,
+                  "action": "ufw.ensure_rule",
+                  "receipts": 1,
+                  "receipt_status": "applied",
+                  "changes": 2
+                }
+              },
+              {
+                "verb": "list",
+                "operation": null,
+                "rust_trace": [
+                  "GET",
+                  "/api/v1/firewall-rules",
+                  "127.0.0.1",
+                  200
+                ],
+                "operation_delta": 0,
+                "audit_delta": 0,
+                "execution": null
+              },
+              {
+                "verb": "remove",
+                "operation": 13,
+                "rust_trace": [
+                  "POST",
+                  "/api/v1/nodes/2/firewall-rules/remove",
+                  "127.0.0.1",
+                  202
+                ],
+                "operation_delta": 1,
+                "audit_delta": 1,
+                "execution": {
+                  "status": "succeeded",
+                  "step": "13:ensure-0",
+                  "orders": 1,
+                  "action": "ufw.ensure_rule",
+                  "receipts": 1,
+                  "receipt_status": "applied",
+                  "changes": 2
+                }
+              }
+            ]
+          },
+          "artifact": [
+            {
+              "name": "result",
+              "dataId": "c43cc939-4ea3-43e5-9377-cba3190498f6",
+              "version": 1
+            }
+          ]
+        },
+        {
+          "step": "cli-verdict",
+          "status": "succeeded",
+          "assertion": {
+            "passed": true,
+            "expr": "steps[\"cli\"].outputs.stdout.contains('\"surface\": \"cli\", \"passed\": 4')",
+            "message": "cli routing assertions failed",
+            "severity": "high"
+          }
+        },
+        {
+          "step": "controls",
+          "status": "succeeded",
+          "exit_code": 0,
+          "observed": {
+            "surface": "controls",
+            "passed": 7,
+            "tools": [
+              "firewall-allow",
+              "firewall-deny",
+              "firewall-list",
+              "firewall-remove"
+            ],
+            "directed_denial": "403 node_access.required",
+            "spoofed_peer_denial": "403 peer.identity_unknown",
+            "rust_traces_for_denials": [],
+            "mixed_search": [
+              "firewall-list",
+              "operation-show"
+            ],
+            "rust_unavailable": 503,
+            "php_operation_available": 2,
+            "replay_id": 2,
+            "operation_delta": 0
+          },
+          "artifact": [
+            {
+              "name": "result",
+              "dataId": "36de78bb-ed94-4cca-add9-5c9fc8c88214",
+              "version": 1
+            }
+          ]
+        },
+        {
+          "step": "controls-verdict",
+          "status": "succeeded",
+          "assertion": {
+            "passed": true,
+            "expr": "steps[\"controls\"].outputs.stdout.contains('\"surface\": \"controls\", \"passed\": 7')",
+            "message": "controls routing assertions failed",
+            "severity": "high"
+          }
+        },
+        {
+          "step": "rollback",
+          "status": "succeeded",
+          "exit_code": 0,
+          "observed": {
+            "surface": "rollback",
+            "passed": 9,
+            "inflight_operation": 14,
+            "rust_admission": "queued",
+            "php_replay": 14,
+            "orders_during_replay": 0,
+            "terminal": "succeeded",
+            "form_input": {
+              "protocol": "tcp",
+              "port": "31090",
+              "source": "any"
+            },
+            "changed_form_bytes": "operation.idempotency_conflict",
+            "text_plain_both_owners": [
+              422,
+              {
+                "code": "validation.failed",
+                "message": "The request data is invalid.",
+                "details": {
+                  "port": [
+                    "The port field is required."
+                  ]
+                }
+              }
+            ],
+            "resumed_engine": {
+              "step": "14:ensure-0",
+              "orders": 1,
+              "action": "ufw.ensure_rule",
+              "receipts": 1,
+              "receipt_status": "applied",
+              "changes": 2
+            },
+            "rust_replay_of_php_operation": 15,
+            "php_protected_operation": 15,
+            "php_result": {
+              "backend": "active",
+              "skipped": "firewall.rule_exists"
+            },
+            "php_config": "php_entry=/home/orbit/fw-proof/routing-normal/php/apps/gateway/public/index.php firewall_owner=php",
+            "rust_config": "php_entry=/home/orbit/fw-proof/routing-normal/php/apps/gateway/public/index.php firewall_owner=rust",
+            "php_then_rust_list_equal": true,
+            "fpm_script": [
+              "/home/orbit/fw-proof/routing-normal/php/apps/gateway/public/index.php"
+            ],
+            "fpm_requests": 87,
+            "operation_delta": 2
+          },
+          "artifact": [
+            {
+              "name": "result",
+              "dataId": "c3dc7bd4-84a4-444a-9dc3-6174e59e1d8e",
+              "version": 1
+            }
+          ]
+        },
+        {
+          "step": "rollback-verdict",
+          "status": "succeeded",
+          "assertion": {
+            "passed": true,
+            "expr": "steps[\"rollback\"].outputs.stdout.contains('\"surface\": \"rollback\", \"passed\": 9')",
+            "message": "rollback and worker ownership assertions failed",
+            "severity": "high"
+          }
+        }
+      ]
+    },
+    {
+      "job": "cleanup",
+      "steps": [
+        {
+          "step": "down",
+          "status": "succeeded",
+          "exit_code": 0,
+          "observed": "down fw-routing-final-ordinary left=0",
+          "artifact": [
+            {
+              "name": "result",
+              "dataId": "2de5d523-01fd-4cfa-84a8-ad7ba037cac2",
+              "version": 1
+            }
+          ]
+        },
+        {
+          "step": "cleaned",
+          "status": "succeeded",
+          "assertion": {
+            "passed": true,
+            "expr": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\"",
+            "message": "fixture processes or files remain",
+            "severity": "high"
+          }
+        }
+      ]
+    }
+  ],
+  "host_firewall_before_and_after": [
+    "iptables=4eb7333cff6ea3095920bc2d188d7a4e14850a5518e20e011641f51bb6b4e7ed",
+    "ip6tables=d9d1791300ba2edf4665f6c7353425c164f7ce456529621f45e86cda66c2fd6d",
+    "bace999b7c519b61513f906ebf50fc037695079ac7fb77ccdc181041ed85e9ff  ufw-files"
+  ],
+  "prior_runs": {
+    "fixture_injected": "43f3bbb9-4cd2-4138-94a2-28a5b4efd1dd",
+    "host_header_failure": "69b930a8-b337-4561-b45b-d94c6db14725",
+    "host_header_fixed": "5251a760-bc10-408f-81e1-2920fafde9bd",
+    "bidirectional_json_key_replay": "f631b059-a6d1-4ad1-8bc9-89b7e73244fe",
+    "input_parity": "d2f21f02-39d9-4929-85aa-b9b537623587"
+  },
+  "standalone_rust_regressions": [
+    {
+      "run": "43067571-8c27-42c1-8584-851908a856f0",
+      "repository": "/home/orbit/fw-proof/repo",
+      "workflow": "fw-proof-admission",
+      "workflow_sha256": "571edf3ab8c63834eaa9a95e4dad5be1e7097aa4928fa2c9418654099b52f277",
+      "fixture": "ordinary-direct-adm-final",
+      "history_export_sha256": "e737ee55e736f2b0911c90c1e64325561f4987d484adc499bb41bf74b509710e",
+      "passed": {
+        "fixture-up": [
+          "up-ready"
+        ],
+        "retry-key": [
+          "retry-key-success-accepted",
+          "retry-key-success-done",
+          "retry-key"
+        ],
+        "changed-input": [
+          "changed-input"
+        ],
+        "repeat-rule": [
+          "repeat-rule-accepted",
+          "repeat-rule"
+        ],
+        "protected-ssh": [
+          "protected-ssh-ids",
+          "protected-ssh"
+        ],
+        "invalid-input": [
+          "invalid-input"
+        ],
+        "malformed-key": [
+          "malformed-key"
+        ],
+        "unsupported-node": [
+          "unsupported-node"
+        ],
+        "missing-grant": [
+          "missing-grant"
+        ],
+        "conflicting-rule": [
+          "conflicting-rule"
+        ],
+        "overlapping-rule": [
+          "overlapping-rule"
+        ],
+        "busy-node": [
+          "busy-node"
+        ],
+        "receipts-decoded": [
+          "every receipt decoded as the shared Receipt"
+        ],
+        "fixture-down": [
+          "nothing-left"
+        ]
+      },
+      "cleanup": "down ordinary-direct-adm-final left=0"
+    },
+    {
+      "run": "7175f2fc-e6e1-42ef-bfe9-53d8de55cacb",
+      "repository": "/home/orbit/fw-proof-list/repo",
+      "workflow": "fw-proof-list",
+      "workflow_sha256": "42cf435d27e179cb5309b0b2aee944adca6ccdebfee89f3fe53dabcc25052678",
+      "fixture": "list-ordinary-audit-final",
+      "history_export_sha256": "db502f98ddddc1886c42593d6fbbb7bfe5e55a59bf69798151b003e5d2cd44fc",
+      "passed": {
+        "list-node-invalid": [
+          "422 firewallnodeidinvalid for text zero and empty over HTTP and MCP"
+        ],
+        "fixture-down": [
+          "every observed request preserved the read boundary",
+          "nothing of the fixture is left",
+          "the host firewall is unchanged"
+        ]
+      },
+      "cleanup": "down list-ordinary-audit-final left=0"
+    }
+  ]
+}

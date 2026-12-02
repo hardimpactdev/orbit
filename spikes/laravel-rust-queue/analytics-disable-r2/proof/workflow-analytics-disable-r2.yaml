@@ -1,0 +1,73 @@
+id: 5df11cca-a3e5-4def-bd09-4ca293367340
+name: analytics-disable-r2
+version: 1
+description: Compare a single record-only Analytics Disable admission against stock on disposable Gateways.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^ar2-[a-z0-9]{1,14}$'}
+    driver: {type: string, pattern: '^/home/agent/'}
+    stock: {type: string, pattern: '^/home/agent/'}
+    rust: {type: string, pattern: '^/home/agent/'}
+    binary: {type: string, pattern: '^/home/agent/'}
+    build: {type: string, pattern: '^/home/agent/'}
+  required: [fixture, driver, stock, rust, binary, build]
+jobs:
+- name: prepare
+  steps:
+  - name: seed
+    task:
+      <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: '${{ "seed-" + inputs.fixture }}'
+      inputs:
+        env: &env
+          DRIVER: '${{ inputs.driver }}'
+          FIXTURE: '${{ inputs.fixture }}'
+          AR2_STOCK: '${{ inputs.stock }}'
+          AR2_RUST: '${{ inputs.rust }}'
+          AR2_BINARY: '${{ inputs.binary }}'
+          AR2_BUILD: '${{ inputs.build }}'
+        run: 'python3 "$DRIVER" prepare "$FIXTURE"'
+  - name: seeded
+    dependsOn: [{step: seed, condition: &ok {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.seed.outputs.stdout.contains("matched settings and application Route fixtures prepared")'
+      message: Both Gateways start with matched settings and Route rows.
+      severity: high
+- name: compare
+  dependsOn: [{job: prepare, condition: *ok}]
+  steps:
+  - name: paired_delete
+    task:
+      <<: *command
+      behaviorName: '${{ "compare-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: '"$(dirname "$DRIVER")/compare-isolated" "$FIXTURE"'
+  - name: compared
+    dependsOn: [{step: paired_delete, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.paired_delete.outputs.stdout.contains("Analytics Disable pair verified full and compact input, ordered private notices, replay, owner and independent settings and Routes")'
+      message: Both public receipts, ordered redacted notices, replay and independent state checks match.
+      severity: high
+- name: cleanup
+  dependsOn:
+  - {job: prepare, condition: &finished {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: compare, condition: *finished}
+  steps:
+  - name: remove
+    task:
+      <<: *command
+      behaviorName: '${{ "remove-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: 'python3 "$DRIVER" cleanup "$FIXTURE"'
+  - name: cleaned
+    dependsOn: [{step: remove, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.remove.outputs.stdout.contains("fixture processes and files removed")'
+      message: Disposable listeners and stores are gone.
+      severity: high

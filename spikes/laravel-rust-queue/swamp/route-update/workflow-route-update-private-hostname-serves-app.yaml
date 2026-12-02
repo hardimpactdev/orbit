@@ -1,0 +1,215 @@
+id: ddc23ced-03ea-4ef4-8959-e1206f03d782
+name: route-update-private-hostname-serves-app
+version: 1
+description: Change one active private app Route through the ordinary Gateway and read the original bytes at its new name.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^ru-[a-z0-9]{1,14}$'}
+    owner: {type: string, enum: [php, rust]}
+  required: [fixture, owner]
+jobs:
+- name: setup
+  steps:
+  - name: launch
+    task:
+      <<: &cmd {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: '${{ "ru-launch-" + inputs.fixture }}'
+      inputs:
+        env: &env {N: '${{ inputs.fixture }}', B: /home/orbit/ru-ad0d0fd9, OWNER: '${{ inputs.owner }}'}
+        run: |
+          set -eu
+          D=$("$B/fx" path "$N")
+          test ! -e "$D"
+          "$B/fx" up "$N"
+          "$B/fx" in "$N" -- "$B/gateway" "$D" "$OWNER"
+          if test "$OWNER" = rust; then
+            cat "$B/candidate/source.rev"
+            stat -c '%a %U %n' "$D/sockets" "$D/sockets/route.sock" "$D/sockets/engine.sock"
+          else
+            cat "$B/source.rev"
+          fi
+          A=/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts
+          sha256sum "$A/orbit-agent" "$A/nats-server" /home/orbit/fw-proof/worker-routing/rust-gateway "$(command -v php)" "$(command -v caddy)" "$(command -v swamp)"
+          if test "$OWNER" = rust; then sha256sum "$B/rust-gateway"; fi
+          if test -f "$B/r3-agent"; then
+            test "$OWNER" = rust
+            cat "$B/release.sha256"
+            sha256sum "$B/r3-agent"
+            "$B/fx" target "$N" -- sha256sum /usr/local/bin/orbit-agent
+            "$B/fx" target "$N" -- install -o root -g caddy -m 0640 /dev/stdin /etc/caddy/Caddyfile <"$D/catalog-prior.caddy"
+            "$B/fx" target "$N" -- /usr/sbin/runuser -u caddy -- /usr/bin/caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+            "$B/fx" target "$N" -- systemctl reload caddy.service
+          fi
+- name: change
+  dependsOn: [{job: setup, condition: &ok {type: succeeded}}]
+  steps:
+  - name: original
+    task:
+      <<: *cmd
+      behaviorName: '${{ "ru-before-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: |
+          set -eu
+          D=$("$B/fx" path "$N")
+          "$B/fx" in "$N" -- "$B/observe" "$D" before
+          "$B/fx" target "$N" -- curl -fsS http://127.0.0.1:2019/config/ >"$D/sites.json"
+          python3 -c 'import json,sys; s=open(sys.argv[1]).read(); json.loads(s); print("old-only" if "\"old.ru.test\"" in s and "\"new.ru.test\"" not in s else "unexpected sites")' "$D/sites.json"
+  - name: serving
+    dependsOn: [{step: original, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps.original.outputs.stdout.contains('old-only') &&
+        steps.original.outputs.stdout.contains('"new_unclaimed": true') &&
+        steps.original.outputs.stdout.contains('"new_ip": "10.232.0.2"') &&
+        steps.original.outputs.stdout.contains('"ip": "10.232.0.2"') &&
+        steps.original.outputs.stdout.contains('"http": 200') &&
+        steps.original.outputs.stdout.contains('"exact_bytes": true') &&
+        steps.original.outputs.stdout.contains('"status": "active"') &&
+        steps.original.outputs.stdout.contains('"publication": "private"') &&
+        steps.original.outputs.stdout.contains('"provenance": "explicit"') &&
+        steps.original.outputs.stdout.contains('"web_root": null') &&
+        steps.original.outputs.stdout.contains('"instance_id": 1')
+      message: The private old hostname must already serve the known file and the replacement must be available.
+  - name: patch
+    dependsOn: [{step: serving, condition: *ok}]
+    task:
+      <<: *cmd
+      behaviorName: '${{ "ru-patch-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: 'D=$("$B/fx" path "$N"); "$B/fx" in "$N" -- "$B/observe" "$D" patch'
+  - name: accepted
+    dependsOn: [{step: patch, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.patch.outputs.stdout.contains(''"http": 202'') && steps.patch.outputs.stdout.contains(''"kind": "route.update"'')'
+      message: PATCH must admit route.update.
+  - name: poll
+    dependsOn: [{step: accepted, condition: *ok}]
+    task:
+      <<: *cmd
+      behaviorName: '${{ "ru-poll-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: 'D=$("$B/fx" path "$N"); "$B/fx" in "$N" -- "$B/observe" "$D" terminal'
+  - name: succeeded
+    dependsOn: [{step: poll, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps.poll.outputs.stdout.contains('"status": "succeeded"') &&
+        steps.poll.outputs.stdout.contains('"ready": true') &&
+        steps.poll.outputs.stdout.contains('"route_id": 2')
+      message: The replacement Route must become ready within five minutes.
+  - name: replacement
+    dependsOn: [{step: succeeded, condition: *ok}]
+    task:
+      <<: *cmd
+      behaviorName: '${{ "ru-after-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: |
+          set -eu
+          D=$("$B/fx" path "$N")
+          "$B/fx" in "$N" -- "$B/observe" "$D" after
+          "$B/fx" target "$N" -- curl -fsS http://127.0.0.1:2019/config/ >"$D/sites.json"
+          python3 -c 'import json,sys; s=open(sys.argv[1]).read(); json.loads(s); print("new-only" if "\"new.ru.test\"" in s and "\"old.ru.test\"" not in s else "unexpected sites")' "$D/sites.json"
+  - name: serves-app
+    dependsOn: [{step: replacement, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps.replacement.outputs.stdout.contains('new-only') &&
+        steps.replacement.outputs.stdout.contains('"old_absent": true') &&
+        steps.replacement.outputs.stdout.contains('"domain": "new.ru.test"') &&
+        steps.replacement.outputs.stdout.contains('"status": "active"') &&
+        steps.replacement.outputs.stdout.contains('"publication": "private"') &&
+        steps.replacement.outputs.stdout.contains('"instance_id": 1') &&
+        steps.replacement.outputs.stdout.contains('"ip": "10.232.0.2"') &&
+        steps.replacement.outputs.stdout.contains('"http": 200') &&
+        steps.replacement.outputs.stdout.contains('"exact_bytes": true')
+      message: The replacement must retain the Instance and serve the exact file over trusted HTTPS.
+  - name: counts
+    dependsOn: [{step: succeeded, condition: *ok}]
+    task:
+      <<: *cmd
+      behaviorName: '${{ "ru-orders-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: |
+          set -eu
+          D=$("$B/fx" path "$N")
+          "$B/fx" in "$N" -- "$B/observe" "$D" orders
+          if test -f "$B/r3-agent"; then
+            "$B/fx" target "$N" -- sha256sum /etc/caddy/Caddyfile >"$D/last.sha256"
+            "$B/fx" target "$N" -- stat -c '%F %U %G %a' /etc/caddy/Caddyfile >"$D/last.metadata"
+            "$B/fx" in "$N" -- python3 "$B/verify-r3.py" "$D"
+          fi
+  - name: ownership
+    dependsOn: [{step: replacement, condition: *ok}]
+    task:
+      <<: *cmd
+      behaviorName: '${{ "ru-ownership-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: |
+          set -eu
+          D=$("$B/fx" path "$N")
+          if test "$OWNER" = rust; then
+            grep -Fx 'family-ingress ["PATCH","/api/v1/routes/1","10.232.0.1",202]' "$D/rust-api.log"
+            test "$(grep -c '^family-ingress ' "$D/rust-api.log")" = 1
+          fi
+          grep -Fx 'PATCH /api/v1/routes/1 202' "$D/fpm-access.log"
+          grep -Fx 'GET /api/v1/operations/1 200' "$D/fpm-access.log" | tail -1
+          grep -Fx 'GET /api/v1/routes/2 200' "$D/fpm-access.log"
+  - name: signed-orders
+    dependsOn: [{step: counts, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps.counts.outputs.stdout.contains('"owner": "' + inputs.owner + '"') &&
+        steps.counts.outputs.stdout.contains('"matched": true') &&
+        steps.counts.outputs.stdout.contains('"receipts_complete": true') &&
+        steps.counts.outputs.stdout.contains('tls.ensure_csr')
+      message: Actual signed publications and receipts must agree with the selected worker and its stored send counts.
+- name: cleanup
+  dependsOn:
+  - {job: setup, condition: &finished {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: change, condition: *finished}
+  steps:
+  - name: down
+    task:
+      <<: *cmd
+      behaviorName: '${{ "ru-down-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: |
+          set -eu
+          D=$("$B/fx" path "$N")
+          test "$D" = "$B/runs/$N"
+          dest="$B/history/$N"
+          mkdir -m700 "$dest"
+          for f in rust-api.log rust-worker.log fpm-access.log holder.log dns.log target.log target/manager.log target/executor.log nats.log subscriber.log queue.log caddy.log php-fpm.log fpm.log storage/logs/laravel.log; do
+            if sudo -n test -f "$D/$f"; then sudo -n head -c 16384 "$D/$f" >"$dest/$(basename "$f")"; fi
+          done
+          if test -f "$D/gateway.sqlite"; then
+            sqlite3 -header -csv "$D/gateway.sqlite" 'select name,node_id,action,status,sends,error_code,case when output="not needed" then output end as skipped_reason from operation_engine_steps order by id' >"$dest/steps.csv"
+            if test "$OWNER" = rust && test -f "$D/accepted.json"; then
+              "$B/fx" in "$N" -- "$B/observe" "$D" orders >"$dest/orders.json"
+            fi
+            if test "$OWNER" = php; then python3 "$B/save-plan" "$D" "$dest"; fi
+          fi
+          result=$("$B/fx" down "$N")
+          test "$result" = "down $N left=0"
+          sudo -n rm -rf --one-file-system -- "$D"
+          test ! -e "$D"; test ! -d "/sys/fs/cgroup/system.slice/orbit-$N.scope"
+          echo "$result"
+  - name: released
+    dependsOn: [{step: down, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.down.outputs.stdout.trim() == "down " + inputs.fixture + " left=0"'
+      message: The run must release its processes, namespaces, private DB, sockets and keys.

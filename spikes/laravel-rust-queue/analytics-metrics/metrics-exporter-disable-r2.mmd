@@ -1,0 +1,67 @@
+sequenceDiagram
+  %% Beast 4225. Exporter R2. Existing PHP and docs at 0517c52bf0. Same shared durable start as Instance Complete R3.
+  %% status: draft
+  %% command: orbit metrics:exporter:disable <node>
+  %% kind: metrics.exporter_disable
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=admission tone=blue
+  %% lane B icon=workflow pill=start tone=green
+  %% lane R icon=gateway pill=owner tone=purple
+  %% lane S icon=workflow pill=stock tone=amber
+  participant C as CLI / MCP<br/>orbit · MCP tools
+  participant G as PHP Gateway<br/>public API
+  participant B as JetStream<br/>ENGINE stream
+  participant R as Rust worker<br/>local Gateway
+  participant S as Swamp<br/>stock workflow
+  C->>G: Disable exporter<br/>DELETE metrics/exporters/ID
+  %%> Command:
+  %%> - `orbit metrics:exporter:disable <node>` resolves the numeric Node URL. SDK and MCP use the same public route.
+  G->>G: Authorize and select
+  %%> Requirements:
+  %%> - Require an active WireGuard peer and Gateway-serving access. Return any authorized replay with the matching fingerprint. Select Rust only for an ordinary root request, an active managed Linux Node, absent Metrics assignment in every state, and a compatible worker and shared store.
+  alt Rust preference-only scope
+    G->>G: Commit preference and run
+    %%> How:
+    %%> - Acquire the same admission writer, then recheck the Node, assignment set, prior preference and replay. Upsert `disabled`, read it back inside the transaction, and commit its observation with the queued Operation, exact version and empty Rust plan. The exporter is both target and root. Store `engine-ID` and a durable pending-start bit with the Rust owner. There are zero step rows.
+    G->>B: Publish bound start<br/>start-ID · after commit
+    %%> Result:
+    %%> - Send `orbit.engine.start` with `Nats-Msg-Id: start-ID` through the shared publisher. Use the saved queued admission snapshot for the initial 202, even if the worker has since finished. An unconfirmed publish leaves the committed start pending.
+  else Stock selected at admission
+    G->>S: Start stock workflow
+    %%> When:
+    %%> - A live or transitional assignment, or a request outside the compatible candidate scope, stays on PHP. The no-assignment stock leg starts its workflow, whose host steps skip and whose final assertion accepts null runtime.
+  end
+  G-->>C: 202 with open Operation
+  %%> Returns:
+  %%> - Return the ordinary Operation envelope and request ID on fresh admission. A keyed retry returns that Operation's current authorized view and publishes no second admission start.
+  alt Rust owner is bound
+    opt Start missing or stalled
+      G->>B: Replay pending start<br/>same start-ID
+      %%> Retry:
+      %%> - The shared reconciler selects the open Rust row by run identity and pending state, independent of step rows. Republish the same event, including for a recorded cancel or due deadline. The stream can redeliver an unacknowledged event.
+    end
+    B->>R: Deliver via PHP subscriber<br/>private engine socket
+    %%> How:
+    %%> - The PHP subscriber routes by the durable owner and acknowledges only after a worker commit. A missing worker keeps the event retryable.
+    R->>R: Claim local transition
+    %%> How:
+    %%> - Take the Operation writer lock and verify owner, run identity, kind and plan. A terminal row is an acknowledged replay. A cancel recorded before the deadline wins over a later delivery, and the bound deadline otherwise decides expiry. Both retain the admission preference.
+    R->>R: Persist observed outcome
+    %%> Result:
+    %%> - Use the immutable setting readback to commit success with `node_id`, `status=disabled` and `preference_only=true`. Commit the terminal result, engine times and cleared pending marker together. Never reapply the setting or let an empty step list imply success.
+    R-->>B: Confirm committed result<br/>0 Node orders · 0 receipts
+    %%> Result:
+    %%> - Commit precedes 204 to the PHP subscriber and its broker acknowledgment. There is one normal start event, no Node capability lookup and zero candidate Swamp calls.
+  else Stock owner is bound
+    S-->>G: Native terminal result
+    %%> Result:
+    %%> - PHP resolves the registered terminal selector. Cancellation, timeout and late reconciliation stay with the native lifecycle. The preference committed at admission is retained.
+  end
+  loop Until terminal
+    C->>G: Follow the Operation
+    %%> How:
+    %%> - Use the ordinary authorized Operation view with the stock polling guidance. JSON CLI also makes a final Operation GET.
+    G-->>C: Return status and result
+    %%> Returns:
+    %%> - Use the stored public status and result. A fast worker can finish between reads, so running need not be separately observed.

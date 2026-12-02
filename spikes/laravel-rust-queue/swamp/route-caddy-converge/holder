@@ -1,0 +1,34 @@
+#!/bin/bash
+set -euo pipefail
+umask 022
+E=$1
+HERE=$(dirname "$0")
+. "$E/env.sh"
+as_agent() { setpriv --reuid="$AGENT_UID" --regid="$AGENT_GID" --init-groups "$@"; }
+set -e
+trap 'echo "holder setup failed at line $LINENO" > "$E/failed"' ERR
+mount --make-rprivate /
+ip link set lo up
+mount --bind "$E/identity" /etc/orbit/swamp-role-worker
+sysctl -qw net.ipv4.ip_unprivileged_port_start=443
+mkdir "$E/target"
+as_agent mkdir -m700 "$E/ca"
+as_agent openssl req -new -x509 -nodes -newkey rsa:4096 -sha256 -days 7 -subj /CN=route-caddy-fixture -addext basicConstraints=critical,CA:TRUE -keyout "$E/ca/root.key" -out "$E/ca/root.pem" 2>"$E/ca.log"
+mount -t tmpfs -o mode=0755 caddy-gateway /run
+mount -t tmpfs -o mode=1777 caddy-ssh /tmp
+mkdir -p "$(dirname "$(readlink -m /etc/resolv.conf)")"
+touch "$(readlink -m /etc/resolv.conf)"
+# The resolver configuration is mounted only inside the private Gateway mount namespace.
+echo 'nameserver 127.0.0.1' >"$E/resolv.conf"
+mount --bind "$E/resolv.conf" /etc/resolv.conf
+dnsmasq --keep-in-foreground --pid-file= --conf-file=/dev/null --no-hosts --no-resolv --bind-interfaces --listen-address=127.0.0.1 --address=/.caddy.test/10.233.0.2 --address=/swamp.orbit/10.233.0.1 >"$E/dns.log" 2>&1 &
+unshare --net --mount --fork bash "$HERE/target" "$E" >"$E/target.log" 2>&1 &
+for _ in {1..100}; do test -s "$E/target/pid" && break; sleep .1; done
+ip link add vh type veth peer name vt netns "$(cat "$E/target/pid")"
+ip addr add 10.233.0.1/30 dev vh
+ip link set vh up
+touch "$E/target/go"
+for _ in {1..250}; do test -e "$E/target/ready" && break; sleep .1; done
+test -e "$E/target/ready"
+touch "$E/ready"
+wait

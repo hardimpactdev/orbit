@@ -1,0 +1,52 @@
+{
+  "id": "2a185b79-ce2e-4cca-8684-8a3c9a178d25",
+  "name": "result",
+  "modelId": "745469bd-9402-422b-9860-cd928004a019",
+  "modelName": "ps-before-wr-ps-php-05",
+  "modelType": "command/shell",
+  "version": 1,
+  "contentType": "application/json",
+  "lifetime": "infinite",
+  "garbageCollection": 10,
+  "streaming": false,
+  "tags": {
+    "type": "resource",
+    "specName": "result",
+    "modelName": "ps-before-wr-ps-php-05",
+    "source": "step-output",
+    "workflow": "process-start-r1",
+    "workflowId": "c52a13bd-c7ef-484d-b54e-b632690804c1",
+    "workflowRunId": "6aa7e6ef-37a2-42b7-b6d5-11ecfd1c2cfb",
+    "job": "before",
+    "step": "ssh",
+    "initiatedBy": "user:nckrtl",
+    "_swamp.kind": "resource"
+  },
+  "ownerDefinition": {
+    "ownerType": "model-method",
+    "ownerRef": "745469bd-9402-422b-9860-cd928004a019",
+    "workflowId": "c52a13bd-c7ef-484d-b54e-b632690804c1",
+    "workflowRunId": "6aa7e6ef-37a2-42b7-b6d5-11ecfd1c2cfb",
+    "workflowName": "process-start-r1",
+    "jobName": "before",
+    "stepName": "ssh",
+    "source": "step-output"
+  },
+  "createdAt": "2026-12-01T23:03:31.307Z",
+  "size": 1011,
+  "checksum": "5b1441ab8099aa83246404b0bbdef08bb07bbbbdcd49e62b91f9e2da348684db",
+  "contentPath": ".swamp/data/command/shell/745469bd-9402-422b-9860-cd928004a019/result/1/raw",
+  "content": {
+    "exitCode": 1,
+    "executedAt": "2026-12-01T23:03:31.302Z",
+    "command": "/home/orbit/pcs/proof/run-step \"$N\" \"$OWNER\" before",
+    "durationMs": 1151,
+    "stdout": "LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled\nInvocationID=\nMainPID=0",
+    "stderr": "Traceback (most recent call last):\n  File \"/home/orbit/pcs/proof/observe.py\", line 203, in <module>\n    {'auth': auth, 'before': host, 'after': host, 'act': act, 'deliveries': deliveries}[phase]()\n    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^\n  File \"/home/orbit/pcs/proof/observe.py\", line 99, in host\n    and not db_rows('select id from route_custom_proxies where process_id=1'))})\n            ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/home/orbit/pcs/proof/observe.py\", line 56, in db_rows\n    return [dict(row) for row in db.execute(sql, parameters)]\n                                 ~~~~~~~~~~^^^^^^^^^^^^^^^^^\nsqlite3.OperationalError: no such column: id"
+  },
+  "contentEncoding": "utf-8",
+  "replacementQuery": "swamp data query 'modelType == \"command/shell\" && modelId == \"745469bd-9402-422b-9860-cd928004a019\" && name == \"result\" && version == 1' --select content",
+  "warnings": [
+    "swamp data get is deprecated and will be removed in a future release. Read this item with: swamp data query 'modelType == \"command/shell\" && modelId == \"745469bd-9402-422b-9860-cd928004a019\" && name == \"result\" && version == 1' --select content"
+  ]
+}

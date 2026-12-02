@@ -1,0 +1,909 @@
+{
+ "instance": 4225,
+ "node": "beast",
+ "branch": "gateway-rust-spike",
+ "binary_build": {
+  "binary_source_commit": "78bce7ff12126d5fce1b2d4ff2fdbcbf836558c9",
+  "uncommitted_source_files": 0,
+  "cli_archived_commit": "78bce7ff12126d5fce1b2d4ff2fdbcbf836558c9",
+  "uncommitted_cli_files_not_staged": 0,
+  "php_gateway_archived_commit": "78bce7ff12126d5fce1b2d4ff2fdbcbf836558c9",
+  "uncommitted_php_gateway_files_not_staged": 0,
+  "sha256": {
+   "orbit-gateway-laravel-rust-queue": "eaab4e44c998684ee830602ca77cd6b53433e7e5d689daa1f77bac8fd191235f",
+   "orbit-agent": "6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca",
+   "nats-server": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66",
+   "bin/fx-ufw-fact": "68fe37094d6f680156d5e9a33397e6bf9bce42645867d9eb2b0bae1d01b03232",
+   "tools.json": "1041ac350e95a9300f95780e62f04fa683c5ace02825659148b87854fdf16b39"
+  }
+ },
+ "executor": {
+  "source_commit": "ed8721b53752344e37097ab573cddbb45f178899",
+  "tree": "002a876c42c21c9c5d92c4667935ca3a53fb9db7"
+ },
+ "fixture_bundle": "/home/orbit/fw-proof/bundles/int-78bce7ff1212",
+ "sha256_on_nested": {
+  "artifacts/orbit-gateway-laravel-rust-queue": "eaab4e44c998684ee830602ca77cd6b53433e7e5d689daa1f77bac8fd191235f",
+  "artifacts/orbit-agent": "6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca",
+  "artifacts/bin/fx-ufw-fact": "68fe37094d6f680156d5e9a33397e6bf9bce42645867d9eb2b0bae1d01b03232",
+  "artifacts/gateway.sqlite": "d028653c1cc116eba612989f533d9afc2df1aca9b6e085e26101a4ef09bf448d",
+  "fixture/ctl.sh": "3dd33941caf9a60e29cc24b894972d65e447d70d70f6d61ed0f42e8810292fba",
+  "fixture/fixtures.sql": "096a30474214048ad4358e4418e3c49d63633df6090a0d1d7500d4f3ffa69250",
+  "fixture/fx": "0d1a2fe21f8ecd20c5fecdb4e69f713faaecc4fbd34dadd1795c2a3eee53d763",
+  "fixture/holder.sh": "279661d3ce37e69c10d154131642714813b15de84423ec82dbde58fd6dc6a415",
+  "fixture/lib.sh": "4610b16f6de1d98d892ce8f78005c299ffa9da46faf21b29c1b5afee5243ad03",
+  "fixture/report-ufw.py": "e1df392ef205fd3116d0809133374fb22bb13bd352c0c3d5c3d38f4208252c13",
+  "fixture/stage-artifacts.sh": "dd60a46422782dca73746e7ffe9fa15f09c6d41438c07326ae53b51a33b26676",
+  "fixture/target.sh": "3241d353d38b4e2a6906b71b01d84b22bb6068b9a3c991fff8ec023813ce58d6",
+  "fixture/tls-front.php": "1933125c75ce4aa2650c8884680628c57ac5a631d9e4acd4e221a659e7459204"
+ },
+ "chart_blobs": {
+  "allow": "bea4977e813645b848bdd7b9261a7bfefee3e974",
+  "deny": "6723cb206058da1adfeaa510789e3689e3b9b83c",
+  "remove": "0ef935d9fecc0047449b93d25e77aae2d3d2af20",
+  "list": "8c94925e558599c49e0f9a990b452c8cf7d10597"
+ },
+ "scenario_blobs": {
+  "deny": "6d3a7664c94023929414bb1160380beb2301434f",
+  "remove": "4d7e80b4512b4ba5c55cfc8405fcf757155fd694",
+  "list": "963ee90075f6c9a544eb42e334c4fd5bfdfa9144",
+  "admission": "7b765076dd12f512665709b87c6f1ab6f3d266c0",
+  "recovery": "b226697bd8e47fa7dc6cdb66d8b2015272f2f813"
+ },
+ "counts": {
+  "allow": 21,
+  "deny": 9,
+  "remove": 14,
+  "list": 23
+ },
+ "family_counted_in": "list",
+ "variants_counted": 0,
+ "php_c3": {
+  "path": "php-c3.json",
+  "sha256": "389b2a3318a90ffb063ff3606f1e9de5644c11624ac377a05e5e85246da0135d"
+ },
+ "php_catalog_discrepancy": "The R1 list chart mentions task VM image peers. Pinned PHP tree ec6689d5 implements Instance bridge, baseline, role, CI seed and Metrics rules and one AI Router task-guard extension. No direct or contributed image-peer rule exists. No image-peer behavior is counted as proved.",
+ "scope_notes": [
+  "List standalone reports are seeded snapshots. The family proof stores three reports from the real agent UFW reader through fixture SQLite ingestion; its observer transport and refresh interval are outside the proof.",
+  "The original c2 catalog says all four rows above IPv4 trust. The conditional two-address-family expectation matched executed PHP and the fresh native c2 run. Both IPv6 rows are verified by listing only.",
+  "Engine-routed target operations only. PHP's Swamp fallback, production authentication, deployment, Doctor and whole-Gateway resource behavior are outside these results."
+ ],
+ "author_runs": {
+  "deny": "56d91c49-f632-4c27-b0a2-a465669582db",
+  "remove": "03d1ca61-454e-4b46-8bad-52e68e14b8d9",
+  "list": "../list-r1.json"
+ },
+ "historical_remove": {
+  "run": "1a6c0150-cf90-4d0b-8744-04abb876c643",
+  "native_passed": 14,
+  "accepted": 13,
+  "file": "/tmp/spike/fw/remove-1a6c0150.json",
+  "sha256": "ca131b5f84eecaf8be15db3b0d38ae7bcc23b176e4c6e96348051cd75f6070dd"
+ },
+ "tests": {
+  "rust_unit": 56,
+  "release_clippy": "passed with -D warnings",
+  "task_check": "CI planner rejects unregistered spikes/ root"
+ },
+ "operation_packets": {
+  "allow": {
+   "path": "allow.json",
+   "sha256": "50131125d7bbf2885edbc8b732687ff6b5be8a52b4536ecae7e2fc88cdf64595"
+  },
+  "deny": {
+   "path": "deny.json",
+   "sha256": "668d66c5d245dde8e711183bc6d169aa1859afab3d4df8172fd7dcf60ba2fe17"
+  },
+  "remove": {
+   "path": "remove.json",
+   "sha256": "fb68247bc20f9cd8e7a5c9f57f7f943a9dff884c5992325d8f5201bb975ee925"
+  },
+  "list": {
+   "path": "list.json",
+   "sha256": "500a718c39ab628a4d83b9f7b276bdd67bb58c937eac6e4d86e48bcdc44e970a"
+  }
+ },
+ "records": {
+  "allow": [
+   {
+    "case": "allow-http",
+    "run": "cb955102-24ea-49b0-99d2-0f6554b27f0c",
+    "job": "allow-http",
+    "assert_steps": [
+     "the port is blocked and the control port reachable",
+     "202 with a queued Operation",
+     "operation:show is succeeded with the engine step",
+     "only the allowed source connects",
+     "the allow row sits above the deny",
+     "nothing but the port changed",
+     "one active rule record",
+     "one signed order and one applied receipt",
+     "the deadline after the run sends nothing",
+     "without the row the source is blocked"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "retry-key",
+    "run": "a4bca859-f7ef-41a2-9a08-2489300415be",
+    "job": "retry-key",
+    "assert_steps": [
+     "retry-key-success-accepted",
+     "retry-key-success-done",
+     "retry-key"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "changed-input",
+    "run": "a4bca859-f7ef-41a2-9a08-2489300415be",
+    "job": "changed-input",
+    "assert_steps": [
+     "changed-input"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "repeat-rule",
+    "run": "a4bca859-f7ef-41a2-9a08-2489300415be",
+    "job": "repeat-rule",
+    "assert_steps": [
+     "repeat-rule-accepted",
+     "repeat-rule"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "protected-ssh",
+    "run": "a4bca859-f7ef-41a2-9a08-2489300415be",
+    "job": "protected-ssh",
+    "assert_steps": [
+     "protected-ssh-ids",
+     "protected-ssh"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "invalid-input",
+    "run": "a4bca859-f7ef-41a2-9a08-2489300415be",
+    "job": "invalid-input",
+    "assert_steps": [
+     "invalid-input"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "malformed-key",
+    "run": "a4bca859-f7ef-41a2-9a08-2489300415be",
+    "job": "malformed-key",
+    "assert_steps": [
+     "malformed-key"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "unsupported-node",
+    "run": "a4bca859-f7ef-41a2-9a08-2489300415be",
+    "job": "unsupported-node",
+    "assert_steps": [
+     "unsupported-node"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "missing-grant",
+    "run": "a4bca859-f7ef-41a2-9a08-2489300415be",
+    "job": "missing-grant",
+    "assert_steps": [
+     "missing-grant"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "conflicting-rule",
+    "run": "a4bca859-f7ef-41a2-9a08-2489300415be",
+    "job": "conflicting-rule",
+    "assert_steps": [
+     "conflicting-rule"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "overlapping-rule",
+    "run": "a4bca859-f7ef-41a2-9a08-2489300415be",
+    "job": "overlapping-rule",
+    "assert_steps": [
+     "overlapping-rule"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "busy-node",
+    "run": "a4bca859-f7ef-41a2-9a08-2489300415be",
+    "job": "busy-node",
+    "assert_steps": [
+     "busy-node"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "executor-offline",
+    "run": "1507d45e-ef6b-47b9-8caf-94721aa66573",
+    "job": "executor-offline",
+    "assert_steps": [
+     "the executor is offline and the port blocked",
+     "202 queued while offline",
+     "the deadline sent a fresh order and the run waits",
+     "executor-offline"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "inactive-firewall",
+    "run": "1507d45e-ef6b-47b9-8caf-94721aa66573",
+    "job": "inactive-firewall",
+    "assert_steps": [
+     "inactive-firewall",
+     "nothing changed and ufw stays inactive"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "D1",
+    "run": "06420bf8-61a8-4271-8f1c-2737d758bd27",
+    "job": "D1",
+    "assert_steps": [
+     "D1a",
+     "D1b",
+     "D1c",
+     "D1d",
+     "D1e",
+     "D1f",
+     "D1g"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "D2",
+    "run": "06420bf8-61a8-4271-8f1c-2737d758bd27",
+    "job": "D2",
+    "assert_steps": [
+     "D2a",
+     "D2b",
+     "D2c",
+     "D2d"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "D3",
+    "run": "06420bf8-61a8-4271-8f1c-2737d758bd27",
+    "job": "D3",
+    "assert_steps": [
+     "D3a",
+     "D3b",
+     "D3c"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "D4",
+    "run": "06420bf8-61a8-4271-8f1c-2737d758bd27",
+    "job": "D4",
+    "assert_steps": [
+     "D4a",
+     "D4b",
+     "D4c"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "D5",
+    "run": "06420bf8-61a8-4271-8f1c-2737d758bd27",
+    "job": "D5",
+    "assert_steps": [
+     "D5a",
+     "D5b",
+     "D5c"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "D6",
+    "run": "06420bf8-61a8-4271-8f1c-2737d758bd27",
+    "job": "D6",
+    "assert_steps": [
+     "D6a",
+     "D6b",
+     "D6c",
+     "D6d"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "D7",
+    "run": "06420bf8-61a8-4271-8f1c-2737d758bd27",
+    "job": "D7",
+    "assert_steps": [
+     "D7a",
+     "D7b"
+    ],
+    "pass": true,
+    "accepted": true
+   }
+  ],
+  "deny": [
+   {
+    "case": "deny-http",
+    "run": "32cb7200-0577-45ac-9503-094123c81dba",
+    "job": "deny-http",
+    "assert_steps": [
+     "setup holds",
+     "deny-http"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "deny-any-above-peer-trust",
+    "run": "67adfe6b-4d39-4e06-8f81-33c1ba0d213d",
+    "job": "deny-any-above-peer-trust",
+    "assert_steps": [
+     "setup holds",
+     "deny-any-above-peer-trust"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "deny-below-narrow-allow",
+    "run": "32cb7200-0577-45ac-9503-094123c81dba",
+    "job": "deny-below-narrow-allow",
+    "assert_steps": [
+     "setup holds",
+     "deny-below-narrow-allow"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "deny-protected-port",
+    "run": "32cb7200-0577-45ac-9503-094123c81dba",
+    "job": "deny-protected-port",
+    "assert_steps": [
+     "setup holds",
+     "deny-protected-port"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "deny-protected-role-port",
+    "run": "32cb7200-0577-45ac-9503-094123c81dba",
+    "job": "deny-protected-role-port",
+    "assert_steps": [
+     "setup holds",
+     "deny-protected-role-port R role-owned only",
+     "deny-protected-role-port D desired only",
+     "deny-protected-role-port"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "deny-repairs-recorded-drift",
+    "run": "32cb7200-0577-45ac-9503-094123c81dba",
+    "job": "deny-repairs-recorded-drift",
+    "assert_steps": [
+     "setup holds",
+     "deny-repairs-recorded-drift"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "deny-failed-then-retry",
+    "run": "32cb7200-0577-45ac-9503-094123c81dba",
+    "job": "deny-failed-then-retry",
+    "assert_steps": [
+     "setup holds",
+     "retry gate",
+     "deny-failed-then-retry"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "deny-conflict-with-allow",
+    "run": "32cb7200-0577-45ac-9503-094123c81dba",
+    "job": "deny-conflict-with-allow",
+    "assert_steps": [
+     "setup holds",
+     "deny-conflict-with-allow"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "deny-key-per-kind",
+    "run": "32cb7200-0577-45ac-9503-094123c81dba",
+    "job": "deny-key-per-kind",
+    "assert_steps": [
+     "setup holds",
+     "deny-key-per-kind"
+    ],
+    "pass": true,
+    "accepted": true
+   }
+  ],
+  "remove": [
+   {
+    "case": "remove-http",
+    "run": "eacd2659-283e-44c6-bfca-a86daacec952",
+    "job": "remove-http",
+    "assert_steps": [
+     "http-seeded",
+     "http-admitted",
+     "remove-http verdict",
+     "remove-http negative"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "already-absent",
+    "run": "eacd2659-283e-44c6-bfca-a86daacec952",
+    "job": "already-absent",
+    "assert_steps": [
+     "already-absent verdict"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "partial-lines",
+    "run": "eacd2659-283e-44c6-bfca-a86daacec952",
+    "job": "partial-lines",
+    "assert_steps": [
+     "partial-lines verdict"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "both-protocols",
+    "run": "eacd2659-283e-44c6-bfca-a86daacec952",
+    "job": "both-protocols",
+    "assert_steps": [
+     "both-protocols verdict"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "rule-not-found",
+    "run": "eacd2659-283e-44c6-bfca-a86daacec952",
+    "job": "rule-not-found",
+    "assert_steps": [
+     "invalid input and missing rule before busy lock",
+     "rule-not-found verdict"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "rule-ambiguous",
+    "run": "eacd2659-283e-44c6-bfca-a86daacec952",
+    "job": "rule-ambiguous",
+    "assert_steps": [
+     "rule-ambiguous verdict"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "replay-after-delete",
+    "run": "eacd2659-283e-44c6-bfca-a86daacec952",
+    "job": "replay-after-delete",
+    "assert_steps": [
+     "replay-after-delete verdict"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "busy-target",
+    "run": "eacd2659-283e-44c6-bfca-a86daacec952",
+    "job": "busy-target",
+    "assert_steps": [
+     "busy-target verdict"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "unsupported-node",
+    "run": "eacd2659-283e-44c6-bfca-a86daacec952",
+    "job": "unsupported-node",
+    "assert_steps": [
+     "unsupported-node verdict"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "inactive-firewall",
+    "run": "eacd2659-283e-44c6-bfca-a86daacec952",
+    "job": "inactive-firewall",
+    "assert_steps": [
+     "inactive-firewall verdict"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "remove-failed-rule",
+    "run": "eacd2659-283e-44c6-bfca-a86daacec952",
+    "job": "remove-failed-rule",
+    "assert_steps": [
+     "remove-failed-rule verdict"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "retained-role-line",
+    "run": "eacd2659-283e-44c6-bfca-a86daacec952",
+    "job": "retained-role-line",
+    "assert_steps": [
+     "ingress role owns the reachable line",
+     "retained-role-line verdict",
+     "role-owned allow is a completed skip"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "remove-verify-failed",
+    "run": "eacd2659-283e-44c6-bfca-a86daacec952",
+    "job": "remove-verify-failed",
+    "assert_steps": [
+     "verify-fault-installed",
+     "remove-verify-failed verdict"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "recovered-projection",
+    "run": "eacd2659-283e-44c6-bfca-a86daacec952",
+    "job": "recovered-projection",
+    "assert_steps": [
+     "recovered-projection verdict"
+    ],
+    "pass": true,
+    "accepted": true
+   }
+  ],
+  "list": [
+   {
+    "case": "list-granted-default",
+    "run": "81080822-e798-4098-a203-c1816afb1665",
+    "job": "list-granted-default",
+    "assert_steps": [
+     "exactly the granted Nodes by id without managed or live and MCP the same data"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "list-all-gateway-authority",
+    "run": "edf803a7-6b61-4a9d-b641-3f03b7facdbc",
+    "job": "list-all-gateway-authority",
+    "assert_steps": [
+     "every Node for the Gateway and for the serving host"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "list-one-node",
+    "run": "119e83ac-6df5-43f7-9ea2-4bc87e72ec2e",
+    "job": "list-one-node",
+    "assert_steps": [
+     "one entry for Node 2 over HTTP and MCP"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "list-node-denied",
+    "run": "263dd34f-ea7e-4865-b11e-46a51539c0cd",
+    "job": "list-node-denied",
+    "assert_steps": [
+     "403 nodeaccessrequired naming the serving Node over HTTP and MCP"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "list-no-grant",
+    "run": "996da7a6-6628-42f4-a7d5-2407e10cfe00",
+    "job": "list-no-grant",
+    "assert_steps": [
+     "403 nodeaccessrequired with no serving Node over HTTP and MCP"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "list-peer-unknown",
+    "run": "149e06e9-7146-4884-9b16-a829bf68c7ad",
+    "job": "list-peer-unknown",
+    "assert_steps": [
+     "403 peeridentityunknown over HTTP and before JSON-RPC"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "list-node-invalid",
+    "run": "2d90e3e1-6a82-4854-a0cf-8621ab883c4d",
+    "job": "list-node-invalid",
+    "assert_steps": [
+     "422 firewallnodeidinvalid for text zero and empty over HTTP and MCP"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "list-node-unknown",
+    "run": "5acc5ce4-b18d-4948-8fe7-216bb2d53263",
+    "job": "list-node-unknown",
+    "assert_steps": [
+     "404 http404 over HTTP and MCP"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "list-flag-invalid",
+    "run": "38b42e2d-2e83-49db-946b-cfd4912699b3",
+    "job": "list-flag-invalid",
+    "assert_steps": [
+     "422 validationfailed naming the flag over HTTP and MCP"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "list-empty",
+    "run": "3d33f0a9-ab3f-41ff-9502-176ac293a01f",
+    "job": "list-empty",
+    "assert_steps": [
+     "the rule-less Node with rules  over HTTP and MCP"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "list-ufw-order",
+    "run": "c591cf61-72af-4ca0-989b-9425715638ba",
+    "job": "list-ufw-order",
+    "assert_steps": [
+     "one address above the CIDR above anywhere on 8443 the others in creation order"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "list-row-fields",
+    "run": "ad5b69ec-1bbb-4a21-9f72-ef06f37c57e7",
+    "job": "list-row-fields",
+    "assert_steps": [
+     "every field the failure fields removing null label any protocol and no backendstatus"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "list-managed",
+    "run": "2b09dad3-c556-4f6b-bdb1-7eebb10cd8d6",
+    "job": "list-managed",
+    "assert_steps": [
+     "the orbit rules with their roles and no match"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "list-live-unverifiable",
+    "run": "2008eb60-f234-47da-bdaf-9b99e97edb7a",
+    "job": "list-live-unverifiable",
+    "assert_steps": [
+     "every rule unverifiable without a ufw report"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "list-live-exact-missing-unmanaged",
+    "run": "bcd12dd4-0980-4127-8c55-081a82d1385a",
+    "job": "list-live-exact-missing-unmanaged",
+    "assert_steps": [
+     "A exact B missing the hand line unmanaged observedat the seeded time"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "list-live-label-drift",
+    "run": "5eff7342-0216-4377-99d2-60d48daa3ca5",
+    "job": "list-live-label-drift",
+    "assert_steps": [
+     "exact tuples win and a same-label line with another source is drift"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "list-live-inactive-absent",
+    "run": "dc8fd559-8569-4e2c-91e1-d3430f1f7b76",
+    "job": "list-live-inactive-absent",
+    "assert_steps": [
+     "inactive and absent count every rule missing"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "list-live-non-linux",
+    "run": "5b9d29db-f51a-41a3-92d5-63f955be7ec1",
+    "job": "list-live-non-linux",
+    "assert_steps": [
+     "a darwin Node is unverifiable whatever its facts"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "list-live-agent-offline",
+    "run": "12c1c2e9-0001-4fd9-b533-2ddb67c34a13",
+    "job": "list-live-agent-offline",
+    "assert_steps": [
+     "Node 2 offline since its last event and Node 5 online"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "list-managed-live-combined",
+    "run": "67b0047e-0997-4472-81e9-6a82f32a95fb",
+    "job": "list-managed-live-combined",
+    "assert_steps": [
+     "managed rows get a match and the stray orbit line shows only with managed"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "list-read-only",
+    "run": "2abadac2-19d5-4c68-8c97-1fd6138e568d",
+    "job": "list-read-only",
+    "assert_steps": [
+     "no table bus or target change and at most one activity row per read with the failed read recorded"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "list-http-mcp-parity",
+    "run": "ac9caf90-53d4-4c45-a15c-4567d01e0b08",
+    "job": "list-http-mcp-parity",
+    "assert_steps": [
+     "the MCP data equals the HTTP data and a refusal carries the same code"
+    ],
+    "pass": true,
+    "accepted": true
+   },
+   {
+    "case": "family-allow-deny-remove-list",
+    "run": "34efe7fb-f6ab-458f-9a48-622adf7e3aa3",
+    "job": "family",
+    "assert_steps": [
+     "fresh-target",
+     "initial-traffic",
+     "allow-terminal",
+     "allow-list-verdict",
+     "allow-traffic-verdict",
+     "deny-terminal",
+     "deny-list-verdict",
+     "deny-traffic-verdict",
+     "remove-terminal",
+     "remove-list-verdict",
+     "remove-traffic-verdict",
+     "family-allow-deny-remove-list"
+    ],
+    "pass": true,
+    "accepted": true
+   }
+  ]
+ },
+ "php_c2": {
+  "path": "php-c2.json",
+  "sha256": "88897ef2d1784d9a5310453c1474baa6293055eb18ac118e9550350863b34c92"
+ },
+ "acceptance": {
+  "unique_native_passes": 67,
+  "unique_accepted": 67,
+  "native_runs_succeeded": 30,
+  "original_batch_runs": 29,
+  "fresh_c2_reruns": 1,
+  "unique_counts": {
+   "allow": 21,
+   "deny": 9,
+   "remove": 14,
+   "list": 23
+  },
+  "deny_detail": {
+   "first_integrated_run": {
+    "run": "32cb7200-0577-45ac-9503-094123c81dba",
+    "raw_originals": 9,
+    "accepted": 8
+   },
+   "fresh_c2_run": {
+    "run": "67adfe6b-4d39-4e06-8f81-33c1ba0d213d",
+    "raw_originals": 1,
+    "newly_accepted": 1
+   },
+   "unique_accepted": 9,
+   "variant_credits": 0
+  },
+  "family_counted_once_in": "list"
+ },
+ "cleanup": [
+  "down int-cli-diag left=0 files=removed",
+  "down int-family-a left=0 files=removed",
+  "down int-family-b left=0 files=removed",
+  "down int-final-family left=0 files=removed",
+  "down int-final-reference left=0 files=removed",
+  "down int-final-admission left=0 files=removed",
+  "down int-final-node left=0 files=removed",
+  "down int-final-recovery left=0 files=removed",
+  "down rm-int-final left=0 files=removed",
+  "down deny-int-final-c1 left=0 files=removed",
+  "down deny-int-final-c2 left=0 files=removed",
+  "down deny-int-final-c3 left=0 files=removed",
+  "down deny-int-final-c4 left=0 files=removed",
+  "down deny-int-final-c5 left=0 files=removed",
+  "down deny-int-final-c6 left=0 files=removed",
+  "down deny-int-final-c7 left=0 files=removed",
+  "down deny-int-final-c8 left=0 files=removed",
+  "down deny-int-final-c9 left=0 files=removed",
+  "down deny-int-final-c10 left=0 files=removed",
+  "22 list-int-final fixtures removed by native fixture-down",
+  "down deny-c2-parity-final-c2 left=0 files=removed",
+  "down php-1 left=0 files=removed",
+  "down php-c2-final left=0 files=removed"
+ ]
+}

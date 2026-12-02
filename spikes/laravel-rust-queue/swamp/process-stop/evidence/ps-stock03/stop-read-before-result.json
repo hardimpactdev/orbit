@@ -1,0 +1,55 @@
+{
+  "predicate": "behavior(\"ps-before-ps-stock03\") && name == \"result\"",
+  "results": [
+    {
+      "id": "94bce922-3bee-4bb9-877b-39c918a8ade6",
+      "name": "result",
+      "version": 1,
+      "isLatest": true,
+      "createdAt": "2026-12-01T22:47:21.950Z",
+      "namespace": "",
+      "tags": {
+        "type": "resource",
+        "specName": "result",
+        "modelName": "ps-before-ps-stock03",
+        "source": "step-output",
+        "workflow": "process-stop",
+        "workflowId": "b714df3c-a59f-4323-bffd-acb95ab9a027",
+        "workflowRunId": "71f82e18-95dd-4417-af16-7c585d2b3fc7",
+        "job": "stop",
+        "step": "read-before",
+        "initiatedBy": "user:nckrtl",
+        "_swamp.kind": "resource"
+      },
+      "modelName": "ps-before-ps-stock03",
+      "modelId": "3285c5c3-7d8b-4e66-b853-a39791531546",
+      "modelType": "command/shell",
+      "specName": "result",
+      "dataType": "resource",
+      "contentType": "application/json",
+      "lifetime": "infinite",
+      "garbageCollection": 10,
+      "lifecycle": "active",
+      "ownerType": "model-method",
+      "streaming": false,
+      "size": 627,
+      "path": "",
+      "ownerRef": "3285c5c3-7d8b-4e66-b853-a39791531546",
+      "workflowRunId": "71f82e18-95dd-4417-af16-7c585d2b3fc7",
+      "workflowName": "process-stop",
+      "jobName": "stop",
+      "stepName": "read-before",
+      "source": "step-output",
+      "content": {
+        "exitCode": 1,
+        "executedAt": "2026-12-01T22:47:21.949Z",
+        "command": "/home/orbit/ps-stop-0454/proof/run-step \"$N\" \"$O\" \"$R\" before",
+        "durationMs": 255,
+        "stdout": "LoadState=loaded\nActiveState=active\nUnitFileState=enabled\nInvocationID=0637e092afda49be9711c85779f5c307\nMainPID=39",
+        "stderr": "Traceback (most recent call last):\n  File \"/home/orbit/ps-stop-0454/proof/probe.py\", line 51, in <module>\n    endpoints = db.execute(\"SELECT COUNT(*) FROM routes WHERE process_id=1\").fetchone()[0]\n                ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nsqlite3.OperationalError: no such column: process_id"
+      }
+    }
+  ],
+  "total": 1,
+  "limited": false
+}

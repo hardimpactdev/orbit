@@ -1,0 +1,58 @@
+sequenceDiagram
+  %% Target design: Explicit one-Node Fleet CLI skip · stock cli_not_required
+  %% status: draft
+  %% command: POST /api/v1/fleet/cli/converge · explicit singleton
+  %% kind: fleet.cli_converge
+  autonumber
+  %% lane TR icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane DB icon=server pill=target tone=amber
+  %% lane EN icon=workflow pill=executes tone=purple
+  participant TR as API caller<br/>WireGuard peer
+  participant GW as Gateway<br/>ordinary PHP entry
+  participant DB as Operation DB<br/>shared SQLite
+  participant EN as Gateway engine<br/>durable Rust worker
+  TR->>GW: Converge the CLI<br/>one explicit Node ID
+  %%> Command:
+  %%> - POST /api/v1/fleet/cli/converge with node_ids containing one explicit Node ID
+  %%> Requirements:
+  %%> - the active WireGuard caller has access to the serving Gateway
+  %%> - reuse the ordinary request validation and optional Idempotency-Key replay
+  Note over GW: Select the stock skip<br/>cli_not_required
+  %%> When:
+  %%> - the one requested ID is a current fleet member and the frozen planner row says cli_not_required
+  %%> - require no plan error, release, SSH or observer intent and select the scoped owner before binding
+  GW->>DB: Admit one queued root<br/>freeze row and owner
+  %%> What it does:
+  %%> - use the serving Gateway as fleet target and the recorded Swamp role Node as the stock ledger root
+  %%> - preserve the deduplicated participants, version, request identity and Node work admission
+  %%> - commit queued with sequence 1, attempts 0 and a pending Gateway completion
+  Note over GW: Freeze the 202 snapshot<br/>queued · result null
+  %%> How:
+  %%> - serialize the admitted snapshot without refreshing it from the worker
+  GW-->>TR: 202 Accepted<br/>ordinary Operation envelope
+  %%> Result:
+  %%> - the first response stays queued even when the worker settles before the response reaches the caller
+  GW->>EN: Deliver durable start<br/>JetStream · PHP · Unix socket
+  %%> Retry:
+  %%> - publish after commit and recover a lost start from the pending continuation even with zero step rows
+  %%> - resume a stalled claim from the same continuation and leave unavailable worker deliveries pending
+  EN->>DB: Claim the local completion<br/>match owner, scope and row
+  %%> What it does:
+  %%> - set the running start time and settle from the admitted row
+  %%> - issue zero host orders, reads or workflow runs
+  alt completion wins
+    EN->>DB: Commit skipped result<br/>succeeded · one ordered row
+    %%> Result:
+    %%> - preserve the stock skipped result fields, types and nulls
+    %%> - acknowledge only after commit and leave redelivery harmless
+  else cancellation or expiry wins
+    EN->>DB: Respect the terminal state<br/>no success projection
+    %%> Result:
+    %%> - use the recorded cancellation and deadline semantics through the bound owner
+  end
+  loop until terminal
+    TR->>GW: Read the Operation<br/>current committed record
+    %%> Result:
+    %%> - the first poll can already show success
+  end

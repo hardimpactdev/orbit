@@ -1,0 +1,189 @@
+//! Private PHP-to-Rust transport. TCP requests always retain their actual socket peer.
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
+use std::path::Path;
+use std::process::ExitCode;
+
+use laravel::Application;
+use laravel::axum::{
+    self,
+    extract::{ConnectInfo, Request},
+    http::{HeaderMap, StatusCode},
+    middleware::{self, Next},
+    response::Response,
+};
+
+/// Keep the lock for the listener's entire lifetime. After a crash the lock is released
+/// by the kernel, allowing the next process to remove just its predecessor's socket.
+fn bind_private(path: &Path) -> io::Result<(tokio::net::UnixListener, File)> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing socket directory"))?;
+    if std::fs::metadata(dir)?.permissions().mode() & 0o077 != 0 {
+        return Err(io::Error::other("Gateway socket needs a private directory"));
+    }
+    let mut lock_path = path.as_os_str().to_owned();
+    lock_path.push(".lock");
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(lock_path)?;
+    lock.try_lock().map_err(io::Error::other)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_socket() => {
+            // A listener from an older release may still be serving without a lock.
+            match std::os::unix::net::UnixStream::connect(path) {
+                Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {
+                    std::fs::remove_file(path)?
+                }
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        "Gateway socket is active",
+                    ));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(_) => return Err(io::Error::other("Gateway socket path holds another file")),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+        Err(err) => return Err(err),
+    }
+    let listener = tokio::net::UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok((listener, lock))
+}
+
+pub fn serve(app: io::Result<Application>, path: &Path, forward_peer: bool) -> ExitCode {
+    let result = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .and_then(|rt| {
+            rt.block_on(async {
+                let app = app?;
+                app.boot().await.map_err(io::Error::other)?;
+                let (listener, _lock) = bind_private(path)?;
+                let mut router = app.into_router();
+                if forward_peer {
+                    router = router.layer(middleware::from_fn(original_peer));
+                }
+                axum::serve(listener, router).await
+            })
+        });
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("private Gateway listener: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Only the Unix listener can set this extension. PHP audits the request and fingerprints
+/// its original bytes before forwarding the input parsed by the public Gateway.
+#[derive(Clone)]
+pub struct PhpIngress {
+    pub fingerprint: Option<String>,
+    pub swamp: Option<crate::firewall_swamp::SwampContext>,
+}
+
+impl PhpIngress {
+    fn from_headers(headers: &HeaderMap) -> Result<Self, StatusCode> {
+        let fingerprint = headers
+            .get("x-orbit-ingress-fingerprint")
+            .map(|value| value.to_str())
+            .transpose()
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        if fingerprint.is_some() != headers.contains_key("idempotency-key") {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        if fingerprint
+            .is_some_and(|hash| hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()))
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let fingerprint = fingerprint.map(str::to_owned);
+        use base64::Engine as _;
+        let swamp = headers.get("x-orbit-firewall-swamp").map(|header| {
+            let bytes = base64::engine::general_purpose::STANDARD.decode(header.as_bytes()).map_err(|_| StatusCode::BAD_REQUEST)?;
+            serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)
+        }).transpose()?;
+        Ok(Self { fingerprint, swamp })
+    }
+}
+
+async fn original_peer(mut request: Request, next: Next) -> Result<Response, StatusCode> {
+    let ip: IpAddr = request
+        .headers_mut()
+        .remove("x-orbit-ingress-peer")
+        .and_then(|value| value.to_str().ok()?.parse().ok())
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::new(ip, 0)));
+    let ingress = PhpIngress::from_headers(request.headers())?;
+    request.extensions_mut().insert(ingress);
+    // In the disposable workflow, attribute a completed request independently of PHP.
+    let observed = std::env::var_os("SPIKE_TRACE_FAMILY_INGRESS").map(|_| {
+        (
+            request.method().to_string(),
+            request.uri().path().to_owned(),
+        )
+    });
+    let response = next.run(request).await;
+    if let Some((method, path)) = observed {
+        let row = serde_json::json!([method, path, ip, response.status().as_u16()]);
+        eprintln!("family-ingress {row}");
+    }
+    Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn private_socket_restarts_after_a_crash_without_replacing_a_live_worker_or_unrelated_file()
+     {
+        let dir = std::env::temp_dir().join(format!("orbit-worker-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("worker.sock");
+        let live = bind_private(&path).unwrap();
+        assert!(bind_private(&path).is_err());
+        assert!(std::os::unix::net::UnixStream::connect(&path).is_ok());
+        drop(live);
+        assert!(path.exists());
+        drop(bind_private(&path).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, "keep").unwrap();
+        assert!(bind_private(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_keyed_private_handoff_supplies_the_public_requests_fingerprint() {
+        let mut headers = HeaderMap::new();
+        let digest = "bc".repeat(32);
+        assert!(
+            PhpIngress::from_headers(&headers)
+                .unwrap()
+                .fingerprint
+                .is_none()
+        );
+        headers.insert("idempotency-key", "same-write".parse().unwrap());
+        assert!(PhpIngress::from_headers(&headers).is_err());
+        headers.insert("x-orbit-ingress-fingerprint", "invalid".parse().unwrap());
+        assert!(PhpIngress::from_headers(&headers).is_err());
+        headers.insert("x-orbit-ingress-fingerprint", digest.parse().unwrap());
+        let ingress = PhpIngress::from_headers(&headers).unwrap();
+        assert_eq!(ingress.fingerprint.as_deref(), Some(digest.as_str()));
+        headers.remove("idempotency-key");
+        assert!(PhpIngress::from_headers(&headers).is_err());
+    }
+}

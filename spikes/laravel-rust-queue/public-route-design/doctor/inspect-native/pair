@@ -1,0 +1,170 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+base=$(cd "$(dirname "$0")/.." && pwd)
+[[ $base == /home/orbit/doctor-inspect-r3-727ee2 && $(id -un) == orbit ]]
+port=18464
+url="https://10.45.0.1:$port"
+[[ -z $(ss -H -ltn "sport = :$port") ]]
+cd "$base"
+sha256sum --quiet -c sources.sha256
+
+case_dir=$(mktemp -d "$base/run.XXXXXXXX")
+evidence=$(mktemp -d "$base/evidence.XXXXXXXX")
+pids=()
+
+caller() {
+    ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=3 -o IdentitiesOnly=yes \
+        -o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o UserKnownHostsFile=/home/orbit/.orbit/ssh/known_hosts \
+        -i /home/orbit/.orbit/ssh/id_ed25519 orbit@10.45.0.2 "$@"
+}
+
+stop_leg() {
+    local pid
+    for pid in "${pids[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
+    for pid in "${pids[@]}"; do wait "$pid" || true; done
+    pids=()
+}
+
+cleanup() {
+    local result=$?
+    trap - EXIT
+    stop_leg
+    if [[ -n $(ss -H -ltn "sport = :$port") ]]; then result=1; fi
+    if ! rm -rf --one-file-system -- "$case_dir" || [[ -e $case_dir ]]; then result=1; fi
+    if ! caller "rm -f -- '$base/profile/config.json' '$base/profile/fixture-ca.pem'; test ! -e '$base/profile/config.json' && test ! -e '$base/profile/fixture-ca.pem'"; then result=1; fi
+    if [[ $result == 0 ]]; then
+        printf 'fixture_disposed=yes listener_gone=yes caller_profile_removed=yes\n' | tee "$evidence/cleanup"
+        cat "$evidence/comparison.json"
+    fi
+    printf 'evidence_dir=%s\n' "$evidence"
+    exit "$result"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+cp "$base/sources.json" "$base/sources.sha256" "$evidence/"
+caller "cd '$base/release' && sha256sum --quiet -c '$base/cli.sha256' && cat '$base/cli.sha256'" >"$evidence/cli.sha256"
+caller 'ip -4 route get 10.45.0.1' >"$evidence/peer-route"
+grep -Eq 'dev orbit src 10\.45\.0\.2\b' "$evidence/peer-route"
+mkdir -p "$case_dir"/{home,reader} "$case_dir"/storage/{logs,framework/{views,cache/data,sessions}}
+touch "$case_dir/gateway.sqlite"
+export APP_ENV=testing APP_DEBUG=false APP_URL="$url" APP_KEY="base64:$(openssl rand -base64 32)"
+export ORBIT_HOME="$case_dir/home" DB_CONNECTION=sqlite DB_DATABASE="$case_dir/gateway.sqlite" DB_URL=
+export LARAVEL_STORAGE_PATH="$case_dir/storage" CACHE_STORE=file ORBIT_GATEWAY_QUEUE_DRIVER=database
+export LOG_CHANNEL=stderr BROADCAST_CONNECTION=null ORBIT_ENGINE_KINDS= ORBIT_RUST_ENGINE_SOCKET=
+export ORBIT_SWAMP_RUN_TOKEN= ORBIT_SWAMP_READ_TOKEN=
+export ORBIT_RUST_ACTIVITY_SOCKET= ORBIT_RUST_FIREWALL_SOCKET= ORBIT_RUST_ROUTE_SOCKET= ORBIT_RUST_EXTENSION_READ_SOCKET=
+unset SPIKE_ACTIVITY_SOCKET SPIKE_FIREWALL_SOCKET SPIKE_ROUTE_SOCKET SPIKE_EXTENSION_READ_SOCKET SPIKE_DOCTOR_ROLE_SOCKET
+
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+    -subj /CN=doctor-inspect-r3 -addext subjectAltName=IP:10.45.0.1 \
+    -keyout "$case_dir/key" -out "$case_dir/cert" 2>"$evidence/tls.log"
+caller "umask 077; cat >'$base/profile/fixture-ca.pem'" <"$case_dir/cert"
+caller "umask 077; cat >'$base/profile/config.json'" <<JSON
+{"active_gateway":"doctor-fixture","gateways":{"doctor-fixture":{"url":"$url","ca_path":"$base/profile/fixture-ca.pem"}}}
+JSON
+
+observe() { php "$base/tools/observe.php" "$@"; }
+
+for owner in stock rust; do
+    export DOCTOR_FIXTURE_GATEWAY="$base/$owner/apps/gateway"
+    export DOCTOR_FIXTURE_LOGS="$evidence/$owner"
+    cache="$case_dir/$owner-cache"
+    mkdir "$cache" "$DOCTOR_FIXTURE_LOGS"
+    export APP_CONFIG_CACHE="$cache/config.php" APP_PACKAGES_CACHE="$cache/packages.php"
+    export APP_SERVICES_CACHE="$cache/services.php" APP_ROUTES_CACHE="$cache/routes.php" APP_EVENTS_CACHE="$cache/events.php"
+    export ORBIT_RUST_DOCTOR_ROLE_SOCKET=
+    cd "$DOCTOR_FIXTURE_GATEWAY"
+    php artisan package:discover --quiet
+    mv "$cache/packages.php" "$cache/original-packages.php"
+    cat > "$cache/packages.php" <<'PHP'
+<?php
+$packages = require __DIR__.'/original-packages.php';
+if (class_exists(DoctorInspectObserver::class, false)) {
+    $packages['fixture/doctor-inspect-r3'] = ['providers' => [DoctorInspectObserver::class]];
+}
+return $packages;
+PHP
+
+    if [[ $owner == stock ]]; then
+        php artisan migrate --force >"$evidence/migrate.log"
+        observe seed
+        observe snapshot >"$evidence/before.json"
+    else
+        export ORBIT_RUST_DOCTOR_ROLE_SOCKET="$case_dir/reader/doctor.sock"
+        DB_DATABASE="$case_dir/reader/unopened-gateway.sqlite" SPIKE_NATIVE_DB="$case_dir/reader/unopened-native.sqlite" \
+            SPIKE_DOCTOR_ROLE_SOCKET="$ORBIT_RUST_DOCTOR_ROLE_SOCKET" SPIKE_TRACE_DOCTOR_ROLE=1 TOKIO_WORKER_THREADS=2 \
+            "$base/rust-gateway" serve >"$DOCTOR_FIXTURE_LOGS/rust.log" 2>&1 &
+        rust_pid=$!
+        pids+=("$rust_pid")
+        for _ in {1..100}; do
+            if [[ -S $ORBIT_RUST_DOCTOR_ROLE_SOCKET ]]; then break; fi
+            sleep .1
+        done
+        [[ $(stat -c '%a' "$case_dir/reader") == 700 ]]
+        [[ -S $ORBIT_RUST_DOCTOR_ROLE_SOCKET && $(stat -c '%a' "$ORBIT_RUST_DOCTOR_ROLE_SOCKET") == 600 ]]
+    fi
+
+    cat >"$case_dir/fpm.conf" <<FPM
+[global]
+pid=$case_dir/fpm.pid
+error_log=$DOCTOR_FIXTURE_LOGS/fpm.log
+[doctor]
+listen=$case_dir/fpm.sock
+pm=static
+pm.max_children=1
+clear_env=no
+catch_workers_output=yes
+php_admin_value[auto_prepend_file]=$base/tools/observe.php
+FPM
+    cat >"$case_dir/Caddyfile" <<CADDY
+{
+    admin off
+    auto_https disable_redirects
+}
+$url {
+    bind 10.45.0.1
+    tls $case_dir/cert $case_dir/key
+    root * $DOCTOR_FIXTURE_GATEWAY/public
+    php_fastcgi unix/$case_dir/fpm.sock
+    log {
+        output file $DOCTOR_FIXTURE_LOGS/public.jsonl
+        format json
+    }
+}
+CADDY
+    php-fpm8.5 -F -y "$case_dir/fpm.conf" >"$DOCTOR_FIXTURE_LOGS/fpm.out" 2>&1 &
+    pids+=("$!")
+    caddy run --config "$case_dir/Caddyfile" >"$DOCTOR_FIXTURE_LOGS/caddy.log" 2>&1 &
+    pids+=("$!")
+    ready=no
+    for _ in {1..100}; do
+        if curl --noproxy '*' --cacert "$case_dir/cert" -fsS --max-time 1 "$url/up" >/dev/null 2>&1; then ready=yes; break; fi
+        sleep .1
+    done
+    [[ $ready == yes ]]
+    observe liveness
+
+    cli_exit=0
+    caller "cd '$base/release/apps/cli' && ORBIT_HOME='$base/profile' NO_PROXY='*' no_proxy='*' php ./orbit doctor --node=3 --family=role --json" \
+        >"$DOCTOR_FIXTURE_LOGS/cli.json" 2>"$DOCTOR_FIXTURE_LOGS/cli.stderr" || cli_exit=$?
+    printf '%s\n' "$cli_exit" >"$DOCTOR_FIXTURE_LOGS/cli.exit"
+    for _ in {1..100}; do
+        if [[ -f $DOCTOR_FIXTURE_LOGS/notices.jsonl ]] && [[ $(wc -l <"$DOCTOR_FIXTURE_LOGS/notices.jsonl") == 2 ]]; then break; fi
+        sleep .05
+    done
+    if [[ $owner == rust ]]; then
+        ls -l "/proc/$rust_pid/fd" >"$DOCTOR_FIXTURE_LOGS/reader-fds"
+        [[ ! -e $case_dir/reader/unopened-gateway.sqlite && ! -e $case_dir/reader/unopened-native.sqlite ]]
+        ! grep -Fq "$case_dir/gateway.sqlite" "$DOCTOR_FIXTURE_LOGS/reader-fds"
+    fi
+    stop_leg
+    [[ ! -S $case_dir/fpm.sock ]]
+    observe snapshot >"$DOCTOR_FIXTURE_LOGS/after.json"
+    [[ $cli_exit == 1 ]]
+done
+
+python3 "$base/tools/compare.py" "$evidence" >"$evidence/comparison.json"

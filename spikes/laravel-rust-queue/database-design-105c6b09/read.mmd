@@ -1,0 +1,57 @@
+sequenceDiagram
+  %% Candidate design for the fixed PostgreSQL catalog read. See read.md for scope and source pin.
+  %% status: draft
+  %% command: database:tables
+  %% kind: database.read
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane R icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant CLI as CLI / MCP<br/>orbit · API
+  participant GW as Gateway<br/>PHP admission
+  participant R as Rust Gateway<br/>operation worker
+  participant N as Database Node<br/>signed executor
+  CLI->>GW: database:tables SLUG
+  %%> Command:
+  %%> - `orbit database:tables SLUG`
+  %%> - syntax: `orbit database:tables <slug> [--json]`
+  Note over GW: Select and bind read
+  %%> Requirements:
+  %%> - Apply ordinary authorization and stock placement. Select the candidate only for an active managed PostgreSQL connection on a supported Docker Node.
+  %%> - Bind the Connection revision, Server, Process, rendered container name, database and login. Keep the protected credential reference and backend choice with the Operation.
+  GW-->>CLI: 202 Accepted<br/>OPERATION
+  %%> Result:
+  %%> - Commit the Operation before sending work. The caller follows its ID.
+  GW->>R: Wake bound read
+  %%> Inputs:
+  %%> - Pass the committed Operation ID. The worker loads the recorded target and dedicated steps.
+  R->>N: Read container run<br/>docker.container.read
+  %%> How:
+  %%> - Sign an exact-name read to the admitted Node, with first-answer replay. Require the expected image and a running container.
+  N-->>R: Container observation
+  %%> Returns:
+  %%> - The receipt pins the full container ID and start instant. A different or missing run ends the attempt without opening a session.
+  R->>N: Read table names<br/>postgres.catalog.read
+  %%> How:
+  %%> - Sign one order for the pinned run and database. Resolve the sealed login in memory, check the exact run and database, and execute the fixed catalog read inside a bounded read-only transaction.
+  alt Exact read succeeds
+    N-->>R: Sealed catalog result
+    %%> Returns:
+    %%> - Return bounded CSV and the observed identities. The Gateway unseals, checks and shapes the table names using the stock rules.
+  else Guard or read fails
+    N--xR: Bounded failure
+    %%> Result:
+    %%> - Refuse a stale run, wrong database or failed login. Keep diagnostics private and preserve the stock query failure envelope.
+  end
+  Note over GW,R: Settle Operation
+  %%> Result:
+  %%> - Match the terminal receipt and admission fence. Commit the stock result or failure once, then release the protected execution copy.
+  loop Until terminal
+    CLI->>GW: operation:show OPERATION
+    %%> How:
+    %%> - Use the normal authorized Operation read.
+    GW-->>CLI: Status and table names
+    %%> Returns:
+    %%> - The stock tables result or its terminal error.
+  end

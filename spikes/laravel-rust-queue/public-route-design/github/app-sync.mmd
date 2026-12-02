@@ -1,0 +1,51 @@
+sequenceDiagram
+  %% Target design: GitHub App Sync R2. PHP owns the signed provider read and Rust owns the bound observation write.
+  %% status: draft
+  %% command: github:app:sync
+  %% kind: github.app_sync
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane PHP icon=gateway pill=intent tone=blue
+  %% lane GH icon=server pill=target tone=purple
+  %% lane R icon=server pill=executes tone=green
+  participant CLI as CLI / API<br/>orbit · clients
+  participant PHP as PHP Gateway<br/>App custody
+  participant GH as GitHub<br/>installations API
+  participant R as Rust Gateway<br/>private writer
+  CLI->>PHP: github:app:sync<br/>POST /github/app/sync
+  %%> Command:
+  %%> - orbit github:app:sync
+  %%> - syntax: github:app:sync [--json]
+  Note over PHP: Admit and read App
+  %%> Requirements:
+  %%> - Enforce Gateway authority and resolve registered credentials in PHP.
+  alt Gateway access and registered App
+    PHP->>GH: Read App installations<br/>App JWT · bounded pages
+    %%> How:
+    %%> - Sign in PHP. Read up to ten GET pages, ending successfully at a short page. Validate App ID and rows before writing.
+    alt Complete provider result
+      PHP->>R: Persist App observation<br/>bound App ID · public rows
+      %%> Input:
+      %%> - Send only the validated public snapshot and observation time.
+      Note over R: Compare and write App row
+      %%> How:
+      %%> - Write the observation only for the same current App, under the shared settings writer boundary.
+      R-->>PHP: Return write outcome
+      %%> Result:
+      %%> - Return committed or superseded for the bound App ID.
+      Note over PHP: Read current public view
+      %%> How:
+      %%> - Use the existing PHP public projection against current stored state.
+      PHP-->>CLI: Return stored App state
+      %%> Result:
+      %%> - Use the same public shape as App Show with this request's metadata.
+    else Provider read failed
+      PHP--xCLI: Return provider error<br/>github.unavailable
+      %%> Result:
+      %%> - Preserve the last observation. This path makes no private write.
+    end
+  else No authorized App
+    PHP--xCLI: Return request error
+    %%> Result:
+    %%> - Keep the ordinary access failures and github.app_missing for absent credentials.
+  end

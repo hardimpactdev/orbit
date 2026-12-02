@@ -1,0 +1,185 @@
+#!/bin/bash
+# Runs inside the fixture's private mount and network namespaces on nested-app-dev.
+set -euo pipefail
+umask 077
+D=$1 release=$2 owner=$3 id=$4
+base=$(cd "$(dirname "$0")"/.. && pwd)
+artifact=$base/artifacts
+source "$release/source"
+test -e "$release/php/apps/gateway/public/index.php"
+test "$owner" = php || test -x "$release/gateway"
+(cd "$release/php"; sha256sum --quiet -c ../source.sha256)
+if [[ $owner == php ]]; then
+    (cd "$release/php"; sha256sum --quiet -c ../stock-files.sha256)
+fi
+mount --make-rprivate /
+mount --bind "$D/run" /run
+mount --bind "$D/orbit-etc" /etc/orbit
+mount --bind "$D/orbit-data" /var/lib/orbit
+mount --bind "$D/markers" /data/caddy/orbit/hibernation
+mount --bind "$D/passwd" /etc/passwd
+ip link set lo up
+printf '%s\n' "$(readlink /proc/self/ns/net)" >"$D/net"
+printf '%s\n' "$(readlink /proc/self/ns/mnt)" >"$D/mount"
+echo "$$" >"$D/services.pid"
+
+cd "$release/php/apps/gateway"
+export APP_ENV=testing APP_DEBUG=false APP_URL=https://sleep-gateway.test:18443
+export ORBIT_HOME="$D/home" DB_CONNECTION=sqlite DB_DATABASE="$D/gateway.sqlite"
+export LARAVEL_STORAGE_PATH="$D/storage" APP_CONFIG_CACHE="$D/cache/config.php" APP_PACKAGES_CACHE="$D/cache/packages.php"
+export APP_SERVICES_CACHE="$D/cache/services.php" APP_ROUTES_CACHE="$D/cache/routes.php" APP_EVENTS_CACHE="$D/cache/events.php"
+export CACHE_STORE=file ORBIT_GATEWAY_QUEUE_DRIVER=database ORBIT_DOCUMENT_CLEANUP_RUNTIME=/var/lib/orbit/documents LOG_CHANNEL=stderr
+export ORBIT_EXECUTOR_POWER_ENABLED=1 ORBIT_NATS_PORT=14222
+export HOME="$D/home" XDG_DATA_HOME="$D/home/data" XDG_CONFIG_HOME="$D/home/config" XDG_CACHE_HOME="$D/home/cache"
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+trap 'for p in $(jobs -pr); do kill "$p" 2>/dev/null || true; done; wait' EXIT
+trap 'exit 143' TERM
+export APP_KEY="base64:$(openssl rand -base64 32)"
+export REDIS_HOST=127.0.0.1 REDIS_PORT=16379 REDIS_URL=redis://127.0.0.1:16379
+touch "$DB_DATABASE"
+php artisan migrate --force --no-ansi >"$D/migrate.log" 2>&1
+php "$base/proof/seed.php" fixture "$D" "$id"
+test "$(sqlite3 "$DB_DATABASE" "select count(*) from instance_runtimes where instance_id=$id and power_state='running'")" = 1
+php "$base/proof/seed.php" keys "$D" "$id"
+export ORBIT_EXECUTOR_SIGNING_KEY="$(cat "$D/signing")"
+cp "$D/public" /etc/orbit/executor/gateway.pub
+printf 'power\n' >/etc/orbit/executor/enabled
+printf '2\n' >/etc/orbit/executor/node
+printf '16\n' >/etc/orbit/executor/restore-threads
+test "$(stat -Lc "%d:%i" /var/lib/incus/unix.socket)" = "$(cat "$D/incus-socket")"
+printf 'gateway_commit=%s\ngateway_tree=%s\nsdk_tree=%s\nowner=%s\n' "$commit" "$gateway_tree" "$sdk_tree" "$owner" >"$D/artifact-identities"
+sha256sum "$artifact/orbit-agent" $(command -v php) $(command -v caddy) >>"$D/artifact-identities"
+
+launch() {
+    local service=$1
+    shift
+    "$@" </dev/null >>"$D/$service.log" 2>&1 &
+    echo "$!" >"$D/$service.pid"
+}
+wait_for() {
+    for _ in {1..100}; do
+        if "$@"; then return 0; fi
+        sleep .1
+    done
+    return 1
+}
+http() { curl --noproxy '*' -fsS --max-time 1 "$@" >/dev/null 2>&1; }
+
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=sleep-r1-fixture \
+    -addext 'subjectAltName=DNS:sleep-gateway.test,DNS:reverb.orbit' -keyout "$D/site.key" -out "$D/ca/root.pem" 2>/dev/null
+cp "$D/ca/root.pem" "$ORBIT_HOME/ca/root.pem"
+case "$owner" in
+    rust)
+        export ORBIT_ENGINE_KINDS=instance.sleep ORBIT_RUST_ENGINE_SOCKET="$D/engine.sock"
+        export SPIKE_NATS_URL=nats://127.0.0.2:14222 SPIKE_NATS_SEED_FILE="$D/gateway.seed"
+        export ORBIT_NATS_SEED="$(cat "$D/account")"
+        export SPIKE_NATIVE_DB="$D/native.sqlite"
+        php "$base/proof/seed.php" bus "$D" "$id" >"$D/nats.conf"
+        printf 'http: 127.0.0.2:18222\n' >>"$D/nats.conf"
+        launch nats "$artifact/nats-server" -c "$D/nats.conf"
+        wait_for http http://127.0.0.2:18222/varz
+        launch worker "$release/gateway" engine:worker
+        wait_for test -S "$ORBIT_RUST_ENGINE_SOCKET"
+        test "$(sha256sum "/proc/$(cat "$D/worker.pid")/exe" | cut -d' ' -f1)" = "$(cat "$release/gateway.sha256")"
+        launch consumer php artisan orbit:engine-consume
+        wait_for grep -q 'consuming receipts' "$D/consumer.log"
+        printf '{"url":"%s"}\n' "$SPIKE_NATS_URL" >/etc/orbit/executor/nats.json
+        launch wiretap php "$base/proof/wiretap.php" "$D"
+        wait_for test -f "$D/tap.ready"
+        sha256sum "/proc/$(cat "$D/worker.pid")/exe" "/proc/$(cat "$D/nats.pid")/exe" >>"$D/artifact-identities"
+        ;;
+    php)
+        export ORBIT_AGENT_DELIVERY="$artifact/manifest.json"
+        export ORBIT_GATEWAY_QUEUE_CONNECTION=sleep-valkey
+        php "$base/proof/seed.php" websocket "$D" "$id"
+        test -s "$D/websocket.json"
+        (
+            cd "$artifact/reverb"
+            unset APP_CONFIG_CACHE APP_PACKAGES_CACHE APP_SERVICES_CACHE APP_ROUTES_CACHE APP_EVENTS_CACHE
+            exec php "$base/proof/reverb.php" "$D/websocket.json"
+        ) </dev/null >"$D/reverb.log" 2>&1 &
+        echo "$!" >"$D/reverb.pid"
+        ;;
+esac
+launch executor "$artifact/orbit-agent" execute serve
+wait_for test -S /run/orbit-executor.sock
+test "$(sha256sum "/proc/$(cat "$D/executor.pid")/exe" | cut -d' ' -f1)" = 6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca
+if [[ $owner == php ]]; then
+    setpriv --reuid=61890 --regid=61890 --clear-groups test -w /run/orbit-executor.sock
+fi
+sha256sum "/proc/$(cat "$D/executor.pid")/exe" >>"$D/artifact-identities"
+
+cat >"$D/fpm.conf" <<FPM
+[global]
+error_log = $D/fpm.log
+[fixture]
+listen = $D/run/php.sock
+user = root
+group = root
+listen.owner = root
+listen.group = root
+listen.mode = 0600
+pm = static
+pm.max_children = 1
+clear_env = no
+catch_workers_output = yes
+FPM
+launch fpm php-fpm8.5 --allow-to-run-as-root --nodaemonize --fpm-config "$D/fpm.conf"
+wait_for test -S "$D/run/php.sock"
+cat >"$D/Caddyfile" <<CADDY
+{
+    admin 127.0.0.1:2019
+    persist_config off
+    auto_https disable_redirects
+}
+https://sleep-gateway.test:18443 {
+    tls $D/ca/root.pem $D/site.key
+    root * $PWD/public
+    php_fastcgi unix/$D/run/php.sock
+    log {
+        output file $D/access.jsonl
+        format json
+    }
+}
+https://reverb.orbit {
+    tls $D/ca/root.pem $D/site.key
+    reverse_proxy 127.0.0.1:18080
+}
+http://sleep-fixture.test:18081 {
+    log {
+        output file $D/guest-visits.jsonl
+        format json
+    }
+    @asleep file {
+        root /data/caddy/orbit/hibernation
+        try_files /app-instance-$id.asleep
+    }
+    route {
+        forward_auth @asleep 127.0.0.2:18443 {
+            uri /api/v1/runtime-activations/app-instance/$id
+        }
+        respond "fixture site" 200
+    }
+}
+CADDY
+launch caddy caddy run --config "$D/Caddyfile" --adapter caddyfile
+wait_for http --interface 127.0.0.2 --resolve sleep-gateway.test:18443:127.0.0.2 --cacert "$D/ca/root.pem" "$APP_URL/up"
+if [[ $owner == php ]]; then
+    launch valkey env LD_LIBRARY_PATH="$artifact/valkey-lib" "$artifact/valkey-server" --bind 127.0.0.1 --port 16379 --save '' --appendonly no
+    wait_for env LD_LIBRARY_PATH="$artifact/valkey-lib" "$artifact/valkey-cli" -p 16379 ping
+    launch queue php artisan queue:work gateway --queue=operations-prompt --sleep=1 --tries=1 --timeout=90
+    launch subscriber php artisan orbit:agent-view
+    launch peer php "$base/proof/stock-peer.php" "$D" "$artifact/orbit-agent"
+    wait_for test -f "$D/stock-peer.ready"
+    wait_for grep -qi 'connected to Reverb' "$D/subscriber.log"
+else
+    for _ in {1..30}; do
+        php "$base/proof/seed.php" report "$D" "$id" >"$D/capability.json"
+        if grep -Fq '"sleep"' "$D/capability.json"; then break; fi
+        sleep .25
+    done
+    grep -Fq '"sleep"' "$D/capability.json"
+fi
+touch "$D/ready"
+
+wait -n

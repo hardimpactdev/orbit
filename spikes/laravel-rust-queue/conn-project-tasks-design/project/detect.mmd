@@ -1,0 +1,32 @@
+sequenceDiagram
+  %% Design reference e41b21770bcdcebab1299b8476b61246484a48c5. See the paired brief for exact source blobs.
+  %% status: draft
+  %% command: project:maintenance:inspect
+  %% kind: project.detect
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=executes tone=purple
+  %% lane GH icon=server pill=target tone=amber
+  participant CLI as Caller<br/>HTTP / MCP
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>Durable worker
+  participant GH as GitHub<br/>App installation
+  CLI->>GW: maintenance:inspect ID
+  %%> Command:
+  %%> - POST /api/v1/projects/{project}/maintenance/inspect. Select an opted-in configured Project without open/admit requested.
+  Note over GW: Pin the last inspection
+  %%> How:
+  %%> - Require Tasks, same App repo, branch, policy and check. Fence the Project. Bind prior manifest hashes, sources and registry check time under the owner plan.
+  EN->>GH: Read head and tree
+  %%> How:
+  %%> - Read default branch commit, then its pinned recursive tree under contents-read App authority. Reject incomplete tree and mismatch instead of treating them as empty.
+  Note over EN: Compare policy sources
+  %%> How:
+  %%> - The checked-in policy selects paths. On the scoped unchanged, fresh case reuse retained packages, targets and advisory data. The changed or due path needs typed blob and registry evidence plus the existing planning policy.
+  Note over GW: Refresh inspection row
+  %%> Result:
+  %%> - Compare the acknowledged Project identity and persist only the fields this plan read. A failed or cancelled read retains prior inspection evidence.
+  GW-->>CLI: Read terminal inspection
+  %%> Returns:
+  %%> - Return the usual inspection summary through the ordinary asynchronous Operation read.

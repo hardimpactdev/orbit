@@ -1,0 +1,68 @@
+sequenceDiagram
+  %% Target design: Extension List R3. Bind the Activity Unix ingress pattern to a pinned Gateway reader before settings SQL.
+  %% status: draft
+  %% command: extension:list
+  %% kind: extension.list
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane PHP icon=gateway pill=intent tone=blue
+  %% lane R icon=server pill=executes tone=green
+  participant CLI as CLI / API<br/>orbit · clients
+  participant PHP as PHP Gateway<br/>ordinary ingress
+  participant R as Rust Gateway<br/>private read
+  CLI->>PHP: extension:list<br/>GET /api/v1/extensions
+  %%> Command:
+  %%> - orbit extension:list
+  %%> - syntax: extension:list [--json]
+  Note over PHP: Admit Gateway read<br/>REMOTE_ADDR · Gateway access
+  %%> Requirements:
+  %%> - RequireActiveWireGuardPeer authenticates REMOTE_ADDR. RequireNodeAccess enforces ServingNode::Gateway before selection.
+  %%> - PHP takes the request ID from EnsureRequestId and resolves provider names in registration order.
+  alt Authorized and Extension read selected
+    PHP->>R: Read extension switches<br/>catalog · DB device and inode
+    %%> Input:
+    %%> - One private GET carries the PHP-derived ordered catalog, peer, request ID and PHP-configured SQLite device and inode.
+    %%> - The Extension read is independently gated on the private firewall_ingress::serve listener. Use a 0700 directory, 0600 Unix socket and trusted PhpIngress.
+    Note over R: Check pinned DB identity<br/>named gateway connection
+    %%> Requirements:
+    %%> - Validate the private envelope and catalog. Compare both identity fields with the process pin for its retained Gateway reader before preparing settings SQL.
+    %%> - The reader was opened during matched startup on the stable regular SQLite file held for both process lifetimes.
+    alt Trusted input and matching store
+      Note over R: Read exact switch keys<br/>one bound Gateway SELECT
+      %%> How:
+      %%> - Use the pinned gateway reader. Bind scope gateway, scope ID 0 and the exact keys derived from the validated catalog.
+      alt Compatible switch rows
+        R-->>PHP: Return ordered booleans
+        %%> Result:
+        %%> - Missing and null are false. For non-null plain values, only the exact logical string '1' is true.
+        PHP-->>CLI: Return switch states<br/>data · meta · request header
+        %%> Result:
+        %%> - PHP preserves catalog order, meta.request_id and the public X-Orbit-Request-Id header.
+      else Non-null protected value
+        R-->>PHP: Decline for PHP decoding
+        %%> Result:
+        %%> - Return a typed decline alone.
+        PHP-->>CLI: Return stock outcome
+        %%> How:
+        %%> - Run the whole-list PHP reader with its stock Crypt behavior. A complete traversal costs one plus N settings SELECTs across both runtimes.
+      else Settings read fails
+        R--xPHP: Return reader error
+        %%> Result:
+        %%> - SQL or unsupported row shape fails the selected read without a map.
+        PHP--xCLI: Return API error
+        %%> Result:
+        %%> - PHP maps the selected failure into the ordinary error envelope and request-ID header.
+      end
+    else Private input or identity refused
+      R--xPHP: Return typed read refusal
+      %%> Result:
+      %%> - Unsupported catalog or store_identity_mismatch returns a selected error with zero settings reads and no values.
+      PHP--xCLI: Return API error
+      %%> Result:
+      %%> - PHP keeps the public request ID and fails the selected request.
+    end
+  else Stock route or access refusal
+    PHP-->>CLI: Return PHP outcome
+    %%> Result:
+    %%> - When the independent selector is off, PHP serves the stock list. Failed access returns its ordinary refusal before any private call.
+  end

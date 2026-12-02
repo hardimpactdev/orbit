@@ -1,0 +1,82 @@
+sequenceDiagram
+  %% status: draft
+  %% command: instance:create
+  %% kind: instance.create
+  %% Proposed Rust path. Existing raw inputs and stock bindings are pinned in create-review.md.
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  %% lane C icon=server pill=copy tone=green
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant N as app-dev Node<br/>executor
+  participant C as Container<br/>via executor
+  CLI->>GW: Create a development copy<br/>instance:create PROJECT NODE NAME
+  %%> 1. CLI, MCP instance-create and ordinary HTTP share authorized PHP ingress. Conn creation, launch, reservations and TaskStart also reach the same lifecycle admission with their own identity and fences.
+  GW->>EN: Forward authorized intent<br/>private Instance handler
+  %%> 2. Check the requested Node grant and the additional Gateway grant for an explicit database server. Derive placement, repository/branch and ready seed from the real source. Keep per-caller visibility and keyed replay.
+  Note over EN: Gate the whole create plan<br/>blocked at pin · before seed copy
+  %%> 3. Check the target Node’s reported contracts for every required resource in this clone, including stopped preparation, guarded guest env and both authenticated sessions. A missing contract ends Rust selection before reservation or any order, including the independent fetch. The path below requires the full plan.
+  opt Whole clone plan supported
+  Note over EN: Reserve clone and runtime<br/>name · address · T3 port
+  %%> 4. Under transaction recheck source/placement, branch lease, Instance and default seed. Capture its environment, desired units, routes and secrets, Node work admission, version and Instance lock. Bind Rust owner and required action/features only for a supported plan.
+  GW-->>CLI: 202 Accepted<br/>instance.create
+  %%> 5. Return the queued Operation ID and target Instance. Start is durable after commit; the public response need not wait for any host receipt.
+  GW->>EN: Deliver durable start<br/>bound create worker
+  %%> 6. The subscriber dispatches to the owner stored on the Operation. Rust signs individual NATS ORDERS and persists Node-specific RECEIPTS correlated by Operation, step and order identity. Keep fences through published work and handle repeats from stored answers.
+  par Clone and prepare the copy
+  EN->>N: Copy the seed snapshot<br/>incus.instance.ensure · stopped
+  %%> 7. Use this Project, default and admitted snapshot. Apply the source-owned config. Verify the exact take when an inner volume is copied beside it. The working tree must never point at the default's writable storage.
+  EN->>N: Set network and devices<br/>ACL · NIC · root · T3 proxy
+  %%> 8. Rust renders each resource including TCP forwarding rules. Converge the ACL and each device/rule separately. The proxy maps the admitted port to this copy. Preserve the seed-origin and network guard.
+  EN->>N: Read the copied manifest<br/>stopped guest · file.read
+  %%> 9. Check snapshot identity, converted app account, managed files, workspace clean flag, services digest and tunnel marker. An old or missing manifest needs a distinct preparation plan. Preparation depends on the copy, not the fetch.
+  EN->>N: Prepare the stopped copy<br/>gap · inventory, links, NSS, JSON
+  %%> 10. First blocked preparation after the manifest read. Remove stale managed entries from its list or inventory the stopped guest if the list is missing. Require stopped-target link creation, trust/NSS and guarded settings merges wherever the plan selects them. Read back changed files before writing the server start condition.
+  and Fetch the selected source
+  EN->>N: Fetch the branch<br/>git.fetch · Node mirror
+  %%> 11. Bind the credential privately and return the fetched commit or permitted seed-only outcome. Git mirror work is independent of the copy.
+  and Optional nested storage
+  opt Separate inner volume
+  EN->>N: Copy the inner volume<br/>incus.volume.ensure
+  %%> 12. Select the same seed take; verify size, source and ownership. On mismatch refuse before first boot. Replenishing a spare after start is optional.
+  end
+  end
+  EN->>N: Verify and boot the copy<br/>Incus read · ensure running
+  %%> 13. Join prepare and any inner-volume copy as soon as both have settled. The mirror fetch can still be in flight. Check device/config allowlist, filters and seed take, unshift when required, then boot. Verify the live hostname and managed hosts entries. Branch fetch is required only for checkout.
+  par Checkout and environment
+  EN->>C: Check out the branch<br/>guest Git · admitted SHA
+  %%> 14. Inspect the checkout mark, import missing objects from the mirror, set the branch only for a fresh checkout, then write the mark. Task worktree cleanup needs its own guarded result.
+  EN->>C: Merge guest environment<br/>gap · guarded dotenv and excludes
+  %%> 15. Guard the merge against the observed guest file. Preserve unrelated lines, apply the admitted key changes and Git exclusions, and verify owner and mode. The pin has sealed reads but no guarded guest merge. Never expose secret bytes or move an already checked out user's branch on replay.
+  and Nested clone after boot
+  opt Club key or spare needed
+  EN->>N: Deliver key or make spare<br/>independent signed resources
+  %%> 16. Verify tmpfs before writing the optional key; restart the admitted nested Gateway serve unit only when needed. A spare volume has its own default-level target and never gates a successful checkout.
+  end
+  end
+  EN->>C: Start and observe Conn<br/>unit state · HTTP environment
+  %%> 17. After checkout, converge T3/Conn only if needed. Read the actual environment ID and version at its guest loopback endpoint. Rust acts through the outer app-dev executor for every guest resource.
+  EN->>C: Issue two guest sessions<br/>gap · guest-targeted issuance
+  %%> 18. Issue distinct Gateway and Swamp tokens inside the clone, register the workspace project and write its marker. Pinned Conn actions target the host account.
+  EN->>C: Verify both guest sessions<br/>gap · authenticated scoped checks
+  %%> 19. Check each token privately against the live session endpoint for authenticated access:read and access:write. Bind the environment and expiry to the sealed registration result. A public HTTP probe cannot provide this check. Optional reservation pairing follows verification.
+  N-->>EN: Deliver sealed results<br/>order-correlated receipts
+  %%> 20. Rust opens only the private result and validates the server registration. Keep tokens out of Operation result and logs. A missing or mismatched answer cannot unblock projection.
+  EN->>C: Capture the work baseline<br/>guest Git observations
+  %%> 21. An existing baseline stays. Otherwise capture local head OIDs, stash IDs and bounded untracked names. Stock reads this after server success and before the handover. Record a read failure separately from an execution failure.
+  alt Required work and baseline succeeded
+  Note over EN: Record usable clone<br/>source_resolved · running
+  %%> 22. Commit actual checkout commit, environment facts, baseline and server registration once. The engine path leaves an unpublished address for completion. An Instance already owned by removal receives no lifecycle update.
+  Note over EN: Admit the next records<br/>completion · optional fleet
+  %%> 23. End create and transfer its lock to a new completion in one transaction. A refused completion gets a failed child ID. Conn launch admits under its cancel fence; a reservation defers until finalize. Admit a separate lock-free fleet wait only for a qualifying background result.
+  else A required step failed
+  EN->>N: Stop a created copy<br/>retained for retry or destroy
+  %%> 24. Only if the copy exists and failed during the engine run. Persist failed step/code and observed power. Baseline-only failure after a successful run retains the running clone and admits no completion.
+  end
+  CLI->>GW: Read create and completion<br/>operation:show · wait-active
+  %%> 25. Create success means the thread is usable. Follow its actual completion ID for active. Fleet readiness has its own child record and clock.
+  end

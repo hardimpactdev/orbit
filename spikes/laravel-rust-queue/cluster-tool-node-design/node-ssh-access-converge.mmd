@@ -1,0 +1,46 @@
+sequenceDiagram
+  %% Optimized R1. PHP and documentation source e41b21770bcdcebab1299b8476b61246484a48c5.
+  %% status: draft
+  %% command: node:ssh-access:converge
+  %% kind: node.ssh_access_converge
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane W icon=server pill=target tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  participant CLI as API / MCP<br/>operator request
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant W as Swamp Node<br/>SSH identity
+  participant N as Target Node<br/>executor
+  CLI->>GW: Converge Node SSH access<br/>POST · NODE
+  %%> Input:
+  %%> - The empty-body target POST and generated MCP invocation use active peer and directed target grant. The API has no dedicated Orbit CLI action in the pin.
+  Note over GW: Reuse or qualify<br/>matching access digest
+  %%> Requirements:
+  %%> - Replay the keyed request or matching queued, running or ready success. For fresh work require pinned active Linux, one exact recorded role key, non-root managed account, proven authorized_keys primitive and a pinned identity-holder login path.
+  GW->>EN: Bind access publication
+  %%> How:
+  %%> - Freeze target, key digest and owner with the shared account-file hold before any append. Require replay and fencing on the exact file and account. A fresh request outside this gate stays on its stock owner.
+  GW-->>CLI: 202 Accepted<br/>Operation data
+  %%> Result:
+  %%> - Return the new or reused receipt envelope. Reuse starts zero execution calls.
+  EN->>N: Append one managed key<br/>ORDERS · typed key append
+  %%> On the Node:
+  %%> - Replace Write the Orbit keys with a single proposed authorized-key primitive, matching key type and body, preserving comments, other lines and modes. The Mac write remains a separate stock branch.
+  N-->>EN: Deliver scoped receipt
+  %%> Result:
+  %%> - A changed or unchanged canonical key permits the login check. A known append error ends without login.
+  EN->>W: Request fresh SSH login<br/>pinned identity only
+  %%> Why:
+  %%> - The control identity holder opens a fresh host-key-pinned session as the exact account and runs true. Reused SSH connections or local file inspection cannot prove access.
+  W-->>EN: Return login evidence
+  %%> Result:
+  %%> - Use a bounded, authenticated read result. One signed mutation order and receipt and one separate pinned SSH probe on success. Probe transport capability remains open.
+  Note over EN: Project access readiness<br/>ssh_access_ready · digest
+  %%> Result:
+  %%> - Write the digest to NodeFootprint only after proven login and once per Operation. On failure keep accepted keys and the previous footprint. Reconcile ambiguous orders with the original hold and owner.
+  CLI->>GW: operation:show ID
+  %%> Input:
+  %%> - Observe status and the stock result through the authorized Operation read.

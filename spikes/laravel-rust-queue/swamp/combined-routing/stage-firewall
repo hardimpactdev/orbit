@@ -1,0 +1,27 @@
+#!/bin/bash
+# Add both firewall proofs to a fresh Activity bundle, sharing its pinned release and PHP tree.
+set -euo pipefail
+proof=spikes/laravel-rust-queue/swamp
+B=/home/orbit/activity-proof-4225
+remote() { incus exec nested-gateway -- runuser -u orbit -- "$@"; }
+candidate=$(git rev-parse HEAD)
+remote bash -ec 'test "$(tail -1 "$1/sources")" = "$2"; cd "$1"; sha256sum --quiet -c inputs.sha256; mkdir public workers' _ "$B" "$candidate"
+git archive "$candidate:$proof/routing" start probe.py workflow-fw-family-ingress.yaml | remote tar -xf - -C "$B/public"
+git archive "$candidate:$proof/worker-routing" control fx manager prepare.py probe.py workflow-fw-worker-routing.yaml | remote tar -xf - -C "$B/workers"
+git archive "$candidate:$proof" routing/start fixture | remote tar -xf - -C "$B/workers"
+remote bash -euo pipefail -c '
+cd "$1"
+for proof in public workers; do
+    # The rollback probe checks the running executable and front controller by their actual paths.
+    cp --reflink=auto rust-gateway "$proof/rust-gateway"
+    cp -a --reflink=auto candidate "$proof/php"
+done
+# Only the disposable paths change in the two published workflow definitions.
+sed "s|/home/orbit/fw-proof/routing-normal|$1/public|g" public/workflow-fw-family-ingress.yaml > repo/workflows/workflow-fw-family-ingress.yaml
+sed "s|/home/orbit/fw-proof/worker-routing|$1/workers|g" workers/workflow-fw-worker-routing.yaml > repo/workflows/workflow-fw-worker-routing.yaml
+ln -s ../repo public/repo
+ln -s ../repo workers/repo
+sed -i "s|/home/orbit/fw-proof/worker-routing|$1/workers|g" workers/fx
+python3 workers/prepare.py "$1/workers"
+sha256sum public/rust-gateway workers/rust-gateway repo/workflows/workflow-{fw-family-ingress,fw-worker-routing,activity-ingress}.yaml
+' _ "$B"

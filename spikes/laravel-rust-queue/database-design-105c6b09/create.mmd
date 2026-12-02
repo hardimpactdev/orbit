@@ -1,0 +1,63 @@
+sequenceDiagram
+  %% Candidate design from pinned PHP. See create.md.
+  %% status: draft
+  %% command: database:create
+  %% kind: database.create
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane R icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant CLI as CLI / MCP<br/>orbit · API
+  participant GW as Gateway<br/>PHP admission
+  participant R as Rust Gateway<br/>operation worker
+  participant N as Database Node<br/>signed executor
+  CLI->>GW: database:create SLUG<br/>--server=SERVER
+  %%> Command:
+  %%> - `orbit database:create SLUG --server=SERVER`
+  %%> - syntax: `orbit database:create SLUG --server=SERVER`
+  Note over GW: Select and bind plan
+  %%> Requirements:
+  %%> - Use stock standalone PostgreSQL creation, without an Instance attachment or test pool.
+  %%> - Bind the selected backend before reserving the Connection, owner role and database name under the Server hold.
+  GW-->>CLI: 202 Accepted<br/>OPERATION
+  %%> Result:
+  %%> - Return the committed Operation ID for ordinary polling.
+  GW->>R: Wake bound worker
+  %%> Inputs:
+  %%> - Load the persisted target, revision, capabilities and exact sequence. Sign one order per resource call.
+  R->>N: Read exact container<br/>docker.container.read
+  %%> How:
+  %%> - Pin the reported running image, full Docker ID and start instant.
+  R->>N: Read role and database<br/>two signed orders
+  %%> How:
+  %%> - Read the independently named role and database under the hold, and require absence or exact same-attempt evidence before creating either.
+  R->>N: Ensure the owner role<br/>postgres.role.ensure
+  %%> How:
+  %%> - Create the exact unprivileged login using a sealed SCRAM verifier. Read back attributes and journal the role OID.
+  R->>N: Ensure the database<br/>postgres.database.ensure
+  %%> How:
+  %%> - Create the exact name with the admitted owner OID and image-default locale. Read back database OID and enforce the database ACL.
+  R->>N: Set public schema ACL<br/>postgres.schema_acl.ensure
+  %%> How:
+  %%> - Revoke PUBLIC CREATE, grant the owner stock privileges and verify the ACL in the admitted database.
+  R->>N: Check owner login<br/>postgres.login.read
+  %%> How:
+  %%> - Authenticate with the sealed owner credential, verify role and database identity and return only the evidence.
+  alt Confirmed outcome
+  Note over GW,R: Project terminal result
+  %%> Result:
+  %%> - Commit the terminal active result and broadcast the admitted Connection only after matching resource and login receipts.
+  else Refusal or uncertain effect
+  Note over GW,R: Settle failure
+  %%> Result:
+  %%> - Preserve stock refusal and failure mapping and retain the recorded intent. Reconcile only exact same-attempt resources and never drop a conflicting name.
+  end
+  loop Until terminal
+  CLI->>GW: operation:show OPERATION
+  %%> How:
+  %%> - Read the authorized Operation through the normal endpoint.
+  GW-->>CLI: Status and result
+  %%> Returns:
+  %%> - Return its stock public result or bounded error.
+  end

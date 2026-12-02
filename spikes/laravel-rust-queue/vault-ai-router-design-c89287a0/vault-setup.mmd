@@ -1,0 +1,58 @@
+sequenceDiagram
+  %% Optimized R1. PHP and Existing reference e41b21770bcdcebab1299b8476b61246484a48c5. First-time setup against a private collection.
+  %% status: draft
+  %% command: vault:setup
+  %% kind: vault.setup
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane SW icon=workflow pill=executes tone=green
+  %% lane VW icon=server pill=target tone=purple
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant SW as Vault worker<br/>Gateway service
+  participant VW as Vaultwarden<br/>vault.orbit Route
+  CLI->>GW: vault:setup<br/>--url=ORIGIN --collection=NAME
+  %%> Command:
+  %%> - orbit vault:setup --url=ORIGIN --client-id=ID --client-secret-file=FILE --master-password-file=FILE --organization=NAME --collection=NAME
+  %%> - syntax: --url=ORIGIN --client-id=ID --client-secret-file=FILE --master-password-file=FILE --organization=NAME|ID --collection=NAME|ID [--idempotency-key=KEY] [--json]
+  %%> - The CLI reads secret files and submits the protected PUT /api/v1/vault inputs. MCP uses that API route.
+  Note over GW: Admit and bind setup<br/>vault lock · sealed input
+  %%> Requirements:
+  %%> - Check peer, Gateway grant, extension, active Gateway, HTTPS Orbit origin, strict inputs and request identity.
+  %%> - Freeze previous scope and publication status, then persist encrypted credentials and the bound worker under the Vault lock.
+  GW-->>CLI: 202 Accepted<br/>Operation data
+  %%> Result:
+  %%> - The current configuration stays in force through verification.
+  GW->>SW: Deliver bound work<br/>operation ID · stage
+  %%> What it does:
+  %%> - Resolve the private snapshot for this setup and open a bounded CLI session using the admitted Orbit TLS origin.
+  SW->>VW: Verify account and scope<br/>KDF · organization · collection
+  %%> Requirements:
+  %%> - Require supported PBKDF2 and the exact organization and collection. Published items pin the previous resolved IDs.
+  Note over SW: Journal the write probe<br/>identity · private payload
+  %%> What it does:
+  %%> - Bind a harmless probe to the operation, organization and collection. A retry resolves an uncertain probe before issuing any new create.
+  SW->>VW: Create harmless probe<br/>one admitted collection
+  %%> What it does:
+  %%> - Send the probe through protected stdin and capture only its identity for cleanup.
+  SW->>VW: Verify and remove probe<br/>read · delete · read absence
+  %%> What it does:
+  %%> - Read the probe in scope, permanently remove the exact ID and confirm it is absent. Log out and remove private session files.
+  alt Account verified and probe removed
+    SW-->>GW: Return safe account facts<br/>backend=configured
+    %%> Result:
+    %%> - Commit encrypted settings and verified metadata, reset verification and succeed. The next eligible minute tick can admit vault.sync.
+  else A stage fails or is stopped
+    SW--xGW: Return safe failure<br/>keep prior configuration
+    %%> Result:
+    %%> - Preserve existing settings and settle any probe through its saved identity. Release the fence after settlement.
+  end
+  loop Poll until terminal
+    CLI->>GW: operation:show ID
+    %%> What it does:
+    %%> - Follow the Operation. Vault status is a separate read.
+    GW-->>CLI: Return terminal status<br/>configuration or safe code
+    %%> Result:
+    %%> - The public result uses bounded account and collection metadata.
+  end

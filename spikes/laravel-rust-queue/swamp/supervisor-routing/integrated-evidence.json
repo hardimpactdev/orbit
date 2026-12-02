@@ -1,0 +1,411 @@
+{
+  "instance": "Beast gateway-rust-spike 4225 / nested-gateway",
+  "source": "be997979c9c6b164b1b9840517463c44d27993cb",
+  "runtime_hashes": {
+    "/lib/systemd/systemd": "a37f481da20c11ba2b5d06fcf549f3a0afdbfd903c7694411295e39f11f34234",
+    "/usr/bin/valkey-server": "2cad3c3f3d307ff1dd5d5762c7ecc5f719cf8c671a5f4cfd4b8f2878a7888582",
+    "/usr/bin/php8.5": "bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee",
+    "rust-gateway": "01676ba5af0e25c0040711b827dfc0707ad00b2499658b4c007a3fcafcfdbbda",
+    "repo/workflows/workflow-supervisor.yaml": "3fea34810d0da7254896106e5be541a9edaf1863f9da1bf8f69ea4c9d791b6f9",
+    "rehearsal/prepare.py": "49fa5be44af674f8537b937c3eb56365bd7c847970f4edd7dc2005e288b1eaf8",
+    "rehearsal/run-step": "47539ae48c1f2d8a43485c13606716c24072ad8ead5ba174227042ccbb441369",
+    "rehearsal/manager": "3583fab0a170b31b08c2318c6b404a5c3b201d34df54971a4aa2bed57b3a4f3a",
+    "rehearsal/services": "69387579f7bb2ffa4f21bad2e7f961d4a1462ce6f69b341b9a4fac41129d0d02",
+    "rehearsal/entry": "514de1be3f03faa333023568e23297e905f2e3b20e9e84148129ff0c69f7a831",
+    "rehearsal/queue-check.py": "671791a69c75af6b6208b9699af38db2da4bd99e862ce8c1a4d1fd4e22679f7f",
+    "worker-routing/control": "aacc7cc58e6e573963ce249e95661cbc5c53e30c91c03bb81450ac72916ab9d7",
+    "worker-routing/manager": "aa8aee721045eafcd9ff99f3c961745e73a36abb7b4be1fcc12f2fe78de652b3",
+    "worker-routing/probe.py": "06bcab96eba764a9932e3cae586acfe84280d64c840f09f2a67fcae10f1b3526",
+    "control": "d593929f534ec5e5da428f7e85ed467254a12c3ce7555b4f68070b37e15e1554",
+    "probe.py": "8f01496ea98a5637d431db1265d9523012a3b893e9987020723de175adc3d5a9",
+    "routing/start": "1ebc6ae92fe1fe060a8a5ac3db6d197aa5b1e3b8b35ebf59a5a8f870aa2e9f03",
+    "fx": "6bb8cdecf0b5bfa0dcdc6d2d428bb8540dac153e60eee36a3d34ff0c0763837d",
+    "fixture/holder.sh": "4e382107391f113eb9287d3a16e9f1807ff82f77ceae8cf59952d1717e6958f3",
+    "fixture/target.sh": "6b708968462d68e57884f9af274a05847dfca8aa5b4c175e06a48e37b7a1d990",
+    "fixture/fx": "5f183ec5721876f12b4b64a3577c348e3b85989c630bece895a53ff330bd9eec",
+    "engine-unit": "45d18d300f56f0e562233799a6e996e94692758805c63fb40a0c867b9f93bbe7",
+    "public/index.php": "bcda9ec38b78c7f23eed674f019467e330193cafa9b7c64d48036a8b8b04496d",
+    "app/Infrastructure/Gateway/GatewayQueueRedis.php": "53ed6bdd628be3fb37417bdef7596f495f60a5933f086fe8fe7735f6a9ce16b7",
+    "config/queue.php": "88557d1eae28d72180eea0da6e7538e9bb559de639b202a3f1d94ae44a8018e6",
+    "config/horizon.php": "0be29555c5e08d5bf182c5e42506090465d851034b9fb31ed6e84d8d52517342",
+    "app/Domain/Engine/Engine.php": "646825a956803b8859e378f2246d815b0a5aba820dfda27f4a608e3f235e5a5a",
+    "database/migrations/2027_04_02_000000_create_rust_firewall_notices.php": "f9c67fd01143954362e925d4be49cfb31df41f6a1b5dfed2771342efc7bbfead",
+    "app/Infrastructure/Engine/RustFirewallNotices.php": "f20705f4858e37ac1f73311ee2bba63558a0b8dc994f5ea4fed2b97d0f434e6a",
+    "orbit-agent": "6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca",
+    "nats-server": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66",
+    "gateway.sqlite": "d028653c1cc116eba612989f533d9afc2df1aca9b6e085e26101a4ef09bf448d",
+    "php/apps/gateway/database/migrations/2027_04_02_000000_create_rust_firewall_notices.php": "f9c67fd01143954362e925d4be49cfb31df41f6a1b5dfed2771342efc7bbfead",
+    "php/apps/gateway/database/migrations/2027_04_02_000001_create_rust_firewall_starts.php": "32d5bd51019f5117b677eb132016d186cd9b5b08bbfc42f5eb71bda030f2aa0c"
+  },
+  "native": {
+    "id": "a1d09143-7c7f-47bd-a2f3-60a22290737f",
+    "workflowId": "012a1514-eae0-435b-a825-380003e68f78",
+    "workflowName": "gateway-supervisor-routing",
+    "inputs": {
+      "fixture": "wr-sup-be9979"
+    },
+    "status": "succeeded",
+    "startedAt": "2026-12-01T19:10:57.202Z",
+    "completedAt": "2026-12-01T19:11:32.161Z"
+  },
+  "validation": {
+    "passed": 16,
+    "warnings": 0
+  },
+  "counts": {
+    "steps": 10,
+    "assertions": 5,
+    "public_mutating_operations": 3,
+    "target_orders": 3,
+    "target_receipts": 3
+  },
+  "observations": {
+    "migrations": [
+      "2027_04_02_000000_create_rust_firewall_notices ................ 14.29ms DONE",
+      "2027_04_02_000001_create_rust_firewall_starts ................. 16.78ms DONE"
+    ],
+    "verified_fixture_tables": [
+      "rust_firewall_notices",
+      "rust_firewall_starts"
+    ],
+    "initial_http": [
+      "000",
+      28
+    ],
+    "engine_subscriptions": [
+      "orbit.gw.receipts",
+      "orbit.gw.engine",
+      "$SYS.REQ.USER.AUTH"
+    ],
+    "rust_offline_start": {
+      "rust": {
+        "http": 202,
+        "id": 2,
+        "kind": "firewall.allow"
+      },
+      "rust_owner": "rust",
+      "redelivery": {
+        "num_redelivered": 1,
+        "num_ack_pending": 1,
+        "ack_floor": {
+          "consumer_seq": 0,
+          "stream_seq": 0
+        },
+        "delivered": {
+          "consumer_seq": 2,
+          "stream_seq": 1,
+          "last_active": "2026-12-01T19:11:08.566481105Z"
+        }
+      }
+    },
+    "orders_while_horizon_stopped": 0,
+    "valkey_recovery": [
+      {
+        "valkey_restart": "before",
+        "pending_job": {
+          "job_id": "98521df5-4d0f-4597-bbaa-771cb04d9f63",
+          "name": "App\\Jobs\\Operations\\StartAdmittedSwampRun",
+          "operation": 3
+        },
+        "queue": "operation-starts"
+      },
+      {
+        "valkey_restart": "after",
+        "pending_job": {
+          "job_id": "98521df5-4d0f-4597-bbaa-771cb04d9f63",
+          "name": "App\\Jobs\\Operations\\StartAdmittedSwampRun",
+          "operation": 3
+        },
+        "queue": "operation-starts"
+      }
+    ],
+    "valkey_pid": "valkey_restart_pid=22->148",
+    "queue_configuration": "valkey=9.0.4 user=gateway-queue db=1 appendonly=yes maxmemory-policy=noeviction sqlite_jobs=0",
+    "php_start": {
+      "admission": {
+        "http": 202,
+        "id": 3,
+        "kind": "process.start"
+      },
+      "process_owner": null,
+      "process": {
+        "id": 3,
+        "kind": "process.start",
+        "status": "succeeded",
+        "error_code": null,
+        "result": {
+          "ready": true,
+          "state": "active"
+        }
+      },
+      "firewall": {
+        "id": 2,
+        "kind": "firewall.allow",
+        "status": "queued",
+        "error_code": null,
+        "result": null
+      },
+      "process_order": [
+        {
+          "operation": "3:converge",
+          "action": "systemd.unit.ensure",
+          "target": "2:process-1"
+        }
+      ],
+      "process_receipt": [
+        {
+          "operation": "3:converge",
+          "action": "systemd.unit.ensure",
+          "target": "2:process-1",
+          "status": "applied",
+          "changes": 2
+        }
+      ],
+      "php_replay": {
+        "http": 202,
+        "id": 3,
+        "kind": "process.start"
+      }
+    },
+    "worker_crash_after_order": {
+      "firewall_orders": [
+        {
+          "operation": "2:ensure-0",
+          "action": "ufw.ensure_rule",
+          "target": "2"
+        }
+      ],
+      "receipts": 0
+    },
+    "worker_restart": {
+      "systemd_restarted_worker": true,
+      "before": {
+        "Id": "proof-worker.service",
+        "ActiveState": "active",
+        "SubState": "running",
+        "Type": "simple",
+        "Restart": "always",
+        "RestartUSec": "2s",
+        "MainPID": "252",
+        "NRestarts": "0",
+        "User": "orbit"
+      },
+      "after": {
+        "Id": "proof-worker.service",
+        "ActiveState": "active",
+        "SubState": "running",
+        "Type": "simple",
+        "Restart": "always",
+        "RestartUSec": "2s",
+        "MainPID": "265",
+        "NRestarts": "1",
+        "User": "orbit"
+      }
+    },
+    "rust_completion": {
+      "operation": {
+        "id": 2,
+        "kind": "firewall.allow",
+        "status": "succeeded",
+        "error_code": null,
+        "result": {
+          "backend": "active"
+        }
+      },
+      "replay": {
+        "http": 202,
+        "id": 2,
+        "kind": "firewall.allow"
+      },
+      "firewall_order": [
+        {
+          "operation": "2:ensure-0",
+          "action": "ufw.ensure_rule",
+          "target": "2"
+        }
+      ],
+      "firewall_receipt": [
+        {
+          "operation": "2:ensure-0",
+          "action": "ufw.ensure_rule",
+          "target": "2",
+          "status": "applied",
+          "changes": 2
+        }
+      ],
+      "after_http": [
+        "200",
+        0
+      ],
+      "operations": 2,
+      "final_durables": {
+        "gateway-receipts": {
+          "num_redelivered": 0,
+          "num_ack_pending": 0,
+          "ack_floor": {
+            "consumer_seq": 4,
+            "stream_seq": 2,
+            "last_active": "2026-12-01T19:11:28.384924971Z"
+          },
+          "delivered": {
+            "consumer_seq": 4,
+            "stream_seq": 2,
+            "last_active": "2026-12-01T19:11:28.355565225Z"
+          }
+        },
+        "gateway-engine": {
+          "num_redelivered": 0,
+          "num_ack_pending": 0,
+          "ack_floor": {
+            "consumer_seq": 20,
+            "stream_seq": 2,
+            "last_active": "2026-12-01T19:11:25.654536263Z"
+          },
+          "delivered": {
+            "consumer_seq": 20,
+            "stream_seq": 2,
+            "last_active": "2026-12-01T19:11:25.63450469Z"
+          }
+        }
+      }
+    },
+    "php_remove": {
+      "operation": {
+        "id": 4,
+        "kind": "firewall.remove",
+        "status": "succeeded",
+        "error_code": null,
+        "result": {
+          "backend": "absent"
+        }
+      },
+      "owner": null,
+      "orders": [
+        {
+          "operation": "4:ensure-0",
+          "action": "ufw.ensure_rule",
+          "target": "2"
+        }
+      ],
+      "receipts": [
+        {
+          "operation": "4:ensure-0",
+          "action": "ufw.ensure_rule",
+          "target": "2",
+          "status": "applied",
+          "changes": 2
+        }
+      ],
+      "after_remove_http": [
+        "000",
+        28
+      ],
+      "operations": 3,
+      "rust_ingress": [
+        [
+          "POST",
+          "/api/v1/nodes/2/firewall-rules/allow",
+          "10.231.0.1",
+          202
+        ]
+      ]
+    },
+    "horizon_jobs": [
+      {
+        "job_id": "67f18c55-0137-4881-93a3-4027f9eba1d8",
+        "name": "App\\Jobs\\Operations\\StartAdmittedSwampRun",
+        "operation": 4
+      },
+      {
+        "job_id": "98521df5-4d0f-4597-bbaa-771cb04d9f63",
+        "name": "App\\Jobs\\Operations\\StartAdmittedSwampRun",
+        "operation": 3
+      }
+    ],
+    "cleanup": [
+      "down wr-sup-be9979 left=0"
+    ],
+    "stage_removed": true,
+    "host_firewall_digests_before_and_after": [
+      "iptables=b725cdc4bb7510740dde05542ad22fad8023fd1f6a29d8034ee9d2e7dec1cc0a",
+      "ip6tables=7f121bd59a4dd652ad1ccee032298fe353fe3d1b8de10b091e1acd423e689507",
+      "9fe7beb2c03814c2c257d55e5b4174897b73a6f2d1dec44fb8382b90fbc92c2b  /etc/ufw/user.rules",
+      "cabf9bc262ec1056661aab9a96b672de832209fc2f89c3f1034e517363b97702  /etc/ufw/user6.rules"
+    ]
+  },
+  "steps": {
+    "launch": {
+      "job": "supervision",
+      "passed": true,
+      "native_result": {
+        "dataId": "a78989ff-fe16-4387-ae32-4d4bf051cdbb",
+        "version": 1
+      },
+      "stdout_sha256": "0778b6accd733ac505720c81faf191fb5da6785cb68e91212682bc9353ee0c6e"
+    },
+    "ready": {
+      "job": "supervision",
+      "passed": true,
+      "assert": "steps.launch.outputs.stdout.contains(\"Type=notify\") && steps.launch.outputs.stdout.contains(\"proof-horizon.service\") && steps.launch.outputs.stdout.contains('\"one_php_subscriber\": true')"
+    },
+    "outage": {
+      "job": "supervision",
+      "passed": true,
+      "native_result": {
+        "dataId": "8acb0d67-cec1-467e-9929-1b0619b5718a",
+        "version": 1
+      },
+      "stdout_sha256": "15ca0f545844a55477313bfc9d4533d65dea14ddf01376ed1fd829c3fbd2aa80"
+    },
+    "independent": {
+      "job": "supervision",
+      "passed": true,
+      "assert": "steps.outage.outputs.stdout.contains(\"systemd.unit.ensure\") && steps.outage.outputs.stdout.contains(\"maxmemory-policy=noeviction\") && steps.outage.outputs.stdout.contains('\"num_ack_pending\": 1') && steps.outage.outputs.stdout.contains(\"operation-starts\")"
+    },
+    "crash": {
+      "job": "supervision",
+      "passed": true,
+      "native_result": {
+        "dataId": "5ec198e9-5032-4c9c-ad49-cf727eceb71e",
+        "version": 1
+      },
+      "stdout_sha256": "2619b0eac364e12af447d2c7496b80caca3da4a37a7c1e5cef9667ad48300657"
+    },
+    "recovered": {
+      "job": "supervision",
+      "passed": true,
+      "assert": "steps.crash.outputs.stdout.contains('\"systemd_restarted_worker\": true') && steps.crash.outputs.stdout.contains('\"after_http\": [\"200\", 0]') && steps.crash.outputs.stdout.contains('\"operations\": 2')"
+    },
+    "rollback": {
+      "job": "supervision",
+      "passed": true,
+      "native_result": {
+        "dataId": "a30bb01f-bebb-44db-ad86-6017028f2c26",
+        "version": 1
+      },
+      "stdout_sha256": "8640b627cbdf6882628147b3a530f03d895039e2c5fad0c330fe07917381954d"
+    },
+    "removed": {
+      "job": "supervision",
+      "passed": true,
+      "assert": "steps.rollback.outputs.stdout.contains('\"operations\": 3') && steps.rollback.outputs.stdout.contains('\"after_remove_http\": [\"000\", 28]') && steps.rollback.outputs.stdout.contains(\"sqlite_jobs=0\")"
+    },
+    "down": {
+      "job": "cleanup",
+      "passed": true,
+      "native_result": {
+        "dataId": "7af4e492-8883-4e94-8ef3-a80eb16f784a",
+        "version": 1
+      },
+      "stdout_sha256": "4f7174f7851e619a7d62b5683c2955fd5e316c02b89da63c46d451f68d1ef526"
+    },
+    "clean": {
+      "job": "cleanup",
+      "passed": true,
+      "assert": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\""
+    }
+  },
+  "history_sha256": "03bc10fdd3f7566ac1dcc162e2dbc3a5c02f9b5930a6408bba5b9e4219845902",
+  "history": "nested-gateway:/home/orbit/supervisor-proof-history/a1d09143-7c7f-47bd-a2f3-60a22290737f/repo",
+  "scope": "One local Gateway, one executor-equipped target, adapted systemd units, restricted queue account on loopback Valkey. Graceful Valkey restart and forced Rust worker loss."
+}

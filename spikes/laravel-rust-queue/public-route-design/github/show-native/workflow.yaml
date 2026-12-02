@@ -1,0 +1,22 @@
+id: 23262aa9-5b13-46a6-91d5-3ad0f02ecbf9
+name: github-app-show-r3-pair
+version: 1
+description: Compare one stock and one selected GitHub App Show GET with stable synthetic settings through ordinary WireGuard admission.
+jobs:
+- name: comparison
+  steps:
+  - name: ordinary-get-pair
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: github-app-show-r3-pair
+      methodName: execute
+      inputs:
+        run: '/home/orbit/github-app-show-r3-b25a62/tools/pair'
+  - name: verified-and-disposed
+    dependsOn: [{step: ordinary-get-pair, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["ordinary-get-pair"].outputs.stdout.contains("fixture_disposed=yes listener_gone=yes")'
+      message: Both ordinary reads passed and cleanup removed the fixture and listener.
+      severity: high

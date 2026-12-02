@@ -1,0 +1,62 @@
+#!/bin/bash
+# Run only with the native reservation and a pinned executable from the matched source.
+set -euo pipefail
+source /etc/orbit/instance
+[[ $ORBIT_INSTANCE_ID == 4225 && $ORBIT_NODE == beast ]]
+cd "$(git rev-parse --show-toplevel)"
+stock=12e31ef8ce39ace868fe9f44cd52f7fceba54c3a
+approval=35adda7d930a41965bc3d1434cf5f7da525f4ff2
+design=b25a62210e2eac4d00f2949699f348b0837124c3
+chart=e14406c4bb417c839ac5971f319ab46a708b6206
+brief=afad23d9841590df3fb86f67bd40f7d3c898ae13
+review=685dd841d9479181910e7c2011e12988bb38b25e
+path=spikes/laravel-rust-queue/public-route-design/github
+matched=$(git rev-parse "${1:?matched candidate source}^{commit}")
+fixture=$(git rev-parse "${2:?fixture commit}^{commit}")
+binary=$(realpath "${3:?pinned executable}")
+sha=${4:?pinned executable SHA-256}
+[[ -x $binary && $binary == /home/agent/* && $sha =~ ^[0-9a-f]{64}$ ]]
+[[ $(git rev-parse "$matched^") == "$stock" ]]
+[[ $(git rev-parse "$design:$path/app-show-r3.mmd") == "$chart" ]]
+[[ $(git rev-parse "$design:$path/app-show-r3.md") == "$brief" ]]
+git cat-file -e "$approval^{commit}"
+git cat-file -e "$review^{commit}"
+printf '%s  %s\n' "$sha" "$binary" | sha256sum --quiet -c -
+base=/home/orbit/github-app-show-r3-b25a62
+remote() { sudo -n incus exec nested-gateway -- runuser -u orbit -- "$@"; }
+remote mkdir -m700 "$base"
+remote mkdir "$base"/{stock,rust,tools}
+git archive "$stock" apps/gateway packages/php-sdk | remote tar -xf - -C "$base/stock"
+git archive "$matched" apps/gateway packages/php-sdk | remote tar -xf - -C "$base/rust"
+git archive "$fixture:$path/show-native" | remote tar -xf - -C "$base/tools"
+remote sh -ec 'umask 077; cat >"$1/rust-gateway"; chmod 500 "$1/rust-gateway"' sh "$base" <"$binary"
+jq -n --arg approval "$approval" --arg design "$design" --arg chart "$chart" --arg brief "$brief" --arg review "$review" \
+    --arg stock "$stock" --arg candidate "$matched" --arg fixture "$fixture" --arg sha "$sha" \
+    '{approval:$approval,design:$design,chart:$chart,brief:$brief,review:$review,stock_php:$stock,matched_candidate:$candidate,fixture:$fixture,rust_sha256:$sha}' | \
+    remote sh -ec 'umask 077; cat >"$1/sources.json"' sh "$base"
+remote bash -euc '
+    cd "$1"
+    command -v swamp
+    test -r /home/orbit/.config/swamp/api-key
+    test -r /home/orbit/.orbit/ssh/id_ed25519
+    dependency=/home/orbit/orbit/apps/gateway
+    for owner in stock rust; do
+        gw=$PWD/$owner/apps/gateway
+        cmp "$gw/composer.lock" "$dependency/composer.lock"
+        mkdir "$gw/vendor"
+        for entry in "$dependency"/vendor/*; do
+            case "${entry##*/}" in
+                composer|autoload.php) cp -a "$entry" "$gw/vendor/" ;;
+                *) ln -s "$entry" "$gw/vendor/" ;;
+            esac
+        done
+    done
+    printf "%s  rust-gateway\n" "$2" | sha256sum --quiet -c -
+    sha256sum sources.json rust-gateway tools/{pair,observe.php,compare.py,workflow.yaml} \
+        {stock,rust}/apps/gateway/{public/index.php,bootstrap/app.php,config/orbit.php,routes/api/github.php,app/Actions/GitHub/ShowGitHubAppAction.php} \
+        rust/apps/gateway/app/Infrastructure/GitHub/RustGitHubAppShow.php >sources.sha256
+    export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
+    export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
+    swamp repo init repo --tool none --no-vault --json
+    cp tools/workflow.yaml repo/workflows/workflow-github-app-show-r3-pair.yaml
+' bash "$base" "$sha"

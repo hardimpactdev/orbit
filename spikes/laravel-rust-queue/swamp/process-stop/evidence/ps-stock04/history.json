@@ -1,0 +1,402 @@
+{
+  "id": "b0f93238-abb9-475b-ae56-574b78bc9284",
+  "workflowId": "b714df3c-a59f-4323-bffd-acb95ab9a027",
+  "workflowName": "process-stop",
+  "inputs": {
+    "fixture": "ps-stock04",
+    "owner": "php",
+    "release": "stock"
+  },
+  "status": "failed",
+  "jobs": [
+    {
+      "name": "setup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "launch",
+          "status": "succeeded",
+          "startedAt": "2026-12-01T22:48:12.523Z",
+          "completedAt": "2026-12-01T22:48:19.453Z",
+          "duration": 6930,
+          "dataArtifacts": [
+            {
+              "dataId": "a96b3558-ce80-4447-9017-5eaec72440d5",
+              "name": "result",
+              "version": 1,
+              "tags": {
+                "type": "resource",
+                "specName": "result",
+                "modelName": "ps-launch-ps-stock04",
+                "source": "step-output",
+                "workflow": "process-stop",
+                "workflowId": "b714df3c-a59f-4323-bffd-acb95ab9a027",
+                "workflowRunId": "b0f93238-abb9-475b-ae56-574b78bc9284",
+                "job": "setup",
+                "step": "launch",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "resource"
+              },
+              "attributes": {
+                "exitCode": 0,
+                "executedAt": "2026-12-01T22:48:19.196Z",
+                "command": "/home/orbit/ps-stop-0454/proof/run-step \"$N\" \"$O\" \"$R\" setup",
+                "durationMs": 6616,
+                "stdout": "commit=0517c52bf0120bfbaa7bc8259ae76aa00abf86a4\ngateway_tree=aaf574d9e0e32e9f820fed0fcf29ac2ea6e135a7\nsdk_tree=91eb4cf5199ceab2c16861020f374b44fdc13827\nefb480c37b0b58df606c608bbe1c35bfee17f64a535ddb4f10fe2fb4a45534b8  ../source.sha256\nbcda9ec38b78c7f23eed674f019467e330193cafa9b7c64d48036a8b8b04496d  apps/gateway/public/index.php\n6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-agent\n33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66  /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/nats-server\nd4b2efb2a2a436a058d149c1a4e7223bfcc38b76d2328abc18915b8584ef099b  /home/orbit/ps-stop-0454/proof/stop.mmd\n30363de73394fc13538604f53f294fdb0fcbb83a5dcd2ffc04750a7f2ed27b38  /home/orbit/ps-stop-0454/repo/workflows/workflow-process-stop.yaml\nexecutor_artifact={\"binary_source_commit\":\"78bce7ff12126d5fce1b2d4ff2fdbcbf836558c9\",\"sha256\":\"6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca\"}\nready ps-stock04{\"php_consumer_count\": 1, \"executor_connection_count\": 1, \"executor_ip\": \"10.231.0.2\", \"executor_name\": null}\nphp_front_controller=/home/orbit/ps-stop-0454/stock/php/apps/gateway/public/index.php\nnats 33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66  /proc/113/exe\nfpm 2a36e347a080a2bd774ae499ac744e86111899b611c24aaf9e54d6c6b1addab0  /proc/132/exe\nconsumer bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee  /proc/124/exe\nqueue bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee  /proc/125/exe\ntap 01676ba5af0e25c0040711b827dfc0707ad00b2499658b4c007a3fcafcfdbbda  /proc/126/exe\n6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  /proc/13/exe\n6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  /usr/local/bin/orbit-agent",
+                "stderr": "Created symlink '/etc/systemd/system/multi-user.target.wants/orbit-process-1-chart-worker.service' → '/etc/systemd/system/orbit-process-1-chart-worker.service'.\nsh: 0: getcwd() failed: No such file or directory"
+              }
+            },
+            {
+              "dataId": "492683e4-9628-4771-b66f-b97720b89ed6",
+              "name": "log",
+              "version": 1,
+              "tags": {
+                "type": "file",
+                "specName": "log",
+                "modelName": "ps-launch-ps-stock04",
+                "source": "step-output",
+                "workflow": "process-stop",
+                "workflowId": "b714df3c-a59f-4323-bffd-acb95ab9a027",
+                "workflowRunId": "b0f93238-abb9-475b-ae56-574b78bc9284",
+                "job": "setup",
+                "step": "launch",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "file"
+              }
+            },
+            {
+              "dataId": "ff8b7248-3e32-486c-a72c-d2b0297a9a85",
+              "name": "report-swamp-method-summary",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "ps-launch-ps-stock04"
+              }
+            },
+            {
+              "dataId": "ae65f8a6-3890-455f-9080-2083ee3d175d",
+              "name": "report-swamp-method-summary-json",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "ps-launch-ps-stock04"
+              }
+            }
+          ],
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-01T22:48:19.196Z",
+            "command": "/home/orbit/ps-stop-0454/proof/run-step \"$N\" \"$O\" \"$R\" setup",
+            "durationMs": 6616,
+            "stdout": "commit=0517c52bf0120bfbaa7bc8259ae76aa00abf86a4\ngateway_tree=aaf574d9e0e32e9f820fed0fcf29ac2ea6e135a7\nsdk_tree=91eb4cf5199ceab2c16861020f374b44fdc13827\nefb480c37b0b58df606c608bbe1c35bfee17f64a535ddb4f10fe2fb4a45534b8  ../source.sha256\nbcda9ec38b78c7f23eed674f019467e330193cafa9b7c64d48036a8b8b04496d  apps/gateway/public/index.php\n6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-agent\n33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66  /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/nats-server\nd4b2efb2a2a436a058d149c1a4e7223bfcc38b76d2328abc18915b8584ef099b  /home/orbit/ps-stop-0454/proof/stop.mmd\n30363de73394fc13538604f53f294fdb0fcbb83a5dcd2ffc04750a7f2ed27b38  /home/orbit/ps-stop-0454/repo/workflows/workflow-process-stop.yaml\nexecutor_artifact={\"binary_source_commit\":\"78bce7ff12126d5fce1b2d4ff2fdbcbf836558c9\",\"sha256\":\"6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca\"}\nready ps-stock04{\"php_consumer_count\": 1, \"executor_connection_count\": 1, \"executor_ip\": \"10.231.0.2\", \"executor_name\": null}\nphp_front_controller=/home/orbit/ps-stop-0454/stock/php/apps/gateway/public/index.php\nnats 33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66  /proc/113/exe\nfpm 2a36e347a080a2bd774ae499ac744e86111899b611c24aaf9e54d6c6b1addab0  /proc/132/exe\nconsumer bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee  /proc/124/exe\nqueue bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee  /proc/125/exe\ntap 01676ba5af0e25c0040711b827dfc0707ad00b2499658b4c007a3fcafcfdbbda  /proc/126/exe\n6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  /proc/13/exe\n6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  /usr/local/bin/orbit-agent",
+            "stderr": "Created symlink '/etc/systemd/system/multi-user.target.wants/orbit-process-1-chart-worker.service' → '/etc/systemd/system/orbit-process-1-chart-worker.service'.\nsh: 0: getcwd() failed: No such file or directory"
+          }
+        }
+      ],
+      "startedAt": "2026-12-01T22:48:12.522Z",
+      "completedAt": "2026-12-01T22:48:19.458Z",
+      "duration": 6936
+    },
+    {
+      "name": "stop",
+      "status": "failed",
+      "steps": [
+        {
+          "name": "read-before",
+          "status": "succeeded",
+          "startedAt": "2026-12-01T22:48:19.463Z",
+          "completedAt": "2026-12-01T22:48:20.212Z",
+          "duration": 749,
+          "dataArtifacts": [
+            {
+              "dataId": "a694af1e-0509-4f83-b761-8b9b19403888",
+              "name": "result",
+              "version": 1,
+              "tags": {
+                "type": "resource",
+                "specName": "result",
+                "modelName": "ps-before-ps-stock04",
+                "source": "step-output",
+                "workflow": "process-stop",
+                "workflowId": "b714df3c-a59f-4323-bffd-acb95ab9a027",
+                "workflowRunId": "b0f93238-abb9-475b-ae56-574b78bc9284",
+                "job": "stop",
+                "step": "read-before",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "resource"
+              },
+              "attributes": {
+                "exitCode": 0,
+                "executedAt": "2026-12-01T22:48:20.140Z",
+                "command": "/home/orbit/ps-stop-0454/proof/run-step \"$N\" \"$O\" \"$R\" before",
+                "durationMs": 633,
+                "stdout": "LoadState=loaded\nActiveState=active\nUnitFileState=enabled\nInvocationID=e500c0c0a2064a94b8339411136666a1\nMainPID=39\n{\"process_id\": 1, \"node_id\": 2, \"process\": [\"chart-worker\", \"systemd\", \"running\", \"active\", \"app-dev\", \"linux\", \"active\", \"active\"], \"competing_operations\": 0, \"attached_endpoints\": 0, \"attached_routes\": 0}",
+                "stderr": ""
+              }
+            },
+            {
+              "dataId": "7302c45c-67bb-4074-8063-c3b2253fc402",
+              "name": "log",
+              "version": 1,
+              "tags": {
+                "type": "file",
+                "specName": "log",
+                "modelName": "ps-before-ps-stock04",
+                "source": "step-output",
+                "workflow": "process-stop",
+                "workflowId": "b714df3c-a59f-4323-bffd-acb95ab9a027",
+                "workflowRunId": "b0f93238-abb9-475b-ae56-574b78bc9284",
+                "job": "stop",
+                "step": "read-before",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "file"
+              }
+            },
+            {
+              "dataId": "10b9e576-487b-43c0-aebb-7a1a60e2bcf3",
+              "name": "report-swamp-method-summary",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "ps-before-ps-stock04"
+              }
+            },
+            {
+              "dataId": "f0f2be2e-d1a6-444e-91c2-78e6a26c64dd",
+              "name": "report-swamp-method-summary-json",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "ps-before-ps-stock04"
+              }
+            }
+          ],
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-01T22:48:20.140Z",
+            "command": "/home/orbit/ps-stop-0454/proof/run-step \"$N\" \"$O\" \"$R\" before",
+            "durationMs": 633,
+            "stdout": "LoadState=loaded\nActiveState=active\nUnitFileState=enabled\nInvocationID=e500c0c0a2064a94b8339411136666a1\nMainPID=39\n{\"process_id\": 1, \"node_id\": 2, \"process\": [\"chart-worker\", \"systemd\", \"running\", \"active\", \"app-dev\", \"linux\", \"active\", \"active\"], \"competing_operations\": 0, \"attached_endpoints\": 0, \"attached_routes\": 0}",
+            "stderr": ""
+          }
+        },
+        {
+          "name": "eligible-running-unit",
+          "status": "failed",
+          "error": "Invalid expression: Invalid regular expression: (?m)^InvocationID=[0-9a-f]{32}$\n\n>    1 | steps[\"read-before\"].outputs.stdout.contains(\"LoadState=loaded\\n\") && steps[\"read-before\"].outputs.stdout.contains(\"ActiveState=active\\n\") && steps[\"read-before\"].outputs.stdout.contains(\"UnitFileState=enabled\\n\") && steps[\"read-before\"].outputs.stdout.matches(\"(?m)^MainPID=[1-9][0-9]*$\") && steps[\"read-before\"].outputs.stdout.matches(\"(?m)^InvocationID=[0-9a-f]{32}$\") && steps[\"read-before\"].outputs.stdout.contains('\"competing_operations\": 0, \"attached_endpoints\": 0, \"attached_routes\": 0')\n                                                                                                                                                                                                                                                                                                              ^",
+          "startedAt": "2026-12-01T22:48:20.221Z",
+          "completedAt": "2026-12-01T22:48:20.228Z",
+          "duration": 7,
+          "assertResult": {
+            "passed": false,
+            "expr": "steps[\"read-before\"].outputs.stdout.contains(\"LoadState=loaded\\n\") && steps[\"read-before\"].outputs.stdout.contains(\"ActiveState=active\\n\") && steps[\"read-before\"].outputs.stdout.contains(\"UnitFileState=enabled\\n\") && steps[\"read-before\"].outputs.stdout.matches(\"(?m)^MainPID=[1-9][0-9]*$\") && steps[\"read-before\"].outputs.stdout.matches(\"(?m)^InvocationID=[0-9a-f]{32}$\") && steps[\"read-before\"].outputs.stdout.contains('\"competing_operations\": 0, \"attached_endpoints\": 0, \"attached_routes\": 0')",
+            "message": "Invalid expression: Invalid regular expression: (?m)^InvocationID=[0-9a-f]{32}$\n\n>    1 | steps[\"read-before\"].outputs.stdout.contains(\"LoadState=loaded\\n\") && steps[\"read-before\"].outputs.stdout.contains(\"ActiveState=active\\n\") && steps[\"read-before\"].outputs.stdout.contains(\"UnitFileState=enabled\\n\") && steps[\"read-before\"].outputs.stdout.matches(\"(?m)^MainPID=[1-9][0-9]*$\") && steps[\"read-before\"].outputs.stdout.matches(\"(?m)^InvocationID=[0-9a-f]{32}$\") && steps[\"read-before\"].outputs.stdout.contains('\"competing_operations\": 0, \"attached_endpoints\": 0, \"attached_routes\": 0')\n                                                                                                                                                                                                                                                                                                              ^",
+            "severity": "high",
+            "error": "Invalid expression: Invalid regular expression: (?m)^InvocationID=[0-9a-f]{32}$\n\n>    1 | steps[\"read-before\"].outputs.stdout.contains(\"LoadState=loaded\\n\") && steps[\"read-before\"].outputs.stdout.contains(\"ActiveState=active\\n\") && steps[\"read-before\"].outputs.stdout.contains(\"UnitFileState=enabled\\n\") && steps[\"read-before\"].outputs.stdout.matches(\"(?m)^MainPID=[1-9][0-9]*$\") && steps[\"read-before\"].outputs.stdout.matches(\"(?m)^InvocationID=[0-9a-f]{32}$\") && steps[\"read-before\"].outputs.stdout.contains('\"competing_operations\": 0, \"attached_endpoints\": 0, \"attached_routes\": 0')\n                                                                                                                                                                                                                                                                                                              ^"
+          }
+        },
+        {
+          "name": "post-and-poll",
+          "status": "skipped",
+          "completedAt": "2026-12-01T22:48:20.233Z",
+          "skipReason": {
+            "kind": "dependency"
+          }
+        },
+        {
+          "name": "accepted",
+          "status": "skipped",
+          "completedAt": "2026-12-01T22:48:20.239Z",
+          "skipReason": {
+            "kind": "dependency"
+          }
+        },
+        {
+          "name": "terminal-and-listed",
+          "status": "skipped",
+          "completedAt": "2026-12-01T22:48:20.243Z",
+          "skipReason": {
+            "kind": "dependency"
+          }
+        },
+        {
+          "name": "read-after",
+          "status": "skipped",
+          "completedAt": "2026-12-01T22:48:20.245Z",
+          "skipReason": {
+            "kind": "dependency"
+          }
+        },
+        {
+          "name": "inactive-disabled-unit",
+          "status": "skipped",
+          "completedAt": "2026-12-01T22:48:20.247Z",
+          "skipReason": {
+            "kind": "dependency"
+          }
+        },
+        {
+          "name": "correlate",
+          "status": "skipped",
+          "completedAt": "2026-12-01T22:48:20.249Z",
+          "skipReason": {
+            "kind": "dependency"
+          }
+        },
+        {
+          "name": "signed-order-and-receipt",
+          "status": "skipped",
+          "completedAt": "2026-12-01T22:48:20.252Z",
+          "skipReason": {
+            "kind": "dependency"
+          }
+        }
+      ],
+      "startedAt": "2026-12-01T22:48:19.463Z",
+      "completedAt": "2026-12-01T22:48:20.254Z",
+      "duration": 791
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "down",
+          "status": "succeeded",
+          "startedAt": "2026-12-01T22:48:20.262Z",
+          "completedAt": "2026-12-01T22:48:21.983Z",
+          "duration": 1721,
+          "dataArtifacts": [
+            {
+              "dataId": "3a00a4df-2b5a-406d-9140-3ec777ad8cd2",
+              "name": "result",
+              "version": 1,
+              "tags": {
+                "type": "resource",
+                "specName": "result",
+                "modelName": "ps-down-ps-stock04",
+                "source": "step-output",
+                "workflow": "process-stop",
+                "workflowId": "b714df3c-a59f-4323-bffd-acb95ab9a027",
+                "workflowRunId": "b0f93238-abb9-475b-ae56-574b78bc9284",
+                "job": "cleanup",
+                "step": "down",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "resource"
+              },
+              "attributes": {
+                "exitCode": 0,
+                "executedAt": "2026-12-01T22:48:21.798Z",
+                "command": "/home/orbit/ps-stop-0454/proof/run-step \"$N\" \"$O\" \"$R\" cleanup",
+                "durationMs": 1469,
+                "stdout": "down ps-stock04 left=0 unit=not-found",
+                "stderr": ""
+              }
+            },
+            {
+              "dataId": "e1c317a1-90c3-4f4c-bb0f-b875c38b1245",
+              "name": "log",
+              "version": 1,
+              "tags": {
+                "type": "file",
+                "specName": "log",
+                "modelName": "ps-down-ps-stock04",
+                "source": "step-output",
+                "workflow": "process-stop",
+                "workflowId": "b714df3c-a59f-4323-bffd-acb95ab9a027",
+                "workflowRunId": "b0f93238-abb9-475b-ae56-574b78bc9284",
+                "job": "cleanup",
+                "step": "down",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "file"
+              }
+            },
+            {
+              "dataId": "bcf46eb2-55ca-484a-8186-e8524a795644",
+              "name": "report-swamp-method-summary",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "ps-down-ps-stock04"
+              }
+            },
+            {
+              "dataId": "5ed9bc8c-0786-4db7-996e-792bf3867c9e",
+              "name": "report-swamp-method-summary-json",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "ps-down-ps-stock04"
+              }
+            }
+          ],
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-01T22:48:21.798Z",
+            "command": "/home/orbit/ps-stop-0454/proof/run-step \"$N\" \"$O\" \"$R\" cleanup",
+            "durationMs": 1469,
+            "stdout": "down ps-stock04 left=0 unit=not-found",
+            "stderr": ""
+          }
+        },
+        {
+          "name": "cleaned",
+          "status": "succeeded",
+          "startedAt": "2026-12-01T22:48:21.987Z",
+          "completedAt": "2026-12-01T22:48:21.996Z",
+          "duration": 9,
+          "assertResult": {
+            "passed": true,
+            "expr": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0 unit=not-found\" || (steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0 unit=fixture-not-created\")",
+            "message": "The disposable unit, private files and namespace must be gone.",
+            "severity": "high"
+          }
+        }
+      ],
+      "startedAt": "2026-12-01T22:48:20.261Z",
+      "completedAt": "2026-12-01T22:48:22.000Z",
+      "duration": 1739
+    }
+  ],
+  "startedAt": "2026-12-01T22:48:12.323Z",
+  "completedAt": "2026-12-01T22:48:22.013Z",
+  "duration": 9690,
+  "path": "/home/orbit/ps-stop-0454/repo/.swamp/workflow-runs/b714df3c-a59f-4323-bffd-acb95ab9a027/workflow-run-b0f93238-abb9-475b-ae56-574b78bc9284.yaml",
+  "workflowDataArtifacts": [
+    {
+      "dataId": "7a7e1b43-e544-4b18-8830-e716196d421d",
+      "name": "report-swamp-workflow-summary",
+      "version": 4,
+      "tags": {
+        "type": "report",
+        "reportName": "@swamp/workflow-summary",
+        "reportScope": "workflow",
+        "modelName": "process-stop"
+      }
+    },
+    {
+      "dataId": "c9f6721b-7d87-480d-ad3f-bd797838c2d0",
+      "name": "report-swamp-workflow-summary-json",
+      "version": 4,
+      "tags": {
+        "type": "report",
+        "reportName": "@swamp/workflow-summary",
+        "reportScope": "workflow",
+        "modelName": "process-stop"
+      }
+    }
+  ],
+  "initiatedBy": "user:nckrtl"
+}

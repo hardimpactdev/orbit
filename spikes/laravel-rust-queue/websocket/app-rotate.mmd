@@ -1,0 +1,100 @@
+sequenceDiagram
+  %% Optimized draft for websocket.app_rotate. R1 keeps the autonomous Reverb pull/report lifecycle and a single Gateway closer.
+  %% Stock PHP 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4, Existing docs/cli/websocket/app-rotate.mmd blob 308628093694178b6b859e29c115b16af61fd797, page blob c7b6f9ca63f907e8f134f23992dcc36132fbc45a.
+  %% Spike base e41b21770bcdcebab1299b8476b61246484a48c5. orbit-reverb 713bceace83d314cbafc707c341e4f8d5e19c3aa. Exact source and dependency blobs in the paired brief.
+  %% status: draft
+  %% command: websocket:app:rotate
+  %% kind: websocket.app_rotate
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane PHP icon=gateway pill=intent tone=blue
+  %% lane RS icon=gateway pill=admission tone=purple
+  %% lane RV icon=server pill=target tone=amber
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant PHP as PHP Gateway<br/>ingress and closer
+  participant RS as Rust Gateway<br/>scoped admission
+  participant RV as Reverb<br/>serving runtime
+  CLI->>PHP: websocket:app:rotate<br/>NAME
+  %%> Command:
+  %%> - `orbit websocket:app:rotate NAME`
+  %%> - syntax: `<name> [--force] [--operation-key=KEY] [--json]`
+  %%> - POST /api/v1/websocket-apps/{name}/rotate through the ordinary Gateway. MCP reuses the authenticated API route.
+  Note over PHP: Authorize and select<br/>peer · access · replay
+  %%> Requirements:
+  %%> - Derive the Node from active WireGuard REMOTE_ADDR and enforce Gateway access. Keep the original route, fingerprint, actor and request ID.
+  %%> - Exact keyed replay can return the existing numeric Operation before mutation. Preserve both the generic kind/key fingerprint and the registry actor/key check, including conflicts. PHP selects one owner before effects.
+  %%> - Select an unattached app only. Check the empty target set again under the writer so concurrent attach cannot enter the Rust slice. Known attached cases select PHP before forwarding. If the set changes after selection, roll back and use the explicit scoped refusal; never invoke a second mutation.
+  %%> - Gate the comparison on the paired native case, private route, compatible SQLite admission and committed notice handoff, real registered Reverb, and working PHP timeout queue. Required runtime coverage is a completion condition. This draft awaits parent review.
+  alt Selected admission succeeds
+    alt Unattached app · selects Rust
+      PHP->>RS: Forward selected request<br/>private Gateway socket
+      %%> How:
+      %%> - One private request/response. Pass validated semantics plus trusted original request identity. Public stock selection remains PHP before the first write. Uncertain delivery preserves the chosen owner. Resolve a keyed retry through the same receipt. An ambiguous unkeyed failure has no safe client replay contract.
+      %%> - Require compatible Laravel secret encryption. Missing primitives are scoped ingress, atomic registry and Operation admission and a committed redacted creation notice. This proposal establishes no signed host primitive, execution bus or native workflow.
+      Note over RS: Rotate and advance<br/>registry + Operation commit
+      %%> How:
+      %%> - Preserve app ID and key, replace the encrypted 40-character secret, increment credential generation and revision once, save redacted metadata and the stock instance_rollout shape even with an empty list. Use websocket_revision as the generic target type.
+      %%> - Under the same SQLite writer and outer transaction, save the UUID registry receipt and queued numeric Operation with request identity, version and registry correlation. Preserve rollback if Gateway root or generic admission fails.
+      %%> - A matching replay returns the same receipt and changes no state. The proposed creation notice must originate at commit once, with PHP delivering it through the ordinary broadcaster.
+      RS-->>PHP: Return Operation<br/>one private response
+      %%> Returns:
+      %%> - The PHP boundary keeps the normal data and meta.request_id envelope. Registry UUID and numeric Operation ID identify different reads.
+    else Attached app · selects stock PHP
+      Note over PHP: Store Instance settings<br/>same registry transaction
+      %%> Requirements:
+      %%> - Select stock before forwarding. Recheck sorted target IDs under the registry writer. Resolve stored ownership with requireActiveNode=false and preserve the public/private endpoint.
+      %%> - A compatible atomic environment projector is missing for attached Rust admission. Stock writes encrypted rows in SQLite, with zero Vault, workload file, Route publication or reload calls.
+      %%> Result:
+      %%> - Keep configuration_stored, instance_ids, requires_env_sync and requires_reload. Later caller env:sync and reload are independent. Native env sync may use Swamp and Vault.
+    end
+    PHP-->>CLI: 202 Accepted<br/>numeric Operation
+    %%> Next:
+    %%> - Follow the Operation from the client. A committed, best-effort operation.created notice can go to Reverb after the response. It never prompts registry reconciliation.
+  else Refused or unavailable
+    PHP--xCLI: Public refusal<br/>stock API error
+    %%> Result:
+    %%> - Missing app is 404. Reserved gateway is websocket.app_reserved (409). Preserve websocket.attachments_changed on attachment-set drift and the CLI destructive confirmation.
+    %%> - Preserve actor/key conflicts and transient admission errors. A refused write leaves no partial registry revision or Operation. Socket unavailability stays a Gateway error and cannot trigger a second owner.
+  end
+  opt Reverb process boots
+    RV->>PHP: Register runtime boot<br/>WireGuard + bearer · 204
+    %%> Requirements:
+    %%> - This is Reverb lifecycle traffic and can occur before any command. A required runtime token belongs to the active peer and matching process ID. A new boot clears previous report evidence and sequences. An old boot cannot register again. Initial snapshot comes before listen readiness.
+  end
+  loop Reconcile every 30 s
+    RV->>PHP: Pull registry snapshot<br/>epoch:revision ETag · 200/304
+    %%> Result:
+    %%> - Use the same runtime authentication. PHP returns a consistent private full snapshot or 304. Reverb keeps the last snapshot on transient errors and retries after 5 s. A changed epoch, lower revision or changed same-version contents exits for a clean boot.
+    %%> - Close only target app sockets with code 4201 and keep the public key reusable. Signed requests for the target app require the new secret. Other app sockets and the listener stay up.
+  end
+  loop Report after pull and every 5 s
+    RV->>PHP: Report applied revision<br/>current boot + sequence · 204
+    %%> Requirements:
+    %%> - Require the registered boot and current epoch. Reject boot, epoch or future-revision conflicts before sequence handling. Ignore duplicate/lower sequences without refreshing the timestamp, and reject revision regression for a higher sequence.
+    %%> - Last good applied revision and diagnostics can coexist. Only stored reports participate. Failed pulls and missed/failing reports do not advance the applied revision.
+  end
+  Note over PHP: Check required coverage<br/>after report or minute job
+  %%> Requirements:
+  %%> - Resolve serving Nodes from recorded role, certificate/serving facts. All required runtimes, including any old serving runtime during a move, must be accounted for. A serving Node with no required runtime prevents success. Require a nonempty set and all reports serving, same epoch, at least the target revision and strictly fresher than 15 s.
+  %%> - One PHP CloseWebSocketOperationsAction owns settlement from report afterCommit and the scheduled unique Redis Operations job. A working queue/scheduler is required for the silent runtime deadline. Realtime discovery has its own 60 s serving rule.
+  %%> - Gateway-job registration keeps these kinds out of direct native starts and Swamp reconciliation, history, cancellation and Vault/control. The closer needs stored facts and local Operation writes. Keep reports, timeout and cancel on this one retained PHP lifecycle.
+  alt Required runtimes confirm intent
+    Note over PHP: Finish the Operation<br/>succeeded · backend applied
+    %%> Result:
+    %%> - Rotate requires the exact app_id and saved credential generation. Deletion or a later rotation can supersede an open Rotate.
+    %%> - Persist one terminal transition through OperationStore and publish its normal best-effort notices. Terminal status is durable even as live coverage changes.
+  else Superseded, overdue or cancelled
+    Note over PHP: End tracking<br/>failed or cancelled
+    %%> Result:
+    %%> - A superseding result fails with websocket.registry_superseded. Otherwise pending at age 300 s fails with websocket.registry_pending on the next closer invocation. An eligible applied result takes precedence over expiry. Accepted cancellation of an open record ends tracking locally.
+    %%> - Keep committed registry intent. A new sync can observe current convergence after recovery. Keep transient failures pending within budget and leave already terminal rows alone.
+  end
+  loop Accepted Operation only · reads may overlap settlement
+    CLI->>PHP: operation:show ID<br/>recorded status read
+    %%> How:
+    %%> - The app CLI uses the shared Operation follower. Authenticated Reverb notices can trigger an earlier read, with a poll fallback. MCP receives the normal numeric Operation follow hint.
+    %%> - The separate authorized GET /api/v1/websocket-operations/UUID reads saved redacted data plus live registry status and per-runtime coverage. Neither status read settles the Operation.
+    PHP-->>CLI: Status and result<br/>durable Operation record
+    %%> Requirements:
+    %%> - Planned native case app-rotate-revokes-old-secret. Use the ordinary authenticated API and a real Reverb effect check for stock and candidate. The paired brief holds fixture, observations, accounting and cleanup.
+  end

@@ -1,0 +1,5 @@
+
+   INFO  Running migrations.
+
+  2027_04_02_000000_create_rust_firewall_notices ................ 16.11ms DONE
+  2027_04_02_000001_create_rust_firewall_starts .................. 2.23ms DONE

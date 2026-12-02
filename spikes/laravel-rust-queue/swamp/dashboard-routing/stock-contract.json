@@ -1,0 +1,506 @@
+{
+  "run": "0e357673-c266-4d68-a1bc-2ab5872a5e3c",
+  "php_commit": "78bce7ff12126d5fce1b2d4ff2fdbcbf836558c9",
+  "allow": {
+    "admission": {
+      "http": 202,
+      "id": 2,
+      "kind": "firewall.allow",
+      "status": "queued",
+      "sequence": 1,
+      "poll_after_seconds": 2
+    },
+    "queued_poll": {
+      "id": 2,
+      "kind": "firewall.allow",
+      "status": "queued",
+      "sequence": 1,
+      "current_step": null,
+      "result": null,
+      "poll_after_seconds": 2
+    },
+    "terminal_poll": {
+      "id": 2,
+      "kind": "firewall.allow",
+      "status": "succeeded",
+      "sequence": 7,
+      "current_step": null,
+      "result": {
+        "backend": "active"
+      },
+      "poll_after_seconds": null
+    },
+    "queued_replay": {
+      "response": {
+        "http": 202,
+        "id": 2,
+        "kind": "firewall.allow",
+        "status": "queued",
+        "sequence": 1,
+        "poll_after_seconds": 2
+      },
+      "frames_before": 1,
+      "frames_after": 1
+    },
+    "terminal_replay": {
+      "response": {
+        "http": 202,
+        "id": 2,
+        "kind": "firewall.allow",
+        "status": "succeeded",
+        "sequence": 7,
+        "poll_after_seconds": null
+      },
+      "frames_before": 10,
+      "frames_after": 10
+    },
+    "orders": [
+      {
+        "operation": "2:ensure-0",
+        "action": "ufw.ensure_rule",
+        "target": "2"
+      }
+    ],
+    "receipts": [
+      {
+        "operation": "2:ensure-0",
+        "action": "ufw.ensure_rule",
+        "target": "2",
+        "status": "applied",
+        "changes": 2
+      }
+    ],
+    "rows_after": [
+      [
+        3,
+        "active"
+      ]
+    ],
+    "rows_before": [],
+    "rule_id": 3,
+    "frames": [
+      {
+        "channel": "private-orbit",
+        "event": "operation.created",
+        "payload": {
+          "type": "operation.created",
+          "id": 2,
+          "data": {
+            "id": 2,
+            "kind": "firewall.allow",
+            "target_type": "node_firewall",
+            "target_id": 2,
+            "status": "queued",
+            "sequence": 1,
+            "current_step": null
+          }
+        }
+      },
+      {
+        "channel": "private-operation.2",
+        "event": "operation.updated",
+        "payload": {
+          "type": "operation.updated",
+          "id": 2,
+          "data": {
+            "id": 2,
+            "kind": "firewall.allow",
+            "target_type": "node_firewall",
+            "target_id": 2,
+            "status": "running",
+            "sequence": 2,
+            "current_step": null
+          }
+        }
+      },
+      {
+        "channel": "private-orbit",
+        "event": "operation.updated",
+        "payload": {
+          "type": "operation.updated",
+          "id": 2,
+          "data": {
+            "id": 2,
+            "kind": "firewall.allow",
+            "target_type": "node_firewall",
+            "target_id": 2,
+            "status": "running",
+            "sequence": 2,
+            "current_step": null
+          }
+        }
+      },
+      {
+        "channel": "private-operation.2",
+        "event": "operation.updated",
+        "payload": {
+          "type": "operation.updated",
+          "id": 2,
+          "data": {
+            "id": 2,
+            "kind": "firewall.allow",
+            "target_type": "node_firewall",
+            "target_id": 2,
+            "status": "running",
+            "sequence": 3,
+            "current_step": null
+          }
+        }
+      },
+      {
+        "channel": "private-operation.2",
+        "event": "operation.updated",
+        "payload": {
+          "type": "operation.updated",
+          "id": 2,
+          "data": {
+            "id": 2,
+            "kind": "firewall.allow",
+            "target_type": "node_firewall",
+            "target_id": 2,
+            "status": "running",
+            "sequence": 4,
+            "current_step": null
+          }
+        }
+      },
+      {
+        "channel": "private-operation.2",
+        "event": "operation.updated",
+        "payload": {
+          "type": "operation.updated",
+          "id": 2,
+          "data": {
+            "id": 2,
+            "kind": "firewall.allow",
+            "target_type": "node_firewall",
+            "target_id": 2,
+            "status": "running",
+            "sequence": 5,
+            "current_step": "ensure-0"
+          }
+        }
+      },
+      {
+        "channel": "private-operation.2",
+        "event": "operation.updated",
+        "payload": {
+          "type": "operation.updated",
+          "id": 2,
+          "data": {
+            "id": 2,
+            "kind": "firewall.allow",
+            "target_type": "node_firewall",
+            "target_id": 2,
+            "status": "running",
+            "sequence": 6,
+            "current_step": null
+          }
+        }
+      },
+      {
+        "channel": "private-operation.2",
+        "event": "operation.updated",
+        "payload": {
+          "type": "operation.updated",
+          "id": 2,
+          "data": {
+            "id": 2,
+            "kind": "firewall.allow",
+            "target_type": "node_firewall",
+            "target_id": 2,
+            "status": "succeeded",
+            "sequence": 7,
+            "current_step": null
+          }
+        }
+      },
+      {
+        "channel": "private-orbit",
+        "event": "operation.updated",
+        "payload": {
+          "type": "operation.updated",
+          "id": 2,
+          "data": {
+            "id": 2,
+            "kind": "firewall.allow",
+            "target_type": "node_firewall",
+            "target_id": 2,
+            "status": "succeeded",
+            "sequence": 7,
+            "current_step": null
+          }
+        }
+      },
+      {
+        "channel": "private-orbit",
+        "event": "firewall.created",
+        "payload": {
+          "type": "firewall.created",
+          "id": 3,
+          "data": {
+            "id": 3,
+            "node_id": 2,
+            "node": "spike-fw-target",
+            "label": null,
+            "action": "allow",
+            "source": "any",
+            "protocol": "tcp",
+            "port": "8443",
+            "status": "active",
+            "backend_status": "active",
+            "failed_step": null,
+            "error_code": null
+          }
+        }
+      }
+    ]
+  },
+  "remove": {
+    "admission": {
+      "http": 202,
+      "id": 3,
+      "kind": "firewall.remove",
+      "status": "queued",
+      "sequence": 1,
+      "poll_after_seconds": 2
+    },
+    "queued_poll": {
+      "id": 3,
+      "kind": "firewall.remove",
+      "status": "queued",
+      "sequence": 1,
+      "current_step": null,
+      "result": null,
+      "poll_after_seconds": 2
+    },
+    "terminal_poll": {
+      "id": 3,
+      "kind": "firewall.remove",
+      "status": "succeeded",
+      "sequence": 7,
+      "current_step": null,
+      "result": {
+        "backend": "absent"
+      },
+      "poll_after_seconds": null
+    },
+    "queued_replay": {
+      "response": {
+        "http": 202,
+        "id": 3,
+        "kind": "firewall.remove",
+        "status": "queued",
+        "sequence": 1,
+        "poll_after_seconds": 2
+      },
+      "frames_before": 11,
+      "frames_after": 11
+    },
+    "terminal_replay": {
+      "response": {
+        "http": 202,
+        "id": 3,
+        "kind": "firewall.remove",
+        "status": "succeeded",
+        "sequence": 7,
+        "poll_after_seconds": null
+      },
+      "frames_before": 20,
+      "frames_after": 20
+    },
+    "orders": [
+      {
+        "operation": "3:ensure-0",
+        "action": "ufw.ensure_rule",
+        "target": "2"
+      }
+    ],
+    "receipts": [
+      {
+        "operation": "3:ensure-0",
+        "action": "ufw.ensure_rule",
+        "target": "2",
+        "status": "applied",
+        "changes": 2
+      }
+    ],
+    "rows_after": [],
+    "rows_before": [
+      [
+        3,
+        "active"
+      ]
+    ],
+    "rule_id": 3,
+    "frames": [
+      {
+        "channel": "private-orbit",
+        "event": "operation.created",
+        "payload": {
+          "type": "operation.created",
+          "id": 3,
+          "data": {
+            "id": 3,
+            "kind": "firewall.remove",
+            "target_type": "node_firewall",
+            "target_id": 2,
+            "status": "queued",
+            "sequence": 1,
+            "current_step": null
+          }
+        }
+      },
+      {
+        "channel": "private-operation.3",
+        "event": "operation.updated",
+        "payload": {
+          "type": "operation.updated",
+          "id": 3,
+          "data": {
+            "id": 3,
+            "kind": "firewall.remove",
+            "target_type": "node_firewall",
+            "target_id": 2,
+            "status": "running",
+            "sequence": 2,
+            "current_step": null
+          }
+        }
+      },
+      {
+        "channel": "private-orbit",
+        "event": "operation.updated",
+        "payload": {
+          "type": "operation.updated",
+          "id": 3,
+          "data": {
+            "id": 3,
+            "kind": "firewall.remove",
+            "target_type": "node_firewall",
+            "target_id": 2,
+            "status": "running",
+            "sequence": 2,
+            "current_step": null
+          }
+        }
+      },
+      {
+        "channel": "private-operation.3",
+        "event": "operation.updated",
+        "payload": {
+          "type": "operation.updated",
+          "id": 3,
+          "data": {
+            "id": 3,
+            "kind": "firewall.remove",
+            "target_type": "node_firewall",
+            "target_id": 2,
+            "status": "running",
+            "sequence": 3,
+            "current_step": null
+          }
+        }
+      },
+      {
+        "channel": "private-operation.3",
+        "event": "operation.updated",
+        "payload": {
+          "type": "operation.updated",
+          "id": 3,
+          "data": {
+            "id": 3,
+            "kind": "firewall.remove",
+            "target_type": "node_firewall",
+            "target_id": 2,
+            "status": "running",
+            "sequence": 4,
+            "current_step": null
+          }
+        }
+      },
+      {
+        "channel": "private-operation.3",
+        "event": "operation.updated",
+        "payload": {
+          "type": "operation.updated",
+          "id": 3,
+          "data": {
+            "id": 3,
+            "kind": "firewall.remove",
+            "target_type": "node_firewall",
+            "target_id": 2,
+            "status": "running",
+            "sequence": 5,
+            "current_step": "ensure-0"
+          }
+        }
+      },
+      {
+        "channel": "private-operation.3",
+        "event": "operation.updated",
+        "payload": {
+          "type": "operation.updated",
+          "id": 3,
+          "data": {
+            "id": 3,
+            "kind": "firewall.remove",
+            "target_type": "node_firewall",
+            "target_id": 2,
+            "status": "running",
+            "sequence": 6,
+            "current_step": null
+          }
+        }
+      },
+      {
+        "channel": "private-operation.3",
+        "event": "operation.updated",
+        "payload": {
+          "type": "operation.updated",
+          "id": 3,
+          "data": {
+            "id": 3,
+            "kind": "firewall.remove",
+            "target_type": "node_firewall",
+            "target_id": 2,
+            "status": "succeeded",
+            "sequence": 7,
+            "current_step": null
+          }
+        }
+      },
+      {
+        "channel": "private-orbit",
+        "event": "operation.updated",
+        "payload": {
+          "type": "operation.updated",
+          "id": 3,
+          "data": {
+            "id": 3,
+            "kind": "firewall.remove",
+            "target_type": "node_firewall",
+            "target_id": 2,
+            "status": "succeeded",
+            "sequence": 7,
+            "current_step": null
+          }
+        }
+      },
+      {
+        "channel": "private-orbit",
+        "event": "firewall.deleted",
+        "payload": {
+          "type": "firewall.deleted",
+          "id": 3,
+          "data": {
+            "id": 3,
+            "port": "8443",
+            "protocol": "tcp",
+            "source": "any"
+          }
+        }
+      }
+    ]
+  }
+}

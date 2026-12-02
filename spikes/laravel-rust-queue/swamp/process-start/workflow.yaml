@@ -1,0 +1,125 @@
+id: c52a13bd-c7ef-484d-b54e-b632690804c1
+name: process-start-r1
+version: 1
+description: Proves the approved control-start-unit transition through the ordinary Gateway and independent SSH.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^wr-ps-[a-z0-9-]{1,14}$'}
+    owner: {type: string, enum: [php, rust]}
+  required: [fixture, owner]
+jobs:
+- name: setup
+  steps:
+  - name: launch
+    task:
+      <<: &cmd {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: '${{ "ps-launch-" + inputs.fixture }}'
+      inputs:
+        env: &env {N: '${{ inputs.fixture }}', OWNER: '${{ inputs.owner }}'}
+        run: '/home/orbit/pcs/proof/run-step "$N" "$OWNER" setup'
+  - name: authenticated
+    dependsOn: [{step: launch, condition: &ok {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.launch.outputs.stdout.contains(''"only_php_subscriber": true'')'
+      message: One authenticated PHP connection must own both durable consumers and the auth callout.
+      severity: high
+- name: before
+  dependsOn: [{job: setup, condition: *ok}]
+  steps:
+  - name: ssh
+    task:
+      <<: *cmd
+      behaviorName: '${{ "ps-before-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: '/home/orbit/pcs/proof/run-step "$N" "$OWNER" before'
+  - name: approved-precondition
+    dependsOn: [{step: ssh, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps.ssh.outputs.stdout.contains('"before_ok": true') &&
+        steps.ssh.outputs.stdout.contains('"no_competitors_or_endpoints": true')
+      message: Before POST, the independent SSH unit must be loaded, inactive and disabled with zero MainPID, with no competing Operation or endpoint.
+      severity: high
+- name: public-start
+  dependsOn: [{job: before, condition: *ok}]
+  steps:
+  - name: admit-and-poll
+    task:
+      <<: *cmd
+      behaviorName: '${{ "ps-act-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: '/home/orbit/pcs/proof/run-step "$N" "$OWNER" act'
+  - name: public-result
+    dependsOn: [{step: admit-and-poll, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["admit-and-poll"].outputs.stdout.contains('"http": 202') &&
+        steps["admit-and-poll"].outputs.stdout.contains('"terminal_ok": true') &&
+        steps["admit-and-poll"].outputs.stdout.contains('"public_list_ok": true')
+      message: The sole public POST must return 202 and its Operation must succeed ready and active, with the public Process active and desired running.
+      severity: high
+- name: effect
+  dependsOn: [{job: public-start, condition: *ok}]
+  steps:
+  - name: ssh
+    task:
+      <<: *cmd
+      behaviorName: '${{ "ps-after-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: '/home/orbit/pcs/proof/run-step "$N" "$OWNER" after'
+  - name: new-running-unit
+    dependsOn: [{step: ssh, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.ssh.outputs.stdout.contains(''"after_ok": true'')'
+      message: Independent SSH must observe the loaded, active, enabled unit with a live MainPID and a nonempty InvocationID.
+      severity: high
+- name: wire
+  dependsOn:
+  - {job: public-start, condition: &finished {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  steps:
+  - name: collect
+    task:
+      <<: *cmd
+      behaviorName: '${{ "ps-wire-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: '/home/orbit/pcs/proof/run-step "$N" "$OWNER" deliveries'
+  - name: one-converge
+    dependsOn: [{step: collect, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.collect.outputs.stdout.contains(''"deliveries_ok": true'')'
+      message: One signed strict converge order must match one applied receipt with changes 2, the persisted owner and journal, start and deadline events and their actual deliveries.
+      severity: high
+- name: cleanup
+  dependsOn:
+  - {job: setup, condition: *finished}
+  - {job: before, condition: *finished}
+  - {job: public-start, condition: *finished}
+  - {job: effect, condition: *finished}
+  - {job: wire, condition: *finished}
+  steps:
+  - name: down
+    task:
+      <<: *cmd
+      behaviorName: '${{ "ps-down-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: '/home/orbit/pcs/proof/run-step "$N" "$OWNER" cleanup'
+  - name: unit-and-fixture-gone
+    dependsOn: [{step: down, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps.down.outputs.stdout.contains('unit=not-found') &&
+        steps.down.outputs.stdout.contains('down ' + inputs.fixture + ' left=0')
+      message: The unit must be removed and the private fixture must have no remaining processes, cgroup or files.
+      severity: high

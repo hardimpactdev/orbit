@@ -1,0 +1,50 @@
+swamp 20261114.210101.0-sha.537e03d1
+{
+  "path": "/home/orbit/metrics-exporter-r3-disable-81337f55/repo",
+  "version": "20261114.210101.0",
+  "initializedAt": "2026-12-02T02:03:55.903Z",
+  "skillsCopied": [],
+  "instructionsFileCreated": false,
+  "settingsCreated": false,
+  "gitignoreAction": "created",
+  "tools": [],
+  "removedTools": [],
+  "prunableSettings": [],
+  "vault": null,
+  "tool": "none",
+  "nextSteps": [
+    "Run `swamp --help` to see available commands"
+  ]
+}
+{
+  "path": "/home/orbit/metrics-exporter-r3-disable-81337f55/stock/native-template",
+  "version": "20261114.210101.0",
+  "initializedAt": "2026-12-02T02:03:56.204Z",
+  "skillsCopied": [],
+  "instructionsFileCreated": false,
+  "settingsCreated": false,
+  "gitignoreAction": "created",
+  "tools": [],
+  "removedTools": [],
+  "prunableSettings": [],
+  "vault": null,
+  "tool": "none",
+  "nextSteps": [
+    "Run `swamp --help` to see available commands"
+  ]
+}
+0171346a3588019a73a0e9d28e64447688ad87261e6eceb49b3febf6bd603da3  /usr/local/bin/swamp
+commit=0517c52bf0120bfbaa7bc8259ae76aa00abf86a4
+gateway_tree=aaf574d9e0e32e9f820fed0fcf29ac2ea6e135a7
+sdk_tree=91eb4cf5199ceab2c16861020f374b44fdc13827
+62f42c94bc71ba2c3be54ac049ef68a9187ce5e1 swamp/workflows/workflow-operation-metrics-exporter-disable.yaml
+0b1d643e906be0292f0bbcfdb42fcd703e4215c7 swamp/workflows/workflow-metrics-prometheus-publish.yaml
+967428f7b703f9216b45d5e6e63d0566704d0c72 swamp/workflows/workflow-metrics-exporter-node.yaml
+7416fece5e3b615e1e63addd4802930082acab9e swamp/workflows/workflow-metrics-exporter-allows.yaml
+3ed3805bd9883dd1003c91f2fa9e7d594f5eff23be4afea1154f640db87afdf2  workflows/workflow-metrics-exporter-allows.yaml
+6484736017a023b7ecc110e466418ce9677c3b028011c7b3acced134c22c080c  workflows/workflow-metrics-exporter-node.yaml
+dbc7e2fac58b479d349371262f3b02cc4c74633c54f717401d87dc6c8aec7d50  workflows/workflow-metrics-prometheus-publish.yaml
+7b97786b7436ecc81f598c769874863eb8e11e82a1facb7fbbdd03b6ebec27a8  workflows/workflow-operation-metrics-exporter-disable.yaml
+4657eece3aafe9368b938a27f5286700a63fa3f9122138a590f4cb0e748288cb  source.sha256
+bcda9ec38b78c7f23eed674f019467e330193cafa9b7c64d48036a8b8b04496d  apps/gateway/public/index.php
+42095b0882766f171beca7d0c5f7eeb30496a5294bb260fbd80a3202aa937b95  apps/gateway/composer.lock

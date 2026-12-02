@@ -1,0 +1,52 @@
+id: 1c4051a9-604f-47a6-915a-377ab599edc8
+name: sync-confirm-current
+version: 1
+description: Confirm an unchanged registry revision through ordinary Gateway ingress and an established Reverb boot.
+inputs:
+  type: object
+  properties:
+    owner: {type: string, enum: [stock, rust]}
+    fixture: {type: string, pattern: '^ws-sync-[a-z0-9]{1,6}$'}
+  required: [owner, fixture]
+jobs:
+- name: setup
+  steps:
+  - name: launch
+    task:
+      <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: '${{ "sync-launch-" + inputs.fixture }}'
+      inputs:
+        env: &env {N: '${{ inputs.fixture }}', OWNER: '${{ inputs.owner }}'}
+        run: '/home/orbit/wsr2/fx "$N" "$OWNER" setup'
+- name: observe
+  dependsOn: [{job: setup, condition: &ok {type: succeeded}}]
+  steps:
+  - name: compare
+    task:
+      <<: *command
+      behaviorName: '${{ "sync-probe-" + inputs.fixture }}'
+      inputs: {env: *env, run: '/home/orbit/wsr2/fx "$N" "$OWNER" observe'}
+  - name: confirmed
+    dependsOn: [{step: compare, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.compare.outputs.stdout.contains("public=202 terminal=succeeded backend=applied same_connection=true audit=matched")'
+      message: Expect the same established Reverb socket, accepted report and stock terminal result through public ingress.
+      severity: high
+- name: cleanup
+  dependsOn:
+  - {job: setup, condition: &finished {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: observe, condition: *finished}
+  steps:
+  - name: down
+    task:
+      <<: *command
+      behaviorName: '${{ "sync-down-" + inputs.fixture }}'
+      inputs: {env: *env, run: '/home/orbit/wsr2/fx "$N" "$OWNER" cleanup'}
+  - name: cleaned
+    dependsOn: [{step: down, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.down.outputs.stdout.contains("scope_and_files_removed=true") && steps.down.outputs.stdout.contains("fixture_app_removed=true")'
+      message: Expect the fixture app absent, with both private networks and their processes and files removed.
+      severity: high

@@ -1,0 +1,21 @@
+#!/bin/bash
+set -euo pipefail
+case "$1" in php|rust) leg=$1 ;; *) exit 64 ;; esac
+cd "/home/orbit/executor-proof-4225-10ca914a-$leg"
+case "$2" in
+    ready)
+        cat ready.json
+        ;;
+    exchange)
+        timeout 100 bash -eu -c '
+            printf "%s\n" "$1" >request
+            {
+                IFS= read -r status
+                IFS= read -r observation
+            } <result
+            printf "%s\n" "$observation"
+            case "$status" in 0|1) exit "$status" ;; *) exit 65 ;; esac
+        ' _ "$leg"
+        ;;
+    *) exit 64 ;;
+esac

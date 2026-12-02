@@ -1,0 +1,125 @@
+sequenceDiagram
+  %% Proposed Rust operation. Stock PHP/docs 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4; spike 2a8fecfcc3090e996cd60df88af48b29e6522399.
+  %% Existing (migrated): docs/cli/instance/rollback.mmd @ 3cf0a2785326af57a778effad4007989b533f13d
+  %% Existing (migrated): docs/cli/instance/container/rollback-production.mmd @ f4c7caedc832d168c7f0160ca3de19b58b0ee552
+  %% Review and proposed native case: rollback-review.md
+  %% R1 chart: f831097dc74b650b2f9e3dd358a00065142a6753 at 8ce8630056805822b5b408555b63992d56dfa2bf
+  %% status: draft
+  %% command: instance:rollback
+  %% kind: instance.rollback
+  autonumber
+  %% lane CL icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  participant CL as Caller<br/>CLI · MCP
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant N as Target Node<br/>executor
+  CL->>GW: Roll back the Instance
+  %%> 1. POST /api/v1/instances/{id}/rollback with a validated release name. Require active WireGuard peer and Instance-owning Node access. No automatic rollback endpoint.
+  GW->>EN: Forward selected release
+  %%> 2. Lock Instance and re-read placement. AppProd only. Replay identical request. Refuse unconfirmed first production selection. With a recorded container release only the exact old full SHA or its 12-character prefix is accepted.
+  Note over EN: Admit and hold Instance
+  %%> 3. Container variant: require active exclusive AppProd placement, matching repo identity, no conflicting runtime work and active same-Project app Route. Capture env/SQL, units, domains, expected live, retained SHA and material digest. Host variant: resolve RecordedReleases, account, home, PHP service and restart members. Commit Operation and running history together.
+  EN-->>GW: Return rollback ID
+  %%> 4. Hold instance:<id>. The running history pauses automatic deploy immediately. Store its deployment_id with the version and worker before dispatch.
+  GW-->>CL: 202 Accepted
+  %%> 5. Return Operation and request metadata. Public polling can start immediately.
+  GW->>EN: Deliver durable start
+  %%> 6. Container path rechecks exact owner, retained SHA and digest under the hold. Resolve private environment with no fetch credential or build scripts. Host path resolves the admitted link list. Both keep the admitted Node.
+  alt retained container
+  Note over EN: Gate before resuming A<br/>Retained case blocked at pin
+  %%> 7. Test the complete B-to-A plan, including the guarded serving selector, reversible publication, candidate preparation, exact HTTP status, previous-live drain and post-cleanup selection readback. Missing any prerequisite rules out Rust before issuing orders or waking A.
+  opt only with the complete retained-release contract
+  Note over EN,N: First gap at pin<br/>Guard physical live selection
+  %%> 8. Read the actual live symlink. Separately read inventory live/old and the upstream bytes. Bind selector B, inventory B/A and upstream to the predecessor for a guarded publication on this Node. Ordinary independent file reads cannot authorize that switch.
+  EN->>N: Read release inventory
+  %%> 9. Read physical live and old SHAs for this Instance. Require B and A respectively.
+  EN->>N: Read upstream bytes
+  %%> 10. Capture the serving file and compare the selected target with B. Re-read at publication.
+  EN->>N: Read live identity
+  %%> 11. Read B in orbit-releases. Verify its Instance, Node, SHA and artifact against the recorded predecessor.
+  EN->>N: Read retained identity
+  %%> 12. Read A separately. Require the exact retained full SHA, owner and sealed artifact before allowing resume.
+  EN->>N: Resume retained A
+  %%> 13. Start the verified retained guest on its recorded Node. Keep B serving during preparation.
+  Note over EN,N: Prepare retained A<br/>Guest inputs blocked at pin
+  %%> 14. One guest dotenv update for the changed environment, one SQL action per applicable target, a cache-file check and a bounded config:cache only if present. Guest dotenv and cache refresh require contracts.
+  Note over EN,N: Install candidate units<br/>Guest manager reload blocked
+  %%> 15. Enumerate installed units, remove obsolete units, write each admitted file, reload the guest manager, then disable each candidate worker. Count each file, manager call and unit independently. No build or clone on rollback.
+  EN->>N: Recheck candidate identity
+  %%> 16. Observe A’s artifact again after resume. Bind this identity to the same admitted target.
+  EN->>N: Read candidate HEAD
+  %%> 17. Require the git HEAD in A to equal the retained SHA. Verify any configured SQL target in its own read.
+  EN->>N: Start the web unit
+  %%> 18. Start FrankenPHP on A. Read its active state separately. The prior unit installation does not certify readiness.
+  EN->>N: Observe the web unit
+  %%> 19. Require active FrankenPHP on A before the direct probes.
+  Note over EN,N: Check PHP extensions<br/>Guest observation blocked at pin
+  %%> 20. Exclude pcov and php_data_bridge in the candidate runtime.
+  EN->>N: Read A’s address
+  %%> 21. Resolve the candidate IPv4 while B still serves the hostname.
+  Note over EN,N: Probe A directly<br/>Exact HTTP 200 blocked at pin
+  %%> 22. One request per admitted domain per round with Host and X-Forwarded-Proto. Require three consecutive 200 rounds under the common deadline. Join readiness with preparation park bookkeeping before handover.
+  Note over EN: Capture predecessor
+  %%> 23. Recheck B’s live selector and identity, ensure it is running, save actual upstream bytes, enumerate its member units and read each active/enabled policy before touching traffic.
+  Note over EN,N: Publication blocked at pin<br/>Guard selector and Caddy together
+  %%> 24. Under the Node-wide publication lock, guard B, replace upstream, update each Route import, validate Caddy, promote the live link to A and reload. Each is a distinct host action. On pre-verification failure restore saved bytes, imports, selector and worker policy and verify B.
+  EN->>N: Clear B autostart
+  %%> 25. Disable autostart on the previous live before enabling any candidate worker.
+  EN->>N: Stop each B worker
+  %%> 26. Disable and stop each previous worker.
+  EN->>N: Verify each B worker
+  %%> 27. Require inactive before A may consume work.
+  EN->>N: Enable each A worker
+  %%> 28. Enable/start each desired worker on A.
+  EN->>N: Verify each A worker
+  %%> 29. Require active on A.
+  EN->>N: Enable A web unit
+  %%> 30. Enable/start FrankenPHP on A.
+  EN->>N: Set A autostart
+  %%> 31. Set boot.autostart=true on the candidate.
+  Note over EN,N: Verify public selection<br/>Exact HTTP 200 blocked at pin
+  %%> 32. Re-read the selector, issue one public HTTPS probe per Route, read the web unit and each desired unit, then persist release metadata and live=A, old=B inventory. A verified switch can survive a later failure.
+  alt publicly verified A
+  EN->>N: Quiesce B web
+  %%> 33. Gracefully stop B’s web unit once A is verified. Persist the wait start before the first drain probe.
+  EN->>N: Read B’s runtime state
+  %%> 34. Only a successful read showing stopped or absent settles the wait immediately.
+  Note over EN,N: Drain blocked at pin<br/>Read prior live TCP Send-Q
+  %%> 35. Each poll observes queued response bytes on B’s port 8080. Confirmed stopped/absent or an empty eligible Send-Q drains. Unknown stays busy until the persisted 600 s bound. A listener count cannot decide.
+  EN->>N: Retire previous live
+  %%> 36. After drained or timeout, park B with autostart off.
+  else pre-verification switch failure
+  Note over EN,N: Restore predecessor B
+  %%> 37. Restore upstream, imports, selector and saved unit policy under their original guards. Verify restoration and re-park A.
+  end
+  Note over EN,N: Read back actual selection
+  %%> 38. Release only owned unused resources. After cleanup, including on failure, separately read inventory, live link, selected Incus identity/artifact, selected IPv4 and upstream bytes. Match reverse_proxy address:8080 and bind these fresh facts to the Operation, Node and Instance.
+  end
+  else retained host checkout
+  EN->>N: Select retained directory
+  %%> 39. Before container adoption, use RecordedReleases, frozen production account/home, served .env links, optional PHP service and restart members. Ensure per-app links, create current.next last, then atomically rename over current.
+  EN->>N: Reload and read current
+  %%> 40. Refresh PHP when present, restart only admitted Process members, readlink current and verify exact releases/<name>. No build, worker install or container rollback.
+  end
+  N-->>GW: Return selection evidence
+  %%> 41. Return each step separately. A failure result may still prove which release is selected. Verify from real observations, with the original expected-live guard on container readback.
+  GW->>EN: Settle rollback history
+  %%> 42. For containers validate Operation, Node, Instance, original expected_live=B, old field and sha256 artifact. Stock also binds the terminal run_id. The checkout path uses its link/rename evidence.
+  alt container readback confirms promotion
+  Note over EN: Record A as selected
+  %%> 43. live=A and old=B. Apply the observed release, artifact and owned environment keys. Keep a later failure and its failed step even with selected_release=A prefix.
+  else failed run proves previous selection
+  Note over EN: Keep B as selected
+  %%> 44. Require live=B, old=A and artifact exactly equal to B’s recorded artifact. Leave the production release intact, record selected_release=B prefix and fail this rollback history row.
+  else unconfirmed container selection
+  Note over EN: Selection unconfirmed
+  %%> 45. A reported success without admissible promotion evidence fails as deployment.selection_unconfirmed. Record no selected_release without proof.
+  else retained host checkout
+  Note over EN: Record rename evidence
+  %%> 46. Completed links and rename prove checkout selection even if a later service refresh fails. Keep this deployment’s history and failure context.
+  end
+  CL->>GW: Read rollback and releases
+  %%> 47. Poll the Operation, read its own deployment and release listing. The proof probes the unchanged hostname and checks the Node's two containers and actual work owner.

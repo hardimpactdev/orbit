@@ -1,0 +1,94 @@
+{
+  "instance": 4225,
+  "approval": "57e8fdd5ffe8927e71e5ff5d3cf1744402d1f1a1",
+  "chart": {
+    "commit": "1f7203ebe1cb97d8283bc66718bfe2f5b5fe0eb0",
+    "chart_blob": "264c13c5df0fe0f0052c2d6ba935c477e09e3f9f",
+    "brief_blob": "592ec1332ad7ce9fbc9e4d36e48f1a048a0ea245"
+  },
+  "sources": {
+    "approval": "57e8fdd5ffe8927e71e5ff5d3cf1744402d1f1a1",
+    "chart_commit": "1f7203ebe1cb97d8283bc66718bfe2f5b5fe0eb0",
+    "stock_php": "12e31ef8ce39ace868fe9f44cd52f7fceba54c3a",
+    "rust_precedent": "14c3cb29ca0b9101d8733bc1a7384fc4470b145e",
+    "implementation": "69617b90b7971a96de9d53e621a4868809f31460",
+    "matched_tree": "589137cb001e998a9d77b3ce065cc8ed9d621ef0",
+    "rust_sha256": "a6d37233e7925ff768419f34cbfb8339d98b5e72d52d6821743102555d4cf642"
+  },
+  "staging_filename_correction": "f7bad2b8e3de60feddcaaad9d5c4180f2d21f59c",
+  "build": {
+    "cargo": "1.100.1",
+    "command": [
+      "cargo",
+      "build",
+      "--release",
+      "--locked",
+      "--offline",
+      "--jobs",
+      "1"
+    ],
+    "incremental": false,
+    "release_debug": false,
+    "duration_seconds": 57.43,
+    "successful_log_sha256": "4fd16cce0fbe1dc741cbf5a605873d961da07cf3d43bb7b11d4f026bcac7e3e1",
+    "failed_attempt_sha256": "193cd6bdaeaba52ea5616763b9c1c7c624caeb4712071692122669fbd5cca412",
+    "immutable_executable": "/home/agent/orbit-extension-r3-local/release-69617b90b7/orbit-gateway-laravel-rust-queue"
+  },
+  "focused_socket": {
+    "identity_rejected_before_select": true,
+    "malformed_catalog_rejected_before_select": true,
+    "ordered_switches": true,
+    "protected_decline_without_values": true,
+    "compatible_selects": 1,
+    "protected_selects": 1
+  },
+  "native": {
+    "swamp": "20261114.210101.0-sha.537e03d1",
+    "swamp_binary_sha256": "0171346a3588019a73a0e9d28e64447688ad87261e6eceb49b3febf6bd603da3",
+    "workflow_id": "83843373-c8df-4967-9533-31b7c58bbeba",
+    "run_id": "85c2d875-713c-4711-9c07-382fab6926bb",
+    "status": "succeeded",
+    "result_data_id": "afa2f020-946e-4304-a2a7-fb93edb413ae",
+    "log_data_id": "e517af5f-bd98-4421-a509-e4c9b4abee85",
+    "result_version": 1,
+    "started_at": "2026-12-02T04:07:02.557Z",
+    "completed_at": "2026-12-02T04:07:07.347Z",
+    "artifact_directory": "/home/agent/orbit-extension-r3-local/native-85c2d875-713c-4711-9c07-382fab6926bb",
+    "artifact_manifest_sha256": "feca44ce671a3e368631ea437307a73f27630b2845b7d28019e5357b3c3e14c2"
+  },
+  "comparison": {
+    "store": {
+      "device": 12583033,
+      "inode": 5990635
+    },
+    "legs": {
+      "stock": {
+        "request_id": "f953e628-3ae7-4787-80b3-d306a74e0e28",
+        "duration_seconds": 0.065742,
+        "php_settings_selects": 5,
+        "rust_settings_selects": 0,
+        "private_exchanges": 0,
+        "opened_store_matched": true,
+        "signed_orders": 0,
+        "engine_deliveries": 0,
+        "runtime_swamp_calls": 0
+      },
+      "rust": {
+        "request_id": "b08b2f4a-88bd-493e-868a-ae190caac713",
+        "duration_seconds": 0.128326,
+        "php_settings_selects": 0,
+        "rust_settings_selects": 1,
+        "private_exchanges": 1,
+        "opened_store_matched": true,
+        "signed_orders": 0,
+        "engine_deliveries": 0,
+        "runtime_swamp_calls": 0
+      }
+    },
+    "settings_unchanged": true,
+    "operations": 0,
+    "queued_jobs": 0
+  },
+  "cleanup": "runtime_dir_gone=yes listener_gone=yes staged_releases_removed=yes staged_elf_removed=yes retained_native_history=yes retained_observations=yes",
+  "durable_call_inventory": 132
+}

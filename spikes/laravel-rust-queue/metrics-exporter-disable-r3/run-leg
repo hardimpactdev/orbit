@@ -1,0 +1,38 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+here=$(cd "$(dirname "$0")" && pwd)
+base=/home/orbit/metrics-exporter-r3-disable-81337f55
+fixture=${1:?fixture}
+owner=${2:?owner}
+[[ $fixture =~ ^md3-[a-z0-9]{1,14}$ && ( $owner == stock || $owner == rust ) ]]
+out=/home/agent/metrics-exporter-disable-r3-81337f55/$fixture-$owner
+remote() { sudo -n incus exec nested-gateway -- "$@"; }
+mkdir -m700 "$out"
+remote runuser -u orbit -- test ! -e "$base/attempts/$fixture/$owner"
+cp "$here/workflow.yaml" "$out/workflow.yaml"
+remote runuser -u orbit -- cat "$base/tools.sha256" > "$out/tools.sha256"
+"$here/swamp" workflow validate exporter-disable-without-metrics-owner --json > "$out/validation.json"
+"$here/swamp" workflow history list --json > "$out/history-before.json"
+status=0
+"$here/swamp" workflow run exporter-disable-without-metrics-owner --input fixture="$fixture" --input owner="$owner" \
+    --timeout 4m --json > "$out/run.json" 2> "$out/run.stderr" || status=$?
+printf '%s\n' "$status" > "$out/exit-code"
+if id=$(jq -er .id "$out/run.json"); then
+    "$here/swamp" workflow history get "$id" --json > "$out/history.json"
+    mkdir "$out/artifacts"
+    while IFS=$'\t' read -r job step behavior artifact version; do
+        "$here/swamp" data query "behavior(\"$behavior\") && name == \"result\"" --json </dev/null |
+            jq -e --arg id "$artifact" --argjson version "$version" \
+                '.results[] | select(.id == $id and .version == $version)' > "$out/artifacts/$job-$step.json"
+    done < <(jq -r '.jobs[] | .name as $job | .steps[] | .name as $step |
+        .dataArtifacts[]? | select(.name=="result") |
+        [$job,$step,.tags.modelName,.dataId,.version] | @tsv' "$out/history.json")
+fi
+if remote test -d "$base/attempts/$fixture/$owner"; then
+    mkdir "$out/observations"
+    remote bash -ec 'cd "$1"; find . -maxdepth 1 -type f -print0 | tar --null -cf - -T -' \
+        _ "$base/attempts/$fixture/$owner" | tar -xf - -C "$out/observations"
+fi
+"$here/swamp" workflow history list --json > "$out/history-after.json"
+exit "$status"

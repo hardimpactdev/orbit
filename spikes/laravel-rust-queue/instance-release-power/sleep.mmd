@@ -1,0 +1,44 @@
+sequenceDiagram
+  %% Proposed Rust operation. Stock PHP/docs 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4; spike 2a8fecfcc3090e996cd60df88af48b29e6522399.
+  %% Existing (draft): docs/cli/instance/sleep.mmd @ dfcca8c6be983e8dcf881a67e4cce3a0bdd5e3ad
+  %% Review and proposed native case: sleep-review.md
+  %% status: draft
+  %% command: instance:sleep
+  %% kind: instance.sleep
+  autonumber
+  %% lane CL icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  participant CL as Caller<br/>CLI · MCP
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant N as Target Node<br/>executor
+  CL->>GW: Sleep the Instance
+  %%> 1. POST /api/v1/instances/{id}/sleep, authorized active WireGuard peer and Instance-owning Node access. Idle sweep and Conn restoration enter the same domain admission with their own trigger and guard.
+  GW->>EN: Forward caller and target
+  %%> 2. Preserve request ID, idempotency fingerprint and any real parent. Replay the original Operation. Check for an open managed sleep before contacting the container.
+  Note over EN: Check eligibility
+  %%> 3. Development runtime, active Instance, no unfinished Process work or active top-level task (including task workspace owner). Best-effort beforeSleep indexes threads outside the lock after refusals. Manual sleep does not consult T3 to decide whether to sleep.
+  Note over EN: Admit under Instance lock
+  %%> 4. Recheck eligibility and caller guard. Capture container identity, published Route flag, asleep marker and 32 MiB residual bound. Join existing managed sleep or create versioned Operation holding instance:<id>. Admission cancels an open instance.fleet wait. Keep fleet_start_pending.
+  EN-->>GW: Return Operation
+  %%> 5. Bind worker and managed power intent. The last still-frozen sleep determines power ownership across a configuration toggle.
+  GW-->>CL: 202 Accepted
+  %%> 6. Return Operation data and meta.request_id. Polls may overlap all post-commit work.
+  GW->>EN: Deliver durable start
+  %%> 7. Claim once. Persist the issued step and fence before publish. Stock managed sleep uses ExecutorWake deferred completion and the WebSocket publisher.
+  EN->>N: Sleep the container<br/>signed sleep · ORDERS
+  %%> 8. One power-family order targets Instance id on its recorded Node. For a published Route sign power_check=route. Verify Caddy's loaded marker matcher and activation before freeze. No Route create, reload or child Operation.
+  Note over N: Open swap and mark asleep
+  %%> 9. Wait for outstanding readers. Check Incus, init and cgroup identity. Close stale limits on a running target, persist the exact limits opened, write the marker before freeze. Already stopped discards stale state and records stopped.
+  Note over N: Freeze and reclaim
+  %%> 10. Freeze the cgroup, capture or reuse a bounded matching plan, reclaim, then read residual anonymous/file bytes and swap. Under the limit keep frozen. Over it discard plan, unfreeze and restore limits, stop an ordinary container. A nested fleet must retain /run and refuses the stop.
+  N-->>GW: Store the sleep receipt<br/>RECEIPTS
+  %%> 11. The executor writes the local measured outcome, returns sleep=frozen or stopped and plan facts. This one receipt covers the ordered Node-local stages above. A failed incomplete freeze has its own outcome.
+  GW->>EN: Deliver matched result
+  %%> 12. Verify Node, Operation, action, target and outstanding order. Duplicates project once. Missing result starts a journal check under the same fence. Unreadable remains interrupted and held.
+  Note over EN: Record the power state
+  %%> 13. Only proven sleep succeeds. Set runtime stopped, project measured sleep, swap_subtree, allowed prepared_restore fields, executor and t3_turn. Incomplete freeze fails and records sleep=incomplete, stopped. Definite unrelated failure preserves runtime state.
+  CL->>GW: Read the Operation
+  %%> 14. GET /api/v1/operations/{id}. The proposed case also reads the runtime, marker and Incus state independently before any wake.

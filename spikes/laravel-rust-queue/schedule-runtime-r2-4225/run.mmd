@@ -1,0 +1,54 @@
+sequenceDiagram
+  %% Schedule R2 candidate from stock PHP 0517c52bf0 and isolated R1 c290a07a30. See run-review.md.
+  %% status: draft
+  %% command: orbit schedule:run
+  %% kind: schedule.run
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane R icon=gateway pill=executes tone=purple
+  %% lane N icon=server pill=target tone=amber
+  participant CLI as Caller<br/>CLI · MCP · timer
+  participant GW as Gateway<br/>public admission
+  participant R as Rust Gateway<br/>fire owner
+  participant N as Target Node<br/>Linux systemd
+  alt Public Run or retained timer
+    CLI->>GW: Request one fire<br/>POST by Schedule UUID
+    %%> Requirements:
+    %%> - Check the active peer, owning Node and active row. Desired disabled permits direct Run. A persistent timer catch-up uses the same service and its own invocation ID.
+    GW->>R: Bind fire and Operation<br/>placement · private snapshot
+    %%> How:
+    %%> - Under Instance and UUID locks, replay the supplied key or bind one Rust fire and Operation. Select current placement or a qualified migration owner before binding.
+    GW-->>CLI: HTTP 202<br/>admitted Operation
+    %%> Result:
+    %%> - Return the ordinary envelope with a queued or waiting record. CLI follows the recorded Operation.
+  else Effective native cron due
+    R->>R: Claim due slot<br/>UUID · epoch · UTC slot
+    %%> How:
+    %%> - Check the current due-owner lease, definition, effective trigger and overlap policy in the claim transaction. Record an automatic Operation and its private snapshot once.
+  end
+  opt Waiting on qualified migration
+    R->>R: Read migration terminal<br/>exact parent and fire key
+    %%> How:
+    %%> - On cutover, settle as skipped. On rollback, re-admit the same Operation against the final retained host. Missing placement fails the waiting fire.
+  end
+  opt Fire is queued
+    R->>R: Prepare private stdin<br/>seal to the exact Node
+    %%> Requirements:
+    %%> - Recheck recorded placement and command digest. Persist one ciphertext blob reference and immutable start step. The signed envelope carries a reference only.
+    R->>N: Start transient service<br/>signed order · fixed profile
+    %%> How:
+    %%> - Verify account and digest, give systemd a private stdin FD, bound runtime and start the fixed non-root entry. It streams output to the Schedule journal tag. The durable start note forbids a second launch.
+    N-->>R: Match start receipt<br/>boot · launch · invocation
+    %%> Result:
+    %%> - Record the exact transient identity. A receipt lost after acceptance is recovered under the same step.
+    R->>N: Observe exact invocation<br/>signed result read
+    %%> How:
+    %%> - Poll within the run budget. Stop only the matched invocation on cancellation or deadline. Hold the fence through ambiguous start or incomplete stop.
+    N-->>R: Return terminal evidence<br/>exit · signal · timeout
+    %%> Result:
+    %%> - Use matched terminal evidence or positive interruption evidence. Persist result before retiring the exact service.
+    R->>R: Settle once<br/>Operation and latest run
+    %%> Result:
+    %%> - Project ready or stock error, publish the existing record event and retain Operation history. A removing or deleted row receives no latest-run update.
+  end

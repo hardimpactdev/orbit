@@ -1,0 +1,60 @@
+sequenceDiagram
+  %% Design reference e41b21770bcdcebab1299b8476b61246484a48c5. See the paired brief for exact source blobs.
+  %% status: draft
+  %% command: task:sync
+  %% kind: tasks.sync
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=executes tone=purple
+  %% lane N icon=server pill=target tone=amber
+  participant CLI as Caller<br/>HTTP / MCP
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>Durable worker
+  participant N as Target Node<br/>Signed executor
+  CLI->>GW: task:sync GROUP
+  %%> Command:
+  %%> - `orbit task:sync GROUP` · POST /api/v1/tasks/{task}/sync with Idempotency-Key. MCP reaches the same API.
+  Note over GW: Fence the group
+  %%> Requirements:
+  %%> - Active peer, Node access, Tasks enabled, parent level and open external group. Replay the key before recapturing intent. Reject competing group work, a live copy turn or an unavailable copy.
+  Note over GW: Qualify the signed plan
+  %%> Requirements:
+  %%> - Pin repository, default/task refs, mirror and seed, start and published/approved object IDs, saved runtime and Node. Require scoped App or anonymous reads, the entire PHP primitive catalogue and reported input features. Ref limits and unsupported shapes select stock before a candidate credential or bind. Confirmed removal refuses the sync.
+  GW->>EN: Bind the signed owner
+  %%> How:
+  %%> - Bind candidate step rows and the Instance fence transactionally with the saved owner. A later owner switch leaves starts, receipts, deadlines and cancellation with this owner. PHP remains the authenticated routing and projection boundary.
+  GW-->>CLI: 202 · Operation
+  %%> Returns:
+  %%> - Follow the ID through ordinary operation:show.
+  EN->>N: Fetch the origin head<br/>instance.fetch_branch
+  %%> How:
+  %%> - Sign the order for the pinned Node and mirror. The only origin fetch uses scoped HTTPS. Keep the one-hour read credential encrypted at the Gateway, retain its digest for replay, and remove temporary root-only material on the Node. A null commit refuses.
+  N-->>EN: Fetched commit
+  %%> Returns:
+  %%> - A matching terminal receipt identifies the exact default commit for every later read.
+  EN->>N: Read the copy<br/>worktree and ref
+  %%> How:
+  %%> - Two signed reads capture remote ref and object availability plus branch, repository root and work counts. Use agent in the admitted guest.
+  opt missing object
+    EN->>N: Import the pinned objects<br/>10 signed orders
+    %%> How:
+    %%> - Pin the mirror ref, create a bundle, stage it with tight ownership, check its hash and fetch objects only. Dependencies are fixed by TaskSyncEngineFlow. Six drop rows then remove owned scratch before the ref can move, with absent pin or mirror skipping orders.
+  end
+  opt remote ref differs
+    EN->>N: Move the remote ref<br/>git.ref.ensure · CAS
+    %%> How:
+    %%> - Compare with the observed old value. Preserve HEAD, the task branch, the worktree and stashes. A concurrent value returns the parity refusal.
+  end
+  EN->>N: Read back copy evidence
+  %%> How:
+  %%> - Three signed reads get graph facts, post-write worktree counts and bounded common paths. Add the optional approved ancestry read only when eligible. Verify exact default and task commits, branch, counts and path list bound.
+  N-->>EN: Correlated evidence
+  %%> Returns:
+  %%> - Readback and signed cleanup receipts settle distinct steps. See the brief for exact counts of the selected fixture.
+  Note over EN: Clear owned scratch
+  %%> How:
+  %%> - Clear scratch, inspect mirror HEAD, read and conditionally release the pin, remove seed staging and remove the guest bundle folder. On failure or cancellation run the bound cleanup chain after outstanding effects settle.
+  Note over GW: Project the sync result
+  %%> Result:
+  %%> - Use the same TaskSyncProjection response and error mapping. Hold the Instance fence for a possibly published effect until authoritative settlement. Recover via bound deadlines, receipts and journal lookup. A lost credential cache uses its digest once the first order may have been published.

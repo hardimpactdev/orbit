@@ -1,0 +1,581 @@
+{
+  "plan": {
+    "leaves": [
+      {
+        "node_id": 2,
+        "scope": "app-instance-1-hostname-change",
+        "domain": "new.ru.test",
+        "root_hash": "9697d58628eca8de7d622e10c2dcca9f67e6e8e67379c25b8052dc98020580ce",
+        "directory": "/etc/caddy/orbit-certificates/app-instance-1-hostname-change/versions/f592cfc0da4a0404",
+        "current": "/etc/caddy/orbit-certificates/app-instance-1-hostname-change/current",
+        "target": "versions/f592cfc0da4a0404",
+        "user": "orbit"
+      },
+      {
+        "node_id": 2,
+        "scope": "app-instance-1",
+        "domain": "new.ru.test",
+        "root_hash": "9697d58628eca8de7d622e10c2dcca9f67e6e8e67379c25b8052dc98020580ce",
+        "directory": "/etc/caddy/orbit-certificates/app-instance-1/versions/633a3ee663868cd1",
+        "current": "/etc/caddy/orbit-certificates/app-instance-1/current",
+        "target": "versions/633a3ee663868cd1",
+        "user": "orbit"
+      }
+    ],
+    "leaf_indexes": [
+      0,
+      1
+    ],
+    "nodes": {
+      "2": {
+        "account": "orbit"
+      }
+    },
+    "probes": [
+      {
+        "node_id": 2,
+        "address": "10.232.0.2",
+        "domain": "new.ru.test"
+      }
+    ],
+    "dns": [],
+    "publish": {
+      "leaf_indexes": [
+        0
+      ],
+      "acl": [],
+      "links": [],
+      "php_files": [],
+      "php_tests": [],
+      "php_reloads": [],
+      "caddy": [
+        {
+          "node_id": 2,
+          "content": "# Managed by Orbit: Node Caddy build\n{\n    auto_https disable_certs\n    order abort first\n    metrics {\n        per_host\n    }\n}\n\n# orbit: app-dev app-instance-1\nhttps://new.ru.test {\n    bind 10.232.0.2\n    tls /etc/caddy/orbit-certificates/app-instance-1-hostname-change/current/cert.pem /etc/caddy/orbit-certificates/app-instance-1-hostname-change/current/key.pem\n    @orbit_probe header X-Orbit-Probe 1\nlog_skip @orbit_probe\n@orbit_asleep {\n    not header X-Orbit-Probe 1\n    not file {\n        root /dev/shm/orbit/hibernation\n        try_files /app-instance-1.awake\n    }\n}\nhandle @orbit_asleep {\n    forward_auth https://gateway.orbit {\n        uri /api/v1/runtime-activations/app-instance/1\n        header_up Host gateway.orbit\n        transport http {\n            tls_trusted_ca_certs /usr/local/share/ca-certificates/orbit-managed-root-ca.crt\n            tls_server_name gateway.orbit\n        }\n    }\n}\nlog {\n    output file /data/caddy/orbit/hibernation/app-instance-1.log\n}\nhandle {\n    root * /srv/ru-app/public\nencode zstd gzip\nfile_server\n}\n}\n\n# orbit: app-dev app-instance-1\nhttps://old.ru.test {\n    bind 10.232.0.2\n    tls /etc/caddy/orbit-certificates/app-instance-1/current/cert.pem /etc/caddy/orbit-certificates/app-instance-1/current/key.pem\n    @orbit_probe header X-Orbit-Probe 1\nlog_skip @orbit_probe\n@orbit_asleep {\n    not header X-Orbit-Probe 1\n    not file {\n        root /dev/shm/orbit/hibernation\n        try_files /app-instance-1.awake\n    }\n}\nhandle @orbit_asleep {\n    forward_auth https://gateway.orbit {\n        uri /api/v1/runtime-activations/app-instance/1\n        header_up Host gateway.orbit\n        transport http {\n            tls_trusted_ca_certs /usr/local/share/ca-certificates/orbit-managed-root-ca.crt\n            tls_server_name gateway.orbit\n        }\n    }\n}\nlog {\n    output file /data/caddy/orbit/hibernation/app-instance-1.log\n}\nhandle {\n    root * /srv/ru-app/public\nencode zstd gzip\nfile_server\n}\n}\n"
+        }
+      ],
+      "url_lines": [],
+      "env_files": [],
+      "lan": [],
+      "trust": [
+        2
+      ],
+      "site_nodes": [
+        2
+      ]
+    },
+    "app_url": {
+      "leaf_indexes": [],
+      "acl": [],
+      "links": [],
+      "php_files": [],
+      "php_tests": [],
+      "php_reloads": [],
+      "caddy": [],
+      "url_lines": [],
+      "env_files": [],
+      "lan": [],
+      "trust": [],
+      "site_nodes": []
+    },
+    "ingress": [],
+    "ingress_ports": [],
+    "edge_nodes": [],
+    "grace": [],
+    "retire": {
+      "leaf_indexes": [
+        1
+      ],
+      "acl": [],
+      "links": [],
+      "php_files": [],
+      "php_tests": [],
+      "php_reloads": [],
+      "caddy": [
+        {
+          "node_id": 2,
+          "content": "# Managed by Orbit: Node Caddy build\n{\n    auto_https disable_certs\n    order abort first\n    metrics {\n        per_host\n    }\n}\n\n# orbit: app-dev app-instance-1\nhttps://new.ru.test {\n    bind 10.232.0.2\n    tls /etc/caddy/orbit-certificates/app-instance-1/current/cert.pem /etc/caddy/orbit-certificates/app-instance-1/current/key.pem\n    @orbit_probe header X-Orbit-Probe 1\nlog_skip @orbit_probe\n@orbit_asleep {\n    not header X-Orbit-Probe 1\n    not file {\n        root /dev/shm/orbit/hibernation\n        try_files /app-instance-1.awake\n    }\n}\nhandle @orbit_asleep {\n    forward_auth https://gateway.orbit {\n        uri /api/v1/runtime-activations/app-instance/1\n        header_up Host gateway.orbit\n        transport http {\n            tls_trusted_ca_certs /usr/local/share/ca-certificates/orbit-managed-root-ca.crt\n            tls_server_name gateway.orbit\n        }\n    }\n}\nlog {\n    output file /data/caddy/orbit/hibernation/app-instance-1.log\n}\nhandle {\n    root * /srv/ru-app/public\nencode zstd gzip\nfile_server\n}\n}\n"
+        }
+      ],
+      "url_lines": [],
+      "env_files": [],
+      "lan": [],
+      "trust": [
+        2
+      ],
+      "site_nodes": [
+        2
+      ]
+    },
+    "cleanup": [
+      {
+        "node_id": 2,
+        "leaf": {
+          "user": "orbit",
+          "scope": "app-instance-1-hostname-change"
+        }
+      }
+    ],
+    "lan_absent": [],
+    "retire_nodes": [
+      2
+    ]
+  },
+  "root_certificate": "-----BEGIN CERTIFICATE-----\nMIIFHzCCAwegAwIBAgIUOEWRdyaUcNDEZTCb96xOjky3zgMwDQYJKoZIhvcNAQEL\nBQAwHzEdMBsGA1UEAwwUcm91dGUtdXBkYXRlLWZpeHR1cmUwHhcNMjYxMjAxMjAy\nMDQxWhcNMjYxMjA4MjAyMDQxWjAfMR0wGwYDVQQDDBRyb3V0ZS11cGRhdGUtZml4\ndHVyZTCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBAKUueYyq5GEHxy5r\nqSMKN7BvmlqPoELQPCYQh7nbIrWzDZ4r7M8VylOf/wVgiWt7zSw1X27dXdDChb8d\nBnrTHhL5dijxCI17E6hn33DlNwixhgHQ6Dch/Y33n5YHLyVI+l67ZR8JwJrosYnX\nzoPbSmIMjrq1ieXFGBiL0s3Y2Zp6v2xMsthM3rW8EIiN05oOMN90+3crOwuZVxik\nSNleCmG48Wn4WgFWWqRG3/MGW3mbMdF8q02Y08D9hljIOHUzCnrS2eYMEPDE7b8F\nzZexluAyansaPOlR7aKaMJAGPsRQvmqQS+RuP8UAE/gJnwYf5387SF45jduUOR9k\nd4jzLAdVSbwZ4MIn/hj4/esS40owTXrk9T6JfMCYkkq3PFg2fmIK5pZThBVGf3fz\n3qHU4YoAtjGDYOew/yW6jUIxFIfI6fYljwikfq/MtvvNhsD7Fl3VpILAWRTpM6X6\nd+WlaPzKDcqLyaWjt1tGt20xK6iXL3rkiejXAIlmpZDevnwfRC7jd0w56aPInBel\nLgzk5lOKek6YVgMNh/HUZM/ZkdHnO62B4eBZ2YfZJN5avB201tPz8CnoMl7YMhSY\nyK9tMjBjZXccy4YA4l9ditUfEbLBziUaH4uNaBz3PpDJHcQVbEw29tZUV1sdbGuo\n3n4spr3c9kjWJwosKPtYfwfNY3VbAgMBAAGjUzBRMB0GA1UdDgQWBBTGm2zcoDS6\nsDETQk7cPbsWrmNGCDAfBgNVHSMEGDAWgBTGm2zcoDS6sDETQk7cPbsWrmNGCDAP\nBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4ICAQCU9/Mz6z3byhuK0siP\nvIlIuWdjDR3iFOX2Ce3uiCUpFIRY6AlVFbxUXHTJn9G+yzrUIoLhm8t6/dlMRdxo\npd8Wv8CuyYFeBeV7LihlwrpKQuK6UGkxW4CO6SoClKsisVBVrCjgV9d5/HzQh/wG\nqp0Jv4C2ZAuUcKkTfffkhAEWlP/tQge8ZX+uso96nLp/6B3UrV8AJ6epGteSObEH\nWeK40Cq2beLDt1F1URVXvQY0qVJKRuuCAOaf4r5ykZ0BTnQkAypbWLqS1/b1YLXp\ncd2ncT7ofDyPqwIyadsbIVGizneJYxmI7vDxuYTWlv2mxhhNWBMx+gllQHfnFJcF\n1EuQWUonUmoOxD2Fcw1XRfy0sURiiMPu14HboX9EcMeb8uij/wKqZtqi2FDLe1WL\njawofqKNUQMMtlKwhJugwwaKJLE61Z2+STAE2l5OHkhAzGNELGwOK8HUCadN4P9O\nVDabIGLdtrcEZFoPNdR2JpWc1T3plS0GVQi0lYsasF6kcVAMEIvPJqWavSlXQlPB\n28nK4ODwdKH7L2aMJsm8iGznEgVlW1bBH/6ZuNyuuoe5HNsu4m5+gHbo4n0zhbUy\nf8tTkSaENa2OQmVpxdCMoM2REPJsME6B2tQpdEgi74THiVPLaaBKDsUchDgruZVj\nL13Qp7g0iQ5olTLXicAmeKEG9g==\n-----END CERTIFICATE-----\n",
+  "orders": {
+    "site-2-account-0": {
+      "action": "account.read",
+      "node": "2",
+      "target": "2",
+      "input": {
+        "user": "orbit"
+      }
+    },
+    "site-2-read-trust": {
+      "action": "file.read",
+      "node": "2",
+      "target": "2",
+      "input": {
+        "path": "/usr/local/share/ca-certificates/orbit-managed-root-ca.crt"
+      }
+    },
+    "lasting-2-account-0": {
+      "action": "account.read",
+      "node": "2",
+      "target": "2",
+      "input": {
+        "user": "orbit"
+      }
+    },
+    "lasting-2-read-trust": {
+      "action": "file.read",
+      "node": "2",
+      "target": "2",
+      "input": {
+        "path": "/usr/local/share/ca-certificates/orbit-managed-root-ca.crt"
+      }
+    },
+    "csr-0": {
+      "action": "tls.ensure_csr",
+      "node": "2",
+      "target": "2",
+      "input": {
+        "directory": "/etc/caddy/orbit-certificates/app-instance-1-hostname-change/versions/f592cfc0da4a0404",
+        "key": "/etc/caddy/orbit-certificates/app-instance-1-hostname-change/versions/f592cfc0da4a0404/key.pem",
+        "user": "root",
+        "group": "caddy",
+        "directory_mode": "0750",
+        "key_mode": "0640",
+        "subject": "/CN=Orbit",
+        "domain": "new.ru.test"
+      }
+    },
+    "csr-1": {
+      "action": "tls.ensure_csr",
+      "node": "2",
+      "target": "2",
+      "input": {
+        "directory": "/etc/caddy/orbit-certificates/app-instance-1/versions/633a3ee663868cd1",
+        "key": "/etc/caddy/orbit-certificates/app-instance-1/versions/633a3ee663868cd1/key.pem",
+        "user": "root",
+        "group": "caddy",
+        "directory_mode": "0750",
+        "key_mode": "0640",
+        "subject": "/CN=Orbit",
+        "domain": "new.ru.test"
+      }
+    },
+    "site-2-cert-0": {
+      "action": "file.ensure",
+      "node": "2",
+      "target": "2",
+      "input": {
+        "state": "file",
+        "path": "/etc/caddy/orbit-certificates/app-instance-1-hostname-change/versions/f592cfc0da4a0404/cert.pem",
+        "content": {
+          "blob": {
+            "sha256": "448383f9b244c0c0e3a02adcb8b335ba7bd93ab16d8346019b410132e6405d4f"
+          }
+        },
+        "owner": {
+          "user": "root",
+          "group": "caddy",
+          "mode": "0644"
+        }
+      }
+    },
+    "site-2-current-0": {
+      "action": "file.ensure",
+      "node": "2",
+      "target": "2",
+      "input": {
+        "state": "link",
+        "path": "/etc/caddy/orbit-certificates/app-instance-1-hostname-change/current",
+        "target": "versions/f592cfc0da4a0404",
+        "user": "root",
+        "group": "root"
+      }
+    },
+    "site-2-folder-0": {
+      "action": "file.ensure",
+      "node": "2",
+      "target": "2",
+      "input": {
+        "state": "directory",
+        "path": "/home/orbit/.orbit/certificates/app-instance-1-hostname-change/versions/f592cfc0da4a0404",
+        "owner": {
+          "user": "root",
+          "group": "root",
+          "mode": "0755"
+        }
+      }
+    },
+    "site-2-key-0": {
+      "action": "file.ensure",
+      "node": "2",
+      "target": "2",
+      "input": {
+        "state": "file",
+        "path": "/home/orbit/.orbit/certificates/app-instance-1-hostname-change/versions/f592cfc0da4a0404/key.pem",
+        "source_path": "/etc/caddy/orbit-certificates/app-instance-1-hostname-change/versions/f592cfc0da4a0404/key.pem",
+        "owner": {
+          "user": "orbit",
+          "group": "orbit",
+          "mode": "0600"
+        }
+      }
+    },
+    "site-2-copy-0": {
+      "action": "file.ensure",
+      "node": "2",
+      "target": "2",
+      "input": {
+        "state": "file",
+        "path": "/home/orbit/.orbit/certificates/app-instance-1-hostname-change/versions/f592cfc0da4a0404/cert.pem",
+        "content": {
+          "blob": {
+            "sha256": "448383f9b244c0c0e3a02adcb8b335ba7bd93ab16d8346019b410132e6405d4f"
+          }
+        },
+        "owner": {
+          "user": "orbit",
+          "group": "orbit",
+          "mode": "0600"
+        }
+      }
+    },
+    "site-2-copylink-0": {
+      "action": "file.ensure",
+      "node": "2",
+      "target": "2",
+      "input": {
+        "state": "link",
+        "path": "/home/orbit/.orbit/certificates/app-instance-1-hostname-change/current",
+        "target": "versions/f592cfc0da4a0404",
+        "user": "orbit",
+        "group": "orbit"
+      }
+    },
+    "site-2-trust": {
+      "action": "ca.trust.ensure",
+      "node": "2",
+      "target": "2",
+      "input": {
+        "state": "present",
+        "name": "orbit-managed-root-ca.crt",
+        "certificate": {
+          "blob": {
+            "sha256": "9697d58628eca8de7d622e10c2dcca9f67e6e8e67379c25b8052dc98020580ce"
+          }
+        },
+        "owner": {
+          "user": "root",
+          "group": "root",
+          "mode": "0644"
+        }
+      }
+    },
+    "site-2-read-caddy": {
+      "action": "file.read",
+      "node": "2",
+      "target": "2",
+      "input": {
+        "path": "/etc/caddy/Caddyfile"
+      }
+    },
+    "site-2-caddy": {
+      "action": "config.apply",
+      "node": "2",
+      "target": "2",
+      "input": {
+        "lock": "/etc/caddy/.orbit-publish.lock",
+        "recovery_dir": "/var/lib/orbit/executor/config-recovery/caddy",
+        "files": [
+          {
+            "path": "/etc/caddy/Caddyfile",
+            "content": {
+              "blob": {
+                "sha256": "2073a5a015be2c57fb2a13fdf48acb0beeefff351bf46dd764e99635ef889660"
+              }
+            },
+            "from_sha256": "6cd6fca8df01f6602c68b28e6895cfd8f818bcdc30b56bbdc92be36a88f884d2",
+            "owner": {
+              "user": "root",
+              "group": "caddy",
+              "mode": "0640"
+            }
+          }
+        ],
+        "validators": [
+          {
+            "kind": "caddy",
+            "config": "/etc/caddy/Caddyfile",
+            "user": "caddy"
+          }
+        ],
+        "units": [
+          {
+            "unit": "caddy.service",
+            "load": "reload"
+          }
+        ]
+      }
+    },
+    "final-2-cert-1": {
+      "action": "file.ensure",
+      "node": "2",
+      "target": "2",
+      "input": {
+        "state": "file",
+        "path": "/etc/caddy/orbit-certificates/app-instance-1/versions/633a3ee663868cd1/cert.pem",
+        "content": {
+          "blob": {
+            "sha256": "9733f32e2e8b5a83d0c2ac839ca35f9821f58f57cf880df1779f3a7ba2914ed2"
+          }
+        },
+        "owner": {
+          "user": "root",
+          "group": "caddy",
+          "mode": "0644"
+        }
+      }
+    },
+    "final-2-current-1": {
+      "action": "file.ensure",
+      "node": "2",
+      "target": "2",
+      "input": {
+        "state": "link",
+        "path": "/etc/caddy/orbit-certificates/app-instance-1/current",
+        "target": "versions/633a3ee663868cd1",
+        "user": "root",
+        "group": "root"
+      }
+    },
+    "final-2-folder-1": {
+      "action": "file.ensure",
+      "node": "2",
+      "target": "2",
+      "input": {
+        "state": "directory",
+        "path": "/home/orbit/.orbit/certificates/app-instance-1/versions/633a3ee663868cd1",
+        "owner": {
+          "user": "root",
+          "group": "root",
+          "mode": "0755"
+        }
+      }
+    },
+    "final-2-key-1": {
+      "action": "file.ensure",
+      "node": "2",
+      "target": "2",
+      "input": {
+        "state": "file",
+        "path": "/home/orbit/.orbit/certificates/app-instance-1/versions/633a3ee663868cd1/key.pem",
+        "source_path": "/etc/caddy/orbit-certificates/app-instance-1/versions/633a3ee663868cd1/key.pem",
+        "owner": {
+          "user": "orbit",
+          "group": "orbit",
+          "mode": "0600"
+        }
+      }
+    },
+    "final-2-copy-1": {
+      "action": "file.ensure",
+      "node": "2",
+      "target": "2",
+      "input": {
+        "state": "file",
+        "path": "/home/orbit/.orbit/certificates/app-instance-1/versions/633a3ee663868cd1/cert.pem",
+        "content": {
+          "blob": {
+            "sha256": "9733f32e2e8b5a83d0c2ac839ca35f9821f58f57cf880df1779f3a7ba2914ed2"
+          }
+        },
+        "owner": {
+          "user": "orbit",
+          "group": "orbit",
+          "mode": "0600"
+        }
+      }
+    },
+    "final-2-copylink-1": {
+      "action": "file.ensure",
+      "node": "2",
+      "target": "2",
+      "input": {
+        "state": "link",
+        "path": "/home/orbit/.orbit/certificates/app-instance-1/current",
+        "target": "versions/633a3ee663868cd1",
+        "user": "orbit",
+        "group": "orbit"
+      }
+    },
+    "final-2-trust": {
+      "action": "ca.trust.ensure",
+      "node": "2",
+      "target": "2",
+      "input": {
+        "state": "present",
+        "name": "orbit-managed-root-ca.crt",
+        "certificate": {
+          "blob": {
+            "sha256": "9697d58628eca8de7d622e10c2dcca9f67e6e8e67379c25b8052dc98020580ce"
+          }
+        },
+        "owner": {
+          "user": "root",
+          "group": "root",
+          "mode": "0644"
+        }
+      }
+    },
+    "final-2-read-caddy": {
+      "action": "file.read",
+      "node": "2",
+      "target": "2",
+      "input": {
+        "path": "/etc/caddy/Caddyfile"
+      }
+    },
+    "final-2-caddy": {
+      "action": "config.apply",
+      "node": "2",
+      "target": "2",
+      "input": {
+        "lock": "/etc/caddy/.orbit-publish.lock",
+        "recovery_dir": "/var/lib/orbit/executor/config-recovery/caddy",
+        "files": [
+          {
+            "path": "/etc/caddy/Caddyfile",
+            "content": {
+              "blob": {
+                "sha256": "e11507cccc5da3504443f826620be387e270a41ed1d500df0b2cdfc7adc43278"
+              }
+            },
+            "from_sha256": "2073a5a015be2c57fb2a13fdf48acb0beeefff351bf46dd764e99635ef889660",
+            "owner": {
+              "user": "root",
+              "group": "caddy",
+              "mode": "0640"
+            }
+          }
+        ],
+        "validators": [
+          {
+            "kind": "caddy",
+            "config": "/etc/caddy/Caddyfile",
+            "user": "caddy"
+          }
+        ],
+        "units": [
+          {
+            "unit": "caddy.service",
+            "load": "reload"
+          }
+        ]
+      }
+    },
+    "withdraw-2-caddy": {
+      "action": "config.apply",
+      "node": "2",
+      "target": "2",
+      "input": {
+        "lock": "/etc/caddy/.orbit-publish.lock",
+        "recovery_dir": "/var/lib/orbit/executor/config-recovery/caddy",
+        "files": [
+          {
+            "path": "/etc/caddy/Caddyfile",
+            "content": {
+              "blob": {
+                "sha256": "e11507cccc5da3504443f826620be387e270a41ed1d500df0b2cdfc7adc43278"
+              }
+            },
+            "from_sha256": "e11507cccc5da3504443f826620be387e270a41ed1d500df0b2cdfc7adc43278",
+            "owner": {
+              "user": "root",
+              "group": "caddy",
+              "mode": "0640"
+            }
+          }
+        ],
+        "validators": [
+          {
+            "kind": "caddy",
+            "config": "/etc/caddy/Caddyfile",
+            "user": "caddy"
+          }
+        ],
+        "units": [
+          {
+            "unit": "caddy.service",
+            "load": "reload"
+          }
+        ]
+      }
+    },
+    "withdraw-2-leaf-0": {
+      "action": "file.ensure",
+      "node": "2",
+      "target": "2",
+      "input": {
+        "state": "absent",
+        "path": "/etc/caddy/orbit-certificates/app-instance-1-hostname-change",
+        "recursive": true
+      }
+    },
+    "withdraw-2-copy-0": {
+      "action": "file.ensure",
+      "node": "2",
+      "target": "2",
+      "input": {
+        "state": "absent",
+        "path": "/home/orbit/.orbit/certificates/app-instance-1-hostname-change",
+        "recursive": true
+      }
+    },
+    "withdraw-2-check": {
+      "action": "http.probe",
+      "node": "2",
+      "target": "2",
+      "input": {
+        "url": "http://127.0.0.1:2019/config/",
+        "budget_ms": 5000,
+        "lacks": [
+          "\"old.ru.test\""
+        ]
+      }
+    }
+  },
+  "outputs": {
+    "final-2-read-caddy": "{\"state\":\"present\",\"type\":\"file\",\"sha256\":\"2073a5a015be2c57fb2a13fdf48acb0beeefff351bf46dd764e99635ef889660\",\"uid\":0,\"gid\":985,\"mode\":\"0640\"}",
+    "lasting-2-account-0": "{\"state\":\"present\",\"user\":\"orbit\",\"uid\":1000,\"gid\":1000,\"group\":\"orbit\",\"home\":\"/home/orbit\"}",
+    "lasting-2-read-trust": "{\"state\":\"present\",\"type\":\"file\",\"sha256\":\"9697d58628eca8de7d622e10c2dcca9f67e6e8e67379c25b8052dc98020580ce\",\"uid\":0,\"gid\":0,\"mode\":\"0644\"}",
+    "sign-0": "-----BEGIN CERTIFICATE-----\nMIID/jCCAeagAwIBAgIIa2s9fYHMrJMwDQYJKoZIhvcNAQELBQAwHzEdMBsGA1UE\nAwwUcm91dGUtdXBkYXRlLWZpeHR1cmUwHhcNMjYxMjAxMjAyMDU1WhcNMjgwMTAy\nMjAyMDU1WjAQMQ4wDAYDVQQDDAVPcmJpdDCCASIwDQYJKoZIhvcNAQEBBQADggEP\nADCCAQoCggEBAL0C0DqGH5GAIsBiNrZNT9MRK9DDUxM7xaBVxMJXVGhzeJxU7tXh\nlVfT8Aceo1zaDY2s/pSYIFSKxeLHPTBeEkQI0itmhglfufQk6Mgaglbt5s4KIicd\nwpr9irpxF8n4YVtl1rgoSKAwrJCX2Zmb0SaIzAgHB84dIXVCR+cjpexToSLebGT3\n1wM3RlReqpPH5FqssBWwXd6UhReCv8q/EcIiz+9vodipsbn6dAYWZc2VhtpaNnai\nrCjXD9Sv3VhuYyMJGSoTfwrKkL/4OYSl0ge71xoRpCWnKblbtT4fsPqNekv8VWn0\nYG8hMv3M7o6Bv2pVW2jukI442sL20F0f19UCAwEAAaNNMEswDAYDVR0TAQH/BAIw\nADAOBgNVHQ8BAf8EBAMCBaAwEwYDVR0lBAwwCgYIKwYBBQUHAwEwFgYDVR0RBA8w\nDYILbmV3LnJ1LnRlc3QwDQYJKoZIhvcNAQELBQADggIBAASlVa+ws/lSJyYMWL3/\nmyQ3Q44iiuscFp/9TAdMVl31IT2CUc2/Ms5VqvYfl8rRrCqvd73OgP5edb91KaBI\nF6mS39okFaOxHJI+PO0ADC33NdWOTHktXgOON7eEAMIaON0Gyp+9sPvI4TyHEeuE\nhN3sFllf5XJMPEUAgmJiF9zMuaBGztLFxEXPfBH0GNCPiWCZzDoDCFZNApwgmH8j\nm+YlUB1qH7YVWtc10R8qMDt6chvysMsEuup2Y/mcY3bdD8ROUPklKOMD2X0Gg7CY\nAxzCUtLNVMrKX1DAZFjiWyY6+InuL4QBapRX/nmc6zJ+gFbvB/HH7lQ9ycN2oKNP\n8YUIftgQTIJZNMiECKdEPyeXbSL9kGcyXmksQGssi1CX35gatvAq1Cf5RbDwVorR\nS7zlUFTYTm1pNmUf2zduxxRQ4tjdSL96pnQRGR7rwEDeFuiYdjLKqXs/sSBLmzvC\ngihLXYw9eTsA0D+lQngciap7C6QSZZRd8tYR3wbw2jHJVXELDAesGb22YE3rBA7d\ndw8ngg8hwAqQIQIgPnpUHj6NoOunEzdO3oyW8KAOVMU4x3tIAjZzi167H+ZQJseP\nYZGaRjpl91Ncrm18z/b+9A+Xj31D58jgvp55FkxBGPPWxHkuJQXjwpuFAquFzylS\n3eYFPFx+O0MUTwZp96xP9HWv\n-----END CERTIFICATE-----\n",
+    "sign-1": "-----BEGIN CERTIFICATE-----\nMIID/jCCAeagAwIBAgIII5dcguaeRSQwDQYJKoZIhvcNAQELBQAwHzEdMBsGA1UE\nAwwUcm91dGUtdXBkYXRlLWZpeHR1cmUwHhcNMjYxMjAxMjAyMDU1WhcNMjgwMTAy\nMjAyMDU1WjAQMQ4wDAYDVQQDDAVPcmJpdDCCASIwDQYJKoZIhvcNAQEBBQADggEP\nADCCAQoCggEBAJEy5pvq9DBQED58f6k9of2odYil3eRqsKqz2RnEqtTFWGDqGw8e\ngX7A25iIGuxcz6SmCbikNFjHhpR2sRKJtVexHrl1SO8Za2GEbS4acWl6LDtLni9w\noCBApUpJgk3Slr3Qkn6A+JyhttAxgczVpAgC7esoPer6ppUPxVO6DdjspeZ/45vN\ngxt17Lva3J5PiapkxFTvWBckpv/x7RT8k9d5nnHf/VwGPKUs1taF1XE8Wrbu4/3r\n2aeZOFgz+3OXR8yFlHbSAMBTph1i1edxOYqNkA5mAPrvHXF9DpM1PowvXIMZuHzZ\nKBrxnGjc/gmQm9df4zkAOyDg1ffAwQsW/p8CAwEAAaNNMEswDAYDVR0TAQH/BAIw\nADAOBgNVHQ8BAf8EBAMCBaAwEwYDVR0lBAwwCgYIKwYBBQUHAwEwFgYDVR0RBA8w\nDYILbmV3LnJ1LnRlc3QwDQYJKoZIhvcNAQELBQADggIBAEIlXkG5fD69X6+SW3Mn\njjQm5TcfFtxkVF5N0xPmGB3BCvcfdf+3rlMONHlEn3ixkJkKb5RMO5Zb5BPf+R5M\nQc6uQnogfUusrLEliskmlBNGiFAnBKu8EI//XThhpzg7/tmrA/Z91P60P6ohoPUm\npXeymZQdKiLPrPIPN5f5EbFNPLUMbWMEZJfTO96++JCU/AVLM5LbHKrGDQilyjIw\n3rou4EWNVSsmGsZyqu9E08DjsCUU2O65IkyvQEAr/wqxbpKTKOUNOwI15m9UJfQS\ntqM0DWOYdl3VN2dYIMdB2Mq6hibbFK401UGyMDIkKnGS+pmMdswIVIOAxTRE9E0Y\nIzxEUYqOAp/UQXWbNbP1mhcrx0/dv9Ceoc7gLWdAQUdPP5GtyvVBxElMiZmG9bGb\nYgOcqQlI8A71VFcfafwpWp1Vz+lN5EWQzz6gfd1GbekViIPpo5E7YiHHmtYIOn2g\npX3TRFEdQ1PfP+DAUW5OHoZaT0Ir7PQY9o2kUSviq8D0f31CrZsWdoISuvz0puVk\n+ncnF8XE2NXDd2A/gSoXQLE468lyGdPNvUCrQ4Zt3KAzjmCWChyHd64wciimJjMg\n1cuT6YFriJLogIOPFnWzPoPPbZKUBF51ECnbdjFRkhRc924hDdNjMiej376ntYY7\nt3gY002zGVDD2yGIM+65Tq9w\n-----END CERTIFICATE-----\n",
+    "site-2-account-0": "{\"state\":\"present\",\"user\":\"orbit\",\"uid\":1000,\"gid\":1000,\"group\":\"orbit\",\"home\":\"/home/orbit\"}",
+    "site-2-read-caddy": "{\"state\":\"present\",\"type\":\"file\",\"sha256\":\"6cd6fca8df01f6602c68b28e6895cfd8f818bcdc30b56bbdc92be36a88f884d2\",\"uid\":0,\"gid\":0,\"mode\":\"0644\"}",
+    "site-2-read-trust": "{\"state\":\"present\",\"type\":\"file\",\"sha256\":\"9697d58628eca8de7d622e10c2dcca9f67e6e8e67379c25b8052dc98020580ce\",\"uid\":0,\"gid\":0,\"mode\":\"0644\"}"
+  }
+}

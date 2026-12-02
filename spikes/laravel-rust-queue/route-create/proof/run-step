@@ -1,0 +1,88 @@
+#!/bin/bash
+set -euo pipefail
+B=/home/orbit/rc-r2
+NAME=$1
+leg=$2
+action=$3
+[[ $NAME =~ ^wr-rc-[a-z0-9-]{1,14}$ && $leg =~ ^(php|rust)$ ]]
+export FX_ROOT="$B/runs" FX_ARTIFACTS=$(cat "$B/artifacts") FX_GATEWAY_BIN="$B/rust-gateway"
+export PATH="$FX_ARTIFACTS/bin:$PATH"
+export LD_LIBRARY_PATH="$FX_ARTIFACTS/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fx() { "$B/fixture/fx" "$@"; }
+D=$(fx path "$NAME")
+api=https://10.231.0.1:18443
+domain=hello.create-r2.test
+case $action in
+    setup)
+        release="$B"
+        if [[ $leg == rust ]]; then release="$B/candidate"; fi
+        sha256sum "$release/rust-gateway" "$FX_ARTIFACTS/orbit-agent" "$FX_ARTIFACTS/nats-server" "$B/repo/workflows/workflow-route-create-r2.yaml"
+        printf 'source='; cat "$release/source"
+        fx up "$NAME"
+        fx in "$NAME" -- "$B/proof/control" "$D" "$release" "$leg"
+        # Replace inherited public trust only inside the disposable target overlay.
+        fx target "$NAME" -- sh -ec 'cat >/usr/local/share/ca-certificates/orbit-managed-root-ca.crt; chmod 0644 /usr/local/share/ca-certificates/orbit-managed-root-ca.crt; update-ca-certificates --fresh >/dev/null' <"$D/ca/root.pem"
+        fx target "$NAME" -- sh -ec 'install -d -o caddy -g caddy -m 0750 /data/caddy/orbit/hibernation; mkdir -p /dev/shm/orbit/hibernation; touch /dev/shm/orbit/hibernation/app-instance-1.awake; cat >/etc/caddy/Caddyfile; systemctl reload caddy.service' <"$D/catalog.Caddyfile"
+        ;;
+    before)
+        test "$(fx in "$NAME" -- getent ahostsv4 "$domain" | awk 'NR==1 {print $1}')" = 10.231.0.2
+        ! fx in "$NAME" -- curl --noproxy '*' -fsS --max-time 3 --cacert "$D/ca/root.pem" "https://$domain/proof.txt"
+        test "$(sqlite3 "$D/gateway.sqlite" 'select count(*) from routes')" = 0
+        printf 'dns=10.231.0.2 before_https=unserved routes=0\n'
+        ;;
+    create)
+        fx in "$NAME" -- curl --noproxy '*' -sS --max-time 20 --cacert "$D/routing/cert" -o "$D/accepted.json" -w '%{http_code}' \
+            -H 'Accept: application/json' -H 'Content-Type: application/json' -H "Idempotency-Key: $NAME" \
+            --data '{"instance_id":1,"domain":"hello.create-r2.test"}' "$api/api/v1/routes" >"$D/status"
+        date +%s%3N >"$D/accepted.ms"
+        cat "$D/accepted.json" | jq '{status:.data.status,id:.data.id,kind:.data.kind,error:.error}'
+        echo "http=$(cat "$D/status")"
+        ;;
+    poll)
+        id=$(jq -er '.data.id' "$D/accepted.json")
+        for _ in {1..120}; do
+            fx in "$NAME" -- curl --noproxy '*' -fsS --max-time 5 --cacert "$D/routing/cert" "$api/api/v1/operations/$id" >"$D/terminal.json"
+            status=$(jq -er '.data.status' "$D/terminal.json")
+            [[ $status == queued || $status == running || $status == waiting ]] || break
+            sleep .5
+        done
+        elapsed=$(( $(date +%s%3N) - $(cat "$D/accepted.ms") ))
+        jq '{id:.data.id,kind:.data.kind,status:.data.status,result:.data.result,error:.data.error}' "$D/terminal.json"
+        printf 'elapsed_ms=%d\n' "$elapsed"
+        if [[ $status != succeeded ]]; then
+            sqlite3 -json "$D/gateway.sqlite" "select name,action,status,sends,error_code,case when action = 'posix.acl.ensure' then output end as acl_output from operation_engine_steps where operation_id=$id"
+            grep '^{' "$D/tap.log" | jq -sc --arg p "$id:" '[.[] | select((.body.line.operation? // "") | tostring | startswith($p)) | .body.line | select(.status=="failed") | {action,operation,status,code,detail}]'
+            if [[ -f $D/worker.log ]]; then grep -F 'Route Gateway step refused' "$D/worker.log" | tail -5 || true; fi
+            tail -15 "$D/queue.log" | sed -E 's#(/home/orbit/rc-r2/[^ ]*/keys/)[^ ]+#\1[redacted]#g'
+            exit 1
+        fi
+        route=$(jq -er '.data.result.route_id' "$D/terminal.json")
+        fx in "$NAME" -- curl --noproxy '*' -fsS --max-time 5 --cacert "$D/routing/cert" "$api/api/v1/routes/$route" \
+            | jq -e --arg d "$domain" '.data | select(.status=="active" and .publication=="private" and .domain==$d and .target.instance_id==1) | {id,domain,status,publication,target}'
+        # The tap never acknowledges the executor queue. Restrict its evidence to this Operation.
+        grep '^{' "$D/tap.log" | jq -sc --arg p "$id:" '[.[] | select((.body.payload.operation? // .body.line.operation? // "") | tostring | startswith($p))]
+            | {orders:[.[] | select(.subject | endswith(".orders")) | .body.payload | {action,operation,nonce}],
+               receipts:[.[] | select(.subject | startswith("orbit.receipts.")) | .body.line | {operation,action,status}]}
+            | . + {signed_orders:(.orders|length), receipt_count:(.receipts|length)}'
+        sqlite3 "$D/gateway.sqlite" "select 'bound_run='||coalesce(json_extract(state,'$.swamp_run_id'),'none')||
+            ' owner='||coalesce(json_extract(state,'$.engine.owner'),'php') from operations where id=$id"
+        ;;
+    https)
+        test "$(fx in "$NAME" -- getent ahostsv4 "$domain" | awk 'NR==1 {print $1}')" = 10.231.0.2
+        code=$(fx in "$NAME" -- curl --noproxy '*' --cacert "$D/ca/root.pem" --max-time 5 --max-redirs 0 \
+            -sS -o "$D/observed" -w '%{http_code}' "https://$domain/proof.txt")
+        printf 'Orbit route.create private content for Instance 1\n' >"$D/expected"
+        cmp "$D/expected" "$D/observed"
+        printf 'https=%s digest_match=yes\n' "$code"
+        sha256sum "$D/expected" "$D/observed"
+        ;;
+    cleanup)
+        result=$(fx down "$NAME")
+        test "$D" = "$B/runs/$NAME"
+        printf '%s\n' "$result"
+        test "$result" = "down $NAME left=0"
+        sudo -n rm -rf --one-file-system -- "$D"
+        test ! -e "$D"
+        test ! -d "/sys/fs/cgroup/system.slice/orbit-$NAME.scope"
+        ;;
+esac

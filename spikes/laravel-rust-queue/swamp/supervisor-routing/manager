@@ -1,0 +1,65 @@
+#!/bin/bash
+# Called inside the fixture PID/network namespace, before any application service starts.
+set -euo pipefail
+D=$1 B=$2
+cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)
+[[ $cg == /sys/fs/cgroup/system.slice/orbit-wr-sup*.scope ]]
+mkdir "$cg/gateway-manager" "$D/system"
+(
+    echo "$BASHPID" >"$cg/gateway-manager/cgroup.procs"
+    exec unshare --mount --pid --fork --cgroup --kill-child -- bash -euo pipefail -c '
+        D=$1 B=$2
+        mount --make-rprivate /
+        mount -t tmpfs -o mode=0700 supervisor "$D/system"
+        mkdir "$D/system"/{upper,work,root}
+        M=$D/system/root
+        mount -t overlay supervisor -o "lowerdir=/,upperdir=$D/system/upper,workdir=$D/system/work" "$M"
+        mount --bind "$B" "$M$B"
+        mount -t proc proc "$M/proc"
+        mount -t sysfs -o ro sysfs "$M/sys"
+        mount -t cgroup2 cgroup2 "$M/sys/fs/cgroup"
+        mount --rbind /dev "$M/dev"
+        mount -t tmpfs tmpfs "$M/run"
+        mount -t tmpfs tmpfs "$M/tmp"
+        units=$M/etc/orbit/supervisor-proof
+        mkdir -p "$units"
+        printf "[Unit]\nDescription=Private Gateway supervisor proof\nDefaultDependencies=no\n" >"$units/proof.target"
+        for name in valkey horizon worker engine; do
+            case $name in
+                valkey) command="/usr/bin/valkey-server $D/valkey.conf";;
+                horizon) command="$B/rehearsal/entry $D $B horizon";;
+                worker) command="$B/rehearsal/entry $D $B worker";;
+                engine) command="$B/rehearsal/entry $D $B engine";;
+            esac
+            cat >"$units/proof-$name.service" <<UNIT
+[Unit]
+Description=Supervisor rehearsal $name
+DefaultDependencies=no
+[Service]
+User=orbit
+WorkingDirectory=$B/php/apps/gateway
+ExecStart=$command
+Restart=always
+RestartSec=2
+StandardOutput=append:$D/$name.log
+StandardError=inherit
+UNIT
+            case $name in
+                horizon) printf "KillMode=mixed\nKillSignal=SIGTERM\nSendSIGKILL=no\nTimeoutStopSec=1730\n" >>"$units/proof-$name.service";;
+                engine) sed -n -E "/^(Type|NotifyAccess|TimeoutStartSec|MemoryMax)=/p" "$B/engine-unit" >>"$units/proof-engine.service";;
+            esac
+        done
+        export container=other SYSTEMD_UNIT_PATH=/etc/orbit/supervisor-proof SYSTEMD_GENERATOR_PATH=/dev/null SYSTEMD_LOG_TARGET=console
+        exec chroot "$M" /lib/systemd/systemd --system --unit=proof.target --show-status=no
+    ' _ "$D" "$B"
+) >>"$D/system.log" 2>&1 &
+for _ in {1..100}; do
+    pid=$(pgrep -P "$!" -x systemd || true)
+    if [[ -n $pid && -S /proc/$pid/root/run/systemd/private ]]; then
+        echo "$pid" > "$D/system.pid"
+        exit 0
+    fi
+    sleep .1
+done
+tail -15 "$D/system.log"
+exit 1

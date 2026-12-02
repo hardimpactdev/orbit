@@ -1,0 +1,22 @@
+id: 64b7292c-606c-4c36-ab59-6a7692442320
+name: ci-runners-r3-pair
+version: 1
+description: Compare one ordinary authorized CI Runners GET per backend on a disposable WireGuard Gateway.
+jobs:
+- name: comparison
+  steps:
+  - name: ordinary-get-pair
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: ci-runners-r3-pair
+      methodName: execute
+      inputs:
+        run: '/home/orbit/ci-runners-r3-8d011a/tools/pair'
+  - name: verified-and-disposed
+    dependsOn: [{step: ordinary-get-pair, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["ordinary-get-pair"].outputs.stdout.contains("runtime_dir_gone=yes listener_gone=yes")'
+      message: The two public CI Runners responses matched and the isolated Gateway stopped.
+      severity: high

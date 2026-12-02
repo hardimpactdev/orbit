@@ -1,0 +1,27 @@
+{
+  "instance_id": 4225,
+  "node": "beast",
+  "runtime": "gpt-6.2-sol high",
+  "branch": "t3/f6115967",
+  "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-f6115967-11046a5f1a70bdbd",
+  "php_source_commit": "999f9ec99eebefff89ce6d08f5b85a089901c81b",
+  "rust_build_source_commit": "14c3cb29ca0b9101d8733bc1a7384fc4470b145e",
+  "stock_commit": "0517c52bf0120bfbaa7bc8259ae76aa00abf86a4",
+  "php_archive": "/home/agent/metrics-exporter-r3-handoff/php-999f9ec99eebefff89ce6d08f5b85a089901c81b.tar.gz",
+  "php_archive_sha256": "4dc4910157e2a4f8728e4cbe240057ebb3c98ca8b9d0e5df681d63e7749715ac",
+  "composer_lock_sha256": "42095b0882766f171beca7d0c5f7eeb30496a5294bb260fbd80a3202aa937b95",
+  "ready_marker": "/home/agent/metrics-exporter-r3-handoff/release.json",
+  "proofs": {
+    "exporter-enable-without-metrics-owner": {
+      "branch": "t3/20dc5e3e",
+      "fixture_prefix": "me3-"
+    },
+    "exporter-disable-without-metrics-owner": {
+      "branch": "t3/81337f55",
+      "fixture_prefix": "md3-"
+    }
+  }
+}
+f67b1b30a08444f209994f801ece0f65b8144c3ba117bf48f8f0eaa16f31599d  ../source.sha256
+bcda9ec38b78c7f23eed674f019467e330193cafa9b7c64d48036a8b8b04496d  apps/gateway/public/index.php
+42095b0882766f171beca7d0c5f7eeb30496a5294bb260fbd80a3202aa937b95  apps/gateway/composer.lock

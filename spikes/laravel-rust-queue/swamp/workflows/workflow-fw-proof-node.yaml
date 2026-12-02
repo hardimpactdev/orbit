@@ -1,0 +1,228 @@
+id: 25e43758-867c-46ed-9468-8c2e97493c8c
+name: fw-proof-node
+description: >-
+  firewall.allow on the Node, through the Rust Gateway and the real executor, on one disposable fixture.
+  executor-offline: with the executor stopped, the order waits and the JetStream-scheduled deadline resends a fresh
+  one; once the executor is back, the run succeeds and the port opens.
+  inactive-firewall: with ufw inactive, the receipt fails with firewall.backend_inactive and nothing changes on the Node.
+  Baseline: bin/firewall-netns.sh, "executor offline, then restored" and "failure receipt".
+version: 1
+tags: {proof: firewall.allow, cases: executor-offline inactive-firewall}
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^[a-z0-9][a-z0-9-]{0,40}$'}
+    fx: {type: string, default: /home/orbit/fw-proof/fixture/fx}
+    artifacts: {type: string, default: /home/orbit/fw-proof/artifacts}
+  required: [fixture]
+  additionalProperties: false
+jobs:
+- name: fixture-up
+  steps:
+  - name: up
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-node-up-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: timeout 120 "$FX" up "$FIXTURE"
+        env: {FX: '${{ inputs.fx }}', FIXTURE: '${{ inputs.fixture }}'}
+  - name: fixture is ready
+    dependsOn: [{step: up, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps.up.outputs.stdout.trim() == "ready " + inputs.fixture', message: the fixture did not come up, severity: high}
+
+- name: executor-offline
+  dependsOn: [{job: fixture-up, condition: {type: succeeded}}]
+  steps:
+  - name: offline
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-node-offline-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        # A listener on the port, then the executor stopped.
+        run: |-
+          "$FX" target "$FIXTURE" -- sh -c 'setsid python3 -I -m http.server 9100 --bind 10.231.0.2 --directory /usr/share >/dev/null 2>&1 </dev/null &'
+          timeout 10 sh -c 'until "$0" target "$1" -- ss -Hltn "sport = :9100" | grep -q LISTEN; do sleep 0.2; done' "$FX" "$FIXTURE"
+          "$FX" proc "$FIXTURE" stop-executor >/dev/null
+          c=$("$FX" in "$FIXTURE" -- curl --noproxy '*' -s -o /dev/null -w '%{http_code}' --max-time 2 --interface 10.231.0.1 http://10.231.0.2:9100/)
+          printf 'executor=%s port=%s:%s' "$("$FX" proc "$FIXTURE" alive executor)" "$c" "$?"
+        env: {FX: '${{ inputs.fx }}', FIXTURE: '${{ inputs.fixture }}'}
+  - name: the executor is offline and the port blocked
+    dependsOn: [{step: offline, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps.offline.outputs.stdout.trim() == "executor=dead port=000:28"', message: the executor did not stop or the port is not blocked, severity: high}
+  - name: allow while offline
+    dependsOn: [{step: the executor is offline and the port blocked, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-node-allow-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          R=$("$FX" in "$FIXTURE" -- curl --noproxy '*' -s -w '\n%{http_code}' -H 'Content-Type: application/json' -H "Idempotency-Key: k-offline-$FIXTURE" \
+              -X POST http://127.0.0.1:18431/api/v1/nodes/2/firewall-rules/allow -d '{"port":"9100","protocol":"tcp","source":"10.231.0.1"}')
+          printf '%s %s' "$(printf '%s' "$R" | tail -n1)" "$(printf '%s' "$R" | sed '$d' | jq -r '[.data.id, .data.status] | join(" ")')"
+        env: {FX: '${{ inputs.fx }}', FIXTURE: '${{ inputs.fixture }}', PATH: '${{ inputs.artifacts + "/bin:/usr/bin:/bin:/usr/sbin:/sbin" }}', LD_LIBRARY_PATH: '${{ inputs.artifacts + "/lib" }}'}
+  - name: 202 queued while offline
+    dependsOn: [{step: allow while offline, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps["allow while offline"].outputs.stdout.trim().matches("^202 [0-9]+ queued$")', message: the allow was not admitted, severity: high}
+  # The deadline is appended by JetStream (a message schedule), which the tap's ordered consumer reads from the stream.
+  - name: deadline resend
+    dependsOn: [{step: 202 queued while offline, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-node-deadline-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          OP=$(printf '%s' "$ALLOW" | cut -d' ' -f2); T=$("$FX" path "$FIXTURE")/tap.jsonl
+          q() { jq -s --arg op "$OP:ensure-0" --argjson id "$OP" "$1" "$T"; }
+          timeout 30 sh -c 'until [ "$(jq -s --argjson id "$1" "[.[] | select(.via == \"jetstream\" and .subject == \"orbit.engine.deadline\" and .body.operation == \$id)] | length" "$0")" -ge 1 ] && [ "$(jq -s --arg op "$1:ensure-0" "[.[] | select(.subject == \"orbit.node.2.orders\" and .body.payload.operation == \$op)] | length" "$0")" -ge 2 ]; do sleep 0.2; done' "$T" "$OP" || true
+          q '[.[] | select(.subject == "orbit.node.2.orders" and .body.payload.operation == $op)] as $o
+             | ([.[] | select(.via == "jetstream" and .subject == "orbit.engine.deadline" and .body.operation == $id)][0].at_ms) as $d
+             | "receipts=\([.[] | select(.subject == "orbit.receipts.2" and .body.line.operation == $op)] | length) deadlines=\([.[] | select(.via == "jetstream" and .subject == "orbit.engine.deadline" and .body.operation == $id)] | length) orders=\($o | length) new_nonce=\($o[0].msg_id != $o[1].msg_id) at_deadline=\($o[1].at_ms >= $d - 500) gap_ms_ok=\(($o[1].at_ms - $o[0].at_ms) >= 9500) first_expired=\($o[0].body.payload.expires_ms < $o[1].at_ms)"' | tr -d '"\n'
+          printf ' status=%s sends=%s' "$(sqlite3 "$("$FX" path "$FIXTURE")/gateway.sqlite" "select status from operations where id = $OP")" "$(sqlite3 "$("$FX" path "$FIXTURE")/gateway.sqlite" "select sends from operation_engine_steps where operation_id = $OP")"
+        env: {FX: '${{ inputs.fx }}', FIXTURE: '${{ inputs.fixture }}', ALLOW: '${{ steps["allow while offline"].outputs.stdout.trim() }}', PATH: '${{ inputs.artifacts + "/bin:/usr/bin:/bin:/usr/sbin:/sbin" }}', LD_LIBRARY_PATH: '${{ inputs.artifacts + "/lib" }}'}
+  - name: the deadline sent a fresh order and the run waits
+    dependsOn: [{step: deadline resend, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps["deadline resend"].outputs.stdout.trim() == "receipts=0 deadlines=1 orders=2 new_nonce=true at_deadline=true gap_ms_ok=true first_expired=true status=running sends=2"', message: the deadline did not resend a fresh order while offline, severity: high}
+  - name: restored
+    dependsOn: [{step: the deadline sent a fresh order and the run waits, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-node-restored-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          OP=$(printf '%s' "$ALLOW" | cut -d' ' -f2); P=$("$FX" path "$FIXTURE")
+          "$FX" proc "$FIXTURE" start-executor >/dev/null
+          timeout 60 sh -c 'until "$0" in "$1" -- curl --noproxy "*" -sf "http://127.0.0.1:18431/api/v1/operations/$2" | jq -e ".data.status | IN(\"succeeded\",\"failed\")" >/dev/null; do sleep 0.2; done' "$FX" "$FIXTURE" "$OP" || true
+          sleep 0.5
+          S=$("$FX" in "$FIXTURE" -- curl --noproxy '*' -sf "http://127.0.0.1:18431/api/v1/operations/$OP" | jq -c '[.data.status, .data.result]')
+          R=$(jq -s -c --arg op "$OP:ensure-0" '[.[] | select(.subject == "orbit.node.2.orders" and .body.payload.operation == $op)] as $o
+              | [.[] | select(.subject == "orbit.receipts.2" and .body.line.operation == $op)] as $r
+              | {refused: ([$r[] | select(.body.line.status == "refused") | .body.line.reason] | unique),
+                 second_order: ([$r[] | select(.msg_id == $o[1].msg_id) | .body.line.status] | unique),
+                 changed_once: ([$r[] | select(.body.line.status == "applied" and .body.line.repeat == false and .body.line.changes == 1)] | length)}' "$P/tap.jsonl")
+          c=$("$FX" in "$FIXTURE" -- curl --noproxy '*' -s -o /dev/null -w '%{http_code}' --max-time 2 --interface 10.231.0.1 http://10.231.0.2:9100/)
+          printf '%s rule=%s receipts=%s ufw=%s port=%s:%s' "$S" "$(sqlite3 "$P/gateway.sqlite" "select status from firewall_rules where node_id = 2 and port = '9100'")" "$R" \
+            "$("$FX" target "$FIXTURE" -- ufw status numbered | grep -c '9100/tcp *ALLOW IN *10.231.0.1')" "$c" "$?"
+        env: {FX: '${{ inputs.fx }}', FIXTURE: '${{ inputs.fixture }}', ALLOW: '${{ steps["allow while offline"].outputs.stdout.trim() }}', PATH: '${{ inputs.artifacts + "/bin:/usr/bin:/bin:/usr/sbin:/sbin" }}', LD_LIBRARY_PATH: '${{ inputs.artifacts + "/lib" }}'}
+  - name: executor-offline
+    dependsOn: [{step: restored, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps.restored.outputs.stdout.trim() == "[\"succeeded\",{\"backend\":\"active\"}] rule=active receipts={\"refused\":[\"expired\"],\"second_order\":[\"applied\"],\"changed_once\":1} ufw=1 port=200:0"', message: after the executor returned the run did not succeed with exactly one change, severity: high}
+
+- name: inactive-firewall
+  dependsOn: [{job: executor-offline, condition: {type: or, conditions: [{type: succeeded}, {type: failed}]}}]
+  steps:
+  - name: inactive
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-node-inactive-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        # The executor runs (restored by executor-offline); then ufw goes inactive.
+        run: |-
+          [ "$("$FX" proc "$FIXTURE" alive executor)" = running ]
+          set -e
+          [ "$("$FX" proc "$FIXTURE" ufw-disable)" = "ok ufw-disable" ]
+          # The target's whole IPv4 and IPv6 filter tables, read by commands that must succeed, without comments and counters.
+          v4=$("$FX" target "$FIXTURE" -- iptables-save -t filter); v6=$("$FX" target "$FIXTURE" -- ip6tables-save -t filter)
+          printf '%s\n%s\n' "$v4" "$v6" | grep -v '^#' | sed -E 's/\[[0-9]+:[0-9]+\]//' >/tmp/fwp-node-$FIXTURE.rules
+          printf 'rules=%s sha=%s' "$(grep -c . /tmp/fwp-node-$FIXTURE.rules)" "$(sha256sum </tmp/fwp-node-$FIXTURE.rules | cut -c1-16)"
+        env: {FX: '${{ inputs.fx }}', FIXTURE: '${{ inputs.fixture }}'}
+  - name: allow on an inactive firewall
+    dependsOn: [{step: inactive, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-node-fail-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          set -e
+          R=$("$FX" in "$FIXTURE" -- curl --noproxy '*' -s -w '\n%{http_code}' -H 'Content-Type: application/json' -H "Idempotency-Key: k-fail-$FIXTURE" \
+              -X POST http://127.0.0.1:18431/api/v1/nodes/2/firewall-rules/allow -d '{"port":"9443","protocol":"tcp"}')
+          OP=$(printf '%s' "$R" | sed '$d' | jq -r .data.id)
+          timeout 60 sh -c 'until "$0" in "$1" -- curl --noproxy "*" -sf "http://127.0.0.1:18431/api/v1/operations/$2" | jq -e ".data.status | IN(\"succeeded\",\"failed\")" >/dev/null; do sleep 0.2; done' "$FX" "$FIXTURE" "$OP"
+          sleep 0.3
+          P=$("$FX" path "$FIXTURE")
+          printf '%s %s rule=%s bus=%s lock=%s' "$(printf '%s' "$R" | tail -n1)" \
+            "$("$FX" in "$FIXTURE" -- curl --noproxy '*' -sf "http://127.0.0.1:18431/api/v1/operations/$OP" | jq -c '[.data.status, .data.error_code, .data.failed_step, .data.result, [.data.steps[] | .status]]')" \
+            "$(sqlite3 "$P/gateway.sqlite" "select status || '|' || failed_step || '|' || error_code from firewall_rules where node_id = 2 and port = '9443'")" \
+            "$(jq -s -c --arg op "$OP:ensure-0" '[([.[] | select(.subject == "orbit.node.2.orders" and .body.payload.operation == $op)] | length), ([.[] | select(.subject == "orbit.receipts.2" and .body.line.operation == $op)] | length), ([.[] | select(.subject == "orbit.receipts.2" and .body.line.operation == $op)][0].body.line | [.status, .code])]' "$P/tap.jsonl")" \
+            "$(sqlite3 "$P/gateway.sqlite" "select count(*) from operations where lock_key = 'node_firewall:2'")"
+        env: {FX: '${{ inputs.fx }}', FIXTURE: '${{ inputs.fixture }}', PATH: '${{ inputs.artifacts + "/bin:/usr/bin:/bin:/usr/sbin:/sbin" }}', LD_LIBRARY_PATH: '${{ inputs.artifacts + "/lib" }}'}
+  - name: after
+    dependsOn: [{step: allow on an inactive firewall, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-node-after-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          set -e
+          v4=$("$FX" target "$FIXTURE" -- iptables-save -t filter); v6=$("$FX" target "$FIXTURE" -- ip6tables-save -t filter)
+          printf '%s\n%s\n' "$v4" "$v6" | grep -v '^#' | sed -E 's/\[[0-9]+:[0-9]+\]//' >/tmp/fwp-node-$FIXTURE.rules
+          st=$("$FX" target "$FIXTURE" -- ufw status)
+          printf 'rules=%s sha=%s %s' "$(grep -c . /tmp/fwp-node-$FIXTURE.rules)" "$(sha256sum </tmp/fwp-node-$FIXTURE.rules | cut -c1-16)" "$(printf '%s' "$st" | head -n1)"
+          rm -f /tmp/fwp-node-$FIXTURE.rules
+        env: {FX: '${{ inputs.fx }}', FIXTURE: '${{ inputs.fixture }}'}
+  - name: inactive-firewall
+    dependsOn: [{step: after, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps["allow on an inactive firewall"].outputs.stdout.trim() == "202 [\"failed\",\"firewall.backend_inactive\",\"ensure-0\",{\"error_code\":\"firewall.backend_inactive\"},[\"failed\"]] rule=failed|ensure-0|firewall.backend_inactive bus=[1,1,[\"failed\",\"firewall.backend_inactive\"]] lock=0"', message: the inactive firewall did not fail the run with the executor's code, severity: high}
+  - name: nothing changed and ufw stays inactive
+    dependsOn: [{step: after, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps.after.outputs.stdout.trim() == steps.inactive.outputs.stdout.trim() + " Status: inactive" && !steps.inactive.outputs.stdout.startsWith("rules=0 ")', message: the failed order changed the target's filter tables or enabled ufw, severity: high}
+
+# The retired runner's "every receipt decoded as the shared Receipt": every receipt this fixture's bus carried was consumed by
+# the engine, and none was terminated as malformed. It runs whatever the cases above did, before the fixture goes.
+- name: receipts-decoded
+  dependsOn:
+  - {job: fixture-up, condition: {type: succeeded}}
+  - {job: executor-offline, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: inactive-firewall, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  steps:
+  - name: receipts
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-node-receipts-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        # Three numbers: receipts on the bus, receipts the engine consumed, messages it terminated as malformed.
+        run: |-
+          P=$("$FX" path "$FIXTURE")
+          printf '%s %s %s' "$(grep -c '"subject":"orbit.receipts.2"' "$P/tap.jsonl" || true)" \
+            "$(grep -c 'receipt subject="orbit.receipts.2"' "$P/engine.log" || true)" "$(grep -c 'message terminated' "$P/engine.log" || true)"
+        env: {FX: '${{ inputs.fx }}', FIXTURE: '${{ inputs.fixture }}'}
+  - name: every receipt decoded as the shared Receipt
+    dependsOn: [{step: receipts, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'int(steps.receipts.outputs.stdout.trim().split(" ")[0]) > 0 && steps.receipts.outputs.stdout.trim().split(" ")[1] == steps.receipts.outputs.stdout.trim().split(" ")[0] && steps.receipts.outputs.stdout.trim().split(" ")[2] == "0"', message: a receipt was not consumed or was terminated as malformed, severity: high}
+
+- name: fixture-down
+  dependsOn:
+  - {job: receipts-decoded, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: fixture-up, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: executor-offline, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: inactive-firewall, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  steps:
+  - name: down
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-node-down-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: timeout 60 "$FX" down "$FIXTURE"
+        env: {FX: '${{ inputs.fx }}', FIXTURE: '${{ inputs.fixture }}'}
+  - name: nothing of the fixture is left
+    dependsOn: [{step: down, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps.down.outputs.stdout.trim() == "down " + inputs.fixture + " left=0"', message: processes of the fixture are left, severity: high}

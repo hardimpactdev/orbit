@@ -1,0 +1,315 @@
+{
+  "operation": {
+    "id": 2,
+    "kind": "process.stop",
+    "target_type": "process",
+    "target_id": 1,
+    "node_id": 2,
+    "request_id": "daf4aeba-8a20-458b-bec8-b4d431463298",
+    "status": "succeeded",
+    "triggered_by": "operator",
+    "input": {
+      "process_id": 1,
+      "node_id": 2,
+      "name": "orbit-process-1-chart-worker.service",
+      "runtime": "systemd",
+      "variant": "systemd",
+      "desired": "running",
+      "on_demand": false,
+      "created": false,
+      "preserve_record": false,
+      "caller_node_id": 1,
+      "vite": null
+    },
+    "state": {
+      "swamp_start": {
+        "key": "operation:2",
+        "workflow": "operation-process-stop"
+      },
+      "swamp_run_id": "engine-2",
+      "engine": {
+        "started_ms": 1796165446846,
+        "finished_ms": 1796165450270
+      },
+      "native_progress": {
+        "run": "engine-2",
+        "seq": 1,
+        "active": [],
+        "steps": {
+          "converge": {
+            "name": "converge",
+            "job": "engine",
+            "status": "succeeded",
+            "started_at": "2026-12-01T22:50:46.850Z",
+            "finished_at": "2026-12-01T22:50:50.269Z"
+          }
+        }
+      },
+      "native_failure": null
+    }
+  },
+  "steps": [
+    {
+      "id": 1,
+      "operation_id": 2,
+      "name": "converge",
+      "node_id": 2,
+      "action": "systemd.unit.ensure",
+      "target": "2:process-1",
+      "status": "done",
+      "sends": 1,
+      "budget_ms": 120000,
+      "resend_ms": 15000,
+      "first_sent_ms": 1796165446850,
+      "first_order_expires_ms": 1796165454883,
+      "resend_at_ms": 1796165461850,
+      "done_ms": 1796165450269,
+      "late": 0
+    }
+  ],
+  "fences": 0,
+  "orders": [
+    {
+      "sid": 3,
+      "subject": "orbit.node.2.orders",
+      "at_ms": 1796165446926,
+      "signature_verified": true,
+      "body": {
+        "action": "systemd.unit.ensure",
+        "node": "2",
+        "target": "2:process-1",
+        "operation": "2:converge",
+        "nonce": "e00c6d71bc0901f54b0bbba165f642ab",
+        "expires_ms": 1796165454883,
+        "input": {
+          "unit": "orbit-process-1-chart-worker.service",
+          "enabled": false,
+          "budget_ms": 20000,
+          "strict": true,
+          "state": "stopped",
+          "final_stop": true
+        }
+      }
+    }
+  ],
+  "receipts": [
+    {
+      "sid": 2,
+      "subject": "orbit.receipts.2",
+      "at_ms": 1796165450267,
+      "ack": "$JS.ACK.RECEIPTS.gateway-receipts.1.1.1.1796165450266863720.0",
+      "headers": "NATS/1.0\r\nNats-Msg-Id: e00c6d71bc0901f54b0bbba165f642ab",
+      "body": {
+        "node": "2",
+        "line": {
+          "operation": "2:converge",
+          "action": "systemd.unit.ensure",
+          "target": "2:process-1",
+          "status": "applied",
+          "changes": 2,
+          "repeat": false,
+          "node_clock_ms": 1796165450137
+        }
+      },
+      "delivery_number": 1
+    }
+  ],
+  "starts": [
+    {
+      "sid": 1,
+      "subject": "orbit.engine.start",
+      "at_ms": 1796165446848,
+      "ack": "$JS.ACK.ENGINE.gateway-engine.1.1.1.1796165446847612718.0",
+      "headers": "NATS/1.0\r\nNats-Msg-Id: start-2",
+      "body": {
+        "operation": 2
+      },
+      "delivery_number": 1
+    }
+  ],
+  "deadlines": [
+    {
+      "sid": 1,
+      "subject": "orbit.engine.deadline",
+      "at_ms": 1796165462003,
+      "ack": "$JS.ACK.ENGINE.gateway-engine.1.3.2.1796165462000895054.0",
+      "headers": "NATS/1.0\r\nNats-Scheduler: orbit.engine.schedule.2.converge.1\r\nNats-Schedule-Next: purge",
+      "body": {
+        "operation": 2,
+        "step": "converge"
+      },
+      "delivery_number": 1
+    }
+  ],
+  "tap": [
+    {
+      "at_ms": 1796165446847,
+      "via": "core",
+      "subject": "orbit.engine.start",
+      "msg_id": "start-2",
+      "body": {
+        "operation": 2
+      }
+    },
+    {
+      "at_ms": 1796165446847,
+      "via": "jetstream",
+      "subject": "orbit.engine.start",
+      "stream_seq": 1,
+      "body": {
+        "operation": 2
+      }
+    },
+    {
+      "at_ms": 1796165446883,
+      "via": "core",
+      "subject": "orbit.engine.schedule.2.converge.1",
+      "msg_id": null,
+      "body": {
+        "operation": 2,
+        "step": "converge"
+      }
+    },
+    {
+      "at_ms": 1796165446928,
+      "via": "core",
+      "subject": "orbit.node.2.orders",
+      "msg_id": "e00c6d71bc0901f54b0bbba165f642ab",
+      "body": {
+        "payload": {
+          "action": "systemd.unit.ensure",
+          "node": "2",
+          "target": "2:process-1",
+          "operation": "2:converge",
+          "nonce": "e00c6d71bc0901f54b0bbba165f642ab",
+          "expires_ms": 1796165454883,
+          "input": {
+            "unit": "orbit-process-1-chart-worker.service",
+            "enabled": false,
+            "budget_ms": 20000,
+            "strict": true,
+            "state": "stopped",
+            "final_stop": true
+          }
+        }
+      }
+    },
+    {
+      "at_ms": 1796165450267,
+      "via": "core",
+      "subject": "orbit.receipts.2",
+      "msg_id": "e00c6d71bc0901f54b0bbba165f642ab",
+      "body": {
+        "node": "2",
+        "line": {
+          "operation": "2:converge",
+          "action": "systemd.unit.ensure",
+          "target": "2:process-1",
+          "status": "applied",
+          "changes": 2,
+          "repeat": false,
+          "node_clock_ms": 1796165450137
+        }
+      }
+    },
+    {
+      "at_ms": 1796165462001,
+      "via": "jetstream",
+      "subject": "orbit.engine.deadline",
+      "stream_seq": 3,
+      "body": {
+        "operation": 2,
+        "step": "converge"
+      }
+    }
+  ],
+  "journal": [
+    {
+      "record": "seen",
+      "nonce": "e00c6d71bc0901f54b0bbba165f642ab",
+      "operation": "2:converge",
+      "action": "systemd.unit.ensure",
+      "target": "2:process-1",
+      "expires_ms": 1796165454883
+    },
+    {
+      "record": "open",
+      "nonce": "e00c6d71bc0901f54b0bbba165f642ab",
+      "operation": "2:converge",
+      "action": "systemd.unit.ensure",
+      "target": "2:process-1",
+      "expires_ms": 1796165454883,
+      "power_check": "default",
+      "input": {
+        "unit": "orbit-process-1-chart-worker.service",
+        "enabled": false,
+        "budget_ms": 20000,
+        "strict": true,
+        "state": "stopped",
+        "final_stop": true
+      }
+    },
+    {
+      "record": "done",
+      "nonce": "e00c6d71bc0901f54b0bbba165f642ab",
+      "operation": "2:converge",
+      "action": "systemd.unit.ensure",
+      "target": "2:process-1",
+      "outcome": {
+        "status": "applied",
+        "changes": 2
+      },
+      "at_ms": 1796165450138
+    }
+  ],
+  "durables": {
+    "gateway-engine": {
+      "num_redelivered": 0,
+      "num_ack_pending": 0,
+      "ack_floor": {
+        "consumer_seq": 2,
+        "stream_seq": 3,
+        "last_active": "2026-12-01T22:51:02.003442027Z"
+      },
+      "delivered": {
+        "consumer_seq": 2,
+        "stream_seq": 3,
+        "last_active": "2026-12-01T22:51:02.000968843Z"
+      }
+    },
+    "node-2": {
+      "num_redelivered": 0,
+      "num_ack_pending": 0,
+      "ack_floor": {
+        "consumer_seq": 1,
+        "stream_seq": 1,
+        "last_active": "2026-12-01T22:50:50.267471226Z"
+      },
+      "delivered": {
+        "consumer_seq": 1,
+        "stream_seq": 1,
+        "last_active": "2026-12-01T22:50:50.137230212Z"
+      }
+    },
+    "gateway-receipts": {
+      "num_redelivered": 0,
+      "num_ack_pending": 0,
+      "ack_floor": {
+        "consumer_seq": 1,
+        "stream_seq": 1,
+        "last_active": "2026-12-01T22:50:50.286268544Z"
+      },
+      "delivered": {
+        "consumer_seq": 1,
+        "stream_seq": 1,
+        "last_active": "2026-12-01T22:50:50.26701732Z"
+      }
+    }
+  },
+  "duplicates": [],
+  "ordinary_ingress": {
+    "fpm": "/home/orbit/ps-stop-0454/stock/php/apps/gateway/public/index.php POST /index.php 202",
+    "uri": "/api/v1/processes/1/stop",
+    "status": 202
+  }
+}

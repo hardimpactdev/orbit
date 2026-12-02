@@ -1,0 +1,881 @@
+id: f791fa32-96dc-421d-8daf-7a6242932997
+name: fw-proof-remove
+autoContinue: false
+description: >-
+  firewall.remove on the Rust Gateway (chart docs/cli/firewall/remove.mmd, cases swamp/scenarios-remove.yaml): real requests
+  over HTTP and MCP, the terminal Operation, the target's actual ufw rows and traffic, the rule record, and the bus order and
+  receipt. One job per case, run one after another on one disposable fixture because every case takes Node 2's firewall
+  lock; each job seeds its own rule on its own port. Each step makes its own request or read through fx's namespace entry,
+  and every verdict is an assert here. The last job tears the fixture down whatever happened.
+version: 1
+tags: {proof: firewall.remove}
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^rm-[a-z0-9-]{1,37}$'}
+    fx: {type: string, pattern: '^/.+/fixture/fx$', default: /home/orbit/fw-proof/bundles/b4263220df/fixture/fx}
+    # This owner's Gateway build; the shared bundle's other artifacts (executor, nats-server, ufw packages, schema) are used as is.
+    gateway_bin: {type: string, default: /home/orbit/fw-proof/owners/remove/orbit-gateway-laravel-rust-queue}
+    fx_root: {type: string, default: /tmp/fw-proof-remove}
+  required: [fixture]
+  additionalProperties: false
+jobs:
+- name: fixture-up
+  steps:
+  - name: up
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rm-up-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: 'timeout 120 "$FX" up "$FIXTURE"'
+        env: &fx
+          FX: '${{ inputs.fx }}'
+          FIXTURE: '${{ inputs.fixture }}'
+          FX_ROOT: '${{ inputs.fx_root }}'
+          FX_GATEWAY_BIN: '${{ inputs.gateway_bin }}'
+          PATH: '${{ inputs.fx.split("/fixture/fx")[0] + "/artifacts/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" }}'
+          LD_LIBRARY_PATH: '${{ inputs.fx.split("/fixture/fx")[0] + "/artifacts/lib" }}'
+          # Step helpers, evaluated by each step: requests, a bounded wait for a terminal Operation, and reads. They print
+          # what they observe; the asserts decide.
+          LIB: |
+            api() { R=$(timeout 30 "$FX" in "$FIXTURE" -- curl --noproxy '*' -s -w '\n%{http_code}' -H 'Content-Type: application/json' -H 'Accept: application/json' ${4:+-H "Idempotency-Key: $4"} -X "$1" "http://127.0.0.1:18431$2" ${3:+-d "$3"}); printf '%s %s' "$(printf '%s' "$R" | tail -n1)" "$(printf '%s' "$R" | sed '$d' | jq -c .)"; }
+            remove() { api POST "/api/v1/nodes/${3:-2}/firewall-rules/remove" "$1" "$2"; }
+            allow() { api POST /api/v1/nodes/2/firewall-rules/allow "$1" "$2"; }
+            say() { printf '%s %s' "${1%% *}" "$(printf '%s' "${1#* }" | jq -r 'if .error then .error.code else "\(.data.id) \(.data.status) \(.data.kind)" end')"; }
+            opid() { printf '%s' "${1#* }" | jq -r '.data.id'; }
+            wait_op() { timeout 90 sh -c 'until "$0" in "$1" -- curl --noproxy "*" -sf "http://127.0.0.1:18431/api/v1/operations/$2" | jq -e ".data.status | IN(\"succeeded\",\"failed\",\"cancelled\",\"interrupted\")" >/dev/null; do sleep 0.2; done' "$FX" "$FIXTURE" "$1"; timeout 30 "$FX" in "$FIXTURE" -- curl --noproxy '*' -sf "http://127.0.0.1:18431/api/v1/operations/$1" | jq -r '[.data.status, (.data.result | tojson), .data.error_code, ([.data.steps[] | .name + ":" + .status] | join(","))] | map(tostring) | join(" ")'; }
+            seed() { wait_op "$(opid "$(allow "$1" "$2")")"; }
+            rows() { timeout 30 "$FX" target "$FIXTURE" -- ufw status numbered | grep '^\[' | sed -E 's/^\[ *[0-9]+\] *//; s/ +/ /g; s/ $//' | paste -sd'|'; }
+            port_rows() { rows | tr '|' '\n' | grep "^$1[/ ]" | paste -sd'|'; }
+            probe() { if c=$(timeout 10 "$FX" in "$FIXTURE" -- curl --noproxy '*' -s -o /dev/null -w '%{http_code}' --max-time 2 --interface "$1" "http://10.231.0.2:$2/"); then e=0; else e=$?; fi; printf '%s:%s' "$c" "$e"; }
+            sql() { timeout 30 sqlite3 "$("$FX" path "$FIXTURE")/gateway.sqlite" "$1"; }
+            tapf() { printf '%s/tap.jsonl' "$("$FX" path "$FIXTURE")"; }
+            record() { sql "select count(*) || ' ' || coalesce(group_concat(status || '/' || coalesce(failed_step, '-') || '/' || coalesce(error_code, '-')), '-') from firewall_rules where node_id = ${3:-2} and port = '$1' and source = '$2'"; }
+            snap() { printf 'ops=%s rules=%s steps=%s orders=%s' "$(sql 'select count(*) from operations')" "$(sql "select group_concat(id || ':' || status, ',') from (select id, status from firewall_rules order by id)")" "$(sql 'select count(*) from operation_engine_steps')" "$(jq -s '[.[] | select(.via == "core" and (.subject | endswith(".orders")))] | length' "$(tapf)")"; }
+            bus() { jq -s -r --arg op "$1:ensure-0" '[.[] | select(.via == "core" and .subject == "orbit.node.2.orders" and .body.payload.operation == $op)] as $o | [.[] | select(.via == "core" and .subject == "orbit.receipts.2" and .body.line.operation == $op)] as $r | "orders=\($o | length) input=\($o[0].body.payload.input | tojson) receipts=\($r | length) status=\($r[0].body.line.status) changes=\($r[0].body.line.changes) receipt_id_is_nonce=\($r[0].msg_id == $o[0].body.payload.nonce)"' "$(tapf)"; }
+            mcp() { timeout 30 "$FX" in "$FIXTURE" -- curl --noproxy '*' -s -H 'Content-Type: application/json' -X POST http://127.0.0.1:18431/mcp -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"firewall-remove\",\"arguments\":$1}}" | jq -r '"\(.result.isError) \(.result.content[0].text | fromjson | if .error then "\(.status) \(.error.code)" else "202 \(.data.id) \(.data.status) \(.data.kind)" end)"'; }
+  - name: fixture is ready
+    dependsOn: [{step: up, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps.up.outputs.stdout.trim() == "ready " + inputs.fixture', message: 'the fixture did not come up: ${{ steps.up.outputs.stdout.trim() }}', severity: high}
+
+# remove-http: the allow-http setup, then the removal of its rule.
+- name: remove-http
+  dependsOn: [{job: fixture-up, condition: {type: succeeded}}]
+  steps:
+  - name: http-setup
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rm-http-setup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          set -e; eval "$LIB"
+          "$FX" target "$FIXTURE" -- sh -c 'setsid python3 -I -m http.server 8080 --bind 10.231.0.2 --directory /usr/share >/dev/null 2>&1 </dev/null &'
+          "$FX" target "$FIXTURE" -- ufw insert 1 deny 8443/tcp >/dev/null
+          "$FX" target "$FIXTURE" -- ufw allow 8080/tcp >/dev/null
+          timeout 10 sh -c 'until "$0" target "$1" -- ss -Hltn "sport = :8080" | grep -q LISTEN; do sleep 0.2; done' "$FX" "$FIXTURE"
+          S=$(seed '{"port":"8443","protocol":"tcp","source":"10.231.0.1","label":"proof"}' "rm-seed-http-$FIXTURE")
+          printf 'seed=%s control_gateway=%s control_app_prod=%s port_gateway=%s port_app_prod=%s' "$S" "$(probe 10.231.0.1 8080)" "$(probe 10.231.1.1 8080)" "$(probe 10.231.0.1 8443)" "$(probe 10.231.1.1 8443)"
+        env: *fx
+  - name: http-seeded
+    dependsOn: [{step: http-setup, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["http-setup"].outputs.stdout.trim() == 'seed=succeeded {"backend":"active"} null ensure-0:succeeded control_gateway=200:0 control_app_prod=200:0 port_gateway=200:0 port_app_prod=000:28'
+      message: 'the seeded allow does not hold: ${{ steps["http-setup"].outputs.stdout.trim() }}'
+      severity: high
+  - name: http-ufw-before
+    dependsOn: [{step: http-seeded, condition: {type: succeeded}}]
+    task: {type: behavior, behaviorType: command/shell, behaviorName: '${{ "fwp-rm-http-ufw-" + inputs.fixture }}', methodName: execute,
+      inputs: {run: 'eval "$LIB"; rows', env: *fx}}
+  - name: http-remove
+    dependsOn: [{step: http-ufw-before, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rm-http-remove-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: 'eval "$LIB"; say "$(remove ''{"port":"8443","protocol":"tcp","source":"10.231.0.1"}'' "rm-http-$FIXTURE")"'
+        env: *fx
+  - name: http-admitted
+    dependsOn: [{step: http-remove, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps["http-remove"].outputs.stdout.trim().matches("^202 [0-9]+ queued firewall\\.remove$")', message: 'the removal was not admitted: ${{ steps["http-remove"].outputs.stdout.trim() }}', severity: high}
+  - name: http-observe
+    dependsOn: [{step: http-admitted, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rm-http-observe-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          eval "$LIB"; OP=$(printf '%s' "$ACT" | cut -d' ' -f2)
+          T=$(wait_op "$OP")
+          printf 'terminal=%s; probes=control_gateway=%s control_app_prod=%s port_gateway=%s port_app_prod=%s; record=%s; bus=%s' "$T" \
+            "$(probe 10.231.0.1 8080)" "$(probe 10.231.1.1 8080)" "$(probe 10.231.0.1 8443)" "$(probe 10.231.1.1 8443)" \
+            "$(sql "select count(*) from firewall_rules where node_id = 2 and port = '8443' and protocol = 'tcp' and source = '10.231.0.1'")" "$(bus "$OP")"
+        env: {<<: *fx, ACT: '${{ steps["http-remove"].outputs.stdout.trim() }}'}
+  - name: http-ufw-after
+    dependsOn: [{step: http-observe, condition: {type: succeeded}}]
+    task: {type: behavior, behaviorType: command/shell, behaviorName: '${{ "fwp-rm-http-ufw-" + inputs.fixture }}', methodName: execute,
+      inputs: {run: 'eval "$LIB"; rows', env: *fx}}
+  - name: remove-http verdict
+    dependsOn: [{step: http-observe, condition: {type: succeeded}}, {step: http-ufw-after, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["http-observe"].outputs.stdout.trim() == 'terminal=succeeded {"backend":"absent"} null ensure-0:succeeded; probes=control_gateway=200:0 control_app_prod=200:0 port_gateway=000:28 port_app_prod=000:28; record=0; bus=orders=1 input={"action":"allow","port":"8443","protocol":"tcp","source":"10.231.0.1","comment":"orbit proof","ensure":"absent","retain":false} receipts=1 status=applied changes=1 receipt_id_is_nonce=true'
+        && steps["http-ufw-before"].outputs.stdout.trim().split("|").exists(r, r == "8443/tcp ALLOW IN 10.231.0.1 # orbit proof")
+        && steps["http-ufw-before"].outputs.stdout.trim().split("|").filter(r, r != "8443/tcp ALLOW IN 10.231.0.1 # orbit proof") == steps["http-ufw-after"].outputs.stdout.trim().split("|")
+      message: >-
+        remove-http: want succeeded absent, traffic blocked from both sources with the control open, no record, one order with ensure absent and one applied receipt with 1 change, and only the rule's row gone.
+        Observed ${{ steps["http-observe"].outputs.stdout.trim() }} | ufw before ${{ steps["http-ufw-before"].outputs.stdout.trim() }} | ufw after ${{ steps["http-ufw-after"].outputs.stdout.trim() }}
+      severity: high
+  # The negative: the same row put back by hand makes the source connect again, so the block came from the removal.
+  - name: http-negative
+    dependsOn: [{step: remove-http verdict, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rm-http-negative-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          eval "$LIB"
+          "$FX" target "$FIXTURE" -- ufw insert 1 allow proto tcp from 10.231.0.1 to any port 8443 >/dev/null
+          a=$(probe 10.231.0.1 8443)
+          "$FX" target "$FIXTURE" -- ufw delete allow proto tcp from 10.231.0.1 to any port 8443 >/dev/null
+          printf 'with_row=%s without_row=%s' "$a" "$(probe 10.231.0.1 8443)"
+        env: *fx
+  - name: remove-http negative
+    dependsOn: [{step: http-negative, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps["http-negative"].outputs.stdout.trim() == "with_row=200:0 without_row=000:28"', message: 'the hand row did not restore the connection: ${{ steps["http-negative"].outputs.stdout.trim() }}', severity: high}
+
+# replay-after-delete: remove-http's key, after its record is gone.
+- name: replay-after-delete
+  dependsOn: [{job: fixture-up, condition: {type: succeeded}}, {job: remove-http, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}]
+  steps:
+  - name: replay-before
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rm-replay-before-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          eval "$LIB"
+          printf 'original=%s %s' "$(sql "select id || ' ' || status from operations where kind = 'firewall.remove' and idempotency_key = 'rm-http-$FIXTURE'")" "$(snap)"
+        env: *fx
+  - name: replay-http
+    dependsOn: [{step: replay-before, condition: {type: succeeded}}]
+    task: {type: behavior, behaviorType: command/shell, behaviorName: '${{ "fwp-rm-replay-http-" + inputs.fixture }}', methodName: execute,
+      inputs: {run: 'eval "$LIB"; say "$(remove ''{"port":"8443","protocol":"tcp","source":"10.231.0.1"}'' "rm-http-$FIXTURE")"', env: *fx}}
+  - name: replay-mcp
+    dependsOn: [{step: replay-http, condition: {type: succeeded}}]
+    task: {type: behavior, behaviorType: command/shell, behaviorName: '${{ "fwp-rm-replay-mcp-" + inputs.fixture }}', methodName: execute,
+      inputs: {run: 'eval "$LIB"; mcp "{\"node\":2,\"Idempotency-Key\":\"rm-http-$FIXTURE\",\"port\":\"8443\",\"protocol\":\"tcp\",\"source\":\"10.231.0.1\"}"', env: *fx}}
+  - name: replay-conflict
+    dependsOn: [{step: replay-mcp, condition: {type: succeeded}}]
+    task: {type: behavior, behaviorType: command/shell, behaviorName: '${{ "fwp-rm-replay-conflict-" + inputs.fixture }}', methodName: execute,
+      inputs: {run: 'eval "$LIB"; say "$(remove ''{"port":"8443","protocol":"tcp","source":"10.231.1.1"}'' "rm-http-$FIXTURE")"', env: *fx}}
+  - name: replay-after
+    dependsOn: [{step: replay-conflict, condition: {type: succeeded}}]
+    task: {type: behavior, behaviorType: command/shell, behaviorName: '${{ "fwp-rm-replay-after-" + inputs.fixture }}', methodName: execute,
+      inputs: {run: 'eval "$LIB"; printf "original=%s %s" "$(sql "select id || '' '' || status from operations where kind = ''firewall.remove'' and idempotency_key = ''rm-http-$FIXTURE''")" "$(snap)"', env: *fx}}
+  - name: replay-after-delete verdict
+    dependsOn: [{step: replay-after, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["replay-before"].outputs.stdout.trim().matches("^original=[0-9]+ succeeded ")
+        && steps["replay-http"].outputs.stdout.trim() == "202 " + steps["replay-before"].outputs.stdout.trim().split(" ")[0].split("=")[1] + " succeeded firewall.remove"
+        && steps["replay-mcp"].outputs.stdout.trim() == "false 202 " + steps["replay-before"].outputs.stdout.trim().split(" ")[0].split("=")[1] + " succeeded firewall.remove"
+        && steps["replay-conflict"].outputs.stdout.trim() == "409 operation.idempotency_conflict"
+        && steps["replay-after"].outputs.stdout.trim() == steps["replay-before"].outputs.stdout.trim()
+      message: >-
+        replay-after-delete: want the original succeeded Operation over HTTP and MCP, the conflict for another source, and nothing new.
+        Before ${{ steps["replay-before"].outputs.stdout.trim() }} | HTTP ${{ steps["replay-http"].outputs.stdout.trim() }} | MCP ${{ steps["replay-mcp"].outputs.stdout.trim() }} | conflict ${{ steps["replay-conflict"].outputs.stdout.trim() }} | after ${{ steps["replay-after"].outputs.stdout.trim() }}
+      severity: high
+
+# already-absent: the fixture's recorded 9000/tcp deny, which has no line on the target.
+- name: already-absent
+  dependsOn: [{job: fixture-up, condition: {type: succeeded}}, {job: replay-after-delete, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}]
+  steps:
+  - name: absent-ufw-before
+    task: {type: behavior, behaviorType: command/shell, behaviorName: '${{ "fwp-rm-absent-ufw-" + inputs.fixture }}', methodName: execute,
+      inputs: {run: 'eval "$LIB"; printf "record=%s rows=%s" "$(record 9000 any)" "$(rows)"', env: *fx}}
+  - name: absent-remove
+    dependsOn: [{step: absent-ufw-before, condition: {type: succeeded}}]
+    task: {type: behavior, behaviorType: command/shell, behaviorName: '${{ "fwp-rm-absent-remove-" + inputs.fixture }}', methodName: execute,
+      inputs: {run: 'eval "$LIB"; say "$(remove ''{"port":"9000","protocol":"tcp"}'' "rm-absent-$FIXTURE")"', env: *fx}}
+  - name: absent-observe
+    dependsOn: [{step: absent-remove, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rm-absent-observe-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          eval "$LIB"; OP=$(printf '%s' "$ACT" | cut -d' ' -f2)
+          printf 'terminal=%s; record=%s; bus=%s; rows=%s' "$(wait_op "$OP")" "$(record 9000 any)" "$(bus "$OP")" "$(rows)"
+        env: {<<: *fx, ACT: '${{ steps["absent-remove"].outputs.stdout.trim() }}'}
+  - name: already-absent verdict
+    dependsOn: [{step: absent-observe, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["absent-ufw-before"].outputs.stdout.trim().startsWith("record=1 active/-/- rows=")
+        && steps["absent-remove"].outputs.stdout.trim().matches("^202 [0-9]+ queued firewall\\.remove$")
+        && steps["absent-observe"].outputs.stdout.trim() == 'terminal=succeeded {"backend":"absent","skipped":"firewall.rule_absent"} null ensure-0:succeeded; record=0 -; bus=orders=1 input={"action":"deny","port":"9000","protocol":"tcp","source":"any","comment":"orbit fixture deny","ensure":"absent","retain":false} receipts=1 status=applied changes=0 receipt_id_is_nonce=true; rows=' + steps["absent-ufw-before"].outputs.stdout.trim().split(" rows=")[1]
+      message: >-
+        already-absent: want succeeded with skipped firewall.rule_absent, the record deleted, one order and an applied receipt with 0 changes, and the rows unchanged.
+        Before ${{ steps["absent-ufw-before"].outputs.stdout.trim() }} | admitted ${{ steps["absent-remove"].outputs.stdout.trim() }} | observed ${{ steps["absent-observe"].outputs.stdout.trim() }}
+      severity: high
+
+# partial-lines: a rule for both protocols whose udp line is already gone.
+- name: partial-lines
+  dependsOn: [{job: fixture-up, condition: {type: succeeded}}, {job: already-absent, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}]
+  steps:
+  - name: partial-setup
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rm-partial-setup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          eval "$LIB"
+          S=$(seed '{"port":"8445","source":"10.231.0.1","label":"proof"}' "rm-seed-partial-$FIXTURE")
+          B=$(port_rows 8445)
+          "$FX" target "$FIXTURE" -- ufw delete allow proto udp from 10.231.0.1 to any port 8445 >/dev/null
+          printf 'seed=%s; seeded=%s; left=%s; probe=%s' "$S" "$B" "$(port_rows 8445)" "$(probe 10.231.0.1 8445)"
+        env: *fx
+  - name: partial-remove
+    dependsOn: [{step: partial-setup, condition: {type: succeeded}}]
+    task: {type: behavior, behaviorType: command/shell, behaviorName: '${{ "fwp-rm-partial-remove-" + inputs.fixture }}', methodName: execute,
+      inputs: {run: 'eval "$LIB"; say "$(remove ''{"port":"8445"}'' "rm-partial-$FIXTURE")"', env: *fx}}
+  - name: partial-observe
+    dependsOn: [{step: partial-remove, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rm-partial-observe-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          eval "$LIB"; OP=$(printf '%s' "$ACT" | cut -d' ' -f2)
+          T=$(wait_op "$OP")
+          printf 'terminal=%s; changes=%s; rows=%s; record=%s; probe=%s' "$T" "$(bus "$OP" | sed -E 's/.* changes=([^ ]*) .*/\1/')" "$(port_rows 8445)" "$(record 8445 10.231.0.1)" "$(probe 10.231.0.1 8445)"
+        env: {<<: *fx, ACT: '${{ steps["partial-remove"].outputs.stdout.trim() }}'}
+  - name: partial-lines verdict
+    dependsOn: [{step: partial-observe, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["partial-setup"].outputs.stdout.trim() == 'seed=succeeded {"backend":"active"} null ensure-0:succeeded; seeded=8445/tcp ALLOW IN 10.231.0.1 # orbit proof|8445/udp ALLOW IN 10.231.0.1 # orbit proof; left=8445/tcp ALLOW IN 10.231.0.1 # orbit proof; probe=000:7'
+        && steps["partial-remove"].outputs.stdout.trim().matches("^202 [0-9]+ queued firewall\\.remove$")
+        && steps["partial-observe"].outputs.stdout.trim() == 'terminal=succeeded {"backend":"absent"} null ensure-0:succeeded; changes=1; rows=; record=0 -; probe=000:28'
+      message: >-
+        partial-lines: want the tcp line deleted with 1 change and no skip, no 8445 row, the record deleted, and the port dropped (000:28) where it was refused (000:7).
+        Setup ${{ steps["partial-setup"].outputs.stdout.trim() }} | admitted ${{ steps["partial-remove"].outputs.stdout.trim() }} | observed ${{ steps["partial-observe"].outputs.stdout.trim() }}
+      severity: high
+
+# both-protocols: protocol any removes both lines.
+- name: both-protocols
+  dependsOn: [{job: fixture-up, condition: {type: succeeded}}, {job: partial-lines, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}]
+  steps:
+  - name: both-setup
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rm-both-setup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          eval "$LIB"
+          printf 'seed=%s; seeded=%s' "$(seed '{"port":"8446","source":"10.231.0.1","label":"proof"}' "rm-seed-both-$FIXTURE")" "$(port_rows 8446)"
+        env: *fx
+  - name: both-ufw-before
+    dependsOn: [{step: both-setup, condition: {type: succeeded}}]
+    task: {type: behavior, behaviorType: command/shell, behaviorName: '${{ "fwp-rm-both-ufw-" + inputs.fixture }}', methodName: execute,
+      inputs: {run: 'eval "$LIB"; rows', env: *fx}}
+  - name: both-remove
+    dependsOn: [{step: both-ufw-before, condition: {type: succeeded}}]
+    task: {type: behavior, behaviorType: command/shell, behaviorName: '${{ "fwp-rm-both-remove-" + inputs.fixture }}', methodName: execute,
+      inputs: {run: 'eval "$LIB"; say "$(remove ''{"port":"8446","protocol":"any","source":"10.231.0.1"}'' "rm-both-$FIXTURE")"', env: *fx}}
+  - name: both-observe
+    dependsOn: [{step: both-remove, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rm-both-observe-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          eval "$LIB"; OP=$(printf '%s' "$ACT" | cut -d' ' -f2)
+          T=$(wait_op "$OP")
+          printf 'terminal=%s; changes=%s; record=%s' "$T" "$(bus "$OP" | sed -E 's/.* changes=([^ ]*) .*/\1/')" "$(record 8446 10.231.0.1)"
+        env: {<<: *fx, ACT: '${{ steps["both-remove"].outputs.stdout.trim() }}'}
+  - name: both-ufw-after
+    dependsOn: [{step: both-observe, condition: {type: succeeded}}]
+    task: {type: behavior, behaviorType: command/shell, behaviorName: '${{ "fwp-rm-both-ufw-" + inputs.fixture }}', methodName: execute,
+      inputs: {run: 'eval "$LIB"; rows', env: *fx}}
+  - name: both-protocols verdict
+    dependsOn: [{step: both-ufw-after, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["both-setup"].outputs.stdout.trim() == 'seed=succeeded {"backend":"active"} null ensure-0:succeeded; seeded=8446/tcp ALLOW IN 10.231.0.1 # orbit proof|8446/udp ALLOW IN 10.231.0.1 # orbit proof'
+        && steps["both-observe"].outputs.stdout.trim() == 'terminal=succeeded {"backend":"absent"} null ensure-0:succeeded; changes=2; record=0 -'
+        && steps["both-ufw-before"].outputs.stdout.trim().split("|").filter(r, !r.startsWith("8446/")) == steps["both-ufw-after"].outputs.stdout.trim().split("|")
+      message: >-
+        both-protocols: want both lines deleted (2 changes), the record deleted, and every other row unchanged in order.
+        Setup ${{ steps["both-setup"].outputs.stdout.trim() }} | admitted ${{ steps["both-remove"].outputs.stdout.trim() }} | observed ${{ steps["both-observe"].outputs.stdout.trim() }} | before ${{ steps["both-ufw-before"].outputs.stdout.trim() }} | after ${{ steps["both-ufw-after"].outputs.stdout.trim() }}
+      severity: high
+
+# rule-not-found: no recorded rule on the port, over HTTP and MCP.
+- name: rule-not-found
+  dependsOn: [{job: fixture-up, condition: {type: succeeded}}, {job: both-protocols, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}]
+  steps:
+  - name: notfound-before
+    task: {type: behavior, behaviorType: command/shell, behaviorName: '${{ "fwp-rm-notfound-snap-" + inputs.fixture }}', methodName: execute,
+      inputs: {run: 'eval "$LIB"; snap', env: *fx}}
+  - name: notfound-http
+    dependsOn: [{step: notfound-before, condition: {type: succeeded}}]
+    task: {type: behavior, behaviorType: command/shell, behaviorName: '${{ "fwp-rm-notfound-http-" + inputs.fixture }}', methodName: execute,
+      inputs: {run: 'eval "$LIB"; R=$(remove ''{"port":"8999"}''); printf "%s %s" "$(say "$R")" "$(printf "%s" "${R#* }" | jq -r .error.message)"', env: *fx}}
+  - name: notfound-mcp
+    dependsOn: [{step: notfound-http, condition: {type: succeeded}}]
+    task: {type: behavior, behaviorType: command/shell, behaviorName: '${{ "fwp-rm-notfound-mcp-" + inputs.fixture }}', methodName: execute,
+      inputs: {run: 'eval "$LIB"; mcp ''{"node":2,"port":"8999"}''', env: *fx}}
+  - name: remove-specific-refusals
+    dependsOn: [{step: notfound-mcp, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rm-specific-refusals-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          eval "$LIB"
+          printf '%s | %s | %s' "$(say "$(remove '{"port":70000,"protocol":"icmp"}')")"             "$(mcp '{"node":2,"port":70000,"protocol":"icmp"}')" "$(say "$(remove '{"port":"8999"}' "" 5)")"
+        env: *fx
+  - name: invalid input and missing rule before busy lock
+    dependsOn: [{step: remove-specific-refusals, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps["remove-specific-refusals"].outputs.stdout.trim() == "422 validation.failed | true 422 validation.failed | 404 firewall.rule_not_found"', message: remove validation or refusal precedence differs, severity: high}
+  - name: notfound-after
+    dependsOn: [{step: invalid input and missing rule before busy lock, condition: {type: succeeded}}]
+    task: {type: behavior, behaviorType: command/shell, behaviorName: '${{ "fwp-rm-notfound-snap-" + inputs.fixture }}', methodName: execute,
+      inputs: {run: 'eval "$LIB"; snap', env: *fx}}
+  - name: rule-not-found verdict
+    dependsOn: [{step: notfound-after, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["notfound-http"].outputs.stdout.trim() == "404 firewall.rule_not_found Node [spike-fw-target] has no firewall rule on port 8999 that matches."
+        && steps["notfound-mcp"].outputs.stdout.trim() == "true 404 firewall.rule_not_found"
+        && steps["notfound-after"].outputs.stdout.trim() == steps["notfound-before"].outputs.stdout.trim()
+      message: >-
+        rule-not-found: want 404 firewall.rule_not_found over HTTP and MCP and no Operation, rule change or order.
+        HTTP ${{ steps["notfound-http"].outputs.stdout.trim() }} | MCP ${{ steps["notfound-mcp"].outputs.stdout.trim() }} | before ${{ steps["notfound-before"].outputs.stdout.trim() }} | after ${{ steps["notfound-after"].outputs.stdout.trim() }}
+      severity: high
+
+# rule-ambiguous: two rules on one port; then --from narrows to one.
+- name: rule-ambiguous
+  dependsOn: [{job: fixture-up, condition: {type: succeeded}}, {job: rule-not-found, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}]
+  steps:
+  - name: ambiguous-setup
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rm-ambiguous-setup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          eval "$LIB"
+          printf 'first=%s; second=%s' "$(seed '{"port":"8447","protocol":"tcp","source":"10.231.0.1","label":"proof"}' "rm-seed-amb1-$FIXTURE")" \
+            "$(seed '{"port":"8447","protocol":"tcp","source":"10.231.1.1","label":"proof"}' "rm-seed-amb2-$FIXTURE")"
+        env: *fx
+  - name: ambiguous-before
+    dependsOn: [{step: ambiguous-setup, condition: {type: succeeded}}]
+    task: {type: behavior, behaviorType: command/shell, behaviorName: '${{ "fwp-rm-ambiguous-snap-" + inputs.fixture }}', methodName: execute,
+      inputs: {run: 'eval "$LIB"; printf "%s rows=%s" "$(snap)" "$(port_rows 8447)"', env: *fx}}
+  - name: ambiguous-remove
+    dependsOn: [{step: ambiguous-before, condition: {type: succeeded}}]
+    task: {type: behavior, behaviorType: command/shell, behaviorName: '${{ "fwp-rm-ambiguous-remove-" + inputs.fixture }}', methodName: execute,
+      inputs: {run: 'eval "$LIB"; R=$(remove ''{"port":"8447"}'' "rm-amb-$FIXTURE"); printf "%s %s" "$(say "$R")" "$(printf "%s" "${R#* }" | jq -c ".error.details.matches | map({port, protocol, source, action, label})")"', env: *fx}}
+  - name: ambiguous-after
+    dependsOn: [{step: ambiguous-remove, condition: {type: succeeded}}]
+    task: {type: behavior, behaviorType: command/shell, behaviorName: '${{ "fwp-rm-ambiguous-snap-" + inputs.fixture }}', methodName: execute,
+      inputs: {run: 'eval "$LIB"; printf "%s rows=%s" "$(snap)" "$(port_rows 8447)"', env: *fx}}
+  - name: ambiguous-narrowed
+    dependsOn: [{step: ambiguous-after, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rm-ambiguous-narrowed-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          eval "$LIB"
+          T=$(wait_op "$(opid "$(remove '{"port":"8447","source":"10.231.1.1"}' "rm-amb-narrow-$FIXTURE")")")
+          printf 'terminal=%s; rows=%s; kept=%s; gone=%s' "$T" "$(port_rows 8447)" "$(record 8447 10.231.0.1)" "$(record 8447 10.231.1.1)"
+        env: *fx
+  - name: rule-ambiguous verdict
+    dependsOn: [{step: ambiguous-narrowed, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["ambiguous-setup"].outputs.stdout.trim() == 'first=succeeded {"backend":"active"} null ensure-0:succeeded; second=succeeded {"backend":"active"} null ensure-0:succeeded'
+        && steps["ambiguous-remove"].outputs.stdout.trim() == '409 firewall.rule_ambiguous [{"port":"8447","protocol":"tcp","source":"10.231.0.1","action":"allow","label":"proof"},{"port":"8447","protocol":"tcp","source":"10.231.1.1","action":"allow","label":"proof"}]'
+        && steps["ambiguous-after"].outputs.stdout.trim() == steps["ambiguous-before"].outputs.stdout.trim()
+        && steps["ambiguous-before"].outputs.stdout.trim().endsWith("rows=8447/tcp ALLOW IN 10.231.0.1 # orbit proof|8447/tcp ALLOW IN 10.231.1.1 # orbit proof")
+        && steps["ambiguous-narrowed"].outputs.stdout.trim() == 'terminal=succeeded {"backend":"absent"} null ensure-0:succeeded; rows=8447/tcp ALLOW IN 10.231.0.1 # orbit proof; kept=1 active/-/-; gone=0 -'
+      message: >-
+        rule-ambiguous: want 409 with both matches ordered by protocol then source and nothing changed, then --from 10.231.1.1 removes only that rule.
+        Setup ${{ steps["ambiguous-setup"].outputs.stdout.trim() }} | refusal ${{ steps["ambiguous-remove"].outputs.stdout.trim() }} | before ${{ steps["ambiguous-before"].outputs.stdout.trim() }} | after ${{ steps["ambiguous-after"].outputs.stdout.trim() }} | narrowed ${{ steps["ambiguous-narrowed"].outputs.stdout.trim() }}
+      severity: high
+
+# busy-target: an allow held by a stopped executor owns Node 2's firewall lock.
+- name: busy-target
+  dependsOn: [{job: fixture-up, condition: {type: succeeded}}, {job: rule-ambiguous, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}]
+  steps:
+  - name: busy-setup
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rm-busy-setup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          eval "$LIB"
+          S=$(seed '{"port":"8443","protocol":"tcp","source":"10.231.0.1","label":"proof"}' "rm-seed-busy-$FIXTURE")
+          P=$("$FX" proc "$FIXTURE" stop-executor)
+          printf 'seed=%s; %s; holder=%s' "$S" "$P" "$(say "$(allow '{"port":"9300","protocol":"tcp","source":"10.231.0.1"}' "rm-busy-holder-$FIXTURE")")"
+        env: *fx
+  - name: busy-before
+    dependsOn: [{step: busy-setup, condition: {type: succeeded}}]
+    task: {type: behavior, behaviorType: command/shell, behaviorName: '${{ "fwp-rm-busy-snap-" + inputs.fixture }}', methodName: execute,
+      inputs: {run: 'eval "$LIB"; snap', env: *fx}}
+  - name: busy-remove
+    dependsOn: [{step: busy-before, condition: {type: succeeded}}]
+    task: {type: behavior, behaviorType: command/shell, behaviorName: '${{ "fwp-rm-busy-remove-" + inputs.fixture }}', methodName: execute,
+      inputs: {run: 'eval "$LIB"; say "$(remove ''{"port":"8443"}'' "rm-busy-$FIXTURE")"', env: *fx}}
+  - name: busy-after
+    dependsOn: [{step: busy-remove, condition: {type: succeeded}}]
+    task: {type: behavior, behaviorType: command/shell, behaviorName: '${{ "fwp-rm-busy-snap-" + inputs.fixture }}', methodName: execute,
+      inputs: {run: 'eval "$LIB"; snap', env: *fx}}
+  # Always: the executor comes back whatever the case observed, so later cases have it.
+  - name: busy-release
+    dependsOn: [{step: busy-after, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rm-busy-release-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          eval "$LIB"
+          P=$("$FX" proc "$FIXTURE" start-executor)
+          H=$(wait_op "$(sql "select id from operations where kind = 'firewall.allow' and idempotency_key = 'rm-busy-holder-$FIXTURE'")")
+          printf '%s; holder=%s; remove=%s' "$P" "$H" "$(wait_op "$(opid "$(remove '{"port":"8443"}' "rm-busy-retry-$FIXTURE")")")"
+        env: *fx
+  - name: busy-target verdict
+    dependsOn: [{step: busy-release, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["busy-setup"].outputs.stdout.trim().matches('^seed=succeeded \\{"backend":"active"\\} null ensure-0:succeeded; ok stop-executor; holder=202 [0-9]+ queued firewall\\.allow$')
+        && steps["busy-remove"].outputs.stdout.trim() == "409 operation.target_busy"
+        && steps["busy-after"].outputs.stdout.trim() == steps["busy-before"].outputs.stdout.trim()
+        && steps["busy-release"].outputs.stdout.trim() == 'ok start-executor; holder=succeeded {"backend":"active"} null ensure-0:succeeded; remove=succeeded {"backend":"absent"} null ensure-0:succeeded'
+      message: >-
+        busy-target: want 409 operation.target_busy while the allow holds the lock, nothing recorded or sent, then the allow ends and a removal succeeds.
+        Setup ${{ steps["busy-setup"].outputs.stdout.trim() }} | refusal ${{ steps["busy-remove"].outputs.stdout.trim() }} | before ${{ steps["busy-before"].outputs.stdout.trim() }} | after ${{ steps["busy-after"].outputs.stdout.trim() }} | release ${{ steps["busy-release"].outputs.stdout.trim() }}
+      severity: high
+
+# unsupported-node: the catalog's recorded rule on Darwin Node 3.
+- name: unsupported-node
+  dependsOn: [{job: fixture-up, condition: {type: succeeded}}, {job: busy-target, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}]
+  steps:
+  - name: seed-darwin-rule
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rm-unsupported-seed-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          eval "$LIB"
+          sql "insert into firewall_rules(node_id,action,source,protocol,port,status,created_at,updated_at)
+            values(3,'allow','any','tcp','9100','active',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
+        env: *fx
+  - name: unsupported-before
+    dependsOn: [{step: seed-darwin-rule, condition: {type: succeeded}}]
+    task: {type: behavior, behaviorType: command/shell, behaviorName: '${{ "fwp-rm-unsupported-snap-" + inputs.fixture }}', methodName: execute,
+      inputs: {run: 'eval "$LIB"; printf "%s node3=%s" "$(snap)" "$(record 9100 any 3)"', env: *fx}}
+  - name: unsupported-http
+    dependsOn: [{step: unsupported-before, condition: {type: succeeded}}]
+    task: {type: behavior, behaviorType: command/shell, behaviorName: '${{ "fwp-rm-unsupported-http-" + inputs.fixture }}', methodName: execute,
+      inputs: {run: 'eval "$LIB"; say "$(remove ''{"port":"9100"}'' "" 3)"', env: *fx}}
+  - name: unsupported-mcp
+    dependsOn: [{step: unsupported-http, condition: {type: succeeded}}]
+    task: {type: behavior, behaviorType: command/shell, behaviorName: '${{ "fwp-rm-unsupported-mcp-" + inputs.fixture }}', methodName: execute,
+      inputs: {run: 'eval "$LIB"; mcp ''{"node":3,"port":"9100"}''', env: *fx}}
+  - name: unsupported-after
+    dependsOn: [{step: unsupported-mcp, condition: {type: succeeded}}]
+    task: {type: behavior, behaviorType: command/shell, behaviorName: '${{ "fwp-rm-unsupported-snap-" + inputs.fixture }}', methodName: execute,
+      inputs: {run: 'eval "$LIB"; printf "%s node3=%s" "$(snap)" "$(record 9100 any 3)"', env: *fx}}
+  - name: unsupported-node verdict
+    dependsOn: [{step: unsupported-after, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["unsupported-http"].outputs.stdout.trim() == "422 firewall.platform_unsupported"
+        && steps["unsupported-mcp"].outputs.stdout.trim() == "true 422 firewall.platform_unsupported"
+        && steps["unsupported-before"].outputs.stdout.trim().endsWith(" node3=1 active/-/-")
+        && steps["unsupported-after"].outputs.stdout.trim() == steps["unsupported-before"].outputs.stdout.trim()
+      message: >-
+        unsupported-node: want 422 firewall.platform_unsupported over HTTP and MCP, the record still active, and no Operation or order.
+        HTTP ${{ steps["unsupported-http"].outputs.stdout.trim() }} | MCP ${{ steps["unsupported-mcp"].outputs.stdout.trim() }} | before ${{ steps["unsupported-before"].outputs.stdout.trim() }} | after ${{ steps["unsupported-after"].outputs.stdout.trim() }}
+      severity: high
+
+# inactive-firewall: the executor never enables ufw; the rule is kept, failed; a repeat after the fix succeeds.
+- name: inactive-firewall
+  dependsOn: [{job: fixture-up, condition: {type: succeeded}}, {job: unsupported-node, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}]
+  steps:
+  - name: inactive-setup
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rm-inactive-setup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          eval "$LIB"
+          printf 'seed=%s; %s' "$(seed '{"port":"8448","protocol":"tcp","source":"10.231.0.1","label":"proof"}' "rm-seed-inactive-$FIXTURE")" "$("$FX" proc "$FIXTURE" ufw-disable)"
+        env: *fx
+  - name: inactive-remove
+    dependsOn: [{step: inactive-setup, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rm-inactive-remove-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          eval "$LIB"
+          T=$(wait_op "$(opid "$(remove '{"port":"8448"}' "rm-inactive-$FIXTURE")")")
+          printf 'terminal=%s; record=%s; ufw=%s' "$T" "$(record 8448 10.231.0.1)" "$("$FX" target "$FIXTURE" -- ufw status | head -n1)"
+        env: *fx
+  # Always: the firewall comes back on for the later cases.
+  - name: inactive-retry
+    dependsOn: [{step: inactive-remove, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rm-inactive-retry-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          eval "$LIB"
+          P=$("$FX" proc "$FIXTURE" ufw-enable)
+          OP=$(opid "$(remove '{"port":"8448"}' "rm-inactive-retry-$FIXTURE")")
+          T=$(wait_op "$OP")
+          printf '%s; terminal=%s; changes=%s; record=%s; rows=%s' "$P" "$T" "$(bus "$OP" | sed -E 's/.* changes=([^ ]*) .*/\1/')" "$(record 8448 10.231.0.1)" "$(port_rows 8448)"
+        env: *fx
+  - name: inactive-firewall verdict
+    dependsOn: [{step: inactive-retry, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["inactive-setup"].outputs.stdout.trim() == 'seed=succeeded {"backend":"active"} null ensure-0:succeeded; ok ufw-disable'
+        && steps["inactive-remove"].outputs.stdout.trim() == 'terminal=failed {"error_code":"firewall.backend_inactive"} firewall.backend_inactive ensure-0:failed; record=1 failed/ensure-0/firewall.backend_inactive; ufw=Status: inactive'
+        && steps["inactive-retry"].outputs.stdout.trim() == 'ok ufw-enable; terminal=succeeded {"backend":"absent"} null ensure-0:succeeded; changes=1; record=0 -; rows='
+      message: >-
+        inactive-firewall: want failed firewall.backend_inactive on ensure-0 with the record kept as failed and ufw left inactive, then after ufw-enable a new removal succeeds with 1 change.
+        Setup ${{ steps["inactive-setup"].outputs.stdout.trim() }} | failed ${{ steps["inactive-remove"].outputs.stdout.trim() }} | retry ${{ steps["inactive-retry"].outputs.stdout.trim() }}
+      severity: high
+
+# remove-failed-rule: a rule whose allow failed stays removable.
+- name: remove-failed-rule
+  dependsOn: [{job: fixture-up, condition: {type: succeeded}}, {job: inactive-firewall, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}]
+  steps:
+  - name: failedrule-setup
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rm-failedrule-setup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          eval "$LIB"
+          D=$("$FX" proc "$FIXTURE" ufw-disable)
+          S=$(seed '{"port":"8449","protocol":"tcp","source":"10.231.0.1","label":"proof"}' "rm-seed-failedrule-$FIXTURE")
+          printf '%s; seed=%s; record=%s; %s' "$D" "$S" "$(record 8449 10.231.0.1)" "$("$FX" proc "$FIXTURE" ufw-enable)"
+        env: *fx
+  - name: failedrule-remove
+    dependsOn: [{step: failedrule-setup, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rm-failedrule-remove-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          eval "$LIB"
+          printf 'terminal=%s; record=%s; rows=%s' "$(wait_op "$(opid "$(remove '{"port":"8449"}' "rm-failedrule-$FIXTURE")")")" "$(record 8449 10.231.0.1)" "$(port_rows 8449)"
+        env: *fx
+  - name: remove-failed-rule verdict
+    dependsOn: [{step: failedrule-remove, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["failedrule-setup"].outputs.stdout.trim() == 'ok ufw-disable; seed=failed {"error_code":"firewall.backend_inactive"} firewall.backend_inactive ensure-0:failed; record=1 failed/ensure-0/firewall.backend_inactive; ok ufw-enable'
+        && steps["failedrule-remove"].outputs.stdout.trim() == 'terminal=succeeded {"backend":"absent","skipped":"firewall.rule_absent"} null ensure-0:succeeded; record=0 -; rows='
+      message: >-
+        remove-failed-rule: want the failed rule removed as already absent and its record deleted.
+        Setup ${{ steps["failedrule-setup"].outputs.stdout.trim() }} | observed ${{ steps["failedrule-remove"].outputs.stdout.trim() }}
+      severity: high
+
+# remove-verify-failed: a ufw whose delete reports success and changes nothing.
+- name: remove-verify-failed
+  dependsOn: [{job: fixture-up, condition: {type: succeeded}}, {job: remove-failed-rule, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}]
+  steps:
+  - name: verify-setup
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rm-verify-setup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          eval "$LIB"
+          printf 'seed=%s; %s' "$(seed '{"port":"8451","protocol":"tcp","source":"10.231.0.1","label":"proof"}' "rm-seed-verify-$FIXTURE")" "$("$FX" proc "$FIXTURE" ufw-sticky-delete)"
+        env: *fx
+  # The act is gated on the fault being in place in the target.
+  - name: verify-fault-installed
+    dependsOn: [{step: verify-setup, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["verify-setup"].outputs.stdout.trim() == 'seed=succeeded {"backend":"active"} null ensure-0:succeeded; ok ufw-sticky-delete wrapper=installed'
+      message: >-
+        The seeded rule or the sticky-delete fault is not in place: ${{ steps["verify-setup"].outputs.stdout.trim() }}
+      severity: high
+  - name: verify-remove
+    dependsOn: [{step: verify-fault-installed, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rm-verify-remove-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          eval "$LIB"
+          printf 'terminal=%s; record=%s; rows=%s' "$(wait_op "$(opid "$(remove '{"port":"8451"}' "rm-verify-$FIXTURE")")")" "$(record 8451 10.231.0.1)" "$(port_rows 8451)"
+        env: *fx
+  # Always: the real ufw comes back for the later cases.
+  - name: verify-retry
+    dependsOn: [{step: verify-remove, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rm-verify-retry-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          eval "$LIB"
+          P=$("$FX" proc "$FIXTURE" ufw-sticky-delete-off)
+          OP=$(opid "$(remove '{"port":"8451"}' "rm-verify-retry-$FIXTURE")")
+          T=$(wait_op "$OP")
+          printf '%s; terminal=%s; changes=%s; record=%s; rows=%s' "$P" "$T" "$(bus "$OP" | sed -E 's/.* changes=([^ ]*) .*/\1/')" "$(record 8451 10.231.0.1)" "$(port_rows 8451)"
+        env: *fx
+  - name: remove-verify-failed verdict
+    dependsOn: [{step: verify-retry, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["verify-remove"].outputs.stdout.trim() == 'terminal=failed {"error_code":"firewall.remove_verify_failed"} firewall.remove_verify_failed ensure-0:failed; record=1 failed/ensure-0/firewall.remove_verify_failed; rows=8451/tcp ALLOW IN 10.231.0.1 # orbit proof'
+        && steps["verify-retry"].outputs.stdout.trim() == 'ok ufw-sticky-delete-off wrapper=removed; terminal=succeeded {"backend":"absent"} null ensure-0:succeeded; changes=1; record=0 -; rows='
+      message: >-
+        remove-verify-failed: want failed firewall.remove_verify_failed with the record failed and the line still present, then after the fault a new removal deletes it.
+        Setup ${{ steps["verify-setup"].outputs.stdout.trim() }} | failed ${{ steps["verify-remove"].outputs.stdout.trim() }} | retry ${{ steps["verify-retry"].outputs.stdout.trim() }}
+      severity: high
+
+# An active ingress with a publicly activated route owns HTTP on every interface. The operator record overlaps that rule.
+- name: retained-role-line
+  dependsOn: [{job: fixture-up, condition: {type: succeeded}}, {job: remove-verify-failed, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}]
+  steps:
+  - name: retained-setup
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rm-retained-setup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          set -e; eval "$LIB"
+          "$FX" target "$FIXTURE" -- sh -c 'setsid python3 -I -m http.server 80 --bind 10.231.0.2 --directory /usr/share >/dev/null 2>&1 </dev/null &'
+          timeout 10 sh -c 'until "$0" target "$1" -- ss -Hltn "sport = :80" | grep -q LISTEN; do sleep 0.2; done' "$FX" "$FIXTURE"
+          managed_http() {
+            "$FX" in "$FIXTURE" -- curl --noproxy '*' -fsS 'http://127.0.0.1:18431/api/v1/firewall-rules?node=2&managed=1' |
+              jq -cer '[.data[] | select(.node_id == 2) | .managed[] | select(.port == "80") | [.name,.role,.action,.source,.destination,.port,.protocol,.interface]]'
+          }
+          BEFORE=$(managed_http)
+          BLOCKED=$(probe 10.231.0.1 80)
+          sql "pragma foreign_keys=on;
+            begin;
+            insert into clusters (name, state) values ('remove-ingress', 'active');
+            update nodes set cluster_id=(select id from clusters where name='remove-ingress') where id=2;
+            insert into node_roles (node_id, role, status, cluster_id)
+              select id, 'ingress', 'active', cluster_id from nodes where id=2;
+            insert into routes (kind, cluster_id, domain, provenance, publication, status)
+              select 'custom_proxy', cluster_id, 'remove-ingress.invalid', 'explicit', 'public', 'pending' from nodes where id=2;
+            update routes set status='active', replacement_step='public-activated' where domain='remove-ingress.invalid';
+            insert into firewall_rules (node_id, action, source, protocol, port, status, label)
+              values (2, 'allow', 'any', 'tcp', '80', 'active', 'operator copy');
+            commit;"
+          MANAGED=$(managed_http)
+          "$FX" target "$FIXTURE" -- ufw allow 80/tcp comment orbit:ingress-http >/dev/null
+          printf 'before=%s probe=%s; managed=%s; record=%s; gateway=%s app_prod=%s; rows=%s' "$BEFORE" "$BLOCKED" "$MANAGED" "$(record 80 any)" "$(probe 10.231.0.1 80)" "$(probe 10.231.1.1 80)" "$(port_rows 80)"
+        env: *fx
+  - name: ingress role owns the reachable line
+    dependsOn: [{step: retained-setup, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["retained-setup"].outputs.stdout.trim() == 'before=[] probe=000:28; managed=[["orbit:ingress-http","ingress","allow","any","any","80","tcp",null]]; record=1 active/-/-; gateway=200:0 app_prod=200:0; rows=80/tcp ALLOW IN Anywhere # orbit:ingress-http|80/tcp (v6) ALLOW IN Anywhere (v6) # orbit:ingress-http'
+      message: 'Ingress setup: ${{ steps["retained-setup"].outputs.stdout.trim() }}'
+      severity: high
+  - name: retained-remove
+    dependsOn: [{step: ingress role owns the reachable line, condition: {type: succeeded}}]
+    task: {type: behavior, behaviorType: command/shell, behaviorName: '${{ "fwp-rm-retained-remove-" + inputs.fixture }}', methodName: execute,
+      inputs: {run: 'eval "$LIB"; say "$(remove ''{"port":"80","protocol":"tcp"}'' "rm-retained-$FIXTURE")"', env: *fx}}
+  - name: retained-observe
+    dependsOn: [{step: retained-remove, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rm-retained-observe-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          eval "$LIB"; OP=$(printf '%s' "$ACT" | cut -d' ' -f2)
+          T=$(wait_op "$OP")
+          printf 'terminal=%s; bus=%s; record=%s; gateway=%s app_prod=%s; rows=%s' "$T" "$(bus "$OP")" "$(record 80 any)" "$(probe 10.231.0.1 80)" "$(probe 10.231.1.1 80)" "$(port_rows 80)"
+        env: {<<: *fx, ACT: '${{ steps["retained-remove"].outputs.stdout.trim() }}'}
+  - name: retained-role-line verdict
+    dependsOn: [{step: retained-observe, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["retained-remove"].outputs.stdout.trim().matches("^202 [0-9]+ queued firewall\\.remove$")
+        && steps["retained-observe"].outputs.stdout.trim() == 'terminal=succeeded {"backend":"absent","skipped":"firewall.rule_absent"} null ensure-0:succeeded; bus=orders=1 input={"action":"allow","port":"80","protocol":"tcp","source":"any","comment":"orbit operator copy","ensure":"absent","retain":true} receipts=1 status=applied changes=0 receipt_id_is_nonce=true; record=0 -; gateway=200:0 app_prod=200:0; rows=' + steps["retained-setup"].outputs.stdout.trim().split("; rows=")[1]
+      message: >-
+        retained-role-line: want the order to carry retain true, an applied receipt with 0 changes, the skip, the managed line kept and still connecting, and the operator record deleted.
+        Setup ${{ steps["retained-setup"].outputs.stdout.trim() }} | admitted ${{ steps["retained-remove"].outputs.stdout.trim() }} | observed ${{ steps["retained-observe"].outputs.stdout.trim() }}
+      severity: high
+
+  - name: repeat-role-access
+    dependsOn: [{step: retained-role-line verdict, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rm-role-access-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          eval "$LIB"
+          R=$(allow '{"port":"80","protocol":"tcp"}' "role-access-$FIXTURE")
+          id=$(opid "$R")
+          printf '%s %s record=%s steps=%s' "$(say "$R")" "$(printf '%s' "${R#* }" | jq -r .data.result.skipped)"             "$(record 80 any)" "$(sql "select count(*) from operation_engine_steps where operation_id=$id")"
+        env: *fx
+  - name: role-owned allow is a completed skip
+    dependsOn: [{step: repeat-role-access, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps["repeat-role-access"].outputs.stdout.trim().matches("^202 [0-9]+ succeeded firewall\\.allow firewall\\.rule_exists record=0 - steps=0$")', message: allow failed to recognize the same protected role entry, severity: high}
+
+# recovered-projection: the engine dies right after the receipt's commit; the reconciler of a new engine ends the run.
+- name: recovered-projection
+  dependsOn: [{job: fixture-up, condition: {type: succeeded}}, {job: retained-role-line, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}]
+  steps:
+  - name: recovered-setup
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rm-recovered-setup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          eval "$LIB"
+          printf 'seed=%s; %s' "$(seed '{"port":"8452","protocol":"tcp","source":"10.231.0.1","label":"proof"}' "rm-seed-recovered-$FIXTURE")" "$("$FX" proc "$FIXTURE" restart-engine crash-after-receipt-commit)"
+        env: *fx
+  - name: recovered-crash
+    dependsOn: [{step: recovered-setup, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rm-recovered-crash-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          eval "$LIB"
+          A=$(say "$(remove '{"port":"8452"}' "rm-recovered-$FIXTURE")"); OP=$(printf '%s' "$A" | cut -d' ' -f2)
+          timeout 10 sh -c 'until [ "$("$0" proc "$1" alive engine)" = dead ]; do sleep 0.2; done' "$FX" "$FIXTURE"
+          printf '%s; engine=%s step=%s operation=%s' "$A" "$("$FX" proc "$FIXTURE" alive engine)" "$(sql "select status from operation_engine_steps where operation_id = $OP")" "$(sql "select status from operations where id = $OP")"
+        env: *fx
+  # Always: a normal engine comes back.
+  - name: recovered-restart
+    dependsOn: [{step: recovered-crash, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rm-recovered-restart-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          eval "$LIB"; OP=$(sql "select id from operations where kind = 'firewall.remove' and idempotency_key = 'rm-recovered-$FIXTURE'")
+          P=$("$FX" proc "$FIXTURE" restart-engine)
+          T=$(wait_op "$OP")
+          # The crashed engine never acknowledged the receipt: JetStream redelivers it after its 30 s ack wait, as a late one.
+          timeout 60 sh -c 'until [ "$(sqlite3 "$0" "select late from operation_engine_steps where operation_id = $1")" -ge 1 ]; do sleep 0.5; done' "$("$FX" path "$FIXTURE")/gateway.sqlite" "$OP"
+          printf '%s; terminal=%s; record=%s; rows=%s; late=%s; orders=%s; after=%s' "$P" "$T" "$(record 8452 10.231.0.1)" "$(port_rows 8452)" \
+            "$(sql "select late from operation_engine_steps where operation_id = $OP")" "$(bus "$OP" | sed -E 's/^orders=([0-9]+) .*/\1/')" "$(sql "select status || ' ' || result from operations where id = $OP")"
+        env: *fx
+  - name: recovered-projection verdict
+    dependsOn: [{step: recovered-restart, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["recovered-setup"].outputs.stdout.trim() == 'seed=succeeded {"backend":"active"} null ensure-0:succeeded; ok restart-engine'
+        && steps["recovered-crash"].outputs.stdout.trim().matches("^202 [0-9]+ queued firewall\\.remove; engine=dead step=done operation=running$")
+        && steps["recovered-restart"].outputs.stdout.trim() == 'ok restart-engine; terminal=succeeded {"backend":"absent"} null ensure-0:succeeded; record=0 -; rows=; late=1; orders=1; after=succeeded {"backend":"absent"}'
+      message: >-
+        recovered-projection: want the engine dead with the step done and the Operation running, then the reconciler ends it succeeded, the record deleted once, the line gone, one order, and the redelivered receipt counted as late only.
+        Setup ${{ steps["recovered-setup"].outputs.stdout.trim() }} | crash ${{ steps["recovered-crash"].outputs.stdout.trim() }} | recovery ${{ steps["recovered-restart"].outputs.stdout.trim() }}
+      severity: high
+
+# Cleanup runs whatever happened before it.
+- name: fixture-down
+  dependsOn:
+  - {job: fixture-up, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: recovered-projection, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  steps:
+  - name: down
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-rm-down-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: 'timeout 60 "$FX" down "$FIXTURE"'
+        env: *fx
+  - name: nothing of the fixture is left
+    dependsOn: [{step: down, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps.down.outputs.stdout.trim() == "down " + inputs.fixture + " left=0"', message: 'processes of the fixture are left: ${{ steps.down.outputs.stdout.trim() }}', severity: high}

@@ -1,0 +1,641 @@
+{
+  "id": "26a0e0d4-a6b9-4152-af4e-2d48d7747ba7",
+  "workflowId": "b714df3c-a59f-4323-bffd-acb95ab9a027",
+  "workflowName": "process-stop",
+  "inputs": {
+    "fixture": "ps-stock01",
+    "owner": "php",
+    "release": "stock"
+  },
+  "status": "failed",
+  "jobs": [
+    {
+      "name": "setup",
+      "status": "failed",
+      "steps": [
+        {
+          "name": "launch",
+          "status": "failed",
+          "error": "Command exited with code 127",
+          "startedAt": "2026-12-01T22:45:32.082Z",
+          "completedAt": "2026-12-01T22:45:33.368Z",
+          "duration": 1286,
+          "dataArtifacts": [
+            {
+              "dataId": "bda66874-d5c1-4d83-9e61-f4ea71f2bdc1",
+              "name": "result",
+              "version": 1,
+              "tags": {
+                "type": "resource",
+                "specName": "result",
+                "modelName": "ps-launch-ps-stock01",
+                "source": "step-output",
+                "workflow": "process-stop",
+                "workflowId": "b714df3c-a59f-4323-bffd-acb95ab9a027",
+                "workflowRunId": "26a0e0d4-a6b9-4152-af4e-2d48d7747ba7",
+                "job": "setup",
+                "step": "launch",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "resource"
+              }
+            },
+            {
+              "dataId": "747def8a-c0be-4296-a0fc-d6c369e84758",
+              "name": "log",
+              "version": 1,
+              "tags": {
+                "type": "file",
+                "specName": "log",
+                "modelName": "ps-launch-ps-stock01",
+                "source": "step-output",
+                "workflow": "process-stop",
+                "workflowId": "b714df3c-a59f-4323-bffd-acb95ab9a027",
+                "workflowRunId": "26a0e0d4-a6b9-4152-af4e-2d48d7747ba7",
+                "job": "setup",
+                "step": "launch",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "file"
+              }
+            },
+            {
+              "dataId": "12c3fb97-1ce1-4ad9-be07-126150bdbca8",
+              "name": "report-swamp-method-summary",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "ps-launch-ps-stock01"
+              }
+            },
+            {
+              "dataId": "a814178e-a7f5-4257-b542-0202efe9b834",
+              "name": "report-swamp-method-summary-json",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "ps-launch-ps-stock01"
+              }
+            }
+          ]
+        }
+      ],
+      "startedAt": "2026-12-01T22:45:32.076Z",
+      "completedAt": "2026-12-01T22:45:33.371Z",
+      "duration": 1295
+    },
+    {
+      "name": "stop",
+      "status": "skipped",
+      "steps": [
+        {
+          "name": "read-before",
+          "status": "skipped",
+          "completedAt": "2026-12-01T22:45:33.372Z",
+          "skipReason": {
+            "kind": "job_skipped"
+          }
+        },
+        {
+          "name": "eligible-running-unit",
+          "status": "skipped",
+          "completedAt": "2026-12-01T22:45:33.372Z",
+          "skipReason": {
+            "kind": "job_skipped"
+          }
+        },
+        {
+          "name": "post-and-poll",
+          "status": "skipped",
+          "completedAt": "2026-12-01T22:45:33.372Z",
+          "skipReason": {
+            "kind": "job_skipped"
+          }
+        },
+        {
+          "name": "accepted",
+          "status": "skipped",
+          "completedAt": "2026-12-01T22:45:33.372Z",
+          "skipReason": {
+            "kind": "job_skipped"
+          }
+        },
+        {
+          "name": "terminal-and-listed",
+          "status": "skipped",
+          "completedAt": "2026-12-01T22:45:33.372Z",
+          "skipReason": {
+            "kind": "job_skipped"
+          }
+        },
+        {
+          "name": "read-after",
+          "status": "skipped",
+          "completedAt": "2026-12-01T22:45:33.372Z",
+          "skipReason": {
+            "kind": "job_skipped"
+          }
+        },
+        {
+          "name": "inactive-disabled-unit",
+          "status": "skipped",
+          "completedAt": "2026-12-01T22:45:33.372Z",
+          "skipReason": {
+            "kind": "job_skipped"
+          }
+        },
+        {
+          "name": "correlate",
+          "status": "skipped",
+          "completedAt": "2026-12-01T22:45:33.372Z",
+          "skipReason": {
+            "kind": "job_skipped"
+          }
+        },
+        {
+          "name": "signed-order-and-receipt",
+          "status": "skipped",
+          "completedAt": "2026-12-01T22:45:33.372Z",
+          "skipReason": {
+            "kind": "job_skipped"
+          }
+        }
+      ],
+      "completedAt": "2026-12-01T22:45:33.372Z"
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "down",
+          "status": "succeeded",
+          "startedAt": "2026-12-01T22:45:33.374Z",
+          "completedAt": "2026-12-01T22:45:33.902Z",
+          "duration": 528,
+          "dataArtifacts": [
+            {
+              "dataId": "5142b013-8a02-430c-a40b-83d2f490a582",
+              "name": "result",
+              "version": 1,
+              "tags": {
+                "type": "resource",
+                "specName": "result",
+                "modelName": "ps-down-ps-stock01",
+                "source": "step-output",
+                "workflow": "process-stop",
+                "workflowId": "b714df3c-a59f-4323-bffd-acb95ab9a027",
+                "workflowRunId": "26a0e0d4-a6b9-4152-af4e-2d48d7747ba7",
+                "job": "cleanup",
+                "step": "down",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "resource"
+              },
+              "attributes": {
+                "exitCode": 0,
+                "executedAt": "2026-12-01T22:45:33.818Z",
+                "command": "/home/orbit/ps-stop-0454/proof/run-step \"$N\" \"$O\" \"$R\" cleanup",
+                "durationMs": 379,
+                "stdout": "down ps-stock01 left=0 unit=fixture-not-created",
+                "stderr": ""
+              }
+            },
+            {
+              "dataId": "7b72897d-a345-4e82-988a-67f1a0ba6df1",
+              "name": "log",
+              "version": 1,
+              "tags": {
+                "type": "file",
+                "specName": "log",
+                "modelName": "ps-down-ps-stock01",
+                "source": "step-output",
+                "workflow": "process-stop",
+                "workflowId": "b714df3c-a59f-4323-bffd-acb95ab9a027",
+                "workflowRunId": "26a0e0d4-a6b9-4152-af4e-2d48d7747ba7",
+                "job": "cleanup",
+                "step": "down",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "file"
+              }
+            },
+            {
+              "dataId": "7f3b22d4-2804-4625-a5bb-94983ba31b9d",
+              "name": "report-swamp-method-summary",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "ps-down-ps-stock01"
+              }
+            },
+            {
+              "dataId": "d30bc1c3-4d72-418b-ba72-69487a4df378",
+              "name": "report-swamp-method-summary-json",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "ps-down-ps-stock01"
+              }
+            }
+          ],
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-01T22:45:33.818Z",
+            "command": "/home/orbit/ps-stop-0454/proof/run-step \"$N\" \"$O\" \"$R\" cleanup",
+            "durationMs": 379,
+            "stdout": "down ps-stock01 left=0 unit=fixture-not-created",
+            "stderr": ""
+          }
+        },
+        {
+          "name": "cleaned",
+          "status": "succeeded",
+          "startedAt": "2026-12-01T22:45:33.906Z",
+          "completedAt": "2026-12-01T22:45:33.913Z",
+          "duration": 7,
+          "assertResult": {
+            "passed": true,
+            "expr": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0 unit=not-found\" || (steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0 unit=fixture-not-created\")",
+            "message": "The disposable unit, private files and namespace must be gone.",
+            "severity": "high"
+          }
+        }
+      ],
+      "startedAt": "2026-12-01T22:45:33.373Z",
+      "completedAt": "2026-12-01T22:45:33.915Z",
+      "duration": 542
+    }
+  ],
+  "startedAt": "2026-12-01T22:45:31.946Z",
+  "completedAt": "2026-12-01T22:45:33.920Z",
+  "duration": 1974,
+  "path": "/home/orbit/ps-stop-0454/repo/.swamp/workflow-runs/b714df3c-a59f-4323-bffd-acb95ab9a027/workflow-run-26a0e0d4-a6b9-4152-af4e-2d48d7747ba7.yaml",
+  "workflowDataArtifacts": [
+    {
+      "dataId": "e1557d97-d232-4f2b-8538-00b690c1b1f9",
+      "name": "report-swamp-workflow-summary",
+      "version": 1,
+      "tags": {
+        "type": "report",
+        "reportName": "@swamp/workflow-summary",
+        "reportScope": "workflow",
+        "modelName": "process-stop"
+      }
+    },
+    {
+      "dataId": "bcf662a0-df3e-4c9a-9537-f547605ae39e",
+      "name": "report-swamp-workflow-summary-json",
+      "version": 1,
+      "tags": {
+        "type": "report",
+        "reportName": "@swamp/workflow-summary",
+        "reportScope": "workflow",
+        "modelName": "process-stop"
+      }
+    }
+  ],
+  "initiatedBy": "user:nckrtl",
+  "reports": [
+    {
+      "name": "@swamp/method-summary",
+      "scope": "method",
+      "success": true,
+      "markdown": "# ps-launch-ps-stock01 (command/shell) → execute: failed | git sha: 537e03d\n\nexecute on ps-launch-ps-stock01 (command/shell) failed: Command exited with code 127\n\n## Error\n\nCommand exited with code 127\n\n## Provenance\n\n- Triggered by: workflow (run 26a0e0d4-a6b9-4152-af4e-2d48d7747ba7, step launch)\n- Initiated by: user:nckrtl\n- Model version: 2026.02.09.1\n- Definition hash: b60e8f6dc052102b88980850f695739a748e538e25f6894aaa3c755354b537d0\n\n## Arguments\n\n**Method Arguments**\n\n- env\n- run\n\n## Data Output\n\n| Name | Kind | Retrieval Command |\n| ---- | ---- | ----------------- |\n| **result** | resource | `swamp data query 'workflowRunId == \"26a0e0d4-a6b9-4152-af4e-2d48d7747ba7\" && modelType == \"command/shell\" && modelId == \"5a6f435f-457e-4a31-9164-e1b98d04554e\" && name == \"result\" && version == 1' --select content` |\n| **log** | file | `swamp data query 'workflowRunId == \"26a0e0d4-a6b9-4152-af4e-2d48d7747ba7\" && modelType == \"command/shell\" && modelId == \"5a6f435f-457e-4a31-9164-e1b98d04554e\" && name == \"log\" && version == 1' --select content` |",
+      "json": {
+        "status": "failed",
+        "error": "Command exited with code 127",
+        "modelId": "5a6f435f-457e-4a31-9164-e1b98d04554e",
+        "modelName": "ps-launch-ps-stock01",
+        "modelType": "command/shell",
+        "methodName": "execute",
+        "swampSha": "537e03d",
+        "provenance": {
+          "definitionHash": "b60e8f6dc052102b88980850f695739a748e538e25f6894aaa3c755354b537d0",
+          "modelVersion": "2026.02.09.1",
+          "triggeredBy": "workflow",
+          "workflowId": "b714df3c-a59f-4323-bffd-acb95ab9a027",
+          "workflowRunId": "26a0e0d4-a6b9-4152-af4e-2d48d7747ba7",
+          "stepName": "launch",
+          "initiatedBy": "user:nckrtl"
+        },
+        "narrative": "execute on ps-launch-ps-stock01 (command/shell) failed: Command exited with code 127",
+        "globalArgs": [],
+        "methodArgs": [
+          "env",
+          "run"
+        ],
+        "outputSpecs": [
+          {
+            "specName": "result",
+            "kind": "resource",
+            "description": "Shell command execution result (exit code, timing, command)",
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "type": "object",
+              "properties": {
+                "exitCode": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991,
+                  "description": "Exit code of the command"
+                },
+                "executedAt": {
+                  "type": "string",
+                  "format": "date-time",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                  "description": "Timestamp when execution completed"
+                },
+                "command": {
+                  "type": "string",
+                  "description": "The command that was executed"
+                },
+                "durationMs": {
+                  "description": "Execution duration in milliseconds",
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "stdout": {
+                  "description": "Standard output from the command",
+                  "type": "string"
+                },
+                "stderr": {
+                  "description": "Standard error from the command",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "exitCode",
+                "executedAt",
+                "command"
+              ],
+              "additionalProperties": false
+            }
+          },
+          {
+            "specName": "log",
+            "kind": "file",
+            "description": "Shell command output (stdout and stderr)",
+            "contentType": "text/plain"
+          }
+        ],
+        "dataProduced": [
+          {
+            "name": "result",
+            "kind": "resource",
+            "specName": "result",
+            "version": 1,
+            "lifetime": "infinite",
+            "availability": "persistent",
+            "retrievalCommand": "swamp data query 'workflowRunId == \"26a0e0d4-a6b9-4152-af4e-2d48d7747ba7\" && modelType == \"command/shell\" && modelId == \"5a6f435f-457e-4a31-9164-e1b98d04554e\" && name == \"result\" && version == 1' --select content"
+          },
+          {
+            "name": "log",
+            "kind": "file",
+            "specName": "log",
+            "version": 1,
+            "lifetime": "infinite",
+            "availability": "persistent",
+            "retrievalCommand": "swamp data query 'workflowRunId == \"26a0e0d4-a6b9-4152-af4e-2d48d7747ba7\" && modelType == \"command/shell\" && modelId == \"5a6f435f-457e-4a31-9164-e1b98d04554e\" && name == \"log\" && version == 1' --select content"
+          }
+        ]
+      }
+    },
+    {
+      "name": "@swamp/method-summary",
+      "scope": "method",
+      "success": true,
+      "markdown": "# ps-down-ps-stock01 (command/shell) → execute: succeeded | git sha: 537e03d\n\nexecute on ps-down-ps-stock01 (command/shell) succeeded, producing 1 resource (result), 1 file (log).\n\n## Provenance\n\n- Triggered by: workflow (run 26a0e0d4-a6b9-4152-af4e-2d48d7747ba7, step down)\n- Initiated by: user:nckrtl\n- Model version: 2026.02.09.1\n- Definition hash: 1e96fe1e466227143753031a8e547b739366c14f2f75ede0b3ab24ca7911a00e\n\n## Arguments\n\n**Method Arguments**\n\n- env\n- run\n\n## Data Output\n\n| Name | Kind | Retrieval Command |\n| ---- | ---- | ----------------- |\n| **result** | resource | `swamp data query 'workflowRunId == \"26a0e0d4-a6b9-4152-af4e-2d48d7747ba7\" && modelType == \"command/shell\" && modelId == \"a198815c-6dee-4dee-97ce-0e462cf34600\" && name == \"result\" && version == 1' --select content` |\n| **log** | file | `swamp data query 'workflowRunId == \"26a0e0d4-a6b9-4152-af4e-2d48d7747ba7\" && modelType == \"command/shell\" && modelId == \"a198815c-6dee-4dee-97ce-0e462cf34600\" && name == \"log\" && version == 1' --select content` |",
+      "json": {
+        "status": "succeeded",
+        "modelId": "a198815c-6dee-4dee-97ce-0e462cf34600",
+        "modelName": "ps-down-ps-stock01",
+        "modelType": "command/shell",
+        "methodName": "execute",
+        "swampSha": "537e03d",
+        "provenance": {
+          "definitionHash": "1e96fe1e466227143753031a8e547b739366c14f2f75ede0b3ab24ca7911a00e",
+          "modelVersion": "2026.02.09.1",
+          "triggeredBy": "workflow",
+          "workflowId": "b714df3c-a59f-4323-bffd-acb95ab9a027",
+          "workflowRunId": "26a0e0d4-a6b9-4152-af4e-2d48d7747ba7",
+          "stepName": "down",
+          "initiatedBy": "user:nckrtl"
+        },
+        "narrative": "execute on ps-down-ps-stock01 (command/shell) succeeded, producing 1 resource (result), 1 file (log).",
+        "globalArgs": [],
+        "methodArgs": [
+          "env",
+          "run"
+        ],
+        "outputSpecs": [
+          {
+            "specName": "result",
+            "kind": "resource",
+            "description": "Shell command execution result (exit code, timing, command)",
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "type": "object",
+              "properties": {
+                "exitCode": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991,
+                  "description": "Exit code of the command"
+                },
+                "executedAt": {
+                  "type": "string",
+                  "format": "date-time",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                  "description": "Timestamp when execution completed"
+                },
+                "command": {
+                  "type": "string",
+                  "description": "The command that was executed"
+                },
+                "durationMs": {
+                  "description": "Execution duration in milliseconds",
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "stdout": {
+                  "description": "Standard output from the command",
+                  "type": "string"
+                },
+                "stderr": {
+                  "description": "Standard error from the command",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "exitCode",
+                "executedAt",
+                "command"
+              ],
+              "additionalProperties": false
+            }
+          },
+          {
+            "specName": "log",
+            "kind": "file",
+            "description": "Shell command output (stdout and stderr)",
+            "contentType": "text/plain"
+          }
+        ],
+        "dataProduced": [
+          {
+            "name": "result",
+            "kind": "resource",
+            "specName": "result",
+            "version": 1,
+            "lifetime": "infinite",
+            "availability": "persistent",
+            "retrievalCommand": "swamp data query 'workflowRunId == \"26a0e0d4-a6b9-4152-af4e-2d48d7747ba7\" && modelType == \"command/shell\" && modelId == \"a198815c-6dee-4dee-97ce-0e462cf34600\" && name == \"result\" && version == 1' --select content"
+          },
+          {
+            "name": "log",
+            "kind": "file",
+            "specName": "log",
+            "version": 1,
+            "lifetime": "infinite",
+            "availability": "persistent",
+            "retrievalCommand": "swamp data query 'workflowRunId == \"26a0e0d4-a6b9-4152-af4e-2d48d7747ba7\" && modelType == \"command/shell\" && modelId == \"a198815c-6dee-4dee-97ce-0e462cf34600\" && name == \"log\" && version == 1' --select content"
+          }
+        ]
+      }
+    },
+    {
+      "name": "@swamp/workflow-summary",
+      "scope": "workflow",
+      "success": true,
+      "markdown": "# process-stop: failed\n\n2 succeeded · 1 failed · 0 skipped\n\n## Failures\n\n| Job | Step | Task | Detail |\n| --- | ---- | ---- | ------ |\n| setup | **launch** | ps-launch-ps-stock01 → execute | `swamp data query 'workflowRunId == \"26a0e0d4-a6b9-4152-af4e-2d48d7747ba7\" && jobName == \"setup\" && stepName == \"launch\" && name == \"result\" && version == 1' --select content` |\n| | | | `swamp data query 'workflowRunId == \"26a0e0d4-a6b9-4152-af4e-2d48d7747ba7\" && jobName == \"setup\" && stepName == \"launch\" && name == \"log\" && version == 1' --select content` |\n\n## Job: setup (failed)\n\n| Step | Task | Status |\n| ---- | ---- | ------ |\n| **launch** | **ps-launch-ps-stock01 → execute** | **failed** |\n\n## Job: cleanup (succeeded)\n\n| Step | Task | Status |\n| ---- | ---- | ------ |\n| down | ps-down-ps-stock01 → execute | succeeded |\n| cleaned | assert | succeeded |",
+      "json": {
+        "status": "failed",
+        "workflowId": "b714df3c-a59f-4323-bffd-acb95ab9a027",
+        "workflowRunId": "26a0e0d4-a6b9-4152-af4e-2d48d7747ba7",
+        "workflowName": "process-stop",
+        "totalSteps": 3,
+        "succeeded": 2,
+        "failed": 1,
+        "skipped": 0,
+        "failures": [
+          {
+            "jobName": "setup",
+            "stepName": "launch",
+            "taskType": "model_method",
+            "modelName": "ps-launch-ps-stock01",
+            "methodName": "execute",
+            "errorMessage": "Command exited with code 127",
+            "dataProduced": [
+              {
+                "name": "result",
+                "kind": "resource",
+                "specName": "result",
+                "version": 1,
+                "lifetime": "infinite",
+                "availability": "persistent",
+                "retrievalCommand": "swamp data query 'workflowRunId == \"26a0e0d4-a6b9-4152-af4e-2d48d7747ba7\" && jobName == \"setup\" && stepName == \"launch\" && name == \"result\" && version == 1' --select content"
+              },
+              {
+                "name": "log",
+                "kind": "file",
+                "specName": "log",
+                "version": 1,
+                "lifetime": "infinite",
+                "availability": "persistent",
+                "retrievalCommand": "swamp data query 'workflowRunId == \"26a0e0d4-a6b9-4152-af4e-2d48d7747ba7\" && jobName == \"setup\" && stepName == \"launch\" && name == \"log\" && version == 1' --select content"
+              }
+            ],
+            "retrievalCommands": [
+              "swamp data query 'workflowRunId == \"26a0e0d4-a6b9-4152-af4e-2d48d7747ba7\" && jobName == \"setup\" && stepName == \"launch\" && name == \"result\" && version == 1' --select content",
+              "swamp data query 'workflowRunId == \"26a0e0d4-a6b9-4152-af4e-2d48d7747ba7\" && jobName == \"setup\" && stepName == \"launch\" && name == \"log\" && version == 1' --select content"
+            ]
+          }
+        ],
+        "steps": [
+          {
+            "jobName": "setup",
+            "stepName": "launch",
+            "taskType": "model_method",
+            "modelName": "ps-launch-ps-stock01",
+            "modelType": "command/shell",
+            "methodName": "execute",
+            "status": "failed",
+            "errorMessage": "Command exited with code 127",
+            "dataProduced": [
+              {
+                "name": "result",
+                "kind": "resource",
+                "specName": "result",
+                "version": 1,
+                "lifetime": "infinite",
+                "availability": "persistent",
+                "retrievalCommand": "swamp data query 'workflowRunId == \"26a0e0d4-a6b9-4152-af4e-2d48d7747ba7\" && jobName == \"setup\" && stepName == \"launch\" && name == \"result\" && version == 1' --select content"
+              },
+              {
+                "name": "log",
+                "kind": "file",
+                "specName": "log",
+                "version": 1,
+                "lifetime": "infinite",
+                "availability": "persistent",
+                "retrievalCommand": "swamp data query 'workflowRunId == \"26a0e0d4-a6b9-4152-af4e-2d48d7747ba7\" && jobName == \"setup\" && stepName == \"launch\" && name == \"log\" && version == 1' --select content"
+              }
+            ],
+            "retrievalCommands": [
+              "swamp data query 'workflowRunId == \"26a0e0d4-a6b9-4152-af4e-2d48d7747ba7\" && jobName == \"setup\" && stepName == \"launch\" && name == \"result\" && version == 1' --select content",
+              "swamp data query 'workflowRunId == \"26a0e0d4-a6b9-4152-af4e-2d48d7747ba7\" && jobName == \"setup\" && stepName == \"launch\" && name == \"log\" && version == 1' --select content"
+            ]
+          },
+          {
+            "jobName": "cleanup",
+            "stepName": "down",
+            "taskType": "model_method",
+            "modelName": "ps-down-ps-stock01",
+            "modelType": "command/shell",
+            "methodName": "execute",
+            "status": "succeeded",
+            "dataProduced": [
+              {
+                "name": "result",
+                "kind": "resource",
+                "specName": "result",
+                "version": 1,
+                "lifetime": "infinite",
+                "availability": "persistent",
+                "retrievalCommand": "swamp data query 'workflowRunId == \"26a0e0d4-a6b9-4152-af4e-2d48d7747ba7\" && jobName == \"cleanup\" && stepName == \"down\" && name == \"result\" && version == 1' --select content"
+              },
+              {
+                "name": "log",
+                "kind": "file",
+                "specName": "log",
+                "version": 1,
+                "lifetime": "infinite",
+                "availability": "persistent",
+                "retrievalCommand": "swamp data query 'workflowRunId == \"26a0e0d4-a6b9-4152-af4e-2d48d7747ba7\" && jobName == \"cleanup\" && stepName == \"down\" && name == \"log\" && version == 1' --select content"
+              }
+            ],
+            "retrievalCommands": [
+              "swamp data query 'workflowRunId == \"26a0e0d4-a6b9-4152-af4e-2d48d7747ba7\" && jobName == \"cleanup\" && stepName == \"down\" && name == \"result\" && version == 1' --select content",
+              "swamp data query 'workflowRunId == \"26a0e0d4-a6b9-4152-af4e-2d48d7747ba7\" && jobName == \"cleanup\" && stepName == \"down\" && name == \"log\" && version == 1' --select content"
+            ]
+          },
+          {
+            "jobName": "cleanup",
+            "stepName": "cleaned",
+            "taskType": "assert",
+            "status": "succeeded",
+            "dataProduced": [],
+            "retrievalCommands": []
+          }
+        ]
+      }
+    }
+  ]
+}

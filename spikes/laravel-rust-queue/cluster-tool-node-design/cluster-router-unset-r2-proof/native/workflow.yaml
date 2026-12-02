@@ -1,0 +1,61 @@
+id: 09a308fb-aa8f-46a1-b8d9-78efc300d2bc
+name: cluster-router-unset-no-residue
+version: 1
+description: Clear one dormant Route-free Cluster Router and replay its ordinary wire request.
+inputs:
+  type: object
+  properties:
+    leg: {type: string, enum: [php, rust]}
+  required: [leg]
+jobs:
+  - name: router-unset
+    steps:
+      - name: qualify
+        task:
+          <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
+          behaviorName: '${{ "router-unset-qualify-" + inputs.leg }}'
+          inputs:
+            env: &env {LEG: '${{ inputs.leg }}'}
+            run: 'bash "/home/orbit/cluster-unset-r2-4225-$LEG/runner-step" "$LEG" ready'
+      - name: eligible
+        dependsOn: [{step: qualify, condition: &ok {type: succeeded}}]
+        task:
+          type: assert
+          expr: 'steps.qualify.outputs.stdout.contains(''"ready": true'') && steps.qualify.outputs.stdout.contains(''"managed_resources_clean": true'') && steps.qualify.outputs.stdout.contains(''"private_wireguard": true'') && steps.qualify.outputs.stdout.contains(''"wire_capture_status": 200'')'
+          message: The fixture independently qualified the dormant Router and private WireGuard peer.
+          severity: high
+      - name: delete-and-replay
+        dependsOn: [{step: eligible, condition: *ok}]
+        task:
+          <<: *command
+          behaviorName: '${{ "router-unset-delete-and-replay-" + inputs.leg }}'
+          inputs:
+            env: *env
+            run: 'bash "/home/orbit/cluster-unset-r2-4225-$LEG/runner-step" "$LEG" exchange'
+      - name: durable-result
+        dependsOn: [{step: delete-and-replay, condition: *ok}]
+        task:
+          type: assert
+          expr: >-
+            steps["delete-and-replay"].outputs.stdout.contains('"owner":"' + inputs.leg + '"') &&
+            steps["delete-and-replay"].outputs.stdout.contains('"operation_count":1') &&
+            steps["delete-and-replay"].outputs.stdout.contains('"write_nodes":[1]') &&
+            steps["delete-and-replay"].outputs.stdout.contains('"replay":true') &&
+            steps["delete-and-replay"].outputs.stdout.contains('"exact_delete":true') &&
+            steps["delete-and-replay"].outputs.stdout.contains('"activity_count":2') &&
+            steps["delete-and-replay"].outputs.stdout.contains('"notices":[["operation.created","orbit","queued",1],["operation.updated","operation.1","succeeded",2],["operation.updated","orbit","succeeded",2]]')
+          message: One versioned terminal Operation retired the exact assignment and replayed the full response.
+          severity: high
+      - name: no-host-effects
+        dependsOn: [{step: durable-result, condition: *ok}]
+        task:
+          type: assert
+          expr: >-
+            steps["delete-and-replay"].outputs.stdout.contains('"unchanged_host":true') &&
+            steps["delete-and-replay"].outputs.stdout.contains('"product_http_or_queue_calls":0') &&
+            steps["delete-and-replay"].outputs.stdout.contains('"executor_receipts":0') &&
+            steps["delete-and-replay"].outputs.stdout.contains('"fixture_guests_left":0') &&
+            steps["delete-and-replay"].outputs.stdout.contains('"fixture_project_left":false') &&
+            steps["delete-and-replay"].outputs.stdout.contains('"fixture_bridge_left":false')
+          message: The record-only admission left the observed resources unchanged and the fixture was removed.
+          severity: high

@@ -1,0 +1,311 @@
+{
+  "id": "93f4a029-233b-42af-9fe3-cc1da5d2588a",
+  "workflowId": "17727c2b-4a46-4985-8a17-6973bfd89be3",
+  "workflowName": "exporter-disable-stock-evidence",
+  "inputs": {
+    "fixture": "md3-stock05"
+  },
+  "status": "succeeded",
+  "jobs": [
+    {
+      "name": "stock",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "preserved-observations",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T02:21:03.842Z",
+          "completedAt": "2026-12-02T02:21:04.022Z",
+          "duration": 180,
+          "dataArtifacts": [
+            {
+              "dataId": "28372793-9c7f-42dd-82bd-21259765212c",
+              "name": "result",
+              "version": 1,
+              "tags": {
+                "type": "resource",
+                "specName": "result",
+                "modelName": "md3-stock-evidence-md3-stock05",
+                "source": "step-output",
+                "workflow": "exporter-disable-stock-evidence",
+                "workflowId": "17727c2b-4a46-4985-8a17-6973bfd89be3",
+                "workflowRunId": "93f4a029-233b-42af-9fe3-cc1da5d2588a",
+                "job": "stock",
+                "step": "preserved-observations",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "resource"
+              },
+              "attributes": {
+                "exitCode": 0,
+                "executedAt": "2026-12-02T02:21:03.977Z",
+                "command": "/home/orbit/metrics-exporter-r3-disable-81337f55/proof/run-step \"$FIXTURE\" stock verify-saved",
+                "durationMs": 66,
+                "stdout": "{\"host_workflow_steps\": 0, \"http_delete\": 2, \"http_get\": 18, \"notice_channels\": {\"private-operation.1\": 4, \"private-orbit\": 4}, \"notices\": 8, \"stock_native_methods\": {\"workflow.history.get\": 1, \"workflow.run\": 1, \"workflow.run.search\": 1}, \"stock_native_nested_runs\": 0, \"stock_native_root_run_id\": \"aeada143-1586-410e-a221-333910aaf37e\"}\noriginal_stock_receipt=yes original_native_terminal=yes host_unchanged=yes cleanup_verified=yes",
+                "stderr": ""
+              }
+            },
+            {
+              "dataId": "dd5a8d9f-fa9e-42f0-b73b-e7c8f8abfaeb",
+              "name": "log",
+              "version": 1,
+              "tags": {
+                "type": "file",
+                "specName": "log",
+                "modelName": "md3-stock-evidence-md3-stock05",
+                "source": "step-output",
+                "workflow": "exporter-disable-stock-evidence",
+                "workflowId": "17727c2b-4a46-4985-8a17-6973bfd89be3",
+                "workflowRunId": "93f4a029-233b-42af-9fe3-cc1da5d2588a",
+                "job": "stock",
+                "step": "preserved-observations",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "file"
+              }
+            },
+            {
+              "dataId": "cb732123-4106-4c6c-aa26-5d45e36899ad",
+              "name": "report-swamp-method-summary",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "md3-stock-evidence-md3-stock05"
+              }
+            },
+            {
+              "dataId": "0fd7e147-7ec1-4d1a-a72b-32b0c4ea1997",
+              "name": "report-swamp-method-summary-json",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "md3-stock-evidence-md3-stock05"
+              }
+            }
+          ],
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-02T02:21:03.977Z",
+            "command": "/home/orbit/metrics-exporter-r3-disable-81337f55/proof/run-step \"$FIXTURE\" stock verify-saved",
+            "durationMs": 66,
+            "stdout": "{\"host_workflow_steps\": 0, \"http_delete\": 2, \"http_get\": 18, \"notice_channels\": {\"private-operation.1\": 4, \"private-orbit\": 4}, \"notices\": 8, \"stock_native_methods\": {\"workflow.history.get\": 1, \"workflow.run\": 1, \"workflow.run.search\": 1}, \"stock_native_nested_runs\": 0, \"stock_native_root_run_id\": \"aeada143-1586-410e-a221-333910aaf37e\"}\noriginal_stock_receipt=yes original_native_terminal=yes host_unchanged=yes cleanup_verified=yes",
+            "stderr": ""
+          }
+        },
+        {
+          "name": "ordinary-delete-evidence",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T02:21:04.024Z",
+          "completedAt": "2026-12-02T02:21:04.027Z",
+          "duration": 3,
+          "assertResult": {
+            "passed": true,
+            "expr": "steps[\"preserved-observations\"].outputs.stdout.contains(\"original_stock_receipt=yes original_native_terminal=yes host_unchanged=yes cleanup_verified=yes\")",
+            "message": "The original receipt, recorded stock workflow, unchanged host and cleanup agree.",
+            "severity": "high"
+          }
+        }
+      ],
+      "startedAt": "2026-12-02T02:21:03.840Z",
+      "completedAt": "2026-12-02T02:21:04.029Z",
+      "duration": 189
+    }
+  ],
+  "startedAt": "2026-12-02T02:21:03.632Z",
+  "completedAt": "2026-12-02T02:21:04.030Z",
+  "duration": 398,
+  "path": "/home/orbit/metrics-exporter-r3-disable-81337f55/repo/.swamp/workflow-runs/17727c2b-4a46-4985-8a17-6973bfd89be3/workflow-run-93f4a029-233b-42af-9fe3-cc1da5d2588a.yaml",
+  "workflowDataArtifacts": [
+    {
+      "dataId": "457060c4-bd1f-4baf-a071-e9b1a2c9ee63",
+      "name": "report-swamp-workflow-summary",
+      "version": 1,
+      "tags": {
+        "type": "report",
+        "reportName": "@swamp/workflow-summary",
+        "reportScope": "workflow",
+        "modelName": "exporter-disable-stock-evidence"
+      }
+    },
+    {
+      "dataId": "427b7e95-b150-465e-b031-a0a4cba4427a",
+      "name": "report-swamp-workflow-summary-json",
+      "version": 1,
+      "tags": {
+        "type": "report",
+        "reportName": "@swamp/workflow-summary",
+        "reportScope": "workflow",
+        "modelName": "exporter-disable-stock-evidence"
+      }
+    }
+  ],
+  "initiatedBy": "user:nckrtl",
+  "reports": [
+    {
+      "name": "@swamp/method-summary",
+      "scope": "method",
+      "success": true,
+      "markdown": "# md3-stock-evidence-md3-stock05 (command/shell) → execute: succeeded | git sha: 537e03d\n\nexecute on md3-stock-evidence-md3-stock05 (command/shell) succeeded, producing 1 resource (result), 1 file (log).\n\n## Provenance\n\n- Triggered by: workflow (run 93f4a029-233b-42af-9fe3-cc1da5d2588a, step preserved-observations)\n- Initiated by: user:nckrtl\n- Model version: 2026.02.09.1\n- Definition hash: b317b314381622fa4d1a4daece35639425ad32f61b6d63178771f133c7111666\n\n## Arguments\n\n**Method Arguments**\n\n- env\n- run\n\n## Data Output\n\n| Name | Kind | Retrieval Command |\n| ---- | ---- | ----------------- |\n| **result** | resource | `swamp data query 'workflowRunId == \"93f4a029-233b-42af-9fe3-cc1da5d2588a\" && modelType == \"command/shell\" && modelId == \"fa6181a1-f48e-4727-844c-e4a9e927551c\" && name == \"result\" && version == 1' --select content` |\n| **log** | file | `swamp data query 'workflowRunId == \"93f4a029-233b-42af-9fe3-cc1da5d2588a\" && modelType == \"command/shell\" && modelId == \"fa6181a1-f48e-4727-844c-e4a9e927551c\" && name == \"log\" && version == 1' --select content` |",
+      "json": {
+        "status": "succeeded",
+        "modelId": "fa6181a1-f48e-4727-844c-e4a9e927551c",
+        "modelName": "md3-stock-evidence-md3-stock05",
+        "modelType": "command/shell",
+        "methodName": "execute",
+        "swampSha": "537e03d",
+        "provenance": {
+          "definitionHash": "b317b314381622fa4d1a4daece35639425ad32f61b6d63178771f133c7111666",
+          "modelVersion": "2026.02.09.1",
+          "triggeredBy": "workflow",
+          "workflowId": "17727c2b-4a46-4985-8a17-6973bfd89be3",
+          "workflowRunId": "93f4a029-233b-42af-9fe3-cc1da5d2588a",
+          "stepName": "preserved-observations",
+          "initiatedBy": "user:nckrtl"
+        },
+        "narrative": "execute on md3-stock-evidence-md3-stock05 (command/shell) succeeded, producing 1 resource (result), 1 file (log).",
+        "globalArgs": [],
+        "methodArgs": [
+          "env",
+          "run"
+        ],
+        "outputSpecs": [
+          {
+            "specName": "result",
+            "kind": "resource",
+            "description": "Shell command execution result (exit code, timing, command)",
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "type": "object",
+              "properties": {
+                "exitCode": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991,
+                  "description": "Exit code of the command"
+                },
+                "executedAt": {
+                  "type": "string",
+                  "format": "date-time",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                  "description": "Timestamp when execution completed"
+                },
+                "command": {
+                  "type": "string",
+                  "description": "The command that was executed"
+                },
+                "durationMs": {
+                  "description": "Execution duration in milliseconds",
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "stdout": {
+                  "description": "Standard output from the command",
+                  "type": "string"
+                },
+                "stderr": {
+                  "description": "Standard error from the command",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "exitCode",
+                "executedAt",
+                "command"
+              ],
+              "additionalProperties": false
+            }
+          },
+          {
+            "specName": "log",
+            "kind": "file",
+            "description": "Shell command output (stdout and stderr)",
+            "contentType": "text/plain"
+          }
+        ],
+        "dataProduced": [
+          {
+            "name": "result",
+            "kind": "resource",
+            "specName": "result",
+            "version": 1,
+            "lifetime": "infinite",
+            "availability": "persistent",
+            "retrievalCommand": "swamp data query 'workflowRunId == \"93f4a029-233b-42af-9fe3-cc1da5d2588a\" && modelType == \"command/shell\" && modelId == \"fa6181a1-f48e-4727-844c-e4a9e927551c\" && name == \"result\" && version == 1' --select content"
+          },
+          {
+            "name": "log",
+            "kind": "file",
+            "specName": "log",
+            "version": 1,
+            "lifetime": "infinite",
+            "availability": "persistent",
+            "retrievalCommand": "swamp data query 'workflowRunId == \"93f4a029-233b-42af-9fe3-cc1da5d2588a\" && modelType == \"command/shell\" && modelId == \"fa6181a1-f48e-4727-844c-e4a9e927551c\" && name == \"log\" && version == 1' --select content"
+          }
+        ]
+      }
+    },
+    {
+      "name": "@swamp/workflow-summary",
+      "scope": "workflow",
+      "success": true,
+      "markdown": "# exporter-disable-stock-evidence: succeeded\n\n2 succeeded · 0 failed · 0 skipped\n\n## Job: stock (succeeded)\n\n| Step | Task | Status |\n| ---- | ---- | ------ |\n| preserved-observations | md3-stock-evidence-md3-stock05 → execute | succeeded |\n| ordinary-delete-evidence | assert | succeeded |",
+      "json": {
+        "status": "succeeded",
+        "workflowId": "17727c2b-4a46-4985-8a17-6973bfd89be3",
+        "workflowRunId": "93f4a029-233b-42af-9fe3-cc1da5d2588a",
+        "workflowName": "exporter-disable-stock-evidence",
+        "totalSteps": 2,
+        "succeeded": 2,
+        "failed": 0,
+        "skipped": 0,
+        "failures": [],
+        "steps": [
+          {
+            "jobName": "stock",
+            "stepName": "preserved-observations",
+            "taskType": "model_method",
+            "modelName": "md3-stock-evidence-md3-stock05",
+            "modelType": "command/shell",
+            "methodName": "execute",
+            "status": "succeeded",
+            "dataProduced": [
+              {
+                "name": "result",
+                "kind": "resource",
+                "specName": "result",
+                "version": 1,
+                "lifetime": "infinite",
+                "availability": "persistent",
+                "retrievalCommand": "swamp data query 'workflowRunId == \"93f4a029-233b-42af-9fe3-cc1da5d2588a\" && jobName == \"stock\" && stepName == \"preserved-observations\" && name == \"result\" && version == 1' --select content"
+              },
+              {
+                "name": "log",
+                "kind": "file",
+                "specName": "log",
+                "version": 1,
+                "lifetime": "infinite",
+                "availability": "persistent",
+                "retrievalCommand": "swamp data query 'workflowRunId == \"93f4a029-233b-42af-9fe3-cc1da5d2588a\" && jobName == \"stock\" && stepName == \"preserved-observations\" && name == \"log\" && version == 1' --select content"
+              }
+            ],
+            "retrievalCommands": [
+              "swamp data query 'workflowRunId == \"93f4a029-233b-42af-9fe3-cc1da5d2588a\" && jobName == \"stock\" && stepName == \"preserved-observations\" && name == \"result\" && version == 1' --select content",
+              "swamp data query 'workflowRunId == \"93f4a029-233b-42af-9fe3-cc1da5d2588a\" && jobName == \"stock\" && stepName == \"preserved-observations\" && name == \"log\" && version == 1' --select content"
+            ]
+          },
+          {
+            "jobName": "stock",
+            "stepName": "ordinary-delete-evidence",
+            "taskType": "assert",
+            "status": "succeeded",
+            "dataProduced": [],
+            "retrievalCommands": []
+          }
+        ]
+      }
+    }
+  ]
+}

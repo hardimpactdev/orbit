@@ -1,0 +1,37 @@
+#!/bin/bash
+set -euo pipefail
+source /etc/orbit/instance
+[[ $ORBIT_INSTANCE_ID == 4225 && $ORBIT_NODE == beast && $ORBIT_INSTANCE == gateway-rust-spike ]]
+leg=${1:?php or rust}
+[[ $leg =~ ^(php|rust)$ ]]
+revision=$(git rev-parse "${2:?source revision}^{commit}")
+binary=$(realpath "${3:?observer or candidate release binary}")
+root=/home/orbit/pcs
+bundle=$root/$leg
+spike=spikes/laravel-rust-queue
+artifacts=/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts
+remote() { incus exec nested-gateway -- runuser -u orbit -- "$@"; }
+remote mkdir -p -m700 "$root"
+if [[ $leg == php ]]; then
+    remote mkdir "$root/proof"
+    git archive 50e40d378b:"$spike/swamp" fixture routing/start worker-routing/prepare.py worker-routing/manager | remote tar -xf - -C "$root"
+    tar -C "$spike/swamp/process-start" -cf - control prepare.py run-step observe.py delivery.php workflow.yaml | remote tar -xf - -C "$root/proof"
+    remote cp "$root/worker-routing/manager" "$root/manager"
+    remote python3 "$root/worker-routing/prepare.py" "$root"
+    remote python3 "$root/proof/prepare.py" "$root"
+    remote bash -ec 'cd "$1"; export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1; swamp repo init repo --tool none --no-vault --json' _ "$root"
+    remote cp "$root/proof/workflow.yaml" "$root/repo/workflows/workflow-process-start-r1.yaml"
+fi
+remote mkdir -m700 "$bundle"
+remote mkdir "$bundle/php"
+git archive "$revision" apps/gateway packages/php-sdk | remote tar -xf - -C "$bundle/php"
+remote cp -a "$root/routing" "$bundle/"
+remote sh -ec 'cat > "$1/gateway"; chmod 500 "$1/gateway"' _ "$bundle" < "$binary"
+git rev-parse "$revision" "$revision:apps/gateway" "$revision:packages/php-sdk" | remote sh -ec 'cat > "$1/source"' _ "$bundle"
+remote bash -euo pipefail -c '
+cd "$1"
+archive=/home/orbit/fw-proof/routing-normal/php/apps/gateway
+cmp php/apps/gateway/composer.lock "$archive/composer.lock"
+cp -a --reflink=auto "$archive/vendor" php/apps/gateway/
+sha256sum gateway php/apps/gateway/{public/index.php,composer.lock} "$2/orbit-agent" "$2/nats-server"
+' _ "$bundle" "$artifacts"

@@ -1,0 +1,53 @@
+sequenceDiagram
+  %% Optimized R1. PHP and documentation source e41b21770bcdcebab1299b8476b61246484a48c5.
+  %% status: draft
+  %% command: cluster:router:unset
+  %% kind: cluster.router_unset
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant N as Target Node<br/>executor
+  CLI->>GW: cluster:router:unset ID
+  %%> Input:
+  %%> - DELETE /api/v1/clusters/{cluster}/router requires confirmation and comes through active WireGuard and ClusterOwning authorization for CLI, API and generated MCP.
+  Note over GW: Refuse unsafe withdrawal
+  %%> Requirements:
+  %%> - Hold the Cluster admission lock. Refuse open Route reconciliation, any Cluster Route, active TLD-bearing Cluster, stale-assignment removal in progress and an absent root Node. Respect request replay.
+  Note over GW: Qualify before effects
+  %%> Requirements:
+  %%> - Rebuild the exact pinned publication plan without effects. Select only record-only when the scopes, renders, DNS and rules that can affect this operation are empty and stock check_nodes is empty. Exclude unsettled old owners.
+  alt No Node work captured
+    GW->>EN: Bind record-only clear
+    %%> How:
+    %%> - Under the same Cluster and assignment generation hold, record the terminal Operation and delete only captured assignments using the stock projection. No executor, no workflow or queued child.
+    EN-->>GW: Return succeeded result
+    %%> Result:
+    %%> - ready=true, selected=true and cleanup_complete=true. Replays return the original result. Zero signed orders and receipts.
+  else Withdrawal work captured
+    GW->>EN: Bind withdrawal plan
+    %%> How:
+    %%> - Future native path must acquire the same late-kind exclusion and Route holds before any machine work. Until every affected participant and recovery contract qualifies, the stock owner retains this path.
+    EN->>N: Withdraw sites and leaves<br/>guarded resource orders
+    %%> On the Node:
+    %%> - Apply guarded Caddy state per publishing Node. Read each needed managed account and remove its owned certificate scope copies only after sites stop referencing them.
+    EN->>N: Remove unused LAN rules<br/>one exact tuple per order
+    %%> On the Node:
+    %%> - Use ownership-proved resource mutations. Retain still-needed or unmanaged rules, and preserve the router-mode plan discrepancy in the brief.
+    EN->>N: Verify withdrawals<br/>independent reads
+    %%> Why:
+    %%> - Check Caddy digest/mode, absence of the Caddy scopes, and complete firewall observation per affected Node. A known failure preserves recoverable assignments and does not invent a rollback.
+    N-->>EN: Deliver final evidence
+    %%> Result:
+    %%> - Project selected and cleaned only from verified effects. Preserve failed phase and unsettled holds through bound reconciliation.
+  end
+  GW-->>CLI: 202 Accepted<br/>Operation data
+  %%> Result:
+  %%> - The same response includes the immediate succeeded receipt or the queued ID. On a future native path, enqueue and return after bind, ahead of the Node work.
+  CLI->>GW: operation:show ID
+  %%> Input:
+  %%> - The authorized read carries the final safe result and failure mapping.

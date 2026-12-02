@@ -1,0 +1,158 @@
+id: 45af87ad-5ab2-4b08-b15b-99f5f7cd777a
+name: fw-proof-deny-c2-parity
+description: >-
+  firewall.deny on the Rust Gateway (chart docs/cli/firewall/deny.mmd, cases swamp/scenarios-deny.yaml): one job per case,
+  each on its own fixture `<fixture>-cN` so no case inherits another's rules or records. Each case gates its act on its
+  setup, makes its own requests and reads through fx's namespace entry, and ends in one decisive assert named after the
+  case. The last job brings every fixture down whatever happened and checks the host firewall is unchanged.
+version: 1
+tags: {proof: firewall.deny}
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^deny-[a-z0-9-]{1,32}$', description: 'The fixture prefix; case N uses <fixture>-cN.'}
+    fx: {type: string, default: /home/orbit/fw-proof/bundles/b4263220df/fixture/fx, pattern: '^/.+/fixture/fx$'}
+    # The Gateway build under proof; fx starts it in each fixture.
+    gateway: {type: string, default: /home/orbit/fw-proof/owners/deny/orbit-gateway-laravel-rust-queue}
+  required: [fixture]
+  additionalProperties: false
+jobs:
+- name: host-before
+  steps:
+  # The Swamp host's own firewall tables and ufw files, read before any fixture exists; cleanup reads them again.
+  - name: host firewall before
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwpd-host-before-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: &hostfw |-
+          set -e
+          v4=$(sudo -n iptables-save); v6=$(sudo -n ip6tables-save)
+          tables=$(printf '%s\n%s\n' "$v4" "$v6" | grep -v '^#' | sed -E 's/\[[0-9]+:[0-9]+\]//' | sha256sum | cut -c1-16)
+          f() { if sudo -n test -e "$1"; then sudo -n find "$1" -type f -exec sha256sum {} + | sort | sha256sum | cut -c1-16; else echo absent; fi; }
+          printf 'tables=%s etc_ufw=%s usr_sbin_ufw=%s' "$tables" "$(f /etc/ufw)" "$(f /usr/sbin/ufw)"
+        env: &fx
+          FX: '${{ inputs.fx }}'
+          FX_ROOT: /tmp/fw-proof-deny
+          FX_GATEWAY_BIN: '${{ inputs.gateway }}'
+          PATH: '${{ inputs.fx.split("/fixture/fx")[0] + "/artifacts/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" }}'
+          LD_LIBRARY_PATH: '${{ inputs.fx.split("/fixture/fx")[0] + "/artifacts/lib" }}'
+          # The steps' own requests and reads, shared as shell functions; fx only enters the namespaces.
+          LIB: &lib |-
+            p() { c=$("$FX" in "$FIXTURE" -- curl --noproxy '*' -s -o /dev/null -w '%{http_code}' --max-time 2 --interface "$1" "http://10.231.0.2:$2/"); printf '%s:%s' "$c" "$?"; }
+            rows() { "$FX" target "$FIXTURE" -- ufw status numbered | grep '^\[' | sed -E 's/^\[ *[0-9]+\] *//; s/ +/ /g; s/ $//' | paste -sd'|'; }
+            post() { "$FX" in "$FIXTURE" -- curl --noproxy '*' -s -w '\n%{http_code}' -H 'Content-Type: application/json' -H 'Accept: application/json' -H "Idempotency-Key: $3" -X POST "http://127.0.0.1:18431/api/v1/nodes/$2/firewall-rules/$1" -d "$4"; }
+            admit() { R=$(post "$@"); printf '%s %s' "$(printf '%s' "$R" | tail -n1)" "$(printf '%s' "$R" | sed '$d' | jq -r '[.data.id, .data.status, .data.kind] | map(tostring) | join(" ")')"; }
+            refuse() { R=$(post "$@"); printf '%s %s' "$(printf '%s' "$R" | tail -n1)" "$(printf '%s' "$R" | sed '$d' | jq -r '.error.code + " " + .error.message')"; }
+            mcp() { R=$("$FX" in "$FIXTURE" -- curl --noproxy '*' -s -H 'Content-Type: application/json' -X POST http://127.0.0.1:18431/mcp -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}"); printf '%s' "$R" | jq -j '.result | "\(.isError) " + (.content[0].text | fromjson | if .error then "\(.status) \(.error.code)" else "\(.data.id) \(.data.status) \(.data.kind)" end)'; }
+            show() { "$FX" in "$FIXTURE" -- curl --noproxy '*' -sf "http://127.0.0.1:18431/api/v1/operations/$1" | jq -r '[.data.status, (.data.result | tojson), .data.error_code, .data.failed_step, ([.data.steps[] | .name + ":" + .status] | join(","))] | map(tostring) | join(" ")'; }
+            terminal() { i=0; while [ $i -lt 300 ]; do case $(show "$1" | cut -d' ' -f1) in succeeded|failed|cancelled|interrupted) break ;; esac; i=$((i+1)); sleep 0.2; done; show "$1"; }
+            sql() { sqlite3 "$("$FX" path "$FIXTURE")/gateway.sqlite" "$1"; }
+            tap() { cat "$("$FX" path "$FIXTURE")/tap.jsonl" 2>/dev/null; }
+            counts() { printf 'ops=%s rules=%s steps=%s orders=%s' "$(sql 'select count(*) from operations')" "$(sql 'select count(*) from firewall_rules')" "$(sql 'select count(*) from operation_engine_steps')" "$(tap | jq -s '[.[] | select(.subject | startswith("orbit.node.") and endswith(".orders"))] | length')"; }
+            bus() { tap | jq -s -r --arg op "$1:ensure-0" '[.[] | select(.via == "core" and .subject == "orbit.node.2.orders" and .body.payload.operation == $op)] as $o | [.[] | select(.via == "core" and .subject == "orbit.receipts.2" and .body.line.operation == $op)] as $r | "orders=\($o | length) action=\($o[0].body.payload.action) input=\($o[0].body.payload.input | tojson) receipts=\($r | length) status=\($r[0].body.line.status) changes=\($r[0].body.line.changes) receipt_id_is_nonce=\($r[0].msg_id == $o[0].body.payload.nonce)"'; }
+            up() { timeout 120 "$FX" up "$FIXTURE"; }
+            listen8080() { "$FX" target "$FIXTURE" -- sh -c 'setsid python3 -I -m http.server 8080 --bind 10.231.0.2 --directory /usr/share >/dev/null 2>&1 </dev/null &'; timeout 10 sh -c 'until "$0" target "$1" -- ss -Hltn "sport = :8080" | grep -q LISTEN; do sleep 0.2; done' "$FX" "$FIXTURE"; }
+            probes() { printf 'control_gateway=%s control_app_prod=%s port_gateway=%s port_app_prod=%s' "$(p 10.231.0.1 8080)" "$(p 10.231.1.1 8080)" "$(p 10.231.0.1 8443)" "$(p 10.231.1.1 8443)"; }
+
+# deny-any-above-peer-trust: a deny with no source and no protocol sits above a managed `orbit:` trust row and blocks both sources.
+- name: deny-any-above-peer-trust
+  dependsOn: [{job: host-before, condition: {type: succeeded}}]
+  steps:
+  - name: up
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwpd-c2-up-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: 'eval "$LIB"; up; listen8080; "$FX" target "$FIXTURE" -- ufw allow from 10.231.0.0/16 comment orbit:peer-trust >/dev/null; "$FX" target "$FIXTURE" -- ufw allow 8080/tcp >/dev/null; printf " "; probes'
+        env: &c2
+          <<: *fx
+          FIXTURE: '${{ inputs.fixture + "-c2" }}'
+  - name: setup holds
+    dependsOn: [{step: up, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps["up"].outputs.stdout.trim() == "ready " + inputs.fixture + "-c2 control_gateway=200:0 control_app_prod=200:0 port_gateway=200:0 port_app_prod=200:0"', message: 'deny-any-above-peer-trust setup: want 8443 reachable from both sources through the trust row; got ${{ steps["up"].outputs.stdout.trim() }}', severity: high}
+  - name: deny
+    dependsOn: [{step: setup holds, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwpd-c2-deny-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: 'eval "$LIB"; admit deny 2 "deny-any-$FIXTURE" ''{"port":"8443"}'''
+        env: *c2
+  - name: observe
+    dependsOn: [{step: deny, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwpd-c2-observe-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        # The 8443 deny rows and the trust row in their order, as `<row>` joined by `|`.
+        run: |-
+          eval "$LIB"; OP=$(printf '%s' "$DENY" | cut -d' ' -f2)
+          printf 'terminal=%s\n' "$(terminal "$OP")"
+          printf 'traffic=%s\n' "$(probes)"
+          printf 'order=%s\n' "$(rows | tr '|' '\n' | grep -E '^8443/|orbit:peer-trust' | paste -sd'|')"
+          printf 'record=%s\n' "$(sql "select group_concat(port || ',' || action || ',' || protocol || ',' || source || ',' || status, ';') from firewall_rules where port = '8443'")"
+          printf 'changes=%s\n' "$(bus "$OP" | sed -E 's/.*(changes=[0-9]+).*/\1/')"
+          n=$("$FX" target "$FIXTURE" -- ufw status numbered | grep -E '\] 8443/tcp +DENY IN +Anywhere *(#|$)' | sed -E 's/^\[ *([0-9]+)\].*/\1/')
+          "$FX" target "$FIXTURE" -- ufw --force delete "$n" >/dev/null
+          printf 'negative=port_gateway=%s port_app_prod=%s' "$(p 10.231.0.1 8443)" "$(p 10.231.1.1 8443)"
+        env:
+          <<: *c2
+          DENY: '${{ steps["deny"].outputs.stdout.trim() }}'
+  - name: deny-any-above-peer-trust
+    dependsOn: [{step: observe, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["deny"].outputs.stdout.trim().matches("^202 [0-9]+ queued firewall\\.deny$")
+        && steps["observe"].outputs.stdout.trim().split("\n") == [
+          "terminal=succeeded {\"backend\":\"active\"} null null ensure-0:succeeded",
+          "traffic=control_gateway=200:0 control_app_prod=200:0 port_gateway=000:28 port_app_prod=000:28",
+          "order=8443/tcp DENY IN Anywhere # orbit|8443/udp DENY IN Anywhere # orbit|Anywhere ALLOW IN 10.231.0.0/16 # orbit:peer-trust|8443/tcp (v6) DENY IN Anywhere (v6) # orbit|8443/udp (v6) DENY IN Anywhere (v6) # orbit",
+          "record=8443,deny,any,any,active",
+          "changes=changes=4",
+          "negative=port_gateway=200:0 port_app_prod=200:0"]
+      message: 'deny-any-above-peer-trust: deny ${{ steps["deny"].outputs.stdout.trim() }}; observed ${{ steps["observe"].outputs.stdout.trim() }}'
+      severity: high
+
+# Cleanup runs whatever happened before it: every case fixture down, nothing left, and the host firewall unchanged.
+- name: fixture-down
+  dependsOn:
+  - {job: host-before, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: deny-any-above-peer-trust, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  steps:
+  - name: down
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwpd-down-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: 'for n in 2; do timeout 60 "$FX" down "$PREFIX-c$n"; printf "\n"; done'
+        env:
+          <<: *fx
+          PREFIX: '${{ inputs.fixture }}'
+  - name: nothing of the fixtures is left
+    dependsOn: [{step: down, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps["down"].outputs.stdout.trim().split("\n").all(l, l.endsWith(" left=0")) && steps["down"].outputs.stdout.trim().split("\n").size() == 1', message: 'processes of a fixture are left: ${{ steps["down"].outputs.stdout.trim() }}', severity: high}
+  - name: host firewall after
+    dependsOn: [{step: down, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwpd-host-after-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: *hostfw
+        env: *fx
+  - name: the host firewall is unchanged
+    dependsOn: [{step: host firewall after, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps["host firewall after"].outputs.stdout.trim() == steps["host firewall before"].outputs.stdout.trim()', message: the host's firewall tables or ufw files changed while the fixtures existed, severity: high}

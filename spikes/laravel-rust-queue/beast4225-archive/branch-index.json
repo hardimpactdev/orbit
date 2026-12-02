@@ -1,0 +1,1300 @@
+{
+  "source_instance": 4225,
+  "exported_at_utc": "2026-12-02T13:02:00Z",
+  "origin_main_base": "f9f06d2cb1917ed750371897a5805e0af5b797fe",
+  "branch_count": 51,
+  "branches": [
+    {
+      "ref": "t3/cd0f3ba3",
+      "sha": "8233603438598d6c973dde180b2ef36564293d60",
+      "dt": "2026-12-02T12:56:24Z",
+      "cnt": 198,
+      "subj": "Prepare the two approved ordinary Documents native comparisons"
+    },
+    {
+      "ref": "proof/github-app-show-r3-matched",
+      "sha": "e136569d69eacaeb84d7f8b1f80900665e1bfa9a",
+      "dt": "2026-12-02T12:55:34Z",
+      "cnt": 175,
+      "subj": "Project GitHub App Show R3 on the exact matched PHP baseline"
+    },
+    {
+      "ref": "t3/f6115967",
+      "sha": "882fbcb0010b8e08f0c2db9638102b03355459c1",
+      "dt": "2026-12-02T12:55:34Z",
+      "cnt": 180,
+      "subj": "Stage the ordinary GitHub App Show R3 comparison"
+    },
+    {
+      "ref": "t3/f189966d",
+      "sha": "9e1a3a9b10309b97ebc153313d711349615cecff",
+      "dt": "2026-12-02T12:54:41Z",
+      "cnt": 215,
+      "subj": "Pin Conn Project and Tasks parent review packets"
+    },
+    {
+      "ref": "t3/ad0d0fd9",
+      "sha": "9deccabfbca740fb3c6c46d8e11b7493150d60bf",
+      "dt": "2026-12-02T12:54:20Z",
+      "cnt": 161,
+      "subj": "Implement guarded staged publication for Route Update R3"
+    },
+    {
+      "ref": "t3/105c6b09",
+      "sha": "cf482b8f8cfbbed6ac0ad7c5fff9f6cbc970e40c",
+      "dt": "2026-12-02T12:52:39Z",
+      "cnt": 166,
+      "subj": "Pin source evidence for the Database migration drafts"
+    },
+    {
+      "ref": "spike/route-create-chart",
+      "sha": "9763063d64cc26bedfac25e6eac756dce76a14a6",
+      "dt": "2026-12-02T12:52:28Z",
+      "cnt": 257,
+      "subj": "Approve fulfilled Project Routine and decide bounded backlog pins"
+    },
+    {
+      "ref": "t3/58a07c63",
+      "sha": "2ac867c463274abae68fc39cc60ec32bec6c9143",
+      "dt": "2026-12-02T12:51:34Z",
+      "cnt": 153,
+      "subj": "Implement guarded staged Caddy withdrawal for Route Destroy R3"
+    },
+    {
+      "ref": "t3/ef6e61eb",
+      "sha": "861a1a019ba9284bd326bfcedad3637e9bca09be",
+      "dt": "2026-12-02T12:51:00Z",
+      "cnt": 101,
+      "subj": "Implement guarded staged Caddy withdrawal for Route Destroy R3"
+    },
+    {
+      "ref": "t3/79e6f9fc",
+      "sha": "0f88d09463324d51c9009735313dc8a1eb4f28dd",
+      "dt": "2026-12-02T12:49:46Z",
+      "cnt": 260,
+      "subj": "Pin the matched Router Unset R2 native PHP and Rust pair"
+    },
+    {
+      "ref": "t3/44f2d6bd",
+      "sha": "e04c4d21758c3f6f900a93e9f57df0622c9f922f",
+      "dt": "2026-12-02T12:12:15Z",
+      "cnt": 187,
+      "subj": "Bind warm CI proof shards to the private assigned report reducer"
+    },
+    {
+      "ref": "t3/080b4dca",
+      "sha": "728906e937d1a9533cf7b275891a7cb16c5916f4",
+      "dt": "2026-12-02T11:31:49Z",
+      "cnt": 115,
+      "subj": "Trace same-row stopped recovery and follow-up for manual Wake R2"
+    },
+    {
+      "ref": "t3/10ca914a",
+      "sha": "55fcf90ab050c8aa82c6685c7584769f3985ecd5",
+      "dt": "2026-12-02T11:10:19Z",
+      "cnt": 229,
+      "subj": "Pin the read-only managed executor sleep fixture gate"
+    },
+    {
+      "ref": "t3/d1ccbcd9",
+      "sha": "546d4331b16fff56e97ad75f23c55519f698fa7d",
+      "dt": "2026-12-02T11:05:01Z",
+      "cnt": 108,
+      "subj": "Distinguish Process create file reload from pending activation"
+    },
+    {
+      "ref": "t3/b76a55bd",
+      "sha": "6c46467e09359bbe8580d6ce7adcdcb7c3fd0e7b",
+      "dt": "2026-12-02T10:02:17Z",
+      "cnt": 216,
+      "subj": "Pin the passing ordinary Task cancel native pair"
+    },
+    {
+      "ref": "t3/5387844a",
+      "sha": "8466474b00a6bbce248790b8f7a0e2f2a4ca1786",
+      "dt": "2026-12-02T09:52:27Z",
+      "cnt": 220,
+      "subj": "Prove retained Schedule Enable with the isolated stock and Rust pair"
+    },
+    {
+      "ref": "t3/dc75da5b",
+      "sha": "c8e9582dc00e8f2cb2b4e1b67df6f10fffae942a",
+      "dt": "2026-12-02T09:37:22Z",
+      "cnt": 212,
+      "subj": "Pin Instance Fleet R2 handover and recovery design"
+    },
+    {
+      "ref": "t3/7393f765",
+      "sha": "4149d0f8795251e65e74159f3999ef31d511666e",
+      "dt": "2026-12-02T03:57:32Z",
+      "cnt": 163,
+      "subj": "Record matched Beast evidence for WebSocket App Rotate R2"
+    },
+    {
+      "ref": "t3/103ad4de",
+      "sha": "81b0a24ae529eb868bfe6ea2dfcdd1437280b612",
+      "dt": "2026-12-02T03:21:17Z",
+      "cnt": 153,
+      "subj": "Chart WebSocket App Rotate R2 for the unattached credential path"
+    },
+    {
+      "ref": "t3/8c30c233",
+      "sha": "8c3ff087acfd5a8c2bd5e0e5c72e6c43fea037d2",
+      "dt": "2026-12-02T02:56:51Z",
+      "cnt": 164,
+      "subj": "Close polling loops in four Metrics exporter chart copies"
+    },
+    {
+      "ref": "t3/c7145d89",
+      "sha": "84932a56e11256ca7700f9b26083338aa6b9ba10",
+      "dt": "2026-12-02T02:55:56Z",
+      "cnt": 60,
+      "subj": "Merge main into cursor/mysql-postgres-snapshot-2da6"
+    },
+    {
+      "ref": "t3/20dc5e3e",
+      "sha": "c2053458857f5b3394478c479b7c269c73784eb4",
+      "dt": "2026-12-02T02:36:50Z",
+      "cnt": 179,
+      "subj": "Summarize the pinned Enable pair and verify final fixture cleanup"
+    },
+    {
+      "ref": "t3/81337f55",
+      "sha": "bdb30bf47a564a8b21ad0f043c57bca0e3164883",
+      "dt": "2026-12-02T02:35:54Z",
+      "cnt": 173,
+      "subj": "Record the successful pinned Rust Disable comparison and cleanup"
+    },
+    {
+      "ref": "t3/fb8506af",
+      "sha": "e272357961681fac067987e2e7542c59beac5214",
+      "dt": "2026-12-02T01:43:37Z",
+      "cnt": 160,
+      "subj": "Record the native Analytics Disable R2 parity proof"
+    },
+    {
+      "ref": "t3/f5cbe24b",
+      "sha": "79c419fd5f89122db2fca92629f65bd0bcf41759",
+      "dt": "2026-12-02T01:34:25Z",
+      "cnt": 151,
+      "subj": "Prove signed Instance Sleep on the paired disposable fixtures"
+    },
+    {
+      "ref": "t3/ac54ec81",
+      "sha": "56b61c84d1ee93c4139bc610ec12f5aaf4f8c710",
+      "dt": "2026-12-02T01:29:58Z",
+      "cnt": 155,
+      "subj": "Pin the native Swamp PHP and Rust Vault retention pair"
+    },
+    {
+      "ref": "t3/4d971468",
+      "sha": "a5ae83794f2928981af6e93f751721aced51578d",
+      "dt": "2026-12-02T01:21:57Z",
+      "cnt": 154,
+      "subj": "Pin the authored Fleet Peer DNS R2 pair"
+    },
+    {
+      "ref": "t3/ee1198e0",
+      "sha": "f45253a44c6ac5b54916d3821e006c572b264cfd",
+      "dt": "2026-12-02T01:18:51Z",
+      "cnt": 151,
+      "subj": "Pin Schedule Install R3 to landed systemd manager ensure"
+    },
+    {
+      "ref": "t3/1b44a4b0",
+      "sha": "fc44d3af2f40d35a0b305005bcf310eec54e61ac",
+      "dt": "2026-12-02T00:52:01Z",
+      "cnt": 151,
+      "subj": "Pin the paired native Process Restart R2 proof"
+    },
+    {
+      "ref": "t3/c89287a0",
+      "sha": "35d5f5eb84d7ee7a4dd52020535f64494cf7dbbd",
+      "dt": "2026-12-02T00:40:08Z",
+      "cnt": 147,
+      "subj": "Pin Vault and AI router Operation design charts"
+    },
+    {
+      "ref": "t3/1523b393",
+      "sha": "9dae614fa17322b06c64690119ddbec17b376c39",
+      "dt": "2026-12-01T23:38:23Z",
+      "cnt": 146,
+      "subj": "Draft internal Schedule definition installer chart"
+    },
+    {
+      "ref": "t3/3d91046f",
+      "sha": "339b3e0af2e2720c51549732acd30b392c5df39e",
+      "dt": "2026-12-01T23:32:19Z",
+      "cnt": 138,
+      "subj": "Prove manual Caddy publication through both owners on Beast"
+    },
+    {
+      "ref": "t3/e96c0c0a",
+      "sha": "277d766d19c37c4e5ff51cd1bb1f6bdce34c636f",
+      "dt": "2026-12-01T23:15:42Z",
+      "cnt": 133,
+      "subj": "Use typed engine state for Rust Process projection"
+    },
+    {
+      "ref": "t3/0454a0f0",
+      "sha": "0577a199e83e589f3b54426a334d166e69710801",
+      "dt": "2026-12-01T23:04:40Z",
+      "cnt": 131,
+      "subj": "Complete the approved native Process Stop comparison"
+    },
+    {
+      "ref": "t3/3743c382",
+      "sha": "3db457ec571d64a62bfef1633ad29c6ab39c7905",
+      "dt": "2026-12-01T22:31:34Z",
+      "cnt": 127,
+      "subj": "Chart schedule enable for the retained app-dev host timer"
+    },
+    {
+      "ref": "t3/7e9bf0ad",
+      "sha": "0cdb68481ae317b1178beaaf10c1eace6f83b401",
+      "dt": "2026-12-01T22:31:15Z",
+      "cnt": 127,
+      "subj": "Draft schedule.disable migration chart"
+    },
+    {
+      "ref": "t3/7ddfd45a",
+      "sha": "f0375f04c6b0ba98f0fd82632eae9cf46cc061e4",
+      "dt": "2026-12-01T22:07:41Z",
+      "cnt": 117,
+      "subj": "Clarify Swamp Schedule dependency for instance.destroy"
+    },
+    {
+      "ref": "t3/84668f29",
+      "sha": "855f5cafa950ee418468858afa3038b89a2c5170",
+      "dt": "2026-12-01T22:07:41Z",
+      "cnt": 116,
+      "subj": "Clarify Swamp Schedule dependency for instance.unregister"
+    },
+    {
+      "ref": "t3/2c11b494",
+      "sha": "cdf48875bbe3b78cf920a070e5556b876df8ce60",
+      "dt": "2026-12-01T20:43:45Z",
+      "cnt": 94,
+      "subj": "Chart Rust-owned target selection and the blocked Caddy publication"
+    },
+    {
+      "ref": "t3/e93b85ce",
+      "sha": "3cbd77d4b902dd2384411aef113e05b298f8099e",
+      "dt": "2026-12-01T20:26:02Z",
+      "cnt": 95,
+      "subj": "Chart process.restart and its systemd parity case"
+    },
+    {
+      "ref": "t3/7c03cd3a",
+      "sha": "87ab37ea09be705e00f0a7cdd9766e9787e81abc",
+      "dt": "2026-12-01T20:11:32Z",
+      "cnt": 93,
+      "subj": "Chart the manual Node Caddy build and its PHP parity case"
+    },
+    {
+      "ref": "spike/firewall-capability-handoff",
+      "sha": "fecc3b7039999663cf33f70319669229390bbfdb",
+      "dt": "2026-12-01T19:21:45Z",
+      "cnt": 91,
+      "subj": "Exercise a single target gaining its executor firewall capability through public admission"
+    },
+    {
+      "ref": "spike/firewall-activity-candidate",
+      "sha": "0517c52bf0120bfbaa7bc8259ae76aa00abf86a4",
+      "dt": "2026-12-01T19:15:41Z",
+      "cnt": 90,
+      "subj": "Pin final family routing proofs, queue retry coverage and migration guidance"
+    },
+    {
+      "ref": "gateway-rust-spike",
+      "sha": "7a83124228dd32e3bb634c8fde2bb6f37b30f465",
+      "dt": "2026-12-01T17:56:46Z",
+      "cnt": 75,
+      "subj": "Capture public Gateway family coverage for the migration panel audit"
+    },
+    {
+      "ref": "spike/activity-family-routing",
+      "sha": "22a10c15895f7523d7584d1f87dce500cc7a75ae",
+      "dt": "2026-12-01T17:31:35Z",
+      "cnt": 73,
+      "subj": "Record stock PHP, Rust and rollback evidence for Activity reads"
+    },
+    {
+      "ref": "t3/e52d10c6",
+      "sha": "cc4e222e485002990a6bb49fafc85e25985f69f6",
+      "dt": "2026-12-01T16:35:35Z",
+      "cnt": 71,
+      "subj": "Record ordinary Gateway cutover, rollback and standalone firewall proofs"
+    },
+    {
+      "ref": "spike/firewall-family-routing",
+      "sha": "caa076ba3094e8f37056383bf4c29c944055adde",
+      "dt": "2026-12-01T16:04:22Z",
+      "cnt": 69,
+      "subj": "Record the verified firewall family routing matrix on instance 4225"
+    },
+    {
+      "ref": "executor-package-4403",
+      "sha": "ad2a151e589d78d8b27e9a007c723251c4dce5dd",
+      "dt": "2026-12-01T15:34:56Z",
+      "cnt": 10,
+      "subj": "Document branch context for the 19 mapped callers and assign proof documentation ownership"
+    },
+    {
+      "ref": "worktree-agent-aeb809119bfa65947",
+      "sha": "b1d0f01640631777d954a5c1c5d303b3f5ab2936",
+      "dt": "2026-12-01T14:27:35Z",
+      "cnt": 40,
+      "subj": "Record the 22 firewall list R1 histories and fixture cleanup"
+    },
+    {
+      "ref": "worktree-agent-a72c758d6d85e78f8",
+      "sha": "bae82723042aaf2483fc947f366d084ed788cb19",
+      "dt": "2026-12-01T14:20:47Z",
+      "cnt": 47,
+      "subj": "Assert the broad TCP allow is replaced in the deny proof"
+    },
+    {
+      "ref": "worktree-agent-aa7bb597db0ddbf5e",
+      "sha": "2c87a0c9762c2a893480e64f9fbbb3c9bafa0b9c",
+      "dt": "2026-12-01T14:18:43Z",
+      "cnt": 48,
+      "subj": "Use the shared desired catalog for remove and prove ingress role retention"
+    }
+  ],
+  "php_branches": [
+    {
+      "branch": "t3/cd0f3ba3",
+      "sha": "8233603438598d6c973dde180b2ef36564293d60",
+      "dt": "2026-12-02T12:56:24Z",
+      "subj": "Prepare the two approved ordinary Documents native comparisons",
+      "php_count": 43
+    },
+    {
+      "branch": "proof/github-app-show-r3-matched",
+      "sha": "e136569d69eacaeb84d7f8b1f80900665e1bfa9a",
+      "dt": "2026-12-02T12:55:34Z",
+      "subj": "Project GitHub App Show R3 on the exact matched PHP baseline",
+      "php_count": 45
+    },
+    {
+      "branch": "t3/f6115967",
+      "sha": "882fbcb0010b8e08f0c2db9638102b03355459c1",
+      "dt": "2026-12-02T12:55:34Z",
+      "subj": "Stage the ordinary GitHub App Show R3 comparison",
+      "php_count": 49
+    },
+    {
+      "branch": "t3/f189966d",
+      "sha": "9e1a3a9b10309b97ebc153313d711349615cecff",
+      "dt": "2026-12-02T12:54:41Z",
+      "subj": "Pin Conn Project and Tasks parent review packets",
+      "php_count": 41
+    },
+    {
+      "branch": "t3/ad0d0fd9",
+      "sha": "9deccabfbca740fb3c6c46d8e11b7493150d60bf",
+      "dt": "2026-12-02T12:54:20Z",
+      "subj": "Implement guarded staged publication for Route Update R3",
+      "php_count": 36
+    },
+    {
+      "branch": "t3/105c6b09",
+      "sha": "cf482b8f8cfbbed6ac0ad7c5fff9f6cbc970e40c",
+      "dt": "2026-12-02T12:52:39Z",
+      "subj": "Pin source evidence for the Database migration drafts",
+      "php_count": 28
+    },
+    {
+      "branch": "spike/route-create-chart",
+      "sha": "9763063d64cc26bedfac25e6eac756dce76a14a6",
+      "dt": "2026-12-02T12:52:28Z",
+      "subj": "Approve fulfilled Project Routine and decide bounded backlog pins",
+      "php_count": 28
+    },
+    {
+      "branch": "t3/58a07c63",
+      "sha": "2ac867c463274abae68fc39cc60ec32bec6c9143",
+      "dt": "2026-12-02T12:51:34Z",
+      "subj": "Implement guarded staged Caddy withdrawal for Route Destroy R3",
+      "php_count": 34
+    },
+    {
+      "branch": "t3/ef6e61eb",
+      "sha": "861a1a019ba9284bd326bfcedad3637e9bca09be",
+      "dt": "2026-12-02T12:51:00Z",
+      "subj": "Implement guarded staged Caddy withdrawal for Route Destroy R3",
+      "php_count": 21
+    },
+    {
+      "branch": "t3/79e6f9fc",
+      "sha": "0f88d09463324d51c9009735313dc8a1eb4f28dd",
+      "dt": "2026-12-02T12:49:46Z",
+      "subj": "Pin the matched Router Unset R2 native PHP and Rust pair",
+      "php_count": 63
+    },
+    {
+      "branch": "t3/44f2d6bd",
+      "sha": "e04c4d21758c3f6f900a93e9f57df0622c9f922f",
+      "dt": "2026-12-02T12:12:15Z",
+      "subj": "Bind warm CI proof shards to the private assigned report reducer",
+      "php_count": 60
+    },
+    {
+      "branch": "t3/080b4dca",
+      "sha": "728906e937d1a9533cf7b275891a7cb16c5916f4",
+      "dt": "2026-12-02T11:31:49Z",
+      "subj": "Trace same-row stopped recovery and follow-up for manual Wake R2",
+      "php_count": 28
+    },
+    {
+      "branch": "t3/10ca914a",
+      "sha": "55fcf90ab050c8aa82c6685c7584769f3985ecd5",
+      "dt": "2026-12-02T11:10:19Z",
+      "subj": "Pin the read-only managed executor sleep fixture gate",
+      "php_count": 41
+    },
+    {
+      "branch": "t3/d1ccbcd9",
+      "sha": "546d4331b16fff56e97ad75f23c55519f698fa7d",
+      "dt": "2026-12-02T11:05:01Z",
+      "subj": "Distinguish Process create file reload from pending activation",
+      "php_count": 21
+    },
+    {
+      "branch": "t3/b76a55bd",
+      "sha": "6c46467e09359bbe8580d6ce7adcdcb7c3fd0e7b",
+      "dt": "2026-12-02T10:02:17Z",
+      "subj": "Pin the passing ordinary Task cancel native pair",
+      "php_count": 37
+    },
+    {
+      "branch": "t3/5387844a",
+      "sha": "8466474b00a6bbce248790b8f7a0e2f2a4ca1786",
+      "dt": "2026-12-02T09:52:27Z",
+      "subj": "Prove retained Schedule Enable with the isolated stock and Rust pair",
+      "php_count": 42
+    },
+    {
+      "branch": "t3/dc75da5b",
+      "sha": "c8e9582dc00e8f2cb2b4e1b67df6f10fffae942a",
+      "dt": "2026-12-02T09:37:22Z",
+      "subj": "Pin Instance Fleet R2 handover and recovery design",
+      "php_count": 28
+    },
+    {
+      "branch": "t3/7393f765",
+      "sha": "4149d0f8795251e65e74159f3999ef31d511666e",
+      "dt": "2026-12-02T03:57:32Z",
+      "subj": "Record matched Beast evidence for WebSocket App Rotate R2",
+      "php_count": 35
+    },
+    {
+      "branch": "t3/103ad4de",
+      "sha": "81b0a24ae529eb868bfe6ea2dfcdd1437280b612",
+      "dt": "2026-12-02T03:21:17Z",
+      "subj": "Chart WebSocket App Rotate R2 for the unattached credential path",
+      "php_count": 28
+    },
+    {
+      "branch": "t3/8c30c233",
+      "sha": "8c3ff087acfd5a8c2bd5e0e5c72e6c43fea037d2",
+      "dt": "2026-12-02T02:56:51Z",
+      "subj": "Close polling loops in four Metrics exporter chart copies",
+      "php_count": 28
+    },
+    {
+      "branch": "t3/c7145d89",
+      "sha": "84932a56e11256ca7700f9b26083338aa6b9ba10",
+      "dt": "2026-12-02T02:55:56Z",
+      "subj": "Merge main into cursor/mysql-postgres-snapshot-2da6",
+      "php_count": 129
+    },
+    {
+      "branch": "t3/20dc5e3e",
+      "sha": "c2053458857f5b3394478c479b7c269c73784eb4",
+      "dt": "2026-12-02T02:36:50Z",
+      "subj": "Summarize the pinned Enable pair and verify final fixture cleanup",
+      "php_count": 28
+    },
+    {
+      "branch": "t3/81337f55",
+      "sha": "bdb30bf47a564a8b21ad0f043c57bca0e3164883",
+      "dt": "2026-12-02T02:35:54Z",
+      "subj": "Record the successful pinned Rust Disable comparison and cleanup",
+      "php_count": 28
+    },
+    {
+      "branch": "t3/fb8506af",
+      "sha": "e272357961681fac067987e2e7542c59beac5214",
+      "dt": "2026-12-02T01:43:37Z",
+      "subj": "Record the native Analytics Disable R2 parity proof",
+      "php_count": 32
+    },
+    {
+      "branch": "t3/f5cbe24b",
+      "sha": "79c419fd5f89122db2fca92629f65bd0bcf41759",
+      "dt": "2026-12-02T01:34:25Z",
+      "subj": "Prove signed Instance Sleep on the paired disposable fixtures",
+      "php_count": 35
+    },
+    {
+      "branch": "t3/ac54ec81",
+      "sha": "56b61c84d1ee93c4139bc610ec12f5aaf4f8c710",
+      "dt": "2026-12-02T01:29:58Z",
+      "subj": "Pin the native Swamp PHP and Rust Vault retention pair",
+      "php_count": 32
+    },
+    {
+      "branch": "t3/4d971468",
+      "sha": "a5ae83794f2928981af6e93f751721aced51578d",
+      "dt": "2026-12-02T01:21:57Z",
+      "subj": "Pin the authored Fleet Peer DNS R2 pair",
+      "php_count": 28
+    },
+    {
+      "branch": "t3/ee1198e0",
+      "sha": "f45253a44c6ac5b54916d3821e006c572b264cfd",
+      "dt": "2026-12-02T01:18:51Z",
+      "subj": "Pin Schedule Install R3 to landed systemd manager ensure",
+      "php_count": 28
+    },
+    {
+      "branch": "t3/1b44a4b0",
+      "sha": "fc44d3af2f40d35a0b305005bcf310eec54e61ac",
+      "dt": "2026-12-02T00:52:01Z",
+      "subj": "Pin the paired native Process Restart R2 proof",
+      "php_count": 31
+    },
+    {
+      "branch": "t3/c89287a0",
+      "sha": "35d5f5eb84d7ee7a4dd52020535f64494cf7dbbd",
+      "dt": "2026-12-02T00:40:08Z",
+      "subj": "Pin Vault and AI router Operation design charts",
+      "php_count": 28
+    },
+    {
+      "branch": "t3/1523b393",
+      "sha": "9dae614fa17322b06c64690119ddbec17b376c39",
+      "dt": "2026-12-01T23:38:23Z",
+      "subj": "Draft internal Schedule definition installer chart",
+      "php_count": 28
+    },
+    {
+      "branch": "t3/3d91046f",
+      "sha": "339b3e0af2e2720c51549732acd30b392c5df39e",
+      "dt": "2026-12-01T23:32:19Z",
+      "subj": "Prove manual Caddy publication through both owners on Beast",
+      "php_count": 34
+    },
+    {
+      "branch": "t3/e96c0c0a",
+      "sha": "277d766d19c37c4e5ff51cd1bb1f6bdce34c636f",
+      "dt": "2026-12-01T23:15:42Z",
+      "subj": "Use typed engine state for Rust Process projection",
+      "php_count": 31
+    },
+    {
+      "branch": "t3/0454a0f0",
+      "sha": "0577a199e83e589f3b54426a334d166e69710801",
+      "dt": "2026-12-01T23:04:40Z",
+      "subj": "Complete the approved native Process Stop comparison",
+      "php_count": 28
+    },
+    {
+      "branch": "t3/3743c382",
+      "sha": "3db457ec571d64a62bfef1633ad29c6ab39c7905",
+      "dt": "2026-12-01T22:31:34Z",
+      "subj": "Chart schedule enable for the retained app-dev host timer",
+      "php_count": 28
+    },
+    {
+      "branch": "t3/7e9bf0ad",
+      "sha": "0cdb68481ae317b1178beaaf10c1eace6f83b401",
+      "dt": "2026-12-01T22:31:15Z",
+      "subj": "Draft schedule.disable migration chart",
+      "php_count": 28
+    },
+    {
+      "branch": "t3/7ddfd45a",
+      "sha": "f0375f04c6b0ba98f0fd82632eae9cf46cc061e4",
+      "dt": "2026-12-01T22:07:41Z",
+      "subj": "Clarify Swamp Schedule dependency for instance.destroy",
+      "php_count": 28
+    },
+    {
+      "branch": "t3/84668f29",
+      "sha": "855f5cafa950ee418468858afa3038b89a2c5170",
+      "dt": "2026-12-01T22:07:41Z",
+      "subj": "Clarify Swamp Schedule dependency for instance.unregister",
+      "php_count": 28
+    },
+    {
+      "branch": "t3/2c11b494",
+      "sha": "cdf48875bbe3b78cf920a070e5556b876df8ce60",
+      "dt": "2026-12-01T20:43:45Z",
+      "subj": "Chart Rust-owned target selection and the blocked Caddy publication",
+      "php_count": 21
+    },
+    {
+      "branch": "t3/e93b85ce",
+      "sha": "3cbd77d4b902dd2384411aef113e05b298f8099e",
+      "dt": "2026-12-01T20:26:02Z",
+      "subj": "Chart process.restart and its systemd parity case",
+      "php_count": 21
+    },
+    {
+      "branch": "t3/7c03cd3a",
+      "sha": "87ab37ea09be705e00f0a7cdd9766e9787e81abc",
+      "dt": "2026-12-01T20:11:32Z",
+      "subj": "Chart the manual Node Caddy build and its PHP parity case",
+      "php_count": 21
+    },
+    {
+      "branch": "spike/firewall-capability-handoff",
+      "sha": "fecc3b7039999663cf33f70319669229390bbfdb",
+      "dt": "2026-12-01T19:21:45Z",
+      "subj": "Exercise a single target gaining its executor firewall capability through public admission",
+      "php_count": 21
+    },
+    {
+      "branch": "spike/firewall-activity-candidate",
+      "sha": "0517c52bf0120bfbaa7bc8259ae76aa00abf86a4",
+      "dt": "2026-12-01T19:15:41Z",
+      "subj": "Pin final family routing proofs, queue retry coverage and migration guidance",
+      "php_count": 21
+    },
+    {
+      "branch": "gateway-rust-spike",
+      "sha": "7a83124228dd32e3bb634c8fde2bb6f37b30f465",
+      "dt": "2026-12-01T17:56:46Z",
+      "subj": "Capture public Gateway family coverage for the migration panel audit",
+      "php_count": 10
+    },
+    {
+      "branch": "spike/activity-family-routing",
+      "sha": "22a10c15895f7523d7584d1f87dce500cc7a75ae",
+      "dt": "2026-12-01T17:31:35Z",
+      "subj": "Record stock PHP, Rust and rollback evidence for Activity reads",
+      "php_count": 8
+    },
+    {
+      "branch": "t3/e52d10c6",
+      "sha": "cc4e222e485002990a6bb49fafc85e25985f69f6",
+      "dt": "2026-12-01T16:35:35Z",
+      "subj": "Record ordinary Gateway cutover, rollback and standalone firewall proofs",
+      "php_count": 6
+    },
+    {
+      "branch": "executor-package-4403",
+      "sha": "ad2a151e589d78d8b27e9a007c723251c4dce5dd",
+      "dt": "2026-12-01T15:34:56Z",
+      "subj": "Document branch context for the 19 mapped callers and assign proof documentation ownership",
+      "php_count": 60
+    }
+  ],
+  "multi_version_rust_files": {
+    "spikes/laravel-rust-queue/Cargo.toml": [
+      [
+        "t3/cd0f3ba3",
+        "8233603438598d6c973dde180b2ef36564293d60",
+        "877d931bd8559bc2d6980d32d1015166779f619a"
+      ],
+      [
+        "proof/github-app-show-r3-matched",
+        "e136569d69eacaeb84d7f8b1f80900665e1bfa9a",
+        "f2b9608dd0a7a6ecc51c768ec5a66e94b335941b"
+      ],
+      [
+        "t3/ef6e61eb",
+        "861a1a019ba9284bd326bfcedad3637e9bca09be",
+        "a25e6e0bbc97e4486fdb2b5924153ea97c4c9230"
+      ],
+      [
+        "t3/79e6f9fc",
+        "0f88d09463324d51c9009735313dc8a1eb4f28dd",
+        "3e73fad41e6b99419963c0a8cfcba7a53b6ba6f9"
+      ],
+      [
+        "t3/44f2d6bd",
+        "e04c4d21758c3f6f900a93e9f57df0622c9f922f",
+        "66f9ceceb85828e317286a62bdda33469b5c421e"
+      ],
+      [
+        "spike/activity-family-routing",
+        "22a10c15895f7523d7584d1f87dce500cc7a75ae",
+        "2e31f9945ef5a976090bd101c0b35c8d6a9cfe4c"
+      ]
+    ],
+    "spikes/laravel-rust-queue/route-destroy/tests/withdrawal.rs": [
+      [
+        "t3/cd0f3ba3",
+        "8233603438598d6c973dde180b2ef36564293d60",
+        "a2f705d29dc178b6d042e49b4ed36513695d56a5"
+      ],
+      [
+        "t3/58a07c63",
+        "2ac867c463274abae68fc39cc60ec32bec6c9143",
+        "3bf3491d5e96f0fe9a8ab6d95c5a11acbcaa75b0"
+      ]
+    ],
+    "spikes/laravel-rust-queue/src/activity_http.rs": [
+      [
+        "t3/cd0f3ba3",
+        "8233603438598d6c973dde180b2ef36564293d60",
+        "30509651c9caf55cad21cc4502039c192d69cba5"
+      ],
+      [
+        "gateway-rust-spike",
+        "7a83124228dd32e3bb634c8fde2bb6f37b30f465",
+        "b7801ac419f560d969a7f4b93e92a754f5e6f4de"
+      ]
+    ],
+    "spikes/laravel-rust-queue/src/activity_list.rs": [
+      [
+        "t3/cd0f3ba3",
+        "8233603438598d6c973dde180b2ef36564293d60",
+        "4dd92ce7ede89646c9910500d8e04840fd8089fc"
+      ],
+      [
+        "gateway-rust-spike",
+        "7a83124228dd32e3bb634c8fde2bb6f37b30f465",
+        "9e39fdf3cbb906b24ac593617e26c18919d2db3e"
+      ]
+    ],
+    "spikes/laravel-rust-queue/src/engine.rs": [
+      [
+        "t3/cd0f3ba3",
+        "8233603438598d6c973dde180b2ef36564293d60",
+        "7cef92be30b200678780a4fbdfd1239b827003a5"
+      ],
+      [
+        "proof/github-app-show-r3-matched",
+        "e136569d69eacaeb84d7f8b1f80900665e1bfa9a",
+        "d01a0986d7c69a278084c930a3f5359d27d545df"
+      ],
+      [
+        "t3/f189966d",
+        "9e1a3a9b10309b97ebc153313d711349615cecff",
+        "3e7d2409bbd412f7981e19c6fb2fae1cc708b28e"
+      ],
+      [
+        "t3/ad0d0fd9",
+        "9deccabfbca740fb3c6c46d8e11b7493150d60bf",
+        "03f7c436cb4ef26e0134ef163301009bf2fe307f"
+      ],
+      [
+        "t3/58a07c63",
+        "2ac867c463274abae68fc39cc60ec32bec6c9143",
+        "5cc95b10e4bc58779d03a371a81fc9dec5347e53"
+      ],
+      [
+        "t3/ef6e61eb",
+        "861a1a019ba9284bd326bfcedad3637e9bca09be",
+        "31b5eeb16261698cd7a6913d59913ca78b56cb7b"
+      ],
+      [
+        "t3/79e6f9fc",
+        "0f88d09463324d51c9009735313dc8a1eb4f28dd",
+        "a5e7277db731bd0ca11d7b6bc89ff7443d1aa48d"
+      ],
+      [
+        "t3/5387844a",
+        "8466474b00a6bbce248790b8f7a0e2f2a4ca1786",
+        "ab446afbcc981013ba3bea2c4d3e06cf0b184c1e"
+      ],
+      [
+        "t3/f5cbe24b",
+        "79c419fd5f89122db2fca92629f65bd0bcf41759",
+        "adf71e7c3c543b91e6a8c791b4b64c583285b321"
+      ],
+      [
+        "t3/1b44a4b0",
+        "fc44d3af2f40d35a0b305005bcf310eec54e61ac",
+        "d90dedade17be5021d712b8661d49c551cededb4"
+      ],
+      [
+        "t3/e96c0c0a",
+        "277d766d19c37c4e5ff51cd1bb1f6bdce34c636f",
+        "4bbf305fe36220c02a973503322ba8c580fe1010"
+      ],
+      [
+        "gateway-rust-spike",
+        "7a83124228dd32e3bb634c8fde2bb6f37b30f465",
+        "addae5a1ce3149629d105f37852bdba309dbc88c"
+      ],
+      [
+        "spike/activity-family-routing",
+        "22a10c15895f7523d7584d1f87dce500cc7a75ae",
+        "e05de6676a9ebf851cd1628d8b6e7dfee41db0d9"
+      ]
+    ],
+    "spikes/laravel-rust-queue/src/engine_worker.rs": [
+      [
+        "t3/cd0f3ba3",
+        "8233603438598d6c973dde180b2ef36564293d60",
+        "9e44c85565908cb32825b3d647908cfc39ad7ec6"
+      ],
+      [
+        "proof/github-app-show-r3-matched",
+        "e136569d69eacaeb84d7f8b1f80900665e1bfa9a",
+        "04c5293205cec9ab439c3d640a6b882f1ee7a671"
+      ],
+      [
+        "t3/f6115967",
+        "882fbcb0010b8e08f0c2db9638102b03355459c1",
+        "4d7df83dfb6ecd2a8e6649b75324357b65776fdc"
+      ],
+      [
+        "t3/f189966d",
+        "9e1a3a9b10309b97ebc153313d711349615cecff",
+        "c390ad06fc35fe03d24dec1cc6f21ae97aa620af"
+      ],
+      [
+        "t3/79e6f9fc",
+        "0f88d09463324d51c9009735313dc8a1eb4f28dd",
+        "30a65fe4d93db96079cdc16dd34ddac027481c06"
+      ],
+      [
+        "t3/10ca914a",
+        "55fcf90ab050c8aa82c6685c7584769f3985ecd5",
+        "cd3450a35a2761d8c064865dc741c16b439daa7d"
+      ],
+      [
+        "t3/5387844a",
+        "8466474b00a6bbce248790b8f7a0e2f2a4ca1786",
+        "52345e0cc5b29d61af5b62682fe1755d39fd0d84"
+      ],
+      [
+        "t3/f5cbe24b",
+        "79c419fd5f89122db2fca92629f65bd0bcf41759",
+        "19df2f0d585cd1803943adac0464080508d4fa4f"
+      ],
+      [
+        "t3/1b44a4b0",
+        "fc44d3af2f40d35a0b305005bcf310eec54e61ac",
+        "d6aab0cde4d87815647470fd4627cd511dd1b5a7"
+      ]
+    ],
+    "spikes/laravel-rust-queue/src/firewall.rs": [
+      [
+        "t3/cd0f3ba3",
+        "8233603438598d6c973dde180b2ef36564293d60",
+        "ece8101289703f0141b1374d2b9b6b3210673c33"
+      ],
+      [
+        "gateway-rust-spike",
+        "7a83124228dd32e3bb634c8fde2bb6f37b30f465",
+        "2a66cb8e3e31b1d1e7377a3658171b0fa199558a"
+      ],
+      [
+        "spike/firewall-family-routing",
+        "caa076ba3094e8f37056383bf4c29c944055adde",
+        "dd7bef406eebcca0f1712603aee7e73c5aad29f7"
+      ],
+      [
+        "worktree-agent-aeb809119bfa65947",
+        "b1d0f01640631777d954a5c1c5d303b3f5ab2936",
+        "db55eb3bd8c16ce31fd88eadaa9f964836bd7a9f"
+      ]
+    ],
+    "spikes/laravel-rust-queue/src/firewall_deny.rs": [
+      [
+        "t3/cd0f3ba3",
+        "8233603438598d6c973dde180b2ef36564293d60",
+        "4c380c736d510681748efc244e5cb38ceeb52955"
+      ],
+      [
+        "gateway-rust-spike",
+        "7a83124228dd32e3bb634c8fde2bb6f37b30f465",
+        "0aed69a1d37f165342bc6030539e1e8dd1b485fa"
+      ],
+      [
+        "spike/firewall-family-routing",
+        "caa076ba3094e8f37056383bf4c29c944055adde",
+        "6523d4bc8d6730227769cc12fa0c4ca8378dbeb7"
+      ],
+      [
+        "worktree-agent-aeb809119bfa65947",
+        "b1d0f01640631777d954a5c1c5d303b3f5ab2936",
+        "7c1f5287b743e770ec4bf9e4f865c6d02992f008"
+      ],
+      [
+        "worktree-agent-a72c758d6d85e78f8",
+        "bae82723042aaf2483fc947f366d084ed788cb19",
+        "86587ed6e905aee493e4226924759748d64031a4"
+      ]
+    ],
+    "spikes/laravel-rust-queue/src/firewall_desired.rs": [
+      [
+        "t3/cd0f3ba3",
+        "8233603438598d6c973dde180b2ef36564293d60",
+        "cbe7ffd032d6127c7029cfc7a7af5b48b8dba8d8"
+      ],
+      [
+        "worktree-agent-aeb809119bfa65947",
+        "b1d0f01640631777d954a5c1c5d303b3f5ab2936",
+        "24243b32860b39e07ae608e06e3c4fb969f3c58d"
+      ],
+      [
+        "worktree-agent-a72c758d6d85e78f8",
+        "bae82723042aaf2483fc947f366d084ed788cb19",
+        "8103c30936f790831ae140bf786300cb9af7a9b1"
+      ]
+    ],
+    "spikes/laravel-rust-queue/src/firewall_ingress.rs": [
+      [
+        "t3/cd0f3ba3",
+        "8233603438598d6c973dde180b2ef36564293d60",
+        "daaf42ac97d971d172cbfdba54fe2ca162e5d985"
+      ],
+      [
+        "t3/79e6f9fc",
+        "0f88d09463324d51c9009735313dc8a1eb4f28dd",
+        "7c3addccdd4a4e6c89f1076779fa73680645d2db"
+      ],
+      [
+        "gateway-rust-spike",
+        "7a83124228dd32e3bb634c8fde2bb6f37b30f465",
+        "ceef3fa5b9f6a2d3cf6c60a3fb5d22d3123e8eae"
+      ],
+      [
+        "spike/activity-family-routing",
+        "22a10c15895f7523d7584d1f87dce500cc7a75ae",
+        "46d6e0ed380a30d5e698f70e2d820a36f21cd728"
+      ],
+      [
+        "t3/e52d10c6",
+        "cc4e222e485002990a6bb49fafc85e25985f69f6",
+        "dbb8a8112b133bfa7d9c6422bbc38cd3b8cb4840"
+      ],
+      [
+        "spike/firewall-family-routing",
+        "caa076ba3094e8f37056383bf4c29c944055adde",
+        "636ad4f8c4ab4aa0cfd21f2a77e7a0ede93f729b"
+      ]
+    ],
+    "spikes/laravel-rust-queue/src/firewall_list.rs": [
+      [
+        "t3/cd0f3ba3",
+        "8233603438598d6c973dde180b2ef36564293d60",
+        "cce9f9b5b5c3f803ffa187fdaf57cff8857e3196"
+      ],
+      [
+        "spike/firewall-family-routing",
+        "caa076ba3094e8f37056383bf4c29c944055adde",
+        "f7f854aa7cccb9a4deb5853da248a827382c1360"
+      ],
+      [
+        "worktree-agent-aeb809119bfa65947",
+        "b1d0f01640631777d954a5c1c5d303b3f5ab2936",
+        "c5b94cd489d8cd303924d831a90764f66571f01d"
+      ],
+      [
+        "worktree-agent-a72c758d6d85e78f8",
+        "bae82723042aaf2483fc947f366d084ed788cb19",
+        "5de7b704b3221e9ac9a96f1ec07ad6b612ef8d05"
+      ]
+    ],
+    "spikes/laravel-rust-queue/src/firewall_notices.rs": [
+      [
+        "t3/cd0f3ba3",
+        "8233603438598d6c973dde180b2ef36564293d60",
+        "d9e1e79c3a25d6f2a0188849cff688fa14ab0ba8"
+      ],
+      [
+        "t3/79e6f9fc",
+        "0f88d09463324d51c9009735313dc8a1eb4f28dd",
+        "d15f45df78bddf9efbce30959d53d37dcef28836"
+      ],
+      [
+        "t3/ac54ec81",
+        "56b61c84d1ee93c4139bc610ec12f5aaf4f8c710",
+        "d00c5655bb8c1224e6d91973f6162c944c285e61"
+      ]
+    ],
+    "spikes/laravel-rust-queue/src/firewall_remove.rs": [
+      [
+        "t3/cd0f3ba3",
+        "8233603438598d6c973dde180b2ef36564293d60",
+        "a877b138b57d807f08d964f2c09231de10f5e201"
+      ],
+      [
+        "gateway-rust-spike",
+        "7a83124228dd32e3bb634c8fde2bb6f37b30f465",
+        "7d4d2657b4de47260b03b7335d3a2089f530deb8"
+      ],
+      [
+        "spike/firewall-family-routing",
+        "caa076ba3094e8f37056383bf4c29c944055adde",
+        "6b31223701b8273fcf57774d46b18503778e1805"
+      ],
+      [
+        "worktree-agent-aeb809119bfa65947",
+        "b1d0f01640631777d954a5c1c5d303b3f5ab2936",
+        "2e317c1026cf9a155b87304ef0cb1e3a89e9d46e"
+      ],
+      [
+        "worktree-agent-aa7bb597db0ddbf5e",
+        "2c87a0c9762c2a893480e64f9fbbb3c9bafa0b9c",
+        "3ae1de1adc85be99f9031e4841c58306874bf11a"
+      ]
+    ],
+    "spikes/laravel-rust-queue/src/main.rs": [
+      [
+        "t3/cd0f3ba3",
+        "8233603438598d6c973dde180b2ef36564293d60",
+        "cda2ea2f709363fbf37f67a252db6543e5ba200a"
+      ],
+      [
+        "proof/github-app-show-r3-matched",
+        "e136569d69eacaeb84d7f8b1f80900665e1bfa9a",
+        "e6e170f017a459cde472cd1ceee281d9c6f7bd83"
+      ],
+      [
+        "t3/f189966d",
+        "9e1a3a9b10309b97ebc153313d711349615cecff",
+        "901c118a42c1c4f528f91dd2cca99fed08a44e21"
+      ],
+      [
+        "t3/ad0d0fd9",
+        "9deccabfbca740fb3c6c46d8e11b7493150d60bf",
+        "bb72f799ddd5c425daac7ed578d516de7ae0e29e"
+      ],
+      [
+        "t3/105c6b09",
+        "cf482b8f8cfbbed6ac0ad7c5fff9f6cbc970e40c",
+        "98b254a01abeac430882e480aa04337960b99ee8"
+      ],
+      [
+        "t3/ef6e61eb",
+        "861a1a019ba9284bd326bfcedad3637e9bca09be",
+        "d556ed072af50c6b92f9d96335e003b0c321d713"
+      ],
+      [
+        "t3/79e6f9fc",
+        "0f88d09463324d51c9009735313dc8a1eb4f28dd",
+        "e5afa42a71f76dae1189f2063265797dd071a317"
+      ],
+      [
+        "t3/44f2d6bd",
+        "e04c4d21758c3f6f900a93e9f57df0622c9f922f",
+        "d0825095f527c2d04caef4d2ec0940951a868ef3"
+      ],
+      [
+        "t3/10ca914a",
+        "55fcf90ab050c8aa82c6685c7584769f3985ecd5",
+        "c3c9f2a67473a76f18cbeb65a250ea4181ebe444"
+      ],
+      [
+        "t3/b76a55bd",
+        "6c46467e09359bbe8580d6ce7adcdcb7c3fd0e7b",
+        "d610d454eb402320a95a3a74e7fb97882d9e964a"
+      ],
+      [
+        "t3/5387844a",
+        "8466474b00a6bbce248790b8f7a0e2f2a4ca1786",
+        "89e3e79843b613726239b30b68ab247db6df986d"
+      ],
+      [
+        "t3/7393f765",
+        "4149d0f8795251e65e74159f3999ef31d511666e",
+        "1073739874bf2864844312c882dd7f7684b8cf2b"
+      ],
+      [
+        "t3/fb8506af",
+        "e272357961681fac067987e2e7542c59beac5214",
+        "f4d7b6f04449f8a926ed5c6adbf0212443090e38"
+      ],
+      [
+        "t3/f5cbe24b",
+        "79c419fd5f89122db2fca92629f65bd0bcf41759",
+        "f72c9b247611ebc3837af73b361eff06db7fff0e"
+      ],
+      [
+        "t3/ac54ec81",
+        "56b61c84d1ee93c4139bc610ec12f5aaf4f8c710",
+        "bfda92f857203f061c92090683218d5479717bd2"
+      ],
+      [
+        "t3/1b44a4b0",
+        "fc44d3af2f40d35a0b305005bcf310eec54e61ac",
+        "7c477f7d6e95cbb38c57976d3e5a5ed11f3c95ee"
+      ],
+      [
+        "gateway-rust-spike",
+        "7a83124228dd32e3bb634c8fde2bb6f37b30f465",
+        "663887f6dd08754895ed091610b0552e4c8a7c08"
+      ],
+      [
+        "spike/activity-family-routing",
+        "22a10c15895f7523d7584d1f87dce500cc7a75ae",
+        "94101b8d7f1ea4d8ae12abc454403b5015f123ec"
+      ],
+      [
+        "t3/e52d10c6",
+        "cc4e222e485002990a6bb49fafc85e25985f69f6",
+        "0e6764bda58ada4d11dc53617c910f08a394ff1d"
+      ],
+      [
+        "worktree-agent-aeb809119bfa65947",
+        "b1d0f01640631777d954a5c1c5d303b3f5ab2936",
+        "a5dab3039e98e58f77dc96f200bef8fd26845467"
+      ]
+    ],
+    "spikes/laravel-rust-queue/src/mcp.rs": [
+      [
+        "t3/cd0f3ba3",
+        "8233603438598d6c973dde180b2ef36564293d60",
+        "fce84449e510407eda1c04df9fd091be01ef16de"
+      ],
+      [
+        "gateway-rust-spike",
+        "7a83124228dd32e3bb634c8fde2bb6f37b30f465",
+        "0975d54a4884119c54945e0bcbdaea583e2d1a75"
+      ],
+      [
+        "spike/firewall-family-routing",
+        "caa076ba3094e8f37056383bf4c29c944055adde",
+        "f18fe21f608ce2a4d1a3ae098ba9b89ca6b43a3a"
+      ]
+    ],
+    "spikes/laravel-rust-queue/src/route_create.rs": [
+      [
+        "t3/cd0f3ba3",
+        "8233603438598d6c973dde180b2ef36564293d60",
+        "2af85d04d0d117728e7d63b96c139713a0b16e75"
+      ],
+      [
+        "t3/ad0d0fd9",
+        "9deccabfbca740fb3c6c46d8e11b7493150d60bf",
+        "37b50cdb095d8b278c7bd309f57a8d136980e15e"
+      ]
+    ],
+    "spikes/laravel-rust-queue/src/route_destroy.rs": [
+      [
+        "t3/cd0f3ba3",
+        "8233603438598d6c973dde180b2ef36564293d60",
+        "3a3ac1944bb5e0c8b76ca3c5db2d9c9589564d5b"
+      ],
+      [
+        "t3/58a07c63",
+        "2ac867c463274abae68fc39cc60ec32bec6c9143",
+        "64d55e3eed9036ba2eb78ee08cfc886ec9020770"
+      ]
+    ],
+    "spikes/laravel-rust-queue/src/route_engine.rs": [
+      [
+        "t3/cd0f3ba3",
+        "8233603438598d6c973dde180b2ef36564293d60",
+        "761e1e65707522e622ac6ede851047450ebab99d"
+      ],
+      [
+        "t3/ad0d0fd9",
+        "9deccabfbca740fb3c6c46d8e11b7493150d60bf",
+        "bef4cc6612a1d2b83d2551623faea5e5c2f54772"
+      ],
+      [
+        "t3/58a07c63",
+        "2ac867c463274abae68fc39cc60ec32bec6c9143",
+        "7e56120a701875d72584f713f8d4ae63a14b6f05"
+      ]
+    ],
+    "spikes/laravel-rust-queue/src/route_ingress.rs": [
+      [
+        "t3/cd0f3ba3",
+        "8233603438598d6c973dde180b2ef36564293d60",
+        "0d1107c5531270afed1229c91b90c69484785047"
+      ],
+      [
+        "t3/ad0d0fd9",
+        "9deccabfbca740fb3c6c46d8e11b7493150d60bf",
+        "bea174e10cb9d7b4486d37cca07841211e9b7791"
+      ]
+    ],
+    "spikes/laravel-rust-queue/src/route_update.rs": [
+      [
+        "t3/cd0f3ba3",
+        "8233603438598d6c973dde180b2ef36564293d60",
+        "86069169ec744906347f50ce7970f46b7b4ae252"
+      ],
+      [
+        "t3/ad0d0fd9",
+        "9deccabfbca740fb3c6c46d8e11b7493150d60bf",
+        "508910293dbf268dee130aa4e2fe2ce5afecd5f8"
+      ]
+    ],
+    "spikes/laravel-rust-queue/tests/route_update/operation.rs": [
+      [
+        "t3/cd0f3ba3",
+        "8233603438598d6c973dde180b2ef36564293d60",
+        "37ae846746d0091a0cf14daa1f63ec6f30fd8f6a"
+      ],
+      [
+        "t3/ad0d0fd9",
+        "9deccabfbca740fb3c6c46d8e11b7493150d60bf",
+        "7e6c1aa1e3910aa4519760ea711667df9b70135f"
+      ]
+    ],
+    "spikes/laravel-rust-queue/src/local_operation.rs": [
+      [
+        "proof/github-app-show-r3-matched",
+        "e136569d69eacaeb84d7f8b1f80900665e1bfa9a",
+        "b17549ae8d7c4b58bbd4a459267557f355514388"
+      ],
+      [
+        "t3/f6115967",
+        "882fbcb0010b8e08f0c2db9638102b03355459c1",
+        "f56b56270e54b3574af2994b49b3c3dfcbd93e1e"
+      ]
+    ],
+    "spikes/laravel-rust-queue/tests/route_target_set/operation.rs": [
+      [
+        "t3/ad0d0fd9",
+        "9deccabfbca740fb3c6c46d8e11b7493150d60bf",
+        "dc0cdb2c61dcc0109fdd9afda61c90ce5a63a3be"
+      ],
+      [
+        "t3/3d91046f",
+        "339b3e0af2e2720c51549732acd30b392c5df39e",
+        "1eb4abfd379fda1c8e3bba337b5951d6e4800666"
+      ]
+    ],
+    "spikes/laravel-rust-queue/src/task_cancel.rs": [
+      [
+        "t3/79e6f9fc",
+        "0f88d09463324d51c9009735313dc8a1eb4f28dd",
+        "ec65a08574863072afb722d80d9ec6c028d1646d"
+      ],
+      [
+        "t3/b76a55bd",
+        "6c46467e09359bbe8580d6ce7adcdcb7c3fd0e7b",
+        "fc526bd4956237358e558d78f550f96fde8facef"
+      ]
+    ],
+    "spikes/laravel-rust-queue/src/task_cancel/tests.rs": [
+      [
+        "t3/79e6f9fc",
+        "0f88d09463324d51c9009735313dc8a1eb4f28dd",
+        "49d5504d6af165210a03824edec3616acecdfeea"
+      ],
+      [
+        "t3/b76a55bd",
+        "6c46467e09359bbe8580d6ce7adcdcb7c3fd0e7b",
+        "35cea3a321c43c5de4896f917aa0ac9f085d699b"
+      ]
+    ],
+    "spikes/laravel-rust-queue/src/process_control.rs": [
+      [
+        "t3/1b44a4b0",
+        "fc44d3af2f40d35a0b305005bcf310eec54e61ac",
+        "7ce8913b67be742446473f0684bf6249a62d4c5a"
+      ],
+      [
+        "t3/e96c0c0a",
+        "277d766d19c37c4e5ff51cd1bb1f6bdce34c636f",
+        "3249ae4130048c6f5d4b262ad6788cecb417b35b"
+      ]
+    ]
+  }
+}

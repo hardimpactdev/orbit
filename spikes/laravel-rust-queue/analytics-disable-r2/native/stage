@@ -1,0 +1,91 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(git -C "$here" rev-parse --show-toplevel)
+native=${here#"$root/"}
+base=/home/orbit/ar2-fb8506af-native
+scratch=/home/agent/analytics-disable-r2
+build="$scratch/build.json"
+binary="$scratch/target/debug/orbit-gateway-laravel-rust-queue"
+candidate=bcf8f16d95948bfd4d561b69230d746fba528047
+stock=0517c52bf0120bfbaa7bc8259ae76aa00abf86a4
+strace=/home/agent/vault-retention-4225/artifact
+stage=$(mktemp -d "$scratch/native-stage.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+
+source /etc/orbit/instance
+[[ $ORBIT_INSTANCE_ID == 4225 && $ORBIT_NODE == beast ]]
+[[ $(git -C "$root" branch --show-current) == t3/fb8506af ]]
+[[ $(jq -er .source "$build") == "$candidate" ]]
+[[ $(sha256sum "$binary" | cut -d' ' -f1) == "$(jq -er .sha256 "$build")" ]]
+[[ $(git -C "$root" show "$candidate:spikes/laravel-rust-queue/Cargo.lock" | sha256sum | cut -d' ' -f1) == "$(jq -er .cargo_lock_sha256 "$build")" ]]
+
+remote() { sudo -n incus exec nested-gateway -- runuser -u orbit -- "$@"; }
+remote bash -euc '
+    umask 077
+    mkdir -m700 "$1"
+    mkdir "$1"/{artifact,attempts,native,proof,releases,tmp,xdg}
+    mkdir "$1"/releases/{stock,rust}
+' _ "$base"
+
+for owner in stock rust; do
+    revision=$stock
+    [[ $owner != rust ]] || revision=$candidate
+    release="$stage/$owner"
+    mkdir -p "$release"
+    git -C "$root" archive "$revision" apps/gateway packages/php-sdk > "$stage/$owner.tar"
+    tar -xf "$stage/$owner.tar" -C "$release"
+    (
+        cd "$release"
+        find apps/gateway packages/php-sdk -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum >source.sha256
+    )
+    jq -n --arg commit "$revision" \
+        --arg gateway "$(git -C "$root" rev-parse "$revision:apps/gateway")" \
+        --arg sdk "$(git -C "$root" rev-parse "$revision:packages/php-sdk")" \
+        --arg archive "$(sha256sum "$stage/$owner.tar" | cut -d' ' -f1)" \
+        '{commit:$commit,gateway_tree:$gateway,sdk_tree:$sdk,source_archive_sha256:$archive}' >"$release/source.json"
+    remote bash -euc '
+        cd "$1"
+        cat > source.tar
+        test "$(sha256sum source.tar | cut -d" " -f1)" = "$2"
+        tar -xf source.tar
+        rm source.tar
+    ' _ "$base/releases/$owner" "$(sha256sum "$stage/$owner.tar" | cut -d' ' -f1)" < "$stage/$owner.tar"
+    tar -C "$release" -cf - source.sha256 source.json | remote tar -xf - -C "$base/releases/$owner"
+    remote bash -euc '
+        cd "$1"
+        sha256sum --quiet -c source.sha256
+        deps=/home/orbit/fw-proof/routing-normal/php/apps/gateway
+        cmp apps/gateway/composer.lock "$deps/composer.lock"
+        cp -a --reflink=auto "$deps/vendor" apps/gateway/
+        test -f apps/gateway/vendor/autoload.php
+    ' _ "$base/releases/$owner"
+done
+
+mkdir -p "$stage"/{artifact/libs,native,proof}
+install -m700 "$binary" "$stage/artifact/rust-gateway"
+install -m700 "$strace/strace-package/usr/bin/strace" "$stage/artifact/strace"
+install -m600 "$build" "$stage/artifact/build.json"
+cp -L "$strace"/vault-libs/usr/lib/x86_64-linux-gnu/libunwind*.so.[08] "$stage/artifact/libs/"
+for file in gateway.php pair.py seed.sql; do
+    git -C "$root" show "$candidate:spikes/laravel-rust-queue/analytics-disable-r2/proof/$file" > "$stage/proof/$file"
+done
+cp -p "$root/$native"/{native-probe.py,notice-observer.php,run-step,workflow-analytics-disable-native.yaml} "$stage/native/"
+(
+    cd "$stage"
+    find artifact native proof -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum >tools.sha256
+    tar -cf - artifact native proof tools.sha256
+) | remote tar -xf - -C "$base"
+
+remote bash -euc '
+    cd "$1"
+    sha256sum --quiet -c tools.sha256
+    test "$(sha256sum artifact/rust-gateway | cut -d" " -f1)" = "$2"
+    env LD_LIBRARY_PATH="$1/artifact/libs" "$1/artifact/strace" --version | head -n 1
+    export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
+    export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 TMPDIR="$1/tmp" XDG_CACHE_HOME="$1/xdg"
+    swamp repo init "$1/repo" --no-vault --tool none --json
+    cp native/workflow-analytics-disable-native.yaml repo/workflows/
+    sha256sum /usr/local/bin/swamp artifact/rust-gateway tools.sha256
+' _ "$base" "$(jq -er .sha256 "$build")"

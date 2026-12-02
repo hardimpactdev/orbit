@@ -1,0 +1,1660 @@
+{
+ "format": "fw-proof-native-case-records/2",
+ "proof_commit": "6442d68d60763470bb2fb8aa108b88ed6f277afc",
+ "binary_build_commit": "8d12a786d317ed5ed0b9ad7d523fbb85e16ef377",
+ "chart": {
+  "path": "docs/cli/firewall/allow.mmd",
+  "revision": 2,
+  "blob": "bea4977e813645b848bdd7b9261a7bfefee3e974"
+ },
+ "scope": "firewall.allow on the isolated Rust Gateway spike (laravel-rust) with the real Orbit executor; PHP Gateway not exercised; one disposable namespaced fixture per workflow run",
+ "parent": {
+  "workflowId": "a1c8f65c-a090-4141-84a8-44c410e13e8f",
+  "workflowName": "fw-proof-all",
+  "runId": "efb4b6db-511d-459b-abfd-6a99154db78a",
+  "status": "succeeded",
+  "cli_exit": 0,
+  "inputs": {
+   "run": "b1"
+  },
+  "startedAt": "2026-12-01T11:43:56.018Z",
+  "completedAt": "2026-12-01T11:45:19.175Z",
+  "jobs": {
+   "reference": {
+    "status": "succeeded",
+    "steps": {
+     "allow-http": "succeeded"
+    },
+    "failed_asserts": []
+   },
+   "admission": {
+    "status": "succeeded",
+    "steps": {
+     "admission": "succeeded"
+    },
+    "failed_asserts": []
+   },
+   "node": {
+    "status": "succeeded",
+    "steps": {
+     "node": "succeeded"
+    },
+    "failed_asserts": []
+   },
+   "recovery": {
+    "status": "succeeded",
+    "steps": {
+     "recovery": "succeeded"
+    },
+    "failed_asserts": []
+   }
+  },
+  "locator": {
+   "host": "nested-gateway container of Orbit instance 4225 (project 78), user orbit, Swamp 20261114.210101.0-sha.537e03d1",
+   "run_record": "/home/orbit/fw-proof/repo/.swamp/workflow-runs/a1c8f65c-a090-4141-84a8-44c410e13e8f/workflow-run-efb4b6db-511d-459b-abfd-6a99154db78a.yaml",
+   "history": "swamp workflow history get efb4b6db-511d-459b-abfd-6a99154db78a --json"
+  }
+ },
+ "cases": 21,
+ "records": [
+  {
+   "case": "allow-http",
+   "status": "passed",
+   "workflowId": "b1f11290-376d-42cd-a6bc-83c9cb46741b",
+   "workflowName": "fw-proof-reference",
+   "runId": "ba2a9524-4195-4395-a6e6-3c313daff1e1",
+   "parentRun": {
+    "workflowId": "a1c8f65c-a090-4141-84a8-44c410e13e8f",
+    "workflowName": "fw-proof-all",
+    "runId": "efb4b6db-511d-459b-abfd-6a99154db78a",
+    "stepName": "allow-http"
+   },
+   "job": "allow-http",
+   "startedAt": "2026-12-01T11:43:56.338Z",
+   "completedAt": "2026-12-01T11:44:15.023Z",
+   "inputs": {
+    "fixture": "ref-b1",
+    "fx": "/home/orbit/fw-proof/fixture/fx",
+    "artifacts": "/home/orbit/fw-proof/artifacts",
+    "expect_gateway_code": "200:0"
+   },
+   "job_status": "succeeded",
+   "step_statuses": {
+    "blocked-port": "succeeded",
+    "probes-before": "succeeded",
+    "the port is blocked and the control port reachable": "succeeded",
+    "ufw-before": "succeeded",
+    "allow": "succeeded",
+    "202 with a queued Operation": "succeeded",
+    "terminal": "succeeded",
+    "operation:show is succeeded with the engine step": "succeeded",
+    "probes-after": "succeeded",
+    "only the allowed source connects": "succeeded",
+    "ufw-after": "succeeded",
+    "the allow row sits above the deny": "succeeded",
+    "nothing but the port changed": "succeeded",
+    "record": "succeeded",
+    "one active rule record": "succeeded",
+    "bus": "succeeded",
+    "one signed order and one applied receipt": "succeeded",
+    "negative": "succeeded",
+    "without the row the source is blocked": "succeeded"
+   },
+   "verdicts": [
+    {
+     "step": "the port is blocked and the control port reachable",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"probes-before\"].outputs.stdout.trim() == \"control_gateway=200:0 control_app_prod=200:0 port_gateway=000:28 port_app_prod=000:28\"",
+     "observed": {
+      "probes-before": "control_gateway=200:0 control_app_prod=200:0 port_gateway=000:28 port_app_prod=000:28"
+     }
+    },
+    {
+     "step": "202 with a queued Operation",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps.allow.outputs.stdout.trim().matches(\"^202 [0-9]+ queued firewall\\\\.allow$\")",
+     "observed": {
+      "allow": "202 2 queued firewall.allow"
+     }
+    },
+    {
+     "step": "operation:show is succeeded with the engine step",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps.terminal.outputs.stdout.trim() == \"succeeded {\\\"backend\\\":\\\"active\\\"} null ensure-0:succeeded\"",
+     "observed": {
+      "terminal": "succeeded {\"backend\":\"active\"} null ensure-0:succeeded"
+     }
+    },
+    {
+     "step": "only the allowed source connects",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"probes-after\"].outputs.stdout.trim() == \"control_gateway=200:0 control_app_prod=200:0 port_gateway=\" + inputs.expect_gateway_code + \" port_app_prod=000:28\"",
+     "observed": {
+      "probes-after": "control_gateway=200:0 control_app_prod=200:0 port_gateway=200:0 port_app_prod=000:28"
+     }
+    },
+    {
+     "step": "the allow row sits above the deny",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"ufw-after\"].outputs.stdout.trim().matches(\"(^|\\\\|)8443/tcp ALLOW IN 10\\\\.231\\\\.0\\\\.1 # orbit proof\\\\|(.*\\\\|)?8443/tcp DENY IN Anywhere(\\\\||$)\")",
+     "observed": {
+      "ufw-after": "8443/tcp ALLOW IN 10.231.0.1 # orbit proof|8443/tcp DENY IN Anywhere|22/tcp ALLOW IN Anywhere|8080/tcp ALLOW IN Anywhere|8443/tcp (v6) DENY IN Anywhere (v6)|22/tcp (v6) ALLOW IN Anywhere (v6)|8080/tcp (v6) ALLOW IN Anywhere (v6)"
+     }
+    },
+    {
+     "step": "nothing but the port changed",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"ufw-after\"].outputs.stdout.trim().split(\"|\").filter(r, !r.startsWith(\"8443/tcp ALLOW\")) == steps[\"ufw-before\"].outputs.stdout.trim().split(\"|\")",
+     "observed": {
+      "ufw-after": "8443/tcp ALLOW IN 10.231.0.1 # orbit proof|8443/tcp DENY IN Anywhere|22/tcp ALLOW IN Anywhere|8080/tcp ALLOW IN Anywhere|8443/tcp (v6) DENY IN Anywhere (v6)|22/tcp (v6) ALLOW IN Anywhere (v6)|8080/tcp (v6) ALLOW IN Anywhere (v6)",
+      "ufw-before": "8443/tcp DENY IN Anywhere|22/tcp ALLOW IN Anywhere|8080/tcp ALLOW IN Anywhere|8443/tcp (v6) DENY IN Anywhere (v6)|22/tcp (v6) ALLOW IN Anywhere (v6)|8080/tcp (v6) ALLOW IN Anywhere (v6)"
+     }
+    },
+    {
+     "step": "one active rule record",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps.record.outputs.stdout.trim() == \"1\"",
+     "observed": {
+      "record": "1"
+     }
+    },
+    {
+     "step": "one signed order and one applied receipt",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps.bus.outputs.stdout.trim() == \"orders=1 action=ufw.ensure_rule input={\\\"action\\\":\\\"allow\\\",\\\"port\\\":\\\"8443\\\",\\\"protocol\\\":\\\"tcp\\\",\\\"source\\\":\\\"10.231.0.1\\\",\\\"comment\\\":\\\"orbit proof\\\",\\\"ensure\\\":\\\"present\\\",\\\"retain\\\":false} receipts=1 status=applied changes=1 receipt_id_is_nonce=true\"",
+     "observed": {
+      "bus": "orders=1 action=ufw.ensure_rule input={\"action\":\"allow\",\"port\":\"8443\",\"protocol\":\"tcp\",\"source\":\"10.231.0.1\",\"comment\":\"orbit proof\",\"ensure\":\"present\",\"retain\":false} receipts=1 status=applied changes=1 receipt_id_is_nonce=true"
+     }
+    },
+    {
+     "step": "without the row the source is blocked",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps.negative.outputs.stdout.trim() == \"port_gateway=000:28\"",
+     "observed": {
+      "negative": "port_gateway=000:28"
+     }
+    }
+   ],
+   "proof_commit": "6442d68d60763470bb2fb8aa108b88ed6f277afc",
+   "binary_build_commit": "8d12a786d317ed5ed0b9ad7d523fbb85e16ef377",
+   "chart": {
+    "path": "docs/cli/firewall/allow.mmd",
+    "blob": "bea4977e813645b848bdd7b9261a7bfefee3e974"
+   },
+   "scope": "firewall.allow on the isolated Rust Gateway spike (laravel-rust) with the real Orbit executor; PHP Gateway not exercised; one disposable namespaced fixture per workflow run",
+   "locator": {
+    "host": "nested-gateway container of Orbit instance 4225 (project 78), user orbit, Swamp 20261114.210101.0-sha.537e03d1",
+    "run_record": "/home/orbit/fw-proof/repo/.swamp/workflow-runs/b1f11290-376d-42cd-a6bc-83c9cb46741b/workflow-run-ba2a9524-4195-4395-a6e6-3c313daff1e1.yaml",
+    "history": "swamp workflow history get ba2a9524-4195-4395-a6e6-3c313daff1e1 --json"
+   }
+  },
+  {
+   "case": "executor-offline",
+   "status": "passed",
+   "workflowId": "25e43758-867c-46ed-9468-8c2e97493c8c",
+   "workflowName": "fw-proof-node",
+   "runId": "ec82cca9-a51e-4f9a-8072-7ffd1425d87b",
+   "parentRun": {
+    "workflowId": "a1c8f65c-a090-4141-84a8-44c410e13e8f",
+    "workflowName": "fw-proof-all",
+    "runId": "efb4b6db-511d-459b-abfd-6a99154db78a",
+    "stepName": "node"
+   },
+   "job": "executor-offline",
+   "startedAt": "2026-12-01T11:43:56.352Z",
+   "completedAt": "2026-12-01T11:44:18.711Z",
+   "inputs": {
+    "fixture": "node-b1",
+    "fx": "/home/orbit/fw-proof/fixture/fx",
+    "artifacts": "/home/orbit/fw-proof/artifacts"
+   },
+   "job_status": "succeeded",
+   "step_statuses": {
+    "offline": "succeeded",
+    "the executor is offline and the port blocked": "succeeded",
+    "allow while offline": "succeeded",
+    "202 queued while offline": "succeeded",
+    "deadline resend": "succeeded",
+    "the deadline sent a fresh order and the run waits": "succeeded",
+    "restored": "succeeded",
+    "executor-offline": "succeeded"
+   },
+   "verdicts": [
+    {
+     "step": "the executor is offline and the port blocked",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps.offline.outputs.stdout.trim() == \"executor=dead port=000:28\"",
+     "observed": {
+      "offline": "executor=dead port=000:28"
+     }
+    },
+    {
+     "step": "202 queued while offline",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"allow while offline\"].outputs.stdout.trim().matches(\"^202 [0-9]+ queued$\")",
+     "observed": {
+      "allow while offline": "202 2 queued"
+     }
+    },
+    {
+     "step": "the deadline sent a fresh order and the run waits",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"deadline resend\"].outputs.stdout.trim() == \"receipts=0 deadlines=1 orders=2 new_nonce=true at_deadline=true gap_ms_ok=true first_expired=true status=running sends=2\"",
+     "observed": {
+      "deadline resend": "receipts=0 deadlines=1 orders=2 new_nonce=true at_deadline=true gap_ms_ok=true first_expired=true status=running sends=2"
+     }
+    },
+    {
+     "step": "executor-offline",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps.restored.outputs.stdout.trim() == \"[\\\"succeeded\\\",{\\\"backend\\\":\\\"active\\\"}] rule=active receipts={\\\"refused\\\":[\\\"expired\\\"],\\\"second_order\\\":[\\\"applied\\\"],\\\"changed_once\\\":1} ufw=1 port=200:0\"",
+     "observed": {
+      "restored": "[\"succeeded\",{\"backend\":\"active\"}] rule=active receipts={\"refused\":[\"expired\"],\"second_order\":[\"applied\"],\"changed_once\":1} ufw=1 port=200:0"
+     }
+    }
+   ],
+   "proof_commit": "6442d68d60763470bb2fb8aa108b88ed6f277afc",
+   "binary_build_commit": "8d12a786d317ed5ed0b9ad7d523fbb85e16ef377",
+   "chart": {
+    "path": "docs/cli/firewall/allow.mmd",
+    "blob": "bea4977e813645b848bdd7b9261a7bfefee3e974"
+   },
+   "scope": "firewall.allow on the isolated Rust Gateway spike (laravel-rust) with the real Orbit executor; PHP Gateway not exercised; one disposable namespaced fixture per workflow run",
+   "locator": {
+    "host": "nested-gateway container of Orbit instance 4225 (project 78), user orbit, Swamp 20261114.210101.0-sha.537e03d1",
+    "run_record": "/home/orbit/fw-proof/repo/.swamp/workflow-runs/25e43758-867c-46ed-9468-8c2e97493c8c/workflow-run-ec82cca9-a51e-4f9a-8072-7ffd1425d87b.yaml",
+    "history": "swamp workflow history get ec82cca9-a51e-4f9a-8072-7ffd1425d87b --json"
+   }
+  },
+  {
+   "case": "inactive-firewall",
+   "status": "passed",
+   "workflowId": "25e43758-867c-46ed-9468-8c2e97493c8c",
+   "workflowName": "fw-proof-node",
+   "runId": "ec82cca9-a51e-4f9a-8072-7ffd1425d87b",
+   "parentRun": {
+    "workflowId": "a1c8f65c-a090-4141-84a8-44c410e13e8f",
+    "workflowName": "fw-proof-all",
+    "runId": "efb4b6db-511d-459b-abfd-6a99154db78a",
+    "stepName": "node"
+   },
+   "job": "inactive-firewall",
+   "startedAt": "2026-12-01T11:43:56.352Z",
+   "completedAt": "2026-12-01T11:44:18.711Z",
+   "inputs": {
+    "fixture": "node-b1",
+    "fx": "/home/orbit/fw-proof/fixture/fx",
+    "artifacts": "/home/orbit/fw-proof/artifacts"
+   },
+   "job_status": "succeeded",
+   "step_statuses": {
+    "inactive": "succeeded",
+    "allow on an inactive firewall": "succeeded",
+    "after": "succeeded",
+    "inactive-firewall": "succeeded",
+    "nothing changed and ufw stays inactive": "succeeded"
+   },
+   "verdicts": [
+    {
+     "step": "inactive-firewall",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"allow on an inactive firewall\"].outputs.stdout.trim() == \"202 [\\\"failed\\\",\\\"firewall.backend_inactive\\\",\\\"ensure-0\\\",{\\\"error_code\\\":\\\"firewall.backend_inactive\\\"},[\\\"failed\\\"]] rule=failed|ensure-0|firewall.backend_inactive bus=[1,1,[\\\"failed\\\",\\\"firewall.backend_inactive\\\"]] lock=0\"",
+     "observed": {
+      "allow on an inactive firewall": "202 [\"failed\",\"firewall.backend_inactive\",\"ensure-0\",{\"error_code\":\"firewall.backend_inactive\"},[\"failed\"]] rule=failed|ensure-0|firewall.backend_inactive bus=[1,1,[\"failed\",\"firewall.backend_inactive\"]] lock=0"
+     }
+    },
+    {
+     "step": "nothing changed and ufw stays inactive",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps.after.outputs.stdout.trim() == steps.inactive.outputs.stdout.trim() + \" Status: inactive\" && !steps.inactive.outputs.stdout.startsWith(\"rules=0 \")",
+     "observed": {
+      "after": "rules=82 sha=a20f906ab89005b9 Status: inactive",
+      "inactive": "rules=82 sha=a20f906ab89005b9"
+     }
+    }
+   ],
+   "proof_commit": "6442d68d60763470bb2fb8aa108b88ed6f277afc",
+   "binary_build_commit": "8d12a786d317ed5ed0b9ad7d523fbb85e16ef377",
+   "chart": {
+    "path": "docs/cli/firewall/allow.mmd",
+    "blob": "bea4977e813645b848bdd7b9261a7bfefee3e974"
+   },
+   "scope": "firewall.allow on the isolated Rust Gateway spike (laravel-rust) with the real Orbit executor; PHP Gateway not exercised; one disposable namespaced fixture per workflow run",
+   "locator": {
+    "host": "nested-gateway container of Orbit instance 4225 (project 78), user orbit, Swamp 20261114.210101.0-sha.537e03d1",
+    "run_record": "/home/orbit/fw-proof/repo/.swamp/workflow-runs/25e43758-867c-46ed-9468-8c2e97493c8c/workflow-run-ec82cca9-a51e-4f9a-8072-7ffd1425d87b.yaml",
+    "history": "swamp workflow history get ec82cca9-a51e-4f9a-8072-7ffd1425d87b --json"
+   }
+  },
+  {
+   "case": "retry-key",
+   "status": "passed",
+   "workflowId": "efaf0ae3-b135-4446-83ec-5ba471b6ccaf",
+   "workflowName": "fw-proof-admission",
+   "runId": "c84b868c-0eb8-4bb2-9291-ff9585bc842f",
+   "parentRun": {
+    "workflowId": "a1c8f65c-a090-4141-84a8-44c410e13e8f",
+    "workflowName": "fw-proof-all",
+    "runId": "efb4b6db-511d-459b-abfd-6a99154db78a",
+    "stepName": "admission"
+   },
+   "job": "retry-key",
+   "startedAt": "2026-12-01T11:43:56.347Z",
+   "completedAt": "2026-12-01T11:44:27.572Z",
+   "inputs": {
+    "fixture": "adm-b1",
+    "fx": "/home/orbit/fw-proof/fixture/fx"
+   },
+   "job_status": "succeeded",
+   "step_statuses": {
+    "retry-key-success-post": "succeeded",
+    "retry-key-success-accepted": "succeeded",
+    "retry-key-success-wait": "succeeded",
+    "retry-key-success-done": "succeeded",
+    "retry-key-before": "succeeded",
+    "retry-key-http": "succeeded",
+    "retry-key-mcp": "succeeded",
+    "retry-key-after": "succeeded",
+    "retry-key-op-orders": "succeeded",
+    "retry-key": "succeeded"
+   },
+   "verdicts": [
+    {
+     "step": "retry-key-success-accepted",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"retry-key-success-post\"].outputs.stdout.trim().endsWith(\"\\n202\") && steps[\"retry-key-success-post\"].outputs.stdout.trim().split('\"id\":')[1].split(\",\")[0].matches(\"^[0-9]+$\")",
+     "observed": {
+      "retry-key-success-post": "{\"data\":{\"id\":2,\"kind\":\"firewall.allow\",\"target_type\":\"node_firewall\",\"target_id\":2,\"input\":{\"rule_id\":2,\"label\":\"web\",\"action\":\"allow\",\"source\":\"10.231.0.1\",\"protocol\":\"tcp\",\"port\":\"8443\",\"node_id\":2,\"caller_node_id\":1,\"firewall\":{\"rule\":{\"node_id\":2,\"action\":\"allow\",\"port\":\"8443\",\"protocol\":\"tcp\",\"source\":\"10.231.0.1\",\"comment\":\"orbit web\",\"retain\":false},\"ensure\":\"present\"}},\"status\":\"queued\",\"sequence\":1,\"current_step\":null,\"failed_step\":null,\"error_code\":null,\"result\":null,\"cancel_requested\":false,\"attempts\":0,\"triggered_by\":\"operator\",\"caller_node_id\":1,\"caller_node_name\":null,\"created_at\":\"2026-12-01T11:43:59+00:00\",\"started_at\":null,\"finished_at\":null,\"poll_after_seconds\":2,\"assistance\":null,\"error\":null,\"current_step_started_at\":null,\"current_step_observed_at\":null,\"ready_at\":null,\"overdue_since\":null,\"hold_wait_reason\":null},\"meta\":{\"request_id\":\"50644772-a6ad-44c8-9670-bb407891a5a3\"}}\n202"
+     }
+    },
+    {
+     "step": "retry-key-success-done",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"retry-key-success-wait\"].outputs.stdout.trim().split('\"status\":')[1].startsWith('\"succeeded\"')",
+     "observed": {
+      "retry-key-success-wait": "{\"data\":{\"id\":2,\"kind\":\"firewall.allow\",\"target_type\":\"node_firewall\",\"target_id\":2,\"input\":{\"rule_id\":2,\"label\":\"web\",\"action\":\"allow\",\"source\":\"10.231.0.1\",\"protocol\":\"tcp\",\"port\":\"8443\",\"node_id\":2,\"caller_node_id\":1},\"status\":\"succeeded\",\"sequence\":4,\"current_step\":null,\"failed_step\":null,\"error_code\":null,\"result\":{\"backend\":\"active\"},\"cancel_requested\":false,\"attempts\":0,\"triggered_by\":\"operator\",\"caller_node_id\":1,\"caller_node_name\":\"spike-gateway\",\"created_at\":\"2026-12-01T11:43:59+00:00\",\"started_at\":\"2026-12-01T11:43:59+00:00\",\"finished_at\":\"2026-12-01T11:44:03+00:00\",\"poll_after_seconds\":null,\"assistance\":null,\"error\":null,\"current_step_started_at\":null,\"current_step_observed_at\":null,\"steps\":[{\"name\":\"ensure-0\",\"job\":\"engine\",\"status\":\"succeeded\",\"started_at\":\"2026-12-01T11:43:59.897Z\",\"finished_at\":\"2026-12-01T11:44:03.727Z\"}],\"overdue_since\":null,\"hold_wait_reason\":null,\"ready_at\":null},\"meta\":{\"request_id\":\"6e3c45f4-f5c8-4abf-bf6a-0ce4b15d2e54\"}}"
+     }
+    },
+    {
+     "step": "retry-key",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"retry-key-http\"].outputs.stdout.trim().endsWith(\"\\n202\") && steps[\"retry-key-http\"].outputs.stdout.trim().startsWith('{\"data\":{\"id\":' + steps[\"retry-key-success-post\"].outputs.stdout.trim().split('\"id\":')[1].split(\",\")[0] + \",\") && steps[\"retry-key-http\"].outputs.stdout.trim().split('\"status\":')[1].startsWith('\"succeeded\"') && steps[\"retry-key-mcp\"].outputs.stdout.trim().startsWith('false {\"data\":{\"id\":' + steps[\"retry-key-success-post\"].outputs.stdout.trim().split('\"id\":')[1].split(\",\")[0] + \",\") && steps[\"retry-key-after\"].outputs.stdout.trim() == steps[\"retry-key-before\"].outputs.stdout.trim() && steps[\"retry-key-op-orders\"].outputs.stdout.trim() == \"1\"",
+     "observed": {
+      "retry-key-after": "ops=2 rules=2 steps=1\norders=1",
+      "retry-key-before": "ops=2 rules=2 steps=1\norders=1",
+      "retry-key-http": "{\"data\":{\"id\":2,\"kind\":\"firewall.allow\",\"target_type\":\"node_firewall\",\"target_id\":2,\"input\":{\"rule_id\":2,\"label\":\"web\",\"action\":\"allow\",\"source\":\"10.231.0.1\",\"protocol\":\"tcp\",\"port\":\"8443\",\"node_id\":2,\"caller_node_id\":1,\"firewall\":{\"rule\":{\"node_id\":2,\"action\":\"allow\",\"port\":\"8443\",\"protocol\":\"tcp\",\"source\":\"10.231.0.1\",\"comment\":\"orbit web\",\"retain\":false},\"ensure\":\"present\"}},\"status\":\"succeeded\",\"sequence\":4,\"current_step\":null,\"failed_step\":null,\"error_code\":null,\"result\":{\"backend\":\"active\"},\"cancel_requested\":false,\"attempts\":0,\"triggered_by\":\"operator\",\"caller_node_id\":1,\"caller_node_name\":\"spike-gateway\",\"created_at\":\"2026-12-01T11:43:59+00:00\",\"started_at\":\"2026-12-01T11:43:59+00:00\",\"finished_at\":\"2026-12-01T11:44:03+00:00\",\"poll_after_seconds\":null,\"assistance\":null,\"error\":null,\"current_step_started_at\":null,\"current_step_observed_at\":null,\"ready_at\":null,\"overdue_since\":null,\"hold_wait_reason\":null},\"meta\":{\"request_id\":\"cbcfc93e-4f54-42de-a494-a9053a4b1c8c\"}}\n202",
+      "retry-key-mcp": "false {\"data\":{\"id\":2,\"kind\":\"firewall.allow\",\"target_type\":\"node_firewall\",\"target_id\":2,\"input\":{\"rule_id\":2,\"label\":\"web\",\"action\":\"allow\",\"source\":\"10.231.0.1\",\"protocol\":\"tcp\",\"port\":\"8443\",\"node_id\":2,\"caller_node_id\":1,\"firewall\":{\"rule\":{\"node_id\":2,\"action\":\"allow\",\"port\":\"8443\",\"protocol\":\"tcp\",\"source\":\"10.231.0.1\",\"comment\":\"orbit web\",\"retain\":false},\"ensure\":\"present\"}},\"status\":\"succeeded\",\"sequence\":4,\"current_step\":null,\"failed_step\":null,\"error_code\":null,\"result\":{\"backend\":\"active\"},\"cancel_requested\":false,\"attempts\":0,\"triggered_by\":\"operator\",\"caller_node_id\":1,\"caller_node_name\":\"spike-gateway\",\"created_at\":\"2026-12-01T11:43:59+00:00\",\"started_at\":\"2026-12-01T11:43:59+00:00\",\"finished_at\":\"2026-12-01T11:44:03+00:00\",\"poll_after_seconds\":null,\"assistance\":null,\"error\":null,\"current_step_started_at\":null,\"current_step_observed_at\":null,\"ready_at\":null,\"overdue_since\":null,\"hold_wait_reason\":null},\"meta\":{\"request_id\":\"1a87feae-38d4-41ed-95f2-34756a840380\"}}",
+      "retry-key-op-orders": "1",
+      "retry-key-success-post": "{\"data\":{\"id\":2,\"kind\":\"firewall.allow\",\"target_type\":\"node_firewall\",\"target_id\":2,\"input\":{\"rule_id\":2,\"label\":\"web\",\"action\":\"allow\",\"source\":\"10.231.0.1\",\"protocol\":\"tcp\",\"port\":\"8443\",\"node_id\":2,\"caller_node_id\":1,\"firewall\":{\"rule\":{\"node_id\":2,\"action\":\"allow\",\"port\":\"8443\",\"protocol\":\"tcp\",\"source\":\"10.231.0.1\",\"comment\":\"orbit web\",\"retain\":false},\"ensure\":\"present\"}},\"status\":\"queued\",\"sequence\":1,\"current_step\":null,\"failed_step\":null,\"error_code\":null,\"result\":null,\"cancel_requested\":false,\"attempts\":0,\"triggered_by\":\"operator\",\"caller_node_id\":1,\"caller_node_name\":null,\"created_at\":\"2026-12-01T11:43:59+00:00\",\"started_at\":null,\"finished_at\":null,\"poll_after_seconds\":2,\"assistance\":null,\"error\":null,\"current_step_started_at\":null,\"current_step_observed_at\":null,\"ready_at\":null,\"overdue_since\":null,\"hold_wait_reason\":null},\"meta\":{\"request_id\":\"50644772-a6ad-44c8-9670-bb407891a5a3\"}}\n202"
+     }
+    }
+   ],
+   "proof_commit": "6442d68d60763470bb2fb8aa108b88ed6f277afc",
+   "binary_build_commit": "8d12a786d317ed5ed0b9ad7d523fbb85e16ef377",
+   "chart": {
+    "path": "docs/cli/firewall/allow.mmd",
+    "blob": "bea4977e813645b848bdd7b9261a7bfefee3e974"
+   },
+   "scope": "firewall.allow on the isolated Rust Gateway spike (laravel-rust) with the real Orbit executor; PHP Gateway not exercised; one disposable namespaced fixture per workflow run",
+   "locator": {
+    "host": "nested-gateway container of Orbit instance 4225 (project 78), user orbit, Swamp 20261114.210101.0-sha.537e03d1",
+    "run_record": "/home/orbit/fw-proof/repo/.swamp/workflow-runs/efaf0ae3-b135-4446-83ec-5ba471b6ccaf/workflow-run-c84b868c-0eb8-4bb2-9291-ff9585bc842f.yaml",
+    "history": "swamp workflow history get c84b868c-0eb8-4bb2-9291-ff9585bc842f --json"
+   }
+  },
+  {
+   "case": "changed-input",
+   "status": "passed",
+   "workflowId": "efaf0ae3-b135-4446-83ec-5ba471b6ccaf",
+   "workflowName": "fw-proof-admission",
+   "runId": "c84b868c-0eb8-4bb2-9291-ff9585bc842f",
+   "parentRun": {
+    "workflowId": "a1c8f65c-a090-4141-84a8-44c410e13e8f",
+    "workflowName": "fw-proof-all",
+    "runId": "efb4b6db-511d-459b-abfd-6a99154db78a",
+    "stepName": "admission"
+   },
+   "job": "changed-input",
+   "startedAt": "2026-12-01T11:43:56.347Z",
+   "completedAt": "2026-12-01T11:44:27.572Z",
+   "inputs": {
+    "fixture": "adm-b1",
+    "fx": "/home/orbit/fw-proof/fixture/fx"
+   },
+   "job_status": "succeeded",
+   "step_statuses": {
+    "changed-input-before": "succeeded",
+    "changed-input-http": "succeeded",
+    "changed-input-mcp": "succeeded",
+    "changed-input-after": "succeeded",
+    "changed-input": "succeeded"
+   },
+   "verdicts": [
+    {
+     "step": "changed-input",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"changed-input-http\"].outputs.stdout.trim().endsWith(\"\\n409\") && steps[\"changed-input-http\"].outputs.stdout.trim().startsWith('{\"error\":{\"code\":\"operation.idempotency_conflict\"') && steps[\"changed-input-mcp\"].outputs.stdout.trim().startsWith('true {\"status\":409,\"error\":{\"code\":\"operation.idempotency_conflict\"') && steps[\"changed-input-after\"].outputs.stdout.trim() == steps[\"changed-input-before\"].outputs.stdout.trim()",
+     "observed": {
+      "changed-input-after": "ops=2 rules=2 steps=1\norders=1",
+      "changed-input-before": "ops=2 rules=2 steps=1\norders=1",
+      "changed-input-http": "{\"error\":{\"code\":\"operation.idempotency_conflict\",\"message\":\"This operation kind already has the Idempotency-Key with another target or input.\",\"details\":{}}}\n409",
+      "changed-input-mcp": "true {\"status\":409,\"error\":{\"code\":\"operation.idempotency_conflict\",\"message\":\"This operation kind already has the Idempotency-Key with another target or input.\",\"details\":{}}}"
+     }
+    }
+   ],
+   "proof_commit": "6442d68d60763470bb2fb8aa108b88ed6f277afc",
+   "binary_build_commit": "8d12a786d317ed5ed0b9ad7d523fbb85e16ef377",
+   "chart": {
+    "path": "docs/cli/firewall/allow.mmd",
+    "blob": "bea4977e813645b848bdd7b9261a7bfefee3e974"
+   },
+   "scope": "firewall.allow on the isolated Rust Gateway spike (laravel-rust) with the real Orbit executor; PHP Gateway not exercised; one disposable namespaced fixture per workflow run",
+   "locator": {
+    "host": "nested-gateway container of Orbit instance 4225 (project 78), user orbit, Swamp 20261114.210101.0-sha.537e03d1",
+    "run_record": "/home/orbit/fw-proof/repo/.swamp/workflow-runs/efaf0ae3-b135-4446-83ec-5ba471b6ccaf/workflow-run-c84b868c-0eb8-4bb2-9291-ff9585bc842f.yaml",
+    "history": "swamp workflow history get c84b868c-0eb8-4bb2-9291-ff9585bc842f --json"
+   }
+  },
+  {
+   "case": "repeat-rule",
+   "status": "passed",
+   "workflowId": "efaf0ae3-b135-4446-83ec-5ba471b6ccaf",
+   "workflowName": "fw-proof-admission",
+   "runId": "c84b868c-0eb8-4bb2-9291-ff9585bc842f",
+   "parentRun": {
+    "workflowId": "a1c8f65c-a090-4141-84a8-44c410e13e8f",
+    "workflowName": "fw-proof-all",
+    "runId": "efb4b6db-511d-459b-abfd-6a99154db78a",
+    "stepName": "admission"
+   },
+   "job": "repeat-rule",
+   "startedAt": "2026-12-01T11:43:56.347Z",
+   "completedAt": "2026-12-01T11:44:27.572Z",
+   "inputs": {
+    "fixture": "adm-b1",
+    "fx": "/home/orbit/fw-proof/fixture/fx"
+   },
+   "job_status": "succeeded",
+   "step_statuses": {
+    "repeat-rule-first": "succeeded",
+    "repeat-rule-rule-before": "succeeded",
+    "repeat-rule-ufw-before": "succeeded",
+    "repeat-rule-mcp": "succeeded",
+    "repeat-rule-accepted": "succeeded",
+    "repeat-rule-wait": "succeeded",
+    "repeat-rule-bus": "succeeded",
+    "repeat-rule-rule-after": "succeeded",
+    "repeat-rule-ufw-after": "succeeded",
+    "repeat-rule": "succeeded"
+   },
+   "verdicts": [
+    {
+     "step": "repeat-rule-accepted",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"repeat-rule-mcp\"].outputs.stdout.trim().startsWith('false {\"data\":{\"id\":') && steps[\"repeat-rule-mcp\"].outputs.stdout.trim().split('\"id\":')[1].split(\",\")[0].matches(\"^[0-9]+$\") && steps[\"repeat-rule-mcp\"].outputs.stdout.trim().split('\"id\":')[1].split(\",\")[0] != steps[\"repeat-rule-first\"].outputs.stdout.trim() && steps[\"repeat-rule-mcp\"].outputs.stdout.trim().split('\"status\":')[1].startsWith('\"queued\"')",
+     "observed": {
+      "repeat-rule-first": "2",
+      "repeat-rule-mcp": "false {\"data\":{\"id\":3,\"kind\":\"firewall.allow\",\"target_type\":\"node_firewall\",\"target_id\":2,\"input\":{\"rule_id\":2,\"label\":\"web\",\"action\":\"allow\",\"source\":\"10.231.0.1\",\"protocol\":\"tcp\",\"port\":\"8443\",\"node_id\":2,\"caller_node_id\":1,\"firewall\":{\"rule\":{\"node_id\":2,\"action\":\"allow\",\"port\":\"8443\",\"protocol\":\"tcp\",\"source\":\"10.231.0.1\",\"comment\":\"orbit web\",\"retain\":false},\"ensure\":\"present\"}},\"status\":\"queued\",\"sequence\":1,\"current_step\":null,\"failed_step\":null,\"error_code\":null,\"result\":null,\"cancel_requested\":false,\"attempts\":0,\"triggered_by\":\"operator\",\"caller_node_id\":1,\"caller_node_name\":null,\"created_at\":\"2026-12-01T11:44:09+00:00\",\"started_at\":null,\"finished_at\":null,\"poll_after_seconds\":2,\"assistance\":null,\"error\":null,\"current_step_started_at\":null,\"current_step_observed_at\":null,\"ready_at\":null,\"overdue_since\":null,\"hold_wait_reason\":null},\"meta\":{\"request_id\":\"0424f1f5-ad8d-4e5e-94c0-c8a75af6ff52\"}}"
+     }
+    },
+    {
+     "step": "repeat-rule",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"repeat-rule-wait\"].outputs.stdout.trim().split('\"status\":')[1].startsWith('\"succeeded\"') && steps[\"repeat-rule-wait\"].outputs.stdout.trim().contains('\"result\":{\"backend\":\"active\",\"skipped\":\"firewall.rule_exists\"}') && steps[\"repeat-rule-rule-before\"].outputs.stdout.trim().startsWith(\"1:\") && steps[\"repeat-rule-rule-before\"].outputs.stdout.trim().endsWith(\":active\") && steps[\"repeat-rule-rule-after\"].outputs.stdout.trim() == steps[\"repeat-rule-rule-before\"].outputs.stdout.trim() && steps[\"repeat-rule-bus\"].outputs.stdout.trim() == '{\"orders\":1,\"receipts\":[[\"applied\",0]]}' && steps[\"repeat-rule-ufw-after\"].outputs.stdout.trim() == steps[\"repeat-rule-ufw-before\"].outputs.stdout.trim()",
+     "observed": {
+      "repeat-rule-bus": "{\"orders\":1,\"receipts\":[[\"applied\",0]]}",
+      "repeat-rule-rule-after": "1:2:active",
+      "repeat-rule-rule-before": "1:2:active",
+      "repeat-rule-ufw-after": "Status: active\n\n     To                         Action      From\n     --                         ------      ----\n[ 1] 22/tcp                     ALLOW IN    Anywhere                  \n[ 2] 8443/tcp                   ALLOW IN    10.231.0.1                 # orbit web\n[ 3] 22/tcp (v6)                ALLOW IN    Anywhere (v6)             \n\n:ufw-user-input - [0:0]\n-A ufw-user-input -p tcp -m tcp --dport 22 -j ACCEPT\n-A ufw-user-input -s 10.231.0.1/32 -p tcp -m tcp --dport 8443 -j ACCEPT",
+      "repeat-rule-ufw-before": "Status: active\n\n     To                         Action      From\n     --                         ------      ----\n[ 1] 22/tcp                     ALLOW IN    Anywhere                  \n[ 2] 8443/tcp                   ALLOW IN    10.231.0.1                 # orbit web\n[ 3] 22/tcp (v6)                ALLOW IN    Anywhere (v6)             \n\n:ufw-user-input - [0:0]\n-A ufw-user-input -p tcp -m tcp --dport 22 -j ACCEPT\n-A ufw-user-input -s 10.231.0.1/32 -p tcp -m tcp --dport 8443 -j ACCEPT",
+      "repeat-rule-wait": "{\"data\":{\"id\":3,\"kind\":\"firewall.allow\",\"target_type\":\"node_firewall\",\"target_id\":2,\"input\":{\"rule_id\":2,\"label\":\"web\",\"action\":\"allow\",\"source\":\"10.231.0.1\",\"protocol\":\"tcp\",\"port\":\"8443\",\"node_id\":2,\"caller_node_id\":1},\"status\":\"succeeded\",\"sequence\":4,\"current_step\":null,\"failed_step\":null,\"error_code\":null,\"result\":{\"backend\":\"active\",\"skipped\":\"firewall.rule_exists\"},\"cancel_requested\":false,\"attempts\":0,\"triggered_by\":\"operator\",\"caller_node_id\":1,\"caller_node_name\":\"spike-gateway\",\"created_at\":\"2026-12-01T11:44:09+00:00\",\"started_at\":\"2026-12-01T11:44:09+00:00\",\"finished_at\":\"2026-12-01T11:44:09+00:00\",\"poll_after_seconds\":null,\"assistance\":null,\"error\":null,\"current_step_started_at\":null,\"current_step_observed_at\":null,\"steps\":[{\"name\":\"ensure-0\",\"job\":\"engine\",\"status\":\"succeeded\",\"started_at\":\"2026-12-01T11:44:09.340Z\",\"finished_at\":\"2026-12-01T11:44:09.396Z\"}],\"overdue_since\":null,\"hold_wait_reason\":null,\"ready_at\":null},\"meta\":{\"request_id\":\"6a6bd5a7-09cf-47a1-930a-07db921bccba\"}}"
+     }
+    }
+   ],
+   "proof_commit": "6442d68d60763470bb2fb8aa108b88ed6f277afc",
+   "binary_build_commit": "8d12a786d317ed5ed0b9ad7d523fbb85e16ef377",
+   "chart": {
+    "path": "docs/cli/firewall/allow.mmd",
+    "blob": "bea4977e813645b848bdd7b9261a7bfefee3e974"
+   },
+   "scope": "firewall.allow on the isolated Rust Gateway spike (laravel-rust) with the real Orbit executor; PHP Gateway not exercised; one disposable namespaced fixture per workflow run",
+   "locator": {
+    "host": "nested-gateway container of Orbit instance 4225 (project 78), user orbit, Swamp 20261114.210101.0-sha.537e03d1",
+    "run_record": "/home/orbit/fw-proof/repo/.swamp/workflow-runs/efaf0ae3-b135-4446-83ec-5ba471b6ccaf/workflow-run-c84b868c-0eb8-4bb2-9291-ff9585bc842f.yaml",
+    "history": "swamp workflow history get c84b868c-0eb8-4bb2-9291-ff9585bc842f --json"
+   }
+  },
+  {
+   "case": "protected-ssh",
+   "status": "passed",
+   "workflowId": "efaf0ae3-b135-4446-83ec-5ba471b6ccaf",
+   "workflowName": "fw-proof-admission",
+   "runId": "c84b868c-0eb8-4bb2-9291-ff9585bc842f",
+   "parentRun": {
+    "workflowId": "a1c8f65c-a090-4141-84a8-44c410e13e8f",
+    "workflowName": "fw-proof-all",
+    "runId": "efb4b6db-511d-459b-abfd-6a99154db78a",
+    "stepName": "admission"
+   },
+   "job": "protected-ssh",
+   "startedAt": "2026-12-01T11:43:56.347Z",
+   "completedAt": "2026-12-01T11:44:27.572Z",
+   "inputs": {
+    "fixture": "adm-b1",
+    "fx": "/home/orbit/fw-proof/fixture/fx"
+   },
+   "job_status": "succeeded",
+   "step_statuses": {
+    "protected-ssh-before": "succeeded",
+    "protected-ssh-http": "succeeded",
+    "protected-ssh-mcp": "succeeded",
+    "protected-ssh-replay": "succeeded",
+    "protected-ssh-ids": "succeeded",
+    "protected-ssh-after": "succeeded",
+    "protected-ssh": "succeeded"
+   },
+   "verdicts": [
+    {
+     "step": "protected-ssh-ids",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"protected-ssh-http\"].outputs.stdout.trim().split('\"id\":')[1].split(\",\")[0].matches(\"^[0-9]+$\") && steps[\"protected-ssh-mcp\"].outputs.stdout.trim().split('\"id\":')[1].split(\",\")[0].matches(\"^[0-9]+$\")",
+     "observed": {
+      "protected-ssh-http": "{\"data\":{\"id\":4,\"kind\":\"firewall.allow\",\"target_type\":\"node_firewall\",\"target_id\":2,\"input\":{\"action\":\"allow\",\"source\":\"any\",\"protocol\":\"any\",\"port\":\"22\",\"node_id\":2,\"caller_node_id\":1},\"status\":\"succeeded\",\"sequence\":2,\"current_step\":null,\"failed_step\":null,\"error_code\":null,\"result\":{\"backend\":\"active\",\"skipped\":\"firewall.rule_exists\"},\"cancel_requested\":false,\"attempts\":0,\"triggered_by\":\"operator\",\"caller_node_id\":1,\"caller_node_name\":null,\"created_at\":\"2026-12-01T11:44:10+00:00\",\"started_at\":\"2026-12-01T11:44:10+00:00\",\"finished_at\":\"2026-12-01T11:44:10+00:00\",\"poll_after_seconds\":null,\"assistance\":null,\"error\":null,\"current_step_started_at\":null,\"current_step_observed_at\":null,\"ready_at\":null,\"overdue_since\":null,\"hold_wait_reason\":null},\"meta\":{\"request_id\":\"bbbaad16-3edd-4c72-a237-61d87bb1143f\"}}\n202",
+      "protected-ssh-mcp": "false {\"data\":{\"id\":5,\"kind\":\"firewall.allow\",\"target_type\":\"node_firewall\",\"target_id\":2,\"input\":{\"action\":\"allow\",\"source\":\"any\",\"protocol\":\"tcp\",\"port\":\"2222\",\"node_id\":2,\"caller_node_id\":1},\"status\":\"succeeded\",\"sequence\":2,\"current_step\":null,\"failed_step\":null,\"error_code\":null,\"result\":{\"backend\":\"active\",\"skipped\":\"firewall.rule_exists\"},\"cancel_requested\":false,\"attempts\":0,\"triggered_by\":\"operator\",\"caller_node_id\":1,\"caller_node_name\":null,\"created_at\":\"2026-12-01T11:44:11+00:00\",\"started_at\":\"2026-12-01T11:44:11+00:00\",\"finished_at\":\"2026-12-01T11:44:11+00:00\",\"poll_after_seconds\":null,\"assistance\":null,\"error\":null,\"current_step_started_at\":null,\"current_step_observed_at\":null,\"ready_at\":null,\"overdue_since\":null,\"hold_wait_reason\":null},\"meta\":{\"request_id\":\"087910d5-bfca-48cb-a4bf-256525f5fc3d\"}}"
+     }
+    },
+    {
+     "step": "protected-ssh",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"protected-ssh-http\"].outputs.stdout.trim().endsWith(\"\\n202\") && steps[\"protected-ssh-http\"].outputs.stdout.trim().contains('\"status\":\"succeeded\",\"sequence\":2,') && steps[\"protected-ssh-http\"].outputs.stdout.trim().contains('\"result\":{\"backend\":\"active\",\"skipped\":\"firewall.rule_exists\"}') && steps[\"protected-ssh-mcp\"].outputs.stdout.trim().startsWith('false {\"data\":{\"id\":') && steps[\"protected-ssh-mcp\"].outputs.stdout.trim().split('\"status\":')[1].startsWith('\"succeeded\"') && steps[\"protected-ssh-mcp\"].outputs.stdout.trim().contains('\"skipped\":\"firewall.rule_exists\"') && steps[\"protected-ssh-replay\"].outputs.stdout.trim().startsWith('false {\"data\":{\"id\":' + steps[\"protected-ssh-mcp\"].outputs.stdout.trim().split('\"id\":')[1].split(\",\")[0] + \",\") && steps[\"protected-ssh-after\"].outputs.stdout.trim() == \"0:0:2\\n\" + steps[\"protected-ssh-before\"].outputs.stdout.trim()",
+     "observed": {
+      "protected-ssh-after": "0:0:2\norders=2",
+      "protected-ssh-before": "orders=2",
+      "protected-ssh-http": "{\"data\":{\"id\":4,\"kind\":\"firewall.allow\",\"target_type\":\"node_firewall\",\"target_id\":2,\"input\":{\"action\":\"allow\",\"source\":\"any\",\"protocol\":\"any\",\"port\":\"22\",\"node_id\":2,\"caller_node_id\":1},\"status\":\"succeeded\",\"sequence\":2,\"current_step\":null,\"failed_step\":null,\"error_code\":null,\"result\":{\"backend\":\"active\",\"skipped\":\"firewall.rule_exists\"},\"cancel_requested\":false,\"attempts\":0,\"triggered_by\":\"operator\",\"caller_node_id\":1,\"caller_node_name\":null,\"created_at\":\"2026-12-01T11:44:10+00:00\",\"started_at\":\"2026-12-01T11:44:10+00:00\",\"finished_at\":\"2026-12-01T11:44:10+00:00\",\"poll_after_seconds\":null,\"assistance\":null,\"error\":null,\"current_step_started_at\":null,\"current_step_observed_at\":null,\"ready_at\":null,\"overdue_since\":null,\"hold_wait_reason\":null},\"meta\":{\"request_id\":\"bbbaad16-3edd-4c72-a237-61d87bb1143f\"}}\n202",
+      "protected-ssh-mcp": "false {\"data\":{\"id\":5,\"kind\":\"firewall.allow\",\"target_type\":\"node_firewall\",\"target_id\":2,\"input\":{\"action\":\"allow\",\"source\":\"any\",\"protocol\":\"tcp\",\"port\":\"2222\",\"node_id\":2,\"caller_node_id\":1},\"status\":\"succeeded\",\"sequence\":2,\"current_step\":null,\"failed_step\":null,\"error_code\":null,\"result\":{\"backend\":\"active\",\"skipped\":\"firewall.rule_exists\"},\"cancel_requested\":false,\"attempts\":0,\"triggered_by\":\"operator\",\"caller_node_id\":1,\"caller_node_name\":null,\"created_at\":\"2026-12-01T11:44:11+00:00\",\"started_at\":\"2026-12-01T11:44:11+00:00\",\"finished_at\":\"2026-12-01T11:44:11+00:00\",\"poll_after_seconds\":null,\"assistance\":null,\"error\":null,\"current_step_started_at\":null,\"current_step_observed_at\":null,\"ready_at\":null,\"overdue_since\":null,\"hold_wait_reason\":null},\"meta\":{\"request_id\":\"087910d5-bfca-48cb-a4bf-256525f5fc3d\"}}",
+      "protected-ssh-replay": "false {\"data\":{\"id\":5,\"kind\":\"firewall.allow\",\"target_type\":\"node_firewall\",\"target_id\":2,\"input\":{\"action\":\"allow\",\"source\":\"any\",\"protocol\":\"tcp\",\"port\":\"2222\",\"node_id\":2,\"caller_node_id\":1},\"status\":\"succeeded\",\"sequence\":2,\"current_step\":null,\"failed_step\":null,\"error_code\":null,\"result\":{\"backend\":\"active\",\"skipped\":\"firewall.rule_exists\"},\"cancel_requested\":false,\"attempts\":0,\"triggered_by\":\"operator\",\"caller_node_id\":1,\"caller_node_name\":\"spike-gateway\",\"created_at\":\"2026-12-01T11:44:11+00:00\",\"started_at\":\"2026-12-01T11:44:11+00:00\",\"finished_at\":\"2026-12-01T11:44:11+00:00\",\"poll_after_seconds\":null,\"assistance\":null,\"error\":null,\"current_step_started_at\":null,\"current_step_observed_at\":null,\"ready_at\":null,\"overdue_since\":null,\"hold_wait_reason\":null},\"meta\":{\"request_id\":\"c7f5d684-d728-47cc-b91b-b3af2df2c953\"}}"
+     }
+    }
+   ],
+   "proof_commit": "6442d68d60763470bb2fb8aa108b88ed6f277afc",
+   "binary_build_commit": "8d12a786d317ed5ed0b9ad7d523fbb85e16ef377",
+   "chart": {
+    "path": "docs/cli/firewall/allow.mmd",
+    "blob": "bea4977e813645b848bdd7b9261a7bfefee3e974"
+   },
+   "scope": "firewall.allow on the isolated Rust Gateway spike (laravel-rust) with the real Orbit executor; PHP Gateway not exercised; one disposable namespaced fixture per workflow run",
+   "locator": {
+    "host": "nested-gateway container of Orbit instance 4225 (project 78), user orbit, Swamp 20261114.210101.0-sha.537e03d1",
+    "run_record": "/home/orbit/fw-proof/repo/.swamp/workflow-runs/efaf0ae3-b135-4446-83ec-5ba471b6ccaf/workflow-run-c84b868c-0eb8-4bb2-9291-ff9585bc842f.yaml",
+    "history": "swamp workflow history get c84b868c-0eb8-4bb2-9291-ff9585bc842f --json"
+   }
+  },
+  {
+   "case": "invalid-input",
+   "status": "passed",
+   "workflowId": "efaf0ae3-b135-4446-83ec-5ba471b6ccaf",
+   "workflowName": "fw-proof-admission",
+   "runId": "c84b868c-0eb8-4bb2-9291-ff9585bc842f",
+   "parentRun": {
+    "workflowId": "a1c8f65c-a090-4141-84a8-44c410e13e8f",
+    "workflowName": "fw-proof-all",
+    "runId": "efb4b6db-511d-459b-abfd-6a99154db78a",
+    "stepName": "admission"
+   },
+   "job": "invalid-input",
+   "startedAt": "2026-12-01T11:43:56.347Z",
+   "completedAt": "2026-12-01T11:44:27.572Z",
+   "inputs": {
+    "fixture": "adm-b1",
+    "fx": "/home/orbit/fw-proof/fixture/fx"
+   },
+   "job_status": "succeeded",
+   "step_statuses": {
+    "invalid-input-before": "succeeded",
+    "invalid-input-http": "succeeded",
+    "invalid-input-mcp": "succeeded",
+    "invalid-input-after": "succeeded",
+    "invalid-input": "succeeded"
+   },
+   "verdicts": [
+    {
+     "step": "invalid-input",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"invalid-input-http\"].outputs.stdout.trim().endsWith(\"\\n422\") && steps[\"invalid-input-http\"].outputs.stdout.trim().startsWith('{\"error\":{\"code\":\"validation.failed\"') && steps[\"invalid-input-http\"].outputs.stdout.trim().contains('\"details\":{\"protocol\":[\"The selected protocol is invalid.\"],\"port\":[\"The port must be from 1 to 65535 or an ordered bounded range.\"]}') && steps[\"invalid-input-mcp\"].outputs.stdout.trim().startsWith('true {\"status\":422,\"error\":{\"code\":\"validation.failed\"') && steps[\"invalid-input-mcp\"].outputs.stdout.trim().contains('\"details\":{\"protocol\":[\"The selected protocol is invalid.\"],\"port\":[\"The port must be from 1 to 65535 or an ordered bounded range.\"]}') && steps[\"invalid-input-after\"].outputs.stdout.trim() == steps[\"invalid-input-before\"].outputs.stdout.trim()",
+     "observed": {
+      "invalid-input-after": "ops=5 rules=2 steps=2\norders=2",
+      "invalid-input-before": "ops=5 rules=2 steps=2\norders=2",
+      "invalid-input-http": "{\"error\":{\"code\":\"validation.failed\",\"message\":\"The request data is invalid.\",\"details\":{\"protocol\":[\"The selected protocol is invalid.\"],\"port\":[\"The port must be from 1 to 65535 or an ordered bounded range.\"]}}}\n422",
+      "invalid-input-mcp": "true {\"status\":422,\"error\":{\"code\":\"validation.failed\",\"message\":\"The request data is invalid.\",\"details\":{\"protocol\":[\"The selected protocol is invalid.\"],\"port\":[\"The port must be from 1 to 65535 or an ordered bounded range.\"]}}}"
+     }
+    }
+   ],
+   "proof_commit": "6442d68d60763470bb2fb8aa108b88ed6f277afc",
+   "binary_build_commit": "8d12a786d317ed5ed0b9ad7d523fbb85e16ef377",
+   "chart": {
+    "path": "docs/cli/firewall/allow.mmd",
+    "blob": "bea4977e813645b848bdd7b9261a7bfefee3e974"
+   },
+   "scope": "firewall.allow on the isolated Rust Gateway spike (laravel-rust) with the real Orbit executor; PHP Gateway not exercised; one disposable namespaced fixture per workflow run",
+   "locator": {
+    "host": "nested-gateway container of Orbit instance 4225 (project 78), user orbit, Swamp 20261114.210101.0-sha.537e03d1",
+    "run_record": "/home/orbit/fw-proof/repo/.swamp/workflow-runs/efaf0ae3-b135-4446-83ec-5ba471b6ccaf/workflow-run-c84b868c-0eb8-4bb2-9291-ff9585bc842f.yaml",
+    "history": "swamp workflow history get c84b868c-0eb8-4bb2-9291-ff9585bc842f --json"
+   }
+  },
+  {
+   "case": "malformed-key",
+   "status": "passed",
+   "workflowId": "efaf0ae3-b135-4446-83ec-5ba471b6ccaf",
+   "workflowName": "fw-proof-admission",
+   "runId": "c84b868c-0eb8-4bb2-9291-ff9585bc842f",
+   "parentRun": {
+    "workflowId": "a1c8f65c-a090-4141-84a8-44c410e13e8f",
+    "workflowName": "fw-proof-all",
+    "runId": "efb4b6db-511d-459b-abfd-6a99154db78a",
+    "stepName": "admission"
+   },
+   "job": "malformed-key",
+   "startedAt": "2026-12-01T11:43:56.347Z",
+   "completedAt": "2026-12-01T11:44:27.572Z",
+   "inputs": {
+    "fixture": "adm-b1",
+    "fx": "/home/orbit/fw-proof/fixture/fx"
+   },
+   "job_status": "succeeded",
+   "step_statuses": {
+    "malformed-key-before": "succeeded",
+    "malformed-key-http": "succeeded",
+    "malformed-key-mcp": "succeeded",
+    "malformed-key-after": "succeeded",
+    "malformed-key": "succeeded"
+   },
+   "verdicts": [
+    {
+     "step": "malformed-key",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"malformed-key-http\"].outputs.stdout.trim().endsWith(\"\\n422\") && steps[\"malformed-key-http\"].outputs.stdout.trim().startsWith('{\"error\":{\"code\":\"validation.failed\"') && steps[\"malformed-key-http\"].outputs.stdout.trim().contains('\"details\":{\"Idempotency-Key\":[') && steps[\"malformed-key-mcp\"].outputs.stdout.trim().startsWith('true {\"status\":422,\"error\":{\"code\":\"validation.failed\"') && steps[\"malformed-key-mcp\"].outputs.stdout.trim().contains('\"details\":{\"Idempotency-Key\":[') && steps[\"malformed-key-after\"].outputs.stdout.trim() == steps[\"malformed-key-before\"].outputs.stdout.trim()",
+     "observed": {
+      "malformed-key-after": "ops=5 rules=2 steps=2\norders=2",
+      "malformed-key-before": "ops=5 rules=2 steps=2\norders=2",
+      "malformed-key-http": "{\"error\":{\"code\":\"validation.failed\",\"message\":\"The request data is invalid.\",\"details\":{\"Idempotency-Key\":[\"The Idempotency-Key header must have 1 to 128 characters from A-Z a-z 0-9 . _ : -.\"]}}}\n422",
+      "malformed-key-mcp": "true {\"status\":422,\"error\":{\"code\":\"validation.failed\",\"message\":\"The request data is invalid.\",\"details\":{\"Idempotency-Key\":[\"The Idempotency-Key header must have 1 to 128 characters from A-Z a-z 0-9 . _ : -.\"]}}}"
+     }
+    }
+   ],
+   "proof_commit": "6442d68d60763470bb2fb8aa108b88ed6f277afc",
+   "binary_build_commit": "8d12a786d317ed5ed0b9ad7d523fbb85e16ef377",
+   "chart": {
+    "path": "docs/cli/firewall/allow.mmd",
+    "blob": "bea4977e813645b848bdd7b9261a7bfefee3e974"
+   },
+   "scope": "firewall.allow on the isolated Rust Gateway spike (laravel-rust) with the real Orbit executor; PHP Gateway not exercised; one disposable namespaced fixture per workflow run",
+   "locator": {
+    "host": "nested-gateway container of Orbit instance 4225 (project 78), user orbit, Swamp 20261114.210101.0-sha.537e03d1",
+    "run_record": "/home/orbit/fw-proof/repo/.swamp/workflow-runs/efaf0ae3-b135-4446-83ec-5ba471b6ccaf/workflow-run-c84b868c-0eb8-4bb2-9291-ff9585bc842f.yaml",
+    "history": "swamp workflow history get c84b868c-0eb8-4bb2-9291-ff9585bc842f --json"
+   }
+  },
+  {
+   "case": "unsupported-node",
+   "status": "passed",
+   "workflowId": "efaf0ae3-b135-4446-83ec-5ba471b6ccaf",
+   "workflowName": "fw-proof-admission",
+   "runId": "c84b868c-0eb8-4bb2-9291-ff9585bc842f",
+   "parentRun": {
+    "workflowId": "a1c8f65c-a090-4141-84a8-44c410e13e8f",
+    "workflowName": "fw-proof-all",
+    "runId": "efb4b6db-511d-459b-abfd-6a99154db78a",
+    "stepName": "admission"
+   },
+   "job": "unsupported-node",
+   "startedAt": "2026-12-01T11:43:56.347Z",
+   "completedAt": "2026-12-01T11:44:27.572Z",
+   "inputs": {
+    "fixture": "adm-b1",
+    "fx": "/home/orbit/fw-proof/fixture/fx"
+   },
+   "job_status": "succeeded",
+   "step_statuses": {
+    "unsupported-node-before": "succeeded",
+    "unsupported-node-http": "succeeded",
+    "unsupported-node-mcp": "succeeded",
+    "unsupported-node-after": "succeeded",
+    "unsupported-node": "succeeded"
+   },
+   "verdicts": [
+    {
+     "step": "unsupported-node",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"unsupported-node-http\"].outputs.stdout.trim().endsWith(\"\\n422\") && steps[\"unsupported-node-http\"].outputs.stdout.trim().startsWith('{\"error\":{\"code\":\"firewall.platform_unsupported\"') && steps[\"unsupported-node-mcp\"].outputs.stdout.trim().startsWith('true {\"status\":422,\"error\":{\"code\":\"firewall.platform_unsupported\"') && steps[\"unsupported-node-after\"].outputs.stdout.trim() == steps[\"unsupported-node-before\"].outputs.stdout.trim()",
+     "observed": {
+      "unsupported-node-after": "ops=5 rules=2 steps=2\norders=2",
+      "unsupported-node-before": "ops=5 rules=2 steps=2\norders=2",
+      "unsupported-node-http": "{\"error\":{\"code\":\"firewall.platform_unsupported\",\"message\":\"Firewall rules require a Linux node.\",\"details\":{\"step\":\"platform\"}}}\n422",
+      "unsupported-node-mcp": "true {\"status\":422,\"error\":{\"code\":\"firewall.platform_unsupported\",\"message\":\"Firewall rules require a Linux node.\",\"details\":{\"step\":\"platform\"}}}"
+     }
+    }
+   ],
+   "proof_commit": "6442d68d60763470bb2fb8aa108b88ed6f277afc",
+   "binary_build_commit": "8d12a786d317ed5ed0b9ad7d523fbb85e16ef377",
+   "chart": {
+    "path": "docs/cli/firewall/allow.mmd",
+    "blob": "bea4977e813645b848bdd7b9261a7bfefee3e974"
+   },
+   "scope": "firewall.allow on the isolated Rust Gateway spike (laravel-rust) with the real Orbit executor; PHP Gateway not exercised; one disposable namespaced fixture per workflow run",
+   "locator": {
+    "host": "nested-gateway container of Orbit instance 4225 (project 78), user orbit, Swamp 20261114.210101.0-sha.537e03d1",
+    "run_record": "/home/orbit/fw-proof/repo/.swamp/workflow-runs/efaf0ae3-b135-4446-83ec-5ba471b6ccaf/workflow-run-c84b868c-0eb8-4bb2-9291-ff9585bc842f.yaml",
+    "history": "swamp workflow history get c84b868c-0eb8-4bb2-9291-ff9585bc842f --json"
+   }
+  },
+  {
+   "case": "missing-grant",
+   "status": "passed",
+   "workflowId": "efaf0ae3-b135-4446-83ec-5ba471b6ccaf",
+   "workflowName": "fw-proof-admission",
+   "runId": "c84b868c-0eb8-4bb2-9291-ff9585bc842f",
+   "parentRun": {
+    "workflowId": "a1c8f65c-a090-4141-84a8-44c410e13e8f",
+    "workflowName": "fw-proof-all",
+    "runId": "efb4b6db-511d-459b-abfd-6a99154db78a",
+    "stepName": "admission"
+   },
+   "job": "missing-grant",
+   "startedAt": "2026-12-01T11:43:56.347Z",
+   "completedAt": "2026-12-01T11:44:27.572Z",
+   "inputs": {
+    "fixture": "adm-b1",
+    "fx": "/home/orbit/fw-proof/fixture/fx"
+   },
+   "job_status": "succeeded",
+   "step_statuses": {
+    "missing-grant-before": "succeeded",
+    "missing-grant-http": "succeeded",
+    "missing-grant-mcp": "succeeded",
+    "missing-grant-after": "succeeded",
+    "missing-grant": "succeeded"
+   },
+   "verdicts": [
+    {
+     "step": "missing-grant",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"missing-grant-http\"].outputs.stdout.trim().endsWith(\"\\n403\") && steps[\"missing-grant-http\"].outputs.stdout.trim().startsWith('{\"error\":{\"code\":\"node_access.required\"') && steps[\"missing-grant-mcp\"].outputs.stdout.trim().startsWith('true {\"status\":403,\"error\":{\"code\":\"node_access.required\"') && steps[\"missing-grant-after\"].outputs.stdout.trim() == steps[\"missing-grant-before\"].outputs.stdout.trim()",
+     "observed": {
+      "missing-grant-after": "ops=5 rules=2 steps=2\norders=2",
+      "missing-grant-before": "ops=5 rules=2 steps=2\norders=2",
+      "missing-grant-http": "{\"error\":{\"code\":\"node_access.required\",\"message\":\"Node access is required.\",\"details\":{\"consumer_node\":{\"id\":4,\"name\":\"spike-outsider\"},\"serving_node\":{\"id\":2,\"name\":\"spike-fw-target\"}}}}\n403",
+      "missing-grant-mcp": "true {\"status\":403,\"error\":{\"code\":\"node_access.required\",\"message\":\"Node access is required.\",\"details\":{\"consumer_node\":{\"id\":4,\"name\":\"spike-outsider\"},\"serving_node\":{\"id\":2,\"name\":\"spike-fw-target\"}}}}"
+     }
+    }
+   ],
+   "proof_commit": "6442d68d60763470bb2fb8aa108b88ed6f277afc",
+   "binary_build_commit": "8d12a786d317ed5ed0b9ad7d523fbb85e16ef377",
+   "chart": {
+    "path": "docs/cli/firewall/allow.mmd",
+    "blob": "bea4977e813645b848bdd7b9261a7bfefee3e974"
+   },
+   "scope": "firewall.allow on the isolated Rust Gateway spike (laravel-rust) with the real Orbit executor; PHP Gateway not exercised; one disposable namespaced fixture per workflow run",
+   "locator": {
+    "host": "nested-gateway container of Orbit instance 4225 (project 78), user orbit, Swamp 20261114.210101.0-sha.537e03d1",
+    "run_record": "/home/orbit/fw-proof/repo/.swamp/workflow-runs/efaf0ae3-b135-4446-83ec-5ba471b6ccaf/workflow-run-c84b868c-0eb8-4bb2-9291-ff9585bc842f.yaml",
+    "history": "swamp workflow history get c84b868c-0eb8-4bb2-9291-ff9585bc842f --json"
+   }
+  },
+  {
+   "case": "conflicting-rule",
+   "status": "passed",
+   "workflowId": "efaf0ae3-b135-4446-83ec-5ba471b6ccaf",
+   "workflowName": "fw-proof-admission",
+   "runId": "c84b868c-0eb8-4bb2-9291-ff9585bc842f",
+   "parentRun": {
+    "workflowId": "a1c8f65c-a090-4141-84a8-44c410e13e8f",
+    "workflowName": "fw-proof-all",
+    "runId": "efb4b6db-511d-459b-abfd-6a99154db78a",
+    "stepName": "admission"
+   },
+   "job": "conflicting-rule",
+   "startedAt": "2026-12-01T11:43:56.347Z",
+   "completedAt": "2026-12-01T11:44:27.572Z",
+   "inputs": {
+    "fixture": "adm-b1",
+    "fx": "/home/orbit/fw-proof/fixture/fx"
+   },
+   "job_status": "succeeded",
+   "step_statuses": {
+    "conflicting-rule-before": "succeeded",
+    "conflicting-rule-http": "succeeded",
+    "conflicting-rule-mcp": "succeeded",
+    "conflicting-rule-after": "succeeded",
+    "conflicting-rule": "succeeded"
+   },
+   "verdicts": [
+    {
+     "step": "conflicting-rule",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"conflicting-rule-http\"].outputs.stdout.trim().endsWith(\"\\n409\") && steps[\"conflicting-rule-http\"].outputs.stdout.trim().startsWith('{\"error\":{\"code\":\"firewall.rule_conflict\"') && steps[\"conflicting-rule-mcp\"].outputs.stdout.trim().startsWith('true {\"status\":409,\"error\":{\"code\":\"firewall.rule_conflict\"') && steps[\"conflicting-rule-after\"].outputs.stdout.trim() == steps[\"conflicting-rule-before\"].outputs.stdout.trim()",
+     "observed": {
+      "conflicting-rule-after": "ops=5 rules=2 steps=2\norders=2",
+      "conflicting-rule-before": "ops=5 rules=2 steps=2\norders=2",
+      "conflicting-rule-http": "{\"error\":{\"code\":\"firewall.rule_conflict\",\"message\":\"Node [spike-fw-target] already has a deny rule for 9000/tcp from any.\",\"details\":{}}}\n409",
+      "conflicting-rule-mcp": "true {\"status\":409,\"error\":{\"code\":\"firewall.rule_conflict\",\"message\":\"Node [spike-fw-target] already has a deny rule for 9000/tcp from any.\",\"details\":{}}}"
+     }
+    }
+   ],
+   "proof_commit": "6442d68d60763470bb2fb8aa108b88ed6f277afc",
+   "binary_build_commit": "8d12a786d317ed5ed0b9ad7d523fbb85e16ef377",
+   "chart": {
+    "path": "docs/cli/firewall/allow.mmd",
+    "blob": "bea4977e813645b848bdd7b9261a7bfefee3e974"
+   },
+   "scope": "firewall.allow on the isolated Rust Gateway spike (laravel-rust) with the real Orbit executor; PHP Gateway not exercised; one disposable namespaced fixture per workflow run",
+   "locator": {
+    "host": "nested-gateway container of Orbit instance 4225 (project 78), user orbit, Swamp 20261114.210101.0-sha.537e03d1",
+    "run_record": "/home/orbit/fw-proof/repo/.swamp/workflow-runs/efaf0ae3-b135-4446-83ec-5ba471b6ccaf/workflow-run-c84b868c-0eb8-4bb2-9291-ff9585bc842f.yaml",
+    "history": "swamp workflow history get c84b868c-0eb8-4bb2-9291-ff9585bc842f --json"
+   }
+  },
+  {
+   "case": "overlapping-rule",
+   "status": "passed",
+   "workflowId": "efaf0ae3-b135-4446-83ec-5ba471b6ccaf",
+   "workflowName": "fw-proof-admission",
+   "runId": "c84b868c-0eb8-4bb2-9291-ff9585bc842f",
+   "parentRun": {
+    "workflowId": "a1c8f65c-a090-4141-84a8-44c410e13e8f",
+    "workflowName": "fw-proof-all",
+    "runId": "efb4b6db-511d-459b-abfd-6a99154db78a",
+    "stepName": "admission"
+   },
+   "job": "overlapping-rule",
+   "startedAt": "2026-12-01T11:43:56.347Z",
+   "completedAt": "2026-12-01T11:44:27.572Z",
+   "inputs": {
+    "fixture": "adm-b1",
+    "fx": "/home/orbit/fw-proof/fixture/fx"
+   },
+   "job_status": "succeeded",
+   "step_statuses": {
+    "overlapping-rule-before": "succeeded",
+    "overlapping-rule-http": "succeeded",
+    "overlapping-rule-mcp": "succeeded",
+    "overlapping-rule-after": "succeeded",
+    "overlapping-rule": "succeeded"
+   },
+   "verdicts": [
+    {
+     "step": "overlapping-rule",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"overlapping-rule-http\"].outputs.stdout.trim().endsWith(\"\\n409\") && steps[\"overlapping-rule-http\"].outputs.stdout.trim().startsWith('{\"error\":{\"code\":\"firewall.rule_overlap\"') && steps[\"overlapping-rule-mcp\"].outputs.stdout.trim().startsWith('true {\"status\":409,\"error\":{\"code\":\"firewall.rule_overlap\"') && steps[\"overlapping-rule-after\"].outputs.stdout.trim() == steps[\"overlapping-rule-before\"].outputs.stdout.trim()",
+     "observed": {
+      "overlapping-rule-after": "ops=5 rules=2 steps=2\norders=2",
+      "overlapping-rule-before": "ops=5 rules=2 steps=2\norders=2",
+      "overlapping-rule-http": "{\"error\":{\"code\":\"firewall.rule_overlap\",\"message\":\"Firewall rule 8443/tcp from 10.231.0.1 overlaps 8443/any from 10.231.0.1.\",\"details\":{}}}\n409",
+      "overlapping-rule-mcp": "true {\"status\":409,\"error\":{\"code\":\"firewall.rule_overlap\",\"message\":\"Firewall rule 8443/tcp from 10.231.0.1 overlaps 8443/any from 10.231.0.1.\",\"details\":{}}}"
+     }
+    }
+   ],
+   "proof_commit": "6442d68d60763470bb2fb8aa108b88ed6f277afc",
+   "binary_build_commit": "8d12a786d317ed5ed0b9ad7d523fbb85e16ef377",
+   "chart": {
+    "path": "docs/cli/firewall/allow.mmd",
+    "blob": "bea4977e813645b848bdd7b9261a7bfefee3e974"
+   },
+   "scope": "firewall.allow on the isolated Rust Gateway spike (laravel-rust) with the real Orbit executor; PHP Gateway not exercised; one disposable namespaced fixture per workflow run",
+   "locator": {
+    "host": "nested-gateway container of Orbit instance 4225 (project 78), user orbit, Swamp 20261114.210101.0-sha.537e03d1",
+    "run_record": "/home/orbit/fw-proof/repo/.swamp/workflow-runs/efaf0ae3-b135-4446-83ec-5ba471b6ccaf/workflow-run-c84b868c-0eb8-4bb2-9291-ff9585bc842f.yaml",
+    "history": "swamp workflow history get c84b868c-0eb8-4bb2-9291-ff9585bc842f --json"
+   }
+  },
+  {
+   "case": "busy-node",
+   "status": "passed",
+   "workflowId": "efaf0ae3-b135-4446-83ec-5ba471b6ccaf",
+   "workflowName": "fw-proof-admission",
+   "runId": "c84b868c-0eb8-4bb2-9291-ff9585bc842f",
+   "parentRun": {
+    "workflowId": "a1c8f65c-a090-4141-84a8-44c410e13e8f",
+    "workflowName": "fw-proof-all",
+    "runId": "efb4b6db-511d-459b-abfd-6a99154db78a",
+    "stepName": "admission"
+   },
+   "job": "busy-node",
+   "startedAt": "2026-12-01T11:43:56.347Z",
+   "completedAt": "2026-12-01T11:44:27.572Z",
+   "inputs": {
+    "fixture": "adm-b1",
+    "fx": "/home/orbit/fw-proof/fixture/fx"
+   },
+   "job_status": "succeeded",
+   "step_statuses": {
+    "busy-node-before": "succeeded",
+    "busy-node-http": "succeeded",
+    "busy-node-mcp": "succeeded",
+    "busy-node-after": "succeeded",
+    "busy-node": "succeeded"
+   },
+   "verdicts": [
+    {
+     "step": "busy-node",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"busy-node-http\"].outputs.stdout.trim().endsWith(\"\\n409\") && steps[\"busy-node-http\"].outputs.stdout.trim().startsWith('{\"error\":{\"code\":\"operation.target_busy\"') && steps[\"busy-node-mcp\"].outputs.stdout.trim().startsWith('true {\"status\":409,\"error\":{\"code\":\"operation.target_busy\"') && steps[\"busy-node-after\"].outputs.stdout.trim() == steps[\"busy-node-before\"].outputs.stdout.trim()",
+     "observed": {
+      "busy-node-after": "ops=5 rules=2 steps=2\norders=2",
+      "busy-node-before": "ops=5 rules=2 steps=2\norders=2",
+      "busy-node-http": "{\"error\":{\"code\":\"operation.target_busy\",\"message\":\"Another Operation owns this target.\",\"details\":{}}}\n409",
+      "busy-node-mcp": "true {\"status\":409,\"error\":{\"code\":\"operation.target_busy\",\"message\":\"Another Operation owns this target.\",\"details\":{}}}"
+     }
+    }
+   ],
+   "proof_commit": "6442d68d60763470bb2fb8aa108b88ed6f277afc",
+   "binary_build_commit": "8d12a786d317ed5ed0b9ad7d523fbb85e16ef377",
+   "chart": {
+    "path": "docs/cli/firewall/allow.mmd",
+    "blob": "bea4977e813645b848bdd7b9261a7bfefee3e974"
+   },
+   "scope": "firewall.allow on the isolated Rust Gateway spike (laravel-rust) with the real Orbit executor; PHP Gateway not exercised; one disposable namespaced fixture per workflow run",
+   "locator": {
+    "host": "nested-gateway container of Orbit instance 4225 (project 78), user orbit, Swamp 20261114.210101.0-sha.537e03d1",
+    "run_record": "/home/orbit/fw-proof/repo/.swamp/workflow-runs/efaf0ae3-b135-4446-83ec-5ba471b6ccaf/workflow-run-c84b868c-0eb8-4bb2-9291-ff9585bc842f.yaml",
+    "history": "swamp workflow history get c84b868c-0eb8-4bb2-9291-ff9585bc842f --json"
+   }
+  },
+  {
+   "case": "D1",
+   "status": "passed",
+   "workflowId": "6b7e6340-613c-4a0d-9e5f-2c5f86712407",
+   "workflowName": "fw-proof-recovery",
+   "runId": "84e60391-76fc-4905-8cf8-b0f4302bb8ba",
+   "parentRun": {
+    "workflowId": "a1c8f65c-a090-4141-84a8-44c410e13e8f",
+    "workflowName": "fw-proof-all",
+    "runId": "efb4b6db-511d-459b-abfd-6a99154db78a",
+    "stepName": "recovery"
+   },
+   "job": "D1",
+   "startedAt": "2026-12-01T11:43:56.357Z",
+   "completedAt": "2026-12-01T11:45:19.098Z",
+   "inputs": {
+    "fixture": "rec-b1",
+    "fx": "/home/orbit/fw-proof/fixture/fx"
+   },
+   "job_status": "succeeded",
+   "step_statuses": {
+    "d1-stop-engine": "succeeded",
+    "d1-serve-lost": "succeeded",
+    "d1-post": "succeeded",
+    "d1-op": "succeeded",
+    "d1-committed": "succeeded",
+    "D1a": "succeeded",
+    "d1-settle": "succeeded",
+    "d1-stored-before": "succeeded",
+    "D1b": "succeeded",
+    "d1-barrier-launch": "succeeded",
+    "D1c": "succeeded",
+    "d1-engine": "succeeded",
+    "d1-engine2": "succeeded",
+    "d1-barrier-release": "succeeded",
+    "d1-wait": "succeeded",
+    "d1-republished": "succeeded",
+    "D1d": "succeeded",
+    "d1-taken": "succeeded",
+    "D1e": "succeeded",
+    "d1-won": "succeeded",
+    "D1f": "succeeded",
+    "d1-stop-engine2": "succeeded",
+    "d1-engine-normal": "succeeded",
+    "d1-one-order": "succeeded",
+    "D1g": "succeeded"
+   },
+   "verdicts": [
+    {
+     "step": "D1a",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"d1-committed\"].outputs.stdout.trim() == \"202:queued:queued:engine-\" + steps[\"d1-op\"].outputs.stdout.trim() + \":pending:0:0\"",
+     "observed": {
+      "d1-committed": "202:queued:queued:engine-2:pending:0:0",
+      "d1-op": "2"
+     }
+    },
+    {
+     "step": "D1b",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"d1-stored-before\"].outputs.stdout.trim() == \"0\"",
+     "observed": {
+      "d1-stored-before": "0"
+     }
+    },
+    {
+     "step": "D1c",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"d1-barrier-launch\"].outputs.stdout.trim() == \"ready 2\"",
+     "observed": {
+      "d1-barrier-launch": "ready 2"
+     }
+    },
+    {
+     "step": "D1d",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"d1-republished\"].outputs.stdout.trim() == \"2\"",
+     "observed": {
+      "d1-republished": "2"
+     }
+    },
+    {
+     "step": "D1e",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"d1-taken\"].outputs.stdout.trim() == \"1:2\"",
+     "observed": {
+      "d1-taken": "1:2"
+     }
+    },
+    {
+     "step": "D1f",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"d1-won\"].outputs.stdout.trim() == \"succeeded:1:1:1\"",
+     "observed": {
+      "d1-won": "succeeded:1:1:1"
+     }
+    },
+    {
+     "step": "D1g",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"d1-one-order\"].outputs.stdout.trim() == \"1:0\"",
+     "observed": {
+      "d1-one-order": "1:0"
+     }
+    }
+   ],
+   "proof_commit": "6442d68d60763470bb2fb8aa108b88ed6f277afc",
+   "binary_build_commit": "8d12a786d317ed5ed0b9ad7d523fbb85e16ef377",
+   "chart": {
+    "path": "docs/cli/firewall/allow.mmd",
+    "blob": "bea4977e813645b848bdd7b9261a7bfefee3e974"
+   },
+   "scope": "firewall.allow on the isolated Rust Gateway spike (laravel-rust) with the real Orbit executor; PHP Gateway not exercised; one disposable namespaced fixture per workflow run",
+   "locator": {
+    "host": "nested-gateway container of Orbit instance 4225 (project 78), user orbit, Swamp 20261114.210101.0-sha.537e03d1",
+    "run_record": "/home/orbit/fw-proof/repo/.swamp/workflow-runs/6b7e6340-613c-4a0d-9e5f-2c5f86712407/workflow-run-84e60391-76fc-4905-8cf8-b0f4302bb8ba.yaml",
+    "history": "swamp workflow history get 84e60391-76fc-4905-8cf8-b0f4302bb8ba --json"
+   }
+  },
+  {
+   "case": "D2",
+   "status": "passed",
+   "workflowId": "6b7e6340-613c-4a0d-9e5f-2c5f86712407",
+   "workflowName": "fw-proof-recovery",
+   "runId": "84e60391-76fc-4905-8cf8-b0f4302bb8ba",
+   "parentRun": {
+    "workflowId": "a1c8f65c-a090-4141-84a8-44c410e13e8f",
+    "workflowName": "fw-proof-all",
+    "runId": "efb4b6db-511d-459b-abfd-6a99154db78a",
+    "stepName": "recovery"
+   },
+   "job": "D2",
+   "startedAt": "2026-12-01T11:43:56.357Z",
+   "completedAt": "2026-12-01T11:45:19.098Z",
+   "inputs": {
+    "fixture": "rec-b1",
+    "fx": "/home/orbit/fw-proof/fixture/fx"
+   },
+   "job_status": "succeeded",
+   "step_statuses": {
+    "d2-serve-acklost": "succeeded",
+    "d2-post": "succeeded",
+    "D2a": "succeeded",
+    "d2-op": "succeeded",
+    "d2-wait": "succeeded",
+    "d2-stored-once": "succeeded",
+    "D2b": "succeeded",
+    "d2-replay-same": "succeeded",
+    "d2-replay-new": "succeeded",
+    "d2-settle": "succeeded",
+    "d2-replays": "succeeded",
+    "D2c": "succeeded",
+    "d2-one-order": "succeeded",
+    "D2d": "succeeded"
+   },
+   "verdicts": [
+    {
+     "step": "D2a",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"d2-post\"].outputs.stdout.trim().split(\" \")[0] == \"202\"",
+     "observed": {
+      "d2-post": "202 {\"data\":{\"id\":3,\"kind\":\"firewall.allow\",\"target_type\":\"node_firewall\",\"target_id\":2,\"input\":{\"rule_id\":3,\"label\":null,\"action\":\"allow\",\"source\":\"10.231.0.1\",\"protocol\":\"tcp\",\"port\":\"9202\",\"node_id\":2,\"caller_node_id\":1,\"firewall\":{\"rule\":{\"node_id\":2,\"action\":\"allow\",\"port\":\"9202\",\"protocol\":\"tcp\",\"source\":\"10.231.0.1\",\"comment\":\"orbit\",\"retain\":false},\"ensure\":\"present\"}},\"status\":\"queued\",\"sequence\":1,\"current_step\":null,\"failed_step\":null,\"error_code\":null,\"result\":null,\"cancel_requested\":false,\"attempts\":0,\"triggered_by\":\"operator\",\"caller_node_id\":1,\"caller_node_name\":null,\"created_at\":\"2026-12-01T11:44:17+00:00\",\"started_at\":null,\"finished_at\":null,\"poll_after_seconds\":2,\"assistance\":null,\"error\":null,\"current_step_started_at\":null,\"current_step_observed_at\":null,\"ready_at\":null,\"overdue_since\":null,\"hold_wait_reason\":null},\"meta\":{\"request_id\":\"a13a4acc-cbae-4a19-8d5f-cf034f837aae\"}}"
+     }
+    },
+    {
+     "step": "D2b",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"d2-stored-once\"].outputs.stdout.trim() == \"succeeded:1:1\"",
+     "observed": {
+      "d2-stored-once": "succeeded:1:1"
+     }
+    },
+    {
+     "step": "D2c",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"d2-replays\"].outputs.stdout.trim() == \"2:1:done:1:0:4\"",
+     "observed": {
+      "d2-replays": "2:1:done:1:0:4"
+     }
+    },
+    {
+     "step": "D2d",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"d2-one-order\"].outputs.stdout.trim() == \"1:0\"",
+     "observed": {
+      "d2-one-order": "1:0"
+     }
+    }
+   ],
+   "proof_commit": "6442d68d60763470bb2fb8aa108b88ed6f277afc",
+   "binary_build_commit": "8d12a786d317ed5ed0b9ad7d523fbb85e16ef377",
+   "chart": {
+    "path": "docs/cli/firewall/allow.mmd",
+    "blob": "bea4977e813645b848bdd7b9261a7bfefee3e974"
+   },
+   "scope": "firewall.allow on the isolated Rust Gateway spike (laravel-rust) with the real Orbit executor; PHP Gateway not exercised; one disposable namespaced fixture per workflow run",
+   "locator": {
+    "host": "nested-gateway container of Orbit instance 4225 (project 78), user orbit, Swamp 20261114.210101.0-sha.537e03d1",
+    "run_record": "/home/orbit/fw-proof/repo/.swamp/workflow-runs/6b7e6340-613c-4a0d-9e5f-2c5f86712407/workflow-run-84e60391-76fc-4905-8cf8-b0f4302bb8ba.yaml",
+    "history": "swamp workflow history get 84e60391-76fc-4905-8cf8-b0f4302bb8ba --json"
+   }
+  },
+  {
+   "case": "D3",
+   "status": "passed",
+   "workflowId": "6b7e6340-613c-4a0d-9e5f-2c5f86712407",
+   "workflowName": "fw-proof-recovery",
+   "runId": "84e60391-76fc-4905-8cf8-b0f4302bb8ba",
+   "parentRun": {
+    "workflowId": "a1c8f65c-a090-4141-84a8-44c410e13e8f",
+    "workflowName": "fw-proof-all",
+    "runId": "efb4b6db-511d-459b-abfd-6a99154db78a",
+    "stepName": "recovery"
+   },
+   "job": "D3",
+   "startedAt": "2026-12-01T11:43:56.357Z",
+   "completedAt": "2026-12-01T11:45:19.098Z",
+   "inputs": {
+    "fixture": "rec-b1",
+    "fx": "/home/orbit/fw-proof/fixture/fx"
+   },
+   "job_status": "succeeded",
+   "step_statuses": {
+    "d3-serve-crash": "succeeded",
+    "d3-post": "succeeded",
+    "d3-settle": "succeeded",
+    "d3-op": "succeeded",
+    "d3-crashed": "succeeded",
+    "D3a": "succeeded",
+    "d3-serve": "succeeded",
+    "d3-wait": "succeeded",
+    "d3-retry": "succeeded",
+    "d3-recovered": "succeeded",
+    "D3b": "succeeded",
+    "d3-one-order": "succeeded",
+    "D3c": "succeeded"
+   },
+   "verdicts": [
+    {
+     "step": "D3a",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"d3-crashed\"].outputs.stdout.trim() == \"000:dead:queued:engine-\" + steps[\"d3-op\"].outputs.stdout.trim() + \":pending:0:0\"",
+     "observed": {
+      "d3-crashed": "000:dead:queued:engine-4:pending:0:0",
+      "d3-op": "4"
+     }
+    },
+    {
+     "step": "D3b",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"d3-recovered\"].outputs.stdout.trim() == \"succeeded:1:1:202:\" + steps[\"d3-op\"].outputs.stdout.trim()",
+     "observed": {
+      "d3-op": "4",
+      "d3-recovered": "succeeded:1:1:202:4"
+     }
+    },
+    {
+     "step": "D3c",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"d3-one-order\"].outputs.stdout.trim() == \"1:0\"",
+     "observed": {
+      "d3-one-order": "1:0"
+     }
+    }
+   ],
+   "proof_commit": "6442d68d60763470bb2fb8aa108b88ed6f277afc",
+   "binary_build_commit": "8d12a786d317ed5ed0b9ad7d523fbb85e16ef377",
+   "chart": {
+    "path": "docs/cli/firewall/allow.mmd",
+    "blob": "bea4977e813645b848bdd7b9261a7bfefee3e974"
+   },
+   "scope": "firewall.allow on the isolated Rust Gateway spike (laravel-rust) with the real Orbit executor; PHP Gateway not exercised; one disposable namespaced fixture per workflow run",
+   "locator": {
+    "host": "nested-gateway container of Orbit instance 4225 (project 78), user orbit, Swamp 20261114.210101.0-sha.537e03d1",
+    "run_record": "/home/orbit/fw-proof/repo/.swamp/workflow-runs/6b7e6340-613c-4a0d-9e5f-2c5f86712407/workflow-run-84e60391-76fc-4905-8cf8-b0f4302bb8ba.yaml",
+    "history": "swamp workflow history get 84e60391-76fc-4905-8cf8-b0f4302bb8ba --json"
+   }
+  },
+  {
+   "case": "D4",
+   "status": "passed",
+   "workflowId": "6b7e6340-613c-4a0d-9e5f-2c5f86712407",
+   "workflowName": "fw-proof-recovery",
+   "runId": "84e60391-76fc-4905-8cf8-b0f4302bb8ba",
+   "parentRun": {
+    "workflowId": "a1c8f65c-a090-4141-84a8-44c410e13e8f",
+    "workflowName": "fw-proof-all",
+    "runId": "efb4b6db-511d-459b-abfd-6a99154db78a",
+    "stepName": "recovery"
+   },
+   "job": "D4",
+   "startedAt": "2026-12-01T11:43:56.357Z",
+   "completedAt": "2026-12-01T11:45:19.098Z",
+   "inputs": {
+    "fixture": "rec-b1",
+    "fx": "/home/orbit/fw-proof/fixture/fx"
+   },
+   "job_status": "succeeded",
+   "step_statuses": {
+    "d4-serve-crash": "succeeded",
+    "d4-post": "succeeded",
+    "d4-op": "succeeded",
+    "d4-crashed": "succeeded",
+    "D4a": "succeeded",
+    "d4-serve": "succeeded",
+    "d4-wait": "succeeded",
+    "d4-retry": "succeeded",
+    "d4-went-on": "succeeded",
+    "D4b": "succeeded",
+    "d4-one-order": "succeeded",
+    "D4c": "succeeded"
+   },
+   "verdicts": [
+    {
+     "step": "D4a",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"d4-crashed\"].outputs.stdout.trim() == \"000:dead\"",
+     "observed": {
+      "d4-crashed": "000:dead"
+     }
+    },
+    {
+     "step": "D4b",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"d4-went-on\"].outputs.stdout.trim() == \"succeeded:1:1:202:\" + steps[\"d4-op\"].outputs.stdout.trim()",
+     "observed": {
+      "d4-op": "5",
+      "d4-went-on": "succeeded:1:1:202:5"
+     }
+    },
+    {
+     "step": "D4c",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"d4-one-order\"].outputs.stdout.trim() == \"1:0\"",
+     "observed": {
+      "d4-one-order": "1:0"
+     }
+    }
+   ],
+   "proof_commit": "6442d68d60763470bb2fb8aa108b88ed6f277afc",
+   "binary_build_commit": "8d12a786d317ed5ed0b9ad7d523fbb85e16ef377",
+   "chart": {
+    "path": "docs/cli/firewall/allow.mmd",
+    "blob": "bea4977e813645b848bdd7b9261a7bfefee3e974"
+   },
+   "scope": "firewall.allow on the isolated Rust Gateway spike (laravel-rust) with the real Orbit executor; PHP Gateway not exercised; one disposable namespaced fixture per workflow run",
+   "locator": {
+    "host": "nested-gateway container of Orbit instance 4225 (project 78), user orbit, Swamp 20261114.210101.0-sha.537e03d1",
+    "run_record": "/home/orbit/fw-proof/repo/.swamp/workflow-runs/6b7e6340-613c-4a0d-9e5f-2c5f86712407/workflow-run-84e60391-76fc-4905-8cf8-b0f4302bb8ba.yaml",
+    "history": "swamp workflow history get 84e60391-76fc-4905-8cf8-b0f4302bb8ba --json"
+   }
+  },
+  {
+   "case": "D5",
+   "status": "passed",
+   "workflowId": "6b7e6340-613c-4a0d-9e5f-2c5f86712407",
+   "workflowName": "fw-proof-recovery",
+   "runId": "84e60391-76fc-4905-8cf8-b0f4302bb8ba",
+   "parentRun": {
+    "workflowId": "a1c8f65c-a090-4141-84a8-44c410e13e8f",
+    "workflowName": "fw-proof-all",
+    "runId": "efb4b6db-511d-459b-abfd-6a99154db78a",
+    "stepName": "recovery"
+   },
+   "job": "D5",
+   "startedAt": "2026-12-01T11:43:56.357Z",
+   "completedAt": "2026-12-01T11:45:19.098Z",
+   "inputs": {
+    "fixture": "rec-b1",
+    "fx": "/home/orbit/fw-proof/fixture/fx"
+   },
+   "job_status": "succeeded",
+   "step_statuses": {
+    "d5-engine-crash": "succeeded",
+    "d5-post": "succeeded",
+    "d5-op": "succeeded",
+    "d5-engine-dies": "succeeded",
+    "d5-crashed": "succeeded",
+    "D5a": "succeeded",
+    "d5-engine": "succeeded",
+    "d5-wait": "succeeded",
+    "d5-resent": "succeeded",
+    "D5b": "succeeded",
+    "d5-one-order": "succeeded",
+    "D5c": "succeeded"
+   },
+   "verdicts": [
+    {
+     "step": "D5a",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"d5-crashed\"].outputs.stdout.trim() == \"dead:sent:1:0:0\"",
+     "observed": {
+      "d5-crashed": "dead:sent:1:0:0"
+     }
+    },
+    {
+     "step": "D5b",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"d5-resent\"].outputs.stdout.trim() == \"succeeded:1:done:2:0:1\"",
+     "observed": {
+      "d5-resent": "succeeded:1:done:2:0:1"
+     }
+    },
+    {
+     "step": "D5c",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"d5-one-order\"].outputs.stdout.trim() == \"1:0\"",
+     "observed": {
+      "d5-one-order": "1:0"
+     }
+    }
+   ],
+   "proof_commit": "6442d68d60763470bb2fb8aa108b88ed6f277afc",
+   "binary_build_commit": "8d12a786d317ed5ed0b9ad7d523fbb85e16ef377",
+   "chart": {
+    "path": "docs/cli/firewall/allow.mmd",
+    "blob": "bea4977e813645b848bdd7b9261a7bfefee3e974"
+   },
+   "scope": "firewall.allow on the isolated Rust Gateway spike (laravel-rust) with the real Orbit executor; PHP Gateway not exercised; one disposable namespaced fixture per workflow run",
+   "locator": {
+    "host": "nested-gateway container of Orbit instance 4225 (project 78), user orbit, Swamp 20261114.210101.0-sha.537e03d1",
+    "run_record": "/home/orbit/fw-proof/repo/.swamp/workflow-runs/6b7e6340-613c-4a0d-9e5f-2c5f86712407/workflow-run-84e60391-76fc-4905-8cf8-b0f4302bb8ba.yaml",
+    "history": "swamp workflow history get 84e60391-76fc-4905-8cf8-b0f4302bb8ba --json"
+   }
+  },
+  {
+   "case": "D6",
+   "status": "passed",
+   "workflowId": "6b7e6340-613c-4a0d-9e5f-2c5f86712407",
+   "workflowName": "fw-proof-recovery",
+   "runId": "84e60391-76fc-4905-8cf8-b0f4302bb8ba",
+   "parentRun": {
+    "workflowId": "a1c8f65c-a090-4141-84a8-44c410e13e8f",
+    "workflowName": "fw-proof-all",
+    "runId": "efb4b6db-511d-459b-abfd-6a99154db78a",
+    "stepName": "recovery"
+   },
+   "job": "D6",
+   "startedAt": "2026-12-01T11:43:56.357Z",
+   "completedAt": "2026-12-01T11:45:19.098Z",
+   "inputs": {
+    "fixture": "rec-b1",
+    "fx": "/home/orbit/fw-proof/fixture/fx"
+   },
+   "job_status": "succeeded",
+   "step_statuses": {
+    "d6-engine-crash": "succeeded",
+    "d6-post": "succeeded",
+    "d6-op": "succeeded",
+    "d6-engine-dies": "succeeded",
+    "d6-crashed": "succeeded",
+    "D6a": "succeeded",
+    "d6-engine": "succeeded",
+    "d6-wait": "succeeded",
+    "d6-ended": "succeeded",
+    "D6b": "succeeded",
+    "d6-redelivered": "succeeded",
+    "d6-late": "succeeded",
+    "D6c": "succeeded",
+    "d6-one-order": "succeeded",
+    "D6d": "succeeded"
+   },
+   "verdicts": [
+    {
+     "step": "D6a",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"d6-crashed\"].outputs.stdout.trim() == \"dead:done:1:0:running\"",
+     "observed": {
+      "d6-crashed": "dead:done:1:0:running"
+     }
+    },
+    {
+     "step": "D6b",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"d6-ended\"].outputs.stdout.trim() == \"succeeded:active:1\"",
+     "observed": {
+      "d6-ended": "succeeded:active:1"
+     }
+    },
+    {
+     "step": "D6c",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"d6-late\"].outputs.stdout.trim() == \"done:1:1:succeeded:4\"",
+     "observed": {
+      "d6-late": "done:1:1:succeeded:4"
+     }
+    },
+    {
+     "step": "D6d",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"d6-one-order\"].outputs.stdout.trim() == \"1:0\"",
+     "observed": {
+      "d6-one-order": "1:0"
+     }
+    }
+   ],
+   "proof_commit": "6442d68d60763470bb2fb8aa108b88ed6f277afc",
+   "binary_build_commit": "8d12a786d317ed5ed0b9ad7d523fbb85e16ef377",
+   "chart": {
+    "path": "docs/cli/firewall/allow.mmd",
+    "blob": "bea4977e813645b848bdd7b9261a7bfefee3e974"
+   },
+   "scope": "firewall.allow on the isolated Rust Gateway spike (laravel-rust) with the real Orbit executor; PHP Gateway not exercised; one disposable namespaced fixture per workflow run",
+   "locator": {
+    "host": "nested-gateway container of Orbit instance 4225 (project 78), user orbit, Swamp 20261114.210101.0-sha.537e03d1",
+    "run_record": "/home/orbit/fw-proof/repo/.swamp/workflow-runs/6b7e6340-613c-4a0d-9e5f-2c5f86712407/workflow-run-84e60391-76fc-4905-8cf8-b0f4302bb8ba.yaml",
+    "history": "swamp workflow history get 84e60391-76fc-4905-8cf8-b0f4302bb8ba --json"
+   }
+  },
+  {
+   "case": "D7",
+   "status": "passed",
+   "workflowId": "6b7e6340-613c-4a0d-9e5f-2c5f86712407",
+   "workflowName": "fw-proof-recovery",
+   "runId": "84e60391-76fc-4905-8cf8-b0f4302bb8ba",
+   "parentRun": {
+    "workflowId": "a1c8f65c-a090-4141-84a8-44c410e13e8f",
+    "workflowName": "fw-proof-all",
+    "runId": "efb4b6db-511d-459b-abfd-6a99154db78a",
+    "stepName": "recovery"
+   },
+   "job": "D7",
+   "startedAt": "2026-12-01T11:43:56.357Z",
+   "completedAt": "2026-12-01T11:45:19.098Z",
+   "inputs": {
+    "fixture": "rec-b1",
+    "fx": "/home/orbit/fw-proof/fixture/fx"
+   },
+   "job_status": "succeeded",
+   "step_statuses": {
+    "d7-before": "succeeded",
+    "d7-late-before": "succeeded",
+    "d7-publish": "succeeded",
+    "d7-counted": "succeeded",
+    "d7-after": "succeeded",
+    "D7a": "succeeded",
+    "d7-one-order": "succeeded",
+    "D7b": "succeeded"
+   },
+   "verdicts": [
+    {
+     "step": "D7a",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"d7-after\"].outputs.stdout.trim() == \"done:1:\" + string(int(steps[\"d7-late-before\"].outputs.stdout.trim()) + 1) + \":\" + steps[\"d7-before\"].outputs.stdout.trim()",
+     "observed": {
+      "d7-after": "done:1:2:[\"succeeded\",5,{\"backend\":\"active\"}]:active",
+      "d7-before": "[\"succeeded\",5,{\"backend\":\"active\"}]:active",
+      "d7-late-before": "1"
+     }
+    },
+    {
+     "step": "D7b",
+     "status": "succeeded",
+     "passed": true,
+     "expected": "steps[\"d7-one-order\"].outputs.stdout.trim() == \"1:0\"",
+     "observed": {
+      "d7-one-order": "1:0"
+     }
+    }
+   ],
+   "proof_commit": "6442d68d60763470bb2fb8aa108b88ed6f277afc",
+   "binary_build_commit": "8d12a786d317ed5ed0b9ad7d523fbb85e16ef377",
+   "chart": {
+    "path": "docs/cli/firewall/allow.mmd",
+    "blob": "bea4977e813645b848bdd7b9261a7bfefee3e974"
+   },
+   "scope": "firewall.allow on the isolated Rust Gateway spike (laravel-rust) with the real Orbit executor; PHP Gateway not exercised; one disposable namespaced fixture per workflow run",
+   "locator": {
+    "host": "nested-gateway container of Orbit instance 4225 (project 78), user orbit, Swamp 20261114.210101.0-sha.537e03d1",
+    "run_record": "/home/orbit/fw-proof/repo/.swamp/workflow-runs/6b7e6340-613c-4a0d-9e5f-2c5f86712407/workflow-run-84e60391-76fc-4905-8cf8-b0f4302bb8ba.yaml",
+    "history": "swamp workflow history get 84e60391-76fc-4905-8cf8-b0f4302bb8ba --json"
+   }
+  }
+ ],
+ "negative_run": {
+  "workflowId": "b1f11290-376d-42cd-a6bc-83c9cb46741b",
+  "workflowName": "fw-proof-reference",
+  "runId": "831cf268-bc88-44fd-a87d-899c72e1cfd0",
+  "status": "failed",
+  "cli_exit": 1,
+  "inputs": {
+   "fixture": "neg-1",
+   "expect_gateway_code": "000:28",
+   "fx": "/home/orbit/fw-proof/fixture/fx",
+   "artifacts": "/home/orbit/fw-proof/artifacts"
+  },
+  "startedAt": "2026-12-01T11:43:59.002Z",
+  "completedAt": "2026-12-01T11:44:16.025Z",
+  "jobs": {
+   "fixture-up": {
+    "status": "succeeded",
+    "steps": {
+     "up": "succeeded",
+     "fixture is ready": "succeeded"
+    },
+    "failed_asserts": []
+   },
+   "allow-http": {
+    "status": "failed",
+    "steps": {
+     "blocked-port": "succeeded",
+     "probes-before": "succeeded",
+     "the port is blocked and the control port reachable": "succeeded",
+     "ufw-before": "succeeded",
+     "allow": "succeeded",
+     "202 with a queued Operation": "succeeded",
+     "terminal": "succeeded",
+     "operation:show is succeeded with the engine step": "succeeded",
+     "probes-after": "succeeded",
+     "only the allowed source connects": "failed",
+     "ufw-after": "succeeded",
+     "the allow row sits above the deny": "succeeded",
+     "nothing but the port changed": "succeeded",
+     "record": "succeeded",
+     "one active rule record": "succeeded",
+     "bus": "succeeded",
+     "one signed order and one applied receipt": "succeeded",
+     "negative": "skipped",
+     "without the row the source is blocked": "skipped"
+    },
+    "failed_asserts": [
+     {
+      "step": "only the allowed source connects",
+      "expected": "steps[\"probes-after\"].outputs.stdout.trim() == \"control_gateway=200:0 control_app_prod=200:0 port_gateway=\" + inputs.expect_gateway_code + \" port_app_prod=000:28\""
+     }
+    ]
+   },
+   "fixture-down": {
+    "status": "succeeded",
+    "steps": {
+     "down": "succeeded",
+     "nothing of the fixture is left": "succeeded"
+    },
+    "failed_asserts": []
+   }
+  },
+  "locator": {
+   "host": "nested-gateway container of Orbit instance 4225 (project 78), user orbit, Swamp 20261114.210101.0-sha.537e03d1",
+   "run_record": "/home/orbit/fw-proof/repo/.swamp/workflow-runs/b1f11290-376d-42cd-a6bc-83c9cb46741b/workflow-run-831cf268-bc88-44fd-a87d-899c72e1cfd0.yaml",
+   "history": "swamp workflow history get 831cf268-bc88-44fd-a87d-899c72e1cfd0 --json"
+  }
+ }
+}

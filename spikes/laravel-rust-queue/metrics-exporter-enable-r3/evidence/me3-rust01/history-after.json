@@ -1,0 +1,77 @@
+{
+  "query": "",
+  "results": [
+    {
+      "runId": "b0aafcb3-f379-4e00-ad05-bea20c335180",
+      "workflowId": "24c89c18-c4d0-41d8-9ac6-cdc7b381b160",
+      "workflowName": "metrics-exporter-enable-r3",
+      "status": "succeeded",
+      "startedAt": "2026-12-02T02:34:29.892Z",
+      "completedAt": "2026-12-02T02:34:37.480Z",
+      "duration": 7588,
+      "inputs": {
+        "fixture": "me3-rust01",
+        "owner": "rust"
+      },
+      "triggerSource": "manual",
+      "stepProgress": {
+        "completed": 12,
+        "total": 12
+      }
+    },
+    {
+      "runId": "fc1d69d3-a61d-4db2-a520-9f4d6945ee20",
+      "workflowId": "20a1b47d-2b9e-4d15-acdc-dc8319a08cae",
+      "workflowName": "metrics-exporter-enable-r3-correlation",
+      "status": "succeeded",
+      "startedAt": "2026-12-02T02:20:44.541Z",
+      "completedAt": "2026-12-02T02:20:44.783Z",
+      "duration": 242,
+      "triggerSource": "manual",
+      "stepProgress": {
+        "completed": 2,
+        "total": 2
+      }
+    },
+    {
+      "runId": "e03edf4f-918c-42b1-8f50-e0fe8af8be4c",
+      "workflowId": "24c89c18-c4d0-41d8-9ac6-cdc7b381b160",
+      "workflowName": "metrics-exporter-enable-r3",
+      "status": "failed",
+      "startedAt": "2026-12-02T02:17:08.007Z",
+      "completedAt": "2026-12-02T02:17:22.105Z",
+      "duration": 14098,
+      "inputs": {
+        "fixture": "me3-stock02",
+        "owner": "stock"
+      },
+      "triggerSource": "manual",
+      "failedStep": "correlate",
+      "failureReason": "Command exited with code 1",
+      "stepProgress": {
+        "completed": 12,
+        "total": 12
+      }
+    },
+    {
+      "runId": "06de285e-3842-4ae8-920f-b1f1942b54c6",
+      "workflowId": "24c89c18-c4d0-41d8-9ac6-cdc7b381b160",
+      "workflowName": "metrics-exporter-enable-r3",
+      "status": "failed",
+      "startedAt": "2026-12-02T02:16:12.567Z",
+      "completedAt": "2026-12-02T02:16:20.041Z",
+      "duration": 7474,
+      "inputs": {
+        "fixture": "me3-stock01",
+        "owner": "stock"
+      },
+      "triggerSource": "manual",
+      "failedStep": "before",
+      "failureReason": "Command exited with code 255",
+      "stepProgress": {
+        "completed": 12,
+        "total": 12
+      }
+    }
+  ]
+}
