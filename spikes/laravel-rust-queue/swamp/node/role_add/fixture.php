@@ -56,7 +56,12 @@ $observe = static function (string $name): array {
 };
 
 if (getenv('PROOF_OWNER') === 'rust' && $case !== 'role_converge') {
-    app(RustFirewallNotices::class)->relay();
+    try {
+        app(RustFirewallNotices::class)->relay();
+    } catch (Throwable $exception) {
+        fwrite(STDERR, $exception::class.': '.$exception->getMessage().PHP_EOL);
+        exit(1);
+    }
 }
 
 echo json_encode([
