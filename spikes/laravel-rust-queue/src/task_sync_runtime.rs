@@ -444,30 +444,31 @@ mod tests {
         let identity = "8:fetch";
         let mut fetch = step(1, "fetch", "instance.fetch_branch", &[]);
         let read = |fields: Value| -> Line { serde_json::from_value(fields).unwrap() };
-        let success = json!({"status":"output","operation":identity,"action":"instance.fetch_branch","target":"2",
-            "stdout":json!({"commit":HEAD}).to_string()});
+        let first = json!({"status":"output","operation":identity,"action":"instance.fetch_branch","target":"2",
+            "stdout":json!({"commit":HEAD}).to_string(),"repeat":false});
+        let mut success = first.clone();
+        success["node_clock_ms"] = json!(999);
         let evidence = |stdout: &str| super::super::task_sync::output_valid(&fetch, stdout);
         assert!(
-            receipt_bound::result(&fetch, &read(success.clone()), identity, "output", evidence)
-                .is_none()
+            receipt_bound::result(&fetch, &read(success), identity, "output", evidence).is_none()
         );
         fetch.first_order_expires_ms = Some(8_000);
         let evidence = |stdout: &str| super::super::task_sync::output_valid(&fetch, stdout);
         let failed_content = read(
-            json!({"status":"failed","operation":identity,"action":"instance.fetch_branch","target":"2","code":"blob.missing"}),
+            json!({"status":"failed","operation":identity,"action":"instance.fetch_branch","target":"2","code":"blob.missing","node_clock_ms":1000}),
         );
         assert!(
             receipt_bound::result(&fetch, &failed_content, identity, "output", evidence).is_none()
         );
         let replay = read(
-            json!({"status":"refused","reason":"replayed_nonce","operation":identity,"first":success}),
+            json!({"status":"refused","reason":"replayed_nonce","operation":identity,"first":first,"node_clock_ms":1001}),
         );
         assert!(matches!(
             receipt_bound::result(&fetch, &replay, identity, "output", evidence),
             Some(Receipt::Done(_))
         ));
         let forged = read(
-            json!({"status":"output","operation":identity,"action":"instance.fetch_branch","target":"3","stdout":"{}"}),
+            json!({"status":"output","operation":identity,"action":"instance.fetch_branch","target":"3","stdout":"{}","repeat":false,"node_clock_ms":1002}),
         );
         assert!(receipt_bound::result(&fetch, &forged, identity, "output", evidence).is_none());
         assert!(receipt_bound::within_replay_window(
