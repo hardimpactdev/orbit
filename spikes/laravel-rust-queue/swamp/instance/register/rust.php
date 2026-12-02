@@ -47,6 +47,9 @@ switch ($argv[1]) {
             'engine' => ['owner' => 'rust', 'instance_plan' => 'instance.register.protect_environment']]]);
         app(MachineBus::class)->publishStart($operation->id);
         exit;
+    case 'id':
+        echo $operation->id;
+        exit;
     case 'public':
         $public = json_decode(file_get_contents($data.'/public-operation.json'), true, flags: JSON_THROW_ON_ERROR)['data'];
         exit($public['id'] === $operation->id && $public['status'] === 'succeeded'
