@@ -22,7 +22,7 @@ use Orbit\Extensions\Conn\Models\ConnEnvironment;
 use Orbit\Extensions\Conn\Models\ConnPairing;
 
 /**
- * Admits `conn.session_hold`: the Gateway pairs itself for one Node on a container Instance's T3 server and keeps the session
+ * Admits `conn.session_hold`: the Gateway pairs itself for one Node on a registered host or container T3 server and keeps the session
  * ([Held sessions](/reference/conn#held-sessions)). The server row lock orders every admission for that server, so concurrent first
  * reads of one Node start one Operation: the later read finds the open one and returns it.
  */
@@ -80,18 +80,15 @@ final readonly class AdmitConnSessionHoldAction
         });
     }
 
-    /** Only a running container's server is paired; a host server keeps device pairing. */
+    /** A host server takes a hold while the Gateway's admin session lasts; a container's server also needs its Instance up and kept. */
     private function assertServer(ConnEnvironment $environment): void
     {
         $instance = $environment->instance;
-        if ($instance === null) {
-            throw new ResourceOperationException('conn.environment_not_instance', "{$environment->label} is not the T3 server of a container Instance; pair with it as a device.", 409);
-        }
         // A clone's server is usable from its create's end, before its completion makes the Instance active.
-        if ($instance->status === InstanceState::Removing) {
+        if ($instance?->status === InstanceState::Removing) {
             throw new ResourceOperationException('instance.removal_conflict', 'The Instance is being removed.', 409);
         }
-        if ($instance->runtime?->power_state === InstanceRuntimePowerState::Stopped) {
+        if ($instance?->runtime?->power_state === InstanceRuntimePowerState::Stopped) {
             throw new ResourceOperationException('conn.environment_asleep', "{$environment->label} is asleep. Wake its Instance, then read again.", 409);
         }
         if (! $environment->admin_session_expires_at->isFuture()) {
