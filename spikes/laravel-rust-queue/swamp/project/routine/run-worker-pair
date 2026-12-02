@@ -40,6 +40,7 @@ if [[ "$mode" == forge ]]; then
   export PROJECT_PROOF_FORGE="$fixture"
 elif [[ "$mode" == routine ]]; then
   suite=ProjectRustRoutineTest
+  export DENO_DIR="$bundle/deno-cache"
   mkdir -p "$fixture/stock" "$HOME/.cache/orbit-inspect"
   root="$HOME/.cache/orbit-inspect/$(cat /proc/sys/kernel/random/uuid)"
   mkdir "$root"
@@ -95,5 +96,38 @@ if ! timeout -k 5s 100s env -i HOME="$fixture" PATH="$PATH" TMPDIR="$fixture/tmp
   tail -80 "$fixture/pest.log" >&2
   printf 'php_rust_pair=failed\n'
   exit 1
+fi
+if [[ "$mode" == routine ]]; then
+  python3 - "$db" <<'PYTHON'
+import json
+import re
+import sqlite3
+import sys
+
+with sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True) as db:
+    rows = db.execute(
+        "select id, idempotency_key, status, sequence, started_at, finished_at, result, state "
+        "from operations where kind='project.routine' order by id"
+    ).fetchall()
+    groups = db.execute("select status from tasks where project_id=32 and parent_id is null").fetchall()
+assert len(rows) == 2 and groups == [("completed",)]
+observations = {}
+for operation, key, status, sequence, started, finished, raw_result, raw_state in rows:
+    assert key in ("routine-stock", "routine-worker")
+    owner = "php" if key == "routine-stock" else "rust"
+    state, result = json.loads(raw_state), json.loads(raw_result)
+    assert status == "succeeded"
+    assert result["project_id"] == 32 and re.fullmatch(r"32-routine-\d{4}-\d{2}-\d{2}", result["key"])
+    assert result == {"project_id": 32, "key": result["key"], "blocked": [],
+                      "requests": [], "admitted_group_ids": []}
+    run = "fixture-stock" if owner == "php" else f"engine-{operation}"
+    assert state["swamp_run_id"] == run
+    observations[owner] = {
+        "operation_id": operation, "status": status, "sequence": sequence,
+        "started_at": started, "finished_at": finished, "run_binding": run, "result": result,
+    }
+assert observations["php"]["result"] == observations["rust"]["result"]
+print(json.dumps({"legs": observations, "fulfilled_groups": 1, "operations": 2}))
+PYTHON
 fi
 printf '%s_parity=passed\n' "$mode"
