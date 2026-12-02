@@ -43,6 +43,10 @@ The switch selects the request handler. With the shared worker configured, `ORBI
 
 Apply both firewall handoff migrations before switching the family. Set `ORBIT_RUST_ENGINE_SOCKET` in the PHP web and consumer environments and in both Rust processes. The Rust listener uses this setting to record notifications for the shared consumer. Keep the shared consumer and start queue available until both the Operations and their handoff records have drained. [Worker handover rehearsal](/contributor-guide#port-a-gateway-family-to-rust)
 
+## Metrics exporter preferences in the development spike
+
+Set `ORBIT_RUST_METRICS_EXPORTER_PREFERENCE=1` on PHP to opt in on a disposable Gateway. Run `engine:worker` with the same SQLite database and private `ORBIT_RUST_ENGINE_SOCKET` as PHP. Run PHP's `orbit:engine-consume` and scheduled reconciliation with that socket configured. Apply the Gateway migrations before starting the proof. Clearing the opt-in restores stock selection for new requests. Keep the engine consumer and worker available until already-bound Operations settle. [Admission and recovery](/reference/gateway-engine#preference-only-metrics-exporter-operations-in-the-development-spike)
+
 ## Activity routing in the development spike
 
 Set `ORBIT_RUST_ACTIVITY_SOCKET` in the disposable PHP Gateway to the private Unix socket that the Rust listener opens with `SPIKE_ACTIVITY_SOCKET`. Rebuild the Laravel configuration cache and reload the web workers. Both `activity:list` and `activity:show` then use Rust over the ordinary Gateway address, including calls from the CLI and both MCP dispatchers.

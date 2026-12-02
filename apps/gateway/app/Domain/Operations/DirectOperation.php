@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Domain\Operations;
 
+use App\Domain\Engine\RustLocalOperation;
 use App\Domain\GitHub\NativeGitHubTokenIssuer;
 use App\Domain\Shared\ResourceOperationException;
 use App\Models\Operation;
@@ -422,7 +423,7 @@ final readonly class DirectOperation
 
     public function usesNativeTerminal(Operation $operation): bool
     {
-        if (! isset($this->definition($operation)['terminal_result'])) {
+        if (RustLocalOperation::owns($operation) || ! isset($this->definition($operation)['terminal_result'])) {
             return false;
         }
         $projection = $this->projection($operation);

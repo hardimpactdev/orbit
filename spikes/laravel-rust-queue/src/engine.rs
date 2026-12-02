@@ -49,7 +49,7 @@ const EVENTS_DELIVER: &str = "orbit.gw.events";
 static STEP_LINE: LazyLock<pcre2::bytes::Regex> =
     LazyLock::new(|| pcre2::bytes::Regex::new(r"\A(\d+):([A-Za-z0-9._-]{1,100})\z").expect("pattern"));
 
-fn fail(e: impl std::fmt::Display) -> laravel::Error {
+pub(crate) fn fail(e: impl std::fmt::Display) -> laravel::Error {
     laravel::abort_with(500, e.to_string())
 }
 
@@ -442,6 +442,11 @@ pub async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
         let mut tx = db.begin().await?;
         claim(&mut tx, id).await?;
         let Some(row) = operation(&mut tx, id).await? else { return Ok(()) };
+        if crate::local_operation::for_kind(&row.kind) {
+            crate::local_operation::settle(&mut tx, id, deadline).await?;
+            tx.commit().await?;
+            return Ok(());
+        }
         if !owns(&row) {
             return Err(fail("engine.owner_mismatch"));
         }
