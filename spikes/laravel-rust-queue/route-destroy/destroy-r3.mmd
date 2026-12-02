@@ -1,0 +1,93 @@
+sequenceDiagram
+  %% status: draft
+  %% command: route:destroy
+  %% kind: route.destroy
+  %% R3 proposal for one existing static private secondary site and a retained sibling Caddyfile. Review decision pending.
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  %% lane V icon=server pill=executor tone=green
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant N as Route Node<br/>executor
+  participant V as VPN Node<br/>DNS executor
+  CLI->>GW: route:destroy ROUTE
+  %%> The confirmed CLI request sends `DELETE /api/v1/routes/{route}` with the numeric ID. MCP's `route-destroy` tool uses the same public route.
+  GW->>EN: Forward authorized DELETE
+  %%> Laravel checks WireGuard peer and Node access. The proposed family selector forwards the request with its caller, request ID and idempotency key.
+  Note over EN: Guard and bind withdrawal
+  %%> Lock the Route and its target set. Check removal is allowed, including whether an active Instance still needs this Route. Capture the placements, desired files and admission digests while the Route still serves.
+  %%> Admit the static secondary-site plan with a retained Caddyfile. Require the signed read and probe actions, file.read_content and config.caddy_staged_publication on the serving Node. Plans that need a Caddyfile unlink, pool change or other host work stay outside this path before binding or DNS changes. Fence the Route and conflicting writes on its serving and DNS Nodes. Commit the keyed Operation, step dependencies and Rust run owner together.
+  EN-->>GW: Accepted Operation
+  %%> After commit the handler publishes the start on ENGINE before answering. The saved run lets reconciliation recover an unconfirmed start. An idempotent replay returns its recorded admission.
+  GW-->>CLI: 202 Accepted<br/>Operation ID
+  %%> HTTP returns the admitted Operation. MCP wraps the public response with the operation-show poll hint. Execution continues asynchronously.
+  GW->>EN: Deliver start to worker<br/>ENGINE · private socket
+  %%> PHP consumes starts and deadlines from JetStream and routes them by persisted owner. The Rust worker advances the bound Operation to running and sends ready steps. Delivery can race the public response.
+  par serving account for leaf cleanup
+    EN->>N: Read the account<br/>account.read · signed ORDERS/NATS
+    %%> The Route Node pulls its signed order from ORDERS over NATS on WireGuard and verifies the signature, target and expiry. It reads the account's uid, gid, group and home. Each durable primitive below uses this same transport.
+    N-->>GW: Account receipt<br/>RECEIPTS · output
+    %%> The Node publishes the result on `orbit.receipts.<node>` and acknowledges the order after JetStream stores it. A resend uses the same Operation and step ID with a fresh nonce.
+    GW->>EN: Deliver receipt to worker<br/>private socket
+    %%> For each executor receipt PHP forwards the authenticated subject's Node ID and the result line. Rust matches Operation, step and Node, then records the transition. PHP acknowledges on HTTP 204. Unconfirmed delivery can repeat.
+    Note over EN: Check account identity
+    %%> An absent or unreadable account stops the withdrawal before any file changes. The worker keeps the resolved home and group for the later leaf steps.
+  and Caddy service identity
+    EN->>N: Read the Caddy account<br/>account.read · signed ORDERS
+    %%> Independently resolve caddy and require its primary group to be caddy. Keep its numeric gid to verify the installed file after reload. Require this receipt and identity check before any host mutation.
+  and DNS records to withdraw
+    EN->>V: Read DNS records<br/>file.read · signed ORDERS
+    %%> Read the type and digest of /etc/dnsmasq.d/orbit-records.conf without following a link. This read can start independently of the catalog and account reads.
+  and DNS catalog to withdraw
+    EN->>V: Read the DNS catalog<br/>file.read · signed ORDERS
+    %%> Read /var/lib/orbit/private-dns/catalog.json independently on each affected VPN Node. Each file read returns its own receipt through PHP to the worker.
+  end
+  opt withdrawal has DNS writes
+    EN->>V: Withdraw private DNS<br/>config.apply · signed ORDERS
+    %%> After the identity guards, each DNS path uses its read to unlink a symlink with file.ensure only when present. The apply waits for both paths. Guard the records and catalog against the captured revisions under the DNS lock to preserve sibling answers.
+    %%> Remove this Route's records and Router answers. Test with dnsmasq, then restart dnsmasq and orbit-private-dns. A failed test or restart restores the prior files and loads them again.
+    V-->>GW: DNS apply receipt<br/>RECEIPTS · applied
+    %%> Each publishing VPN Node reports its own guarded apply. The gateway-receipts consumer receives the outcome after the executor tests the files and restarts the services.
+    GW->>EN: Deliver DNS receipt<br/>private socket
+    %%> The worker records completion of the matching dns step. The latest successful DNS apply receipt on this withdrawal supplies the grace step's time origin. Duplicate delivery keeps the recorded completion time.
+    Note over EN: Wait for old DNS answers<br/>last DNS apply receipt + 31 s
+    %%> Resume at the latest recorded dns step's done_ms plus the 30-second TTL and one second. A scheduled deadline covers only the time left. Redelivery or a worker restart keeps the original deadline.
+  end
+  EN->>N: Read Caddyfile revision<br/>file.read · signed ORDERS
+  %%> Read the path itself after the grace or, with no DNS applies, after both identity guards. Request link_revision as an entry-only read. A regular file returns its byte digest. A symlink returns link_sha256 over its target spelling. This says nothing about the target's bytes.
+  Note over EN: Guard and subtract site
+  %%> For a regular file, fetch fresh verified ranges over signed core NATS and require their digest to equal the entry observation. Compare with the captured owned blocks and cut only the selected site out of the verified live bytes. Preserve sibling bytes and refuse edits or unresolved ownership of the withdrawn names. Previously removed blocks pass only if the live file serves none of those names.
+  %%> This static case requires a retained regular Caddyfile. Refuse an absent, symlink or unsupported entry before staging, including a change discovered after DNS. Never unlink the Caddyfile first. The shared input can replace a guarded link entry atomically, but entry identity alone cannot justify preserving the sites in its target.
+  EN->>N: Stage and publish Caddy<br/>config.apply · signed ORDERS
+  %%> Under the publication lock, check the fresh revision, or the exact desired regular file with final metadata on replay. Stage a sibling with root:caddy 0640, sync it and validate it as caddy. Recheck candidate identity, digest and metadata and the live revision before atomic rename and directory sync.
+  %%> Use replace=if_different. An already desired file still validates and reloads. A validation refusal leaves the live entry untouched. A reload failure leaves the validated publication installed, fails the Operation and blocks certificate cleanup. Reload success requires an installed inode, digest and metadata check under the lock.
+  par reload succeeded
+    EN->>N: Read installed Caddyfile<br/>file.read · signed ORDERS
+    %%> Compare the returned type, digest, owner, group and mode with the intended regular-file digest, uid 0, the resolved caddy gid and mode 0640. This signed worker readback follows the publisher's own post-reload check.
+  and reload succeeded
+    EN->>N: Check live Caddy config<br/>http.probe · signed ORDERS
+    %%> After the publish receipt, poll the Node's local Caddy admin API for up to five seconds. Its live configuration must omit every withdrawn name. Both readbacks must pass before certificate cleanup.
+  end
+  opt dedicated leaf scopes
+    EN->>N: Remove certificate leaves<br/>file.ensure · signed ORDERS
+    %%> After both post-reload checks, remove each retired scope from the Caddy certificate directory and the account's certificate directory. Each path has its own order and receipt.
+  end
+  EN->>N: Probe a sibling Route<br/>TLS over WireGuard
+  %%> When a surviving private sibling exists, the worker connects to this Node's WireGuard address with the sibling's server name and trusts the Orbit root. The worker performs the TLS handshake directly.
+  alt verified and still detachable
+    Note over EN: Retire and delete Route<br/>Operation succeeded
+    %%> Recheck detachability under lock. Set the Route to retiring with sites unpublished, delete its row, record the successful result and release the holds. Broadcast the deletion after commit.
+  else withdrawal or final check fails
+    Note over EN: Keep Route, record failure<br/>Operation failed
+    %%> Preserve the Route row and release the holds at terminal state. Map a failed primitive to its public withdrawal step and error code. A final detachability refusal keeps its own code. Completed host work stays in place. The installed Caddyfile can hold the withdrawal while the live listener still serves the old config after a reload failure.
+  end
+  loop every 2 s until terminal
+    CLI->>GW: operation:show OPERATION
+    %%> Follow the ID returned at admission through the public Operation read. It can report queued or running while the worker is withdrawing the Route.
+    GW-->>CLI: Status and result
+    %%> Success returns ready=true, the selected route_id and an empty retained_on_nodes for this online removal. On failure the result carries error_code and failed_step when a step failed.
+  end
