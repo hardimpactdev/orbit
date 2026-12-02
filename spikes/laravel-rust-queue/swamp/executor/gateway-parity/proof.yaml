@@ -1,0 +1,43 @@
+id: 98a5ca50-8561-46cf-a419-0c763cedad33
+name: executor-gateway-transition-parity
+version: 1
+description: Compare PHP and Rust Gateway transitions with simulated receipts in a private SQLite fixture.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^/home/orbit/migration-executor-gateway\.[a-zA-Z0-9]+$'}
+  required: [fixture]
+  additionalProperties: false
+jobs:
+- name: case
+  steps:
+  - name: compare
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: executor-gateway-transition-compare
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: 'sudo -n unshare --net --pid --fork --kill-child --mount-proc runuser -u orbit -- "$FIXTURE/exercise" "$FIXTURE"'
+  - name: verify
+    dependsOn: [{step: compare, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.compare.outputs.stdout.contains("executor_gateway_component_parity=passed")'
+      message: Both executor proof kinds match the stock Gateway transitions.
+      severity: high
+- name: cleanup
+  dependsOn: [{job: case, condition: {type: completed}}]
+  steps:
+  - name: remove-runtime
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: executor-gateway-transition-cleanup
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: 'rm -rf -- "$FIXTURE/runtime" && test ! -e "$FIXTURE/runtime"'

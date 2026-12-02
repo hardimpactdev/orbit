@@ -3,7 +3,12 @@
 
 use std::process::ExitCode;
 
-use crate::{proof_command_report, proof_equal_base, proof_verify_report};
+#[path = "proof_command_report.rs"]
+mod proof_command_report;
+#[path = "proof_equal_base.rs"]
+mod proof_equal_base;
+#[path = "proof_verify_report.rs"]
+mod proof_verify_report;
 
 /// Dispatch before application boot. These evaluators do not open the Gateway
 /// database, access the source repository or execute proof cases.

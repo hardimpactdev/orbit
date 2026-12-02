@@ -51,6 +51,9 @@ def main():
     ):
         compare("proof:verify-report", content, command=COMMAND, file=FILE, native_status=status)
 
+    compare("proof:verify-report", report(AGENT, PASSED), command=COMMAND, file=FILE,
+            native_status="interrupted", native_error_code="fixture interruption")
+
     assignments = [{"command": COMMAND, "file": FILE, "batch": BATCH, "cases": [PASSED["id"]]}]
     prefix = f"{COMMAND}\t{FILE}\t{BATCH}\t"
     for content in (

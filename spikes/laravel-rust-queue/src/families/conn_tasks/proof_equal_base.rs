@@ -14,10 +14,6 @@ struct Evidence {
     commit: String,
     base: String,
     all: bool,
-    branch_head: String,
-    compared_base: String,
-    commit_tree: String,
-    proof_tree: String,
     intervening: Vec<String>,
     paths: Vec<String>,
 }
@@ -48,10 +44,6 @@ fn evaluate(mut evidence: Evidence) -> Option<Selection> {
         || evidence.all
         || !is_sha(&evidence.commit)
         || evidence.commit != evidence.base
-        || evidence.commit != evidence.branch_head
-        || evidence.base != evidence.compared_base
-        || !is_sha(&evidence.commit_tree)
-        || !is_sha(&evidence.proof_tree)
         || !evidence.intervening.is_empty()
         || !evidence.paths.iter().all(|path| tree_path(path))
     {
@@ -66,7 +58,7 @@ fn evaluate(mut evidence: Evidence) -> Option<Selection> {
     // The verified interval has no intervening commits to contribute a selection on the tested tree.
     Some(Selection {
         operation: evidence.operation,
-        merge_base: evidence.compared_base,
+        merge_base: evidence.base,
         selected: Vec::new(),
         proof_path_count: evidence.paths.len(),
     })
@@ -100,12 +92,8 @@ mod tests {
         Evidence {
             operation: 9,
             commit: commit.clone(),
-            base: commit.clone(),
+            base: commit,
             all: false,
-            branch_head: commit.clone(),
-            compared_base: commit,
-            commit_tree: "b".repeat(40),
-            proof_tree: "c".repeat(40),
             intervening: Vec::new(),
             paths: vec!["swamp/proof/node/list.cases.yaml".to_owned()],
         }
@@ -126,16 +114,10 @@ mod tests {
         evidence.all = true;
         assert!(evaluate(evidence).is_none());
         let mut evidence = interval();
-        evidence.branch_head = "b".repeat(40);
-        assert!(evaluate(evidence).is_none());
-        let mut evidence = interval();
-        evidence.compared_base = "b".repeat(40);
+        evidence.base = "b".repeat(40);
         assert!(evaluate(evidence).is_none());
         let mut evidence = interval();
         evidence.intervening.push("b".repeat(40));
-        assert!(evaluate(evidence).is_none());
-        let mut evidence = interval();
-        evidence.proof_tree.clear();
         assert!(evaluate(evidence).is_none());
         let mut evidence = interval();
         evidence

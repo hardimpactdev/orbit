@@ -88,13 +88,12 @@ def exercise(owner, runtime, processes):
         "ORBIT_SWAMP_ADDRESS": "127.0.0.2", "ORBIT_SWAMP_READ_TOKEN": "fixture-read",
         "ORBIT_SWAMP_RUN_TOKEN": "fixture-run", "ORBIT_SWAMP_CA_PATH": str(cert),
         "ORBIT_NATS_PORT": "14222", "ORBIT_PROOF_RUN_EXECUTION": "false",
-        "FIXTURE_AUDIT": str(audit), "ORBIT_PROOF_EQUAL_BASE_EVALUATOR": "",
+        "FIXTURE_AUDIT": str(audit),
     }
     if owner == "rust":
         evaluator = runtime / "evaluator"
         evaluator.write_text((BUNDLE / "evaluator").read_text())
         evaluator.chmod(0o700)
-        env["ORBIT_PROOF_EQUAL_BASE_EVALUATOR"] = str(evaluator)
 
     def launch(name, args, cwd=php):
         with (runtime / f"{name}.out").open("w") as out, (runtime / f"{name}.err").open("w") as err:
@@ -147,7 +146,7 @@ def exercise(owner, runtime, processes):
     state, intent = operation_state(state), json.loads(intent)
     require(status == "running" and parent is None and intent["runs"] == [] and intent["commit"] == HEAD
             and intent["base"] == HEAD and intent["all"] is False, "admitted durable parent")
-    require(state.get("proof_equal_base_evaluator") == ({"rust-v1": str(runtime / "evaluator")} if owner == "rust" else None), "durable evaluator binding")
+    require(state.get("proof_rust_evaluator_v1") == (str(runtime / "evaluator") if owner == "rust" else None), "durable evaluator binding")
 
     replay = curl("/api/v1/proof/run", "--write-out", "\n%{http_code}", "--header", "Accept: application/json",
                   "--header", "Content-Type: application/json", "--header", f"Idempotency-Key: {key_name}",
@@ -168,7 +167,7 @@ def exercise(owner, runtime, processes):
     require(status == "succeeded" and error is None and json.loads(result) == expected
             and intent["runs"] == [] and intent["cases"] == [] and intent["selected_commands"] == [] and intent["uncovered"] == []
             and "batches" not in intent and "swamp_run_id" not in state and "engine" not in state, "exact stored selection and result")
-    require(state.get("proof_equal_base_evaluator") == ({"rust-v1": str(runtime / "evaluator")} if owner == "rust" else None), "terminal evaluator binding")
+    require(state.get("proof_rust_evaluator_v1") == (str(runtime / "evaluator") if owner == "rust" else None), "terminal evaluator binding")
     require(row("select count(*) from operations")[0] == 1 and row("select count(*) from failed_jobs")[0] == 0, "no child or failure rows")
     require(row("select count(*) from tasks")[0] == 0 and row("select count(*) from instances")[0] == 0, "no copy or cleanup rows")
     require(row("select count(*) from activity_log where command = 'proof:run'")[0] == 2, "ordinary admission and replay Activity")

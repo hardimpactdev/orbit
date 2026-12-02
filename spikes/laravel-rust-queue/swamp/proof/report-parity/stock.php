@@ -18,7 +18,7 @@ if ($argv[1] === 'proof:command-report') {
     $rows = ProofVerdicts::rows($request['command'], $request['file'], $report);
     $executor = ProofVerdictLines::executor($report);
     $status = $request['native_status'];
-    $error = null;
+    $error = $request['native_error_code'] ?? null;
     if (in_array($status, ['succeeded', 'failed'], true)) {
         $allPassed = ProofVerdicts::passed($rows['cases']);
         $known = ! $rows['ran'] || $executor['error'] === null;

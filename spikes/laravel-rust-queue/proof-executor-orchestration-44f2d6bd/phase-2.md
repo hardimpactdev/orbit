@@ -1,44 +1,77 @@
-# Proof and Executor Phase 2 integration
+# Proof and Executor Gateway integration
 
-`conn_tasks::executor::register_private_routes(routing)` registers
-`POST /engine/executor-proof/start` and `POST /engine/executor-proof/finish`
-on the private Unix listener. Both actions use the existing SQLite coordinator
-and the engine writer lock. The candidate PHP coordinator must create its
-Operation with `state.executor_proof_owner = "rust"` and pass its Operation ID
-and request UUID on both calls. For sleep, capture the disposable lease as
-`state.executor_power_fixture`, with its `scope` set to
-`fixture-sleep-one-order` and the matching numeric `node_id` and
-`instance_id`. Scope selection and lease qualification belong to the caller
-before admission. The existing PHP signer, Reverb publisher, result listener
-and waiter execute the order. The worker applies the final transition and uses
-the existing Operation notice outbox. These routes must only be registered
-in the private listener's routing branch.
+The Rust code for these five kinds lives in `src/families/conn_tasks`. The
+supported scopes are the managed one-order no-op and one disposable sleep,
+the standalone Verify and assigned Command report reducers, and an explicitly
+equal base and head for Run. The PHP front door and durable Swamp workflows
+continue to own request admission and fleet work.
 
-`conn_tasks::proof::dispatch(command)` handles `proof:verify-report`,
-`proof:command-report` and `proof:equal-base` before application boot. Declare
-`proof_command_report`, `proof_verify_report` and `proof_equal_base` at the
-binary crate root. Each evaluator consumes one JSON object on stdin and returns
-one JSON object on stdout on success. A nonzero exit means the caller cannot
-apply a Rust verdict. The PHP caller must capture the evaluator at admission,
-supply the bound identities and source or report data, validate the echoed
-identities, and apply the existing guarded terminal write. The report
-evaluators perform no fleet preparation or execution.
+## Parent registration
 
-Apply `phase-2-build.patch` with the shared registration. It enables
-Serde JSON's `unbounded_depth` feature, which the report parser uses with its
-own PHP-compatible depth limit. It also removes the archived coordinator's
-import of the deleted `executor_core::receipt::Line` and compares the existing
-Reverb result fields exactly as PHP does.
+Add the following to the shared `src/families/conn_tasks/mod.rs`.
 
-The merged PHP tree does not invoke these private routes or commands. The
-archived R1 workflows describe the PHP and fixture prerequisites. In the
-fresh nested fleet there were no task-owned copies, warm proof copies, or
-dedicated executor proof projects. Proof Run still requires an authorized
-trusted GitHub source for the ordinary keyed CLI and queue comparison.
+```rust
+mod executor;
+mod proof;
 
-The persistent `swamp/proof/report-parity` workflow compares the report
-evaluators with the pinned stock PHP reducers on synthetic report inputs. Its
-launcher stages the binaries and sources in a private directory on
-`nested-gateway` and verifies cleanup. This covers the report reduction
-contract only. The standalone and shard workflow, Operation and teardown
-comparisons still require qualified paired copies.
+pub(crate) use executor::register_private_routes as register_executor_proof_routes;
+pub(crate) use proof::dispatch as dispatch_proof;
+```
+
+Expose `families::conn_tasks` as `pub(crate)` or re-export the two functions from
+`families`. In `main`, call
+`command.as_deref().and_then(families::conn_tasks::dispatch_proof)` and return
+the exit code before boot. Add
+`families::conn_tasks::register_executor_proof_routes(routing)` inside the
+`private_route` Unix listener branch. Enable `serde_json` features
+`unbounded_depth` and `preserve_order`. The report reader bounds depth to PHP's
+512 level limit and preserves iteration order for associative arrays.
+
+These operations have no generic engine registry entries. The supported
+executor coordinator uses the existing PHP Reverb delivery, result listener
+and waiter. Proof evaluation is local computation on evidence collected and
+bound by PHP. Keep both executor endpoints off the public router.
+
+## PHP caller
+
+Copy [RustExecutorProof.php](gateway-adapters/RustExecutorProof.php) into
+`App\Domain\Executor`. For the managed helper, capture
+`state.executor_proof_owner = "rust"` at admission. Capture the qualified
+sleep lease in `state.executor_power_fixture`, with
+`scope = "fixture-sleep-one-order"`, numeric `node_id` and numeric
+`instance_id`. The caller verifies disposable ownership before admitting
+the row or sending the order. Call `start` with that row, check that it
+remains open, use the stock signer, publisher and waiter exactly once, then
+call `finish` with the stock waiter result. On a caught error call `abort`
+for the recorded rust-owned row. Reload before sending. The result listener
+continues to retain the first wire receipt, and terminal transitions use
+the existing Operation notice outbox when that relay is configured.
+
+Copy [RustProofEvaluator.php](gateway-adapters/RustProofEvaluator.php) into
+`App\Domain\Proof`. The [Run wiring](gateway-adapters/proof-run.patch)
+captures the configured evaluator path in the Operation before dispatch.
+The queue job uses the stock trust, history and tree reads and the same
+locked terminal write. The evaluator accepts the history and path inventory
+from that completed PHP source check. It requires equal valid SHAs, no
+intervening commits, and a valid unique path inventory.
+
+For Verify and Command, capture the same private state key
+`RustProofEvaluator::StateKey` at admission of each eligible Operation. The
+[report wiring](gateway-adapters/proof-reports.patch) reads the captured
+owner under the existing terminal guard and checks the native run binding
+before calling the evaluator. The PHP Command projection still owns the
+workspace error, partial batch history, parent settlement and group cleanup.
+Missing or invalid evaluator output fails the selected Rust evaluation.
+
+## Proof scope
+
+The paired Run workflow executes the ordinary CLI, keyed replay, Laravel
+queue and final projection in isolated fixtures with a scripted GitHub
+HTTP contract and generated credentials. The proof asserts the two results,
+source call sequence, no copy or executor work, and isolated cleanup.
+Run it with `swamp/proof/run/run-pair PATH_TO_BINARY`.
+
+The report and executor component workflows exercise the local branches.
+The native Verify, Command, no-op and sleep scenarios require independent
+observations of the runner or executor and fixture teardown before they
+can advance to proven.

@@ -1,6 +1,6 @@
 //! Reduce a captured Proof Command report against the shard's admitted assignments.
 
-use crate::proof_verify_report::{
+use super::proof_verify_report::{
     case_row, decode_line, evaluate_stdio, is_agent, reset_row, trim_php,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -26,6 +26,7 @@ struct Assignment {
     command: String,
     file: String,
     batch: String,
+    #[serde(default)]
     cases: Vec<String>,
 }
 
@@ -169,7 +170,7 @@ mod tests {
             line("one", r#"{"batch":"one","agent":null}"#),
             line("one", r#"{"batch":"one","agent":{"version":"conflicting"}}"#),
             line("one", r#"{"batch":"one","reset":{"reset_seconds":2}}"#),
-            line("one", r#"{"id":"b","verdict":"failed","secs":1.5,"cause":"assertion","failed":{"z":"first","a":"second","x":1},"calls":[{"run":"node:list","exit":2,"code":"node.failed","stderr":"tail"},{"run":"node:show","exit":1},{"run":"ignored","exit":1.0}]}"#),
+            line("one", r#"{"id":"b","verdict":"failed","secs":1.5,"cause":"assertion","failed":{"z":"first","a":"second","x":1},"calls":[{"run":"node:list","exit":2,"code":"fixture error","stderr":"tail"},{"run":"node:show","exit":1},{"run":"ignored","exit":1.0}]}"#),
             line("one", r#"{"id":"a","verdict":"passed","secs":2,"batch":"one","reset":{"reset_seconds":3}}"#),
         ].join("\n");
         let verdict = reduce(
@@ -194,7 +195,7 @@ mod tests {
         assert_eq!(
             rows[0]["calls"],
             json!([
-                {"run":"node:list","exit":2,"code":"node.failed","stderr":"tail"},
+                {"run":"node:list","exit":2,"code":"fixture error","stderr":"tail"},
                 {"run":"node:show","exit":1,"code":null,"stderr":""}
             ])
         );

@@ -16,6 +16,7 @@ struct Request {
     command: String,
     file: String,
     native_status: String,
+    native_error_code: Option<String>,
     report_base64: String,
 }
 
@@ -209,7 +210,7 @@ fn evaluate(request: Request) -> Option<Value> {
     let ran = cases.iter().any(|case| case["verdict"] != "unrun");
     let all_passed = cases.iter().all(|case| case["verdict"] == "passed");
     let (terminal_status, code) = match status {
-        "cancelled" | "interrupted" => (status, None),
+        "cancelled" | "interrupted" => (status, request.native_error_code.as_deref()),
         "succeeded" if all_passed && executor_error.is_none() => ("succeeded", None),
         _ if !ran => ("failed", Some("proof.run_failed")),
         _ if all_passed && executor_error.is_some() => ("failed", Some("proof.executor_unknown")),
@@ -266,6 +267,7 @@ mod tests {
             command: "node:list".to_owned(),
             file: "swamp/proof/node/list.cases.yaml".to_owned(),
             native_status: status.to_owned(),
+            native_error_code: None,
             report_base64: STANDARD.encode(lines),
         };
         evaluate(request).expect("evaluate")["verdict"].clone()

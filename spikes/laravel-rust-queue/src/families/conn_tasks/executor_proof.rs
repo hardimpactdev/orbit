@@ -5,7 +5,7 @@ use laravel::axum::{
     response::{IntoResponse, Response},
 };
 use laravel::db::AnyTransaction;
-use orbit_executor_core::{action::Action, receipt::Line};
+use orbit_executor_core::action::Action;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -106,7 +106,7 @@ async fn bound(tx: &mut AnyTransaction<'_>, request: &Transition) -> laravel::Re
 }
 
 async fn mark_running(request: &Transition) -> laravel::Result<()> {
-    let _writer = super::engine::WRITER.lock().await;
+    let _writer = crate::engine::WRITER.lock().await;
     let mut tx = laravel::db::connection("gateway")?.begin().await?;
     let row = bound(&mut tx, request).await?;
     if row.terminal() {
@@ -133,7 +133,7 @@ struct Observed {
 }
 
 async fn settle(request: Transition) -> laravel::Result<Option<Observed>> {
-    let _writer = super::engine::WRITER.lock().await;
+    let _writer = crate::engine::WRITER.lock().await;
     let mut tx = laravel::db::connection("gateway")?.begin().await?;
     let row = bound(&mut tx, &request).await?;
     let observed = request.wait.map(|wait| {
@@ -229,9 +229,9 @@ fn verdict(
     }
     let matches = result.line_json.as_deref().is_some_and(|line| {
         matches!(
-            serde_json::from_str::<Line>(line),
-            Ok(Line::Ran(ran)) if ran.reply.operation.as_str() == id.to_string()
-                && ran.reply.target.as_str() == target.to_string() && ran.reply.action == Action::ProofNoop
+            serde_json::from_str::<Value>(line),
+            Ok(line) if line["operation"] == id.to_string()
+                && line["target"] == target.to_string() && line["action"] == Action::ProofNoop.name()
         )
     });
     (!matches).then_some("executor.proof_result_mismatch")
@@ -276,7 +276,7 @@ mod tests {
             status: WaitStatus::Partial,
             line_json: Some(
                 json!({"status": "partial", "action": "sleep", "target": "8",
-                "operation": "61", "code": "instance.reclaim_deadline"})
+                "operation": "61"})
                 .to_string(),
             ),
         };
@@ -298,7 +298,7 @@ mod tests {
             status: WaitStatus::Failed,
             accepted_ms: Some(0.0),
             line_json: Some(
-                json!({"status": "failed", "code": "executor.result_unencodable"}).to_string(),
+                json!({"status": "failed"}).to_string(),
             ),
         };
         let first = done("8");

@@ -2,15 +2,13 @@
 
 use laravel::routing::Routing;
 
-#[path = "../../executor_proof.rs"]
+#[path = "executor_proof.rs"]
 mod executor_proof;
 
 use crate::firewall_notices;
 
 // The extracted coordinator shares the engine's lock on the Gateway writer.
 mod engine {
-    pub(super) use crate::engine::WRITER;
-
     pub(super) fn fail(code: &str) -> laravel::Error {
         laravel::abort_with(409, code.to_owned())
     }
