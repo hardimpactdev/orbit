@@ -44,7 +44,7 @@ def ingest_fact():
     body = json.dumps({
         "kind": "host", "observed_at": stamp,
         "data": {"os": "fixture", "arch": "x86_64", "filesystems": [
-            {"mount": "/", "size": 100_000_000_000, "free": 90_000_000_000, "observed_at": stamp}
+            {"mount": "/", "size": 100_000_000_000, "free": 90_000_000_000, "observed_at": stamp, "stale": False}
         ]},
     })
     with closing(http.client.HTTPConnection("127.0.0.2", 18431, source_address=("127.0.0.3", 0), timeout=5)) as conn:

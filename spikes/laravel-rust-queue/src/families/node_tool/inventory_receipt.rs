@@ -64,6 +64,7 @@ fn accepts(schema: &Value, value: &Value) -> bool {
                     .is_none_or(|min| n > min)
                 && schema["maximum"].as_i64().is_none_or(|max| n <= max)
         }),
+        Some("number") => value.is_number(),
         Some("boolean") => value.is_boolean(),
         // Literal branches in the exported schema also carry a type.
         _ => false,
@@ -80,6 +81,9 @@ mod tests {
             "../../../../../swamp/extensions/behaviors/operations/node-base-inventory/services.fixture.json"
         )).unwrap();
         assert!(super::valid(&fixture));
+        let mut fixture = fixture;
+        fixture["sysctl"]["effective"] = json!({"status":"ok","value":1,"matches_intent":true});
+        assert!(super::valid(&fixture));
         for (path, replacement) in [
             ("/captured_at", json!("2026-02-29T12:00:00Z")),
             (
@@ -87,6 +91,7 @@ mod tests {
                 json!({"status":"ok","match":true,"secret":"opaque"}),
             ),
             ("/powersync", json!({})),
+            ("/sysctl/effective/value", json!(2)),
             (
                 "/files/~1etc~1orbit~1agent~1secret",
                 json!({"status":"ok","owner":"root","group":"root","mode":"0600","type":"regular","digest":"opaque"}),
