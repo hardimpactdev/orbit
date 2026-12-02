@@ -8,6 +8,7 @@ use App\Domain\Engine\Engine;
 use App\Domain\Engine\RustLocalOperation;
 use App\Domain\Instances\Power\ExecutorFence;
 use App\Domain\Instances\RustInstanceAdmission;
+use App\Domain\Nodes\PeerConfigurationFence;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationLateResult;
 use App\Domain\Operations\DirectOperationTimeout;
@@ -109,19 +110,19 @@ final readonly class ExpireOperationAction
 
     /**
      * Frees the target of a timed-out Operation after `HoldMinutes` without proof that its run ended: a run that was asked to cancel an
-     * hour ago and still has no terminal is lost, and a lost run must not hold its target for ever. Conn launch children keep
-     * their hold because the parent must verify a native terminal before dispatch, recovery or owned resource removal.
+     * hour ago and still has no terminal is lost, and a lost run must not hold its target for ever. Conn launch children and peer configuration
+     * writers keep their holds until native settlement confirms the run stopped.
      * Returns how many it freed.
      */
     public function releaseStaleHolds(): int
     {
         $freed = 0;
         $stale = Operation::query()->where('status', OperationStatus::Failed)->where('error_code', 'operation.timed_out')->whereNotNull('lock_key')
-            ->whereNull('state->conn_launch_owner')->where('finished_at', '<', now()->subMinutes(self::HoldMinutes))->pluck('id');
+            ->whereNotIn('kind', PeerConfigurationFence::Kinds)->whereNull('state->conn_launch_owner')->where('finished_at', '<', now()->subMinutes(self::HoldMinutes))->pluck('id');
         foreach ($stale as $id) {
             DB::transaction(function () use ($id, &$freed): void {
                 $current = Operation::query()->lockForUpdate()->whereKey($id)->firstOrFail();
-                if (! self::awaitsSettlement($current) || isset($current->state['conn_launch_owner'])) {
+                if (! self::awaitsSettlement($current) || in_array($current->kind, PeerConfigurationFence::Kinds, true) || isset($current->state['conn_launch_owner'])) {
                     return;
                 }
                 $timeout = $current->state['native_timeout'] ?? [];

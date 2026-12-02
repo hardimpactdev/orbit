@@ -15,6 +15,7 @@ use App\Domain\Nodes\NodeDesiredConvergeInput;
 use App\Domain\Nodes\NodeExecutorInput;
 use App\Domain\Nodes\NodeNetworkReservation;
 use App\Domain\Nodes\NodeRoleUnits;
+use App\Domain\Nodes\PeerConfigurationFence;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Routes\RouteExecutionProof;
@@ -62,10 +63,11 @@ final readonly class StartNodeConvergeAction
             $recorded = app(NodeConvergePhaseDigest::class)->recorded($fresh, $full || $release);
             // A scoped converge keeps the full-scope converge record it holds now (NodeConvergePhaseDigest::held()).
             $held = $base || $roles !== null ? app(NodeConvergePhaseDigest::class)->holdable($fresh) : null;
-            $operation = $this->operations->execute('node.converge', 'node', $node->id, $node->id,
+            $peerNodes = $base || $release ? [] : [$node->id];
+            $operation = app(PeerConfigurationFence::class)->hold($peerNodes, fn (): Operation => $this->operations->execute('node.converge', 'node', $node->id, $node->id,
                 ['_converge' => ['network' => ['hub_id' => $hub?->id, 'base' => $base], 'tool_scope' => $toolScope, 'intent' => ['release_roles_only' => $release, 'automatic' => $automatic]],
-                    'participant_node_ids' => array_values(array_unique([$node->id, $hub->id ?? $node->id]))],
-                'operator', $requestId, lockKey: OperationStore::lockKey('node', $node->id));
+                    'peer_configuration_nodes' => $peerNodes, 'participant_node_ids' => array_values(array_unique([$node->id, $hub->id ?? $node->id]))],
+                'operator', $requestId, lockKey: OperationStore::lockKey('node', $node->id)), kind: 'node.converge');
             if ($operation->wasRecentlyCreated) {
                 // The one write before the capture: the role that runs the Instance container branch on the Node, `app-dev` on a
                 // development Node or `ci-runner` on a CI-only Node, and `app-prod` for its release bridge, gets its Instance bridge here,

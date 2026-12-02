@@ -72,12 +72,14 @@ final readonly class NodeRemovalInput
         }
         unset($publication);
         $peers = [];
+        $peerNodes = [$node->id];
         $policy = app(PeerDnsPolicy::class);
         $beforeDomains = $policy->domains($node);
         $afterDomains = $policy->domains($node, true);
         if ($beforeDomains !== $afterDomains) {
             foreach (Node::query()->with('roles')->whereKeyNot($node->id)->where('status', LifecycleStatus::Active)->get() as $member) {
                 if ($policy->manages($member)) {
+                    $peerNodes[] = $member->id;
                     $peers[] = ['ssh' => $ssh->forNode($member), 'dns_server' => $policy->server($member),
                         'public_key' => $member->wireguard_public_key, 'domains' => $afterDomains,
                         'server' => $policy->server($member),
@@ -124,7 +126,7 @@ final readonly class NodeRemovalInput
             }
         }
 
-        return ['snapshot' => $snapshot, 'participant_node_ids' => array_values(array_unique($participants)),
+        return ['snapshot' => $snapshot, 'peer_configuration_nodes' => $peerNodes, 'participant_node_ids' => array_values(array_unique($participants)),
             'intent' => ['schema_version' => 1, 'node_id' => $node->id, 'name' => $node->name,
                 'offline' => $snapshot['offline'], 'machine_deleted' => $machineDeleted, 'platform' => $node->platform, 'task_vm_guest' => false,
                 'probe' => ['host' => $node->wireguard_ip, 'port' => 22], 'ssh' => $target,
