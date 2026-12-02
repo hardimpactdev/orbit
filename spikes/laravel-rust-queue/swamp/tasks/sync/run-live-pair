@@ -1,0 +1,270 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+here=$(realpath "$(dirname "$0")")
+root=$(git -C "$here" rev-parse --show-toplevel)
+commit=$(git -C "$root" rev-parse "${1:?Pass the Gateway revision}^{commit}")
+worker=$(realpath "${2:?Pass the Rust Gateway binary}")
+nats=$(realpath "${3:?Pass the NATS binary}")
+executor=$(realpath "${4:?Pass the Orbit executor binary}")
+legs=("${5:-stock}" "${6:-rust}")
+for leg in "${legs[@]}"; do [[ $leg == stock || $leg == rust ]]; done
+[[ $(uname -m) == x86_64 ]]
+[[ $("$nats" --version) == 'nats-server: v2.15.2' ]]
+worker_sha=$(sha256sum "$worker" | cut -d' ' -f1)
+executor_sha=$(sha256sum "$executor" | cut -d' ' -f1)
+nats_sha=$(sha256sum "$nats" | cut -d' ' -f1)
+disk() {
+    for volume in / /srv/inner-pool; do
+        [[ $(df --output=pcent "$volume" | tail -1 | tr -dc 0-9) -lt 75 ]]
+    done
+}
+disk
+gateway=(incus exec nested-gateway --)
+target=(incus exec nested-app-dev --)
+managed() {
+    "${gateway[@]}" runuser -u orbit -- env HOME=/home/orbit \
+        SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 "$@"
+}
+local_stage=$(mktemp -d)
+bundle=
+node_stage=
+unit=
+fixtures=()
+runtime=
+cleanup() {
+    local status=$? cleanup_status=0
+    trap - EXIT
+    if [[ -n $unit ]]; then
+        if "${target[@]}" systemctl is-active --quiet "$unit"; then
+            "${target[@]}" systemctl stop "$unit" || cleanup_status=1
+        fi
+    fi
+    if [[ -n $node_stage ]]; then
+        "${target[@]}" rm -rf -- "$node_stage" && "${target[@]}" test ! -e "$node_stage" || cleanup_status=1
+    fi
+    for instance in "${fixtures[@]}"; do
+        "${target[@]}" bash -euc '
+            instance=$1
+            project=orbit-instances
+            if incus info "instance-$instance" --project "$project" >/dev/null 2>&1; then
+                incus delete "instance-$instance" --project "$project" --force
+            fi
+            if incus info "instance-$instance" --project "$project" >/dev/null 2>&1; then
+                exit 1
+            fi
+            volumes=$(incus storage volume list orbit-instances --project "$project" -c n --format csv)
+            if grep -Fxq "instance-$instance" <<<"$volumes"; then
+                exit 1
+            fi
+            runtime_dir="/run/incus/orbit-instances_instance-$instance"
+            if [[ -d $runtime_dir ]]; then
+                rm -f -- "$runtime_dir/lxc.conf"
+                rmdir -- "$runtime_dir"
+            fi
+            rm -rf -- "/var/tmp/orbit-task-base-$instance"
+        ' _ "$instance" || cleanup_status=1
+    done
+    if [[ -n $runtime ]]; then
+        for owner in "${legs[@]}"; do managed touch "$bundle/$owner/abort" 2>/dev/null || true; done
+        wait "$runtime" || true
+    fi
+    [[ -z $bundle ]] || { managed rm -rf -- "$bundle" && managed test ! -e "$bundle"; } || cleanup_status=1
+    rm -rf -- "$local_stage"
+    disk || cleanup_status=1
+    if ((cleanup_status == 0)); then
+        printf 'disposable_fixtures_removed=yes\n' >&2
+    else
+        status=1
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
+bundle=$(managed mktemp -d /home/orbit/tasks-sync-live.XXXXXXXX)
+read -r stock_id rust_id nats_port origin_port gateway_port < <(python3 - <<'PY'
+import secrets
+index = secrets.randbelow(9500)
+print(50000 + index * 2, 50001 + index * 2, 32000 + index, 42000 + index, 51000 + index)
+PY
+)
+node_stage=$("${target[@]}" mktemp -d /var/tmp/tasks-sync-live.XXXXXXXX)
+git -C "$root" archive "$commit" apps/gateway packages/php-sdk | managed tar -xf - -C "$bundle"
+managed bash -euc '
+    gw=$1/apps/gateway
+    vendor=/home/orbit/orbit/apps/gateway/vendor
+    cmp "$gw/composer.lock" /home/orbit/orbit/apps/gateway/composer.lock
+    mkdir "$gw/vendor"
+    for entry in "$vendor"/*; do
+        case "${entry##*/}" in
+            composer|autoload.php) cp -a "$entry" "$gw/vendor/" ;;
+            *) ln -s "$entry" "$gw/vendor/" ;;
+        esac
+    done
+    ln -s /home/orbit/orbit/packages/php-sdk/vendor "$1/packages/php-sdk/vendor"
+    mkdir "$1/cache"
+' _ "$bundle"
+
+stage() {
+    managed sh -ec 'umask 077; cat >"$1/$2"; chmod "$3" "$1/$2"' _ "$bundle" "$2" "$3" <"$1"
+}
+for file in runtime scenario.php origin.py observe.py summary.py; do stage "$here/live/$file" "$file" 700; done
+stage "$here/live/proof.yaml" live.yaml 600
+stage "$here/../../project/forge-fixture.py" forge_fixture.py 600
+stage "$worker" worker 700
+stage "$nats" nats 700
+managed bash -euc '
+    cd "$1"
+    printf "%s  worker\n%s  nats\n" "$2" "$3" | sha256sum --check --status
+' _ "$bundle" "$worker_sha" "$nats_sha"
+
+git init --quiet -b main "$local_stage/repo"
+git -C "$local_stage/repo" config user.name "Orbit proof"
+git -C "$local_stage/repo" config user.email "proof@orbit.invalid"
+for value in previous current; do
+    printf '%s\n' "$value" >"$local_stage/repo/content"
+    git -C "$local_stage/repo" add content
+    git -C "$local_stage/repo" commit --quiet -m "$value"
+    if [[ $value == previous ]]; then
+        git -C "$local_stage/repo" bundle create "$local_stage/mirror.bundle" main
+    fi
+done
+old=$(git -C "$local_stage/repo" rev-parse HEAD^)
+new=$(git -C "$local_stage/repo" rev-parse HEAD)
+git -C "$local_stage/repo" bundle create "$local_stage/origin.bundle" main
+stage "$local_stage/origin.bundle" origin.bundle 600
+managed bash -euc '
+    cd "$1"
+    mkdir -p git/nckrtl
+    git -c init.defaultBranch=main clone --quiet --bare origin.bundle git/nckrtl/launch.git
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+        -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
+        -subj /CN=tasks-sync-proof-ca -keyout ca.key -out ca.pem >/dev/null 2>&1
+    openssl req -new -newkey rsa:2048 -nodes -subj /CN=github.com \
+        -keyout forge.key -out forge.csr >/dev/null 2>&1
+    printf "subjectAltName=DNS:github.com,DNS:api.github.com,DNS:swamp.orbit,IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\n" > forge.ext
+    openssl x509 -req -in forge.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 1 \
+        -extfile forge.ext -out forge.crt >/dev/null 2>&1
+    rm ca.key
+    openssl genpkey -algorithm ED25519 -outform DER -out key.der
+    openssl pkey -inform DER -in key.der -pubout -outform DER | tail -c 32 | base64 -w0 > gateway.pub
+    (tail -c 32 key.der; base64 -d gateway.pub) | base64 -w0 > signing.key
+    rm key.der
+    ssh-keygen -q -t ed25519 -N "" -f unused-ssh
+    mv unused-ssh.pub ssh.pub
+    rm unused-ssh
+' _ "$bundle"
+
+for bundle_name in origin mirror; do
+    "${target[@]}" tee "$node_stage/$bundle_name.bundle" <"$local_stage/$bundle_name.bundle" >/dev/null
+done
+managed cat "$bundle/gateway.pub" | "${target[@]}" tee "$node_stage/gateway.pub" >/dev/null
+managed cat "$bundle/ca.pem" | "${target[@]}" tee "$node_stage/ca.pem" >/dev/null
+"${target[@]}" tee "$node_stage/executor" <"$executor" >/dev/null
+"${target[@]}" chmod 700 "$node_stage/executor"
+"${target[@]}" bash -ec 'printf "%s  %s\n" "$1" "$2" | sha256sum --check --status' _ "$executor_sha" "$node_stage/executor"
+
+for owner in "${legs[@]}"; do
+    disk
+    instance=$stock_id
+    [[ $owner == stock ]] || instance=$rust_id
+    base=$bundle/$owner
+    if "${target[@]}" incus info "instance-$instance" --project orbit-instances >/dev/null 2>&1; then
+        printf 'The reserved fixture name already exists.\n' >&2
+        exit 1
+    fi
+    fixtures+=("$instance")
+    "${target[@]}" incus launch orbit-instance-70ed2119683a "instance-$instance" --project orbit-instances \
+        --no-profiles -s orbit-instances -c security.idmap.isolated=true -c limits.cpu=2 >/dev/null
+    "${target[@]}" incus file push "$node_stage/origin.bundle" "instance-$instance/root/origin.bundle" --project orbit-instances
+    "${target[@]}" incus exec "instance-$instance" --project orbit-instances -- bash -euc '
+        rm -rf /srv/workspace
+        git -c init.defaultBranch=main clone --quiet --branch main /root/origin.bundle /srv/workspace
+        rm /root/origin.bundle
+        chown -R agent:agent /srv/workspace
+        runuser -u agent -- git -C /srv/workspace switch --quiet -c task-1 "$1"
+        runuser -u agent -- git -C /srv/workspace update-ref refs/remotes/origin/main "$1"
+    ' _ "$old"
+    managed mkdir -p "$base"/{private,repo}
+    managed chmod 700 "$base/private"
+    managed bash -euc '
+        root=$1
+        base=$2
+        printf "210\n" >"$base/node"
+        printf "%s\n" "$6" >"$base/gateway-port"
+        public=$(cut -d " " -f 2 "$root/ssh.pub")
+        printf "{\"instance\":%s,\"old\":\"%s\",\"new\":\"%s\",\"gateway_ip\":\"10.45.0.1\",\"node_ip\":\"10.45.0.2\",\"public_key\":\"%s\"}\n" \
+            "$3" "$4" "$5" "$public" >"$base/fixture.json"
+    ' _ "$bundle" "$base" "$instance" "$old" "$new" "$gateway_port"
+    stage_node=$node_stage/$owner
+    "${target[@]}" bash -euc '
+        mkdir -p "$1"/{config,journal,mirrors}
+        printf "instance\ngit\nhost\n" >"$1/config/enabled"
+        printf "16\n" >"$1/config/restore-threads"
+        printf "210\n" >"$1/config/node"
+        printf "{\"url\":\"nats://10.45.0.1:%s\"}\n" "$5" >"$1/config/nats.json"
+        cp "$2/gateway.pub" "$1/config/"
+        git -c init.defaultBranch=main clone --quiet --bare "$2/mirror.bundle" "$1/mirrors/$3.git"
+        test "$(git -C "$1/mirrors/$3.git" rev-parse refs/heads/main)" = "$4"
+    ' _ "$stage_node" "$node_stage" "$instance" "$old" "$nats_port"
+    managed timeout -k 10 180 bash "$bundle/runtime" "$bundle" "$owner" "$nats_port" "$origin_port" "$gateway_port" &
+    runtime=$!
+    for _ in {1..120}; do
+        managed test -f "$base/gateway-ready" && break
+        kill -0 "$runtime" 2>/dev/null || { wait "$runtime"; exit 1; }
+        sleep .25
+    done
+    managed test -f "$base/gateway-ready"
+    unit=tasks-sync-$instance.service
+    "${target[@]}" systemd-run --quiet --collect --unit="$unit" --property=CPUQuota=200% \
+        --setenv="HTTPS_PROXY=http://10.45.0.1:$origin_port" --setenv="https_proxy=http://10.45.0.1:$origin_port" \
+        --setenv="GIT_SSL_CAINFO=$node_stage/ca.pem" --setenv=NO_PROXY= --setenv=no_proxy= \
+        --property="BindReadOnlyPaths=$stage_node/config:/etc/orbit/executor" \
+        --property="TemporaryFileSystem=/run /etc/orbit /var/lib/orbit" \
+        --property="BindPaths=$stage_node/journal:/var/lib/orbit/executor $stage_node/mirrors:/var/lib/orbit/instance-repositories" \
+        "$node_stage/executor" serve
+    for _ in {1..100}; do
+        managed test -s "$base/capability-ready" && break
+        kill -0 "$runtime" 2>/dev/null || { wait "$runtime"; exit 1; }
+        if ! "${target[@]}" systemctl is-active --quiet "$unit"; then
+            printf 'The disposable executor exited before reporting its capabilities.\n' >&2
+            exit 1
+        fi
+        sleep .25
+    done
+    managed test -s "$base/capability-ready"
+    wait "$runtime"
+    runtime=
+    "${target[@]}" systemctl stop "$unit"
+    unit=
+    "${target[@]}" bash -euc '
+        test "$(git -C "$1/mirrors/$2.git" rev-parse refs/heads/main)" = "$4"
+        test -z "$(git -C "$1/mirrors/$2.git" for-each-ref refs/orbit)"
+        test ! -e "/var/tmp/orbit-task-base-$2"
+        test ! -e "$1/mirrors/$2.git.seeding"
+        test -z "$(find "$1/mirrors" -maxdepth 1 -name ".credential-*" -print -quit)"
+    ' _ "$stage_node" "$instance" "$old" "$new"
+    guest=( "${target[@]}" incus exec "instance-$instance" --project orbit-instances -- runuser -u agent -- )
+    [[ $("${guest[@]}" git -C /srv/workspace symbolic-ref --short HEAD) == task-1 ]]
+    [[ $("${guest[@]}" git -C /srv/workspace rev-parse HEAD) == "$old" ]]
+    [[ $("${guest[@]}" git -C /srv/workspace rev-parse refs/remotes/origin/main) == "$new" ]]
+    [[ -z $("${guest[@]}" git -C /srv/workspace status --porcelain) ]]
+    [[ -z $("${guest[@]}" git -C /srv/workspace stash list) ]]
+    "${guest[@]}" test ! -e "/tmp/orbit-task-base-$instance"
+done
+
+if (( ${#legs[@]} == 2 )); then
+    managed python3 - "$bundle" <<'PY'
+import json
+from pathlib import Path
+import sys
+bundle = Path(sys.argv[1])
+stock, rust = [json.loads((bundle / name / "result.json").read_text()) for name in ("stock", "rust")]
+assert stock["result"] == rust["result"]
+assert stock["signed_steps"] == rust["signed_steps"]
+print("php_vs_rust_parity=passed")
+PY
+fi
+printf 'source=%s worker_sha256=%s executor_sha256=%s nats_sha256=%s\n' "$commit" "$worker_sha" "$executor_sha" "$nats_sha" >&2

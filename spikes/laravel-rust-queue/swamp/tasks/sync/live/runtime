@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+bundle=$1
+owner=$2
+base=$bundle/$owner
+nats_port=$3
+origin_port=$4
+gateway_port=$5
+swamp_port=$((gateway_port + 1000))
+gateway_ip=10.45.0.1
+pids=()
+cleanup() {
+    local status=$?
+    trap - EXIT
+    for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+    for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || true; done
+    if ((status != 0)); then
+        printf 'sync leg failed: %s\n' "$owner" >&2
+        for log in "$base"/*.log; do
+            printf '%s\n' "${log##*/}" >&2
+            grep -oE 'Error: [a-zA-Z ]{1,55}|AssertionError.{0,150}|Missing (feature|action): [a-z_.]+|RuntimeException|TypeError|ErrorException|InvalidArgumentException|LogicException|NOT NULL constraint failed: [a-z_.]+|UNIQUE constraint failed: [a-z_.]+|CHECK constraint failed: [a-z_.]+|SQLSTATE\[[A-Z0-9]+\]|engine\.[a-z_]+|tasks\.[a-z_]+|swamp\.[a-z_]+|Permission denied|Connection refused|Address already in use|No such file or directory|Certificate problem' "$log" | sort -u >&2 || true
+        done
+        python3 - "$base/gateway.sqlite" <<'PYTHON' || true
+import re, sqlite3, sys
+with sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True) as db:
+    for row in db.execute("SELECT kind, status, error_code, failed_step, current_step FROM operations"):
+        print(row, file=sys.stderr)
+    for name, status, sends, code, detail in db.execute(
+        "SELECT name, status, sends, error_code, error_detail FROM operation_engine_steps WHERE sends > 0"
+    ):
+        detail = re.sub(r"[A-Za-z0-9._:/-]{26,}", "[redacted]", detail or "")
+        print(name, status, sends, code, detail[:200], file=sys.stderr)
+PYTHON
+        if [[ -s "$base/forge.log" ]]; then
+            grep -oE '"event": "[a-z0-9_]+"' "$base/forge.log" >&2 || true
+        fi
+        if [[ -s "$base/run.json" ]]; then
+            python3 - "$base/run.json" <<'PYTHON'
+import json
+import re
+import sys
+def report(obj):
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            if key in {"error", "stderr", "message", "reason", "code", "status"} and isinstance(value, str):
+                print(key, re.sub(r"[A-Za-z0-9._:/-]{34,}", "[redacted]", value)[:350], file=sys.stderr)
+            elif isinstance(value, (dict, list)):
+                report(value)
+    elif isinstance(obj, list):
+        for value in obj:
+            report(value)
+report(json.load(open(sys.argv[1])))
+PYTHON
+        fi
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+trap 'printf "runtime line=%s\n" "$LINENO" >&2' ERR
+
+export DENO_DIR="$bundle/cache/deno"
+export APP_ENV=local APP_DEBUG=false DB_CONNECTION=sqlite DB_URL= QUEUE_CONNECTION=gateway
+export ORBIT_GATEWAY_QUEUE_DRIVER=database BROADCAST_CONNECTION=null CACHE_STORE=file SESSION_DRIVER=array LOG_CHANNEL=stderr
+export APP_KEY="base64:$(openssl rand -base64 32)" ORBIT_HOME="$base/private" DB_DATABASE="$base/gateway.sqlite"
+export APP_CONFIG_CACHE="$base/config.php" APP_PACKAGES_CACHE="$base/packages.php" APP_SERVICES_CACHE="$base/services.php"
+export ORBIT_ENGINE_KINDS=tasks.sync ORBIT_NATS_PORT="$nats_port" ORBIT_SWAMP_ADDRESS="127.0.0.1:$swamp_port"
+export ORBIT_SWAMP_CA_PATH="$bundle/ca.pem" ORBIT_SWAMP_SSH_PUBLIC_KEY="$(<"$bundle/ssh.pub")"
+export ORBIT_EXECUTOR_SIGNING_KEY="$(<"$bundle/signing.key")"
+
+cd "$base/repo"
+swamp repo init . --tool none --no-vault --no-telemetry >"$base/init.log" 2>&1
+cp "$bundle/live.yaml" workflows/workflow-tasks-sync-live.yaml
+swamp access token mint proof --principal user:fixture --duration 10m --json >"$base/swamp-token.log" 2>&1
+swamp access token reveal proof --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$base/user.token"
+export SWAMP_SERVER_TOKEN_FILE="$base/user.token"
+export ORBIT_SWAMP_RUN_TOKEN="$(<"$base/user.token")" ORBIT_SWAMP_READ_TOKEN="$(<"$base/user.token")"
+swamp serve --repo-dir "$base/repo" --host 127.0.0.1 --port "$swamp_port" --trusted-hosts swamp.orbit \
+    --cert-file "$bundle/forge.crt" --key-file "$bundle/forge.key" --auth-mode token --admins user:fixture \
+    --club-api-key-file "$SWAMP_API_KEY_FILE" --no-schedule --remote-only >"$base/serve.log" 2>&1 &
+pids+=("$!")
+timeout 25 bash -c 'until curl -sf --cacert "$ORBIT_SWAMP_CA_PATH" https://"$ORBIT_SWAMP_ADDRESS"/ready; do sleep .2; done' >/dev/null
+
+python3 "$bundle/origin.py" "$gateway_ip" "$origin_port" "$bundle/git" "$bundle/forge.crt" "$bundle/forge.key" >"$base/forge.log" 2>&1 &
+pids+=("$!")
+timeout 10 bash -c 'until (exec 3<>/dev/tcp/"$1"/"$2") 2>/dev/null; do sleep .1; done' _ "$gateway_ip" "$origin_port"
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+export NO_PROXY=127.0.0.1,10.45.0.1,swamp.orbit no_proxy=127.0.0.1,10.45.0.1,swamp.orbit
+export SSL_CERT_FILE="$bundle/ca.pem" CURL_CA_BUNDLE="$bundle/ca.pem"
+export HTTPS_PROXY="http://$gateway_ip:$origin_port"
+export https_proxy="$HTTPS_PROXY"
+php=(php -d zend.exception_ignore_args=1 -d "curl.cainfo=$SSL_CERT_FILE" -d "openssl.cafile=$SSL_CERT_FILE")
+curl --silent --show-error --max-time 5 --output /dev/null --cacert "$SSL_CERT_FILE" https://api.github.com/
+cd "$bundle/apps/gateway"
+touch "$DB_DATABASE"
+"${php[@]}" artisan migrate --force --no-interaction >"$base/migrate.log" 2>&1
+"${php[@]}" "$bundle/scenario.php" seed "$base" >"$base/seed.log" 2>&1
+test -s "$base/nats.seed"
+export ORBIT_NATS_SEED="$(<"$base/nats.seed")"
+"${php[@]}" "$bundle/scenario.php" bus "$base" >"$base/bus.log" 2>&1
+test -s "$base/nats.conf"
+"$bundle/nats" -c "$base/nats.conf" >"$base/nats.log" 2>&1 &
+pids+=("$!")
+timeout 10 bash -c 'until (exec 3<>/dev/tcp/"$1"/"$2") 2>/dev/null; do sleep .1; done' _ "$gateway_ip" "$nats_port"
+if [[ $owner == rust ]]; then
+    export ORBIT_RUST_ENGINE_SOCKET="$base/private/engine.sock" ORBIT_RUST_TASKS_SYNC=true
+    export SPIKE_NATS_URL="nats://$gateway_ip:$nats_port" SPIKE_NATS_SEED_FILE="$base/worker.seed" SPIKE_NATIVE_DB="$base/native.sqlite"
+    "$bundle/worker" engine:worker >"$base/rust.log" 2>&1 &
+    pids+=("$!")
+    timeout 10 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
+fi
+"${php[@]}" artisan orbit:engine-consume >"$base/engine.log" 2>&1 &
+pids+=("$!")
+"${php[@]}" artisan queue:work gateway --queue=operation-starts,operations --sleep=1 >"$base/queue.log" 2>&1 &
+pids+=("$!")
+"${php[@]}" -S "127.0.0.1:$gateway_port" -t public public/index.php >"$base/http.log" 2>&1 &
+pids+=("$!")
+timeout 10 bash -c 'until curl -sf "http://127.0.0.1:$1/up"; do sleep .1; done' _ "$gateway_port" >/dev/null
+touch "$base/gateway-ready"
+until "${php[@]}" "$bundle/scenario.php" capability "$base" >>"$base/capability.log" 2>&1; do
+    [[ -e "$base/abort" ]] && exit 1
+    sleep .25
+done
+printf "ready\n" >"$base/capability-ready"
+cd "$base/repo"
+swamp workflow validate tasks-sync-live --json >"$base/validate.log" 2>&1
+swamp workflow run tasks-sync-live --input "proof_root=$base" --json --timeout 120s >"$base/run.json"
+python3 "$bundle/summary.py" "$base"
