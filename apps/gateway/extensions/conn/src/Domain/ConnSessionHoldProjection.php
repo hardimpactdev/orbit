@@ -6,6 +6,7 @@ namespace Orbit\Extensions\Conn\Domain;
 
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
+use App\Domain\Operations\DirectOperationStartRefusal;
 use App\Domain\Operations\DirectOperationWorkflowInput;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Swamp\SwampScheduleWorkflows;
@@ -25,7 +26,7 @@ use Throwable;
  * pairing and deletes the vault keys of the run; the result holds only public metadata. A session that a revoke or a renewal must end, or one of an
  * unknown outcome, is withdrawn instead, and its revoke by pairing id is owed.
  */
-final readonly class ConnSessionHoldProjection implements DirectOperationProjection, DirectOperationWorkflowInput
+final readonly class ConnSessionHoldProjection implements DirectOperationProjection, DirectOperationStartRefusal, DirectOperationWorkflowInput
 {
     /** T3 answered with one of these, so no session exists. Any other failure may have left one. */
     public const array AnsweredFailures = ['conn.session_rejected', 'conn.request_refused', 'conn.response_invalid', 'conn.redeem_refused'];
@@ -47,10 +48,39 @@ final readonly class ConnSessionHoldProjection implements DirectOperationProject
         if ($environment === null || ! $environment->admin_session_expires_at->isFuture()) {
             throw new ResourceOperationException('conn.session_expired', 'The T3 administrator session is no longer available.', 409);
         }
+        // Admission froze the URL the run calls; the admin session is read now. A server registered again at another URL since then
+        // never gets its new session sent to the old address.
+        if (! hash_equals($environment->url, ValidatedData::string(ValidatedData::object($input['intent'] ?? [])['url'] ?? null))) {
+            throw new ResourceOperationException('conn.environment_changed', 'The T3 server moved to another URL after this hold was admitted. Read the session again.', 409);
+        }
         $reference = ValidatedData::object(ValidatedData::object($input['execution_secrets'] ?? [])['admin_session'] ?? []);
         $this->vault->synchronize(ValidatedData::string($reference['vault'] ?? null), ValidatedData::string($reference['key'] ?? null), $environment->admin_session);
 
         return $input;
+    }
+
+    /**
+     * The Gateway refused the start, so no request reached T3 and no session exists: the pairing owes nothing. The start may have
+     * copied the admin session to the vault before it was refused, so that copy goes after the commit, as on every terminal path of
+     * a run; a missing key is done. The hold held the server, so the work it kept waiting starts then too.
+     */
+    public function refused(Operation $operation): void
+    {
+        ConnPairing::query()->where('held', true)->where('conn_environment_id', $operation->input['conn_environment_id'])->whereKey($operation->target_id)
+            ->whereNull('revoked_at')->update(['session' => null, 'withdrawn_at' => null, 'revoked_at' => Carbon::now()]);
+        $environment = ValidatedData::integer($operation->input['conn_environment_id']);
+        $copy = ValidatedData::object(ValidatedData::object($operation->input['execution_secrets'] ?? [])['admin_session'] ?? []);
+        $mutations = $this->mutations;
+        DB::afterCommit(static function () use ($copy, $environment, $operation, $mutations): void {
+            if (is_string($copy['vault'] ?? null) && is_string($copy['key'] ?? null)) {
+                try {
+                    $mutations->deleteSecret($copy['vault'], $copy['key']);
+                } catch (Throwable $error) {
+                    Log::warning('conn.held_vault_cleanup_failed', ['operation_id' => $operation->id, 'exception' => $error::class]);
+                }
+            }
+            app(ConnOwedWork::class)->advance($environment);
+        });
     }
 
     public function apply(Operation $operation, array $data): Operation

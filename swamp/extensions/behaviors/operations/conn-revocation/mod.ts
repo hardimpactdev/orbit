@@ -29,6 +29,23 @@ const Observed = z.array(z.object({
 })).max(4096).refine((rows) =>
     new Set(rows.map((row) => row.sessionId)).size === rows.length
 );
+/**
+ * A revoke that names a held pairing reads every row as a Conn Server from 0.5.0, and stock T3, answer it: a string `subject`, a
+ * boolean `current` and a `client` object. A row that omits one could hide the held session, so the read fails as
+ * `conn.revocation_failed` and the Gateway keeps the revoke owed, never `conn.revocation_unmatched`.
+ */
+const HeldObserved = z.array(z.object({
+    sessionId: Id,
+    current: z.boolean(),
+    subject: z.string(),
+    issuedAt: z.iso.datetime().optional(),
+    client: z.object({
+        label: z.string().nullable().optional(),
+        ipAddress: z.string().optional(),
+    }),
+})).max(4096).refine((rows) =>
+    new Set(rows.map((row) => row.sessionId)).size === rows.length
+);
 const Candidate = z.object({
     index: z.number().int().min(0),
     body: z.string(),
@@ -58,16 +75,24 @@ export function selectSessions(stdout: string, labels: string[]): string[] {
         .map((row) => row.sessionId);
 }
 
-/** Conn preserves the grant label; MCP OAuth discards it and requires bounded attribution. */
+/**
+ * Conn preserves the grant label; MCP OAuth discards it and requires bounded attribution. A held pairing's session is a
+ * `one-time-token`, or an `orbit-held-session` once a Conn Server from 0.7.1 recorded its Orbit-held provenance.
+ */
 export function selectPairings(
     stdout: string,
     pairings: z.infer<typeof Pairing>[],
 ) {
-    const rows = Observed.parse(JSON.parse(stdout));
+    const inventory = JSON.parse(stdout);
+    const rows = pairings.some((pairing) => pairing.held === true)
+        ? HeldObserved.parse(inventory)
+        : Observed.parse(inventory);
     const selected = pairings.map((pairing) =>
         rows.filter((row) =>
             !row.current && (
-                (row.subject === "one-time-token" &&
+                ((row.subject === "one-time-token" ||
+                    (pairing.held === true &&
+                        row.subject === "orbit-held-session")) &&
                     row.client?.label === pairing.label) ||
                 (row.subject === "mcp-client" && pairing.held !== true &&
                     row.client?.ipAddress === pairing.ipAddress &&
@@ -131,7 +156,9 @@ export async function readReplies(
             valid = false;
         }
     }
-    const unmatched = family === "session" &&
+    // Unmatched claims the server answered every revoke and still revoked nothing of a pairing. A request that timed out, was
+    // refused or left an unreadable reply proves nothing of its session, so its receipt stays a retryable failure.
+    const unmatched = family === "session" && valid &&
         ((pairings.length > 0 && revoked === 0) ||
             pairings.some((pairing) =>
                 pairing.delivered &&
@@ -150,7 +177,7 @@ export async function readReplies(
 }
 export const behavior = {
     type: "@nckrtl/conn-revocation-plan",
-    version: "2026.11.14.1",
+    version: "2026.12.02.1",
     resources: {
         private: {
             schema: z.object({ directory: Directory, reader: z.string() }),
