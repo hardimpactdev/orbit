@@ -75,6 +75,7 @@ install -o root -g caddy -m 0640 "$base/base-caddyfile" /etc/caddy/Caddyfile
 systemctl start caddy.service
 
 if [[ $owner == stock-php ]]; then
+    systemctl start systemd-user-sessions.service
     if ! as_orbit ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=5 -o IdentitiesOnly=yes \
         -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$base/ssh/known_hosts" \
         -i /etc/orbit/swamp-role-worker/ssh-identity "orbit@$GATEWAY_ADDRESS" sudo -n true >"$base/ssh-ready.log" 2>&1; then

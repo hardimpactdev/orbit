@@ -44,13 +44,13 @@ SSHD
 
 cat >/etc/systemd/system/analytics-fixture.target <<'TARGET'
 [Unit]
-Description=Disposable Metrics proof
+Description=Disposable Analytics enable proof
 DefaultDependencies=no
 Wants=analytics-fixture.service
 TARGET
 cat >/etc/systemd/system/analytics-fixture.service <<UNIT
 [Unit]
-Description=Disposable Metrics runtime
+Description=Disposable Analytics enable runtime
 DefaultDependencies=no
 [Service]
 Type=oneshot
