@@ -1,0 +1,36 @@
+{
+  "workflow": "vault-setup-sync-paired",
+  "mode": "stock",
+  "run_id": "0ea581e4-4e84-420e-a5ff-42a152d18c09",
+  "stock_gateway_commit": "e39758c985e89f384508d2c7f698201e7c6c6f79",
+  "verified_at": "2026-12-02T21:07:18Z",
+  "job": "compare",
+  "assert_step": "verify-observations",
+  "status": "succeeded",
+  "observations": {
+    "vault.setup": {
+      "native_run_id": "3b8a96e9-f082-4e90-875e-2e2e5e8950d4",
+      "expected_backend": "configured",
+      "observed_backend": "configured",
+      "probe_leftovers": 0,
+      "started_at": "2026-12-02T21:04:31Z",
+      "finished_at": "2026-12-02T21:05:08Z"
+    },
+    "vault.sync": {
+      "native_run_id": "6fc04a88-5a2e-43e1-815f-bbddbb24b687",
+      "expected_backend": "synced",
+      "observed_backend": "synced",
+      "verified_database_items": 1,
+      "started_at": "2026-12-02T21:05:31Z"
+    },
+    "role_fence_released": true,
+    "public_outputs_redacted": true
+  },
+  "cleanup": {
+    "job": "cleanup",
+    "assert_step": "zero-leftovers",
+    "status": "succeeded",
+    "leftovers": 0
+  },
+  "php_vs_rust_parity": false
+}

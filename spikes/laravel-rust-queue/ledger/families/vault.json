@@ -4,8 +4,7 @@
   "operations": {
     "vault.setup": {
       "blockers": [
-        "Gateway-local Bitwarden session, encrypted snapshot custody, and durable per-cipher effect claims are required.",
-        "A disposable Vaultwarden account and the pinned Bitwarden CLI are required for the paired proof."
+        "Advertise vault.setup.r1 from the matching Rust worker and run the paired ordinary Gateway proof against the qualified disposable Vaultwarden fixture."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:53:33Z",
@@ -21,20 +20,33 @@
       "implementation": {
         "missing_primitives": [],
         "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/core_ops/vault_session.rs",
+          "spikes/laravel-rust-queue/src/families/core_ops/vault_worker.rs",
           "spikes/laravel-rust-queue/src/families/core_ops/vault_result.rs"
         ],
         "status": "in_progress",
-        "uses_laravel_rust_012": false,
+        "uses_laravel_rust_012": true,
         "uses_orbit_nats": false
       },
       "kind": "vault.setup",
       "stage": "blocked",
-      "swamp_proofs": []
+      "swamp_proofs": [
+        {
+          "case_id": "vault-setup-stock-native",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/vault/fixture/evidence/stock-gateway.json",
+          "notes": "Ordinary stock Gateway setup returned configured, with a bound native run and no probe left in the private collection.",
+          "php_vs_rust_parity": false,
+          "run_id": "0ea581e4-4e84-420e-a5ff-42a152d18c09",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T21:07:18Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/vault/fixture/paired.yaml"
+        }
+      ]
     },
     "vault.sync": {
       "blockers": [
-        "Gateway-local Bitwarden session, encrypted snapshot custody, and durable per-cipher effect claims are required.",
-        "A disposable Vaultwarden account, a published Database item and the pinned Bitwarden CLI are required for the paired proof."
+        "Advertise vault.sync.r1 from the matching Rust worker and run the paired ordinary Gateway proof against the qualified disposable Vaultwarden fixture.",
+        "Extend candidate parity to existing ledger entries and admitted deletes. The current candidate covers one wanted Database item with an empty ledger."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:53:33Z",
@@ -50,15 +62,28 @@
       "implementation": {
         "missing_primitives": [],
         "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/core_ops/vault_session.rs",
+          "spikes/laravel-rust-queue/src/families/core_ops/vault_worker.rs",
           "spikes/laravel-rust-queue/src/families/core_ops/vault_result.rs"
         ],
         "status": "in_progress",
-        "uses_laravel_rust_012": false,
+        "uses_laravel_rust_012": true,
         "uses_orbit_nats": false
       },
       "kind": "vault.sync",
       "stage": "blocked",
-      "swamp_proofs": []
+      "swamp_proofs": [
+        {
+          "case_id": "vault-sync-stock-native",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/vault/fixture/evidence/stock-gateway.json",
+          "notes": "Ordinary stock Gateway sync returned synced. Independent CLI readback matched the Database item to the Gateway ledger and protected fixture fields.",
+          "php_vs_rust_parity": false,
+          "run_id": "0ea581e4-4e84-420e-a5ff-42a152d18c09",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T21:07:18Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/vault/fixture/paired.yaml"
+        }
+      ]
     },
     "vault.teardown": {
       "blockers": [],
@@ -99,5 +124,5 @@
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T15:28:50.258Z"
+  "updated_at": "2026-12-02T21:07:18Z"
 }
