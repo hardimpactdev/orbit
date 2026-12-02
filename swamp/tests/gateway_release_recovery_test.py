@@ -594,6 +594,45 @@ esac
 
 
 class GatewayReleaseRecovery(GatewayReleaseFixture):
+    def test_retained_refusal_fences_recovery_and_publication_across_processes(self):
+        self.inventory.write_text(json.dumps({"version": 2, "live": self.sha, "old": self.old, "host_retired": True}))
+        lease = self.journal / "retained-refusal"
+        identity = (self.old, OPERATION, "47", self.sha)
+        original_inventory = self.inventory.read_text()
+        markers = ("operation", "operation.next", "rollback", "rollback.next", "prep-owed", "reconcile")
+        for marker in markers:
+            with self.subTest(marker=marker):
+                path = self.journal / marker
+                path.touch()
+                self.assertNotEqual(self.run_script(self.phase, "retained-refusal-acquire", *identity).returncode, 0)
+                self.assertFalse(lease.exists())
+                path.unlink()
+
+        self.assert_ok(self.run_script(self.phase, "retained-refusal-acquire", *identity))
+        self.assert_ok(self.run_script(self.phase, "retained-refusal-acquire", *identity))
+        for script, args in (
+            (self.console, (self.old[:12],)),
+            (self.phase, ("check-load", self.sha, OPERATION)),
+            (self.phase, ("reconcile-begin", self.sha, OPERATION)),
+        ):
+            with self.subTest(script=script, args=args):
+                result = self.run_script(script, *args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("retained Gateway refusal owns this release generation", result.stderr)
+                self.assertTrue(lease.is_file())
+                self.assertEqual(self.inventory.read_text(), original_inventory)
+
+        self.assertNotEqual(self.run_script(self.phase, "retained-refusal-release", self.old, OPERATION, "48", self.sha).returncode, 0)
+        self.assertTrue(lease.is_file())
+
+        self.inventory.write_text(original_inventory + "\n")
+        self.assertNotEqual(self.run_script(self.phase, "retained-refusal-release", *identity).returncode, 0)
+        self.assertTrue(lease.is_file())
+        self.inventory.write_text(original_inventory)
+        self.assert_ok(self.run_script(self.phase, "retained-refusal-release", *identity))
+        self.assertFalse(lease.exists())
+        self.assert_ok(self.run_script(self.phase, "check-load", self.sha, OPERATION))
+
     def test_first_move_publishes_before_draining_host_horizon(self):
         self.assert_ok(self.run_move())
         events = (self.state / "events").read_text()

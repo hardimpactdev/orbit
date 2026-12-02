@@ -1,4 +1,4 @@
-//! Installs one immutable, digest-pinned HTTPS artifact at an absent destination.
+//! Installs one immutable, digest-pinned HTTPS artifact at an absent or digest-pinned destination.
 
 use std::fs::{File, OpenOptions, Permissions};
 use std::io::{self, Read as _, Seek as _, Write as _};
@@ -33,9 +33,22 @@ struct Input {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(untagged)]
 enum Expected {
+    Absent(Absent),
+    Revision(Revision),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Absent {
     Absent,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Revision {
+    sha256: String,
 }
 
 /// A published file and the verified metadata at its name.
@@ -59,7 +72,7 @@ fn conflict() -> Failure {
     )
 }
 
-/// Downloads one HTTPS file within a byte and time budget, publishing it atomically if its destination is absent.
+/// Downloads one HTTPS file within a byte and time budget, publishing it atomically if its destination matches the expected revision.
 ///
 /// # Errors
 ///
@@ -77,10 +90,10 @@ fn ensure(
     fetch: impl Fn(&str, Duration, u64, &mut File) -> Result<Option<String>, Failure>,
 ) -> Result<Download, Failure> {
     let input: Input = parse(value)?;
-    let Expected::Absent = input.expected;
     if !absolute(&input.path)
         || url_host(&input.url).is_none()
         || !DIGEST.is_match(&input.sha256)
+        || matches!(&input.expected, Expected::Revision(revision) if !DIGEST.is_match(&revision.sha256))
         || !input.owner.valid()
         || input.redirect_hosts.len() > 5
         || !input.redirect_hosts.iter().all(|host| hostname(host))
@@ -123,7 +136,7 @@ fn ensure(
         mode: ids.mode,
     };
 
-    if installed(&pinned, &input, ids)? {
+    if ready(&pinned, &input, ids)? {
         return Ok(result(0));
     }
     let (temporary, mut file) = fs::scratch(&pinned, "download", |name| {
@@ -174,26 +187,37 @@ fn ensure(
         file.set_permissions(Permissions::from_mode(ids.mode))
             .map_err(|_| failed())?;
         file.sync_all().map_err(|_| failed())?;
+        let scratch = temporary.file_name().ok_or_else(failed)?;
+        let current = ready(&pinned, &input, ids)?;
         if system.now() >= deadline {
             return Err(failed());
         }
-        let scratch = temporary.file_name().ok_or_else(failed)?;
-        let changes = match rustix::fs::renameat_with(
-            &folder,
-            scratch,
-            &folder,
-            leaf,
-            RenameFlags::NOREPLACE,
-        ) {
-            Ok(()) => 1,
-            Err(rustix::io::Errno::EXIST) if installed(&pinned, &input, ids)? => 0,
-            Err(rustix::io::Errno::EXIST) => return Err(conflict()),
-            Err(_) => return Err(failed()),
+        let changes = if current {
+            0
+        } else {
+            match &input.expected {
+                Expected::Absent(_) => match rustix::fs::renameat_with(
+                    &folder,
+                    scratch,
+                    &folder,
+                    leaf,
+                    RenameFlags::NOREPLACE,
+                ) {
+                    Ok(()) => 1,
+                    Err(rustix::io::Errno::EXIST) if ready(&pinned, &input, ids)? => 0,
+                    Err(rustix::io::Errno::EXIST) => return Err(conflict()),
+                    Err(_) => return Err(failed()),
+                },
+                Expected::Revision(_) => {
+                    rustix::fs::renameat(&folder, scratch, &folder, leaf).map_err(|_| failed())?;
+                    1
+                }
+            }
         };
         File::from(folder.try_clone().map_err(|_| failed())?)
             .sync_all()
             .map_err(|_| failed())?;
-        if !installed(&pinned, &input, ids)? {
+        if !ready(&pinned, &input, ids)? {
             return Err(failed());
         }
         Ok(result(changes))
@@ -206,14 +230,19 @@ fn ensure(
     publish
 }
 
-fn installed(path: &Path, input: &Input, ids: Ids) -> Result<bool, Failure> {
+fn ready(path: &Path, input: &Input, ids: Ids) -> Result<bool, Failure> {
     let mut file = match File::options()
         .read(true)
         .custom_flags(fs::NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
     {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return match &input.expected {
+                Expected::Absent(_) => Ok(false),
+                Expected::Revision(_) => Err(conflict()),
+            };
+        }
         Err(error) if error.raw_os_error() == Some(libc::ELOOP) => return Err(conflict()),
         Err(_) => return Err(failed()),
     };
@@ -222,11 +251,17 @@ fn installed(path: &Path, input: &Input, ids: Ids) -> Result<bool, Failure> {
         || meta.nlink() != 1
         || meta.len() > input.max_bytes
         || (meta.uid(), meta.gid(), meta.mode() & 0o7777) != (ids.uid, ids.gid, ids.mode)
-        || file_digest(&mut file, input.max_bytes)? != input.sha256
     {
         return Err(conflict());
     }
-    Ok(true)
+    let digest = file_digest(&mut file, input.max_bytes)?;
+    if digest == input.sha256 {
+        return Ok(true);
+    }
+    match &input.expected {
+        Expected::Revision(revision) if digest == revision.sha256 => Ok(false),
+        _ => Err(conflict()),
+    }
 }
 
 fn file_digest(file: &mut File, max: u64) -> Result<String, Failure> {
@@ -395,6 +430,45 @@ mod tests {
                 .changes,
             0
         );
+
+        let previous = input["sha256"].clone();
+        input["sha256"] = serde_json::json!(format!("{:x}", Sha256::digest(b"next release")));
+        input["expected"] = serde_json::json!({"sha256": previous});
+        assert_eq!(
+            ensure(&system, &input, |_, _, _, output| {
+                output.write_all(b"next release").unwrap();
+                Ok(None)
+            })
+            .unwrap()
+            .changes,
+            1
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"next release");
+        assert_eq!(
+            ensure(&system, &input, |_, _, _, _| panic!("already installed"))
+                .unwrap()
+                .changes,
+            0
+        );
+        input["sha256"] = serde_json::json!(format!("{:x}", Sha256::digest(b"another release")));
+        assert_eq!(
+            ensure(&system, &input, |_, _, _, _| panic!("wrong old digest"))
+                .err()
+                .unwrap()
+                .code,
+            "owned_revision_conflict"
+        );
+
+        input["expected"] =
+            serde_json::json!({"sha256": format!("{:x}", Sha256::digest(b"next release"))});
+        let result = ensure(&system, &input, |_, _, _, output| {
+            output.write_all(b"another release").unwrap();
+            std::fs::write(&target, b"concurrent revision").unwrap();
+            Ok(None)
+        });
+        assert_eq!(result.err().unwrap().code, "owned_revision_conflict");
+        assert_eq!(std::fs::read(&target).unwrap(), b"concurrent revision");
+        assert_eq!(scratch.path().read_dir().unwrap().count(), 1);
 
         input["owner"]["mode"] = serde_json::json!("0600");
         let result = ensure(&system, &input, |_, _, _, _| {
