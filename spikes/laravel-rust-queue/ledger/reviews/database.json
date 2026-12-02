@@ -3,12 +3,11 @@
   "family": "database",
   "status": "changes_requested",
   "reviewer": "claude-opus-5-5",
-  "reviewed_at": "2026-12-02T23:11:37Z",
-  "commit": "ec57f3e0191ba53e436003747147d732421711b9",
+  "reviewed_at": "2026-12-02T23:56:21Z",
+  "commit": "5bfd158bc8f8a34435a6b43703989f64a7ffb7d0",
   "blocking_findings": [
-    "Out-of-scope database requests can reach the Rust listener and return candidate errors instead of preserving PHP behavior.",
-    "Definitive or unresolved database.create failures can leave a terminal Operation permanently holding the server fence.",
-    "Database destroy omits the approved connection fence and restoration, and a partial drop can leave an orphaned role and a connection record that neither retry path can settle."
+    "Normal Rust removal cannot settle definitively failed create reservations if the role or database was never committed.",
+    "The executor contract omits the journaled connection fence and new guard and role-drop inputs."
   ],
-  "notes": "Central findings at d1bb99ec43 remain open. The delegated review at ec57f3e019 confirmed the create fence issue and added the destroy finding."
+  "notes": "The remediation re-review closed routing and partial database drop findings. Add a live proof of normal removal after an early definitive create failure."
 }

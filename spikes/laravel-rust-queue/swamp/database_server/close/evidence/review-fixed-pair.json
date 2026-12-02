@@ -1,0 +1,128 @@
+{
+  "case_id": "migration-database-server-close-signed",
+  "run_id": "4959af8c-9d0c-44a5-865e-9d7919c89b36",
+  "fixture": "mdbd-7ca295e113f8d3fe",
+  "status": "succeeded",
+  "duration_ms": 51690,
+  "jobs": [
+    {
+      "name": "stock",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "candidate",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "parity",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "compare",
+          "status": "succeeded"
+        },
+        {
+          "name": "verify-parity",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove",
+          "status": "succeeded"
+        },
+        {
+          "name": "zero-leftovers",
+          "status": "succeeded"
+        }
+      ]
+    }
+  ],
+  "observations": {
+    "comparison": {
+      "candidate": {
+        "already_closed": {
+          "http": 202,
+          "kind": "database_server.close",
+          "owner": "php",
+          "result": {
+            "default_open": false
+          },
+          "status": "succeeded"
+        },
+        "authenticated_ping": true,
+        "blank_password_refused": true,
+        "http": 202,
+        "keyed_replay": true,
+        "kind": "database_server.close",
+        "published_noauth": true,
+        "result": {
+          "default_open": false
+        },
+        "status": "succeeded"
+      },
+      "matched": true,
+      "operation_ids": {
+        "php": 648,
+        "rust": 651
+      },
+      "owners": {
+        "candidate": "rust",
+        "stock": "php"
+      },
+      "receipted_actions": [
+        "docker.container.read",
+        "valkey.acl_user.ensure",
+        "valkey.endpoint.read"
+      ],
+      "scenario": "close",
+      "stock": {
+        "already_closed": {
+          "http": 202,
+          "kind": "database_server.close",
+          "owner": "php",
+          "result": {
+            "default_open": false
+          },
+          "status": "succeeded"
+        },
+        "authenticated_ping": true,
+        "blank_password_refused": true,
+        "http": 202,
+        "keyed_replay": true,
+        "kind": "database_server.close",
+        "published_noauth": true,
+        "result": {
+          "default_open": false
+        },
+        "status": "succeeded"
+      }
+    },
+    "cleanup": {
+      "leftovers": 0
+    }
+  },
+  "source_commit": "db6351075d8287ab15d1b29fcb8474ff96c5dbcb",
+  "binary_sha256": {
+    "executor": "bdf3850817475fad657313cd29de62e3593b23e2f0c9020da01e8db6c9c42a2a",
+    "worker": "2833a9f6653097a77e4e9b5cdcb840fed69faa6ee5acc420edcfb53730a0692d",
+    "nats-server": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66"
+  },
+  "verified_at": "2026-12-02T23:52:44Z"
+}
