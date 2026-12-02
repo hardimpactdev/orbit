@@ -230,9 +230,7 @@
       ]
     },
     "tool.remove": {
-      "blockers": [
-        "Live oversized-plan admission parity remains pending."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:26:57Z",
         "approved_by": "delegated-parent",
@@ -256,7 +254,7 @@
         "uses_orbit_nats": true
       },
       "kind": "tool.remove",
-      "stage": "implemented",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "tool.remove-paired-attempt",
@@ -276,6 +274,16 @@
           "run_id": "2e6b2964-2a78-46da-8455-a5fe4c888a3b",
           "verdict": "passed",
           "verified_at": "2026-12-02T21:06:07Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tool/remove/proof.yaml"
+        },
+        {
+          "case_id": "tool.remove-oversized-plan",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tool/remove/evidence/nested-gateway-oversized-plan.json",
+          "notes": "The executor reported apt.plan_too_large. Both requests selected the stock worker, returned tool.removal_plan_unsafe and retained the package, ownership and conffile. No durable order was sent. Both fixture namespaces and staging trees retired.",
+          "php_vs_rust_parity": true,
+          "run_id": "4db6963d-8268-4267-b80c-b9cf36e2642e",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T21:15:40Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tool/remove/proof.yaml"
         }
       ]
@@ -332,5 +340,5 @@
   },
   "owner_instance": "mig-node-tool",
   "schema_version": 1,
-  "updated_at": "2026-12-02T21:11:51Z"
+  "updated_at": "2026-12-02T21:16:27Z"
 }
