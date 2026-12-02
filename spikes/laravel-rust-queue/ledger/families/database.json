@@ -89,6 +89,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T23:31:47Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database/create/signed.yaml"
+        },
+        {
+          "case_id": "migration-database-create-signed",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database/create/evidence/review-fixed-pair.json",
+          "notes": "Paired ordinary PHP and routed Rust effects matched at the common remediation revision. Fixture cleanup passed.",
+          "php_vs_rust_parity": true,
+          "run_id": "af9aeff9-1b53-409e-b6fa-45861c982bd5",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:45:10Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database/create/signed.yaml"
         }
       ]
     },
@@ -189,6 +199,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T23:32:14Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database/destroy/public-paired.yaml"
+        },
+        {
+          "case_id": "migration-managed-database-destroy-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database/destroy/evidence/review-fixed-pair.json",
+          "notes": "Paired ordinary PHP and routed Rust effects matched at the common remediation revision. Fixture cleanup passed.",
+          "php_vs_rust_parity": true,
+          "run_id": "1b3c8ec1-ec61-47aa-84b8-5d00350a77c2",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:45:10Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database/destroy/paired.yaml"
         }
       ]
     },
@@ -268,6 +288,16 @@
           "run_id": "e7e193ff-592d-4d5b-967d-6fb6bc50ebe5",
           "verdict": "passed",
           "verified_at": "2026-12-02T19:20:54Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database/import/paired.yaml"
+        },
+        {
+          "case_id": "migration-managed-database-import-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database/import/evidence/review-fixed-pair.json",
+          "notes": "Paired ordinary PHP and routed Rust effects matched at the common remediation revision. Fixture cleanup passed.",
+          "php_vs_rust_parity": true,
+          "run_id": "bbf8b7aa-3ba7-4f1e-bc9a-8992ff1e9fa5",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:45:10Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database/import/paired.yaml"
         }
       ]
@@ -358,6 +388,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T23:32:14Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database/read/public-ingress.yaml"
+        },
+        {
+          "case_id": "migration-database-connection-signed-read",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database/read/evidence/review-fixed-pair.json",
+          "notes": "Paired ordinary PHP and routed Rust effects matched at the common remediation revision. Fixture cleanup passed.",
+          "php_vs_rust_parity": true,
+          "run_id": "1a5eb586-e239-4ff4-bd82-4288ee0f1a85",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:45:10Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database/read/signed.yaml"
         }
       ]
     },
@@ -426,6 +466,16 @@
           "run_id": "f3bb2b8b-1aa9-4e72-9332-f249c0a600f7",
           "verdict": "passed",
           "verified_at": "2026-12-02T19:08:15Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database/read/signed.yaml"
+        },
+        {
+          "case_id": "migration-database-connection-signed-update",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database/update/evidence/review-fixed-pair.json",
+          "notes": "Paired ordinary PHP and routed Rust effects matched at the common remediation revision. Fixture cleanup passed.",
+          "php_vs_rust_parity": true,
+          "run_id": "14d384bd-223b-41a2-9c98-616e626c2897",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:45:10Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database/read/signed.yaml"
         }
       ]
@@ -496,11 +546,21 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T19:08:15Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database/read/signed.yaml"
+        },
+        {
+          "case_id": "migration-database-connection-signed-write",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database/write/evidence/review-fixed-pair.json",
+          "notes": "Paired ordinary PHP and routed Rust effects matched at the common remediation revision. Fixture cleanup passed.",
+          "php_vs_rust_parity": true,
+          "run_id": "942b56e2-5ae5-4351-b82f-63b09cb5208f",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:45:10Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database/read/signed.yaml"
         }
       ]
     }
   },
   "owner_instance": "mig-tasks-sabre",
   "schema_version": 1,
-  "updated_at": "2026-12-02T21:37:48Z"
+  "updated_at": "2026-12-02T23:45:10Z"
 }
