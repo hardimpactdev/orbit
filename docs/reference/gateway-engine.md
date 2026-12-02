@@ -722,7 +722,9 @@ Because the PHP client only answers server pings while reading, `EngineBus::clie
 
 In a development Gateway, set `ORBIT_RUST_<FAMILY>_SOCKET` to select a private listener for routes with that family’s middleware. For example, `ORBIT_RUST_DATABASE_USER_SOCKET` selects the backend for Database user routes independently of Database connections and servers. Empty sockets select PHP. The public Gateway checks the caller and forwards accepted requests over the private Unix socket. It returns HTTP 503 when the selected listener is unavailable. Each listener serves the method, request media type, and response contract of its attached routes.
 
-Set `ORBIT_RUST_ENGINE_SOCKET` to the worker's socket for Operations admitted with `state.engine.owner = rust`. The PHP consumer forwards their events and receipts to that worker and acknowledges each delivery after the worker confirms its transition. The stored owner continues to govern in-flight work after the public family switch changes. The Rust worker reads the Operation kind from its stored row and dispatches to the family’s registered handler. An unregistered Rust-owned kind returns an error so JetStream can retry the delivery. When Rust removes a Database Server, it keeps the resource fence until the Rust worker settles it, including after a deadline if the Docker order may already have reached the executor.
+Set `ORBIT_RUST_ENGINE_SOCKET` to the worker's socket for Operations admitted with `state.engine.owner = rust`. The PHP consumer forwards their events and receipts to that worker and acknowledges each delivery after the worker confirms its transition. The stored owner continues to govern in-flight work after the public family switch changes. The Rust worker reads the Operation kind from its stored row and dispatches to the family’s registered handler. An unregistered Rust-owned kind returns an error so JetStream can retry the delivery.
+
+When Rust removes a Database Server, it keeps the resource fence until the Rust worker settles it, including after a deadline if the Docker order may already have reached the executor.
 
 ### Where the consumer runs
 
