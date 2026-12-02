@@ -26,7 +26,8 @@ final readonly class ProductionContainerUnits
         return '/srv/workspace/current'.ProductionApplicationPaths::suffix($instance->root ?? $instance->project->root);
     }
 
-    public static function placed(Process $record, Instance $instance): Process
+    /** With `$routed`, as for every control that runs the Process, its environment may not bypass an attached Valkey listener. */
+    public static function placed(Process $record, Instance $instance, bool $routed = true): Process
     {
         $process = clone $record;
         $checkout = '/srv/workspace/current';
@@ -44,7 +45,9 @@ final readonly class ProductionContainerUnits
         $config['command'] = array_map(fn (string $arg): string => $hostPaths->map(strtr($arg, $paths), $instance, $php, $label.' argument ['.$arg.']'),
             ValidatedData::stringList($config['command']));
         if (is_array($config['environment'] ?? null)) {
-            app(ProductionDatabaseEndpoints::class)->refuseOverrides($instance->id, $config['environment']);
+            if ($routed) {
+                app(ProductionDatabaseEndpoints::class)->refuseValkeyOverrides($instance->id, $config['environment'], process: true);
+            }
             foreach ($config['environment'] as $key => $value) {
                 if (is_string($value)) {
                     $config['environment'][$key] = $hostPaths->map($value, $instance, $php, $label.' environment key ['.$key.']');

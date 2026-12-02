@@ -41,6 +41,7 @@ use App\Models\Process;
 use App\Models\Project;
 use App\Models\Route;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Tests\Support\SwampNodeFixture;
@@ -345,7 +346,7 @@ describe('production container deployments', function (): void {
             ->and($projected['values']['REDIS_PASSWORD'])->toBe('private-redis-'.$instance->id)
             ->and($projected['values']['REDIS_USERNAME'])->toBe('redis-'.$instance->id)
             ->and($projected['values']['REDIS_DATABASE'])->toBe('2')
-            ->and($projected['sql'])->toBe([['target_id' => $valkey['target']->id, 'prefix' => 'REDIS', 'driver' => 'redis',
+            ->and($projected['sql'])->toBe([['target_id' => $valkey['target']->id, 'connection_id' => $valkey['connection']->id, 'prefix' => 'REDIS', 'driver' => 'redis',
                 'host' => '10.44.0.7', 'port' => 56379, 'listen' => $listen, 'database' => '2',
                 'username' => 'redis-'.$instance->id, 'password' => 'private-redis-'.$instance->id]]);
         $run = app(StartInstanceDeployAction::class)->execute($instance, 'operator', null, str_repeat('e', 40));
@@ -442,13 +443,15 @@ describe('production container deployments', function (): void {
         appProdReleaseReceipt($deploy->execute($instance, 'operator', null, $a));
         $valkey = appProdReleaseDatabase($this->prod, $instance, 'redis', 'REDIS', 56379, ['10.44.0.7:56379:6379']);
         $withValkey = $deploy->execute($instance->refresh(), 'operator', null, $b);
-        expect($withValkey->input['direct_environment']['sql_targets'])->toBe([$valkey['target']->id]);
+        $member = $valkey['target']->id.':'.$valkey['connection']->id;
+        expect($withValkey->input['direct_environment']['sql_members'])->toBe([$member]);
         appProdReleaseReceipt($withValkey);
         $back = app(StartInstanceRollbackAction::class)->execute($instance->refresh(), substr($a, 0, 12), 'operator', null);
         $files = app(NativeInstanceEnvironmentSync::class)->admittedFiles($back);
-        expect($back->input['direct_environment']['release_targets'])->toBe([])
+        expect($back->input['direct_environment']['release_members'])->toBe([])
             ->and($files['sql'])->toBe([])->and($files['content'])->not->toContain('REDIS_', '127.64.');
         appProdReleaseReceipt($back);
+        expect($instance->refresh()->production_release['members'])->toBe([$a => [], $b => [$member]]);
         $forward = app(StartInstanceRollbackAction::class)->execute($instance->refresh(), substr($b, 0, 12), 'operator', null);
         expect(array_column(app(NativeInstanceEnvironmentSync::class)->admittedFiles($forward)['sql'], 'target_id'))->toBe([$valkey['target']->id]);
     });
@@ -467,7 +470,7 @@ describe('production container deployments', function (): void {
             appProdReleaseEndpointRefused($deploy);
             $stored->delete();
         }
-        expect($deploy()->input['direct_environment']['sql_targets'])->toHaveCount(1);
+        expect($deploy()->input['direct_environment']['sql_members'])->toHaveCount(1);
     });
 
     it('refuses a stopped Valkey server and a LAN attachment whose Node lost its LAN address', function (): void {
@@ -496,6 +499,120 @@ describe('production container deployments', function (): void {
         appProdReleaseEndpointRefused(fn () => app(ProductionDatabaseEndpoints::class)->project($instance->id, [...$valkey['values'], 'DB_HOST' => '10.44.0.9']));
         $valkey['connection']->forceFill(['database' => '1000'])->save();
         appProdReleaseEndpointRefused(fn () => app(ProductionDatabaseEndpoints::class)->project($instance->id, $valkey['values']));
+    });
+
+    it('rolls back without a Valkey connection that replaced the one its release served under the same target', function (): void {
+        $instance = appProdReleasePlacement($this->prod, 'valkey-replaced');
+        $deploy = app(StartInstanceDeployAction::class);
+        [$a, $b] = [str_repeat('a', 40), str_repeat('b', 40)];
+        $first = appProdReleaseDatabase($this->prod, $instance, 'redis', 'CACHE', 56379, ['10.44.0.7:56379:6379']);
+        appProdReleaseReceipt($deploy->execute($instance, 'operator', null, $a));
+        $second = appProdReleaseDatabase($this->prod, appProdReleasePlacement($this->prod, 'valkey-replaced-other'), 'redis', 'OTHER', 56380, ['10.44.0.7:56380:6379']);
+        $first['target']->update(['database_connection_id' => $second['connection']->id]);
+        foreach (app(DatabaseConnectionEnvProjection::class)->project($second['connection'], 'CACHE')['values'] as $key => $value) {
+            InstanceEnvironmentValue::query()->where('instance_id', $instance->id)->where('env_key', $key)->update(['env_value' => Crypt::encryptString($value)]);
+        }
+        appProdReleaseReceipt($deploy->execute($instance->refresh(), 'operator', null, $b));
+        $back = app(StartInstanceRollbackAction::class)->execute($instance->refresh(), substr($a, 0, 12), 'operator', null);
+        $files = app(NativeInstanceEnvironmentSync::class)->admittedFiles($back);
+        expect($back->input['direct_environment']['release_members'])->toBe([$first['target']->id.':'.$first['connection']->id])
+            ->and($files['sql'])->toBe([])->and($files['content'])->not->toContain('CACHE_', '56380');
+    });
+
+    it('keeps the Valkey routes of a release that went live before a later step failed', function (): void {
+        $instance = appProdReleasePlacement($this->prod, 'valkey-failed-after');
+        $deploy = app(StartInstanceDeployAction::class);
+        [$a, $b] = [str_repeat('a', 40), str_repeat('b', 40)];
+        appProdReleaseReceipt($deploy->execute($instance, 'operator', null, $a));
+        $valkey = appProdReleaseDatabase($this->prod, $instance, 'redis', 'REDIS', 56379, ['10.44.0.7:56379:6379']);
+        appProdReleaseReceipt($deploy->execute($instance->refresh(), 'operator', null, $b), status: 'failed');
+        expect($instance->refresh()->production_release['live'])->toBe($b);
+        appProdReleaseReceipt(app(StartInstanceRollbackAction::class)->execute($instance, substr($a, 0, 12), 'operator', null));
+        $forward = app(StartInstanceRollbackAction::class)->execute($instance->refresh(), substr($b, 0, 12), 'operator', null);
+        expect(array_column(app(NativeInstanceEnvironmentSync::class)->admittedFiles($forward)['sql'], 'target_id'))->toBe([$valkey['target']->id]);
+    });
+
+    it('applies the selected release membership to .env.testing and to the next environment sync', function (): void {
+        $instance = appProdReleasePlacement($this->prod, 'valkey-testing');
+        $deploy = app(StartInstanceDeployAction::class);
+        [$a, $b] = [str_repeat('a', 40), str_repeat('b', 40)];
+        appProdReleaseDatabase($this->prod, $instance, 'pgsql', 'DB', 55432, ['10.44.0.7:55432:5432'],
+            ['owner_instance_id' => $instance->id, 'test_database' => 'db_test']);
+        appProdReleaseReceipt($deploy->execute($instance, 'operator', null, $a));
+        $valkey = appProdReleaseDatabase($this->prod, $instance, 'redis', 'REDIS', 56379, ['10.44.0.7:56379:6379']);
+        $withValkey = $deploy->execute($instance->refresh(), 'operator', null, $b);
+        expect(app(NativeInstanceEnvironmentSync::class)->admittedFiles($withValkey)['testing']['content'])->toContain('REDIS_PASSWORD');
+        appProdReleaseReceipt($withValkey);
+        $back = app(StartInstanceRollbackAction::class)->execute($instance->refresh(), substr($a, 0, 12), 'operator', null);
+        $files = app(NativeInstanceEnvironmentSync::class)->admittedFiles($back);
+        expect($files['testing']['content'])->toContain('DB_DATABASE="db_test"')->not->toContain('REDIS_', $valkey['values']['REDIS_PASSWORD'])
+            ->and($files['content'])->not->toContain('REDIS_');
+        appProdReleaseReceipt($back);
+        InstanceEnvironmentValue::query()->create(['instance_id' => $instance->id, 'env_key' => 'APP_DEBUG', 'env_value' => 'false']);
+        $sync = app(StartInstanceEnvironmentSyncAction::class)->execute($instance->refresh());
+        $synced = app(NativeInstanceEnvironmentSync::class)->admittedFiles($sync);
+        expect($sync->input['direct_environment']['release_members'])->toBe($instance->production_release['members'][$a])
+            ->and(array_column($synced['sql'], 'prefix'))->toBe(['DB'])
+            ->and($synced['content'])->toContain('APP_DEBUG="false"')->not->toContain('REDIS_')
+            ->and($synced['testing']['content'])->not->toContain('REDIS_');
+    });
+
+    it('keeps SQL and SQLite admission and Process overrides exactly as before', function (): void {
+        $sqlite = appProdReleasePlacement($this->prod, 'sqlite-worker');
+        foreach (['DB_CONNECTION' => 'sqlite', 'DB_DATABASE' => '/srv/shared/database.sqlite'] as $key => $value) {
+            InstanceEnvironmentValue::query()->create(['instance_id' => $sqlite->id, 'env_key' => $key, 'env_value' => $value]);
+        }
+        $worker = fn (Instance $instance, array $environment): Process => Process::query()->create(['owner_type' => Instance::MorphAlias,
+            'owner_id' => $instance->id, 'name' => 'worker-'.count($environment).'-'.$instance->id, 'runtime' => 'systemd', 'working_directory' => $instance->checkout_path,
+            'desired_state' => 'running', 'restart_policy' => 'always', 'status' => 'active',
+            'runtime_config' => ['command' => ['php', 'artisan', 'queue:work'], 'environment' => $environment]]);
+        $worker($sqlite, ['DATABASE_URL' => 'sqlite:///srv/shared/other.sqlite', 'DB_URL' => 'x', 'DB_SOCKET' => '/run/x.sock']);
+        expect(app(StartInstanceDeployAction::class)->execute($sqlite, 'operator', null, str_repeat('e', 40)))->toBeInstanceOf(Operation::class);
+        $instance = appProdReleasePlacement($this->prod, 'sql-contract');
+        $report = appProdReleaseDatabase($this->prod, $instance, 'pgsql', 'REPORT', 55432, ['10.44.0.7:55432:5432']);
+        $worker($instance, ['REPORT_URL' => 'pgsql://elsewhere', 'REPORT_SOCKET' => '/run/pg.sock']);
+        expect(app(StartInstanceDeployAction::class)->execute($instance, 'operator', null, str_repeat('e', 40)))->toBeInstanceOf(Operation::class);
+        $endpoints = app(ProductionDatabaseEndpoints::class);
+        $report['process']->update(['desired_state' => 'stopped', 'status' => 'provisioning']);
+        expect($endpoints->project($instance->id, $report['values'])['sql'])->toHaveCount(1);
+        $report['target']->update(['network' => 'lan']);
+        expect(fn () => $endpoints->project($instance->id, $report['values']))
+            ->toThrow(fn (ResourceOperationException $error) => expect($error->errorCode)->toBe('database.lan_unavailable'));
+    });
+
+    it('lets a worker stop or be destroyed despite a Valkey override that blocks every control that runs it', function (): void {
+        $instance = appProdReleasePlacement($this->prod, 'valkey-worker-controls');
+        appProdReleaseDatabase($this->prod, $instance, 'redis', 'REDIS', 56379, ['10.44.0.7:56379:6379']);
+        appProdReleaseReceipt(app(StartInstanceDeployAction::class)->execute($instance, 'operator', null, str_repeat('d', 40)));
+        $admission = app(ProcessOperationAdmission::class);
+        $create = fn (array $environment): Process => Process::query()->create(['owner_type' => Instance::MorphAlias, 'owner_id' => $instance->id,
+            'name' => 'worker-'.md5(json_encode($environment, JSON_THROW_ON_ERROR)), 'runtime' => 'systemd', 'working_directory' => $instance->checkout_path,
+            'desired_state' => 'running', 'restart_policy' => 'always', 'status' => 'active',
+            'runtime_config' => ['command' => ['php', 'artisan', 'queue:work'], 'environment' => $environment]]);
+        $process = $create(['REDIS_URL' => 'redis://10.44.0.9:6379']);
+        appProdReleaseEndpointRefused(fn () => $admission->execute($process, 'restart'));
+        expect($admission->execute($process, 'stop')->kind)->toBe('process.stop');
+        $process->refresh()->update(['status' => 'active']);
+        Operation::query()->where('target_type', 'process')->update(['status' => 'succeeded', 'lock_key' => null]);
+        expect($admission->execute($process->refresh(), 'destroy')->kind)->toBe('process.destroy');
+    });
+
+    it('lets a worker name only the attached listener as its Valkey host and port', function (): void {
+        $instance = appProdReleasePlacement($this->prod, 'valkey-worker-host');
+        $valkey = appProdReleaseDatabase($this->prod, $instance, 'redis', 'REDIS', 56379, ['10.44.0.7:56379:6379']);
+        $listen = ProductionDatabaseEndpoints::listener($valkey['target']->id);
+        $deploy = fn () => app(StartInstanceDeployAction::class)->execute($instance->refresh(), 'operator', null, str_repeat('e', 40));
+        foreach ([['REDIS_HOST' => '10.44.0.9'], ['REDIS_PORT' => '6381'], ['REDIS_HOST' => $listen, 'REDIS_PORT' => '6381'], ['REDIS_HOST' => '10.44.0.7']] as $environment) {
+            $process = Process::query()->create(['owner_type' => Instance::MorphAlias, 'owner_id' => $instance->id, 'name' => 'worker',
+                'runtime' => 'systemd', 'working_directory' => $instance->checkout_path, 'desired_state' => 'running', 'restart_policy' => 'always', 'status' => 'active',
+                'runtime_config' => ['command' => ['php', 'artisan', 'queue:work'], 'environment' => $environment]]);
+            appProdReleaseEndpointRefused($deploy);
+            $process->delete();
+        }
+        Process::query()->create(['owner_type' => Instance::MorphAlias, 'owner_id' => $instance->id, 'name' => 'worker',
+            'runtime' => 'systemd', 'working_directory' => $instance->checkout_path, 'desired_state' => 'running', 'restart_policy' => 'always', 'status' => 'active',
+            'runtime_config' => ['command' => ['php', 'artisan', 'queue:work'], 'environment' => ['REDIS_HOST' => $listen, 'REDIS_PORT' => '56379']]]);
+        expect($deploy()->input['direct_environment']['sql_members'])->toHaveCount(1);
     });
 
     it('refuses an unmanaged database before it admits the first switch', function (): void {
@@ -719,7 +836,7 @@ describe('production container deployments', function (): void {
         $confirm = $deploy->execute($instance->refresh(), 'operator', null);
         expect($confirm->input['commit'])->toBe($sha)->and($confirm->input['production_release']['expected_live'])->toBeNull();
         appProdReleaseReceipt($confirm);
-        expect($instance->refresh()->production_release)->toBe(['live' => $sha, 'old' => null, 'artifact' => 'sha256:'.str_repeat('4', 64)])
+        expect($instance->refresh()->production_release)->toBe(['live' => $sha, 'old' => null, 'artifact' => 'sha256:'.str_repeat('4', 64), 'members' => [$sha => []]])
             ->and(ProductionContainerRelease::target($instance)['release'])->toBe($sha);
         expect(fn () => app(StartInstanceRollbackAction::class)->execute($instance, $sha, 'operator', null))
             ->toThrow(fn (ResourceOperationException $error) => expect($error->errorCode)->toBe('rollback.release_not_retained'));

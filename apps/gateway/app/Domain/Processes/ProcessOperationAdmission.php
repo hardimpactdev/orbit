@@ -97,7 +97,7 @@ final readonly class ProcessOperationAdmission
             if ($process->runtime !== ProcessRuntime::Systemd) {
                 throw new ResourceOperationException('process.target_unsupported', 'Production release containers use systemd Processes.', 409);
             }
-            $process = ProductionContainerUnits::placed($process, $target->instance);
+            $process = ProductionContainerUnits::placed($process, $target->instance, routed: ! in_array($verb, ['stop', 'destroy'], true));
         }
         $systemd = $process->runtime === ProcessRuntime::Systemd;
         $hostVite = $target->container === null && $process->isVpDev();
