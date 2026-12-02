@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use App\Domain\Schedules\ContainerSchedulePower;
 use App\Domain\Schedules\ContainerScheduleUnits;
 use App\Domain\Schedules\RustContainerSchedule;
 use App\Models\Instance;
@@ -49,3 +50,19 @@ it('binds each operation to one running guest and keeps timer controls separate 
     ['run', 'trigger-service', 'systemd.unit.ensure'],
     ['destroy', 'remove-script', 'file.ensure'],
 ]);
+
+it('stops recurring and manual timers before freeze and re-arms only enabled timers after thaw', function (): void {
+    [$enabled] = containerScheduleUnitFixture();
+    $disabled = $enabled->replicate();
+    $disabled->forceFill(['id' => 'f2a42aa2-4c46-4179-afca-7cfba8f789a9', 'desired_timer_state' => 'disabled']);
+    $sleep = ContainerSchedulePower::steps('sleep', 42, 'orbit-instances', 'instance-42', [$enabled, $disabled], true, false);
+    $wake = ContainerSchedulePower::steps('wake', 42, 'orbit-instances', 'instance-42', [$enabled, $disabled], false, false);
+
+    expect(array_keys($sleep))->toBe(['timer-0', 'manual-0', 'timer-1', 'manual-1', 'power-transition'])
+        ->and($sleep['timer-0']['input'])->toMatchArray(['enabled' => true, 'state' => 'stopped'])
+        ->and($sleep['timer-1']['input'])->toMatchArray(['enabled' => false, 'state' => 'stopped'])
+        ->and($sleep['power-transition'])->toMatchArray(['action' => 'sleep', 'target' => '42', 'power_check' => 'route'])
+        ->and(array_keys($wake))->toBe(['power-transition', 'timer-0'])
+        ->and($wake['power-transition'])->toMatchArray(['action' => 'wake', 'target' => '42', 'power_check' => 'no_web'])
+        ->and($wake['timer-0']['input'])->toMatchArray(['enabled' => true, 'state' => 'running']);
+});

@@ -58,6 +58,34 @@ def apply(method, path, verb, payload=None):
     raise RuntimeError(f"{verb} did not settle")
 
 
+def power(verb):
+    accepted = request("POST", f"/instances/{instance}/{verb}", 202)
+    assert accepted["kind"] == f"instance.{verb}"
+    stop = time.monotonic() + 85
+    while time.monotonic() < stop:
+        operation = request("GET", f"/operations/{accepted['id']}", 200)
+        if operation["status"] in ("failed", "cancelled", "interrupted"):
+            failure = db.execute("SELECT name,error_code FROM operation_engine_steps WHERE operation_id=? AND status='failed'", [accepted["id"]]).fetchall()
+            raise RuntimeError(f"{verb} ended {operation['status']} ({operation.get('error_code')}, {failure})")
+        if operation["status"] == "succeeded":
+            rows = db.execute("SELECT name,status FROM operation_engine_steps WHERE operation_id=? ORDER BY id", [accepted["id"]]).fetchall()
+            assert all(row[1] == "done" for row in rows)
+            return [row[0] for row in rows]
+        time.sleep(.25)
+    raise RuntimeError(f"{verb} did not settle")
+
+
+def power_state():
+    return json.loads(subprocess.check_output(
+        ["incus", "query", f"/1.0/instances/instance-{instance}/state?project=orbit-instances"],
+        text=True, timeout=10,
+    ))["status"]
+
+
+def journal_count(prefix):
+    return guest("journalctl", "--quiet", "--output=cat", f"SYSLOG_IDENTIFIER={prefix}").splitlines().count("schedule-proof")
+
+
 def main():
     guest("install", "-d", "-m", "0770", "-o", "www-data", "-g", "www-data", "/srv/workspace")
     guest("install", "-d", "/etc/orbit")
@@ -105,11 +133,36 @@ def main():
         time.sleep(.25)
     else:
         raise RuntimeError("expected attributed service output")
+    apply("POST", "/schedules", "create", {
+        "target_type": "instance", "target_id": instance, "name": "disabled-fixture",
+        "calendar": "*-*-* *:*:00", "command": "/srv/workspace/work", "timeout_seconds": 300, "start": False,
+    })
+    disabled_uuid = db.execute("SELECT id FROM schedules WHERE name='disabled-fixture'").fetchone()[0]
+    # Enter the freeze with ample time before the next per-minute slot.
+    if time.time() % 60 > 35:
+        time.sleep(61 - time.time() % 60)
+    apply("POST", path + "/activate", "enable")
+    before = journal_count(prefix)
+    sleep_steps = power("sleep")
+    assert sleep_steps[-1] == "power-transition"
+    assert power_state() == "Frozen"
+    request("POST", path + "/run", 409)
+    assert power_state() == "Frozen"
+    time.sleep(63 - time.time() % 60)
+    wake_steps = power("wake")
+    assert wake_steps[0] == "power-transition" and len(wake_steps) == 2
+    assert power_state() == "Running"
+    assert guest("systemctl", "is-active", prefix + ".timer").strip() == "active"
+    assert guest("systemctl", "show", f"orbit-schedule-{disabled_uuid}.timer", "--property=ActiveState", "--value").strip() == "inactive"
+    time.sleep(3)
+    assert journal_count(prefix) == before
+    apply("DELETE", f"/schedules/{disabled_uuid}", "destroy")
     observed["destroy"] = apply("DELETE", path, "destroy")
     assert db.execute("SELECT COUNT(*) FROM schedules WHERE id=?", [schedule]).fetchone() == (0,)
     guest("/bin/sh", "-ec", 'test -z "$(find /etc/systemd/system -name "$1*")"; test ! -f "/etc/orbit/schedules/$2.sh"', "_", prefix, schedule)
     (base / "container-schedule-evidence.json").write_text(json.dumps({
-        "signed_controls": observed, "workspace_environment": True, "service_account": "www-data",
+        "signed_controls": observed, "sleep_steps": sleep_steps, "wake_steps": wake_steps,
+        "no_catchup": True, "frozen_run_refused": True, "disabled_stayed_inactive": True, "workspace_environment": True, "service_account": "www-data",
         "persistent": False, "defer_reactivation": True, "handover_timer_discovered": True, "units_removed": True,
     }))
     print("container_controls_verified")

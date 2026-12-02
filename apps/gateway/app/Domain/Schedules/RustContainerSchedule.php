@@ -70,10 +70,7 @@ final readonly class RustContainerSchedule
     {
         $units = ContainerScheduleUnits::render($schedule, $instance);
         $at = ['instance' => ['project' => $project, 'name' => $container]];
-        $unit = static fn (string $name, bool $enabled, bool $running): array => ['action' => 'systemd.unit.ensure', 'input' => [
-            'at' => $at, 'unit' => $name, 'enabled' => $enabled, 'state' => $running ? 'running' : 'stopped',
-            'strict' => true, 'budget_ms' => 5000, ...(! $running ? ['reset_failed' => true] : []),
-        ]];
+        $unit = static fn (string $name, bool $enabled, bool $running): array => self::timerStep($project, $container, $name, $enabled, $running);
         $put = static fn (string $path, string $bytes, string $mode = '0644', int $group = 0): array => ['action' => 'file.ensure', 'input' => [
             'at' => $at, 'path' => $path, 'state' => 'file', 'content' => ['blob' => ['base64' => base64_encode($bytes)]],
             'owner' => ['uid' => 0, 'gid' => $group, 'mode' => $mode],
@@ -110,5 +107,15 @@ final readonly class RustContainerSchedule
             ],
             default => throw new \LogicException('Unknown container Schedule operation.'),
         };
+    }
+
+    /** @return array{action: string, input: array<string,mixed>} */
+    public static function timerStep(string $project, string $container, string $unit, bool $enabled, bool $running): array
+    {
+        return ['action' => 'systemd.unit.ensure', 'input' => [
+            'at' => ['instance' => ['project' => $project, 'name' => $container]], 'unit' => $unit,
+            'enabled' => $enabled, 'state' => $running ? 'running' : 'stopped',
+            'strict' => true, 'budget_ms' => 5000, ...(! $running ? ['reset_failed' => true] : []),
+        ]];
     }
 }

@@ -5,12 +5,14 @@ declare(strict_types=1);
 namespace App\Domain\Instances\Power;
 
 use App\Actions\Operations\StartOperationAction;
+use App\Domain\Engine\EngineRun;
 use App\Domain\Hibernation\RuntimeHibernation;
 use App\Domain\Instances\InstanceContainer;
 use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Instances\InstanceState;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
+use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
@@ -21,7 +23,9 @@ use App\Infrastructure\Swamp\SwampSshExecutionInput;
 use App\Models\Instance;
 use App\Models\InstanceRuntime;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
 use App\Models\Task;
+use App\Support\ValidatedData;
 use Closure;
 use Illuminate\Support\Facades\DB;
 use LogicException;
@@ -31,7 +35,7 @@ use LogicException;
  * container behind the asleep marker, with its memory in swap; the wake resumes it (or starts a stopped one) and removes the marker.
  * Each terminal success records `power_state`, and so does a wake that ends after the container runs and its site serves.
  */
-abstract readonly class InstancePower implements DirectOperationProjection
+abstract readonly class InstancePower implements DirectOperationProjection, DirectOperationReceiptProjection
 {
     abstract protected function kind(): string;
 
@@ -200,6 +204,34 @@ abstract readonly class InstancePower implements DirectOperationProjection
 
         return ['intent' => [...$operation->input,
             'ssh_execution' => app(SwampSshExecutionInput::class)->forNode($instance->node)]];
+    }
+
+    public function applyReceipt(Operation $operation): void
+    {
+        if (($operation->input['container_schedule_power'] ?? false) !== true) {
+            return;
+        }
+        DB::transaction(function () use ($operation): void {
+            $operation = Operation::query()->lockForUpdate()->findOrFail($operation->id);
+            if ($operation->status->terminal()) {
+                return;
+            }
+            $engine = ValidatedData::object($operation->state['engine'] ?? []);
+            $outcome = ValidatedData::object($engine['receipt_outcome'] ?? []);
+            $step = OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'power-transition')->firstOrFail();
+            $status = ValidatedData::string($outcome['status']);
+            $powerReached = $step->status === 'done';
+            $result = $powerReached && $step->output !== null ? ValidatedData::object(json_decode($step->output, true, flags: JSON_THROW_ON_ERROR)) : [];
+            if ($powerReached || $step->error_code === InstanceSleep::IncompleteFreeze) {
+                InstanceRuntime::query()->where('instance_id', $operation->target_id)->update(['power_state' => $this->powerState()]);
+            }
+            $run = new EngineRun($operation->id, [], ValidatedData::integer($engine['started_ms']), ValidatedData::integer($engine['finished_ms']));
+            $this->apply($operation, [...$run->times(), 'status' => $status, 'result' => $result, 'error_code' => match (true) {
+                ($outcome['timed_out'] ?? false) === true => 'operation.timed_out',
+                $status !== 'failed' => null,
+                default => $step->error_code ?? 'schedule.activation_failed',
+            }]);
+        });
     }
 
     public function apply(Operation $operation, array $data): Operation

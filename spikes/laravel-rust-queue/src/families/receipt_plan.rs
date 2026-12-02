@@ -216,9 +216,14 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             };
             let work = if let Some(step) = next {
                 let spec = spec(step);
+                let power = super::core_ops::container_schedule_power_plan(&row.kind, &row.input, &state)
+                    && step.name == "power-transition"
+                    && row.kind.strip_prefix("instance.") == Some(step.action.as_str())
+                    && row.lock_key.as_deref() == Some(format!("instance:{}", step.target).as_str())
+                    && spec["target"] == step.target;
                 if spec["action"] != step.action
                     || spec["node"] != step.node_id
-                    || step.target != step.node_id.to_string()
+                    || (!power && step.target != step.node_id.to_string())
                     || !spec["input"].is_object()
                 {
                     return Err(engine::fail("engine.order_invalid"));
@@ -344,6 +349,9 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
         };
         if spec["expect"].is_null() {
             let mut input = spec["input"].clone();
+            if step.name == "power-transition" && matches!(step.action.as_str(), "sleep" | "wake") {
+                input = json!({"power_check": spec["power_check"], "input": input});
+            }
             engine::put_content(step.node_id, &mut input).await?;
             if !receipt_bound::publish_step(id, &step, input, &fence).await? {
                 return Ok(());
@@ -476,6 +484,9 @@ fn mutation_result(
     spec: &Value,
     steps: &[StepRow],
 ) -> Option<receipt_bound::Receipt> {
+    if step.name == "power-transition" && matches!(step.action.as_str(), "sleep" | "wake") {
+        return receipt_bound::result(step, line, identity, "schedule-power", |_| false);
+    }
     let output = spec["receipt_expect"].is_object();
     let result = receipt_bound::result(
         step,

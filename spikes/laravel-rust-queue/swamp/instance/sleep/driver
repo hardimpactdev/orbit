@@ -50,7 +50,7 @@ case "$step" in
             sleep .25
         done
         [[ -f $base/ready ]]
-        if [[ $case_name == wake ]]; then
+        if [[ $case_name == wake || $case_name == container-schedule ]]; then
             guest=$(incus query "/1.0/instances/$name/state?project=$project" | python3 -c 'import json,sys; pid=json.load(sys.stdin)["pid"]; assert pid > 0; print(pid)')
             inside ip link add pn type veth peer name ethproof
             inside ip link set ethproof netns "$guest"

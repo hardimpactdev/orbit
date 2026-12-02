@@ -34,7 +34,26 @@ pub(crate) async fn publish_step_before(
     fence: &str,
     first_dispatch_deadline: i64,
 ) -> laravel::Result<bool> {
-    let (wire, nonce, expiry) = match sign(id, step, input) {
+    let signed = if step.name == "power-transition" && matches!(step.action.as_str(), "sleep" | "wake") {
+        use orbit_nats::machine::PowerCheck;
+        let check = match (step.action.as_str(), input["power_check"].as_str()) {
+            ("sleep", Some("route")) => PowerCheck::Route,
+            ("wake", Some("no_web")) => PowerCheck::NoWeb,
+            _ => PowerCheck::Default,
+        };
+        let payload = if input["input"]["web"].is_object() {
+            json!({"web": input["input"]["web"]})
+        } else {
+            Value::Null
+        };
+        super::sign_order_with(id, &step.name, step.node_id, &step.action, &step.target, payload, |order| {
+            order.power_check = check;
+            Ok(())
+        })
+    } else {
+        sign(id, step, input)
+    };
+    let (wire, nonce, expiry) = match signed {
         Ok(signed) => signed,
         Err(_) => return fail_unpublished(step).await,
     };
@@ -143,6 +162,16 @@ pub(crate) fn result(
         return None;
     }
     match serde_json::from_value::<Outcome>(reply.clone()).ok()? {
+        Outcome::Slept { receipt } if success == "schedule-power" && step.action == "sleep" => {
+            if matches!(receipt["sleep"].as_str(), Some("frozen" | "stopped")) {
+                Some(Receipt::Done(receipt.to_string()))
+            } else {
+                failure("executor.sleep_receipt_missing")
+            }
+        }
+        Outcome::Done | Outcome::Partial { .. } if success == "schedule-power" && step.action == "wake" => {
+            Some(Receipt::Done("{}".into()))
+        }
         Outcome::Applied { changes } if success == "applied" => {
             Some(Receipt::Done(changes.to_string()))
         }

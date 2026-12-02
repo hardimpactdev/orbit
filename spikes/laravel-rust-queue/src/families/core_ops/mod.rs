@@ -83,6 +83,13 @@ async fn advance_metrics(id: i64, deadline: bool) -> laravel::Result<()> {
     Ok(())
 }
 
+pub(crate) fn container_schedule_power_plan(kind: &str, input: &str, state: &serde_json::Value) -> bool {
+    matches!(kind, "instance.sleep" | "instance.wake")
+        && state["engine"]["receipt_plan"]["kind"] == kind
+        && serde_json::from_str::<serde_json::Value>(input)
+            .is_ok_and(|input| input["container_schedule_power"] == true)
+}
+
 pub(crate) fn container_schedule_plan(kind: &str, input: &str, state: &serde_json::Value) -> bool {
     matches!(kind, "schedule.create" | "schedule.destroy" | "schedule.enable" | "schedule.disable" | "schedule.run")
         && state["engine"]["receipt_plan"]["kind"] == kind

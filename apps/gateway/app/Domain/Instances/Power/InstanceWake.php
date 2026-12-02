@@ -15,6 +15,7 @@ use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
+use App\Domain\Schedules\ContainerSchedulePower;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Executor\ExecutorResults;
 use App\Infrastructure\Swamp\SwampDispatch;
@@ -96,7 +97,7 @@ final readonly class InstanceWake extends InstancePower
             return $operation->refresh();
         }
 
-        return $this->resume($operation);
+        return ($operation->input['container_schedule_power'] ?? false) === true ? $operation : $this->resume($operation);
     }
 
     /** Record or join the same wake for a durable caller that does not wait for Node work. */
@@ -207,6 +208,9 @@ final readonly class InstanceWake extends InstancePower
      */
     protected function admit(Instance $instance, InstanceRuntime $runtime, array $input, ?string $caller, ?string $requestId): Operation
     {
+        if (($schedulePower = app(ContainerSchedulePower::class)->admit('wake', $instance, $runtime, $input, $caller, $requestId)) !== null) {
+            return $schedulePower;
+        }
         if (InstanceServerSwitch::pendingForWake($instance)) {
             return parent::admit($instance, $runtime, $input, $caller, $requestId);
         }
