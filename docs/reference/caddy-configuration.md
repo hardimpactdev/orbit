@@ -26,6 +26,8 @@ Native publication writes a temporary candidate file (`.orbit-candidate-*`) in `
 
 Manual builds run via `php artisan orbit:caddy-build <node> [--dry-run] [--diff]` on the Gateway host (`route.caddy_converge`). `--dry-run` prints the rendered Caddyfile without mutating the Node, and `--diff` compares it against the live file via `caddy.read-live`. Gateway releases switch code without converging Caddy sites; [`node:converge`](/cli/node/converge) publishes the Gateway Node's sites like any other Node.
 
+A development Gateway can submit a manual build to the [Rust development worker](/reference/gateway-engine#rust-development-worker). The target Node must report staged Caddy publication capability.
+
 ## Published layout
 
 Every managed Caddyfile begins with `# Managed by Orbit: Node Caddy build`, Orbit's fixed global options block, and then each site block on that Node:

@@ -33,6 +33,7 @@ return [
         'cluster' => env('ORBIT_RUST_CLUSTER_SOCKET', ''),
         'tool' => env('ORBIT_RUST_TOOL_SOCKET', ''),
         'node' => env('ORBIT_RUST_NODE_SOCKET', ''),
+        'node_roles' => env('ORBIT_RUST_NODE_ROLES_SOCKET', ''),
         'conn' => env('ORBIT_RUST_CONN_SOCKET', ''),
         'project' => env('ORBIT_RUST_PROJECT_SOCKET', ''),
         'tasks' => env('ORBIT_RUST_TASKS_SOCKET', ''),
@@ -51,6 +52,8 @@ return [
         'ai_router' => env('ORBIT_RUST_AI_ROUTER_SOCKET', ''),
     ],
     'rust_engine_socket' => env('ORBIT_RUST_ENGINE_SOCKET', ''),
+    'rust_analytics_disable_socket' => env('ORBIT_RUST_ANALYTICS_DISABLE_SOCKET', ''),
+    'rust_metrics_exporter_preference' => (bool) env('ORBIT_RUST_METRICS_EXPORTER_PREFERENCE', false),
     'recipe_snapshot_cache' => env('ORBIT_RECIPE_SNAPSHOT_CACHE'),
     'ssh_mux_directory' => env('ORBIT_GATEWAY_SSH_MUX'),
     // Set by the Gateway release container runtime. A container Gateway decides serving from the host inventory.

@@ -3,9 +3,7 @@
   "family": "firewall",
   "operations": {
     "firewall.allow": {
-      "blockers": [
-        "Persistent paired Swamp proof on the upgraded runtime is pending."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:51:38Z",
         "approved_by": "delegated-parent",
@@ -25,13 +23,22 @@
         "uses_orbit_nats": true
       },
       "kind": "firewall.allow",
-      "stage": "implemented",
-      "swamp_proofs": []
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "allow-http-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/firewall/allow/evidence/paired.json",
+          "notes": "Public HTTP, signed order and receipt, terminal result, UFW and live traffic matched. Both fixtures were removed.",
+          "php_vs_rust_parity": true,
+          "run_id": "6981e585-c4c9-43da-8fce-4fae6b38b305",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:37:51Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/firewall/allow/proof.yaml"
+        }
+      ]
     },
     "firewall.deny": {
-      "blockers": [
-        "Persistent paired Swamp proof on the upgraded runtime is pending."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:51:38Z",
         "approved_by": "delegated-parent",
@@ -51,13 +58,22 @@
         "uses_orbit_nats": true
       },
       "kind": "firewall.deny",
-      "stage": "implemented",
-      "swamp_proofs": []
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "deny-http-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/firewall/deny/evidence/paired.json",
+          "notes": "Public HTTP, signed order and receipt, terminal result, UFW and live traffic matched. Both fixtures were removed.",
+          "php_vs_rust_parity": true,
+          "run_id": "f9aca989-08ab-43cb-a096-0cb874506a4d",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:37:51Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/firewall/deny/proof.yaml"
+        }
+      ]
     },
     "firewall.remove": {
-      "blockers": [
-        "Persistent paired Swamp proof on the upgraded runtime is pending."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:51:38Z",
         "approved_by": "delegated-parent",
@@ -77,11 +93,22 @@
         "uses_orbit_nats": true
       },
       "kind": "firewall.remove",
-      "stage": "implemented",
-      "swamp_proofs": []
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "remove-http-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/firewall/remove/evidence/paired.json",
+          "notes": "Public HTTP, signed order and receipt, terminal result, UFW and live traffic matched. Both fixtures were removed.",
+          "php_vs_rust_parity": true,
+          "run_id": "b232810f-4b4a-4606-b5e7-b89f11ded031",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:37:51Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/firewall/remove/proof.yaml"
+        }
+      ]
     }
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:51:38Z"
+  "updated_at": "2026-12-02T14:37:51Z"
 }

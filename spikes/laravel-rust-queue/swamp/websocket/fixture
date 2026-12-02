@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+bundle=$(dirname "$(realpath "$0")")
+name=$1 backend=$2 action=$3
+[[ $name =~ ^[a-z0-9][a-z0-9-]{0,35}$ && $backend =~ ^(php|rust)$ ]]
+dir="$bundle/runs/$name"
+scope="orbit-$name.scope"
+holder() { sudo -n pgrep -f "^bash $bundle/network $dir\$"; }
+enter() { sudo -n nsenter -t "$(holder)" --net --mount --pid -- "$@"; }
+gateway() { enter runuser -u orbit -- "$bundle/services" "$dir" "$backend" "$@"; }
+peer() { enter nsenter -t "$(cat "$dir/peer.pid")" --net -- runuser -u orbit -- "$bundle/services" "$dir" "$backend" "$@"; }
+case $action in
+    up)
+        mkdir -p "$bundle/runs"
+        mkdir "$dir"
+        sudo -n setsid systemd-run --quiet --scope --unit="$scope" -p Delegate=yes \
+            unshare --net --mount --pid --fork --mount-proc bash "$bundle/network" "$dir" </dev/null >"$dir/network.log" 2>&1 &
+        timeout 12 bash -c 'until [[ -f $1/network-ready ]]; do sleep .1; done' _ "$dir" || { cat "$dir/network.log"; exit 1; }
+        test "$(readlink /proc/self/ns/net)" != "$(enter readlink /proc/self/ns/net)"
+        gateway setup
+        peer reverb
+        peer ready
+        ;;
+    observe) peer observe "$4" ;;
+    down)
+        if sudo -n systemctl is-active --quiet "$scope"; then sudo -n systemctl stop "$scope"; fi
+        if holder >/dev/null || sudo -n systemctl is-active --quiet "$scope"; then exit 1; fi
+        sudo -n rm -rf --one-file-system -- "$dir"
+        test ! -e "$dir"
+        echo zero
+        ;;
+    *) exit 2 ;;
+esac

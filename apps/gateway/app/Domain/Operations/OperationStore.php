@@ -36,7 +36,7 @@ final readonly class OperationStore
     }
 
     /** @param array<string,mixed> $input */
-    public function create(string $kind, string $targetType, int $targetId, ?int $nodeId, array $input, ?string $triggeredBy, ?string $requestId, ?string $lockKey = null, ?Operation $parent = null): Operation
+    public function create(string $kind, string $targetType, int $targetId, ?int $nodeId, array $input, ?string $triggeredBy, ?string $requestId, ?string $lockKey = null, ?Operation $parent = null, bool $prepareNativeStart = true): Operation
     {
         $parent ??= $this->idempotency->parent($kind);
         if ($this->idempotency->key !== null && $this->idempotency->kind !== $kind) {
@@ -51,7 +51,7 @@ final readonly class OperationStore
             throw new ResourceOperationException('operation.node_required', 'A direct Operation requires its admitted root Node.', 422);
         }
         try {
-            $operation = DB::transaction(function () use ($kind, $targetType, $targetId, $nodeId, $input, $triggeredBy, $requestId, $gatewayJob, $lockKey, $parent): Operation {
+            $operation = DB::transaction(function () use ($kind, $targetType, $targetId, $nodeId, $input, $triggeredBy, $requestId, $gatewayJob, $lockKey, $parent, $prepareNativeStart): Operation {
                 $beside = app(NodeWorkAdmission::class)->check($kind, $nodeId, $input, $parent?->id);
                 $direct = app(DirectOperation::class);
                 $version = $parent === null ? OperationVersions::admit($kind) : $this->childVersion($parent, $kind, $input);
@@ -74,7 +74,7 @@ final readonly class OperationStore
                 if ($lockKey !== null && str_starts_with($lockKey, 'node:')) {
                     app(NodeConvergePhaseDigest::class)->clear((int) substr($lockKey, 5));
                 }
-                if (isset($definition['workflow'])) {
+                if ($prepareNativeStart && isset($definition['workflow'])) {
                     $operation->forceFill(['state' => [...($operation->state ?? []), 'swamp_start' => [
                         'key' => 'operation:'.$operation->id, 'workflow' => app(DirectOperation::class)->workflowFor($operation),
                     ]]])->save();

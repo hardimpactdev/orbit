@@ -1,6 +1,6 @@
 sequenceDiagram
-  %% Optimized R1. PHP and documentation source e41b21770bcdcebab1299b8476b61246484a48c5.
-  %% status: draft
+  %% R2. PHP and executor baseline f9f06d2cb1917ed750371897a5805e0af5b797fe.
+  %% status: approved
   %% command: node:add
   %% kind: node.add
   autonumber
@@ -17,7 +17,7 @@ sequenceDiagram
   CLI->>GW: node:add NAME HOST
   %%> Input:
   %%> - POST /api/v1/nodes requires active WireGuard and Gateway grant. Generated MCP and CLI share it. Gateway-local orbit:node-add uses the same queued admission for nested bootstrap.
-  Note over GW: Study approved identity<br/>before enrollment effects
+  Note over GW: Check approved identity<br/>before enrollment effects
   %%> Requirements:
   %%> - Check host/port, approved fingerprint, name and address reservations, role restrictions, settings, and re-enrollment protections. For the selected Mac require same existing managed/bootstrap account, recorded WireGuard IP, pre-existing trust and no incompatible options.
   GW->>EN: Bind name and Node hold
@@ -25,20 +25,20 @@ sequenceDiagram
   %%> - Resolve a stable Node and control identity, bind owner plus read plan under the current name lock and node:<id>. Preserve previous identity during re-enrollment. A missing authorized control transport prevents selection before reservation or private input.
   GW-->>CLI: 202 Accepted<br/>Operation summary
   %%> Result:
-  %%> - Return keyed receipt with usual request metadata. A replay sends no second probe.
+  %%> - Return the queued Operation with request metadata. A keyed replay returns the prior Operation before probing.
   EN->>W: Request host identity<br/>approved address and port
   %%> How:
   %%> - Existing bootstrap identity holder performs one read-only public-host-key observation. Require exact approved fingerprint before any authenticated machine call.
   W->>N: Read platform and arch<br/>pinned bootstrap route
   %%> On the Node:
   %%> - One authorized uname read with the approved host pin. Bind its observed architecture and platform to the admitted Node; do not silently select a Linux branch.
-  W->>N: Verify managed endpoint<br/>pinned WireGuard routes
+  W->>N: Verify managed endpoint<br/>pinned WireGuard route
   %%> On the Node:
-  %%> - Two independent reads once platform is bound: matching uname from the managed WireGuard endpoint and ifconfig there proving the admitted address. Preserve separate checks and connection provenance.
+  %%> - Two sequential reads once platform is bound: matching uname from the managed WireGuard endpoint and ifconfig there proving the admitted address. Preserve separate checks and connection provenance.
   W-->>EN: Deliver four observations
   %%> Result:
   %%> - Four non-executor reads in the ordinary Mac path. No signed executor orders, target mutations, or role children.
-  opt Future Linux enrollment
+  opt Linux enrollment on PHP
     Note over EN: Use bootstrap owner first
     %%> Requirements:
     %%> - Bootstrap before executor reachability stays with the present pinned SSH trust owner. Prepare account, keys, packages, sudo and policy per resource. Keep private key use on its owning machine.
@@ -49,6 +49,11 @@ sequenceDiagram
   Note over EN: Project observed Node
   %%> Result:
   %%> - Mark active and publish accepted public pin and architecture from the final checks. New failure keeps a failed row, re-enrollment keeps prior identity, and partially successful Linux roles retain stock outcomes. Schedule known-hosts publication under its current separate owner.
+  opt Cancel or deadline
+    Note over EN: Settle via bound owner
+    %%> Result:
+    %%> - On failed identity or connectivity proof, project the safe enrollment phase and error. The failed new Node remains recorded. Failed re-enrollment preserves the prior identity. The result uses id and enrolled, with failed_step on failure. The Node record carries the observed architecture. Expiry requests stop and unknown effects remain subject to reconciliation.
+  end
   CLI->>GW: operation:show ID
   %%> Input:
-  %%> - Read enrolled, Node ID and safe failed phase through the ordinary authorized Operation endpoint.
+  %%> - Read enrolled, id and safe failed phase through the ordinary authorized Operation endpoint.

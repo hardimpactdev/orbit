@@ -14,7 +14,7 @@ covers:
 
 # Node agent
 
-The agent binary also serves signed executor orders in a separate service mode. It verifies those orders with the pinned Gateway keys in the shared `orbit-nats` crate. [Executor actions](/reference/executor#action-primitives), including `incus.instance.ensure`, `config.apply`, a task copy's `git.fetch` and the read-only `instance.work_read` [signed read](/reference/executor#signed-reads), are not observer commands.
+The agent binary also serves signed executor orders in a separate service mode. It verifies those orders with the pinned Gateway keys in the shared `orbit-nats` crate. [Executor actions](/reference/executor#action-primitives), including `incus.instance.ensure`, `config.apply`, a task copy's `git.fetch` and the read-only `instance.work_read` [signed read](/reference/executor#signed-reads), are not observer commands. The signed host action interface also supports [APT observations and conditional file actions](/reference/executor#conditional-files-and-apt-observations) and [host identity and network checks](/reference/executor#host-identity-and-network-checks).
 
 The executor's PostgreSQL and Valkey actions connect inside the named Docker run. They use a separate Node encryption key for inbound credentials. The Gateway signing key still verifies order authority. [Database actions bound to a container run](/reference/executor#database-actions-bound-to-a-container-run)
 

@@ -4,7 +4,7 @@ Withdraw one existing named and unused APT repository from an otherwise unchange
 
 ## Existing and source pins
 
-PHP and docs use source `e41b21770bcdcebab1299b8476b61246484a48c5`. The table records the exact blobs.
+PHP and docs use source `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`. The table records the exact blobs.
 
 | Source | Blob |
 | --- | --- |
@@ -34,3 +34,9 @@ On success the candidate has 10 signed requests and correlated results. The seve
 ## Planned comparison
 
 apt-repository-remove-one-signed-source. Use equivalent already-provisioned disposable Linux hosts with the same signed local fixture archive, approved parents, no Linux Homebrew prefix and no Tool reference. Independently capture neighboring APT files and package state. Start both legs through the normal authorized keyed API and poll. Require the three files and record gone and the fixture dpkg database unchanged. Compare PHP outcome and zero signed calls against the planned 10 exchanges. Remove fixture-owned source material in cleanup. Native comparison pending.
+
+## Phase 1 source review
+
+PHP attempts source, keyring and preferences in that order. A failed item does not end the Ansible loop, and any item failure prevents the removed result. Successful absence deletes the row. A failed removal retains it. Timeout and late results use the same generation checks as add, and a proven never-ran operation restores the prior row. Preserve replay after the repository row disappears.
+
+The PHP reference is `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`. #4474 updates the Gateway Composer lock (Laravel framework 13.45.0, Laravel AI 1.4.3 and Symfony YAML 8.2.0) without changing these application routes or projections. The migration base `f9f06d2cb1` adds #4490 over the shared bus contracts in ADR 0275. Candidate machine orders, receipts and subject builders use `orbit_nats::machine` and `orbit_nats::subjects`. Keep existing PHP Operation notices and Activity on their stock surfaces. [ADR 0275](../../../docs/decisions/0275-share-nats-types-and-events-in-orbit-nats.md)

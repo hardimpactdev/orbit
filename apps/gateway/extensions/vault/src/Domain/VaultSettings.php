@@ -8,7 +8,9 @@ use App\Domain\Settings\SettingRepository;
 use App\Domain\Settings\SettingScope;
 use App\Domain\Settings\SettingScopeType;
 use App\Domain\Settings\SettingValueProtection;
+use App\Models\Setting;
 use Carbon\CarbonImmutable;
+use Illuminate\Support\Facades\Crypt;
 use JsonException;
 
 /** The stored setup, encrypted, and the outcome of the last sync. */
@@ -26,8 +28,11 @@ final readonly class VaultSettings
 
     public function configuration(): ?VaultConfiguration
     {
-        $stored = $this->settings->get($this->scope(), self::Configuration);
+        return $this->decodeConfiguration($this->settings->get($this->scope(), self::Configuration));
+    }
 
+    private function decodeConfiguration(?string $stored): ?VaultConfiguration
+    {
         if ($stored === null) {
             return null;
         }
@@ -49,6 +54,21 @@ final readonly class VaultSettings
             json_encode($configuration->toStoredArray(), JSON_THROW_ON_ERROR),
             SettingValueProtection::Secret,
         );
+    }
+
+    /** Binds private retention admission to the configuration validated by the PHP reader. */
+    public function retentionRevision(): ?string
+    {
+        $scope = $this->scope();
+        $row = Setting::query()->where('scope_type', $scope->type->value)->where('scope_id', $scope->id)
+            ->where('key', self::Configuration)->first();
+        if ($row === null || $row->value === null) {
+            return null;
+        }
+
+        $stored = $row->is_secret ? Crypt::decryptString($row->value) : $row->value;
+
+        return $this->decodeConfiguration($stored) === null ? null : hash('sha256', ($row->is_secret ? '1:' : '0:').$row->value);
     }
 
     public function clear(): void

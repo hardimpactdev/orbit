@@ -1,10 +1,10 @@
-# Node removal R1 review
+# Node removal R2 review
 
 Design only. The first removal trace is explicit offline retirement of a roleless, unpinned peer with one active Hub that also owns DNS. Online removal, role shedding and container lifecycle stay on their owners. [Optimized chart](node-remove.mmd)
 
 ## Existing and source pins
 
-PHP and docs use source `e41b21770bcdcebab1299b8476b61246484a48c5`. The table records the exact blobs.
+The checkout resolves `origin/main` to `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`. The table pins the migration baseline `f9f06d2cb1917ed750371897a5805e0af5b797fe`, which includes #4490. The six admission, workflow and projection paths were checked against both revisions.
 
 | Source | Blob |
 | --- | --- |
@@ -33,9 +33,15 @@ Offline unpinned roleless intent has no target SSH. Replace initial login/consen
 
 The Hub child keeps an existing private key, applies the interface file, prunes only the named peer and rebuilds active peer state. Candidate seven = opaque key-presence read, file.ensure config, guarded peer file absence, typed WireGuard interface reconciliation, systemd.unit.read, public peer list and file.read absence. The stock removal supplies no peer_keys to its assertion, so require known absent departing file/peer and intact unrelated neighbors as independent evidence before eligibility.
 
-DNS child reads records/catalog, merges known revisions, installs and validates both, restarts backend and enables the socket. Replace with existing Route DNS guard composition at e2fd3de60390133342a878305f8fb0945a8e965a and the shared Route publisher owner pin 87ab37ea09be705e00f0a7cdd9766e9787e81abc where they match. The eight signed requests include two before reads, config.apply with reload, one listener ensure, and four independent after/health reads. Route/peer-DNS/Router side effects must be empty outside this trace. Landed file and systemd contracts use 589776b56b5e5853f1667364c08dfb16febde56b. Typed WireGuard state, guarded deletion, DNS end-read and shared owner parity remain open. Stock signed calls are zero.
+DNS child reads records/catalog, merges known revisions, installs and validates both, restarts backend and enables the socket. Replace with existing Route DNS guard composition at e2fd3de60390133342a878305f8fb0945a8e965a and the shared Route publisher owner pin 87ab37ea09be705e00f0a7cdd9766e9787e81abc where they match. The eight signed requests include two before reads, config.apply with reload, one listener ensure, and four independent after/health reads. Route/peer-DNS/Router side effects must be empty outside this trace. Use systemd.manager.ensure for a needed catalogue reload (#4451), typed systemd unit reads, and config.apply for a guarded DNS file set. The file.ensure absent form has no from_sha256, and file.read_entries (#4456, #4461) only observes a path. resolved.link.ensure (#4462) does not query a named server. WireGuard key readiness, live interface application and public peer observation, guarded file deletion and explicit-server DNS queries remain open. Stock signed calls are zero.
 
 Project exact Node deletion and record cleanups once only after the terminal check. Preserve offline residue and retained account, packages, data, volumes and host-side WireGuard. On timeout, fail visibly without saying any unknown effects completed and retain the bound worker until reconciliation. Do not retire stock offline, online or role-shedding runs by switching their owner.
+
+## Phase 1 contract
+
+Preserve node.confirmation_required, node.removal_busy and node.removal_owner_required. On expiry, NodeRemovalProjection::timedOut marks the Node and any claimed roles failed. Continue settling the bound run and project the exact cleanup only from authoritative evidence.
+
+Use `orbit_nats::machine` for signed orders, nonces and receipts, `orbit_nats::subjects` for canonical read, order, receipt and event names, and `orbit_nats::events` for committed record events. Preserve the PHP wire contract and the existing post-commit Reverb and NATS fanout for applicable record events. Admission and projection use the shared laravel-rust 0.1.2 runtime. Bind the execution owner before private material or effects. For queued work, use the saved owner for cancellation, budget expiry and late evidence even across route changes. Distinguish cancellation before dispatch from a request to stop work in flight. Expiry reports `operation.timed_out` and requests stop without treating an unobserved effect as complete. Retain the stock terminal projection, hold release and reconciliation rules.
 
 ## Planned comparison
 

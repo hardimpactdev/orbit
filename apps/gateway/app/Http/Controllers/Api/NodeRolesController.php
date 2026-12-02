@@ -12,6 +12,7 @@ use App\Domain\Nodes\NodeRoleValidationException;
 use App\Domain\Nodes\RoleAssignmentException;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Nodes\RoleRegistry;
+use App\Domain\Nodes\RustNodeRoles;
 use App\Http\Authorization\RequiresNodeAccess;
 use App\Http\Authorization\ServingNode;
 use App\Http\Controllers\Controller;
@@ -50,9 +51,13 @@ final class NodeRolesController extends Controller
         Node $node,
         AdmitNodeRoleOperationAction $action,
         RoleRegistry $registry,
+        RustNodeRoles $rust,
     ): JsonResponse {
         $role = $request->role();
         $this->guardMutable($role, $registry);
+        if (($response = $rust->add($request, $node, $role, $request->convergeExisting(), $request->agentClients())) !== null) {
+            return $response;
+        }
 
         try {
             $result = $action->add($node, $role, $request->convergeExisting(), $request->analyticsSettings(),
@@ -93,9 +98,13 @@ final class NodeRolesController extends Controller
         Node $node,
         AdmitNodeRoleOperationAction $action,
         RoleRegistry $registry,
+        RustNodeRoles $rust,
     ): JsonResponse {
         $role = $request->role();
         $this->guardMutable($role, $registry, removing: true);
+        if (($response = $rust->remove($request, $node, $role, $request->force(), $request->offline(), $request->purgeData())) !== null) {
+            return $response;
+        }
         $operation = $action->remove($node, $role, $request->force(), $request->purgeData(), $request->offline(),
             requestId: $request->attributes->getString('orbit.request_id'));
 

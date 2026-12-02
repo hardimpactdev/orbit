@@ -1,7 +1,7 @@
 sequenceDiagram
   %% Optimized R2. Stock e41b21770bcdcebab1299b8476b61246484a48c5, matched PHP 12e31ef8ce39ace868fe9f44cd52f7fceba54c3a.
   %% R1 stays at 1e686ee7a7d535fdac3fbd9e67094e3f6dddd6c8. See the review brief for source, execution and isolation pins.
-  %% status: draft
+  %% status: approved
   %% command: internal Node pin publication
   %% kind: node.worker_known_hosts
   autonumber
@@ -40,7 +40,7 @@ sequenceDiagram
   %%> - The worker-file hold spans the write and independent check. Prior stock writers have settled, no new stock or enrollment writer can be initiated by the isolated driver, and the bound writer owns both steps until settled.
   EN->>N: Write known hosts<br/>ORDERS · file.ensure
   %%> On the Node:
-  %%> - Stage only the exact public pin bytes in the target-scoped CONTENT bucket. Sign one host file.ensure with the admitted absolute path, worker user and group, 0600 and content blob digest. The executor checks the digest and uses the existing parent.
+  %%> - Stage only the exact public pin bytes in the target-scoped CONTENT bucket. Use orbit_nats::machine and orbit_nats::subjects to sign and address one host file.ensure with the admitted absolute path, worker user and group, 0600 and content blob digest. The executor checks the digest and uses the existing parent.
   N-->>GW: Return mutation receipt<br/>RECEIPTS · applied
   %%> Result:
   %%> - Accept a correlated applied result for the bound step, including an unchanged file. PHP delivers it to the saved owner before acknowledging. The executor journal and stable step ID keep a redelivery from writing a different snapshot.

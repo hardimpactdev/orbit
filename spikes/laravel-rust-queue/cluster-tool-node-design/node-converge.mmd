@@ -1,6 +1,6 @@
 sequenceDiagram
   %% Optimized R1. PHP and documentation source e41b21770bcdcebab1299b8476b61246484a48c5.
-  %% status: draft
+  %% status: approved
   %% command: node:converge
   %% kind: node.converge
   autonumber
@@ -32,13 +32,13 @@ sequenceDiagram
   %%> - Reproduce the exact Swamp digest inputs and unchanged phase labels. Selected path needs no agent/software/roles/Tools/network edits. Scope stays bound through evidence collection.
   EN->>N: Verify agent and CLI<br/>ORDERS · four reads
   %%> Why:
-  %%> - Independently read agent binary digest and active unit, plus CLI link and the approved resolved binary digest. Resolve within the admitted managed directory, then check the link binding; both agent checks can run independently.
+  %%> - Independently read agent binary digest and active unit, plus CLI link and the approved resolved binary digest. Use the landed file.read entries shape for stored link text. The bounded link-to-digest binding is still required; both agent checks can run independently.
   N-->>EN: Deliver read evidence
   %%> Result:
-  %%> - Selected path uses five signed read requests and five read replies, zero mutation orders and receipts. Independently validate the exact observed CLI and agent pins.
+  %%> - Selected path uses five signed read requests and five correlated read results, zero mutation orders or mutation receipts. Use orbit_nats::machine and orbit_nats::subjects for the signed exchanges. Independently validate the exact observed CLI and agent pins.
   Note over EN: Report bounded phases
   %%> Result:
-  %%> - Use the existing result model, retain valid held digests on this successful scoped run and clear the fence after projection. A failed check is a failed Operation despite unchanged mutation phases.
+  %%> - Use the existing result model, retain valid held digests on this successful scoped run and clear the fence after projection. A failed check fails the Operation despite unchanged mutation phases. Cancellation and expiry retain owner and fence through settlement and suppress late success.
   CLI->>GW: operation:show ID
   %%> Input:
   %%> - Read the ordinary authorized outcome, phase rows and safe error.

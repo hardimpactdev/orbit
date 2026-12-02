@@ -1,0 +1,85 @@
+{
+  "scenario": "route.target_set",
+  "run_id": "115c32bd-6d7a-4167-bf30-0b313e6c52f1",
+  "status": "failed",
+  "duration_ms": 76607,
+  "jobs": [
+    {
+      "name": "php",
+      "status": "failed",
+      "steps": [
+        {
+          "name": "observe",
+          "status": "failed",
+          "duration_ms": 74975
+        },
+        {
+          "name": "live result",
+          "status": "skipped",
+          "duration_ms": null
+        }
+      ]
+    },
+    {
+      "name": "rust",
+      "status": "failed",
+      "steps": [
+        {
+          "name": "observe",
+          "status": "failed",
+          "duration_ms": 25199
+        },
+        {
+          "name": "live result",
+          "status": "skipped",
+          "duration_ms": null
+        }
+      ]
+    },
+    {
+      "name": "parity",
+      "status": "skipped",
+      "steps": [
+        {
+          "name": "compare observations",
+          "status": "skipped",
+          "duration_ms": null
+        },
+        {
+          "name": "same live result",
+          "status": "skipped",
+          "duration_ms": null
+        }
+      ]
+    },
+    {
+      "name": "fixture-down",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "down",
+          "status": "succeeded",
+          "duration_ms": 1315
+        },
+        {
+          "name": "zero leftovers",
+          "status": "succeeded",
+          "duration_ms": 5
+        }
+      ]
+    }
+  ],
+  "observed": {
+    "php_paired_leg": "Stock Swamp admitted the request and ended with route.publish_failed.",
+    "rust": {
+      "error_code": "route.executor_unavailable",
+      "staged_caddy_publication": false,
+      "http": 409
+    }
+  },
+  "expected": "Both backends admit the target change, bind Instance 2, and serve its bytes over trusted HTTPS.",
+  "cleanup_verified": {
+    "php_leftovers": 0,
+    "rust_leftovers": 0
+  }
+}

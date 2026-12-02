@@ -1,0 +1,29 @@
+{
+  "case_id": "worker-known-hosts-first-pin-stable-worker",
+  "cleanup": {
+    "assert_step": "zero leftovers",
+    "disposable_repo_removed": true,
+    "job": "cleanup",
+    "leftovers": 0,
+    "status": "succeeded"
+  },
+  "comparison": {
+    "assert_step": "parity",
+    "job": "compare",
+    "status": "skipped"
+  },
+  "fixture_qualification": {
+    "expected": "Two isolated and qualified owner fixtures",
+    "observed": "The shared nested Gateway has active Swamp workers under orbit. No equivalent isolated co-role worker pair with fixture-local product Swamp authorization was qualified.",
+    "status": "failed",
+    "step": "qualify-and-observe"
+  },
+  "operation": "node.worker_known_hosts",
+  "php_vs_rust_parity": false,
+  "product_requests": 0,
+  "run_id": "a925966b-a36d-4cb2-bd83-756f1669c98f",
+  "runner": "nested-gateway",
+  "source_commit": "80cf3908b7",
+  "status": "failed",
+  "workflow_validated": true
+}

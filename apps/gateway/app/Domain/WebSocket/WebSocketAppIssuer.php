@@ -17,18 +17,24 @@ final readonly class WebSocketAppIssuer
 
     public function __construct(private WebSocketRegistry $registry = new WebSocketRegistry) {}
 
+    public function prepare(string $name): WebSocketApp
+    {
+        return new WebSocketApp([
+            'name' => $name,
+            'app_id' => Str::random(self::IdentifierLength),
+            'key' => Str::random(self::IdentifierLength),
+            'secret' => Str::random(self::SecretLength),
+        ]);
+    }
+
     public function issue(string $name): WebSocketApp
     {
         return $this->registry->write(function () use ($name): WebSocketApp {
             if (WebSocketApp::query()->count() >= 10000) {
                 throw new ResourceOperationException('websocket.app_limit', 'The registry supports at most 10000 apps.', 409);
             }
-            $app = WebSocketApp::query()->create([
-                'name' => $name,
-                'app_id' => Str::random(self::IdentifierLength),
-                'key' => Str::random(self::IdentifierLength),
-                'secret' => Str::random(self::SecretLength),
-            ]);
+            $app = $this->prepare($name);
+            $app->save();
             $this->registry->advance();
 
             return $app;

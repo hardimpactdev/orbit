@@ -9,6 +9,7 @@ use App\Infrastructure\AgentCommands\AgentDelivery;
 use App\Infrastructure\Engine\RustFirewallStarts;
 use App\Jobs\Operations\StartAdmittedSwampRun;
 use App\Models\Activity;
+use App\Models\Cluster;
 use App\Models\FirewallRule;
 use App\Models\Node;
 use App\Models\Operation;
@@ -44,6 +45,24 @@ it('serves firewall in PHP by default and resumes it when the family setting is 
     config(['orbit.rust_family_sockets.firewall' => '']);
     $this->getJson($url)->assertOk()->assertJsonPath('data.0.node_id', $this->target->id);
     Http::assertSentCount(1);
+});
+
+it('keeps Tool and Cluster requests on the public Gateway admission path', function (): void {
+    config([
+        'orbit.rust_family_sockets.tool' => '/test/tool.sock',
+        'orbit.rust_family_sockets.cluster' => '/test/cluster.sock',
+    ]);
+    Http::fake();
+
+    $this->getJson('/api/v1/tools?node_id='.$this->target->id)->assertOk();
+    $this->getJson('/api/v1/clusters')->assertOk();
+    $this->postJson('/api/v1/tools', [])->assertUnprocessable();
+    $cluster = Cluster::query()->create(['name' => 'dev']);
+    $router = '/api/v1/clusters/'.$cluster->id.'/router/'.$this->target->id;
+    $this->putJson($router)->assertConflict()->assertJsonPath('error.code', 'cluster.router_node_invalid');
+    $this->caller->accessibleNodes()->detach($this->target);
+    $this->putJson($router)->assertForbidden();
+    Http::assertNothingSent();
 });
 
 it('forwards the matched route, normalized input and socket peer, preserving the public response and one Activity', function (): void {

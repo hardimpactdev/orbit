@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace App\Actions\Operations;
 
+use App\Domain\Engine\Engine;
+use App\Domain\Engine\RustLocalOperation;
 use App\Domain\Instances\DevelopmentInstanceCreateProjection;
 use App\Domain\Instances\InstanceCompleteProjection;
 use App\Domain\Instances\Power\ExecutorFence;
@@ -68,10 +70,16 @@ final readonly class CancelOperationAction
                     ...($recovery === null ? [] : ['result' => [...($operation->result ?? []), 'recovery' => $recovery]])]);
             } elseif ($operation->cancel_requested_at === null) {
                 $this->store->change($operation, ['cancel_requested_at' => now()]);
+                if (RustLocalOperation::owns($operation)) {
+                    DB::afterCommit(static fn () => app(Engine::class)->cancel($operation));
+                }
             }
         });
 
         $operation->refresh();
+        if (RustLocalOperation::owns($operation)) {
+            return $operation;
+        }
         // A kind that left the registry has no run to stop and no reconciler read: the request ends it here.
         if (! $operation->status->terminal() && RetiredOperationSettlement::retired($operation)) {
             return app(RetiredOperationSettlement::class)->settle($operation);

@@ -1,0 +1,109 @@
+id: 40c824dc-e249-4c1b-88c3-87e026a29511
+name: node-worker-known-hosts-paired
+description: Compare PHP and Rust on independently qualified disposable targets.
+version: 1
+tags: {proof: node.worker_known_hosts, leg: paired}
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^[a-z0-9][a-z0-9-]{0,40}$'}
+    adapter: {type: string, pattern: '^/[^\s]+$'}
+  required: [fixture, adapter]
+  additionalProperties: false
+jobs:
+  - name: compare
+    steps:
+      - name: qualify-and-observe
+        task:
+          type: behavior
+          behaviorType: command/shell
+          behaviorName: '${{ "node-worker_known_hosts-paired-" + inputs.fixture }}'
+          methodName: execute
+          inputs:
+            env: &env
+              ADAPTER: '${{ inputs.adapter }}'
+              FIXTURE: '${{ inputs.fixture }}'
+              CASE: worker-known-hosts-first-pin-stable-worker
+            run: |-
+              set -eu
+              umask 077
+              failed=0
+              for owner in stock-php rust; do
+                status=$(timeout 120 "$ADAPTER" prepare "$CASE" "$FIXTURE" "$owner" 2>/dev/null) || failed=1
+                test "$status" = "ready $FIXTURE $owner disposable" || failed=1
+              done
+              test "$failed" = 0
+              observations=$(mktemp -d)
+              trap 'rm -rf -- "$observations"' EXIT
+              for owner in stock-php rust; do
+                timeout 240 "$ADAPTER" observe "$CASE" "$FIXTURE" "$owner" >"$observations/$owner.json" 2>/dev/null
+              done
+              python3 - "$observations" 2>/dev/null <<'PYTHON'
+              import json
+              import re
+              import sys
+              from pathlib import Path
+              from uuid import UUID
+
+              observations = Path(sys.argv[1])
+              php, rust = [
+                  json.loads((observations / f"{owner}.json").read_text())
+                  for owner in ("stock-php", "rust")
+              ]
+              for owner, leg in (("stock-php", php), ("rust", rust)):
+                  assert leg["owner"] == owner
+                  assert leg["status"] == "succeeded"
+                  assert leg["http_status"] == 200
+                  assert leg["replay_same_operation"] is True
+                  assert type(leg["terminal_ms"]) is int and leg["terminal_ms"] >= 0
+                  result = leg["result"]
+                  assert result["known_hosts_ready"] is True
+                  assert re.fullmatch(r"[a-f0-9]{64}", result["digest"])
+                  assert result["digest"] == leg["expected_digest"]
+                  for field in ("snapshot_matches", "worker_file_matches", "fresh_pinned_login"):
+                      assert leg[field] is True
+
+              UUID(php["native_run_id"])
+              assert php["native_steps_succeeded"] is True
+              assert php["native_job"] == "known_hosts"
+              assert php["native_steps"] == ["Write known hosts"]
+              assert php["signed_orders"] == php["signed_receipts"] == 0
+              assert rust["native_steps"] == []
+              assert rust["native_run_id"] is None
+              assert rust["signed_orders"] == rust["signed_receipts"] == 2
+              print("paired observations verified")
+              PYTHON
+      - name: parity
+        dependsOn: [{step: qualify-and-observe, condition: {type: succeeded}}]
+        task:
+          type: assert
+          expr: 'steps["qualify-and-observe"].outputs.stdout.trim() == "paired observations verified"'
+          message: Both owners must match the public result and produce the expected independent effects.
+          severity: high
+  - name: cleanup
+    dependsOn: [{job: compare, condition: {type: always}}]
+    steps:
+      - name: down
+        task:
+          type: behavior
+          behaviorType: command/shell
+          behaviorName: '${{ "node-worker_known_hosts-paired-down-" + inputs.fixture }}'
+          methodName: execute
+          inputs:
+            env: *env
+            run: |-
+              set -eu
+              failed=0
+              for owner in rust stock-php; do
+                status=$(timeout 120 "$ADAPTER" down "$CASE" "$FIXTURE" "$owner" 2>/dev/null) || failed=1
+                test "$status" = "down $FIXTURE $owner left=0" || failed=1
+              done
+              test "$failed" = 0
+              printf 'both fixtures left=0'
+      - name: zero leftovers
+        dependsOn: [{step: down, condition: {type: succeeded}}]
+        task:
+          type: assert
+          expr: 'steps.down.outputs.stdout.trim() == "both fixtures left=0"'
+          message: Verify teardown for both owners, including a partial prepare.
+          severity: high

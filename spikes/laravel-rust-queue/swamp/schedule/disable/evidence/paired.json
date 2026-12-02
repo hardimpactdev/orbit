@@ -1,0 +1,89 @@
+{
+  "candidate_sha256": "0142eeecdec4a48da33f855fc3bd98b3cce3f15d9a2489c027d230403103a957",
+  "case_id": "schedule-disable-paired",
+  "completed_at": "2026-12-02T14:37:36.442Z",
+  "expected": {
+    "desired_timer_state": "disabled",
+    "effective_cron_absent": true,
+    "http_keyed_replay": 202,
+    "http_operation_read": 200,
+    "http_post": 202,
+    "leftovers": 0,
+    "operation_status": "succeeded",
+    "operation_version": 1,
+    "operations": 1,
+    "ready": true,
+    "schedule_status": "active",
+    "trigger_override_absent": true,
+    "workflow_retained": true
+  },
+  "jobs": [
+    {
+      "duration_ms": 42315,
+      "name": "paired",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "compare-gateways",
+          "status": "succeeded"
+        },
+        {
+          "name": "parity",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "duration_ms": 489,
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove-legs",
+          "status": "succeeded"
+        },
+        {
+          "name": "no-leg-state",
+          "status": "succeeded"
+        }
+      ]
+    }
+  ],
+  "leftovers": 0,
+  "observed": {
+    "php": {
+      "desired_timer_state": "disabled",
+      "effective_cron_absent": true,
+      "gateway_exercise_ms": 509,
+      "http_keyed_replay": 202,
+      "http_operation_read": 200,
+      "http_post": 202,
+      "operation_status": "succeeded",
+      "operation_version": 1,
+      "operations": 1,
+      "ready": true,
+      "schedule_status": "active",
+      "trigger_override_absent": true,
+      "workflow_retained": true
+    },
+    "rust": {
+      "desired_timer_state": "disabled",
+      "effective_cron_absent": true,
+      "gateway_exercise_ms": 3760,
+      "http_keyed_replay": 202,
+      "http_operation_read": 200,
+      "http_post": 202,
+      "operation_status": "succeeded",
+      "operation_version": 1,
+      "operations": 1,
+      "ready": true,
+      "schedule_status": "active",
+      "trigger_override_absent": true,
+      "workflow_retained": true
+    }
+  },
+  "outer_fixture_removed": true,
+  "php_vs_rust_parity": true,
+  "run_id": "7b1f1a7e-c2b8-4f55-bf38-29413976c76c",
+  "verdict": "passed"
+}

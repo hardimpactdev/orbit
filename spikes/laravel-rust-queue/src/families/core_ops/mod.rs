@@ -1,5 +1,12 @@
+pub(crate) mod metrics_exporter;
+mod vault_retention;
+pub(crate) mod route_caddy;
+pub(crate) mod route_target_set;
+mod websocket_admission;
+
 #[cfg(test)]
 mod ai_router_result;
+mod schedule_disable;
 #[cfg(test)]
 mod vault_result;
 
@@ -17,17 +24,68 @@ pub(super) fn register(routing: &mut Routing) {
 }
 
 pub(crate) fn register_private_routes(routing: &mut Routing) {
+    routing.routes(|route| {
+        route.post("/internal/caddy-build", route_caddy::admit);
+    });
     routing.api(|route| {
         route.post("/v1/routes", route_create::admit);
         route.delete("/v1/routes/{route}", route_ingress::destroy);
         route.patch("/v1/routes/{route}", route_ingress::update);
+        route.put("/v1/routes/{route}/target", route_target_set::admit);
+        route.post("/v1/schedules/{schedule}/disable", schedule_disable::disable);
     });
 }
 
+pub(crate) fn register_websocket_routes(routing: &mut Routing) {
+    routing.api(|route| {
+        route.post("/v1/websocket-apps", websocket_admission::create);
+        route.post("/v1/websocket-apps/{app}/rotate", websocket_admission::rotate);
+        route.delete("/v1/websocket-apps/{app}", websocket_admission::destroy);
+        route.post("/v1/websocket-sync", websocket_admission::sync);
+    });
+}
 
-pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[super::EngineHandler {
-    supports: |kind| matches!(kind, "firewall.allow" | "firewall.deny" | "firewall.remove")
-        || crate::route_engine::for_kind(kind),
-    advance: |id, deadline| Box::pin(crate::engine::advance_core(id, deadline)),
-    on_receipt: |node, line| Box::pin(crate::engine::on_receipt_core(node, line)),
-}];
+pub(crate) fn trace_websocket_queries() {
+    if std::env::var_os("SPIKE_TRACE_WEBSOCKET_ATTACHMENTS").is_some() {
+        websocket_admission::trace_attachment_queries();
+    }
+    if std::env::var_os("SPIKE_TRACE_WEBSOCKET_ROTATE_SQL").is_some() {
+        websocket_admission::trace_rotate_queries();
+    }
+}
+
+
+pub(crate) fn register_analytics_disable(routing: &mut Routing) {
+    routing.api(|route| {
+        route.post("/v1/analytics-disable-r2", crate::analytics_disable_r2::admit);
+    });
+}
+
+pub(crate) fn register_vault(routing: &mut Routing) {
+    routing.api(|route| {
+        route.delete("/v1/vault", vault_retention::retain);
+    });
+}
+
+async fn advance_metrics(id: i64, deadline: bool) -> laravel::Result<()> {
+    let _writer = crate::engine::WRITER.lock().await;
+    let mut tx = crate::activity_http::gateway_db()?.begin().await?;
+    crate::engine::claim(&mut tx, id).await?;
+    metrics_exporter::settle(&mut tx, id, deadline).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
+    super::EngineHandler {
+        supports: metrics_exporter::for_kind,
+        advance: |id, deadline| Box::pin(advance_metrics(id, deadline)),
+        on_receipt: |_, _| Box::pin(async { Ok(()) }),
+    },
+    super::EngineHandler {
+        supports: |kind| matches!(kind, "firewall.allow" | "firewall.deny" | "firewall.remove")
+            || crate::route_engine::for_kind(kind),
+        advance: |id, deadline| Box::pin(crate::engine::advance_core(id, deadline)),
+        on_receipt: |node, line| Box::pin(crate::engine::on_receipt_core(node, line)),
+    },
+];

@@ -2,6 +2,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use orbit_executor_core::action::Action;
+
+use crate::families::core_ops::{route_caddy, route_target_set};
 use serde_json::{Value, json};
 
 #[derive(Debug, Clone)]
@@ -160,13 +162,13 @@ pub(crate) fn config_apply(
 }
 
 pub(crate) fn for_kind(kind: &str) -> bool {
-    matches!(kind, "route.create" | "route.destroy" | "route.update")
+    matches!(kind, "route.create" | "route.destroy" | "route.update" | route_caddy::KIND | route_target_set::KIND)
 }
 
 pub(crate) fn plan<'a>(kind: &str, input: &'a Value) -> Option<&'a Value> {
     match kind {
         "route.create" => input.get("route_create"),
-        "route.destroy" | "route.update" => Some(input),
+        "route.destroy" | "route.update" | route_caddy::KIND | route_target_set::KIND => Some(input),
         _ => None,
     }
 }
@@ -215,6 +217,12 @@ pub(crate) async fn local_step(
     step: &Step,
     outputs: &Outputs,
 ) -> laravel::Result<Option<String>> {
+    if kind == route_caddy::KIND {
+        return route_caddy::local_step(plan, step).await;
+    }
+    if kind == route_target_set::KIND {
+        return Box::pin(route_target_set::local_step(plan, step, outputs)).await;
+    }
     if kind == "route.destroy" {
         return local_withdrawal(plan, step, outputs).await;
     }
@@ -315,7 +323,7 @@ async fn openssl(
     Ok(output)
 }
 
-async fn sign_leaf(domain: &str, request: &str, root: &str) -> laravel::Result<String> {
+pub(crate) async fn sign_leaf(domain: &str, request: &str, root: &str) -> laravel::Result<String> {
     if !valid_domain(domain) || request.len() > 4096 {
         return Err(invalid("certificate.request_invalid"));
     }
@@ -466,6 +474,8 @@ pub(crate) fn host_input(
 ) -> laravel::Result<Option<Value>> {
     match kind {
         "route.create" => crate::route_create::input(plan, step, outputs),
+        route_caddy::KIND => route_caddy::input(step, outputs).map(Some),
+        route_target_set::KIND => route_target_set::input(plan, step, outputs),
         "route.destroy" => crate::route_destroy::input(plan, step, outputs),
         "route.update" => crate::route_update::input(&plan["route_update"]["plan"], step, outputs),
         _ => Err(invalid("route.unknown_kind")),

@@ -2,6 +2,12 @@
 
 Design one read-only inventory slice for the admitted services profile. Carry the fixed collector across at its source pin through the existing SSH identity owner. An executor-wide inventory action would duplicate the Operation. [Optimized chart](node-base-inventory.mmd)
 
+## Phase 1 source review
+
+Stock reference is `origin/main` at `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`. The transport contract is ADR 0275 and #4490 at `f9f06d2cb1917ed750371897a5805e0af5b797fe` on the migration base. The earlier pins below identify the historical design and fixture.
+
+Stock maps IDs 4, 17 and 209 to router, services and swamp before replay. The services candidate covers ID 17 only. Docker labels/networks (#4458), nft counters (#4460) and listener/session/cgroup reads (#4459) cover individual observations. The fixed collector still needs its authenticated control-holder transport. No aggregate inventory executor action is proposed.
+
 ## Existing and source pins
 
 PHP and docs use source `e41b21770bcdcebab1299b8476b61246484a48c5`. The table records the exact blobs.

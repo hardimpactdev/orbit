@@ -101,6 +101,10 @@ impl Graph {
 }
 
 pub(crate) fn build(plan: &Value) -> laravel::Result<Vec<Step>> {
+    build_site(plan, false)
+}
+
+pub(crate) fn build_site(plan: &Value, staged_caddy: bool) -> laravel::Result<Vec<Step>> {
     for key in PLAN_LISTS {
         if !list(plan, key)?.is_empty() {
             return Err(invalid("route.plan_outside_private_tld"));
@@ -129,7 +133,7 @@ pub(crate) fn build(plan: &Value) -> laravel::Result<Vec<Step>> {
     }
     if list(plan, "leaves")?.len() != 1
         || list(plan, "caddy")?.len() != 1
-        || list(plan, "probes")?.len() != 1
+        || list(plan, "probes")?.len() != usize::from(!staged_caddy)
         || list(plan, "trust")? != [json!(node)]
     {
         return Err(invalid("route.engine_input_invalid"));
@@ -247,14 +251,18 @@ pub(crate) fn build(plan: &Value) -> laravel::Result<Vec<Step>> {
     }
     graph.host("trust", Action::CaTrustEnsure, 120_000, 15_000);
     graph.host("read-caddy", Action::FileRead, 30_000, 15_000);
-    graph.host("unlink-caddy", Action::FileEnsure, 30_000, 15_000);
-    graph.host("caddy", Action::ConfigApply, 180_000, 15_000);
-    graph.push(Step::local(
-        "probe-0",
-        "route.probe",
-        graph.after.clone(),
-        60_000,
-    ));
+    if staged_caddy {
+        graph.host("caddy", Action::ConfigApply, 210_000, 195_000);
+    } else {
+        graph.host("unlink-caddy", Action::FileEnsure, 30_000, 15_000);
+        graph.host("caddy", Action::ConfigApply, 180_000, 15_000);
+        graph.push(Step::local(
+            "probe-0",
+            "route.probe",
+            graph.after.clone(),
+            60_000,
+        ));
+    }
 
     crate::route_engine::validate(&graph.steps)?;
     Ok(graph.steps)
@@ -432,6 +440,23 @@ pub(crate) fn input(
     step: &Step,
     outputs: &Outputs,
 ) -> laravel::Result<Option<Value>> {
+    site_input(plan, step, outputs, false)
+}
+
+pub(crate) fn input_with_numeric_gid(
+    plan: &Value,
+    step: &Step,
+    outputs: &Outputs,
+) -> laravel::Result<Option<Value>> {
+    site_input(plan, step, outputs, true)
+}
+
+fn site_input(
+    plan: &Value,
+    step: &Step,
+    outputs: &Outputs,
+    numeric_gid: bool,
+) -> laravel::Result<Option<Value>> {
     let leaf = entry(plan, "leaves", 0)?;
     let directory = text(leaf, "directory")?;
     if step.name == "csr-0" {
@@ -520,11 +545,16 @@ pub(crate) fn input(
             let pools = pools(plan)?;
             let account = account(0)?;
             let reload = part == "reload";
+            let pool_group = if numeric_gid {
+                account["gid"].as_u64().ok_or_else(|| invalid("route.account_invalid"))?.to_string()
+            } else {
+                text(&account, "group")?.to_owned()
+            };
             let mut files = Vec::new();
             for (i, pool) in pools.iter().enumerate() {
                 let content = pool
                     .content
-                    .replace("__ORBIT_NODE_GROUP__", text(&account, "group")?)
+                    .replace("__ORBIT_NODE_GROUP__", &pool_group)
                     .replace(
                         "/__ORBIT_NODE_HOME__",
                         text(&account, "home")?.trim_end_matches('/'),

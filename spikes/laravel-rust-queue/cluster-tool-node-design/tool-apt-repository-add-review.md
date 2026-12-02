@@ -4,7 +4,7 @@ Initial publication of one signed APT source with no referring packages. Existin
 
 ## Existing and source pins
 
-PHP and docs use source `e41b21770bcdcebab1299b8476b61246484a48c5`. The table records the exact blobs.
+PHP and docs use source `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`. The table records the exact blobs.
 
 | Source | Blob |
 | --- | --- |
@@ -34,3 +34,9 @@ On success the candidate has 11 signed requests and correlated results. The seve
 ## Planned comparison
 
 apt-repository-add-one-signed-source. Use equivalent already-provisioned disposable Linux hosts with the same signed local fixture archive, approved parents, no Linux Homebrew prefix and no Tool reference. Independently capture neighboring APT files and package state. Start both legs through the normal authorized keyed API and poll. Require exact source, owner and modes, held preference, key fingerprint and visible indexed fixture package without installing it. Compare PHP outcome and zero signed calls against the planned 11 exchanges. Remove fixture-owned source material in cleanup. Native comparison pending.
+
+## Phase 1 source review
+
+The PHP report maps key mismatch to tool.repository_key_mismatch and a failed fetch or index read to tool.repository_unavailable. Other publication errors use tool.repository_failed. Terminal timeout updates only the current repository generation. A proven never-ran operation restores the previous generation or deletes the fresh row. Late reports still pass the stock generation guard.
+
+The PHP reference is `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`. #4474 updates the Gateway Composer lock (Laravel framework 13.45.0, Laravel AI 1.4.3 and Symfony YAML 8.2.0) without changing these application routes or projections. The migration base `f9f06d2cb1` adds #4490 over the shared bus contracts in ADR 0275. Candidate machine orders, receipts and subject builders use `orbit_nats::machine` and `orbit_nats::subjects`. Keep existing PHP Operation notices and Activity on their stock surfaces. [ADR 0275](../../../docs/decisions/0275-share-nats-types-and-events-in-orbit-nats.md)

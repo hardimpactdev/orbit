@@ -1,0 +1,136 @@
+{
+  "baseline": {
+    "assert_step": "effects",
+    "job": "baseline",
+    "status": "succeeded"
+  },
+  "case_id": "node-role-add-pair-live-notices",
+  "cleanup": {
+    "assert_step": "retired",
+    "job": "cleanup",
+    "leftovers": 0,
+    "status": "succeeded"
+  },
+  "completed_at": "2026-12-02T15:39:47.065Z",
+  "duration_ms": 37180,
+  "effects": [
+    {
+      "before": {
+        "assignment": null,
+        "clients": null,
+        "id": 2,
+        "primary_agent": false
+      },
+      "directed_grant_verified": true,
+      "engine_steps": 0,
+      "expected": {
+        "assignment": {
+          "id": 4,
+          "status": "active"
+        },
+        "clients": [
+          "codex"
+        ],
+        "id": 2,
+        "primary_agent": false
+      },
+      "fingerprint_matches": true,
+      "http": 202,
+      "key_conflict": true,
+      "live_notices_verified": true,
+      "mcp_parity_verified": true,
+      "neighbor_unchanged": true,
+      "node_updated": {
+        "assignments": [
+          {
+            "error_code": null,
+            "failed_step": null,
+            "id": 4,
+            "role": "agent",
+            "status": "active"
+          }
+        ],
+        "channel": "private-orbit",
+        "count": 1,
+        "payload_matches": true,
+        "primary_agent": false,
+        "roles": [
+          "agent"
+        ]
+      },
+      "observed": {
+        "assignment": {
+          "id": 4,
+          "status": "active"
+        },
+        "clients": [
+          "codex"
+        ],
+        "id": 2,
+        "primary_agent": false
+      },
+      "operation_id": 1,
+      "owner_verified": true,
+      "php_elapsed_ms": 173,
+      "product_swamp_run": false,
+      "queued_jobs": 0,
+      "receipt": {
+        "assistance": null,
+        "attempts": 0,
+        "caller_node_id": null,
+        "caller_node_name": null,
+        "cancel_requested": false,
+        "current_step": null,
+        "current_step_observed_at": null,
+        "current_step_started_at": null,
+        "error": null,
+        "error_code": null,
+        "failed_step": null,
+        "hold_wait_reason": null,
+        "id": 1,
+        "input": {
+          "converge": false,
+          "node_id": 2,
+          "role": "agent"
+        },
+        "kind": "node.role_add",
+        "overdue_since": null,
+        "poll_after_seconds": null,
+        "ready_at": null,
+        "result": {
+          "assignment_id": 4,
+          "node_id": 2,
+          "role": "agent",
+          "role_added": true
+        },
+        "sequence": 2,
+        "status": "succeeded",
+        "target_id": 2,
+        "target_type": "node",
+        "triggered_by": "operator"
+      },
+      "replay": true,
+      "result": {
+        "assignment_id": 4,
+        "node_id": 2,
+        "role": "agent",
+        "role_added": true
+      },
+      "rust_elapsed_ms": 246,
+      "shared_hold_verified": true,
+      "terminal": "succeeded"
+    }
+  ],
+  "instance": "mig-node-tool",
+  "operation": "node.role_add",
+  "php_owner": "stock",
+  "php_vs_rust_parity": true,
+  "run_id": "0fde4a03-9035-4222-841d-0d0757e8e733",
+  "runner": "nested-gateway",
+  "rust_sha256": "3074a693e3f3510322aeacf8d848aad9d007dc87cab574c0221078ffb0bc9d4d",
+  "rust_source_commit": "ca9fe5b80b492b70e2abb65814295899bdc2c858",
+  "source_commit": "f9f06d2cb1917ed750371897a5805e0af5b797fe",
+  "started_at": "2026-12-02T15:39:09.885Z",
+  "status": "succeeded",
+  "workflow_id": "c2e59ae0-2624-45f6-b311-971f3fd30db9"
+}

@@ -1,0 +1,9 @@
+{
+  "baseline": "succeeded",
+  "case": "cluster.router_set",
+  "cleanup": "succeeded",
+  "fixture_directories_left": 0,
+  "run_id": "52108607-2ade-4367-a7b6-8cbb602d84c6",
+  "scope": "Swamp harness smoke with an HTTP test double",
+  "workflow_validated": true
+}
