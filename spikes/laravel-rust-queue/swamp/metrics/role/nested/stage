@@ -9,7 +9,7 @@ agent=${3:?built orbit-agent}
 worker=${4:?built Rust worker}
 assets=${5:?offline Docker, NATS and registry assets}
 mode=${6:-paired}
-[[ $mode == paired || $mode == stock ]]
+[[ $mode == paired || $mode == stock || $mode == rust ]]
 for path in / /srv/inner-pool; do
     [[ $(df --output=pcent "$path" | tail -1 | tr -dc 0-9) -lt 75 ]]
 done
@@ -48,7 +48,7 @@ remote chmod 700 "$base/bundle/agent"
 agent_digest=$(sha256sum <"$agent" | cut -d' ' -f1)
 printf '{"commit":"%s","version":"0.56.0","artifacts":{"linux-x86_64":{"sha256":"%s","path":"agent"}}}\n' "$candidate" "$agent_digest" \
     | remote sh -ec 'umask 077; cat >"$1/bundle/agent-manifest.json"' _ "$base"
-if [[ $mode == paired ]]; then
+if [[ $mode != stock ]]; then
     stage "$worker" worker
     tar -xOf "$assets/nats-server-v2.15.2-linux-amd64.tar.gz" nats-server-v2.15.2-linux-amd64/nats-server \
         | remote sh -ec 'umask 077; cat >"$1/bundle/nats"' _ "$base"
@@ -58,7 +58,9 @@ fi
 tar -C "$assets" -cf - images/grafana images/prom | remote tar -xf - -C "$base/bundle"
 remote tar -xzf - -C "$base/bundle" <"$assets/docker-29.1.3.tgz"
 git -C "$root" archive "$stock" swamp/workflows swamp/extensions swamp/config | remote tar -xf - -C "$base/bundle"
-git -C "$root" archive "$stock" apps/gateway packages/php-sdk | remote tar -xf - -C "$base/stock-php"
+if [[ $mode != rust ]]; then
+    git -C "$root" archive "$stock" apps/gateway packages/php-sdk | remote tar -xf - -C "$base/stock-php"
+fi
 
 mkdir "$grants/packages"
 remote apt-get --print-uris download docker.io=29.1.3-0ubuntu4.1 containerd=2.2.2-0ubuntu1.2 runc=1.4.0-0ubuntu1 prometheus-node-exporter=1.10.2-1 >"$grants/package-uris"
@@ -95,7 +97,7 @@ stage "$grants/cadvisor" cadvisor
 rm -rf -- "$grants/packages" "$grants/package-uris" "$grants/cadvisor"
 remote bash -ec '
     for owner in stock-php rust; do
-        if [[ $owner == rust && $2 == stock ]]; then continue; fi
+        if [[ $owner == rust && $2 == stock || $owner == stock-php && $2 == rust ]]; then continue; fi
         tree="$1/$owner"
         cd "$tree/apps/gateway"
         cmp composer.lock /home/orbit/orbit/apps/gateway/composer.lock

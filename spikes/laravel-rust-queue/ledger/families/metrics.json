@@ -71,6 +71,7 @@
     },
     "metrics.disable": {
       "blockers": [
+        "Diagnose the stock Gateway's Swamp start failure after a successful stock enable.",
         "Run the guarded retain-data removal through matched disposable PHP and Rust Gateway legs, verify the retained volume contents and exact host cleanup, and record passing Swamp evidence."
       ],
       "chart": {
@@ -109,7 +110,7 @@
     },
     "metrics.enable": {
       "blockers": [
-        "Resolve the stock native metrics.orbit certificate publication failure. Run the paired Rust Gateway leg with the pinned packages and enrolled executor recipient, then record authenticated login, scrapes, HTTPS and cleanup."
+        "Complete the paired lifecycle proof after resolving stock disable dispatch. Run the Rust Gateway leg with the pinned packages and enrolled executor recipient and record authenticated login, scrapes, HTTPS and cleanup."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:55:47Z",
@@ -201,6 +202,16 @@
           "run_id": "7e24d4eb-3986-4d6b-97eb-3204a6d7630f",
           "verdict": "failed",
           "verified_at": "2026-12-02T23:15:03Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/metrics/role/paired.yaml"
+        },
+        {
+          "case_id": "metrics-role-stock-enable-complete",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/metrics/role/evidence/sabre-stock-enable-complete.json",
+          "notes": "Stock enable completed the eight native steps, settled through the ordinary Gateway and passed keyed replay and fence release. The lifecycle stopped at stock disable dispatch before comparison. Cleanup passed.",
+          "php_vs_rust_parity": false,
+          "run_id": "bea49462-c6d0-4765-b0e1-1eb5e348ec7f",
+          "verdict": "failed",
+          "verified_at": "2026-12-02T23:42:24Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/metrics/role/paired.yaml"
         }
       ]

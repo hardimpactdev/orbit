@@ -39,6 +39,7 @@ fi
 
 touch "$base/"{systemd,runtime,sshd,ssh-ready,swamp-ready,swamp-websocket,nats,rust,executor}.log
 touch "$base/"{metrics-host-readiness,gateway-access,gateway-deno-ready}.log
+touch "$base/enable.observed.json"
 sudo -n timeout --kill-after=5 535 bash -s "$base" "$owner" "$bundle" <<'OUTER'
 set -eu
 base=$1 owner=$2 bundle=$3

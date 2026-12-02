@@ -1,0 +1,31 @@
+{
+  "case_id": "metrics-role-stock-enable-complete",
+  "run_id": "bea49462-c6d0-4765-b0e1-1eb5e348ec7f",
+  "workflow": "metrics-role-paired",
+  "mode": "paired",
+  "verified_at": "2026-12-02T23:42:24Z",
+  "verdict": "failed",
+  "php_vs_rust_parity": false,
+  "stock_gateway": "e39758c985",
+  "observed": {
+    "metrics.enable": {
+      "http_status": 202,
+      "terminal_status": "succeeded",
+      "native_steps_succeeded": 8,
+      "certificate_steps_succeeded": 9,
+      "same_receipt": true,
+      "fences_released": true
+    },
+    "metrics.disable": {
+      "http_status": 202,
+      "terminal_status": "failed",
+      "error_code": "swamp.start_unavailable"
+    },
+    "rust_leg_reached": false
+  },
+  "cleanup": {
+    "product_fixtures_left": 0,
+    "outer_fixtures_left": 0,
+    "matching_cgroups_left": 0
+  }
+}

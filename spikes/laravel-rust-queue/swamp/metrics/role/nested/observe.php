@@ -19,6 +19,7 @@ use App\Models\Node;
 use App\Models\Operation;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Http\Client\Response;
+use Illuminate\Process\Exceptions\ProcessTimedOutException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Process;
@@ -43,6 +44,41 @@ function gateway(string $path, string $method = 'GET', array $input = [], ?strin
     }
 
     return $request->send($method, 'https://gateway.orbit/api/v1/'.$path);
+}
+
+function stockSwampStatus(string $base): array
+{
+    $connected = false;
+    $client = StreamWebSocketClient::forSwamp();
+    try {
+        $client->connect(new WebSocketEndpoint(config('swamp.address'), 443, 'swamp.orbit', '/',
+            config('swamp.ca_path'), config('swamp.run_token')), 5);
+        $connected = true;
+    } catch (Throwable) {
+        // Keep the terminal proof independent of the supplemental observation.
+    } finally {
+        $client->close();
+    }
+
+    $command = ['/usr/bin/setpriv', '--reuid=orbit', '--regid=orbit', '--init-groups', '--',
+        '/usr/bin/env', 'HOME=/home/orbit', 'USER=orbit', 'LOGNAME=orbit', 'swamp'];
+    $diagnostics = ['authenticated_tls_upgrade' => $connected];
+    foreach ([
+        'disable_workflow_visible_to_run_principal' => ['workflow', 'search', 'operation-metrics-disable', 'user-run', 'operation-metrics-disable'],
+        'worker_registered' => ['worker', 'list', 'serve-driver', 'swamp'],
+    ] as $check => $args) {
+        $expected = array_pop($args);
+        $principal = array_pop($args);
+        try {
+            $result = Process::timeout(8)->run([...$command, ...$args, '--server', 'ws://127.0.0.1:9418',
+                '--token-file', "$base/$principal.token", '--json']);
+            $diagnostics[$check] = $result->successful() && str_contains($result->output(), $expected);
+        } catch (ProcessTimedOutException) {
+            $diagnostics[$check] = false;
+        }
+    }
+
+    return $diagnostics;
 }
 
 function follow(string $kind, int $node, string $owner, object $app): array
@@ -73,6 +109,15 @@ function follow(string $kind, int $node, string $owner, object $app): array
     $terminal = gateway('operations/'.$id);
     if ($operation->status->value === 'failed' && preg_match('/\A[a-z][a-z0-9._-]{0,80}\z/', $operation->error_code ?? '')) {
         fwrite(STDERR, 'metrics fixture: '.$operation->error_code.PHP_EOL);
+        $startFailure = match ($operation->result['error']['message'] ?? null) {
+            'The native workflow start could not connect.' => 'swamp-start-connect',
+            'The native workflow start is not configured.' => 'swamp-start-config',
+            'The native workflow start is unavailable.' => 'swamp-start-exception',
+            default => null,
+        };
+        if ($startFailure !== null) {
+            fwrite(STDERR, 'metrics fixture: '.$startFailure.PHP_EOL);
+        }
     }
     requireObservation($terminal->status() === 200 && $terminal->json('data.status') === 'succeeded', "$kind-ordinary-terminal");
     $replay = gateway('metrics', $method, $input, $key);
@@ -241,6 +286,11 @@ try {
         'owned_volumes' => count($paths),
     ];
 
+    $enableCheckpoint = ['enable' => $enabled];
+    if ($owner === 'stock-php') {
+        $enableCheckpoint['before_disable'] = stockSwampStatus($base);
+    }
+    file_put_contents("$base/enable.observed.json", json_encode($enableCheckpoint, JSON_THROW_ON_ERROR));
     $disabled = follow('disable', $node->id, $owner, $app);
     $paths = ownedVolumes($base);
     $retained = count(array_filter($paths, static fn (string $path): bool => is_file("$path/metrics-fixture-sentinel")
