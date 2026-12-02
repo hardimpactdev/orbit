@@ -1,13 +1,17 @@
-# Stock PHP sleep · signed-routed
+# Stock PHP Sleep · signed routed guest
 
-Running routed AppDev guest with the asleep matcher loaded. Observe the marker on the Node without visiting the site.
+Run the proof from the outer development Instance.
 
-Issue `POST /api/v1/instances/{id}/sleep` once with a fixture idempotency key and poll the admitted Operation through `GET /api/v1/operations/{id}`. Use the stock PHP Gateway built at `f9f06d2cb1`.
+```bash
+spikes/laravel-rust-queue/swamp/instance/sleep/run-stock sleep
+```
 
-`proof.yaml` is a scaffold. It requires a fixture driver staged at `/home/orbit/instance-phase1/driver` on nested-gateway. Its three arguments are the operation, unique fixture ID and workflow step. Implement the driver against the disposable private namespaces, database and Nodes before registering the workflow. Each step emits exactly the fixed verdict specified in its assertion after checking the actual state. The request step must capture admission and public terminal projection. The observation step must read the Node effects independently. Keep credentials and control output private. The cleanup step must be idempotent and verify absence even after partial setup.
+The runner validates and executes the committed workflow in a fresh authenticated Swamp repo on nested-gateway. It holds the fleet lock through teardown and checks disk usage on the outer Instance, nested-gateway, and nested-app-dev before staging. The output is sanitized JSON with the Swamp run ID, assertion statuses, Operation ID, elapsed time, and teardown checks.
 
-Use a unique `ifp-sleep-<12 hex>` per invocation. Run inside the approved nested fleet under the outer `/run/lock/mig-instance-fleet-proof.lock` for the whole run and cleanup. Verify disk below 80% on the outer container and participating nested hosts before setup. If Swamp itself is interrupted, invoke the cleanup step under the same lock before releasing it. Use a disposable database and private directories per run. Retain only sanitized assertion evidence, run/job IDs, elapsed durations and cleanup results. Set `CARGO_TARGET_DIR=/home/agent/cargo-target` for any build.
+The driver stages the stock PHP Gateway at `f9f06d2cb1` with a private SQLite database, signing key, Reverb tenant, worker, Caddy config, and network and mount namespaces. A fixture-only SSH identity connects Swamp to the driver on nested-app-dev. The driver uses an owned Ubuntu guest with an isolated link and the Node's installed executor. The observer checks the signed order and journal receipt, the public Operation and runtime, and the same guest init before and after the freeze. It checks the marker and loaded Caddy matcher without visiting the Route. [Workflow](proof.yaml)
 
-Status on the mission pin is planned.
+The cleanup job stops the fixture processes, deletes the tagged guest, and removes the private database and runtime files. The outer runner repeats cleanup on exit and verifies that the SSH listener and both staging trees are gone.
 
-The [archived paired workflow](../../instance-sleep/proof.yaml) and [run evidence](../../instance-sleep/evidence.json) record the successful earlier run `0c975046-8afa-40a3-ae9f-df4855ba4395`. The archived workflow SHA-256 matches the recorded digest. Its PHP leg used the earlier Reverb transport and its candidate used private NATS.
+The earlier paired stock and Rust proof used a different PHP revision and executor. [Archived workflow](../../instance-sleep/proof.yaml) · [Archived evidence](../../instance-sleep/evidence.json)
+
+The stock PHP run passed all workflow assertions and teardown checks. [Native evidence](evidence/php-signed-routed.json)

@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+cd "${1:?}"
+base=$PWD
+id=$2
+case_name=$3
+trap 'printf "Failed at line %s\n" "$LINENO" >&2' ERR
+mkdir -p {run,markers,orbit-data/executor,orbit-etc/executor,cache,home/ca,storage/framework/cache/data,storage/framework/{views,sessions},storage/logs}
+chmod 755 run
+cp /etc/passwd passwd
+printf 'orbit-executor-relay:x:61890:61890::/nonexistent:/usr/sbin/nologin\n' >>passwd
+mount --make-rprivate /
+mount --bind "$base/run" /run
+mount --bind "$base/orbit-etc" /etc/orbit
+mount --bind "$base/orbit-data" /var/lib/orbit
+mount --bind "$base/markers" /data/caddy/orbit/hibernation
+mount --bind "$base/passwd" /etc/passwd
+ip link set lo up
+printf '%s\n' "$$" >service-pid
+
+cd stock/apps/gateway
+export APP_ENV=testing APP_DEBUG=false APP_URL=https://power-gateway.test:18443
+export ORBIT_HOME="$base/home" HOME="$base/home" DB_CONNECTION=sqlite DB_DATABASE="$base/gateway.sqlite"
+export LARAVEL_STORAGE_PATH="$base/storage" APP_CONFIG_CACHE="$base/cache/config.php" APP_PACKAGES_CACHE="$base/cache/packages.php"
+export APP_SERVICES_CACHE="$base/cache/services.php" APP_ROUTES_CACHE="$base/cache/routes.php" APP_EVENTS_CACHE="$base/cache/events.php"
+export CACHE_STORE=file ORBIT_GATEWAY_QUEUE_DRIVER=database ORBIT_GATEWAY_QUEUE_CONNECTION=power-valkey LOG_CHANNEL=stderr
+export ORBIT_DOCUMENT_CLEANUP_RUNTIME=/var/lib/orbit/documents
+export ORBIT_EXECUTOR_POWER_ENABLED=1 ORBIT_AGENT_DELIVERY="$base/delivery.json"
+export REDIS_HOST=127.0.0.1 REDIS_PORT=16379 REDIS_URL=redis://127.0.0.1:16379
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+export APP_KEY="base64:$(openssl rand -base64 32)"
+touch "$DB_DATABASE"
+php artisan migrate --force --no-ansi >"$base/migrate.log" 2>&1
+php "$base/seed.php" fixture "$base" "$id"
+php "$base/seed.php" keys "$base" "$id"
+php "$base/seed.php" websocket "$base" "$id"
+export ORBIT_EXECUTOR_SIGNING_KEY="$(cat "$base/signing")"
+cp "$base/public" /etc/orbit/executor/gateway.pub
+printf 'power\n' >/etc/orbit/executor/enabled
+printf '2\n' >/etc/orbit/executor/node
+printf '16\n' >/etc/orbit/executor/restore-threads
+
+declare -A service_names
+launch() {
+    local service=$1
+    shift
+    "$@" </dev/null >"$base/$service.log" 2>&1 &
+    service_names[$!]=$service
+}
+wait_for() {
+    for _ in {1..150}; do
+        if "$@" >/dev/null 2>&1; then return; fi
+        sleep .1
+    done
+    printf 'Service readiness failed: %s\n' "$1" >&2
+    return 1
+}
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=power-fixture \
+    -addext 'subjectAltName=DNS:power-gateway.test,DNS:reverb.orbit,DNS:power-fixture.test' \
+    -keyout "$base/site.key" -out "$base/home/ca/root.pem" 2>/dev/null
+mkdir "$base/ca"
+cp "$base/home/ca/root.pem" "$base/ca/root.pem"
+(
+    cd "$base/reverb"
+    unset APP_CONFIG_CACHE APP_PACKAGES_CACHE APP_SERVICES_CACHE APP_ROUTES_CACHE APP_EVENTS_CACHE
+    export LARAVEL_STORAGE_PATH="$base/reverb/storage"
+    exec php "$base/reverb.php" "$base/websocket.json"
+) </dev/null >"$base/reverb.log" 2>&1 &
+service_names[$!]=reverb
+launch executor /usr/local/bin/orbit-agent execute serve
+wait_for test -S /run/orbit-executor.sock
+setpriv --reuid=61890 --regid=61890 --clear-groups test -w /run/orbit-executor.sock
+cat >"$base/Caddyfile" <<CADDY
+{
+    admin 127.0.0.1:2019
+    persist_config off
+    auto_https disable_redirects
+}
+https://power-gateway.test:18443 {
+    tls $base/ca/root.pem $base/site.key
+    reverse_proxy 127.0.0.1:18082
+}
+https://reverb.orbit {
+    tls $base/ca/root.pem $base/site.key
+    reverse_proxy 127.0.0.1:18080
+}
+https://power-fixture.test:18081 {
+    tls $base/ca/root.pem $base/site.key
+    log {
+        output file $base/guest-visits.jsonl
+        format json
+    }
+    @asleep file {
+        root /data/caddy/orbit/hibernation
+        try_files /app-instance-$id.asleep
+    }
+    route {
+        forward_auth @asleep 127.0.0.1:18082 {
+            uri /api/v1/runtime-activations/app-instance/$id
+        }
+        reverse_proxy 10.253.99.2:8080
+    }
+}
+CADDY
+launch http php -S 127.0.0.1:18082 -t public public/index.php
+launch caddy caddy run --config "$base/Caddyfile" --adapter caddyfile
+wait_for curl --noproxy '*' -fsS --resolve power-gateway.test:18443:127.0.0.1 --cacert "$base/ca/root.pem" "$APP_URL/up"
+launch valkey env LD_LIBRARY_PATH="$base/lib" "$base/valkey-server" --bind 127.0.0.1 --port 16379 --save '' --appendonly no
+wait_for bash -c 'exec 3<>/dev/tcp/127.0.0.1/16379'
+launch queue php artisan queue:work gateway --queue=operations-prompt,operations,default --sleep=1 --tries=1 --timeout=90
+if [[ $case_name == wake ]]; then
+    # The worker initializes the shared fixture cleanup lock before the scheduler invalidates it.
+    wait_for test -f /var/lib/orbit/documents/generation.json
+    launch scheduler php artisan schedule:work
+fi
+launch subscriber php artisan orbit:agent-view
+launch peer php "$base/stock-peer.php" "$base" /usr/local/bin/orbit-agent
+wait_for test -f "$base/stock-peer.ready"
+wait_for grep -qi 'connected to Reverb' "$base/subscriber.log"
+touch "$base/ready"
+wait -n -p ended || true
+printf "Fixture service exited: %s\n" "${service_names[${ended:-0}]:-unknown}" >&2
+exit 1
