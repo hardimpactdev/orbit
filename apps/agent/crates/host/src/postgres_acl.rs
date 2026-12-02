@@ -116,7 +116,10 @@ async fn identity(
            AND NOT EXISTS (SELECT FROM aclexplode(coalesce(n.nspacl, acldefault('n', n.nspowner)))
                            WHERE grantee=0 AND (privilege_type <> 'USAGE' OR is_grantable))
            AND NOT EXISTS (SELECT FROM pg_database d, LATERAL aclexplode(coalesce(d.datacl, acldefault('d', d.datdba)))
-                           WHERE d.oid=$3 AND grantee=0)",
+                           WHERE d.oid=$3 AND grantee=0)
+           AND NOT EXISTS (SELECT FROM pg_default_acl d, LATERAL aclexplode(d.defaclacl)
+                           WHERE d.defaclrole=$2 AND d.defaclnamespace IN (0,n.oid)
+                             AND d.defaclobjtype IN ('r','S') AND grantee=0)",
         &[&schema, &owner_oid, &database_oid],
     ).await.map_err(|_| stale())?.try_get(0).map_err(|_| query_failed())?;
     Ok(Identity {

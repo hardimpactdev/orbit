@@ -1,0 +1,69 @@
+id: 43e45471-ad35-4cca-94d5-11fa0dbae407
+name: migration-database-user-create-signed
+version: 1
+description: Compare fresh PostgreSQL readers through stock PHP and the Rust receipt worker.
+inputs:
+  type: object
+  properties:
+    stage: {type: string, pattern: '^/home/orbit/mdbd-[a-f0-9]{16}$'}
+    stock: {type: string}
+    candidate: {type: string}
+    scenario: {type: string, enum: [user]}
+  required: [stage, stock, candidate, scenario]
+jobs:
+- name: stock
+  steps:
+  - name: exercise
+    task:
+      <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: database-user-create-signed-stock
+      inputs:
+        env: &env {STAGE: '${{ inputs.stage }}', STOCK: '${{ inputs.stock }}', CANDIDATE: '${{ inputs.candidate }}', SCENARIO: '${{ inputs.scenario }}'}
+        run: 'python3 "$STAGE/fixture.py" "$STAGE" "$STOCK" "$CANDIDATE" "$SCENARIO" stock'
+- name: candidate
+  dependsOn: [{job: stock, condition: &ok {type: succeeded}}]
+  steps:
+  - name: exercise
+    task:
+      <<: *command
+      behaviorName: database-user-create-signed-candidate
+      inputs:
+        env: *env
+        run: 'python3 "$STAGE/fixture.py" "$STAGE" "$STOCK" "$CANDIDATE" "$SCENARIO" candidate'
+- name: parity
+  dependsOn: [{job: candidate, condition: *ok}]
+  steps:
+  - name: compare
+    task:
+      <<: *command
+      behaviorName: database-user-create-signed-compare
+      inputs:
+        env: *env
+        run: 'python3 "$STAGE/fixture.py" "$STAGE" "$STOCK" "$CANDIDATE" "$SCENARIO" compare'
+  - name: verify-parity
+    dependsOn: [{step: compare, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.compare.outputs.stdout.contains(''"matched": true'')'
+      message: Both runtimes must project the same reader and enforce the same privileges.
+      severity: high
+- name: cleanup
+  dependsOn:
+  - {job: stock, condition: &finished {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: candidate, condition: *finished}
+  - {job: parity, condition: *finished}
+  steps:
+  - name: remove
+    task:
+      <<: *command
+      behaviorName: database-user-create-signed-cleanup
+      inputs:
+        env: *env
+        run: 'python3 "$STAGE/fixture.py" "$STAGE" "$STOCK" "$CANDIDATE" "$SCENARIO" cleanup'
+  - name: zero-leftovers
+    dependsOn: [{step: remove, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.remove.outputs.stdout.contains(''"leftovers": 0'')'
+      message: Fixture users, databases, containers and volumes must be gone.
+      severity: high

@@ -35,6 +35,7 @@ const ENGINE_DEFINITIONS: &[&engine::Definition] = &[
     &read::ENGINE,
     &write::ENGINE,
     &update::ENGINE,
+    &user_create::ENGINE,
 ];
 
 fn engine_definition(kind: &str) -> Option<&'static engine::Definition> {
@@ -88,13 +89,12 @@ mod tests {
         let handler = &super::ENGINE_HANDLERS[0];
         assert!((handler.supports)("database_server.destroy"));
         assert!((handler.supports)("database_server.close"));
-        for kind in ["database.read", "database.update", "database.write", "database.destroy", "database.import"] {
+        for kind in ["database.read", "database.update", "database.write", "database.destroy", "database.import", "database_user.create"] {
             assert!((handler.supports)(kind), "{kind}");
         }
         for kind in [
             "database.create",
             "database_server.create",
-            "database_user.create",
         ] {
             assert!(!(handler.supports)(kind), "{kind}");
         }
