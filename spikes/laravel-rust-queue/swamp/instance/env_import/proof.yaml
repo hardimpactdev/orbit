@@ -23,7 +23,7 @@ jobs:
           run: >-
             set -eu;
             printf '%s\n' "$FIXTURE" | grep -Eq '^p1-[a-f0-9]{16}$';
-            test "$(df -P / | awk 'NR == 2 { sub(/%/, "", $5); print $5 }')" -lt 80;
+            test "$(df -P / | awk 'NR == 2 { sub(/%/, "", $5); print $5 }')" -lt 75;
             driver="/home/orbit/mig-env-$FIXTURE/driver";
             test -x "$driver";
             timeout -k 10 180 "$driver" env_import setup "$FIXTURE" >/dev/null 2>&1;

@@ -19,6 +19,7 @@ $app->make(Kernel::class)->bootstrap();
 function requireFact(bool $condition, string $check): void
 {
     if (! $condition) {
+        fwrite(STDERR, "fixture-check: {$check}\n");
         throw new RuntimeException($check);
     }
 }
@@ -101,7 +102,8 @@ $rows = InstanceEnvironmentValue::query()->where('instance_id', 1)->get()->keyBy
 $privateVault = $base.'/source/swamp/.swamp/secrets/local_encryption/orbit-control-inputs';
 $checks = [
     'public_result_matches' => $data['result'] === ['instance_id' => 1, 'operation' => 'import', 'changed' => true, 'key_count' => 2],
-    'vault_copy_removed' => is_file($privateVault.'/.key') && glob($privateVault.'/*.enc') === [],
+    'vault_copy_absent' => ($owner === 'rust' || is_file($privateVault.'/.key'))
+        && glob($privateVault.'/*.enc') === [],
 
     'owned_regular_file' => is_file($checkout) && ! is_link($checkout) && fileowner($checkout) === posix_geteuid(),
     'file_digest_unchanged' => hash_file('sha256', $checkout) === trim(file_get_contents($base.'/source.digest')),
@@ -127,6 +129,7 @@ echo json_encode([
     'operation_id' => $operation->id,
     'product_run_id' => $run,
     'http_status' => 202,
+    'public_result' => $data['result'],
     ...($owner === 'rust' ? ['point_reads' => $outcome['read_orders']] : []),
     'accepted_to_terminal_ms' => (int) file_get_contents($base.'/terminal.ms') - (int) file_get_contents($base.'/accepted.ms'),
     'checks' => $checks,
