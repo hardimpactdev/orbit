@@ -1,0 +1,27 @@
+{
+  "assert_step": "parity",
+  "candidate": "45770710f43cf6302f728a125f220aa51fc0d6ae",
+  "case": "tool.install",
+  "fixture_leftovers": 0,
+  "gap": "stock receipt, replay and package effects passed; the candidate binary lacked the Tool plan",
+  "job": "pair",
+  "observed": {
+    "php": {
+      "effects_verified": true,
+      "elapsed_seconds": 30.086,
+      "http": 202,
+      "replay": true,
+      "terminal": "succeeded",
+      "wire": {
+        "durable_receipts": 0,
+        "signed_orders": 0,
+        "signed_reads": 0
+      }
+    }
+  },
+  "paired": false,
+  "php_vs_rust_parity": false,
+  "run_id": "0d13e1cc-28f9-44ea-8250-1cd787120f1c",
+  "stock_php": "3c2770a9d8422540e6dfd48c8af2491ee4e4cd96",
+  "verified_at": "2026-12-02T21:00:22Z"
+}
