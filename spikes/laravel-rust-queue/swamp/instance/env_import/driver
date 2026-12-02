@@ -49,7 +49,10 @@ import sys
 from pathlib import Path
 
 def read(name):
-    return Path(name).read_text() if Path(name).is_file() else ""
+    try:
+        return Path(name).read_text()
+    except (FileNotFoundError, PermissionError):
+        return ""
 
 decoder = json.JSONDecoder()
 runs = []
@@ -85,10 +88,11 @@ if sys.argv[1] == "diagnostic":
                 r"unknown option|missing privilege separation directory|SQLSTATE\[[A-Z0-9]+\]|"
                 r"no such file or directory|invalid token|not ready|address already in use|"
                 r"cannot [a-z]+|traceback|typeerror|valueerror|keyerror|jsondecodeerror|runtimeexception|"
-                r"failed to (?:connect|enroll|register)|unrecognized|enrollment failed|authentication failed",
+                r"failed to (?:connect|enroll|register)|unrecognized|enrollment failed|authentication failed|"
+                r"worker_capability_missing|engine\.[a-z_]+|authorization violation|no responders",
                 read(name), re.IGNORECASE)))
             for name in ("services.err", "migrate.log", "sshd.log", "vault.log", "serve.log",
-                         "worker.log", "token.err", "queue.log", "act.err", "observe.err", "run.err", "ready.err")
+                         "worker.log", "token.err", "queue.log", "act.err", "observe.err", "run.err", "ready.err", "engine.log", "executor.log", "nats.log", "holder.err", "consumer.log")
         },
         "readiness_http_status": read("ready.status").strip(),
         "http_status": read("accepted.status").strip(),
@@ -115,6 +119,7 @@ else:
         "owner": owner,
         **({"rust_source": read("rust-source").strip(),
             "rust_binary_sha256": read("rust-binary-sha256").strip()} if owner == "rust" else {}),
+        **({"executor_sha256": read("executor-sha256").strip()} if case == "env_import" and owner == "rust" else {}),
         "status": run["status"],
         "steps": facts(run),
         **observed,

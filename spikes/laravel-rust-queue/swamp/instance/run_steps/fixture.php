@@ -2,8 +2,7 @@
 
 declare(strict_types=1);
 
-use App\Domain\Engine\Engine;
-use App\Domain\Operations\OperationStatus;
+use App\Infrastructure\Engine\NatsCredentials;
 use App\Models\Operation;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Support\Facades\DB;
@@ -33,32 +32,20 @@ if ($phase === 'seed') {
     return;
 }
 
+if ($phase === 'bus-keys') {
+    $seed = NatsCredentials::newSeed();
+    $worker = NatsCredentials::userSeed($seed, 'gateway');
+    $relay = NatsCredentials::userSeed($seed, 'gateway-relay');
+    file_put_contents($base.'/keys/nats-account', $seed);
+    file_put_contents($base.'/keys/nats-worker', $worker);
+    $users = implode(', ', array_map(static fn (string $key): string => '{ nkey: '.NatsCredentials::publicKey($key).' }', [$worker, $relay]));
+    file_put_contents($base.'/nats.conf', "host: 127.0.0.1\nport: 4222\njetstream { store_dir: {$base}/jetstream }\nauthorization { users: [{$users}] }\n");
+
+    return;
+}
+
 $operation = Operation::query()->sole();
 check($operation->kind === 'instance.run_steps' && $operation->input['steps'] === [], 'empty_setup_admitted');
-
-if ($phase === 'bind') {
-    check($owner === 'rust' && $operation->status === OperationStatus::Queued
-        && ! isset($operation->state['swamp_run_id']), 'queued_and_unbound');
-    // Bind only this fixture's queued PHP admission. The public family stays on PHP.
-    $now = (int) (microtime(true) * 1000);
-    $operation->forceFill(['state' => [
-        'swamp_run_id' => 'engine-'.$operation->id,
-        'engine' => [
-            'owner' => 'rust', 'local_plan' => 'instance.run_steps.empty_setup',
-            'start_pending' => true, 'admitted_ms' => $now,
-            'deadline_ms' => $now + 60_000, 'budget_seconds' => 60,
-        ],
-    ]])->save();
-
-    return;
-}
-
-if ($phase === 'deliver') {
-    check($owner === 'rust', 'rust_delivery');
-    $app->make(Engine::class)->onEvent(trim(file_get_contents($base.'/start-subject')), ['operation' => $operation->id]);
-
-    return;
-}
 
 check($phase === 'observe', 'phase');
 $terminal = json_decode(file_get_contents($base.'/terminal.json'), true, flags: JSON_THROW_ON_ERROR)['data'];
@@ -79,9 +66,8 @@ $checks = [
         : preg_match('/\A[a-f0-9-]{36}\z/', $run) === 1,
 ];
 if ($owner === 'rust') {
-    $first = json_decode(file_get_contents($base.'/delivery-1.json'), true, flags: JSON_THROW_ON_ERROR);
-    $second = json_decode(file_get_contents($base.'/delivery-2.json'), true, flags: JSON_THROW_ON_ERROR);
-    $checks['duplicate_delivery_is_stable'] = $first['data'] === $second['data'];
+    $checks['owner_bound_at_public_admission'] = ($operation->state['engine']['owner'] ?? null) === 'rust'
+        && ($operation->state['engine']['local_plan'] ?? null) === 'instance.run_steps.empty_setup';
 }
 foreach ($checks as $name => $passed) {
     check($passed, $name);

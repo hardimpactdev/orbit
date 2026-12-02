@@ -8,6 +8,7 @@ use App\Data\Schedules\ScheduleData;
 use App\Domain\Broadcasting\RecordEventBroadcaster;
 use App\Domain\Broadcasting\RecordEventType;
 use App\Domain\Operations\OperationVersions;
+use App\Domain\Instances\RustInstanceAdmission;
 use App\Http\Requests\Activities\ListActivitiesRequest;
 use App\Http\Requests\Operations\StartsOperation;
 use App\Http\Requests\Routes\RemoveRouteRequest;
@@ -50,6 +51,10 @@ final readonly class RouteRustFamily
         if (! $route instanceof Route) {
             throw new LogicException('Family routing requires a matched API route.');
         }
+        if ($family === 'instance' && RustInstanceAdmission::keepsPhpAdmission($request, $route)) {
+            return $next($request);
+        }
+
         if ($family === 'route' && ! $route->named('route:create', 'route:update', 'route:destroy', 'route:target:set')) {
             return $next($request);
         }

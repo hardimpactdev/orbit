@@ -1,7 +1,7 @@
 id: 048550bc-4f84-54b3-8cf4-2c879338c1e4
 name: php-stock-env-import
 version: 1
-description: Drive the stock PHP case host-env-import-adopts-owned-file on an isolated nested fleet.
+description: Drive host-env-import-adopts-owned-file with the selected worker on an isolated nested fleet.
 inputs:
   type: object
   properties:

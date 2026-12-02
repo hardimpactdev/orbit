@@ -65,6 +65,8 @@ An Instance's [Vite+ runtime environment](/reference/tools#project-environments-
 
 Import reads the Instance's live `.env` file (never `.env.example`), verifies the file type, owner, size (at most 1 MiB), and SHA-256 digest, and stores the parsed keys and values encrypted on the Gateway. A missing, symlinked, wrong-owner, or oversized file fails the Operation with `env.import_source_missing`. A size or digest mismatch fails with `env.import_unconfirmed` and stores nothing. See the [`env:import` chart](/cli/env/import).
 
+On a Node that supports guarded reads, the Instance Rust worker can import from a development host checkout in merge mode for a non-Laravel source. The Node seals each range to the Gateway after checking the file owner and size. The Gateway verifies the joined contents, stores the values, and clears the sealed ranges from the Operation during settlement.
+
 The parser accepts blank lines, comments, quoted and escaped values, multiline quoted values, and expansion of keys defined in the same file. It does not read the Gateway's own environment. A duplicate key, unresolved expansion, syntax error, or file over 1 MiB rejects the entire import. Orbit stores keys and values only, without comments or formatting.
 
 Without `replace`, any file key that is already stored fails the Operation with `env.import_conflict` and changes nothing. With `{"replace": true}`, matching keys take the file's value, new keys are added, and stored keys absent from the file remain stored.

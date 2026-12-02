@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+base=$1
+[[ $base =~ ^/home/orbit/mig-env-p1-[a-f0-9]{16}$ && $(id -u) == 0 && $2 == executor ]]
+for ((try=0; try<250; try++)); do
+    [[ ! -f $base/bus-ready ]] || break
+    sleep .2
+done
+test -f "$base/bus-ready"
+mount --make-rprivate /
+mount -t tmpfs -o mode=0755 env-import-config /etc/orbit
+mount -t tmpfs -o mode=0700 env-import-state /var/lib/orbit
+mount -t tmpfs -o mode=0755 env-import-run /run
+install -d -m 0700 /etc/orbit/executor /var/lib/orbit/executor
+install -m 0600 "$base/keys/executor.pub" /etc/orbit/executor/gateway.pub
+printf 'host\n' >/etc/orbit/executor/enabled
+printf '2\n' >/etc/orbit/executor/node
+printf '16\n' >/etc/orbit/executor/restore-threads
+printf '{"url":"nats://127.0.0.1:4222"}\n' >/etc/orbit/executor/nats.json
+exec "$base/executor" serve

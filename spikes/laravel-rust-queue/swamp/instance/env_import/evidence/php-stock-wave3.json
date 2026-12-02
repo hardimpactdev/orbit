@@ -1,0 +1,22 @@
+{
+  "scenario_id": "host-env-import-adopts-owned-file",
+  "run_id": "f881bb52-7fd3-4a79-84ff-26d6514e922b",
+  "product_run_id": "8debdcb9-2f11-45b0-87d7-87d287008d6a",
+  "php_build": "09fa067316d9cab98609f71769f9785ffd5e3a11",
+  "owner": "php",
+  "status": "succeeded",
+  "assert_step": "stock.check-observe",
+  "http_status": 202,
+  "accepted_to_terminal_ms": 35559,
+  "checks": {
+    "public_result_matches": true,
+    "vault_copy_removed": true,
+    "owned_regular_file": true,
+    "file_digest_unchanged": true,
+    "stored_value_encrypted": true,
+    "existing_value_preserved": true,
+    "public_results_value_free": true,
+    "staging_absent": true
+  },
+  "leftovers": 0
+}

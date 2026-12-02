@@ -56,6 +56,74 @@ pub fn snapshot_ensure(raw: &Value) -> Result<u32, Failure> {
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rename {
+    #[serde(default)]
+    socket: Option<String>,
+    project: String,
+    instance: String,
+    from: String,
+    to: String,
+    created_at: String,
+    timeout_ms: u64,
+}
+
+/// Rename one snapshot within its instance. The caller supplies the creation time from its read.
+/// Refuse an occupied destination and an expanded dependent disk before writing. When a retry finds
+/// the source gone and the original snapshot at the destination, report zero changes.
+///
+/// # Errors
+///
+/// Refuses invalid names, a conflicting source or destination, dependent disks, and failed or
+/// unconfirmed Incus changes.
+pub fn snapshot_rename(raw: &Value) -> Result<u32, Failure> {
+    let order: Rename = input(raw)?;
+    if !resource(&order.from)
+        || !resource(&order.to)
+        || order.from == order.to
+        || order.created_at.is_empty()
+        || order.created_at.len() > 64
+    {
+        return Err(Failure::new(
+            "incus.input_invalid",
+            "invalid snapshot rename names or creation time",
+        ));
+    }
+    let client = connect(
+        order.socket.as_deref(),
+        order.timeout_ms,
+        &[&order.project, &order.instance],
+    )?;
+    let from = named_path(&order.project, &order.instance, &order.from);
+    let to = named_path(&order.project, &order.instance, &order.to);
+    let source = client.get(&from)?;
+    let destination = client.get(&to)?;
+    let same = |snapshot: &Value, name: &str| {
+        owned(snapshot, name).is_ok() && snapshot["created_at"] == order.created_at
+    };
+    match (source, destination) {
+        (None, Some((snapshot, _))) if same(&snapshot, &order.to) => return Ok(0),
+        (Some((snapshot, _)), None) if same(&snapshot, &order.from) => {}
+        _ => {
+            return Err(Failure::new(
+                "incus.snapshot_conflict",
+                "snapshot identity or destination changed",
+            ))
+        }
+    }
+    refuse_dependent(&client, &order.project, &order.instance)?;
+    client.change("POST", &from, Some(&json!({"name": order.to})), None)?;
+    if client.get(&from)?.is_none()
+        && client
+            .get(&to)?
+            .is_some_and(|(snapshot, _)| same(&snapshot, &order.to))
+    {
+        return Ok(1);
+    }
+    Err(not_converged(&order.to))
+}
+
 fn stateful_ok(input: &Input) -> bool {
     match input.state {
         State::Present => input.stateful.is_some(),
@@ -64,11 +132,13 @@ fn stateful_ok(input: &Input) -> bool {
 }
 
 fn snapshot_path(input: &Input) -> String {
+    named_path(&input.project, &input.instance, &input.name)
+}
+
+fn named_path(project: &str, instance: &str, name: &str) -> String {
     format!(
-        "/1.0/instances/{}/snapshots/{}?project={}",
-        input.instance,
-        encode(&encode(&input.name)),
-        input.project
+        "/1.0/instances/{instance}/snapshots/{}?project={project}",
+        encode(&encode(name))
     )
 }
 
@@ -90,7 +160,7 @@ fn remove(
     };
     owned(&snapshot, &input.name)?;
     // A delete of this snapshot also deletes the matching snapshot of each effective dependent disk.
-    refuse_dependent(client, input)?;
+    refuse_dependent(client, &input.project, &input.instance)?;
     client.change("DELETE", path, None, None)?;
     match client.get(path)? {
         None => Ok(1),
@@ -129,7 +199,7 @@ fn apply(
         }
     }
     // A create of this snapshot also creates a snapshot of each effective dependent disk.
-    refuse_dependent(client, input)?;
+    refuse_dependent(client, &input.project, &input.instance)?;
     client.change(
         "POST",
         &collection(input),
@@ -231,18 +301,19 @@ fn decode_once(input: &str) -> Option<String> {
 ///
 /// Incus cascades both to each expanded disk with a pool, a path other than `/`, and `dependent` not false or empty.
 /// That includes a disk the instance inherits from a profile, which is absent from its own devices.
-fn refuse_dependent(client: &crate::NodeSystem, input: &Input) -> Result<(), Failure> {
-    let path = format!(
-        "/1.0/instances/{}?project={}",
-        input.instance, input.project
-    );
+fn refuse_dependent(
+    client: &crate::NodeSystem,
+    project: &str,
+    instance_name: &str,
+) -> Result<(), Failure> {
+    let path = format!("/1.0/instances/{}?project={}", instance_name, project);
     let Some((instance, _)) = client.get(&path)? else {
         return Err(Failure::new(
             "incus.instance_missing",
-            format!("{} in {}", input.instance, input.project),
+            format!("{} in {}", instance_name, project),
         ));
     };
-    if instance.get("name").and_then(Value::as_str) != Some(input.instance.as_str()) {
+    if instance.get("name").and_then(Value::as_str) != Some(instance_name) {
         return Err(Failure::new(
             "incus.api_failed",
             "the instance answer names another instance",
@@ -370,6 +441,50 @@ mod tests {
         fake.insert(
             "/1.0/operations?project=default&recursion=1",
             json!({"running": []}),
+        );
+    }
+
+    #[test]
+    fn rename_moves_only_the_expected_snapshot_and_repeats_read_only() {
+        let fake = Fake::new();
+        parent(&fake, &root_disk());
+        let created_at = "2026-11-28T13:00:00Z";
+        fake.insert(&path(), json!({"name": NAME, "created_at": created_at}));
+        let body = json!({
+            "socket": fake.socket(), "project": "default", "instance": "app",
+            "from": NAME, "to": "seed%next", "created_at": created_at, "timeout_ms": 5000
+        });
+        let destination = named_path("default", "app", "seed%next");
+        fake.insert(
+            &destination,
+            json!({"name": "seed%next", "created_at": "other"}),
+        );
+        assert_eq!(
+            snapshot_rename(&body).expect_err("occupied").code,
+            "incus.snapshot_conflict"
+        );
+        assert!(fake.calls().iter().all(|call| call.method == "GET"));
+        assert_eq!(
+            fake.doc(&path()).expect("source remains")["created_at"],
+            created_at
+        );
+
+        let mut open = body;
+        open["to"] = json!("seed%new");
+        let open_destination = named_path("default", "app", "seed%new");
+        assert_eq!(snapshot_rename(&open).expect("rename"), 1);
+        assert!(fake.doc(&path()).is_none());
+        assert_eq!(
+            fake.doc(&open_destination).expect("destination")["created_at"],
+            created_at
+        );
+        assert_eq!(snapshot_rename(&open).expect("repeat"), 0);
+        assert_eq!(
+            fake.calls()
+                .iter()
+                .filter(|call| call.method == "POST")
+                .count(),
+            1
         );
     }
 

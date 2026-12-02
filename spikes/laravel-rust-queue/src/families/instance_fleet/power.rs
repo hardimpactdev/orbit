@@ -1,4 +1,4 @@
-//! One issued order for a manually admitted, routed Instance Sleep.
+//! A single signed order and journal fence for a routed Instance power Operation.
 use laravel::{
     axum::{Extension, Json, http::StatusCode},
     db::{AnyTransaction, FromRow},
@@ -12,50 +12,100 @@ use serde_json::{Value, json};
 
 use crate::{activity_http::gateway_db, engine, firewall_notices};
 
-use super::sleep_bus as bus;
+use super::power_bus as bus;
 
-const KIND: &str = "instance.sleep";
-const STEP: &str = "sleep";
 const UNKNOWN: &str = "executor.result_unknown";
 const INCOMPLETE: &str = "instance.container_sleep_incomplete";
 const JOURNAL_RETRY_MS: i64 = 10_000;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Power {
+    Sleep,
+    Wake,
+}
+
+impl Power {
+    fn kind(self) -> &'static str {
+        match self {
+            Self::Sleep => "instance.sleep",
+            Self::Wake => "instance.wake",
+        }
+    }
+
+    fn step(self) -> &'static str {
+        match self {
+            Self::Sleep => "sleep",
+            Self::Wake => "wake",
+        }
+    }
+
+    fn expected_power(self) -> &'static str {
+        match self {
+            Self::Sleep => "running",
+            Self::Wake => "stopped",
+        }
+    }
+
+    fn nonce_key(self) -> &'static str {
+        match self {
+            Self::Sleep => "sleep_nonce",
+            Self::Wake => "wake_nonce",
+        }
+    }
+
+    fn journal_key(self) -> &'static str {
+        match self {
+            Self::Sleep => "sleep_journal",
+            Self::Wake => "wake_journal",
+        }
+    }
+
+    fn publish_failed_key(self) -> &'static str {
+        match self {
+            Self::Sleep => "sleep_publish_failed",
+            Self::Wake => "wake_publish_failed",
+        }
+    }
+}
+
 pub(super) const ENGINE_HANDLER: super::super::EngineHandler = super::super::EngineHandler {
-    supports: |kind| kind == KIND,
-    advance: |id, deadline| Box::pin(advance(id, deadline)),
-    on_receipt: |node, delivery| {
-        Box::pin(async move {
-            // The worker envelope keeps the authenticated header separate from Node-supplied JSON.
-            let (message_id, line) = if delivery.get("operation").is_some() {
-                (None, delivery)
-            } else {
-                let mut delivery = delivery;
-                let line = delivery["line"].take();
-                let message_id = delivery["message_id"].take();
-                (message_id.as_str().map(str::to_owned), line)
-            };
-            let Some(id) = line["operation"]
-                .as_str()
-                .and_then(|identity| identity.strip_suffix(":sleep"))
-                .and_then(|id| id.parse().ok())
-            else {
-                return Ok(());
-            };
-            receive(id, node, message_id.as_deref(), line).await
-        })
-    },
+    supports: |kind| kind == Power::Sleep.kind(),
+    advance: |id, deadline| Box::pin(advance(Power::Sleep, id, deadline)),
+    on_receipt: |node, delivery| Box::pin(deliver(Power::Sleep, node, delivery)),
 };
+
+pub(super) async fn deliver(power: Power, node: i64, mut delivery: Value) -> laravel::Result<()> {
+    // The authenticated message ID stays outside the Node's JSON line.
+    let (message_id, line) = if delivery.get("operation").is_some() {
+        (None, delivery)
+    } else {
+        let line = delivery["line"].take();
+        (
+            delivery["message_id"].take().as_str().map(str::to_owned),
+            line,
+        )
+    };
+    let Some(id) = line["operation"]
+        .as_str()
+        .and_then(|identity| identity.split_once(':'))
+        .filter(|(_, step)| *step == power.step())
+        .and_then(|(id, _)| id.parse().ok())
+    else {
+        return Ok(());
+    };
+    receive(power, id, node, message_id.as_deref(), line).await
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Binding {
     schema: u32,
     operation_version: i64,
-    node_id: i64,
-    instance_id: i64,
-    runtime_id: i64,
-    project: String,
-    container: String,
+    pub(super) node_id: i64,
+    pub(super) instance_id: i64,
+    pub(super) runtime_id: i64,
+    pub(super) project: String,
+    pub(super) container: String,
     marker: String,
     t3_server: bool,
 }
@@ -82,6 +132,14 @@ pub(super) async fn admit(
     ingress: Option<Extension<crate::firewall_ingress::PhpIngress>>,
     Json(binding): Json<Binding>,
 ) -> StatusCode {
+    preflight(Power::Sleep, ingress, binding).await
+}
+
+pub(super) async fn preflight(
+    power: Power,
+    ingress: Option<Extension<crate::firewall_ingress::PhpIngress>>,
+    binding: Binding,
+) -> StatusCode {
     if ingress.is_none() {
         return StatusCode::FORBIDDEN;
     }
@@ -96,7 +154,7 @@ pub(super) async fn admit(
     {
         Ok(Ok(report)) => {
             if serde_json::from_value::<NodeCapabilities>(report)
-                .is_ok_and(|report| report.actions.iter().any(|action| action == STEP))
+                .is_ok_and(|report| report.actions.iter().any(|action| action == power.step()))
             {
                 StatusCode::NO_CONTENT
             } else {
@@ -145,15 +203,20 @@ struct Stored {
     resend_at_ms: Option<i64>,
 }
 
-struct Sleep {
-    id: i64,
+pub(super) struct PowerRun {
+    power: Power,
+    pub(super) id: i64,
     row: Stored,
-    binding: Binding,
-    state: Value,
+    pub(super) binding: Binding,
+    pub(super) state: Value,
 }
 
-impl Sleep {
-    async fn load(tx: &mut AnyTransaction<'_>, id: i64) -> laravel::Result<Option<Self>> {
+impl PowerRun {
+    async fn load(
+        tx: &mut AnyTransaction<'_>,
+        power: Power,
+        id: i64,
+    ) -> laravel::Result<Option<Self>> {
         let row = tx.query(
             "select o.operation_version, o.target_id, o.node_id, o.status, o.error_code, o.cancel_requested_at, o.state, o.input,
                     s.action, s.target, s.node_id as step_node, s.status as step_status, s.sends, s.budget_ms,
@@ -161,25 +224,33 @@ impl Sleep {
              from operations o join operation_engine_steps s on s.operation_id=o.id and s.name=?
              where o.id=? and o.kind=? and o.target_type='instance' and o.lock_key='instance:' || o.target_id
                and json_extract(o.state,'$.engine.owner')='rust' and json_extract(o.state,'$.swamp_run_id')='engine-' || o.id"
-        ).bind(STEP).bind(id).bind(KIND).select_one_as::<Stored>().await?;
+        ).bind(power.step()).bind(id).bind(power.kind()).select_one_as::<Stored>().await?;
         let Some(row) = row else { return Ok(None) };
         let input: Value = serde_json::from_str(&row.input).map_err(invalid)?;
-        let binding: Binding =
-            serde_json::from_value(input["rust_sleep"].clone()).map_err(invalid)?;
+        let binding: Binding = serde_json::from_value(
+            input[match power {
+                Power::Sleep => "rust_sleep",
+                Power::Wake => "rust_wake",
+            }]
+            .clone(),
+        )
+        .map_err(invalid)?;
         if !binding.valid()
             || binding.operation_version != row.operation_version
             || binding.instance_id != row.target_id
             || binding.node_id != row.node_id
             || binding.node_id != row.step_node
-            || row.action != STEP
+            || row.action != power.step()
             || row.target != binding.instance_id.to_string()
             || input["signed_power"] != true
             || input["route"] != true
+            || (power == Power::Wake && input["web"]["ready_seconds"] != 30)
         {
             return Err(invalid("binding"));
         }
         let state = serde_json::from_str(&row.state).map_err(invalid)?;
         Ok(Some(Self {
+            power,
             id,
             row,
             binding,
@@ -199,23 +270,23 @@ impl Sleep {
     }
 
     fn nonce(&self) -> Option<&str> {
-        self.state["engine"]["sleep_nonce"].as_str()
+        self.state["engine"][self.power.nonce_key()].as_str()
     }
 
     fn identity(&self) -> String {
-        format!("{}:{STEP}", self.id)
+        format!("{}:{}", self.id, self.power.step())
     }
 
     async fn runtime_matches(&self, tx: &mut AnyTransaction<'_>) -> laravel::Result<bool> {
         Ok(tx.query("select id from instance_runtimes where id=? and instance_id=? and node_id=? and incus_project=?
-                     and container_name=? and power_state='running'")
+                     and container_name=? and power_state=?")
             .bind(self.binding.runtime_id).bind(self.binding.instance_id).bind(self.binding.node_id)
-            .bind(&self.binding.project).bind(&self.binding.container).scalar::<i64>().await?.is_some())
+            .bind(&self.binding.project).bind(&self.binding.container).bind(self.power.expected_power()).scalar::<i64>().await?.is_some())
     }
 }
 
 fn invalid(error: impl std::fmt::Display) -> laravel::Error {
-    laravel::abort_with(500, format!("instance.sleep_binding_invalid: {error}"))
+    laravel::abort_with(500, format!("instance.power_binding_invalid: {error}"))
 }
 
 struct Order {
@@ -224,7 +295,7 @@ struct Order {
     nonce: Nonce,
 }
 
-async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
+pub(super) async fn advance(power: Power, id: i64, deadline: bool) -> laravel::Result<()> {
     let (schedule, order) = {
         let _writer = engine::WRITER.lock().await;
         let mut tx = gateway_db()?.begin().await?;
@@ -232,7 +303,7 @@ async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             .bind(id)
             .statement()
             .await?;
-        let Some(mut sleep) = Sleep::load(&mut tx, id).await? else {
+        let Some(mut sleep) = PowerRun::load(&mut tx, power, id).await? else {
             return Ok(());
         };
         let next = if sleep.issued() {
@@ -250,19 +321,28 @@ async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                     &mut tx,
                     &mut sleep,
                     "failed",
-                    Some("instance.sleep_target_changed"),
+                    Some(match power {
+                        Power::Sleep => "instance.sleep_target_changed",
+                        Power::Wake => "instance.wake_target_changed",
+                    }),
                     None,
                 )
                 .await?;
                 (None, None)
             } else {
                 match bus::sign_order(
-                    STEP,
+                    power.step(),
                     sleep.row.node_id,
                     &sleep.row.target,
                     &sleep.identity(),
-                    PowerCheck::Route,
-                    Value::Null,
+                    match power {
+                        Power::Sleep => PowerCheck::Route,
+                        Power::Wake => PowerCheck::Default,
+                    },
+                    match power {
+                        Power::Sleep => Value::Null,
+                        Power::Wake => json!({"web": {"ready_seconds": 30}}),
+                    },
                 ) {
                     Ok((wire, nonce, expires)) => {
                         let schedule = issue(&mut tx, &mut sleep, &nonce, expires as i64).await?;
@@ -276,7 +356,7 @@ async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                         )
                     }
                     Err(error) => {
-                        tracing::warn!(operation = id, %error, "Sleep signing failed");
+                        tracing::warn!(operation = id, %error, "Instance power signing failed");
                         finish(
                             &mut tx,
                             &mut sleep,
@@ -298,15 +378,23 @@ async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
     if let Some((due, first_sent)) = schedule {
         // Keep this delivery pending until its next observation is durable. A retry of an issued
         // start schedules reconciliation, with no second order.
-        bus::schedule_deadline(id, STEP, first_sent, due).await?;
+        bus::schedule_deadline(id, power.step(), first_sent, due).await?;
     }
     if let Some(order) = order {
         let result = bus::publish_order(order.node, &order.nonce, order.wire).await;
         if let Err(error) = result {
-            tracing::warn!(operation = id, %error, "Sleep publish was not confirmed");
-            gateway_db()?.query("update operations set state=json_set(state,'$.engine.sleep_publish_failed',json('true'))
-                    where id=? and lock_key is not null and json_extract(state,'$.engine.sleep_nonce')=?")
-                .bind(id).bind(order.nonce.to_string()).statement().await?;
+            tracing::warn!(operation = id, %error, "Instance power publish was not confirmed");
+            gateway_db()?
+                .query(
+                    "update operations set state=json_set(state,?,json('true'))
+                    where id=? and lock_key is not null and json_extract(state,?)=?",
+                )
+                .bind(format!("$.engine.{}", power.publish_failed_key()))
+                .bind(id)
+                .bind(format!("$.engine.{}", power.nonce_key()))
+                .bind(order.nonce.to_string())
+                .statement()
+                .await?;
         }
     }
     Ok(())
@@ -314,7 +402,7 @@ async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
 
 async fn issue(
     tx: &mut AnyTransaction<'_>,
-    sleep: &mut Sleep,
+    sleep: &mut PowerRun,
     nonce: &Nonce,
     expires: i64,
 ) -> laravel::Result<(i64, i64)> {
@@ -322,24 +410,24 @@ async fn issue(
     let due = now + sleep.row.budget_ms;
     let at = timestamp();
     sleep.state["executor_order_issued"] = true.into();
-    sleep.state["executor_orders_signed"][STEP] = json!({
+    sleep.state["executor_orders_signed"][sleep.power.step()] = json!({
         "signed_ms": expires - bus::EXPIRES_AFTER_MS as i64,
         "expires_ms": expires,
     });
-    sleep.state["engine"]["sleep_nonce"] = nonce.to_string().into();
+    sleep.state["engine"][sleep.power.nonce_key()] = nonce.to_string().into();
     sleep.state["engine"]["started_ms"] = now.into();
     tx.query("update operation_engine_steps set status='sent', sends=1, first_sent_ms=?, first_order_expires_ms=?, resend_at_ms=?, updated_at=?
               where operation_id=? and name=?")
-        .bind(now).bind(expires).bind(due).bind(&at).bind(sleep.id).bind(STEP).statement().await?;
+        .bind(now).bind(expires).bind(due).bind(&at).bind(sleep.id).bind(sleep.power.step()).statement().await?;
     tx.query("update operations set status='running', attempts=1, started_at=?, current_step=?, sequence=sequence+1, updated_at=?, state=? where id=?")
-        .bind(&at).bind(STEP).bind(&at).bind(sleep.state.to_string()).bind(sleep.id).statement().await?;
+        .bind(&at).bind(sleep.power.step()).bind(&at).bind(sleep.state.to_string()).bind(sleep.id).statement().await?;
     firewall_notices::operation(tx, sleep.id, false, true).await?;
     Ok((due, now))
 }
 
 async fn reconcile(
     tx: &mut AnyTransaction<'_>,
-    sleep: &mut Sleep,
+    sleep: &mut PowerRun,
     deadline: bool,
 ) -> laravel::Result<Option<i64>> {
     let due = sleep
@@ -352,18 +440,19 @@ async fn reconcile(
     }
     // PHP's checked journal lookup records this observation before forwarding the deadline.
     // Its attempt and due time must still match the issued step when the worker takes the writer.
-    let outcome =
-        serde_json::from_value::<Observation>(sleep.state["engine"]["sleep_journal"].clone())
-            .ok()
-            .filter(|record| {
-                Some(record.nonce) == sleep.nonce().and_then(|nonce| nonce.parse().ok())
-                    && record.due_ms == due
-            })
-            .map_or(Journal::Unknown, |record| record.outcome);
+    let outcome = serde_json::from_value::<Observation>(
+        sleep.state["engine"][sleep.power.journal_key()].clone(),
+    )
+    .ok()
+    .filter(|record| {
+        Some(record.nonce) == sleep.nonce().and_then(|nonce| nonce.parse().ok())
+            && record.due_ms == due
+    })
+    .map_or(Journal::Unknown, |record| record.outcome);
     let next = match outcome {
         Journal::Absent => {
             sleep.state["executor_order_absent"] = true.into();
-            let code = if sleep.state["engine"]["sleep_publish_failed"] == true {
+            let code = if sleep.state["engine"][sleep.power.publish_failed_key()] == true {
                 "executor.publish_failed"
             } else {
                 "executor.not_accepted"
@@ -379,7 +468,12 @@ async fn reconcile(
             return Ok(None);
         }
         Journal::Receipt { line } => {
-            if let Some(ran) = correlated(&sleep.identity(), &sleep.row.target, &line) {
+            if let Some(ran) = correlated(
+                sleep.power.step(),
+                &sleep.identity(),
+                &sleep.row.target,
+                &line,
+            ) {
                 project(tx, sleep, ran, "journal").await?;
                 return Ok(None);
             }
@@ -400,11 +494,11 @@ async fn reconcile(
         }
     };
     tx.query("update operation_engine_steps set resend_at_ms=?, updated_at=? where operation_id=? and name=?")
-        .bind(next).bind(timestamp()).bind(sleep.id).bind(STEP).statement().await?;
+        .bind(next).bind(timestamp()).bind(sleep.id).bind(sleep.power.step()).statement().await?;
     Ok(Some(next))
 }
 
-async fn mark_unknown(tx: &mut AnyTransaction<'_>, sleep: &Sleep) -> laravel::Result<()> {
+async fn mark_unknown(tx: &mut AnyTransaction<'_>, sleep: &PowerRun) -> laravel::Result<()> {
     if sleep.row.status == "running" {
         let at = timestamp();
         tx.query("update operations set status='interrupted', error_code=?, finished_at=?, sequence=sequence+1, updated_at=? where id=?")
@@ -414,14 +508,20 @@ async fn mark_unknown(tx: &mut AnyTransaction<'_>, sleep: &Sleep) -> laravel::Re
     Ok(())
 }
 
-async fn receive(id: i64, node: i64, message_id: Option<&str>, line: Value) -> laravel::Result<()> {
+async fn receive(
+    power: Power,
+    id: i64,
+    node: i64,
+    message_id: Option<&str>,
+    line: Value,
+) -> laravel::Result<()> {
     let _writer = engine::WRITER.lock().await;
     let mut tx = gateway_db()?.begin().await?;
     tx.query("update operations set id=id where id=?")
         .bind(id)
         .statement()
         .await?;
-    let Some(mut sleep) = Sleep::load(&mut tx, id).await? else {
+    let Some(mut sleep) = PowerRun::load(&mut tx, power, id).await? else {
         return Ok(());
     };
     let Some(nonce) = sleep.nonce() else {
@@ -429,7 +529,13 @@ async fn receive(id: i64, node: i64, message_id: Option<&str>, line: Value) -> l
     };
     if !sleep.issued()
         || sleep.row.node_id != node
-        || correlated(&sleep.identity(), &sleep.row.target, &line).is_none()
+        || correlated(
+            sleep.power.step(),
+            &sleep.identity(),
+            &sleep.row.target,
+            &line,
+        )
+        .is_none()
     {
         return Ok(());
     }
@@ -440,6 +546,7 @@ async fn receive(id: i64, node: i64, message_id: Option<&str>, line: Value) -> l
         ));
     }
     if let Some(ran) = matching_attempt(
+        power.step(),
         nonce,
         message_id,
         &sleep.identity(),
@@ -453,6 +560,7 @@ async fn receive(id: i64, node: i64, message_id: Option<&str>, line: Value) -> l
 }
 
 fn matching_attempt<'a>(
+    action: &str,
     nonce: &str,
     message: Option<&str>,
     identity: &str,
@@ -466,10 +574,15 @@ fn matching_attempt<'a>(
         message
     };
     (expected == nonce).then_some(())?;
-    correlated(identity, target, line)
+    correlated(action, identity, target, line)
 }
 
-fn correlated<'a>(identity: &str, target: &str, line: &'a Value) -> Option<&'a Value> {
+fn correlated<'a>(
+    action: &str,
+    identity: &str,
+    target: &str,
+    line: &'a Value,
+) -> Option<&'a Value> {
     if line["operation"] != identity {
         return None;
     }
@@ -479,7 +592,7 @@ fn correlated<'a>(identity: &str, target: &str, line: &'a Value) -> Option<&'a V
         line
     };
     (ran["operation"] == identity
-        && ran["action"] == STEP
+        && ran["action"] == action
         && ran["target"] == target
         && ran["repeat"].is_boolean()
         && matches!(ran["status"].as_str(), Some("done" | "partial" | "failed")))
@@ -498,18 +611,38 @@ mod tests {
         let replay = json!({"status":"refused","reason":"replayed_nonce",
             "operation":"42:sleep","node_clock_ms":99,"first":line});
         for (msg, reply) in [("our-order", &ran), ("refused-our-order", &replay)] {
-            assert!(matching_attempt("our-order", Some(msg), "42:sleep", "11", reply).is_some());
             assert!(
-                matching_attempt("another-order", Some(msg), "42:sleep", "11", reply).is_none()
+                matching_attempt("sleep", "our-order", Some(msg), "42:sleep", "11", reply)
+                    .is_some()
             );
-            assert!(matching_attempt("our-order", Some(msg), "43:sleep", "11", reply).is_none());
-            assert!(matching_attempt("our-order", Some(msg), "42:sleep", "12", reply).is_none());
-            assert!(matching_attempt("our-order", None, "42:sleep", "11", reply).is_none());
+            assert!(
+                matching_attempt("sleep", "another-order", Some(msg), "42:sleep", "11", reply)
+                    .is_none()
+            );
+            assert!(
+                matching_attempt("sleep", "our-order", Some(msg), "43:sleep", "11", reply)
+                    .is_none()
+            );
+            assert!(
+                matching_attempt("sleep", "our-order", Some(msg), "42:sleep", "12", reply)
+                    .is_none()
+            );
+            assert!(
+                matching_attempt("sleep", "our-order", None, "42:sleep", "11", reply).is_none()
+            );
         }
         let mut wrong = line;
         wrong["action"] = "wake".into();
         assert!(
-            matching_attempt("our-order", Some("our-order"), "42:sleep", "11", &wrong).is_none()
+            matching_attempt(
+                "sleep",
+                "our-order",
+                Some("our-order"),
+                "42:sleep",
+                "11",
+                &wrong
+            )
+            .is_none()
         );
     }
 
@@ -528,13 +661,16 @@ mod tests {
 
 async fn project(
     tx: &mut AnyTransaction<'_>,
-    sleep: &mut Sleep,
+    sleep: &mut PowerRun,
     raw: &Value,
     delivery: &str,
 ) -> laravel::Result<()> {
     let mut receipt = raw.clone();
     receipt["operation"] = sleep.id.to_string().into();
     receipt["delivery"] = delivery.into();
+    if sleep.power == Power::Wake {
+        return super::wake::project(tx, sleep, raw, receipt, delivery).await;
+    }
     let measured = &receipt["receipt"];
     let succeeded = matches!(receipt["status"].as_str(), Some("done" | "partial"))
         && matches!(measured["sleep"].as_str(), Some("frozen" | "stopped"));
@@ -571,6 +707,24 @@ async fn project(
         .statement()
         .await?;
     }
+    record_receipt(tx, sleep, raw, &receipt, delivery).await?;
+    finish(
+        tx,
+        sleep,
+        if succeeded { "succeeded" } else { "failed" },
+        code,
+        Some(result),
+    )
+    .await
+}
+
+pub(super) async fn record_receipt(
+    tx: &mut AnyTransaction<'_>,
+    sleep: &mut PowerRun,
+    raw: &Value,
+    receipt: &Value,
+    delivery: &str,
+) -> laravel::Result<()> {
     if sleep.row.status == "interrupted" {
         sleep.state["executor_fence_settled"] =
             json!({"by":delivery,"status":receipt["status"],"at":timestamp()});
@@ -585,17 +739,10 @@ async fn project(
     tx.query("update operation_engine_steps set output=? where operation_id=? and name=?")
         .bind(raw.to_string())
         .bind(sleep.id)
-        .bind(STEP)
+        .bind(sleep.power.step())
         .statement()
         .await?;
-    finish(
-        tx,
-        sleep,
-        if succeeded { "succeeded" } else { "failed" },
-        code,
-        Some(result),
-    )
-    .await
+    Ok(())
 }
 
 fn result(receipt: &Value, t3_server: bool) -> Value {
@@ -623,9 +770,9 @@ fn result(receipt: &Value, t3_server: bool) -> Value {
     result
 }
 
-async fn finish(
+pub(super) async fn finish(
     tx: &mut AnyTransaction<'_>,
-    sleep: &mut Sleep,
+    sleep: &mut PowerRun,
     status: &str,
     code: Option<&str>,
     result: Option<Value>,
@@ -635,7 +782,7 @@ async fn finish(
     sleep.state["engine"]["finished_ms"] = now.into();
     tx.query("update operation_engine_steps set status=?, done_ms=?, error_code=?, resend_at_ms=null, updated_at=? where operation_id=? and name=?")
         .bind(match status { "succeeded" => "done", "cancelled" => "skipped", _ => "failed" })
-        .bind(now).bind(code).bind(&at).bind(sleep.id).bind(STEP).statement().await?;
+        .bind(now).bind(code).bind(&at).bind(sleep.id).bind(sleep.power.step()).statement().await?;
     tx.query("update operations set status=?, error_code=?, current_step=null, finished_at=?, lock_key=null,
               state=?, result=?, sequence=sequence+1, updated_at=? where id=?")
         .bind(status).bind(code).bind(&at).bind(sleep.state.to_string()).bind(result.map(|v| v.to_string()))

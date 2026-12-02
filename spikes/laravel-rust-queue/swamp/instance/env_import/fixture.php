@@ -2,6 +2,8 @@
 
 declare(strict_types=1);
 
+use App\Domain\Engine\MachineBus;
+use App\Infrastructure\Engine\NatsCredentials;
 use App\Jobs\Operations\ReconcileSwampOperations;
 use App\Models\InstanceEnvironmentValue;
 use App\Models\Operation;
@@ -22,6 +24,41 @@ function requireFact(bool $condition, string $check): void
 }
 
 requireFact(config('database.default') === 'sqlite' && config('database.connections.sqlite.database') === $base.'/gateway.sqlite', 'private_database');
+[, $owner] = file($base.'/case', FILE_IGNORE_NEW_LINES);
+if ($phase === 'bus-keys') {
+    requireFact($owner === 'rust', 'rust_bus');
+    $account = NatsCredentials::newSeed();
+    $user = NatsCredentials::userSeed($account, 'gateway');
+    $public = NatsCredentials::publicKey($user);
+    $relay = NatsCredentials::publicKey(NatsCredentials::userSeed($account, 'gateway-relay'));
+    $keys = sodium_crypto_sign_keypair();
+    file_put_contents($base.'/keys/nats-account', $account);
+    file_put_contents($base.'/keys/nats-worker', $user);
+    file_put_contents($base.'/keys/executor', base64_encode(sodium_crypto_sign_secretkey($keys)));
+    file_put_contents($base.'/keys/executor.pub', base64_encode(sodium_crypto_sign_publickey($keys))."\n");
+    file_put_contents($base.'/nats.conf', <<<CONF
+        listen: 127.0.0.1:4222
+        jetstream: { store_dir: "{$base}/jetstream" }
+        authorization: {
+          users: [{nkey: "{$public}"}, {nkey: "{$relay}"}, {user: "fixture-executor", password: "unused"}]
+          no_auth_user: "fixture-executor"
+        }
+        CONF);
+    return;
+}
+
+if ($phase === 'capabilities') {
+    $bus = app(MachineBus::class);
+    for ($try = 0; $try < 60; $try++) {
+        if (in_array('file.read_sealed_guard', $bus->nodeFeatures(2), true)
+            && array_diff(['account.read', 'file.read'], $bus->nodeActions(2)) === []) {
+            return;
+        }
+        usleep(250_000);
+    }
+    throw new RuntimeException('worker_capability_missing');
+}
+
 $old = trim(file_get_contents($base.'/keys/preexisting'));
 if ($phase === 'seed') {
     [$hostType, $hostKey] = explode(' ', trim(file_get_contents($base.'/keys/host.pub')));
@@ -29,6 +66,9 @@ if ($phase === 'seed') {
         ['id' => 1, 'name' => 'proof-gateway', 'status' => 'active', 'public_ssh_host' => 'localhost', 'wireguard_ip' => '127.0.0.1', 'ssh_host_key_type' => null, 'ssh_host_key' => null],
         ['id' => 2, 'name' => 'proof-target', 'status' => 'active', 'public_ssh_host' => 'localhost', 'wireguard_ip' => '127.0.0.2', 'ssh_host_key_type' => $hostType, 'ssh_host_key' => $hostKey],
     ]);
+    if ($owner === 'rust') {
+        DB::table('nodes')->where('id', 2)->update(['user' => 'orbit']);
+    }
     DB::table('node_roles')->insert([
         ['node_id' => 1, 'role' => 'gateway', 'status' => 'active'],
         ['node_id' => 1, 'role' => 'swamp', 'status' => 'active'],
@@ -52,7 +92,8 @@ $terminal = file_get_contents($base.'/terminal.json');
 $data = json_decode($terminal, true, flags: JSON_THROW_ON_ERROR)['data'];
 $operation = Operation::query()->sole();
 $run = $operation->state['swamp_run_id'] ?? '';
-requireFact(preg_match('/\A[a-f0-9-]{36}\z/', $run) === 1, 'product_swamp_run');
+requireFact($owner === 'rust' ? $run === 'engine-'.$operation->id
+    : preg_match('/\A[a-f0-9-]{36}\z/', $run) === 1, 'product_run');
 requireFact($data['id'] === $operation->id && $data['kind'] === 'instance.env_import' && $data['status'] === 'succeeded' && $data['target_id'] === 1, 'terminal_identity');
 $checkout = $base.'/checkout/.env';
 $imported = trim(explode('=', file_get_contents($checkout), 2)[1]);
@@ -69,6 +110,16 @@ $checks = [
     'public_results_value_free' => ! str_contains($terminal.file_get_contents($base.'/accepted.json'), $imported) && ! str_contains($terminal, $old),
     'staging_absent' => glob('/tmp/orbit-env-import-'.$run.'*') === [],
 ];
+if ($owner === 'rust') {
+    $replay = json_decode(file_get_contents($base.'/replay.json'), true, flags: JSON_THROW_ON_ERROR)['data'];
+    $outcome = $operation->state['engine']['instance_outcome'] ?? [];
+    $checks['idempotent_replay'] = $replay['id'] === $operation->id;
+    $checks['owner_bound_at_public_admission'] = ($operation->state['engine']['owner'] ?? null) === 'rust'
+        && ($operation->state['engine']['instance_plan'] ?? null) === 'instance.env_import.host';
+    $checks['guarded_read_confirmed'] = ($outcome['read_orders'] ?? null) === 2
+        && ($outcome['sha256'] ?? null) === hash_file('sha256', $checkout);
+    $checks['sealed_ranges_removed'] = ! array_key_exists('sealed_ranges', $outcome);
+}
 foreach ($checks as $check => $passed) {
     requireFact($passed, $check);
 }
@@ -76,6 +127,7 @@ echo json_encode([
     'operation_id' => $operation->id,
     'product_run_id' => $run,
     'http_status' => 202,
+    ...($owner === 'rust' ? ['point_reads' => $outcome['read_orders']] : []),
     'accepted_to_terminal_ms' => (int) file_get_contents($base.'/terminal.ms') - (int) file_get_contents($base.'/accepted.ms'),
     'checks' => $checks,
 ], JSON_THROW_ON_ERROR), "\n";

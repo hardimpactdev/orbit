@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Infrastructure\Engine;
 
 use App\Domain\Engine\RustLocalOperation;
+use App\Domain\Instances\RustInstanceSettlement;
 use App\Models\Operation;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\PendingRequest;
@@ -77,6 +78,8 @@ final readonly class RustEngineWorker
         if ($reply->status() !== 204) {
             throw new RuntimeException('engine.rust_delivery_unconfirmed');
         }
+
+        app(RustInstanceSettlement::class)->apply($operationId, $operation->kind);
 
         return true;
     }
