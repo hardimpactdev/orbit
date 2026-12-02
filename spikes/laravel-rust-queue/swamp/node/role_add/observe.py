@@ -58,7 +58,10 @@ def request(method, path, body=None, key=None, source="127.0.0.1", *, mcp=False)
         connection.request(method, "/mcp" if mcp else "/api/v1/" + path,
                            body=None if body is None else json.dumps(body).encode(), headers=headers)
         response = connection.getresponse()
-        return response.status, json.load(response)
+        try:
+            return response.status, json.load(response)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise RuntimeError(f"HTTP {response.status} returned a non-JSON response") from None
     finally:
         connection.close()
 
@@ -74,7 +77,10 @@ def role_tool(method, target, body, key, source="127.0.0.1"):
     }, source=source, mcp=True)
     require(status == 200 and "result" in payload, f"MCP tool call returned HTTP {status}")
     tool = payload["result"]
-    return tool.get("isError", False), json.loads(tool["content"][0]["text"])
+    try:
+        return tool.get("isError", False), json.loads(tool["content"][0]["text"])
+    except (KeyError, IndexError, TypeError, json.JSONDecodeError):
+        raise RuntimeError("MCP role tool returned an unexpected response") from None
 
 
 def refusal(method, path, body, status, code, key=None):
@@ -98,7 +104,7 @@ def exercise(method, path, body, expected_target, expected_result):
         refusal(method, path, body, 409, "operation.target_busy", key)
         if before.get("live_notices_verified"):
             failed, held = role_tool(method, before["target"]["id"], body, key)
-            require(failed and (held["status"], held["error"]["code"]) == (409, "operation.target_busy"),
+            require(failed and (held.get("status"), held.get("error", {}).get("code")) == (409, "operation.target_busy"),
                     "MCP used the shared Node writer hold")
     finally:
         subprocess.check_call([*fixture, "release", case])
@@ -139,7 +145,7 @@ def exercise(method, path, body, expected_target, expected_result):
     require(replay_status == 202 and replay["data"] == receipt, "keyed replay")
     if after.get("live_notices_verified"):
         failed, tool = role_tool(method, before["target"]["id"], body, key)
-        require(not failed and tool["data"] == receipt, "MCP replay returned the HTTP receipt")
+        require(not failed and tool.get("data") == receipt, "MCP replay returned the HTTP receipt")
         time.sleep(0.3)
     require(observe(expected_events) == after, "replay preserved persisted state")
     changed = ({**body, "purge_data": True} if method == "DELETE"

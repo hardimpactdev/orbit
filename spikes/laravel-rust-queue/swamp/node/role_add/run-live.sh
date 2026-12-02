@@ -92,6 +92,10 @@ evidence=$(nested "set -eu
         if test -d "\$staged"; then
             cmp -s "\$staged/composer.lock" "\$installed/composer.lock"
             cp -R --reflink=auto "\$installed/vendor" "\$staged/vendor"
+            if test '$live' = true; then
+                mkdir -p "\$staged/resources/mcp"
+                cp "\$installed/resources/mcp/tools.json" "\$staged/resources/mcp/tools.json"
+            fi
         fi
     done
     cd '$repo'
