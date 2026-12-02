@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-02T15:55:00Z",
+  "updated_at": "2026-12-02T15:55:51Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -181,7 +181,7 @@
       "thread_id": "orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "status": "running",
-      "coordinator_run_status": "running",
+      "coordinator_run_status": "completed",
       "root_disk_pct": "42%",
       "inner_pool_pct": "56%",
       "owned_families": [
@@ -234,7 +234,7 @@
         }
       ],
       "completed_subagents_count": 18,
-      "summary": "I\u2019ll cancel the guest-primitives slice now and preserve its worktree for resumption. Then I\u2019ll check the CPU and disk limits while the Project and Conn/Proof/Executor slices finish."
+      "summary": "is **42%** on `/` and **56%** on `/srv/inner-pool`.  Local `migration/conn-tasks` is clean at `7fa88fd8b2`. I verified that `origin/feat/gateway-rust-migration` now points to `f2c7ffddce`. The shared merge is pending until the current pair lands, as requested."
     },
     {
       "name": "mig-instance-fleet",
@@ -267,7 +267,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "conn": {
       "instance": "mig-conn-tasks",
@@ -275,7 +275,7 @@
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "activity": "Wave 4 C \u00b7 Conn, Proof and Executor PHP bridges",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "executor": {
       "instance": "mig-conn-tasks",
@@ -283,7 +283,7 @@
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "activity": "Wave 4 C \u00b7 Conn, Proof and Executor PHP bridges",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "metrics": {
       "instance": "mig-core-ops",
@@ -291,7 +291,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "process": {
       "instance": "mig-core-ops",
@@ -299,7 +299,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "project": {
       "instance": "mig-conn-tasks",
@@ -307,7 +307,7 @@
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "activity": "Wave 4 A \u00b7 Project PHP bridges",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "proof": {
       "instance": "mig-conn-tasks",
@@ -315,7 +315,7 @@
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "activity": "Wave 4 C \u00b7 Conn, Proof and Executor PHP bridges",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "route": {
       "instance": "mig-core-ops",
@@ -323,7 +323,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Finish Route and WebSocket admission and proofs",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "vault": {
       "instance": "mig-core-ops",
@@ -331,7 +331,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "websocket": {
       "instance": "mig-core-ops",
@@ -339,7 +339,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Finish Route and WebSocket admission and proofs",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     }
   },
   "in_progress_operations": {
@@ -364,7 +364,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "analytics.enable": {
       "instance": "mig-core-ops",
@@ -373,7 +373,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "analytics.update": {
       "instance": "mig-core-ops",
@@ -382,7 +382,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "conn.gateway_sessions_revoke": {
       "instance": "mig-conn-tasks",
@@ -496,7 +496,7 @@
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "activity": "Wave 4 C \u00b7 Conn, Proof and Executor PHP bridges",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "instance.complete": {
       "instance": "mig-instance-fleet",
@@ -533,7 +533,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "metrics.disable": {
       "instance": "mig-core-ops",
@@ -542,7 +542,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "metrics.enable": {
       "instance": "mig-core-ops",
@@ -551,7 +551,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "metrics.exporter_disable": {
       "instance": "mig-core-ops",
@@ -560,7 +560,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "metrics.exporter_enable": {
       "instance": "mig-core-ops",
@@ -569,7 +569,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "node.add": {
       "instance": "mig-node-tool",
@@ -592,7 +592,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "process.destroy": {
       "instance": "mig-core-ops",
@@ -601,7 +601,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "process.install_instance_definitions": {
       "instance": "mig-core-ops",
@@ -610,7 +610,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "process.restart": {
       "instance": "mig-core-ops",
@@ -619,7 +619,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "process.start": {
       "instance": "mig-core-ops",
@@ -628,7 +628,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "process.stop": {
       "instance": "mig-core-ops",
@@ -637,7 +637,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "process.update": {
       "instance": "mig-core-ops",
@@ -646,7 +646,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "process.upgrade": {
       "instance": "mig-core-ops",
@@ -655,7 +655,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "project.detect": {
       "instance": "mig-conn-tasks",
@@ -664,7 +664,7 @@
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "activity": "Wave 4 A \u00b7 Project PHP bridges",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "project.observe": {
       "instance": "mig-conn-tasks",
@@ -673,7 +673,7 @@
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "activity": "Wave 4 A \u00b7 Project PHP bridges",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "project.pr_merge": {
       "instance": "mig-conn-tasks",
@@ -682,7 +682,7 @@
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "activity": "Wave 4 A \u00b7 Project PHP bridges",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "project.routine": {
       "instance": "mig-conn-tasks",
@@ -691,7 +691,7 @@
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "activity": "Wave 4 A \u00b7 Project PHP bridges",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "proof.command": {
       "instance": "mig-conn-tasks",
@@ -714,7 +714,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Finish Route and WebSocket admission and proofs",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "route.target_set": {
       "instance": "mig-core-ops",
@@ -723,7 +723,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Finish Route and WebSocket admission and proofs",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "tasks.sync": {
       "instance": "mig-conn-tasks",
@@ -739,7 +739,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "vault.sync": {
       "instance": "mig-core-ops",
@@ -748,7 +748,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "vault.teardown": {
       "instance": "mig-core-ops",
@@ -757,7 +757,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Finish Process, Analytics, Metrics, and Vault proofs",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "websocket.app_create": {
       "instance": "mig-core-ops",
@@ -766,7 +766,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Finish Route and WebSocket admission and proofs",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "websocket.app_destroy": {
       "instance": "mig-core-ops",
@@ -775,7 +775,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Finish Route and WebSocket admission and proofs",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "websocket.app_rotate": {
       "instance": "mig-core-ops",
@@ -784,7 +784,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Finish Route and WebSocket admission and proofs",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     },
     "websocket.sync": {
       "instance": "mig-core-ops",
@@ -793,7 +793,7 @@
       "thread_url": "conn://thread/e38c602e-c499-4f2a-a802-37093db39ef2/orch-4268e966-5888-4827-bf22-5cceb7b05f49",
       "activity": "Finish Route and WebSocket admission and proofs",
       "status": "running",
-      "updated_at": "2026-12-02T15:55:00Z"
+      "updated_at": "2026-12-02T15:55:51Z"
     }
   }
 }
