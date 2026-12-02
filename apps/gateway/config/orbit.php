@@ -28,6 +28,7 @@ return [
         'activity' => env('ORBIT_RUST_ACTIVITY_SOCKET', ''),
         'firewall' => env('ORBIT_RUST_FIREWALL_SOCKET', ''),
         'database' => env('ORBIT_RUST_DATABASE_SOCKET', ''),
+        'database_import' => env('ORBIT_RUST_DATABASE_IMPORT_SOCKET', ''),
         'database_server' => env('ORBIT_RUST_DATABASE_SERVER_SOCKET', ''),
         'database_user' => env('ORBIT_RUST_DATABASE_USER_SOCKET', ''),
         'cluster' => env('ORBIT_RUST_CLUSTER_SOCKET', ''),

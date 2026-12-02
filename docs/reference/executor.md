@@ -882,7 +882,7 @@ The PostgreSQL guard, drops and plain load use the single IPv4 address of the in
 
 Role drop checks database absence and locks the role catalogue during its own write. Each drop journals the admitted identity before it acts and checks absence by name and OID. These actions assume that any other administrator with PostgreSQL DDL privileges coordinates through the Gateway fence.
 
-The plain loader opens the path as the named Node account and requires a regular file owned by that account. It reads up to 2 MiB of UTF-8 plain pg_dump with 1 to 128 ordinary `public` tables, 32 columns per table and 10,000 rows. It accepts simple built-in column types and text COPY data. The executor reconstructs typed table creates and bound row loads. It rejects additional SQL shapes before opening the write transaction.
+The plain loader opens the path as the named Node account and requires a regular file owned by that account. It reads up to 2 MiB of a plain dump from `pg_dump` in UTF-8. A dump can hold 1 to 128 ordinary `public` tables, with up to 32 columns per table and 10,000 rows in total. It accepts simple built-in column types and text COPY data. The executor reconstructs typed table creates and bound row loads. It rejects additional SQL shapes before opening the write transaction.
 
 The load checks the dedicated owner login and holds the destination relation catalogue while checking emptiness and applying the parsed dump as that owner. The transaction refuses competing destination sessions and event triggers. Its journal stores the PostgreSQL transaction ID and the result counts before committing. A recovered order uses the recorded transaction status to confirm the result.
 

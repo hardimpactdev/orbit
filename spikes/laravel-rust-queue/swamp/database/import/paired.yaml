@@ -1,0 +1,69 @@
+id: 2781c26a-4c54-4bdb-a7f3-552f6d05ae99
+name: migration-managed-database-import-paired
+version: 1
+description: Compare guarded PostgreSQL import through the public PHP API and its Rust-backed route.
+inputs:
+  type: object
+  properties:
+    stage: {type: string, pattern: '^/home/orbit/mdbd-[a-f0-9]{16}$'}
+    stock: {type: string}
+    candidate: {type: string}
+    scenario: {type: string, enum: [import]}
+  required: [stage, stock, candidate, scenario]
+jobs:
+- name: stock
+  steps:
+  - name: exercise
+    task:
+      <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: managed-database-import-stock
+      inputs:
+        env: &env {STAGE: '${{ inputs.stage }}', STOCK: '${{ inputs.stock }}', CANDIDATE: '${{ inputs.candidate }}', SCENARIO: '${{ inputs.scenario }}'}
+        run: 'python3 "$STAGE/fixture.py" "$STAGE" "$STOCK" "$CANDIDATE" "$SCENARIO" stock'
+- name: candidate
+  dependsOn: [{job: stock, condition: &ok {type: succeeded}}]
+  steps:
+  - name: exercise
+    task:
+      <<: *command
+      behaviorName: managed-database-import-candidate
+      inputs:
+        env: *env
+        run: 'python3 "$STAGE/fixture.py" "$STAGE" "$STOCK" "$CANDIDATE" "$SCENARIO" candidate'
+- name: parity
+  dependsOn: [{job: candidate, condition: *ok}]
+  steps:
+  - name: compare
+    task:
+      <<: *command
+      behaviorName: managed-database-import-compare
+      inputs:
+        env: *env
+        run: 'python3 "$STAGE/fixture.py" "$STAGE" "$STOCK" "$CANDIDATE" "$SCENARIO" compare'
+  - name: verify-parity
+    dependsOn: [{step: compare, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.compare.outputs.stdout.contains(''"matched": true'')'
+      message: Both public runtimes must return matching receipts and load the same rows.
+      severity: high
+- name: cleanup
+  dependsOn:
+  - {job: stock, condition: &finished {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: candidate, condition: *finished}
+  - {job: parity, condition: *finished}
+  steps:
+  - name: remove
+    task:
+      <<: *command
+      behaviorName: managed-database-import-cleanup
+      inputs:
+        env: *env
+        run: 'python3 "$STAGE/fixture.py" "$STAGE" "$STOCK" "$CANDIDATE" "$SCENARIO" cleanup'
+  - name: zero-leftovers
+    dependsOn: [{step: remove, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.remove.outputs.stdout.contains(''"leftovers": 0'')'
+      message: Fixture records, containers, dumps and volumes must be gone.
+      severity: high

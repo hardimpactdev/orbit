@@ -14,6 +14,7 @@ pub(super) fn recipient(node: i64) -> Option<String> {
 pub(super) struct Credential {
     recipient: String,
     password: String,
+    owner_password: Option<String>,
 }
 
 fn unavailable() -> laravel::Error {
@@ -37,7 +38,25 @@ pub(super) async fn admin(node: i64, intent: &Value) -> laravel::Result<Credenti
     Ok(Credential {
         recipient: recipient.to_owned(),
         password,
+        owner_password: None,
     })
+}
+
+pub(super) async fn load(node: i64, intent: &Value) -> laravel::Result<Credential> {
+    let mut credential = admin(node, intent).await?;
+    let encrypted = crate::activity_http::gateway_db()?.query(
+        "select password from database_connections where id=? and database_server_id=? and database=? and username=?"
+    ).bind(intent["connection_id"].as_i64().ok_or_else(unavailable)?)
+        .bind(intent["server_id"].as_i64().ok_or_else(unavailable)?)
+        .bind(intent["database"].as_str().ok_or_else(unavailable)?)
+        .bind(intent["owner"].as_str().ok_or_else(unavailable)?)
+        .scalar::<String>().await?.ok_or_else(unavailable)?;
+    let password = laravel::crypt::decrypt_string(&encrypted).map_err(|_| unavailable())?;
+    if password.is_empty() || password.len() > 1024 || password.contains('\0') {
+        return Err(unavailable());
+    }
+    credential.owner_password = Some(password);
+    Ok(credential)
 }
 
 impl Credential {
@@ -49,9 +68,12 @@ impl Credential {
             "nonce": order.nonce.to_string(),
             "input": order.input,
         });
-        let plaintext =
-            serde_json::to_vec(&json!({"binding": binding, "secret": {"password": self.password}}))
-                .map_err(|_| unavailable())?;
+        let mut secret = json!({"password": self.password});
+        if let Some(owner_password) = self.owner_password {
+            secret["owner_password"] = json!(owner_password);
+        }
+        let plaintext = serde_json::to_vec(&json!({"binding": binding, "secret": secret}))
+            .map_err(|_| unavailable())?;
         order.input["sealed"] =
             json!(seal::seal(&self.recipient, &plaintext).map_err(|_| unavailable())?);
         Ok(())

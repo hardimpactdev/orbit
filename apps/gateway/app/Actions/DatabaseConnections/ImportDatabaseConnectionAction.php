@@ -6,12 +6,14 @@ namespace App\Actions\DatabaseConnections;
 
 use App\Actions\DatabaseServers\RecordDatabaseOperationAction;
 use App\Domain\DatabaseConnections\DatabaseDriver;
+use App\Domain\DatabaseServers\DatabaseDestroySafety;
 use App\Domain\DatabaseServers\DatabaseImport;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Processes\DockerProcessRenderer;
 use App\Models\DatabaseConnection;
 use App\Models\Operation;
+use Illuminate\Support\Facades\DB;
 
 /** database:import: admit a dump on the server's Node for an owned MySQL or PostgreSQL database (docs/cli/database/import.mdx). */
 final readonly class ImportDatabaseConnectionAction
@@ -32,9 +34,13 @@ final readonly class ImportDatabaseConnectionAction
         $argv = DatabaseImport::argv($connection->driver, $file, app(DockerProcessRenderer::class)->containerName($process),
             is_string($image) ? $image : '', $connection->username, $connection->database);
 
-        return $this->operations->execute('database.import', 'database_connection', $connection->id, $server->node_id,
-            ['connection_id' => $connection->id, 'driver' => $connection->driver->value, 'file' => DatabaseImport::path($file)],
-            ['database-apply' => ['name' => 'database.import', 'input' => ['argv' => $argv, 'password' => $connection->password],
-                'protected' => ['password']]]);
+        return DB::transaction(function () use ($server, $connection, $file, $argv): Operation {
+            app(DatabaseDestroySafety::class)->assertNoRustMutation($server->id);
+
+            return $this->operations->execute('database.import', 'database_connection', $connection->id, $server->node_id,
+                ['connection_id' => $connection->id, 'driver' => $connection->driver->value, 'file' => DatabaseImport::path($file)],
+                ['database-apply' => ['name' => 'database.import', 'input' => ['argv' => $argv, 'password' => $connection->password],
+                    'protected' => ['password']]]);
+        });
     }
 }

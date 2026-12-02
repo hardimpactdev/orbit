@@ -1,4 +1,5 @@
 """Paired managed destroy proof. Secret values never enter the evidence."""
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -12,17 +13,20 @@ import time
 stage_arg, stock, candidate, scenario, phase = sys.argv[1:]
 stage = Path(stage_arg)
 assert stage.parent == Path.home() and re.fullmatch(r"mdbd-[a-f0-9]{16}", stage.name)
-assert scenario == "managed"
+assert scenario in {"managed", "import"}
 if phase == "recipient":
     print(json.dumps({(stage / "node").read_text().strip(): (stage / "recipient.pub").read_text().strip()}))
     sys.exit(0)
 
-actions = [
+destroy_actions = [
     "docker.container.read",
     "postgres.database.guard",
     "postgres.database.drop",
     "postgres.role.drop",
 ]
+
+import_actions = [*destroy_actions[:2], "postgres.plain.load"]
+actions = destroy_actions if scenario == "managed" else import_actions
 
 
 def emit(filename, result):
@@ -40,7 +44,7 @@ def fixture(runtime, action):
         module.parent.mkdir(parents=True)
         module.write_bytes((stage / "stock.py").read_bytes())
         (root / "port").write_text(str(35000 + secrets.randbelow(20000)))
-    sys.argv = [str(module), "destroy", name, (root / "port").read_text(), action]
+    sys.argv = [str(module), "destroy" if scenario == "managed" else "import", name, (root / "port").read_text(), action]
     spec = importlib.util.spec_from_file_location("stock_fixture", module)
     loaded = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(loaded)
@@ -119,6 +123,69 @@ def exercise(runtime, endpoint):
                             "operations": [refusal_id, removal_id], "elapsed_ms": [refusal_ms, removal_ms]})
 
 
+def refused_import(f, endpoint, route, key, expected):
+    status, admitted = f.request("POST", route, {"file": f.dump}, key=key, endpoint=endpoint)
+    assert status == 202, f"import refusal HTTP {status}"
+    identifier = admitted["id"]
+    with (f.directory / "operations").open("a") as out:
+        print(identifier, file=out)
+    receipt = f.wait(identifier, limit=90)
+    assert receipt["status"] == "failed" and receipt["error_code"] == expected, (
+        receipt["status"], receipt["error_code"])
+    return identifier
+
+
+
+def exercise_import(runtime, endpoint):
+    f = fixture(runtime, "setup")
+    f.setup()
+    content = f.prepare_dump()
+    route = f"{f.connections}/{f.slug}/import"
+    key = f"{f.name}-load"
+    bad_dump = content.replace(b"CREATE TABLE", b"\\echo prohibited-directive\nCREATE TABLE", 1)
+    assert bad_dump != content
+    f.remote(f"cat > {f.dump}", data=bad_dump)
+    malformed = refused_import(f, endpoint, route, f"{f.name}-refused", "database.import_failed")
+    assert f.sql("SELECT count(*) FROM pg_tables WHERE schemaname='public';", f.target_db) == "0"
+    f.remote(f"cat > {f.dump}", data=content)
+    start = time.monotonic()
+    status, admitted = f.request("POST", route, {"file": f.dump}, key=key, endpoint=endpoint)
+    assert status == 202, f"import HTTP {status}"
+    identifier = admitted["id"]
+    with (f.directory / "operations").open("a") as out:
+        print(identifier, file=out)
+    receipt = f.wait(identifier, limit=90)
+    result = {"exit_code": 0, "bytes_read": len(content), "tables": 1}
+    with sqlite3.connect(f"file:{Path.home()}/.orbit/gateway.sqlite?mode=ro", uri=True) as db:
+        owner, lock = db.execute(
+            "select json_extract(state,'$.engine.owner'),lock_key from operations where id=?", (identifier,)
+        ).fetchone()
+        assert lock is None
+        assert (owner == "rust") == (runtime == "rust")
+        if runtime == "rust":
+            rows = db.execute(
+                "select action,status,first_order_expires_ms from operation_engine_steps where operation_id=? order by id",
+                (identifier,),
+            ).fetchall()
+            assert [row[0] for row in rows] == actions
+            assert all(row[1] == "done" and row[2] is not None for row in rows)
+    assert receipt["status"] == "succeeded", (receipt["status"], receipt["error_code"])
+    assert receipt["result"] == result
+    replay, same = f.request("POST", route, {"file": f.dump}, key=key, endpoint=endpoint)
+    assert replay == 202 and same["id"] == identifier
+    status, _ = f.request("POST", route, {"file": f.dump + ".different.sql"}, key=key, endpoint=endpoint)
+    assert status == 409
+    nonempty = refused_import(f, endpoint, route, f"{f.name}-nonempty", "database.not_empty")
+    assert f.sql("SELECT id FROM public.sample ORDER BY id;", f.target_db) == "7\n11"
+    assert f.sql("SELECT id FROM public.sentinel;", f.sibling_db) == "19"
+    checksum = f.remote(f"sha256sum {f.dump}").decode().split()[0]
+    assert checksum == hashlib.sha256(content).hexdigest()
+    emit(f"{runtime}.json", {"observed": {"http": 202, "status": "succeeded", "result": result,
+                                         "replay": True, "rows": [7, 11], "dump_unchanged": True, "sibling_unchanged": True,
+                                         "directive_refused_before_effect": True, "nonempty_refused": True},
+                            "operations": [malformed, identifier, nonempty], "elapsed_ms": [round((time.monotonic() - start) * 1000)]})
+
+
 def compare():
     php = json.loads((stage / "php.json").read_text())
     rust = json.loads((stage / "rust.json").read_text())
@@ -127,14 +194,20 @@ def compare():
 
 
 def cleanup():
+    failures = []
     for runtime in ("php", "rust"):
         if (stage / runtime / "claimed").exists():
-            fixture(runtime, "cleanup").cleanup()
+            try:
+                fixture(runtime, "cleanup").cleanup()
+            except Exception:
+                failures.append(runtime)
+    assert not failures, f"cleanup failed for {', '.join(failures)}"
     emit("cleanup.json", {"leftovers": 0})
 
 
 try:
-    {"stock": lambda: exercise("php", stock), "candidate": lambda: exercise("rust", candidate),
+    run_leg = exercise if scenario == "managed" else exercise_import
+    {"stock": lambda: run_leg("php", stock), "candidate": lambda: run_leg("rust", candidate),
      "compare": compare, "cleanup": cleanup}[phase]()
 except Exception as error:
     line = __import__("traceback").extract_tb(error.__traceback__)[-1].lineno

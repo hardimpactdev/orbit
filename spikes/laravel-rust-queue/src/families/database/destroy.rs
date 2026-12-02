@@ -132,7 +132,7 @@ async fn destroy(
         let recipient = credentials::recipient(node);
         let intent = json!({"server_id":server,"process_id":process,"connection_id":target.id,
             "container":container,"image":image,"database":database,"owner":owner,"recipient":recipient});
-        if recipient.is_none() || !executor_ready(node).await {
+        if recipient.is_none() || !executor_ready(node, &ACTIONS).await {
             tx.rollback().await?;
             drop(writer);
             return Ok(blocked(node, &ACTIONS.map(Action::name), "sealed PostgreSQL identity and guarded drop").await);
@@ -244,7 +244,7 @@ mod tests {
     }
 }
 
-const LABELS: [&str; 3] = ["orbit.managed", "orbit.container.kind", "orbit.process.id"];
+pub(super) const LABELS: [&str; 3] = ["orbit.managed", "orbit.container.kind", "orbit.process.id"];
 const ACTIONS: [Action; 4] = [
     Action::DockerContainerRead,
     Action::PostgresDatabaseGuard,
@@ -252,14 +252,14 @@ const ACTIONS: [Action; 4] = [
     Action::PostgresRoleDrop,
 ];
 
-async fn executor_ready(node: i64) -> bool {
+pub(super) async fn executor_ready(node: i64, actions: &[Action]) -> bool {
     tokio::time::timeout(std::time::Duration::from_secs(2), engine::node_report(node))
         .await
         .ok()
         .and_then(Result::ok)
         .and_then(|report| serde_json::from_value::<NodeCapabilities>(report).ok())
         .is_some_and(|report| {
-            ACTIONS.iter().all(|action| {
+            actions.iter().all(|action| {
                 report.actions.iter().any(|name| name == action.name())
                     && report.node_targets.iter().any(|name| name == action.name())
             }) && [
@@ -319,16 +319,16 @@ pub(super) static ENGINE: worker::Definition = worker::Definition {
     ],
     project: |tx, intent, _| {
         Box::pin(async move {
+            let connection = intent["connection_id"]
+                .as_i64()
+                .ok_or_else(intent_invalid)?;
+            crate::firewall_notices::database_deleted(tx, connection).await?;
             let deleted = tx
                 .query(
                     "delete from database_connections where id=? and database_server_id=?
-            and database=? and username=?",
+                and database=? and username=?",
                 )
-                .bind(
-                    intent["connection_id"]
-                        .as_i64()
-                        .ok_or_else(intent_invalid)?,
-                )
+                .bind(connection)
                 .bind(intent["server_id"].as_i64().ok_or_else(intent_invalid)?)
                 .bind(intent["database"].as_str().ok_or_else(intent_invalid)?)
                 .bind(intent["owner"].as_str().ok_or_else(intent_invalid)?)
@@ -373,7 +373,7 @@ fn output(outcome: Outcome) -> Option<Value> {
     serde_json::from_str(&stdout).ok()
 }
 
-fn run_evidence(intent: &Value, _: Option<&Value>, outcome: Outcome) -> Option<Value> {
+pub(super) fn run_evidence(intent: &Value, _: Option<&Value>, outcome: Outcome) -> Option<Value> {
     let seen = output(outcome)?;
     let id = seen["id"].as_str().filter(|id| {
         id.len() == 64
@@ -395,7 +395,7 @@ fn run_evidence(intent: &Value, _: Option<&Value>, outcome: Outcome) -> Option<V
     Some(json!({"run":{"id":id,"started_at":start,"port":5432,"user":"postgres"}}))
 }
 
-fn postgres_input(intent: &Value, previous: Option<&Value>) -> laravel::Result<Value> {
+pub(super) fn postgres_input(intent: &Value, previous: Option<&Value>) -> laravel::Result<Value> {
     let previous = previous.ok_or_else(intent_invalid)?;
     let run = previous.get("run").ok_or_else(intent_invalid)?;
     let mut input = json!({
@@ -409,7 +409,11 @@ fn postgres_input(intent: &Value, previous: Option<&Value>) -> laravel::Result<V
     Ok(input)
 }
 
-fn guard_evidence(_: &Value, previous: Option<&Value>, outcome: Outcome) -> Option<Value> {
+pub(super) fn guard_evidence(
+    _: &Value,
+    previous: Option<&Value>,
+    outcome: Outcome,
+) -> Option<Value> {
     let read = output(outcome)?;
     let system_id: u64 = read["system_id"].as_str()?.parse().ok()?;
     let epoch = read["epoch"].as_i64()?;

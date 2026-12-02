@@ -212,6 +212,8 @@ Admin batches run via `docker exec -i` inside the server container, reading the 
 
 [`database:import`](/cli/database/import) loads a plain or gzipped SQL dump into an empty database on a MySQL or PostgreSQL server as the database's owner, without using the admin password.
 
+The optional Rust import path supports an empty standalone managed PostgreSQL database and a restricted plain pg_dump on its server Node. Stock PHP supports a wider set of dumps and drivers. [Managed PostgreSQL import](/reference/gateway-engine#managed-postgresql-import-in-the-development-spike)
+
 ## Remove a database
 
 `database:destroy` drops the primary database, test database, recorded test pool, and any user created for the connection that no other connection on the server shares. Unrecorded names, admin logins, and system roles are never dropped. Orbit deletes the Gateway record only after every planned object is gone; if a failure interrupts removal, repeat the command to finish.
@@ -223,6 +225,8 @@ Before dropping anything, Orbit checks the complete removal set:
 - **Valkey:** deletes the connection's ACL user with `ACL DELUSER` and runs `ACL SAVE`, leaving keys intact. A connection with no username (logging in as `default`) deletes only the Gateway record.
 
 Any blocker fails the Operation with `database.in_use` (409) without dropping anything; Orbit never force-disconnects clients. Stop clients or remove blocking dependencies and retry. [`instance:destroy`](/reference/instance-removal#replication-slots) also checks PostgreSQL replication slots before admission and refuses with `instance.database_replication_slot`.
+
+The Rust-routed removal of a standalone PostgreSQL database uses a non-forced drop with the database and owner OIDs recorded by the executor. A PostgreSQL session that opens before the drop can still block removal. The connection policy stays as recorded on the server.
 
 ## Remove a server
 

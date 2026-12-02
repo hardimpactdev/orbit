@@ -1,0 +1,118 @@
+{
+  "case_id": "migration-managed-database-import-paired",
+  "run_id": "b6d238a5-8454-49a0-a30a-bc5600b9c87b",
+  "fixture": "mdbd-9b57025798e11135",
+  "status": "succeeded",
+  "duration_ms": 253059,
+  "jobs": [
+    {
+      "name": "stock",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "candidate",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "parity",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "compare",
+          "status": "succeeded"
+        },
+        {
+          "name": "verify-parity",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove",
+          "status": "succeeded"
+        },
+        {
+          "name": "zero-leftovers",
+          "status": "succeeded"
+        }
+      ]
+    }
+  ],
+  "observations": {
+    "comparison": {
+      "matched": true,
+      "php": {
+        "elapsed_ms": [
+          26708
+        ],
+        "observed": {
+          "dump_unchanged": true,
+          "http": 202,
+          "replay": true,
+          "result": {
+            "bytes_read": 1024,
+            "exit_code": 0,
+            "tables": 1
+          },
+          "rows": [
+            7,
+            11
+          ],
+          "sibling_unchanged": true,
+          "status": "succeeded"
+        },
+        "operations": [
+          759
+        ]
+      },
+      "rust": {
+        "elapsed_ms": [
+          5734
+        ],
+        "observed": {
+          "dump_unchanged": true,
+          "http": 202,
+          "replay": true,
+          "result": {
+            "bytes_read": 1024,
+            "exit_code": 0,
+            "tables": 1
+          },
+          "rows": [
+            7,
+            11
+          ],
+          "sibling_unchanged": true,
+          "status": "succeeded"
+        },
+        "operations": [
+          766
+        ]
+      },
+      "signed_rust_actions": [
+        "docker.container.read",
+        "postgres.database.guard",
+        "postgres.plain.load"
+      ]
+    },
+    "cleanup": {
+      "leftovers": 0
+    }
+  }
+}

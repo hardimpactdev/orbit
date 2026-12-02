@@ -254,9 +254,14 @@ fn within_replay_window(first: i64, expiry: i64) -> bool {
     expiry < first - MAX_EXPIRY_AHEAD_MS as i64 + DONE_RETENTION_MS as i64
 }
 
+fn can_stop_before_send(run: &Run) -> bool {
+    // The database has already been removed when the role cleanup becomes ready.
+    run.spec.action != Action::PostgresRoleDrop
+}
+
 fn next(run: &Run, now: i64, deadline: bool) -> Next {
     let published = run.step.first_order_expires_ms;
-    if published.is_none() {
+    if published.is_none() && can_stop_before_send(run) {
         if run.op.cancel_requested_at.is_some() {
             return Next::Cancel;
         }
@@ -335,6 +340,8 @@ pub(super) async fn advance(def: &Definition, id: i64, deadline: bool) -> larave
     let credential = match run.spec.action {
         Action::PostgresDatabaseGuard | Action::PostgresDatabaseDrop | Action::PostgresRoleDrop =>
             Some(super::credentials::admin(run.op.node_id, &run.intent).await?),
+        Action::PostgresPlainLoad =>
+            Some(super::credentials::load(run.op.node_id, &run.intent).await?),
         _ => None,
     };
     let (wire, nonce, expires) = bus::sign_order_with(
@@ -366,8 +373,9 @@ pub(super) async fn advance(def: &Definition, id: i64, deadline: bool) -> larave
             || expires <= now
             || current.step.first_order_expires_ms.map_or_else(
                 || {
-                    current.op.cancel_requested_at.is_some()
-                        || now >= current.ready_ms.saturating_add(current.spec.budget_ms)
+                    can_stop_before_send(&current)
+                        && (current.op.cancel_requested_at.is_some()
+                            || now >= current.ready_ms.saturating_add(current.spec.budget_ms))
                 },
                 |first| !within_replay_window(first, expires),
             )

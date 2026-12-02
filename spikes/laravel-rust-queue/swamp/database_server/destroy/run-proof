@@ -3,11 +3,11 @@
 # MDBD_NATS_BIN (pinned nats-server), MDBD_EXECUTOR_BIN, and MDBD_NATS_PORT.
 set -euo pipefail
 
-scenario=${1:?supply record, container, or managed}
+scenario=${1:?supply record, container, managed, or import}
 binary=${2:?supply the integrated Rust Gateway binary}
 stock_port=${3:?supply an unused nested Gateway port for stock PHP}
 candidate_port=${4:?supply a second unused port for PHP routing to Rust}
-case "$scenario" in record|container|managed) ;; *) exit 2 ;; esac
+case "$scenario" in record|container|managed|import) ;; *) exit 2 ;; esac
 [[ -x "$binary" && "$stock_port" =~ ^[2-5][0-9]{4}$ && "$candidate_port" =~ ^[2-5][0-9]{4}$ && "$stock_port" != "$candidate_port" ]]
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 stage="/home/orbit/mdbd-$(openssl rand -hex 8)"
@@ -18,6 +18,9 @@ proof="$here"
 if [[ "$scenario" == managed ]]; then
     proof="$here/../../database/destroy"
     workflow=migration-managed-database-destroy-paired
+elif [[ "$scenario" == import ]]; then
+    proof="$here/../../database/import"
+    workflow=migration-managed-database-import-paired
 fi
 gateway=(sudo -n incus exec nested-gateway --)
 orbit=(runuser -u orbit -- env HOME=/home/orbit)
@@ -58,10 +61,34 @@ finish() {
     exit "$status"
 }
 trap finish EXIT
-remote tee "$stage/fixture.py" < "$proof/fixture.py" >/dev/null
-if [[ "$scenario" == managed ]]; then
+if [[ "$scenario" == managed || "$scenario" == import ]]; then
+    remote tee "$stage/fixture.py" < "$proof/../destroy/fixture.py" >/dev/null
     remote tee "$stage/stock.py" < "$proof/../create/stock.py" >/dev/null
-    remote tee "$stage/encryption.php" < "$proof/encryption.php" >/dev/null
+    remote tee "$stage/encryption.php" < "$proof/../destroy/encryption.php" >/dev/null
+else
+    remote tee "$stage/fixture.py" < "$proof/fixture.py" >/dev/null
+fi
+if [[ "$scenario" == import ]]; then
+    root=$(git -C "$here" rev-parse --show-toplevel)
+    remote tee "$stage/database.php" < "$root/apps/gateway/routes/api/database.php" >/dev/null
+    remote tee "$stage/orbit.php" < "$root/apps/gateway/config/orbit.php" >/dev/null
+    remote tee "$stage/RouteRustFamily.php" < "$root/apps/gateway/app/Http/Middleware/RouteRustFamily.php" >/dev/null
+    remote bash -ec '
+        stage=$1
+        source=$HOME/orbit/apps/gateway
+        mkdir -p "$stage/gateway/bootstrap/cache" "$stage/gateway/public" "$stage/gateway/routes"
+        for entry in "$source"/* "$source/.env"; do
+            case "${entry##*/}" in bootstrap|public|routes|config) continue ;; esac
+            ln -s "$entry" "$stage/gateway/"
+        done
+        cp "$source/bootstrap/app.php" "$source/bootstrap/providers.php" "$stage/gateway/bootstrap/"
+        cp "$source/public/index.php" "$stage/gateway/public/"
+        sed -i "/^\/\/ Bootstrap Laravel/i require __DIR__.\x27/../../RouteRustFamily.php\x27;" "$stage/gateway/public/index.php"
+        cp -R "$source/routes/." "$stage/gateway/routes/"
+        cp -R "$source/config" "$stage/gateway/config"
+        cp "$stage/orbit.php" "$stage/gateway/config/orbit.php"
+        cp "$stage/database.php" "$stage/gateway/routes/api/database.php"
+    ' bash "$stage"
 fi
 remote tee "$stage/rust-gateway" < "$binary" >/dev/null
 remote chmod 700 "$stage/rust-gateway"
@@ -96,10 +123,10 @@ print(db.execute(\"select id from nodes where name=?\", (\"app-dev\",)).fetchone
         mkdir -m 700 "$1"
         mkdir -m 700 "$1/config" "$1/journal"
         printf "docker\n" >"$1/config/enabled"
-        if [[ "$2" == managed ]]; then printf "host\n" >>"$1/config/enabled"; fi
+        if [[ "$2" == managed || "$2" == import ]]; then printf "host\n" >>"$1/config/enabled"; fi
         printf "16\n" >"$1/config/restore-threads"
     ' bash "$target_stage" "$scenario"
-    if [[ "$scenario" == managed ]]; then
+    if [[ "$scenario" == managed || "$scenario" == import ]]; then
         "${target[@]}" bash -ec '
             cd "$1/config"
             umask 077
@@ -125,6 +152,7 @@ remote bash -ec '
     stock_port=$2
     candidate_port=$3
     cd "$HOME/orbit/apps/gateway"
+    if [[ -d "$stage/gateway" ]]; then cd "$stage/gateway"; fi
     umask 077
     export DB_DATABASE="$HOME/.orbit/gateway.sqlite"
     if [[ -f "$stage/recipient.pub" ]]; then
@@ -156,10 +184,10 @@ remote bash -ec '
         sleep 0.1
     done
     test -S "$SPIKE_FIREWALL_SOCKET"
-    export ORBIT_RUST_DATABASE_SOCKET="" ORBIT_RUST_DATABASE_SERVER_SOCKET=""
+    export ORBIT_RUST_DATABASE_SOCKET="" ORBIT_RUST_DATABASE_SERVER_SOCKET="" ORBIT_RUST_DATABASE_IMPORT_SOCKET=""
     nohup php -S "10.45.0.1:$stock_port" -t public public/index.php >"$stage/stock.log" 2>&1 </dev/null &
     echo "$!" > "$stage/stock.pid"
-    export ORBIT_RUST_DATABASE_SOCKET="$stage/rust.sock" ORBIT_RUST_DATABASE_SERVER_SOCKET="$stage/rust.sock"
+    export ORBIT_RUST_DATABASE_SOCKET="$stage/rust.sock" ORBIT_RUST_DATABASE_SERVER_SOCKET="$stage/rust.sock" ORBIT_RUST_DATABASE_IMPORT_SOCKET="$stage/rust.sock"
     nohup php -S "10.45.0.1:$candidate_port" -t public public/index.php >"$stage/candidate.log" 2>&1 </dev/null &
     echo "$!" > "$stage/candidate.pid"
     for port in "$stock_port" "$candidate_port"; do
