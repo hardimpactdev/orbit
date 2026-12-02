@@ -43,6 +43,7 @@ use App\Domain\Tasks\TaskType;
 use App\Infrastructure\AgentView\WebSocketClient;
 use App\Infrastructure\AgentView\WebSocketEndpoint;
 use App\Infrastructure\Processes\CommandResult;
+use App\Infrastructure\Proof\RustProofCommand;
 use App\Infrastructure\Ssh\KnownHostsStore;
 use App\Infrastructure\Ssh\RemoteCommand;
 use App\Infrastructure\Ssh\SshConnection;
@@ -1011,6 +1012,21 @@ describe('proof:run in copies: the warm pool', function (): void {
         expect(copyProofRuns())->toHaveCount(1)->and($warm->contains(copyProofRuns()->first()->target_id))->toBeFalse()
             ->and(ProofWarmCopy::query()->count())->toBe(2);
     });
+
+    it('binds the private reducer only to warm shards admitted for an authenticated CI caller', function (bool $ci): void {
+        config(['proof.command_evaluator' => '/fixture/proof-command']);
+        app(ProofWarmPool::class)->keep();
+        $copy = copyProofWarmActive(ProofWarmCopy::query()->oldest('id')->firstOrFail());
+        $caller = Node::query()->where('name', 'control')->firstOrFail();
+        $caller->roles()->create(['role' => RoleName::CiRunner, 'status' => 'active']);
+
+        $proof = app(ProofRunIntent::class)->start(COPY_PROOF_SHA, false, 'test', null, authenticatedCaller: $ci ? $caller : null);
+        app(ProofRunIntent::class)->admit($proof->id);
+        $runs = copyProofRuns()->keyBy('input.instance_id');
+        expect($runs)->toHaveCount(2)->and($runs[$copy->id]->parent_operation_id)->toBe($proof->id)
+            ->and($runs[$copy->id]->state[RustProofCommand::StateKey] ?? null)->toBe($ci ? ['rust-v1' => '/fixture/proof-command'] : null)
+            ->and($runs->firstWhere('input.instance_id', '!=', $copy->id)->state)->not->toHaveKey(RustProofCommand::StateKey);
+    })->with(['CI' => true, 'operator' => false]);
 
     it('destroys and replaces a warm copy of an older seed, and a proof never takes one', function (): void {
         app(ProofWarmPool::class)->keep();

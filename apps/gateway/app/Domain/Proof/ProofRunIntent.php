@@ -20,6 +20,7 @@ use App\Domain\Tasks\TaskGroupStatus;
 use App\Domain\Tasks\TaskStart;
 use App\Domain\Tasks\TaskVmRemoved;
 use App\Domain\Tasks\TaskWait;
+use App\Infrastructure\Proof\RustProofCommand;
 use App\Infrastructure\Proof\RustProofEqualBase;
 use App\Jobs\Proof\AdmitProofRun;
 use App\Models\Instance;
@@ -267,6 +268,7 @@ final readonly class ProofRunIntent
                 $case = $assignments[0];
                 // A warm copy of the Node first: its create has ended. Else a new copy from the Node's seed.
                 $group = app(ProofWarmPool::class)->take($nodeId);
+                $warm = $group !== null;
                 if ($group !== null) {
                     // The work of a task with no subtask repeats the task's title and brief (TaskType::Work).
                     $group->update($text = self::groupText($commit, $case['command']));
@@ -275,12 +277,14 @@ final readonly class ProofRunIntent
                 $copy = $group !== null ? Instance::query()->findOrFail($group->taskable_id)
                     : Instance::query()->findOrFail(app(TaskStart::class)->admitRead($group = $this->group($commit, $case['command']), ProofGroup::Trigger, null, $read, $nodes->get($nodeId))->target_id);
                 $stored = ProofBatchPlan::stored($assignments);
+                $ciPool = ($current->input['ci_pool'] ?? false) === true;
+                $initialState = $warm && $ciPool ? RustProofCommand::admissionState() : [];
                 $run = $this->groups->admit($group, 'proof.command', fn (): Operation => app(StartOperationAction::class)->execute('proof.command', 'task_group', $group->id, $copy->node_id, [
                     'proof_operation_id' => $proof->id, 'commit' => $commit, 'command' => $case['command'], 'file' => $case['file'], 'copy' => true,
                     'assignments' => $stored, 'run_budget_seconds' => ProofBatchPlan::budget($stored),
-                    'caller_node_id' => $proof->input['caller_node_id'] ?? null, 'ci_pool' => ($proof->input['ci_pool'] ?? false) === true,
+                    'caller_node_id' => $proof->input['caller_node_id'] ?? null, 'ci_pool' => $ciPool,
                     'group_id' => $group->id, 'instance_id' => $copy->id, 'node_id' => $copy->node_id,
-                ], ProofGroup::Trigger, null, parent: $current));
+                ], ProofGroup::Trigger, null, parent: $current, initialState: $initialState));
                 $runs[] = ['command' => $case['command'], 'file' => $case['file'], 'group_id' => $group->id, 'instance_id' => $copy->id, 'operation_id' => $run->id, 'assignments' => $assignments];
             }
             $this->recordRuns($proof, $current, $intent, $runs, $batches);

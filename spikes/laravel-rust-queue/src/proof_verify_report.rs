@@ -1,7 +1,7 @@
 //! Evaluate the complete native report of a standalone Proof Verify Operation.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::io::{self, Read};
 use std::process::ExitCode;
@@ -19,7 +19,7 @@ struct Request {
     report_base64: String,
 }
 
-fn trim_php(mut line: &[u8]) -> &[u8] {
+pub(super) fn trim_php(mut line: &[u8]) -> &[u8] {
     let whitespace = |byte: &u8| matches!(*byte, b' ' | b'\t' | b'\n' | b'\r' | 0 | 11);
     while line.first().is_some_and(whitespace) {
         line = &line[1..];
@@ -31,7 +31,7 @@ fn trim_php(mut line: &[u8]) -> &[u8] {
 }
 
 // PHP's default decode limit rejects 512 nested containers. Serde's default is lower.
-fn decode_line(raw: &[u8]) -> Option<Value> {
+pub(super) fn decode_line(raw: &[u8]) -> Option<Value> {
     let line = trim_php(raw);
     let mut depth = 0usize;
     let mut quoted = false;
@@ -93,7 +93,7 @@ fn failed_call(call: &Value) -> Option<Value> {
     }))
 }
 
-fn case_row(line: &Value, command: &str, file: &str) -> Option<Value> {
+pub(super) fn case_row(line: &Value, command: &str, file: &str) -> Option<Value> {
     let id = line["id"].as_str().filter(|id| !id.is_empty())?;
     let verdict = line["verdict"].as_str()?;
     let seconds = &line["secs"];
@@ -121,7 +121,7 @@ fn case_row(line: &Value, command: &str, file: &str) -> Option<Value> {
     Some(row)
 }
 
-fn reset_row(line: &Value) -> Option<Value> {
+pub(super) fn reset_row(line: &Value) -> Option<Value> {
     let batch = line["batch"].as_str().filter(|batch| !batch.is_empty())?;
     let seconds = &line["reset"]["reset_seconds"];
     if !seconds
@@ -131,6 +131,10 @@ fn reset_row(line: &Value) -> Option<Value> {
         return None;
     }
     Some(json!({"batch": batch, "reset_seconds": seconds}))
+}
+
+pub(super) fn is_agent(line: &Value) -> bool {
+    line["batch"].is_string() && line.get("agent").is_some() && line.get("id").is_none()
 }
 
 fn hex_matches(value: &str, length: usize) -> bool {
@@ -180,7 +184,7 @@ fn evaluate(request: Request) -> Option<Value> {
         };
         cases.extend(case_row(&line, &request.command, &request.file));
         batches.extend(reset_row(&line));
-        if line["batch"].is_string() && line.get("agent").is_some() && line.get("id").is_none() {
+        if is_agent(&line) {
             match executor(&line["agent"]) {
                 Some(agent) => {
                     let first = identity.get_or_insert_with(|| agent.clone());
@@ -227,6 +231,12 @@ fn evaluate(request: Request) -> Option<Value> {
 }
 
 pub fn from_stdio() -> ExitCode {
+    evaluate_stdio(evaluate)
+}
+
+pub(super) fn evaluate_stdio<T: DeserializeOwned>(
+    eval: impl FnOnce(T) -> Option<Value>,
+) -> ExitCode {
     let mut input = Vec::new();
     if io::stdin()
         .take(MAX_REQUEST_BYTES + 1)
@@ -236,7 +246,7 @@ pub fn from_stdio() -> ExitCode {
     {
         return ExitCode::FAILURE;
     }
-    let answer = serde_json::from_slice(&input).ok().and_then(evaluate);
+    let answer = serde_json::from_slice(&input).ok().and_then(eval);
     match answer {
         Some(answer) if serde_json::to_writer(io::stdout().lock(), &answer).is_ok() => {
             ExitCode::SUCCESS

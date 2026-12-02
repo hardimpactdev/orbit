@@ -11,9 +11,11 @@ use App\Domain\Operations\OperationStatus;
 use App\Domain\Proof\ProofBatchProjection;
 use App\Domain\Proof\ProofCommandProjection;
 use App\Domain\Proof\ProofRunSettlement;
+use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskGroupStatus;
 use App\Infrastructure\AgentView\WebSocketClient;
 use App\Infrastructure\AgentView\WebSocketEndpoint;
+use App\Infrastructure\Proof\RustProofCommand;
 use App\Infrastructure\Swamp\SwampCommandStep;
 use App\Infrastructure\Swamp\SwampConnection;
 use App\Infrastructure\Swamp\SwampTerminalReadUnavailable;
@@ -34,7 +36,7 @@ uses(LazilyRefreshDatabase::class);
 const PROOF_RUN_ID = '6b69badf-4f06-4f2e-82d7-21b62c1f587a';
 
 /** The `proof.run` of the CLI with `$commands` runs, each as the Gateway records it at admission: a run in the copy its group owns. */
-function proofRuns(array $commands): array
+function proofRuns(array $commands, bool $pinParent = false): array
 {
     $host = Node::withoutEvents(fn (): Node => Node::query()->create([
         'name' => 'beast', 'status' => 'active', 'platform' => 'linux', 'architecture' => 'x86_64', 'public_ssh_host' => '10.44.0.11', 'public_ssh_port' => 22,
@@ -56,6 +58,7 @@ function proofRuns(array $commands): array
         $group->taskable()->associate($copy)->save();
         $file = 'swamp/proof/'.str_replace(':', '/', $command).'.cases.yaml';
         $run = Operation::query()->create(['kind' => 'proof.command', 'target_type' => 'task_group', 'target_id' => $group->id, 'node_id' => $host->id, 'status' => OperationStatus::Running,
+            ...($pinParent ? ['operation_version' => 1, 'parent_operation_id' => $proof->id] : []),
             'state' => ['swamp_run_id' => PROOF_RUN_ID], 'input' => [
                 'proof_operation_id' => $proof->id, 'commit' => str_repeat('a', 40), 'command' => $command, 'file' => $file, 'copy' => true,
                 'group_id' => $group->id, 'instance_id' => $copy->id, 'node_id' => $host->id,
@@ -499,6 +502,108 @@ function withProofSwamp(WebSocketClient $socket, Closure $read): void
     }
 }
 
+/** A started warm CI shard and the corresponding root history, with case assignments in native input order. */
+function proofBoundCommand(string $binary, string $status): array
+{
+    [$proof, [[$run]]] = proofRuns(['firewall:allow'], pinParent: true);
+    $batch = ['command' => $run->input['command'], 'file' => $run->input['file'], 'batch' => 'one', 'cases' => ['main', 'deny']];
+    $proof->update(['input' => [...$proof->input, 'ci_pool' => true, 'caller_node_id' => $run->node_id,
+        'runs' => [[...$proof->input['runs'][0], 'assignments' => [$batch]]], 'batches' => [$batch]]]);
+    $run->update(['started_at' => now()->subMinute(),
+        'input' => [...$run->input, 'ci_pool' => true, 'caller_node_id' => $run->node_id, 'assignments' => [$batch]],
+        'state' => [...$run->state, RustProofCommand::StateKey => ['rust-v1' => $binary]]]);
+    $commit = $run->input['commit'];
+    $history = ['id' => PROOF_RUN_ID, 'workflowName' => 'operation-proof-run-copy', 'status' => $status,
+        'startedAt' => now()->subMinute()->toISOString(), 'completedAt' => now()->toISOString(),
+        'inputs' => ['operation_id' => $run->id, 'kind' => $run->kind, 'node_id' => $run->node_id, 'intent' => [
+            'commit' => $commit, 'checkout' => ['commit' => $commit, 'container' => ['instance_id' => $run->input['instance_id']]],
+            'verifications' => [[...array_diff_key($batch, ['cases' => true]), 'case_ids' => $batch['cases'], 'step' => 'Prove assigned batches-0',
+                'group_id' => $run->target_id, 'instance_id' => $run->input['instance_id'], 'node_id' => $run->node_id]],
+        ]], 'jobs' => []];
+
+    return [$proof, $run, $history];
+}
+
+it('gives the bound reducer the complete native evidence and the completed batches PHP retained on interruption', function (): void {
+    Queue::fake();
+    $path = tempnam(sys_get_temp_dir(), 'proof-command-');
+    expect($path)->toBeString();
+    $oracle = var_export(base_path('app/Domain/Proof/'), true);
+    file_put_contents($path, '#!'.PHP_BINARY."\n<?php\n".'require '.$oracle.".'ProofVerdictLines.php';\n".'require '.$oracle.".'ProofShardVerdicts.php';\n".<<<'PHP'
+$request = json_decode(stream_get_contents(STDIN), true, flags: JSON_THROW_ON_ERROR);
+$report = base64_decode($request['report_base64'], true);
+if ($argv[1] !== 'proof:command-report' || $request['assignments'][0]['cases'] !== ['main', 'deny']
+    || strlen($report) <= 4096 || ! str_contains($report, '"id": "deny"') || substr_count($report, '"id": "main"') !== 1) {
+    exit(1);
+}
+echo json_encode(['operation' => $request['operation'], 'parent' => $request['parent'], 'run' => $request['run'],
+    'report_sha256' => hash('sha256', $report),
+    'verdict' => \App\Domain\Proof\ProofShardVerdicts::rows($request['assignments'], $report)], JSON_THROW_ON_ERROR);
+PHP);
+    chmod($path, 0700);
+    try {
+        [$proof, $run, $history] = proofBoundCommand($path, 'interrupted');
+        config(['proof.command_evaluator' => '/ignored-after-admission']);
+        $file = $run->input['file'];
+        $key = "firewall:allow\t{$file}\tone";
+        $run->update(['state' => [...$run->state, ProofBatchProjection::BatchReports => [$key => PROOF_PASSED."\n".PROOF_FAILED]]]);
+        $artifact = '9bbf19aa-d4a5-405e-9a43-901fb585a813';
+        $history['jobs'] = [['name' => 'prove', 'steps' => [['name' => 'Report', 'status' => 'succeeded', 'outputs' => [],
+            'dataArtifacts' => [['dataId' => $artifact, 'name' => 'result', 'version' => 1]]]]]];
+        $report = $key."\t".str_repeat(' ', 4300).'{"batch":"one","agent":null}'."\n".$key."\t".PROOF_PASSED;
+        $socket = proofSwampSocket([], [PROOF_RUN_ID => $history], [$artifact => ['stdout' => $report]]);
+        withProofSwamp($socket, function () use ($run): void {
+            $selector = app(DirectOperation::class)->definition('proof.command')['terminal_result'];
+            app(SwampCommandStep::class)->projectTerminal($run, ['id' => PROOF_RUN_ID], $selector);
+        });
+
+        expect($run->refresh()->status)->toBe(OperationStatus::Interrupted)->and($run->result['outcome'])->toBe('interrupted')
+            ->and(array_column($run->result['cases'], 'case'))->toBe(['main', 'deny'])
+            ->and(array_column($run->result['cases'], 'verdict'))->toBe(['passed', 'failed'])
+            ->and($proof->refresh()->error_code)->toBe('proof.cases_failed');
+        Queue::assertPushed(CancelProofGroup::class, 1);
+        unlink($path);
+
+        $replay = app(ProofCommandProjection::class)->apply($run, ['run_id' => PROOF_RUN_ID, 'status' => 'succeeded']);
+        expect($replay->sequence)->toBe($run->sequence)->and($replay->result)->toBe($run->result);
+        Queue::assertPushed(CancelProofGroup::class, 1);
+    } finally {
+        if (is_file($path)) {
+            unlink($path);
+        }
+    }
+});
+
+it('rejects mismatched native runs, assignments and parent membership before using the bound reducer', function (): void {
+    [$proof, $run, $history] = proofBoundCommand('/missing-fixture/command', 'succeeded');
+    $projection = app(ProofCommandProjection::class);
+    $valid = [...proofEnded('succeeded', [], PROOF_PASSED), 'native_run' => $history];
+    $foreign = $valid;
+    $foreign['native_run']['id'] = 'another-run';
+    expect(fn () => $projection->apply($run, $foreign))->toThrow(SwampTerminalReadUnavailable::class);
+    $foreign = $valid;
+    $foreign['native_run']['inputs']['intent']['verifications'][0]['case_ids'] = ['another-case'];
+    expect(fn () => $projection->apply($run, $foreign))->toThrow(SwampTerminalReadUnavailable::class);
+    $foreign = $valid;
+    unset($foreign['result']['report']);
+    expect(fn () => $projection->apply($run, $foreign))->toThrow(SwampTerminalReadUnavailable::class);
+    expect(fn () => $projection->apply($run, $valid))->toThrow(ResourceOperationException::class, 'The bound proof evaluator could not reduce the assigned report.');
+    $proof->update(['input' => [...$proof->input, 'runs' => []]]);
+    expect(fn () => $projection->apply($run, $valid))->toThrow(SwampTerminalReadUnavailable::class);
+    expect($run->refresh()->status)->toBe(OperationStatus::Running)->and($run->result)->toBeNull();
+});
+
+it('keeps workspace mismatch in PHP for a bound shard', function (): void {
+    Queue::fake();
+    [, $run, $history] = proofBoundCommand('/missing-fixture/command', 'failed');
+    $data = [...proofEnded('failed', proofWorkspaceSteps(str_repeat('b', 40))), 'native_run' => $history];
+    $result = app(ProofCommandProjection::class)->apply($run, $data);
+
+    expect($result->error_code)->toBe(ProofCommandProjection::WorkspaceCommitMismatch)
+        ->and($result->result['workspace'])->toBe(['expected' => str_repeat('a', 40), 'found' => str_repeat('b', 40)]);
+    Queue::assertPushed(CancelProofGroup::class, 1);
+});
+
 describe('a run that ends at its budget', function (): void {
     /** The report of a batch child, as `proof-fleet-verify` ends with it and the reader captures it. */
     $child = static fn (string $batch, string $lines): array => [
@@ -558,7 +663,8 @@ describe('a run that ends at its budget', function (): void {
         $file = 'swamp/proof/firewall/allow.cases.yaml';
         $batches = [['command' => 'firewall:allow', 'file' => $file, 'batch' => 'one', 'cases' => ['main']],
             ['command' => 'firewall:allow', 'file' => $file, 'batch' => 'two', 'cases' => ['deny']]];
-        $run->forceFill(['input' => [...$run->input, 'ci_pool' => true, 'assignments' => $batches, 'run_budget_seconds' => 600], 'started_at' => now()->subSeconds(601)])->save();
+        $run->forceFill(['input' => [...$run->input, 'ci_pool' => true, 'assignments' => $batches, 'run_budget_seconds' => 600], 'started_at' => now()->subSeconds(601),
+            'state' => [...$run->state, RustProofCommand::StateKey => ['rust-v1' => '/missing-fixture/command']]])->save();
         $proof->update(['input' => [...$proof->input, 'selected_commands' => ['firewall:allow'], 'batches' => $batches]]);
         app(ProofBatchProjection::class)->applyChild($run, ...$child('one', PROOF_PASSED));
 

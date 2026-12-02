@@ -10,7 +10,9 @@ use App\Domain\Operations\DirectOperationStartRefusal;
 use App\Domain\Operations\DirectOperationTimeout;
 use App\Domain\Operations\DirectOperationWorkflowInput;
 use App\Domain\Operations\OperationStore;
+use App\Infrastructure\Proof\RustProofCommand;
 use App\Infrastructure\Swamp\NativeRunResult;
+use App\Infrastructure\Swamp\SwampTerminalReadUnavailable;
 use App\Jobs\Proof\CancelProofGroup;
 use App\Models\Operation;
 use App\Support\ValidatedData;
@@ -80,14 +82,21 @@ final readonly class ProofCommandProjection implements DirectOperationProjection
             if ($status === 'interrupted') {
                 $report = self::recordedReport($operation, $report);
             }
-            $verdicts = ProofShardVerdicts::rows(ProofBatchPlan::stored($input['assignments'] ?? [['command' => $input['command'], 'file' => $input['file'], 'batch' => '']]), $report);
+            $assignments = ProofBatchPlan::stored($input['assignments'] ?? [['command' => $input['command'], 'file' => $input['file'], 'batch' => '']]);
+            // A failed checkout check proves no case. PHP records the validated expected and found commits.
+            $workspace = $status === 'failed' ? self::workspace($input, $native) : null;
+            $bound = array_key_exists(RustProofCommand::StateKey, $operation->state ?? []);
+            if ($bound && ! is_string($native['report'] ?? null) && ($status === 'succeeded' || array_key_exists('report', $native))) {
+                throw new SwampTerminalReadUnavailable;
+            }
+            $verdicts = $bound && $workspace === null && (is_string($native['report'] ?? null) || $report !== '')
+                ? RustProofCommand::reduce($operation, $data, $assignments, $report, $status)
+                : ProofShardVerdicts::rows($assignments, $report);
             if (in_array($status, ['succeeded', 'failed'], true)) {
                 $passed = $status === 'succeeded' && ProofVerdicts::passed($verdicts['cases']);
                 $data['status'] = $passed ? 'succeeded' : 'failed';
                 $data['error_code'] = $passed ? null : ($verdicts['ran'] ? 'proof.cases_failed' : self::RunFailed);
             }
-            // The copy's workspace was not at the commit under proof, so no case ran: the code and both commits say what to fix.
-            $workspace = $status === 'failed' ? self::workspace($input, $native) : null;
             if ($workspace !== null) {
                 $data['error_code'] = self::WorkspaceCommitMismatch;
             }

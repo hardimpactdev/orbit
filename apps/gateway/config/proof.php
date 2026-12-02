@@ -14,6 +14,8 @@ return [
     'equal_base_evaluator' => env('ORBIT_PROOF_EQUAL_BASE_EVALUATOR', ''),
     // Private terminal-report evaluator for standalone Proof Verify. Empty selects PHP for new admissions.
     'verify_evaluator' => env('ORBIT_PROOF_VERIFY_EVALUATOR', ''),
+    // Private assigned-report reducer for warm CI shards. Empty selects PHP for new admissions.
+    'command_evaluator' => env('ORBIT_PROOF_COMMAND_EVALUATOR', ''),
     // The Project whose task groups carry a proof: the nested-fleet Project of the Orbit container. Each run is a copy of its default.
     'project' => 78,
     // One copy's peak memory in bytes, with room above the measured peak. A copy goes on a Node only when the Node's MemAvailable

@@ -51,6 +51,8 @@ For the Proof Run spike, set `ORBIT_PROOF_EQUAL_BASE_EVALUATOR` to an absolute p
 
 For standalone Proof Verify in the development spike, set `ORBIT_PROOF_VERIFY_EVALUATOR` to the matched binary's absolute path. PHP binds it with the Operation and passes the complete terminal report from the bound native workflow over private stdin. Swamp runs the proof, and PHP owns native reads, cancellation and terminal writes. Clearing the setting selects PHP for new requests. Keep the bound binary available while the admitted proofs settle.
 
+For Proof Command in the development spike, set `ORBIT_PROOF_COMMAND_EVALUATOR` to the matched binary's absolute path. During ordinary Proof Run admission, PHP binds it to a shard of a CI caller when the shard takes an existing warm proof copy. The evaluator receives the ordered assignments and the captured terminal report over private stdin, including completed batch evidence PHP retained on interruption. PHP owns the native workflow, terminal writes and teardown. Clearing the setting selects PHP for new shards. Keep the bound binary available while the admitted shards settle.
+
 ## Activity routing in the development spike
 
 Set `ORBIT_RUST_ACTIVITY_SOCKET` in the disposable PHP Gateway to the private Unix socket that the Rust listener opens with `SPIKE_ACTIVITY_SOCKET`. Rebuild the Laravel configuration cache and reload the web workers. Both `activity:list` and `activity:show` then use Rust over the ordinary Gateway address, including calls from the CLI and both MCP dispatchers.
