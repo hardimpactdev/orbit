@@ -1,7 +1,7 @@
 sequenceDiagram
-  %% Optimized draft from NativeSchedules::disable at PHP/docs 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4. The synchronous Swamp control dependency blocks a Swamp-independent port.
-  %% Phase 1 review against origin/main f9f06d2cb1. See schedule-runtime-r2-4225/phase-1-brief.md for selection gates.
-  %% status: draft
+  %% Node-owned Rust candidate keeps Swamp as the owner of the persisted override and live scheduler.
+  %% Reviewed against NativeSchedules::disable and ScheduleTargetResolver at origin/main f9f06d2cb1.
+  %% status: reviewed
   %% command: schedule:disable
   %% kind: schedule.disable
   autonumber
@@ -11,7 +11,7 @@ sequenceDiagram
   %% lane SW icon=workflow pill=control tone=green
   participant CLI as CLI / MCP<br/>orbit · MCP tools
   participant GW as Gateway<br/>Laravel API
-  participant R as Rust Gateway<br/>proposed handler
+  participant R as Rust Gateway<br/>Node-owned handler
   participant SW as Swamp serve<br/>trigger control
   CLI->>GW: schedule:disable SCHEDULE<br/>Schedule UUID
   %%> Command:
@@ -25,17 +25,17 @@ sequenceDiagram
   %%> - A matching authorized keyed replay returns the prior Operation before redoing the effect. A conflicting key keeps its stock refusal.
   GW->>R: Pass authorized disable<br/>within the public request
   %%> When:
-  %%> - This handoff is proposed for a selected Rust handler with the same synchronous control capability. PHP retains the ordinary ingress and response contract.
+  %%> - The opt-in Rust handoff covers Node-owned Schedules. Instance-owned Schedules continue through PHP. PHP retains the ordinary ingress, version selection and response contract.
   Note over R: Check trigger and target<br/>active native Schedule
   %%> Requirements:
-  %%> - Require `trigger=swamp` and active lifecycle status. Resolve the stock Placement, including the settled Instance and eligible Linux Node checks, and require it to match the recorded host Node.
+  %%> - Require `trigger=swamp` and active lifecycle status. Require an active Linux Node with a WireGuard address and match the recorded host Node. Instance placement and migration checks are handled by PHP on the Instance-owned path.
   %%> - Capture the public intent from the existing record before changing it, including the prior desired state and the command hash and secret reference.
   alt Eligible Schedule
     R->>SW: Remove cron override<br/>workflow.trigger.remove
     %%> How:
-    %%> - The required effect is one authenticated Swamp WebSocket request with `workflowName: schedule-<uuid>`. Swamp owns both the persisted serve override and registration with its live scheduler.
+    %%> - The pinned Swamp CLI sends one authenticated remote control request with `workflowName: schedule-<uuid>`. Swamp owns both the persisted serve override and registration with its live scheduler.
     %%> - An unkeyed repeat or an active native copy with no published workflow still sends the same remove. The workflow has no built-in schedule to resume.
-    %%> - PHP starts zero disable runs and uses zero signed executor orders and receipts. Select a native candidate only after its due owner can withdraw the effective trigger and reject stale claims.
+    %%> - PHP starts zero disable runs and uses zero signed executor orders and receipts. Swamp continues to own admission of due fires.
     alt Serve confirms or override absent
       SW-->>R: Removal accepted<br/>correlated reply or not_found
       %%> Result:
@@ -43,7 +43,7 @@ sequenceDiagram
       %%> - Keep the existing workflow, vault command copy and Schedule identity. The stock client accepts `not_found` as done and sends no extra readback.
       Note over R: Record result and state<br/>one Gateway transaction
       %%> Result:
-      %%> - Record a `succeeded` `schedule.disable` Operation with `result.ready=true`, the owning target and the pre-change intent. Then set `desired_timer_state=disabled` and emit the Schedule update in the same transaction.
+      %%> - Record a `succeeded` `schedule.disable` Operation with `result.ready=true`, the owning target and the pre-change intent. Then set `desired_timer_state=disabled` in the same SQLite transaction. The PHP front door emits the Schedule update after the committed response.
       R-->>GW: Return ended Operation<br/>succeeded · ready=true
       %%> Returns:
       %%> - The trigger reply precedes the transaction, and the transaction commits before the response. A terminal Operation exists on the ordinary success path without a queued disable job.

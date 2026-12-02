@@ -36,6 +36,10 @@ up)
     if HPID=$(holder_pid); then die "fixture $NAME is still up"; fi
     [[ -e $E ]] && mv "$E" "$E.old-$(date +%s)"
     mkdir -p "$E" && chmod 0711 "$E" || die "cannot make $E"
+    case ${FX_FIREWALL_PARITY_BACKEND:-} in
+        ''|php|rust) ;;
+        *) die "unknown firewall parity backend" ;;
+    esac
     cp "$A/gateway.sqlite" "$E/gateway.sqlite" && sqlite3 "$E/gateway.sqlite" <"$HERE/fixtures.sql" || die "database"
     mkdir -m 0700 "$E/keys" "$E/nats"
     # A test key of this fixture only: the Gateway's libsodium secret key and the public half the executor pins.
@@ -47,6 +51,7 @@ up)
 export DB_DATABASE=$E/gateway.sqlite SPIKE_NATIVE_DB=$E/native.sqlite B=${FX_GATEWAY_BIN:-$A/orbit-gateway-laravel-rust-queue}
 export SPIKE_PKG_ROOT=$A/pkg-root SPIKE_NATS_BIN=$A/nats-server SPIKE_AGENT_BIN=$A/orbit-agent SPIKE_TARGET_SCRIPT=$HERE/target.sh
 export SPIKE_HTTP_HOST=127.0.0.1 SPIKE_HTTP_PORT=18431 ORBIT_ENGINE_KINDS=firewall.allow,firewall.deny,firewall.remove
+export FX_FIREWALL_PARITY_BACKEND=${FX_FIREWALL_PARITY_BACKEND:-}
 export ORBIT_HOME=$E
 # The bus of this fixture runs, so the Gateway role intends its NATS port, as PHP decides from a configured seed
 # (GatewayBus::enabled). The spike connects with SPIKE_NATS_URL; this value is read only for that decision.

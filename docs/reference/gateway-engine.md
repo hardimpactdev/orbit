@@ -722,6 +722,8 @@ Because the PHP client only answers server pings while reading, `EngineBus::clie
 
 In a development Gateway, set `ORBIT_RUST_<FAMILY>_SOCKET` to select a private listener for routes with that family’s middleware. For example, `ORBIT_RUST_DATABASE_USER_SOCKET` selects the backend for Database user routes independently of Database connections and servers. Empty sockets select PHP. The public Gateway checks the caller and forwards accepted requests over the private Unix socket. It returns HTTP 503 when the selected listener is unavailable. Each listener serves the method, request media type, and response contract of its attached routes.
 
+On a development Gateway, `ORBIT_RUST_ROUTE_SOCKET` selects Rust admission and execution for three private Route mutations. The handler accepts creation of a new root Route, an in-TLD hostname change of a published root Route, and withdrawal of a published secondary Route. These scopes use a single development Instance and its serving Node. The Gateway keeps Route list, show and target changes on their PHP handlers. Requests outside the selected mutation's scope return HTTP 422.
+
 Set `ORBIT_RUST_ENGINE_SOCKET` to the worker's socket for Operations admitted with `state.engine.owner = rust`. The PHP consumer forwards their events and receipts to that worker and acknowledges each delivery after the worker confirms its transition. The stored owner continues to govern in-flight work after the public family switch changes. The Rust worker reads the Operation kind from its stored row and dispatches to the family’s registered handler. An unregistered Rust-owned kind returns an error so JetStream can retry the delivery.
 
 ### Where the consumer runs
