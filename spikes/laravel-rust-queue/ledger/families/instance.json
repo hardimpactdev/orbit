@@ -6,7 +6,8 @@
       "blockers": [
         "App-prod publisher with staged Caddy validation and exact inode promotion, scoped production environment and credential custody, member and root-mount qualification, recursive submodule and origin observations, optional SQLite and Vite+ contracts.",
         "Isolated stock fixture driver pending.",
-        "Task-check CI planner has no spikes/ source-root mapping."
+        "Task-check CI planner has no spikes/ source-root mapping.",
+        "Phase 2 contract and runtime audit: spikes/laravel-rust-queue/instance-create-register/phase-2-audit.md"
       ],
       "chart": {
         "approved_at": "2026-12-02T13:25:56Z",
@@ -22,7 +23,7 @@
       "implementation": {
         "commit": null,
         "missing_primitives": [
-          "App-prod publisher with staged Caddy validation and exact inode promotion, scoped production environment and credential custody, member and root-mount qualification, recursive submodule and origin observations, optional SQLite and Vite+ contracts."
+          "Production publisher with as-caddy validation of the staged candidate and promotion of that exact inode, with stock reload failure handling. Complete the bound member root-mount observation, recursive submodule checkout and origin verification, and qualify private production environment and credential delivery on app-prod. SQLite backup/install and Vite+ install/inventory are separate branches."
         ],
         "rust_modules": [],
         "status": "blocked",
@@ -305,7 +306,8 @@
     },
     "instance.finalize": {
       "blockers": [
-        "The disposable fixture driver must be implemented and staged under the shared fleet lock."
+        "The disposable fixture driver must be implemented and staged under the shared fleet lock.",
+        "Phase 2 contract and runtime audit: spikes/laravel-rust-queue/instance-create-register/phase-2-audit.md"
       ],
       "chart": {
         "approved_at": "2026-12-02T13:27:43Z",
@@ -321,8 +323,7 @@
       "implementation": {
         "commit": null,
         "missing_primitives": [
-          "Atomic guest Git rename bound to the source branch",
-          "Guest hosts editing with first-match/prepend semantics"
+          "Guest branch mutation that renames the reserved source branch at the same commit, accepts HEAD already on the destination and refuses other HEAD states. Guest hosts edit that replaces the first matching `127.0.1.1` line, keeps later matches and prepends when absent."
         ],
         "rust_modules": [],
         "status": "blocked",
@@ -429,7 +430,8 @@
       "blockers": [
         "Fresh image launch and runtime preparation, exact checkout transfer and comparison, identity-bound retention and recovery, validated forward and reverse publication. Non-default agent/T3 registration requires independent qualification.",
         "Isolated stock fixture driver pending.",
-        "Task-check CI planner has no spikes/ source-root mapping."
+        "Task-check CI planner has no spikes/ source-root mapping.",
+        "Phase 2 contract and runtime audit: spikes/laravel-rust-queue/instance-create-register/phase-2-audit.md"
       ],
       "chart": {
         "approved_at": "2026-12-02T13:25:56Z",
@@ -445,7 +447,7 @@
       "implementation": {
         "commit": null,
         "missing_primitives": [
-          "Fresh image launch and runtime preparation, exact checkout transfer and comparison, identity-bound retention and recovery, validated forward and reverse publication. Non-default agent/T3 registration requires independent qualification."
+          "Fresh Incus image launch and the guest runtime preparation it selects. Exact host-to-guest checkout transfer and verification of Git common/worktree state, stash reflog, index, untracked and ignored entries. Identity-bound atomic retirement of the old checkout and safe recovery, plus validated forward and reverse publication."
         ],
         "rust_modules": [],
         "status": "blocked",
@@ -552,7 +554,9 @@
       ]
     },
     "instance.register": {
-      "blockers": [],
+      "blockers": [
+        "Phase 2 contract and runtime audit: spikes/laravel-rust-queue/instance-create-register/phase-2-audit.md"
+      ],
       "chart": {
         "approved_at": "2026-12-02T13:27:43Z",
         "approved_by": "delegated-parent",
@@ -567,7 +571,7 @@
       "implementation": {
         "commit": null,
         "missing_primitives": [
-          "In-place group/mode convergence preserving inode and hard links"
+          "Metadata-only convergence on the existing regular file, requiring the admitted account as owner, updating group to `orbit-env` and mode to `0640` on the same inode, and verifying the live entry and metadata without reading or carrying file content. Preserve bytes, UID and hard links."
         ],
         "rust_modules": [],
         "status": "blocked",
@@ -579,12 +583,12 @@
       "swamp_proofs": [
         {
           "case_id": "instance-register-stock",
-          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/register/evidence/stock.json",
-          "notes": "Live stock PHP baseline passed using a private database and a namespaced Linux guest with an overlay root. Cleanup verified zero leftovers.",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/register/evidence/phase-2-stock.json",
+          "notes": "Live stock PHP baseline rerun passed, preserving .env inode, UID, hard link and bytes while converging group and mode. Cleanup verified zero leftovers.",
           "php_vs_rust_parity": false,
-          "run_id": "e90f7857-8fcf-4ed3-adc8-936bf61a0067",
+          "run_id": "dfea4a8f-b7a3-4726-912b-27d987fdf51e",
           "verdict": "passed",
-          "verified_at": "2026-12-02T14:16:40Z",
+          "verified_at": "2026-12-02T14:38:57Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/register/proof.yaml"
         }
       ]
@@ -593,7 +597,8 @@
       "blockers": [
         "PostgreSQL catalog availability read and OID/name-matched fence clearance transaction; staged Caddy validation and exact promotion for general publication.",
         "Isolated stock fixture driver pending.",
-        "Task-check CI planner has no spikes/ source-root mapping."
+        "Task-check CI planner has no spikes/ source-root mapping.",
+        "Phase 2 contract and runtime audit: spikes/laravel-rust-queue/instance-create-register/phase-2-audit.md"
       ],
       "chart": {
         "approved_at": "2026-12-02T13:25:56Z",
@@ -609,7 +614,7 @@
       "implementation": {
         "commit": null,
         "missing_primitives": [
-          "PostgreSQL catalog availability read and OID/name-matched fence clearance transaction; staged Caddy validation and exact promotion for general publication."
+          "Typed catalog read of all admitted names and `datallowconn` before publication. After publication, a transaction that repeats availability checks and clears only journal rows matching the admitted live database names and OIDs. General Route publication also requires staged Caddy validation and exact promotion."
         ],
         "rust_modules": [],
         "status": "blocked",
@@ -720,7 +725,8 @@
       "blockers": [
         "TLS-bound Incus remote management, remote volume and instance push/refresh with remapped devices, and snapshot rename preserving creation time.",
         "Isolated stock fixture driver pending.",
-        "Task-check CI planner has no spikes/ source-root mapping."
+        "Task-check CI planner has no spikes/ source-root mapping.",
+        "Phase 2 contract and runtime audit: spikes/laravel-rust-queue/instance-create-register/phase-2-audit.md"
       ],
       "chart": {
         "approved_at": "2026-12-02T13:25:56Z",
@@ -736,7 +742,7 @@
       "implementation": {
         "commit": null,
         "missing_primitives": [
-          "TLS-bound Incus remote management, remote volume and instance push/refresh with remapped devices, and snapshot rename preserving creation time."
+          "WireGuard-addressed Incus remote with pinned TLS identity, remote volume push/refresh followed by remote stopped-instance push/refresh into the destination project with remapped NIC and volume devices, and per-resource snapshot rename preserving creation time."
         ],
         "rust_modules": [],
         "status": "blocked",
@@ -849,7 +855,8 @@
     "instance.start": {
       "blockers": [
         "The disposable fixture driver must be implemented and staged under the shared fleet lock.",
-        "Stock proof needs a disposable tunnel-ready kept-fleet seed and nested-fleet Incus project on nested-app-dev."
+        "Stock proof needs a disposable tunnel-ready kept-fleet seed and nested-fleet Incus project on nested-app-dev.",
+        "Phase 2 contract and runtime audit: spikes/laravel-rust-queue/instance-create-register/phase-2-audit.md"
       ],
       "chart": {
         "approved_at": "2026-12-02T13:23:06Z",
@@ -865,12 +872,10 @@
       "implementation": {
         "commit": null,
         "missing_primitives": [
-          "Guarded stopped-guest preboot writes and guards",
-          "Bounded guest boot-link enumeration",
-          "Guest unit read with both ActiveState and Job"
+          "Guarded stopped-guest server drop-in install before boot, conditional root growth and effective egress-device checks. Bounded guest enumeration of installed Process boot links. Same-read systemd `ActiveState=active` and empty `Job` on each applicable unit."
         ],
         "rust_modules": [],
-        "status": "not_started",
+        "status": "blocked",
         "uses_laravel_rust_012": false,
         "uses_orbit_nats": false
       },
@@ -935,7 +940,8 @@
       "blockers": [
         "Git-aware overlay/exclusions and private transport, identity-bound discard and retirement, selected setup runner, staged Caddy validation and exact promotion. Published native Schedules require Swamp lifecycle support.",
         "Isolated stock fixture driver pending.",
-        "Task-check CI planner has no spikes/ source-root mapping."
+        "Task-check CI planner has no spikes/ source-root mapping.",
+        "Phase 2 contract and runtime audit: spikes/laravel-rust-queue/instance-create-register/phase-2-audit.md"
       ],
       "chart": {
         "approved_at": "2026-12-02T13:25:56Z",
@@ -951,7 +957,7 @@
       "implementation": {
         "commit": null,
         "missing_primitives": [
-          "Git-aware overlay/exclusions and private transport, identity-bound discard and retirement, selected setup runner, staged Caddy validation and exact promotion. Published native Schedules require Swamp lifecycle support."
+          "Git-aware archive of working tree, common Git dir and worktree-specific metadata with the stock exclusions. Private authenticated cross-Node archive delivery. Path/device/inode-bound destination discard and source retirement. Selected setup commands bound to the destination account, directory and deadline. Validated destination publication."
         ],
         "rust_modules": [],
         "status": "blocked",
@@ -1050,5 +1056,5 @@
   },
   "owner_instance": "mig-instance-fleet",
   "schema_version": 1,
-  "updated_at": "2026-12-02T14:23:21Z"
+  "updated_at": "2026-12-02T14:38:57Z"
 }
