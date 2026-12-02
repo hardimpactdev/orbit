@@ -22,3 +22,12 @@ swamp workflow run app-create-serves-key --input root=/home/orbit/wcr2 --input o
 ```
 
 The observation proves that the new key receives a real signed event after Reverb reports the admitted revision on the established boot. The probe reads the new credential in memory with the stock PHP model and scans the observed public responses, Activity, notices and logs for the two sensitive values. The control socket stays open across admission and receives both signed events. The fixture counts attachment SELECTs through database listeners and records runtime reports, signed notices and engine traffic separately. Cleanup removes both disposable apps and waits for Reverb to report the cleanup revision. [Native workflow](workflow-app-create-serves-key.yaml)
+
+## Beast result
+
+| Admission owner | Native run | Fresh attachment SELECTs | Fresh private exchanges | PHP relay claims |
+| --- | --- | ---: | ---: | ---: |
+| Stock PHP | `c37f0fd2-117f-47e8-a03a-b4727b8b918a` | 1 | 0 | 0 |
+| Candidate Rust | `afc744a7-b458-4ddd-8d84-fc9dbc9a5e8f` | 0 | 1 | 1 |
+
+Both legs returned 202 and reported `succeeded` with `backend=applied` after the established Reverb boot reported revision 4. The new key and original control socket received signed events. An unknown key failed with Pusher error and close code 4001 before establishing a session. The exact replay kept both receipt IDs, and a fresh key for the same name returned stock 422 without a second mutation. Both cleanup assertions passed. [Native history and exact pins](evidence.json)
