@@ -16,6 +16,7 @@
 
 mod activity_http;
 mod activity_list;
+mod analytics_disable_r2;
 mod engine;
 mod engine_worker;
 mod firewall;
@@ -427,12 +428,14 @@ fn main() -> ExitCode {
     let activity_socket = std::env::var_os("SPIKE_ACTIVITY_SOCKET");
     let firewall_socket = std::env::var_os("SPIKE_FIREWALL_SOCKET");
     let route_socket = std::env::var_os("SPIKE_ROUTE_SOCKET");
-    if serving && [&activity_socket, &firewall_socket, &route_socket].into_iter().filter(|s| s.is_some()).count() > 1 {
+    let analytics_disable_socket = std::env::var_os("SPIKE_ANALYTICS_DISABLE_SOCKET");
+    if serving && [&activity_socket, &firewall_socket, &route_socket, &analytics_disable_socket].into_iter().filter(|s| s.is_some()).count() > 1 {
         eprintln!("configure one family socket per serve process");
         return ExitCode::FAILURE;
     }
     let private_activity = serving && activity_socket.is_some();
     let private_route = serving && route_socket.is_some();
+    let private_analytics_disable = serving && analytics_disable_socket.is_some();
     let app = Application::configure()
         // laravel-rust reads Laravel's variable names (LOG_CHANNEL, DB_*, REDIS_*, QUEUE_CONNECTION) with its own
         // allowed values, so the Gateway's environment (LOG_CHANNEL=single) stops it booting. Start from an empty
@@ -466,6 +469,12 @@ fn main() -> ExitCode {
                 routing.routes(|route| {
                     route.post("/engine/event", engine_worker::event);
                     route.post("/engine/receipt", engine_worker::receipt);
+                });
+                return;
+            }
+            if private_analytics_disable {
+                routing.api(|route| {
+                    route.post("/v1/analytics-disable-r2", analytics_disable_r2::admit);
                 });
                 return;
             }
@@ -517,7 +526,7 @@ fn main() -> ExitCode {
         }
         return firewall_ingress::serve(app.try_create().map_err(std::io::Error::other), std::path::Path::new(&path), false);
     }
-    if serving && let Some(path) = activity_socket.or(firewall_socket).or(route_socket) {
+    if serving && let Some(path) = activity_socket.or(firewall_socket).or(route_socket).or(analytics_disable_socket) {
         return firewall_ingress::serve(app.try_create().map_err(std::io::Error::other), std::path::Path::new(&path), true);
     }
     app.run()

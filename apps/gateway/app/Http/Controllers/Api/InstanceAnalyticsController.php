@@ -7,6 +7,7 @@ namespace App\Http\Controllers\Api;
 use App\Actions\Analytics\RecordAnalyticsIntentAction;
 use App\Actions\Analytics\ShowInstanceAnalyticsAction;
 use App\Actions\Analytics\ShowInstanceAnalyticsStatsAction;
+use App\Actions\Analytics\StartRustAnalyticsDisableAction;
 use App\Data\Analytics\InstanceAnalyticsData;
 use App\Data\Operations\OperationData;
 use App\Http\Authorization\RequiresNodeAccess;
@@ -38,9 +39,13 @@ final class InstanceAnalyticsController extends Controller
     }
 
     #[StartsOperation('analytics.disable')]
-    public function disable(Request $request, Instance $instance, RecordAnalyticsIntentAction $action): JsonResponse
-    {
-        $operation = $action->execute($instance, false);
+    public function disable(
+        Request $request,
+        Instance $instance,
+        RecordAnalyticsIntentAction $action,
+        StartRustAnalyticsDisableAction $rust,
+    ): JsonResponse {
+        $operation = $rust->execute($request, $instance) ?? $action->execute($instance, false);
 
         return response()->json(['data' => OperationData::fromModel($operation)->toArray(), 'meta' => ['request_id' => $request->attributes->getString('orbit.request_id')]], 202);
     }
