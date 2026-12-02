@@ -1,0 +1,112 @@
+import json
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+
+def require(condition, label):
+    if not condition:
+        raise RuntimeError(label)
+
+
+def observe():
+    raw = subprocess.check_output(["php", str(bundle / "fixture.php"), "observe", case])
+    return json.loads(raw)
+
+
+def request(method, path, body=None, key=None):
+    headers = {"Accept": "application/json"}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    if key is not None:
+        headers["Idempotency-Key"] = key
+    req = urllib.request.Request(
+        "http://127.0.0.1:18431/api/v1/" + path,
+        headers=headers,
+        data=None if body is None else json.dumps(body).encode(),
+        method=method,
+    )
+    try:
+        response = urllib.request.urlopen(req, timeout=5)
+    except urllib.error.HTTPError as error:
+        response = error
+    with response:
+        payload = json.load(response)
+        return response.status, payload
+
+
+def exercise(method, path, body, expected_target, expected_result):
+    before = observe()
+    key = f"php-baseline-{len(before['operations'])}"
+    started = time.monotonic_ns()
+    status, payload = request(method, path, body, key)
+    elapsed_ms = (time.monotonic_ns() - started) // 1_000_000
+    require(status == 202, f"admission HTTP {status}, error {payload.get('error', {}).get('code')}")
+    receipt = payload["data"]
+    after = observe()
+    operation = after["operations"][-1]
+    require(len(after["operations"]) == len(before["operations"]) + 1, "one new Operation")
+    require(operation["kind"] == receipt["kind"] == "node." + case, "Operation kind")
+    require(operation["status"] == receipt["status"] == "succeeded", "immediate terminal success")
+    require(operation["id"] == receipt["id"], "stored receipt ID")
+    require(operation["result"] == receipt["result"], "stored receipt result")
+    require(after["neighbor"] == before["neighbor"], "unrelated assignment and setting")
+    require(not operation["native_run"], "no product Swamp run")
+    require(after["jobs"] == after["engine_steps"] == 0, "no queued or engine work")
+
+    expected = expected_target(after["target"])
+    require(after["target"] == expected, "persisted target effects")
+    result = expected_result(after["target"])
+    require(receipt["result"] == result, "receipt projection")
+
+    replay_status, replay = request(method, path, body, key)
+    require(replay_status == 202 and replay["data"] == receipt, "keyed replay")
+    require(observe() == after, "replay preserved persisted state")
+    return {
+        "http": status, "terminal": operation["status"], "operation_id": operation["id"],
+        "elapsed_ms": elapsed_ms, "replay": True, "before": before["target"],
+        "expected": expected, "observed": after["target"], "result": result,
+        "neighbor_unchanged": True, "product_swamp_run": False,
+        "queued_jobs": after["jobs"],
+        "engine_steps": after["engine_steps"],
+    }
+
+
+
+case = sys.argv[1]
+bundle = Path(sys.argv[2])
+initial = observe()["target"]
+node_id = initial["id"]
+path = f"nodes/{node_id}/roles"
+result = {"node_id": node_id, "role": "agent"}
+require(initial["assignment"] is None if case == "role_add" else
+        initial["assignment"]["status"] == "active", "initial assignment")
+
+if case == "role_add":
+    effects = [exercise(
+        "POST", path, {"role": "agent", "clients": ["codex"]},
+        lambda actual: {**initial, "assignment": {"id": actual["assignment"]["id"], "status": "active"},
+                        "clients": ["codex"]},
+        lambda actual: {**result, "role_added": True, "assignment_id": actual["assignment"]["id"]},
+    )]
+elif case == "role_converge":
+    effects = [exercise(
+        "POST", path, {"role": "agent", "converge_existing": True, "clients": clients},
+        lambda actual: {**initial, "clients": clients or None},
+        lambda actual: {**result, "clients": clients},
+    ) for clients in (["codex"], [])]
+elif case == "role_remove":
+    require(initial["primary_agent"] and initial["clients"] == ["claude"], "removal fixture")
+    effects = [exercise(
+        "DELETE", path + "/agent", {"force": True, "offline": False},
+        lambda actual: {**initial, "assignment": None, "clients": None, "primary_agent": False},
+        lambda actual: {**result, "assignment_id": initial["assignment"]["id"],
+                        "role_removed": True, "offline": False},
+    )]
+else:
+    raise RuntimeError("Unknown role case")
+
+print(json.dumps({"effects_verified": True, "effects": effects}, separators=(",", ":")))

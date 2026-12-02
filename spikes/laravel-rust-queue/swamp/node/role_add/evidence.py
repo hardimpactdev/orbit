@@ -1,0 +1,46 @@
+"""Project private Swamp history onto the fixture's public observations."""
+
+import json
+import sys
+import uuid
+from pathlib import Path
+
+
+def step(job_name, step_name):
+    job = next(item for item in run["jobs"] if item["name"] == job_name)
+    item = next(item for item in job["steps"] if item["name"] == step_name)
+    if job["status"] != "succeeded" or item["status"] != "succeeded":
+        raise RuntimeError(f"Swamp {job_name}/{step_name}: {item['status']}")
+    return item
+
+
+case, source = sys.argv[1:]
+run = json.loads(Path("run.json").read_text())
+if not run["jobs"]:
+    raise RuntimeError(f"Swamp returned zero jobs ({run.get('status')})")
+exercise = step("baseline", "exercise")
+effects_assertion = step("baseline", "effects")
+retire = step("cleanup", "retire")
+cleanup_assertion = step("cleanup", "retired")
+effects = json.loads(exercise["outputs"]["stdout"])
+cleanup = json.loads(retire["outputs"]["stdout"])
+if run["status"] != "succeeded" or effects["effects_verified"] is not True or cleanup != {"leftovers": 0}:
+    raise RuntimeError("Swamp verdict or fixture observations failed")
+
+print(json.dumps({
+    "case_id": f"node-{case.replace('_', '-')}-stock-php",
+    "operation": f"node.{case}",
+    "source_commit": source,
+    "php_owner": "stock",
+    "instance": "mig-node-tool",
+    "runner": "nested-gateway",
+    "workflow_id": str(uuid.UUID(run["workflowId"])),
+    "run_id": str(uuid.UUID(run["id"])),
+    "started_at": run["startedAt"],
+    "completed_at": run["completedAt"],
+    "duration_ms": run["duration"],
+    "status": run["status"],
+    "baseline": {"job": "baseline", "assert_step": effects_assertion["name"], "status": effects_assertion["status"]},
+    "cleanup": {"job": "cleanup", "assert_step": cleanup_assertion["name"], "status": cleanup_assertion["status"], **cleanup},
+    "effects": effects["effects"],
+}, indent=2, sort_keys=True))

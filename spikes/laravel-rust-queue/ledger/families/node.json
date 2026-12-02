@@ -185,7 +185,18 @@
       },
       "kind": "node.role_add",
       "stage": "approved",
-      "swamp_proofs": []
+      "swamp_proofs": [
+        {
+          "case_id": "node-role-add-stock-php",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/node/role_add/evidence/stock-php.json",
+          "notes": "Live stock PHP record-only baseline using a private loopback Gateway and SQLite. Swamp verified persisted role effects, keyed replay and fixture cleanup.",
+          "php_vs_rust_parity": false,
+          "run_id": "fd7c5eb2-ad31-4667-8b81-039462c39850",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:46:17.260Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/node/role_add/proof.yaml"
+        }
+      ]
     },
     "node.role_converge": {
       "blockers": [],
@@ -375,5 +386,5 @@
   },
   "owner_instance": "mig-node-tool",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:27:11Z"
+  "updated_at": "2026-12-02T13:46:17.260Z"
 }
