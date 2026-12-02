@@ -66,8 +66,8 @@ setup)
         sha256sum "$D/product-repo/workflows/workflow-operation-metrics-exporter-enable.yaml" >"$E/product-workflow.sha256"
     else
         cp "$base/candidate/ready.json" "$E/release.json"
-        cp "$base/candidate/source.json" "$E/source.json"
-        (cd "$release"; sha256sum --quiet -c ../source.sha256)
+        cp "$release/source.json" "$E/source.json"
+        (cd "$release"; sha256sum --quiet -c source.sha256)
         sha256sum "$release/apps/gateway/public/index.php" >"$E/gateway-front.sha256"
     fi
     setsid sudo -n systemd-run --quiet --scope --collect --unit="$unit"         unshare --net --pid --fork --mount-proc --kill-child "$tools/namespace" "$D"         </dev/null >"$E/scope.log" 2>&1 &
