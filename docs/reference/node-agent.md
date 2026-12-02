@@ -14,7 +14,7 @@ covers:
 
 # Node agent
 
-The agent binary also serves signed executor orders in a separate service mode. It verifies those orders with the pinned Gateway keys in the shared `orbit-nats` crate. [Executor actions](/reference/executor#action-primitives), including `incus.instance.ensure`, `config.apply`, a task copy's `git.fetch` and the read-only `instance.work_read` [signed read](/reference/executor#signed-reads), are not observer commands. The signed host action interface also supports [APT observations and conditional file actions](/reference/executor#conditional-files-and-apt-observations) and [host identity and network checks](/reference/executor#host-identity-and-network-checks).
+The agent binary also serves signed executor orders in a separate service mode. It verifies those orders with the pinned Gateway keys in the shared `orbit-nats` crate. [Executor actions](/reference/executor#action-primitives), including `incus.instance.ensure`, `config.apply`, a task copy's `git.fetch` and the read-only `instance.work_read` [signed read](/reference/executor#signed-reads), are not observer commands. The signed host action interface also supports [conditional APT changes](/reference/executor#conditional-apt-change), [APT observations and conditional file actions](/reference/executor#conditional-files-and-apt-observations) and [host identity and network checks](/reference/executor#host-identity-and-network-checks).
 
 The Gateway selects the [receipt-bound Tool and Router plans](/reference/gateway-engine#receipt-bound-tool-and-router-plans) only for Nodes whose executor reports the actions and optional inputs each plan uses.
 

@@ -64,6 +64,8 @@ Destructive commands ask for confirmation. The default answer is No. Declining, 
 
 A CI Node's [CI places](/reference/node-settings#ci-places) are set with `node:update --ci-places`. The Node setting `task_vms` and the image refresh hold are gone ([old paths](/reference/old-paths#task-vm-settings)).
 
+A request that prepares a new apps folder saves the path after the Operation verifies the folder's ownership and mode. [Apps-root settings](/reference/node-settings#set-the-apps-root)
+
 ## Repair managed state
 
 [`node:converge`](/cli/node/converge) repairs an active, managed Linux Node, including one that owns Instances. With no scope flag it applies Orbit's base and every recorded role. `--base` selects only the agent, CLI and Orbit-owned files and units; `--roles=a,b` selects the base plus those existing assignments. The two scope flags are mutually exclusive, and neither adds or removes a role. `--full` runs every phase, also a phase whose input did not change. There is no `--force` option.

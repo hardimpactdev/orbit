@@ -45,6 +45,7 @@ final readonly class NodeSettingsProjection implements DirectOperationProjection
             $code = $data['error_code'] = 'node.settings_root_failed';
             $data['status'] = $status->value;
         }
+
         return $this->settle($operation, $data, $status, $code);
     }
 

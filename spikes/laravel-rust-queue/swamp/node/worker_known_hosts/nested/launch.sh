@@ -57,6 +57,7 @@ if [[ $(<"$base/proof") == update ]]; then
     mount -t tmpfs -o mode=0755 node-update-fixture /mnt
     mkdir -m 0755 /mnt/fixture
     mkdir -p /etc/orbit/swamp-role-worker
+    runuser -u orbit -- bash -c 'read -r type key _ <"$1/host.pub"; printf "127.0.0.1 %s %s\n" "$type" "$key" >"$1/ssh/known_hosts"' _ "$base"
     install -o orbit -g orbit -m 0600 "$base/id" /etc/orbit/swamp-role-worker/ssh-identity
 fi
 cat >"$base/sshd.conf" <<SSHD
