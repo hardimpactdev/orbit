@@ -20,7 +20,7 @@ with sqlite3.connect(f'{path.as_uri()}?mode=ro', uri=True) as db:
         'insights': rows('SELECT * FROM task_insight_records WHERE task_id = ?', ids['group']),
         'activity': rows("SELECT command, status, request_id FROM activity_log WHERE command = 'task:cancel' ORDER BY id"),
         'counts': {table: db.execute(f'SELECT count(*) FROM {table}').fetchone()[0]
-                   for table in ('operation_steps', 'operation_engine_steps', 'jobs', 'rust_firewall_notices')},
+                   for table in ('task_workspace_operations', 'operation_engine_steps', 'jobs', 'rust_firewall_notices')},
     }
     if db.execute("SELECT 1 FROM sqlite_schema WHERE name = 'rust_task_cancel_effects'").fetchone():
         snapshot['effects_pending'] = db.execute('SELECT count(*) FROM rust_task_cancel_effects').fetchone()[0]
