@@ -33,7 +33,7 @@ base64 = "0.22"
 sha2 = "0.10"
 futures-util = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "sync"] }
-async-nats = { version = "=0.51.0", default-features = false, features = ["ring", "jetstream", "nuid", "server_2_14"] }
+async-nats = { git = "https://github.com/nats-io/nats.rs", rev = "5e7011dcf1afc1062b19fa4e0495506a00eb3eea", default-features = false, features = ["ring", "jetstream", "nuid", "server_2_14"] }
 
 [dev-dependencies]
 # Opens a sealed file.read answer in the read dispatch test.

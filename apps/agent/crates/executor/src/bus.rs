@@ -710,6 +710,7 @@ mod tests {
         ("firewall", &[
             "ufw.ensure_rule_tuple",
             "ufw.ensure_rule_fenced",
+            "ufw.ensure_rule_placed",
         ]),
         ("host", &[
             "account.ensure_assigned",
@@ -790,6 +791,7 @@ mod tests {
             "incus.instance.ensure_config",
             "incus.instance.read_devices",
             "incus.volume.ensure_take",
+            "incus.acl.ensure_etag",
         ]),
         ("proof", &[
         ]),

@@ -568,7 +568,8 @@ fn refuse_auto_remove(name: &str, container: &Found) -> Result<(), Failure> {
     Ok(())
 }
 
-fn invalid(detail: &str) -> Failure {
+/// An input the order does not admit.
+pub(crate) fn invalid(detail: &str) -> Failure {
     Failure::new("docker.input_invalid", detail)
 }
 
@@ -580,8 +581,8 @@ fn check(socket: Option<&str>, name: &str, timeout: u64, stop: Option<u64>) -> R
     Ok(())
 }
 
-/// The socket, the container name and the budget of an order.
-fn target(socket: Option<&str>, name: &str, timeout: u64) -> Result<(), Failure> {
+/// The socket, the resource name and the budget of an order.
+pub(crate) fn target(socket: Option<&str>, name: &str, timeout: u64) -> Result<(), Failure> {
     if let Some(socket) = socket {
         if !socket.starts_with('/') || socket.split('/').any(|part| part == "..") {
             return Err(invalid("socket"));
@@ -596,7 +597,8 @@ fn target(socket: Option<&str>, name: &str, timeout: u64) -> Result<(), Failure>
     Ok(())
 }
 
-fn system(socket: Option<&str>, timeout: u64) -> NodeSystem {
+/// The Docker Engine for one order, on its one deadline.
+pub(crate) fn system(socket: Option<&str>, timeout: u64) -> NodeSystem {
     NodeSystem::new(socket.unwrap_or(DEFAULT_SOCKET), Instant::now() + Duration::from_secs(timeout))
 }
 
@@ -638,7 +640,8 @@ fn inspect(docker: &NodeSystem, name: &str) -> Result<Option<Inspected>, Failure
     Ok(Some(found))
 }
 
-fn unexpected(url: &str, answer: &Answer) -> Failure {
+/// A Docker answer this primitive does not accept.
+pub(crate) fn unexpected(url: &str, answer: &Answer) -> Failure {
     let code = if answer.status == 408 { TIMEOUT } else { API_FAILED };
     Failure::new(code, format!("{url}: HTTP {} {}", answer.status, answer.body))
 }
