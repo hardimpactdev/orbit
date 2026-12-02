@@ -293,9 +293,17 @@ final readonly class TaskTurnProjection implements DirectOperationProjection, Di
             $actual = ['provider_instance' => $observed['provider_instance'], 'model' => $observed['model'],
                 ...($observed['effort'] !== null ? ['effort' => $observed['effort']] : [])];
         }
+        $model = $actual['model'] ?? $record->model;
         $record->update(['state' => $result['state'] ?? 'failed', 'error' => $result['error'] ?? null, 'observed_at' => now(), 'observation_error' => null,
             ...$actual,
-            ...ThreadUsage::turn($result['usage'] ?? null, $record->usage_revision, $record->usage_root_thread_id)]);
+            ...ThreadUsage::turn(
+                $result['usage'] ?? null,
+                $record->usage_revision,
+                $record->usage_root_thread_id,
+                $model,
+                app(ModelCostEstimators::class),
+                now()->utc(),
+            )]);
         if (isset($result['transcript'])) {
             // A user message keeps only its ID, author and time, also from a worker that still sends its text: the prompt stays out of the archive.
             app(ArchiveAgentTranscriptsAction::class)->record($record, array_map(static function (mixed $entry): array {

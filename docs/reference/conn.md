@@ -253,6 +253,16 @@ So children that arrive before their root get counted, and an agent thread that 
 
 An agent thread's `input_tokens` excludes the cache, as [task insights](/reference/tasks#task-insights) read it. A group's insights skip a child's tokens when the root of its family is in the same group, so each token counts once.
 
+### Model prices
+
+When a Conn usage push or a copy turn reports tokens without a provider `cost_usd`, the `conn` extension estimates an API-equivalent USD cost through the `App\Domain\Tasks\ModelCostEstimator` plug-in point. Provider-supplied costs (including `0`) are always kept as sent.
+
+List prices (USD per 1M tokens) live in the append-only, effective-dated `conn_model_prices` table (`model`, `effective_from` stored in UTC, `input`, `cached_input`, `cache_creation`, `output`, `source_url`), unique on `(model, effective_from)` and seeded with the fleet models' list prices. Operators with Gateway access list prices with `GET /api/v1/conn/model-prices` (`conn:model-price:list`, optional `?model=`) and append new effective-dated rows with `POST /api/v1/conn/model-prices` (`conn:model-price:create`; `effective_from` requires an explicit UTC offset, duplicates return `conn.model_price_exists` 409). Existing rows never change.
+
+Each accepted revision takes one Gateway timestamp and prices its token counts against the newest row at or before that timestamp: uncached input is `input_tokens - cached_input_tokens - cache_creation_tokens`, cache reads and writes use their own rates, and reasoning tokens are included in `output_tokens`.
+
+The estimate is then frozen on the stored row: identical replays keep the frozen value (including `null`), and a copy turn at an equal revision never reprices. If any used model has no price in effect, required splits are missing, cache exceeds input, or `conn` is disabled, the estimate is `null` (never `0`). A family sums each member's stored cost once, is `null` if any member with usage has no cost, and ignores zero-usage members.
+
 ## Tasks panel
 
 When the `tasks` extension is enabled, Conn reads tasks and detail snapshots via `GET /api/v1/conn/tasks` and `GET /api/v1/conn/tasks/{task}` and stays current through [task realtime events](/reference/events#tasks).

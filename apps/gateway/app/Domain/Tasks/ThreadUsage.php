@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Domain\Tasks;
 
 use App\Models\AgentThread;
+use DateTimeInterface;
 use Illuminate\Support\Facades\DB;
 
 /**
@@ -99,7 +100,7 @@ final readonly class ThreadUsage
                 if ($cost !== null) {
                     $cost += $member['cost_usd'];
                 }
-            } elseif ($member['tokens'] > 0) {
+            } elseif (self::hasSnapshotUsage($member)) {
                 $cost = null;
             }
         }
@@ -146,14 +147,85 @@ final readonly class ThreadUsage
     }
 
     /**
+     * Fills missing `cost_usd` on a snapshot (and its `by_model` entries) using the contributed {@see ModelCostEstimator}s at `$at`.
+     * Keeps any provider-supplied cost, including 0. Returns null for `cost_usd` whenever any used model has no price in effect,
+     * required splits are missing, or cache counts exceed input.
+     *
+     * @param  Snapshot  $snapshot
+     * @return Snapshot
+     */
+    public static function estimate(array $snapshot, ?string $model, ModelCostEstimators $estimators, DateTimeInterface $at): array
+    {
+        if ($snapshot['cost_usd'] !== null) {
+            return $snapshot;
+        }
+        if ($snapshot['by_model'] !== null && $snapshot['by_model'] !== []) {
+            $byModel = $snapshot['by_model'];
+            $total = 0.0;
+            $anyKnown = false;
+            $missingCost = false;
+            foreach ($byModel as $modelName => $entry) {
+                if ($entry['cost_usd'] !== null) {
+                    $total += (float) $entry['cost_usd'];
+                    $anyKnown = true;
+
+                    continue;
+                }
+                if (! self::hasModelUsage($entry)) {
+                    continue;
+                }
+                $estimated = $estimators->estimate(
+                    (string) $modelName,
+                    is_int($entry['input_tokens']) ? $entry['input_tokens'] : null,
+                    is_int($entry['cached_input_tokens']) ? $entry['cached_input_tokens'] : null,
+                    is_int($entry['cache_creation_tokens']) ? $entry['cache_creation_tokens'] : null,
+                    is_int($entry['output_tokens']) ? $entry['output_tokens'] : null,
+                    $at,
+                );
+                if ($estimated === null) {
+                    $missingCost = true;
+                } else {
+                    $byModel[$modelName]['cost_usd'] = $estimated;
+                    $total += $estimated;
+                    $anyKnown = true;
+                }
+            }
+
+            return [
+                ...$snapshot,
+                'cost_usd' => (! $missingCost && $anyKnown) ? $total : null,
+                'by_model' => $byModel,
+            ];
+        }
+        if ($model !== null && $model !== '' && self::hasSnapshotUsage($snapshot)) {
+            $snapshot['cost_usd'] = $estimators->estimate(
+                $model,
+                $snapshot['input_tokens'],
+                $snapshot['cached_input_tokens'],
+                $snapshot['cache_creation_tokens'],
+                $snapshot['output_tokens'],
+                $at,
+            );
+        }
+
+        return $snapshot;
+    }
+
+    /**
      * The columns a copy turn's `usage` sets on its thread. A family snapshot carries its family `revision` and applies only when that
-     * revision is not lower than the thread's stored one. A legacy usage of five cache-exclusive counts, from an older worker, sets those
-     * five. Anything else sets nothing.
+     * revision is strictly higher than the thread's stored one (so an equal revision never reprices). A legacy usage of five
+     * cache-exclusive counts, from an older worker, sets those five. Anything else sets nothing.
      *
      * @return array<string, mixed>
      */
-    public static function turn(mixed $usage, ?int $storedRevision, ?string $storedRoot = null): array
-    {
+    public static function turn(
+        mixed $usage,
+        ?int $storedRevision,
+        ?string $storedRoot = null,
+        ?string $model = null,
+        ?ModelCostEstimators $estimators = null,
+        ?DateTimeInterface $at = null,
+    ): array {
         if ($storedRoot !== null) {
             return [];
         }
@@ -161,8 +233,14 @@ final readonly class ThreadUsage
             $revision = $usage['revision'];
             $snapshot = self::snapshot($usage);
 
-            return $snapshot === null || ! self::isCount($revision) || ! self::applies($storedRevision, $revision)
-                ? [] : [...self::columns($snapshot), 'usage_revision' => $revision];
+            if ($snapshot === null || ! self::isCount($revision) || ($storedRevision !== null && $revision <= $storedRevision)) {
+                return [];
+            }
+            if ($estimators !== null && $at !== null) {
+                $snapshot = self::estimate($snapshot, $model, $estimators, $at);
+            }
+
+            return [...self::columns($snapshot), 'usage_revision' => $revision];
         }
         if ($storedRevision !== null || ! is_array($usage) || array_diff_key($usage, array_flip(self::Required)) !== []) {
             return [];
@@ -377,6 +455,17 @@ final readonly class ThreadUsage
         $sum['cost_usd'] = $cost;
 
         return $sum;
+    }
+
+    /** @param  Snapshot  $snapshot */
+    private static function hasSnapshotUsage(array $snapshot): bool
+    {
+        return $snapshot['tokens'] > 0
+            || $snapshot['input_tokens'] > 0
+            || $snapshot['cached_input_tokens'] > 0
+            || ($snapshot['cache_creation_tokens'] ?? 0) > 0
+            || $snapshot['output_tokens'] > 0
+            || ($snapshot['reasoning_tokens'] ?? 0) > 0;
     }
 
     /** @param  ModelUsage  $entry */
