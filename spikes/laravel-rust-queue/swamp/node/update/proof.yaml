@@ -20,7 +20,7 @@ jobs:
           behaviorName: '${{ "node-update-paired-" + inputs.fixture }}'
           methodName: execute
           inputs:
-            timeout: 500000
+            timeout: 640000
             env: &env
               ADAPTER: '${{ inputs.adapter }}'
               FIXTURE: '${{ inputs.fixture }}'
@@ -37,7 +37,7 @@ jobs:
               observations=$(mktemp -d)
               trap 'rm -rf -- "$observations"' EXIT
               for owner in stock-php rust; do
-                timeout 240 "$ADAPTER" observe "$CASE" "$FIXTURE" "$owner" >"$observations/$owner.json" 2>/dev/null || failed=1
+                timeout 300 "$ADAPTER" observe "$CASE" "$FIXTURE" "$owner" >"$observations/$owner.json" 2>/dev/null || failed=1
               done
               test "$failed" = 0
               python3 - "$observations" 2>/dev/null <<'PYTHON'

@@ -89,6 +89,7 @@ SSHD
 ip link set lo up
 /usr/sbin/sshd -f "$base/sshd.conf" -E "$base/sshd.log"
 if [[ $(<"$base/proof") == update ]]; then
+    runuser -u orbit -- touch "$base/ssh-preflight.log"
     runuser -u orbit -- timeout 5 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
         -o ConnectTimeout=2 -i /etc/orbit/swamp-role-worker/ssh-identity orbit@127.0.0.1 \
         /usr/bin/sudo -n /usr/bin/true >"$base/ssh-preflight.log" 2>&1

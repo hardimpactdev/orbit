@@ -130,6 +130,12 @@ if pair.is_file() and pair.stat().st_size:
             return [summary(item) for item in value]
         return value
     print(json.dumps(summary(data)))
+if pair.is_file() and pair.stat().st_size and data.get("status") != "succeeded":
+    import re
+    print(json.dumps({"runner_indicators": sorted(set(re.findall(
+        r"AssertionError|Permission denied|Connection refused|TimeoutError|exited with code [0-9]+|timed out|No space left on device",
+        pair.read_text() + (base / "pair.log").read_text(),
+    )))}))
 for owner in ("stock-php", "rust"):
     verdict = base / "bundle" / f"{owner}.json"
     if verdict.is_file():
