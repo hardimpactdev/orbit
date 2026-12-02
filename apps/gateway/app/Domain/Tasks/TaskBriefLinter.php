@@ -430,7 +430,7 @@ final class TaskBriefLinter
             return;
         }
 
-        $simpleCommands = self::splitShellCommands($command);
+        $simpleCommands = self::expandLauncherCommands(self::splitShellCommands($command));
 
         if (self::hasMultiPathPestParallel($simpleCommands)) {
             $warnings[] = new TaskTodoReadinessWarningData(
@@ -584,6 +584,91 @@ final class TaskBriefLinter
     }
 
     /**
+     * Expands shell command strings passed via `npx` / `npm exec` `-c` / `--call` / `--call=...`
+     * into their inner simple commands so both weak-command and multi-path `pest --parallel` checks inspect them.
+     *
+     * @param  list<list<string>>  $simpleCommands
+     * @return list<list<string>>
+     */
+    private static function expandLauncherCommands(array $simpleCommands, int $depth = 0): array
+    {
+        if ($depth >= 4) {
+            return $simpleCommands;
+        }
+
+        $launcherValueFlags = ['-p', '--package', '-w', '--workspace', '--prefix', '--cwd', '--shell', '--registry'];
+        $expanded = [];
+
+        foreach ($simpleCommands as $rawTokens) {
+            $i = 0;
+            $count = count($rawTokens);
+            while ($i < $count) {
+                $t = $rawTokens[$i];
+                $base = basename($t);
+                if ($t === '!' || in_array($base, ['env', 'sudo', 'command', 'exec', 'time', 'nice', 'pest-plain'], true)
+                    || preg_match('/^[A-Za-z_][A-Za-z0-9_]*=/', $t) === 1) {
+                    $i++;
+
+                    continue;
+                }
+                break;
+            }
+
+            $callScript = null;
+            if ($i < $count) {
+                $base = basename($rawTokens[$i]);
+                $optStart = null;
+                if ($base === 'npx') {
+                    $optStart = $i + 1;
+                } elseif ($base === 'npm' && ($rawTokens[$i + 1] ?? '') === 'exec') {
+                    $optStart = $i + 2;
+                }
+
+                if ($optStart !== null) {
+                    $j = $optStart;
+                    while ($j < $count) {
+                        $opt = $rawTokens[$j];
+                        if ($opt === '--') {
+                            break;
+                        }
+                        if (($opt === '-c' || $opt === '--call') && isset($rawTokens[$j + 1])) {
+                            $callScript = $rawTokens[$j + 1];
+                            break;
+                        }
+                        if (str_starts_with($opt, '--call=')) {
+                            $callScript = substr($opt, 7);
+                            break;
+                        }
+                        if (str_starts_with($opt, '-c=')) {
+                            $callScript = substr($opt, 3);
+                            break;
+                        }
+                        if (in_array($opt, $launcherValueFlags, true)) {
+                            $j += 2;
+
+                            continue;
+                        }
+                        if (str_starts_with($opt, '-')) {
+                            $j++;
+
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if ($callScript !== null) {
+                array_push($expanded, ...self::expandLauncherCommands(self::splitShellCommands($callScript), $depth + 1));
+            } else {
+                $expanded[] = $rawTokens;
+            }
+        }
+
+        return $expanded;
+    }
+
+    /**
      * Strips leading env assignments (`FOO=bar`) and wrapper/launcher prefixes
      * (`!`, `env`, `sudo`, `command`, `exec`, `time`, `nice`, `npx`, `bunx`, `pnpm exec`, `yarn exec`, `npm exec`, `bun x`, `bin/pest-plain`).
      *
@@ -592,7 +677,7 @@ final class TaskBriefLinter
      */
     private static function normalizeCommandTokens(array $tokens): array
     {
-        $launcherValueFlags = ['-p', '--package', '-c', '--call', '-w', '--workspace', '--prefix', '--cwd', '--shell', '--registry'];
+        $launcherValueFlags = ['-p', '--package', '-w', '--workspace', '--prefix', '--cwd', '--shell', '--registry'];
         $i = 0;
         $count = count($tokens);
         while ($i < $count) {

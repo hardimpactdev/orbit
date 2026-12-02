@@ -882,4 +882,55 @@ MARKDOWN;
 
         expect(TaskBriefLinter::lint($brief, cleanCommandDeliverables(), []))->toBe([]);
     });
+
+    it('expands npm exec and npx -c / --call shell strings for weak-command and pest --parallel checks', function (): void {
+        $pairedRunners = TaskBriefLinter::lint(cleanBrief(), [
+            [
+                'id' => 'npm-exec-c-playwright',
+                'type' => 'command',
+                'description' => 'Paired with npm exec -c playwright.',
+                'command' => "test -f package.json && npm exec -c 'playwright test launch.spec.cjs --workers=1'",
+                'directory' => 'apps/web',
+            ],
+            [
+                'id' => 'npx-call-eq-vitest',
+                'type' => 'command',
+                'description' => 'Paired with npx --call=vitest.',
+                'command' => "test -f package.json && npx --call='vitest run'",
+                'directory' => 'apps/web',
+            ],
+        ], []);
+
+        expect($pairedRunners)->toBe([]);
+
+        $weakInner = TaskBriefLinter::lint(cleanBrief(), [
+            [
+                'id' => 'npm-exec-c-test',
+                'type' => 'command',
+                'description' => 'Weak test inside npm exec -c.',
+                'command' => "npm exec -c 'test -f package.json'",
+                'directory' => 'apps/web',
+            ],
+            [
+                'id' => 'npx-call-eq-grep',
+                'type' => 'command',
+                'description' => 'Weak grep inside npx --call=.',
+                'command' => "npx --call='grep -q warnings README.md'",
+                'directory' => '.',
+            ],
+            [
+                'id' => 'npm-exec-call-pest-multi',
+                'type' => 'command',
+                'description' => 'Multi-path pest --parallel inside npm exec --call.',
+                'command' => "npm exec --call 'vendor/bin/pest --parallel tests/A.php tests/B.php'",
+                'directory' => 'apps/gateway',
+            ],
+        ], []);
+
+        expect(array_map(static fn ($w): string => $w->code, $weakInner))->toBe([
+            TaskBriefLinter::CodeWeakCommandDeliverable,
+            TaskBriefLinter::CodeWeakCommandDeliverable,
+            TaskBriefLinter::CodeWeakCommandDeliverable,
+        ]);
+    });
 });
