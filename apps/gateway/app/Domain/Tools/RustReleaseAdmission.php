@@ -7,6 +7,7 @@ namespace App\Domain\Tools;
 use App\Infrastructure\Engine\BoundedArtifact;
 use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\Operation;
+use App\Support\ValidatedData;
 
 final readonly class RustReleaseAdmission
 {
@@ -15,7 +16,7 @@ final readonly class RustReleaseAdmission
     /** @param array<string, mixed> $input */
     public function qualify(int $node, array $input): ?string
     {
-        $release = $input['release'];
+        $release = ValidatedData::stringMap($input['release']);
         if (! preg_match('~\A[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*\z~D', $release['source'])
             || array_intersect(explode('/', $release['source']), ['.', '..']) !== []
             || ! $this->worker->available('tool.release', $node,
@@ -47,8 +48,8 @@ final readonly class RustReleaseAdmission
     public function bind(Operation $operation, string $archive): void
     {
         $input = $operation->input;
-        $release = $input['release'];
-        $version = $input['desired_version'];
+        $release = ValidatedData::stringMap($input['release']);
+        $version = ValidatedData::string($input['desired_version']);
         $folder = $release['root'].'/'.$version.'-engine-'.$operation->id;
         $stage = $release['root'].'/.archive-engine-'.$operation->id.'.tar.gz';
         $target = $folder.'/'.$release['source'];

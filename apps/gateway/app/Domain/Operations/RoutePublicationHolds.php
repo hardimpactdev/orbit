@@ -196,7 +196,7 @@ final class RoutePublicationHolds
      */
     public static function keepsNodes(Operation $operation): bool
     {
-        if (isset($operation->state['engine']['receipt_outcome'])) {
+        if (data_get($operation->state, 'engine.receipt_outcome') !== null) {
             return false;
         }
         if (ExpireOperationAction::awaitsSettlement($operation)) {

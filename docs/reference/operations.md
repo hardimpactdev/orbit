@@ -185,6 +185,8 @@ Two special rules protect data integrity:
 - **Database fill (`server-database-fill`):** Cancellation waits until the fill step finishes (up to its 600-second limit plus 60-second grace) before forwarding cancel so an orphaned dump cannot keep running on the database server.
 - **Started `tasks.publish` push:** Cancellation keeps the task group held until the push records success or failure.
 
+Cancelling a [Tool or first-Router Operation on Rust](/reference/gateway-engine#receipt-bound-tool-and-router-plans) stops new work. The worker reconciles outstanding mutations before it frees the locks. A release can still remove its own staging files during settlement.
+
 Cancelling a parent Operation cascades to all non-terminal children in the same transaction.
 
 ## How an operation runs

@@ -8,6 +8,7 @@ use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Engine\BoundedArtifact;
 use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\Node;
+use App\Support\ValidatedData;
 use Illuminate\Support\Facades\Process;
 use RuntimeException;
 
@@ -28,7 +29,7 @@ final readonly class RustAptRepositoryAdmission
         if (! $this->worker->available($kind, $node->id, $actions, $features)) {
             return null;
         }
-        $name = 'orbit-'.$definition['name'];
+        $name = 'orbit-'.ValidatedData::string($definition['name']);
         $paths = ['source' => "/etc/apt/sources.list.d/{$name}.sources", 'key' => "/etc/apt/keyrings/{$name}.gpg",
             'pins' => "/etc/apt/preferences.d/{$name}.pref"];
         $requests = ['brew' => ['file.read', ['path' => '/home/linuxbrew/.linuxbrew']]];
@@ -40,13 +41,14 @@ final readonly class RustAptRepositoryAdmission
         if (($live['brew']['state'] ?? null) !== 'absent') {
             return null;
         }
-        $join = static fn (string $field, array $default = []): string => implode(' ', $definition[$field] ?? $default);
+        $join = static fn (string $field, array $default = []): string => implode(' ', ValidatedData::stringList($definition[$field] ?? $default));
         $source = "Types: deb\nURIs: {$join('uris')}\nSuites: {$join('suites')}\nComponents: {$join('components')}\n"
             ."Architectures: {$join('architectures', ['amd64'])}\nSigned-By: {$paths['key']}\n";
-        $hosts = array_unique(array_map(static fn (string $uri): string => strtolower(trim((string) parse_url($uri, PHP_URL_HOST), '[]')), $definition['uris']));
+        $hosts = array_unique(array_map(static fn (string $uri): string => strtolower(trim((string) parse_url($uri, PHP_URL_HOST), '[]')), ValidatedData::stringList($definition['uris'])));
         $pins = implode("\n", array_map(static fn (string $host): string => "Package: *\nPin: origin \"{$host}\"\nPin-Priority: 1\n", $hosts));
         $bytes = ['source' => $source, 'pins' => $pins];
-        $fingerprint = $definition['signing_key']['fingerprint'];
+        $keyDefinition = ValidatedData::stringMap($definition['signing_key']);
+        $fingerprint = $keyDefinition['fingerprint'];
         $steps = [];
         if ($remove) {
             foreach ($paths as $part => $path) {
@@ -59,7 +61,8 @@ final readonly class RustAptRepositoryAdmission
                     throw self::foreignFile();
                 }
                 if ($part === 'key') {
-                    $key = base64_decode($live[$part]['content']['base64'] ?? '', true);
+                    $encodedKey = data_get($live[$part], 'content.base64');
+                    $key = is_string($encodedKey) ? base64_decode($encodedKey, true) : false;
                     if ($key === false || hash('sha256', $key) !== $digest || OpenPgpPrimaryKeys::fingerprints($key) !== [$fingerprint]) {
                         throw self::foreignFile();
                     }
@@ -75,7 +78,7 @@ final readonly class RustAptRepositoryAdmission
                     return null;
                 }
             }
-            $keyring = $this->keyring($definition['signing_key']['url'], $fingerprint);
+            $keyring = $this->keyring($keyDefinition['url'], $fingerprint);
             if ($keyring === null) {
                 return null;
             }

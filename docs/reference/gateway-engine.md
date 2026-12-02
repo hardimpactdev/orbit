@@ -7,7 +7,7 @@ covers:
   - apps/gateway/database/migrations/{2027_03_10_000000_create_operation_engine_steps_table,2027_03_21_000000_add_fleet_readiness_to_instance_runtimes}.php
   - apps/gateway/database/migrations/2027_04_02_00000{0_create_rust_firewall_notices,1_create_rust_firewall_starts}.php
   - apps/gateway/app/Http/Middleware/RouteRustFamily.php
-  - spikes/laravel-rust-queue/{src/families/{instance_fleet/{complete,power,run_steps,unregister},conn_tasks/project/settlement,node_tool/worker_known_hosts_runtime}.rs,src/{engine,engine_receipt_bound,engine_worker}.rs,swamp/instance/run_steps/fixture.php}
+  - spikes/laravel-rust-queue/{src/families/{instance_fleet/{complete,power,run_steps,unregister}.rs,conn_tasks/project/settlement.rs,node_tool/worker_known_hosts_runtime.rs,receipt_plan.rs,tool/**,cluster/**},src/{engine,engine_worker,engine_receipt_bound}.rs,swamp/instance/run_steps/fixture.php}
   - apps/agent/contract/fixtures/ufw-ensure-rule-input.json
   - swamp/ansible/tasks/gateway-nats.yml
 ---
@@ -31,6 +31,11 @@ The worker settles the stored readback. A cancel recorded before the deadline wi
 `ORBIT_RUST_RECEIPT_PLANS` selects individual Operation kinds for the private Rust worker. Public routes still authorize and admit requests in PHP. Selection requires the worker to share the Gateway SQLite store and the Node to advertise every required action and feature. The Operation retains its recorded worker owner and lock through cancellation, expiry and receipt reconciliation.
 
 The opt-in kinds cover first publication and unused removal of an APT repository, a first install of a bounded pinned release archive, and first-Router preparation for an empty Cluster. APT key retrieval requires an approved HTTPS host in `ORBIT_RUST_TOOL_KEY_HOSTS`. First-Router preparation uses the admitted APT source in `ORBIT_RUST_ROUTER_APT_SOURCE`.
+
+| Step code | Meaning |
+| --- | --- |
+| `engine.evidence_mismatch` | A signed read returned state that differed from the admitted expectation. |
+| `engine.order_not_run` | The executor journal proved the published order expired without running. |
 
 ## Which kinds run on the engine
 

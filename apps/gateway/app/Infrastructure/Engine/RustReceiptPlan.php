@@ -11,6 +11,7 @@ use App\Domain\Operations\OperationRunBudgets;
 use App\Domain\Operations\OperationStore;
 use App\Models\Operation;
 use App\Models\OperationEngineStep;
+use App\Support\ValidatedData;
 use Illuminate\Support\Facades\DB;
 use RuntimeException;
 use Throwable;
@@ -52,7 +53,7 @@ final readonly class RustReceiptPlan
                 || ! is_string($line['stdout'] ?? null) || ! is_array($value = json_decode($line['stdout'], true))) {
                 return null;
             }
-            $result[$key] = $value;
+            $result[$key] = ValidatedData::object($value);
         }
 
         return $result;
@@ -74,7 +75,7 @@ final readonly class RustReceiptPlan
                 'operation_id' => $operation->id, 'name' => $name, 'node_id' => $operation->node_id,
                 'action' => $spec['action'], 'target' => (string) $operation->node_id, 'after' => $after,
                 'budget_ms' => 180_000, 'resend_ms' => 10_000, 'optional' => $spec['optional'] ?? false,
-                'success' => isset($spec['expect']) ? 'output' : 'applied',
+                'success' => isset($spec['expect']) || isset($spec['receipt_expect']) ? 'output' : 'applied',
             ]);
             $after = [$name];
         }
@@ -101,7 +102,7 @@ final readonly class RustReceiptPlan
 
     public static function owns(Operation $operation): bool
     {
-        return RustEngineWorker::owns($operation) && ($operation->state['engine']['receipt_plan']['kind'] ?? null) === $operation->kind;
+        return RustEngineWorker::owns($operation) && data_get($operation->state, 'engine.receipt_plan.kind') === $operation->kind;
     }
 
     /** @return array{action: string, input: array<string, mixed>} */

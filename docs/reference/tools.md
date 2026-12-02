@@ -256,7 +256,7 @@ One URI and suite belongs to one repository per Node: apt stops every read when 
 
 `tool:apt-repository-remove` refuses with `tool.repository_in_use` while any Tool references the repository, then removes its source, keyring, and preference.
 
-The [receipt-bound repository plans](/reference/gateway-engine#receipt-bound-tool-and-router-plans) check the managed source, preferences and keyring before admitting work. A removal that finds unexpected file contents or metadata refuses with `tool.repository_conflict`.
+The Gateway checks the managed source, preferences and keyring before admitting a repository Operation to the [Rust worker](/reference/gateway-engine#receipt-bound-tool-and-router-plans). A removal that finds unexpected file contents or metadata refuses with `tool.repository_conflict`.
 
 Only the newest Operation admitted to publish or remove a repository decides its state. An add, a removal, and each convergence that publishes it take that place at admission. A report of older work read later changes nothing.
 

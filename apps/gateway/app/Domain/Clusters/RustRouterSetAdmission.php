@@ -7,6 +7,7 @@ namespace App\Domain\Clusters;
 use App\Domain\Firewall\RouterLanIngressPolicy;
 use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\Node;
+use App\Support\ValidatedData;
 use Illuminate\Support\Facades\Process;
 
 final readonly class RustRouterSetAdmission
@@ -18,14 +19,15 @@ final readonly class RustRouterSetAdmission
      */
     public function plan(Node $node, array $input): ?array
     {
-        $router = $input['cluster_router'];
-        $phases = $input['cluster_router_plan'];
-        $prerequisites = $router['candidate']['prerequisites'];
+        $router = ValidatedData::object($input['cluster_router']);
+        $phases = ValidatedData::object($input['cluster_router_plan']);
+        $candidate = ValidatedData::object($router['candidate']);
+        $prerequisites = ValidatedData::object($candidate['prerequisites']);
         $apt = config()->string('orbit.rust_router_apt_source');
         if ($node->platform !== 'linux' || $node->architecture !== 'x86_64' || $apt === ''
             || $router['noop'] || $input['route_ids'] !== [] || $router['old_nodes'] !== []
             || $phases['lan_present'] !== [] || $phases['dns'] !== []
-            || array_diff($prerequisites['packages'], ['caddy', 'openssl']) !== []
+            || array_diff(ValidatedData::stringList($prerequisites['packages']), ['caddy', 'openssl']) !== []
             || ! $this->worker->available('cluster.router_set', $node->id, [
                 'account.read', 'file.read', 'apt.index_refresh', 'package.ensure', 'package.read', 'file.download.ensure', 'ufw.rule.list',
             ], ['file.read_content', 'package.ensure_verify_only'])) {
@@ -34,20 +36,21 @@ final readonly class RustRouterSetAdmission
         $releasePath = ['path' => '/usr/lib/os-release'];
         $account = ['user' => $node->user];
         $rules = ['comment_prefix' => RouterLanIngressPolicy::CommentPrefix];
-        $artifact = $router['candidate']['caddy_package'];
+        $artifact = ValidatedData::object($candidate['caddy_package']);
         $requests = [
             'os' => ['file.read', [...$releasePath, 'content' => ['offset' => 0, 'length' => 4096]]],
             'caddy' => ['package.read', ['package' => 'caddy']],
             'openssl' => ['package.read', ['package' => 'openssl']],
         ];
         $live = $this->worker->read($node->id, $requests);
-        $os = base64_decode($live['os']['content']['base64'] ?? '', true);
+        $encodedRelease = data_get($live, 'os.content.base64');
+        $os = is_string($encodedRelease) ? base64_decode($encodedRelease, true) : false;
         $coordinate = $live['caddy']['coordinate'] ?? null;
         if ($os === false || ! preg_match('/^ID=ubuntu$/m', $os)
             || ! preg_match('/^VERSION_CODENAME=([a-z]+)$/m', $os, $release)
-            || ! in_array($release[1], $prerequisites['releases'], true)
+            || ! in_array($release[1], ValidatedData::stringList($prerequisites['releases']), true)
             || ! is_string($coordinate) || ! is_string($live['openssl']['coordinate'] ?? null)
-            || ! Process::timeout(2)->run(['dpkg', '--compare-versions', $coordinate, 'ge', $artifact['minimum_version']])->successful()) {
+            || ! Process::timeout(2)->run(['dpkg', '--compare-versions', $coordinate, 'ge', ValidatedData::string($artifact['minimum_version'])])->successful()) {
             return null;
         }
         $steps = [
@@ -61,7 +64,7 @@ final readonly class RustRouterSetAdmission
             ]];
             $steps['read-'.$name] = self::read('package.read', ['package' => $name], $live[$name]);
         }
-        $url = $artifact['urls'][0] ?? null;
+        $url = ValidatedData::stringList($artifact['urls'])[0] ?? null;
         if (! is_string($url) || parse_url($url, PHP_URL_SCHEME) !== 'https') {
             return null;
         }
