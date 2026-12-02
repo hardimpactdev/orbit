@@ -79,7 +79,9 @@ final readonly class RouteRustFamily
 
                     $reply = $this->forward($request, 'database', $socket, $input === [] ? null : $input);
                     // The listener emits this only from pre-admission checks, before it records any Operation.
-                    if ($request->attributes->get('orbit.error_code') === 'database.candidate_scope_unsupported') {
+                    if ($reply->getStatusCode() === 422 && in_array($request->attributes->get('orbit.error_code'), [
+                        'database.candidate_scope_unsupported', 'database.candidate_scope',
+                    ], true)) {
                         $request->attributes->remove('orbit.error_code');
                         $request->attributes->remove('orbit.error_message');
 

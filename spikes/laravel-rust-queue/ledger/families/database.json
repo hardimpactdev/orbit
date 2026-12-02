@@ -308,6 +308,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T19:08:15Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database/read/signed.yaml"
+        },
+        {
+          "case_id": "migration-database-public-scope",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database/read/evidence/routed-scope.json",
+          "notes": "The public list and detail remained on PHP with zero new Operations. Schema, describe, read SQL, and valid write SQL outside the Rust assignment shape preserved PHP ownership and stock results. The table-list Operation retained both signed Rust receipts. Both fixtures and staging were removed.",
+          "php_vs_rust_parity": true,
+          "run_id": "ea36b481-3c76-4c3b-ad76-865643c77094",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:18:34Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database/read/signed.yaml"
         }
       ]
     },
