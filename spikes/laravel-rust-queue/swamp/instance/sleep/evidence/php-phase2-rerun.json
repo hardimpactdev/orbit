@@ -1,0 +1,137 @@
+{
+  "run_id": "90984df3-4e8c-485d-beb6-88968c8d26b6",
+  "case_id": "instance-sleep-php-signed-routed",
+  "fixture": "ifp-sleep-7fc3c9742ed9",
+  "gateway_commit": "f9f06d2cb1917ed750371897a5805e0af5b797fe",
+  "executor_sha256": "de04dee08a8243ddb9bddef596d7d7fb168effd24820a88a6715f4df7f2f2274",
+  "status": "succeeded",
+  "jobs": [
+    {
+      "name": "php",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "setup",
+          "status": "succeeded",
+          "duration_ms": 30178,
+          "artifacts": [
+            {
+              "id": "38c9a1c0-5fe1-4646-bf1d-8adf908578dc",
+              "name": "result",
+              "version": 1
+            },
+            {
+              "id": "a51b22ac-209d-405f-bb5f-aa6a53af9675",
+              "name": "log",
+              "version": 1
+            }
+          ]
+        },
+        {
+          "name": "assert-setup",
+          "status": "succeeded",
+          "duration_ms": 10,
+          "artifacts": []
+        },
+        {
+          "name": "request-and-poll",
+          "status": "succeeded",
+          "duration_ms": 9297,
+          "artifacts": [
+            {
+              "id": "c66ccaaf-92c9-41d0-b54f-f3773da690c8",
+              "name": "result",
+              "version": 1
+            },
+            {
+              "id": "3763db26-1767-4f8b-ae24-46c7233c747e",
+              "name": "log",
+              "version": 1
+            }
+          ]
+        },
+        {
+          "name": "assert-request-and-poll",
+          "status": "succeeded",
+          "duration_ms": 14,
+          "artifacts": []
+        },
+        {
+          "name": "observe",
+          "status": "succeeded",
+          "duration_ms": 757,
+          "artifacts": [
+            {
+              "id": "82de96bf-5766-489e-9d91-c0a98a3513d5",
+              "name": "result",
+              "version": 1
+            },
+            {
+              "id": "d78b8077-6304-4d07-b08e-be6a76621118",
+              "name": "log",
+              "version": 1
+            }
+          ]
+        },
+        {
+          "name": "assert-observe",
+          "status": "succeeded",
+          "duration_ms": 5,
+          "artifacts": []
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "cleanup",
+          "status": "succeeded",
+          "duration_ms": 2046,
+          "artifacts": [
+            {
+              "id": "06af9e3a-595c-43bd-8d79-3ce4cac02d6c",
+              "name": "result",
+              "version": 1
+            },
+            {
+              "id": "ec461bce-bf44-41ef-8a5d-d2e14b7670d7",
+              "name": "log",
+              "version": 1
+            }
+          ]
+        },
+        {
+          "name": "assert-cleanup",
+          "status": "succeeded",
+          "duration_ms": 4,
+          "artifacts": []
+        }
+      ]
+    }
+  ],
+  "observed": {
+    "operation_id": 1,
+    "elapsed_ms": 8922,
+    "status": "succeeded",
+    "runtime_power": "stopped",
+    "php_owner": true,
+    "receipt_bound": true,
+    "fence_released": true,
+    "signed_orders": 1,
+    "terminal_receipts": 1,
+    "executor_status": "done",
+    "follow_up_delivered": false,
+    "incus": "frozen",
+    "marker_present": true,
+    "same_init": true,
+    "matcher_loaded": true
+  },
+  "cleanup": {
+    "leftovers": 0,
+    "gateway_repo_absent": true,
+    "node_staging_absent": true,
+    "ssh_unit_absent": true
+  }
+}

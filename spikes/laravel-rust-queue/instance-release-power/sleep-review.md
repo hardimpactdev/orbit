@@ -1,5 +1,15 @@
 # instance.sleep
 
+## Phase 2 integration at 86b4fb28ed
+
+The manually admitted Sleep worker is registered for `instance.sleep`. Admission requires PHP to retain the manual power guards, call `/api/v1/private/instance-power/sleep/admit` over a private socket, and atomically bind the versioned Operation, `instance:<id>` hold, `input.rust_sleep`, and one pending `sleep` engine step. The Gateway must publish the start after commit and recover a lost publication for the same row. The stock `InstanceSleep::admit` still binds and dispatches through `ExecutorWake`.
+
+The PHP durable consumer must preserve the authenticated `Nats-Msg-Id` separately from the line. The shared Rust worker must resolve the kind from the line's Operation identity and pass Sleep a `{message_id, line}` envelope. A correlated terminal line with a missing header leaves the delivery unsettled. The merged consumer passes only the line and node.
+
+The checked journal lookup must read the issued `<id>:sleep` attempt, the Node clock and retention evidence. Before it delivers the deadline, PHP can record the answer in `state.engine.sleep_journal` under the Operation writer, with the issued `nonce`, the current step `due_ms`, and `state` set to `open`, `absent`, `unknown`, or `receipt` with its `line`. A stale or missing observation leaves an interrupted Operation holding the fence for another lookup. The merged deadline handler forwards only the Operation ID and subject.
+
+The existing isolated stock proof exercises the public PHP admission on its pinned revision. The paired run also needs those Gateway hooks and a private NATS executor in the same fixture. Keep the paired verdict pending until both legs settle from their own signed receipts and the observer verifies the same host effects and teardown.
+
 ## Phase 1 audit at f9f06d2cb1 (#4490)
 
 Delegated scope is manual managed signed Sleep on one running routed AppDev guest. Fleet cancellation and pre-lock Conn activity remain PHP admission behavior. The archived PHP/Reverb versus Rust/NATS run is historical evidence for this scope. The pinned PHP completion treats a success without a Sleep outcome as executor.sleep_receipt_missing and records Stopped for an incomplete freeze even when the Operation fails.
