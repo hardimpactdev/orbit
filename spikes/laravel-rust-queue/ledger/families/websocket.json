@@ -3,10 +3,7 @@
   "family": "websocket",
   "operations": {
     "websocket.app_create": {
-      "blockers": [
-        "Archive handler is not wired into the upgraded binary.",
-        "Persistent paired Swamp proof on the upgraded runtime is pending."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:51:38Z",
         "approved_by": "delegated-parent",
@@ -19,21 +16,29 @@
       "implementation": {
         "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/websocket_admission.rs"
+          "spikes/laravel-rust-queue/src/families/core_ops/websocket_admission.rs"
         ],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "websocket.app_create",
-      "stage": "blocked",
-      "swamp_proofs": []
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "private-websocket-app_create",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/websocket/app_create/evidence/paired.json",
+          "notes": "Both Gateways completed admission and replay, Reverb applied the registry, and both fixtures were removed.",
+          "php_vs_rust_parity": true,
+          "run_id": "6b4db683-cce0-41c6-81aa-c34c80a18a3b",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:31:22Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/websocket/app_create/proof.yaml"
+        }
+      ]
     },
     "websocket.app_destroy": {
-      "blockers": [
-        "Archive handler is not wired into the upgraded binary.",
-        "Persistent paired Swamp proof on the upgraded runtime is pending."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:51:38Z",
         "approved_by": "delegated-parent",
@@ -46,21 +51,29 @@
       "implementation": {
         "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/websocket_admission.rs"
+          "spikes/laravel-rust-queue/src/families/core_ops/websocket_admission.rs"
         ],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "websocket.app_destroy",
-      "stage": "blocked",
-      "swamp_proofs": []
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "private-websocket-app_destroy",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/websocket/app_destroy/evidence/paired.json",
+          "notes": "Both Gateways completed admission and replay, Reverb applied the registry, and both fixtures were removed.",
+          "php_vs_rust_parity": true,
+          "run_id": "4251e7f5-c050-47c3-a1db-44faab12ac80",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:32:10Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/websocket/app_destroy/proof.yaml"
+        }
+      ]
     },
     "websocket.app_rotate": {
-      "blockers": [
-        "Archive handler is not wired into the upgraded binary.",
-        "Persistent paired Swamp proof on the upgraded runtime is pending."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:51:38Z",
         "approved_by": "delegated-parent",
@@ -73,21 +86,29 @@
       "implementation": {
         "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/websocket_admission.rs"
+          "spikes/laravel-rust-queue/src/families/core_ops/websocket_admission.rs"
         ],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "websocket.app_rotate",
-      "stage": "blocked",
-      "swamp_proofs": []
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "private-websocket-app_rotate",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/websocket/app_rotate/evidence/paired.json",
+          "notes": "Both Gateways completed admission and replay, Reverb applied the registry, and both fixtures were removed.",
+          "php_vs_rust_parity": true,
+          "run_id": "435f9fa4-c712-4cff-ad73-1280f9b70fba",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:33:06Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/websocket/app_rotate/proof.yaml"
+        }
+      ]
     },
     "websocket.sync": {
-      "blockers": [
-        "Archive handler is not wired into the upgraded binary.",
-        "Persistent paired Swamp proof on the upgraded runtime is pending."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:51:38Z",
         "approved_by": "delegated-parent",
@@ -100,15 +121,26 @@
       "implementation": {
         "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/websocket_admission.rs"
+          "spikes/laravel-rust-queue/src/families/core_ops/websocket_admission.rs"
         ],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "websocket.sync",
-      "stage": "blocked",
-      "swamp_proofs": []
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "private-websocket-sync",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/websocket/sync/evidence/paired.json",
+          "notes": "Both Gateways completed admission and replay, Reverb applied the registry, and both fixtures were removed.",
+          "php_vs_rust_parity": true,
+          "run_id": "78eafef4-d9c5-4667-b8eb-ff3cecd1978a",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:30:20Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/websocket/sync/proof.yaml"
+        }
+      ]
     }
   },
   "owner_instance": "mig-core-ops",
