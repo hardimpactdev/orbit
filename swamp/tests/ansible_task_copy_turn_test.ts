@@ -381,7 +381,18 @@ Deno.test({ name: "a turn reads and removes the handoff receipts it left, and re
 Deno.test({ name: "the read-back reads the thread's token use through the helper; a failed read leaves it unknown and fails nothing", ignore: !available, async fn() {
     const done = await phase("completed");
     assertEquals(done.calls[8].args.slice(15), ["/usr/bin/timeout", "60", turn.node, "-", turn.t3, "usage", "mcp:66105c2c"]);
-    assertEquals([done.usage!.usage_exit, done.result.usage], [0, { tokens: 1050, input_tokens: 200, cached_input_tokens: 800, output_tokens: 50, model_calls: 1 }]);
+    assertEquals([done.usage!.usage_exit, done.result.usage], [0, {
+        revision: 1,
+        tokens: 1050,
+        input_tokens: 1000,
+        cached_input_tokens: 800,
+        cache_creation_tokens: null,
+        output_tokens: 50,
+        reasoning_tokens: null,
+        model_calls: 1,
+        cost_usd: null,
+        by_model: null,
+    }]);
     const failed = await phase("completed", {}, "clean", "questions", "", { T3_USAGE: "fail" });
     assert(failed.ok, failed.output);
     assertEquals([failed.usage!.usage_exit, failed.result.state, failed.result.ended, failed.result.usage], [1, "done", true, null]);
