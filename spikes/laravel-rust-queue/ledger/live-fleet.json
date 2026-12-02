@@ -1,17 +1,17 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-02T19:58:21Z",
+  "updated_at": "2026-12-02T20:02:01Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
     "approved_operations": 129,
-    "implemented_operations": 61,
+    "implemented_operations": 62,
     "proven_operations": 48,
     "passed_swamp_baselines": 75,
     "active_instances": 3,
-    "running_subagents": 5,
-    "in_progress_families_count": 8,
-    "in_progress_operations_count": 39
+    "running_subagents": 2,
+    "in_progress_families_count": 10,
+    "in_progress_operations_count": 29
   },
   "instances": [
     {
@@ -22,8 +22,8 @@
       "env_id": "c094e895-c59e-4ec0-bf85-76e9dccc4470",
       "thread_id": "orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
-      "status": "idle",
-      "coordinator_run_status": "failed",
+      "status": "running",
+      "coordinator_run_status": "running",
       "root_disk_pct": "5%",
       "inner_pool_pct": "57%",
       "owned_families": [
@@ -35,7 +35,15 @@
         "vault",
         "ai_router"
       ],
-      "active_families": [],
+      "active_families": [
+        "firewall",
+        "route",
+        "websocket",
+        "analytics",
+        "metrics",
+        "vault",
+        "ai_router"
+      ],
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 0,
@@ -45,66 +53,23 @@
       "name": "mig-process-schedule",
       "instance_id": 4264,
       "branch": "migration/process-schedule",
-      "head_sha": "c80a058a75",
+      "head_sha": "54b60d72c3",
       "env_id": "fffc849a-b5c9-4e20-96cc-2f2233f694f5",
       "thread_id": "orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
       "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
-      "status": "running",
-      "coordinator_run_status": "running",
-      "root_disk_pct": "11%",
+      "status": "idle",
+      "coordinator_run_status": "completed",
+      "root_disk_pct": "10%",
       "inner_pool_pct": "57%",
       "owned_families": [
         "process",
         "schedule"
       ],
-      "active_families": [
-        "schedule",
-        "process"
-      ],
-      "active_operations": [
-        "schedule.create",
-        "schedule.destroy",
-        "schedule.install_instance_definitions",
-        "schedule.run",
-        "process.create",
-        "process.destroy",
-        "process.install_instance_definitions",
-        "process.update",
-        "process.upgrade"
-      ],
-      "running_subagents": [
-        {
-          "id": "node:provider:codex:native-item:call_28bc6d82749e449c80d1796e2a51d8ab%3A01a23852-52dc-7191-8386-ec9b9174ac3d",
-          "title": "/root/schedule",
-          "status": "running",
-          "families": [
-            "schedule"
-          ],
-          "operations": [
-            "schedule.create",
-            "schedule.destroy",
-            "schedule.install_instance_definitions",
-            "schedule.run"
-          ]
-        },
-        {
-          "id": "node:provider:codex:native-item:call_3db6969b0d2b4617bb9e246647cc3645%3A01a23852-6964-72d1-bd94-6859638bad22",
-          "title": "/root/process",
-          "status": "running",
-          "families": [
-            "process"
-          ],
-          "operations": [
-            "process.create",
-            "process.destroy",
-            "process.install_instance_definitions",
-            "process.update",
-            "process.upgrade"
-          ]
-        }
-      ],
-      "completed_subagents_count": 0,
-      "summary": "The branch fast-forwarded cleanly to `c80a058a75`, and both Wave 1 agents are running. Disk usage is below 75% on both filesystems. I\u2019ve installed Rust 1.99 and verified the pinned NATS archive for the nested proofs."
+      "active_families": [],
+      "active_operations": [],
+      "running_subagents": [],
+      "completed_subagents_count": 2,
+      "summary": "y also need the durable cron owner, and the approved create path depends on certified private-input launch and settlement from `schedule.run`.  Concurrency stayed at two subagents or fewer. After cleanup, disk usage was 11% on `/` and 57% on `/srv/inner-pool`."
     },
     {
       "name": "mig-database",
@@ -140,7 +105,7 @@
       "status": "running",
       "coordinator_run_status": "completed",
       "root_disk_pct": "63%",
-      "inner_pool_pct": "59%",
+      "inner_pool_pct": "60%",
       "owned_families": [
         "cluster",
         "tool",
@@ -184,14 +149,14 @@
       "name": "mig-conn-tasks",
       "instance_id": 4256,
       "branch": "migration/conn-tasks",
-      "head_sha": "59ea7853b5",
+      "head_sha": "fb8270c92f",
       "env_id": "01029dfc-7403-41a9-a0bd-b9fcb851a92a",
       "thread_id": "orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "status": "running",
       "coordinator_run_status": "completed",
-      "root_disk_pct": "66%",
-      "inner_pool_pct": "59%",
+      "root_disk_pct": "65%",
+      "inner_pool_pct": "58%",
       "owned_families": [
         "conn",
         "project",
@@ -201,10 +166,7 @@
       ],
       "active_families": [
         "conn",
-        "project",
-        "tasks",
-        "executor",
-        "proof"
+        "project"
       ],
       "active_operations": [
         "conn.environment_renew",
@@ -214,9 +176,7 @@
         "conn.launch_inspect",
         "project.detect",
         "project.observe",
-        "project.pr_merge",
-        "tasks.sync",
-        "executor.proof"
+        "project.pr_merge"
       ],
       "running_subagents": [
         {
@@ -237,25 +197,10 @@
             "project.observe",
             "project.pr_merge"
           ]
-        },
-        {
-          "id": "node:delegated-task:command:mcp:db26367b-7864-497e-8a6f-834d0cde980a:delegate-task:dc2bdcf5-b2de-4d7b-924a-2d1568f1ea22",
-          "title": "Wave 7 B \u00b7 Conn restart, Tasks Sync and Executor Proof",
-          "status": "running",
-          "families": [
-            "tasks",
-            "executor",
-            "conn",
-            "proof"
-          ],
-          "operations": [
-            "tasks.sync",
-            "executor.proof"
-          ]
         }
       ],
-      "completed_subagents_count": 26,
-      "summary": ", Tasks Sync and Executor Proof](conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/thread:delegated-task:command:mcp:db26367b-7864-497e-8a6f-834d0cde980a:delegate-task:dc2bdcf5-b2de-4d7b-924a-2d1568f1ea22)  Wave 7 proof verdicts and slice commits are pending."
+      "completed_subagents_count": 27,
+      "summary": "*25 guest tests**, and **22 executor bus tests**. The full host suite still had 21 archive-test failures. Proof cleanup found zero leftovers. Disk usage is **65%** on `/` and **59%** on `/srv/inner-pool`. The Project and Conn renewal slice remains in progress."
     },
     {
       "name": "mig-instance-fleet",
@@ -282,29 +227,45 @@
     }
   ],
   "in_progress_families": {
+    "ai_router": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
+      "status": "running",
+      "updated_at": "2026-12-02T20:02:01Z"
+    },
+    "analytics": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
+      "status": "running",
+      "updated_at": "2026-12-02T20:02:01Z"
+    },
     "conn": {
       "instance": "mig-conn-tasks",
       "branch": "migration/conn-tasks",
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
-      "activity": "Wave 7 B \u00b7 Conn restart, Tasks Sync and Executor Proof",
+      "activity": "Wave 7 A \u00b7 Live Project and Conn renewal parity",
       "status": "running",
-      "updated_at": "2026-12-02T19:58:21Z"
+      "updated_at": "2026-12-02T20:02:01Z"
     },
-    "executor": {
-      "instance": "mig-conn-tasks",
-      "branch": "migration/conn-tasks",
-      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
-      "activity": "Wave 7 B \u00b7 Conn restart, Tasks Sync and Executor Proof",
+    "firewall": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
       "status": "running",
-      "updated_at": "2026-12-02T19:58:21Z"
+      "updated_at": "2026-12-02T20:02:01Z"
     },
-    "process": {
-      "instance": "mig-process-schedule",
-      "branch": "migration/process-schedule",
-      "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
-      "activity": "/root/process",
+    "metrics": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
       "status": "running",
-      "updated_at": "2026-12-02T19:58:21Z"
+      "updated_at": "2026-12-02T20:02:01Z"
     },
     "project": {
       "instance": "mig-conn-tasks",
@@ -312,31 +273,15 @@
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "activity": "Wave 7 A \u00b7 Live Project and Conn renewal parity",
       "status": "running",
-      "updated_at": "2026-12-02T19:58:21Z"
+      "updated_at": "2026-12-02T20:02:01Z"
     },
-    "proof": {
-      "instance": "mig-conn-tasks",
-      "branch": "migration/conn-tasks",
-      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
-      "activity": "Wave 7 B \u00b7 Conn restart, Tasks Sync and Executor Proof",
+    "route": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
       "status": "running",
-      "updated_at": "2026-12-02T19:58:21Z"
-    },
-    "schedule": {
-      "instance": "mig-process-schedule",
-      "branch": "migration/process-schedule",
-      "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
-      "activity": "/root/schedule",
-      "status": "running",
-      "updated_at": "2026-12-02T19:58:21Z"
-    },
-    "tasks": {
-      "instance": "mig-conn-tasks",
-      "branch": "migration/conn-tasks",
-      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
-      "activity": "Wave 7 B \u00b7 Conn restart, Tasks Sync and Executor Proof",
-      "status": "running",
-      "updated_at": "2026-12-02T19:58:21Z"
+      "updated_at": "2026-12-02T20:02:01Z"
     },
     "tool": {
       "instance": "mig-node-tool",
@@ -344,7 +289,23 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 7 \u2014 Live Tool and Router parity",
       "status": "running",
-      "updated_at": "2026-12-02T19:58:21Z"
+      "updated_at": "2026-12-02T20:02:01Z"
+    },
+    "vault": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
+      "status": "running",
+      "updated_at": "2026-12-02T20:02:01Z"
+    },
+    "websocket": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
+      "status": "running",
+      "updated_at": "2026-12-02T20:02:01Z"
     }
   },
   "in_progress_operations": {
@@ -369,7 +330,7 @@
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "activity": "Wave 7 A \u00b7 Live Project and Conn renewal parity",
       "status": "running",
-      "updated_at": "2026-12-02T19:58:21Z"
+      "updated_at": "2026-12-02T20:02:01Z"
     },
     "conn.environment_restart": {
       "instance": "mig-conn-tasks",
@@ -378,7 +339,7 @@
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "activity": "Wave 7 A \u00b7 Live Project and Conn renewal parity",
       "status": "running",
-      "updated_at": "2026-12-02T19:58:21Z"
+      "updated_at": "2026-12-02T20:02:01Z"
     },
     "conn.launch": {
       "instance": "mig-conn-tasks",
@@ -387,7 +348,7 @@
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "activity": "Wave 7 A \u00b7 Live Project and Conn renewal parity",
       "status": "running",
-      "updated_at": "2026-12-02T19:58:21Z"
+      "updated_at": "2026-12-02T20:02:01Z"
     },
     "conn.launch_dispatch": {
       "instance": "mig-conn-tasks",
@@ -396,7 +357,7 @@
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "activity": "Wave 7 A \u00b7 Live Project and Conn renewal parity",
       "status": "running",
-      "updated_at": "2026-12-02T19:58:21Z"
+      "updated_at": "2026-12-02T20:02:01Z"
     },
     "conn.launch_inspect": {
       "instance": "mig-conn-tasks",
@@ -405,7 +366,7 @@
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "activity": "Wave 7 A \u00b7 Live Project and Conn renewal parity",
       "status": "running",
-      "updated_at": "2026-12-02T19:58:21Z"
+      "updated_at": "2026-12-02T20:02:01Z"
     },
     "database.create": {
       "instance": "mig-database",
@@ -439,10 +400,8 @@
       "instance": "mig-conn-tasks",
       "family": "executor",
       "branch": "migration/conn-tasks",
-      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
-      "activity": "Wave 7 B \u00b7 Conn restart, Tasks Sync and Executor Proof",
-      "status": "running",
-      "updated_at": "2026-12-02T19:58:21Z"
+      "activity": "Active in ledger",
+      "status": "in_progress"
     },
     "instance.complete": {
       "instance": "mig-instance-fleet",
@@ -465,51 +424,6 @@
       "activity": "Active in ledger",
       "status": "in_progress"
     },
-    "process.create": {
-      "instance": "mig-process-schedule",
-      "family": "process",
-      "branch": "migration/process-schedule",
-      "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
-      "activity": "/root/process",
-      "status": "running",
-      "updated_at": "2026-12-02T19:58:21Z"
-    },
-    "process.destroy": {
-      "instance": "mig-process-schedule",
-      "family": "process",
-      "branch": "migration/process-schedule",
-      "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
-      "activity": "/root/process",
-      "status": "running",
-      "updated_at": "2026-12-02T19:58:21Z"
-    },
-    "process.install_instance_definitions": {
-      "instance": "mig-process-schedule",
-      "family": "process",
-      "branch": "migration/process-schedule",
-      "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
-      "activity": "/root/process",
-      "status": "running",
-      "updated_at": "2026-12-02T19:58:21Z"
-    },
-    "process.update": {
-      "instance": "mig-process-schedule",
-      "family": "process",
-      "branch": "migration/process-schedule",
-      "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
-      "activity": "/root/process",
-      "status": "running",
-      "updated_at": "2026-12-02T19:58:21Z"
-    },
-    "process.upgrade": {
-      "instance": "mig-process-schedule",
-      "family": "process",
-      "branch": "migration/process-schedule",
-      "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
-      "activity": "/root/process",
-      "status": "running",
-      "updated_at": "2026-12-02T19:58:21Z"
-    },
     "project.detect": {
       "instance": "mig-conn-tasks",
       "family": "project",
@@ -517,7 +431,7 @@
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "activity": "Wave 7 A \u00b7 Live Project and Conn renewal parity",
       "status": "running",
-      "updated_at": "2026-12-02T19:58:21Z"
+      "updated_at": "2026-12-02T20:02:01Z"
     },
     "project.observe": {
       "instance": "mig-conn-tasks",
@@ -526,7 +440,7 @@
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "activity": "Wave 7 A \u00b7 Live Project and Conn renewal parity",
       "status": "running",
-      "updated_at": "2026-12-02T19:58:21Z"
+      "updated_at": "2026-12-02T20:02:01Z"
     },
     "project.pr_merge": {
       "instance": "mig-conn-tasks",
@@ -535,7 +449,7 @@
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "activity": "Wave 7 A \u00b7 Live Project and Conn renewal parity",
       "status": "running",
-      "updated_at": "2026-12-02T19:58:21Z"
+      "updated_at": "2026-12-02T20:02:01Z"
     },
     "proof.command": {
       "instance": "mig-conn-tasks",
@@ -551,51 +465,6 @@
       "activity": "Active in ledger",
       "status": "in_progress"
     },
-    "schedule.create": {
-      "instance": "mig-process-schedule",
-      "family": "schedule",
-      "branch": "migration/process-schedule",
-      "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
-      "activity": "/root/schedule",
-      "status": "running",
-      "updated_at": "2026-12-02T19:58:21Z"
-    },
-    "schedule.destroy": {
-      "instance": "mig-process-schedule",
-      "family": "schedule",
-      "branch": "migration/process-schedule",
-      "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
-      "activity": "/root/schedule",
-      "status": "running",
-      "updated_at": "2026-12-02T19:58:21Z"
-    },
-    "schedule.install_instance_definitions": {
-      "instance": "mig-process-schedule",
-      "family": "schedule",
-      "branch": "migration/process-schedule",
-      "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
-      "activity": "/root/schedule",
-      "status": "running",
-      "updated_at": "2026-12-02T19:58:21Z"
-    },
-    "schedule.run": {
-      "instance": "mig-process-schedule",
-      "family": "schedule",
-      "branch": "migration/process-schedule",
-      "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
-      "activity": "/root/schedule",
-      "status": "running",
-      "updated_at": "2026-12-02T19:58:21Z"
-    },
-    "tasks.sync": {
-      "instance": "mig-conn-tasks",
-      "family": "tasks",
-      "branch": "migration/conn-tasks",
-      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
-      "activity": "Wave 7 B \u00b7 Conn restart, Tasks Sync and Executor Proof",
-      "status": "running",
-      "updated_at": "2026-12-02T19:58:21Z"
-    },
     "tool.apt_repository_add": {
       "instance": "mig-node-tool",
       "family": "tool",
@@ -603,7 +472,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 7 \u2014 Live Tool and Router parity",
       "status": "running",
-      "updated_at": "2026-12-02T19:58:21Z"
+      "updated_at": "2026-12-02T20:02:01Z"
     },
     "tool.apt_repository_remove": {
       "instance": "mig-node-tool",
@@ -612,7 +481,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 7 \u2014 Live Tool and Router parity",
       "status": "running",
-      "updated_at": "2026-12-02T19:58:21Z"
+      "updated_at": "2026-12-02T20:02:01Z"
     },
     "tool.converge": {
       "instance": "mig-node-tool",
@@ -621,7 +490,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 7 \u2014 Live Tool and Router parity",
       "status": "running",
-      "updated_at": "2026-12-02T19:58:21Z"
+      "updated_at": "2026-12-02T20:02:01Z"
     },
     "tool.install": {
       "instance": "mig-node-tool",
@@ -630,7 +499,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 7 \u2014 Live Tool and Router parity",
       "status": "running",
-      "updated_at": "2026-12-02T19:58:21Z"
+      "updated_at": "2026-12-02T20:02:01Z"
     },
     "tool.release": {
       "instance": "mig-node-tool",
@@ -639,7 +508,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 7 \u2014 Live Tool and Router parity",
       "status": "running",
-      "updated_at": "2026-12-02T19:58:21Z"
+      "updated_at": "2026-12-02T20:02:01Z"
     },
     "tool.remove": {
       "instance": "mig-node-tool",
@@ -648,7 +517,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 7 \u2014 Live Tool and Router parity",
       "status": "running",
-      "updated_at": "2026-12-02T19:58:21Z"
+      "updated_at": "2026-12-02T20:02:01Z"
     },
     "tool.update": {
       "instance": "mig-node-tool",
@@ -657,7 +526,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 7 \u2014 Live Tool and Router parity",
       "status": "running",
-      "updated_at": "2026-12-02T19:58:21Z"
+      "updated_at": "2026-12-02T20:02:01Z"
     },
     "vault.setup": {
       "instance": "mig-core-ops-sabre",
