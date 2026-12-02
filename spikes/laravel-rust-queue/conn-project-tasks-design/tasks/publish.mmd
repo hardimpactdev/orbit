@@ -32,6 +32,6 @@ sequenceDiagram
   EN->>GH: Push and settle the PR
   %%> How:
   %%> - Use exact expected refs and typed read/write calls. Claim push and PR change independently. Read back remote branch after a lost reply and reuse only matching open PR.
-  Note over GW: Project checked publication
+  Note over GW: Project the publication
   %%> Result:
   %%> - Validate exact head, base, check identity and PR result. Revoke the write token and clean only owned temporary material. Preserve an outstanding fence on uncertain provider state.

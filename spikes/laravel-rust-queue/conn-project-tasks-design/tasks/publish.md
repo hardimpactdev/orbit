@@ -1,6 +1,6 @@
 # tasks.publish
 
-Draft for owner review on Beast 4225. [Numbered chart](publish.mmd) · chart blob `93806bcf031b19756cea5ac851c9b4dbe2c57644`.
+Draft for owner review on Beast 4225. [Numbered chart](publish.mmd) · chart blob `a7b4562af4c004425b09ba19637fa762bc41c376`.
 
 ## Scope and ownership
 
