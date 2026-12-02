@@ -43,7 +43,7 @@ if [[ "$mode" == pair ]]; then
     spike=$(cd -- "$here/../../.." && pwd -P)
     [[ -z $(git -C "$spike" status --porcelain -- src/families/node_tool) ]]
     candidate_commit=$(git -C "$spike" rev-parse HEAD)
-    git -C "$spike" archive "$candidate_commit" \
+    git -C "$(git -C "$spike" rev-parse --show-toplevel)" archive "$candidate_commit" \
         apps/gateway/app/Infrastructure/Engine/RustFirewallNotices.php \
         apps/gateway/database/migrations/2027_04_02_000000_create_rust_firewall_notices.php |
         nested "umask 077; tar -xf - -C '$repo/source'"
