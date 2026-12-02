@@ -1,5 +1,5 @@
 {
-  "branch": "migration/core-ops",
+  "branch": "migration/process-schedule",
   "family": "process",
   "operations": {
     "process.create": {
@@ -285,9 +285,9 @@
           "evidence_path": "spikes/laravel-rust-queue/swamp/process/upgrade/evidence/nested-gateway-live-pair.json",
           "notes": "The ordinary Gateway route produced matching upgrade and prune results, a recorded-version shortcut with no fetch, and verified rollback to the prior release. Each owner used a separate disposable Gateway and systemd fixture.",
           "php_vs_rust_parity": true,
-          "run_id": "71e9ded4-8f7e-4d61-b36b-b75772e66416",
+          "run_id": "93101586-2cd0-4c4f-ae84-ef6f7d5f44c6",
           "verdict": "passed",
-          "verified_at": "2026-12-02T21:56:52.558Z",
+          "verified_at": "2026-12-02T22:31:36.930Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/process/upgrade/proof.yaml"
         }
       ]

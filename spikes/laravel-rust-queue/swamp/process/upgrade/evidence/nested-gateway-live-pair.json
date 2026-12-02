@@ -1,6 +1,6 @@
 {
   "case_id": "nested-gateway-process-upgrade",
-  "run_id": "71e9ded4-8f7e-4d61-b36b-b75772e66416",
+  "run_id": "93101586-2cd0-4c4f-ae84-ef6f7d5f44c6",
   "workflow": "process-upgrade-paired",
   "comparison": {
     "job": "paired",
@@ -13,12 +13,12 @@
     "leftovers": 0
   },
   "revisions": {
-    "php": "ab7ce91d08c0479e7cd248e7d7cf8f6732495edd",
-    "rust": "ab7ce91d08c0479e7cd248e7d7cf8f6732495edd",
-    "rust_host_implementation": "b9a92da437",
-    "rust_worker_implementation": "15ff9ae28c"
+    "php": "808eb0266c74e99fc9792ff3deb09bdf94aeef52",
+    "rust": "808eb0266c74e99fc9792ff3deb09bdf94aeef52",
+    "rust_host_implementation": "808eb0266c74e99fc9792ff3deb09bdf94aeef52",
+    "rust_worker_implementation": "99ad9c4577"
   },
-  "verified_at": "2026-12-02T21:56:52.558Z",
+  "verified_at": "2026-12-02T22:31:36.930Z",
   "cases": [
     {
       "kind": "process.upgrade",
@@ -39,12 +39,12 @@
       },
       "php": {
         "operation": 1,
-        "admission_ms": 545,
-        "terminal_ms": 35805,
+        "admission_ms": 574,
+        "terminal_ms": 35797,
         "poll_interval_ms": 250,
         "owner": "php",
         "worker": {
-          "stock_run": "4f564031-305e-48e7-82d8-791cbad317fa",
+          "stock_run": "cccd8fd6-0680-4c76-9481-ad1583dbec88",
           "stock_steps": [
             "input",
             "Read the installed release",
@@ -62,8 +62,8 @@
       },
       "rust": {
         "operation": 1,
-        "admission_ms": 447,
-        "terminal_ms": 11977,
+        "admission_ms": 424,
+        "terminal_ms": 12117,
         "poll_interval_ms": 250,
         "owner": "rust",
         "worker": {
@@ -123,8 +123,8 @@
       },
       "php": {
         "operation": 2,
-        "admission_ms": 116,
-        "terminal_ms": 82,
+        "admission_ms": 127,
+        "terminal_ms": 77,
         "poll_interval_ms": 250,
         "owner": "php",
         "worker": {
@@ -133,8 +133,8 @@
       },
       "rust": {
         "operation": 2,
-        "admission_ms": 98,
-        "terminal_ms": 73,
+        "admission_ms": 91,
+        "terminal_ms": 75,
         "poll_interval_ms": 250,
         "owner": "rust",
         "worker": {
@@ -159,12 +159,12 @@
       },
       "php": {
         "operation": 3,
-        "admission_ms": 110,
-        "terminal_ms": 37941,
+        "admission_ms": 88,
+        "terminal_ms": 54860,
         "poll_interval_ms": 250,
         "owner": "php",
         "worker": {
-          "stock_run": "d3c4484b-9b5f-4cca-8331-73f2d9aef0ce",
+          "stock_run": "9edcfa18-0739-4edd-8954-1a23cefae878",
           "stock_steps": [
             "input",
             "Read the installed release",
@@ -180,8 +180,8 @@
       },
       "rust": {
         "operation": 3,
-        "admission_ms": 187,
-        "terminal_ms": 11833,
+        "admission_ms": 159,
+        "terminal_ms": 11678,
         "poll_interval_ms": 250,
         "owner": "rust",
         "worker": {
