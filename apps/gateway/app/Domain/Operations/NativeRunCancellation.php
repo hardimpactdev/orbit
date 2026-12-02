@@ -6,6 +6,7 @@ namespace App\Domain\Operations;
 
 use App\Actions\Operations\ExpireOperationAction;
 use App\Domain\Engine\Engine;
+use App\Domain\Engine\RustLocalOperation;
 use App\Infrastructure\Swamp\CancelSwampRun;
 use App\Jobs\Operations\ReconcileSwampOperations;
 use App\Models\Operation;
@@ -47,6 +48,9 @@ final readonly class NativeRunCancellation
      */
     public function request(Operation $operation, bool $again = false, bool $reconcile = true): bool
     {
+        if (RustLocalOperation::owns($operation)) {
+            return false;
+        }
         // An engine Operation cancels through the engine (ADR 0271): its next transition sends nothing more and ends it.
         if (Engine::owns($operation)) {
             app(Engine::class)->cancel($operation);
@@ -104,7 +108,7 @@ final readonly class NativeRunCancellation
         $state = $operation->state ?? [];
         $requested = $state['native_cancel_requested_at'] ?? null;
 
-        return is_string($requested) && ! isset($state['native_cancel_confirmed_at'])
+        return is_string($requested) && ! RustLocalOperation::owns($operation) && ! isset($state['native_cancel_confirmed_at'])
             && Carbon::parse($requested)->greaterThan(now()->subMinutes(self::ForwardMinutes))
             && (! $operation->status->terminal() || $this->outlivesTimeout($operation))
             && ! $this->holdsForCopy($operation);
@@ -175,6 +179,9 @@ final readonly class NativeRunCancellation
     /** Establishes a native end even when the Gateway's budget expired first. */
     public function settled(Operation $operation): bool
     {
+        if (RustLocalOperation::owns($operation)) {
+            return $operation->status->terminal();
+        }
         if (! $operation->status->terminal() || $this->outlivesTimeout($operation)
             || $operation->error_code === 'swamp.start_uncertain') {
             return false;

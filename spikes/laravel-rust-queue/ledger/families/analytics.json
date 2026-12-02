@@ -3,10 +3,7 @@
   "family": "analytics",
   "operations": {
     "analytics.disable": {
-      "blockers": [
-        "Archive handler is not wired into the upgraded binary.",
-        "Persistent paired Swamp proof on the upgraded runtime is pending."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:51:38Z",
         "approved_by": "delegated-parent",
@@ -17,17 +14,29 @@
       },
       "family": "analytics",
       "implementation": {
+        "commit": "264b7ddb57c313f09905878350a9a61afeae985b",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/analytics_disable_r2.rs"
         ],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
         "uses_orbit_nats": false
       },
       "kind": "analytics.disable",
-      "stage": "blocked",
-      "swamp_proofs": []
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "analytics-disable-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/analytics/disable/evidence/paired.json",
+          "notes": "Stored site with zero tracking Routes. Both Gateways returned the same settled Operation and notices and detached the site. Cleanup verified zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "738f3096-abde-44e6-81e4-39245e315454",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:50:52.453Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/analytics/disable/proof.yaml"
+        }
+      ]
     },
     "analytics.enable": {
       "blockers": [
@@ -105,5 +114,5 @@
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:59:33Z"
+  "updated_at": "2026-12-02T15:50:52.453Z"
 }

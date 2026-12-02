@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+export HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
+base=$(cd -- "$(dirname -- "$0")" && pwd)
+[[ $base =~ ^/home/orbit/vault-teardown-[a-zA-Z0-9]{8}$ ]]
+cd "$base"
+
+cleanup() {
+    local pid leg="$base/legs/rust"
+    if [[ -f $leg/rust.pid ]]; then
+        read -r pid <"$leg/rust.pid"
+        if [[ $(readlink "/proc/$pid/cwd" 2>/dev/null || true) == "$leg" ]]; then
+            kill "$pid" 2>/dev/null || true
+            for _ in {1..50}; do
+                [[ $(readlink "/proc/$pid/cwd" 2>/dev/null || true) == "$leg" ]] || break
+                sleep 0.1
+            done
+            [[ $(readlink "/proc/$pid/cwd" 2>/dev/null || true) != "$leg" ]] || return 1
+        fi
+    fi
+    rm -rf -- "$base/legs"
+    test ! -e "$base/legs"
+}
+
+if [[ ${1:-} == cleanup ]]; then
+    cleanup
+    echo leftovers=0
+    exit
+fi
+trap cleanup EXIT
+mkdir legs
+for owner in php rust; do
+    mkdir "legs/$owner"
+    (
+        cd "legs/$owner"
+        checkout="$base/$owner/apps/gateway"
+        export APP_ENV=testing APP_DEBUG=false APP_KEY="base64:$(openssl rand -base64 32)"
+        export DB_CONNECTION=sqlite DB_DATABASE="$PWD/gateway.sqlite" ORBIT_HOME="$PWD/orbit-home"
+        export CACHE_STORE=array QUEUE_CONNECTION=sync SESSION_DRIVER=array LOG_CHANNEL=stderr
+        export ORBIT_RUST_VAULT_SOCKET='' BROADCAST_CONNECTION=null
+        mkdir "$ORBIT_HOME"
+        touch "$DB_DATABASE"
+        (cd "$checkout"; php artisan migrate --force --no-interaction) >migrate.log 2>&1 || { tail -15 migrate.log >&2; exit 1; }
+
+        if [[ $owner == rust ]]; then
+            export ORBIT_RUST_VAULT_SOCKET="$PWD/vault.sock"
+            SPIKE_VAULT_SOCKET="$ORBIT_RUST_VAULT_SOCKET" SPIKE_NATIVE_DB="$PWD/native.sqlite" \
+                SPIKE_TRACE_FAMILY_INGRESS=1 "$base/gateway-rust" serve >rust.log 2>&1 &
+            echo $! >rust.pid
+            for _ in {1..50}; do
+                [[ -S $ORBIT_RUST_VAULT_SOCKET ]] && break
+                sleep 0.1
+            done
+            test -S "$ORBIT_RUST_VAULT_SOCKET"
+        fi
+        started=$(date +%s%N)
+        php "$base/gateway.php" "$checkout" "$owner" >"$base/$owner.json"
+        echo "$owner gateway_ms=$(( ($(date +%s%N) - started) / 1000000 ))"
+        if [[ $owner == rust ]]; then
+            test "$(grep -c 'family-ingress.*202' rust.log)" = 1
+        fi
+    )
+done
+python3 - <<'PY'
+import json
+from pathlib import Path
+php, rust = [json.loads(Path(f"{owner}.json").read_text()) for owner in ("php", "rust")]
+assert php == rust, [key for key in php if php[key] != rust[key]]
+expected = {
+    "admission": 202, "replay": 202, "replayed_same_operation": True,
+    "conflict": 409, "conflict_code": "operation.idempotency_conflict",
+    "read": 200, "status": "succeeded",
+    "result": {"outcome": "succeeded", "data": {"backend": "absent"}},
+    "version": 1, "operations": 1, "vault_items": 0, "vault_settings": 0,
+    "native_run_absent": True, "pending_notices": 0,
+    "notices": [["orbit", "queued"], ["operation.1", "succeeded"], ["orbit", "succeeded"]],
+}
+assert php == expected, [key for key in expected if php.get(key) != expected[key]]
+print("parity=passed")
+PY

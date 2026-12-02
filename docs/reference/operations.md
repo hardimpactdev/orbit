@@ -85,6 +85,8 @@ Every direct Operation tracks its execution budget from `started_at`. `Operation
 
 Unbound admissions with zero attempts have a separate 600-second admission budget.
 
+[Operations that only store an exporter preference](/reference/gateway-engine#preference-only-metrics-exporter-operations-in-the-development-spike) keep their admission deadline through Rust settlement. Their local successes are excluded from native run budget history.
+
 A `tasks.cancel` that waits for its task copy's `instance.destroy` has no deadline: it is recorded `running` without a lock, and it ends when the destroy ends, succeeded or failed with the destroy's error code. The destroy's budget bounds it, except a [signed clone removal](/reference/gateway-engine#instancedestroy), which stays fenced past its budget until its Node returns the result ([`task:cancel`](/cli/task/cancel)).
 
 The private Rust Metrics exporter preference plan records `operation.timed_out` when its deadline expires before settlement. It has no executor step to cancel.

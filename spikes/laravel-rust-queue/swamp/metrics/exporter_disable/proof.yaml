@@ -1,0 +1,46 @@
+id: 95402e6d-f6a6-40c5-846f-250589485c3d
+name: metrics-exporter-disable-paired
+version: 1
+description: Compare stock PHP and Rust Metrics exporter disable against separate migrated Gateways.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^metrics-exporter-disable-[a-zA-Z0-9]{8}$'}
+  required: [fixture]
+jobs:
+- name: paired
+  steps:
+  - name: compare-gateways
+    task:
+      <<: &cmd {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: compare-gateways
+      inputs:
+        env: &env {FIXTURE: '${{ inputs.fixture }}'}
+        run: '/home/orbit/"$FIXTURE"/run-pair'
+        timeout: 140000
+  - name: parity
+    dependsOn: [{step: compare-gateways, condition: &ok {type: succeeded}}]
+    task:
+      type: assert
+      expr: steps["compare-gateways"].outputs.stdout.contains("parity=passed")
+      message: Both owners recorded the same exporter preference and terminal result.
+      severity: high
+- name: cleanup
+  dependsOn:
+  - job: paired
+    condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}
+  steps:
+  - name: remove-legs
+    task:
+      <<: *cmd
+      behaviorName: remove-legs
+      inputs:
+        env: *env
+        run: '/home/orbit/"$FIXTURE"/run-pair cleanup'
+  - name: no-leg-state
+    dependsOn: [{step: remove-legs, condition: *ok}]
+    task:
+      type: assert
+      expr: steps["remove-legs"].outputs.stdout.trim() == "leftovers=0"
+      message: Each listener and isolated Gateway database must be gone.
+      severity: high
