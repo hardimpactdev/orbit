@@ -19,6 +19,6 @@ sequenceDiagram
   Note over GW: Record result and settle
   %%> How:
   %%> - Reject stale workspace ownership, competing cancellation and uncancellable state. Atomically record terminal tasks.cancel and settle the group. PHP retains the existing cancellation and completion projection.
-  GW-->>CLI: Return ending result
+  GW-->>CLI: 202 · Ending summary
   %%> Result:
   %%> - released=true and instance_id=null. Copy-backed cancellation instead reads its work, protects approved and unpublished content, forwards open cancel, then admits the Instance destroy and waits.

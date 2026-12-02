@@ -1,6 +1,6 @@
 # tasks.cancel
 
-Draft for owner review on Beast 4225. [Numbered chart](cancel.mmd) · chart blob `c194c83220ec7caa28cb11c8a93c1f18a45034f2`.
+Draft for owner review on Beast 4225. [Numbered chart](cancel.mmd) · chart blob `13833f802ac763b85cfda3f63a2dffee790c0729`.
 
 ## Scope and ownership
 
@@ -11,6 +11,8 @@ Keep the selected no-work transaction at the Gateway. Future Rust record ownersh
 Use one already admitted disposable workspace-free open group per leg, no approval and no open Operation. Compare the public ending answer and independent group read. Expect one tasks.cancel terminal row and one group state change, zero provider calls, child dispatches, NATS orders or runtime Swamp runs. A keyed replay returns the same ID.
 
 Comparison proposed and unrun.
+
+The 202 response is OperationData::summary. Read the terminal result through operation:show for released and instance_id. Board-only CancelTaskGroupAction covers untouched generated groups. Public subtask cancel returns synchronous Task data, so neither surface supplies evidence for the selected durable ending.
 
 ## Source pins
 
