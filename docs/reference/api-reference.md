@@ -40,7 +40,7 @@ The same checkout must produce the exact same `docs/openapi.json`. Three inputs 
 
 | Source | What it extracts |
 | --- | --- |
-| `php apps/gateway/artisan route:list --json --path=api` | Every Gateway API route, HTTP method, URI, and controller action |
+| `php apps/gateway/artisan route:list --json --path=api` | Every Gateway API route, HTTP method, URI, and controller action (with `APP_ROUTES_CACHE` pointed at a nonexistent path so cached `routes-v7.php` files never mask live routes) |
 | `apps/gateway/app/**` and `extensions/*/src/**` | Controllers, FormRequests, Spatie Data DTOs, and backed enums |
 | `packages/php-sdk/src/**` | Shared SDK response/request DTOs |
 | `apps/cli/app/Commands/**` | CLI command names and descriptions mapped to API routes |
