@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+here=$(cd -- "$(dirname -- "$0")" && pwd -P)
+vaultwarden=${1:?path to Vaultwarden 1.37.5 executable}
+mariadb=${2:?path to libmariadb.so.3 from the Vaultwarden image}
+cli=${3:?directory with @bitwarden/cli@2026.6.0 installed}
+node=${4:-$(command -v node)}
+for volume in / /srv/inner-pool; do
+    [[ $(df --output=pcent "$volume" | tail -1 | tr -dc 0-9) -lt 75 ]]
+done
+
+remote() { sudo -n incus exec nested-gateway -- "$@"; }
+fixture=$(remote mktemp -d /tmp/wave1-vault-smoke-XXXXXXXX)
+cleanup() {
+    remote rm -rf -- "$fixture"
+    remote test ! -e "$fixture"
+}
+trap cleanup EXIT
+stage() {
+    remote sh -ec 'umask 077; cat >"$1/$2"' _ "$fixture" "$2" <"$1"
+}
+stage "$vaultwarden" vaultwarden
+stage "$mariadb" libmariadb.so.3
+stage "$node" node
+stage "$here/seed.mjs" seed.mjs
+tar -C "$cli" -cf - node_modules | remote tar -xf - -C "$fixture"
+remote chmod 700 "$fixture/vaultwarden" "$fixture/node"
+remote timeout --kill-after=5 60 unshare --net --pid --mount --fork --mount-proc --kill-child bash -se -- "$fixture" <<'INNER'
+set -euo pipefail
+umask 077
+cd "$1"
+ip link set lo up
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+export PATH="$1:$PATH" LD_LIBRARY_PATH="$1"
+export DATA_FOLDER="$1/data" ROCKET_ADDRESS=127.0.0.1 ROCKET_PORT=8222
+export WEB_VAULT_ENABLED=false SIGNUPS_ALLOWED=true LOG_LEVEL=off
+export BITWARDENCLI_APPDATA_DIR="$1/bw" BW_NOINTERACTION=true
+export XDG_DATA_HOME="$1/xdg-data" XDG_CONFIG_HOME="$1/xdg-config"
+mkdir "$DATA_FOLDER"
+./vaultwarden >server.log 2>&1 &
+server=$!
+proxy=
+stop() {
+    if [[ -n $proxy ]]; then
+        kill "$proxy" 2>/dev/null || true
+        wait "$proxy" 2>/dev/null || true
+    fi
+    kill "$server" 2>/dev/null || true
+    wait "$server" 2>/dev/null || true
+}
+trap stop EXIT
+wait_for() {
+    for attempt in {1..30}; do
+        if curl -fs "$@" >/dev/null; then return; fi
+        sleep 0.1
+    done
+    return 1
+}
+wait_for http://127.0.0.1:8222/alive
+node seed.mjs credentials.json
+test "$(stat -c %a credentials.json)" = 600
+
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
+    -addext subjectAltName=DNS:localhost,IP:127.0.0.1 -keyout tls.key -out tls.crt >cert.log 2>&1
+cat >Caddyfile <<CADDY
+{
+    admin off
+    auto_https disable_redirects
+}
+https://localhost:8223 {
+    tls $1/tls.crt $1/tls.key
+    reverse_proxy 127.0.0.1:8222
+}
+CADDY
+caddy run --config "$1/Caddyfile" --adapter caddyfile >caddy.log 2>&1 &
+proxy=$!
+export NODE_EXTRA_CA_CERTS="$1/tls.crt"
+wait_for --cacert "$NODE_EXTRA_CA_CERTS" https://localhost:8223/alive
+
+bw=./node_modules/.bin/bw
+[[ $("$bw" --version 2>cli.log) == 2026.6.0 ]]
+"$bw" config server https://localhost:8223 >>cli.log 2>&1
+BW_CLIENTID=$(node -p 'require("./credentials.json").client_id')
+BW_CLIENTSECRET=$(node -p 'require("./credentials.json").client_secret')
+BW_PASSWORD=$(node -p 'require("./credentials.json").master_password')
+export BW_CLIENTID BW_CLIENTSECRET BW_PASSWORD
+"$bw" login --apikey >>cli.log 2>&1
+BW_SESSION=$("$bw" unlock --passwordenv BW_PASSWORD --raw 2>>cli.log)
+export BW_SESSION
+test -n "$BW_SESSION"
+"$bw" list collections >collections.json 2>>cli.log
+node -e 'if (!require("./collections.json").some(value => value.name === require("./credentials.json").collection)) process.exit(1)'
+"$bw" logout >>cli.log 2>&1
+INNER
+cleanup
+trap - EXIT
+printf '%s\n' 'Vaultwarden fixture verified pinned CLI login, private collection, logout, and cleanup.'
