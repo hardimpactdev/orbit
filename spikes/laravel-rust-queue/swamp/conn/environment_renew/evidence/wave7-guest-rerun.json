@@ -1,0 +1,19 @@
+{
+  "scenario_id": "conn-environment-renew-guest-pair",
+  "run_id": "660d07e3-a5d4-4fb5-a3fa-66bcb256c805",
+  "verified_at": "2026-12-02T19:19:30.477Z",
+  "duration_ms": 29622,
+  "job": "compare",
+  "assert_step": "verify-guest-results-and-cleanup",
+  "assert_step_status": "succeeded",
+  "observed": {
+    "stock_authenticated": true,
+    "signed_authenticated": true,
+    "replay_returns_original_session": true,
+    "old_session_revoked_both_legs": true
+  },
+  "release_sha256": "bfa310147dc9b1b7611a91979066b16865368d8d090e4b99a6fc2764e1f40781",
+  "fixture_leftovers": 0,
+  "source_commit": "59ea7853b55e868b3f058b15d68f76696b78424e",
+  "scope": "Repeat of stock CLI issuance and signed executor relay on real Conn 0.7.0 guests."
+}

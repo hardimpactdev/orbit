@@ -130,12 +130,22 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T18:59:26.476Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/project/forge-pair.yaml"
+        },
+        {
+          "case_id": "project-forge-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/project/evidence/wave7-forge-rerun.json",
+          "notes": "TLS forge rerun with fixture Swamp frames. Live delivery remains open.",
+          "php_vs_rust_parity": true,
+          "run_id": "3d4958b9-c757-46da-bf1c-2b0919402b65",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T19:18:10.125Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/project/forge-pair.yaml"
         }
       ]
     },
     "project.observe": {
       "blockers": [
-        "Pair live native Swamp dispatch and the refresh of an existing findings index. The TLS pair runs the real watched-PR command with fixture Swamp frames and an empty index."
+        "Pair live native Swamp dispatch, Gateway vault custody and terminal delivery with the refresh of an existing findings index. The Deno regression checks the publication receipt. The TLS pair uses fixture Swamp frames and an empty index."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:37:58Z",
@@ -241,6 +251,16 @@
           "run_id": "fbdc34bd-c6d3-44ad-90ed-2bd3e22f7385",
           "verdict": "passed",
           "verified_at": "2026-12-02T18:59:26.476Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/project/forge-pair.yaml"
+        },
+        {
+          "case_id": "project-forge-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/project/evidence/wave7-forge-rerun.json",
+          "notes": "TLS forge rerun with fixture Swamp frames. Live delivery remains open.",
+          "php_vs_rust_parity": true,
+          "run_id": "3d4958b9-c757-46da-bf1c-2b0919402b65",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T19:18:10.125Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/project/forge-pair.yaml"
         }
       ]
@@ -353,6 +373,16 @@
           "run_id": "fbdc34bd-c6d3-44ad-90ed-2bd3e22f7385",
           "verdict": "passed",
           "verified_at": "2026-12-02T18:59:26.476Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/project/forge-pair.yaml"
+        },
+        {
+          "case_id": "project-forge-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/project/evidence/wave7-forge-rerun.json",
+          "notes": "TLS forge rerun with fixture Swamp frames. Live delivery remains open.",
+          "php_vs_rust_parity": true,
+          "run_id": "3d4958b9-c757-46da-bf1c-2b0919402b65",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T19:18:10.125Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/project/forge-pair.yaml"
         }
       ]

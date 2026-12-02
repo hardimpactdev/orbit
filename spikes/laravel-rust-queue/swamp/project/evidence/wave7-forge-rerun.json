@@ -1,0 +1,14 @@
+{
+  "scenario_id": "project-forge-pair",
+  "run_id": "3d4958b9-c757-46da-bf1c-2b0919402b65",
+  "job": "compare",
+  "assert_step": "verify-parity-and-cleanup",
+  "assert_step_status": "succeeded",
+  "verified_at": "2026-12-02T19:18:10.125Z",
+  "duration_ms": 15528,
+  "source_tree": "0d9b14d7a9c5084b5554c8ba6cb853e8723f54f9",
+  "rust_worker_sha256": "f64fd130398e65e02e7b5df259a4d54f911b29b535d5f453a23532ab7eaae068",
+  "php_vs_rust_parity": true,
+  "scope": "Repeat of the Wave 6 TLS forge pair with fixture Swamp frames. Observe uses the no-index receipt.",
+  "fixture_leftovers": 0
+}
