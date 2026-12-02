@@ -296,9 +296,9 @@ function KanbanCardBody({
     return (
         <>
             <div
-                className={`mb-[6px] flex justify-between gap-[1ch] text-dim ${cardMetaClassName}`}
+                className={`mb-[6px] flex min-w-0 flex-wrap items-center justify-between gap-x-[1ch] gap-y-[2px] text-dim ${cardMetaClassName}`}
             >
-                <span className="flex items-center gap-[1ch] break-words">
+                <span className="flex min-w-0 flex-wrap items-center gap-x-[1ch] break-words">
                     <span>{identity}</span>
                     {"mode" in task && task.mode !== undefined && (
                         <span

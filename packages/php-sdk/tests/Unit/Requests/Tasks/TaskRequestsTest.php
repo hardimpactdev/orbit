@@ -970,9 +970,23 @@ it('sends task mode on create and update requests and maps mode on task group re
 
     $manual = TaskGroupResponse::fromGatewayData([...task_mode_fixture_data('task-show/default'), 'mode' => 'manual'], 'request-id');
     $automatic = TaskGroupResponse::fromGatewayData([...task_mode_fixture_data('task-show/default'), 'mode' => 'automatic'], 'request-id');
+    $omittedData = task_mode_fixture_data('task-show/default');
+    unset($omittedData['mode']);
+    $omitted = TaskGroupResponse::fromGatewayData($omittedData, 'request-id');
 
     expect($manual->mode)->toBe('manual')
         ->and($manual->toArray()['mode'])->toBe('manual')
         ->and($automatic->mode)->toBe('automatic')
-        ->and($automatic->toArray()['mode'])->toBe('automatic');
+        ->and($automatic->toArray()['mode'])->toBe('automatic')
+        ->and($omitted->mode)->toBe('manual')
+        ->and($omitted->toArray()['mode'])->toBe('manual');
+
+    // Positional constructor compatibility: lastActivityAt stays at its existing position before mode.
+    $positional = new TaskGroupResponse(
+        1, 2, 'orbit', 'ORB', 'Title', 'Brief', 'todo', null, null, null, null, null, null, null,
+        false, null, null, null, null, null, null, null, null, null, null, 0, 0, [], 'req-1',
+        null, null, false, null, 'external', false, 'manual', '2026-12-01T00:00:00Z',
+    );
+    expect($positional->lastActivityAt)->toBe('2026-12-01T00:00:00Z')
+        ->and($positional->mode)->toBe('manual');
 });

@@ -320,7 +320,7 @@ abstract class TaskCommand extends GatewayCommand implements GatedExtensionComma
     protected function taskModeOption(string $option): string|false|null
     {
         $mode = $this->option($option);
-        if ($mode === null) {
+        if ($mode === null && ! $this->input->hasParameterOption("--{$option}", true)) {
             return null;
         }
         if (! is_string($mode) || ! in_array($mode, self::TASK_MODES, true)) {

@@ -5,9 +5,12 @@ declare(strict_types=1);
 namespace App\Domain\Tasks;
 
 use App\Domain\Instances\DefaultInstanceName;
+use App\Domain\Operations\OperationKinds;
+use App\Domain\Operations\OperationStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Models\Instance;
 use App\Models\Node;
+use App\Models\Operation;
 use App\Models\Task;
 use Closure;
 use Illuminate\Database\Eloquent\Builder;
@@ -66,14 +69,28 @@ final class TaskNodeCapacity
 
     /**
      * Number of top-level task groups currently in motion on the Node across both automatic and manual modes.
+     *
+     * Includes groups in an in-motion status as well as any group with an open `tasks.copy_turn` Operation
+     * on that Node (so moving a group to `settling` or `waiting_for_review` while its turn still runs does
+     * not free its slot prematurely).
      */
     public static function inMotion(int $nodeId, ?int $excludingGroupId = null): int
     {
         $instanceMorph = (new Instance)->getMorphClass();
         $inMotionValues = array_map(static fn (TaskGroupStatus $status): string => $status->value, self::InMotionStatuses);
+        $openOperationStatuses = OperationStatus::openValues();
 
         return Task::topLevel()
-            ->whereIn('status', $inMotionValues)
+            ->where(static function (Builder $query) use ($inMotionValues, $openOperationStatuses): void {
+                $query
+                    ->whereIn('status', $inMotionValues)
+                    ->orWhereIn('id', Operation::query()
+                        ->select('target_id')
+                        ->where('target_type', OperationKinds::TaskGroupTarget)
+                        ->where('kind', OperationKinds::TasksCopyTurn)
+                        ->whereIn('status', $openOperationStatuses)
+                        ->whereNotNull('target_id'));
+            })
             ->when($excludingGroupId !== null, static fn (Builder $query) => $query->whereKeyNot($excludingGroupId))
             ->where(static function (Builder $query) use ($nodeId, $instanceMorph): void {
                 $query

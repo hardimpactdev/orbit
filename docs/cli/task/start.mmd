@@ -19,7 +19,8 @@ sequenceDiagram
   alt the Project's tasks run as copies
     Note over GW: Admit the copy's create<br/>instance.create · task-TASK
     %%> Requirements:
-    %%> - the task is in todo and holds no workspace; otherwise `tasks.not_todo` or `tasks.group_closed`
+    %%> - the task is in `todo` and holds no workspace (or is a claimed `running` task handed off with its matching `Idempotency-Key`, without double-charging capacity); otherwise `tasks.not_todo` or `tasks.group_closed`
+    %%> - under the Node-wide admission lock, the default's Node has remaining tasks-in-motion capacity (`tasks_max`, default `12` on `beast`, counting both `automatic` and `manual` tasks); otherwise HTTP 409 `tasks.node_full` (`retryable: true`) with no mutation
     %%> - the Project's default Instance is active, with a seed snapshot, and runs or sleeps; otherwise HTTP 409 `tasks.copy_source_unavailable`, also for a default stopped by hand, and nothing is recorded
     %%> - before the transaction, one bounded read of the default's container (at most about 6 s) confirms it runs or sleeps: its power record can be stale after a stop by hand; a container that does not run and has no asleep marker, or that cannot be read, refuses the same way
     %%> - an asleep default stays asleep: the copy clones its seed snapshot, which needs no running container

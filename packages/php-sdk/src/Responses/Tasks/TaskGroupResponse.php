@@ -47,7 +47,6 @@ final readonly class TaskGroupResponse implements TaskRecordResponse
         public string $orchestration = 'tick',
         public bool $currentRecipe = false,
         public string $review = 'manual',
-        public string $mode = 'automatic',
         public ?string $lastActivityAt = null,
         public ?string $previewUrl = null,
         public ?string $implementerProvider = null,
@@ -66,6 +65,7 @@ final readonly class TaskGroupResponse implements TaskRecordResponse
         public ?SubtaskResponse $work = null,
         /** Inline readiness for moving a `backlog` group to `todo`; null once the group leaves `backlog`. */
         public ?TaskTodoReadinessResponse $todoReadiness = null,
+        public string $mode = 'manual',
     ) {}
 
     /** @param array<string, mixed> $data */
@@ -106,7 +106,7 @@ final readonly class TaskGroupResponse implements TaskRecordResponse
             preview: ($data['preview'] ?? false) === true,
             currentRecipe: ($data['current_recipe'] ?? false) === true,
             review: ($data['review'] ?? null) === 'automatic' ? 'automatic' : 'manual',
-            mode: ($data['mode'] ?? null) === 'manual' ? 'manual' : 'automatic',
+            mode: ($data['mode'] ?? null) === 'automatic' ? 'automatic' : 'manual',
             vmPower: in_array($data['vm_power'] ?? null, ['running', 'stopped', 'destroyed'], true) ? $data['vm_power'] : null,
             reviewAndMerge: TaskReviewAndMergeResponse::fromGatewayData($data['review_and_merge'] ?? null, $requestId),
             lastActivityAt: TaskFields::nullableText($data, 'last_activity_at'),

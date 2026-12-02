@@ -76,7 +76,7 @@ HELP;
         if ($this->option('parent') !== null) {
             foreach (['status', 'mode', 'orchestration', 'subtasks', 'review', 'preview', 'current-recipe', 'implementer-provider', 'implementer-model', 'implementer-effort',
                 'reviewer-provider', 'reviewer-model', 'reviewer-effort', 'pr-mode', 'issue'] as $option) {
-                if (! in_array($this->option($option), [null, false], true)) {
+                if (! in_array($this->option($option), [null, false], true) || $this->input->hasParameterOption("--{$option}", true)) {
                     return $this->renderGatewayFailure('task.option_invalid', "--{$option} is only available when creating a parent task.");
                 }
             }

@@ -1310,5 +1310,18 @@ it('sends --mode on task:create and task:update, renders Task mode, and rejects 
     expect(Artisan::call('task:update', ['task' => '1', '--mode' => 'bogus', '--json' => true]))->toBe(1);
     expect(json_decode(Artisan::output(), true, flags: JSON_THROW_ON_ERROR)['error']['code'])->toBe('task.mode_invalid');
 
+    // Bare / empty --mode must fail validation before any mutation on create, child create, and update.
+    expect(Artisan::call('task:create', ['title' => 'Bare mode', '--project' => '1', '--brief' => 'Brief', '--mode' => null, '--json' => true]))->toBe(1);
+    expect(json_decode(Artisan::output(), true, flags: JSON_THROW_ON_ERROR)['error']['code'])->toBe('task.mode_invalid');
+
+    expect(Artisan::call('task:create', ['title' => 'Bare child mode', '--parent' => '1', '--brief' => 'Brief', '--mode' => null, '--json' => true]))->toBe(1);
+    expect(json_decode(Artisan::output(), true, flags: JSON_THROW_ON_ERROR)['error']['code'])->toBe('task.option_invalid');
+
+    expect(Artisan::call('task:update', ['task' => '1', '--title' => 'Renamed', '--mode' => null, '--json' => true]))->toBe(1);
+    expect(json_decode(Artisan::output(), true, flags: JSON_THROW_ON_ERROR)['error']['code'])->toBe('task.mode_invalid');
+
+    expect(Artisan::call('task:update', ['task' => '1', '--mode' => '', '--json' => true]))->toBe(1);
+    expect(json_decode(Artisan::output(), true, flags: JSON_THROW_ON_ERROR)['error']['code'])->toBe('task.mode_invalid');
+
     $refusalMock->assertNothingSent();
 });

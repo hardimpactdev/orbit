@@ -3,10 +3,14 @@
 declare(strict_types=1);
 
 use App\Actions\Tasks\StartTaskProvisionAction;
+use App\Actions\Tasks\StartTaskTurnAction;
+use App\Data\Tasks\TaskTurnData;
 use App\Domain\Instances\DefaultInstanceName;
 use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Instances\InstanceState;
 use App\Domain\Nodes\RoleName;
+use App\Domain\Operations\OperationKinds;
+use App\Domain\Operations\OperationStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\AssistanceKind;
 use App\Domain\Tasks\TaskAssistance;
@@ -22,6 +26,7 @@ use App\Jobs\Tasks\RetryTaskCopyCreate;
 use App\Models\Instance;
 use App\Models\InstanceRuntime;
 use App\Models\Node;
+use App\Models\Operation;
 use App\Models\Project;
 use App\Models\ProofWarmCopy;
 use App\Models\Task;
@@ -58,6 +63,7 @@ beforeEach(function (): void {
         'node_id' => $this->gateway->id,
         'name' => DefaultInstanceName::Name,
         'status' => InstanceState::Active,
+        'checkout_path' => '/srv/workspace',
         'branch' => 'main',
         'checkout_path' => '/srv/workspace',
     ]);
@@ -277,6 +283,7 @@ it('promotes a todo task with a healthy copy to running when a subtask resumes, 
         'node_id' => $this->gateway->id,
         'name' => "task-{$healthyGroup->id}",
         'status' => InstanceState::Active,
+        'checkout_path' => '/srv/workspace',
         'checkout_path' => "/srv/workspace-{$healthyGroup->id}",
         'task_workspace_owner_id' => $healthyGroup->id,
     ]);
@@ -319,6 +326,7 @@ it('promotes a todo task with a healthy copy to running when a subtask resumes, 
         'node_id' => $this->gateway->id,
         'name' => "task-{$failedGroup->id}",
         'status' => InstanceState::Active,
+        'checkout_path' => '/srv/workspace',
         'checkout_path' => "/srv/workspace-{$failedGroup->id}",
         'failed_step' => 'provision',
         'error_code' => 'tasks.provision_failed',
@@ -463,6 +471,7 @@ it('scans remaining eligible Nodes when the first Node is full', function (): vo
         'node_id' => $node2->id,
         'name' => DefaultInstanceName::Name,
         'status' => InstanceState::Active,
+        'checkout_path' => '/srv/workspace',
         'branch' => 'main',
         'checkout_path' => '/srv/workspace-app2',
     ]);
@@ -684,6 +693,7 @@ it('resolves drive:<TASK_ID> to its own Node across two Nodes and prevents proje
         'node_id' => $this->gateway->id,
         'name' => DefaultInstanceName::Name,
         'status' => InstanceState::Active,
+        'checkout_path' => '/srv/workspace',
         'branch' => 'main',
         'checkout_path' => '/srv/workspace-app-b',
     ]);
@@ -748,6 +758,7 @@ it('resolves drive:<TASK_ID> to its own Node across two Nodes and prevents proje
         'node_id' => $node2->id,
         'name' => DefaultInstanceName::Name,
         'status' => InstanceState::Active,
+        'checkout_path' => '/srv/workspace',
         'branch' => 'main',
         'checkout_path' => '/srv/workspace-app-c',
     ]);
@@ -921,4 +932,144 @@ PHP;
         @unlink($tmpDir.'/worker.php');
         @rmdir($tmpDir);
     }
+});
+
+it('keeps a group with an open tasks.copy_turn Operation counted in-motion when moved to settling or waiting_for_review', function (): void {
+    $node = Node::withoutEvents(fn (): Node => Node::query()->create([
+        'name' => 'turn-cap-node',
+        'status' => 'active',
+        'platform' => 'linux',
+        'public_ssh_host' => '10.44.0.88',
+        'wireguard_ip' => '10.44.0.88',
+        'user' => 'orbit',
+        'tasks_max' => 1,
+    ]));
+    $project = Project::query()->create(['name' => 'turn-cap-proj', 'slug' => 'turn-cap-proj']);
+    Instance::withoutEvents(fn (): Instance => Instance::query()->create([
+        'project_id' => $project->id,
+        'node_id' => $node->id,
+        'name' => DefaultInstanceName::Name,
+        'status' => InstanceState::Active,
+        'checkout_path' => '/srv/workspace',
+    ]));
+    $group = Task::query()->create([
+        'project_id' => $project->id,
+        'title' => 'Settling with open turn',
+        'brief' => 'Brief',
+        'status' => TaskGroupStatus::Settling,
+        'mode' => TaskMode::Manual,
+    ]);
+    $copy = Instance::withoutEvents(fn (): Instance => Instance::query()->create([
+        'project_id' => $project->id,
+        'node_id' => $node->id,
+        'name' => 'task-copy-turn',
+        'status' => InstanceState::Active,
+        'checkout_path' => '/srv/task-copy-turn',
+    ]));
+    Task::withoutEvents(fn () => $group->forceFill([
+        'taskable_type' => $copy->getMorphClass(),
+        'taskable_id' => $copy->id,
+    ])->save());
+    $waiting = Task::query()->create([
+        'project_id' => $project->id,
+        'title' => 'Waiting automatic task',
+        'brief' => 'Brief',
+        'status' => TaskGroupStatus::Todo,
+        'mode' => TaskMode::Automatic,
+    ]);
+
+    $op = Operation::query()->create([
+        'kind' => OperationKinds::TasksCopyTurn,
+        'status' => OperationStatus::Running->value,
+        'target_type' => OperationKinds::TaskGroupTarget,
+        'target_id' => $group->id,
+        'triggered_by' => 'test',
+        'input' => [],
+    ]);
+
+    expect(TaskNodeCapacity::inMotion($node->id))->toBe(1);
+
+    $this->postJson('/api/v1/tasks/drive/claim', ['node_id' => $node->id], ['Idempotency-Key' => 'drive:open-turn-1'])
+        ->assertOk()
+        ->assertJsonPath('data.claimed', false)
+        ->assertJsonPath('data.status', 'node_full');
+
+    $op->update(['status' => OperationStatus::Succeeded->value]);
+    expect(TaskNodeCapacity::inMotion($node->id))->toBe(0);
+    expect($waiting->fresh()->status)->toBe(TaskGroupStatus::Todo);
+});
+
+it('refuses starting a copy turn for a non-in-motion healthy copy when the Node is at capacity', function (): void {
+    $node = Node::withoutEvents(fn (): Node => Node::query()->create([
+        'name' => 'turn-admit-node',
+        'status' => 'active',
+        'platform' => 'linux',
+        'public_ssh_host' => '10.44.0.89',
+        'wireguard_ip' => '10.44.0.89',
+        'user' => 'orbit',
+        'tasks_max' => 1,
+    ]));
+    $node->forceFill(['instance_bridge' => '10.200.89.0/24'])->save();
+    $project = Project::query()->create(['name' => 'turn-admit-proj', 'slug' => 'turn-admit-proj']);
+    Instance::withoutEvents(fn (): Instance => Instance::query()->create([
+        'project_id' => $project->id,
+        'node_id' => $node->id,
+        'name' => DefaultInstanceName::Name,
+        'status' => InstanceState::Active,
+        'checkout_path' => '/srv/workspace',
+    ]));
+    // Occupy the single slot with another running task on the same Node.
+    Task::query()->create([
+        'project_id' => $project->id,
+        'title' => 'Occupier',
+        'brief' => 'Brief',
+        'status' => TaskGroupStatus::Running,
+        'mode' => TaskMode::Manual,
+    ]);
+
+    $settling = Task::query()->create([
+        'project_id' => $project->id,
+        'title' => 'Settling group with healthy copy',
+        'brief' => 'Brief',
+        'status' => TaskGroupStatus::Settling,
+        'mode' => TaskMode::Manual,
+    ]);
+    $copy = Instance::withoutEvents(fn (): Instance => Instance::query()->create([
+        'project_id' => $project->id,
+        'node_id' => $node->id,
+        'name' => 'task-copy-settling',
+        'status' => InstanceState::Active,
+        'checkout_path' => '/srv/task-copy-settling',
+        'task_workspace_owner_id' => $settling->id,
+    ]));
+    InstanceRuntime::query()->create([
+        'instance_id' => $copy->id,
+        'node_id' => $node->id,
+        'incus_project' => 'default',
+        'container_name' => 'task-copy-settling',
+        'bridge_address' => '10.200.89.55',
+        'power_state' => InstanceRuntimePowerState::Running,
+        'runtime_version' => 'v1',
+        'agent_version' => 'v1',
+        'seed_commit' => str_repeat('a', 40),
+        'seed_taken_at' => now(),
+    ]);
+    Task::withoutEvents(fn () => $settling->forceFill([
+        'taskable_type' => $copy->getMorphClass(),
+        'taskable_id' => $copy->id,
+    ])->save());
+    $subtask = Task::query()->create([
+        'parent_id' => $settling->id,
+        'position' => 1,
+        'title' => 'Subtask 1',
+        'brief' => 'Slice',
+        'status' => TaskStatus::Running,
+    ]);
+
+    expect(fn () => app(StartTaskTurnAction::class)->execute(
+        $settling->fresh(),
+        new TaskTurnData(role: 'implementer', prompt: 'Continue', subtask: $subtask->id),
+        'test',
+        null,
+    ))->toThrow(ResourceOperationException::class, 'is at capacity (1/1 tasks in motion)');
 });
