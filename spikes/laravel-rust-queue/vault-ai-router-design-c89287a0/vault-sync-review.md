@@ -28,3 +28,12 @@ Existing has 33 numbered rows. The optimized one-create success path has 11 rows
 ## Planned ordinary comparison
 
 `publish-one-vault-database-item` uses equivalent already-provisioned disposable Gateways and a synthetic database credential and collection per leg. Independently confirm that the collection has no matching source and the expected source is pending. Select stock PHP, issue one authorized keyed POST, observe its bound native run and require succeeded. Repeat on the separately selected candidate owner. Require exactly one scoped Database item with the expected marker, type and usable synthetic fields via a private observer that emits only booleans. Require matching ledger ID/revision, refreshed verification, empty pending count and redaction of the protected fields. Record distinct stage and backend call counts, response-to-terminal timing and source pins. Execution status is planned.
+
+## Phase 1 chart review
+
+Reviewed against upstream main `f9f06d2cb1917ed750371897a5805e0af5b797fe`. One published Database item in a configured private collection, including deletion and write reconciliation, scheduler admission and ledger completion. Remote execution remains pending.
+
+The stock completion hook keeps existing configuration or ledger on failure, records the safe error for a failed run and forgets the terminal snapshot. The candidate must retain its snapshot while an issued effect still needs settlement. [Completion](../../../apps/gateway/extensions/vault/src/Domain/VaultOperationCompletion.php)
+
+- Gateway-local Bitwarden session, encrypted snapshot custody, and durable per-cipher effect claims are required.
+- A disposable Vaultwarden account, a published Database item and the pinned Bitwarden CLI are required for the paired proof.

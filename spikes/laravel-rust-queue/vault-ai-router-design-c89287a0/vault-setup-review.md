@@ -29,3 +29,12 @@ Existing has 32 numbered rows, 29 on success including the poll pair. Optimized 
 ## Planned ordinary comparison
 
 `verify-and-store-vault-account` uses equivalent already-provisioned disposable Gateways and private fixture collections. Before each leg, independently observe absent configuration and an empty collection. Send one ordinary authorized setup PUT with fixture-only protected inputs, select stock PHP first, then use the candidate on the other fixture. Require 202, then success, the safe expected collection/account metadata, configured status, and a fresh collection read confirming zero probes. Observe the minute trigger at its own boundary and attribute any separate sync to its own ID. Record all backend commands, latency and redaction assertions without storing credentials. Execution status is planned.
+
+## Phase 1 chart review
+
+Reviewed against upstream main `f9f06d2cb1917ed750371897a5805e0af5b797fe`. First-time setup in a private collection, including KDF and scope refusals, probe settlement and old configuration retention. Remote execution remains pending.
+
+The stock completion hook keeps existing configuration or ledger on failure, records the safe error for a failed run and forgets the terminal snapshot. The candidate must retain its snapshot while an issued effect still needs settlement. [Completion](../../../apps/gateway/extensions/vault/src/Domain/VaultOperationCompletion.php)
+
+- Gateway-local Bitwarden session, encrypted snapshot custody, and durable per-cipher effect claims are required.
+- A disposable Vaultwarden account and the pinned Bitwarden CLI are required for the paired proof.

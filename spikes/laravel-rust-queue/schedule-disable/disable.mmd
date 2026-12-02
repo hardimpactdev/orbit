@@ -1,5 +1,6 @@
 sequenceDiagram
   %% Optimized draft from NativeSchedules::disable at PHP/docs 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4. The synchronous Swamp control dependency blocks a Swamp-independent port.
+  %% Phase 1 review against origin/main f9f06d2cb1. See schedule-runtime-r2-4225/phase-1-brief.md for selection gates.
   %% status: draft
   %% command: schedule:disable
   %% kind: schedule.disable
@@ -34,7 +35,7 @@ sequenceDiagram
     %%> How:
     %%> - The required effect is one authenticated Swamp WebSocket request with `workflowName: schedule-<uuid>`. Swamp owns both the persisted serve override and registration with its live scheduler.
     %%> - An unkeyed repeat or an active native copy with no published workflow still sends the same remove. The workflow has no built-in schedule to resume.
-    %%> - This API call is the blocker for a Swamp-independent candidate. It starts zero disable runs and uses zero signed executor orders and receipts.
+    %%> - PHP starts zero disable runs and uses zero signed executor orders and receipts. Select a native candidate only after its due owner can withdraw the effective trigger and reject stale claims.
     alt Serve confirms or override absent
       SW-->>R: Removal accepted<br/>correlated reply or not_found
       %%> Result:

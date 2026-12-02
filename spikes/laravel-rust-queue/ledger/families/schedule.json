@@ -2,15 +2,88 @@
   "branch": "migration/core-ops",
   "family": "schedule",
   "operations": {
+    "schedule.create": {
+      "blockers": [
+        "The durable cron owner, effective trigger storage, and fire admission are absent.",
+        "The candidate needs protected Schedule material and immutable per-fire custody."
+      ],
+      "chart": {
+        "blob_sha": "69748e0d17a63b38170e9eb84251f39823b330fb",
+        "brief_path": "spikes/laravel-rust-queue/schedule-runtime-r2-4225/phase-1-brief.md",
+        "path": "spikes/laravel-rust-queue/schedule-runtime-r2-4225/create.mmd",
+        "scope_notes": "Fresh Node-owned native cron or exact repeat under one candidate owner.",
+        "status": "draft"
+      },
+      "family": "schedule",
+      "implementation": {
+        "missing_primitives": [],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "schedule.create",
+      "stage": "blocked",
+      "swamp_proofs": []
+    },
+    "schedule.destroy": {
+      "blockers": [
+        "The candidate cron owner and protected material store are absent. Destroy needs to share the fire-admission fence and verify exact definition, trigger and material removal."
+      ],
+      "chart": {
+        "blob_sha": "30e7f67144fd9a29a6408559e34b18c549b55e0f",
+        "brief_path": "spikes/laravel-rust-queue/schedule-runtime-r2-4225/phase-1-brief.md",
+        "path": "spikes/laravel-rust-queue/schedule-runtime-r2-4225/destroy.mmd",
+        "scope_notes": "Candidate-owned Node-native definition only, with existing fires retaining their private snapshots and history.",
+        "status": "draft"
+      },
+      "family": "schedule",
+      "implementation": {
+        "missing_primitives": [],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "schedule.destroy",
+      "stage": "blocked",
+      "swamp_proofs": []
+    },
+    "schedule.disable": {
+      "blockers": [
+        "Swamp owns the live cron override. The Rust native path has no trigger owner that can withdraw it and verify future admission is closed."
+      ],
+      "chart": {
+        "blob_sha": "634673f19fa3c02124fef58a5fbdb4721ac2035b",
+        "brief_path": "spikes/laravel-rust-queue/schedule-runtime-r2-4225/phase-1-brief.md",
+        "path": "spikes/laravel-rust-queue/schedule-disable/disable.mmd",
+        "scope_notes": "Active Swamp-trigger records only. PHP removes the live trigger before recording ready and disabled.",
+        "status": "draft"
+      },
+      "family": "schedule",
+      "implementation": {
+        "missing_primitives": [],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "schedule.disable",
+      "stage": "blocked",
+      "swamp_proofs": []
+    },
     "schedule.enable": {
       "blockers": [
         "Archive handler is not wired into the upgraded binary.",
         "Persistent paired Swamp proof on the upgraded runtime is pending."
       ],
       "chart": {
+        "approved_at": "2026-12-02T13:51:38Z",
+        "approved_by": "delegated-parent",
         "blob_sha": "a855c9a551e3b7696992067d1e9b8080e658e5cf",
         "path": "spikes/laravel-rust-queue/schedule-enable/enable.mmd",
-        "status": "draft"
+        "scope_notes": "Approval recorded for the reviewed chart at this blob. Runtime and proof status are recorded separately.",
+        "status": "approved"
       },
       "family": "schedule",
       "implementation": {
@@ -25,9 +98,64 @@
       "kind": "schedule.enable",
       "stage": "blocked",
       "swamp_proofs": []
+    },
+    "schedule.install_instance_definitions": {
+      "blockers": [
+        "The landed manager reload and strict timer features cover convergence. The non-empty installer requires expected-absent file creation and revision-guarded unlink.",
+        "The empty set still needs a private wrapper admission and settlement seam plus a paired fixture that invokes ScheduleInstanceOperation::execute."
+      ],
+      "chart": {
+        "blob_sha": "33318471ddd72f492386724532b53324bf210237",
+        "brief_path": "spikes/laravel-rust-queue/schedule-runtime-r2-4225/phase-1-brief.md",
+        "path": "spikes/laravel-rust-queue/schedule-runtime-r2-4225/install-instance-definitions-r3.mmd",
+        "scope_notes": "Registered internal wrapper with a qualified non-container AppProd plan. Clone retains its own capture and projection.",
+        "status": "draft"
+      },
+      "family": "schedule",
+      "implementation": {
+        "missing_primitives": [
+          "file.ensure expected-absent creation",
+          "file.ensure revision-guarded absence"
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "schedule.install_instance_definitions",
+      "stage": "blocked",
+      "swamp_proofs": []
+    },
+    "schedule.run": {
+      "blockers": [
+        "The landed seal delivers private output to the Gateway. The candidate needs recipient-bound private input to the Node and signed transient execution that can identify, observe and stop the exact invocation."
+      ],
+      "chart": {
+        "blob_sha": "4c987bc3644367164bfbc3b35be67617d7dd1242",
+        "brief_path": "spikes/laravel-rust-queue/schedule-runtime-r2-4225/phase-1-brief.md",
+        "path": "spikes/laravel-rust-queue/schedule-runtime-r2-4225/run.mmd",
+        "scope_notes": "Qualified ordinary Linux Node or retained app-dev host. Deferred release stays with its current migration owner.",
+        "status": "draft"
+      },
+      "family": "schedule",
+      "implementation": {
+        "missing_primitives": [
+          "Node-bound protected stdin",
+          "systemd.transient.exec.start",
+          "systemd.transient.exec.read",
+          "systemd.transient.exec.stop"
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "schedule.run",
+      "stage": "blocked",
+      "swamp_proofs": []
     }
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:30:43Z"
+  "updated_at": "2026-12-02T13:56:43Z"
 }

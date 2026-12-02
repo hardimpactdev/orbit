@@ -23,3 +23,5 @@ pub(super) fn register(routing: &mut Routing) {
     user_create::register(routing);
     write::register(routing);
 }
+
+pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[];

@@ -12,11 +12,13 @@ use App\Http\Controllers\Api\NodesController;
 use App\Http\Controllers\Api\NodeSshHostKeysController;
 use App\Http\Middleware\RequireActiveWireGuardPeer;
 use App\Http\Middleware\RequireNodeAccess;
+use App\Http\Middleware\RouteRustFamily;
 use Illuminate\Support\Facades\Route;
 
 Route::middleware([
     RequireActiveWireGuardPeer::class,
     RequireNodeAccess::class,
+    RouteRustFamily::class.':node',
 ])->group(function (): void {
     Route::get('nodes', [NodesController::class, 'index'])
         ->name('node:list');
@@ -24,6 +26,8 @@ Route::middleware([
         ->name('node:show');
     Route::post('nodes/{node}/executor/proof', [NodeExecutorProofController::class, 'store'])
         ->whereNumber('node')
+        ->withoutMiddleware(RouteRustFamily::class.':node')
+        ->middleware(RouteRustFamily::class.':executor')
         ->name('node:executor:proof');
     Route::post('nodes/{node}/ssh-host-key', [NodeSshHostKeysController::class, 'store'])
         ->whereNumber('node')

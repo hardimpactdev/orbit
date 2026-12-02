@@ -1,12 +1,22 @@
 # Install captured Process definitions under an Instance Operation
 
+## Phase 1 review against `f9f06d2cb1917ed750371897a5805e0af5b797fe`
+
+Install one captured development systemd member under a PHP-owned host checkout registration. Standalone installer and other parents are outside this chart.
+
+- Host stat of / before applying the running member.
+
+The capability check occurs before candidate admission and before mutating the fixture. The stock PHP owner retains start, terminal selection, cancellation and timeout. A future candidate must bind its owner before start and settle late receipts against the bound owner and terminal state.
+
+The registration retains one public Operation. The standalone wrapper uses its own terminal selector and leaves members alone on cancellation.
+
 Draft for parent review, then Nick. The registered kind is internal. The ordinary entry charted here is **repair of an existing host checkout with `instance.register` and setup enabled**. The Instance parent captures the member plan and owns the public Operation. [Raw internal chart](install-instance-definitions.mmd) · [Shared Process installer trace](create-review.md)
 
 ## Signed executor proposal
 
-**Blocked at the executor pin.** The member needs stat on / and manager reload after publishing new unit bytes. Neither is available on this host through the pinned executor.
+**Blocked at the executor pin.** The member needs stat on /, which file.read rejects.
 
-The existing registration is the only public request and Operation. The proposed Rust boundary covers member capture, rendering with the observed account home, and indexed member completion. PHP retains parent dispatch and correlates every member order and receipt by parent, member and Node. account.read, file.ensure and strict systemd.unit.ensure cover NSS home lookup, unit publication and disabled/running policy. The signed path cannot stat / or reload the host manager after new bytes. The separate pending reload skips for this fresh member. Its final read must show loaded, active and disabled before member completion. This carries no standalone installer or parent migration credit. [Action catalogue](../../../apps/agent/crates/executor-core/src/action.rs) · [File writes](../../../apps/agent/crates/host/src/file.rs) · [Unit convergence](../../../apps/agent/crates/host/src/unit.rs) · [Unit reads and parity](../../../apps/agent/crates/host/src/unit_parity.rs) · [Path reads](../../../apps/agent/crates/host/src/read.rs) · [Path validation](../../../apps/agent/crates/host/src/lib.rs) · [Account lookup](../../../apps/agent/crates/host/src/account.rs)
+The existing registration is the only public request and Operation. The proposed Rust boundary covers member capture, rendering with the observed account home, and indexed member completion. PHP retains parent dispatch and correlates every member order and receipt by parent, member and Node. account.read, file.ensure and strict systemd.unit.ensure cover NSS home lookup, unit publication and disabled/running policy. systemd.manager.ensure covers the publication reload with a stable files nonce and marker. The separate pending reload skips for this fresh member. Its final read must show loaded, active and disabled before member completion. This carries no standalone installer or parent migration credit. [Action catalogue](../../../apps/agent/crates/executor-core/src/action.rs) · [File writes](../../../apps/agent/crates/host/src/file.rs) · [Unit convergence](../../../apps/agent/crates/host/src/unit.rs) · [Unit reads and parity](../../../apps/agent/crates/host/src/unit_parity.rs) · [Path reads](../../../apps/agent/crates/host/src/read.rs) · [Path validation](../../../apps/agent/crates/host/src/lib.rs) · [Account lookup](../../../apps/agent/crates/host/src/account.rs)
 
 ## Which parent actually runs the installer?
 
