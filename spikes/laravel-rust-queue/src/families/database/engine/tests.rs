@@ -1,5 +1,8 @@
 use super::*;
+use orbit_executor_core::executor::ORDER_EXPIRED;
 use orbit_nats::machine::Outcome;
+
+const REMOVE_FAILED: &str = "database.server_remove_failed";
 
 static DEFINITION: Definition = Definition {
     kind: "database.test",
@@ -15,7 +18,7 @@ static DEFINITION: Definition = Definition {
                 Outcome::Output { stdout } if stdout == "observed" => Some(json!(stdout)),
                 _ => None,
             },
-            failure_code: "database.test_inspect_failed",
+            failure_code: REMOVE_FAILED,
         },
         StepDefinition {
             name: "ensure",
@@ -27,7 +30,7 @@ static DEFINITION: Definition = Definition {
                 (prior == Some(&json!("observed")) && matches!(outcome, Outcome::Applied { .. }))
                     .then(|| json!({"backend":"absent"}))
             },
-            failure_code: "database.test_ensure_failed",
+            failure_code: REMOVE_FAILED,
         },
     ],
     project: |tx, _, proof| {
@@ -237,7 +240,7 @@ async fn only_bound_terminal_receipt_projects_using_persisted_evidence() {
             on_receipt(&DEFINITION, 9, line).await.unwrap();
         }
         let expired = json!({"status":"failed","operation":"1:ensure","target":"9",
-            "action":"docker.container.ensure","code":"executor.order_expired"});
+            "action":"docker.container.ensure","code":ORDER_EXPIRED});
         on_receipt(&DEFINITION, 9, expired).await.unwrap();
         assert_eq!(db.query("select count(*) from resource").scalar::<i64>().await.unwrap(), Some(1));
         assert_eq!(current().await.previous, Some(json!("observed")));
@@ -278,7 +281,7 @@ async fn unpublished_deadline_projects_failure_with_public_step_name() {
                     .await
                     .unwrap()
                     .as_deref(),
-                Some("database.test_inspect_failed")
+                Some(REMOVE_FAILED)
             );
         })
         .await;
