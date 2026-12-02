@@ -856,6 +856,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "file.read", &["file.read_sealed_guard"]),
         // `file.read` takes `entries`: the stored symlink target or a directory's names, bounded, without following the path.
         (5, "file.read", &["file.read_entries"]),
+        (5, "file.stat", &["file.stat.guest_revision"]),
         // A refresh can require a package index, and a package ensure can verify its pin without writing.
         (5, "apt.index_refresh", &["apt.index_refresh_require_packages"]),
         (5, "package.ensure", &["package.ensure_verify_only"]),

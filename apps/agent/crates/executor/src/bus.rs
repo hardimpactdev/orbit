@@ -792,6 +792,7 @@ mod tests {
             "file.read_sealed",
             "file.read_sealed_guard",
             "file.read_entries",
+            "file.stat.guest_revision",
             "apt.index_refresh_require_packages",
             "package.ensure_verify_only",
             "hostname.ensure_at",

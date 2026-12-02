@@ -548,6 +548,34 @@ fn guest_process_facts_are_bound_to_the_same_active_invocation() {
 }
 
 #[test]
+fn guest_file_stat_reports_exact_change_time_and_lstat_size() {
+    let guest = Box::new();
+    guest.write("/proc/4242/root/srv/source", b"fixture");
+    let source = guest.guest("/srv/source");
+    let link = guest.guest("/srv/link");
+    std::os::unix::fs::symlink("source", &link).expect("a link");
+    let mut input = json!({"at": at(), "revision": true, "path": "/srv/source"});
+    let read = |input: &Value| serde_json::to_value(crate::file_stat(&guest, input).expect("stat")).expect("json");
+    for (name, path, kind) in [
+        ("/srv/source", source, "file"),
+        ("/srv/link", link, "symlink"),
+        ("/srv", guest.guest("/srv"), "directory"),
+    ] {
+        input["path"] = json!(name);
+        let expected = path.symlink_metadata().expect("metadata");
+        assert_eq!(read(&input), json!({
+            "status": "revision", "kind": kind, "ctime_unix_seconds": expected.ctime(),
+            "ctime_nanoseconds": expected.ctime_nsec(), "size": expected.len(),
+        }));
+    }
+
+    input["path"] = json!("/srv/missing");
+    assert_eq!(read(&input), json!({"status": "absent"}));
+    input["path"] = json!("/srv/missing/source");
+    assert_eq!(crate::file_stat(&guest, &input).unwrap_err().code, "file.stat_failed");
+}
+
+#[test]
 fn guest_file_move_uses_the_admitted_account_and_verifies_publication() {
     fn move_file(guest: &Box, argv: &[String]) -> Result<Exit, String> {
         assert_eq!(
