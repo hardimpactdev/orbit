@@ -218,7 +218,7 @@ it('keeps the receipt fence for Rust-owned database mutations', function (string
 
     $removal->forceFill(['state' => []]);
     expect(Engine::requiresReceipt($removal))->toBeFalse();
-})->with(['database.destroy', 'database.import', 'database_server.destroy', 'database_server.create']);
+})->with(['database.destroy', 'database.import', 'database_server.destroy', 'database_server.create', 'database_user.create']);
 
 it('binds database mutations with PHP domain ownership directly to their controllers', function (string $name): void {
     $route = app('router')->getRoutes()->getByName($name);
@@ -231,7 +231,6 @@ it('binds database mutations with PHP domain ownership directly to their control
     expect(array_filter($middleware, fn (string $entry): bool => str_starts_with($entry, RouteRustFamily::class)))->toBe([]);
 })->with([
     'database:create',
-    'database:user:create',
 ]);
 
 it('sends an enabled database import through the authenticated family ingress', function (): void {

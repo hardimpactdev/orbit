@@ -33,6 +33,7 @@ return [
         'database_server_create' => env('ORBIT_RUST_DATABASE_SERVER_CREATE_SOCKET', ''),
         'database_server' => env('ORBIT_RUST_DATABASE_SERVER_SOCKET', ''),
         'database_user' => env('ORBIT_RUST_DATABASE_USER_SOCKET', ''),
+        'database_user_create' => env('ORBIT_RUST_DATABASE_USER_CREATE_SOCKET', ''),
         'cluster' => env('ORBIT_RUST_CLUSTER_SOCKET', ''),
         'tool' => env('ORBIT_RUST_TOOL_SOCKET', ''),
         'node' => env('ORBIT_RUST_NODE_SOCKET', ''),

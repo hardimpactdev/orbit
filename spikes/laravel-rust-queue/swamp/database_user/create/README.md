@@ -1,0 +1,5 @@
+# Signed PostgreSQL reader proof
+
+Run the [staging runner](../../database_server/destroy/run-proof) with `user`, the Rust Gateway binary, and two unused private Gateway ports. Set `MDBD_NATS_BIN`, `MDBD_EXECUTOR_BIN`, and `MDBD_NATS_PORT` as for [the destroy proof](../../database/destroy/README.md). The runner stages two PHP listeners and a private machine bus in `nested-gateway`. It starts a disposable executor on the database Node with a separate signing key, recipient key, and journal. The candidate listener selects `ORBIT_RUST_DATABASE_USER_CREATE_SOCKET`. Requests outside the reader selection continue through PHP.
+
+The workflow uses one disposable PostgreSQL server per leg. It compares terminal results and projected users, table and sequence SELECT, rejected INSERT and sequence mutation, and SELECT on objects created later by the owner. It checks that the sibling database is unaffected and verifies signed Rust steps and credential redaction with PostgreSQL statement logging enabled. Its final job removes the fixture users, databases, containers, and volumes and checks their absence.

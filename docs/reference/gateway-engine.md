@@ -65,6 +65,12 @@ Set `ORBIT_DATABASE_RECIPIENTS` to a JSON object mapping Node IDs to their enrol
 
 With `ORBIT_RUST_DATABASE_IMPORT_SOCKET` set, the PHP API validates the import request and forwards it to the private listener. The Rust worker holds the server and binds the inspection, PostgreSQL guard, and file load to one running container and database identity. It sends the encrypted server and owner credentials to the Node's enrolled recipient and only projects a successful result after receiving the byte and table counts. [Plain load scope](/reference/executor#database-actions-bound-to-a-container-run)
 
+## PostgreSQL reader creation in the development spike
+
+`ORBIT_RUST_DATABASE_USER_CREATE_SOCKET` selects Rust admission for a fresh read-only, non-replication PostgreSQL user. PHP validates the request and runs stock admission when the candidate declines eligibility. The worker keeps the Server's user-creation hold and binds the Connection, Process, Docker run, and PostgreSQL resource identities. It records one signed order per role, credential, and ACL effect. It checks the table and sequence inventory again and projects the user and successful Operation in one transaction after a fresh SCRAM login attests the result.
+
+The reader plan requires a standalone database, quiescent DDL, exclusive administrative writers, and an enrolled Node recipient. A partial failure after role creation retains the Server's user-creation hold. Keep receipt delivery available for admitted work when changing the socket setting. [PostgreSQL executor actions](/reference/executor#database-actions-bound-to-a-container-run)
+
 ## Which kinds run on the engine
 
 For Operations started through `StartSwampRun`, `EngineKinds::routes()` chooses the engine when all of these hold:

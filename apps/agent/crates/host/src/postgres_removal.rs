@@ -181,11 +181,10 @@ struct RoleRead {
     _sealed: String,
 }
 
-impl RoleRead {
-    fn validate(&self) -> Result<(), Failure> {
-        validate_names(&[&self.role])?;
-        let normalized = self.role.to_ascii_lowercase();
-        if self.run.user != "postgres"
+pub(crate) fn validate_role(run: &Target, role: &str) -> Result<(), Failure> {
+        validate_names(&[role])?;
+        let normalized = role.to_ascii_lowercase();
+        if run.user != "postgres"
             || normalized.starts_with("pg_")
             || matches!(
                 normalized.as_str(),
@@ -202,8 +201,6 @@ impl RoleRead {
         }
         Ok(())
     }
-}
-
 /// Reads a named role and its cluster identity on the exact container run.
 ///
 /// # Errors
@@ -211,7 +208,7 @@ impl RoleRead {
 /// The order, credential, container run or PostgreSQL cluster could not be verified.
 pub fn postgres_role_read(order: &VerifiedOrder, key: &Path) -> Result<Value, Failure> {
     let input: RoleRead = database_run::input(order)?;
-    input.validate()?;
+    validate_role(&input.run, &input.role)?;
     let credential: Login = database_run::secret(order, key)?;
     let run = Run::attach(&input.run)?;
     within(run.deadline, async {
@@ -393,7 +390,7 @@ fn remove(
 mod role_read_tests {
     use serde_json::json;
 
-    use super::RoleRead;
+    use super::{validate_role, RoleRead};
 
     #[test]
     fn preflight_accepts_only_named_non_system_roles_with_the_admin_login() {
@@ -411,7 +408,7 @@ mod role_read_tests {
                 "sealed": ""
             }))
             .expect("role read input");
-            assert_eq!(input.validate().is_ok(), allowed, "{role} as {login}");
+            assert_eq!(validate_role(&input.run, &input.role).is_ok(), allowed, "{role} as {login}");
         }
     }
 }

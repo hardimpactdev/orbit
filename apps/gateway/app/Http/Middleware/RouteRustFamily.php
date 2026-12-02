@@ -15,6 +15,7 @@ use App\Domain\Processes\ProcessSpecification;
 use App\Domain\Processes\ProcessTargetResolver;
 use App\Http\Requests\Activities\ListActivitiesRequest;
 use App\Http\Requests\DatabaseConnections\ImportDatabaseConnectionRequest;
+use App\Http\Requests\DatabaseConnections\StoreDatabaseUserRequest;
 use App\Http\Requests\DatabaseServers\StoreDatabaseServerRequest;
 use App\Http\Requests\Operations\StartsOperation;
 use App\Http\Requests\Routes\RemoveRouteRequest;
@@ -70,6 +71,23 @@ final readonly class RouteRustFamily
 
         if ($family === 'database_import') {
             return $this->forward($request, 'database', $socket, ['file' => app(ImportDatabaseConnectionRequest::class)->dumpFile()]);
+        }
+
+        if ($family === 'database_user_create') {
+            $input = app(StoreDatabaseUserRequest::class)->payload();
+            if (! $input->readOnly || $input->replication) {
+                return $next($request);
+            }
+
+            $reply = $this->forward($request, 'database_user', $socket);
+            if ($request->attributes->get('orbit.error_code') === 'database.candidate_scope_unavailable') {
+                $request->attributes->remove('orbit.error_code');
+                $request->attributes->remove('orbit.error_message');
+
+                return $next($request);
+            }
+
+            return $reply;
         }
 
         if ($family === 'route' && ! $route->named('route:create', 'route:update', 'route:destroy', 'route:target:set')) {
