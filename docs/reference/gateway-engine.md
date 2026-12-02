@@ -7,6 +7,7 @@ covers:
   - apps/gateway/database/migrations/{2027_03_10_000000_create_operation_engine_steps_table,2027_03_21_000000_add_fleet_readiness_to_instance_runtimes}.php
   - apps/gateway/database/migrations/2027_04_02_00000{0_create_rust_firewall_notices,1_create_rust_firewall_starts}.php
   - apps/gateway/app/Http/Middleware/RouteRustFamily.php
+  - spikes/laravel-rust-queue/src/families/conn_tasks/project/settlement.rs
   - apps/agent/contract/fixtures/ufw-ensure-rule-input.json
   - swamp/ansible/tasks/gateway-nats.yml
 ---
@@ -723,6 +724,8 @@ Because the PHP client only answers server pings while reading, `EngineBus::clie
 In a development Gateway, set `ORBIT_RUST_<FAMILY>_SOCKET` to select a private listener for routes with that family’s middleware. For example, `ORBIT_RUST_DATABASE_USER_SOCKET` selects the backend for Database user routes independently of Database connections and servers. Empty sockets select PHP. The public Gateway checks the caller and forwards accepted requests over the private Unix socket. It returns HTTP 503 when the selected listener is unavailable. Each listener serves the method, request media type, and response contract of its attached routes.
 
 Set `ORBIT_RUST_ENGINE_SOCKET` to the worker's socket for Operations admitted with `state.engine.owner = rust`. The PHP consumer forwards their events and receipts to that worker and acknowledges each delivery after the worker confirms its transition. The stored owner continues to govern in-flight work after the public family switch changes. The Rust worker reads the Operation kind from its stored row and dispatches to the family’s registered handler. An unregistered Rust-owned kind returns an error so JetStream can retry the delivery.
+
+The Project Detect and Routine settlement handlers record `operation.timed_out` and release the Operation lock when the bound attempt reaches its deadline. A cancellation recorded before the deadline takes precedence.
 
 ### Where the consumer runs
 
