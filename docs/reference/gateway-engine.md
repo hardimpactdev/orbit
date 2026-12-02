@@ -699,8 +699,12 @@ A kind that implements `EngineSkip` decides, from the results of the steps a Nod
 | `ORDERS` | `orbit.node.<node>.orders` | Work queue, 1 h | `node-<node>`, pulled by that Node's executor |
 | `RECEIPTS` | `orbit.receipts.<node>` | Work queue, 1 h | `gateway-receipts`, pushed to the engine |
 | `ENGINE` | `orbit.engine.>` | Limits, 24 h, message schedules | `gateway-engine` for start and deadline events |
+| `EVENTS` | `orbit.events.>` | Limits, 1 h | One pull consumer per Conn client connection |
+| `TARGET_NOTICES` | `orbit.conn.target.>` | Limits, 10 min | One filtered pull consumer per managed target connection |
 | `KV_CONTENT` | `$KV.CONTENT.n<node>.<sha256>` | One per key, 1 h | Direct get by the Node |
 | `KV_NODES` | `$KV.NODES.n<node>` | One per key, 5 min, no rollup | Direct get by the Gateway |
+
+Setup creates the five ORBIT streams first. If the RELAY account is unavailable during a rolling deployment, the Gateway logs a warning and continues serving executors. Run `orbit:engine-setup` after the broker configuration converges to provision the replay streams.
 
 The Gateway creates a Node's `node-<node>` consumer before publishing its first order. Publishes wait for JetStream acknowledgement, and orders use their nonce as `Nats-Msg-Id` so retries land once.
 
@@ -739,13 +743,15 @@ A Gateway can serve from containers while its inventory lacks `engine: "containe
 
 Nodes hold no NATS credentials. The bus admits each Node by its WireGuard address, matching the Gateway API trust boundary.
 
-The Gateway environment stores one nkey account seed in `ORBIT_NATS_SEED`, generated with `php artisan orbit:engine-keys`. Without `ORBIT_NATS_SEED`, the Gateway runs no `nats-server` and exposes no bus address. `nats.conf` contains only public keys: the Gateway's derived nkey user (full subject access) and the auth callout issuer.
+The Gateway environment stores one nkey account seed in `ORBIT_NATS_SEED`, generated with `php artisan orbit:engine-keys`. Without `ORBIT_NATS_SEED`, the Gateway runs no `nats-server` and exposes no bus address. `nats.conf` contains only public keys: the auth callout issuer and separate Gateway users for the ORBIT and RELAY accounts. Both users require raw TCP.
 
 When any other client connects, `nats-server` sends an authorization request to `$SYS.REQ.USER.AUTH` and the consumer process answers it:
 
 1. Read the client's IP address from the request.
 2. Look up the active Node with that WireGuard address; refuse unknown or inactive addresses with `peer.identity_unknown`.
-3. Sign a user JWT named `node-<id>` valid for one hour and scoped to that Node's subjects.
+3. On raw TCP, require an empty set of credentials and issue the Node's executor permissions.
+
+TLS WebSocket connections receive [relay permissions](/reference/events#jetstream-replay). WebSocket peers join RELAY_CLIENTS, which has JetStream disabled. RELAY owns the two replay streams and exports scoped services for opening, inspecting and pulling consumers. The open service sets the filter and pull mode from the authorized subject. A separate worker under the engine service handles provisioning. The auth callout only signs or refuses the connection. Service imports keep replies in the client account. ORBIT exports no services to relay clients.
 
 When the JWT expires, the server disconnects the client and it re-authenticates, so a removed Node loses bus access within an hour. Rotating `ORBIT_NATS_SEED` requires no changes on Nodes.
 

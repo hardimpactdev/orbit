@@ -22,12 +22,12 @@ final class UpdateTaskGroupCommand extends TaskCommand
     protected $signature = 'task:update
         {task? : Numeric Task ID}
         {--title= : New title}
-        {--brief= : New brief}
-        {--status= : Board status for the selected level}
+        {--brief= : New brief (for todo: **Problem:**, **Expected outcome:**, **Guardrails:** with list items; optional **Proof:**; subtask **Slice:**)}
+        {--status= : Board status for the selected level (moving backlog -> todo enforces the brief and command-deliverable contract)}
         {--preview : Keep the parent sandbox running during review}
         {--no-preview : Allow the parent sandbox to park during review}
         {--position= : Child position, starting at 1}
-        {--deliverables= : JSON file replacing the deliverables of a subtask, or of a task with no subtask}
+        {--deliverables= : JSON file replacing the deliverables of a subtask or standalone task (outside backlog: needs a command deliverable unless the group brief has a Proof section)}
         {--work-status= : Subtask status for the work of a task with no subtask, such as completed}
         {--reason= : Why a correction after a failed check replaces the deliverables of a started subtask in a task copy}
         {--implementer-provider= : Implementer provider in a task copy, such as claude; the Gateway refuses a provider, model and effort it cannot run together}
@@ -43,6 +43,27 @@ final class UpdateTaskGroupCommand extends TaskCommand
 
     #[\Override]
     protected $description = 'Update a task or subtask.';
+
+    #[\Override]
+    protected $help = <<<'HELP'
+Prefer small standalone PRs over subtasks; never leave a task with 1 subtask when moving backlog -> todo (use 0 or 2+). Backlog updates stay unrestricted and return inline todo_readiness.
+
+Moving to todo requires bold (**Heading:**) or Markdown (## Heading) sections with list items, no unresolved <Owner: markers, and at least one `command` deliverable on the task or every subtask unless **Proof:** has list items:
+
+  **Problem:**
+  - What is broken or needed, with concrete evidence.
+
+  **Expected outcome:**
+  - Observable result when done.
+
+  **Guardrails:**
+  - Decided: key choice. Must hold: invariant. Accepted limits / Out of scope: bounds.
+
+  **Proof:** (optional; only when no `command` deliverable is possible)
+  - Manual verification steps.
+
+Updating a todo subtask outside backlog enforces a non-empty **Slice:** section (no <Owner: markers) on brief changes and a `command` deliverable (unless the group brief has **Proof:**) on deliverable changes.
+HELP;
 
     public function handle(GatewayConfigRepository $repository, GatewayConnectorFactory $connectors): int
     {

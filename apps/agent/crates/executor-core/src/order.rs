@@ -3,110 +3,23 @@
 //! The wire form is `base64(payload).base64(signature)`, at most 4 KB. Only [`check`] makes a
 //! [`VerifiedOrder`], and only a `VerifiedOrder` reaches the executor's state and actions.
 
-use base64::engine::general_purpose::STANDARD;
-use base64::Engine as _;
-use ed25519_dalek::{Signature, VerifyingKey};
-use serde::{Deserialize, Serialize};
-
 use crate::action::{Action, Enabled, TargetKind};
 use crate::ids::{NodeId, Nonce, OperationId, TargetId};
+pub use orbit_relay::crypto::{PinnedKeys, PinnedKeysError};
+use orbit_relay::crypto::{verify_signature, verify_expiry, VerifyError};
+pub use orbit_relay::machine::{PowerCheck, MAX_EXPIRY_AHEAD_MS, MAX_ORDER_BYTES};
 
-/// The largest order the executor reads, in bytes.
-pub const MAX_ORDER_BYTES: usize = 4096;
-
-/// How far ahead of the executor's clock an expiry may be, in milliseconds.
-pub const MAX_EXPIRY_AHEAD_MS: u64 = 10_000;
-
-/// The Gateway's public keys that this Node pins: one, or two during a rotation.
-#[derive(Debug, Clone)]
-pub struct PinnedKeys(Vec<VerifyingKey>);
-
-/// Why the pinned key file is unusable.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
-pub enum PinnedKeysError {
-    /// The file holds no key.
-    #[error("no pinned Gateway key")]
-    Empty,
-    /// The file holds more than two keys.
-    #[error("more than two pinned Gateway keys")]
-    TooMany,
-    /// A line is not a base64 Ed25519 public key.
-    #[error("line {line} is not a base64 Ed25519 public key")]
-    BadKey {
-        /// The 1-based line.
-        line: usize,
-    },
-}
-
-impl PinnedKeys {
-    /// Parses `/etc/orbit/executor/gateway.pub`: one base64 public key per line, at most two.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PinnedKeysError`] when the file holds no key, more than two, or a line that is not a valid
-    /// Ed25519 public key.
-    pub fn parse(text: &str) -> Result<Self, PinnedKeysError> {
-        let mut keys = Vec::new();
-        for (index, line) in text.lines().enumerate() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let bad = || PinnedKeysError::BadKey { line: index + 1 };
-            let bytes: [u8; 32] = STANDARD
-                .decode(line)
-                .map_err(|_| bad())?
-                .try_into()
-                .map_err(|_| bad())?;
-            keys.push(VerifyingKey::from_bytes(&bytes).map_err(|_| bad())?);
-        }
-        match keys.len() {
-            0 => Err(PinnedKeysError::Empty),
-            1 | 2 => Ok(Self(keys)),
-            _ => Err(PinnedKeysError::TooMany),
+impl From<VerifyError> for OrderRefusal {
+    fn from(error: VerifyError) -> Self {
+        match error {
+            VerifyError::TooLarge => Self::TooLarge,
+            VerifyError::Malformed => Self::Malformed,
+            VerifyError::BadSignature => Self::BadSignature,
+            VerifyError::BadPayload => Self::BadPayload,
+            VerifyError::Expired => Self::Expired,
+            VerifyError::ExpiryTooFar => Self::ExpiryTooFar,
         }
     }
-
-    fn verify(&self, payload: &[u8], signature: &Signature) -> bool {
-        self.0
-            .iter()
-            .any(|key| key.verify_strict(payload, signature).is_ok())
-    }
-}
-
-/// The signed payload. Unknown fields refuse.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Payload {
-    action: String,
-    node: NodeId,
-    target: TargetId,
-    operation: OperationId,
-    nonce: Nonce,
-    expires_ms: u64,
-    #[serde(default)]
-    power_check: PowerCheck,
-    /// The primitive's public typed input (ADR 0271). The primitive checks it against its own schema; an action without input
-    /// receives `null`.
-    #[serde(default)]
-    input: serde_json::Value,
-}
-
-/// An additional requirement or exception derived from the admitted container intent.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum PowerCheck {
-    /// Use the action's normal checks.
-    #[default]
-    Default,
-    /// Sleep requires Caddy's marker rule.
-    Route,
-    /// Wake an Instance that has no web unit without probing its app port.
-    NoWeb,
-    /// Resume for a deploy or start. The workflow owns readiness and the marker.
-    Resume,
 }
 
 /// An order that passed every stateless check. Only [`check`] makes one.
@@ -279,30 +192,7 @@ pub fn check_with_target(
     now_ms: u64,
     target_exists: impl FnOnce(Action, &TargetId) -> bool,
 ) -> Result<VerifiedOrder, OrderRefusal> {
-    if wire.len() > MAX_ORDER_BYTES {
-        return Err(OrderRefusal::TooLarge);
-    }
-    let text = std::str::from_utf8(wire).map_err(|_| OrderRefusal::Malformed)?;
-    let (payload_b64, signature_b64) = text
-        .trim_end()
-        .split_once('.')
-        .ok_or(OrderRefusal::Malformed)?;
-    let payload = STANDARD
-        .decode(payload_b64)
-        .map_err(|_| OrderRefusal::Malformed)?;
-    let signature: [u8; 64] = STANDARD
-        .decode(signature_b64)
-        .map_err(|_| OrderRefusal::Malformed)?
-        .try_into()
-        .map_err(|_| OrderRefusal::Malformed)?;
-    if !checks
-        .keys
-        .verify(&payload, &Signature::from_bytes(&signature))
-    {
-        return Err(OrderRefusal::BadSignature);
-    }
-    let payload: Payload =
-        serde_json::from_slice(&payload).map_err(|_| OrderRefusal::BadPayload)?;
+    let payload = verify_signature(wire, checks.keys)?;
     let action: Action = payload
         .action
         .parse()
@@ -333,12 +223,7 @@ pub fn check_with_target(
     if !target_exists {
         return Err(OrderRefusal::UnknownTarget);
     }
-    if payload.expires_ms <= now_ms {
-        return Err(OrderRefusal::Expired);
-    }
-    if payload.expires_ms - now_ms > MAX_EXPIRY_AHEAD_MS {
-        return Err(OrderRefusal::ExpiryTooFar);
-    }
+    verify_expiry(payload.expires_ms, now_ms)?;
     Ok(VerifiedOrder {
         action,
         target: payload.target,
@@ -363,6 +248,7 @@ fn node_target(target: &str, node: &str) -> bool {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
     use ed25519_dalek::{Signer as _, SigningKey};
 
     use super::*;

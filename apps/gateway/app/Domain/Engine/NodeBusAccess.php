@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace App\Domain\Engine;
 
+use App\Domain\Extensions\ExtensionStore;
 use App\Http\Middleware\RequireActiveWireGuardPeer;
+use App\Infrastructure\Engine\EngineBus;
 use App\Infrastructure\Engine\GatewayBus;
 use App\Infrastructure\Engine\NatsCredentials;
 use App\Models\Node;
@@ -68,7 +70,7 @@ final readonly class NodeBusAccess
      * The callout's answer to one authorization request from `nats-server`: a signed response with the Node's user JWT, a
      * signed refusal, or '' for a request it cannot read, which the server treats as a refusal.
      */
-    public static function authorize(string $request): string
+    public static function authorize(#[\SensitiveParameter] string $request): string
     {
         $claims = NatsCredentials::claims($request);
         $nats = is_array($claims['nats'] ?? null) ? $claims['nats'] : [];
@@ -78,7 +80,7 @@ final readonly class NodeBusAccess
         if (! is_string($userKey) || $userKey === '' || ! is_string($server) || $server === '') {
             return '';
         }
-        $seed = GatewayBus::seed();
+        $seed = GatewayBus::calloutSeed();
         $now = Carbon::now()->getTimestamp();
         $host = is_string($client['host'] ?? null) ? $client['host'] : '';
         $node = RequireActiveWireGuardPeer::activeNodeAt($host);
@@ -87,10 +89,60 @@ final readonly class NodeBusAccess
 
             return NatsCredentials::authorizationResponse($seed, $userKey, $server, $now, null, 'peer.identity_unknown');
         }
-        $jwt = NatsCredentials::userJwt($seed, $userKey, 'node-'.$node->id, self::Account, self::publish($node->id), self::subscribe($node->id),
-            $now, $now + self::LifetimeSeconds);
+        $transport = $client['type'] ?? null;
+        $opts = $nats['connect_opts'] ?? null;
+        if (($client['kind'] ?? null) !== 'Client' || ! is_array($opts)) {
+            return NatsCredentials::authorizationResponse($seed, $userKey, $server, $now, null, 'engine.connection_refused');
+        }
+        $credentials = array_intersect_key($opts, array_flip(['user', 'pass', 'auth_token', 'jwt', 'nkey', 'sig']));
+        if ($transport === 'nats' && $credentials === []) {
+            $jwt = NatsCredentials::userJwt($seed, $userKey, 'node-'.$node->id, self::Account, self::publish($node->id), self::subscribe($node->id),
+                $now, $now + self::LifetimeSeconds);
+        } elseif ($transport === 'websocket') {
+            try {
+                if (! is_int($client['id'] ?? null) || $client['id'] < 1) {
+                    throw new InvalidArgumentException('engine.connection_refused');
+                }
+                [$role, $stream, $scope] = self::relayIdentity($node, $credentials);
+            } catch (\Throwable) {
+                return NatsCredentials::authorizationResponse($seed, $userKey, $server, $now, null, 'engine.connection_refused');
+            }
+            // Both peers receive this server-assigned pair, including on reconnect.
+            $name = "conn-{$role}-{$server}-{$client['id']}";
+            $publish = ["relay.open.{$stream}.{$name}.{$scope}", "relay.INFO.{$stream}.{$name}", "relay.MSG.NEXT.{$stream}.{$name}"];
+            $jwt = NatsCredentials::userJwt($seed, $userKey, $name, 'RELAY_CLIENTS', $publish, ["_INBOX.{$name}.>"], $now,
+                $now + self::LifetimeSeconds, respond: false);
+        } else {
+            return NatsCredentials::authorizationResponse($seed, $userKey, $server, $now, null, 'engine.connection_refused');
+        }
 
         return NatsCredentials::authorizationResponse($seed, $userKey, $server, $now, $jwt);
+    }
+
+    /**
+     * @param  array<string, mixed>  $credentials
+     * @return array{string, string, string}
+     */
+    private static function relayIdentity(Node $node, #[\SensitiveParameter] array $credentials): array
+    {
+        if ($credentials === [] || $credentials === ['user' => 'conn-client']) {
+            if (! app(ExtensionStore::class)->enabled('conn')) {
+                throw new InvalidArgumentException('extension.disabled');
+            }
+
+            return ['c', 'EVENTS', 'events'];
+        }
+        $user = $credentials['user'] ?? null;
+        $password = $credentials['pass'] ?? null;
+        if (count($credentials) !== 2 || ! is_string($user) || ! is_string($password)
+            || preg_match('/\Aconn-target:(\S+):([1-9][0-9]*)\z/D', $user, $matches) !== 1
+            || (string) (int) $matches[2] !== $matches[2]) {
+            throw new InvalidArgumentException('engine.connection_refused');
+        }
+        [, $environment, $generation] = $matches;
+        app(RelayTargetAuthenticator::class)->authorizeRelay($node, $environment, (int) $generation, $password);
+
+        return ['t', 'TARGET_NOTICES', EngineBus::revocationSubject($environment, (int) $generation)];
     }
 
     /**

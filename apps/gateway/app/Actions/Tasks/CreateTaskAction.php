@@ -7,6 +7,7 @@ namespace App\Actions\Tasks;
 use App\Data\Tasks\CreateTaskData;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Shared\StoredInteger;
+use App\Domain\Tasks\TaskBriefContract;
 use App\Domain\Tasks\TaskGroupGuard;
 use App\Domain\Tasks\TaskGroupStatus;
 use App\Domain\Tasks\TaskStatus;
@@ -40,8 +41,8 @@ final readonly class CreateTaskAction
             throw new ResourceOperationException('tasks.own_work', 'This task has comments or questions on its own work. Create a new task to split the work into subtasks.', 409);
         }
 
-        if ($data->deliverables === [] && $status !== TaskGroupStatus::Backlog) {
-            throw TaskGroupGuard::deliverablesRequired();
+        if ($status !== TaskGroupStatus::Backlog) {
+            TaskBriefContract::assertAddedSubtask($group->brief, '"'.$data->title.'"', $data->brief, $data->deliverables);
         }
 
         // The empty work goes only with the subtask that replaces it.

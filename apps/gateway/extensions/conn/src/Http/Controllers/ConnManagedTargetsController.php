@@ -7,6 +7,7 @@ namespace Orbit\Extensions\Conn\Http\Controllers;
 use App\Domain\Broadcasting\RealtimeConnection;
 use App\Domain\Shared\ResourceOperationException;
 use App\Http\Controllers\Controller;
+use App\Infrastructure\Engine\GatewayBus;
 use App\Models\Node;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -23,7 +24,8 @@ final class ConnManagedTargetsController extends Controller
         $connection = $realtime->resolve();
         $channel = $authority->withCurrentChannel($request->target(), static fn (string $channel): string => $channel);
 
-        return $this->respond($request, ['url' => $connection?->url(), 'key' => $connection?->key, 'channel' => $channel]);
+        return $this->respond($request, ['url' => $connection?->url(), 'key' => $connection?->key, 'channel' => $channel,
+            ...(($url = GatewayBus::relayUrl()) !== null ? ['relay_url' => $url] : [])]);
     }
 
     /** @return array{auth: string} */

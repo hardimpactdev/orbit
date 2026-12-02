@@ -32,10 +32,15 @@ function countDeliverables(): array
     return [['id' => 'verdict', 'type' => 'review', 'description' => 'The work is done.']];
 }
 
+function countBrief(): string
+{
+    return "**Problem:**\n- Task needs structured backlog-to-todo shape.\n\n**Expected outcome:**\n- Task enters todo cleanly.\n\n**Guardrails:**\n- Keep shape rules unchanged.\n\n**Proof:**\n- Reviewer confirms completion.";
+}
+
 /** @return list<array<string, mixed>> */
 function countSubtasks(int $count): array
 {
-    return array_map(static fn (int $n): array => ['title' => 'Part '.$n, 'brief' => 'Do part '.$n.'.', 'deliverables' => countDeliverables()], range(1, $count));
+    return array_map(static fn (int $n): array => ['title' => 'Part '.$n, 'brief' => '**Slice:** Do part '.$n.'.', 'deliverables' => countDeliverables()], range(1, $count));
 }
 
 /** @return array<string, mixed> */
@@ -50,7 +55,7 @@ function countShape(string $shape): array
 
 describe('the move of a task out of backlog', function (): void {
     it('admits a create in todo with no subtask or two, and refuses one subtask and stores nothing', function (string $shape, bool $admitted): void {
-        $response = $this->postJson('/api/v1/tasks', ['project_id' => $this->project->id, 'title' => 'Task', 'brief' => 'Brief', 'status' => 'todo', ...countShape($shape)]);
+        $response = $this->postJson('/api/v1/tasks', ['project_id' => $this->project->id, 'title' => 'Task', 'brief' => countBrief(), 'status' => 'todo', ...countShape($shape)]);
 
         if ($admitted) {
             $response->assertCreated()->assertJsonPath('data.status', 'todo');
@@ -72,7 +77,7 @@ describe('the move of a task out of backlog', function (): void {
     });
 
     it('moves a backlog task to todo with no subtask or two, and refuses one subtask and keeps it in backlog', function (string $shape, bool $admitted): void {
-        $id = $this->postJson('/api/v1/tasks', ['project_id' => $this->project->id, 'title' => 'Task', 'brief' => 'Brief', ...countShape($shape)])->assertCreated()->json('data.id');
+        $id = $this->postJson('/api/v1/tasks', ['project_id' => $this->project->id, 'title' => 'Task', 'brief' => countBrief(), ...countShape($shape)])->assertCreated()->json('data.id');
 
         $response = $this->patchJson('/api/v1/tasks/'.$id, ['status' => 'todo']);
 
@@ -90,13 +95,13 @@ describe('the move of a task out of backlog', function (): void {
     ]);
 
     it('moves a task to todo after its second subtask is added, and refuses it again once one is destroyed', function (): void {
-        $id = $this->postJson('/api/v1/tasks', ['project_id' => $this->project->id, 'title' => 'Task', 'brief' => 'Brief', ...countShape('one subtask')])->assertCreated()->json('data.id');
-        $second = $this->postJson('/api/v1/tasks', ['parent_id' => $id, 'title' => 'Part 2', 'brief' => 'Do part 2.', 'deliverables' => countDeliverables()])->assertCreated()->json('data.id');
+        $id = $this->postJson('/api/v1/tasks', ['project_id' => $this->project->id, 'title' => 'Task', 'brief' => countBrief(), ...countShape('one subtask')])->assertCreated()->json('data.id');
+        $second = $this->postJson('/api/v1/tasks', ['parent_id' => $id, 'title' => 'Part 2', 'brief' => '**Slice:** Do part 2.', 'deliverables' => countDeliverables()])->assertCreated()->json('data.id');
         $this->deleteJson('/api/v1/tasks/'.$second)->assertSuccessful();
 
         $this->patchJson('/api/v1/tasks/'.$id, ['status' => 'todo'])->assertStatus(422)->assertJsonPath('error.code', 'tasks.one_subtask');
 
-        $this->postJson('/api/v1/tasks', ['parent_id' => $id, 'title' => 'Part 2', 'brief' => 'Do part 2.', 'deliverables' => countDeliverables()])->assertCreated();
+        $this->postJson('/api/v1/tasks', ['parent_id' => $id, 'title' => 'Part 2', 'brief' => '**Slice:** Do part 2.', 'deliverables' => countDeliverables()])->assertCreated();
         $this->patchJson('/api/v1/tasks/'.$id, ['status' => 'todo'])->assertOk()->assertJsonPath('data.status', 'todo');
     });
 

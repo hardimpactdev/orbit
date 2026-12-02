@@ -30,30 +30,14 @@ final class TaskGroupGuard
 
     /**
      * The one rule for a task that leaves backlog (docs/reference/tasks.md#tasks-and-subtasks): its own deliverables, or at least two
-     * subtasks that each have deliverables; never one subtask. The shape is checked first, so a lone subtask is always told to fold.
+     * subtasks that each have deliverables; never one subtask, plus the universal brief and verification contract.
      *
-     * @param  bool|null  $own  whether the task's own deliverables are nonempty; null for a task that has none of its own
-     * @param  array<string, bool>  $subtasks  whether each subtask has deliverables, keyed by the name an error shows, in position order
+     * @param  list<array<string, mixed>|TaskDeliverable>|null  $ownDeliverables  non-null for a task with no subtask
+     * @param  array<string, array{brief: string, deliverables: list<array<string, mixed>|TaskDeliverable>, open?: bool}>  $subtasks  keyed by display label, in position order
      */
-    public static function leavesBacklog(?bool $own, array $subtasks): void
+    public static function leavesBacklog(string $brief, ?array $ownDeliverables, array $subtasks): void
     {
-        if ($own !== null) {
-            if (! $own) {
-                throw self::ownDeliverablesMissing();
-            }
-
-            return;
-        }
-        if ($subtasks === []) {
-            throw self::noSubtasks();
-        }
-        if (count($subtasks) === 1) {
-            throw self::oneSubtask();
-        }
-        $missing = array_keys(array_filter($subtasks, static fn (bool $has): bool => ! $has));
-        if ($missing !== []) {
-            throw self::deliverablesMissing(array_map(strval(...), $missing));
-        }
+        TaskBriefContract::assertLeavesBacklog($brief, $ownDeliverables, $subtasks);
     }
 
     public static function noSubtasks(): ResourceOperationException
@@ -79,7 +63,7 @@ final class TaskGroupGuard
     }
 
     /** A task with no subtask leaves backlog only with deliverables of its own. */
-    private static function ownDeliverablesMissing(): ResourceOperationException
+    public static function ownDeliverablesMissing(): ResourceOperationException
     {
         return new ResourceOperationException(
             errorCode: 'tasks.subtask_deliverables_missing',

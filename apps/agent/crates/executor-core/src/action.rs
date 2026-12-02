@@ -167,8 +167,12 @@ actions! {
     AccountEnsure = "account.ensure", Host, Node, fenced;
     /// Read the uid, primary group and home of one account through the host's NSS (ADR 0271 N3). Read-only. Its target is the Node.
     AccountRead = "account.read", Host, Node, read_only;
+    /// Unpack one local archive into one directory after its digest matches (ADR 0271 N3). Its target is the Node.
+    ArchiveUnpack = "archive.unpack", Host, Node, fenced;
     /// Converge one certificate in the host's trust store (ADR 0271 N3). Its target is the Node.
     CaTrustEnsure = "ca.trust.ensure", Host, Node, fenced;
+    /// Read whether one cgroup has a live member process (ADR 0271 N3). Read-only. Its target is the Node.
+    CgroupBusyRead = "cgroup.busy.read", Host, Node, read_only;
     /// Apply one set of configuration files that share a lock: guard, write, validate, load, and roll back on failure
     /// (ADR 0271 N3). Its target is the Node, so the Node's sets apply one at a time.
     ConfigApply = "config.apply", Host, Node, fenced;
@@ -210,6 +214,9 @@ actions! {
     /// Converge one key of one Git configuration file, present with its values or absent (ADR 0271 N3). Its target is the
     /// Node.
     GitConfigEnsure = "git.config.ensure", Git, Node, fenced;
+    /// Read whether one repository's outgoing objects hold a named source value or a private key (ADR 0271 N3). Read-only.
+    /// Its target is the Node.
+    GitExportScan = "git.export.scan", Git, Node, read_only;
     /// Fetch one ref of an https remote or a bundle file into one ref of one repository (ADR 0271 N3). Its target is the Node.
     GitFetch = "git.fetch", Git, Node, fenced;
     /// Answer a closed list of questions about one repository's commit graph (ADR 0271 N3). Read-only. Its target is the
@@ -226,6 +233,9 @@ actions! {
     HttpProbe = "http.probe", Host, Node, read_only;
     /// One network ACL in one Incus project, with its rules, or absent, through the Incus API (ADR 0271 N3). Its target is the Node.
     IncusAclEnsure = "incus.acl.ensure", Incus, Node, fenced;
+    /// Read one network ACL's description, configuration, rules and users through the Incus API (ADR 0271 N3). Read-only.
+    /// Its target is the Node, because the ACL may not exist.
+    IncusAclRead = "incus.acl.read", Incus, Node, read_only;
     /// One device key of one Incus instance, or absent, through the Incus API (ADR 0271 N3). Its target is the Node.
     IncusDeviceEnsure = "incus.device.ensure", Incus, Node, fenced;
     /// Converge one Incus instance: copied from a snapshot, running, stopped or absent, through the Incus API over its unix
@@ -283,16 +293,33 @@ actions! {
     JsonEnsure = "json.ensure", Host, Node, fenced;
     /// Read the kernel boot id (ADR 0271 N3). Read-only. Its target is the Node.
     MachineBootRead = "machine.boot.read", Host, Node, read_only;
-    /// Request one reboot of this machine, at most once for the order (ADR 0271 N3). Its target is the Node.
+    /// Request one reboot of this machine, at most once for the step reference the order carries (ADR 0271 N3).
+    /// Its target is the Node.
     MachineReboot = "machine.reboot", Host, Node, fenced, once_per_order;
+    /// Converge one `MySQL` database to present or absent. Its target is the Node.
+    MysqlDatabaseEnsure = "mysql.database.ensure", Host, Node, fenced;
+    /// Converge one privilege set of one `MySQL` role on one database to present or absent. Its target is the Node.
+    MysqlGrantEnsure = "mysql.grant.ensure", Host, Node, fenced;
+    /// Converge one `MySQL` role to present or absent. Its target is the Node.
+    MysqlRoleEnsure = "mysql.role.ensure", Host, Node, fenced;
     /// Converge one Debian package to one exact version, or to absent (ADR 0271 N3). Its target is the Node.
     PackageEnsure = "package.ensure", Host, Node, fenced;
     /// Converge one entry of the access list of one path (ADR 0271 N3). Its target is the Node.
     PosixAclEnsure = "posix.acl.ensure", Host, Node, fenced;
+    /// Converge one `PostgreSQL` database to present or absent. Its target is the Node.
+    PostgresDatabaseEnsure = "postgres.database.ensure", Host, Node, fenced;
+    /// Converge one privilege set of one `PostgreSQL` role on one database to present or absent. Its target is the Node.
+    PostgresGrantEnsure = "postgres.grant.ensure", Host, Node, fenced;
+    /// Converge one `PostgreSQL` role to present or absent. Its target is the Node.
+    PostgresRoleEnsure = "postgres.role.ensure", Host, Node, fenced;
     /// Does nothing and reports `done`. Its target is the Node itself.
     ProofNoop = "proof.noop", Proof, Node;
+    /// Converge the DNS servers, routing domains and default-route flag of one link (ADR 0271 N3). Its target is the Node.
+    ResolvedLinkEnsure = "resolved.link.ensure", Host, Node, fenced;
     /// Hibernate the entire Instance container.
     Sleep = "sleep", Power, Instance;
+    /// Converge the systemd manager so it has loaded its unit files (ADR 0271 N3). Its target is the Node.
+    SystemdManagerEnsure = "systemd.manager.ensure", Host, Node, fenced;
     /// Converge one systemd unit to enabled or disabled, running or stopped (ADR 0271 N3). Its target is the Node.
     SystemdUnitEnsure = "systemd.unit.ensure", Host, Node, fenced;
     /// Read one systemd unit's load, active and boot state and its run's `InvocationID` (ADR 0271 N3). Read-only. Its target
@@ -304,6 +331,8 @@ actions! {
     /// Send one signal from a fixed set to one systemd unit's main process at most once per order (ADR 0271 N3). Its target
     /// is the Node.
     SystemdUnitSignal = "systemd.unit.signal", Host, Node, fenced, at_most_once;
+    /// Read the listeners on one address or one port (ADR 0271 N3). Read-only. Its target is the Node.
+    TcpListenRead = "tcp.listen.read", Host, Node, read_only;
     /// Make a Route leaf's key once and answer a certificate request for it (ADR 0271). Its target is the Node.
     TlsEnsureCsr = "tls.ensure_csr", Route, Node, fenced;
     /// Converge one ufw rule to its desired state (ADR 0271). Its target is the Node itself, so the Node's firewall
@@ -312,6 +341,8 @@ actions! {
     /// Read the added ufw rules whose comment starts with one prefix, as typed rules (ADR 0271 N3). Read-only. Its target is
     /// the Node.
     UfwRuleList = "ufw.rule.list", Firewall, Node, read_only;
+    /// Read whether one session or one tty is active (ADR 0271 N3). Read-only. Its target is the Node.
+    UserTtyRead = "user.tty.read", Host, Node, read_only;
     /// Restore and resume a sleeping Instance container.
     Wake = "wake", Power, Instance;
 }

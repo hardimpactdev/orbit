@@ -62,8 +62,11 @@ trait ValidatesDeliverablePaths
             } else {
                 // A create in todo meets the rule of a task that leaves backlog before any repository read.
                 if (($data['status'] ?? null) === TaskGroupStatus::Todo->value) {
-                    TaskGroupGuard::leavesBacklog(array_key_exists('deliverables', $data) ? $data['deliverables'] !== [] : null,
-                        CreateTaskGroupAction::shape(array_values(array_map(TaskInputData::from(...), $data['subtasks'] ?? []))));
+                    TaskGroupGuard::leavesBacklog(
+                        is_string($data['brief'] ?? null) ? $data['brief'] : '',
+                        array_key_exists('deliverables', $data) ? CreateTaskRequest::deliverables($data['deliverables']) : null,
+                        CreateTaskGroupAction::shape(array_values(array_map(TaskInputData::from(...), $data['subtasks'] ?? []))),
+                    );
                 }
                 if (($data['deliverables'] ?? []) !== []) {
                     $lists['deliverables'] = $data['deliverables'];

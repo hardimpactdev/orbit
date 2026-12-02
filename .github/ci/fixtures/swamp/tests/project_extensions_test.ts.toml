@@ -2,6 +2,7 @@ order = 990
 cases = [
   "the data file holds the recorded Project 20 configuration",
   "weekly slots cross year boundaries and hourly inspection stays separate",
+  "schedule brief matching accepts exact and legacy briefs carrying the same schedule key",
   "project findings retain reports and blocked reasons and create one deterministic whole batch receipt",
   "cancelled schedule cleanup requires ended children, no assistance and no bound copy",
 ]

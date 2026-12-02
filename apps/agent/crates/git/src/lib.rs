@@ -1,12 +1,13 @@
 //! The git family (ADR 0271 N3): primitives on one Git repository or work tree on this host.
 //!
 //! - [`fetch`] (`git.fetch`): one ref fetched into one repository, from an https URL or from a bundle file.
-//! - [`checkout`] (`git.checkout`): the branch of one work tree, checked out, renamed, reset or cleaned.
+//! - [`checkout`] (`git.checkout`): the branch of one work tree, checked out, renamed, reset or cleaned, or one detached revision or linked work tree.
 //! - [`ref_ensure`] (`git.ref.ensure`): one ref, set only from an expected old value, or absent.
 //! - [`worktree_read`] (`git.worktree.read`): the state of one work tree, read only.
 //! - [`bundle_ensure`] (`git.bundle.ensure`): one bundle file of one ref, written from a repository on the Node.
 //! - [`history_read`] (`git.history.read`): answers about one repository's commit graph, read only.
-//! - [`config_ensure`] (`git.config.ensure`): one key of the `at` user's global Git configuration inside an instance, present or absent.
+//! - [`config_ensure`] (`git.config.ensure`): one key of the `at` user's global Git configuration inside an instance, present or absent, or one key's values removed from a file.
+//! - [`export_scan`] (`git.export.scan`): whether one repository's outgoing objects hold a named source value or a private key, read only.
 //!
 //! An order may name `at`: one Incus instance on this host and a non-root user in it. Git then runs inside that instance,
 //! as that user, through `incus exec` with the same Git argument list; `/usr/bin/git` is the guest's own binary there.
@@ -20,6 +21,7 @@
 mod bundle;
 mod checkout;
 mod config;
+mod export;
 mod fetch;
 mod history;
 mod read;
@@ -27,8 +29,12 @@ mod reference;
 #[cfg(test)]
 mod tests;
 
+use std::ffi::CString;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -36,12 +42,14 @@ use serde::Deserialize;
 pub use bundle::bundle_ensure;
 pub use checkout::checkout;
 pub use config::config_ensure;
+pub use export::{bind_export, export_scan};
 pub use fetch::fetch;
 pub use history::{history_read, history_shape_refused};
 pub use read::worktree_read;
 pub use reference::ref_ensure;
 
 const GIT: &str = "/usr/bin/git";
+const HEAD_PROGRAM: &str = "/usr/bin/head";
 const TIMEOUT: &str = "/usr/bin/timeout";
 const INCUS: &str = "/usr/bin/incus";
 const RUNUSER: &str = "/usr/sbin/runuser";
@@ -49,10 +57,13 @@ const ENV: &str = "/usr/bin/env";
 const FIND: &str = "/usr/bin/find";
 const GETENT: &str = "/usr/bin/getent";
 const REALPATH: &str = "/usr/bin/realpath";
+const CAT: &str = "/usr/bin/cat";
 /// `timeout`'s signal under a budget, so a Git that ignores TERM still ends at the deadline.
 const KILL: &str = "--signal=KILL";
 /// A local call's bound; a remote call has its own.
 const LOCAL_SECONDS: u32 = 60;
+/// What a capped read says when standard output passes its limit. Callers map it to their own code.
+pub(crate) const OUTPUT_LIMIT: &str = "output exceeds the scan limit";
 const REMOTE_SECONDS: u32 = 120;
 
 /// A typed failure: the code goes to the Gateway, the detail only to the log.
@@ -127,11 +138,30 @@ pub struct NodeSystem {
     /// The `at` user's home directory, as the guest's own user database names it, when an action works on that user's
     /// global Git configuration: Git then runs with this `HOME` and reads its global file, never `/dev/null`.
     home: Option<String>,
+    /// The account Git and a file read run as, when the order names one. Empty means the executor's own account.
+    identity: Option<(u32, u32)>,
+    /// The most standard-output bytes one call keeps. Past this the call is killed and answers [`OUTPUT_LIMIT`].
+    stdout_limit: Option<usize>,
+    /// The most standard-error bytes one call keeps. Past this the call is killed and answers [`OUTPUT_LIMIT`].
+    stderr_limit: Option<usize>,
+    /// The admitted directory. Git and a file read open beneath it, never by a path that can be swapped for another.
+    root: Option<PathBuf>,
     #[cfg(test)]
     pub(crate) script: Option<tests::Script>,
     /// A test's clock: once the read reaches the named phase, every later reading of the clock is an hour ahead.
     #[cfg(test)]
     pub(crate) expire_at: Option<(&'static str, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+    /// A test's log of `(relative_path, identity)` passed to [`Self::read_beneath`].
+    #[cfg(test)]
+    pub(crate) read_identities: Option<Arc<std::sync::Mutex<Vec<ReadRecord>>>>,
+}
+
+/// One [`NodeSystem::read_beneath`] call recorded in a test: the relative path and the account it ran as.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReadRecord {
+    pub(crate) relative: PathBuf,
+    pub(crate) identity: Option<(u32, u32)>,
 }
 
 /// `at` in an order: one Incus instance on this host and a non-root user in it.
@@ -311,6 +341,13 @@ pub(crate) enum Entry {
     Other,
 }
 
+/// Bytes of one plain file, or the fact that the path is missing, a link, or not a file.
+#[derive(Debug)]
+pub(crate) enum PlainRead {
+    Bytes(Vec<u8>),
+    Unreadable,
+}
+
 impl Entry {
     fn of(kind: std::fs::FileType) -> Self {
         if kind.is_dir() {
@@ -321,6 +358,17 @@ impl Entry {
             Self::Other
         }
     }
+}
+
+/// Bytes read beneath an admitted directory, or why the path was not a plain file.
+#[derive(Debug)]
+pub(crate) enum Beneath {
+    /// The file's bytes, at most the asked limit.
+    Bytes(Vec<u8>),
+    /// Nothing is at the path.
+    Missing,
+    /// A link, a directory, or anything but a plain file.
+    NotPlain,
 }
 
 /// What one Git call answered.
@@ -341,11 +389,129 @@ impl NodeSystem {
             deadline: None,
             settings: Vec::new(),
             home: None,
+            identity: None,
+            stdout_limit: None,
+            stderr_limit: None,
+            root: None,
             #[cfg(test)]
             script: None,
             #[cfg(test)]
             expire_at: None,
+            #[cfg(test)]
+            read_identities: None,
         }
+    }
+
+    /// The same system, stopped at `deadline`: every Git call, and any check that reads [`Self::within_budget`].
+    #[must_use]
+    pub fn until(&self, deadline: Instant) -> Self {
+        let mut system = self.clone();
+        system.deadline = Some(deadline);
+        system
+    }
+
+    /// The same system, running Git and a file read as `uid` and `gid` rather than as the executor.
+    pub(crate) fn as_user(&self, uid: u32, gid: u32) -> Self {
+        let mut system = self.clone();
+        system.identity = Some((uid, gid));
+        system
+    }
+
+    /// The same system, opening Git and file reads beneath `root`.
+    #[must_use]
+    pub(crate) fn beneath(&self, root: impl Into<PathBuf>) -> Self {
+        let mut system = self.clone();
+        system.root = Some(root.into());
+        system
+    }
+
+    /// The admitted directory, when the scan was bound to one.
+    pub(crate) fn root(&self) -> Option<&Path> {
+        self.root.as_deref()
+    }
+
+    /// The same system, keeping at most `limit` bytes of one call's standard error.
+    pub(crate) fn limit_stderr(&self, limit: usize) -> Self {
+        let mut system = self.clone();
+        system.stderr_limit = Some(limit);
+        system
+    }
+
+    /// The same system, keeping at most `limit` bytes of one call's standard output.
+    pub(crate) fn capped(&self, limit: usize) -> Self {
+        let mut system = self.clone();
+        system.stdout_limit = Some(limit);
+        system
+    }
+
+    /// Reads at most `limit` bytes of `relative` beneath `root`, as [`Self::as_user`] when the order named an account.
+    ///
+    /// The directory is opened first. The file is opened from that handle after any account drop, and `head` reads that
+    /// same handle, so a later change to the path cannot point the read somewhere else.
+    ///
+    /// # Errors
+    ///
+    /// `git.read_timeout` when the order's budget is spent, `git.read_failed` when the open or the read fails for another reason.
+    pub(crate) fn read_beneath(
+        &self,
+        root: &Path,
+        relative: &Path,
+        limit: usize,
+    ) -> Result<Beneath, Failure> {
+        use std::os::unix::process::CommandExt as _;
+        self.within_budget()?;
+        #[cfg(test)]
+        if let Some(log) = &self.read_identities {
+            log.lock().expect("read log").push(ReadRecord {
+                relative: relative.to_path_buf(),
+                identity: self.identity,
+            });
+        }
+        let parts = path_cstrings(relative)?;
+        if parts.is_empty() {
+            return Ok(Beneath::NotPlain);
+        }
+        let directory = open_directory(root)?;
+        inheritable(&directory)?;
+        let root_fd = directory.as_raw_fd();
+        let target = if root_fd == 42 { 43 } else { 42 };
+        let uid_gid = self.identity;
+        let count = limit.to_string();
+        let handle = format!("/proc/self/fd/{target}");
+        let mut command = Command::new(HEAD_PROGRAM);
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LC_ALL", "C")
+            .args(["-c", &count, "--", &handle])
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        // SAFETY: `pre_exec` runs in the child after `fork` and before `exec`. When an account is set it drops to it,
+        // then opens `relative` from the inherited directory and leaves that file on `target` for `head`.
+        unsafe {
+            command.pre_exec(move || open_for_head(uid_gid, root_fd, &parts, target));
+        }
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => return opened_error(&error),
+        };
+        let exceeded = Arc::new(AtomicBool::new(false));
+        let stdout = drain(child.stdout.take(), Some(limit), Arc::clone(&exceeded));
+        let status = child
+            .wait()
+            .map_err(|_| Failure::new("git.read_failed", "the file could not be read"))?;
+        if exceeded.load(Ordering::Relaxed) {
+            return Err(Failure::new("git.read_failed", OUTPUT_LIMIT));
+        }
+        if !status.success() {
+            return Err(Failure::new(
+                "git.read_failed",
+                "the file could not be read",
+            ));
+        }
+        Ok(Beneath::Bytes(stdout.join().unwrap_or_default()))
     }
 
     /// The same system with `core.excludesFile` set to an order's absolute path on every call, or unchanged without one.
@@ -515,6 +681,24 @@ impl NodeSystem {
         std::fs::read(self.blobs.join(sha256)).map_err(|error| error.to_string())
     }
 
+    /// The admitted directory and the canonical repository, opened so Git can use the handle. `None` when this system
+    /// has no admitted directory.
+    fn admit(&self, at: &Path) -> Result<Option<(PathBuf, PathBuf, OwnedFd)>, Failure> {
+        let Some(root) = &self.root else {
+            return Ok(None);
+        };
+        let root = std::fs::canonicalize(root)
+            .map_err(|_| Failure::new("git.run_failed", "the admitted directory is not there"))?;
+        let at = std::fs::canonicalize(at)
+            .map_err(|_| Failure::new("git.run_failed", "the repository is not there"))?;
+        if at != root && !at.starts_with(&root) {
+            return Err(invalid("repository is outside the admitted directory"));
+        }
+        let opened = open_directory(&at)?;
+        inheritable(&opened)?;
+        Ok(Some((root, at, opened)))
+    }
+
     /// Runs Git on one folder with the fixed settings, a cleared environment and a time limit. `secret` holds environment
     /// entries that carry a credential, never in the argument list that other users can read. Answers the exit
     /// code (`None` for a signal), standard output as bytes and standard error.
@@ -526,8 +710,26 @@ impl NodeSystem {
         secret: &[(String, String)],
         args: &[&str],
     ) -> Result<Ran, Failure> {
-        // Discovery stops at the named folder, so a path that is no repository never resolves to one above it.
-        let ceiling = at.parent().unwrap_or(at).display().to_string();
+        // When the scan named an admitted directory, Git runs in the directory handle opened beneath it. The handle stays
+        // open across the spawn, so `-C` names that handle and not a path that could be replaced.
+        let admitted = if self.guest.is_none() {
+            self.admit(at)?
+        } else {
+            None
+        };
+        let (directory, cwd, ceiling) = match admitted.as_ref() {
+            Some((root, canonical, opened)) => (
+                canonical.display().to_string(),
+                format!("/proc/self/fd/{}", opened.as_raw_fd()),
+                root.display().to_string(),
+            ),
+            // Discovery stops at the named folder, so a path that is no repository never resolves to one above it.
+            None => (
+                at.display().to_string(),
+                at.display().to_string(),
+                at.parent().unwrap_or(at).display().to_string(),
+            ),
+        };
         let bound = self.bound(seconds)?;
         let mut git: Vec<String> = vec![TIMEOUT.to_owned()];
         // Under a budget `timeout` kills, so a Git that ignores TERM still ends at the deadline.
@@ -535,12 +737,11 @@ impl NodeSystem {
             git.push(KILL.to_owned());
         }
         git.extend([bound, GIT.to_owned(), "--no-optional-locks".to_owned()]);
-        // Inside an instance the order's user need not own the repository, and no system or global configuration is read
-        // there: the one folder the call runs in, the order's own path, is trusted on the command line, never `*`.
-        let trusted = self
-            .guest
-            .as_ref()
-            .map(|_| format!("safe.directory={}", at.display()));
+        // Inside an instance, or as an account the order names, that account need not own the repository, and no system
+        // or global configuration is read: the one folder the call runs in, the order's own path, is trusted on the
+        // command line, never `*`.
+        let trusted = (self.guest.is_some() || self.identity.is_some())
+            .then(|| format!("safe.directory={directory}"));
         // Every call has `protocol.allow=never`; only a fetch adds the one transport its order names, so no other call, such
         // as a checkout that would fetch a promisor's missing objects, reaches any transport.
         for setting in FIXED
@@ -554,7 +755,7 @@ impl NodeSystem {
             git.push(setting);
         }
         git.push("-C".to_owned());
-        git.push(at.display().to_string());
+        git.push(cwd);
         git.extend(args.iter().map(|arg| (*arg).to_owned()));
         // Without a home every call reads no global configuration; with one, Git reads that user's global file.
         let env: Vec<(&str, &str)> = [
@@ -772,6 +973,41 @@ impl NodeSystem {
         }
     }
 
+    /// The bytes of one plain file, never following a final link. A missing path, a link or anything but a plain file is
+    /// [`PlainRead::Unreadable`]. Any other failure fails with `code`.
+    pub(crate) fn read_file(&self, code: &'static str, path: &Path) -> Result<PlainRead, Failure> {
+        if self.probe(code, path)?.0 != Entry::File {
+            return Ok(PlainRead::Unreadable);
+        }
+        let Some(guest) = &self.guest else {
+            return std::fs::read(path)
+                .map(PlainRead::Bytes)
+                .map_err(|error| Failure::new(code, error.to_string()));
+        };
+        let bound = self.bound(LOCAL_SECONDS)?;
+        let ran = self.in_instance(
+            guest,
+            Path::new("/"),
+            [
+                "LC_ALL=C",
+                TIMEOUT,
+                KILL,
+                &bound,
+                CAT,
+                "--",
+                &path.display().to_string(),
+            ]
+            .iter()
+            .map(|part| (*part).to_owned())
+            .collect(),
+        )?;
+        let ran = self.expired(ran)?;
+        if ran.code != Some(0) {
+            return Err(Failure::new(code, format!("cat: {}", ran.stderr.trim())));
+        }
+        Ok(PlainRead::Bytes(ran.stdout))
+    }
+
     /// Whether a path resolves, following links, to anything, as `Path::exists` answers it on the Node: a path below a regular
     /// file, a dangling link or a link loop does not.
     pub(crate) fn exists(&self, code: &'static str, path: &Path) -> Result<bool, Failure> {
@@ -942,6 +1178,59 @@ impl NodeSystem {
         Ok(Some(held))
     }
 
+    /// Names of the entries in `folder`, in directory order, without `.` or `..`. A missing path is empty. Anything that is
+    /// not a folder fails with `code`. Inside an instance the guest's `find` answers, so the names are the guest's.
+    pub(crate) fn names(&self, code: &'static str, folder: &Path) -> Result<Vec<Vec<u8>>, Failure> {
+        match self.probe(code, folder)? {
+            (Entry::Missing, _) => return Ok(Vec::new()),
+            (Entry::Folder, _) => {}
+            _ => {
+                return Err(Failure::new(
+                    code,
+                    format!("{} is not a folder", folder.display()),
+                ));
+            }
+        }
+        let Some(guest) = &self.guest else {
+            let mut names = Vec::new();
+            for entry in
+                std::fs::read_dir(folder).map_err(|error| Failure::new(code, error.to_string()))?
+            {
+                let entry = entry.map_err(|error| Failure::new(code, error.to_string()))?;
+                names.push(entry.file_name().as_encoded_bytes().to_vec());
+            }
+            return Ok(names);
+        };
+        let bound = self.bound(LOCAL_SECONDS)?;
+        let top = folder.display().to_string();
+        let ran = self.in_instance(
+            guest,
+            Path::new("/"),
+            [
+                "LC_ALL=C",
+                TIMEOUT,
+                KILL,
+                &bound,
+                FIND,
+                &top,
+                "-mindepth",
+                "1",
+                "-maxdepth",
+                "1",
+                "-printf",
+                "%f\\0",
+            ]
+            .iter()
+            .map(|part| (*part).to_owned())
+            .collect(),
+        )?;
+        let ran = self.expired(ran)?;
+        if ran.code != Some(0) {
+            return Err(Failure::new(code, format!("find: {}", ran.stderr.trim())));
+        }
+        Ok(entries(&ran.stdout).map(<[u8]>::to_vec).collect())
+    }
+
     /// Runs one fixed argument list with a cleared environment plus `env` (an `incus` call keeps the executor's own), in a
     /// process group of its own. At the order's deadline the whole group is killed: `git.read_timeout`.
     fn exec(
@@ -981,6 +1270,12 @@ impl NodeSystem {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some((uid, gid)) = self.identity {
+            // SAFETY: `pre_exec` runs `drop_to` in the child after `fork` and before `exec`. It only sets that child's ids.
+            unsafe {
+                command.pre_exec(move || drop_to(uid, gid));
+            }
+        }
         let mut child = command.spawn().map_err(|error| {
             let code = if program == INCUS {
                 "git.instance_unreachable"
@@ -989,38 +1284,61 @@ impl NodeSystem {
             };
             Failure::new(code, error.to_string())
         })?;
-        let stdout = drain(child.stdout.take());
-        let stderr = drain(child.stderr.take());
+        let exceeded = Arc::new(AtomicBool::new(false));
+        let stderr_hit = Arc::new(AtomicBool::new(false));
+        let stdout = drain(
+            child.stdout.take(),
+            self.stdout_limit,
+            Arc::clone(&exceeded),
+        );
+        let stderr = drain(
+            child.stderr.take(),
+            self.stderr_limit,
+            Arc::clone(&stderr_hit),
+        );
         let status = loop {
+            if exceeded.load(Ordering::Relaxed) || stderr_hit.load(Ordering::Relaxed) {
+                if let Ok(group) = libc::pid_t::try_from(child.id()) {
+                    // SAFETY: `kill` takes plain integers; the group is the unreaped child's own, so its id names no other process.
+                    unsafe { libc::kill(-group, libc::SIGKILL) };
+                }
+                let _ = child.wait();
+                let _ = stdout.join();
+                let _ = stderr.join();
+                return Err(Failure::new("git.read_failed", OUTPUT_LIMIT));
+            }
             match child
                 .try_wait()
                 .map_err(|error| Failure::new("git.run_failed", error.to_string()))?
             {
-                Some(status) => break Some(status),
+                Some(status) => break status,
                 None if self
                     .deadline
                     .is_some_and(|deadline| Instant::now() >= deadline) =>
                 {
-                    break None
+                    if let Ok(group) = libc::pid_t::try_from(child.id()) {
+                        // SAFETY: `kill` takes plain integers; the group is the unreaped child's own, so its id names no other process.
+                        unsafe { libc::kill(-group, libc::SIGKILL) };
+                    }
+                    let _ = child.wait();
+                    return Err(Failure::new(
+                        "git.read_timeout",
+                        "stopped at the order's budget",
+                    ));
                 }
                 None => std::thread::sleep(Duration::from_millis(2)),
             }
         };
-        let Some(status) = status else {
-            if let Ok(group) = libc::pid_t::try_from(child.id()) {
-                // SAFETY: `kill` takes plain integers; the group is the unreaped child's own, so its id names no other process.
-                unsafe { libc::kill(-group, libc::SIGKILL) };
-            }
-            let _ = child.wait();
-            return Err(Failure::new(
-                "git.read_timeout",
-                "stopped at the order's budget",
-            ));
-        };
+        // `try_wait` can reap the child before the reader has judged its last bytes.
+        let stdout = stdout.join().unwrap_or_default();
+        let stderr = String::from_utf8_lossy(&stderr.join().unwrap_or_default()).into_owned();
+        if exceeded.load(Ordering::Relaxed) || stderr_hit.load(Ordering::Relaxed) {
+            return Err(Failure::new("git.read_failed", OUTPUT_LIMIT));
+        }
         Ok(Ran {
             code: status.code(),
-            stdout: stdout.join().unwrap_or_default(),
-            stderr: String::from_utf8_lossy(&stderr.join().unwrap_or_default()).into_owned(),
+            stdout,
+            stderr,
         })
     }
 
@@ -1058,14 +1376,223 @@ impl NodeSystem {
     }
 }
 
-fn drain(pipe: Option<impl std::io::Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+fn drain(
+    pipe: Option<impl std::io::Read + Send + 'static>,
+    limit: Option<usize>,
+    exceeded: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<Vec<u8>> {
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        if let Some(mut pipe) = pipe {
-            let _ = std::io::Read::read_to_end(&mut pipe, &mut bytes);
+        let Some(mut pipe) = pipe else {
+            return bytes;
+        };
+        let mut buf = [0_u8; 8192];
+        loop {
+            let read = std::io::Read::read(&mut pipe, &mut buf);
+            let count = match read {
+                Ok(0) | Err(_) => break,
+                Ok(count) => count,
+            };
+            if limit.is_some_and(|limit| bytes.len().saturating_add(count) > limit) {
+                exceeded.store(true, Ordering::Relaxed);
+                break;
+            }
+            bytes.extend_from_slice(&buf[..count]);
         }
         bytes
     })
+}
+
+/// Opens `path` as a directory, refusing a symbolic link on any component.
+pub(crate) fn open_directory(path: &Path) -> Result<OwnedFd, Failure> {
+    let failed = || Failure::new("git.run_failed", "the directory could not be opened");
+    // SAFETY: `open` of `/` takes a constant path and the directory flag.
+    let mut fd = unsafe {
+        libc::open(
+            c"/".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(failed());
+    }
+    for part in path.components() {
+        let name = match part {
+            std::path::Component::RootDir => continue,
+            std::path::Component::Normal(name) => name,
+            _ => {
+                // SAFETY: `close` takes the descriptor this function opened.
+                unsafe { libc::close(fd) };
+                return Err(invalid("the path is not a normal directory"));
+            }
+        };
+        let Ok(name) = CString::new(name.as_encoded_bytes()) else {
+            // SAFETY: `close` takes the descriptor this function opened.
+            unsafe { libc::close(fd) };
+            return Err(invalid("the path is not a normal directory"));
+        };
+        // SAFETY: `openat` takes the descriptor this function owns and one component.
+        let next = unsafe {
+            libc::openat(
+                fd,
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        // SAFETY: `close` takes the descriptor this function opened, before it is replaced.
+        unsafe { libc::close(fd) };
+        if next < 0 {
+            return Err(failed());
+        }
+        fd = next;
+    }
+    // SAFETY: `fd` is open and owned by this function.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Lets a child inherit `fd`. The caller keeps it open until that child has started.
+fn inheritable(fd: &OwnedFd) -> Result<(), Failure> {
+    let raw = fd.as_raw_fd();
+    // SAFETY: `fcntl` reads the descriptor flags of an open file.
+    let flags = unsafe { libc::fcntl(raw, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(Failure::new(
+            "git.run_failed",
+            "the directory could not be opened",
+        ));
+    }
+    // SAFETY: `fcntl` clears the close-on-exec flag so the child inherits the descriptor.
+    if unsafe { libc::fcntl(raw, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } < 0 {
+        return Err(Failure::new(
+            "git.run_failed",
+            "the directory could not be opened",
+        ));
+    }
+    Ok(())
+}
+
+fn path_cstrings(path: &Path) -> Result<Vec<CString>, Failure> {
+    let mut parts = Vec::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::Normal(name) => {
+                let name = CString::new(name.as_encoded_bytes())
+                    .map_err(|_| invalid("the path is not a normal file"))?;
+                parts.push(name);
+            }
+            std::path::Component::CurDir => {}
+            _ => return Err(invalid("the path is not a normal file")),
+        }
+    }
+    Ok(parts)
+}
+
+/// Opens `parts` from `root`, the last one as a file and the others as directories. A link is not followed.
+fn open_relative(root: i32, parts: &[CString]) -> std::io::Result<i32> {
+    let mut current = root;
+    let mut close_current = false;
+    for (index, part) in parts.iter().enumerate() {
+        let last = index + 1 == parts.len();
+        let flags = if last {
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC
+        } else {
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+        };
+        // SAFETY: `openat` takes an open directory and one path component.
+        let next = unsafe { libc::openat(current, part.as_ptr(), flags) };
+        if close_current {
+            // SAFETY: `close` takes a descriptor this function opened.
+            unsafe { libc::close(current) };
+        }
+        if next < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        current = next;
+        close_current = true;
+    }
+    Ok(current)
+}
+
+fn regular_file(fd: i32) -> std::io::Result<bool> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `fstat` writes into `stat` for an open descriptor.
+    if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fstat` succeeded, so `stat` is initialized.
+    let stat = unsafe { stat.assume_init() };
+    Ok(stat.st_mode & libc::S_IFMT == libc::S_IFREG)
+}
+
+fn open_for_head(
+    uid_gid: Option<(u32, u32)>,
+    root: i32,
+    parts: &[CString],
+    target: i32,
+) -> std::io::Result<()> {
+    if let Some((uid, gid)) = uid_gid {
+        drop_to(uid, gid)?;
+    }
+    let opened = open_relative(root, parts)?;
+    if !regular_file(opened)? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a plain file",
+        ));
+    }
+    // SAFETY: `dup2` places the opened file on `target` for the program that follows.
+    if unsafe { libc::dup2(opened, target) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fcntl` reads the flags of the descriptor just placed.
+    let flags = unsafe { libc::fcntl(target, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fcntl` keeps `target` open across `exec`.
+    if unsafe { libc::fcntl(target, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn opened_error(error: &std::io::Error) -> Result<Beneath, Failure> {
+    match error.raw_os_error() {
+        Some(libc::ENOENT) => Ok(Beneath::Missing),
+        Some(libc::ELOOP | libc::ENOTDIR | libc::EISDIR) => Ok(Beneath::NotPlain),
+        _ if error.kind() == std::io::ErrorKind::InvalidData => Ok(Beneath::NotPlain),
+        _ if error.kind() == std::io::ErrorKind::NotFound => Ok(Beneath::Missing),
+        _ => Err(Failure::new(
+            "git.read_failed",
+            "the file could not be read",
+        )),
+    }
+}
+
+/// Clears the supplementary groups, then sets the group and the user. A process that already is that account, and cannot
+/// clear groups, stays that account: a test runs as the copy user, and the executor as root can drop.
+fn drop_to(uid: u32, gid: u32) -> std::io::Result<()> {
+    // SAFETY: a count of 0 clears the list and does not read the pointer.
+    let cleared = unsafe { libc::setgroups(0, std::ptr::null()) };
+    if cleared != 0 {
+        let error = std::io::Error::last_os_error();
+        // SAFETY: `geteuid` returns this process's effective user id.
+        let user = unsafe { libc::geteuid() };
+        // SAFETY: `getegid` returns this process's effective group id.
+        let group = unsafe { libc::getegid() };
+        if !(user == uid && group == gid && error.raw_os_error() == Some(libc::EPERM)) {
+            return Err(error);
+        }
+    }
+    // SAFETY: `setgid` takes the order's group id, before the user id drops privilege.
+    if unsafe { libc::setgid(gid) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `setuid` takes the order's user id.
+    if unsafe { libc::setuid(uid) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// A blob reference in an order: `{"blob": {"sha256": "…"}}`. The executor fetched and hash-checked it before the run.
@@ -1673,6 +2200,12 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `git.checkout` takes `recreate` and `excludes_file` on a clean; `git.worktree.read` takes `excludes_file`.
         (8, "git.checkout", &["git.checkout.recreate", "git.checkout.clean_excludes"]),
         (8, "git.worktree.read", &["git.worktree.excludes_file"]),
+        // `git.checkout` takes `detach`, and `add` or `remove` for one linked work tree.
+        (8, "git.checkout", &["git.checkout.detach", "git.checkout.worktree"]),
+        // `git.fetch` with `create` takes `layout: worktree` and makes a non-bare repository.
+        (8, "git.fetch", &["git.fetch.init"]),
+        // `git.config.ensure` takes `scope: file` and removes one key's values from that file.
+        (8, "git.config.ensure", &["git.config.file"]),
         // Every Git call of the family reads a repository whose configuration sets a key that a fixed setting overrides on
         // every call (`core.hooksPath`, `core.fsmonitor`, `core.sshCommand`, `core.askPass`) instead of refusing it.
         (8, "git.worktree.read", &["git.at_overridden_keys"]),

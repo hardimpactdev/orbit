@@ -686,6 +686,7 @@ fn a_request_refuses_inputs_outside_their_one_shape() {
         json!({"url": URL, "budget_ms": 600, "headers": null}),
         json!({"url": URL, "budget_ms": 600, "insecure": null}),
         json!({"url": URL, "budget_ms": 600, "insecure": "yes"}),
+        json!({"url": URL, "budget_ms": 600, "ca": "/etc/ssl/certs/ca.pem", "insecure": true}),
         json!({"url": URL, "budget_ms": 600, "method": "PUT"}),
         json!({"url": URL, "budget_ms": 600, "method": "get"}),
         json!({"url": URL, "budget_ms": 600, "answer": "json"}),
@@ -776,4 +777,197 @@ fn a_body_past_max_filesize_ends_the_request_without_another_read() {
         Ok(Probed { output: None })
     );
     assert_eq!(script.curls().len(), 2);
+}
+
+#[test]
+fn a_request_accepts_a_head_and_an_expected_status_with_a_trusted_ca_and_a_resolved_address() {
+    let order = json!({
+        "url": URL,
+        "budget_ms": 600,
+        "method": "HEAD",
+        "status": 403,
+        "ca": "/etc/ssl/certs/ca.pem",
+        "resolve": "10.0.0.2:443:192.0.2.10"
+    });
+    let script = Script::new(vec![answered(b"", "403")]);
+    assert_eq!(probe(&script, &order), Ok(Probed { output: None }));
+    let argv = script.curls()[0].clone();
+    let holds = |flag: &str, value: &str| {
+        argv.windows(2)
+            .any(|pair| pair[0] == flag && pair[1] == value)
+    };
+    assert!(holds("--cacert", "/etc/ssl/certs/ca.pem"));
+    assert!(holds("--resolve", "10.0.0.2:443:192.0.2.10"));
+    assert!(argv.iter().any(|part| part == "--head"));
+    assert!(!argv
+        .iter()
+        .any(|part| part == "--fail" || part == "--insecure"));
+    // The same order keeps today's 2xx check when it names none of the new fields.
+    let script = Script::new(vec![answered(b"ok", "200")]);
+    assert_eq!(
+        probe(
+            &script,
+            &json!({"url": URL, "budget_ms": 600, "prefix": "ok"})
+        ),
+        Ok(Probed { output: None })
+    );
+    assert!(script.curls()[0].iter().any(|part| part == "--fail"));
+    // 404 is not the expected 403. A request without status still refuses a 403 through `--fail`.
+    let script = Script::new(vec![answered(b"", "404")]);
+    assert_eq!(
+        probe(&script, &order).expect_err("wrong status").code,
+        "http.probe_unmet"
+    );
+    let script = Script::new(vec![failed()]);
+    assert_eq!(
+        probe(
+            &script,
+            &json!({"url": URL, "budget_ms": 600, "prefix": "ok"})
+        )
+        .expect_err("2xx")
+        .code,
+        "http.probe_unmet"
+    );
+    // A bad address, a relative CA, `ca` with `insecure`, and an explicit null refuse before curl runs.
+    for input in [
+        json!({"url": URL, "budget_ms": 600, "resolve": "10.0.0.2:443:not-an-address"}),
+        json!({"url": URL, "budget_ms": 600, "resolve": "10.0.0.2:443:[2001:db8::1::2]"}),
+        json!({"url": URL, "budget_ms": 600, "ca": "ca.pem"}),
+        json!({"url": URL, "budget_ms": 600, "ca": "/etc/ssl/certs/ca.pem", "insecure": true}),
+        json!({"url": URL, "budget_ms": 600, "status": null}),
+        json!({"url": URL, "budget_ms": 600, "method": "HEAD", "body": "x"}),
+    ] {
+        let script = Script::new(vec![ok("ok")]);
+        assert_eq!(
+            probe(&script, &input).expect_err("refused").code,
+            "host.input_invalid",
+            "{input}"
+        );
+        assert!(script.curls().is_empty(), "{input}");
+    }
+    // A bracketed IPv6 address is admitted, and the hostname check is not turned off.
+    let script = Script::new(vec![answered(b"", "403")]);
+    assert_eq!(
+        probe(
+            &script,
+            &json!({"url": URL, "budget_ms": 600, "status": 403, "resolve": "10.0.0.2:443:[2001:db8::1]"})
+        ),
+        Ok(Probed { output: None })
+    );
+    assert!(!script.curls()[0].iter().any(|part| part == "--insecure"));
+}
+
+#[test]
+fn a_head_drops_response_headers_before_the_body_checks() {
+    let headers = b"HTTP/1.1 403 Forbidden\r\nX-Marker: needle\r\n\r\n";
+    let head = json!({
+        "url": URL,
+        "budget_ms": 600,
+        "method": "HEAD",
+        "status": 403,
+        "contains": ["needle"]
+    });
+    let script = Script::new(vec![answered(headers, "403")]);
+    assert_eq!(
+        probe(&script, &head).expect_err("header").code,
+        "http.probe_unmet"
+    );
+    assert_ne!(script.curls(), Vec::<Vec<String>>::new());
+    let script = Script::new(vec![answered(headers, "403")]);
+    let probed = probe(
+        &script,
+        &json!({"url": URL, "budget_ms": 600, "method": "HEAD", "status": 403, "answer": "body"}),
+    )
+    .expect("empty body");
+    let output: Value = serde_json::from_str(&probed.output.expect("output")).expect("JSON");
+    assert_eq!(output, json!({"body": ""}));
+    // The same bytes on a GET are the body: `contains` can match them, and `answer: "body"` returns them.
+    let script = Script::new(vec![answered(headers, "200")]);
+    assert_eq!(
+        probe(
+            &script,
+            &json!({"url": URL, "budget_ms": 600, "contains": ["needle"]})
+        ),
+        Ok(Probed { output: None })
+    );
+    let script = Script::new(vec![answered(headers, "200")]);
+    let probed = probe(
+        &script,
+        &json!({"url": URL, "budget_ms": 600, "answer": "body", "contains": ["needle"]}),
+    )
+    .expect("body");
+    let output: Value = serde_json::from_str(&probed.output.expect("output")).expect("JSON");
+    assert_eq!(
+        output["body"].as_str().expect("text"),
+        std::str::from_utf8(headers).expect("utf-8")
+    );
+}
+
+#[test]
+fn a_resolve_pin_runs_only_when_its_host_and_port_match_the_url() {
+    let runs = |url: &str, pin: &str| {
+        let script = Script::new(vec![ok("ok")]);
+        assert_eq!(
+            probe(
+                &script,
+                &json!({"url": url, "budget_ms": 600, "resolve": pin})
+            ),
+            Ok(Probed { output: None }),
+            "{url} {pin}"
+        );
+        assert!(
+            script.curls().iter().any(|argv| {
+                argv.windows(2)
+                    .any(|pair| pair[0] == "--resolve" && pair[1] == pin)
+                    && argv.iter().any(|part| part == "--fail")
+            }),
+            "{url} {pin}"
+        );
+    };
+    // The URL host `10.0.0.2` and https port 443. A different host or port never reaches curl.
+    runs(URL, "10.0.0.2:443:192.0.2.10");
+    runs("https://10.0.0.2:8443/health", "10.0.0.2:8443:192.0.2.10");
+    runs("http://example.test/health", "example.test:80:192.0.2.10");
+    runs("https://Example.Test/health", "example.test:443:192.0.2.10");
+    // Curl stores `10.0.0.02` as `10.0.0.2` (octal) and `2130706433` as `127.0.0.1`. `08` is not octal, so it stays.
+    runs("http://10.0.0.02/health", "10.0.0.2:80:192.0.2.10");
+    runs("http://10.0.0.08/health", "10.0.0.08:80:192.0.2.10");
+    runs("http://2130706433/health", "127.0.0.1:80:192.0.2.10");
+    runs("http://127.1/health", "127.0.0.1:80:192.0.2.10");
+    runs("http://0x7f.1/health", "127.0.0.1:80:192.0.2.10");
+    runs("http://example.test:/health", "example.test:80:192.0.2.10");
+    runs("http://ex%61mple.test/health", "example.test:80:192.0.2.10");
+    runs(
+        "http://user:pw@example.test/health",
+        "example.test:80:192.0.2.10",
+    );
+
+    let refuses = |url: &str, pin: &str| {
+        let script = Script::new(vec![ok("ok")]);
+        assert_eq!(
+            probe(
+                &script,
+                &json!({"url": url, "budget_ms": 600, "resolve": pin})
+            )
+            .expect_err("refused")
+            .code,
+            "host.input_invalid",
+            "{url} {pin}"
+        );
+        assert!(script.curls().is_empty(), "{url} {pin}");
+    };
+    refuses(URL, "example.test:443:192.0.2.10");
+    refuses(URL, "10.0.0.2:80:192.0.2.10");
+    refuses(URL, "10.0.0.2:8443:192.0.2.10");
+    refuses("https://10.0.0.2:8443/health", "10.0.0.2:443:192.0.2.10");
+    refuses(URL, "10.0.0.2:443:[2001:db8::1::2]");
+    refuses(URL, "10.0.0.2:443:[2001:db8:::1]");
+    refuses("http://10.0.0.02/health", "10.0.0.02:80:192.0.2.10");
+    refuses("http://10.0.0.08/health", "10.0.0.8:80:192.0.2.10");
+    refuses("http://2130706433/health", "2130706433:80:192.0.2.10");
+    refuses(
+        "http://ex%61mple.test/health",
+        "ex%61mple.test:80:192.0.2.10",
+    );
+    refuses("https://[2001:db8::1]/health", "2001:db8::1:443:192.0.2.10");
 }

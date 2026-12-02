@@ -50,7 +50,31 @@ Filter `GET /api/v1/tasks` with `repository` and `pull_request` to locate the ta
 
 ### Deliverables
 
-Each subtask (or single-work task) declares up to 5 typed deliverables: `file`, `command`, or `review`. Command deliverables may set `fails_on_base: true` with explicit `paths` so the check proves the test fails on the start commit and passes on the candidate.
+Each subtask (or single-work task) declares typed deliverables: `file`, `command`, or `review` (with no fixed count cap). Command deliverables may set `fails_on_base: true` with explicit `paths` so the check proves the test fails on the start commit and passes on the candidate.
+
+### Todo brief contract
+
+Creating and updating tasks in `backlog` stays unrestricted so quick captures, problem filing, and cleanup tasks never fail at capture time. Every `backlog` task group response includes an inline `todo_readiness` object (`ready: bool`, `issues: [{code, message}]`) computed without extra queries; once the group leaves `backlog`, `todo_readiness` is `null`.
+
+Leaving `backlog` (creating in `todo`, updating `backlog` to `todo`, or maintenance admission) enforces one canonical contract (`TaskBriefContract`).
+
+#### Shape precedence
+
+Shape rules run first and keep their existing error codes. A standalone task needs non-empty own deliverables (`tasks.no_subtasks` or `tasks.subtask_deliverables_missing`). A multi-subtask task needs at least two subtasks, never one (`tasks.one_subtask`), at least one open subtask (`tasks.no_open_subtasks`), and every open subtask needs non-empty deliverables (`tasks.subtask_deliverables_missing`). Completed and cancelled subtasks still count toward the two-subtask shape check, while brief and deliverable checks run only on open subtasks (`todo`, `reserved`, `running`, `reviewing`, `failed`). Prefer small, complete standalone tasks and pull requests over splitting into subtasks.
+
+#### Group brief structure (`422 tasks.brief_invalid`)
+
+The group brief must include three non-empty sections: `Problem`, `Expected outcome`, and `Guardrails`. Each heading may be bold (`**Problem:**` or `**Problem**:`) or a Markdown ATX heading (`#` through `######`, such as `## Problem`), matched case-insensitively at the start of a line. Each required section must contain at least one bullet (`- ` or `* `) or numbered (`1. `) list item. Unresolved `<Owner:` question markers (case-insensitive) are refused anywhere in the brief.
+
+#### Subtask brief structure (`422 tasks.brief_invalid`)
+
+When a group has two or more subtasks, each subtask brief must include a non-empty `Slice` section (`**Slice:**`, `**Slice**:`, or `## Slice`, case-insensitive, with content on the heading line or following lines) and no unresolved `<Owner:` markers. The same rule runs when adding a subtask or editing the brief of a `todo` subtask on a group already outside `backlog`.
+
+#### Executable verification by default (`422 tasks.command_deliverable_required`)
+
+A standalone task or every subtask must declare at least one `command` deliverable. Adding a subtask or replacing deliverables on a `todo` subtask or standalone work outside `backlog` enforces the same rule. The only exemption is a non-empty `Proof` section (`**Proof:**`, `**Proof**:`, or `## Proof`, case-insensitive) in the group brief containing at least one bullet or numbered list item explaining how manual verification proves the work.
+
+Every `422 tasks.brief_invalid` and `422 tasks.command_deliverable_required` refusal returns actionable `details` listing each failing item (`issues`) and a concise `required_template`. Tasks that already left `backlog` before this contract keep running, reviewing, and completing without interruption.
 
 ### Correct the deliverables of a started subtask
 
