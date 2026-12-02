@@ -804,6 +804,7 @@ mod tests {
         ("git", &[
             "git.worktree.renames",
             "git.worktree.counts_only",
+            "git.worktree.index_flags",
             "git.worktree.lossy_names",
             "git.worktree.untracked_except",
             "git.worktree.heads_bound",

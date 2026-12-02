@@ -41,6 +41,9 @@ struct ReadInput {
     /// branch.
     #[serde(default)]
     counts_only: bool,
+    /// Also tell whether an index entry has skip-worktree or assume-unchanged set.
+    #[serde(default)]
+    index_flags: bool,
     /// Decode paths, branch names and stash labels as UTF-8 with U+FFFD instead of failing, and answer `heads` as a list
     /// of pairs, so two names that decode alike stay two entries.
     #[serde(default)]
@@ -200,6 +203,9 @@ pub enum Worktree {
         untracked: u32,
         /// How many entries the stash's reflog holds.
         stashes: u32,
+        /// Whether skip-worktree or assume-unchanged can hide a tracked change, when asked.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hidden_index_flags: Option<bool>,
     },
 }
 
@@ -220,6 +226,9 @@ pub fn worktree_read(system: &NodeSystem, input: &Value) -> Result<Worktree, Fai
     let against = input.against.as_deref().map(full_ref).transpose()?;
     if input.counts_only && against.is_some() {
         return Err(crate::invalid("against does not go with counts_only"));
+    }
+    if input.index_flags && !input.counts_only {
+        return Err(crate::invalid("index_flags requires counts_only"));
     }
     let excludes_file = input
         .excludes_file
@@ -430,6 +439,9 @@ fn status_args(input: &ReadInput) -> Vec<&'static str> {
     if !input.renames {
         args.push("--no-renames");
     }
+    if input.index_flags {
+        args.push("--ignore-submodules=none");
+    }
     args
 }
 
@@ -466,6 +478,14 @@ fn counted(system: &NodeSystem, tree: &Path, input: &ReadInput) -> Result<Worktr
         )?;
         count(entries(&log).count())
     };
+    let hidden_index_flags = if input.index_flags {
+        let flags = system.bytes(CODE, tree, &["ls-files", "-v", "-z"])?;
+        let hidden = entries(&flags)
+            .any(|entry| entry.len() > 2 && (entry[0] == b'S' || entry[0].is_ascii_lowercase()));
+        Some(hidden)
+    } else {
+        None
+    };
     let read = Worktree::Counted {
         head: listed.head,
         branch,
@@ -474,6 +494,7 @@ fn counted(system: &NodeSystem, tree: &Path, input: &ReadInput) -> Result<Worktr
         modified: count(listed.modified.len()),
         untracked: count(listed.untracked.len()),
         stashes,
+        hidden_index_flags,
     };
     if embedded(&read) > ANSWER_BYTES {
         return Err(Failure::new(

@@ -5884,6 +5884,27 @@ fn counted_json(s: &Scratch, tree: &Path, renames: Option<bool>) -> serde_json::
     serde_json::to_value(worktree_read(&s.system, &input).expect("read")).expect("json")
 }
 
+#[test]
+fn counts_only_reports_hidden_index_flags_when_asked() {
+    let s = scratch();
+    let (tree, _, _) = work(&s);
+    let input = json!({"worktree": tree, "counts_only": true, "index_flags": true});
+    let read = || serde_json::to_value(worktree_read(&s.system, &input).unwrap()).unwrap();
+
+    assert_eq!(read()["hidden_index_flags"], false);
+    for (set, clear) in [
+        ("--skip-worktree", "--no-skip-worktree"),
+        ("--assume-unchanged", "--no-assume-unchanged"),
+    ] {
+        git(&tree, &["update-index", set, "--", "a.txt"]);
+        assert_eq!(read()["hidden_index_flags"], true, "{set}");
+        git(&tree, &["update-index", clear, "--", "a.txt"]);
+    }
+    assert_eq!(read()["hidden_index_flags"], false);
+    assert!(counted_json(&s, &tree, None).get("hidden_index_flags").is_none());
+    assert!(worktree_read(&s.system, &json!({"worktree": tree, "index_flags": true})).is_err());
+}
+
 /// What main's `tasks.sync` reads of a copy (`kept` and `work` in `instance/src/sync.rs`), with its own Git commands: the
 /// top folder, the short branch name, `HEAD`, the porcelain v1 counts and the stash reflog's length.
 fn main_sync(tree: &Path) -> serde_json::Value {
