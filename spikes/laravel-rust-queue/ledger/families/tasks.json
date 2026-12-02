@@ -311,10 +311,7 @@
       ]
     },
     "tasks.pr_merge": {
-      "blockers": [
-        "Typed GitHub adapter and authoritative readback after an uncertain SHA-guarded merge.",
-        "The Rust handler registry in src/families/conn_tasks/mod.rs and the local-plan capability response in src/engine_worker.rs must expose this operation before the PHP bridge can route it."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:38:17Z",
         "approved_by": "delegated-parent",
@@ -327,15 +324,17 @@
       },
       "family": "tasks",
       "implementation": {
-        "commit": null,
+        "commit": "1c0384192c53785ebc6c25d722db3009d090d6f8",
         "missing_primitives": [],
-        "rust_modules": [],
-        "status": "not_started",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/conn_tasks/tasks_pull_request.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "tasks.pr_merge",
-      "stage": "approved",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "tasks-pr-merge-stock-contract",
@@ -356,6 +355,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:15:19.932Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/pr_merge/proof.yaml"
+        },
+        {
+          "case_id": "tasks-pr-merge-sabre-live",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/pr_merge/evidence/sabre-live-pair.json",
+          "notes": "One approved non-copy PR with an exact HEAD-guarded squash and matching base readback. Ordinary authenticated paired API, exact results, scoped write grant/revoke, keyed replay and clean teardown.",
+          "php_vs_rust_parity": true,
+          "run_id": "80e95600-c299-4abb-8b6f-97eb0e3e8410",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T22:29:05.051Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/pr_merge/live-pair.yaml"
         }
       ]
     },
