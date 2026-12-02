@@ -7,6 +7,10 @@ readlink /proc/self/ns/pid | runuser -u orbit -- tee "$base/namespace" >/dev/nul
 mount --make-rprivate /
 mount -t tmpfs -o mode=0755 analytics-run /run
 mount -t tmpfs -o mode=1777 analytics-tmp /tmp
+mount -t tmpfs -o mode=0755 analytics-data /data
+mount -t tmpfs -o mode=1777 analytics-shm /dev/shm
+install -d -o caddy -g caddy -m 0755 /data/caddy/orbit/hibernation
+install -d -o orbit -g orbit -m 0755 /dev/shm/orbit/hibernation
 mount --bind "$group" /sys/fs/cgroup
 mkdir "$base/overlay"
 for path in etc usr var; do

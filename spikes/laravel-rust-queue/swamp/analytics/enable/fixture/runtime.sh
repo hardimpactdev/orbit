@@ -60,6 +60,7 @@ as_orbit php artisan migrate --force --no-interaction >"$base/migrate.log" 2>&1
 as_orbit php "$bundle/observe.php" seed "$base" >"$base/base-caddyfile" 2>"$base/seed.log"
 scope=$(<"$base/shop-scope")
 [[ $scope =~ ^(route|app-instance)-[0-9]+(-router)?$ ]]
+install -o orbit -g orbit -m 0644 /dev/null /dev/shm/orbit/hibernation/app-instance-1.awake
 leaf="/etc/caddy/orbit-certificates/$scope"
 install -d -o root -g caddy -m 0750 "$leaf" "$leaf/versions" "$leaf/versions/fixture"
 issue_fixture_leaf shop.fixture.test "$leaf/versions/fixture/key.pem" "$leaf/versions/fixture/cert.pem" 3

@@ -49,8 +49,17 @@ cleanup() {
     if [[ -e "$group/cgroup.kill" ]]; then printf 1 >"$group/cgroup.kill" || true; fi
     find "$group" -depth -type d -exec rmdir {} + 2>/dev/null || true
     test ! -e "$group"
+    if [[ -f $base/data-mountpoint-created ]]; then
+        if [[ -e /data ]]; then rmdir -- /data; fi
+        rm -- "$base/data-mountpoint-created"
+    fi
 }
 trap cleanup EXIT
+if [[ ! -e /data && ! -L /data ]]; then
+    mkdir -m 0755 /data
+    touch "$base/data-mountpoint-created"
+fi
+[[ -d /data && ! -L /data ]]
 bash -c '
     echo $$ >"$4/cgroup.procs"
     exec unshare --net --pid --mount --cgroup --fork --mount-proc --kill-child bash "$3/namespace.sh" "$@"
