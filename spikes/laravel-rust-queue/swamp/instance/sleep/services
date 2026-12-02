@@ -88,7 +88,8 @@ if [[ $owner == rust ]]; then
 ' >/etc/orbit/executor/nats.json
 fi
 if [[ -x $base/fixture-executor ]]; then
-    launch executor "$base/fixture-executor" serve
+    install -m755 "$base/fixture-executor" /run/fixture-executor
+    launch executor /run/fixture-executor serve
 else
     launch executor /usr/local/bin/orbit-agent execute serve
 fi
@@ -140,7 +141,6 @@ fi
 launch subscriber php artisan orbit:agent-view
 if [[ $owner == php ]]; then
     if [[ -x $base/fixture-executor ]]; then
-        install -m755 "$base/fixture-executor" /run/fixture-executor
         launch peer php "$base/stock-peer.php" "$base" /run/fixture-executor
     else
         launch peer php "$base/stock-peer.php" "$base" /usr/local/bin/orbit-agent
