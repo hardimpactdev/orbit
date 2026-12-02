@@ -53,6 +53,9 @@ install -o root -g caddy -m 0640 "$base/base-caddyfile" /etc/caddy/Caddyfile
 systemctl start caddy.service
 
 if [[ $owner == stock-php ]]; then
+    as_orbit ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=5 -o IdentitiesOnly=yes \
+        -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$base/ssh/known_hosts" \
+        -i /etc/orbit/swamp-role-worker/ssh-identity "orbit@$GATEWAY_ADDRESS" sudo -n true >"$base/ssh-ready.log" 2>&1
     export SWAMP_HOME="$base/swamp" SWAMP_CONFIG_DIR="$base/config" DENO_DIR="$base/swamp/deno-cache"
     export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
     export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
@@ -66,7 +69,7 @@ if [[ $owner == stock-php ]]; then
     ) >"$base/serve.log" 2>&1 &
     timeout 20 bash -c 'until curl --noproxy "*" -fs -o /dev/null http://127.0.0.1:9418/ready; do sleep .3; done'
     as_orbit swamp worker connect ws://127.0.0.1:9418 --token-file="$base/enrollment.token" --server-token-file="$base/worker-access.token" \
-        --cache-dir="$base/worker-cache" --concurrency 1 --label role=swamp --label node=1 >"$base/worker.log" 2>&1 &
+        --cache-dir="$base/worker-cache" --concurrency 2 --label role=swamp --label node=1 >"$base/worker.log" 2>&1 &
     timeout 20 bash -c '
         until as_orbit swamp worker list --server ws://127.0.0.1:9418 --token-file "$1/serve-driver.token" --json >"$1/workers.json" 2>"$1/list.log" &&
             python3 -c "import json,sys; assert \"swamp\" in str(json.load(sys.stdin))" <"$1/workers.json" 2>/dev/null; do sleep .5; done
@@ -76,6 +79,9 @@ if [[ $owner == stock-php ]]; then
     admin off
     auto_https disable_redirects
     persist_config off
+    servers {
+        protocols h1 h2
+    }
 }
 https://swamp.orbit {
     bind 127.0.0.4
@@ -83,11 +89,16 @@ https://swamp.orbit {
     reverse_proxy 127.0.0.1:9418
 }
 CADDY
-    XDG_DATA_HOME="$base/swamp-caddy-data" XDG_CONFIG_HOME="$base/swamp-caddy-config" caddy run --config "$base/SwampCaddyfile" >"$base/swamp-caddy.log" 2>&1 &
+    XDG_DATA_HOME="$base/swamp-caddy-data" XDG_CONFIG_HOME="$base/swamp-caddy-config" \
+        caddy run --config "$base/SwampCaddyfile" --adapter caddyfile >"$base/swamp-caddy.log" 2>&1 &
     export ORBIT_SWAMP_ADDRESS=127.0.0.4 ORBIT_SWAMP_CA_PATH="$base/swamp.pem"
     export ORBIT_SWAMP_RUN_TOKEN ORBIT_SWAMP_READ_TOKEN
     read -r ORBIT_SWAMP_RUN_TOKEN <"$base/user-run.token"
     read -r ORBIT_SWAMP_READ_TOKEN <"$base/user-read.token"
+    timeout 15 bash -c '
+        until as_orbit curl --noproxy "*" --cacert "$ORBIT_SWAMP_CA_PATH" --resolve "swamp.orbit:443:$ORBIT_SWAMP_ADDRESS" -fsS -o /dev/null https://swamp.orbit/ready; do sleep .3; done
+    ' >"$base/swamp-ready.log" 2>&1
+    as_orbit php "$bundle/observe.php" swamp-ready "$base" >"$base/swamp-websocket.log" 2>&1
 else
     export ORBIT_NATS_PORT=14222
     as_orbit php "$bundle/observe.php" executor-keys "$base" >"$base/executor-keys.log" 2>&1
@@ -97,14 +108,14 @@ else
     as_orbit php "$bundle/observe.php" nats-config "$base" >"$base/nats.conf" 2>"$base/nats-config.log"
     chown orbit:orbit "$base/nats.conf"
     as_orbit "$bundle/nats" -c "$base/nats.conf" >"$base/nats.log" 2>&1 &
-    timeout 15 bash -c 'until (exec 3<>/dev/tcp/127.0.0.1/14222) 2>/dev/null; do sleep .2; done'
+    timeout 15 bash -c 'until (exec 3<>"/dev/tcp/$GATEWAY_ADDRESS/14222") 2>/dev/null; do sleep .2; done'
     printf '1\n' >/etc/orbit/executor/node
     printf 'docker\nfirewall\nhost\nproof\nroute\n' >/etc/orbit/executor/enabled
-    printf '2\n' >/etc/orbit/executor/restore-threads
+    printf '16\n' >/etc/orbit/executor/restore-threads
     install -m 0644 "$base/keys/public" /etc/orbit/executor/gateway.pub
     printf '{"url":"nats://%s:14222"}\n' "$GATEWAY_ADDRESS" >/etc/orbit/executor/nats.json
     export ORBIT_RUST_ENGINE_SOCKET="$base/engine.sock" ORBIT_RUST_RECEIPT_PLANS=metrics.enable,metrics.disable
-    export SPIKE_NATS_URL=nats://127.0.0.1:14222 SPIKE_NATS_SEED_FILE="$base/keys/gateway"
+    export SPIKE_NATS_URL="nats://$GATEWAY_ADDRESS:14222" SPIKE_NATS_SEED_FILE="$base/keys/gateway"
     export ORBIT_DATABASE_RECIPIENTS="$(<"$base/keys/recipients.json")"
     export ORBIT_RUST_METRICS_PACKAGE_VERSIONS
     ORBIT_RUST_METRICS_PACKAGE_VERSIONS=$(python3 - <<'PYTHON'

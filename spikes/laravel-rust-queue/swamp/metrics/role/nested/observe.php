@@ -7,6 +7,8 @@ use App\Domain\Nodes\RoleName;
 use App\Domain\Settings\SettingRepository;
 use App\Domain\Settings\SettingScope;
 use App\Domain\Settings\SettingScopeType;
+use App\Infrastructure\AgentView\StreamWebSocketClient;
+use App\Infrastructure\AgentView\WebSocketEndpoint;
 use App\Infrastructure\Caddy\Build\NodeCaddyfileRenderer;
 use App\Infrastructure\Engine\EngineBus;
 use App\Infrastructure\Engine\GatewayBus;
@@ -174,6 +176,23 @@ try {
     }
     if ($mode === 'nats-config') {
         echo str_replace('/var/lib/nats', "$base/jetstream", GatewayBus::config());
+        exit;
+    }
+    if ($mode === 'swamp-ready') {
+        $client = StreamWebSocketClient::forSwamp();
+        $address = config('swamp.address');
+        $ca = config('swamp.ca_path');
+        $token = config('swamp.run_token');
+        requireObservation(is_string($address) && $address !== '' && is_string($ca) && is_readable($ca)
+            && is_string($token) && $token !== '', 'swamp-connection-input');
+        try {
+            $client->connect(new WebSocketEndpoint($address, 443, 'swamp.orbit', '/', $ca, $token), 5);
+        } catch (Throwable $failure) {
+            $code = $failure->getCode();
+            requireObservation(false, 'swamp-websocket-'.(is_int($code) ? $code : 0));
+        } finally {
+            $client->close();
+        }
         exit;
     }
     if ($mode === 'executor-ready') {

@@ -21,23 +21,53 @@ import json
 import re
 import sys
 from pathlib import Path
+from collections import Counter
+
+import yaml
 
 base, output = map(Path, sys.argv[1:])
 diagnostics = {}
-for path in sorted(base.glob("*.log")):
+app_logs = base / "source/apps/gateway/storage/logs"
+for path in sorted([*base.glob("*.log"), *app_logs.glob("laravel*.log")]):
     try:
         log = path.read_text(errors="replace")
     except PermissionError:
         continue
     safe = re.findall(
         r"metrics (?:fixture: [a-z0-9_.-]+|launch line [0-9]+|runtime line [0-9]+)|"
-        r"operation\.(?:native_failed|timed_out)|swamp\.start_(?:uncertain|job_failed|rejected)|"
-        r"Permission denied|Connection refused|configuration failed|no matching worker|no ready worker|"
-        r"not found|exit code [0-9]+|timed out|mount point busy|certificate\.request_invalid",
+        r"operation\.(?:native_failed|timed_out)|swamp\.(?:start_(?:unavailable|uncertain|job_failed|rejected)|vault_sync_unavailable)|"
+        r"Permission denied|Connection refused|configuration failed|config is not valid JSON|"
+        r"SSL certificate problem|Failed to connect|no matching worker|no ready worker|"
+        r"timed out waiting for (?:an? )?(?:available |matching )?worker(?: slot)?|"
+        r"not found|exit code [0-9]+|timed out|mount point busy|certificate\.request_invalid|address already in use|"
+        r'"stage":"(?:connect|submit|receive)"',
         log,
+        flags=re.IGNORECASE,
     )
     if safe:
         diagnostics[path.name] = sorted(set(safe))
+statuses = {"pending", "running", "succeeded", "failed", "skipped", "cancelled", "interrupted"}
+workflows = {
+    "7398163d-b3e5-48dd-9b25-62cf89fe4c65": "metrics.enable",
+    "5b4345a1-1275-4443-a391-a69649f459b3": "metrics-docker",
+}
+for workflow_id, label in workflows.items():
+    directory = base / "repo/.swamp/workflow-runs" / workflow_id
+    for path in directory.glob("workflow-run-*.yaml"):
+        try:
+            run = yaml.safe_load(path.read_text())
+        except (OSError, yaml.YAMLError):
+            continue
+        if not isinstance(run, dict) or run.get("status") not in statuses:
+            continue
+        counts = Counter()
+        for job in run.get("jobs", []):
+            for step in job.get("steps", []):
+                if step.get("status") in statuses:
+                    counts[step["status"]] += 1
+        diagnostics.setdefault("native_workflows", {}).setdefault(label, []).append({
+            "status": run["status"], "step_status_counts": dict(counts),
+        })
 output.write_text(json.dumps(diagnostics))
 PYTHON
             exit 1
