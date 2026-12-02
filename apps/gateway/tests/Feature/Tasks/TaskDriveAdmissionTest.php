@@ -799,17 +799,20 @@ require {$gatewayPath}.'/vendor/autoload.php';
 \$app = require {$gatewayPath}.'/bootstrap/app.php';
 \$app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
 Illuminate\Support\Facades\Artisan::call('migrate', ['--force' => true]);
-\$node = App\Models\Node::withoutEvents(fn () => App\Models\Node::query()->create([
-    'name' => 'race-node', 'status' => 'active', 'platform' => 'linux',
+\$node = App\Models\Node::withoutEvents(fn () => App\Models\Node::query()->forceCreate([
+    'name' => 'race-node', 'status' => 'active', 'platform' => 'linux', 'architecture' => 'x86_64',
     'public_ssh_host' => '10.44.0.2', 'wireguard_ip' => '10.44.0.2', 'user' => 'orbit', 'tasks_max' => 1,
+    'instance_bridge' => '10.210.0.0/24', 'ssh_host_fingerprint' => 'SHA256:race',
+    'ssh_host_key_type' => 'ssh-ed25519', 'ssh_host_key' => 'race-key',
 ]));
-\$node->forceFill(['instance_bridge' => '10.210.0.0/24'])->save();
 \$node->roles()->create(['role' => App\Domain\Nodes\RoleName::Gateway, 'status' => 'active']);
 \$node->roles()->create(['role' => App\Domain\Nodes\RoleName::AppDev, 'status' => 'active']);
+\$node->roles()->create(['role' => App\Domain\Nodes\RoleName::Swamp, 'status' => 'active']);
 app(App\Domain\Tasks\TaskExtensionState::class)->enable();
 \$project = App\Models\Project::query()->create([
-    'name' => 'race', 'slug' => 'race', 'repository_url' => 'https://github.com/example/race.git',
-    'default_branch' => 'main', 'root' => 'public', 'source_facts_captured_at' => now(),
+    'name' => 'race', 'slug' => 'race', 'type' => App\Domain\Projects\ProjectType::LaravelPackage,
+    'repository_url' => 'https://github.com/example/race.git',
+    'default_branch' => 'main', 'root' => '.', 'source_facts_captured_at' => now(),
 ]);
 \$default = App\Models\Instance::query()->create([
     'project_id' => \$project->id, 'node_id' => \$node->id, 'name' => App\Domain\Instances\DefaultInstanceName::Name,
@@ -857,6 +860,7 @@ if (\$mode === 'claim') {
         'agent' => ['digest' => App\Jobs\Instances\RefreshDefaultAgentInstructions::wanted(\$group->project)],
     ];
     try {
+        config()->set('swamp.ssh_public_key', 'ssh-ed25519 '.base64_encode(pack('N', 11).'ssh-ed25519'.pack('N', 32).str_repeat('x', 32)));
         Illuminate\Support\Facades\Queue::fake();
         \$op = App\Domain\Tasks\TaskNodeCapacity::lock(\$nodeId, static fn () => app(App\Domain\Tasks\TaskStart::class)->admitRead(\$group, 'operator', null, \$read));
         echo json_encode(['won' => true, 'status' => 'reserved', 'operation_id' => \$op->id]);
