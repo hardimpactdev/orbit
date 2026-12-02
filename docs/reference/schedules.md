@@ -6,7 +6,7 @@ covers:
   - apps/gateway/app/Infrastructure/Schedules/**
   - apps/gateway/app/Data/Schedules/**
   - apps/gateway/app/Http/{Controllers/Api/Schedule*,Requests/Schedules/*}.php
-  - apps/gateway/{app/Models/Schedule.php,database/migrations/2026_12_03_000000_allow_cold_recipe_image_rebuilds.php,database/migrations/2027_01_10_120000_add_native_trigger_to_schedules.php}
+  - apps/gateway/{app/Models/Schedule.php,database/migrations/2026_12_03_000000_allow_cold_recipe_image_rebuilds.php,database/migrations/2027_01_10_120000_add_native_trigger_to_schedules.php,database/migrations/2027_04_03_000003_create_native_schedule_runtime.php}
   - apps/gateway/app/{Infrastructure/Swamp/SwampScheduleWorkflows.php,Jobs/Operations/ProjectSwampScheduleFire.php}
   - packages/php-sdk/src/{Requests,Responses}/Schedules/**
   - swamp/workflows/workflow-task-command-run.yaml
@@ -75,6 +75,14 @@ While a Schedule exists, Node removal is refused with `schedule.target_in_use` (
 For cron-triggered Schedules, create stores the command in a private vault key (`schedule-command-<uuid>`), publishes workflow `schedule-<uuid>` with the fixed target context, and sets its cron trigger. If publishing fails, the request returns `swamp.schedule_publish_unavailable` (503) without recording an Operation so you can retry.
 
 When a trigger fires (or when you call `run`), Orbit starts a transient `systemd-run --pipe --wait --collect` unit on the target Node with the admitted user, working directory, and `RuntimeMaxSec`. The command arrives on standard input so it never appears in command arguments or public workflow history, and output goes to the Node journal under `orbit-schedule-{uuid}`. A Schedule never overlaps itself; a due fire waits if the previous run is still active.
+
+### Rust-owned cron Schedules
+
+A Gateway with a live Rust cron owner can publish a fresh Node-owned Schedule directly to its database. The selected scope is a managed Linux Node with a qualified host Run executor and a UTC numeric five- or six-field cron expression or supported shorthand. An exact repeated create retains the same UUID, desired state, and trigger cursor. Stock workflows continue to own their existing definitions. [Gateway settings](/reference/gateway-environment#rust-development-sockets)
+
+The Gateway commits the active definition, protected command, effective trigger, and successful create Operation in one transaction. Disabled definitions have no effective trigger. The Rust worker maintains a fenced lease and calculates the next UTC slot. The Gateway admits each due fire against that lease and exact trigger epoch, captures a sealed command for the Node, and records the fire and its Run Operation together. A fire due during a prior lease is skipped. An automatic fire skips an overlapping automatic run of the same Schedule. Manual runs have their own admissions.
+
+Enable arms the stored definition under a new epoch when its trigger is absent. Disable withdraws the trigger and lets admitted runs finish. Destroy closes manual and due admission under the same fence, then removes the matching trigger, definition, and protected material. The Operation history and any run already admitted keep their captured owner and identity.
 
 ### Receipt-bound host runs
 
