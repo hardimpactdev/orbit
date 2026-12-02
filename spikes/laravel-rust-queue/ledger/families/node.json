@@ -223,9 +223,7 @@
       ]
     },
     "node.role_add": {
-      "blockers": [
-        "The paired proof calls the private Rust candidate directly. Ordinary PHP Gateway admission and public API/MCP hand-off to that same candidate remain unverified."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:22:03Z",
         "approved_by": "delegated-parent",
@@ -238,7 +236,7 @@
       },
       "family": "node",
       "implementation": {
-        "commit": "c1e04e91ce5cd4455b1cd621c899cadc65dbbe3b",
+        "commit": "28674a262f1199c55300ad959471adba4aa3ae2e",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/node_tool/mod.rs",
@@ -249,7 +247,7 @@
         "uses_orbit_nats": false
       },
       "kind": "node.role_add",
-      "stage": "implemented",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "node-role-add-stock-php",
@@ -289,6 +287,16 @@
           "run_id": "47a93889-e167-4e20-99e0-51f307f0f75b",
           "verdict": "passed",
           "verified_at": "2026-12-02T15:11:15.146Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/node/role_add/pair.yaml"
+        },
+        {
+          "case_id": "node-role-add-pair-live-notices",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/node/role_add/evidence/php-gateway-live-pair.json",
+          "notes": "Both legs used ordinary PHP Gateway routes and directed grants. The pair checked the shared Node hold, saved owner, receipt and MCP replay, and compared the NodeUpdated envelope over live JetStream and Reverb. Each leg ran in a disposable loopback network.",
+          "php_vs_rust_parity": true,
+          "run_id": "0fde4a03-9035-4222-841d-0d0757e8e733",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:39:47.065Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/node/role_add/pair.yaml"
         }
       ]
@@ -385,9 +393,7 @@
       ]
     },
     "node.role_remove": {
-      "blockers": [
-        "The paired proof calls the private Rust candidate directly. Ordinary PHP Gateway admission and public API/MCP hand-off to that same candidate remain unverified."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:22:03Z",
         "approved_by": "delegated-parent",
@@ -400,7 +406,7 @@
       },
       "family": "node",
       "implementation": {
-        "commit": "c1e04e91ce5cd4455b1cd621c899cadc65dbbe3b",
+        "commit": "28674a262f1199c55300ad959471adba4aa3ae2e",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/node_tool/mod.rs",
@@ -411,7 +417,7 @@
         "uses_orbit_nats": false
       },
       "kind": "node.role_remove",
-      "stage": "implemented",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "node-role-remove-stock-php",
@@ -451,6 +457,16 @@
           "run_id": "218558ee-d644-4813-a2fb-6174bc29cd10",
           "verdict": "passed",
           "verified_at": "2026-12-02T15:15:25.338Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/node/role_remove/pair.yaml"
+        },
+        {
+          "case_id": "node-role-remove-pair-live-notices",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/node/role_remove/evidence/php-gateway-live-pair.json",
+          "notes": "Both legs used ordinary PHP Gateway routes and directed grants. The pair checked the shared Node hold, saved owner, receipt and MCP replay, and compared the NodeUpdated envelope over live JetStream and Reverb. Each leg ran in a disposable loopback network.",
+          "php_vs_rust_parity": true,
+          "run_id": "c4a102cb-decf-414c-84cf-fef042042cc7",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:40:52.911Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/node/role_remove/pair.yaml"
         }
       ]
@@ -592,5 +608,5 @@
   },
   "owner_instance": "mig-node-tool",
   "schema_version": 1,
-  "updated_at": "2026-12-02T15:04:59Z"
+  "updated_at": "2026-12-02T15:41:14Z"
 }
