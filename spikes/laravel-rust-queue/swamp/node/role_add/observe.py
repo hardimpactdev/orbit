@@ -145,7 +145,7 @@ def exercise(method, path, body, expected_target, expected_result):
     require(replay_status == 202 and replay["data"] == receipt, "keyed replay")
     if after.get("live_notices_verified"):
         failed, tool = role_tool(method, before["target"]["id"], body, key)
-        require(not failed and tool.get("data") == receipt, "MCP replay returned the HTTP receipt")
+        require(not failed and tool.get("operation") == receipt, "MCP replay returned the HTTP receipt")
         time.sleep(0.3)
     require(observe(expected_events) == after, "replay preserved persisted state")
     changed = ({**body, "purge_data": True} if method == "DELETE"
