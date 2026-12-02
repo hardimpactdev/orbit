@@ -28,6 +28,8 @@ Set `ORBIT_RUST_TASK_CANCEL_SOCKET` on PHP and the Rust writer to enable the pri
 
 Set `ORBIT_RUST_CONN_OPERATIONS_SOCKET` on both the PHP Gateway and the candidate `serve` process to select Rust for pairing creation, held-session creation, pairing revocation, and Gateway session cleanup. The process opens the existing Gateway SQLite store and serves those provider transitions on the private socket. PHP admits the caller and projects the result. Keep the listener available until its admitted work has settled.
 
+Include `tasks.check` in `ORBIT_RUST_RECEIPT_PLANS` to qualify the signed clean-baseline check. The worker and selected Node must advertise the plan and its guest service and Git snapshot features. [Baseline check](/reference/tasks#baseline-check)
+
 Set `ORBIT_RUST_TASKS_SYNC=true` with `ORBIT_RUST_ENGINE_SOCKET` to select the Rust worker for eligible signed task-copy syncs. Admission uses the existing engine capability and copy checks. The flag defaults to false. [Task sync engine](/reference/gateway-engine#taskssync)
 
 Use `ORBIT_RUST_RECEIPT_PLANS` with `ORBIT_RUST_ENGINE_SOCKET` to select the [receipt-bound plans](/reference/gateway-engine#receipt-bound-tool-and-router-plans), including `conn.environment_renew`. The switch accepts comma-separated Operation kinds and defaults to empty.

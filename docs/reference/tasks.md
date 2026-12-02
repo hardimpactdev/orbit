@@ -255,6 +255,8 @@ In a development Gateway, an eligible sync can use the Rust engine worker with t
 
 A baseline check (`phase: baseline`) verifies the clean starting commit passes the Project check before implementation begins.
 
+The development receipt plan for `tasks.check` covers a clean baseline configured as `true` or `/usr/bin/true` without setup or deliverables. The Node binds the service result to its invocation and verifies the same clean Git HEAD and tree before and after the check. [Receipt plan settings](/reference/gateway-environment#rust-development-sockets)
+
 ### Check an external group
 
 `POST /api/v1/tasks/{task}/check` (`tasks.check`) runs `task-instance-check` in the container ([Check phases](/reference/task-instance-workspace#check-phases)), returning `{ outcome, deliverables, check_id, commit, head, tree, output, ci }`.
