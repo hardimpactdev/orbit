@@ -186,7 +186,7 @@ def packages(root, db, config):
                          (config["node_id"],)).fetchone()
     target = installed(package)
     neighbor = installed("orbit-proof-neighbor")
-    conf = root / "etc/orbit-proof-fixture.conf"
+    conf = root / "opt/orbit-clients/proof-client/proof-fixture.conf"
     facts = {
         "package_state": target, "held_neighbor": neighbor == "hold ok installed 1.0.0",
         "membership": list(row) if row is not None else None,

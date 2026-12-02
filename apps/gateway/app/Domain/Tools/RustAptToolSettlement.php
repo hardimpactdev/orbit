@@ -70,7 +70,9 @@ final readonly class RustAptToolSettlement
             ]),
             ...($timedOut ? ['error_code' => 'operation.timed_out'] : []),
         ], 'steps' => []];
-        if (in_array($apply?->status, ['done', 'failed'], true)) {
+        if ($apply?->error_code === 'engine.order_not_run') {
+            $result['steps'][$remove ? 'Remove the package' : 'Apply the package'] = ['status' => 'skipped'];
+        } elseif (in_array($apply?->status, ['done', 'failed'], true)) {
             $result['steps'][$remove ? 'Remove the package' : 'Apply the package'] = ['status' => $apply->status === 'done' ? 'succeeded' : 'failed'];
         }
         if ($after !== null) {

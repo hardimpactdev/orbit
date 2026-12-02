@@ -48,8 +48,6 @@ readlink /proc/self/ns/pid | runuser -u orbit -- tee "$base/namespace" >/dev/nul
 mount --make-rprivate /
 case $(cat "$base/case") in
     tool.install|tool.remove|tool.update|tool.converge)
-        mkdir -p "$base/mounts/etc/"{upper,work}
-        mount -t overlay router-tool-proof-etc -o "lowerdir=/etc,upperdir=$base/mounts/etc/upper,workdir=$base/mounts/etc/work" /etc
         mount -t tmpfs -o mode=1777 router-tool-var-tmp /var/tmp
         ;;
 esac

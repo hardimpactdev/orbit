@@ -2,7 +2,7 @@
 # Entered by apt-setup only after it verifies the namespace and private package mounts.
 set -euo pipefail
 base=$1
-mountpoint -q /etc
+mountpoint -q /opt/orbit-clients
 mountpoint -q /var/tmp
 rmdir /etc/apt/sources.list.d
 install -d -m 0755 /etc/apt/keyrings
@@ -13,5 +13,5 @@ apt-get install -y --no-remove orbit-proof-neighbor=1.0.0
 apt-mark hold orbit-proof-neighbor
 if [[ $(cat "$base/case") != tool.install ]]; then
     apt-get install -y --no-remove orbit-proof-fixture=1.0.0
-    printf 'fixture local conffile\n' >/etc/orbit-proof-fixture.conf
+    printf 'fixture local conffile\n' >/opt/orbit-clients/proof-client/proof-fixture.conf
 fi

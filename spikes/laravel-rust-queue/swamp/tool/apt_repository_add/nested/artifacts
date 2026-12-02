@@ -22,15 +22,15 @@ CONTROL
 deb=pool/main/o/orbit-proof-fixture/orbit-proof-fixture_1.0.0_amd64.deb
 case ${3:-} in
     tool.install|tool.remove|tool.update|tool.converge)
-        mkdir -p "$work/deb/etc"
-        printf 'fixture default\n' >"$work/deb/etc/orbit-proof-fixture.conf"
-        printf '/etc/orbit-proof-fixture.conf\n' >"$work/deb/DEBIAN/conffiles"
+        mkdir -p "$work/deb/opt/orbit-clients/proof-client"
+        printf 'fixture default\n' >"$work/deb/opt/orbit-clients/proof-client/proof-fixture.conf"
+        printf '/opt/orbit-clients/proof-client/proof-fixture.conf\n' >"$work/deb/DEBIAN/conffiles"
         dpkg-deb --root-owner-group --build "$work/deb" "public/apt/$deb"
         sed -i 's/^Version: .*/Version: 2.0.0/' "$work/deb/DEBIAN/control"
-        printf 'updated default\n' >"$work/deb/etc/orbit-proof-fixture.conf"
+        printf 'updated default\n' >"$work/deb/opt/orbit-clients/proof-client/proof-fixture.conf"
         dpkg-deb --root-owner-group --build "$work/deb" "public/apt/${deb/1.0.0/2.0.0}"
         sed -i 's/^Package: .*/Package: orbit-proof-neighbor/; s/^Version: .*/Version: 1.0.0/' "$work/deb/DEBIAN/control"
-        rm -r "$work/deb/etc"
+        rm -r "$work/deb/opt"
         rm "$work/deb/DEBIAN/conffiles"
         dpkg-deb --root-owner-group --build "$work/deb" "public/apt/${deb/orbit-proof-fixture_1/orbit-proof-neighbor_1}"
         ;;
