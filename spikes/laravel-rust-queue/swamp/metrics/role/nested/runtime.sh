@@ -8,6 +8,8 @@ source="$base/source/apps/gateway"
 outer=${bundle%/bundle}
 export GATEWAY_ADDRESS=10.44.0.1
 export PATH="$bundle/docker:$PATH" DOCKER_CONFIG="$base/docker-config" DOCKER_HOST=unix:///run/docker.sock
+local_hosts=$(tr -s '[:space:]' '\n' <"$base/hosts" | paste -sd, -)
+export NO_PROXY="${NO_PROXY:+$NO_PROXY,}$local_hosts" no_proxy="${no_proxy:+$no_proxy,}$local_hosts"
 as_orbit() {
     /usr/bin/setpriv --reuid=orbit --regid=orbit --init-groups -- \
         /usr/bin/env HOME=/home/orbit USER=orbit LOGNAME=orbit "$@"
@@ -158,6 +160,8 @@ error_log = $base/php-fpm.log
 [gateway]
 user = orbit
 group = orbit
+access.log = $base/gateway-access.log
+access.format = "%m %r %s"
 listen = /run/php/orbit-gateway.sock
 listen.owner = caddy
 listen.group = caddy
@@ -171,6 +175,17 @@ as_orbit php artisan queue:work gateway --queue=operation-starts,operations-prom
 timeout 20 bash -c '
     until curl --noproxy "*" --cacert "$ORBIT_HOME/ca/root.pem" -fs -o /dev/null https://gateway.orbit/up; do sleep .3; done
 '
+if [[ $owner == stock-php ]]; then
+    as_orbit timeout 10 deno eval '
+        const client = Deno.createHttpClient({ caCerts: [await Deno.readTextFile(Deno.args[0])] });
+        try {
+            const response = await fetch("https://gateway.orbit/up", { client });
+            if (!response.ok) Deno.exit(1);
+        } finally {
+            client.close();
+        }
+    ' "$ORBIT_HOME/ca/root.pem" >"$base/gateway-deno-ready.log" 2>&1
+fi
 if ! php "$bundle/observe.php" lifecycle "$base" "$owner" >"$base/result.pending.json"; then
     {
         stat -c 'prometheus config mode %a' /etc/orbit/metrics/prometheus.yml 2>/dev/null || true
