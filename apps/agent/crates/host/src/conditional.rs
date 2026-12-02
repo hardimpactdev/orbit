@@ -3,6 +3,7 @@
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write as _};
 use std::os::fd::AsRawFd as _;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{
     fchown, symlink, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
 };
@@ -37,6 +38,84 @@ struct Link {
     target: String,
     user: String,
     group: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LinkGuard {
+    link_sha256: String,
+    lock: String,
+}
+
+pub(crate) fn replace_link(
+    system: &impl System,
+    path: &str,
+    target: &str,
+    uid: u32,
+    gid: u32,
+    guard: &LinkGuard,
+) -> Result<u32, Failure> {
+    if !bounded(path)
+        || !bounded(&guard.lock)
+        || path == guard.lock
+        || !DIGEST.is_match(&guard.link_sha256)
+        || target.len() > 4096
+    {
+        return Err(invalid("guarded link"));
+    }
+    let failed = || {
+        Failure::new(
+            "symlink.publish_failed",
+            "guarded symlink publication failed",
+        )
+    };
+    let _lock = crate::lock::checked(system, &guard.lock)?;
+    let entry = Entry::open(system, path).map_err(|_| failed())?;
+    let (before, metadata) = link_state(&entry, uid, gid)?;
+    if before.as_os_str() == target {
+        return Ok(0);
+    }
+    if crate::sha256(before.as_os_str().as_bytes()) != guard.link_sha256 {
+        return Err(conflict());
+    }
+
+    let (temporary, ()) = host_fs::scratch(&entry.folder_path.join("entry"), "link", |path| {
+        symlink(target, path)
+    })
+    .map_err(|_| failed())?;
+    let result = (|| {
+        system.lchown(&temporary, uid, gid).map_err(|_| failed())?;
+        let (live, current) = link_state(&entry, uid, gid)?;
+        if live != before || !same_identity(&metadata, &current) {
+            return Err(conflict());
+        }
+        fs::rename(&temporary, &entry.path).map_err(|_| failed())?;
+        entry.folder.sync_all().map_err(|_| failed())?;
+        let (published, _) = link_state(&entry, uid, gid)?;
+        if published.as_os_str() != target {
+            return Err(conflict());
+        }
+        Ok(1)
+    })();
+    if result.is_err()
+        && fs::remove_file(&temporary).is_err_and(|error| error.kind() != ErrorKind::NotFound)
+    {
+        return Err(failed());
+    }
+    result
+}
+
+fn link_state(entry: &Entry, uid: u32, gid: u32) -> Result<(PathBuf, fs::Metadata), Failure> {
+    let before = fs::symlink_metadata(&entry.path).map_err(|_| conflict())?;
+    if !before.is_symlink() || (before.uid(), before.gid()) != (uid, gid) {
+        return Err(conflict());
+    }
+    let target = fs::read_link(&entry.path).map_err(|_| conflict())?;
+    let after = fs::symlink_metadata(&entry.path).map_err(|_| conflict())?;
+    if !after.is_symlink() || !same_identity(&before, &after) {
+        return Err(conflict());
+    }
+    Ok((target, after))
 }
 
 /// Publishes a fully written file, with the supplied owner and mode, at a vacant name.
@@ -161,14 +240,23 @@ pub(crate) fn delete_entry(dest: &Entry, sha256: &str, owned: Option<Ids>) -> Re
     let failed = || Failure::new("file.delete_failed", "conditional file deletion failed");
     // Serialize conditional deletes in this directory. The descriptor also pins the parent across the check and unlink.
     dest.folder.try_lock().map_err(|_| failed())?;
-    let Some((file, before)) =
-        regular(&dest.path).map_err(|_| if owned.is_some() { conflict() } else { failed() })?
+    let Some((file, before)) = regular(&dest.path).map_err(|_| {
+        if owned.is_some() {
+            conflict()
+        } else {
+            failed()
+        }
+    })?
     else {
         return Ok(0);
     };
     if owned.is_some_and(|ids| {
-        (before.uid(), before.gid(), before.mode() & 0o7777, before.nlink())
-            != (ids.uid, ids.gid, ids.mode, 1)
+        (
+            before.uid(),
+            before.gid(),
+            before.mode() & 0o7777,
+            before.nlink(),
+        ) != (ids.uid, ids.gid, ids.mode, 1)
     }) || digest(&file).map_err(|_| failed())? != sha256
     {
         return Err(conflict());
@@ -305,8 +393,11 @@ pub(crate) fn regular(path: &Path) -> io::Result<Option<(File, fs::Metadata)>> {
 }
 
 pub(crate) fn same_revision(before: &fs::Metadata, live: &fs::Metadata) -> bool {
-    live.is_file()
-        && (before.dev(), before.ino(), before.len()) == (live.dev(), live.ino(), live.len())
+    live.is_file() && same_identity(before, live)
+}
+
+fn same_identity(before: &fs::Metadata, live: &fs::Metadata) -> bool {
+    (before.dev(), before.ino(), before.len()) == (live.dev(), live.ino(), live.len())
         && (before.ctime(), before.ctime_nsec()) == (live.ctime(), live.ctime_nsec())
         && (before.mtime(), before.mtime_nsec()) == (live.mtime(), live.mtime_nsec())
 }
@@ -324,7 +415,9 @@ pub(crate) fn conflict() -> Failure {
     )
 }
 
-pub(crate) fn object<T: serde::de::DeserializeOwned>(input: &serde_json::Value) -> Result<T, Failure> {
+pub(crate) fn object<T: serde::de::DeserializeOwned>(
+    input: &serde_json::Value,
+) -> Result<T, Failure> {
     if !input.is_object() {
         return Err(invalid("input"));
     }

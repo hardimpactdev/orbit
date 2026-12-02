@@ -833,6 +833,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "file.ensure", &["file.ensure_metadata"]),
         // `file.ensure` takes `expect_absent` for publication and `from_revision` for removal.
         (5, "file.ensure", &["file.ensure.path_guard"]),
+        (5, "file.ensure", &["file.ensure.link_guard"]),
         (5, "file.ensure", &["file.ensure.guest_path_guard"]),
         (5, "file.ensure", &["file.ensure.guest_move", "file.ensure.guest_stopped", "file.ensure.guest_link"]),
         (5, "file.ensure", &["file.ensure.account"]),

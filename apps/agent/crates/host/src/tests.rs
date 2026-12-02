@@ -795,6 +795,32 @@ fn file_ensure_converges_links_folders_and_absence() {
     assert_eq!(file_ensure(&fake, &json!({"state": "absent", "path": "/srv/../etc"})).expect_err("dots").code, "host.input_invalid");
 }
 
+#[test]
+fn guarded_link_replaces_only_the_observed_owned_selector() {
+    let fake = Fake::new();
+    let path = "/srv/current";
+    fs::create_dir(fake.path("/srv")).expect("parent directory");
+    std::os::unix::fs::symlink("previous", fake.path(path)).expect("previous link");
+    let mut input = json!({"state": "link", "path": path, "target": "candidate", "user": "u", "group": "g",
+        "guard": {"link_sha256": sha256(b"unrelated"), "lock": "/srv/publication.lock"}});
+    assert_eq!(file_ensure(&fake, &input).expect_err("stale predecessor").code, "owned_revision_conflict");
+    assert_eq!(fs::read_link(fake.path(path)).expect("preserved link"), Path::new("previous"));
+
+    input["guard"]["link_sha256"] = json!(sha256(b"previous"));
+    assert_eq!(file_ensure(&fake, &input), Ok(1));
+    assert_eq!(file_ensure(&fake, &input), Ok(0));
+    assert_eq!(fs::read_link(fake.path(path)).expect("candidate link"), Path::new("candidate"));
+
+    input["target"] = json!("previous");
+    input["guard"]["link_sha256"] = json!(sha256(b"candidate"));
+    assert_eq!(file_ensure(&fake, &input), Ok(1));
+    fake.write("/srv/hostile-lock", b"do not replace");
+    std::os::unix::fs::symlink("hostile-lock", fake.path("/srv/other.lock")).expect("foreign lock path");
+    input["guard"]["lock"] = json!("/srv/other.lock");
+    assert_eq!(file_ensure(&fake, &input).expect_err("refuse linked lock").code, "host.lock_invalid");
+    assert_eq!(fake.read("/srv/hostile-lock"), b"do not replace");
+}
+
 fn copy(source: &str, dest: &str, mode: &str) -> serde_json::Value {
     json!({"state": "file", "path": dest, "source_path": source, "owner": {"user": "someone", "group": "someone", "mode": mode}})
 }

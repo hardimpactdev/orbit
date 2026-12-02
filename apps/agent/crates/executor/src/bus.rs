@@ -778,6 +778,7 @@ mod tests {
             "file.read_guest_prefix",
             "file.ensure_metadata",
             "file.ensure.path_guard",
+            "file.ensure.link_guard",
             "file.ensure.guest_path_guard",
             "file.ensure.guest_move",
             "file.ensure.guest_stopped",

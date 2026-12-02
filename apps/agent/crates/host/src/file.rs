@@ -46,7 +46,7 @@ enum Input {
     /// A folder, made with its parents when missing.
     Directory { path: String, owner: Owner },
     /// A link to `target`, replaced atomically when it differs; an empty folder in its place is removed, a full one fails.
-    Link { path: String, target: String, user: String, group: String },
+    Link { path: String, target: String, user: String, group: String, guard: Option<conditional::LinkGuard> },
     /// Nothing at the path. A folder goes with its content only when `recursive` is set.
     Absent {
         path: String,
@@ -229,12 +229,15 @@ pub fn file_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
             }
             Ok(changes)
         }
-        Input::Link { path, target, user, group } => {
+        Input::Link { path, target, user, group, guard } => {
             if !absolute(&path) || target.is_empty() || target.contains(['\n', '\0']) || !crate::NAME.is_match(&user) || !crate::NAME.is_match(&group) {
                 return Err(invalid("link"));
             }
             let uid = system.user(&user).map_err(failed)?;
             let gid = system.group(&group).map_err(failed)?;
+            if let Some(guard) = guard {
+                return conditional::replace_link(system, &path, &target, uid, gid, &guard);
+            }
             link(system, &system.path(&path), &target, uid, gid).map_err(failed)
         }
         Input::Absent { path, recursive, from_revision } => {
