@@ -33,7 +33,7 @@ pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
     },
     super::EngineHandler {
         supports: |kind| kind == complete::KIND,
-        advance: |id, _| Box::pin(complete::advance(id)),
+        advance: |id, deadline| Box::pin(complete::advance(id, deadline)),
         on_receipt: |_, _| Box::pin(async { Ok(()) }),
     },
 ];

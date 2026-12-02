@@ -7,6 +7,7 @@ namespace App\Actions\Operations;
 use App\Domain\Engine\Engine;
 use App\Domain\Engine\RustLocalOperation;
 use App\Domain\Instances\Power\ExecutorFence;
+use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationLateResult;
 use App\Domain\Operations\DirectOperationTimeout;
@@ -42,7 +43,8 @@ final readonly class ExpireOperationAction
                 return $current;
             }
             $state = $current->state ?? [];
-            $overdue = isset($state['swamp_run_id']) && ! isset($state['overdue_since']);
+            $unclaimedComplete = RustInstanceAdmission::completeUnclaimed($current);
+            $overdue = ! $unclaimedComplete && isset($state['swamp_run_id']) && ! isset($state['overdue_since']);
             $overdueSince = $deadline->toIso8601ZuluString('microsecond');
             if ($overdue) {
                 $state['overdue_since'] = $overdueSince;
@@ -70,12 +72,35 @@ final readonly class ExpireOperationAction
                 $projection->timedOut($current);
             }
             // A run that outlives its Operation holds its behavior locks and its SSH session; a dead VM would hold them forever.
-            app(NativeRunCancellation::class)->request($current);
+            if ($unclaimedComplete) {
+                DB::afterCommit(fn () => $this->releaseUnclaimedComplete($current->id));
+            } else {
+                app(NativeRunCancellation::class)->request($current);
+            }
             if ($overdue) {
                 app(OperationOverdueAlerts::class)->raise($current, $seconds, $overdueSince);
             }
 
             return $current;
+        });
+    }
+
+    public function releaseUnclaimedComplete(int $id): void
+    {
+        DB::transaction(static function () use ($id): void {
+            $current = Operation::query()->lockForUpdate()->findOrFail($id);
+            if (! self::awaitsSettlement($current) || ! RustInstanceAdmission::completeUnclaimed($current)
+                || $current->lock_key !== OperationStore::lockKey('instance', $current->target_id)) {
+                return;
+            }
+
+            $state = $current->state;
+            $timeout = $state['native_timeout'] ?? null;
+            if (! is_array($timeout)) {
+                return;
+            }
+            $state['native_timeout'] = [...$timeout, 'no_run_verified_at' => now()->toISOString()];
+            app(OperationStore::class)->change($current, ['lock_key' => null, 'state' => $state]);
         });
     }
 

@@ -68,4 +68,6 @@ Keep the existing prepared-clone case and matched stock and Rust fixtures. Send 
 
 The family registers `instance.complete` in `instance_fleet/mod.rs` with the zero-step handler in `complete.rs`. It expects a version-1 public owning-Node Operation with the retained Instance lock, `state.swamp_run_id = engine-<operation ID>` and `state.engine = {owner: rust, instance_plan: instance.complete.r5}`. It checks the captured no-work input and ended seed create, then saves the checked outcome in `state.engine.instance_outcome` alongside `started_ms` and `finished_ms`.
 
-PHP still needs the R5 compatibility and admission binding, zero-step recovery and timeout hooks, and projection with the under-lock cancellation recheck. The persistent stock workflow validated inside `nested-gateway`. The prepared retained clone driver and PHP binding are required to run the pair.
+PHP selects R5 through the ordinary owning-Node API after the compatibility probe and the stock zero-step plan check. The pending Operation row drives start replay. PHP uses the stock pre-run cancellation projection before claim and releases a pre-claim timeout hold after verifying local non-start. Once Rust commits its outcome, PHP settles it under the Operation lock with the stock projection retry.
+
+The stock workflow validated inside `nested-gateway`. The live pair still requires an isolated driver that creates and retains a genuine seeded clone, verifies the original T3 environment, and counts the correlated bus and product Swamp activity. Workflow validation produces no live run ID.

@@ -43,7 +43,7 @@ A destroy from the CLI while the completion runs refuses with `operation.target_
 
 <div className="flow-at" data-chart="instance/complete"></div>
 
-A prepared clone with no database, Route, Process or fleet work can complete with a Gateway-only Operation. It retains the running guest and its existing registered server.
+A prepared clone with no database, Route, Process or fleet work can complete with a Gateway-only Operation. A retry of that completion keeps the running guest and its existing registered T3 server. A cancellation before the retry starts releases the Instance for another retry.
 
 ## Errors
 

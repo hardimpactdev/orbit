@@ -85,7 +85,7 @@ Every direct Operation tracks its execution budget from `started_at`. `Operation
 | Explicit kind constants | `proof.run` (`14,700` s + `7,200` s admission), `fleet.reboot` (`10,800` s), `proof.verify` (`7,500` s: each batch inside it has its own deadline, `budget_seconds` in `swamp/proof/batches.yaml`), `instance.migrate` (`5,700` s), `tasks.copy_turn` (`4,680` s), `node.converge` / `cluster.router_*` / `tasks.cancel` / `tasks.maintenance_finish` / `database.import` (`3,900` s), `gateway.release` (`3,600` s), `instance.complete` (`1,800` s), `tool.install` / `tool.update` (`1,500` s), `instance.start` (`1,200` s), `tool.converge` (`1,080` s), `instance.php_index` (`900` s), `fleet.rollout` (`600` s), `instance.wake` (`300` s), `instance.connection_environment` (`180` s), `instance.sleep` (`150` s), and `instance.mail_update` / `instance.node_service_detach` (`120` s) |
 | History-derived fallback | 1.5× the longest succeeded run of that kind over the past 14 days (rounded up to a minute, floor 15 minutes; 30 minutes with no history) |
 
-Unbound admissions with zero attempts have a separate 600-second admission budget.
+Unbound admissions with zero attempts have a separate 600-second admission budget. Rust-owned zero-step `instance.complete` retries keep that admission budget until the worker claims them. A verified pre-claim timeout releases the Instance hold. A timeout after claim keeps the hold until the stale-hold sweep.
 
 [Operations that only store an exporter preference](/reference/gateway-engine#preference-only-metrics-exporter-operations-in-the-development-spike) keep their admission deadline through Rust settlement. Their local successes are excluded from native run budget history.
 
