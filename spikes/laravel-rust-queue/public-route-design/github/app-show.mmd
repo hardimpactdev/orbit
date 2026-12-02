@@ -1,0 +1,29 @@
+sequenceDiagram
+  %% Target design: the existing redacted GitHub App observation read.
+  %% status: draft
+  %% command: github:app:show
+  %% kind: github.app_show
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  participant CLI as CLI / API<br/>orbit · clients
+  participant GW as Gateway<br/>App settings
+  CLI->>GW: github:app:show<br/>GET /github/app
+  %%> Command:
+  %%> - orbit github:app:show
+  %%> - syntax: github:app:show [--json]
+  Note over GW: Read redacted App state
+  %%> Requirements:
+  %%> - Use Gateway access and the locally stored App, pending state and matching installation observation.
+  alt Registered or pending
+    Note over GW: Project observation age
+    %%> Result:
+    %%> - Omit credential material. Keep unknown, current and stale separate, including the last observed timestamp.
+    GW-->>CLI: Return App state
+    %%> Result:
+    %%> - Return HTTP 200 with the public App or pending shape.
+  else No App or pending state
+    GW--xCLI: Return missing App<br/>github.app_missing
+    %%> Result:
+    %%> - Return 404 for an authorized caller.
+  end
