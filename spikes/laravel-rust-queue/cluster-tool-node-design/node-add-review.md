@@ -1,10 +1,10 @@
-# Node enrollment R1 review
+# Node enrollment R2 review
 
 Design only. The first path is existing WireGuard macOS enrollment with the same already-authorized managed account and no roles. Linux bootstrap and container placement remain dependent designs. [Optimized chart](node-add.mmd)
 
 ## Existing and source pins
 
-PHP and docs use source `e41b21770bcdcebab1299b8476b61246484a48c5`. The table records the exact blobs.
+The checkout resolves `origin/main` to `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`. The table pins the migration baseline `f9f06d2cb1917ed750371897a5805e0af5b797fe`, which includes #4490. The six admission, workflow and projection paths were checked against both revisions.
 
 | Source | Blob |
 | --- | --- |
@@ -30,9 +30,15 @@ The public and local Artisan queued entry use ProvisionNodeAction::start and Adm
 
 Mac maps Read the host key to one bounded scanner result, approval to local fingerprint comparison, Read the platform to one pinned SSH uname, Bind the Node identity to a Gateway predicate, and Verify managed access plus Inspect the Mac tunnel to two pinned WireGuard SSH reads. Check the Node combines all bound evidence. Bootstrap-account, staged input, baseline, tunnel/key, hub, agent, CLI, role and DNS phases are guard-disabled or empty for that plan, as are Linux state and cleanup. Candidate requires a narrow read adapter at the current Swamp identity owner. Both paths use zero executor orders.
 
-For Linux, split Baseline into account, public authorized keys, scoped sudo and policy files and APT resource actions under the bootstrap identity. Tunnel and its public key separate host-private key custody, guarded interface config, Hub peers and observed connectivity. Install the agent with target-private transfer, pinned artifact, independent file/unit reads; best-effort CLI remains separately owned. Use the role plans in the root, never launch an unrelated public role request. Private DNS backend, listener and records retain their current owners and independent checks. Final Linux check covers observed identity, live tunnel, expected files and agent. Expand each manifest before eligibility and keep Linux / nested containers stock until those contracts close.
+For Linux, split Baseline under the existing bootstrap identity. After a compatible executor is reachable, landed account.ensure and group.ensure support explicit IDs (#4453), config.apply can validate a named sudoers candidate (#4452, #4467), and package.ensure rejects APT transactions that change a different package (#4475). Qualify the package plan against that refusal. Tunnel and its public key separate host-private key custody, guarded interface config, Hub peers and observed connectivity. Install the agent with target-private transfer, pinned artifact, independent file/unit reads; best-effort CLI remains separately owned. Use the role plans in the root, never launch an unrelated public role request. Private DNS backend, listener and records retain their current owners and independent checks. Final Linux check covers observed identity, live tunnel, expected files and agent. Expand each manifest before eligibility and keep Linux / nested containers stock until those contracts close.
 
 Native projection can trigger node.worker_known_hosts via Node save; count it as a distinct automatic Operation at 1e686ee7a7d535fdac3fbd9e67094e3f6dddd6c8. Its own releases and receipt do not decide the root's success. Guard against duplicate public pin updates. Keep old bound runtimes, private-copy retirement, cancellation and reconciliation separate from new ownership.
+
+## Phase 1 contract
+
+On failed identity or connectivity proof, project the safe enrollment phase and error. The failed new Node remains recorded. Failed re-enrollment preserves the prior identity. The result uses id and enrolled, with failed_step on failure. The Node record carries the observed architecture.
+
+Use `orbit_nats::machine` for signed orders, nonces and receipts, `orbit_nats::subjects` for canonical read, order, receipt and event names, and `orbit_nats::events` for committed record events. Preserve the PHP wire contract and the existing post-commit Reverb and NATS fanout for applicable record events. Admission and projection use the shared laravel-rust 0.1.2 runtime. Bind the execution owner before private material or effects. For queued work, use the saved owner for cancellation, budget expiry and late evidence even across route changes. Distinguish cancellation before dispatch from a request to stop work in flight. Expiry reports `operation.timed_out` and requests stop without treating an unobserved effect as complete. Retain the stock terminal projection, hold release and reconciliation rules.
 
 ## Planned comparison
 

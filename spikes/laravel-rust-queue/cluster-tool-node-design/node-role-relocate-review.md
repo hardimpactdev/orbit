@@ -1,10 +1,10 @@
-# Node role relocation R1 review
+# Node role relocation R2 review
 
 Design only. Use a disposable dedicated Ingress move as the comparison. Node Switch, Metrics, WebSocket, Swamp self-move and production cutover retain their current owners and guards. [Optimized chart](node-role-relocate.mmd)
 
 ## Existing and source pins
 
-PHP and docs use source `e41b21770bcdcebab1299b8476b61246484a48c5`. The table records the exact blobs.
+The checkout resolves `origin/main` to `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`. The table pins the migration baseline `f9f06d2cb1917ed750371897a5805e0af5b797fe`, which includes #4490. The six admission, workflow and projection paths were checked against both revisions.
 
 | Source | Blob |
 | --- | --- |
@@ -29,11 +29,17 @@ Preserve Gateway access, consent, singleton or same-Cluster scope, active manage
 
 Replace Apply the Metrics role as a separately owned Metrics composition and Apply the Ingress role with the resource-level target role manifest from ac4524b9f877b3cef7b6f6c440cd4f86df2f04e9, with route publication and secrets scoped to its role. Gateway private DNS drop-in uses file ensure, daemon reload and narrowly typed resolver updates with existing best-effort follow-up. WebSocket requires two directories, pinned repo fetch/checkout, user-bound Composer apply, protected env, unit write, guarded activation link, daemon reload, enable and restart, followed by one independent readiness probe. Those conditional branches remain stock.
 
-Probe the Process backends maps to one typed HTTP read per admitted upstream. Publish the certificate maps to a Node-owned CSR, Gateway signing and exact trust/leaf artifact writes with independent verification. Open / close ports use one owned-rule action per tuple and one read per prefix. Publish Caddy sites uses the staged publisher at 87ab37ea09be705e00f0a7cdd9766e9787e81abc and adjacent Route Target Set at cdf48875bbe3b78cf920a070e5556b876df8ce60. Router-hop and public-cert steps map to one bounded read per edge/name with known SNI/trust. Private DNS publish includes guarded before/after reads and config apply per owner, then the stock grace when emitted. Remove from source uses the exact Node-role withdrawal plan in bed53847ef25cf6c9b4de44d26e3b26b7b1dc52d, without new public admission. Confirm move is a Gateway predicate.
+Probe the Process backends maps to one typed HTTP read per admitted upstream. Publish the certificate maps to a Node-owned CSR, Gateway signing and exact trust/leaf artifact writes with independent verification. Open / close ports use one owned-rule action per tuple and one read per prefix. Publish Caddy sites uses the staged publisher at 87ab37ea09be705e00f0a7cdd9766e9787e81abc and adjacent Route Target Set at cdf48875bbe3b78cf920a070e5556b876df8ce60. The #4457 http.probe contract provides HEAD, explicit CA and resolve for Router hops. Preserve the stock public name check against target loopback, including the final non-5xx predicate and 300-second retry budget. Keep any retry policy that the scalar probe cannot express with the bound Gateway worker. Private DNS publish includes guarded before/after reads and config apply per owner, then the stock grace when emitted. Remove from source uses the exact Node-role withdrawal plan in bed53847ef25cf6c9b4de44d26e3b26b7b1dc52d, without new public admission. Confirm move is a Gateway predicate.
 
 Exact selected-path count is P + T + H + C + 8D + S, where P is backend probes, T all target-role signed requests after recursively flattening approved phases, H Router-hop probes, C public hostname probes, D DNS publications with existing directory, and S signed source retire checks and mutations. Per DNS owner count two before reads, one guarded config apply, one listener ensure and four independent read-backs. Resolver wait and all Gateway ledger work add zero signed orders. There is no numeric T or S yet because neither host-bearing role manifest qualifies. Freeze a concrete per-step ledger before selecting runtime, distinguish read replies from durable mutation receipts and keep retries out of these counts. PHP baseline has zero signed executor orders.
 
 Before cutover, a fresh Ingress move that fails one of the pinned preparation stages restores the source assignment; uncertain or attempted DNS and retries preserve target ownership. After selection, a failed source withdrawal leaves target serving and projects source_cleanup_failed. Other roles preserve their own projection failures and follow-ups. Participants and ownership govern copied settings, certificate transport, timeout and cancellation, cleanup and safe continuation. Keep the saved native owners available for legacy late results.
+
+## Phase 1 contract
+
+Stock moves the assignment to the target in admission while the source still serves. A fresh Ingress move cancelled before its run restores the source, as do the named preparation failures before DNS. A --from retry retains the target. Failure of Remove from the source records source_cleanup_failed and leaves target active. Preserve the distinct backend, Router-hop and public HTTPS checks and stock retry budget.
+
+Use `orbit_nats::machine` for signed orders, nonces and receipts, `orbit_nats::subjects` for canonical read, order, receipt and event names, and `orbit_nats::events` for committed record events. Preserve the PHP wire contract and the existing post-commit Reverb and NATS fanout for applicable record events. Admission and projection use the shared laravel-rust 0.1.2 runtime. Bind the execution owner before private material or effects. For queued work, use the saved owner for cancellation, budget expiry and late evidence even across route changes. Distinguish cancellation before dispatch from a request to stop work in flight. Expiry reports `operation.timed_out` and requests stop without treating an unobserved effect as complete. Retain the stock terminal projection, hold release and reconciliation rules.
 
 ## Planned comparison
 

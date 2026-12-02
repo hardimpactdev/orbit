@@ -1,0 +1,176 @@
+{
+  "branch": "migration/node-tool",
+  "family": "node",
+  "operations": {
+    "node.add": {
+      "blockers": [
+        "Qualify a bounded control-side SSH host-key and pinned uname/ifconfig read adapter before target executor enrollment."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:22:03Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "0f640cc767a8f5371c6100bd61e1e54af1215afe",
+        "brief_path": "spikes/laravel-rust-queue/cluster-tool-node-design/node-add-review.md",
+        "path": "spikes/laravel-rust-queue/cluster-tool-node-design/node-add.mmd",
+        "revision": "R2",
+        "scope_notes": "Queued enrollment of an existing roleless WireGuard macOS peer with identical bootstrap and managed accounts. Linux, container placement, synchronous recovery and automatic known-hosts publication retain their separate owners.",
+        "status": "approved"
+      },
+      "family": "node",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "node.add",
+      "stage": "approved",
+      "swamp_proofs": []
+    },
+    "node.remove": {
+      "blockers": [
+        "Read WireGuard Hub key readiness without exporting private material.",
+        "Apply the admitted peer set to one live WireGuard interface using the existing node-local key and independently read its public peer set.",
+        "Guard deletion of one managed peer file against the admitted revision.",
+        "Query an explicit private DNS server for an admitted name and verify the answer."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:22:03Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "eda07ed880c16375051f69160fc19ea0f93f0f75",
+        "brief_path": "spikes/laravel-rust-queue/cluster-tool-node-design/node-remove-review.md",
+        "path": "spikes/laravel-rust-queue/cluster-tool-node-design/node-remove.mmd",
+        "revision": "R2",
+        "scope_notes": "Explicit forced offline retirement of a roleless unpinned peer with one active Hub that also owns DNS. Online cleanup, role shedding, external machine deletion and extra publisher participants remain outside this trace.",
+        "status": "approved"
+      },
+      "family": "node",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Read WireGuard Hub key readiness without exporting private material.",
+          "Apply the admitted peer set to one live WireGuard interface using the existing node-local key and independently read its public peer set.",
+          "Guard deletion of one managed peer file against the admitted revision.",
+          "Query an explicit private DNS server for an admitted name and verify the answer."
+        ],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "node.remove",
+      "stage": "approved",
+      "swamp_proofs": []
+    },
+    "node.role_add": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:22:03Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "4cfdb11cda774b4f4b47bb4d1dda8529e9b9a757",
+        "brief_path": "spikes/laravel-rust-queue/cluster-tool-node-design/node-role-add-review.md",
+        "path": "spikes/laravel-rust-queue/cluster-tool-node-design/node-role-add.mmd",
+        "revision": "R2",
+        "scope_notes": "First record-only agent assignment on an active Node, with optional explicit clients and immediate keyed 202. Existing Ingress and all host-bearing role branches retain their current worker.",
+        "status": "approved"
+      },
+      "family": "node",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "node.role_add",
+      "stage": "approved",
+      "swamp_proofs": []
+    },
+    "node.role_converge": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:22:03Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "33946c91822a54cdd9954bef79b971f3dedbec37",
+        "brief_path": "spikes/laravel-rust-queue/cluster-tool-node-design/node-role-converge-review.md",
+        "path": "spikes/laravel-rust-queue/cluster-tool-node-design/node-role-converge.mmd",
+        "revision": "R2",
+        "scope_notes": "Record-only convergence of an existing active agent assignment with explicitly supplied clients, including an empty list. Host-bearing roles and the later routed-client pass retain their current owners.",
+        "status": "approved"
+      },
+      "family": "node",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "node.role_converge",
+      "stage": "approved",
+      "swamp_proofs": []
+    },
+    "node.role_relocate": {
+      "blockers": [
+        "Query an explicit private DNS server and verify the admitted answer where DNS publication needs an independent query.",
+        "Freeze and qualify target preparation and source cleanup manifests against the shared Route publisher."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:22:03Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "97c0960c0168722e729361061e685074746196da",
+        "brief_path": "spikes/laravel-rust-queue/cluster-tool-node-design/node-role-relocate-review.md",
+        "path": "spikes/laravel-rust-queue/cluster-tool-node-design/node-role-relocate.mmd",
+        "revision": "R2",
+        "scope_notes": "Confirmed same-Cluster dedicated Ingress relocation with a bound original source, target readiness, private DNS publication and grace before source cleanup. Other role paths stay stock. Signed host execution remains gated on a complete manifest.",
+        "status": "approved"
+      },
+      "family": "node",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Query an explicit private DNS server and verify the admitted answer where DNS publication needs an independent query."
+        ],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "node.role_relocate",
+      "stage": "approved",
+      "swamp_proofs": []
+    },
+    "node.role_remove": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:22:03Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "fe30604bbfb839e08993646cf8e7f6bc4822d98e",
+        "brief_path": "spikes/laravel-rust-queue/cluster-tool-node-design/node-role-remove-review.md",
+        "path": "spikes/laravel-rust-queue/cluster-tool-node-design/node-role-remove.mmd",
+        "revision": "R2",
+        "scope_notes": "Forced record-only agent removal from an active Node with offline=false. The alternate never-touched assignment shortcut, stale Router cleanup and host-bearing removal remain outside this trace.",
+        "status": "approved"
+      },
+      "family": "node",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "node.role_remove",
+      "stage": "approved",
+      "swamp_proofs": []
+    }
+  },
+  "owner_instance": "mig-node-tool",
+  "schema_version": 1,
+  "updated_at": "2026-12-02T13:22:03Z"
+}
