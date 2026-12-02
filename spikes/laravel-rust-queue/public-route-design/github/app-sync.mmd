@@ -1,0 +1,37 @@
+sequenceDiagram
+  %% Target design: bounded installation read and observation of the same Gateway-held App.
+  %% status: draft
+  %% command: github:app:sync
+  %% kind: github.app_sync
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane GH icon=server pill=source tone=purple
+  participant CLI as CLI / API<br/>orbit · clients
+  participant GW as Gateway<br/>App observation
+  participant GH as GitHub<br/>installations API
+  CLI->>GW: github:app:sync<br/>POST /github/app/sync
+  %%> Command:
+  %%> - orbit github:app:sync
+  %%> - syntax: github:app:sync [--json]
+  alt Gateway access and registered App
+    GW->>GH: Read App installations<br/>App JWT · bounded pages
+    %%> How:
+    %%> - The Gateway signs the request locally. It validates the App ID, installation rows, and page bounds before storing any observation.
+    alt Complete provider result
+      Note over GW: Store the observation
+      %%> Requirements:
+      %%> - Bind the complete result and its timestamp to the App that was read. Write only for the same current App.
+      GW-->>CLI: Return stored App state
+      %%> Result:
+      %%> - Reuse the public Show shape after applying the observation.
+    else Provider read failed
+      GW--xCLI: Return provider error<br/>github.unavailable
+      %%> Result:
+      %%> - Keep the last stored observation.
+    end
+  else No authorized App
+    GW--xCLI: Return request error
+    %%> Result:
+    %%> - Access failures retain their ordinary status. A missing App answers github.app_missing.
+  end
