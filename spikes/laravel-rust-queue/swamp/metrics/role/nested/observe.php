@@ -118,6 +118,17 @@ function follow(string $kind, int $node, string $owner, object $app): array
         if ($startFailure !== null) {
             fwrite(STDERR, 'metrics fixture: '.$startFailure.PHP_EOL);
         }
+        if ($owner === 'rust') {
+            $steps = DB::table('operation_engine_steps')->where('operation_id', $id)->get(['name', 'action', 'status', 'error_code']);
+            fwrite(STDERR, 'metrics receipt count: '.$steps->count().PHP_EOL);
+            foreach ($steps as $step) {
+                if ($step->status === 'failed' && preg_match('/\A[a-z0-9._-]{1,100}\z/D', $step->name)
+                    && preg_match('/\A[a-z0-9._-]{1,64}\z/D', $step->action)
+                    && preg_match('/\A[a-z0-9._-]{1,128}\z/D', $step->error_code ?? '')) {
+                    fwrite(STDERR, "metrics receipt: {$step->name} {$step->action} {$step->error_code}\n");
+                }
+            }
+        }
     }
     requireObservation($terminal->status() === 200 && $terminal->json('data.status') === 'succeeded', "$kind-ordinary-terminal");
     $replay = gateway('metrics', $method, $input, $key);
