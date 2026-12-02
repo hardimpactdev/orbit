@@ -27,7 +27,19 @@ final readonly class ThreadUsage
     public const array Optional = ['cache_creation_tokens', 'reasoning_tokens', 'peak_context_tokens', 'tool_uses', 'turn_count', 'duration_ms'];
 
     /** The counts of one model's entry in `by_model`, each optional. */
-    public const array ModelCounts = ['tokens', 'input_tokens', 'cached_input_tokens', 'cache_creation_tokens', 'output_tokens', 'reasoning_tokens', 'model_calls'];
+    public const array ModelCounts = [
+        'tokens',
+        'input_tokens',
+        'cached_input_tokens',
+        'cache_creation_tokens',
+        'output_tokens',
+        'reasoning_tokens',
+        'peak_context_tokens',
+        'model_calls',
+        'tool_uses',
+        'turn_count',
+        'duration_ms',
+    ];
 
     /**
      * The snapshot's known fields, or null when it is not a usage snapshot: a required count missing or not a non-negative integer, or a
@@ -80,8 +92,19 @@ final readonly class ThreadUsage
                 : ($key === 'peak_context_tokens' ? max($known) : array_sum($known));
         }
         $cost = 0.0;
+        $anyKnownCost = false;
         foreach ($members as $member) {
-            $cost = $cost === null || ($member['cost_usd'] === null && $member['tokens'] > 0) ? null : $cost + ($member['cost_usd'] ?? 0.0);
+            if ($member['cost_usd'] !== null) {
+                $anyKnownCost = true;
+                if ($cost !== null) {
+                    $cost += $member['cost_usd'];
+                }
+            } elseif ($member['tokens'] > 0) {
+                $cost = null;
+            }
+        }
+        if (! $anyKnownCost) {
+            $cost = null;
         }
         $models = null;
         foreach ($members as $member) {
@@ -126,8 +149,11 @@ final readonly class ThreadUsage
      *
      * @return array<string, mixed>
      */
-    public static function turn(mixed $usage, ?int $storedRevision): array
+    public static function turn(mixed $usage, ?int $storedRevision, ?string $storedRoot = null): array
     {
+        if ($storedRoot !== null) {
+            return [];
+        }
         if (is_array($usage) && array_key_exists('revision', $usage)) {
             $revision = $usage['revision'];
             $snapshot = self::snapshot($usage);
@@ -135,9 +161,12 @@ final readonly class ThreadUsage
             return $snapshot === null || ! self::isCount($revision) || ! self::applies($storedRevision, $revision)
                 ? [] : [...self::columns($snapshot), 'usage_revision' => $revision];
         }
+        if ($storedRevision !== null || ! is_array($usage) || array_diff_key($usage, array_flip(self::Required)) !== []) {
+            return [];
+        }
         $metrics = [];
         foreach (self::Required as $column) {
-            $count = is_array($usage) ? ($usage[$column] ?? null) : null;
+            $count = $usage[$column] ?? null;
             if (! self::isCount($count)) {
                 return [];
             }
@@ -160,11 +189,15 @@ final readonly class ThreadUsage
      *
      * @param  Snapshot  $snapshot
      */
-    public static function record(int $threadId, array $snapshot, int $revision, ?string $root): void
+    public static function record(int $threadId, array $snapshot, int $revision, ?string $root, bool $force = false): void
     {
-        DB::transaction(static function () use ($threadId, $snapshot, $revision, $root): void {
+        DB::transaction(static function () use ($threadId, $snapshot, $revision, $root, $force): void {
             $thread = AgentThread::query()->lockForUpdate()->find($threadId);
-            if ($thread instanceof AgentThread && self::applies($thread->usage_revision, $revision)) {
+            if (! $thread instanceof AgentThread) {
+                return;
+            }
+            $scopeChanged = $root !== null && $thread->usage_root_thread_id !== $root;
+            if ($force || $scopeChanged || self::applies($thread->usage_revision, $revision)) {
                 $thread->update([...self::columns($snapshot), 'usage_revision' => $revision, 'usage_root_thread_id' => $root]);
             }
         });
@@ -227,9 +260,21 @@ final readonly class ThreadUsage
         if ($sum === null) {
             return $entry;
         }
-        foreach ([...self::ModelCounts, 'cost_usd'] as $key) {
-            $sum[$key] = $sum[$key] === null || $entry[$key] === null ? ($sum[$key] ?? $entry[$key]) : $sum[$key] + $entry[$key];
+        $sumCostUnknown = $sum['cost_usd'] === null && (($sum['tokens'] ?? 0) > 0);
+        $entryCostUnknown = $entry['cost_usd'] === null && (($entry['tokens'] ?? 0) > 0);
+        if ($sumCostUnknown || $entryCostUnknown || ($sum['cost_usd'] === null && $entry['cost_usd'] === null)) {
+            $cost = null;
+        } else {
+            $cost = ($sum['cost_usd'] ?? 0.0) + ($entry['cost_usd'] ?? 0.0);
         }
+        foreach (self::ModelCounts as $key) {
+            if ($key === 'peak_context_tokens') {
+                $sum[$key] = $sum[$key] === null || $entry[$key] === null ? ($sum[$key] ?? $entry[$key]) : max($sum[$key], $entry[$key]);
+            } else {
+                $sum[$key] = $sum[$key] === null || $entry[$key] === null ? ($sum[$key] ?? $entry[$key]) : $sum[$key] + $entry[$key];
+            }
+        }
+        $sum['cost_usd'] = $cost;
 
         return $sum;
     }

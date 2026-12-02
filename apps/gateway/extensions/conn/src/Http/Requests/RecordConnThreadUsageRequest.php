@@ -17,17 +17,6 @@ final class RecordConnThreadUsageRequest extends FormRequest
     /** @return array<string, list<string>> */
     public function rules(): array
     {
-        $counts = [];
-        foreach (ThreadUsage::Required as $key) {
-            $counts['usage.'.$key] = ['required', 'integer:strict', 'min:0'];
-        }
-        foreach (ThreadUsage::Optional as $key) {
-            $counts['usage.'.$key] = ['nullable', 'integer:strict', 'min:0'];
-        }
-        foreach (ThreadUsage::ModelCounts as $key) {
-            $counts['usage.by_model.*.'.$key] = ['nullable', 'integer:strict', 'min:0'];
-        }
-
         return [
             'thread_id' => ['required', 'string', 'max:255'],
             'parent_thread_id' => ['nullable', 'string', 'max:255'],
@@ -38,12 +27,24 @@ final class RecordConnThreadUsageRequest extends FormRequest
             'model' => ['nullable', 'string', 'max:255'],
             'usage' => ['required', 'array'],
             'usage.status' => ['nullable', 'string', 'max:64'],
-            ...$counts,
+            'usage.tokens' => ['required', 'integer:strict', 'min:0'],
+            'usage.input_tokens' => ['required', 'integer:strict', 'min:0'],
             'usage.cached_input_tokens' => ['required', 'integer:strict', 'min:0', 'lte:usage.input_tokens'],
+            'usage.cache_creation_tokens' => ['nullable', 'integer:strict', 'min:0'],
+            'usage.output_tokens' => ['required', 'integer:strict', 'min:0'],
+            'usage.reasoning_tokens' => ['nullable', 'integer:strict', 'min:0'],
+            'usage.peak_context_tokens' => ['nullable', 'integer:strict', 'min:0'],
+            'usage.model_calls' => ['required', 'integer:strict', 'min:0'],
+            'usage.tool_uses' => ['nullable', 'integer:strict', 'min:0'],
+            'usage.turn_count' => ['nullable', 'integer:strict', 'min:0'],
+            'usage.duration_ms' => ['nullable', 'integer:strict', 'min:0'],
             'usage.cost_usd' => ['nullable', 'numeric:strict', 'min:0'],
+            /**
+             * Per-model usage keyed by model name.
+             *
+             * @var array<string, array{tokens?: int|null, input_tokens?: int|null, cached_input_tokens?: int|null, cache_creation_tokens?: int|null, output_tokens?: int|null, reasoning_tokens?: int|null, peak_context_tokens?: int|null, model_calls?: int|null, tool_uses?: int|null, turn_count?: int|null, duration_ms?: int|null, cost_usd?: float|null}>|null
+             */
             'usage.by_model' => ['nullable', 'array'],
-            'usage.by_model.*' => ['array'],
-            'usage.by_model.*.cost_usd' => ['nullable', 'numeric:strict', 'min:0'],
         ];
     }
 
@@ -57,6 +58,26 @@ final class RecordConnThreadUsageRequest extends FormRequest
             }
             if (! $root && $this->input('parent_thread_id') === null) {
                 $validator->errors()->add('parent_thread_id', 'A child thread names its parent.');
+            }
+            $byModel = $this->input('usage.by_model');
+            if (is_array($byModel)) {
+                foreach ($byModel as $model => $entry) {
+                    if (! is_string($model) || $model === '' || ! is_array($entry)) {
+                        $validator->errors()->add('usage.by_model', 'Each by_model entry must be keyed by model name.');
+
+                        break;
+                    }
+                    foreach (ThreadUsage::ModelCounts as $key) {
+                        $count = $entry[$key] ?? null;
+                        if ($count !== null && (! is_int($count) || $count < 0)) {
+                            $validator->errors()->add("usage.by_model.{$model}.{$key}", "The {$key} field must be a non-negative integer.");
+                        }
+                    }
+                    $cost = $entry['cost_usd'] ?? null;
+                    if ($cost !== null && ((! is_int($cost) && ! is_float($cost)) || $cost < 0)) {
+                        $validator->errors()->add("usage.by_model.{$model}.cost_usd", 'The cost_usd field must be a non-negative number.');
+                    }
+                }
             }
         }];
     }

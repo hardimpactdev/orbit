@@ -3,6 +3,8 @@
 declare(strict_types=1);
 
 use App\Domain\Extensions\ExtensionStore;
+use App\Domain\Tasks\TaskGroupMetricsRefresher;
+use App\Domain\Tasks\ThreadUsage;
 use App\Models\Activity;
 use App\Models\AgentThread;
 use App\Models\Node;
@@ -101,7 +103,8 @@ it('keeps a thread row to its highest revision: a replay and a lower revision ch
             'model_calls' => 3, 'peak_context_tokens' => 900, 'cost_usd' => 0.5, 'usage_revision' => 2, 'usage_root_thread_id' => null,
             'cache_creation_tokens' => 100, 'reasoning_tokens' => 20, 'tool_uses' => 4, 'duration_ms' => 5000])
         ->and($agent->fresh()?->by_model)->toBe(['claude-opus-5-5' => ['tokens' => 1100, 'input_tokens' => 400, 'cached_input_tokens' => 600,
-            'cache_creation_tokens' => null, 'output_tokens' => 100, 'reasoning_tokens' => null, 'model_calls' => 3, 'cost_usd' => 0.5]]);
+            'cache_creation_tokens' => null, 'output_tokens' => 100, 'reasoning_tokens' => null, 'peak_context_tokens' => null,
+            'model_calls' => 3, 'tool_uses' => null, 'turn_count' => null, 'duration_ms' => null, 'cost_usd' => 0.5]]);
 
     usageCall($this->phone, 'POST', 'root', usageBody('root', 'root', 2))->assertOk()->assertJsonPath('data.revision', 2);
     usageCall($this->phone, 'POST', 'root', usageBody('root', 'root', 1, ['tokens' => 50, 'input_tokens' => 40, 'cached_input_tokens' => 0, 'output_tokens' => 10]))
@@ -134,9 +137,11 @@ it('rolls children that arrive before their root into the family total on the ro
             'duration_ms' => 15000, 'cost_usd' => 1.25,
             'by_model' => [
                 'claude-opus-5-5' => ['tokens' => 2200, 'input_tokens' => 2000, 'cached_input_tokens' => 1200, 'cache_creation_tokens' => null,
-                    'output_tokens' => 200, 'reasoning_tokens' => null, 'model_calls' => 6, 'cost_usd' => 1],
+                    'output_tokens' => 200, 'reasoning_tokens' => null, 'peak_context_tokens' => null, 'model_calls' => 6,
+                    'tool_uses' => null, 'turn_count' => null, 'duration_ms' => null, 'cost_usd' => 1],
                 'claude-haiku-5-5' => ['tokens' => 1100, 'input_tokens' => null, 'cached_input_tokens' => null, 'cache_creation_tokens' => null,
-                    'output_tokens' => null, 'reasoning_tokens' => null, 'model_calls' => null, 'cost_usd' => 0.25],
+                    'output_tokens' => null, 'reasoning_tokens' => null, 'peak_context_tokens' => null, 'model_calls' => null,
+                    'tool_uses' => null, 'turn_count' => null, 'duration_ms' => null, 'cost_usd' => 0.25],
             ],
         ]]);
 
@@ -148,18 +153,110 @@ it('rolls children that arrive before their root into the family total on the ro
     usageCall($this->phone, 'GET', 'child-b')->assertOk()->assertJsonPath('data.parent_thread_id', 'root')->assertJsonPath('data.family.revision', 9);
 });
 
-it('gives an agent thread that links to a Conn thread later the family total on the next push', function (): void {
+it('applies already-stored usage immediately when an agent thread links later without another push', function (): void {
     usageCall($this->phone, 'POST', 'root', usageBody('root', 'root', 1))->assertCreated();
     usageCall($this->phone, 'POST', 'child', usageBody('child', 'root', 1))->assertCreated();
 
-    // The copy's turn reports the T3 thread id after the pushes, and the next push of the family, here a replay, rolls it up.
     $root = usageAgent($this->group, $this->beast, 'pending:1');
     $root->update(['external_id' => 'root']);
     $child = usageAgent($this->group, $this->beast, 'child', 'reviewer');
-    expect(usageMetrics($root)['tokens'])->toBeNull();
 
-    usageCall($this->phone, 'POST', 'child', usageBody('child', 'root', 1))->assertOk();
-
-    expect(usageMetrics($root))->toMatchArray(['tokens' => 2200, 'usage_revision' => 2])
+    expect(usageMetrics($root))->toMatchArray(['tokens' => 2200, 'usage_revision' => 2, 'usage_root_thread_id' => null])
         ->and(usageMetrics($child))->toMatchArray(['tokens' => 1100, 'usage_revision' => 1, 'usage_root_thread_id' => 'root']);
+});
+
+it('ignores stale pushes for unrelated roots and recomputes both families when a child moves roots', function (): void {
+    $legacy = usageAgent($this->group, $this->beast, 'other-root');
+    $legacy->update(['tokens' => 500, 'input_tokens' => 400, 'cached_input_tokens' => 0, 'output_tokens' => 100, 'model_calls' => 1]);
+    $rootA = usageAgent($this->group, $this->beast, 'root-a');
+    $rootB = usageAgent($this->group, $this->beast, 'root-b');
+
+    usageCall($this->phone, 'POST', 'root-a', usageBody('root-a', 'root-a', 1))->assertCreated();
+    usageCall($this->phone, 'POST', 'child', usageBody('child', 'root-a', 2))->assertCreated();
+    expect(usageMetrics($rootA))->toMatchArray(['tokens' => 2200, 'usage_revision' => 3]);
+
+    // A stale push naming another root must not touch that unrelated root's legacy agent.
+    usageCall($this->phone, 'POST', 'child', usageBody('child', 'other-root', 1))->assertOk()->assertJsonPath('data.root_thread_id', 'root-a');
+    expect(usageMetrics($legacy)['tokens'])->toBe(500);
+
+    // A higher revision moving child to root-b updates both root-a and root-b.
+    usageCall($this->phone, 'POST', 'child', usageBody('child', 'root-b', 3))->assertOk()->assertJsonPath('data.root_thread_id', 'root-b');
+    expect(usageMetrics($rootA))->toMatchArray(['tokens' => 1100, 'usage_revision' => 1])
+        ->and(usageMetrics($rootB))->toMatchArray(['tokens' => 1100, 'usage_revision' => 3]);
+});
+
+it('preserves per-model peak_context_tokens, tool_uses, turn_count, duration_ms and unknown costs across storage, conflict detection, and aggregation', function (): void {
+    $modelA = [
+        'tokens' => 1100, 'input_tokens' => 1000, 'cached_input_tokens' => 600, 'output_tokens' => 100,
+        'peak_context_tokens' => 900, 'model_calls' => 3, 'tool_uses' => 4, 'turn_count' => 1, 'duration_ms' => 5000, 'cost_usd' => 0.5,
+    ];
+    usageCall($this->phone, 'POST', 'root', usageBody('root', 'root', 1, ['by_model' => ['claude-opus-5-5' => $modelA]]))->assertCreated()
+        ->assertJsonPath('data.usage.by_model.claude-opus-5-5.duration_ms', 5000)
+        ->assertJsonPath('data.family.usage.by_model.claude-opus-5-5.tool_uses', 4);
+
+    // Changing only per-model duration_ms at the same revision must conflict (409).
+    usageCall($this->phone, 'POST', 'root', usageBody('root', 'root', 1, ['by_model' => ['claude-opus-5-5' => [...$modelA, 'duration_ms' => 6000]]]))
+        ->assertStatus(409)->assertJsonPath('error.code', 'conn.thread_usage_conflict');
+
+    // Child with same model omitting cost_usd on positive tokens makes model cost_usd null; peak_context_tokens takes max.
+    $modelB = [
+        'tokens' => 500, 'input_tokens' => 400, 'cached_input_tokens' => 100, 'output_tokens' => 100,
+        'peak_context_tokens' => 1500, 'model_calls' => 1, 'tool_uses' => 2, 'turn_count' => 1, 'duration_ms' => 2000, 'cost_usd' => null,
+    ];
+    usageCall($this->phone, 'POST', 'child', usageBody('child', 'root', 1, ['tokens' => 500, 'input_tokens' => 400, 'cached_input_tokens' => 100, 'output_tokens' => 100, 'cost_usd' => null, 'by_model' => ['claude-opus-5-5' => $modelB]]))
+        ->assertCreated()
+        ->assertJsonPath('data.family.usage.cost_usd', null)
+        ->assertJsonPath('data.family.usage.by_model.claude-opus-5-5.peak_context_tokens', 1500)
+        ->assertJsonPath('data.family.usage.by_model.claude-opus-5-5.tool_uses', 6)
+        ->assertJsonPath('data.family.usage.by_model.claude-opus-5-5.turn_count', 2)
+        ->assertJsonPath('data.family.usage.by_model.claude-opus-5-5.duration_ms', 7000)
+        ->assertJsonPath('data.family.usage.by_model.claude-opus-5-5.cost_usd', null);
+
+    // Zero-token snapshot with no cost preserves null cost_usd.
+    $zeroAgent = usageAgent($this->group, $this->beast, 'zero');
+    usageCall($this->phone, 'POST', 'zero', usageBody('zero', 'zero', 1, [
+        'tokens' => 0, 'input_tokens' => 0, 'cached_input_tokens' => 0, 'output_tokens' => 0, 'model_calls' => 0, 'cost_usd' => null, 'by_model' => null,
+    ]))->assertCreated()->assertJsonPath('data.family.usage.cost_usd', null);
+    expect(usageMetrics($zeroAgent)['cost_usd'])->toBeNull();
+});
+
+it('rolls back the snapshot and root agent update atomically if a child agent write fails', function (): void {
+    $root = usageAgent($this->group, $this->beast, 'root');
+    $child = usageAgent($this->group, $this->beast, 'child', 'reviewer');
+    usageCall($this->phone, 'POST', 'root', usageBody('root', 'root', 1))->assertCreated();
+    usageCall($this->phone, 'POST', 'child', usageBody('child', 'root', 1))->assertCreated();
+
+    AgentThread::updating(static function (AgentThread $thread) use ($child): void {
+        if ($thread->id === $child->id) {
+            throw new RuntimeException('Simulated child write failure');
+        }
+    });
+
+    try {
+        usageCall($this->phone, 'POST', 'child', usageBody('child', 'root', 2, ['tokens' => 2000, 'input_tokens' => 1800, 'output_tokens' => 200]))
+            ->assertStatus(500);
+    } finally {
+        AgentThread::flushEventListeners();
+    }
+
+    expect(ConnThreadUsage::query()->where('thread_id', 'child')->value('revision'))->toBe(1)
+        ->and(usageMetrics($root))->toMatchArray(['tokens' => 2200, 'usage_revision' => 2])
+        ->and(usageMetrics($child))->toMatchArray(['tokens' => 1100, 'usage_revision' => 1]);
+});
+
+it('keeps unrevisioned copy-turn results from displacing versioned families, guards child scope, and deduplicates group metrics', function (): void {
+    $root = usageAgent($this->group, $this->beast, 'root');
+    $child = usageAgent($this->group, $this->beast, 'child', 'reviewer');
+    usageCall($this->phone, 'POST', 'root', usageBody('root', 'root', 1))->assertCreated();
+    usageCall($this->phone, 'POST', 'child', usageBody('child', 'root', 1))->assertCreated();
+
+    // Unrevisioned 5-field payload cannot displace a versioned family; rich payload missing revision returns empty.
+    expect(ThreadUsage::turn(['tokens' => 1100, 'input_tokens' => 400, 'cached_input_tokens' => 600, 'output_tokens' => 100, 'model_calls' => 3], 2))->toBe([])
+        ->and(ThreadUsage::turn(['tokens' => 1100, 'input_tokens' => 1000, 'cached_input_tokens' => 600, 'output_tokens' => 100, 'model_calls' => 3, 'status' => 'completed'], null))->toBe([])
+        // Copy-turn family snapshot cannot overwrite a matched child's own row.
+        ->and(ThreadUsage::turn(['revision' => 5, 'tokens' => 2200, 'input_tokens' => 2000, 'cached_input_tokens' => 1200, 'output_tokens' => 200, 'model_calls' => 6], 1, 'root'))->toBe([]);
+
+    // TaskGroupMetricsRefresher counts matched children once (2200, not 3300).
+    $refreshed = app(TaskGroupMetricsRefresher::class)->refresh($this->group->fresh());
+    expect($refreshed->tokens)->toBe(2200);
 });

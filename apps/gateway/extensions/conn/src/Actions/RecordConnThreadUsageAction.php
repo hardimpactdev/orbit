@@ -47,10 +47,19 @@ final readonly class RecordConnThreadUsageAction
         $hash = hash('sha256', json_encode(self::canonical($body), JSON_THROW_ON_ERROR));
         $root = $body['root_thread_id'];
 
-        $lock = Cache::lock('conn:thread-usage:'.$environment->id.':'.hash('sha256', $root), 60);
-        $lock->block(self::LockWaitSeconds);
+        $existingRoot = ConnThreadUsage::query()->where('conn_environment_id', $environment->id)->where('thread_id', $threadId)->value('root_thread_id');
+        $rootsToLock = array_values(array_unique(array_filter([$root, is_string($existingRoot) ? $existingRoot : null])));
+        sort($rootsToLock, SORT_STRING);
+
+        $locks = [];
+        foreach ($rootsToLock as $lockRoot) {
+            $lock = Cache::lock('conn:thread-usage:'.$environment->id.':'.hash('sha256', $lockRoot), 60);
+            $lock->block(self::LockWaitSeconds);
+            $locks[] = $lock;
+        }
+
         try {
-            $result = DB::transaction(function () use ($environment, $threadId, $body, $hash): array {
+            return DB::transaction(function () use ($environment, $threadId, $body, $hash, $root): array {
                 $stored = ConnThreadUsage::query()->where('conn_environment_id', $environment->id)->where('thread_id', $threadId)->lockForUpdate()->first();
                 if ($stored instanceof ConnThreadUsage && $body['revision'] === $stored->revision && $hash !== $stored->body_hash) {
                     throw new ResourceOperationException('conn.thread_usage_conflict', 'This revision of the thread\'s usage was recorded with another body.', 409, details: [
@@ -60,18 +69,53 @@ final readonly class RecordConnThreadUsageAction
                 if ($stored instanceof ConnThreadUsage && $body['revision'] <= $stored->revision) {
                     return ['usage' => $stored, 'created' => false];
                 }
+                $previousRoot = $stored instanceof ConnThreadUsage && $stored->root_thread_id !== $root ? $stored->root_thread_id : null;
                 $usage = ConnThreadUsage::query()->updateOrCreate(
                     ['conn_environment_id' => $environment->id, 'thread_id' => $threadId],
                     [...array_diff_key($body, ['thread_id' => true]), 'body_hash' => $hash],
                 );
+                $this->rollUp($environment, $root);
+                if ($previousRoot !== null) {
+                    $this->rollUp($environment, $previousRoot);
+                }
 
                 return ['usage' => $usage, 'created' => ! $stored instanceof ConnThreadUsage];
             });
-            $this->rollUp($environment, $root);
-
-            return $result;
         } finally {
-            $lock->release();
+            foreach (array_reverse($locks) as $lock) {
+                $lock->release();
+            }
+        }
+    }
+
+    /**
+     * Applies any already-stored Conn usage on the thread's Node to a newly created or newly linked agent thread.
+     */
+    public function applyStoredToAgentThread(AgentThread $thread): void
+    {
+        if ($thread->node_id === null || $thread->external_id === '' || $thread->isPending()) {
+            return;
+        }
+        $envIds = ConnEnvironment::query()->where('node_id', $thread->node_id)->pluck('id');
+        if ($envIds->isEmpty()) {
+            return;
+        }
+        $rootRow = ConnThreadUsage::query()->whereIn('conn_environment_id', $envIds)->where('root_thread_id', $thread->external_id)->first();
+        if ($rootRow instanceof ConnThreadUsage) {
+            $environment = ConnEnvironment::query()->find($rootRow->conn_environment_id);
+            if ($environment instanceof ConnEnvironment) {
+                $family = $this->family($environment, $thread->external_id);
+                ThreadUsage::record($thread->id, $family['usage'], $family['revision'], null);
+            }
+
+            return;
+        }
+        $childRow = ConnThreadUsage::query()->whereIn('conn_environment_id', $envIds)->where('thread_id', $thread->external_id)->first();
+        if ($childRow instanceof ConnThreadUsage) {
+            $snapshot = ThreadUsage::snapshot($childRow->usage);
+            if ($snapshot !== null) {
+                ThreadUsage::record($thread->id, $snapshot, $childRow->revision, $childRow->root_thread_id);
+            }
         }
     }
 
@@ -108,20 +152,23 @@ final readonly class RecordConnThreadUsageAction
             return;
         }
         $members = ConnThreadUsage::query()->where('conn_environment_id', $environment->id)->where('root_thread_id', $root)->get()->keyBy('thread_id');
+        if ($members->isEmpty()) {
+            return;
+        }
         $agents = AgentThread::query()->where('node_id', $environment->node_id)->whereIn('external_id', $members->keys()->push($root)->unique()->all())
             ->orderBy('id')->get(['id', 'external_id']);
         $family = null;
         foreach ($agents as $agent) {
             if ($agent->external_id === $root) {
                 $family ??= $this->family($environment, $root);
-                ThreadUsage::record($agent->id, $family['usage'], $family['revision'], null);
+                ThreadUsage::record($agent->id, $family['usage'], $family['revision'], null, force: true);
 
                 continue;
             }
             $member = $members->get($agent->external_id);
             $snapshot = $member instanceof ConnThreadUsage ? ThreadUsage::snapshot($member->usage) : null;
             if ($member instanceof ConnThreadUsage && $snapshot !== null) {
-                ThreadUsage::record($agent->id, $snapshot, $member->revision, $root);
+                ThreadUsage::record($agent->id, $snapshot, $member->revision, $root, force: true);
             }
         }
     }

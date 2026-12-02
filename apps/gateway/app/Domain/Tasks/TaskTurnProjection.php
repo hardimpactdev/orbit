@@ -200,8 +200,13 @@ final readonly class TaskTurnProjection implements DirectOperationProjection, Di
             // Only the admitted ID that T3 reported back is confirmed; a reported ID that replaced it, or a report on a row from before the
             // mark, leaves an ID of no proven provenance (docs/reference/development-containers.md#admission).
             $record = AgentThread::query()->where('task_group_id', $operation->target_id)->findOrFail($thread);
-            $record->update(['external_id' => $result['t3_thread_id'], 'external_id_admission' => $record->external_id === $result['t3_thread_id']
-                && in_array($record->external_id_admission, [TaskTurn::Admitted, TaskTurn::Confirmed], true) ? TaskTurn::Confirmed : TaskTurn::Overwritten]);
+            $sameExternalId = $record->external_id === $result['t3_thread_id'];
+            $record->update([
+                'external_id' => $result['t3_thread_id'],
+                'external_id_admission' => $sameExternalId
+                    && in_array($record->external_id_admission, [TaskTurn::Admitted, TaskTurn::Confirmed], true) ? TaskTurn::Confirmed : TaskTurn::Overwritten,
+                ...($sameExternalId ? [] : ['usage_revision' => null, 'usage_root_thread_id' => null]),
+            ]);
             // The extensions record the copy's new thread under the title the turn gave it (docs/reference/extensions.md#plug-in-points).
             $instance = Instance::query()->find(ValidatedData::integer($operation->input['instance_id']));
             $title = ValidatedData::object($operation->input['turn'])['title'];
@@ -285,7 +290,7 @@ final readonly class TaskTurnProjection implements DirectOperationProjection, Di
         }
         $record->update(['state' => $result['state'] ?? 'failed', 'error' => $result['error'] ?? null, 'observed_at' => now(), 'observation_error' => null,
             ...$actual,
-            ...ThreadUsage::turn($result['usage'] ?? null, $record->usage_revision)]);
+            ...ThreadUsage::turn($result['usage'] ?? null, $record->usage_revision, $record->usage_root_thread_id)]);
         if (isset($result['transcript'])) {
             // A user message keeps only its ID, author and time, also from a worker that still sends its text: the prompt stays out of the archive.
             app(ArchiveAgentTranscriptsAction::class)->record($record, array_map(static function (mixed $entry): array {

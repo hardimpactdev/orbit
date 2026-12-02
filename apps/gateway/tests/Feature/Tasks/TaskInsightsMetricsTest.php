@@ -6,6 +6,7 @@ use App\Domain\Certificates\LeafCertificateSigner;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Tasks\TaskGroupStatus;
+use App\Domain\Tasks\TaskInsights;
 use App\Domain\Tasks\TaskInsightTotals;
 use App\Domain\Tasks\ThreadUsage;
 use App\Infrastructure\Metrics\PrometheusConfigRenderer;
@@ -174,3 +175,30 @@ it('exposes the tokens of mixed legacy and rich thread rows, counting a Conn fam
     // The cache hit compares cached input with all input: (800 + 2000 + 40) / (1370 - 70 + 3000 + 80).
     expect(app(TaskInsightTotals::class)->read('7d', null, CarbonImmutable::now())['current']['cache_hit'] ?? null)->toEqualWithDelta(2840 / 4380, 0.0001);
 });
+
+it('attributes wasted tokens in a merged group to each replaced implementer without double counting', function (string $replacedRole): void {
+    $this->travelTo(CarbonImmutable::parse('2026-11-19 12:00:00'));
+    $node = insightMetricsNode('beast', '10.44.0.9', false);
+    $project = Project::query()->create(['name' => 'Web', 'slug' => 'web', 'code' => 'WEB', 'repository_url' => 'https://github.com/example/web.git', 'default_branch' => 'main', 'root' => 'public']);
+    $group = Task::topLevel()->create(['project_id' => $project->id, 'title' => 'Group', 'brief' => 'Brief', 'status' => TaskGroupStatus::Running]);
+    $subtaskRoot = Task::query()->create(['parent_id' => $group->id, 'title' => 'Subtask A', 'brief' => 'Brief']);
+    $subtaskChild = Task::query()->create(['parent_id' => $group->id, 'title' => 'Subtask B', 'brief' => 'Brief']);
+    $snapshot = static fn (int $tokens): array => ThreadUsage::snapshot(['tokens' => $tokens, 'input_tokens' => $tokens - 100,
+        'cached_input_tokens' => 0, 'output_tokens' => 100, 'model_calls' => 1, 'cost_usd' => 0.25]) ?? [];
+
+    AgentThread::query()->create(['task_group_id' => $group->id, 'task_id' => $subtaskRoot->id, 'node_id' => $node->id, 'driver' => 't3', 'runtime_key' => 'node:'.$node->id,
+        'external_id' => 'root', 'role' => 'implementer', ...ThreadUsage::columns(ThreadUsage::family([$snapshot(1100), $snapshot(1100)])), 'usage_revision' => 2]);
+    AgentThread::query()->create(['task_group_id' => $group->id, 'task_id' => $subtaskChild->id, 'node_id' => $node->id, 'driver' => 't3', 'runtime_key' => 'node:'.$node->id,
+        'external_id' => 'child', 'role' => 'implementer', ...ThreadUsage::columns($snapshot(1100)), 'usage_revision' => 1, 'usage_root_thread_id' => 'root']);
+
+    // Replace either the root implementer or the child implementer with a newer implementer thread.
+    $replacedTaskId = $replacedRole === 'root' ? $subtaskRoot->id : $subtaskChild->id;
+    AgentThread::query()->create(['task_group_id' => $group->id, 'task_id' => $replacedTaskId, 'node_id' => $node->id, 'driver' => 't3', 'runtime_key' => 'node:'.$node->id,
+        'external_id' => 'replacement', 'role' => 'implementer', 'tokens' => 0, 'input_tokens' => 0, 'cached_input_tokens' => 0, 'output_tokens' => 0, 'model_calls' => 0]);
+
+    $group->update(['status' => TaskGroupStatus::Completed, 'ended_at' => now(), 'merged_at' => now()]);
+    $rows = app(TaskInsights::class)->rowsOf(Task::topLevel()->whereKey($group->id));
+
+    expect($rows[0]['tokens'])->toBe(2200)
+        ->and($rows[0]['wasted'])->toBe(1100);
+})->with(['root replaced' => 'root', 'child replaced' => 'child']);

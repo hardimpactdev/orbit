@@ -11,6 +11,7 @@ use App\Http\Controllers\Controller;
 use App\Models\Node;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Orbit\Extensions\Conn\Actions\RecordConnThreadUsageAction;
 use Orbit\Extensions\Conn\Domain\ConnServerAccess;
 use Orbit\Extensions\Conn\Http\Requests\RecordConnThreadUsageRequest;
@@ -28,17 +29,21 @@ final class ConnThreadUsageController extends Controller
         $access->assert(self::caller($request), $environment);
         ['usage' => $usage, 'created' => $created] = $action->record($environment, $threadId, $request->body());
 
-        return self::respond($request, $environment, $usage, $action, $created ? 201 : 200);
+        return self::respond($request, $usage, $action->family($environment, $usage->root_thread_id), $created ? 201 : 200);
     }
 
     #[RequiresNodeAccess(ServingNode::Collection)]
     public function show(Request $request, ConnEnvironment $environment, string $threadId, ConnServerAccess $access, RecordConnThreadUsageAction $action): JsonResponse
     {
         $access->assert(self::caller($request), $environment);
-        $usage = ConnThreadUsage::query()->where('conn_environment_id', $environment->id)->where('thread_id', $threadId)->first()
-            ?? throw new ResourceOperationException('conn.thread_usage_missing', 'The Gateway holds no usage of this thread.', 404);
+        [$usage, $family] = DB::transaction(static function () use ($environment, $threadId, $action): array {
+            $usage = ConnThreadUsage::query()->where('conn_environment_id', $environment->id)->where('thread_id', $threadId)->first()
+                ?? throw new ResourceOperationException('conn.thread_usage_missing', 'The Gateway holds no usage of this thread.', 404);
 
-        return self::respond($request, $environment, $usage, $action, 200);
+            return [$usage, $action->family($environment, $usage->root_thread_id)];
+        });
+
+        return self::respond($request, $usage, $family, 200);
     }
 
     private static function caller(Request $request): Node
@@ -49,7 +54,10 @@ final class ConnThreadUsageController extends Controller
         return $caller;
     }
 
-    private static function respond(Request $request, ConnEnvironment $environment, ConnThreadUsage $usage, RecordConnThreadUsageAction $action, int $status): JsonResponse
+    /**
+     * @param  array{root_thread_id: string, revision: int, threads: int, usage: array<string, mixed>}  $family
+     */
+    private static function respond(Request $request, ConnThreadUsage $usage, array $family, int $status): JsonResponse
     {
         return response()->json([
             'data' => [
@@ -62,7 +70,7 @@ final class ConnThreadUsageController extends Controller
                 'model' => $usage->model,
                 'usage' => $usage->usage,
                 'recorded_at' => $usage->updated_at->toIso8601String(),
-                'family' => $action->family($environment, $usage->root_thread_id),
+                'family' => $family,
             ],
             'meta' => ['request_id' => $request->attributes->getString('orbit.request_id')],
         ], $status);

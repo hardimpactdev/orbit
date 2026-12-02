@@ -3250,6 +3250,14 @@ describe('a turn of a group that owns a copy', function (): void {
             'tool_uses' => 9, 'turn_count' => 2, 'duration_ms' => 61000, 'cost_usd' => 1.5,
             'by_model' => ['claude-opus-5-5' => ['tokens' => 2300, 'input_tokens' => 2000, 'cached_input_tokens' => 1500, 'output_tokens' => 300]]];
 
+        // On a legacy (unversioned) thread, a rich payload missing revision changes nothing, while a 5-field payload sets those five counts.
+        copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), 'usage' => Arr::except($rich, ['revision'])]);
+        expect($thread()->tokens)->toBeNull();
+        copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'),
+            'usage' => ['tokens' => 2400, 'input_tokens' => 550, 'cached_input_tokens' => 1500, 'output_tokens' => 350, 'model_calls' => 7]]);
+        expect(Arr::only($thread()->toArray(), $columns))->toMatchArray(['tokens' => 2400, 'input_tokens' => 550, 'cached_input_tokens' => 1500,
+            'output_tokens' => 350, 'model_calls' => 7, 'usage_revision' => null]);
+
         // A family snapshot counts input with its cache; the agent thread holds it without.
         copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), 'usage' => $rich]);
         $stored = ['tokens' => 2300, 'input_tokens' => 500, 'cached_input_tokens' => 1500, 'cache_creation_tokens' => 200, 'output_tokens' => 300,
@@ -3263,16 +3271,16 @@ describe('a turn of a group that owns a copy', function (): void {
         copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), 'usage' => [...$rich, 'cost_usd' => null]]);
         expect($thread()->cost_usd)->toBeNull();
 
-        // A legacy usage of five cache-exclusive counts sets those five and keeps the rest.
+        // An unrevisioned 5-field payload cannot displace a versioned family.
         copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'),
             'usage' => ['tokens' => 2400, 'input_tokens' => 550, 'cached_input_tokens' => 1500, 'output_tokens' => 350, 'model_calls' => 7]]);
-        expect(Arr::only($thread()->toArray(), $columns))->toMatchArray(['tokens' => 2400, 'input_tokens' => 550, 'cached_input_tokens' => 1500,
-            'output_tokens' => 350, 'model_calls' => 7, 'reasoning_tokens' => 40, 'usage_revision' => 5]);
+        expect(Arr::only($thread()->toArray(), $columns))->toMatchArray(['tokens' => 2300, 'input_tokens' => 500, 'cached_input_tokens' => 1500,
+            'output_tokens' => 300, 'model_calls' => 6, 'reasoning_tokens' => 40, 'usage_revision' => 5]);
 
         // A family snapshot whose cached input exceeds its input, or without a revision count, changes nothing.
         foreach ([[...$rich, 'revision' => 9, 'cached_input_tokens' => 2001], [...$rich, 'revision' => '9']] as $usage) {
             copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), 'usage' => $usage]);
-            expect($thread()->tokens)->toBe(2400);
+            expect($thread()->tokens)->toBe(2300);
         }
     });
 

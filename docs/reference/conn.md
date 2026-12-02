@@ -172,7 +172,7 @@ A model outage or invalid answer leaves the thread unfiled. The job has at most 
 
 Conn Server pushes each thread's usage with `POST /api/v1/conn/environments/{environment}/threads/{threadId}/usage` (`conn:thread:usage:record`). It reads the usage back with `GET` on the same path (`conn:thread:usage:show`). Both take the access of `conn:thread:record` and record no Activity.
 
-The body is the snapshot of one thread: `{thread_id, parent_thread_id, root_thread_id, revision, driver, provider_instance_id, model, usage}`. The `usage` object holds `status`, `tokens`, `input_tokens`, `cached_input_tokens`, `cache_creation_tokens`, `output_tokens`, `reasoning_tokens`, `peak_context_tokens`, `model_calls`, `tool_uses`, `turn_count`, `duration_ms`, `cost_usd` and `by_model`. `by_model` holds the same counts and `cost_usd` for each model. The first five counts are required integers; the others may be null. `input_tokens` includes `cached_input_tokens`.
+The body is the snapshot of one thread: `{thread_id, parent_thread_id, root_thread_id, revision, driver, provider_instance_id, model, usage}`. The `usage` object holds `status`, `tokens`, `input_tokens`, `cached_input_tokens`, `cache_creation_tokens`, `output_tokens`, `reasoning_tokens`, `peak_context_tokens`, `model_calls`, `tool_uses`, `turn_count`, `duration_ms`, `cost_usd` and `by_model`. `by_model` is an object keyed by model name holding the same counts and `cost_usd` for each model. `tokens`, `input_tokens`, `cached_input_tokens`, `output_tokens` and `model_calls` are required integers; the other counts and `cost_usd` may be null. `input_tokens` includes `cached_input_tokens`.
 
 A root names itself as `root_thread_id` and has no parent. A child names both. A body whose `thread_id` differs from the path's fails with `conn.thread_usage_thread_mismatch` (422).
 
@@ -193,7 +193,7 @@ Every push recomputes the family total from the stored rows, one recompute per r
 - The agent thread of a child takes only its own row.
 - An agent thread keeps the highest revision it took.
 
-So children that arrive before their root get counted. An agent thread that links to its Conn thread after the pushes gets its usage on the family's next push.
+So children that arrive before their root get counted, and an agent thread that links to its Conn thread after the pushes gets its stored usage immediately without waiting for another push.
 
 An agent thread's `input_tokens` excludes the cache, as [task insights](/reference/tasks#task-insights) read it. A group's insights skip a child's tokens when the root of its family is in the same group, so each token counts once.
 
