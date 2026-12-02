@@ -167,6 +167,12 @@ actions! {
     AccountEnsure = "account.ensure", Host, Node, fenced;
     /// Read the uid, primary group and home of one account through the host's NSS (ADR 0271 N3). Read-only. Its target is the Node.
     AccountRead = "account.read", Host, Node, read_only;
+    /// Refresh one system APT source list. Its target is the Node.
+    AptIndexRefresh = "apt.index_refresh", Host, Node, fenced;
+    /// Read the host APT version. Its target is the Node.
+    AptManagerVersion = "apt.manager_version", Host, Node, read_only;
+    /// Read the APT candidate and simulated transaction for one Debian package. Its target is the Node.
+    AptPlan = "apt.plan", Host, Node, read_only;
     /// Pack one directory into one archive file (ADR 0271 N3). Its target is the Node.
     ArchivePack = "archive.pack", Host, Node, fenced;
     /// Unpack one local archive into one directory after its digest matches (ADR 0271 N3). Its target is the Node.
@@ -201,6 +207,10 @@ actions! {
     DockerVolumeEnsure = "docker.volume.ensure", Docker, Node, fenced;
     /// Converge keys of one dotenv file (ADR 0271 N3). Its target is the Node.
     DotenvEnsure = "dotenv.ensure", Host, Node, fenced;
+    /// Publish one file at a vacant name. Its target is the Node.
+    FileCreateIfAbsent = "file.create_if_absent", Host, Node, fenced;
+    /// Delete one plain file matching a digest. Its target is the Node.
+    FileDeleteIfDigest = "file.delete_if_digest", Host, Node, fenced;
     /// Converge one file, folder or link, or its absence (ADR 0271 N3). Its target is the Node.
     FileEnsure = "file.ensure", Host, Node, fenced;
     /// Converge one line or one marked block of lines in one file, present or absent (ADR 0271 N3). Its target is the Node.
@@ -330,6 +340,8 @@ actions! {
     NftTableEnsure = "nft.table.ensure", Host, Node, fenced;
     /// Converge one Debian package to one exact version, or to absent (ADR 0271 N3). Its target is the Node.
     PackageEnsure = "package.ensure", Host, Node, fenced;
+    /// Read one Debian package coordinate and hold state. Its target is the Node.
+    PackageRead = "package.read", Host, Node, read_only;
     /// Converge one entry of the access list of one path (ADR 0271 N3). Its target is the Node.
     PosixAclEnsure = "posix.acl.ensure", Host, Node, fenced;
     /// Converge one `PostgreSQL` database to present or absent. Its target is the Node.
@@ -348,6 +360,8 @@ actions! {
     ResolvedLinkEnsure = "resolved.link.ensure", Host, Node, fenced;
     /// Hibernate the entire Instance container.
     Sleep = "sleep", Power, Instance;
+    /// Publish one symlink at a vacant name. Its target is the Node.
+    SymlinkPublishIfAbsent = "symlink.publish_if_absent", Host, Node, fenced;
     /// Converge the systemd manager so it has loaded its unit files (ADR 0271 N3). Its target is the Node.
     SystemdManagerEnsure = "systemd.manager.ensure", Host, Node, fenced;
     /// Converge one systemd unit to enabled or disabled, running or stopped (ADR 0271 N3). Its target is the Node.
