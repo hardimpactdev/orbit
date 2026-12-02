@@ -143,6 +143,11 @@ it('compares Project squash projection across a TLS forge', function (string $mo
             expect($write->get('/installation/repositories')->status())->toBe(401);
 
             $status = $received ? 'succeeded' : 'failed';
+            if (! $received) {
+                $operation->update(['state' => [...$operation->state, 'native_failure' => [
+                    'failed_step' => 'Squash on expected head', 'detail' => 'Squash on expected head timed out after 1s', 'stderr_recorded' => false,
+                ]]]);
+            }
             projectForgeSettle($serve, $operation, $run, $status, [
                 ['name' => 'merge', 'steps' => [['name' => 'Squash on expected head', 'status' => $status, 'outputs' => $outputs]]],
                 ['name' => 'cleanup', 'steps' => [['name' => 'Clean up the token', 'status' => 'succeeded'],
@@ -157,6 +162,9 @@ it('compares Project squash projection across a TLS forge', function (string $mo
             }
 
             $public = $this->getJson('/api/v1/operations/'.$operation->id)->assertOk();
+            if ($mode !== 'timeout-open') {
+                $public->assertJsonPath('data.error', null);
+            }
             $comparison[$owner] = [$public->json('data.status'), $public->json('data.result'), $operation->fresh()->error_code];
             $events = array_map(static fn (string $line): string => json_decode($line, true, flags: JSON_THROW_ON_ERROR)['event'],
                 explode("\n", trim($server->getOutput())));

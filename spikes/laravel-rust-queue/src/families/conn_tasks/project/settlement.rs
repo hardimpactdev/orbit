@@ -314,6 +314,9 @@ async fn settle(tx: &mut AnyTransaction<'_>, id: i64, deadline_event: bool) -> l
             ),
         }
     };
+    if status == "succeeded" {
+        state["native_failure"] = Value::Null;
+    }
     state["engine"]["start_pending"] = json!(false);
     state["engine"]["finished_ms"] = json!(finished_ms);
     let updated = tx.query("update operations set status = ?, error_code = ?, result = ?, state = ?,
