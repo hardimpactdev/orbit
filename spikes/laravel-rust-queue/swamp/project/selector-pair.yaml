@@ -1,7 +1,7 @@
 id: 047eb86e-cbd3-429b-8033-5423c5a75f02
 name: project-selector-pair
 version: 1
-description: Compare stock Swamp behavior captures with the locked Rust Project test binary using synthetic input.
+description: Compare stock Swamp behavior captures and check Rust SQLite settlement using disposable inputs.
 inputs:
   type: object
   properties:
@@ -57,11 +57,18 @@ jobs:
                 printf 'rust_capture=failed\n'
                 exit 1
               fi
-              printf 'detect_capture_matches=yes\nroutine_capture_matches=yes\n'
+              if ! timeout -k 5s 30s "$ORBIT_PROOF_BUNDLE/project-tests" --exact \
+                families::conn_tasks::project::settlement::tests::detect_projects_once_and_preserves_registry_data \
+                > "$fixture/settlement.log" 2>&1 ||
+                ! grep -q '1 passed; 0 failed' "$fixture/settlement.log"; then
+                printf 'rust_settlement=failed\n'
+                exit 1
+              fi
+              printf 'detect_capture_matches=yes\nroutine_capture_matches=yes\nrust_settlement=passed\n'
       - name: captures-and-cleanup
         dependsOn: [{step: compare-stock-and-rust, condition: {type: succeeded}}]
         task:
           type: assert
-          expr: 'steps["compare-stock-and-rust"].outputs.stdout.contains("detect_capture_matches=yes") && steps["compare-stock-and-rust"].outputs.stdout.contains("routine_capture_matches=yes") && steps["compare-stock-and-rust"].outputs.stdout.contains("fixture_disposed=yes")'
-          message: Detect and Routine captures matched stock and the temporary fixture was removed.
+          expr: 'steps["compare-stock-and-rust"].outputs.stdout.contains("detect_capture_matches=yes") && steps["compare-stock-and-rust"].outputs.stdout.contains("routine_capture_matches=yes") && steps["compare-stock-and-rust"].outputs.stdout.contains("rust_settlement=passed") && steps["compare-stock-and-rust"].outputs.stdout.contains("fixture_disposed=yes")'
+          message: Detect and Routine captures matched stock, Rust SQLite settlement passed, and the temporary fixture was removed.
           severity: high

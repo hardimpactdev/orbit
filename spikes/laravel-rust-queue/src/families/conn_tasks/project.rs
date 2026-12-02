@@ -1,21 +1,17 @@
-//! Project computations for the Gateway's private adapter. PHP owns Operation binding and projection.
+//! Gateway-local Project operation decisions and SQLite projection.
 
-use laravel::{
-    axum::{Extension, Json, http::StatusCode},
-    routing::Routing,
-    time::{Timestamp, ToSpan, tz::TimeZone},
-};
+mod settlement;
+
+use laravel::time::{Timestamp, ToSpan, tz::TimeZone};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::firewall_ingress::PhpIngress;
-
-pub(super) fn register(routing: &mut Routing) {
-    routing.api(|route| {
-        route.post("/v1/private/project/routine", routine);
-        route.post("/v1/private/project/detect", detect);
-    });
-}
+pub(super) const ENGINE_HANDLER: super::super::EngineHandler = super::super::EngineHandler {
+    supports: |kind| matches!(kind, "project.detect" | "project.routine"),
+    advance: |id, deadline| Box::pin(settlement::advance(id, deadline)),
+    // These plans have no machine steps.
+    on_receipt: |_, _| Box::pin(async { Ok(()) }),
+};
 
 const POLICY: &str = include_str!(
     "../../../../../swamp/extensions/behaviors/operations/project-maintenance/projects.json"
@@ -69,18 +65,20 @@ struct RoutineIntent {
     admitted_at: String,
 }
 
-fn routine_capture(intent: RoutineIntent) -> Option<Value> {
-    let project = intent.project;
+fn configured(project: &Snapshot) -> Option<()> {
     let policy = serde_json::from_str::<Vec<PolicyEntry>>(POLICY)
         .expect("checked-in Project policy")
         .into_iter()
         .find(|entry| entry.project_id == project.id)?;
-    if policy.default_branch != project.default_branch
-        || policy.check != project.check
-        || repository_identity(&policy.repository)? != repository_identity(&project.repository)?
-    {
-        return None;
-    }
+    (policy.default_branch == project.default_branch
+        && policy.check == project.check
+        && repository_identity(&policy.repository)? == repository_identity(&project.repository)?)
+    .then_some(())
+}
+
+fn routine_capture(intent: RoutineIntent) -> Option<Value> {
+    let project = intent.project;
+    configured(&project)?;
 
     // PHP captures admitted_at with toIso8601ZuluString. Compute the Monday in UTC.
     if !intent.admitted_at.ends_with('Z') {
@@ -161,24 +159,6 @@ fn detect_capture(prefix: DetectPrefix) -> Option<Value> {
             "commit": prefix.commit, "manifests": prefix.manifests, "changed": [], "fetch": ""
         }})
     })
-}
-
-async fn routine(
-    Extension(_ingress): Extension<PhpIngress>,
-    Json(intent): Json<RoutineIntent>,
-) -> Result<Json<Value>, StatusCode> {
-    routine_capture(intent)
-        .map(Json)
-        .ok_or(StatusCode::UNPROCESSABLE_ENTITY)
-}
-
-async fn detect(
-    Extension(_ingress): Extension<PhpIngress>,
-    Json(prefix): Json<DetectPrefix>,
-) -> Result<Json<Value>, StatusCode> {
-    detect_capture(prefix)
-        .map(Json)
-        .ok_or(StatusCode::UNPROCESSABLE_ENTITY)
 }
 
 #[cfg(test)]
