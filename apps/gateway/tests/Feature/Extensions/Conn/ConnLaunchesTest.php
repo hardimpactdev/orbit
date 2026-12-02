@@ -6,7 +6,6 @@ use App\Actions\Instances\InstantiateProjectRuntimeDefinitionsAction;
 use App\Actions\Instances\StartDevelopmentInstanceCreateAction;
 use App\Actions\Operations\StartOperationAction;
 use App\Data\Instances\CreateInstanceData;
-use Tests\Support\NatsTestClient;
 use App\Domain\Extensions\ExtensionStore;
 use App\Domain\Instances\ContainerModelRoute;
 use App\Domain\Instances\ContainerProcesses;
@@ -67,6 +66,7 @@ use Orbit\Extensions\Conn\Models\ConnEnvironment;
 use Orbit\Extensions\Conn\Models\ConnLaunchIntent;
 use Orbit\Extensions\Conn\Models\ConnProfile;
 use Orbit\Extensions\Conn\Models\ConnThread;
+use Tests\Support\NatsTestClient;
 
 uses(LazilyRefreshDatabase::class);
 

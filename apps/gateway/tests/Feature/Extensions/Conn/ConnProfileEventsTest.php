@@ -3,7 +3,6 @@
 declare(strict_types=1);
 
 use App\Actions\Nodes\RemoveNodeAccessAction;
-use App\Infrastructure\Engine\NatsCredentials;
 use App\Domain\Extensions\ExtensionStore;
 use App\Domain\Metrics\MetricsAccessRevoker;
 use App\Domain\Nodes\NodeAccessAuthorizer;
@@ -11,9 +10,14 @@ use App\Domain\Nodes\NodeAccessRemovalHook;
 use App\Domain\WebSocket\WebSocketCredentialManager;
 use App\Domain\WebSocket\WebSocketCredentials;
 use App\Infrastructure\Engine\EngineBus;
+use App\Infrastructure\Engine\NatsCredentials;
 use App\Models\Node;
 use App\Models\NodeAccess;
 use App\Models\NodeRole;
+use Basis\Nats\Client;
+use Basis\Nats\Message\Payload;
+use Illuminate\Contracts\Broadcasting\Factory;
+use Illuminate\Contracts\Broadcasting\ShouldBroadcast;
 use Illuminate\Database\Events\TransactionBeginning;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Carbon;
@@ -377,13 +381,13 @@ describe('publication', function (): void {
 
     it('does not dual-publish profile updates to Reverb even when Reverb is configured', function (): void {
         profile_event_realtime(true);
-        $broadcastFactory = Mockery::spy(\Illuminate\Contracts\Broadcasting\Factory::class);
-        app()->instance(\Illuminate\Contracts\Broadcasting\Factory::class, $broadcastFactory);
+        $broadcastFactory = Mockery::spy(Factory::class);
+        app()->instance(Factory::class, $broadcastFactory);
 
         profile_event_patch($this->phone, $this->profile, 0)->assertOk()->assertJsonPath('data.version', 2);
 
         $broadcastFactory->shouldNotHaveReceived('queue', [Mockery::on(
-            static fn (mixed $event): bool => $event instanceof \Illuminate\Contracts\Broadcasting\ShouldBroadcast
+            static fn (mixed $event): bool => $event instanceof ShouldBroadcast
                 && (
                     (method_exists($event, 'broadcastAs') && $event->broadcastAs() === ConnProfileEvents::Event)
                     || collect($event->broadcastOn())->contains(static fn (mixed $channel): bool => str_contains((string) $channel, 'conn-profile.'))
@@ -486,7 +490,7 @@ describe('publication', function (): void {
 
     it('stops the sends that have not started when the extension is switched off during a delivery', function (): void {
         $state = (object) ['sent' => []];
-        $client = new class($state) extends \Basis\Nats\Client
+        $client = new class($state) extends Client
         {
             public function __construct(private object $state)
             {
@@ -505,10 +509,10 @@ describe('publication', function (): void {
                     app(ExtensionStore::class)->set('conn', false);
                 }
 
-                return new \Basis\Nats\Message\Payload('{"seq":1}');
+                return new Payload('{"seq":1}');
             }
         };
-        app()->instance(EngineBus::class, new EngineBus(static fn (): \Basis\Nats\Client => $client));
+        app()->instance(EngineBus::class, new EngineBus(static fn (): Client => $client));
 
         profile_event_write($this->profile);
 
