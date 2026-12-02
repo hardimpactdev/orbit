@@ -1,7 +1,7 @@
 id: e2930d4c-17ac-54ae-a66b-1d97f0eb6ce1
 name: php-stock-mail-update
 version: 1
-description: Drive the stock PHP case development-mail-delivers-through-socket on an isolated nested fleet.
+description: Drive the development SMTP delivery case for either owner on an isolated nested fleet.
 inputs:
   type: object
   properties:
@@ -23,8 +23,8 @@ jobs:
           run: >-
             set -eu;
             printf '%s\n' "$FIXTURE" | grep -Eq '^p1-[a-f0-9]{16}$';
-            test "$(df -P / | awk 'NR == 2 { sub(/%/, "", $5); print $5 }')" -lt 80;
-            driver="/run/orbit-instance-proof/$FIXTURE/driver";
+            test "$(df -P / | awk 'NR == 2 { sub(/%/, "", $5); print $5 }')" -lt 75;
+            driver="/home/orbit/mig-detach/$FIXTURE/driver";
             test -x "$driver";
             timeout -k 10 180 "$driver" mail_update setup "$FIXTURE" >/dev/null 2>&1;
             printf '%s\n' 'fixture-ready'
@@ -49,7 +49,7 @@ jobs:
           run: >-
             set -eu;
             printf '%s\n' "$FIXTURE" | grep -Eq '^p1-[a-f0-9]{16}$';
-            driver="/run/orbit-instance-proof/$FIXTURE/driver";
+            driver="/home/orbit/mig-detach/$FIXTURE/driver";
             test -x "$driver";
             timeout -k 10 240 "$driver" mail_update act "$FIXTURE" >/dev/null 2>&1;
             printf '%s\n' 'operation-checked'
@@ -74,7 +74,7 @@ jobs:
           run: >-
             set -eu;
             printf '%s\n' "$FIXTURE" | grep -Eq '^p1-[a-f0-9]{16}$';
-            driver="/run/orbit-instance-proof/$FIXTURE/driver";
+            driver="/home/orbit/mig-detach/$FIXTURE/driver";
             test -x "$driver";
             timeout -k 10 180 "$driver" mail_update observe "$FIXTURE" >/dev/null 2>&1;
             printf '%s\n' 'effects-checked'
@@ -105,7 +105,7 @@ jobs:
           run: >-
             set -eu;
             printf '%s\n' "$FIXTURE" | grep -Eq '^p1-[a-f0-9]{16}$';
-            driver="/run/orbit-instance-proof/$FIXTURE/driver";
+            driver="/home/orbit/mig-detach/$FIXTURE/driver";
             test -x "$driver";
             timeout -k 10 300 "$driver" mail_update cleanup "$FIXTURE" >/dev/null 2>&1;
             printf '%s\n' 'zero-leftovers'

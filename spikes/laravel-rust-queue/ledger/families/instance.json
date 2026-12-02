@@ -3,7 +3,7 @@
   "family": "instance",
   "branch": "feat/gateway-rust-migration",
   "owner_instance": "mig-instance-shark+deploy+provision",
-  "updated_at": "2026-12-02T23:30:55Z",
+  "updated_at": "2026-12-02T23:41:01Z",
   "operations": {
     "instance.clone": {
       "blockers": [
@@ -49,7 +49,7 @@
     },
     "instance.complete": {
       "blockers": [
-        "Obtain a disposable default from a genuine successful deployment seed retake, then use an enrolled executor on the isolated bus to run an ordinary PHP-engine clone that ends with services=seed. See the Complete proof README for the queue and public cancel sequence.",
+        "The disposable non-web Project and default Create admit through stock HTTP. Execute stock Create and Deploy through a fixture-owned worker on an isolated app-dev placement, then clone its genuine retaken seed through the PHP engine. See the Complete proof README for the placement, queue, and public cancel sequence.",
         "Prove R5 through the ordinary owning-Node POST with the original T3 environment, no Fleet debt, and correlated zero orders, receipts, and product Swamp calls.",
         "Composed completion still requires the guest primitives recorded below and its own paired proof."
       ],
@@ -220,7 +220,7 @@
         "uses_laravel_rust_012": false,
         "uses_orbit_nats": false,
         "verification": [
-          "Focused Git tests passed for pinned host account and worktree flock contention, and paginated commit directory paths with newline and non-UTF-8 bytes."
+          "Focused Git tests passed for the pinned host account, worktree flock contention, stale HEAD and tracked-edit refusal, idempotent checkout, and paginated directory paths with newline and non-UTF-8 bytes."
         ]
       },
       "kind": "instance.deploy",
@@ -336,7 +336,7 @@
     },
     "instance.finalize": {
       "blockers": [
-        "Implement a Git mutation that verifies the expected source branch and commit while publishing the rename. Git 2.53 rejects a combined source deletion and conditional HEAD update on both files and reftable backends.",
+        "Implement a guarded rename that binds HEAD and the expected source commit while preserving the branch config and reflog. Git 2.53 rejects a combined source deletion and conditional HEAD update; libgit2's ref transaction publishes each ref independently without guaranteed ordering.",
         "Build the disposable Conn device/profile and reservation fixture, then prove the ordinary finalize POST in PHP and Rust."
       ],
       "chart": {
@@ -547,8 +547,8 @@
     },
     "instance.php_index": {
       "blockers": [
-        "Complete the scoped Phpactor build action registration and guarded seed promotion/recovery.",
-        "Implement the Gateway orchestration and run the matching Rust proof on a disposable fixture."
+        "Connect the registered Phpactor build, guest reads, guarded snapshot deletion, and activity-only unit actions to a durable Gateway worker with receipt replay and unit resumption.",
+        "Preserve stock seed preparation, workspace cleanliness, and manifest and historical snapshot handling. Run the paired live proof after worker settlement is wired."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:25:56Z",
@@ -562,9 +562,9 @@
       },
       "family": "instance",
       "implementation": {
-        "commit": "0a162fe497",
+        "commit": "90c161f9fc",
         "missing_primitives": [
-          "Register the scoped guest Phpactor index build action and complete guarded seed promotion/recovery."
+          "Verify the remaining stock seed preparation and manifest requirements against the executor catalogue."
         ],
         "rust_modules": [],
         "status": "in_progress",
@@ -834,9 +834,7 @@
       ]
     },
     "instance.server_switch": {
-      "blockers": [
-        "The first Rust attempt timed out before the private worker socket was available. Rust product admission and parity remain unverified."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:23:06Z",
         "approved_by": "delegated-parent",
@@ -844,7 +842,7 @@
         "brief_path": "spikes/laravel-rust-queue/instance-release-power/server-switch-review.md",
         "path": "spikes/laravel-rust-queue/instance-release-power/server-switch.mmd",
         "revision": "phase1-f9f06d2cb1",
-        "scope_notes": "T3-to-Conn deferred selection and running switch, including the physically stopped branch after running admission. The scaffold covers recorded-stopped deferral.",
+        "scope_notes": "T3-to-Conn running switch and deferred selection, including the physically stopped branch after running admission. The paired live proof exercises the running path with idle thread import.",
         "status": "approved"
       },
       "family": "instance",
@@ -854,26 +852,27 @@
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/instance/server_switch.rs"
         ],
-        "status": "in_progress",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": true,
         "verification": [
           "Focused process-tree classification and pinned contract-version parser tests passed.",
           "Serial Gateway switch and signing tests passed (56).",
-          "Stock PHP Swamp proof passed with the original idle T3 thread verified after import, all terminal observations correct, and zero leftovers."
+          "Stock PHP Swamp proof passed with the original idle T3 thread verified after import, all terminal observations correct, and zero leftovers.",
+          "Rust Swamp leg passed against the same Gateway source and image as stock. Four durable mutations and five signed reads settled the equal result with the original thread imported and zero leftovers."
         ]
       },
       "kind": "instance.server_switch",
-      "stage": "in_progress",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "running-switch-imports-idle-thread",
-          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/server_switch/evidence/stock-running.json",
-          "notes": "Stock PHP leg passed. Rust worker startup must be verified before running the candidate leg with the same PHP source revision.",
-          "php_vs_rust_parity": false,
-          "run_id": "aca71e5e-53b2-4e6f-a402-abcb807fc930",
-          "verdict": "planned",
-          "verified_at": null,
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/server_switch/evidence/running-pair.json",
+          "notes": "Both public running-switch operations succeeded with Conn contract 0.1.10. Independent guest observations confirmed the original idle thread after import and matched the recorded runtime, active unit, drop-in and descriptor. Both proof jobs verified cleanup.",
+          "php_vs_rust_parity": true,
+          "run_id": "41702b5c-38b6-435f-9a51-19f71132248f",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:35:57Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/server_switch/proof.yaml"
         }
       ]
