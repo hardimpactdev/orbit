@@ -844,12 +844,19 @@ if (\$mode === 'claim') {
     echo json_encode(['won' => \$res['claimed'], 'status' => \$res['status']]);
 } else {
     \$group = App\Models\Task::topLevel()->findOrFail((int) \$arg2);
+    \$read = [
+        'asleep' => false,
+        'hosts' => [
+            \$nodeId => [
+                'ranges' => new App\Domain\Instances\IsolatedIdRanges([100000, 100000000], []),
+                'containers' => [],
+            ],
+        ],
+    ];
     try {
-        App\Domain\Tasks\TaskNodeCapacity::lock(\$nodeId, static function (App\Models\Node \$node) use (\$group): void {
-            App\Domain\Tasks\TaskNodeCapacity::assertRoom(\$node);
-            \$group->update(['status' => App\Domain\Tasks\TaskGroupStatus::Reserved, 'reserved_at' => now()]);
-        });
-        echo json_encode(['won' => true, 'status' => 'reserved']);
+        Illuminate\Support\Facades\Queue::fake();
+        \$op = App\Domain\Tasks\TaskNodeCapacity::lock(\$nodeId, static fn () => app(App\Domain\Tasks\TaskStart::class)->admitRead(\$group, 'operator', null, \$read));
+        echo json_encode(['won' => true, 'status' => 'reserved', 'operation_id' => \$op->id]);
     } catch (App\Domain\Shared\ResourceOperationException \$e) {
         echo json_encode(['won' => false, 'status' => \$e->errorCode === 'tasks.node_full' ? 'node_full' : \$e->errorCode]);
     }
