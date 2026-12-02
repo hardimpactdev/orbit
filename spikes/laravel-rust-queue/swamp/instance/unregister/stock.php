@@ -104,6 +104,16 @@ if ($argv[1] === 'poll') {
     requireFact($operation->refresh()->status->value === 'succeeded', 'stock Operation did not succeed');
     exit;
 }
+if ($argv[1] === 'verify-queued-fence') {
+    $replay = json_decode(file_get_contents($data.'/queued-replay.json'), true, flags: JSON_THROW_ON_ERROR);
+    $conflict = json_decode(file_get_contents($data.'/conflict.json'), true, flags: JSON_THROW_ON_ERROR);
+    requireFact($operation->kind === 'fleet.peer_dns' && $operation->status->value === 'queued'
+        && $operation->input['peer_configuration_nodes'] === [$operation->node_id]
+        && is_string($operation->lock_key) && $operation->lock_key !== '', 'missing queued peer fence');
+    requireFact($replay['data']['status'] === 'queued' && $replay['data']['id'] === $operation->id, 'queued replay differs');
+    requireFact($conflict['error']['code'] === 'vpn.peer_dns_busy' && Operation::query()->count() === 1, 'overlapping write was not fenced');
+    exit;
+}
 if ($argv[1] === 'run-id') {
     $runId = $operation->state['swamp_run_id'] ?? '';
     requireFact(preg_match('/^[a-f0-9-]{36}$/D', $runId) === 1, 'invalid Swamp run ID');
@@ -167,8 +177,12 @@ if ($scenario === 'peer_dns') {
     $runs = json_decode(file_get_contents($data.'/native-search.json'), true, 512, JSON_THROW_ON_ERROR)['results'];
     requireFact(count($runs) === 1 && $runs[0]['runId'] === $observed['stock_run_id'], 'expected one native run');
     $observed['native_run_count'] = count($runs);
+    requireFact($operation->lock_key === null, 'terminal peer fence still held');
     requireFact($operation->result === ['server' => '10.44.0.1', 'domains' => ['orbit', 'private.test']], 'wrong terminal policy');
     $observed += [
+        'queued_duplicate_refused' => true,
+        'queued_same_key_same_operation' => true,
+        'terminal_fence_released' => true,
         'exact_server_and_domains' => true,
         'terminal_policy' => $operation->result,
         'stale_hook_and_live_policy' => true,

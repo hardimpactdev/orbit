@@ -206,7 +206,8 @@ if ! as_orbit php "$base/stock.php" seed >"$state/seed.log" 2>&1; then
 fi
 progress gateway-http
 launch http as_orbit php -S 127.0.0.1:8080 -t public public/index.php
-launch queue as_orbit php artisan queue:work gateway --queue=operation-starts --sleep=1 --tries=1 --timeout=150
+start_queue() { launch queue as_orbit php artisan queue:work gateway --queue=operation-starts --sleep=1 --tries=1 --timeout=150; }
+if [[ $case_name != peer_dns ]]; then start_queue; fi
 progress gateway-listening
 for _ in {1..50}; do
     if curl -sS --max-time 1 -o /dev/null http://127.0.0.1:8080/ 2>/dev/null; then break; fi
@@ -226,13 +227,19 @@ esac
 submit() {
     as_orbit curl --interface "$caller" --max-time 30 --silent --show-error \
         -o "$1" -w '%{http_code}' -H 'Content-Type: application/json' -H 'Accept: application/json' \
-        -H "Idempotency-Key: ${base##*/}" -d "$body" "http://127.0.0.1:8080/api/v1/$endpoint"
+        -H "Idempotency-Key: ${2:-${base##*/}}" -d "$body" "http://127.0.0.1:8080/api/v1/$endpoint"
 }
 status=$(submit "$state/data/http.json")
 progress "http_status=$status"
 if [[ $status != 202 ]]; then
     php -r '$x=json_decode(file_get_contents($argv[1]),true); echo $x["error"]["code"] ?? "unknown";' "$state/data/http.json" >>"$base/progress"
     exit 1
+fi
+if [[ $case_name == peer_dns ]]; then
+    [[ $(submit "$state/data/queued-replay.json") == 202 ]]
+    [[ $(submit "$state/data/conflict.json" "${base##*/}-different") == 409 ]]
+    as_orbit php "$base/stock.php" verify-queued-fence
+    start_queue
 fi
 poll_status=0
 as_orbit php "$base/stock.php" poll >"$state/poll.log" 2>&1 || poll_status=$?

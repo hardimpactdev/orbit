@@ -18,7 +18,7 @@ case $scenario in
         case_dir="$here/../register"; workflow=instance-register-rust; case_id=$workflow
         proof=proof-rust.yaml
         ;;
-    peer_dns) case_dir="$here/../../fleet/peer_dns"; workflow=stock-fleet-peer-dns; case_id=peer-dns-split-policy ;;
+    peer_dns) revision=$(git rev-parse "${MIG_UNREGISTER_GATEWAY_REVISION:-HEAD}^{commit}"); case_dir="$here/../../fleet/peer_dns"; workflow=stock-fleet-peer-dns; case_id=peer-dns-split-policy ;;
     *) case_dir="$here/../$scenario"; workflow="instance-$scenario-stock"; case_id=$workflow ;;
 esac
 exec 9>/run/lock/mig-instance-fleet-proof.lock
