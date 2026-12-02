@@ -607,6 +607,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T18:12:43.379Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/sync/contract-pair.yaml"
+        },
+        {
+          "case_id": "sync-parent-contract-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/sync/evidence/sync-parent-contract-pair.json",
+          "notes": "Stock PHP and Rust sync contract fixtures passed. Actual signed Git effects and the stock Swamp Operation on an inner app-dev copy remain unverified.",
+          "php_vs_rust_parity": false,
+          "run_id": "b8b0830a-676f-4585-8137-ebc470775e07",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T19:28:44.936Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/sync/contract-pair.yaml"
         }
       ]
     }

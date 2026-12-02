@@ -161,6 +161,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T18:21:24.477Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/executor/gateway-parity/proof.yaml"
+        },
+        {
+          "case_id": "executor-parent-transition-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/executor/gateway-parity/evidence/executor-parent-transition-pair.json",
+          "notes": "PHP and Rust Gateway transitions agreed using fixture receipts. The isolated observer, serving Reverb and dedicated Valkey round trip remains unverified.",
+          "php_vs_rust_parity": false,
+          "run_id": "09ad52cb-65df-451e-ad29-0fd7d51a904c",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T19:41:22.063Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/executor/gateway-parity/proof.yaml"
         }
       ]
     }
