@@ -13,8 +13,9 @@ mod metrics_enable;
 #[cfg(test)]
 mod ai_router_result;
 mod schedule_disable;
-#[cfg(test)]
 mod vault_result;
+mod vault_session;
+mod vault_worker;
 
 use laravel::routing::Routing;
 
@@ -83,6 +84,11 @@ async fn advance_metrics(id: i64, deadline: bool) -> laravel::Result<()> {
 }
 
 pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
+    super::EngineHandler {
+        supports: vault_worker::for_kind,
+        advance: |id, deadline| Box::pin(vault_worker::advance(id, deadline)),
+        on_receipt: |_, _| Box::pin(async { Ok(()) }),
+    },
     super::EngineHandler {
         supports: |kind| kind == "analytics.update",
         advance: |id, deadline| Box::pin(super::receipt_plan::advance(id, deadline)),

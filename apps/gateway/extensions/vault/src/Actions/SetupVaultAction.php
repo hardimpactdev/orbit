@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Orbit\Extensions\Vault\Actions;
 
 use App\Models\Operation;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Orbit\Extensions\Vault\Data\SetupVaultData;
 use Orbit\Extensions\Vault\Domain\VaultSettings;
@@ -17,6 +18,13 @@ final readonly class SetupVaultAction
 
     public function execute(SetupVaultData $data): Operation
     {
+        $local = $this->operations->supportsLocal('setup');
+
+        return DB::transaction(fn (): Operation => $this->admit($data, $local));
+    }
+
+    private function admit(SetupVaultData $data, bool $local): Operation
+    {
         $existing = $this->settings->configuration();
 
         return $this->operations->execute('setup', [
@@ -26,6 +34,6 @@ final readonly class SetupVaultAction
             'organization' => $data->organization, 'collection' => $data->collection,
             'previous' => $existing === null ? null : ['organization_id' => $existing->organizationId, 'collection_id' => $existing->collectionId],
             'published' => VaultItem::query()->exists(),
-        ]);
+        ], local: $local);
     }
 }

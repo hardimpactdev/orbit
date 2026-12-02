@@ -20,6 +20,8 @@ final readonly class RustLocalOperation
 
     public const string MetricsCredentialReset = 'metrics.credentials_reset';
 
+    public const array VaultKinds = ['vault.setup', 'vault.sync'];
+
     public const array MetricsKinds = ['metrics.exporter_enable', 'metrics.exporter_disable'];
 
     private const int NudgeGraceMs = 30_000;
@@ -30,13 +32,13 @@ final readonly class RustLocalOperation
      * @param  array<string, mixed>  $input
      * @param  array<string, mixed>  $plan
      */
-    public function admit(string $kind, string $targetType, int $targetId, int $nodeId, array $input, string $requestId, string $name, array $plan, ?string $lockKey = null): Operation
+    public function admit(string $kind, string $targetType, int $targetId, int $nodeId, array $input, ?string $requestId, string $name, array $plan, ?string $lockKey = null, string $trigger = 'operator'): Operation
     {
         if (DB::transactionLevel() === 0) {
             throw new LogicException('A local Operation requires an admission transaction.');
         }
         app(DirectOperation::class)->writer($kind);
-        $operation = $this->store->create($kind, $targetType, $targetId, $nodeId, $input, 'operator', $requestId, lockKey: $lockKey, prepareNativeStart: false);
+        $operation = $this->store->create($kind, $targetType, $targetId, $nodeId, $input, $trigger, $requestId, lockKey: $lockKey, prepareNativeStart: false);
         if (! $operation->wasRecentlyCreated) {
             return $operation;
         }
@@ -78,10 +80,24 @@ final readonly class RustLocalOperation
         $valid = match ($engine['local_plan'] ?? null) {
             self::MetricsExporter => self::ownsMetricsExporter($operation, $engine['observed_preference'] ?? null),
             self::MetricsCredentialReset => self::ownsMetricsCredentialReset($operation, $engine['source'] ?? null),
+            'vault.setup.r1', 'vault.sync.r1' => self::ownsVault($operation, $engine),
             default => false,
         };
 
         return $valid ? ['deadline_ms' => $engine['deadline_ms'], 'budget_seconds' => $engine['budget_seconds'], 'start_pending' => $engine['start_pending']] : null;
+    }
+
+    /** @param array<string,mixed> $engine */
+    private static function ownsVault(Operation $operation, array $engine): bool
+    {
+        $fence = OperationStore::lockKey('vault', $operation->target_id);
+
+        return in_array($operation->kind, self::VaultKinds, true) && $operation->operation_version === 1
+            && $operation->parent_operation_id === null && $operation->target_type === 'vault'
+            && $operation->node_id === $operation->target_id && $engine['local_plan'] === $operation->kind.'.r1'
+            && ($operation->status->terminal() || $operation->lock_key === $fence)
+            && ($engine['receipt_plan']['kind'] ?? null) === $operation->kind
+            && ($engine['receipt_plan']['fence'] ?? null) === $fence;
     }
 
     private static function ownsMetricsCredentialReset(Operation $operation, mixed $source): bool
