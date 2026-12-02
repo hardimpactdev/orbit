@@ -1,6 +1,6 @@
 sequenceDiagram
   %% Optimized R1. PHP and Existing reference e41b21770bcdcebab1299b8476b61246484a48c5. One ordinary published Database item.
-  %% status: draft
+  %% status: approved
   %% command: vault:sync
   %% kind: vault.sync
   autonumber
@@ -52,7 +52,7 @@ sequenceDiagram
     SW-->>GW: Return verified ledger<br/>backend=synced
     %%> Result:
     %%> - Validate row lengths and unique sources, commit the ledger and verification timestamps, and succeed under the fence.
-  else A stage fails or is stopped
+  else A stage fails, is cancelled or expires
     SW--xGW: Return safe failure<br/>ledger stays in force
     %%> Result:
     %%> - Keep the existing ledger, record the safe error on failure and reconcile outstanding effects under the bound owner.

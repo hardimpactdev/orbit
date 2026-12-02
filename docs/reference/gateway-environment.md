@@ -16,6 +16,10 @@ covers:
 
 The Gateway is a Laravel application that reads its settings from a `.env` file. This page documents the Gateway's own environment file; [Instance environment variables](/reference/environment-variables) covers `.env` files managed for Instances.
 
+## Rust development sockets
+
+`ORBIT_RUST_FIREWALL_SOCKET` and `ORBIT_RUST_ACTIVITY_SOCKET` select private listeners for those public API families. `ORBIT_RUST_ENGINE_SOCKET` identifies the worker for persisted Rust-owned Operations. By default all three are empty. [Rust development worker](/reference/gateway-engine#rust-development-worker)
+
 ## Where the file lives
 
 The environment file path depends on how the Gateway is deployed:

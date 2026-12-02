@@ -1,5 +1,13 @@
 # Process Create R3: install a fresh stopped host unit
 
+## Phase 1 review against `f9f06d2cb1917ed750371897a5805e0af5b797fe`
+
+Stopped Node-owned systemd Process with absent unit and no private environment.
+
+- Explicit host daemon-reload at the post-apply activation boundary even when the manager reports all files clean.
+
+The capability check occurs before candidate admission and before mutating the fixture. The stock PHP owner retains start, terminal selection, cancellation and timeout. A future candidate must bind its owner before start and settle late receipts against the bound owner and terminal state.
+
 **Ready for parent design review. Candidate selection remains blocked on the post-apply reload.** On the selected fresh host, #4463 can load a newly published unit omitted from the manager's listing. Once apply has left the unit loaded, disabled and inactive, PHP still issues a second daemon-reload for pending activation. The landed manager action can return zero on precisely that state. [R3 chart](create-r3.mmd) · [Prior chart](create.mmd) · [Prior review and shared installer trace](create-review.md)
 
 ## Two reload obligations

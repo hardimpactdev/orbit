@@ -24,6 +24,33 @@ if (is_string($configuredHome) && $configuredHome !== '') {
 $gatewayPath = static fn (string $path): string => str_starts_with($path, '/') ? $path : base_path($path);
 
 return [
+    'rust_family_sockets' => [
+        'activity' => env('ORBIT_RUST_ACTIVITY_SOCKET', ''),
+        'firewall' => env('ORBIT_RUST_FIREWALL_SOCKET', ''),
+        'database' => env('ORBIT_RUST_DATABASE_SOCKET', ''),
+        'database_server' => env('ORBIT_RUST_DATABASE_SERVER_SOCKET', ''),
+        'database_user' => env('ORBIT_RUST_DATABASE_USER_SOCKET', ''),
+        'cluster' => env('ORBIT_RUST_CLUSTER_SOCKET', ''),
+        'tool' => env('ORBIT_RUST_TOOL_SOCKET', ''),
+        'node' => env('ORBIT_RUST_NODE_SOCKET', ''),
+        'conn' => env('ORBIT_RUST_CONN_SOCKET', ''),
+        'project' => env('ORBIT_RUST_PROJECT_SOCKET', ''),
+        'tasks' => env('ORBIT_RUST_TASKS_SOCKET', ''),
+        'proof' => env('ORBIT_RUST_PROOF_SOCKET', ''),
+        'executor' => env('ORBIT_RUST_EXECUTOR_SOCKET', ''),
+        'instance' => env('ORBIT_RUST_INSTANCE_SOCKET', ''),
+        'fleet' => env('ORBIT_RUST_FLEET_SOCKET', ''),
+        'gateway' => env('ORBIT_RUST_GATEWAY_SOCKET', ''),
+        'process' => env('ORBIT_RUST_PROCESS_SOCKET', ''),
+        'schedule' => env('ORBIT_RUST_SCHEDULE_SOCKET', ''),
+        'route' => env('ORBIT_RUST_ROUTE_SOCKET', ''),
+        'websocket' => env('ORBIT_RUST_WEBSOCKET_SOCKET', ''),
+        'analytics' => env('ORBIT_RUST_ANALYTICS_SOCKET', ''),
+        'metrics' => env('ORBIT_RUST_METRICS_SOCKET', ''),
+        'vault' => env('ORBIT_RUST_VAULT_SOCKET', ''),
+        'ai_router' => env('ORBIT_RUST_AI_ROUTER_SOCKET', ''),
+    ],
+    'rust_engine_socket' => env('ORBIT_RUST_ENGINE_SOCKET', ''),
     'recipe_snapshot_cache' => env('ORBIT_RECIPE_SNAPSHOT_CACHE'),
     'ssh_mux_directory' => env('ORBIT_GATEWAY_SSH_MUX'),
     // Set by the Gateway release container runtime. A container Gateway decides serving from the host inventory.

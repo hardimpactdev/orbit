@@ -5,6 +5,7 @@ declare(strict_types=1);
 use App\Http\Middleware\RequireActiveWireGuardPeer;
 use App\Http\Middleware\RequireEnabledExtension;
 use App\Http\Middleware\RequireNodeAccess;
+use App\Http\Middleware\RouteRustFamily;
 use Illuminate\Support\Facades\Route;
 use Orbit\Extensions\Vault\Http\Controllers\VaultController;
 
@@ -12,6 +13,7 @@ Route::middleware([
     'api',
     RequireActiveWireGuardPeer::class,
     RequireNodeAccess::class,
+    RouteRustFamily::class.':vault',
     RequireEnabledExtension::class.':vault',
 ])->prefix('api/v1')->group(function (): void {
     Route::get('vault', [VaultController::class, 'status'])->name('vault:status');

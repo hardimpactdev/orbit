@@ -1,5 +1,15 @@
 # Remove a loaded host systemd Process
 
+## Phase 1 review against `f9f06d2cb1917ed750371897a5805e0af5b797fe`
+
+Remove an active enabled unreferenced Node-owned systemd Process, preserving the failed-cache guard.
+
+- Two independent successful reads of the full unloaded-unit state, including both PIDs, cgroup and job.
+
+The capability check occurs before candidate admission and before mutating the fixture. The stock PHP owner retains start, terminal selection, cancellation and timeout. A future candidate must bind its owner before start and settle late receipts against the bound owner and terminal state.
+
+The success projection deletes the Process once. Failure retains its removing status. The reset-failed primitive cannot replace either observation.
+
 Draft for parent review, then Nick. The ordinary DELETE removes the unit and its private directory, verifies runtime and boot removal, and only then deletes the Gateway row. [Raw destroy chart](destroy.mmd)
 
 ## Signed executor proposal

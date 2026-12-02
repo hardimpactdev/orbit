@@ -25,8 +25,9 @@ final readonly class RecordBroadcast implements ShouldBroadcastNow
         public int|string $id,
         public array $data,
         public string $channel = 'orbit',
+        ?DateTimeInterface $at = null,
     ) {
-        $this->at = Carbon::now()->format(DateTimeInterface::ATOM);
+        $this->at = ($at ?? Carbon::now())->format(DateTimeInterface::ATOM);
     }
 
     /** @return list<Channel> */

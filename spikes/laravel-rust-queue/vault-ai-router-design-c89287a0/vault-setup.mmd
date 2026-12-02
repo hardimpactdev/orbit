@@ -1,6 +1,6 @@
 sequenceDiagram
   %% Optimized R1. PHP and Existing reference e41b21770bcdcebab1299b8476b61246484a48c5. First-time setup against a private collection.
-  %% status: draft
+  %% status: approved
   %% command: vault:setup
   %% kind: vault.setup
   autonumber
@@ -43,7 +43,7 @@ sequenceDiagram
     SW-->>GW: Return safe account facts<br/>backend=configured
     %%> Result:
     %%> - Commit encrypted settings and verified metadata, reset verification and succeed. The next eligible minute tick can admit vault.sync.
-  else A stage fails or is stopped
+  else A stage fails, is cancelled or expires
     SW--xGW: Return safe failure<br/>keep prior configuration
     %%> Result:
     %%> - Preserve existing settings and settle any probe through its saved identity. Release the fence after settlement.
