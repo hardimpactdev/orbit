@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-02T20:43:02Z",
+  "updated_at": "2026-12-02T20:49:05Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -10,22 +10,22 @@
     "passed_swamp_baselines": 79,
     "active_instances": 6,
     "running_subagents": 8,
-    "in_progress_families_count": 14,
-    "in_progress_operations_count": 37
+    "in_progress_families_count": 16,
+    "in_progress_operations_count": 35
   },
   "instances": [
     {
       "name": "mig-core-ops-sabre",
       "instance_id": 4262,
       "branch": "migration/core-ops",
-      "head_sha": "fa03bf7def",
+      "head_sha": "5e43222a25",
       "env_id": "c094e895-c59e-4ec0-bf85-76e9dccc4470",
       "thread_id": "orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "status": "running",
       "coordinator_run_status": "running",
       "root_disk_pct": "11%",
-      "inner_pool_pct": "64%",
+      "inner_pool_pct": "57%",
       "owned_families": [
         "firewall",
         "route",
@@ -36,28 +36,31 @@
         "ai_router"
       ],
       "active_families": [
+        "firewall",
+        "route",
+        "websocket",
+        "analytics",
+        "metrics",
         "vault",
-        "metrics"
+        "ai_router"
       ],
-      "active_operations": [
-        "vault.setup"
-      ],
+      "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 0,
-      "summary": "eway` still inherited the old proxy, so I passed Sabre\u2019s working proxy to fixture setup. The isolated Gateway, Grafana, and Swamp services use loopback for the proof. The guarded Metrics removal receipt path is committed, and the Vault worker work has started."
+      "summary": " `200`, protected credential promotion, keyed replay, and zero leftovers. I committed the harness and evidence as `5e43222a25`. The serial Gateway task checks passed, and the executor catalogue check still needs the two rows in the excluded documentation file."
     },
     {
       "name": "mig-process-schedule",
       "instance_id": 4264,
       "branch": "migration/process-schedule",
-      "head_sha": "5bb6b9153f",
+      "head_sha": "95768dfb6e",
       "env_id": "fffc849a-b5c9-4e20-96cc-2f2233f694f5",
       "thread_id": "orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
       "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
       "status": "running",
       "coordinator_run_status": "running",
       "root_disk_pct": "24%",
-      "inner_pool_pct": "57%",
+      "inner_pool_pct": "58%",
       "owned_families": [
         "process",
         "schedule"
@@ -115,14 +118,14 @@
       "name": "mig-database",
       "instance_id": 4254,
       "branch": "migration/database",
-      "head_sha": "b8e1b25aaa",
+      "head_sha": "f025120d05",
       "env_id": "d7130e52-434e-4969-9afa-db2788c66ac6",
       "thread_id": "orch-d51eedf9-c261-4748-8f14-95ddfb6ffd4e",
       "thread_url": "conn://thread/d7130e52-434e-4969-9afa-db2788c66ac6/orch-d51eedf9-c261-4748-8f14-95ddfb6ffd4e",
       "status": "running",
-      "coordinator_run_status": "completed",
-      "root_disk_pct": "60%",
-      "inner_pool_pct": "62%",
+      "coordinator_run_status": "running",
+      "root_disk_pct": "63%",
+      "inner_pool_pct": "63%",
       "owned_families": [
         "database",
         "database_server",
@@ -130,13 +133,11 @@
       ],
       "active_families": [
         "database",
-        "database_user",
-        "database_server"
+        "database_user"
       ],
       "active_operations": [
         "database.create",
-        "database_user.create",
-        "database_server.create"
+        "database_user.create"
       ],
       "running_subagents": [
         {
@@ -151,23 +152,10 @@
             "database.create",
             "database_user.create"
           ]
-        },
-        {
-          "id": "node:delegated-task:command:mcp:bf5ace24-baf9-4d44-850d-8d8db9785bca:delegate-task:7d254b24-a065-478d-acd3-5b98d18a5617",
-          "title": "Wave 6 Valkey database server creation",
-          "status": "running",
-          "families": [
-            "database",
-            "database_server"
-          ],
-          "operations": [
-            "database.create",
-            "database_server.create"
-          ]
         }
       ],
-      "completed_subagents_count": 13,
-      "summary": "two Wave 6 worktrees are active, covering PostgreSQL user creation and Valkey server creation. Both are using the two-job and two-thread limits, serial Pest, and disposable nested-fleet fixtures. Starting disk usage was 50% on `/` and 62% on `/srv/inner-pool`."
+      "completed_subagents_count": 14,
+      "summary": "The Valkey server-creation proof passed with seven signed receipts and clean teardown. I\u2019ll merge it and promote the approved fresh private Valkey scope in the ledger."
     },
     {
       "name": "mig-node-tool",
@@ -179,8 +167,8 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "status": "running",
       "coordinator_run_status": "completed",
-      "root_disk_pct": "69%",
-      "inner_pool_pct": "64%",
+      "root_disk_pct": "71%",
+      "inner_pool_pct": "61%",
       "owned_families": [
         "cluster",
         "tool",
@@ -243,14 +231,14 @@
       "name": "mig-conn-tasks",
       "instance_id": 4256,
       "branch": "migration/conn-tasks",
-      "head_sha": "c4710d8cc5",
+      "head_sha": "d048d8816b",
       "env_id": "01029dfc-7403-41a9-a0bd-b9fcb851a92a",
       "thread_id": "orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "status": "running",
       "coordinator_run_status": "completed",
-      "root_disk_pct": "47%",
-      "inner_pool_pct": "59%",
+      "root_disk_pct": "49%",
+      "inner_pool_pct": "60%",
       "owned_families": [
         "conn",
         "project",
@@ -259,37 +247,13 @@
         "executor"
       ],
       "active_families": [
-        "conn",
         "proof"
       ],
       "active_operations": [
-        "conn.environment_renew",
-        "conn.environment_restart",
-        "conn.launch",
-        "conn.launch_dispatch",
-        "conn.launch_inspect",
         "proof.command",
         "proof.verify"
       ],
       "running_subagents": [
-        {
-          "id": "node:delegated-task:command:mcp:23e2f2d1-7d9a-4130-bd8f-3beba13f629e:delegate-task:c9b8869b-96b9-4761-98e7-1f71831920ef",
-          "title": "Wave 8 A \u00b7 Conn renewal and restart end-to-end proofs",
-          "status": "running",
-          "families": [
-            "conn",
-            "proof"
-          ],
-          "operations": [
-            "conn.environment_renew",
-            "conn.environment_restart",
-            "conn.launch",
-            "conn.launch_dispatch",
-            "conn.launch_inspect",
-            "proof.command",
-            "proof.verify"
-          ]
-        },
         {
           "id": "node:delegated-task:command:mcp:23e2f2d1-7d9a-4130-bd8f-3beba13f629e:delegate-task:7901e8c5-5602-4e9c-9366-22fee455f991",
           "title": "Wave 8 B follow-through \u00b7 Provision disposable proof fixtures",
@@ -303,8 +267,8 @@
           ]
         }
       ],
-      "completed_subagents_count": 29,
-      "summary": ":23e2f2d1-7d9a-4130-bd8f-3beba13f629e:delegate-task:7901e8c5-5602-4e9c-9366-22fee455f991) to provision and exercise the live pairs. With the Conn slice still running, this keeps concurrency at two. Disk usage is **47%** on `/` and **57%** on `/srv/inner-pool`."
+      "completed_subagents_count": 31,
+      "summary": "The focused locked rerun passed the runtime reads, guest-process invocation binding, and executor capability checks. Conn renewal and restart remain `implemented` pending end-to-end Gateway and JetStream parity."
     },
     {
       "name": "mig-instance-fleet",
@@ -315,8 +279,8 @@
       "thread_id": "orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "status": "running",
-      "coordinator_run_status": "running",
-      "root_disk_pct": "59%",
+      "coordinator_run_status": "completed",
+      "root_disk_pct": "62%",
       "inner_pool_pct": "56%",
       "owned_families": [
         "instance",
@@ -325,39 +289,67 @@
       ],
       "active_families": [
         "instance",
-        "fleet",
-        "gateway"
+        "fleet"
       ],
-      "active_operations": [],
-      "running_subagents": [],
+      "active_operations": [
+        "instance.destroy",
+        "instance.fleet",
+        "fleet.reboot"
+      ],
+      "running_subagents": [
+        {
+          "id": "node:delegated-task:command:mcp:87e71e15-8435-456f-8e25-0161856e9c0a:delegate-task:3c48183d-b849-4ae5-9e35-ecda2920f1c7",
+          "title": "Wave 7 \u2014 Instance Destroy and Fleet readiness",
+          "status": "running",
+          "families": [
+            "instance",
+            "fleet"
+          ],
+          "operations": [
+            "instance.destroy",
+            "instance.fleet"
+          ]
+        },
+        {
+          "id": "node:delegated-task:command:mcp:87e71e15-8435-456f-8e25-0161856e9c0a:delegate-task:89f6c450-2376-40c1-824f-23177800e509",
+          "title": "Wave 7 \u2014 Held Fleet Reboot assessment",
+          "status": "running",
+          "families": [
+            "fleet"
+          ],
+          "operations": [
+            "fleet.reboot"
+          ]
+        }
+      ],
       "completed_subagents_count": 22,
-      "summary": "I\u2019ll fast-forward to `aeabf1f6fa`, verify the resource limits, and use the migration skill to brief two worktrees on the three zero-missing-primitive operations."
+      "summary": "d:mcp:87e71e15-8435-456f-8e25-0161856e9c0a:delegate-task:89f6c450-2376-40c1-824f-23177800e509)  Each passing operation will be committed separately after both live Swamp legs and zero-leftover cleanup are verified. Finalize and Gateway Release remain deferred."
     }
   ],
   "in_progress_families": {
-    "conn": {
-      "instance": "mig-conn-tasks",
-      "branch": "migration/conn-tasks",
-      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
-      "activity": "Wave 8 A \u00b7 Conn renewal and restart end-to-end proofs",
+    "ai_router": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
       "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
+      "updated_at": "2026-12-02T20:49:05Z"
+    },
+    "analytics": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
+      "status": "running",
+      "updated_at": "2026-12-02T20:49:05Z"
     },
     "database": {
       "instance": "mig-database",
       "branch": "migration/database",
       "thread_url": "conn://thread/d7130e52-434e-4969-9afa-db2788c66ac6/orch-d51eedf9-c261-4748-8f14-95ddfb6ffd4e",
-      "activity": "Wave 6 Valkey database server creation",
+      "activity": "Wave 6 PostgreSQL user creation",
       "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
-    },
-    "database_server": {
-      "instance": "mig-database",
-      "branch": "migration/database",
-      "thread_url": "conn://thread/d7130e52-434e-4969-9afa-db2788c66ac6/orch-d51eedf9-c261-4748-8f14-95ddfb6ffd4e",
-      "activity": "Wave 6 Valkey database server creation",
-      "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
+      "updated_at": "2026-12-02T20:49:05Z"
     },
     "database_user": {
       "instance": "mig-database",
@@ -365,31 +357,31 @@
       "thread_url": "conn://thread/d7130e52-434e-4969-9afa-db2788c66ac6/orch-d51eedf9-c261-4748-8f14-95ddfb6ffd4e",
       "activity": "Wave 6 PostgreSQL user creation",
       "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
+      "updated_at": "2026-12-02T20:49:05Z"
+    },
+    "firewall": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
+      "status": "running",
+      "updated_at": "2026-12-02T20:49:05Z"
     },
     "fleet": {
       "instance": "mig-instance-fleet",
       "branch": "migration/instance-fleet",
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
-      "activity": "Coordinator active on migration/instance-fleet",
+      "activity": "Wave 7 \u2014 Held Fleet Reboot assessment",
       "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
-    },
-    "gateway": {
-      "instance": "mig-instance-fleet",
-      "branch": "migration/instance-fleet",
-      "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
-      "activity": "Coordinator active on migration/instance-fleet",
-      "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
+      "updated_at": "2026-12-02T20:49:05Z"
     },
     "instance": {
       "instance": "mig-instance-fleet",
       "branch": "migration/instance-fleet",
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
-      "activity": "Coordinator active on migration/instance-fleet",
+      "activity": "Wave 7 \u2014 Instance Destroy and Fleet readiness",
       "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
+      "updated_at": "2026-12-02T20:49:05Z"
     },
     "metrics": {
       "instance": "mig-core-ops-sabre",
@@ -397,7 +389,7 @@
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "activity": "Coordinator active on migration/core-ops",
       "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
+      "updated_at": "2026-12-02T20:49:05Z"
     },
     "node": {
       "instance": "mig-node-tool",
@@ -405,7 +397,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 8 \u2014 Base Inventory and SSH Access proofs",
       "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
+      "updated_at": "2026-12-02T20:49:05Z"
     },
     "process": {
       "instance": "mig-process-schedule",
@@ -413,7 +405,7 @@
       "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
       "activity": "/root/process",
       "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
+      "updated_at": "2026-12-02T20:49:05Z"
     },
     "proof": {
       "instance": "mig-conn-tasks",
@@ -421,7 +413,15 @@
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "activity": "Wave 8 B follow-through \u00b7 Provision disposable proof fixtures",
       "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
+      "updated_at": "2026-12-02T20:49:05Z"
+    },
+    "route": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
+      "status": "running",
+      "updated_at": "2026-12-02T20:49:05Z"
     },
     "schedule": {
       "instance": "mig-process-schedule",
@@ -429,7 +429,7 @@
       "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
       "activity": "/root/schedule",
       "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
+      "updated_at": "2026-12-02T20:49:05Z"
     },
     "tool": {
       "instance": "mig-node-tool",
@@ -437,7 +437,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 8 \u2014 Tool package lifecycle proofs",
       "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
+      "updated_at": "2026-12-02T20:49:05Z"
     },
     "vault": {
       "instance": "mig-core-ops-sabre",
@@ -445,7 +445,15 @@
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "activity": "Coordinator active on migration/core-ops",
       "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
+      "updated_at": "2026-12-02T20:49:05Z"
+    },
+    "websocket": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
+      "status": "running",
+      "updated_at": "2026-12-02T20:49:05Z"
     }
   },
   "in_progress_operations": {
@@ -463,68 +471,21 @@
       "activity": "Active in ledger",
       "status": "in_progress"
     },
-    "conn.environment_renew": {
-      "instance": "mig-conn-tasks",
-      "family": "conn",
-      "branch": "migration/conn-tasks",
-      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
-      "activity": "Wave 8 A \u00b7 Conn renewal and restart end-to-end proofs",
-      "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
-    },
-    "conn.environment_restart": {
-      "instance": "mig-conn-tasks",
-      "family": "conn",
-      "branch": "migration/conn-tasks",
-      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
-      "activity": "Wave 8 A \u00b7 Conn renewal and restart end-to-end proofs",
-      "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
-    },
-    "conn.launch": {
-      "instance": "mig-conn-tasks",
-      "family": "conn",
-      "branch": "migration/conn-tasks",
-      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
-      "activity": "Wave 8 A \u00b7 Conn renewal and restart end-to-end proofs",
-      "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
-    },
-    "conn.launch_dispatch": {
-      "instance": "mig-conn-tasks",
-      "family": "conn",
-      "branch": "migration/conn-tasks",
-      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
-      "activity": "Wave 8 A \u00b7 Conn renewal and restart end-to-end proofs",
-      "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
-    },
-    "conn.launch_inspect": {
-      "instance": "mig-conn-tasks",
-      "family": "conn",
-      "branch": "migration/conn-tasks",
-      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
-      "activity": "Wave 8 A \u00b7 Conn renewal and restart end-to-end proofs",
-      "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
-    },
     "database.create": {
       "instance": "mig-database",
       "family": "database",
       "branch": "migration/database",
       "thread_url": "conn://thread/d7130e52-434e-4969-9afa-db2788c66ac6/orch-d51eedf9-c261-4748-8f14-95ddfb6ffd4e",
-      "activity": "Wave 6 Valkey database server creation",
+      "activity": "Wave 6 PostgreSQL user creation",
       "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
+      "updated_at": "2026-12-02T20:49:05Z"
     },
     "database_server.create": {
       "instance": "mig-database",
       "family": "database_server",
       "branch": "migration/database",
-      "thread_url": "conn://thread/d7130e52-434e-4969-9afa-db2788c66ac6/orch-d51eedf9-c261-4748-8f14-95ddfb6ffd4e",
-      "activity": "Wave 6 Valkey database server creation",
-      "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
+      "activity": "Active in ledger",
+      "status": "in_progress"
     },
     "database_user.create": {
       "instance": "mig-database",
@@ -533,7 +494,7 @@
       "thread_url": "conn://thread/d7130e52-434e-4969-9afa-db2788c66ac6/orch-d51eedf9-c261-4748-8f14-95ddfb6ffd4e",
       "activity": "Wave 6 PostgreSQL user creation",
       "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
+      "updated_at": "2026-12-02T20:49:05Z"
     },
     "executor.power_proof": {
       "instance": "mig-conn-tasks",
@@ -549,12 +510,39 @@
       "activity": "Active in ledger",
       "status": "in_progress"
     },
+    "fleet.reboot": {
+      "instance": "mig-instance-fleet",
+      "family": "fleet",
+      "branch": "migration/instance-fleet",
+      "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
+      "activity": "Wave 7 \u2014 Held Fleet Reboot assessment",
+      "status": "running",
+      "updated_at": "2026-12-02T20:49:05Z"
+    },
     "instance.complete": {
       "instance": "mig-instance-fleet",
       "family": "instance",
       "branch": "migration/instance-fleet",
       "activity": "Active in ledger",
       "status": "in_progress"
+    },
+    "instance.destroy": {
+      "instance": "mig-instance-fleet",
+      "family": "instance",
+      "branch": "migration/instance-fleet",
+      "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
+      "activity": "Wave 7 \u2014 Instance Destroy and Fleet readiness",
+      "status": "running",
+      "updated_at": "2026-12-02T20:49:05Z"
+    },
+    "instance.fleet": {
+      "instance": "mig-instance-fleet",
+      "family": "instance",
+      "branch": "migration/instance-fleet",
+      "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
+      "activity": "Wave 7 \u2014 Instance Destroy and Fleet readiness",
+      "status": "running",
+      "updated_at": "2026-12-02T20:49:05Z"
     },
     "node.add": {
       "instance": "mig-node-tool",
@@ -563,7 +551,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 8 \u2014 Base Inventory and SSH Access proofs",
       "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
+      "updated_at": "2026-12-02T20:49:05Z"
     },
     "node.agent_rekey": {
       "instance": "mig-node-tool",
@@ -572,7 +560,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 8 \u2014 Base Inventory and SSH Access proofs",
       "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
+      "updated_at": "2026-12-02T20:49:05Z"
     },
     "node.base_inventory": {
       "instance": "mig-node-tool",
@@ -581,7 +569,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 8 \u2014 Base Inventory and SSH Access proofs",
       "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
+      "updated_at": "2026-12-02T20:49:05Z"
     },
     "node.converge": {
       "instance": "mig-node-tool",
@@ -590,7 +578,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 8 \u2014 Base Inventory and SSH Access proofs",
       "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
+      "updated_at": "2026-12-02T20:49:05Z"
     },
     "node.remove": {
       "instance": "mig-node-tool",
@@ -599,7 +587,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 8 \u2014 Base Inventory and SSH Access proofs",
       "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
+      "updated_at": "2026-12-02T20:49:05Z"
     },
     "node.role_relocate": {
       "instance": "mig-node-tool",
@@ -608,7 +596,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 8 \u2014 Base Inventory and SSH Access proofs",
       "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
+      "updated_at": "2026-12-02T20:49:05Z"
     },
     "node.ssh_access_converge": {
       "instance": "mig-node-tool",
@@ -617,7 +605,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 8 \u2014 Base Inventory and SSH Access proofs",
       "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
+      "updated_at": "2026-12-02T20:49:05Z"
     },
     "process.create": {
       "instance": "mig-process-schedule",
@@ -626,7 +614,7 @@
       "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
       "activity": "/root/process",
       "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
+      "updated_at": "2026-12-02T20:49:05Z"
     },
     "process.destroy": {
       "instance": "mig-process-schedule",
@@ -635,7 +623,7 @@
       "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
       "activity": "/root/process",
       "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
+      "updated_at": "2026-12-02T20:49:05Z"
     },
     "process.install_instance_definitions": {
       "instance": "mig-process-schedule",
@@ -644,7 +632,7 @@
       "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
       "activity": "/root/process",
       "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
+      "updated_at": "2026-12-02T20:49:05Z"
     },
     "process.update": {
       "instance": "mig-process-schedule",
@@ -653,7 +641,7 @@
       "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
       "activity": "/root/process",
       "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
+      "updated_at": "2026-12-02T20:49:05Z"
     },
     "process.upgrade": {
       "instance": "mig-process-schedule",
@@ -662,7 +650,7 @@
       "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
       "activity": "/root/process",
       "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
+      "updated_at": "2026-12-02T20:49:05Z"
     },
     "proof.command": {
       "instance": "mig-conn-tasks",
@@ -671,7 +659,7 @@
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "activity": "Wave 8 B follow-through \u00b7 Provision disposable proof fixtures",
       "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
+      "updated_at": "2026-12-02T20:49:05Z"
     },
     "proof.verify": {
       "instance": "mig-conn-tasks",
@@ -680,7 +668,7 @@
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "activity": "Wave 8 B follow-through \u00b7 Provision disposable proof fixtures",
       "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
+      "updated_at": "2026-12-02T20:49:05Z"
     },
     "schedule.create": {
       "instance": "mig-process-schedule",
@@ -689,7 +677,7 @@
       "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
       "activity": "/root/schedule",
       "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
+      "updated_at": "2026-12-02T20:49:05Z"
     },
     "schedule.destroy": {
       "instance": "mig-process-schedule",
@@ -698,7 +686,7 @@
       "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
       "activity": "/root/schedule",
       "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
+      "updated_at": "2026-12-02T20:49:05Z"
     },
     "schedule.install_instance_definitions": {
       "instance": "mig-process-schedule",
@@ -707,7 +695,7 @@
       "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
       "activity": "/root/schedule",
       "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
+      "updated_at": "2026-12-02T20:49:05Z"
     },
     "schedule.run": {
       "instance": "mig-process-schedule",
@@ -716,7 +704,7 @@
       "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
       "activity": "/root/schedule",
       "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
+      "updated_at": "2026-12-02T20:49:05Z"
     },
     "tool.converge": {
       "instance": "mig-node-tool",
@@ -725,7 +713,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 8 \u2014 Tool package lifecycle proofs",
       "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
+      "updated_at": "2026-12-02T20:49:05Z"
     },
     "tool.install": {
       "instance": "mig-node-tool",
@@ -734,7 +722,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 8 \u2014 Tool package lifecycle proofs",
       "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
+      "updated_at": "2026-12-02T20:49:05Z"
     },
     "tool.remove": {
       "instance": "mig-node-tool",
@@ -743,7 +731,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 8 \u2014 Tool package lifecycle proofs",
       "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
+      "updated_at": "2026-12-02T20:49:05Z"
     },
     "tool.update": {
       "instance": "mig-node-tool",
@@ -752,7 +740,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 8 \u2014 Tool package lifecycle proofs",
       "status": "running",
-      "updated_at": "2026-12-02T20:43:02Z"
+      "updated_at": "2026-12-02T20:49:05Z"
     },
     "vault.setup": {
       "instance": "mig-core-ops-sabre",
