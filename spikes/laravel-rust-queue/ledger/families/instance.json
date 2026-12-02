@@ -3,7 +3,7 @@
   "family": "instance",
   "branch": "feat/gateway-rust-migration",
   "owner_instance": "mig-instance-shark+deploy+provision",
-  "updated_at": "2026-12-02T22:50:46Z",
+  "updated_at": "2026-12-02T23:00:47Z",
   "operations": {
     "instance.clone": {
       "blockers": [
@@ -361,8 +361,8 @@
     },
     "instance.fleet": {
       "blockers": [
-        "The disposable fixture driver must be implemented and staged under the shared fleet lock.",
-        "Gateway receipt-header forwarding and checked PHP settlement are pending. A Swamp-free lifecycle requires a Start binding."
+        "Register the Fleet worker, advertise its plan, and retain Nats-Msg-Id in the shared Rust receipt wrapper.",
+        "Build the disposable clone_fleet fixture with a ready nested default seed and managed tunnel. Run the paired public create and background Fleet proof."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:27:43Z",
@@ -376,15 +376,18 @@
       },
       "family": "instance",
       "implementation": {
-        "commit": null,
+        "commit": "116f1f1364",
         "missing_primitives": [],
-        "rust_modules": [],
-        "status": "not_started",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/instance_fleet/instance_fleet_worker.rs",
+          "spikes/laravel-rust-queue/src/families/instance_fleet/instance_readiness.rs"
+        ],
+        "status": "in_progress",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "instance.fleet",
-      "stage": "approved",
+      "stage": "in_progress",
       "swamp_proofs": [
         {
           "case_id": "instance-fleet-stock",
@@ -813,7 +816,7 @@
     },
     "instance.server_switch": {
       "blockers": [
-        "The disposable fixture driver must be implemented and staged under the shared fleet lock."
+        "Run the paired live workflow and verify teardown with the rebuilt Node agent and Rust worker."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:23:06Z",
@@ -828,23 +831,21 @@
       "family": "instance",
       "implementation": {
         "commit": null,
-        "missing_primitives": [
-          "Guest process-tree and terminal classification",
-          "Pinned version read as agent",
-          "Guest manager reload"
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/instance/server_switch.rs"
         ],
-        "rust_modules": [],
-        "status": "not_started",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "in_progress",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "instance.server_switch",
-      "stage": "approved",
+      "stage": "in_progress",
       "swamp_proofs": [
         {
-          "case_id": "instance-server-switch-php-recorded-stopped",
+          "case_id": "running-switch-imports-idle-thread",
           "evidence_path": null,
-          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
+          "notes": "The running-case driver stages a real T3 guest, creates one idle thread, compares the public switch result and verifies the imported thread independently. Live pair pending.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",

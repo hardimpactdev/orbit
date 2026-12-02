@@ -1,17 +1,17 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-02T22:50:46Z",
+  "updated_at": "2026-12-02T23:00:47Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
     "approved_operations": 129,
-    "implemented_operations": 96,
-    "proven_operations": 91,
+    "implemented_operations": 100,
+    "proven_operations": 93,
     "passed_swamp_baselines": 102,
-    "active_instances": 8,
-    "running_subagents": 7,
-    "in_progress_families_count": 6,
-    "in_progress_operations_count": 14,
+    "active_instances": 9,
+    "running_subagents": 4,
+    "in_progress_families_count": 5,
+    "in_progress_operations_count": 16,
     "reviewed_families_approved": 4
   },
   "instances": [
@@ -19,14 +19,14 @@
       "name": "mig-core-ops-sabre",
       "instance_id": 4262,
       "branch": "migration/core-ops",
-      "head_sha": "d2442bc5f6",
+      "head_sha": "87f2218b2e",
       "env_id": "c094e895-c59e-4ec0-bf85-76e9dccc4470",
       "thread_id": "orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "status": "running",
       "coordinator_run_status": "queued",
       "root_disk_pct": "13%",
-      "inner_pool_pct": "67%",
+      "inner_pool_pct": "57%",
       "owned_families": [
         "firewall",
         "route",
@@ -40,20 +40,20 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 0,
-      "summary": "2/3. The remaining Metrics lifecycle and Analytics enable proofs have hit SSH preauthentication failures in their isolated systemd fixtures. The Metrics retry now captures the server-side failure reason. The fixture runs have stayed below the 75% disk ceiling."
+      "summary": "Vault is fully proven. Metrics credential reset and Analytics update also passed both Gateway owners. The Metrics stock run now reaches container startup, where readiness failed. Its fixture cleaned up, and the Analytics enable rerun has the live slot."
     },
     {
       "name": "mig-tasks-sabre",
       "instance_id": 4273,
       "branch": "migration/tasks",
-      "head_sha": "c300eabdbb",
+      "head_sha": "f073005770",
       "env_id": "b18a7665-0877-44da-9b37-571b11ab2b8e",
       "thread_id": "orch-3ca3678f-01a9-43fe-a611-5df0653c06a7",
       "thread_url": "conn://thread/b18a7665-0877-44da-9b37-571b11ab2b8e/orch-3ca3678f-01a9-43fe-a611-5df0653c06a7",
       "status": "running",
       "coordinator_run_status": "queued",
       "root_disk_pct": "17%",
-      "inner_pool_pct": "57%",
+      "inner_pool_pct": "58%",
       "owned_families": [
         "tasks",
         "project",
@@ -65,7 +65,7 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 2,
-      "summary": "mentation impact, flow and catalogue validation, and strict docs lint. Dependency merge is in its paired live proof. The stock check replay still stops inside its native child before producing a result, so the signed Rust arm alone has not advanced the ledger."
+      "summary": "ven. The dependency merge pair matched on the qualified Composer change and exact-head squash. The fixed-baseline check pair also matched on HEAD, tree, exit status, changed paths, and public output. `copy_turn` and `publish` still need operation-level parity."
     },
     {
       "name": "mig-process-schedule",
@@ -75,9 +75,9 @@
       "env_id": "fffc849a-b5c9-4e20-96cc-2f2233f694f5",
       "thread_id": "orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
       "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
-      "status": "idle",
-      "coordinator_run_status": "completed",
-      "root_disk_pct": "22%",
+      "status": "running",
+      "coordinator_run_status": "queued",
+      "root_disk_pct": "23%",
       "inner_pool_pct": "57%",
       "owned_families": [
         "process",
@@ -87,33 +87,26 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 5,
-      "summary": ".  Does Nick approve a narrow exception to the executor\u2019s typed-input rule for one catalogue-pinned transient service, a non-root account, and up to 4,096 bytes of Node-sealed stdin? The other review resolution is to keep Schedule command execution with Swamp."
+      "summary": "s, but it waits for their running services. I\u2019ll use the Ansible phase skill to check that handover path. I\u2019ll also verify whether a frozen development container can fire a missed calendar slot after thaw, since `Persistent=false` alone doesn\u2019t establish that."
     },
     {
       "name": "mig-instance-shark",
       "instance_id": 4272,
       "branch": "migration/instance",
-      "head_sha": "13521ab4d4",
+      "head_sha": "62d1f93c29",
       "env_id": "7eb34c66-16a6-44c9-bee0-a888987c42f9",
       "thread_id": "orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "status": "running",
       "coordinator_run_status": "queued",
-      "root_disk_pct": "24%",
-      "inner_pool_pct": "59%",
+      "root_disk_pct": "26%",
+      "inner_pool_pct": "61%",
       "owned_families": [
         "instance"
       ],
       "active_families": [],
       "active_operations": [],
       "running_subagents": [
-        {
-          "id": "node:provider:codex:native-item:call_eee672bb8d47403fa4afd291a22f53b1%3A01a23898-6a64-7681-a1cf-b4ea8e772c2b",
-          "title": "/root/destroy_fleet",
-          "status": "running",
-          "families": [],
-          "operations": []
-        },
         {
           "id": "node:provider:codex:native-item:call_cef74ae064184100a16b23160c84f4be%3A01a23898-7acd-7400-b515-87374ce320bb",
           "title": "/root/php_sync",
@@ -122,21 +115,21 @@
           "operations": []
         }
       ],
-      "completed_subagents_count": 0,
-      "summary": "ecks. Fleet\u2019s PHP handover and settlement bridge passed its focused regressions. Its live proof still needs a fixture that creates a real nested fleet through the public API. The PHP Index agent is building a stock fixture for the same-commit seed-retake case."
+      "completed_subagents_count": 1,
+      "summary": "ds the shared receipt-header change and a live nested-fleet fixture. The stock PHP Index operation now settles successfully and resolves the test symbol in the live guest. The fixture is checking whether that index survives a fresh boot from the promoted seed."
     },
     {
       "name": "mig-instance-deploy",
       "instance_id": 4278,
       "branch": "migration/instance-deploy",
-      "head_sha": "e72318228a",
+      "head_sha": "f85a144447",
       "env_id": "0da49e17-4911-4976-93da-f64b31de99c8",
       "thread_id": "orch-2acb09de-10c0-461a-9f3f-30ed78b5653a",
       "thread_url": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/orch-2acb09de-10c0-461a-9f3f-30ed78b5653a",
       "status": "running",
       "coordinator_run_status": "running",
       "root_disk_pct": "20%",
-      "inner_pool_pct": "56%",
+      "inner_pool_pct": "58%",
       "owned_families": [
         "instance"
       ],
@@ -146,7 +139,7 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 0,
-      "summary": "d a credential in its error output during the scoped task check. I removed the local log and will rerun the documentation checks without loading Composer authentication. The check also flagged catalogue ordering and PHP formatting, which the agents are fixing."
+      "summary": "The authentication-free rerun reached the documentation checks. I\u2019m applying the writing-documentation skill to document the dynamic receipt runner and verify the affected pages. The focused Start suite passed all 22 tests."
     },
     {
       "name": "mig-instance-provision",
@@ -158,8 +151,8 @@
       "thread_url": "conn://thread/470f4f89-22f1-4e7f-a596-5dc5adb1d69e/orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
       "status": "running",
       "coordinator_run_status": "running",
-      "root_disk_pct": "17%",
-      "inner_pool_pct": "59%",
+      "root_disk_pct": "18%",
+      "inner_pool_pct": "61%",
       "owned_families": [
         "instance"
       ],
@@ -169,19 +162,19 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 0,
-      "summary": "h the nested Nodes, including both snapshot halves, a stopped destination guest, device remapping, and cleanup. The focused Gateway suite passed 104 tests. I\u2019m still debugging the Swamp launcher, so the transport result does not advance the ledger to `proven`."
+      "summary": "g public settlement and independent checks of the guest and volume snapshots. The Rust leg is running now. Restore\u2019s focused Gateway suite passed 32 tests, and its isolated PostgreSQL check cleared only the matching fence. Restore still needs its paired proof."
     },
     {
       "name": "mig-conn-shark",
       "instance_id": 4271,
       "branch": "migration/conn-proof",
-      "head_sha": "4d5ce07596",
+      "head_sha": "1b0d041766",
       "env_id": "3f394d82-20f6-4047-b75e-c085fe542ca0",
       "thread_id": "orch-8fac396c-a766-43e4-82b9-cfca2e4eecea",
       "thread_url": "conn://thread/3f394d82-20f6-4047-b75e-c085fe542ca0/orch-8fac396c-a766-43e4-82b9-cfca2e4eecea",
       "status": "running",
       "coordinator_run_status": "running",
-      "root_disk_pct": "18%",
+      "root_disk_pct": "19%",
       "inner_pool_pct": "57%",
       "owned_families": [
         "conn",
@@ -192,19 +185,9 @@
         "conn"
       ],
       "active_operations": [],
-      "running_subagents": [
-        {
-          "id": "node:delegated-task:command:mcp:5c0688cf-80d2-4d01-91ea-1a2320cec9a3:delegate-task:1d743765-9c7c-4fe4-870f-005f1b4f29e9",
-          "title": "Conn family read-only review",
-          "status": "running",
-          "families": [
-            "conn"
-          ],
-          "operations": []
-        }
-      ],
-      "completed_subagents_count": 2,
-      "summary": "The last verified ledger had Conn at 9/9. I\u2019ll confirm that against the current branch and use the reviewing-pull-requests skill to scope the read-only Claude review."
+      "running_subagents": [],
+      "completed_subagents_count": 3,
+      "summary": "I\u2019ll work through the three blockers against the pinned Conn release and the approved chart, then rerun the affected checks before requesting a fresh review."
     },
     {
       "name": "mig-node-tool",
@@ -216,8 +199,8 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "status": "running",
       "coordinator_run_status": "completed",
-      "root_disk_pct": "63%",
-      "inner_pool_pct": "57%",
+      "root_disk_pct": "71%",
+      "inner_pool_pct": "63%",
       "owned_families": [
         "cluster",
         "tool",
@@ -259,52 +242,41 @@
       "name": "mig-instance-fleet",
       "instance_id": 4257,
       "branch": "migration/instance-fleet",
-      "head_sha": "dc08612b6e",
+      "head_sha": "30b83174e3",
       "env_id": "2393c89f-51ab-4173-b8d3-e6cee1a2a047",
       "thread_id": "orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "status": "running",
       "coordinator_run_status": "running",
-      "root_disk_pct": "47%",
+      "root_disk_pct": "51%",
       "inner_pool_pct": "59%",
       "owned_families": [
         "fleet",
         "gateway"
       ],
       "active_families": [
-        "gateway",
         "fleet"
       ],
       "active_operations": [
-        "gateway.release",
-        "fleet.cli_converge"
+        "fleet.conn_server_rollout",
+        "fleet.rollout"
       ],
       "running_subagents": [
         {
-          "id": "node:delegated-task:command:mcp:e18f5c02-f626-43f8-b37c-4bf2f422beda:delegate-task:88e7374a-b8b7-48d0-b103-d9fbbd688f46",
-          "title": "Wave 10 \u2014 Gateway retained release implementation",
-          "status": "running",
-          "families": [
-            "gateway"
-          ],
-          "operations": [
-            "gateway.release"
-          ]
-        },
-        {
-          "id": "node:delegated-task:command:mcp:e18f5c02-f626-43f8-b37c-4bf2f422beda:delegate-task:e625456d-c22b-4147-9d11-a94b8db4204d",
-          "title": "Wave 10 \u2014 Fleet CLI Converge implementation",
+          "id": "node:delegated-task:command:mcp:e18f5c02-f626-43f8-b37c-4bf2f422beda:delegate-task:ff609307-ca99-44f1-a172-d294ad2556c5",
+          "title": "Wave 10 \u2014 Fleet Conn Server rollout implementation",
           "status": "running",
           "families": [
             "fleet"
           ],
           "operations": [
-            "fleet.cli_converge"
+            "fleet.conn_server_rollout",
+            "fleet.rollout"
           ]
         }
       ],
-      "completed_subagents_count": 28,
-      "summary": "I traced `agent.download_failed` to the stock fetch model\u2019s SSH host-key cache. Each fixture generates new keys but reuses the same private IPs. I\u2019ll mount a fixture-private `known_hosts` file inside the namespace so the stock model uses the enrolled keys."
+      "completed_subagents_count": 30,
+      "summary": "All 185 focused serial Pest tests passed. The Gateway stopped-old qualifier reproduced the expected refusal on real Incus containers and verified zero leftovers. The CLI pair is now running with the rebuilt agent and worker."
     }
   ],
   "in_progress_families": {
@@ -314,31 +286,23 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 11 \u2014 Close Cluster review blockers",
       "status": "running",
-      "updated_at": "2026-12-02T22:50:46Z"
+      "updated_at": "2026-12-02T23:00:47Z"
     },
     "conn": {
       "instance": "mig-conn-shark",
       "branch": "migration/conn-proof",
       "thread_url": "conn://thread/3f394d82-20f6-4047-b75e-c085fe542ca0/orch-8fac396c-a766-43e4-82b9-cfca2e4eecea",
-      "activity": "Conn family read-only review",
+      "activity": "Coordinator active on migration/conn-proof",
       "status": "running",
-      "updated_at": "2026-12-02T22:50:46Z"
+      "updated_at": "2026-12-02T23:00:47Z"
     },
     "fleet": {
       "instance": "mig-instance-fleet",
       "branch": "migration/instance-fleet",
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
-      "activity": "Wave 10 \u2014 Fleet CLI Converge implementation",
+      "activity": "Wave 10 \u2014 Fleet Conn Server rollout implementation",
       "status": "running",
-      "updated_at": "2026-12-02T22:50:46Z"
-    },
-    "gateway": {
-      "instance": "mig-instance-fleet",
-      "branch": "migration/instance-fleet",
-      "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
-      "activity": "Wave 10 \u2014 Gateway retained release implementation",
-      "status": "running",
-      "updated_at": "2026-12-02T22:50:46Z"
+      "updated_at": "2026-12-02T23:00:47Z"
     },
     "instance": {
       "instance": "mig-instance-deploy",
@@ -346,7 +310,7 @@
       "thread_url": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/orch-2acb09de-10c0-461a-9f3f-30ed78b5653a",
       "activity": "Coordinator active on migration/instance-deploy",
       "status": "running",
-      "updated_at": "2026-12-02T22:50:46Z"
+      "updated_at": "2026-12-02T23:00:47Z"
     },
     "tool": {
       "instance": "mig-node-tool",
@@ -354,7 +318,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 11 \u2014 Tool Release interruption parity",
       "status": "running",
-      "updated_at": "2026-12-02T22:50:46Z"
+      "updated_at": "2026-12-02T23:00:47Z"
     }
   },
   "in_progress_operations": {
@@ -379,23 +343,23 @@
       "activity": "Active in ledger",
       "status": "in_progress"
     },
-    "fleet.cli_converge": {
+    "fleet.conn_server_rollout": {
       "instance": "mig-instance-fleet",
       "family": "fleet",
       "branch": "migration/instance-fleet",
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
-      "activity": "Wave 10 \u2014 Fleet CLI Converge implementation",
+      "activity": "Wave 10 \u2014 Fleet Conn Server rollout implementation",
       "status": "running",
-      "updated_at": "2026-12-02T22:50:46Z"
+      "updated_at": "2026-12-02T23:00:47Z"
     },
-    "gateway.release": {
+    "fleet.rollout": {
       "instance": "mig-instance-fleet",
-      "family": "gateway",
+      "family": "fleet",
       "branch": "migration/instance-fleet",
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
-      "activity": "Wave 10 \u2014 Gateway retained release implementation",
+      "activity": "Wave 10 \u2014 Fleet Conn Server rollout implementation",
       "status": "running",
-      "updated_at": "2026-12-02T22:50:46Z"
+      "updated_at": "2026-12-02T23:00:47Z"
     },
     "instance.complete": {
       "instance": "mig-instance-shark",
@@ -411,10 +375,24 @@
       "activity": "Active in ledger",
       "status": "in_progress"
     },
+    "instance.fleet": {
+      "instance": "mig-instance-shark",
+      "family": "instance",
+      "branch": "migration/instance",
+      "activity": "Active in ledger",
+      "status": "in_progress"
+    },
     "instance.php_index": {
       "instance": "mig-instance-shark",
       "family": "instance",
       "branch": "migration/instance",
+      "activity": "Active in ledger",
+      "status": "in_progress"
+    },
+    "instance.server_switch": {
+      "instance": "mig-instance-deploy",
+      "family": "instance",
+      "branch": "migration/instance-deploy",
       "activity": "Active in ledger",
       "status": "in_progress"
     },
@@ -460,7 +438,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 11 \u2014 Tool Release interruption parity",
       "status": "running",
-      "updated_at": "2026-12-02T22:50:46Z"
+      "updated_at": "2026-12-02T23:00:47Z"
     }
   },
   "family_reviews": {
