@@ -11,6 +11,7 @@ use App\Domain\Operations\OperationVersions;
 use App\Http\Requests\Activities\ListActivitiesRequest;
 use App\Http\Requests\Operations\StartsOperation;
 use App\Http\Requests\Routes\RemoveRouteRequest;
+use App\Http\Requests\Routes\SetRouteTargetRequest;
 use App\Http\Requests\Routes\StoreRouteRequest;
 use App\Http\Requests\Routes\UpdateRouteRequest;
 use App\Http\Requests\Schedules\EmptyScheduleRequest;
@@ -18,6 +19,7 @@ use App\Http\Responses\ApiErrorResponse;
 use App\Infrastructure\Engine\RustFirewallStarts;
 use App\Infrastructure\Processes\CommandDeadline;
 use App\Infrastructure\Routes\RustRouteCreatePlan;
+use App\Infrastructure\Routes\RustRouteTargetPlan;
 use App\Infrastructure\Routes\RustRouteUpdatePlan;
 use App\Infrastructure\Routes\RustRouteWithdrawalPlan;
 use App\Models\Node;
@@ -47,8 +49,12 @@ final readonly class RouteRustFamily
         if (! $route instanceof Route) {
             throw new LogicException('Family routing requires a matched API route.');
         }
-        if ($family === 'route' && ! $route->named('route:create', 'route:update', 'route:destroy')) {
+        if ($family === 'route' && ! $route->named('route:create', 'route:update', 'route:destroy', 'route:target:set')) {
             return $next($request);
+        }
+
+        if ($family === 'route' && $route->named('route:target:set')) {
+            return app(HandleOperationIdempotency::class)->handle($request, fn (Request $request): Response => $this->forward($request, $route, $family, $socket));
         }
 
         if ($family === 'schedule') {
@@ -91,6 +97,7 @@ final readonly class RouteRustFamily
             $plan = match ($route->getName()) {
                 'route:create' => app(RustRouteCreatePlan::class)->capture(app(StoreRouteRequest::class)),
                 'route:update' => app(RustRouteUpdatePlan::class)->capture(app(UpdateRouteRequest::class), $id),
+                'route:target:set' => app(RustRouteTargetPlan::class)->capture(app(SetRouteTargetRequest::class), $id),
                 'route:destroy' => app(RustRouteWithdrawalPlan::class)->capture(app(RemoveRouteRequest::class), $id),
                 default => throw new LogicException('Unsupported Rust Route mutation.'),
             };
