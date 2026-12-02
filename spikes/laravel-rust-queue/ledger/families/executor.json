@@ -1,10 +1,10 @@
 {
-  "branch": "migration/conn-tasks",
+  "branch": "migration/conn-proof",
   "family": "executor",
   "operations": {
     "executor.power_proof": {
       "blockers": [
-        "A qualified swap-backed disposable sleep pair with T3 and Vite is required. The nested host exposes no KVM device. Shared host swap and existing Instances were outside the fixture lease."
+        "Shark instance 4271 and its nested Gateway expose no /dev/kvm, and the nested Incus inventory has no VMs. The required disposable swap-backed sleep pair with T3 and Vite could not be provisioned. See swamp/executor/power_proof/evidence/shark-preflight.json."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:29:07Z",
@@ -183,7 +183,7 @@
       ]
     }
   },
-  "owner_instance": "mig-conn-tasks",
+  "owner_instance": "mig-conn-shark",
   "schema_version": 1,
-  "updated_at": "2026-12-02T21:02:27.138Z"
+  "updated_at": "2026-12-02T21:11:51Z"
 }
