@@ -6,6 +6,7 @@ mod websocket_admission;
 
 #[cfg(test)]
 mod ai_router_result;
+mod schedule_disable;
 #[cfg(test)]
 mod vault_result;
 
@@ -31,6 +32,7 @@ pub(crate) fn register_private_routes(routing: &mut Routing) {
         route.delete("/v1/routes/{route}", route_ingress::destroy);
         route.patch("/v1/routes/{route}", route_ingress::update);
         route.put("/v1/routes/{route}/target", route_target_set::admit);
+        route.post("/v1/schedules/{schedule}/disable", schedule_disable::disable);
     });
 }
 
