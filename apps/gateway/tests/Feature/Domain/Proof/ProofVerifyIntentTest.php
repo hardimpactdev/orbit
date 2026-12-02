@@ -12,6 +12,7 @@ use App\Domain\Proof\ProofVerifyIntent;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskGroupStatus;
 use App\Domain\Tasks\TaskInstanceWorkspace;
+use App\Infrastructure\Proof\RustProofVerify;
 use App\Models\Instance;
 use App\Models\InstanceRuntime;
 use App\Models\Node;
@@ -152,6 +153,20 @@ describe('orbit proof admission', function (): void {
             ->and($operation->input['fleet'])->toBe(app(NestedFleetIntent::class)->forClone($instance, $runtime))
             ->and(ValidatedData::object($operation->input['fleet'])['guests'])->toBe(NestedFleetLayout::Guests)
             ->and(ValidatedData::object(ValidatedData::object($operation->input['ssh_execution'])['target']))->toMatchArray(['node_id' => $instance->node_id, 'host' => '10.44.0.9', 'user' => 'orbit']);
+    });
+
+    it('binds the private evaluator at standalone admission and keeps it outside the native input', function (): void {
+        config(['proof.verify_evaluator' => '/fixture/verify-gateway']);
+        [$mini, $group] = verifyCopy();
+        verifyGroup($mini, $group);
+        $operation = Operation::query()->where('kind', 'proof.verify')->sole();
+        config(['proof.verify_evaluator' => '']);
+
+        expect($operation->state[RustProofVerify::StateKey])->toBe(['rust-v1' => '/fixture/verify-gateway'])
+            ->and($operation->state['swamp_start'])->toBe(['key' => 'operation:'.$operation->id, 'workflow' => 'proof-fleet-verify'])
+            ->and($operation->input)->not->toHaveKey(RustProofVerify::StateKey)
+            ->and(app(ProofVerifyIntent::class)->captureCopy($group, TaskInstanceWorkspace::forGroup($group) ?? throw new LogicException('Expected an owned task copy.'), 'node:list'))
+            ->not->toHaveKey(RustProofVerify::StateKey);
     });
 
     it('refuses a task copy that cannot hold a proof, and records nothing', function (Closure $arrange, string $code): void {

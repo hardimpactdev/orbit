@@ -11,6 +11,7 @@ use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskInstanceWorkspace;
 use App\Domain\Tasks\TaskOperations;
 use App\Domain\Tasks\TaskTurn;
+use App\Infrastructure\Proof\RustProofVerify;
 use App\Infrastructure\Swamp\SwampSshExecutionInput;
 use App\Models\Node;
 use App\Models\Operation;
@@ -43,7 +44,7 @@ final readonly class ProofVerifyIntent
             ?? throw new ResourceOperationException('tasks.group_missing', "Task group [{$groupId}] does not exist.", 404);
 
         return $this->operations->start($group, OperationKinds::ProofVerify, [], static function (): void {}, $triggeredBy, $requestId,
-            fn (Task $group): array => $this->capture($group, $command));
+            fn (Task $group): array => $this->capture($group, $command), initialState: RustProofVerify::admissionState());
     }
 
     /** @return array<string,mixed> */

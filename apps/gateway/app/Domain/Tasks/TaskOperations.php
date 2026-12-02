@@ -36,14 +36,15 @@ final readonly class TaskOperations
      * @param  array<string, mixed>  $input
      * @param  Closure(Task): void  $validate
      * @param  null|Closure(Task): array<string,mixed>  $intent
+     * @param  array<string,mixed>  $initialState
      */
-    public function start(Task $group, string $kind, array $input, Closure $validate, string $triggeredBy, ?string $requestId, ?Closure $intent = null): Operation
+    public function start(Task $group, string $kind, array $input, Closure $validate, string $triggeredBy, ?string $requestId, ?Closure $intent = null, array $initialState = []): Operation
     {
         if (($replay = $this->admitTarget($group, $kind)) !== null) {
             return $replay;
         }
 
-        $admit = function () use ($group, $kind, $input, $validate, $triggeredBy, $requestId, $intent): Operation {
+        $admit = function () use ($group, $kind, $input, $validate, $triggeredBy, $requestId, $intent, $initialState): Operation {
             if (($replay = $this->admitTarget($group, $kind)) !== null) {
                 return $replay;
             }
@@ -53,7 +54,7 @@ final readonly class TaskOperations
 
             $admitted = $intent === null ? $input : $intent($group);
 
-            return $this->start->execute($kind, OperationKinds::TaskGroupTarget, $group->id, $intent === null ? null : ValidatedData::integer($admitted['node_id']), $admitted, $triggeredBy, $requestId);
+            return $this->start->execute($kind, OperationKinds::TaskGroupTarget, $group->id, $intent === null ? null : ValidatedData::integer($admitted['node_id']), $admitted, $triggeredBy, $requestId, initialState: $initialState);
         };
 
         return $this->execution->synchronized($group->id, fn (): Operation => $intent === null ? $admit() : DB::transaction($admit));

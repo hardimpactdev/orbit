@@ -12,6 +12,8 @@ return [
     'execution' => filter_var(env('ORBIT_PROOF_RUN_EXECUTION', true), FILTER_VALIDATE_BOOL),
     // Private Rust evaluator for keyed, explicit equal-base admissions. Empty keeps the PHP evaluator for new admissions.
     'equal_base_evaluator' => env('ORBIT_PROOF_EQUAL_BASE_EVALUATOR', ''),
+    // Private terminal-report evaluator for standalone Proof Verify. Empty selects PHP for new admissions.
+    'verify_evaluator' => env('ORBIT_PROOF_VERIFY_EVALUATOR', ''),
     // The Project whose task groups carry a proof: the nested-fleet Project of the Orbit container. Each run is a copy of its default.
     'project' => 78,
     // One copy's peak memory in bytes, with room above the measured peak. A copy goes on a Node only when the Node's MemAvailable

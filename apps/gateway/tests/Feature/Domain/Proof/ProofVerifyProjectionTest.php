@@ -4,7 +4,10 @@ declare(strict_types=1);
 
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Proof\ProofVerifyProjection;
+use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Proof\RustProofVerify;
 use App\Infrastructure\Swamp\NativeRunResult;
+use App\Infrastructure\Swamp\SwampTerminalReadUnavailable;
 use App\Models\Node;
 use App\Models\Operation;
 use App\Models\Project;
@@ -45,6 +48,72 @@ function verifyEnded(string $status, string $report = ''): array
     return ['run_id' => VERIFY_RUN_ID, 'status' => $status, 'started_at' => now()->subMinute()->toIso8601String(), 'finished_at' => now()->toIso8601String(),
         'result' => [...$native, ...($report === '' ? [] : ['report' => $report])]];
 }
+
+/**
+ * @param  array<string,mixed>  $data
+ * @return array<string,mixed>
+ */
+function verifyBoundEvent(Operation $operation, array $data): array
+{
+    return [...$data, 'native_run' => [
+        'id' => VERIFY_RUN_ID,
+        'workflowName' => 'proof-fleet-verify',
+        'status' => $data['status'],
+        'inputs' => ['operation_id' => $operation->id, 'node_id' => $operation->node_id, 'kind' => 'proof.verify'],
+    ]];
+}
+
+it('evaluates the full report on the stored executable before the PHP write and skips terminal replay', function (): void {
+    $path = tempnam(sys_get_temp_dir(), 'proof-verify-');
+    expect($path)->toBeString();
+    file_put_contents($path, '#!'.PHP_BINARY."\n".<<<'PHP'
+<?php
+$request = json_decode(stream_get_contents(STDIN), true, flags: JSON_THROW_ON_ERROR);
+$report = base64_decode($request['report_base64'], true);
+if ($argv[1] !== 'proof:verify-report' || strlen($report) <= 4096 || ! str_ends_with($report, 'last-case')) {
+    exit(1);
+}
+echo json_encode(['operation' => $request['operation'], 'run' => $request['run'], 'verdict' => [
+    'status' => 'interrupted', 'error_code' => null, 'executor' => null, 'executor_error' => 'unknown',
+    'cases' => [['program' => $request['file'].'#last', 'command' => $request['command'], 'case' => 'last', 'verdict' => 'failed', 'seconds' => 1,
+        'calls' => [['run' => 'node:list', 'exit' => 1, 'code' => null, 'stderr' => 'ordinary failure tail']]]],
+    'batches' => [['batch' => 'base', 'reset_seconds' => 2]],
+]], JSON_THROW_ON_ERROR);
+PHP);
+    chmod($path, 0700);
+    try {
+        $operation = verifyOperation();
+        $operation->forceFill(['operation_version' => 1, 'started_at' => now()->subMinute(),
+            'state' => [...$operation->state, RustProofVerify::StateKey => ['rust-v1' => $path]]])->save();
+        config(['proof.verify_evaluator' => '/ignored-after-admission']);
+        $ended = verifyBoundEvent($operation, [...verifyEnded('interrupted', str_repeat(' ', 4300).'last-case'), 'error_code' => 'operation.native_failed']);
+        $projection = app(ProofVerifyProjection::class);
+        $first = $projection->apply($operation, $ended);
+        expect($first->status)->toBe(OperationStatus::Interrupted)->and($first->error_code)->toBe('operation.native_failed')
+            ->and($first->result['cases'][0]['calls'][0]['stderr'])->toBe('ordinary failure tail')
+            ->and($first->result['batches'])->toBe([['batch' => 'base', 'reset_seconds' => 2]]);
+        unlink($path);
+
+        expect($projection->apply($operation, $ended)->result)->toBe($first->result);
+    } finally {
+        if (is_file($path)) {
+            unlink($path);
+        }
+    }
+});
+
+it('keeps a bound proof open for reconciliation on invalid native identity or an unavailable evaluator', function (): void {
+    $operation = verifyOperation();
+    $operation->forceFill(['operation_version' => 1, 'started_at' => now()->subMinute(),
+        'state' => [...$operation->state, RustProofVerify::StateKey => ['rust-v1' => '/missing-fixture/verify']]])->save();
+    $ended = verifyBoundEvent($operation, verifyEnded('succeeded', VERIFY_PASSED));
+    $projection = app(ProofVerifyProjection::class);
+    $foreign = $ended;
+    $foreign['native_run']['inputs']['node_id'] = $operation->node_id + 1;
+    expect(fn () => $projection->apply($operation, $foreign))->toThrow(SwampTerminalReadUnavailable::class);
+    expect(fn () => $projection->apply($operation, $ended))->toThrow(ResourceOperationException::class, 'The bound proof evaluator could not evaluate the native report.');
+    expect($operation->refresh()->status)->toBe(OperationStatus::Running)->and($operation->result)->toBeNull();
+});
 
 describe('the inputs of the run', function (): void {
     it('hands the admitted intent to the workflow, with no execution secrets', function (): void {

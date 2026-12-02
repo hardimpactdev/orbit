@@ -27,6 +27,7 @@ mod firewall_remove;
 mod firewall_notices;
 mod local_operation;
 mod proof_equal_base;
+mod proof_verify_report;
 mod firewall_swamp;
 mod mcp;
 mod operation_show;
@@ -416,8 +417,10 @@ fn var(name: &str, default: &str) -> String {
 }
 
 fn main() -> ExitCode {
-    if std::env::args().nth(1).as_deref() == Some("proof:equal-base") {
-        return proof_equal_base::from_stdio();
+    match std::env::args().nth(1).as_deref() {
+        Some("proof:equal-base") => return proof_equal_base::from_stdio(),
+        Some("proof:verify-report") => return proof_verify_report::from_stdio(),
+        _ => {}
     }
     let redis = var("REDIS_URL", "redis://127.0.0.1:6379");
     let database: u32 = var("REDIS_DB", "2").parse().unwrap_or(2);

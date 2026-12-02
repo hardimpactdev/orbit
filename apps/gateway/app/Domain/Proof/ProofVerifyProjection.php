@@ -6,6 +6,7 @@ namespace App\Domain\Proof;
 
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
+use App\Infrastructure\Proof\RustProofVerify;
 use App\Models\Operation;
 use App\Support\ValidatedData;
 use Illuminate\Support\Facades\DB;
@@ -42,26 +43,44 @@ final readonly class ProofVerifyProjection implements DirectOperationProjection
 
             // The full stdout of the `report` step, as the kind captures it: a step's stdout in the native summary is cut at
             // NativeRunResult::MaximumStdoutBytes, and verdicts or an executor line past that cut would be lost.
-            $report = is_string($native['report'] ?? null) ? $native['report'] : '';
-            $verdicts = ProofVerdicts::rows(ValidatedData::string($input['command']), ValidatedData::string($input['file']), $report);
-            $executor = ProofVerdictLines::executor($report);
+            $report = $native['report'] ?? null;
+            $command = ValidatedData::string($input['command']);
+            $file = ValidatedData::string($input['file']);
+            $verdict = is_string($report) && array_key_exists(RustProofVerify::StateKey, $operation->state ?? [])
+                ? RustProofVerify::evaluate($operation, $data, $report, $command, $file, $status)
+                : self::evaluate($command, $file, is_string($report) ? $report : '', $status);
             if (in_array($status, ['succeeded', 'failed'], true)) {
-                $allPassed = ProofVerdicts::passed($verdicts['cases']);
-                // Cases that ran on an absent, unknown or conflicting executor prove nothing about the branch's executor.
-                $known = ! $verdicts['ran'] || $executor['error'] === null;
-                $passed = $status === 'succeeded' && $allPassed && $known;
-                $data['status'] = $passed ? 'succeeded' : 'failed';
-                $data['error_code'] = $passed ? null : match (true) {
-                    ! $verdicts['ran'] => ProofCommandProjection::RunFailed,
-                    $allPassed && ! $known => self::ExecutorUnknown,
-                    $allPassed => self::RestoreFailed,
-                    default => 'proof.cases_failed',
-                };
+                $data['status'] = $verdict['status'];
+                $data['error_code'] = $verdict['error_code'];
             }
 
             return app(DirectOperation::class)->project($operation, $data, ['command' => $input['command'], 'file' => $input['file'],
-                'outcome' => ($data['status'] ?? null) === 'succeeded' ? 'passed' : 'failed', 'cases' => $verdicts['cases'], 'batches' => ProofVerdictLines::batches($report),
-                'executor' => $executor['executor'], 'executor_error' => $executor['error']]);
+                'outcome' => $verdict['status'] === 'succeeded' ? 'passed' : 'failed', 'cases' => $verdict['cases'], 'batches' => $verdict['batches'],
+                'executor' => $verdict['executor'], 'executor_error' => $verdict['executor_error']]);
         });
+    }
+
+    /** @return array{status:string,error_code:?string,cases:list<array<string,mixed>>,batches:list<array<string,mixed>>,executor:?array<string,mixed>,executor_error:?string} */
+    private static function evaluate(string $command, string $file, string $report, string $status): array
+    {
+        $verdicts = ProofVerdicts::rows($command, $file, $report);
+        $executor = ProofVerdictLines::executor($report);
+        $code = null;
+        if (in_array($status, ['succeeded', 'failed'], true)) {
+            $allPassed = ProofVerdicts::passed($verdicts['cases']);
+            // Cases that ran on an absent, unknown or conflicting executor prove nothing about the branch's executor.
+            $known = ! $verdicts['ran'] || $executor['error'] === null;
+            $passed = $status === 'succeeded' && $allPassed && $known;
+            $status = $passed ? 'succeeded' : 'failed';
+            $code = $passed ? null : match (true) {
+                ! $verdicts['ran'] => ProofCommandProjection::RunFailed,
+                $allPassed && ! $known => self::ExecutorUnknown,
+                $allPassed => self::RestoreFailed,
+                default => 'proof.cases_failed',
+            };
+        }
+
+        return ['status' => $status, 'error_code' => $code, 'cases' => $verdicts['cases'], 'batches' => ProofVerdictLines::batches($report),
+            'executor' => $executor['executor'], 'executor_error' => $executor['error']];
     }
 }
