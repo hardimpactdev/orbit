@@ -2,7 +2,6 @@
 
 declare(strict_types=1);
 
-use App\Domain\Broadcasting\NamedBroadcast;
 use App\Domain\Engine\NatsProfileAuthenticator;
 use App\Domain\Extensions\ExtensionStore;
 use App\Domain\Nodes\RoleName;

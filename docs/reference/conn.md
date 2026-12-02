@@ -257,7 +257,7 @@ All Conn endpoints live under `/api/v1/conn` and are summarized below:
 | --- | --- |
 | `GET /me`, `PUT /me/profile` | Caller identity, profile binding, and profile event key |
 | `PUT/GET /me/push-device`, `DELETE /me/push-device/{device}` | iOS push device registration, lookup, and removal (behind `ORBIT_CONN_PUSH`) |
-| `GET /realtime`, `POST /broadcasting/auth` | Reverb discovery and `private-conn-profile.{key}` authorization |
+| `GET /realtime` | NATS WebSocket endpoint discovery (`data.nats_url`, nullable) for `PROFILE_NOTICES` |
 | `GET/POST /profiles`, `GET/PUT/PATCH /profiles/{profile}/settings` | Profile creation, listing, and settings document management |
 | `GET/POST /environments`, `DELETE /environments/{env}` | T3 server listing, registration, and idempotent host-server unregistration (`conn.environment_is_instance` 409 for container servers) |
 | `GET/POST /environments/{env}/pairings`, `GET /environments/{env}/pairings/{pairing}`, `POST /environments/{env}/pairings/revoke` | Device pairing creation, lookup, and revocation |

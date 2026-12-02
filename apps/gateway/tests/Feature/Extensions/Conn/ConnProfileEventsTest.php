@@ -375,6 +375,21 @@ describe('publication', function (): void {
             ->and(json_encode(profile_events_sent($this->nats)[0]['payload']))->toBe('{"profile_id":'.$this->profile->id.',"version":2}');
     });
 
+    it('does not dual-publish profile updates to Reverb even when Reverb is configured', function (): void {
+        profile_event_realtime(true);
+        $broadcasts = [];
+        Event::listen('*', static function (string $eventName, array $data) use (&$broadcasts): void {
+            if (isset($data[0]) && $data[0] instanceof \Illuminate\Contracts\Broadcasting\ShouldBroadcast) {
+                $broadcasts[] = $data[0];
+            }
+        });
+
+        profile_event_patch($this->phone, $this->profile, 0)->assertOk()->assertJsonPath('data.version', 2);
+
+        expect($broadcasts)->toBe([])
+            ->and(profile_events_sent($this->nats))->toHaveCount(2);
+    });
+
     it('sends a PUT\'s committed version and nothing for a conflict or a refused body', function (): void {
         profile_event_call($this->phone, 'PUT', "conn/profiles/{$this->profile->id}/settings", ['version' => 1, 'settings' => ['workspaces' => []]])->assertOk();
         expect(collect(profile_events_sent($this->nats))->pluck('payload.version')->unique()->all())->toBe([2])
