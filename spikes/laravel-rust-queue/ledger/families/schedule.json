@@ -112,6 +112,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:37:36.442Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/schedule/disable/proof.yaml"
+        },
+        {
+          "case_id": "native-node-schedule-disable",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/schedule/native/evidence/nested-gateway-pair.json",
+          "notes": "Disabled a Node-native definition and confirmed the effective trigger was absent before re-arming.",
+          "php_vs_rust_parity": true,
+          "run_id": "9e8f03fa-9b8f-49c5-9c39-2a63f02d9f92",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T22:39:17Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/schedule/native/proof.yaml"
         }
       ]
     },
@@ -147,6 +157,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T17:36:40.047Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/host-control-wave4/proof.yaml"
+        },
+        {
+          "case_id": "native-node-schedule-enable",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/schedule/native/evidence/nested-gateway-pair.json",
+          "notes": "Re-armed an enabled Node-native definition after disable. The Rust effective trigger returned with a new epoch and fired once.",
+          "php_vs_rust_parity": true,
+          "run_id": "9e8f03fa-9b8f-49c5-9c39-2a63f02d9f92",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T22:39:17Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/schedule/native/proof.yaml"
         }
       ]
     },
@@ -219,6 +239,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T21:51:48Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/schedule/run/proof.yaml"
+        },
+        {
+          "case_id": "native-node-schedule-run",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/schedule/native/evidence/nested-gateway-pair.json",
+          "notes": "Admitted a manual Node-native Run distinct from the automatic fire. Both invocations succeeded and left two attributed journal markers.",
+          "php_vs_rust_parity": true,
+          "run_id": "9e8f03fa-9b8f-49c5-9c39-2a63f02d9f92",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T22:39:17Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/schedule/native/proof.yaml"
         }
       ]
     }
