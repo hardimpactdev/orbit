@@ -206,7 +206,7 @@ fn getent(system: &impl System, database: &str, key: &str) -> Result<Option<Stri
 
 /// The canonical name, uid, gid, home and shell of a passwd line: `name:password:uid:gid:gecos:home:shell`. The name is the
 /// one NSS answers; a source may resolve the asked name to another, canonical one.
-fn passwd(out: &str) -> Option<(String, u32, u32, String, String)> {
+pub(crate) fn passwd(out: &str) -> Option<(String, u32, u32, String, String)> {
     let fields = only_line(out)?.split(':').collect::<Vec<_>>();
     let [name, _, uid, gid, _, home, shell] = fields.as_slice() else { return None };
     (!name.is_empty()).then_some(())?;

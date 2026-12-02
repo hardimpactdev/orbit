@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::at::{objects, At};
-use crate::{bounded, invalid, parse, strings, Exit, Failure, System};
+use crate::at::{At, objects};
+use crate::{Exit, Failure, System, bounded, invalid, parse, strings};
 
 const QUERY: Duration = Duration::from_secs(10);
 const MAX_BUILD_SECONDS: u32 = 600;
@@ -17,6 +17,7 @@ const FAILED: &str = "phpactor.index_failed";
 #[serde(deny_unknown_fields)]
 struct Input {
     at: At,
+    user: String,
     uid: u32,
     gid: u32,
     home: String,
@@ -59,6 +60,8 @@ pub fn phpactor_index_ensure(
     let query = |argv: &[String]| At::query_local(system, QUERY, argv);
     let guest = input.at.guest_with(system, query).map_err(|_| failed())?;
     let still = || input.at.still_with(&guest, query).map_err(|_| failed());
+    still()?;
+    input.verify_account(system)?;
     let inspect = |option, path| {
         still()?;
         let output = input.call(system, 5, &strings(&["/usr/bin/test", option, path]))?;
@@ -89,6 +92,8 @@ pub fn phpactor_index_ensure(
     }
 
     let home = format!("HOME={}", input.home);
+    let user = format!("USER={}", input.user);
+    let logname = format!("LOGNAME={}", input.user);
     let path = format!("PATH={}", input.search_path.join(":"));
     let limit = input.seconds.to_string();
     let build = strings(&[
@@ -96,6 +101,8 @@ pub fn phpactor_index_ensure(
         "--chdir",
         &input.checkout,
         &home,
+        &user,
+        &logname,
         &path,
         "/usr/bin/timeout",
         "--kill-after=10",
@@ -129,6 +136,7 @@ impl Input {
         let named =
             |path: &str, name: &str| Path::new(path).file_name().is_some_and(|leaf| leaf == name);
         self.at.valid()
+            && crate::NAME.is_match(&self.user)
             && ![0, u32::MAX].contains(&self.uid)
             && ![0, u32::MAX].contains(&self.gid)
             && (1..=MAX_BUILD_SECONDS).contains(&self.seconds)
@@ -152,13 +160,50 @@ impl Input {
             && Path::new(&self.php).parent() == Some(Path::new(&self.search_path[0]))
     }
 
+    fn verify_account(&self, system: &impl System) -> Result<(), Failure> {
+        let failed = || Failure::new(FAILED, "the admitted guest account does not match");
+        let argv = strings(&["/usr/bin/getent", "--", "passwd", &self.uid.to_string()]);
+        let answer = self.guest_call(system, 5, &argv)?;
+        let (user, uid, gid, home, _) = std::str::from_utf8(&answer.stdout)
+            .ok()
+            .filter(|_| answer.code == Some(0))
+            .and_then(crate::account::passwd)
+            .ok_or_else(failed)?;
+        if (user.as_str(), uid, gid, home.as_str())
+            != (self.user.as_str(), self.uid, self.gid, self.home.as_str())
+        {
+            return Err(failed());
+        }
+        Ok(())
+    }
+
     fn call(&self, system: &impl System, seconds: u32, argv: &[String]) -> Result<Exit, Failure> {
-        let call = self.at.exec_account(
-            Duration::from_secs(u64::from(seconds)),
-            self.uid,
-            self.gid,
-            argv,
-        );
+        // Like runuser, initialize the account's supplementary groups. Pin the numeric IDs
+        // when dropping privilege so a changed name lookup cannot turn this into a root build.
+        let mut command = strings(&[
+            "/usr/bin/setpriv",
+            "--reuid",
+            &self.uid.to_string(),
+            "--regid",
+            &self.gid.to_string(),
+            "--init-groups",
+            "--",
+            "/usr/bin/env",
+            "-i",
+        ]);
+        command.extend_from_slice(argv);
+        self.guest_call(system, seconds, &command)
+    }
+
+    fn guest_call(
+        &self,
+        system: &impl System,
+        seconds: u32,
+        argv: &[String],
+    ) -> Result<Exit, Failure> {
+        let call = self
+            .at
+            .exec_local(Duration::from_secs(u64::from(seconds)), argv);
         system
             .exec_bounded(seconds + 5, &call, MAX_TOOL_ANSWER)
             .map_err(|_| Failure::new(FAILED, "the bounded guest call gave no answer"))
