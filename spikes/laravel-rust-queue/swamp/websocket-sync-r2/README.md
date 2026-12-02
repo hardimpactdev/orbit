@@ -22,3 +22,14 @@ swamp workflow run sync-confirm-current --input owner=rust --input fixture=ws-sy
 ```
 
 The setup step records the source and artifact hashes. The observation records public round trips, Valkey queue jobs, signed Reverb events, the SQLite notice relay claim and the NATS stream and consumer deltas. Cleanup removes the unattached app, waits for Reverb to report the resulting revision, and removes the private scope and its files. [Native workflow](workflow-sync-confirm-current.yaml)
+
+## Beast result
+
+| Admission owner | Native Swamp run | HTTP 202 to first terminal read | PHP relay claims |
+| --- | --- | ---: | ---: |
+| Stock PHP | `97aed020-bc7b-4f02-ae96-3698b72c3bb0` | 5.086 s | 0 |
+| Candidate Rust | `c7b4bd53-409d-4b55-9b55-08361c0b6486` | 5.111 s | 1 |
+
+Both legs returned a queued Operation at sequence 1 and reached `succeeded` with `result.data.backend=applied`. Each confirmed revision 3 from a fresh report on the established boot. The same app connection received two independently signed events, with one on each side of admission. Each authorized observer received one redacted creation notice and both terminal notices. The NATS deltas showed zero execution deliveries, orders and receipts. Both cleanup assertions passed. [Run and artifact IDs](evidence.json)
+
+The evidence retains two stock attempts that stopped at scheduler setup and one that reached terminal state before the original FPM route count failed. All three passed cleanup. The corrected probe reads original paths from Caddy and verifies the PHP front controller from FPM.
