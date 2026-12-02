@@ -20,7 +20,12 @@ class OpenApiExtensionsTest(unittest.TestCase):
             {'method': 'GET', 'uri': 'health', 'name': 'health',
              'action': 'HealthController@index', 'middleware': []},
         ]
-        namespace = {'GW': ROOT / 'apps/gateway', 'run_json': Mock(return_value=rows)}
+        import os
+        import pathlib
+        import tempfile
+
+        namespace = {'os': os, 'pathlib': pathlib, 'tempfile': tempfile,
+                     'GW': ROOT / 'apps/gateway', 'run_json': Mock(return_value=rows)}
         function = next(node for node in SOURCE.body if isinstance(node, ast.FunctionDef) and node.name == 'load_routes')
         exec(compile(ast.Module(body=[function], type_ignores=[]), '<load_routes>', 'exec'), namespace)
 
