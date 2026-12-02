@@ -1,6 +1,6 @@
 # project.observe
 
-Draft for owner review on Beast 4225. [Numbered chart](observe.mmd) · chart blob `9dfa9bbae1496d16c66702212c63083e77440a8f`.
+Draft for owner review on Beast 4225. [Numbered chart](observe.mmd) · chart blob `9a9ddc3ca36614503b20251cb9afe34c2ce4c3b3`.
 
 ## Scope and ownership
 
@@ -11,6 +11,8 @@ No public observe route. Its native hourly trigger is separate from the observe 
 Use one ordinary scheduled tick with a recorded stable open watched PR in equivalent Projects and an already satisfied routine key. Expect one logical watched PR snapshot and one findings refresh verdict, zero children, zero signed orders. Count provider pagination/metadata reads separately. Candidate replaces the observe run and its child workflow. Independently compare watched number, open state, findings index and unchanged group status.
 
 Comparison proposed and unrun.
+
+The findings index is currently Swamp model data. A Gateway-owned version requires one authoritative revision and a typed read/refresh contract for all consumers. Candidate eligibility is held on that dependency. The scheduled stock comparison also keeps the original timer and scheduled-result reader unless the separately approved trigger replacement is present.
 
 ## Source pins
 
@@ -29,3 +31,4 @@ All blobs are from `e41b21770bcdcebab1299b8476b61246484a48c5`.
 - `9d32535286de9084b67c04cce33581f6d786d3fb` `apps/gateway/app/Jobs/Operations/ReconcileSwampOperations.php`
 - `fed982d1170bfa4b39663bcb2f366cb5b97f7022` `apps/gateway/app/Domain/Engine/Engine.php`
 - `7bfd251c789e61f37baa7a4a9f8b9ec67d790a9e` `docs/reference/executor.md`
+- `16f0d43069c0f7dccd8275a25664d81cd4a7755a` `swamp/extensions/behaviors/operations/project-maintenance/metadata.ts`
