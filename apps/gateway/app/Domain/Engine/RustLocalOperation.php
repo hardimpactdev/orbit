@@ -58,18 +58,26 @@ final readonly class RustLocalOperation
 
     public static function owns(Operation $operation): bool
     {
+        return self::binding($operation) !== null;
+    }
+
+    /** @return array{deadline_ms: int, budget_seconds: int, start_pending: bool}|null */
+    public static function binding(Operation $operation): ?array
+    {
         $engine = $operation->state['engine'] ?? null;
         if (! is_array($engine) || ($engine['owner'] ?? null) !== 'rust' || ! Engine::owns($operation)
             || ! is_int($engine['deadline_ms'] ?? null) || $engine['deadline_ms'] <= 0
             || ! is_int($engine['budget_seconds'] ?? null) || $engine['budget_seconds'] <= 0
             || ! is_bool($engine['start_pending'] ?? null)) {
-            return false;
+            return null;
         }
 
-        return match ($engine['local_plan'] ?? null) {
+        $valid = match ($engine['local_plan'] ?? null) {
             self::MetricsExporter => self::ownsMetricsExporter($operation, $engine['observed_preference'] ?? null),
             default => false,
         };
+
+        return $valid ? ['deadline_ms' => $engine['deadline_ms'], 'budget_seconds' => $engine['budget_seconds'], 'start_pending' => $engine['start_pending']] : null;
     }
 
     private static function ownsMetricsExporter(Operation $operation, mixed $observed): bool
@@ -89,11 +97,12 @@ final readonly class RustLocalOperation
 
     public function recover(Operation $operation): void
     {
-        if ($operation->status->terminal() || $operation->state['engine']['start_pending'] !== true) {
+        $binding = self::binding($operation);
+        if ($operation->status->terminal() || $binding === null || ! $binding['start_pending']) {
             return;
         }
         $now = Engine::nowMs();
-        if ($operation->cancel_requested_at !== null || $now >= $operation->state['engine']['deadline_ms']) {
+        if ($operation->cancel_requested_at !== null || $now >= $binding['deadline_ms']) {
             try {
                 $this->bus->nudge($operation->id, 'nudge-'.intdiv($now, 60_000));
             } catch (Throwable $exception) {

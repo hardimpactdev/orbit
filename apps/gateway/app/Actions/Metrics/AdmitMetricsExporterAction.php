@@ -99,7 +99,7 @@ final readonly class AdmitMetricsExporterAction
                     RustLocalOperation::MetricsExporter, ['observed_preference' => $observed->value]);
             }
 
-            return $this->operations->execute($kind, 'metrics', $metrics?->id ?? $node->id, $node->id, $input, 'operator', $requestId);
+            return $this->operations->execute($kind, 'metrics', $metrics instanceof Node ? $metrics->id : $node->id, $node->id, $input, 'operator', $requestId);
         });
     }
 

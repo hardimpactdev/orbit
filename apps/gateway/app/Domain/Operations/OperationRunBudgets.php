@@ -49,8 +49,8 @@ final class OperationRunBudgets
 
     public static function seconds(Operation $operation): int
     {
-        if (RustLocalOperation::owns($operation)) {
-            return $operation->state['engine']['budget_seconds'];
+        if (($binding = RustLocalOperation::binding($operation)) !== null) {
+            return $binding['budget_seconds'];
         }
         if (! isset($operation->state['swamp_run_id']) && $operation->attempts === 0) {
             return self::AdmissionSeconds;
@@ -104,8 +104,8 @@ final class OperationRunBudgets
     /** Held writes, Schedule fires and proof children start their clocks when released. */
     public static function deadline(Operation $operation): ?CarbonImmutable
     {
-        if (RustLocalOperation::owns($operation)) {
-            return CarbonImmutable::createFromTimestampMs($operation->state['engine']['deadline_ms']);
+        if (($binding = RustLocalOperation::binding($operation)) !== null) {
+            return CarbonImmutable::createFromTimestampMs($binding['deadline_ms']);
         }
         if (RoutePublicationHolds::waitsForNodes($operation) || DeferredMigrationScheduleRuns::waiting($operation) || ProofChildStarts::held($operation) || TaskEnd::waitsForDestroy($operation)) {
             return null;
